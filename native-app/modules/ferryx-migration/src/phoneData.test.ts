@@ -1,0 +1,283 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+import { ACCOUNT_PREFIXES, type PairedComputer, PhoneData, SESSION_KEYS } from "./phoneData";
+import { UpgradeStorage } from "./storage";
+
+const RELAY = "https://relay.ferryx.dev";
+const ATTIC = `${RELAY}/host/attic`;
+const TOKEN = "ferryx_remote_token_account";
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+
+const attic = {
+  hostId: ATTIC, machineId: "attic", name: "Attic", displayName: "Attic", address: RELAY, relayOrigin: RELAY,
+  transport: "relay", online: true, authStatus: "paired", deviceToken: "attic-1", lastSeenAt: 5, generation: "7",
+  attachPublicKey: "attic-key", enrollmentEpoch: "3", homeOrigin: "https://eu.ferryx.dev", routeEpoch: 2, directHints: [],
+};
+const SIGNED_IN = {
+  [TOKEN]: "account-1",
+  "ferryx.account.tokenOrigin": RELAY,
+  "ferryx.account.identity": JSON.stringify({ tokenHash: sha256("account-1"), origin: RELAY, accountId: "me" }),
+  "ferryx.account.email": "me@example.com",
+  "ferryx.account.last_target.x": "{}",
+};
+const TEXTS = {
+  "ferryx.chatDraft.a": '{"text":"half a thought","attachments":[]}',
+  "ferryx.referenceChat.queue:a": "[]",
+  "ferryx.supervisorPane.outbox.bot": "[]",
+  "ferryx.chat.composerStash:v1": "[]",
+  "ferryx.chatDrafts.account": sha256("me"),
+};
+const ATTACH = { "idb:ferryx.account/ferryx.account.attachKey": '{"publicKey":"imported","privateKey":"s3cr3t"}' };
+const INSTALLATION = { "ferryx.remote.installation-id": "phone-1" };
+
+async function open(stored: Record<string, string>, coreKey: () => Promise<string> = async () => "imported") {
+  const kept = new Map(Object.entries(stored));
+  const record = jest.fn(async (entries: { key: string; value: string | undefined }[]) => {
+    for (const { key, value } of entries) {
+      if (value === undefined) kept.delete(key);
+      else kept.set(key, value);
+    }
+  });
+  const storage = new UpgradeStorage({ upgradeStoreRecord: record }, [...kept].map(([key, value]) => ({ key, value })));
+  const clearCar = jest.fn(async () => undefined as void);
+  const repairKey = jest.fn(async () => undefined as void);
+  const data = await PhoneData.open(storage, {
+    clearCar, repairKey,
+    deviceName: "My phone", randomUUID: () => "new-id", sha256Hex: async (text) => sha256(text), attachPublicKey: coreKey,
+  });
+  // The writes without an answer are done once a later one is.
+  const settle = () => storage.set({});
+  const hosts = () => JSON.parse(kept.get("ferryx_remote_hosts")!) as { hosts: Record<string, Record<string, unknown>>; activeHostId: string | null };
+  return { data, kept, record, settle, hosts, clearCar, repairKey };
+}
+const inventory = (...rows: { hostId: string }[]) => ({
+  ferryx_remote_hosts: JSON.stringify({ hosts: Object.fromEntries(rows.map((row) => [row.hostId, row])), activeHostId: rows[0]?.hostId ?? null, discovering: false }),
+});
+
+describe("the account", () => {
+  it("is the session the previous app stored, for the service that gave the token out", async () => {
+    const { data } = await open({ ...SIGNED_IN, ...INSTALLATION });
+    expect(data.session()).toEqual({ origin: RELAY, token: "account-1", deviceName: "My phone", installationId: "phone-1" });
+    expect(await data.accountId()).toBe("me");
+    expect((await open({ ...SIGNED_IN, "ferryx.account.origin": "https://other.example" })).data.session()).toBeNull();
+    const replaced = await open({ ...SIGNED_IN, [TOKEN]: "account-2" });
+    expect(await replaced.data.accountId()).toBeNull();
+  });
+
+  it("keeps the id of the phone, and makes one for a new phone", async () => {
+    const { kept, data } = await open(SIGNED_IN);
+    expect(kept.get("ferryx.remote.installation-id")).toBe("new-id");
+    expect(data.session()?.installationId).toBe("new-id");
+    expect((await open({ ...SIGNED_IN, "orca.remote.installation-id": " old-id " })).data.session()?.installationId).toBe("old-id");
+  });
+
+  it("loses only the session when the service ends it, and only for the token that was refused", async () => {
+    const { data, kept, settle } = await open({ ...SIGNED_IN, ...TEXTS, ...INSTALLATION, ...inventory(attic) });
+    const heard = jest.fn();
+    data.subscribe(heard);
+    data.sessionEnded({ token: "account-0" });
+    expect([data.session() === null, data.sessionExpired()]).toEqual([false, false]);
+    data.sessionEnded(data.session()!);
+    expect(data.sessionExpired()).toBe(true);
+    await settle();
+    expect(heard).toHaveBeenCalledTimes(1);
+    expect([...kept.keys()].sort()).toEqual([...Object.keys({ ...TEXTS, ...INSTALLATION }), "ferryx_remote_hosts"].sort());
+  });
+
+  it("does not use an ended session again in this run although its removal could not be stored, and says so", async () => {
+    const warnings = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { data, kept, record, settle } = await open({ ...SIGNED_IN, ...TEXTS, ...INSTALLATION });
+    const heard = jest.fn();
+    data.subscribe(heard);
+    record.mockRejectedValueOnce(new Error("the disk is full"));
+    data.sessionEnded(data.session()!);
+    await settle();
+    expect(kept.get(TOKEN)).toBe("account-1");
+    expect([data.session(), await data.accountId(), data.sessionExpired()]).toEqual([null, null, true]);
+    expect(heard).toHaveBeenCalledTimes(1);
+    await data.signIn({ origin: RELAY, token: "account-2", accountId: "me" });
+    expect([data.session()?.token, data.sessionExpired()]).toEqual(["account-2", false]);
+    warnings.mockRestore();
+  });
+
+  it("loses the unsent texts too when the user signs out", async () => {
+    const { data, kept } = await open({ ...SIGNED_IN, ...TEXTS, ...INSTALLATION });
+    await data.signOut();
+    expect([...kept.keys()]).toEqual(Object.keys(INSTALLATION));
+  });
+
+  it("signs the car out with the session, and with the account before", async () => {
+    const { data, clearCar, settle } = await open({ ...SIGNED_IN, ...INSTALLATION });
+    data.sessionEnded({ token: "account-0" });
+    expect(clearCar).not.toHaveBeenCalled();
+    data.sessionEnded({ token: "account-1" });
+    await settle();
+    expect(clearCar).toHaveBeenCalledTimes(1);
+    await data.signIn({ origin: RELAY, token: "account-2", accountId: "me" });
+    expect(data.sessionExpired()).toBe(false);
+    await data.signIn({ origin: RELAY, token: "other-1", accountId: "other" });
+    expect(clearCar).toHaveBeenCalledTimes(3);
+    await data.signOut();
+    expect(clearCar).toHaveBeenCalledTimes(4);
+  });
+
+  it("signs out although the car's credentials could not be cleared", async () => {
+    const warnings = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { data, clearCar } = await open({ ...SIGNED_IN, ...INSTALLATION });
+    clearCar.mockRejectedValue(new Error("s3cr3t"));
+    await data.signOut();
+    expect(data.session()).toBeNull();
+    expect(JSON.stringify(warnings.mock.calls)).toContain("The car");
+    expect(JSON.stringify(warnings.mock.calls)).not.toContain("s3cr3t");
+    warnings.mockRestore();
+  });
+
+  it("gives unsent texts to the same account or to the first one, never to another", async () => {
+    const other = { origin: RELAY, token: "other-1", accountId: "other" };
+    const { data, kept } = await open({ ...TEXTS, ...INSTALLATION });
+    await data.signIn({ origin: RELAY, token: "account-2", accountId: "me" });
+    expect(kept.has("ferryx.chatDraft.a")).toBe(true);
+    expect(await data.accountId()).toBe("me");
+    await data.signIn(other);
+    expect(Object.keys(TEXTS).filter((key) => kept.has(key))).toEqual(["ferryx.chatDrafts.account"]);
+    const { "ferryx.chatDrafts.account": _, ...unowned } = TEXTS;
+    const first = await open({ ...unowned, ...INSTALLATION });
+    await first.data.signIn(other);
+    expect(first.kept.has("ferryx.chatDraft.a")).toBe(true);
+  });
+
+  it("names the same keys as the store does", () => {
+    const list = JSON.parse(readFileSync(join(__dirname, "../../../../crates/ferryx-mobile-ffi/src/upgrade_store/keys.json"), "utf8")) as
+      { exported: { key?: string; prefix?: string; scope?: string }[] };
+    const ofAccount = list.exported.filter(({ scope }) => scope === "session" || scope === "account");
+    expect([...SESSION_KEYS, ...ACCOUNT_PREFIXES]).toEqual(ofAccount.map(({ key, prefix }) => key ?? prefix));
+  });
+});
+
+describe("the key of this phone", () => {
+  let warnings: jest.SpyInstance;
+  beforeEach(() => void (warnings = jest.spyOn(console, "warn").mockImplementation(() => undefined)));
+  afterEach(() => {
+    expect(JSON.stringify(warnings.mock.calls)).not.toMatch(/s3cr3t|imported/);
+    warnings.mockRestore();
+  });
+  it("is ready only when the core holds the imported one", async () => {
+    expect((await open(ATTACH)).data.attachIdentity()).toBe("ready");
+    expect((await open({})).data.attachIdentity()).toBe("ready");
+    expect((await open(ATTACH, async () => "another")).data.attachIdentity()).toBe("importing");
+    const locked = async () => Promise.reject(new Error("s3cr3t"));
+    expect((await open(ATTACH, locked)).data.attachIdentity()).toBe("importing");
+  });
+
+  it("becomes ready in the same run once it could be repaired, and says so once", async () => {
+    let used = "another";
+    const { data, repairKey } = await open(ATTACH, async () => used);
+    const heard = jest.fn();
+    data.subscribe(heard);
+    repairKey.mockRejectedValueOnce(Object.assign(new Error("s3cr3t"), { tag: "KeyUnavailable" }));
+    await data.retryIdentity();
+    await data.retryIdentity();
+    expect([data.attachIdentity(), heard.mock.calls.length]).toEqual(["importing", 0]);
+    repairKey.mockImplementation(async () => void (used = "imported"));
+    await Promise.all([data.retryIdentity(), data.retryIdentity()]);
+    expect([data.attachIdentity(), heard.mock.calls.length]).toEqual(["ready", 1]);
+    // Tunnels can be open now, and the key must not change below them.
+    repairKey.mockClear();
+    await data.retryIdentity();
+    expect(repairKey).not.toHaveBeenCalled();
+  });
+});
+
+describe("paired computers", () => {
+  const ROUTE = `ferryx.remote.directCandidates.${ATTIC}`;
+  const lan = { type: "lan", url: "https://192.168.0.9:7443", priority: 30 } as const;
+
+  it("reads them as the previous app stored them", async () => {
+    const shed = { machineId: "shed", relayOrigin: RELAY, displayName: "Shed", directHints: [] };
+    const { data } = await open({
+      ...inventory(attic, { ...shed, hostId: "old-shed" }),
+      [ROUTE]: JSON.stringify({ v: 1, candidates: [lan, { type: "relay", url: RELAY }], cachedDirectRoute: { origin: lan.url, kind: "lan", rttMs: 4, observedAtMs: 9 } }),
+      "ferryx_remote_token_old-shed": "shed-1",
+    });
+    expect(data.hosts()).toEqual([
+      {
+        hostId: ATTIC, name: "Attic", active: true,
+        computer: {
+          hostId: ATTIC, machineId: "attic", deviceToken: "attic-1", relayOrigin: RELAY, homeOrigin: "https://eu.ferryx.dev", routeEpoch: 2,
+          attachPublicKey: "attic-key", enrollmentEpoch: "3", hints: [lan], lastRoute: { kind: "lan", url: lan.url, rttMs: 4, at: 9 },
+        },
+      },
+      expect.objectContaining({ hostId: `${RELAY}/host/shed`, name: "Shed", computer: expect.objectContaining({ deviceToken: "shed-1" }) }),
+    ]);
+  });
+
+  it("reads the one pairing of an early version, and one without a relay by its address", async () => {
+    const row = { hostId: "garage", name: "Garage", address: lan.url, transport: "mdns", authStatus: "paired", online: false, deviceToken: "garage-1" };
+    const [host] = (await open({ ferryx_remote_hosts: JSON.stringify(row) })).data.hosts();
+    expect(host).toMatchObject({ active: true, computer: { machineId: "garage", hints: [lan] } });
+    const revoked = (await open(inventory({ ...row, deviceToken: null } as never))).data.hosts();
+    expect(revoked).toMatchObject([{ name: "Garage", computer: null }]);
+    expect((await open({ ferryx_remote_hosts: "{damaged" })).data.hosts()).toEqual([]);
+  });
+
+  it("changes only what was learned and keeps the rest of the row", async () => {
+    const { data, hosts, kept, settle } = await open(inventory(attic));
+    data.setTransport(ATTIC, "direct");
+    data.replaceHints(ATTIC, [lan]);
+    data.rememberRoute(ATTIC, { kind: "lan", url: lan.url, rttMs: 4, at: 9 });
+    data.rememberHome(ATTIC, null);
+    await settle();
+    const { homeOrigin: _, routeEpoch: __, ...rest } = attic;
+    expect(hosts().hosts[ATTIC]).toEqual({ ...rest, directHints: [lan] });
+    expect(JSON.parse(kept.get(ROUTE)!)).toEqual({
+      v: 1, candidates: [lan], transportPreference: "direct", cachedDirectRoute: { origin: lan.url, kind: "lan", rttMs: 4, observedAtMs: 9 },
+    });
+    expect([data.transport(ATTIC), data.transport("new")]).toEqual(["direct", "auto"]);
+    data.replaceHints(ATTIC, []);
+    expect(data.hosts()[0]!.computer).not.toHaveProperty("lastRoute");
+  });
+
+  it("replaces a token only once it is stored, and never a newer one", async () => {
+    const { data, hosts, kept, record } = await open(inventory(attic));
+    record.mockRejectedValueOnce(new Error("full"));
+    await expect(data.replaceToken(ATTIC, "attic-1", "attic-2")).rejects.toThrow("full");
+    expect(data.hosts()[0]!.computer!.deviceToken).toBe("attic-1");
+    await data.replaceToken(ATTIC, "attic-1", "attic-2");
+    expect([hosts().hosts[ATTIC]!.deviceToken, kept.get(`ferryx_remote_token_${ATTIC}`)]).toEqual(["attic-2", "attic-2"]);
+    await expect(data.replaceToken(ATTIC, "attic-1", "attic-3")).rejects.toThrow("meanwhile");
+    expect(data.hosts()[0]!.computer!.deviceToken).toBe("attic-2");
+  });
+
+  it("adds, opens and forgets a computer", async () => {
+    const { data, hosts, kept } = await open({});
+    const computer: PairedComputer = { hostId: ATTIC, machineId: "attic", deviceToken: "t", relayOrigin: RELAY, attachPublicKey: "k", enrollmentEpoch: "1", hints: [lan] };
+    await data.savePaired("Attic", computer);
+    await data.setActiveHost(ATTIC);
+    expect(data.hosts()).toEqual([{ hostId: ATTIC, name: "Attic", active: true, computer }]);
+    expect(hosts().hosts[ATTIC]).toMatchObject({ address: RELAY, authStatus: "paired", displayName: "Attic" });
+    await data.forgetHost(ATTIC);
+    expect([...kept.keys()].filter((key) => key.includes("attic"))).toEqual([]);
+    expect(hosts()).toMatchObject({ hosts: {}, activeHostId: null });
+  });
+});
+
+it("reads and writes settings and drafts as the previous app does", async () => {
+  const draft = `ferryx.chatDraft.${encodeURIComponent(JSON.stringify([ATTIC, "session:s1", ""]))}`;
+  const { data, kept } = await open({
+    "ferryx.remote.terminalFontSize": "14.5", "ferryx.remote.keepScreenOn": "true", "ferryx.remote.directPath": "0",
+    "ferryx.mobile.favoriteModels.v1": '["a",1]', [draft]: '{"text":"hi","attachments":[{"attachmentId":"1"}]}',
+  });
+  expect([data.preference("terminalFontSize"), data.preference("keepScreenOn"), data.preference("terminalInputMode"), data.directPath()])
+    .toEqual([14.5, true, "direct", false]);
+  expect(data.preference("favoriteModels")).toEqual(["a"]);
+  await data.setPreference("terminalFontSize", null);
+  await data.setPreference("keepScreenOn", false);
+  expect([kept.has("ferryx.remote.terminalFontSize"), kept.get("ferryx.remote.keepScreenOn")]).toEqual([false, "false"]);
+  const target = { hostId: ATTIC, sessionId: "s1" };
+  expect(data.draft(target)).toEqual({ text: "hi", attachments: [{ attachmentId: "1" }] });
+  await data.setDraft(target, { text: "", attachments: [] });
+  expect(kept.has(draft)).toBe(false);
+  expect(data.draft({ hostId: ATTIC, supervisorId: "b" })).toEqual({ text: "", attachments: [] });
+});

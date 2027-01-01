@@ -527,6 +527,13 @@ describe("a paired computer", () => {
     await expect(t.paired({ hints: [LAN, TAIL] })(signal())).rejects.toMatchObject({ code: "MACHINE_OFFLINE" });
   });
 
+  test.each([["auto", {}], ["direct", RELAY]] as const)("a key store that gives no answer is named, and not taken for a handshake (%s)", async (transport, relay) => {
+    const t = setup();
+    t.preferences.transport = transport;
+    t.machine.probes(() => "ATTACH_STORE_FAILED");
+    await expect(t.paired({ ...relay, hints: [LAN, TAIL] })(signal())).rejects.toMatchObject({ code: "ATTACH_STORE_FAILED" });
+  });
+
   test("a pin that differs from the record is refused before any address or tunnel is dialed", async () => {
     const t = setup();
     t.machine.pins.set(t.machineId, { epoch: "3", key: "key-B" });

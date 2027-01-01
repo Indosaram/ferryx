@@ -1,3 +1,5 @@
+import { ATTACH_KEY_ENTRY, noteUpgradeSnapshotChange } from "./upgradeSnapshot";
+
 export interface AttachKeyPair {
   publicKey: string;
   privateKey: string;
@@ -109,7 +111,10 @@ export async function storeAttachKey(keyPair: AttachKeyPair): Promise<void> {
     const tx = db.transaction(STORE_NAME, "readwrite");
     const store = tx.objectStore(STORE_NAME);
     const req = store.put(keyPair, ATTACH_KEY_ID);
-    req.onsuccess = () => resolve();
+    req.onsuccess = () => {
+      noteUpgradeSnapshotChange(ATTACH_KEY_ENTRY);
+      resolve();
+    };
     req.onerror = () => reject(req.error);
   });
 }

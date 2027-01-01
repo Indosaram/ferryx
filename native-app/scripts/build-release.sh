@@ -98,6 +98,8 @@ case "$platform" in
     aapt2=$(ls "${ANDROID_HOME:?}"/build-tools/*/aapt2 | sort -V | tail -1)
     "$aapt2" dump permissions "$apk" | bun modules/ferryx-core/buildChecks.js permissions
     bun modules/ferryx-core/buildChecks.js aab "$aab"
+    bun scripts/release/network-check.mjs android "$apk" "$aapt2"
+    for app in "$apk" "$aab"; do bun modules/ferryx-core/jniChecks.js "$app"; done
     unzip -p "$apk" assets/index.android.bundle | require_hermes "$apk"
     unzip -p "$aab" base/assets/index.android.bundle | require_hermes "$aab"
     cp "$map" "$mapping" "$symbols/"
@@ -131,6 +133,7 @@ case "$platform" in
       app="$dsyms/$scheme.app"
     fi
     require_hermes "$app" <"$app/main.jsbundle"
+    bun scripts/release/network-check.mjs ios "$app"
     require_file "$SOURCEMAP_FILE"
     require_file "$dsyms/$scheme.app.dSYM/Contents/Info.plist"
     (cd "$dsyms" && tar -czf "$symbols/dsym.tar.gz" ./*.dSYM)

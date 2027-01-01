@@ -54,6 +54,7 @@ struct MockHostState {
     answered: Mutex<Vec<(String, serde_json::Value)>>,
     seen_request_ids: Mutex<Vec<String>>,
     pair_exchange_calls: AtomicUsize,
+    paired_devices: Mutex<Vec<(String, String)>>,
     unknown_once: Mutex<bool>,
     fail_thread_not_found_once: Mutex<bool>,
     standby_holder_id: Mutex<Option<String>>,
@@ -74,6 +75,7 @@ impl MockHostState {
             answered: Mutex::new(Vec::new()),
             seen_request_ids: Mutex::new(Vec::new()),
             pair_exchange_calls: AtomicUsize::new(0),
+            paired_devices: Mutex::default(),
             unknown_once: Mutex::new(false),
             fail_thread_not_found_once: Mutex::new(false),
             standby_holder_id: Mutex::new(None),
@@ -123,6 +125,12 @@ async fn handle_mock_host(
             );
         }
         state.pair_exchange_calls.fetch_add(1, Ordering::SeqCst);
+        let text = |name: &str| parsed[name].as_str().unwrap_or_default().to_owned();
+        state
+            .paired_devices
+            .lock()
+            .unwrap()
+            .push((text("installationId"), text("deviceName")));
         let tok = state
             .next_pair_token
             .lock()
@@ -485,6 +493,29 @@ async fn spawn_mock_account_and_relay(
     grant_calls: Arc<AtomicUsize>,
     alloc_calls: Arc<AtomicUsize>,
 ) -> SocketAddr {
+    let grants = Arc::default();
+    spawn_recording_account_and_relay(
+        expected_account_token,
+        machine_public_key,
+        test_machine_addr,
+        redirect_to_home,
+        grant_calls,
+        alloc_calls,
+        grants,
+    )
+    .await
+}
+
+/// Keeps what each `/grants` request asked for in `grants`.
+async fn spawn_recording_account_and_relay(
+    expected_account_token: String,
+    machine_public_key: String,
+    test_machine_addr: SocketAddr,
+    redirect_to_home: Option<SocketAddr>,
+    grant_calls: Arc<AtomicUsize>,
+    alloc_calls: Arc<AtomicUsize>,
+    grants: Arc<Mutex<Vec<serde_json::Value>>>,
+) -> SocketAddr {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
         .expect("bind relay");
@@ -498,6 +529,7 @@ async fn spawn_mock_account_and_relay(
             let self_origin = self_origin.clone();
             let grant_calls = Arc::clone(&grant_calls);
             let alloc_calls = Arc::clone(&alloc_calls);
+            let grants = Arc::clone(&grants);
             tokio::spawn(async move {
                 // Peek first 4 bytes: GET requests are WebSocket attach streams spliced straight
                 // into the real Noise IK `test_machine`; POST requests are account/relay HTTP APIs.
@@ -519,6 +551,7 @@ async fn spawn_mock_account_and_relay(
                     let self_origin = self_origin.clone();
                     let grant_calls = Arc::clone(&grant_calls);
                     let alloc_calls = Arc::clone(&alloc_calls);
+                    let grants = Arc::clone(&grants);
                     async move {
                         let auth_ok = req
                             .headers()
@@ -544,9 +577,9 @@ async fn spawn_mock_account_and_relay(
 
                         if method == Method::POST && path.ends_with("/grants") {
                             assert_eq!(parsed["grantScope"], "machine");
-                            assert_eq!(parsed["deviceLabel"], "Ferryx Car");
                             assert!(!parsed["attachPublicKey"].as_str().unwrap_or("").is_empty());
                             grant_calls.fetch_add(1, Ordering::SeqCst);
+                            grants.lock().unwrap().push(parsed);
                             return Ok(json_response(
                                 StatusCode::OK,
                                 serde_json::json!({
@@ -603,6 +636,7 @@ fn credentials_serde_and_host_storage_round_trip_and_legacy_migration() {
         relay_origin: "https://relay.ferryx.dev".into(),
         account_session_token: "acct-secret".into(),
         installation_id: "inst-123".into(),
+        device_name: None,
         holder_machine_id: Some("m-1".into()),
         bot_id: Some("work".into()),
         machines: vec![CarAccountMachine {
@@ -878,6 +912,7 @@ async fn account_noise_ik_e2ee_grant_cache_reuse_chat_and_live_pcm_ws_round_trip
             relay_origin: format!("http://{entry_account_addr}"),
             account_session_token: "acct-sess-tok".into(),
             installation_id: "install-car-1".into(),
+            device_name: None,
             holder_machine_id: Some("m-1".into()),
             bot_id: None,
             machines: vec![CarAccountMachine {
@@ -1069,6 +1104,7 @@ async fn account_mode_fails_closed_on_machine_key_changed() {
             relay_origin: format!("http://{relay_addr}"),
             account_session_token: "acct-tok".into(),
             installation_id: "inst-1".into(),
+            device_name: None,
             holder_machine_id: Some("m-1".into()),
             bot_id: None,
             machines: vec![CarAccountMachine {
@@ -1101,6 +1137,89 @@ async fn account_mode_fails_closed_on_machine_key_changed() {
         0,
         "must not dial before pin check"
     );
+}
+
+/// The upgrade makes the key of the phone's own pairing the core's key. A grant with the same key and
+/// installation takes over the phone's device record and ends its token, so the car has its own.
+#[tokio::test]
+async fn the_car_asks_again_with_an_adopted_key_and_as_a_device_of_its_own() {
+    let machine = generate_attach_identity();
+    let adopted = generate_attach_identity();
+    let host_state = MockHostState::new("car-token");
+    *host_state.next_pair_token.lock().unwrap() = "car-token".into();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store = CarStore::dir(dir.path());
+    let grants: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+
+    let (bound, host) = (Arc::clone(&grants), Arc::clone(&host_state));
+    let (phone, next) = (store.clone(), adopted.clone());
+    let test_machine_addr = attach_bridge::test_machine::spawn_bound(
+        machine.clone(),
+        "m-1",
+        "1",
+        move |key| {
+            let bound = bound.lock().unwrap();
+            bound.iter().any(|grant| grant["attachPublicKey"] == key)
+        },
+        move |pipe| {
+            // The upgrade happens while the first grant is being redeemed.
+            attach_bridge::adopt_identity(&phone.attach_dir().unwrap(), &next, || {
+                phone.save_device_tokens(&Default::default()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            serve_http_and_ws(pipe, Arc::clone(&host))
+        },
+    )
+    .await;
+    let relay_addr = spawn_recording_account_and_relay(
+        "acct-tok".into(),
+        machine.public_key.clone(),
+        test_machine_addr,
+        None,
+        Arc::default(),
+        Arc::default(),
+        Arc::clone(&grants),
+    )
+    .await;
+    // As the page sends them.
+    let origin = format!("http://{relay_addr}");
+    let credentials: CarCredentials = serde_json::from_value(serde_json::json!({
+        "mode": "account",
+        "accountOrigin": origin,
+        "relayOrigin": origin,
+        "accountSessionToken": "acct-tok",
+        "installationId": "inst-1",
+        "deviceName": " Android - Chrome ",
+        "holderMachineId": "m-1",
+        "machines": [{
+            "machineId": "m-1",
+            "machineRecordId": "rec-1",
+            "displayName": "Studio Mac",
+            "enrollmentEpoch": "1",
+            "attachPublicKey": machine.public_key,
+            "relayOrigin": origin,
+            "online": true
+        }]
+    }))
+    .unwrap();
+    store.save_credentials(&credentials).expect("save creds");
+
+    let client = CarClient::new(store.clone());
+    for _ in 0..3 {
+        client.list_decisions().await.expect("the car connects");
+    }
+    let grants = grants.lock().unwrap();
+    assert_eq!(grants.len(), 2, "one grant for each key");
+    assert_ne!(grants[0]["attachPublicKey"], adopted.public_key);
+    assert_eq!(grants[1]["attachPublicKey"], adopted.public_key);
+    // The computer lists it beside the phone, by the phone's name.
+    let listed = ("inst-1.car".to_owned(), "Android - Chrome (car)".to_owned());
+    assert!(grants
+        .iter()
+        .all(|grant| grant["installationId"] == listed.0 && grant["deviceLabel"] == listed.1));
+    let paired = host_state.paired_devices.lock().unwrap();
+    assert_eq!(*paired, [listed.clone(), listed]);
 }
 
 #[tokio::test]
@@ -1137,6 +1256,7 @@ async fn account_mode_evicts_stale_device_token_on_401_and_regrants_once() {
             relay_origin: format!("http://{relay_addr}"),
             account_session_token: "acct-tok".into(),
             installation_id: "inst-401".into(),
+            device_name: None,
             holder_machine_id: Some("m-1".into()),
             bot_id: None,
             machines: vec![CarAccountMachine {

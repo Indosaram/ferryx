@@ -1,13 +1,9 @@
 package com.ferryx.mobile.auto
 
 import android.content.Context
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
+import com.ferryx.mobile.KeystoreKeys
 import java.io.File
-import java.security.KeyStore
 import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
-import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
@@ -19,7 +15,6 @@ import javax.crypto.spec.GCMParameterSpec
  * background voice sessions can authenticate while the phone screen is locked.
  */
 object CarCredentialsStore {
-    private const val KEYSTORE = "AndroidKeyStore"
     private const val KEY_ALIAS = "ferryx_car_credentials_v1"
     private const val STORE_DIR = "ferryx-car"
     private const val TRANSFORMATION = "AES/GCM/NoPadding"
@@ -34,7 +29,7 @@ object CarCredentialsStore {
         synchronized(lock) {
             val file = blobFile(context, safeSlot)
             if (!file.exists()) return null
-            val key = keyStore().getKey(KEY_ALIAS, null) as? SecretKey
+            val key = KeystoreKeys.find(KEY_ALIAS)
                 ?: throw IllegalStateException("CAR_KEY_MISSING")
             val bytes = file.readBytes()
             val ivLength = bytes.firstOrNull()?.toInt()?.and(0xFF)
@@ -53,7 +48,7 @@ object CarCredentialsStore {
         try {
             val safeSlot = requireSafeSlot(slot)
             synchronized(lock) {
-                val key = keyStore().getKey(KEY_ALIAS, null) as? SecretKey ?: createKey()
+                val key = KeystoreKeys.find(KEY_ALIAS) ?: KeystoreKeys.create(KEY_ALIAS)
                 val cipher = Cipher.getInstance(TRANSFORMATION).apply {
                     init(Cipher.ENCRYPT_MODE, key)
                 }
@@ -94,22 +89,4 @@ object CarCredentialsStore {
 
     private fun blobFile(context: Context, safeSlot: String): File =
         File(File(context.applicationContext.noBackupFilesDir, STORE_DIR), "$safeSlot.bin")
-
-    private fun keyStore(): KeyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
-
-    private fun createKey(): SecretKey {
-        val spec = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .setUserAuthenticationRequired(false)
-            .build()
-        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE).run {
-            init(spec)
-            generateKey()
-        }
-    }
 }

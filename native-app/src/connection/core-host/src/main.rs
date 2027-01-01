@@ -2,14 +2,15 @@
 //!
 //!   ferryx-core-host <key directory>
 //!   ferryx-core-host direct <identity file> <address> <file of the bound keys>
-//!   ferryx-core-host machine <identity file> <relay> <machine token> <ICE address>
+//!   ferryx-core-host machine <identity file> <relay> <machine token> <ICE address> [file of the bound keys]
 //!
 //! A line of JSON in is one call `{ id, op, ... }`; a line out is its answer `{ id, ok }` or
-//! `{ id, code }`. A line `{ channel, what, ... }` asks for a channel that the process owns, and
+//! `{ id, code }`. `{ op: "store", call, args }` is for the stored state of the phone, see `store`. A line `{ channel, what, ... }` asks for a channel that the process owns, and
 //! `{ op: "channel", ask, ... }` answers it. Calls overlap, as they do on the phone, and writes keep their order.
 
 mod carriers;
 mod machine;
+mod store;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -108,15 +109,16 @@ async fn run(
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let [mode, identity, relay, token, ice_ip] = args.as_slice() {
+    if let [mode, identity, relay, token, ice_ip, bound @ ..] = args.as_slice() {
         assert_eq!(mode, "machine");
-        return machine::run(identity, relay, token, ice_ip).await;
+        return machine::run(identity, relay, token, ice_ip, bound.first().cloned()).await;
     }
     if let [mode, identity, address, bound] = args.as_slice() {
         assert_eq!(mode, "direct");
         return machine::listen(identity, address, bound).await;
     }
     let dir = PathBuf::from(args.first().expect("key directory"));
+    let phone = store::open(&dir);
     let tunnels = Tunnels::default();
     let asked = Arc::<Asked>::default();
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -127,6 +129,15 @@ async fn main() {
             continue;
         }
         let id = call["id"].as_u64().expect("an id");
+        if call["op"] == "store" {
+            // Blocks, as nothing else may run on a phone that takes its data over.
+            let name = call["call"].as_str().unwrap_or_default();
+            match store::call(&phone, &dir, name, &call["args"]) {
+                Ok(value) => println!("{}", json!({ "id": id, "ok": value })),
+                Err(error) => println!("{}", json!({ "id": id, "code": error.code() })),
+            }
+            continue;
+        }
         if call["op"] == "write" {
             // Queued here and not in the task, so that the writes go out in the order of the lines.
             let tunnel = tunnels

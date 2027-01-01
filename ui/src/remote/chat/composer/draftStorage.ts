@@ -150,14 +150,14 @@ export function onDraftsRevoked(listener: (revokes: (hostId: string) => boolean)
   return () => void revocationListeners.delete(listener);
 }
 
-/**
- * Removes every stored draft and unconfirmed send, or those of `hostId` and those whose computer was
- * not known: they may be its own.
- */
 /** Keys of the supervisor pane chat: the computer that serves a bot, and the messages held for it. */
 export const SUPERVISOR_SERVED_BY = "ferryx.supervisorPane.servedBy.";
 export const SUPERVISOR_HELD = "ferryx.supervisorPane.outbox.";
 
+/**
+ * Removes every stored draft and unconfirmed send, or those of `hostId` and those whose computer was
+ * not known: they may be its own.
+ */
 export function revokeDrafts(storage: Storage, hostId?: string): void {
   const revokes = (host: unknown) => hostId === undefined || host === hostId || host === UNKNOWN_DRAFT_HOST;
   if (hostId === undefined) fullRevocations += 1;

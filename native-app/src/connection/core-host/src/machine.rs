@@ -33,18 +33,31 @@ pub struct Machine {
     identity: AttachIdentity,
     relay: String,
     ice_ip: IpAddr,
+    /// The file of the phone keys it knows; without one it takes every phone.
+    bound: Option<String>,
     /// The drivers of the channels; dropping them is a computer that went away without a word.
     channels: Mutex<JoinSet<()>>,
 }
 
+impl Machine {
+    fn admits(&self, key: &[u8; 32]) -> bool {
+        let Some(bound) = &self.bound else {
+            return true;
+        };
+        let keys = std::fs::read_to_string(bound).expect("bound keys");
+        keys.lines().any(|line| line == STANDARD.encode(key))
+    }
+}
+
 /// Serves until the relay ends the control channel.
-pub async fn run(identity: &str, relay: &str, token: &str, ice_ip: &str) {
+pub async fn run(identity: &str, relay: &str, token: &str, ice_ip: &str, bound: Option<String>) {
     tracing_subscriber::fmt::init();
     let machine = Arc::new(Machine {
         identity: parse_attach_identity(&std::fs::read(identity).expect("identity"))
             .expect("identity"),
         relay: relay.replacen("http", "ws", 1),
         ice_ip: ice_ip.parse().expect("ICE address"),
+        bound,
         channels: Mutex::default(),
     });
     let mut request = format!("{}/tunnel/control", machine.relay)
@@ -84,29 +97,28 @@ pub async fn listen(identity: &str, address: &str, bound: &str) {
             .expect("identity"),
         relay: String::new(),
         ice_ip: Ipv4Addr::LOCALHOST.into(),
+        bound: Some(bound.to_owned()),
         channels: Mutex::default(),
     });
     let listener = TcpListener::bind(address).await.expect("address");
     println!("READY {}", listener.local_addr().expect("address"));
     loop {
         let (tcp, _) = listener.accept().await.expect("accept");
-        tokio::spawn(direct_session(Arc::clone(&machine), tcp, bound.to_owned()));
+        tokio::spawn(direct_session(Arc::clone(&machine), tcp));
     }
 }
 
-async fn direct_session(machine: Arc<Machine>, tcp: TcpStream, bound: String) {
+async fn direct_session(machine: Arc<Machine>, tcp: TcpStream) {
     let Ok(socket) = tokio_tungstenite::accept_async(tcp).await else {
         return;
     };
     let responder =
         AttachResponder::new(&machine.identity, MACHINE_ID, "direct", EPOCH).expect("responder");
-    let keys = std::fs::read_to_string(bound).expect("bound keys");
-    let is_bound = |key: &[u8; 32]| keys.lines().any(|line| line == STANDARD.encode(key));
     match responder
-        .accept(WebSocketByteStream::new(socket), is_bound)
+        .accept(WebSocketByteStream::new(socket), |key| machine.admits(key))
         .await
     {
-        Ok((secure, _)) => serve(machine, secure_byte_stream(secure), "direct").await,
+        Ok((secure, _)) => serve(Arc::clone(&machine), secure_byte_stream(secure), "direct").await,
         Err(error) => println!("REFUSED {error}"),
     }
 }
@@ -122,8 +134,8 @@ async fn session_of(machine: Arc<Machine>, session: String, opaque: bool) {
     }
     let responder =
         AttachResponder::new(&machine.identity, MACHINE_ID, &session, EPOCH).expect("responder");
-    match responder.accept(stream, |_| true).await {
-        Ok((secure, _)) => serve(machine, secure_byte_stream(secure), "relay").await,
+    match responder.accept(stream, |key| machine.admits(key)).await {
+        Ok((secure, _)) => serve(Arc::clone(&machine), secure_byte_stream(secure), "relay").await,
         Err(error) => println!("REFUSED {error}"),
     }
 }
@@ -145,7 +157,10 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         let admitted = admitted || path == "/api/v1/pair/exchange";
         let answer = match path {
             _ if !admitted => None,
-            "/api/v1/pair/exchange" => Some(json!({ "token": "device" }).to_string().into_bytes()),
+            "/api/v1/pair/exchange" => {
+                println!("PAIR EXCHANGE {route}");
+                Some(json!({ "token": "device" }).to_string().into_bytes())
+            }
             "/api/v1/capabilities" => Some(
                 json!({ "directWebRtcV1": true, "stunServers": [] })
                     .to_string()
@@ -259,7 +274,7 @@ where
         };
         let responder = AttachResponder::new(&machine.identity, MACHINE_ID, &session, EPOCH)
             .expect("responder");
-        let secure = match responder.accept(stream, |_| true).await {
+        let secure = match responder.accept(stream, |key| machine.admits(key)).await {
             Ok((secure, _)) => secure,
             Err(error) => return println!("REFUSED {error}"),
         };

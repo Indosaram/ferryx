@@ -657,6 +657,8 @@ export interface AccountCarCredentials {
   readonly relayOrigin: string;
   readonly accountSessionToken: string;
   readonly installationId: string;
+  /** The phone's name in a computer's list of devices; the car is listed under it. */
+  readonly deviceName?: string;
   readonly holderMachineId?: string | null;
   readonly botId?: string | null;
   readonly machines: readonly CarAccountMachineCredential[];
@@ -679,6 +681,7 @@ export function isMobileTauriShell(): boolean {
  */
 export function syncCarCredentials(credentials: CarCredentials): void {
   if (!isMobileTauriShell()) return;
+  let stored = credentials;
   if (credentials.mode === "direct") {
     if (!credentials.baseUrl || !credentials.token) return;
   } else {
@@ -690,9 +693,10 @@ export function syncCarCredentials(credentials: CarCredentials): void {
     ) {
       return;
     }
+    stored = { ...credentials, deviceName: suggestDeviceName() };
   }
   void import("@tauri-apps/api/core")
-    .then(({ invoke }) => invoke("sync_car_credentials", { credentials }))
+    .then(({ invoke }) => invoke("sync_car_credentials", { credentials: stored }))
     .catch(() => {});
 }
 

@@ -22,3 +22,4 @@ str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypt
 tokio-tungstenite = "0.29.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
+zeroize = "1.9"

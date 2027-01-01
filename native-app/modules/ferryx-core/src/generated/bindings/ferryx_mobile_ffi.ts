@@ -822,6 +822,461 @@ export async function syncCarCredentials(credentials: CarCredentials, asyncOpts_
     }
 
 /**
+ * See [`UpgradeStore::add_pins`].
+ */
+export async function upgradeStoreAddPins(asyncOpts_?: { signal: AbortSignal }): Promise<PinReport> /*throws*/ {
+    const __stack = uniffiIsDebug ? new Error().stack : undefined;
+    try {
+        return await uniffiRustCallAsync(
+            /*rustCaller:*/ uniffiCaller,
+            /*rustFutureFunc:*/ () => {
+                return nativeModule().ubrn_uniffi_ferryx_mobile_ffi_fn_func_upgrade_store_add_pins(
+                );
+            },
+            /*pollFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_poll_rust_buffer,
+            /*cancelFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_cancel_rust_buffer,
+            /*completeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_complete_rust_buffer,
+            /*freeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_free_rust_buffer,
+            // Async returns always go through the JS-side converter: the
+            // completed future's value is deserialized here by the
+            // per-callable return-type converter.
+            // Borrowed view over foreign memory: the call site owns the free,
+            // as on the sync paths. Unconditional — a no-op where buffers are
+            // already JS-owned.
+            /*liftFunc:*/ (__rb) => {
+                try {
+                    return FfiConverterTypePinReport.lift(__rb);
+                } finally {
+                    nativeModule().rustbuffer_free(__rb);
+                }
+            },
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+            /*asyncOpts:*/ asyncOpts_,
+            /*errorHandler:*/ FfiConverterTypeStoreError.lift.bind(FfiConverterTypeStoreError)
+        );
+    } catch (__error: any) {
+        if (uniffiIsDebug && __error instanceof Error) {
+            __error.stack = __stack;
+        }
+        throw __error;
+    }
+    }
+
+export async function upgradeStoreAttachKey(asyncOpts_?: { signal: AbortSignal }): Promise<AttachKeyState> /*throws*/ {
+    const __stack = uniffiIsDebug ? new Error().stack : undefined;
+    try {
+        return await uniffiRustCallAsync(
+            /*rustCaller:*/ uniffiCaller,
+            /*rustFutureFunc:*/ () => {
+                return nativeModule().ubrn_uniffi_ferryx_mobile_ffi_fn_func_upgrade_store_attach_key(
+                );
+            },
+            /*pollFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_poll_rust_buffer,
+            /*cancelFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_cancel_rust_buffer,
+            /*completeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_complete_rust_buffer,
+            /*freeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_free_rust_buffer,
+            // Async returns always go through the JS-side converter: the
+            // completed future's value is deserialized here by the
+            // per-callable return-type converter.
+            // Borrowed view over foreign memory: the call site owns the free,
+            // as on the sync paths. Unconditional — a no-op where buffers are
+            // already JS-owned.
+            /*liftFunc:*/ (__rb) => {
+                try {
+                    return FfiConverterTypeAttachKeyState.lift(__rb);
+                } finally {
+                    nativeModule().rustbuffer_free(__rb);
+                }
+            },
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+            /*asyncOpts:*/ asyncOpts_,
+            /*errorHandler:*/ FfiConverterTypeStoreError.lift.bind(FfiConverterTypeStoreError)
+        );
+    } catch (__error: any) {
+        if (uniffiIsDebug && __error instanceof Error) {
+            __error.stack = __stack;
+        }
+        throw __error;
+    }
+    }
+
+/**
+ * The bytes of a stored theme background.
+ */
+export async function upgradeStoreBlob(key: string, asyncOpts_?: { signal: AbortSignal }): Promise<ArrayBuffer | undefined> /*throws*/ {
+    const __stack = uniffiIsDebug ? new Error().stack : undefined;
+    try {
+        return await uniffiRustCallAsync(
+            /*rustCaller:*/ uniffiCaller,
+            /*rustFutureFunc:*/ () => {
+                return nativeModule().ubrn_uniffi_ferryx_mobile_ffi_fn_func_upgrade_store_blob(FfiConverterString.lower(key, nativeModule().rustbuffer_alloc)
+                );
+            },
+            /*pollFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_poll_rust_buffer,
+            /*cancelFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_cancel_rust_buffer,
+            /*completeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_complete_rust_buffer,
+            /*freeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_free_rust_buffer,
+            // Async returns always go through the JS-side converter: the
+            // completed future's value is deserialized here by the
+            // per-callable return-type converter.
+            // Borrowed view over foreign memory: the call site owns the free,
+            // as on the sync paths. Unconditional — a no-op where buffers are
+            // already JS-owned.
+            /*liftFunc:*/ (__rb) => {
+                try {
+                    return FfiConverterOptionalBytes.lift(__rb);
+                } finally {
+                    nativeModule().rustbuffer_free(__rb);
+                }
+            },
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+            /*asyncOpts:*/ asyncOpts_,
+            /*errorHandler:*/ FfiConverterTypeStoreError.lift.bind(FfiConverterTypeStoreError)
+        );
+    } catch (__error: any) {
+        if (uniffiIsDebug && __error instanceof Error) {
+            __error.stack = __stack;
+        }
+        throw __error;
+    }
+    }
+
+/**
+ * The hash of every stored value, for the upgrade checks on a device.
+ */
+export async function upgradeStoreDigests(asyncOpts_?: { signal: AbortSignal }): Promise<Array<StoreDigest>> /*throws*/ {
+    const __stack = uniffiIsDebug ? new Error().stack : undefined;
+    try {
+        return await uniffiRustCallAsync(
+            /*rustCaller:*/ uniffiCaller,
+            /*rustFutureFunc:*/ () => {
+                return nativeModule().ubrn_uniffi_ferryx_mobile_ffi_fn_func_upgrade_store_digests(
+                );
+            },
+            /*pollFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_poll_rust_buffer,
+            /*cancelFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_cancel_rust_buffer,
+            /*completeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_complete_rust_buffer,
+            /*freeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_free_rust_buffer,
+            // Async returns always go through the JS-side converter: the
+            // completed future's value is deserialized here by the
+            // per-callable return-type converter.
+            // Borrowed view over foreign memory: the call site owns the free,
+            // as on the sync paths. Unconditional — a no-op where buffers are
+            // already JS-owned.
+            /*liftFunc:*/ (__rb) => {
+                try {
+                    return FfiConverterSequenceTypeStoreDigest.lift(__rb);
+                } finally {
+                    nativeModule().rustbuffer_free(__rb);
+                }
+            },
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+            /*asyncOpts:*/ asyncOpts_,
+            /*errorHandler:*/ FfiConverterTypeStoreError.lift.bind(FfiConverterTypeStoreError)
+        );
+    } catch (__error: any) {
+        if (uniffiIsDebug && __error instanceof Error) {
+            __error.stack = __stack;
+        }
+        throw __error;
+    }
+    }
+
+export async function upgradeStoreEntries(asyncOpts_?: { signal: AbortSignal }): Promise<Array<StoreEntry>> /*throws*/ {
+    const __stack = uniffiIsDebug ? new Error().stack : undefined;
+    try {
+        return await uniffiRustCallAsync(
+            /*rustCaller:*/ uniffiCaller,
+            /*rustFutureFunc:*/ () => {
+                return nativeModule().ubrn_uniffi_ferryx_mobile_ffi_fn_func_upgrade_store_entries(
+                );
+            },
+            /*pollFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_poll_rust_buffer,
+            /*cancelFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_cancel_rust_buffer,
+            /*completeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_complete_rust_buffer,
+            /*freeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_free_rust_buffer,
+            // Async returns always go through the JS-side converter: the
+            // completed future's value is deserialized here by the
+            // per-callable return-type converter.
+            // Borrowed view over foreign memory: the call site owns the free,
+            // as on the sync paths. Unconditional — a no-op where buffers are
+            // already JS-owned.
+            /*liftFunc:*/ (__rb) => {
+                try {
+                    return FfiConverterSequenceTypeStoreEntry.lift(__rb);
+                } finally {
+                    nativeModule().rustbuffer_free(__rb);
+                }
+            },
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+            /*asyncOpts:*/ asyncOpts_,
+            /*errorHandler:*/ FfiConverterTypeStoreError.lift.bind(FfiConverterTypeStoreError)
+        );
+    } catch (__error: any) {
+        if (uniffiIsDebug && __error instanceof Error) {
+            __error.stack = __stack;
+        }
+        throw __error;
+    }
+    }
+
+/**
+ * The start of the React Native app, before anything reads a value.
+ */
+export async function upgradeStoreOpen(asyncOpts_?: { signal: AbortSignal }): Promise<Opened> /*throws*/ {
+    const __stack = uniffiIsDebug ? new Error().stack : undefined;
+    try {
+        return await uniffiRustCallAsync(
+            /*rustCaller:*/ uniffiCaller,
+            /*rustFutureFunc:*/ () => {
+                return nativeModule().ubrn_uniffi_ferryx_mobile_ffi_fn_func_upgrade_store_open(
+                );
+            },
+            /*pollFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_poll_rust_buffer,
+            /*cancelFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_cancel_rust_buffer,
+            /*completeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_complete_rust_buffer,
+            /*freeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_free_rust_buffer,
+            // Async returns always go through the JS-side converter: the
+            // completed future's value is deserialized here by the
+            // per-callable return-type converter.
+            // Borrowed view over foreign memory: the call site owns the free,
+            // as on the sync paths. Unconditional — a no-op where buffers are
+            // already JS-owned.
+            /*liftFunc:*/ (__rb) => {
+                try {
+                    return FfiConverterTypeOpened.lift(__rb);
+                } finally {
+                    nativeModule().rustbuffer_free(__rb);
+                }
+            },
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+            /*asyncOpts:*/ asyncOpts_,
+            /*errorHandler:*/ FfiConverterTypeStoreError.lift.bind(FfiConverterTypeStoreError)
+        );
+    } catch (__error: any) {
+        if (uniffiIsDebug && __error instanceof Error) {
+            __error.stack = __stack;
+        }
+        throw __error;
+    }
+    }
+
+/**
+ * See [`UpgradeStore::plan_take_over`].
+ */
+export async function upgradeStorePlanTakeOver(snapshot: WebSnapshot | undefined, asyncOpts_?: { signal: AbortSignal }): Promise<TakeOverPlan> /*throws*/ {
+    const __stack = uniffiIsDebug ? new Error().stack : undefined;
+    try {
+        return await uniffiRustCallAsync(
+            /*rustCaller:*/ uniffiCaller,
+            /*rustFutureFunc:*/ () => {
+                return nativeModule().ubrn_uniffi_ferryx_mobile_ffi_fn_func_upgrade_store_plan_take_over(FfiConverterOptionalTypeWebSnapshot.lower(snapshot, nativeModule().rustbuffer_alloc)
+                );
+            },
+            /*pollFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_poll_rust_buffer,
+            /*cancelFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_cancel_rust_buffer,
+            /*completeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_complete_rust_buffer,
+            /*freeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_free_rust_buffer,
+            // Async returns always go through the JS-side converter: the
+            // completed future's value is deserialized here by the
+            // per-callable return-type converter.
+            // Borrowed view over foreign memory: the call site owns the free,
+            // as on the sync paths. Unconditional — a no-op where buffers are
+            // already JS-owned.
+            /*liftFunc:*/ (__rb) => {
+                try {
+                    return FfiConverterTypeTakeOverPlan.lift(__rb);
+                } finally {
+                    nativeModule().rustbuffer_free(__rb);
+                }
+            },
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+            /*asyncOpts:*/ asyncOpts_,
+            /*errorHandler:*/ FfiConverterTypeStoreError.lift.bind(FfiConverterTypeStoreError)
+        );
+    } catch (__error: any) {
+        if (uniffiIsDebug && __error instanceof Error) {
+            __error.stack = __stack;
+        }
+        throw __error;
+    }
+    }
+
+/**
+ * A handshake with a paired machine under the imported attach key and the pinned machine keys. It
+ * shows that the machine still admits this phone, and sends no application byte.
+ */
+export async function upgradeStoreProveRoute(request: NativeDirectProbeRequest, asyncOpts_?: { signal: AbortSignal }): Promise<ProvenRoute> /*throws*/ {
+    const __stack = uniffiIsDebug ? new Error().stack : undefined;
+    try {
+        return await uniffiRustCallAsync(
+            /*rustCaller:*/ uniffiCaller,
+            /*rustFutureFunc:*/ () => {
+                return nativeModule().ubrn_uniffi_ferryx_mobile_ffi_fn_func_upgrade_store_prove_route(FfiConverterTypeNativeDirectProbeRequest.lower(request, nativeModule().rustbuffer_alloc)
+                );
+            },
+            /*pollFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_poll_rust_buffer,
+            /*cancelFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_cancel_rust_buffer,
+            /*completeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_complete_rust_buffer,
+            /*freeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_free_rust_buffer,
+            // Async returns always go through the JS-side converter: the
+            // completed future's value is deserialized here by the
+            // per-callable return-type converter.
+            // Borrowed view over foreign memory: the call site owns the free,
+            // as on the sync paths. Unconditional — a no-op where buffers are
+            // already JS-owned.
+            /*liftFunc:*/ (__rb) => {
+                try {
+                    return FfiConverterTypeProvenRoute.lift(__rb);
+                } finally {
+                    nativeModule().rustbuffer_free(__rb);
+                }
+            },
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+            /*asyncOpts:*/ asyncOpts_,
+            /*errorHandler:*/ FfiConverterTypeBridgeError.lift.bind(FfiConverterTypeBridgeError)
+        );
+    } catch (__error: any) {
+        if (uniffiIsDebug && __error instanceof Error) {
+            __error.stack = __stack;
+        }
+        throw __error;
+    }
+    }
+
+export async function upgradeStorePutBlob(key: string, value: string, bytes: ArrayBuffer, asyncOpts_?: { signal: AbortSignal }): Promise<void> /*throws*/ {
+    const __stack = uniffiIsDebug ? new Error().stack : undefined;
+    try {
+        return await uniffiRustCallAsync(
+            /*rustCaller:*/ uniffiCaller,
+            /*rustFutureFunc:*/ () => {
+                return nativeModule().ubrn_uniffi_ferryx_mobile_ffi_fn_func_upgrade_store_put_blob(FfiConverterString.lower(key, nativeModule().rustbuffer_alloc),FfiConverterString.lower(value, nativeModule().rustbuffer_alloc),FfiConverterArrayBuffer.lower(bytes, nativeModule().rustbuffer_alloc)
+                );
+            },
+            /*pollFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_poll_void,
+            /*cancelFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_cancel_void,
+            /*completeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_complete_void,
+            /*freeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_free_void,
+            /*liftFunc:*/ (_v) => {},
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+            /*asyncOpts:*/ asyncOpts_,
+            /*errorHandler:*/ FfiConverterTypeStoreError.lift.bind(FfiConverterTypeStoreError)
+        );
+    } catch (__error: any) {
+        if (uniffiIsDebug && __error instanceof Error) {
+            __error.stack = __stack;
+        }
+        throw __error;
+    }
+    }
+
+/**
+ * Changes of the React Native app, all or none. Removing the account token signs out: it also
+ * removes the identity and what was kept for the account.
+ */
+export async function upgradeStoreRecord(entries: Array<StoreEntry>, asyncOpts_?: { signal: AbortSignal }): Promise<void> /*throws*/ {
+    const __stack = uniffiIsDebug ? new Error().stack : undefined;
+    try {
+        return await uniffiRustCallAsync(
+            /*rustCaller:*/ uniffiCaller,
+            /*rustFutureFunc:*/ () => {
+                return nativeModule().ubrn_uniffi_ferryx_mobile_ffi_fn_func_upgrade_store_record(FfiConverterSequenceTypeStoreEntry.lower(entries, nativeModule().rustbuffer_alloc)
+                );
+            },
+            /*pollFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_poll_void,
+            /*cancelFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_cancel_void,
+            /*completeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_complete_void,
+            /*freeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_free_void,
+            /*liftFunc:*/ (_v) => {},
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+            /*asyncOpts:*/ asyncOpts_,
+            /*errorHandler:*/ FfiConverterTypeStoreError.lift.bind(FfiConverterTypeStoreError)
+        );
+    } catch (__error: any) {
+        if (uniffiIsDebug && __error instanceof Error) {
+            __error.stack = __stack;
+        }
+        throw __error;
+    }
+    }
+
+/**
+ * Which keys of the web storage take part.
+ */
+export function upgradeStoreRules(): Array<KeyRule> {
+    const __rb: Uint8Array = uniffiCaller.rustCall(
+            /*caller:*/ (callStatus) => {
+                return nativeModule().ubrn_uniffi_ferryx_mobile_ffi_fn_func_upgrade_store_rules(
+                callStatus);
+            },
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+    );
+    try {
+        return FfiConverterSequenceTypeKeyRule.lift(__rb);
+    } finally {
+        nativeModule().rustbuffer_free(__rb);
+    }
+    }
+
+/**
+ * A theme background of the old storage, in base64 as its page sends it.
+ */
+export async function upgradeStoreStageBlob(key: string, value: string, data: string, asyncOpts_?: { signal: AbortSignal }): Promise<void> /*throws*/ {
+    const __stack = uniffiIsDebug ? new Error().stack : undefined;
+    try {
+        return await uniffiRustCallAsync(
+            /*rustCaller:*/ uniffiCaller,
+            /*rustFutureFunc:*/ () => {
+                return nativeModule().ubrn_uniffi_ferryx_mobile_ffi_fn_func_upgrade_store_stage_blob(FfiConverterString.lower(key, nativeModule().rustbuffer_alloc),FfiConverterString.lower(value, nativeModule().rustbuffer_alloc),FfiConverterString.lower(data, nativeModule().rustbuffer_alloc)
+                );
+            },
+            /*pollFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_poll_void,
+            /*cancelFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_cancel_void,
+            /*completeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_complete_void,
+            /*freeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_free_void,
+            /*liftFunc:*/ (_v) => {},
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+            /*asyncOpts:*/ asyncOpts_,
+            /*errorHandler:*/ FfiConverterTypeStoreError.lift.bind(FfiConverterTypeStoreError)
+        );
+    } catch (__error: any) {
+        if (uniffiIsDebug && __error instanceof Error) {
+            __error.stack = __stack;
+        }
+        throw __error;
+    }
+    }
+
+/**
+ * See [`UpgradeStore::take_over`].
+ */
+export async function upgradeStoreTakeOver(snapshot: WebSnapshot | undefined, choice: TakeOverChoice, asyncOpts_?: { signal: AbortSignal }): Promise<void> /*throws*/ {
+    const __stack = uniffiIsDebug ? new Error().stack : undefined;
+    try {
+        return await uniffiRustCallAsync(
+            /*rustCaller:*/ uniffiCaller,
+            /*rustFutureFunc:*/ () => {
+                return nativeModule().ubrn_uniffi_ferryx_mobile_ffi_fn_func_upgrade_store_take_over(FfiConverterOptionalTypeWebSnapshot.lower(snapshot, nativeModule().rustbuffer_alloc),FfiConverterTypeTakeOverChoice.lower(choice, nativeModule().rustbuffer_alloc)
+                );
+            },
+            /*pollFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_poll_void,
+            /*cancelFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_cancel_void,
+            /*completeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_complete_void,
+            /*freeFunc:*/ nativeModule().ubrn_ffi_ferryx_mobile_ffi_rust_future_free_void,
+            /*liftFunc:*/ (_v) => {},
+            /*liftString:*/ FfiConverterString.lift.bind(FfiConverterString),
+            /*asyncOpts:*/ asyncOpts_,
+            /*errorHandler:*/ FfiConverterTypeStoreError.lift.bind(FfiConverterTypeStoreError)
+        );
+    } catch (__error: any) {
+        if (uniffiIsDebug && __error instanceof Error) {
+            __error.stack = __stack;
+        }
+        throw __error;
+    }
+    }
+
+/**
  * Makes a new approver key, replacing any earlier one, and returns its public half.
  */
 export async function vaultApproverCreate(asyncOpts_?: { signal: AbortSignal }): Promise<ApproverIdentity> /*throws*/ {
@@ -2231,6 +2686,108 @@ const FfiConverterTypeInboundCompose = (() => {
     return new FFIConverter();
 })();
 
+export enum KeyScope {
+    /**
+     * Token, issuer and identity: one session.
+     */
+    Session,
+    /**
+     * Belongs to the signed-in account and goes with it at sign-out.
+     */
+    Account,
+    /**
+     * The key a machine proved.
+     */
+    Pin,
+    AttachKey,
+    /**
+     * Described by its value, with the bytes in a file of its own.
+     */
+    Blob,
+    Other
+}
+
+const FfiConverterTypeKeyScope = (() => {
+    type TypeName = KeyScope;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        readFromCursor(c: UniffiCursor): TypeName {
+            switch (c.readI32()) {
+                case 1: return KeyScope.Session;
+                case 2: return KeyScope.Account;
+                case 3: return KeyScope.Pin;
+                case 4: return KeyScope.AttachKey;
+                case 5: return KeyScope.Blob;
+                case 6: return KeyScope.Other;
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        writeIntoCursor(value: TypeName, c: UniffiCursor): void {
+            switch (value) {
+                case KeyScope.Session: return c.writeI32(1);
+                case KeyScope.Account: return c.writeI32(2);
+                case KeyScope.Pin: return c.writeI32(3);
+                case KeyScope.AttachKey: return c.writeI32(4);
+                case KeyScope.Blob: return c.writeI32(5);
+                case KeyScope.Other: return c.writeI32(6);
+            }
+        }
+        allocationSize(value: TypeName): number {
+            return 4;
+        }
+    }
+    return new FFIConverter();
+})();
+
+/**
+ * One exported key, or every key with one prefix.
+ */
+export type KeyRule = {
+    key?: string,
+    prefix?: string,
+    scope: KeyScope
+}
+
+/**
+ * Generated factory for {@link KeyRule} record objects.
+ */
+export const KeyRule = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<KeyRule, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<KeyRule>,
+    });
+})();
+
+const FfiConverterTypeKeyRule = (() => {
+    type TypeName = KeyRule;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        readFromCursor(c: UniffiCursor): TypeName {
+            return {
+                key: FfiConverterOptionalString.readFromCursor(c), 
+                prefix: FfiConverterOptionalString.readFromCursor(c), 
+                scope: FfiConverterTypeKeyScope.readFromCursor(c)
+            };
+        }
+        writeIntoCursor(value: TypeName, c: UniffiCursor): void {
+            FfiConverterOptionalString.writeIntoCursor(value.key, c);
+            FfiConverterOptionalString.writeIntoCursor(value.prefix, c);
+            FfiConverterTypeKeyScope.writeIntoCursor(value.scope, c);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterOptionalString.allocationSize(value.key) +
+             FfiConverterOptionalString.allocationSize(value.prefix) +
+             FfiConverterTypeKeyScope.allocationSize(value.scope);
+            
+        }
+    };
+    return new FFIConverter();
+})();
+
 export type MailStatus = {
     configured: boolean,
     opened: boolean
@@ -2496,6 +3053,121 @@ const FfiConverterTypeOAuthStarted = (() => {
         }
         allocationSize(value: TypeName): number {
             return FfiConverterString.allocationSize(value.state);
+            
+        }
+    };
+    return new FFIConverter();
+})();
+
+/**
+ * What the new app finds at its start.
+ */
+export type Opened = {
+    /**
+     * The data is the new app's. Otherwise it has to take it over first.
+     */
+    ready: boolean,
+    /**
+     * An earlier store could not be read and was set aside.
+     */
+    unreadable: boolean,
+    /**
+     * The web app's own storage may exist. `false` on a new install.
+     */
+    oldStorage: boolean,
+    /**
+     * The web app left a copy that can be used, saved at this time (milliseconds since 1970).
+     */
+    copySavedAt?: bigint
+}
+
+/**
+ * Generated factory for {@link Opened} record objects.
+ */
+export const Opened = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<Opened, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<Opened>,
+    });
+})();
+
+const FfiConverterTypeOpened = (() => {
+    type TypeName = Opened;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        readFromCursor(c: UniffiCursor): TypeName {
+            return {
+                ready: FfiConverterBool.readFromCursor(c), 
+                unreadable: FfiConverterBool.readFromCursor(c), 
+                oldStorage: FfiConverterBool.readFromCursor(c), 
+                copySavedAt: FfiConverterOptionalUInt64.readFromCursor(c)
+            };
+        }
+        writeIntoCursor(value: TypeName, c: UniffiCursor): void {
+            FfiConverterBool.writeIntoCursor(value.ready, c);
+            FfiConverterBool.writeIntoCursor(value.unreadable, c);
+            FfiConverterBool.writeIntoCursor(value.oldStorage, c);
+            FfiConverterOptionalUInt64.writeIntoCursor(value.copySavedAt, c);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterBool.allocationSize(value.ready) +
+             FfiConverterBool.allocationSize(value.unreadable) +
+             FfiConverterBool.allocationSize(value.oldStorage) +
+             FfiConverterOptionalUInt64.allocationSize(value.copySavedAt);
+            
+        }
+    };
+    return new FFIConverter();
+})();
+
+export type PinReport = {
+    /**
+     * Machine keys given to the native pin file.
+     */
+    pins: number,
+    /**
+     * The pin file could not be used. They are tried again at the next start.
+     */
+    pending: boolean
+}
+
+/**
+ * Generated factory for {@link PinReport} record objects.
+ */
+export const PinReport = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<PinReport, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<PinReport>,
+    });
+})();
+
+const FfiConverterTypePinReport = (() => {
+    type TypeName = PinReport;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        readFromCursor(c: UniffiCursor): TypeName {
+            return {
+                pins: FfiConverterUInt32.readFromCursor(c), 
+                pending: FfiConverterBool.readFromCursor(c)
+            };
+        }
+        writeIntoCursor(value: TypeName, c: UniffiCursor): void {
+            FfiConverterUInt32.writeIntoCursor(value.pins, c);
+            FfiConverterBool.writeIntoCursor(value.pending, c);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterUInt32.allocationSize(value.pins) +
+             FfiConverterBool.allocationSize(value.pending);
             
         }
     };
@@ -2956,6 +3628,98 @@ const FfiConverterTypeStartedPreview = (() => {
 })();
 
 /**
+ * The SHA-256 of one value, to compare two installs without showing the value.
+ */
+export type StoreDigest = {
+    key: string,
+    sha256: string
+}
+
+/**
+ * Generated factory for {@link StoreDigest} record objects.
+ */
+export const StoreDigest = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<StoreDigest, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<StoreDigest>,
+    });
+})();
+
+const FfiConverterTypeStoreDigest = (() => {
+    type TypeName = StoreDigest;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        readFromCursor(c: UniffiCursor): TypeName {
+            return {
+                key: FfiConverterString.readFromCursor(c), 
+                sha256: FfiConverterString.readFromCursor(c)
+            };
+        }
+        writeIntoCursor(value: TypeName, c: UniffiCursor): void {
+            FfiConverterString.writeIntoCursor(value.key, c);
+            FfiConverterString.writeIntoCursor(value.sha256, c);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterString.allocationSize(value.key) +
+             FfiConverterString.allocationSize(value.sha256);
+            
+        }
+    };
+    return new FFIConverter();
+})();
+
+/**
+ * One stored value. A change without a value removes the key.
+ */
+export type StoreEntry = {
+    key: string,
+    value?: string
+}
+
+/**
+ * Generated factory for {@link StoreEntry} record objects.
+ */
+export const StoreEntry = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<StoreEntry, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<StoreEntry>,
+    });
+})();
+
+const FfiConverterTypeStoreEntry = (() => {
+    type TypeName = StoreEntry;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        readFromCursor(c: UniffiCursor): TypeName {
+            return {
+                key: FfiConverterString.readFromCursor(c), 
+                value: FfiConverterOptionalString.readFromCursor(c)
+            };
+        }
+        writeIntoCursor(value: TypeName, c: UniffiCursor): void {
+            FfiConverterString.writeIntoCursor(value.key, c);
+            FfiConverterOptionalString.writeIntoCursor(value.value, c);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterString.allocationSize(value.key) +
+             FfiConverterOptionalString.allocationSize(value.value);
+            
+        }
+    };
+    return new FFIConverter();
+})();
+
+/**
  * Where a tunnel goes and which machine identity it must prove.
  */
 export type StreamParams = {
@@ -3017,6 +3781,160 @@ const FfiConverterTypeStreamParams = (() => {
             
         }
     };
+    return new FFIConverter();
+})();
+
+/**
+ * What a take-over would do.
+ */
+export type TakeOverPlan = {
+    /**
+     * Theme backgrounds whose bytes have to be sent first.
+     */
+    wantedBlobs: Array<string>,
+    /**
+     * Databases without a copy that could not be read. Going on without them is the user's choice.
+     */
+    missing: Array<string>,
+    /**
+     * The data to take may be older than what the phone had last: the user has to choose. The old
+     * storage could not be read, or the store cannot say whose the data is.
+     */
+    mayBeOld: boolean
+}
+
+/**
+ * Generated factory for {@link TakeOverPlan} record objects.
+ */
+export const TakeOverPlan = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<TakeOverPlan, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<TakeOverPlan>,
+    });
+})();
+
+const FfiConverterTypeTakeOverPlan = (() => {
+    type TypeName = TakeOverPlan;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        readFromCursor(c: UniffiCursor): TypeName {
+            return {
+                wantedBlobs: FfiConverterSequenceString.readFromCursor(c), 
+                missing: FfiConverterSequenceString.readFromCursor(c), 
+                mayBeOld: FfiConverterBool.readFromCursor(c)
+            };
+        }
+        writeIntoCursor(value: TypeName, c: UniffiCursor): void {
+            FfiConverterSequenceString.writeIntoCursor(value.wantedBlobs, c);
+            FfiConverterSequenceString.writeIntoCursor(value.missing, c);
+            FfiConverterBool.writeIntoCursor(value.mayBeOld, c);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterSequenceString.allocationSize(value.wantedBlobs) +
+             FfiConverterSequenceString.allocationSize(value.missing) +
+             FfiConverterBool.allocationSize(value.mayBeOld);
+            
+        }
+    };
+    return new FFIConverter();
+})();
+
+/**
+ * All listed values of the page's storage, with its mark.
+ */
+export type WebSnapshot = {
+    /**
+     * The handover id of the page's mark.
+     */
+    id?: string,
+    edit: bigint,
+    entries: Array<StoreEntry>,
+    /**
+     * The starts of the keys in databases that could not be read.
+     */
+    unread: Array<string>
+}
+
+/**
+ * Generated factory for {@link WebSnapshot} record objects.
+ */
+export const WebSnapshot = (() => {
+    const defaults = () => ({
+    });
+    const create = (() => {
+        return uniffiCreateRecord<WebSnapshot, ReturnType<typeof defaults>>(defaults);
+    })();
+    return Object.freeze({
+        create,
+        new: create,
+        defaults: () => Object.freeze(defaults()) as Partial<WebSnapshot>,
+    });
+})();
+
+const FfiConverterTypeWebSnapshot = (() => {
+    type TypeName = WebSnapshot;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        readFromCursor(c: UniffiCursor): TypeName {
+            return {
+                id: FfiConverterOptionalString.readFromCursor(c), 
+                edit: FfiConverterUInt64.readFromCursor(c), 
+                entries: FfiConverterSequenceTypeStoreEntry.readFromCursor(c), 
+                unread: FfiConverterSequenceString.readFromCursor(c)
+            };
+        }
+        writeIntoCursor(value: TypeName, c: UniffiCursor): void {
+            FfiConverterOptionalString.writeIntoCursor(value.id, c);
+            FfiConverterUInt64.writeIntoCursor(value.edit, c);
+            FfiConverterSequenceTypeStoreEntry.writeIntoCursor(value.entries, c);
+            FfiConverterSequenceString.writeIntoCursor(value.unread, c);
+        }
+        allocationSize(value: TypeName): number {
+            return FfiConverterOptionalString.allocationSize(value.id) +
+             FfiConverterUInt64.allocationSize(value.edit) +
+             FfiConverterSequenceTypeStoreEntry.allocationSize(value.entries) +
+             FfiConverterSequenceString.allocationSize(value.unread);
+            
+        }
+    };
+    return new FFIConverter();
+})();
+
+export enum AttachKeyState {
+    Missing,
+    /**
+     * Its halves do not belong together, so no machine can admit it.
+     */
+    Invalid,
+    Valid
+}
+
+const FfiConverterTypeAttachKeyState = (() => {
+    type TypeName = AttachKeyState;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        readFromCursor(c: UniffiCursor): TypeName {
+            switch (c.readI32()) {
+                case 1: return AttachKeyState.Missing;
+                case 2: return AttachKeyState.Invalid;
+                case 3: return AttachKeyState.Valid;
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        writeIntoCursor(value: TypeName, c: UniffiCursor): void {
+            switch (value) {
+                case AttachKeyState.Missing: return c.writeI32(1);
+                case AttachKeyState.Invalid: return c.writeI32(2);
+                case AttachKeyState.Valid: return c.writeI32(3);
+            }
+        }
+        allocationSize(value: TypeName): number {
+            return 4;
+        }
+    }
     return new FFIConverter();
 })();
 
@@ -3973,7 +4891,7 @@ inner: {baseUrl: string; token: string; label?: string }): Direct_ {
     type Account__interface = {
         tag: CarCredentials_Tags.Account;
         inner: 
-Readonly<{accountOrigin: string; relayOrigin: string; accountSessionToken: string; installationId: string; holderMachineId?: string; botId?: string; machines: Array<CarAccountMachine>}>
+Readonly<{accountOrigin: string; relayOrigin: string; accountSessionToken: string; installationId: string; deviceName?: string; holderMachineId?: string; botId?: string; machines: Array<CarAccountMachine>}>
     };
     class Account_ extends UniffiEnum implements Account__interface {
         /**
@@ -3983,15 +4901,15 @@ Readonly<{accountOrigin: string; relayOrigin: string; accountSessionToken: strin
         readonly [uniffiTypeNameSymbol] = "CarCredentials";
         readonly tag = CarCredentials_Tags.Account;
         readonly inner: 
-Readonly<{accountOrigin: string; relayOrigin: string; accountSessionToken: string; installationId: string; holderMachineId?: string; botId?: string; machines: Array<CarAccountMachine>}>;
+Readonly<{accountOrigin: string; relayOrigin: string; accountSessionToken: string; installationId: string; deviceName?: string; holderMachineId?: string; botId?: string; machines: Array<CarAccountMachine>}>;
         constructor(
-inner: {accountOrigin: string; relayOrigin: string; accountSessionToken: string; installationId: string; holderMachineId?: string; botId?: string; machines: Array<CarAccountMachine> }) {
+inner: {accountOrigin: string; relayOrigin: string; accountSessionToken: string; installationId: string; deviceName?: string; holderMachineId?: string; botId?: string; machines: Array<CarAccountMachine> }) {
             super("CarCredentials", "Account");
 
             this.inner = Object.freeze(inner);
         }
         static new(
-inner: {accountOrigin: string; relayOrigin: string; accountSessionToken: string; installationId: string; holderMachineId?: string; botId?: string; machines: Array<CarAccountMachine> }): Account_ {
+inner: {accountOrigin: string; relayOrigin: string; accountSessionToken: string; installationId: string; deviceName?: string; holderMachineId?: string; botId?: string; machines: Array<CarAccountMachine> }): Account_ {
             return new Account_(inner);
         }
 
@@ -4026,7 +4944,7 @@ const FfiConverterTypeCarCredentials = (() => {
         readFromCursor(c: UniffiCursor): TypeName {
             switch (c.readI32()) {
                 case 1: return new CarCredentials.Direct({baseUrl: FfiConverterString.readFromCursor(c), token: FfiConverterString.readFromCursor(c), label: FfiConverterOptionalString.readFromCursor(c) });
-                case 2: return new CarCredentials.Account({accountOrigin: FfiConverterString.readFromCursor(c), relayOrigin: FfiConverterString.readFromCursor(c), accountSessionToken: FfiConverterString.readFromCursor(c), installationId: FfiConverterString.readFromCursor(c), holderMachineId: FfiConverterOptionalString.readFromCursor(c), botId: FfiConverterOptionalString.readFromCursor(c), machines: FfiConverterSequenceTypeCarAccountMachine.readFromCursor(c) });
+                case 2: return new CarCredentials.Account({accountOrigin: FfiConverterString.readFromCursor(c), relayOrigin: FfiConverterString.readFromCursor(c), accountSessionToken: FfiConverterString.readFromCursor(c), installationId: FfiConverterString.readFromCursor(c), deviceName: FfiConverterOptionalString.readFromCursor(c), holderMachineId: FfiConverterOptionalString.readFromCursor(c), botId: FfiConverterOptionalString.readFromCursor(c), machines: FfiConverterSequenceTypeCarAccountMachine.readFromCursor(c) });
                 default: throw new UniffiInternalError.UnexpectedEnumCase();
             }
         }
@@ -4047,6 +4965,7 @@ const FfiConverterTypeCarCredentials = (() => {
                     FfiConverterString.writeIntoCursor(inner.relayOrigin, c);
                     FfiConverterString.writeIntoCursor(inner.accountSessionToken, c);
                     FfiConverterString.writeIntoCursor(inner.installationId, c);
+                    FfiConverterOptionalString.writeIntoCursor(inner.deviceName, c);
                     FfiConverterOptionalString.writeIntoCursor(inner.holderMachineId, c);
                     FfiConverterOptionalString.writeIntoCursor(inner.botId, c);
                     FfiConverterSequenceTypeCarAccountMachine.writeIntoCursor(inner.machines, c);
@@ -4074,6 +4993,7 @@ const FfiConverterTypeCarCredentials = (() => {
                     size += FfiConverterString.allocationSize(inner.relayOrigin);
                     size += FfiConverterString.allocationSize(inner.accountSessionToken);
                     size += FfiConverterString.allocationSize(inner.installationId);
+                    size += FfiConverterOptionalString.allocationSize(inner.deviceName);
                     size += FfiConverterOptionalString.allocationSize(inner.holderMachineId);
                     size += FfiConverterOptionalString.allocationSize(inner.botId);
                     size += FfiConverterSequenceTypeCarAccountMachine.allocationSize(inner.machines);
@@ -5347,6 +6267,427 @@ const FfiConverterTypeShellError = (() => {
                 }
                 default: throw new UniffiInternalError.UnexpectedEnumCase();
             }
+        }
+    }
+    return new FFIConverter();
+})();
+
+
+// Error type: StoreError
+export enum StoreError_Tags {
+    KeyUnavailable = "KeyUnavailable",
+    NewerFormat = "NewerFormat",
+    Unreadable = "Unreadable",
+    NotOwner = "NotOwner",
+    Incomplete = "Incomplete",
+    Full = "Full",
+    Storage = "Storage",
+    InvalidRequest = "InvalidRequest"
+}
+export const StoreError = (() => {
+
+    type KeyUnavailable__interface = {
+        tag: StoreError_Tags.KeyUnavailable
+    };
+    /**
+     * The phone is locked or its keystore failed. Nothing is lost; try again later.
+     */
+    class KeyUnavailable_ extends UniffiError implements KeyUnavailable__interface {
+        /**
+         * @private
+         * This field is private and should not be used, use `tag` instead.
+         */
+        readonly [uniffiTypeNameSymbol] = "StoreError";
+        readonly tag = StoreError_Tags.KeyUnavailable;
+        constructor() {
+            super("StoreError", "KeyUnavailable");
+        }
+
+        static new(): KeyUnavailable_ {
+            return new KeyUnavailable_();
+        }
+
+        static instanceOf(obj: any): obj is KeyUnavailable_ {
+            return obj.tag === StoreError_Tags.KeyUnavailable;
+        }
+        static hasInner(obj: any): obj is KeyUnavailable_ {
+            return false;
+        }
+
+    }
+
+    type NewerFormat__interface = {
+        tag: StoreError_Tags.NewerFormat
+    };
+    /**
+     * A newer version of the app wrote the store. It was left as it is.
+     */
+    class NewerFormat_ extends UniffiError implements NewerFormat__interface {
+        /**
+         * @private
+         * This field is private and should not be used, use `tag` instead.
+         */
+        readonly [uniffiTypeNameSymbol] = "StoreError";
+        readonly tag = StoreError_Tags.NewerFormat;
+        constructor() {
+            super("StoreError", "NewerFormat");
+        }
+
+        static new(): NewerFormat_ {
+            return new NewerFormat_();
+        }
+
+        static instanceOf(obj: any): obj is NewerFormat_ {
+            return obj.tag === StoreError_Tags.NewerFormat;
+        }
+        static hasInner(obj: any): obj is NewerFormat_ {
+            return false;
+        }
+
+    }
+
+    type Unreadable__interface = {
+        tag: StoreError_Tags.Unreadable
+    };
+    /**
+     * The saved data is damaged. It was left as it is.
+     */
+    class Unreadable_ extends UniffiError implements Unreadable__interface {
+        /**
+         * @private
+         * This field is private and should not be used, use `tag` instead.
+         */
+        readonly [uniffiTypeNameSymbol] = "StoreError";
+        readonly tag = StoreError_Tags.Unreadable;
+        constructor() {
+            super("StoreError", "Unreadable");
+        }
+
+        static new(): Unreadable_ {
+            return new Unreadable_();
+        }
+
+        static instanceOf(obj: any): obj is Unreadable_ {
+            return obj.tag === StoreError_Tags.Unreadable;
+        }
+        static hasInner(obj: any): obj is Unreadable_ {
+            return false;
+        }
+
+    }
+
+    type NotOwner__interface = {
+        tag: StoreError_Tags.NotOwner
+    };
+    /**
+     * The caller's app does not own the data, or has older data than the store.
+     */
+    class NotOwner_ extends UniffiError implements NotOwner__interface {
+        /**
+         * @private
+         * This field is private and should not be used, use `tag` instead.
+         */
+        readonly [uniffiTypeNameSymbol] = "StoreError";
+        readonly tag = StoreError_Tags.NotOwner;
+        constructor() {
+            super("StoreError", "NotOwner");
+        }
+
+        static new(): NotOwner_ {
+            return new NotOwner_();
+        }
+
+        static instanceOf(obj: any): obj is NotOwner_ {
+            return obj.tag === StoreError_Tags.NotOwner;
+        }
+        static hasInner(obj: any): obj is NotOwner_ {
+            return false;
+        }
+
+    }
+
+    type Incomplete__interface = {
+        tag: StoreError_Tags.Incomplete
+    };
+    /**
+     * Part of the old data could not be read and has no copy. The user has to decide.
+     */
+    class Incomplete_ extends UniffiError implements Incomplete__interface {
+        /**
+         * @private
+         * This field is private and should not be used, use `tag` instead.
+         */
+        readonly [uniffiTypeNameSymbol] = "StoreError";
+        readonly tag = StoreError_Tags.Incomplete;
+        constructor() {
+            super("StoreError", "Incomplete");
+        }
+
+        static new(): Incomplete_ {
+            return new Incomplete_();
+        }
+
+        static instanceOf(obj: any): obj is Incomplete_ {
+            return obj.tag === StoreError_Tags.Incomplete;
+        }
+        static hasInner(obj: any): obj is Incomplete_ {
+            return false;
+        }
+
+    }
+
+    type Full__interface = {
+        tag: StoreError_Tags.Full
+    };
+    /**
+     * The change would not fit the storage of the previous version.
+     */
+    class Full_ extends UniffiError implements Full__interface {
+        /**
+         * @private
+         * This field is private and should not be used, use `tag` instead.
+         */
+        readonly [uniffiTypeNameSymbol] = "StoreError";
+        readonly tag = StoreError_Tags.Full;
+        constructor() {
+            super("StoreError", "Full");
+        }
+
+        static new(): Full_ {
+            return new Full_();
+        }
+
+        static instanceOf(obj: any): obj is Full_ {
+            return obj.tag === StoreError_Tags.Full;
+        }
+        static hasInner(obj: any): obj is Full_ {
+            return false;
+        }
+
+    }
+
+    type Storage__interface = {
+        tag: StoreError_Tags.Storage;
+        inner: 
+Readonly<{kind: string}>
+    };
+    class Storage_ extends UniffiError implements Storage__interface {
+        /**
+         * @private
+         * This field is private and should not be used, use `tag` instead.
+         */
+        readonly [uniffiTypeNameSymbol] = "StoreError";
+        readonly tag = StoreError_Tags.Storage;
+        readonly inner: 
+Readonly<{kind: string}>;
+        constructor(
+inner: {kind: string }) {
+            super("StoreError", "Storage");
+
+            this.inner = Object.freeze(inner);
+        }
+        static new(
+inner: {kind: string }): Storage_ {
+            return new Storage_(inner);
+        }
+
+        static instanceOf(obj: any): obj is Storage_ {
+            return obj.tag === StoreError_Tags.Storage;
+        }
+        static hasInner(obj: any): obj is Storage_ {
+            return Storage_.instanceOf(obj);
+        }
+
+        static getInner(obj: Storage_): 
+Readonly<{kind: string}> {
+            return obj.inner;
+        }
+
+    }
+
+    type InvalidRequest__interface = {
+        tag: StoreError_Tags.InvalidRequest
+    };
+    class InvalidRequest_ extends UniffiError implements InvalidRequest__interface {
+        /**
+         * @private
+         * This field is private and should not be used, use `tag` instead.
+         */
+        readonly [uniffiTypeNameSymbol] = "StoreError";
+        readonly tag = StoreError_Tags.InvalidRequest;
+        constructor() {
+            super("StoreError", "InvalidRequest");
+        }
+
+        static new(): InvalidRequest_ {
+            return new InvalidRequest_();
+        }
+
+        static instanceOf(obj: any): obj is InvalidRequest_ {
+            return obj.tag === StoreError_Tags.InvalidRequest;
+        }
+        static hasInner(obj: any): obj is InvalidRequest_ {
+            return false;
+        }
+
+    }
+
+    function instanceOf(obj: any): obj is StoreError {
+        return obj[uniffiTypeNameSymbol] === "StoreError";
+    }
+
+    return Object.freeze({
+        instanceOf,
+  KeyUnavailable: KeyUnavailable_, 
+  NewerFormat: NewerFormat_, 
+  Unreadable: Unreadable_, 
+  NotOwner: NotOwner_, 
+  Incomplete: Incomplete_, 
+  Full: Full_, 
+  Storage: Storage_, 
+  InvalidRequest: InvalidRequest_
+    });
+
+})();
+export type StoreError = InstanceType<
+    typeof StoreError['KeyUnavailable' | 'NewerFormat' | 'Unreadable' | 'NotOwner' | 'Incomplete' | 'Full' | 'Storage' | 'InvalidRequest']
+>;
+
+// FfiConverter for enum StoreError
+const FfiConverterTypeStoreError = (() => {
+    type TypeName = StoreError;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        readFromCursor(c: UniffiCursor): TypeName {
+            switch (c.readI32()) {
+                case 1: return new StoreError.KeyUnavailable();
+                case 2: return new StoreError.NewerFormat();
+                case 3: return new StoreError.Unreadable();
+                case 4: return new StoreError.NotOwner();
+                case 5: return new StoreError.Incomplete();
+                case 6: return new StoreError.Full();
+                case 7: return new StoreError.Storage({kind: FfiConverterString.readFromCursor(c) });
+                case 8: return new StoreError.InvalidRequest();
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        writeIntoCursor(value: TypeName, c: UniffiCursor): void {
+            switch (value.tag) {
+                case StoreError_Tags.KeyUnavailable: {
+                    c.writeI32(1);
+                    return;
+                }
+                case StoreError_Tags.NewerFormat: {
+                    c.writeI32(2);
+                    return;
+                }
+                case StoreError_Tags.Unreadable: {
+                    c.writeI32(3);
+                    return;
+                }
+                case StoreError_Tags.NotOwner: {
+                    c.writeI32(4);
+                    return;
+                }
+                case StoreError_Tags.Incomplete: {
+                    c.writeI32(5);
+                    return;
+                }
+                case StoreError_Tags.Full: {
+                    c.writeI32(6);
+                    return;
+                }
+                case StoreError_Tags.Storage: {
+                    c.writeI32(7);
+                    const inner = value.inner;
+                    FfiConverterString.writeIntoCursor(inner.kind, c);
+                    return;
+                }
+                case StoreError_Tags.InvalidRequest: {
+                    c.writeI32(8);
+                    return;
+                }
+                default:
+                    // Throwing from here means that StoreError_Tags hasn't matched an ordinal.
+                    throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        allocationSize(value: TypeName): number {
+            switch (value.tag) {
+                case StoreError_Tags.KeyUnavailable: {
+                    return 4;
+                }
+                case StoreError_Tags.NewerFormat: {
+                    return 4;
+                }
+                case StoreError_Tags.Unreadable: {
+                    return 4;
+                }
+                case StoreError_Tags.NotOwner: {
+                    return 4;
+                }
+                case StoreError_Tags.Incomplete: {
+                    return 4;
+                }
+                case StoreError_Tags.Full: {
+                    return 4;
+                }
+                case StoreError_Tags.Storage: {
+                    const inner = value.inner;
+                    let size = 4;
+                    size += FfiConverterString.allocationSize(inner.kind);
+                    return size;
+                }
+                case StoreError_Tags.InvalidRequest: {
+                    return 4;
+                }
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+    }
+    return new FFIConverter();
+})();
+
+/**
+ * What the user chose when a take-over could not be completed.
+ */
+export enum TakeOverChoice {
+    Nothing,
+    /**
+     * Go on with the saved copy, although it may be older.
+     */
+    Copy,
+    /**
+     * Go on without the databases that could not be read.
+     */
+    WithoutMissing,
+    /**
+     * Start empty.
+     */
+    Fresh
+}
+
+const FfiConverterTypeTakeOverChoice = (() => {
+    type TypeName = TakeOverChoice;
+    class FFIConverter extends AbstractFfiConverterByteArray<TypeName> {
+        readFromCursor(c: UniffiCursor): TypeName {
+            switch (c.readI32()) {
+                case 1: return TakeOverChoice.Nothing;
+                case 2: return TakeOverChoice.Copy;
+                case 3: return TakeOverChoice.WithoutMissing;
+                case 4: return TakeOverChoice.Fresh;
+                default: throw new UniffiInternalError.UnexpectedEnumCase();
+            }
+        }
+        writeIntoCursor(value: TypeName, c: UniffiCursor): void {
+            switch (value) {
+                case TakeOverChoice.Nothing: return c.writeI32(1);
+                case TakeOverChoice.Copy: return c.writeI32(2);
+                case TakeOverChoice.WithoutMissing: return c.writeI32(3);
+                case TakeOverChoice.Fresh: return c.writeI32(4);
+            }
+        }
+        allocationSize(value: TypeName): number {
+            return 4;
         }
     }
     return new FFIConverter();
@@ -7937,6 +9278,9 @@ const FfiConverterOptionalTypeSecretText = new FfiConverterOptional(FfiConverter
 // FfiConverter for Array<InboundFile>
 const FfiConverterSequenceTypeInboundFile = new FfiConverterArray(FfiConverterTypeInboundFile);
 
+// FfiConverter for Array<StoreEntry>
+const FfiConverterSequenceTypeStoreEntry = new FfiConverterArray(FfiConverterTypeStoreEntry);
+
 // FfiConverter for number | undefined
 const FfiConverterOptionalUInt16 = new FfiConverterOptional(FfiConverterUInt16);
 
@@ -7960,6 +9304,15 @@ const FfiConverterOptionalTypeInboundCompose = new FfiConverterOptional(FfiConve
 
 // FfiConverter for Array<PreviewSummary>
 const FfiConverterSequenceTypePreviewSummary = new FfiConverterArray(FfiConverterTypePreviewSummary);
+
+// FfiConverter for Array<StoreDigest>
+const FfiConverterSequenceTypeStoreDigest = new FfiConverterArray(FfiConverterTypeStoreDigest);
+
+// FfiConverter for WebSnapshot | undefined
+const FfiConverterOptionalTypeWebSnapshot = new FfiConverterOptional(FfiConverterTypeWebSnapshot);
+
+// FfiConverter for Array<KeyRule>
+const FfiConverterSequenceTypeKeyRule = new FfiConverterArray(FfiConverterTypeKeyRule);
 
 
 /**
@@ -8051,6 +9404,45 @@ function uniffiEnsureInitialized() {
     }
     if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_func_sync_car_credentials() !== 18530) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_ferryx_mobile_ffi_checksum_func_sync_car_credentials");
+    }
+    if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_add_pins() !== 58564) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_add_pins");
+    }
+    if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_attach_key() !== 24195) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_attach_key");
+    }
+    if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_blob() !== 33329) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_blob");
+    }
+    if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_digests() !== 57049) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_digests");
+    }
+    if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_entries() !== 52752) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_entries");
+    }
+    if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_open() !== 64735) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_open");
+    }
+    if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_plan_take_over() !== 21208) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_plan_take_over");
+    }
+    if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_prove_route() !== 2894) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_prove_route");
+    }
+    if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_put_blob() !== 29673) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_put_blob");
+    }
+    if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_record() !== 62080) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_record");
+    }
+    if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_rules() !== 11944) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_rules");
+    }
+    if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_stage_blob() !== 20131) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_stage_blob");
+    }
+    if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_take_over() !== 54411) {
+        throw new UniffiInternalError.ApiChecksumMismatch("uniffi_ferryx_mobile_ffi_checksum_func_upgrade_store_take_over");
     }
     if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_func_vault_approver_create() !== 3854) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_ferryx_mobile_ffi_checksum_func_vault_approver_create");
@@ -8202,6 +9594,7 @@ export default Object.freeze({
     FfiConverterTypeAlertReason,
     FfiConverterTypeAlertState,
     FfiConverterTypeApproverIdentity,
+    FfiConverterTypeAttachKeyState,
     FfiConverterTypeAttestation,
     FfiConverterTypeBiometricError,
     FfiConverterTypeBridgeError,
@@ -8223,6 +9616,8 @@ export default Object.freeze({
     FfiConverterTypeInboundFile,
     FfiConverterTypeJsonValue,
     FfiConverterTypeKeyAgreementError,
+    FfiConverterTypeKeyRule,
+    FfiConverterTypeKeyScope,
     FfiConverterTypeLiveVoiceEvents,
     FfiConverterTypeMail,
     FfiConverterTypeMailCallError,
@@ -8235,6 +9630,8 @@ export default Object.freeze({
     FfiConverterTypeNoticeSync,
     FfiConverterTypeOAuthCancelled,
     FfiConverterTypeOAuthStarted,
+    FfiConverterTypeOpened,
+    FfiConverterTypePinReport,
     FfiConverterTypePlatformError,
     FfiConverterTypePreviewError,
     FfiConverterTypePreviewEvents,
@@ -8250,8 +9647,14 @@ export default Object.freeze({
     FfiConverterTypeSettingsScreen,
     FfiConverterTypeShellError,
     FfiConverterTypeStartedPreview,
+    FfiConverterTypeStoreDigest,
+    FfiConverterTypeStoreEntry,
+    FfiConverterTypeStoreError,
     FfiConverterTypeStreamParams,
+    FfiConverterTypeTakeOverChoice,
+    FfiConverterTypeTakeOverPlan,
     FfiConverterTypeTunnel,
     FfiConverterTypeUuid,
+    FfiConverterTypeWebSnapshot,
   }
 });

@@ -1552,7 +1552,10 @@ describe("accountSession review hardening", () => {
       };
       syncCarCredentials(accountCreds);
       await vi.waitFor(() =>
-        expect(tauriCore.invoke).toHaveBeenCalledWith("sync_car_credentials", { credentials: accountCreds }),
+        expect(tauriCore.invoke).toHaveBeenCalledWith("sync_car_credentials", {
+          // The name the phone has in a computer's list of devices.
+          credentials: { ...accountCreds, deviceName: "Android Device" },
+        }),
       );
 
       // iOS Tauri shell: compatibility wrappers writeCarPlayCredentials / clearCarPlayCredentials delegate cleanly

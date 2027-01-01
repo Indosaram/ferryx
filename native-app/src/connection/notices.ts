@@ -22,6 +22,7 @@ const RANK: readonly FaultCode[] = [
   "ACCOUNT_MISMATCH",
   "MACHINE_KEY_CHANGED",
   "REPAIR_REQUIRED",
+  "ATTACH_STORE_FAILED",
   "RATE_LIMITED",
   "DIRECT_ROUTE_UNAVAILABLE",
   "PLAN_LIMIT",
@@ -67,8 +68,13 @@ export function noticeFor({ phase }: Pick<LinkState, "phase">, troubledForMs: nu
       }
     }
     case "connecting":
-    case "checking":
     case "retrying":
+      // Waiting alone may not end it, so it is said during the attempts too.
+      if ((phase.name === "connecting" ? phase.after : phase.fault)?.code === "ATTACH_STORE_FAILED") {
+        return { kind: "fault", message: say.phoneKeyUnread, actions: ["restart"] };
+      }
+      return working(troubledForMs);
+    case "checking":
       return working(troubledForMs);
     case "paused":
       return phase.reason === "network" ? working(troubledForMs) : { kind: "none" };

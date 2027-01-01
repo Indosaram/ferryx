@@ -1,9 +1,14 @@
-import { fireEvent, render, screen } from "@testing-library/react-native";
+import { act, fireEvent, render, screen } from "@testing-library/react-native";
 
 import { App } from "./App";
+import { phoneData as mockData } from "./start/testing";
+import { createMemoryThemeStorage as mockThemes } from "./ui";
 
 const mockExtra = { internal: false };
 let mockCoreFailure: string | null = null;
+jest.mock("./start/startPhone", () => ({
+  startPhone: async () => ({ state: "ready", phone: { data: mockData(), themes: mockThemes(), notices: [] } }),
+}));
 jest.mock("./coreStart", () => ({ get coreFailure() { return mockCoreFailure; } }));
 jest.mock("expo-constants", () => ({ __esModule: true, default: { expoConfig: { get extra() { return mockExtra; } } } }));
 
@@ -11,6 +16,7 @@ jest.mock("expo-constants", () => ({ __esModule: true, default: { expoConfig: { 
 async function open(internal: boolean) {
   mockExtra.internal = internal;
   await render(<App />);
+  await act(async () => undefined);
   const layout = { x: 0, y: 0, width: 390, height: 700 };
   await fireEvent(screen.getByTestId("facts"), "layout", { nativeEvent: { layout } });
 }

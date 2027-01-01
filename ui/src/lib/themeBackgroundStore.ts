@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { noteUpgradeSnapshotChange, themeBackgroundEntry } from "../remote/upgradeSnapshot";
 
 export const MAX_THEME_BACKGROUND_BYTES = 16 * 1024 * 1024;
 export const ALLOWED_THEME_BACKGROUND_MIMES = new Set([
@@ -150,6 +151,7 @@ async function writeStore(themeId: string, stored: boolean, change: (store: IDBO
   if (committed) {
     markStored(themeId, stored);
     changeChannel?.postMessage({ themeId, stored });
+    noteUpgradeSnapshotChange(themeBackgroundEntry(themeId));
   }
   return committed;
 }

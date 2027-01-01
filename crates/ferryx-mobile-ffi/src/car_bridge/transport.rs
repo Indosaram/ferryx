@@ -45,7 +45,10 @@ use super::{CarError, CarErrorCode};
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
 const TUNNEL_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_HTTP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// What the car is called on a machine when the phone's name was not stored.
 const CAR_DEVICE_LABEL: &str = "Ferryx Car";
+/// A machine cuts a device's name after 100 characters, and " (car)" has to stay.
+const MAX_PHONE_NAME: usize = 94;
 
 static RUSTLS_INIT: OnceLock<()> = OnceLock::new();
 static TLS_CLIENT_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
@@ -806,6 +809,7 @@ impl CarTransport {
             relay_origin: account_relay,
             account_session_token,
             installation_id,
+            device_name,
             holder_machine_id,
             machines,
             ..
@@ -868,6 +872,18 @@ impl CarTransport {
             }
         }
 
+        // A grant with the installation and key of the phone's own pairing would take over its device
+        // record on the machine and end its token.
+        let installation_id = format!("{installation_id}.car");
+        // The machine lists that record beside the phone's, and each is revoked on its own.
+        let device_label = device_name.as_ref().map_or_else(
+            || CAR_DEVICE_LABEL.to_owned(),
+            |phone| {
+                let phone: String = phone.chars().take(MAX_PHONE_NAME).collect();
+                format!("{} (car)", phone.trim_end())
+            },
+        );
+
         // 1. Request a short-lived pairing grant from the account server.
         let norm_account_origin = normalize_account_origin(account_origin)?;
         let grant_path = format!(
@@ -878,8 +894,8 @@ impl CarTransport {
         let grant_body = serde_json::to_vec(&GrantRequestBody {
             machine_record_id: &machine.machine_record_id,
             enrollment_epoch: &machine.enrollment_epoch,
-            device_label: CAR_DEVICE_LABEL,
-            installation_id,
+            device_label: &device_label,
+            installation_id: &installation_id,
             grant_scope: "machine",
             attach_public_key: &identity.public_key,
         })
@@ -946,8 +962,8 @@ impl CarTransport {
         // 2. Open an encrypted Noise IK tunnel and redeem the pairing token via /api/v1/pair/exchange.
         let exchange_body = serde_json::to_vec(&PairExchangeRequestBody {
             code: &grant.pairing_token,
-            device_name: CAR_DEVICE_LABEL,
-            installation_id,
+            device_name: &device_label,
+            installation_id: &installation_id,
             attach_public_key: &identity.public_key,
         })
         .map_err(|_| CarError::invalid_request("failed to serialize pair exchange request"))?;
@@ -987,7 +1003,8 @@ impl CarTransport {
             ));
         }
 
-        // 3. Persist the cached device token.
+        // 3. Persist the cached device token, unless the phone got another key meanwhile: the
+        //    machine gave it to this one.
         let cached = CachedDeviceToken {
             machine_id: machine.machine_id.clone(),
             enrollment_epoch: machine.enrollment_epoch.clone(),
@@ -996,9 +1013,15 @@ impl CarTransport {
             machine_attach_public_key: grant.machine_attach_public_key.clone(),
         };
         let store_for_save = self.store.clone();
-        tokio::task::spawn_blocking(move || store_for_save.upsert_device_token(cached))
-            .await
-            .map_err(|e| CarError::store_failed(format!("cache save worker failed: {e}")))??;
+        let used_key = identity.public_key.clone();
+        tokio::task::spawn_blocking(move || {
+            if store_for_save.load_or_generate_identity()?.public_key != used_key {
+                return Ok(());
+            }
+            store_for_save.upsert_device_token(cached)
+        })
+        .await
+        .map_err(|e| CarError::store_failed(format!("cache save worker failed: {e}")))??;
 
         Ok((
             exchanged.token,

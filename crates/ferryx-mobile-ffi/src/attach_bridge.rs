@@ -143,14 +143,105 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Loads this phone's attach identity, creating it on first use.
 pub fn load_or_generate_identity(dir: &Path) -> Result<AttachIdentity, BridgeError> {
     let _guard = STORE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(bytes) = identity_store::load(dir)? {
-        return parse_attach_identity(&bytes).map_err(|_| BridgeError::StoreFailed);
+    if let Some(identity) = stored_identity(dir)? {
+        return Ok(identity);
     }
     let identity = generate_attach_identity();
     let bytes =
         Zeroizing::new(serialize_attach_identity(&identity).map_err(|_| BridgeError::StoreFailed)?);
     identity_store::save(dir, &bytes)?;
     Ok(identity)
+}
+
+/// Why the stored identity was not read.
+enum Unread {
+    /// It can never be read again: what is stored is damaged, or the key that sealed it is gone.
+    Damaged,
+    /// The store gave no answer, which a later try can change.
+    Unavailable,
+}
+
+impl From<Unread> for BridgeError {
+    fn from(_: Unread) -> Self {
+        Self::StoreFailed
+    }
+}
+
+impl From<BridgeError> for Unread {
+    fn from(_: BridgeError) -> Self {
+        Self::Unavailable
+    }
+}
+
+fn stored_identity(dir: &Path) -> Result<Option<AttachIdentity>, Unread> {
+    identity_store::load(dir)?
+        .map(|bytes| parse_attach_identity(&bytes).map_err(|_| Unread::Damaged))
+        .transpose()
+}
+
+/// Gives a new identity to a phone whose own is lost for good; `before_change` as in [`adopt_identity`].
+/// An identity that reads well is never overwritten by a generated one: this holds the lock from the
+/// first look to the write, looks again right before it, and keeps what was damaged aside.
+pub fn replace_damaged_identity(
+    dir: &Path,
+    before_change: impl FnOnce() -> Result<(), BridgeError>,
+) -> Result<(), BridgeError> {
+    let _guard = STORE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let is_damaged = || matches!(stored_identity(dir), Err(Unread::Damaged));
+    if !is_damaged() {
+        return Ok(());
+    }
+    before_change()?;
+    if !is_damaged() {
+        return Ok(());
+    }
+    identity_store::keep_damaged(dir)?;
+    let identity = generate_attach_identity();
+    let bytes =
+        Zeroizing::new(serialize_attach_identity(&identity).map_err(|_| BridgeError::StoreFailed)?);
+    identity_store::save(dir, &bytes)?;
+    match stored_identity(dir)? {
+        Some(stored) if stored == identity => Ok(()),
+        _ => Err(BridgeError::StoreFailed),
+    }
+}
+
+/// Moves a damaged identity file aside, if there is one.
+fn keep_file_aside(dir: &Path) -> Result<(), BridgeError> {
+    let file = dir.join(IDENTITY_FILE);
+    match std::fs::rename(&file, file.with_extension("json.damaged")) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(BridgeError::StoreFailed),
+        _ => Ok(()),
+    }
+}
+
+/// Makes `identity` this phone's attach identity, and proves it by reading it back. Before a different
+/// one is replaced, `before_change` has to drop what only works with that; the same one stays as it is.
+/// A damaged one counts as another. A store that gives no answer changes nothing. Call it only while no tunnel is open.
+pub fn adopt_identity(
+    dir: &Path,
+    identity: &AttachIdentity,
+    before_change: impl FnOnce() -> Result<(), BridgeError>,
+) -> Result<(), BridgeError> {
+    let _guard = STORE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let bytes =
+        Zeroizing::new(serialize_attach_identity(identity).map_err(|_| BridgeError::StoreFailed)?);
+    let wanted = parse_attach_identity(&bytes).map_err(|_| BridgeError::StoreFailed)?;
+    let is_stored = || match stored_identity(dir) {
+        Ok(stored) => Ok(stored.as_ref() == Some(&wanted)),
+        Err(Unread::Damaged) => Ok(false),
+        Err(Unread::Unavailable) => Err(BridgeError::StoreFailed),
+    };
+    if is_stored()? {
+        return Ok(());
+    }
+    before_change()?;
+    identity_store::save(dir, &bytes)?;
+    if is_stored()? {
+        Ok(())
+    } else {
+        Err(BridgeError::StoreFailed)
+    }
 }
 
 fn read_optional(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, BridgeError> {
@@ -166,9 +257,11 @@ fn read_optional(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, BridgeError>
 mod identity_store {
     use super::*;
 
-    pub(super) fn load(dir: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, BridgeError> {
-        read_optional(&dir.join(IDENTITY_FILE))
+    pub(super) fn load(dir: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, Unread> {
+        Ok(read_optional(&dir.join(IDENTITY_FILE))?)
     }
+
+    pub(super) use super::keep_file_aside as keep_damaged;
 
     pub(super) fn save(dir: &Path, bytes: &[u8]) -> Result<(), BridgeError> {
         write_private(&dir.join(IDENTITY_FILE), bytes).map_err(|_| BridgeError::StoreFailed)
@@ -189,7 +282,7 @@ mod identity_store {
         }
     }
 
-    pub(super) fn load(dir: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, BridgeError> {
+    pub(super) fn load(dir: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, Unread> {
         let legacy = dir.join(IDENTITY_FILE);
         if let Some(bytes) = platform::load()? {
             remove_legacy(&legacy)?;
@@ -199,10 +292,15 @@ mod identity_store {
             return Ok(None);
         };
         // Keep the registered identity across the move, but never import a corrupt one.
-        parse_attach_identity(&bytes).map_err(|_| BridgeError::StoreFailed)?;
+        parse_attach_identity(&bytes).map_err(|_| Unread::Damaged)?;
         platform::save(&bytes)?;
         remove_legacy(&legacy)?;
         Ok(Some(bytes))
+    }
+
+    pub(super) fn keep_damaged(dir: &Path) -> Result<(), BridgeError> {
+        platform::keep_damaged()?;
+        keep_file_aside(dir)
     }
 
     pub(super) fn save(_dir: &Path, bytes: &[u8]) -> Result<(), BridgeError> {
@@ -229,8 +327,10 @@ mod platform {
     use security_framework_sys::keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemDelete};
     use zeroize::Zeroizing;
 
-    use super::BridgeError;
+    use super::{BridgeError, Unread};
 
+    /// Security.framework's `errSecDecode`: the item is there and cannot be decrypted.
+    const ERR_SEC_DECODE: i32 = -26275;
     const SERVICE: &str = "com.ferryx.mobile.attach-identity";
     const ACCOUNT: &str = "default";
 
@@ -260,7 +360,7 @@ mod platform {
         ]
     }
 
-    pub(super) fn load() -> Result<Option<Zeroizing<Vec<u8>>>, BridgeError> {
+    pub(super) fn load() -> Result<Option<Zeroizing<Vec<u8>>>, Unread> {
         let mut query = item_query();
         query.push((
             key(unsafe { kSecReturnData }),
@@ -274,12 +374,20 @@ mod platform {
         if status == errSecItemNotFound {
             return Ok(None);
         }
+        if status == ERR_SEC_DECODE {
+            return Err(Unread::Damaged);
+        }
         if status != errSecSuccess || result.is_null() {
-            return Err(BridgeError::StoreFailed);
+            return Err(Unread::Unavailable);
         }
         // SAFETY: with kSecReturnData the result is an owned CFData.
         let data = unsafe { CFData::wrap_under_create_rule(result as CFDataRef) };
         Ok(Some(Zeroizing::new(data.bytes().to_vec())))
+    }
+
+    /// An item that cannot be decrypted has nothing to copy.
+    pub(super) fn keep_damaged() -> Result<(), BridgeError> {
+        Ok(())
     }
 
     pub(super) fn save(bytes: &[u8]) -> Result<(), BridgeError> {
@@ -316,9 +424,21 @@ mod platform {
     use jni::JNIEnv;
     use zeroize::Zeroizing;
 
-    use super::BridgeError;
+    use super::{BridgeError, Unread};
+    use crate::android::BridgeCallError;
 
     const BRIDGE_CLASS: &str = "com.ferryx.mobile.NotificationTapBridge";
+    /// The message of the bridge exception for a blob that can never be opened.
+    const DAMAGED: &str = "ATTACH_KEY_DAMAGED";
+
+    impl From<BridgeCallError> for Unread {
+        fn from(error: BridgeCallError) -> Self {
+            match error {
+                BridgeCallError::Exception { text, .. } if text.ends_with(DAMAGED) => Self::Damaged,
+                _ => Self::Unavailable,
+            }
+        }
+    }
 
     fn with_bridge<T>(
         work: impl for<'local> FnOnce(
@@ -326,11 +446,11 @@ mod platform {
             &JClass<'local>,
             &JObject<'static>,
         ) -> jni::errors::Result<T>,
-    ) -> Result<T, BridgeError> {
-        crate::android::with_class(BRIDGE_CLASS, work).map_err(|_| BridgeError::StoreFailed)
+    ) -> Result<T, Unread> {
+        Ok(crate::android::with_class(BRIDGE_CLASS, work)?)
     }
 
-    pub(super) fn load() -> Result<Option<Zeroizing<Vec<u8>>>, BridgeError> {
+    pub(super) fn load() -> Result<Option<Zeroizing<Vec<u8>>>, Unread> {
         with_bridge(|env, class, context| {
             let value = env
                 .call_static_method(
@@ -352,6 +472,19 @@ mod platform {
         })
     }
 
+    pub(super) fn keep_damaged() -> Result<(), BridgeError> {
+        with_bridge(|env, class, context| {
+            env.call_static_method(
+                class,
+                "keepDamagedDeviceKey",
+                "(Landroid/content/Context;)V",
+                &[JValue::Object(context)],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub(super) fn save(bytes: &[u8]) -> Result<(), BridgeError> {
         with_bridge(|env, class, context| {
             // `storeDeviceKey` zeroes this Java copy once it is sealed.
@@ -363,7 +496,8 @@ mod platform {
                 &[JValue::Object(context), JValue::Object(&value)],
             )?;
             Ok(())
-        })
+        })?;
+        Ok(())
     }
 }
 
@@ -953,6 +1087,24 @@ pub(crate) mod test_machine {
         F: Fn(DuplexStream) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        spawn_bound(machine, machine_id, epoch, |_| true, serve).await
+    }
+
+    /// A machine that admits only the phone keys `is_bound` knows, as a paired one does.
+    pub(crate) async fn spawn_bound<F, Fut>(
+        machine: AttachIdentity,
+        machine_id: &str,
+        epoch: &str,
+        is_bound: impl Fn(&str) -> bool + Send + Sync + 'static,
+        serve: F,
+    ) -> SocketAddr
+    where
+        F: Fn(DuplexStream) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+        let is_bound = Arc::new(is_bound);
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .expect("bind machine");
@@ -966,12 +1118,15 @@ pub(crate) mod test_machine {
             while let Ok((tcp, _)) = listener.accept().await {
                 let responder = Arc::clone(&responder);
                 let serve = Arc::clone(&serve);
+                let is_bound = Arc::clone(&is_bound);
                 tokio::spawn(async move {
                     let Ok(socket) = tokio_tungstenite::accept_async(tcp).await else {
                         return;
                     };
                     let Ok((secure, _)) = responder
-                        .accept(WebSocketByteStream::new(socket), |_| true)
+                        .accept(WebSocketByteStream::new(socket), |key| {
+                            is_bound(&STANDARD.encode(key))
+                        })
                         .await
                     else {
                         return;
@@ -1002,6 +1157,47 @@ mod tests {
         for bad in ["fxw1|", "fxw1|a|b", "a|b", "fxw1|../x/y"] {
             assert!(validate_session(&params(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_identity_that_reads_well_never_gives_way_to_a_new_one() {
+        let dir = tempfile::tempdir().expect("temp");
+        let (store, aside) = (dir.path().join("attach"), dir.path().join("aside"));
+        let healthy = load_or_generate_identity(&store).expect("generate");
+        let is_healthy = || load_or_generate_identity(&store).expect("load") == healthy;
+        let replace = |meanwhile: &dyn Fn()| {
+            let mut asked = false;
+            replace_damaged_identity(&store, || {
+                asked = true;
+                meanwhile();
+                Ok(())
+            })
+            .expect("replace");
+            asked
+        };
+        assert!(!replace(&|| {}));
+        assert!(is_healthy());
+
+        // A store that gives no answer.
+        std::fs::rename(&store, &aside).expect("aside");
+        std::fs::write(&store, b"").expect("block");
+        assert!(!replace(&|| {}));
+        std::fs::remove_file(&store).expect("unblock");
+        std::fs::rename(&aside, &store).expect("back");
+        assert!(is_healthy());
+
+        // The first read fails and the next one is good.
+        let file = store.join(IDENTITY_FILE);
+        let good = std::fs::read(&file).expect("read");
+        std::fs::write(&file, b"damaged").expect("damage");
+        assert!(replace(&|| std::fs::write(&file, &good).expect("heal")));
+        assert!(is_healthy());
+
+        std::fs::write(&file, b"damaged").expect("damage");
+        assert!(replace(&|| {}));
+        assert!(!is_healthy());
+        let kept = std::fs::read(store.join("attach-identity.json.damaged")).expect("kept");
+        assert_eq!(kept, b"damaged");
     }
 
     #[test]

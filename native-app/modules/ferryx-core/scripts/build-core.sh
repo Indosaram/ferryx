@@ -27,9 +27,13 @@ case "$platform" in
     args=(--config ubrn.config.yaml --and-generate --profile "$PROFILE")
     [ -z "${FERRYX_CORE_ABIS:-}" ] || args+=(--targets "${FERRYX_CORE_ABIS// /,}")
     ubrn build android "${args[@]}"
-    # The Keystore side of the attach key, compiled from the file the current app ships.
-    mkdir -p android/src/main/java/com/ferryx/mobile
-    cp ../../../mobile/android-templates/{NotificationTapBridge,PushPayloadDecoder}.kt android/src/main/java/com/ferryx/mobile/
+    # The Keystore side of the attach key, the upgrade store and the car's tokens, compiled from the
+    # files the current app ships. jniChecks.js looks for every class Rust needs in the built app.
+    templates=../../../mobile/android-templates
+    kotlin=android/src/main/java/com/ferryx/mobile
+    mkdir -p "$kotlin/auto"
+    cp "$templates"/{NotificationTapBridge,PushPayloadDecoder,MailKeystoreBridge}.kt "$kotlin/"
+    cp "$templates/auto/CarCredentialsStore.kt" "$kotlin/auto/"
     printf '%s\n' '-keep class com.ferryx.core.** { *; }' '-keep class com.ferryx.mobile.** { *; }' >android/proguard-rules.pro
     # The generator writes build.gradle anew; this is what src/test needs.
     printf '%s\n' '' 'android { testOptions { unitTests.returnDefaultValues = true } }' \

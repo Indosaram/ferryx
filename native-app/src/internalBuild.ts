@@ -4,3 +4,9 @@ import Constants from "expo-constants";
 export function internalBuild(): boolean {
   return Constants.expoConfig?.extra?.internal === true;
 }
+
+/** The version and revision of this build, which a relay sees with each session. */
+export function clientBuild(): string {
+  const build: unknown = Constants.expoConfig?.extra?.build;
+  return typeof build === "string" ? build : "dev";
+}

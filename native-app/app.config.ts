@@ -1,4 +1,5 @@
 import type { ExpoConfig } from "expo/config";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -34,6 +35,17 @@ function versionCode(): number {
   return version.split(".").reduce((code, part) => code * 1000 + Number(part), 0);
 }
 
+/** Names this build to the relay as `buildStamp` in ui/vite.config.ts does, without the clock: two builds of one commit agree. */
+function build(): string {
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: __dirname, stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
+  try {
+    const dirty = git("status", "--porcelain", "--", ".", "../packages/remote-core/src") !== "";
+    return `${version} ${git("rev-parse", "--short=9", "HEAD")}${dirty ? "+dirty" : ""}`;
+  } catch {
+    return `${version} unknown`;
+  }
+}
+
 export default function config(): ExpoConfig {
   const variant: string = process.env.FERRYX_APP_VARIANT ?? "development";
   if (variant !== "development" && variant !== "core" && variant !== "release") {
@@ -52,7 +64,7 @@ export default function config(): ExpoConfig {
     icon: "./assets/icon.png",
     userInterfaceStyle: "automatic",
     // Screens for people working on the app (the component gallery). Never in a store build.
-    extra: { internal: variant === "development" },
+    extra: { internal: variant === "development", build: build() },
     ios: {
       bundleIdentifier: id,
       supportsTablet: true,
@@ -62,6 +74,8 @@ export default function config(): ExpoConfig {
       infoPlist: {
         NSCameraUsageDescription: "Ferryx does not use the camera. Its connection library includes camera support that stays off.",
         NSMicrophoneUsageDescription: "Ferryx does not record audio. Its connection library includes microphone support that stays off.",
+        // Web views and players load the proxies of the app on 127.0.0.1, which have no certificate.
+        NSAppTransportSecurity: { NSAllowsLocalNetworking: true },
       },
     },
     android: {
@@ -87,6 +101,7 @@ export default function config(): ExpoConfig {
       ["expo-splash-screen", { image: "./assets/icon-foreground.png", backgroundColor: BACKGROUND }],
       "./plugins/entitlements",
       "./plugins/predictive-back",
+      "./plugins/network-security",
       "./modules/ferryx-core/plugin.js",
       // Lets the button navigation bar take the app's theme instead of the system's.
       ["expo-navigation-bar", { enforceContrast: false }],

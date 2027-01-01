@@ -30,6 +30,8 @@
 //!   Voice calls.
 //! - **Mail**: [`api::launch_mail`] gives the one [`api::Mail`]. The app implements
 //!   [`mail::shell::MailShell`] for the share sheet and the push permission.
+//! - **Upgrade store** ([`upgrade_store`]): the values that survive replacing one app by the other.
+//!   `upgrade_store_open` and `upgrade_store_finish_import` start it.
 //! - [`api::x25519`], for the crypto port of the shared TypeScript core.
 //!
 //! Errors are enums, one per area; those of mail and the car carry their code as a field. Every call
@@ -80,6 +82,7 @@ pub mod push;
 pub mod push_seal;
 pub mod runtime;
 pub mod tunnel;
+pub mod upgrade_store;
 
 #[cfg(test)]
 mod debug_redaction_tests {

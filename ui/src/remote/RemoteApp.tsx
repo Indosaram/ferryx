@@ -170,6 +170,7 @@ import {
 } from "../lib/paneChatPreferences";
 import type { AnnounceLevel } from "./chat/messages/announcer";
 import type { ChipItem, ChipSources } from "./chat/composer/chipTypes";
+import { claimAccountDrafts, removeAccountDrafts } from "./chat/composer/accountDrafts";
 import { revokeDrafts } from "./chat/composer/draftStorage";
 import type { HostSttOption } from "./chat/useMultiDictation";
 import { useReferenceImageCache, useStagedAttachmentPreviews } from "./chat/useReferenceImageCache";
@@ -2595,6 +2596,15 @@ export const RemoteHostConnection: React.FC<{
   const [accountSessionToken, setAccountSessionToken] = useState<string | null>(
     () => getStoredAccountSessionToken(relayUrl),
   );
+  // Before any composer reads a stored text, here and when the session changes.
+  const [claimDrafts] = useState(() => {
+    const claim = () => {
+      const accountId = getStoredAccountId(relayUrl);
+      if (accountId) claimAccountDrafts(window.localStorage, accountId);
+    };
+    claim();
+    return claim;
+  });
   const [activeTunnelConnection, setActiveTunnelConnection] = useState<AccountConnection | null>(null);
   const [directRouteStats, setDirectRouteStats] = useState<DirectRouteStats | null>(null);
   useEffect(() => {
@@ -2773,12 +2783,12 @@ export const RemoteHostConnection: React.FC<{
 
   useEffect(() => {
     const syncAccount = () => {
+      claimDrafts();
       const current = getStoredAccountSessionToken(relayUrl);
       if (current === accountSessionTokenRef.current) return;
       phonePublisher.invalidate();
       accountSelectionGenerationRef.current += 1;
       accountSessionTokenRef.current = current;
-      if (current === null) revokeDrafts(window.localStorage);
       disconnect();
       setAccountSessionToken(current);
     };
@@ -2788,8 +2798,9 @@ export const RemoteHostConnection: React.FC<{
       window.removeEventListener(ACCOUNT_SESSION_CHANGED_EVENT, syncAccount);
       window.removeEventListener("storage", syncAccount);
     };
-  }, [relayUrl, disconnect]);
+  }, [relayUrl, disconnect, claimDrafts]);
 
+  // Also when the server refuses the session. The unsent texts stay for the same account then.
   const handleLogout = useCallback(() => {
     phonePublisher.invalidate();
     accountSelectionGenerationRef.current += 1;
@@ -2798,13 +2809,17 @@ export const RemoteHostConnection: React.FC<{
     clearAccountPreferredSessions();
     clearAccountLastSelectedTarget();
     clearStoredAccountEntitlementSnapshot(relayUrl);
-    revokeDrafts(window.localStorage);
     setAccountSessionToken(null);
     storeAccountEmail(null);
     setAccountEmail(null);
     setPlanLimitNotice(null);
     disconnect();
   }, [disconnect, relayUrl]);
+
+  const handleAccountLeft = useCallback(() => {
+    handleLogout();
+    removeAccountDrafts(window.localStorage);
+  }, [handleLogout]);
 
   const phoneNavResetRef = useRef<() => void>(() => {});
   const handleSignOut = useCallback(() => {
@@ -2813,8 +2828,8 @@ export const RemoteHostConnection: React.FC<{
       const issuer = getStoredAccountTokenOrigin() || relayUrl;
       void logoutAccountSession(issuer, accountSessionToken);
     }
-    handleLogout();
-  }, [accountSessionToken, handleLogout, relayUrl]);
+    handleAccountLeft();
+  }, [accountSessionToken, handleAccountLeft, relayUrl]);
 
   const accountDiscovery = useAccountWorktrees(
     relayUrl,
@@ -12117,7 +12132,7 @@ export const RemoteHostConnection: React.FC<{
           onDelete={(confirmEmail) =>
             deleteAccount(getStoredAccountTokenOrigin() || relayUrl, accountSessionToken ?? "", confirmEmail)
           }
-          onDeleted={handleLogout}
+          onDeleted={handleAccountLeft}
         />
       ) : null}
     </div>

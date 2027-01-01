@@ -2,6 +2,7 @@ import { createContext, type ReactNode, useContext, useEffect, useMemo, useRef, 
 import * as Network from "expo-network";
 import { AppState } from "react-native";
 
+import { clientBuild } from "../internalBuild";
 import { createEngine, type Engine, networkOf } from "./engine";
 import type { Link } from "./link";
 import type { AppStatePort, HostMemory, PhoneAccess, RoutePreferences, Target } from "./types";
@@ -28,7 +29,7 @@ export type ConnectionProviderProps = {
 /** Owns every connection of the app. */
 export function ConnectionProvider({ access, hosts, children, engine: given }: ConnectionProviderProps) {
   const engine = useMemo(
-    () => given ?? createEngine({ access, hosts, network: networkOf(Network), app: appState, clientBuild: "native" }),
+    () => given ?? createEngine({ access, hosts, network: networkOf(Network), app: appState, clientBuild: clientBuild() }),
     [given, access, hosts],
   );
   useEffect(() => () => engine.dispose(), [engine]);

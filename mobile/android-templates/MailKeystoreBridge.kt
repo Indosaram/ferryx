@@ -2,15 +2,11 @@ package com.ferryx.mobile
 
 import android.content.Context
 import android.os.UserManager
-import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
-import android.security.keystore.KeyProperties
 import java.io.File
 import java.io.FileOutputStream
-import java.security.KeyStore
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
@@ -29,7 +25,6 @@ class MailKeyException : Exception("MAIL_KEY_MALFORMED")
  * exists but cannot be fetched fails too: only a real absence may read as "missing".
  */
 object MailKeystoreBridge {
-  private const val KEYSTORE = "AndroidKeyStore"
   private const val WRAP_KEY_ALIAS = "ferryx_mail_wrap_v1"
   private const val STORE_DIR = "ferryx-mail-keys"
   private const val TRANSFORMATION = "AES/GCM/NoPadding"
@@ -66,7 +61,7 @@ object MailKeystoreBridge {
   fun store(context: Context, name: String, value: ByteArray) {
     try {
       val target = blob(context, name)
-      val key = wrapKey() ?: createWrapKey()
+      val key = wrapKey() ?: KeystoreKeys.create(WRAP_KEY_ALIAS)
       val cipher = Cipher.getInstance(TRANSFORMATION).apply { init(Cipher.ENCRYPT_MODE, key) }
       cipher.updateAAD(name.toByteArray())
       val sealed = cipher.doFinal(value)
@@ -103,25 +98,5 @@ object MailKeystoreBridge {
     check(context.getSystemService(UserManager::class.java).isUserUnlocked) { "MAIL_KEY_LOCKED" }
   }
 
-  private fun keyStore(): KeyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
-
-  /** The wrapping key, or null only when the keystore has none; generating over one would lose it. */
-  private fun wrapKey(): SecretKey? {
-    val store = keyStore()
-    if (!store.containsAlias(WRAP_KEY_ALIAS)) return null
-    return checkNotNull(store.getKey(WRAP_KEY_ALIAS, null) as? SecretKey) { "MAIL_KEY_UNREADABLE" }
-  }
-
-  private fun createWrapKey(): SecretKey {
-    val spec = KeyGenParameterSpec.Builder(WRAP_KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
-      .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-      .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-      .setKeySize(256)
-      .setUserAuthenticationRequired(false)
-      .build()
-    return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE).run {
-      init(spec)
-      generateKey()
-    }
-  }
+  private fun wrapKey(): SecretKey? = KeystoreKeys.find(WRAP_KEY_ALIAS)
 }
