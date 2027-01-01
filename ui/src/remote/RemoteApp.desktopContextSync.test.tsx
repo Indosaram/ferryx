@@ -1,5 +1,5 @@
 import { openRemoteTerminalView, hasRemoteWorkspaceHeader } from "./testOpenTerminal";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { findSidebarRow, SIDEBAR_PATH, sidebarBody } from "./remoteSidebarTestUtils";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RemoteApp, desktopContextSyncDecision } from "./RemoteApp";
