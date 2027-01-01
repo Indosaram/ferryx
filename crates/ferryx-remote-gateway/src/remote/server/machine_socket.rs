@@ -233,7 +233,9 @@ pub async fn machine_terminal_upgrade(
     let (session, attachment, lease, input_generation) = match admitted {
         Ok(admission) => admission,
         Err(code) if code == "CONTROL_CONFLICT" => {
-            let holder = displaced_holder.as_deref().map(|id| holder_name(&state, id));
+            let holder = displaced_holder
+                .as_deref()
+                .map(|id| holder_name(&state, id));
             return Ok(machine_occupancy_response(
                 holder.as_deref(),
                 taken_generation,
