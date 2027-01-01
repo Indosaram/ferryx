@@ -127,6 +127,7 @@ import {
 import { RemoteDesktopStatsOverlay } from "./RemoteDesktopStatsOverlay";
 import { readRdPreferences, RemoteDesktopToolbar, writeRdPreference } from "./RemoteDesktopToolbar";
 import { RdMicButton, RdMicDeviceSelect } from "./remoteDesktop/RdMicControls";
+import { useControlOwnership, type ControlOwnership } from "./remoteDesktop/useControlOwnership";
 import { loadRdHostQuality, saveRdHostQuality } from "../lib/remoteDesktopPrefs";
 import { Button } from "./ui/button";
 import { ErrorNote } from "./ui/ErrorNote";
@@ -496,6 +497,18 @@ function cursorShapeUrl(message: RdCursorFrame): string | null {
   return URL.createObjectURL(new Blob([encodeRgbaPng(width, height, rgba)], { type: "image/png" }));
 }
 
+function viewOnlyText({ viewOnlyReason, ownerId }: ControlOwnership): string {
+  if (viewOnlyReason === "unavailable") {
+    return "View only: this machine cannot accept keyboard or mouse input. Check remote desktop hosting on that machine, then reconnect.";
+  }
+  if (viewOnlyReason === "not-allowed") {
+    return "View only: keyboard and mouse control is not allowed on this connection.";
+  }
+  return ownerId === null
+    ? "View only: nobody has control of this desktop."
+    : "View only: another viewer has control of this desktop.";
+}
+
 function currentWindowLabel(): string | null {
   if (typeof window === "undefined") return null;
   const internals = (window as { __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: unknown } } } })
@@ -526,7 +539,6 @@ export function RemoteDesktopPane({
   autoFocus = false,
 }: RemoteDesktopPaneProps) {
   const session = useRemoteDesktopSession(hostId);
-  const streamState = useStreamState(hostId);
   const inputCaptureOwnerIdRef = useRef<symbol | null>(null);
   if (!inputCaptureOwnerIdRef.current) inputCaptureOwnerIdRef.current = Symbol("rd-pane");
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -675,6 +687,20 @@ export function RemoteDesktopPane({
     (error: unknown) => showNotice("error", rdUserErrorText(error, "Couldn't update the microphone.")),
     [showNotice],
   );
+
+  const showControlError = useCallback(
+    (error: unknown) => showNotice("error", rdUserErrorText(error, "Couldn't change who has control.")),
+    [showNotice],
+  );
+  const showTakeRefused = useCallback(
+    () => showNotice("error", "The host didn't give you control."),
+    [showNotice],
+  );
+  const ownership = useControlOwnership(rdSessionId, meta, showControlError, showTakeRefused);
+  const viewOnly = ownership.viewOnlyReason !== null;
+  // Read by `send`, the one path to the host for keys and pointer, so nothing slips past a handler.
+  const viewOnlyRef = useRef(viewOnly);
+  viewOnlyRef.current = viewOnly;
 
   const clearAutoRetryTimer = useCallback(() => {
     if (autoRetryTimerRef.current !== null) {
@@ -854,6 +880,9 @@ export function RemoteDesktopPane({
   useEffect(() => {
     if (!remoteDesktopStore.getSession(hostId)) void remoteDesktopStore.connect(hostId, label);
   }, [hostId, label]);
+  // Subscribing to frames creates the host's idle session record, so it must follow the effect
+  // above, which connects only a host that has none.
+  const streamState = useStreamState(hostId);
 
   /**
    * Pane geometry in logical pixels. The native surface is placed from this rect, so it is
@@ -1486,7 +1515,7 @@ export function RemoteDesktopPane({
     }
   }), [hostId, enterFullscreen]);
 
-  const inputEnabled = status === "connected" && rdSessionId !== null && paneInteractive;
+  const inputEnabled = status === "connected" && rdSessionId !== null && paneInteractive && !viewOnly;
   // Fullscreen mode always captures all keyboard shortcuts (leaving only local escape hatches).
   const effectiveCaptureShortcuts = captureShortcuts || isFullscreen;
   const capturingKeys = inputEnabled && effectiveCaptureShortcuts && !openMenu && !confirmDisconnect;
@@ -1608,6 +1637,7 @@ export function RemoteDesktopPane({
   }, [rdSessionId, fitMode]);
 
   const send = useCallback((event: RdInputEvent) => {
+    if (viewOnlyRef.current) return;
     remoteDesktopStore.sendInput(hostId, event);
   }, [hostId]);
 
@@ -1711,7 +1741,7 @@ export function RemoteDesktopPane({
 
   // Hiding is not disconnecting: stop drawing, hand back the pointer and the mouse, and let the far
   // side know about keys it still believes are held. `inputEnabled` already folds `visible`,
-  // `occluded` and modal ownership in, so this one effect covers every yielding case.
+  // `occluded`, modal ownership and view-only in, so this one effect covers every yielding case.
   useEffect(() => {
     if (inputEnabled) return;
     pendingFrameRef.current = null;
@@ -1721,6 +1751,9 @@ export function RemoteDesktopPane({
     compositionTailCharRef.current = null;
     suppressedTailCodeRef.current = null;
     lastPointerClientRef.current = null;
+    // A touch that ends from here on is ignored, so it must not count as a finger still down.
+    activeTouchesRef.current.clear();
+    twoFingerTouchRef.current = false;
     if (imeClearRafRef.current !== null && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(imeClearRafRef.current);
       imeClearRafRef.current = null;
@@ -1741,6 +1774,16 @@ export function RemoteDesktopPane({
       }
     };
   }, []);
+
+  const toolbarControl: ControlOwnership = {
+    ...ownership,
+    releaseControl: () => {
+      // The host stops listening once control is released, so lift what is held first.
+      exitPointerLock();
+      releasePressedKeys();
+      ownership.releaseControl();
+    },
+  };
 
   const toggleStats = useCallback(() => {
     setStatsOpen((open) => !open);
@@ -2409,7 +2452,7 @@ export function RemoteDesktopPane({
 
   const handleSendUnicodeText = (text: string) => {
     const sid = sessionIdRef.current;
-    if (!sid || !text) return;
+    if (!sid || !text || viewOnly) return;
     if (text.length > RD_MAX_UNICODE_TEXT_UNITS) {
       showNotice(
         "error",
@@ -2433,7 +2476,7 @@ export function RemoteDesktopPane({
   const handleSendSpecialKey = (action: RdSpecialKeyAction, actionLabel: string) => {
     const sid = sessionIdRef.current;
     setOpenMenu(null);
-    if (!sid) return;
+    if (!sid || viewOnly) return;
     void rdSpecialKey(sid, action).then(
       () => {
         showNotice("info", `Sent ${actionLabel}`);
@@ -3314,8 +3357,9 @@ export function RemoteDesktopPane({
                             key={item.action}
                             type="button"
                             data-testid={`rd-key-${item.action}`}
+                            disabled={viewOnly}
                             className={cn(
-                              "flex min-h-9 items-center rounded-md border border-border/80 bg-background px-2 py-1.5 text-left text-[12px] font-medium text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:min-h-0 md:text-[11.5px]",
+                              "flex min-h-9 items-center rounded-md border border-border/80 bg-background px-2 py-1.5 text-left text-[12px] font-medium text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50 md:min-h-0 md:text-[11.5px]",
                               isSas ? "col-span-2 justify-between gap-2" : "justify-center text-center",
                             )}
                             onClick={() => handleSendSpecialKey(item.action, item.label)}
@@ -3356,7 +3400,7 @@ export function RemoteDesktopPane({
                           size="sm"
                           className="h-9 px-2.5 text-[12px] md:h-7 md:text-[11.5px]"
                           data-testid="rd-ime-send"
-                          disabled={!imeDraft}
+                          disabled={!imeDraft || viewOnly}
                           onClick={() => handleSendUnicodeText(imeDraft)}
                         >
                           Send
@@ -3926,6 +3970,7 @@ export function RemoteDesktopPane({
               statsOpen={statsOpen}
               pointerLocked={pointerLocked}
               refreshHz={refreshHz}
+              control={toolbarControl}
               onPlayoutModeChange={changePlayoutMode}
               onScaleModeChange={changeScaleMode}
               onAudioChange={changeAudio}
@@ -4291,16 +4336,27 @@ export function RemoteDesktopPane({
       </div>
 
       {/* In flow, not over the video: off macOS the native video window covers its whole box. */}
-      {status === "connected" && (meta?.inputUnavailable || meta?.inputAllowed === false) ? (
+      {status === "connected" && ownership.viewOnlyReason ? (
         <div
           role="status"
           data-testid="rd-view-only"
-          data-reason={meta.inputUnavailable ? "unavailable" : "not-allowed"}
-          className="shrink-0 border-t border-border/60 bg-background px-3 py-1.5 text-center text-[12.5px] leading-snug text-foreground"
+          data-reason={ownership.viewOnlyReason}
+          className="flex shrink-0 flex-wrap items-center justify-center gap-x-2 gap-y-1 border-t border-border/60 bg-background px-3 py-1.5 text-center text-[12.5px] leading-snug text-foreground"
         >
-          {meta.inputUnavailable
-            ? "View only: this machine cannot accept keyboard or mouse input. Check remote desktop hosting on that machine, then reconnect."
-            : "View only: keyboard and mouse control is not allowed on this connection."}
+          <span>{viewOnlyText(ownership)}</span>
+          {ownership.viewOnlyReason === "not-owner" ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-testid="rd-view-only-take"
+              className="h-9 px-2.5 text-[12px] md:h-7 md:text-[11.5px]"
+              disabled={ownership.pending}
+              onClick={ownership.takeControl}
+            >
+              Take control
+            </Button>
+          ) : null}
         </div>
       ) : null}
     </div>

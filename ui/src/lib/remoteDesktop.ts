@@ -102,6 +102,9 @@ export type RdDisplayModes = {
   modes: RdDisplayMode[];
 };
 
+/** Who may send input. At most one viewer owns it; `ownerId` is null while nobody does. */
+export type RdControlOwner = { ownerId: string | null; isYou: boolean };
+
 export type RdSessionMeta = {
   route: string;
   /** Named reason for `route` (a fallback or an upgrade); absent from a backend that gives none. */
@@ -126,6 +129,8 @@ export type RdSessionMeta = {
   inputAllowed?: boolean;
   /** The host cannot inject input at all, so allowing it there would change nothing. */
   inputUnavailable?: boolean;
+  /** The host's latest `ControlOwnerChanged`; null or missing when it never sent one. */
+  controlOwner?: RdControlOwner | null;
   audioAvailable: boolean;
   audioMuted: boolean;
   displayModes: RdDisplayModes[];
@@ -512,6 +517,13 @@ export function uint8ArrayToBlob(bytes: Uint8Array, type: string): Blob {
   return new Blob([part], { type });
 }
 
+function parseControlOwner(value: unknown): RdControlOwner | null {
+  if (!value || typeof value !== "object") return null;
+  const { ownerId, isYou } = value as Record<string, unknown>;
+  if (typeof isYou !== "boolean") return null;
+  return { ownerId: typeof ownerId === "string" && ownerId !== "" ? ownerId : null, isYou };
+}
+
 export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]): RdFrameMessage {
   const bytes = toBytes(frame);
   if (bytes.byteLength < 1) throw new Error("remote desktop frame is empty");
@@ -617,6 +629,7 @@ export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]):
         clipboardAllowed: r.clipboardAllowed === true,
         inputAllowed: r.inputAllowed !== false,
         inputUnavailable: r.inputUnavailable === true,
+        controlOwner: parseControlOwner(r.controlOwner),
         audioAvailable: r.audioAvailable === true,
         audioMuted: r.audioMuted === true,
         displayModes: parseDisplayModes(r.displayModes),
@@ -736,6 +749,8 @@ export function rdMetaRendersSame(prev: RdSessionMeta | null, next: RdSessionMet
     prev.clipboardAllowed === next.clipboardAllowed &&
     prev.inputAllowed === next.inputAllowed &&
     prev.inputUnavailable === next.inputUnavailable &&
+    prev.controlOwner?.ownerId === next.controlOwner?.ownerId &&
+    prev.controlOwner?.isYou === next.controlOwner?.isYou &&
     prev.audioAvailable === next.audioAvailable &&
     prev.audioMuted === next.audioMuted &&
     prev.displayModeError === next.displayModeError &&
@@ -1031,6 +1046,15 @@ export function rdSurfaceDetach(rdSessionId: string): Promise<void> {
 
 export function rdInput(rdSessionId: string, events: RdInputEvent[]): Promise<void> {
   return rdInvoke<void>("cmd_rd_input", { rdSessionId, events });
+}
+
+/** Asks the host to make this viewer the input owner; the new owner arrives in the next meta. */
+export function rdTakeControl(rdSessionId: string): Promise<{ granted: boolean; ownerId: string }> {
+  return rdInvoke<{ granted: boolean; ownerId: string }>("cmd_rd_take_control", { rdSessionId });
+}
+
+export function rdReleaseControl(rdSessionId: string): Promise<{ released: boolean }> {
+  return rdInvoke<{ released: boolean }>("cmd_rd_release_control", { rdSessionId });
 }
 
 let activeInputCaptureOwner: symbol | null = null;
