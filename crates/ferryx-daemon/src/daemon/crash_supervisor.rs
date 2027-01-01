@@ -743,13 +743,12 @@ impl RestartRefusal {
 
     /// The line old builds surfaced in the UI. Rendered without keeper internals: the refusal
     /// describes a daemon that was not restarted, and the only useful instruction is what the
-    /// user does next.
+    /// user does next. The retired keeper is never named, whatever the legacy refusal detail
+    /// strings said.
     pub fn banner(&self) -> String {
-        let detail = self.detail();
-        format!(
-            "The background service stopped and was not restarted automatically ({detail}). \
-             Quit and reopen Ferryx to start it again; terminals that were open are closed."
-        )
+        "The background service stopped and was not restarted automatically. \
+         Quit and reopen Ferryx to start it again; terminals that were open are closed."
+            .to_string()
     }
 
     /// The `reason=` token the restart log carries.
