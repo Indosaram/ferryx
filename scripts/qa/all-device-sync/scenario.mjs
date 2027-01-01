@@ -9,13 +9,17 @@ import path from 'node:path';
 import { reserveFreePort, waitUntil } from '../browser-vault-everywhere/cluster.mjs';
 import { serveFront } from '../supervisor-f3/web-front.mjs';
 import { Desktop, NATIVE_STAND_INS, Phone } from './clients.mjs';
-import { desktopDifferences, documentTabs, phoneDifferences, sessionsWithSeveralLeaves } from './compare.mjs';
+import { desktopDifferences, documentTabs, leavesOf, phoneDifferences, sessionsWithSeveralLeaves } from './compare.mjs';
 import { outsideConnections, processesOf, serveGate } from './processes.mjs';
 
 const EMAIL = 'all-device-sync@qa.invalid';
 /** IS-1: how long a change may take to show on the owner's desktop and on every other device. */
 const LOCAL_LIMIT_MS = 2_000;
 const PAIRED_LIMIT_MS = 5_000;
+/** How long a client may take to bring a session on screen and show what it printed. */
+const CONTENT_LIMIT_MS = 15_000;
+/** An empty pane is its background and a cursor; text has the shades of its letters as well. */
+const CURSOR_COLORS = 2;
 /** IS-7: with a machine of an older build, a full pass after the window regains focus. */
 const MIXED_LIMIT_MS = 90_000;
 /** Sends whatever asks for the internet to a closed port; the run itself lives on 127.0.0.1. */
@@ -62,7 +66,9 @@ export async function scenario({ cluster, plan, options, report }) {
 
   /** A display of its own, so one window's focus never takes another's. */
   const display = async (name, env) => {
-    const x = start(`xvfb-${name}`, ['Xvfb', '-displayfd', '1', '-screen', '0', '1440x900x24', '-nolisten', 'tcp'], { env, ready: 'stdout' });
+    env.ADS_SCREEN = path.join(plan.runDir, `screen-${name}`);
+    mkdirSync(env.ADS_SCREEN, { recursive: true });
+    const x = start(`xvfb-${name}`, ['Xvfb', '-displayfd', '1', '-screen', '0', '1440x900x24', '-fbdir', env.ADS_SCREEN, '-nolisten', 'tcp'], { env, ready: 'stdout' });
     env.DISPLAY = `:${await output(x, /^\d+$/m, `X server of ${name}`)}`;
     const bus = start(`dbus-${name}`, ['dbus-daemon', '--session', '--nofork', '--print-address=1'], { env });
     env.DBUS_SESSION_BUS_ADDRESS = await output(bus, /^unix:.*$/m, `session bus of ${name}`);
@@ -243,6 +249,43 @@ export async function scenario({ cluster, plan, options, report }) {
     }
     log(`${step}: document ${row.documentMs} ms; ${Object.entries(row.clients).map(([name, { delayMs }]) => `${name} ${delayMs} ms`).join(', ')}`);
   };
+  /**
+   * Prints a word in every session of a worktree and looks for it in each client that shows the
+   * worktree: in the terminal the client itself attached, and for a desktop also in the pixels.
+   */
+  const compareContent = async (step, key) => {
+    const rows = [];
+    (report.content ??= []).push({ step, key, rows });
+    for (const tab of (await document(key)).tabs) {
+      for (const { leafId, backendSessionId } of leavesOf(tab.paneTree).filter((leaf) => leaf.backendSessionId)) {
+        const number = ++printed;
+        const word = `shown-${number}-everywhere`;
+        const answer = await cluster.machines.get('a').daemonRpc({ type: 'write', sessionId: backendSessionId, data: Buffer.from(`echo shown-$((${number}))-everywhere\r`).toString('base64') });
+        if (answer.type !== 'writeOk') throw new Error(`write to ${backendSessionId}: ${JSON.stringify(answer)}`);
+        await Promise.all(clients.filter((client) => client.shows === key && !client.offline).map(async (client) => {
+          const since = Date.now();
+          let last = {};
+          try {
+            if (client instanceof Phone) await client.openSession(backendSessionId);
+            else await client.selectTab(tab.id);
+            await client.until(`the word ${word}`, async () => {
+              last = client instanceof Phone ? { text: await client.screenText() } : await client.paneContent(leafId);
+              return last.text.includes(word) && (last.colors === undefined || last.colors > CURSOR_COLORS);
+            }, CONTENT_LIMIT_MS);
+            rows.push({ client: client.name, session: backendSessionId, ms: Date.now() - since, colors: last.colors });
+          } catch (error) {
+            const text = `${step}: ${client.name} does not show what session ${backendSessionId} of ${key} printed: ${error.message}; it shows ${JSON.stringify(last)}`;
+            log(`FAIL ${text}`);
+            report.failures.push(text);
+            rows.push({ client: client.name, session: backendSessionId, ms: null, ...last });
+            await client.dump(`content-${number}`);
+          }
+        }));
+      }
+    }
+    for (const client of clients.filter((candidate) => candidate.shows === key && !candidate.offline)) await client.screenshot(`content-${step.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}-${key.replace(':', '-')}`);
+    log(`${step}: content of ${key}: ${rows.map((row) => `${row.client} ${row.ms} ms${row.colors === undefined ? '' : ` ${row.colors} colors`}`).join(', ')}`);
+  };
   /** A mixed pair agrees once the window regains focus after its last full pass. */
   const refocus = async () => {
     for (const { env } of clients.filter((client) => client instanceof Desktop)) {
@@ -262,6 +305,7 @@ export async function scenario({ cluster, plan, options, report }) {
   };
 
   let worktrees = {};
+  let printed = 0;
   /** Notes every revision of every document as it appears: evidence for whatever a step finds. */
   const watchDocuments = async () => {
     const last = {};
@@ -329,6 +373,7 @@ export async function scenario({ cluster, plan, options, report }) {
     await desktopA.renameTab(first, 'alpha');
     since = desktopA.tappedAt;
     await compare('gate: desktop A names a tab', Date.now(), (docs) => docs.main.tabs.some((tab) => tab.customLabel === 'alpha'));
+    await compareContent('gate', 'main');
     report.nativeCalls = await phone1.nativeCalls();
     if (options.until === 'gate') return;
 
@@ -347,6 +392,7 @@ export async function scenario({ cluster, plan, options, report }) {
     const second = await desktopB.newTab('terminal');
     since = desktopB.tappedAt;
     await compare('paired: desktop B opens a tab', since, (docs) => docs.main.tabs.some((tab) => tab.id === second));
+    await compareContent('paired', 'main');
     if (options.until === 'paired') return;
     if (options.cut === 'b') gate.cut(b.layout.root);
 
@@ -368,8 +414,13 @@ export async function scenario({ cluster, plan, options, report }) {
     since = desktopB.tappedAt;
     await compare('step 2: desktop B opens and splits a tab in worktree 3', since, (docs) => documentTabs(docs['wt:third']).find((tab) => tab.id === kept)?.sessions.length === 2);
 
+    await compareContent('step 2', 'wt:third');
+
     since = await desktopA.killSession(opened);
     await compare('step 3: desktop A closes the session of step 1 through System Resources', since, (docs) => docs['wt:second'].tabs.length === 0);
+
+    // The emptied worktree has nothing to look at any more.
+    await open(phone1, 'main');
 
     // Step 4 needs a browser tab, a terminal, and two tabs to rename in the same worktree.
     const doomed = await desktopB.newTab('terminal');
@@ -414,8 +465,15 @@ export async function scenario({ cluster, plan, options, report }) {
     log(`desktop B lists the project again after ${report.reconnectMs} ms`);
     await compare('step 4: desktop B returns', since, (docs) => {
       const tabs = documentTabs(docs['wt:third']);
-      return tabs.length === 2 && tabs.some((tab) => tab.id === kept && tab.givenName === 'named by B') && tabs.some((tab) => tab.id === renamedByA && tab.givenName === 'named by A');
+      return tabs.length === 2 && tabs.some((tab) => tab.id === kept) && tabs.some((tab) => tab.id === renamedByA && tab.givenName === 'named by A');
     });
+    // Checked apart from the rest, so that losing it hides no other difference.
+    if (documentTabs(await document('wt:third')).find((tab) => tab.id === kept)?.givenName !== 'named by B') {
+      const text = 'step 4: the name desktop B gave right before its window closed is lost';
+      log(`FAIL ${text}`);
+      report.failures.push(text);
+    }
+    await compareContent('step 4', 'wt:third');
 
     await open(phone1, 'wt:fourth');
     await waitUntil(async () => session(await documents(), 'wt:fourth').length === 1, { timeoutMs: PAIRED_LIMIT_MS, label: 'the session of the phone in worktree 4' });
@@ -455,6 +513,7 @@ export async function scenario({ cluster, plan, options, report }) {
       await Promise.all([desktopA, desktopB2, phone1, phone2].map((client) => open(client, key)));
       if (mixed) await refocus();
       await compare(`step 7: every client opens ${key}`, since = Date.now(), () => true);
+      await compareContent('step 7', key);
     }
   } catch (error) {
     for (const client of clients) await client.dump('error');

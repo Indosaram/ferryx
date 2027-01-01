@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 import { waitUntil } from '../browser-vault-everywhere/cluster.mjs';
+import { readScreen } from './screen.mjs';
 
 const ELEMENT = 'element-6066-11e4-a52e-4f735466cecf';
 const KEY = { control: '\uE009', alt: '\uE00A', shift: '\uE008', down: '\uE015', enter: '\uE007', escape: '\uE00C', a: 'a' };
@@ -137,6 +138,48 @@ export class Desktop extends Session {
   blankPanes() {
     return this.run(`return [...document.querySelectorAll('[data-testid="native-terminal-pane"][data-native-terminal-visible="true"][data-native-terminal-presented="false"]')]
       .map((pane) => pane.closest("[data-leaf-id]")?.dataset.leafId ?? "unknown");`);
+  }
+
+  /**
+   * What the pane of leaf `leafId` holds: the lines of the terminal this app itself attached, and
+   * how many colors its part of the X screen shows. A WebDriver picture has the page only; the
+   * terminal is a window of its own above it.
+   */
+  async paneContent(leafId) {
+    const sessionId = this.savedSession(leafId);
+    if (!sessionId) return { text: '', colors: 0 };
+    const pane = await this.run(`
+      const [leafId, sessionId] = arguments;
+      const pane = document.querySelector(\`[data-leaf-id="\${leafId}"] [data-testid="native-terminal-pane"][data-native-terminal-visible="true"]\`);
+      if (!pane) return null;
+      const { left, top, width, height } = pane.getBoundingClientRect();
+      const invoke = window.__TAURI_INTERNALS__.invoke;
+      return invoke("cmd_native_terminal_scrollbar", { sessionId })
+        .then(({ len }) => Promise.all(Array.from({ length: len }, (_, row) => invoke("cmd_native_terminal_line_at", { sessionId, col: 0, row }))))
+        .then((lines) => ({ text: lines.map((line) => line.text).join("\\n"), at: { x: window.screenX + left, y: window.screenY + window.outerHeight - window.innerHeight + top, width, height } }));`, leafId, sessionId);
+    return pane ? { text: pane.text, colors: this.screen().colorsIn(pane.at) } : { text: '', colors: 0 };
+  }
+
+  /** The id this app's own daemon knows the session of a leaf by; a paired one has an id of its own. */
+  savedSession(leafId) {
+    const file = path.join(this.sessionDir, 'session_state.json');
+    if (!existsSync(file)) return null;
+    for (const workspace of Object.values(JSON.parse(readFileSync(file, 'utf8')).workspaces)) {
+      for (const layout of [workspace.layout, ...Object.values(workspace.worktreeLayouts ?? {})]) {
+        const local = layout?.tabs.map((tab) => tab.terminal?.sessionIdsByLeafId?.[leafId]).find(Boolean);
+        const saved = local && workspace.terminalSessions?.[local]?.backendSessionId;
+        if (saved) return saved;
+      }
+    }
+    return null;
+  }
+
+  /** The whole X screen of this desktop, which its server keeps in a file. */
+  screen() { return readScreen(readFileSync(path.join(this.env.ADS_SCREEN, 'Xvfb_screen0'))); }
+
+  async screenshot(label) {
+    writeFileSync(path.join(this.evidence, `${label}-${this.name}-screen.png`), this.screen().png());
+    return super.screenshot(label);
   }
 
   /** Leaves the first-run wizard and a tip over the workspace, and unfolds every project. */
@@ -388,7 +431,11 @@ export class Phone extends Session {
     await this.closeSheet();
     await this.until('terminal view', async () => {
       if (await this.count('[data-testid="remote-terminal-input-sink"]')) return true;
-      if (await this.find('[data-testid="remote-view-mode-terminal"]')) await this.click('[data-testid="remote-view-mode-terminal"]');
+      // The phone opens a session as a chat: an empty one offers the terminal itself, any other in its menu.
+      for (const button of ['[data-testid="chat-start-terminal"]', '[data-testid="overflow-action-open-terminal"]', '[data-testid="phone-session-screen"] [aria-label="More actions"]']) {
+        const element = await this.find(button);
+        if (element) return this.call('POST', `/element/${element}/click`, {}).then(() => false);
+      }
       return false;
     });
   }
