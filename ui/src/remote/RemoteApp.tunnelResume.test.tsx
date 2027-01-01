@@ -139,6 +139,55 @@ describe("RemoteApp account tunnel resume", () => {
     expect(screen.queryByText(/STREAM_CLOSED/)).toBeNull();
   });
 
+  it("names the phone as the opener of a first shell started before the host's capabilities are known", async () => {
+    const created: Record<string, unknown>[] = [];
+    const tunnel = makeTunnel();
+    const answer = tunnel.fetchLike.getMockImplementation()!;
+    let isPicked = false;
+    tunnel.fetchLike.mockImplementation((path: string, init?: { method?: string; body?: string }) => {
+      // Nothing read before the person picks the project answers, as on a phone that just connected.
+      if (path === "/api/v1/capabilities") {
+        return isPicked
+          ? Promise.resolve(body({ daemonEpoch: "1", capabilities: ["sessionOpenerV1"] }))
+          : Promise.resolve({ status: 503, headers: {}, body: new Uint8Array(0) });
+      }
+      if (path === "/api/v1/sessions") {
+        if (init?.method !== "POST") return Promise.resolve(body({ revision: "1", completeness: "complete", sessions: [] }));
+        created.push(JSON.parse(init.body!));
+        return Promise.resolve({ ...body({ workspaceId: WS, worktree: null, target: { machineId: MACHINE, sessionId: "first", daemonEpoch: "1" }, running: true, title: "main" }), status: 201 });
+      }
+      return answer(path, init);
+    });
+    storeAccountSessionToken("test-account-session-token-xyz", window.location.origin);
+    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/account/v1/machines")) {
+        return Promise.resolve(new Response(JSON.stringify([{ machineId: MACHINE, machineRecordId: "rec-1", publicKey: "pub-1", attachPublicKey: "attach-pub", relayOrigin: "https://relay.example.com", displayName: "omarchy", platform: "linux", online: true, enrollmentEpoch: "1", lastSeenAt: Date.now() }]), { status: 200 }));
+      }
+      if (url.includes("/grants")) {
+        return Promise.resolve(new Response(JSON.stringify({ grantId: "grant-1", pairingToken: "grant-pairing-token", relayOrigin: "https://relay.example.com", machineAttachPublicKey: "attach-pub" }), { status: 200 }));
+      }
+      if (url.endsWith("/api/v1/attach/session")) {
+        return Promise.resolve(new Response(JSON.stringify({ sessionId: "sess-alloc" }), { status: 200 }));
+      }
+      return Promise.resolve(new Response("Not Found", { status: 404 }));
+    });
+    vi.spyOn(attachTunnelModule, "openAccountTunnel").mockResolvedValue({ transport: tunnel as never, close: () => tunnel.close() });
+    vi.spyOn(accountAttachModule, "getOrCreateAttachKey").mockResolvedValue({
+      publicKey: "phone-initiator-pub-key-base64",
+      privateKey: "phone-initiator-priv-key-base64",
+    });
+
+    render(<RemoteApp />);
+    const picker = await openWorkspacePicker();
+    const row = await waitFor(() => requireSidebarRow(WS, null, picker));
+    isPicked = true;
+    await act(async () => { fireEvent.click(row); });
+
+    await waitFor(() => expect(created).toHaveLength(1));
+    expect(created[0]).toMatchObject({ startup: { kind: "shell" }, opener: "viewer" });
+  });
+
   it("reopens the events socket after a long sleep even when the old one never reported a close", async () => {
     // Given a worktree open on a live tunnel with its events socket open
     const { tunnels } = await openLiveAccountWorktree();

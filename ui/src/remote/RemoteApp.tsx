@@ -4664,23 +4664,23 @@ export const RemoteHostConnection: React.FC<{
           if (option.workspaceId.startsWith("ssh:")) {
             throw new SelectionFailure("SSH_NO_TERMINAL");
           }
-          if (startup.kind === "agentLaunch") {
-            let gateway = chatGatewayRef.current;
-            if (gateway === null) {
-              gateway = await readChatGatewayIdentity({
-                baseUrl: chatBaseUrlRef.current,
-                token,
-                transport: activeTunnelConnection.transport,
-              });
-              if (!attemptIsCurrent()) return false;
-              if (gateway !== null) {
-                chatGatewayRef.current = gateway;
-                setChatGatewayAnswer({ scope: chatGatewayScope(token, chatBaseUrlRef.current), identity: gateway });
-              }
+          // A host that knows this phone opens the session gives it a tab at once; one that is not
+          // told waits for a desktop to do so. A host that cannot answer is asked without it.
+          let gateway = chatGatewayRef.current;
+          if (gateway === null) {
+            gateway = await readChatGatewayIdentity({
+              baseUrl: chatBaseUrlRef.current,
+              token,
+              transport: activeTunnelConnection.transport,
+            });
+            if (!attemptIsCurrent()) return false;
+            if (gateway !== null) {
+              chatGatewayRef.current = gateway;
+              setChatGatewayAnswer({ scope: chatGatewayScope(token, chatBaseUrlRef.current), identity: gateway });
             }
-            if (!gateway?.capabilities.includes(SESSION_AGENT_LAUNCH_CAPABILITY)) {
-              throw new SelectionFailure("AGENT_LAUNCH_CAPABILITY_MISSING");
-            }
+          }
+          if (startup.kind === "agentLaunch" && !gateway?.capabilities.includes(SESSION_AGENT_LAUNCH_CAPABILITY)) {
+            throw new SelectionFailure("AGENT_LAUNCH_CAPABILITY_MISSING");
           }
           if (!isComplete && !isExplicitAgentLaunch) {
             throw new SelectionFailure("INVENTORY_INCOMPLETE");
