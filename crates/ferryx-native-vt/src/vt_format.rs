@@ -101,9 +101,9 @@ fn format(
 /// another height shows the same rows from the top of the screen, or the last ones that fit, and one
 /// of another width wraps them again.
 ///
-/// The formatter writes one grid row per line and cannot tell history from screen. Filling the screen with newlines up to this terminal's height would push its rows
-/// out of a shorter one, so the history is scrolled off by itself and the cursor is placed from the
-/// last row written.
+/// The formatter writes one grid row per line and cannot tell history from screen. Filling the
+/// screen with newlines up to this terminal's height would push its rows out of a shorter one, so
+/// the history is scrolled off by itself and the cursor is placed from the last row written.
 pub fn reconstruction_bytes(
     handle: NonNull<GhosttyTerminalImpl>,
 ) -> Result<Vec<u8>, NativeTerminalError> {
