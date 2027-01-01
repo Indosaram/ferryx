@@ -653,11 +653,15 @@ async fn only_user_writes_and_socket_attach_from_a_remote_device_extend_the_awak
     });
     let pair = |permission, name: &str| {
         let pin = state.auth_manager.issue_mirror_test_grant(permission);
-        state
+        let (token, device) = state
             .auth_manager
             .exchange_pairing_code(&pin, name)
-            .unwrap()
-            .0
+            .unwrap();
+        // The events socket tells an ungranted device nothing, not even the snapshot below.
+        state
+            .approve_device_grant(&device.id, Vec::new(), Vec::new())
+            .unwrap();
+        token
     };
     let token = pair(DevicePermission::Control, "awake-lease");
     let viewer = pair(DevicePermission::View, "awake-viewer");

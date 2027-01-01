@@ -619,6 +619,60 @@ pub fn mirror_lists_session(
     state.session_exposed_to_device(&device.id, workspace_id.unwrap_or("default"), id)
 }
 
+/// Reduces a desktop selection to what a Mirror device's grant covers: its tabs, focused session
+/// and session attention by the attach rule, and the attention rollups by workspace.
+pub fn retain_granted_selection(
+    state: &RemoteGatewayState,
+    device: &DeviceInfo,
+    selection: &mut RemoteActiveDesktopSelection,
+) {
+    let workspace = selection.workspace_id.clone();
+    let lists = |id: &str| mirror_lists_session(state, device, id, workspace.as_deref());
+    // A tab naming no session is only as visible as the selected workspace.
+    let workspace_granted = grant_covers_workspace(state, device, workspace.as_deref());
+    selection
+        .terminal_tabs
+        .retain(|tab| tab.session_id.as_deref().map_or(workspace_granted, lists));
+    selection.session_attention.retain(|entry| {
+        mirror_lists_session(
+            state,
+            device,
+            &entry.backend_session_id,
+            Some(&entry.workspace_id),
+        )
+    });
+    selection
+        .attention_inventory
+        .retain(|item| grant_covers_workspace(state, device, Some(&item.workspace_id)));
+    if selection
+        .session_id
+        .as_deref()
+        .is_some_and(|sid| !lists(sid))
+    {
+        selection.session_id = None;
+        selection.tab_id = None;
+    }
+}
+
+/// Whether the device's grant covers the workspace itself, not only single sessions in it.
+pub fn grant_covers_workspace(
+    state: &RemoteGatewayState,
+    device: &DeviceInfo,
+    workspace_id: Option<&str>,
+) -> bool {
+    let workspace_id = workspace_id.unwrap_or("default");
+    state
+        .device_grants
+        .grant_for(&device.id)
+        .is_some_and(|grant| {
+            grant.admits(
+                workspace_id,
+                None,
+                crate::ssh::projects::is_remote(workspace_id),
+            )
+        })
+}
+
 pub async fn list_legacy_sessions(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -709,23 +763,8 @@ pub async fn get_workspace_state(
         });
 
     if device.access_scope != DeviceAccessScope::Machine {
-        let context_ws = active_context.workspace_id.clone();
-        let lists = |id: &str| mirror_lists_session(&state, &device, id, context_ws.as_deref());
-        active_context
-            .terminal_tabs
-            .retain(|tab| tab.session_id.as_deref().is_none_or(lists));
-        active_context
-            .session_attention
-            .retain(|entry| lists(&entry.backend_session_id));
         // The focused session becomes an inventory row below, so the grant filters it too.
-        if active_context
-            .session_id
-            .as_deref()
-            .is_some_and(|sid| !lists(sid))
-        {
-            active_context.session_id = None;
-            active_context.tab_id = None;
-        }
+        retain_granted_selection(&state, &device, &mut active_context);
         if let Some(services) = state.machine_services.as_ref() {
             if let Some(ref sid) = active_context.session_id {
                 if !matches!(services.sessions.machine_only_async(sid).await, Ok(false)) {

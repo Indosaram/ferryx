@@ -48,7 +48,12 @@ async fn fixture(scope: DeviceAccessScope) -> (Fixture, String) {
         let pin = auth
             .issue_test_grant(DevicePermission::Control, scope)
             .unwrap();
-        let (token, _) = auth.exchange_pairing_code(&pin, "prompt-push").unwrap();
+        let (token, device) = auth.exchange_pairing_code(&pin, "prompt-push").unwrap();
+        // A mirror events socket tells an ungranted device nothing.
+        owner
+            .remote_state()
+            .approve_device_grant(&device.id, Vec::new(), Vec::new())
+            .unwrap();
         Ok((root, owner, token))
     })
     .await

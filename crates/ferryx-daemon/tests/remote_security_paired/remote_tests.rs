@@ -279,10 +279,13 @@ async fn test_active_selection_change_is_broadcast_to_authenticated_event_client
     let pairing_code = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token, _) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&pairing_code, "EventTest")
         .expect("pair event client");
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant event client");
     let mut events_socket = open_ws_stream(addr, "/api/v1/events", Some(&token)).await;
 
     state.set_active_selection(RemoteActiveDesktopSelection {
@@ -335,10 +338,13 @@ async fn test_authenticated_event_clients_receive_the_current_active_selection_o
     let pairing_code = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token, _) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&pairing_code, "LateEventClient")
         .expect("pair event client");
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant event client");
     let mut events_socket = open_ws_stream(addr, "/api/v1/events", Some(&token)).await;
 
     let message = tokio::time::timeout(
@@ -383,10 +389,13 @@ async fn test_authenticated_event_clients_receive_selection_changes_after_the_sn
     let pairing_code = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token, _) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&pairing_code, "OrderedEventClient")
         .expect("pair event client");
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant event client");
     let mut events_socket = open_ws_stream(addr, "/api/v1/events", Some(&token)).await;
 
     let snapshot = tokio::time::timeout(
