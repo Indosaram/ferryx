@@ -9,6 +9,18 @@ import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import path from "node:path";
 
+/**
+ * An Xcode project names its objects with 24 hex digits, which @bacons/apple-targets draws at random
+ * for the extension targets. Number them in order of appearance, so that only the project is compared.
+ */
+const stableObjectIds = text => {
+  const seen = new Map();
+  return text.replace(/\b[0-9A-F]{24}\b/g, id => {
+    if (!seen.has(id)) seen.set(id, `id${seen.size}`);
+    return seen.get(id);
+  });
+};
+
 export function fingerprint(root) {
   const files = new Map();
   const walk = directory => {
@@ -17,7 +29,8 @@ export function fingerprint(root) {
       const info = lstatSync(file);
       if (info.isDirectory()) walk(file);
       else {
-        const content = info.isSymbolicLink() ? readlinkSync(file) : readFileSync(file);
+        let content = info.isSymbolicLink() ? readlinkSync(file) : readFileSync(file);
+        if (name === "project.pbxproj") content = stableObjectIds(content.toString());
         files.set(path.relative(root, file), createHash("sha256").update(content).digest("hex"));
       }
     }
