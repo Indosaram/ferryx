@@ -25,7 +25,7 @@ export function FindBar({ found, onFind, onClose }: FindBarProps) {
         placeholderTextColor={colors.textTertiary}
         keyboardAppearance={scheme}
         selectionColor={colors.primary}
-        style={[type.body, styles.input, { color: colors.text, backgroundColor: colors.surface, borderColor: colors.inputBorder }]}
+        style={[styles.input, { fontSize: type.body.fontSize, color: colors.text, backgroundColor: colors.surface, borderColor: colors.inputBorder }]}
         autoFocus
         autoCapitalize="none"
         autoCorrect={false}

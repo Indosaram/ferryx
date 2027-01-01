@@ -9,6 +9,9 @@ import { codeBlock } from "./text";
 const SHOWN = 5000;
 const CHUNK = 100;
 const NARROWEST = 48;
+/** Column widths are for text of this size and grow with the reader's own. */
+const TEXT_PX = 17;
+const textScale = () => (Number.parseFloat(document.documentElement.style.getPropertyValue("--font-size")) || TEXT_PX) / TEXT_PX;
 
 type Row = { cells: readonly string[]; number: number };
 type Sort = { column: number; down: boolean } | null;
@@ -43,7 +46,7 @@ export function openCsv(content: Extract<PageDocument, { kind: "csv" }>, root: H
   let sort: Sort = null;
   let everything = false;
 
-  const layout = () => grid.style.setProperty("--columns", `${Math.max(3, String(all.length).length + 2)}ch ${widths.map((width) => `${width}px`).join(" ")}`);
+  const layout = () => grid.style.setProperty("--columns", `${Math.max(3, String(all.length).length + 2)}ch ${widths.map((width) => `calc(var(--font-size,${TEXT_PX}px) * ${width / TEXT_PX})`).join(" ")}`);
 
   function title(column: number): HTMLElement {
     const name = head[column] ?? "";
@@ -54,7 +57,7 @@ export function openCsv(content: Extract<PageDocument, { kind: "csv" }>, root: H
       grip.setPointerCapture(start.pointerId);
       const width = widths[column] ?? NARROWEST;
       const drag = (event: PointerEvent) => {
-        widths[column] = Math.max(NARROWEST, width + event.clientX - start.clientX);
+        widths[column] = Math.max(NARROWEST, width + (event.clientX - start.clientX) / textScale());
         layout();
       };
       const end = () => grip.removeEventListener("pointermove", drag);
