@@ -203,7 +203,7 @@ export async function scenario({ cluster, plan, options, report }) {
     for (const window of windows) {
       const at = Object.fromEntries((await x11(env, 'getwindowgeometry', '--shell', window)).trim().split('\n').map((line) => line.split('=')));
       // The button ends the title bar, above the right corner of the page.
-      await x11(env, 'windowactivate', '--sync', window, 'mousemove', '--sync', String(Number(at.X) + Number(at.WIDTH) - 10), String(Number(at.Y) - 11), 'click', '1');
+      await x11(env, 'windowactivate', '--sync', window, 'mousemove', '--window', window, '--', String(Number(at.WIDTH) - 10), '-11', 'click', '1');
     }
     await waitUntil(() => !running(), { timeoutMs: 20_000, label: `${desktop.name} gone after its window closed` }).catch((error) => {
       if (!desktop.old) throw error;
