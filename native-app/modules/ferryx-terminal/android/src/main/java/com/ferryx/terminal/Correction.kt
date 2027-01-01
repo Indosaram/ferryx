@@ -17,7 +17,7 @@ internal fun corrects(composing: String, committed: String): Boolean {
   val b = letters(second)
   if (a.contentEquals(b)) return true
   // A short word must be equal: a command must not run by accident.
-  if (first.codePointCount(0, first.length) < 3) return false
+  if (minOf(first.codePointCount(0, first.length), second.codePointCount(0, second.length)) < 3) return false
   val allowed = maxOf(1, a.size / 3)
   return editDistance(a, b) <= allowed
 }

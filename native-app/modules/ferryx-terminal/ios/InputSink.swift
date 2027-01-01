@@ -29,7 +29,7 @@ func corrects(_ composing: String, _ committed: String) -> Bool {
   let b = Array(second.decomposedStringWithCanonicalMapping.unicodeScalars)
   if a == b { return true }
   // A short word must be equal: a command must not run by accident.
-  if first.unicodeScalars.count < 3 { return false }
+  if min(first.unicodeScalars.count, second.unicodeScalars.count) < 3 { return false }
   let allowed = max(1, a.count / 3)
   return editDistance(a, b) <= allowed
 }

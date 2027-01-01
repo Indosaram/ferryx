@@ -87,6 +87,11 @@ public final class TerminalView: ExpoView, UITextInput {
     addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped)))
     NotificationCenter.default.addObserver(self, selector: #selector(inputModeChanged), name: UITextInputMode.currentInputModeDidChangeNotification, object: nil)
     NotificationCenter.default.addObserver(self, selector: #selector(enteredBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
+    // A held key must not go on repeating into a view that no longer hears it being let go.
+    for name in [UIApplication.willResignActiveNotification, UIScene.willDeactivateNotification] {
+      NotificationCenter.default.addObserver(self, selector: #selector(interrupted), name: name, object: nil)
+    }
+    NotificationCenter.default.addObserver(self, selector: #selector(windowResignedKey(_:)), name: UIWindow.didResignKeyNotification, object: nil)
     NotificationCenter.default.addObserver(self, selector: #selector(enteringForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
   }
 
@@ -172,6 +177,12 @@ public final class TerminalView: ExpoView, UITextInput {
     inBackground = true
     stopRepeating()
     abandon(upTo: frames)
+  }
+
+  @objc private func interrupted() { stopRepeating() }
+
+  @objc private func windowResignedKey(_ notification: Notification) {
+    if notification.object as? UIWindow === window { stopRepeating() }
   }
 
   @objc private func enteringForeground() {
@@ -547,6 +558,7 @@ public final class TerminalView: ExpoView, UITextInput {
 
   public override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
     let others = presses.filter { !forwardDelete($0) && !chord($0) }
+    handled.formUnion(presses.subtracting(others))
     if !others.isEmpty { super.pressesBegan(others, with: event) }
   }
 
@@ -554,13 +566,20 @@ public final class TerminalView: ExpoView, UITextInput {
     // Letting go of a modifier ends the chord too.
     let modifiers = UIKeyboardHIDUsage.keyboardLeftControl.rawValue...UIKeyboardHIDUsage.keyboardRightGUI.rawValue
     if presses.contains(where: { $0.key.map { $0.keyCode == repeatedKey || modifiers.contains($0.keyCode.rawValue) } == true }) { stopRepeating() }
-    super.pressesEnded(presses, with: event)
+    let others = presses.subtracting(handled)
+    handled.subtract(presses)
+    if !others.isEmpty { super.pressesEnded(others, with: event) }
   }
 
   public override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
     stopRepeating()
-    super.pressesCancelled(presses, with: event)
+    let others = presses.subtracting(handled)
+    handled.subtract(presses)
+    if !others.isEmpty { super.pressesCancelled(others, with: event) }
   }
+
+  /// Presses the view sent itself, whose end is nobody else's either.
+  private var handled: Set<UIPress> = []
 
   private var stopRepeat: (() -> Void)?
   private var repeatedKey: UIKeyboardHIDUsage?
@@ -596,11 +615,20 @@ public final class TerminalView: ExpoView, UITextInput {
     var plain = key.charactersIgnoringModifiers
     // A Korean or Russian layout: the letter or digit printed on the key.
     let foreign = !plain.unicodeScalars.allSatisfy(\.isASCII)
-    if foreign, let latin = latin(key.keyCode) { plain = latin }
+    if foreign, let printed = latinKey(key.keyCode) { plain = printed }
+    // Keys that type nothing have key commands, which send them.
+    guard plain.unicodeScalars.count == 1, !isControl(plain) else { return false }
     // Ctrl+Shift+C is left for copying.
     if control && shift && plain.lowercased() == "c" { return false }
-    // Shift shows only in what was typed, which Ctrl or Option may have turned into something else.
-    let typed = !shift ? plain : isPrintable(key.characters) ? key.characters : foreign ? plain.uppercased() : plain
+    // The layout may have made the control character itself, such as U+001F of Ctrl+Shift+-.
+    if control && isControl(key.characters) && plain.lowercased() != "v" {
+      hold(key.keyCode, key.characters)
+      return true
+    }
+    // A shifted letter is its capital. What Shift makes of another key shows only in what was typed,
+    // which Ctrl or Option may have turned into something else.
+    let letter = plain.unicodeScalars.allSatisfy { $0.isASCII && $0.properties.isAlphabetic }
+    let typed = !shift ? plain : letter ? plain.uppercased() : isPrintable(key.characters) ? key.characters : plain
     guard isPrintable(typed) else { return false }
     if alternate {
       hold(key.keyCode, "\u{1B}" + typed)
@@ -614,7 +642,11 @@ public final class TerminalView: ExpoView, UITextInput {
     return true
   }
 
-  private func latin(_ code: UIKeyboardHIDUsage) -> String? {
+  private func isControl(_ text: String) -> Bool {
+    text.unicodeScalars.count == 1 && text.unicodeScalars.allSatisfy { $0.value < 0x20 || $0.value == 0x7F }
+  }
+
+  private func latinKey(_ code: UIKeyboardHIDUsage) -> String? {
     let letters = UIKeyboardHIDUsage.keyboardA.rawValue...UIKeyboardHIDUsage.keyboardZ.rawValue
     if letters.contains(code.rawValue) { return String(UnicodeScalar(UInt8(97 + code.rawValue - letters.lowerBound))) }
     // The digit row runs from 1 to 9, then 0.
