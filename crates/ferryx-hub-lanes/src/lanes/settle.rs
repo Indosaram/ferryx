@@ -246,6 +246,13 @@ pub async fn object_claim(
     Ok(true)
 }
 
+/// A lane (row `lanes`) whose live goal has an open block besides its objection window, a pause
+/// among them. Its claim waits for that to be released.
+pub(super) const HELD_GOAL_CLAIM: &str =
+    "EXISTS(SELECT 1 FROM supervisor_goals g JOIN work_blocks b ON b.goal_id = g.goal_id
+      WHERE g.lane_key = lanes.key AND g.phase NOT IN ('done','cancelled')
+        AND b.closed_at_ms IS NULL AND b.kind <> 'objection_window')";
+
 /// The claim path: settle `target` at `now`, after its window, on live checks.
 pub async fn settle_claim(
     pool: &SqlitePool,
@@ -334,7 +341,9 @@ impl Settler<'_> {
                 close_at: claim.close_at,
             });
         };
-        if now < close_at {
+        let sql = format!("SELECT {HELD_GOAL_CLAIM} FROM lanes WHERE key = ?");
+        let held: bool = sqlx::query_scalar(&sql).bind(key).fetch_one(pool).await?;
+        if now < close_at || held {
             return Ok(Settlement::Pending { close_at });
         }
         // A goal lane settles on its live contract (an owner correction may have changed it since

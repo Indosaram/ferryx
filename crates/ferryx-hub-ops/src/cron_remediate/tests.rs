@@ -2106,7 +2106,7 @@ async fn an_approved_publish_rerun_fixes_the_problem_and_releases_the_hold_toget
         &pool,
         &goal_id,
         Phase::Checking,
-        &[(BlockKind::OwnerDecision, Some(BlockRef::Code(CRON_PUBLISH_APPROVAL.to_owned())))],
+        &[(BlockKind::OwnerDecision, Some(BlockRef::PublishApproval))],
     )
     .await
     .unwrap();
@@ -2156,7 +2156,7 @@ async fn a_succeeded_publish_rerun_ends_fixed_and_released_wherever_it_stops() {
             ferryx_hub_work::model::Phase::Checking,
             &[(
                 ferryx_hub_work::model::BlockKind::OwnerDecision,
-                Some(ferryx_hub_work::model::BlockRef::Code(CRON_PUBLISH_APPROVAL.to_owned())),
+                Some(ferryx_hub_work::model::BlockRef::PublishApproval),
             )],
         )
         .await

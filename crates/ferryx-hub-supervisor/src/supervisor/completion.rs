@@ -30,7 +30,8 @@
 //!   the goal for the owner. `rework` sends the supervisor's reason to the worker.
 //! - Every unproven outcome with actionable work becomes one corrective run: the next ready
 //!   intent at the same revision, counted as one continuation turn, without any owner input.
-//!   A goal that is not `full`, or whose turn budget is spent, is held for the owner instead.
+//!   A goal that is not `full` is held for the owner instead; one whose rework limit is spent
+//!   keeps the run queued under a limit block.
 //!   Every corrective instruction carries the persisted grant (scope, allowed operations, what
 //!   needs the owner); one that needs a withheld operation is held for the owner instead.
 //! - Every write is fenced on the goal revision and state the decision was made against, the
@@ -64,6 +65,7 @@ pub use ferryx_hub_lanes::supervisor::settlement::Verification;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use ferryx_hub_work::store::Applied;
 use ferryx_hub_work::{BlockKind, BlockRef, Command, Phase};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -110,6 +112,8 @@ pub const VERIFIER_NOT_RUNNABLE: &str = "VERIFIER_NOT_RUNNABLE";
 pub const GRANT_EXCEEDED: &str = "GRANT_EXCEEDED";
 /// Hold code: the worker asked the owner a question during its run (the typed `lane_ask`).
 pub const WORKER_BLOCKED: &str = "WORKER_BLOCKED";
+/// No verdict could be reached by the checking deadline.
+pub const CHECK_OVERDUE: &str = "CHECK_OVERDUE";
 /// Skip code and state-detail prefix of a goal whose done claim waits out its lane's objection
 /// window; the settlement completes or refuses it.
 pub const SETTLE_PENDING: &str = "SETTLE_PENDING";
@@ -230,7 +234,19 @@ impl CompletionDriver {
     /// Takes the checking goal's settled run as far as it can be judged now. A check that has
     /// to wait leaves a block with a limit: the open parts it waits for, or the checker's own.
     pub async fn verify(&self, goal_id: &str) -> Result<Verification, SupervisorError> {
-        let verification = self.check_run(goal_id).await?;
+        let checked = self.check_run(goal_id).await;
+        let stuck = match &checked {
+            Ok(Verification::Skipped { code }) if code == "NOT_FOUND" => Some(code.clone()),
+            Ok(Verification::Skipped { code }) if code == REVISION_CONFLICT => Some(code.clone()),
+            Ok(_) => None,
+            Err(error) => Some(error.to_string()),
+        };
+        if let Some(cause) = stuck {
+            if let Some(held) = self.hold_overdue(goal_id, &cause).await? {
+                return Ok(held);
+            }
+        }
+        let verification = checked?;
         let Verification::Skipped { code } = &verification else {
             return Ok(verification);
         };
@@ -242,6 +258,35 @@ impl CompletionDriver {
             _ => {}
         }
         Ok(verification)
+    }
+
+    /// A check that still cannot reach a verdict at the checking deadline is the owner's.
+    async fn hold_overdue(
+        &self,
+        goal_id: &str,
+        cause: &str,
+    ) -> Result<Option<Verification>, SupervisorError> {
+        let Some(goal) = super::goal_of(&self.pool, goal_id).await? else {
+            return Ok(None);
+        };
+        let mut conn = self.pool.acquire().await?;
+        let work = super::settlement::load_work(&mut conn, goal_id).await?;
+        drop(conn);
+        let overdue = work.phase == Phase::Checking
+            && work
+                .phase_deadline_ms
+                .is_some_and(|due| due <= chrono::Utc::now().timestamp_millis())
+            && work
+                .blocks
+                .iter()
+                .all(|block| block.kind == BlockKind::CheckerUnavailable);
+        if !overdue {
+            return Ok(None);
+        }
+        let detail = format!("{CHECK_OVERDUE}: no verdict within the checking limit: {cause}");
+        self.hold(&goal, work.request_revision, detail)
+            .await
+            .map(Some)
     }
 
     async fn wait_on_checker(&self, goal_id: &str) -> Result<(), SupervisorError> {
@@ -390,8 +435,18 @@ impl CompletionDriver {
         if let Some(question) =
             crate::lanes::ask::open_question(&self.pool, &goal.lane_key, started_ms).await?
         {
+            // No block names the question: the owner's answer, a correction, releases it.
             let detail = format!("{WORKER_BLOCKED}: {question}");
-            return self.hold(&goal, judged, detail).await;
+            return hold_with(
+                &self.pool,
+                &self.runtime,
+                &goal,
+                judged,
+                BlockKind::WorkerQuestion,
+                None,
+                detail,
+            )
+            .await;
         }
         // The bound pane's agent-control read (its observer state), for the idle check below.
         // A hub run's thread is not a pane: it ended with the run, and nothing is read from it.
@@ -869,7 +924,10 @@ impl CompletionDriver {
             .await
             .map_err(|error| SupervisorError::Invalid(error.to_string()))?
         {
-            return self.hold(goal, judged, detail).await;
+            let held = hold_publish(&self.pool, &self.runtime, goal, judged, detail).await?;
+            if let Some(verification) = held {
+                return Ok(verification);
+            }
         }
         if !confirms.is_empty() {
             let questions: Vec<String> = confirms
@@ -1041,8 +1099,8 @@ async fn lessons_hurt(
 }
 
 /// Holds a checked goal at request `judged` under `detail`, as a block of `kind`. The stored
-/// detail names the goal, so the hold of a part is its own.
-async fn hold_goal(
+/// code names the goal, so the hold of a part is its own.
+pub(super) async fn hold_goal(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
     goal: &SupervisorGoal,
@@ -1051,26 +1109,118 @@ async fn hold_goal(
     detail: String,
 ) -> Result<Verification, SupervisorError> {
     let detail = format!("{detail} (goal {})", goal.goal_id);
-    let command = Command::OpenBlock {
-        kind,
-        reference: Some(BlockRef::Code(detail.clone())),
-    };
-    if super::settlement::verdict(pool, rt, &goal.goal_id, judged, command)
-        .await?
-        .is_none()
-    {
+    let reference = Some(BlockRef::Code(detail.clone()));
+    hold_with(pool, rt, goal, judged, kind, reference, detail).await
+}
+
+/// Opens the block and writes the sentence the owner reads, in one commit.
+async fn hold_with(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal: &SupervisorGoal,
+    judged: u64,
+    kind: BlockKind,
+    reference: Option<BlockRef>,
+    detail: String,
+) -> Result<Verification, SupervisorError> {
+    super::require_holder(&goal.goal_id)?;
+    let mut tx = pool.begin_write().await?;
+    let Some(applied) = open_hold(&mut tx, rt, goal, judged, kind, reference, &detail).await?
+    else {
         return Ok(skipped(REVISION_CONFLICT));
+    };
+    tx.commit().await?;
+    held(pool, rt, &goal.goal_id, &applied, detail).await
+}
+
+async fn open_hold(
+    conn: &mut sqlx::SqliteConnection,
+    rt: &SupervisorRuntime,
+    goal: &SupervisorGoal,
+    judged: u64,
+    kind: BlockKind,
+    reference: Option<BlockRef>,
+    detail: &str,
+) -> Result<Option<Applied>, SupervisorError> {
+    let command = Command::OpenBlock { kind, reference };
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let applied =
+        super::settlement::verdict_in(conn, rt, &goal.goal_id, judged, command, None, now_ms)
+            .await?;
+    if applied.is_some() {
+        set_detail(conn, &goal.goal_id, detail).await?;
     }
-    super::after_settle(pool, rt, &goal.goal_id, RunState::AwaitingOwner).await;
+    Ok(applied)
+}
+
+async fn set_detail(
+    conn: &mut sqlx::SqliteConnection,
+    goal_id: &str,
+    detail: &str,
+) -> Result<(), SupervisorError> {
+    // A later command describes the goal anew.
+    sqlx::query("UPDATE supervisor_goals SET state_detail = ? WHERE goal_id = ?")
+        .bind(detail)
+        .bind(goal_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+async fn held(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal_id: &str,
+    applied: &Applied,
+    detail: String,
+) -> Result<Verification, SupervisorError> {
+    super::announce_work(rt, applied);
+    super::after_settle(pool, rt, goal_id, RunState::AwaitingOwner).await;
     Ok(Verification::Held {
         state: RunState::AwaitingOwner,
         detail,
     })
 }
 
+/// Holds a publishing job's goal for the owner's approved rerun. The problem is read again in
+/// the transaction that opens the block: a rerun recorded fixed since leaves nothing to hold
+/// (`None`).
+pub async fn hold_publish(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal: &SupervisorGoal,
+    judged: u64,
+    detail: String,
+) -> Result<Option<Verification>, SupervisorError> {
+    super::require_holder(&goal.goal_id)?;
+    let mut tx = pool.begin_write().await?;
+    // The same problem `publish_hold` names: the one being remediated, else the newest.
+    let status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM cron_problems WHERE lane_key = ?
+          ORDER BY (status = 'remediating') DESC, CAST(id AS INTEGER) DESC LIMIT 1",
+    )
+    .bind(&goal.lane_key)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if status.is_none_or(|status| status == "fixed") {
+        return Ok(None);
+    }
+    let kind = BlockKind::OwnerDecision;
+    let reference = Some(BlockRef::PublishApproval);
+    let Some(applied) = open_hold(&mut tx, rt, goal, judged, kind, reference, &detail).await?
+    else {
+        return Ok(Some(skipped(REVISION_CONFLICT)));
+    };
+    tx.commit().await?;
+    held(pool, rt, &goal.goal_id, &applied, detail)
+        .await
+        .map(Some)
+}
+
 /// One corrective run for request `judged`: `CheckFailed`, which counts the rework turn and
-/// queues the run in one commit. Without `full` mode, with the turn budget spent, or when
-/// `operations` holds one the grant withholds, the goal is held for the owner instead. The
+/// queues the run in one commit; past the goal's rework limit it opens the limit block over
+/// that queued run. Without `full` mode, or when `operations` holds one the grant withholds,
+/// the goal is held for the owner instead. The
 /// grant and the report contract lead the instruction and the finding ends it, so the store
 /// shortens the finding and never the terms.
 #[allow(clippy::too_many_arguments)]
@@ -1096,11 +1246,10 @@ pub(super) async fn correct_goal(
     } else {
         unmet.join(", ")
     };
-    let terms: Option<(String, i64, i64)> =
-        sqlx::query_as("SELECT mode, turn_limit, turns_used FROM lane_goal WHERE lane_key = ?")
-            .bind(&goal.lane_key)
-            .fetch_optional(pool)
-            .await?;
+    let mode: Option<String> = sqlx::query_scalar("SELECT mode FROM lane_goal WHERE lane_key = ?")
+        .bind(&goal.lane_key)
+        .fetch_optional(pool)
+        .await?;
     let paused = crate::lanes::pause::is_paused(pool, &goal.lane_key)
         .await
         .unwrap_or(true);
@@ -1108,41 +1257,22 @@ pub(super) async fn correct_goal(
         return Ok(skipped(LANE_PAUSED));
     }
     let asked = finding.trim();
-    let held = match terms {
-        None => Some((
-            BlockKind::OwnerDecision,
-            format!(
-                "{OWNER_APPROVAL_REQUIRED}: lane {} has no goal contract",
-                goal.lane_key
-            ),
+    let refused = match mode {
+        None => Some(format!(
+            "{OWNER_APPROVAL_REQUIRED}: lane {} has no goal contract",
+            goal.lane_key
         )),
-        Some((mode, _, _)) if mode != GoalMode::Full.as_str() => Some((
-            BlockKind::OwnerDecision,
-            format!("{OWNER_APPROVAL_REQUIRED}: unproven {unproven}; a {mode} goal does not continue without the owner"),
+        Some(mode) if mode != GoalMode::Full.as_str() => Some(format!(
+            "{OWNER_APPROVAL_REQUIRED}: unproven {unproven}; a {mode} goal does not continue without the owner"
         )),
-        Some((_, limit, used)) if used >= limit => Some((
-            BlockKind::LimitReached,
-            format!("{TURN_LIMIT}: {used} of {limit} turns are used; unproven {unproven}"),
-        )),
-        Some(_) if !withheld.is_empty() => Some((
-            BlockKind::OwnerDecision,
-            format!(
-                "{GRANT_EXCEEDED}: the corrective instruction for {unproven} needs {}, which the grant withholds; the owner decides",
-                withheld.join(", ")
-            ),
+        Some(_) if !withheld.is_empty() => Some(format!(
+            "{GRANT_EXCEEDED}: the corrective instruction for {unproven} needs {}, which the grant withholds; the owner decides",
+            withheld.join(", ")
         )),
         Some(_) => None,
     };
-    if let Some((kind, detail)) = held {
-        let spent = kind == BlockKind::LimitReached;
-        let verification = hold_goal(pool, rt, goal, judged, kind, detail).await?;
-        // The turn budget ran out with requirements unproven: the goal ends unconverged.
-        if spent && matches!(verification, Verification::Held { .. }) {
-            let summary = format!("{asked} (the turn budget ran out with {unproven} unproven)");
-            let turn_ref = last_settled(pool, &goal.goal_id).await;
-            lessons_hurt(pool, judge, &goal.goal_id, &summary, turn_ref.as_deref()).await;
-        }
-        return Ok(verification);
+    if let Some(detail) = refused {
+        return hold_goal(pool, rt, goal, judged, BlockKind::OwnerDecision, detail).await;
     }
     let (instruction, injected) = corrective_instruction(pool, goal, asked, &grant).await?;
     let command = Command::CheckFailed {
@@ -1166,25 +1296,35 @@ pub(super) async fn correct_goal(
     else {
         return Ok(skipped(REVISION_CONFLICT));
     };
-    let request_id: String = sqlx::query_scalar(
+    let request_id: Option<String> = sqlx::query_scalar(
         "SELECT request_id FROM supervisor_dispatches
-          WHERE goal_id = ? AND state = 'ready' ORDER BY id DESC LIMIT 1",
+          WHERE goal_id = ? ORDER BY id DESC LIMIT 1",
     )
     .bind(&goal.goal_id)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
+    let request_id = request_id.unwrap_or_default();
     if let Err(error) = super::lessons::count_turn_injected(&mut tx, &request_id, &injected).await {
         tracing::warn!(%error, %request_id, "turn lessons were not recorded");
     }
-    // A later command describes the goal anew.
-    sqlx::query("UPDATE supervisor_goals SET state_detail = ? WHERE goal_id = ?")
-        .bind(format!(
-            "{code}: unproven {unproven}; corrective run {request_id}"
-        ))
-        .bind(&goal.goal_id)
-        .execute(&mut *tx)
-        .await?;
+    let spent = work.has_block(BlockKind::LimitReached);
+    let detail = if spent {
+        format!(
+            "{TURN_LIMIT}: {} of {} corrective turns are used; unproven {unproven}",
+            work.rework, work.max_rework
+        )
+    } else {
+        format!("{code}: unproven {unproven}; corrective run {request_id}")
+    };
+    set_detail(&mut tx, &goal.goal_id, &detail).await?;
     tx.commit().await?;
+    // The turn budget ran out with requirements unproven: the goal ends unconverged.
+    if spent {
+        let summary = format!("{asked} (the turn budget ran out with {unproven} unproven)");
+        let turn_ref = last_settled(pool, &goal.goal_id).await;
+        lessons_hurt(pool, judge, &goal.goal_id, &summary, turn_ref.as_deref()).await;
+        return held(pool, rt, &goal.goal_id, &applied, detail).await;
+    }
     super::announce_work(rt, &applied);
     tracing::info!(goal = %goal.goal_id, code, %unproven, %request_id, "a corrective run is queued");
     Ok(Verification::Corrective {

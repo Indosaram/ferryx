@@ -60,6 +60,8 @@ mod supervisor_settings_tests;
 mod supervisor_setup_tests;
 #[path = "supervisor_runtime/supervisor_work_router_tests.rs"]
 mod supervisor_work_router_tests;
+#[path = "supervisor_runtime/work_hold_tests.rs"]
+mod work_hold_tests;
 #[path = "supervisor_runtime/work_route_support.rs"]
 mod work_route_support;
 #[path = "supervisor_runtime/work_skip_tests.rs"]

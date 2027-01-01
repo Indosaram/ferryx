@@ -266,6 +266,8 @@ pub enum BlockRef {
     },
     /// The next instruction is longer than one dispatch may carry.
     InstructionTooLong,
+    /// A publishing job's staged fix waits for the owner's approved rerun.
+    PublishApproval,
     /// An admission code the store only shows.
     Code(String),
 }

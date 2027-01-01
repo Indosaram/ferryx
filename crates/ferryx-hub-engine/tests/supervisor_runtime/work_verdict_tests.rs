@@ -14,16 +14,16 @@ use sqlx::SqlitePool;
 
 use crate::work_route_support::{admit_checked, apply, database, load, run_to_checking};
 
-const CHECK: &str = "verify.sh exits 0";
+pub const CHECK: &str = "verify.sh exits 0";
 
-fn worktree(exit: i32) -> (ShortDir, String) {
+pub fn worktree(exit: i32) -> (ShortDir, String) {
     let dir = ShortDir::new("verdict");
     std::fs::write(dir.join("verify.sh"), format!("exit {exit}\n")).expect("check");
     let cwd = dir.join("").to_string_lossy().into_owned();
     (dir, cwd)
 }
 
-async fn checked_goal(
+pub async fn checked_goal(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
     n: u64,
@@ -36,7 +36,7 @@ async fn checked_goal(
 }
 
 /// Passes the check of `goal` as judged at `request_revision`.
-async fn pass(
+pub async fn pass(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
     goal: &str,
@@ -93,7 +93,7 @@ async fn requirement(pool: &SqlitePool) -> String {
         .expect("requirement")
 }
 
-async fn make_part(pool: &SqlitePool, parent: &str, child: &str) {
+pub async fn make_part(pool: &SqlitePool, parent: &str, child: &str) {
     sqlx::query(
         "INSERT INTO supervisor_goal_parts(child_goal_id, parent_goal_id, part_key, position)
          VALUES(?,?,'one',0)",
@@ -202,7 +202,7 @@ async fn an_objection_queues_the_correction_in_one_commit() {
     assert_eq!(queued.rework, 1);
 }
 
-async fn open_lane(pool: &SqlitePool, goal: &str) -> String {
+pub async fn open_lane(pool: &SqlitePool, goal: &str) -> String {
     goal_of(pool, goal)
         .await
         .expect("read")

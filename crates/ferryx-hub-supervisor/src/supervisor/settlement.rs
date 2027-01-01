@@ -16,11 +16,11 @@
 use chrono::{DateTime, Utc};
 pub use ferryx_hub_lanes::supervisor::settlement::*;
 use ferryx_hub_work::store::{self, Applied, Context, StoreError};
-use ferryx_hub_work::{Command, Phase, Refusal, Work};
+use ferryx_hub_work::{BlockKind, Command, Phase, Refusal, Work};
 use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 
-use super::completion::{correct_goal, RunEvidence, REVISION_CONFLICT, SETTLE_REFUSED};
+use super::completion::{correct_goal, hold_goal, RunEvidence, REVISION_CONFLICT, SETTLE_REFUSED};
 use super::dispatcher::LANE_PAUSED;
 use super::goal_delivery::Mode;
 use super::{
@@ -412,73 +412,96 @@ pub fn refusal_key(goal_id: &str, claim_at: &str) -> String {
 }
 
 /// A claim on `lane` was refused (`reasons`): an objection inside the window or a failed live
-/// re-check. A goal still checking the request it was judged on goes back to the worker as one
-/// corrective run naming the reasons (held for the owner when its mode or budget does not allow
-/// one), and the refusal is posted once to the conversation the goal came from. Returns what the
-/// goal did, `None` when there is no claimed goal to send back.
+/// re-check. The goal whose window is open goes back to the worker as one corrective run naming
+/// the reasons (held for the owner when something else holds it or its mode or grant does not
+/// allow one), and the refusal is then posted once to the conversation the goal came from.
+/// Returns what the goal did, `None` when there is no claimed goal to send back.
 pub async fn reject_claim(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
     lane: &str,
     reasons: &[String],
 ) -> Result<Option<Verification>, SupervisorError> {
-    let Some(record) = claim_record(pool, lane).await? else {
+    let live: Option<String> = sqlx::query_scalar(
+        "SELECT goal_id FROM supervisor_goals
+          WHERE lane_key = ? AND run_state NOT IN ('completed','cancelled')",
+    )
+    .bind(lane)
+    .fetch_optional(pool)
+    .await?;
+    let Some(goal_id) = live else {
         return Ok(None);
     };
+    let Some(goal) = goal_of(pool, &goal_id).await? else {
+        return Ok(None);
+    };
+    let mut conn = pool.acquire().await?;
+    let work = load_work(&mut conn, &goal_id).await?;
+    drop(conn);
+    if work.phase != Phase::Checking || !work.has_block(BlockKind::ObjectionWindow) {
+        // The owner moved the goal meanwhile: their instruction is what goes out.
+        return Ok(None);
+    }
     let claim_at: Option<String> = sqlx::query_scalar("SELECT claim_at FROM lanes WHERE key = ?")
         .bind(lane)
         .fetch_optional(pool)
         .await?
         .flatten();
-    let Some(goal) = goal_of(pool, &record.goal_id).await? else {
-        return Ok(None);
-    };
-    let mut conn = pool.acquire().await?;
-    let work = load_work(&mut conn, &goal.goal_id).await?;
-    drop(conn);
-    let judged = work.evidence.as_ref().map(|e| e.request_revision);
-    if work.phase != Phase::Checking || judged != Some(work.request_revision) {
-        // The owner moved the goal meanwhile: their instruction is what goes out.
-        return Ok(None);
-    }
     let detail = if reasons.is_empty() {
         "the lead objected".to_owned()
     } else {
         reasons.join("; ")
     };
-    let line =
-        format!("{SETTLE_REFUSED}: the done claim was refused: {detail}. Sent back to the worker.");
+    // A missing or unreadable record names no requirement; the refusal still goes out.
+    let unmet: Vec<String> = claim_record(pool, lane)
+        .await?
+        .filter(|record| record.goal_id == goal_id)
+        .map(|record| record.verdicts.into_iter().map(|(id, _)| id).collect())
+        .unwrap_or_default();
+    let paused = crate::lanes::pause::is_paused(pool, lane)
+        .await
+        .unwrap_or(true);
+    let blocked = work
+        .blocks
+        .iter()
+        .any(|block| block.kind != BlockKind::ObjectionWindow);
+    let outcome = if paused || blocked {
+        // Nothing may be queued now, and a refused claim must not finish once released.
+        let held = format!("{SETTLE_REFUSED}: the done claim was refused: {detail}");
+        let kind = BlockKind::OwnerDecision;
+        hold_goal(pool, rt, &goal, work.request_revision, kind, held).await?
+    } else {
+        let instruction = format!(
+            "Your done claim was refused when Ferryx re-checked the work: {detail}. Fix each reason (commit any unsent work), run every done check again, and report."
+        );
+        correct_goal(
+            pool,
+            rt,
+            None,
+            &goal,
+            work.request_revision,
+            &instruction,
+            &[],
+            unmet,
+            SETTLE_REFUSED,
+        )
+        .await?
+    };
+    let next = match &outcome {
+        Verification::Corrective { .. } => "Sent back to the worker.",
+        Verification::Held { .. } => "It now waits for the owner.",
+        _ => return Ok(Some(outcome)),
+    };
     // A part's refusals are progress; its parent reports once.
-    if super::plan_parts::parent_of(pool, &goal.goal_id)
+    if super::plan_parts::parent_of(pool, &goal_id)
         .await?
         .is_none()
     {
-        if let Err(error) = super::goal_report::report_line(
-            pool,
-            &goal.goal_id,
-            &refusal_key(&goal.goal_id, claim_at.as_deref().unwrap_or("claim")),
-            &line,
-        )
-        .await
-        {
-            tracing::warn!(%error, goal = %goal.goal_id, "the claim refusal was not posted to the goal's thread");
+        let line = format!("{SETTLE_REFUSED}: the done claim was refused: {detail}. {next}");
+        let key = refusal_key(&goal_id, claim_at.as_deref().unwrap_or("claim"));
+        if let Err(error) = super::goal_report::report_line(pool, &goal_id, &key, &line).await {
+            tracing::warn!(%error, goal = %goal_id, "the claim refusal was not posted to the goal's thread");
         }
     }
-    let unmet: Vec<String> = record.verdicts.iter().map(|(id, _)| id.clone()).collect();
-    let instruction = format!(
-        "Your done claim was refused when Ferryx re-checked the work: {detail}. Fix each reason (commit any unsent work), run every done check again, and report."
-    );
-    correct_goal(
-        pool,
-        rt,
-        None,
-        &goal,
-        work.request_revision,
-        &instruction,
-        &[],
-        unmet,
-        SETTLE_REFUSED,
-    )
-    .await
-    .map(Some)
+    Ok(Some(outcome))
 }

@@ -12,7 +12,7 @@ use ferryx_hub_supervisor::supervisor::completion::{
 };
 use ferryx_hub_supervisor::supervisor::goal_verdict::{self, AskState, Asker, Verdict};
 use ferryx_hub_supervisor::supervisor::wakes::WakeScheduler;
-use ferryx_hub_supervisor::supervisor::SupervisorRuntime;
+use ferryx_hub_supervisor::supervisor::{goal_of, SupervisorRuntime};
 use ferryx_hub_work::{BlockKind, Command, Phase};
 use sqlx::SqlitePool;
 
@@ -214,16 +214,15 @@ async fn the_plan_approval_leaves_a_parts_own_hold_open() {
         holds.push((goal, work.blocks[0].reference.clone()));
     }
     let (plan, part) = (holds[0].clone(), holds[1].clone());
-    assert_ne!(plan.1, part.1);
+    crate::work_verdict_tests::make_part(&pool, &plan.0, &part.0).await;
 
-    apply(
-        &pool,
-        &rt,
-        &part.0,
-        Command::ReleasePartHold { reference: plan.1 },
-    )
-    .await;
+    let approve = Command::Approve {
+        revision: load(&pool, &plan.0).await.revision,
+        grant_present: false,
+    };
+    apply(&pool, &rt, &plan.0, approve).await;
 
+    assert!(load(&pool, &plan.0).await.blocks.is_empty());
     let open = load(&pool, &part.0).await;
     assert_eq!(open.blocks.len(), 1);
     assert_eq!(open.blocks[0].reference, part.1);
@@ -323,13 +322,19 @@ async fn an_approved_publish_rerun_releases_the_hold_completion_opened() {
     completion.verify(&goal).await.expect("held");
     let held = load(&pool, &goal).await;
     assert!(
-        held.blocks.iter().any(|block| matches!(
-            &block.reference,
-            Some(BlockRef::Code(code))
-                if code.starts_with(CRON_PUBLISH_APPROVAL) && code.contains(&goal)
-        )),
+        held.blocks
+            .iter()
+            .any(|block| block.reference == Some(BlockRef::PublishApproval)),
         "{:?}",
         held.blocks
+    );
+    let told = goal_of(&pool, &goal).await.expect("read").expect("goal");
+    assert!(
+        told.state_detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with(CRON_PUBLISH_APPROVAL)),
+        "{:?}",
+        told.state_detail
     );
     follow_goals(&pool).await.expect("followed");
 

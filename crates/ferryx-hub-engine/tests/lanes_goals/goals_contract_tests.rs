@@ -155,32 +155,6 @@ async fn a_stale_revision_is_refused_and_the_row_is_unchanged() {
 }
 
 #[tokio::test]
-async fn the_turn_limit_refuses_the_turn_after_the_limit() {
-    let pool = lane_pool().await;
-    set_contract(&pool, "lane-a", &[spec("r1")], GoalMode::Full, 2)
-        .await
-        .unwrap();
-    assert_eq!(bump_turns(&pool, "lane-a").await.unwrap(), 1);
-    assert_eq!(bump_turns(&pool, "lane-a").await.unwrap(), 2);
-    assert!(matches!(
-        bump_turns(&pool, "lane-a").await,
-        Err(GoalError::TurnLimit { limit: 2 })
-    ));
-    assert_eq!(
-        contract_of(&pool, "lane-a")
-            .await
-            .unwrap()
-            .unwrap()
-            .turns_used,
-        2
-    );
-    assert!(matches!(
-        bump_turns(&pool, "missing").await,
-        Err(GoalError::NoContract(_))
-    ));
-}
-
-#[tokio::test]
 async fn the_mode_check_rejects_an_unknown_mode() {
     let pool = lane_pool().await;
     set_contract(&pool, "lane-a", &[spec("r1")], GoalMode::Supervised, 20)

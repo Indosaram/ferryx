@@ -35,9 +35,8 @@ use ferryx_hub::supervisor::answers::{
 };
 use ferryx_hub::supervisor::completion::{
     CompletionDriver, CompletionHandler, RunEvidence, Verification, GRANT_EXCEEDED, OWNER_CONFIRMS,
-    PANE_NOT_IDLE, REMOTE_CHECK_UNAVAILABLE, REPORT_INCOMPLETE, REVISION_CONFLICT, SETTLE_PENDING,
-    SETTLE_REFUSED, VERDICT_MISSING, VERDICT_PENDING, VERIFIER_FAILED, VERIFIER_NOT_RUNNABLE,
-    WORKER_BLOCKED,
+    PANE_NOT_IDLE, REMOTE_CHECK_UNAVAILABLE, REPORT_INCOMPLETE, REVISION_CONFLICT, SETTLE_REFUSED,
+    VERDICT_MISSING, VERDICT_PENDING, VERIFIER_FAILED, VERIFIER_NOT_RUNNABLE, WORKER_BLOCKED,
 };
 use ferryx_hub::supervisor::dispatcher::{DispatchResult, LANE_PAUSED, TURN_LIMIT};
 use ferryx_hub::supervisor::goal_verdict::{self, AskState, Asker, Verdict};
@@ -585,6 +584,17 @@ pub(super) fn completion_scheduler(
 pub(super) async fn goal_state(pool: &SqlitePool, goal_id: &str) -> (RunState, String) {
     let goal = goal_of(pool, goal_id).await.unwrap().unwrap();
     (goal.run_state, goal.state_detail.unwrap_or_default())
+}
+
+async fn window_open(pool: &SqlitePool, goal_id: &str) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM work_blocks
+          WHERE goal_id = ? AND kind = 'objection_window' AND closed_at_ms IS NULL)",
+    )
+    .bind(goal_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 async fn requirement_status(pool: &SqlitePool, lane: &str) -> (RequirementStatus, Vec<String>) {
@@ -1155,7 +1165,7 @@ async fn a_goal_the_verifier_completes_is_reported_once() {
     // Graded converged: a done claim waits out its window; nothing is completed or reported.
     let (state, detail) = goal_state(&pool, &goal).await;
     assert_eq!(state, RunState::Verifying, "{detail}");
-    assert!(detail.starts_with(SETTLE_PENDING), "{detail}");
+    assert!(window_open(&pool, &goal).await, "{detail}");
     assert_eq!(reports_of(&pool, &goal).await, Vec::<String>::new());
     let settled = close_claims(&pool).await;
     assert!(
@@ -1318,8 +1328,7 @@ async fn a_run_that_outlived_a_pause_is_still_graded() {
 /// A verify-time owner hold bumps the revision; the owner's approval releases the goal to
 /// `verifying` (T13 `release_target`: the latest run settled) without queueing anything. The
 /// settled run still answers what the worker was asked, so it is graded and completes the goal
-/// at the approved revision. The approval's write is reproduced here as one row update until
-/// T13's `approve` is on this branch; after the rebase this drives `request::handle`.
+/// at the approved revision.
 #[tokio::test]
 async fn an_approved_verify_time_hold_grades_the_settled_run() {
     let pool = owner_pool().await;
@@ -1354,8 +1363,18 @@ async fn an_approved_verify_time_hold_grades_the_settled_run() {
         held.revision > verifying.revision,
         "the hold bumped the revision"
     );
-    // The approval: the goal goes back to its check with nothing queued.
-    ferryx_hub_work::testkit::put(&pool, &goal, ferryx_hub_work::Phase::Checking, &[])
+    // The owner's approval: the goal goes back to its check with nothing queued.
+    let runtime = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
+    let context = ferryx_hub_work::store::Context {
+        revocations: runtime.revocations(),
+        now_ms: 0,
+        delivery: None,
+    };
+    let approve = ferryx_hub_work::Command::Approve {
+        revision: u64::try_from(held.revision).unwrap(),
+        grant_present: false,
+    };
+    ferryx_hub_work::store::apply(&pool, &context, &goal, approve)
         .await
         .unwrap();
 
@@ -2072,7 +2091,7 @@ async fn an_ask_from_before_the_run_does_not_hold_it() {
     // The old question does not hold the grading: it converges on a done claim.
     let (state, detail) = goal_state(&pool, &goal).await;
     assert_eq!(state, RunState::Verifying, "{detail}");
-    assert!(detail.starts_with(SETTLE_PENDING), "{detail}");
+    assert!(window_open(&pool, &goal).await, "{detail}");
     let settled = close_claims(&pool).await;
     assert!(
         settled.iter().all(|settlement| settlement.passed()),

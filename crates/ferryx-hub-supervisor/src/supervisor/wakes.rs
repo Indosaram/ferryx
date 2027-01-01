@@ -81,9 +81,6 @@ const EVENT_RETENTION: &str = "-7 days";
 
 const MAX_DETAIL_CHARS: usize = 2_000;
 
-/// `state_detail` prefix of a goal parked on its open dependencies.
-pub const WAITING_ON: &str = "WAITING_ON";
-
 /// `state_detail` prefixes: a run that settled, and a passed deadline held for the owner.
 pub const TURN_SETTLED: &str = "TURN_SETTLED";
 pub const DEADLINE_PASSED: &str = "DEADLINE_PASSED";
@@ -467,13 +464,18 @@ async fn checking_goals(pool: &SqlitePool) -> Result<Vec<String>, SupervisorErro
     .await?)
 }
 
-/// Every running handed-over goal whose session filed its finished report.
+/// Every running handed-over goal whose session filed its finished report for the request now
+/// running: a report older than that request's dispatch ends nothing.
 async fn observed_done_claims(pool: &SqlitePool) -> Result<Vec<String>, SupervisorError> {
     Ok(sqlx::query_scalar(
         "SELECT goal_id FROM supervisor_goals g
           WHERE phase = 'running' AND observed = 1
             AND EXISTS (SELECT 1 FROM lane_reports r
-                         WHERE r.lane_key = g.lane_key AND r.kind = 'finished')
+                         WHERE r.lane_key = g.lane_key AND r.kind = 'finished'
+                           AND r.created_at_ms >= (
+                               SELECT CAST(unixepoch(d.created_at, 'subsec') * 1000 AS INTEGER)
+                                 FROM supervisor_dispatches d
+                                WHERE d.goal_id = g.goal_id ORDER BY d.id DESC LIMIT 1))
           ORDER BY goal_id",
     )
     .fetch_all(pool)

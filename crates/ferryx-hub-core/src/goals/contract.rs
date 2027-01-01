@@ -460,32 +460,6 @@ pub async fn set_mode_in(
     Ok(())
 }
 
-/// Counts one more supervisor turn. Refuses once `turn_limit` turns were used.
-pub async fn bump_turns(pool: &SqlitePool, lane_key: &str) -> Result<u32, GoalError> {
-    let used: Option<i64> = sqlx::query_scalar(
-        "UPDATE lane_goal SET turns_used = turns_used + 1, updated_at = ?
-         WHERE lane_key = ? AND turns_used < turn_limit RETURNING turns_used",
-    )
-    .bind(now_rfc3339())
-    .bind(lane_key)
-    .fetch_optional(pool)
-    .await?;
-    if let Some(used) = used {
-        return Ok(u32::try_from(used).unwrap_or(u32::MAX));
-    }
-    let limit: Option<i64> =
-        sqlx::query_scalar("SELECT turn_limit FROM lane_goal WHERE lane_key = ?")
-            .bind(lane_key)
-            .fetch_optional(pool)
-            .await?;
-    match limit {
-        Some(limit) => Err(GoalError::TurnLimit {
-            limit: u32::try_from(limit).unwrap_or(0),
-        }),
-        None => Err(GoalError::NoContract(lane_key.to_owned())),
-    }
-}
-
 pub const ATTESTED_PREFIXES: [&str; 3] = ["sig:", "git:", "observer:"];
 
 /// True for a ref id Ferryx produced itself and attests. Agent claims, screen excerpts

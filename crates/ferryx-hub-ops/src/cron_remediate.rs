@@ -3002,8 +3002,7 @@ async fn release_publish_hold(
     };
     let work = load(conn, &goal_id).await.map_err(work_error)?;
     let held = work.blocks.iter().any(|block| {
-        block.kind == BlockKind::OwnerDecision
-            && matches!(&block.reference, Some(BlockRef::Code(code)) if code.starts_with(CRON_PUBLISH_APPROVAL))
+        block.kind == BlockKind::OwnerDecision && block.reference == Some(BlockRef::PublishApproval)
     });
     if !held {
         return Ok(false);

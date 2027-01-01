@@ -103,6 +103,10 @@ pub(super) fn open_block(
             return Err(Refusal::InvalidCommand("block has its own command"));
         }
     }
+    // A goal the owner has to decide about has no claim running towards done.
+    if kind == BlockKind::OwnerDecision {
+        tx.close(BlockKind::ObjectionWindow);
+    }
     tx.open(kind, reference.cloned());
     Ok(())
 }

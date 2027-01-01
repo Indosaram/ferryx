@@ -118,7 +118,7 @@ pub async fn apply(pool: &SqlitePool, rt: &SupervisorRuntime, goal: &str, comman
 /// Runs the queued goal to a successful end, which leaves it in checking.
 pub async fn run_to_checking(pool: &SqlitePool, rt: &SupervisorRuntime, goal: &str) -> Work {
     let claim = Command::Claim {
-        run_id: format!("run-{goal}"),
+        run_id: format!("run-{}", Uuid::new_v4()),
         harness_id: "omo".to_owned(),
         account_id: String::new(),
     };

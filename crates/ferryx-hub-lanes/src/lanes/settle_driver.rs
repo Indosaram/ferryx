@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 use tokio::sync::Notify;
 
-use super::settle::{SettleTarget, Settler, SETTLED_REASON};
+use super::settle::{SettleTarget, Settler, HELD_GOAL_CLAIM, SETTLED_REASON};
 use super::settle_close::{close_intent, finish_close, CloseRequest};
 use super::settle_stop::SessionStopper;
 use crate::error::Result;
@@ -19,20 +19,20 @@ use crate::supervisor::SupervisorRuntime;
 /// How long the driver waits after a failed pass before reading the table again.
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 
-/// The claim whose window closes first: lane key, working directory, deadline. An unreadable
+/// The claim whose window closes first, of those nothing else holds: lane key, working
+/// directory, deadline. An unreadable
 /// deadline is due now, so the settlement re-opens a full window for it.
 async fn next_due(
     pool: &SqlitePool,
     now: DateTime<Utc>,
 ) -> Result<Option<(String, String, DateTime<Utc>)>> {
-    let row: Option<(String, String, String)> = sqlx::query_as(
+    let sql = format!(
         "SELECT key, cwd, claim_objection_until FROM lanes
           WHERE status = 'done_claimed' AND claim_objection_until IS NOT NULL
-            AND close_intent_json IS NULL
-          ORDER BY claim_objection_until ASC LIMIT 1",
-    )
-    .fetch_optional(pool)
-    .await?;
+            AND close_intent_json IS NULL AND NOT {HELD_GOAL_CLAIM}
+          ORDER BY claim_objection_until ASC LIMIT 1"
+    );
+    let row: Option<(String, String, String)> = sqlx::query_as(&sql).fetch_optional(pool).await?;
     Ok(row.map(|(key, cwd, until)| {
         let due = DateTime::parse_from_rfc3339(&until).map_or(now, |at| at.with_timezone(&Utc));
         (key, cwd, due)

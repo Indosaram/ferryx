@@ -135,12 +135,14 @@ pub(super) fn reference(goal_id: &str, reference: &BlockRef) -> String {
         BlockRef::DependencyFailed => DEPENDENCY_FAILED.to_owned(),
         BlockRef::ObservedEnded => OBSERVED_ENDED.to_owned(),
         BlockRef::Code(code) => code.clone(),
+        BlockRef::PublishApproval => PUBLISH_APPROVAL.to_owned(),
         BlockRef::InstructionTooLong => TOO_LONG.to_owned(),
         BlockRef::ImpossibleWait { why, goal } => format!("{}:{goal}", impossible_code(*why)),
     }
 }
 
 const TOO_LONG: &str = "INSTRUCTION_TOO_LONG";
+const PUBLISH_APPROVAL: &str = "PUBLISH_APPROVAL";
 const IMPOSSIBLE: [ImpossibleWait; 4] = [
     ImpossibleWait::SelfWait,
     ImpossibleWait::WaitCycle,
@@ -183,6 +185,7 @@ pub(super) fn parse_reference(goal_id: &str, kind: BlockKind, text: String) -> O
             DEPENDENCY_FAILED => BlockRef::DependencyFailed,
             OBSERVED_ENDED => BlockRef::ObservedEnded,
             TOO_LONG => BlockRef::InstructionTooLong,
+            PUBLISH_APPROVAL => BlockRef::PublishApproval,
             _ => impossible(&text).unwrap_or(BlockRef::Code(text)),
         },
     })
