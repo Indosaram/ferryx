@@ -157,6 +157,7 @@ async fn paired_scoped_and_grid_upgrades_require_exact_desktop_exposure() {
                 device_id: device.id.clone(),
                 allowed_workspaces: vec!["ws-local".to_string()],
                 allowed_sessions: None,
+                extra_sessions: Vec::new(),
                 seeded: true,
                 epoch: 0,
             })

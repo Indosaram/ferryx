@@ -1009,6 +1009,7 @@ async fn real_gateway_fixture() {
                 device_id: device.id.clone(),
                 allowed_workspaces: vec!["e2e-workspace".to_string()],
                 allowed_sessions: None,
+                extra_sessions: Vec::new(),
                 seeded: true,
                 epoch: 0,
             })

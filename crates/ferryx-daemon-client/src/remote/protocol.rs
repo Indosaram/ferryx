@@ -61,6 +61,26 @@ pub struct RemoteSessionAttention {
     pub agent_type: Option<String>,
 }
 
+/// One paired device in the owner's grant list: its grant, or none and what it last asked for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteGrantInfo {
+    pub device_id: String,
+    pub device_name: String,
+    pub granted: bool,
+    /// Workspace ids, or `*` for every local pane.
+    #[serde(default)]
+    pub allowed_workspaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_sessions: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_sessions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_session_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct RemoteActiveDesktopSelection {

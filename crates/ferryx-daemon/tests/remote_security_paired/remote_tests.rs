@@ -33,6 +33,7 @@ fn grant_device(
             device_id: device_id.to_string(),
             allowed_workspaces: vec![workspace_id.to_string()],
             allowed_sessions: sessions.map(|ids| ids.iter().map(|id| id.to_string()).collect()),
+            extra_sessions: Vec::new(),
             seeded: true,
             epoch: 0,
         })
@@ -2522,6 +2523,7 @@ async fn test_daemon_owned_remote_chain_end_to_end() {
             device_id: pair_device_id.clone(),
             allowed_workspaces: vec![ws_id.to_string()],
             allowed_sessions: None,
+            extra_sessions: Vec::new(),
             seeded: true,
             epoch: 0,
         })
@@ -2591,6 +2593,129 @@ async fn test_daemon_owned_remote_chain_end_to_end() {
         .await
         .expect("close terminal");
 
+    server_task.abort();
+}
+
+/// F1 K3: a device paired after daemon start asks, the owner approves over the daemon
+/// socket, sessions created later are covered, and revoking the grant refuses it again.
+#[tokio::test]
+async fn device_paired_after_start_is_approved_and_revoked_over_the_daemon_socket() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let (_daemon_dir, daemon_client, server, server_task) = setup_test_daemon_with_remote_paths(
+        Some(dir.path().join("remote-config.json")),
+        Some(dir.path().join("remote-auth.json")),
+    )
+    .await;
+    let workspace = "ws-grant-lifecycle";
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo directory");
+    crate::worktree::run_git(&repo, &["init"]).expect("git init");
+    daemon_client
+        .register_workspace(workspace, repo.to_str().expect("utf-8 path"))
+        .await
+        .expect("register workspace");
+    daemon_client
+        .remote_configure(RemoteGatewayConfig {
+            mode: RemoteNetworkMode::LocalNetwork,
+            port: 0,
+            allow_control: true,
+            relay_url: None,
+        })
+        .await
+        .expect("configure remote listener");
+    let addr: std::net::SocketAddr = daemon_client
+        .remote_get_status()
+        .await
+        .expect("remote status")
+        .bound_address
+        .expect("bound address")
+        .parse()
+        .expect("parse bound address");
+    let code = server
+        .remote_state()
+        .auth_manager
+        .issue_mirror_test_grant(DevicePermission::Control);
+    let (token, device) = server
+        .remote_state()
+        .auth_manager
+        .exchange_pairing_code(&code, "late-device")
+        .expect("pair after start");
+
+    let spawn_and_select = || async {
+        let session_id = daemon_client
+            .spawn_terminal(
+                uuid::Uuid::new_v4().to_string(),
+                workspace.to_string(),
+                crate::daemon::session_service::SpawnOptions {
+                    worktree: None,
+                    cwd: Some(repo.to_str().expect("utf-8 path").to_string()),
+                    cols: 80,
+                    rows: 24,
+                    shell: None,
+                },
+            )
+            .await
+            .expect("spawn daemon terminal");
+        daemon_client
+            .remote_set_active_selection(Some(RemoteActiveDesktopSelection {
+                workspace_id: Some(workspace.to_string()),
+                session_id: Some(session_id.clone()),
+                ..Default::default()
+            }))
+            .await
+            .expect("set active selection");
+        session_id
+    };
+    let first = spawn_and_select().await;
+    let attach = |session_id: String| {
+        let token = token.clone();
+        async move {
+            let path = format!("/api/v1/terminal/{session_id}");
+            ws_handshake_status(addr, &path, Some(&token)).await
+        }
+    };
+
+    assert_eq!(attach(first.clone()).await, 403);
+    let listed = daemon_client.remote_list_grants().await.expect("list");
+    assert_eq!(listed.len(), 1);
+    assert!(!listed[0].granted);
+    assert_eq!(listed[0].requested_session_id.as_ref(), Some(&first));
+
+    daemon_client
+        .remote_approve_grant(&device.id, Vec::new(), Vec::new())
+        .await
+        .expect("approve");
+    assert_eq!(attach(first.clone()).await, 101);
+    let later = spawn_and_select().await;
+    assert_eq!(
+        attach(later.clone()).await,
+        101,
+        "a later session is covered"
+    );
+
+    let mut cut = server
+        .remote_state()
+        .auth_manager
+        .device_revocation(&device.id)
+        .expect("live socket signal");
+    daemon_client
+        .remote_revoke_grant(&device.id)
+        .await
+        .expect("revoke");
+    assert!(*cut.borrow_and_update(), "live sockets are cut");
+    assert_eq!(attach(later.clone()).await, 403);
+    assert!(daemon_client.remote_revoke_grant(&device.id).await.is_err());
+    assert!(daemon_client
+        .remote_approve_grant("unknown-device", Vec::new(), Vec::new())
+        .await
+        .is_err());
+
+    for session_id in [first, later] {
+        daemon_client
+            .close_terminal(&session_id)
+            .await
+            .expect("close terminal");
+    }
     server_task.abort();
 }
 
@@ -2712,6 +2837,7 @@ async fn test_daemon_remote_worktree_selection_then_grid_terminal_control() {
             device_id: mirror_device_id.clone(),
             allowed_workspaces: vec![workspace_id.to_string()],
             allowed_sessions: None,
+            extra_sessions: Vec::new(),
             seeded: true,
             epoch: 0,
         })

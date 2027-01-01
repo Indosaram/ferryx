@@ -15,3 +15,6 @@
 {"type":"remoteConfigure","config":{"mode":"localNetwork","port":43821,"allowControl":true,"relayUrl":"https://r"}}
 {"type":"remoteSetActiveSelection","selection":{"attentionInventory":[{"workspaceId":"ws","worktreeSlug":"s","worktreeLabel":"l","state":"working"}],"sessionAttention":[{"backendSessionId":"b","workspaceId":"ws","worktreeSlug":"s","state":"blocked","agentType":"claude"}],"workspaceId":"ws","worktreeSlug":"s","worktreeLabel":"l","sessionId":"s","tabId":"t","terminalTabs":[{"id":"t","label":"one","activityState":"idle","agentType":"claude","worktreeSlug":"s","worktreeLabel":"l","sessionId":"s","running":true,"providerSession":{"key":"session_id","id":"p"}}]},"sshStorePath":"/s"}
 {"type":"terminalInputAckSnapshot","key":{"clientInstanceId":"c","backendSessionId":"b","ptyIncarnation":"i","inputEpoch":1}}
+{"type":"remoteListGrants"}
+{"type":"remoteApproveGrant","deviceId":"d","workspaces":["w"],"sessions":["s"]}
+{"type":"remoteRevokeGrant","deviceId":"d"}

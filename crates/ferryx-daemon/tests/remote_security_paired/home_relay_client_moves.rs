@@ -269,6 +269,7 @@ impl World {
                 device_id,
                 allowed_workspaces: vec!["ws".to_string()],
                 allowed_sessions: None,
+                extra_sessions: Vec::new(),
                 seeded: true,
                 epoch: 0,
             })

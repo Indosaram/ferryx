@@ -1377,13 +1377,19 @@ impl AuthManager {
                 }
                 return Err(err.into());
             }
-            if let Some(signal) = self.revocations.write().remove(device_id) {
-                signal.send_replace(true);
-            }
+            self.disconnect_device(device_id);
         } else {
             *self.loaded_fingerprint.write() = transaction.reloaded_fingerprint;
         }
         Ok(device)
+    }
+
+    /// Ends the device's live sockets with the latched signal revocation uses; the device stays
+    /// paired and is admitted again under whatever it may do now.
+    pub fn disconnect_device(&self, device_id: &str) {
+        if let Some(signal) = self.revocations.write().remove(device_id) {
+            signal.send_replace(true);
+        }
     }
 
     /// Registers a callback run with the device id after each successful revocation.

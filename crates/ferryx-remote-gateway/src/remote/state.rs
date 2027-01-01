@@ -1192,6 +1192,14 @@ impl RemoteGatewayState {
         {
             tracing::warn!("dropping grants of unpaired devices failed: {error}");
         }
+        let paired: Vec<String> = auth_manager
+            .list_devices()
+            .into_iter()
+            .map(|device| device.id)
+            .collect();
+        if let Err(error) = device_grants.seed_pre_grant(&paired) {
+            tracing::warn!("seeding pre-grant devices failed: {error}");
+        }
         let agent_control_path = identity_dir
             .as_ref()
             .map(|dir| dir.join(crate::agent_control::policy::AGENT_CONTROL_FILE));
@@ -1759,104 +1767,105 @@ impl RemoteGatewayState {
         }
     }
 
-    /// Admission gate (todo 9): refuses when the current selection is not a
-    /// subset of `device_id`'s grant. Attach and input paths call this before
-    /// admitting a pane; `None` selection is admissible (the device views
-    /// nothing yet), a device with no grant is refused outright.
-    pub fn admit_selection_within_grant(
-        &self,
-        device_id: &str,
-    ) -> Result<(), crate::remote::device_grants::GrantRefusal> {
-        let selection = self.active_selection.read().clone();
-        self.device_grants.admit(device_id, selection.as_ref())
+    /// Whether `session_id` is backed by another machine (SSH or paired host).
+    fn is_remote_backed(&self, session_id: &str) -> bool {
+        self.terminal_service.remote().details(session_id).is_some()
+            || self.terminal_service.paired().contains(session_id)
     }
 
-    /// Admission gate against an explicit selection (used by attach paths that
-    /// already resolved which selection a socket binds to).
+    /// Admission gate (todo 9) against the selection a socket binds to. A refusal
+    /// is remembered so the owner sees what the device asked for.
     pub fn admit_device_selection(
         &self,
         device_id: &str,
         selection: Option<&RemoteActiveDesktopSelection>,
     ) -> Result<(), crate::remote::device_grants::GrantRefusal> {
-        self.device_grants.admit(device_id, selection)
+        let admitted = self
+            .device_grants
+            .admit(device_id, selection, &|session_id| {
+                self.is_remote_backed(session_id)
+            });
+        if admitted.is_err() {
+            self.device_grants.record_request(
+                device_id,
+                crate::remote::device_grants::GrantRequest {
+                    workspace_id: selection.and_then(|s| s.workspace_id.clone()),
+                    session_id: selection.and_then(|s| s.session_id.clone()),
+                },
+            );
+        }
+        admitted
     }
 
-    /// Whether a session id may be exposed to `device_id` under the paired-host
-    /// scope policy (IS-11): a device never sees a pane outside its grant.
-    pub fn session_exposed_to_device(&self, device_id: &str, session_id: &str) -> bool {
-        let selection = self.active_selection.read().clone();
-        let workspace = selection
-            .as_ref()
-            .and_then(|s| s.workspace_id.as_deref())
-            .unwrap_or_default();
-        self.device_grants
-            .session_exposed_to(device_id, workspace, session_id)
+    /// Whether a session may be exposed to `device_id` under its grant (IS-11).
+    pub fn session_exposed_to_device(
+        &self,
+        device_id: &str,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> bool {
+        self.device_grants.session_exposed_to(
+            device_id,
+            workspace_id,
+            session_id,
+            self.is_remote_backed(session_id),
+        )
     }
 
-    /// One-time grant seed for devices paired before the grant model existed.
-    ///
-    /// For each paired device without a grant, the seed matches its access
-    /// scope plus the desktop exposure filters: the workspaces and LOCAL panes
-    /// the desktop currently lists. SSH-backed (`remote().details`) and
-    /// paired-backed (`paired().contains`) panes are EXCLUDED — exposing them
-    /// streams bytes of another machine, so they need explicit owner approval.
-    /// The persisted `seeded` marker makes this run exactly once per device,
-    /// across crash, reboot, handover and upgrade. Idempotent and safe to call
-    /// on every startup.
-    pub async fn seed_pre_grant_devices(&self) {
-        use crate::remote::device_grants::classify_pane;
-        use std::collections::HashMap;
-        // Mirror-scope devices get the desktop workspaces and their local
-        // panes; machine-scope devices are not seeded here (they use the
-        // machine transport, which is gated separately).
-        let pending: Vec<_> = self
-            .auth_manager
-            .list_devices()
+    /// Every paired device with its grant, or with none and what it last asked for.
+    pub fn list_device_grants(&self) -> Vec<crate::remote::protocol::RemoteGrantInfo> {
+        let mut devices = self.auth_manager.list_devices();
+        devices.sort_by(|a, b| a.id.cmp(&b.id));
+        devices
             .into_iter()
-            .filter(|device| {
-                device.access_scope == crate::remote::auth::DeviceAccessScope::Mirror
-                    && self.device_grants.grant_for(&device.id).is_none()
-            })
-            .collect();
-        // Listing asks every predecessor over its socket and prunes routes from
-        // the answer, so a start with nothing to seed must not ask.
-        if pending.is_empty() {
-            return;
-        }
-        let sessions = self.session_backend.list_sessions().await;
-        let mut local_by_workspace: HashMap<String, Vec<String>> = HashMap::new();
-        for session_id in &sessions {
-            // Exposure filter: SSH-backed and paired-backed panes stay out of
-            // every seed; only this host's local panes are grantable here.
-            let ssh_backed = self.terminal_service.remote().details(session_id).is_some();
-            let paired_backed = self.terminal_service.paired().contains(session_id);
-            if classify_pane(ssh_backed, paired_backed)
-                != crate::remote::device_grants::PaneExposure::Local
-            {
-                continue;
-            }
-            if let Ok(details) = self.session_backend.describe_session(session_id).await {
-                if let Some(workspace) = details.workspace_id {
-                    local_by_workspace
-                        .entry(workspace)
-                        .or_default()
-                        .push(session_id.clone());
+            .map(|device| {
+                let grant = self.device_grants.grant_for(&device.id);
+                let request = self.device_grants.request_for(&device.id);
+                let (requested_workspace_id, requested_session_id) = request
+                    .map(|r| (r.workspace_id, r.session_id))
+                    .unwrap_or_default();
+                let granted = grant.is_some();
+                let grant = grant.unwrap_or_default();
+                crate::remote::protocol::RemoteGrantInfo {
+                    device_id: device.id,
+                    device_name: device.name,
+                    granted,
+                    allowed_workspaces: grant.allowed_workspaces,
+                    allowed_sessions: grant.allowed_sessions,
+                    extra_sessions: grant.extra_sessions,
+                    requested_workspace_id,
+                    requested_session_id,
                 }
-            }
+            })
+            .collect()
+    }
+
+    /// Owner approval: replaces the device's grant (naming nothing grants every
+    /// local pane) and reconnects its live sockets under the new scope. Returns
+    /// false for a device that is not paired. Writes to disk.
+    pub fn approve_device_grant(
+        &self,
+        device_id: &str,
+        workspaces: Vec<String>,
+        sessions: Vec<String>,
+    ) -> Result<bool, String> {
+        if self.auth_manager.live_device(device_id).is_none() {
+            return Ok(false);
         }
-        for device in pending {
-            let workspaces: Vec<String> = local_by_workspace.keys().cloned().collect();
-            let session_ids: Vec<String> = local_by_workspace
-                .values()
-                .flat_map(|ids| ids.iter().cloned())
-                .collect();
-            if let Err(error) =
-                self.device_grants
-                    .seed_pre_grant_device(&device.id, workspaces, Some(session_ids))
-            {
-                tracing::warn!("seeding a pre-grant device's grant failed: {error}");
-            }
+        self.device_grants
+            .approve(device_id, workspaces, sessions)?;
+        self.auth_manager.disconnect_device(device_id);
+        Ok(true)
+    }
+
+    /// Owner revocation of a grant; the device stays paired and loses its live
+    /// sockets. Returns false when it held no grant. Writes to disk.
+    pub fn revoke_device_grant(&self, device_id: &str) -> Result<bool, String> {
+        let removed = self.device_grants.revoke(device_id)?;
+        if removed {
+            self.auth_manager.disconnect_device(device_id);
         }
+        Ok(removed)
     }
 
     /// Machine-scoped clients never see the legacy mirror's `event_tx`. A bare focus

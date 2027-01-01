@@ -314,6 +314,7 @@ mod unix_fixture {
                 device_id: host_device.id.clone(),
                 allowed_workspaces: vec!["default".to_string()],
                 allowed_sessions: None,
+                extra_sessions: Vec::new(),
                 seeded: true,
                 epoch: 0,
             })
