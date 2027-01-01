@@ -229,7 +229,30 @@ pub trait UpstreamIo: AsyncRead + AsyncWrite + Send + Unpin + 'static {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> UpstreamIo for T {}
 
 pub type UpstreamFuture =
-    Pin<Box<dyn Future<Output = Result<Box<dyn UpstreamIo>, PreviewError>> + Send>>;
+    Pin<Box<dyn Future<Output = Result<Box<dyn UpstreamIo>, DialError>> + Send>>;
+
+/// Why a connection to the dev server was not made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialError {
+    /// The machine answered; nothing on it listens at the port.
+    NotListening,
+    Failed(PreviewError),
+}
+
+impl DialError {
+    fn code(self) -> &'static str {
+        match self {
+            Self::NotListening => "PREVIEW_NOT_LISTENING",
+            Self::Failed(error) => error.code(),
+        }
+    }
+}
+
+impl From<PreviewError> for DialError {
+    fn from(error: PreviewError) -> Self {
+        Self::Failed(error)
+    }
+}
 
 /// A pipe whose end is an error once `cut` is set. Without it a body that states no length, which
 /// only its end completes, looks whole when the tunnel was cut in the middle of it.
@@ -296,19 +319,49 @@ pub fn preview_forward_url(target: SocketAddr, ticket: &str) -> String {
 }
 
 /// The production dialer: a fresh authenticated Noise IK stream per connection.
+///
+/// A dev server on "localhost" may listen on `127.0.0.1` or on `::1` only, and the machine takes
+/// literals. So a `127.0.0.1` that nothing answers on is followed by `::1`, which is then kept.
 pub struct TunnelDialer {
     pub params: StreamParams,
     pub identity: AttachIdentity,
     pub target: SocketAddr,
     pub tickets: Arc<TicketPool>,
     pub pin_dir: PathBuf,
+    /// Set while the dev server answers on `::1` and not on `127.0.0.1`.
+    pub on_v6: Arc<AtomicBool>,
 }
 
 impl UpstreamDialer for TunnelDialer {
     fn dial(&self) -> UpstreamFuture {
+        let v6 = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), self.target.port());
+        if self.target.is_ipv6() {
+            return self.dial_to(v6);
+        }
+        let v6_first = self.on_v6.load(Ordering::Relaxed);
+        let (one, other) = if v6_first {
+            (self.dial_to(v6), self.dial_to(self.target))
+        } else {
+            (self.dial_to(self.target), self.dial_to(v6))
+        };
+        let on_v6 = Arc::clone(&self.on_v6);
+        Box::pin(async move {
+            match one.await {
+                Err(DialError::NotListening) => {
+                    let io = other.await?;
+                    on_v6.store(!v6_first, Ordering::Relaxed);
+                    Ok(io)
+                }
+                answer => answer,
+            }
+        })
+    }
+}
+
+impl TunnelDialer {
+    fn dial_to(&self, target: SocketAddr) -> UpstreamFuture {
         let params = self.params.clone();
         let identity = self.identity.clone();
-        let target = self.target;
         let tickets = Arc::clone(&self.tickets);
         let pin_dir = self.pin_dir.clone();
         Box::pin(async move {
@@ -335,11 +388,21 @@ impl UpstreamDialer for TunnelDialer {
             )
             .await
             .map_err(|_| PreviewError::Upstream(BridgeError::Timeout))?
-            .map_err(|_| PreviewError::Upstream(BridgeError::Unreachable))?;
+            .map_err(|error| refused_by_machine(&error))?;
             let stream = WebSocketByteStream::new(socket);
             let cut = stream.cut_flag();
             Ok(Box::new(CutReported::new(stream, cut)) as Box<dyn UpstreamIo>)
         })
+    }
+}
+
+/// The machine answers the upgrade with 502 when its own connection to the dev server fails.
+fn refused_by_machine(error: &tokio_tungstenite::tungstenite::Error) -> DialError {
+    match error {
+        tokio_tungstenite::tungstenite::Error::Http(answer) if answer.status() == 502 => {
+            DialError::NotListening
+        }
+        _ => PreviewError::Upstream(BridgeError::Unreachable).into(),
     }
 }
 
@@ -702,6 +765,58 @@ fn plain(status: StatusCode, code: &'static str) -> Response<ProxyBody> {
     response
 }
 
+/// Whether a person waits for a page, so that a failure has to be one too.
+fn wants_page(request: &Request<Incoming>) -> bool {
+    request.method() == Method::GET
+        && request
+            .headers()
+            .get(header::ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|accept| accept.contains("text/html"))
+}
+
+/// What the preview answers when the dev server cannot: a page that says what to do, or the bare
+/// code for anything that is not a page.
+fn failed(code: &'static str, page: bool, port: u16) -> Response<ProxyBody> {
+    let mut response = plain(StatusCode::BAD_GATEWAY, code);
+    if !page {
+        return response;
+    }
+    let (title, advice) = match code {
+        "PREVIEW_NOT_LISTENING" => (
+            format!("Nothing answers on port {port}"),
+            "Start the dev server on your computer, then try again.",
+        ),
+        "PREVIEW_UPSTREAM_FAILED" | "PREVIEW_UPSTREAM_CLOSED" => (
+            format!("The server on port {port} ended the connection"),
+            "It may have stopped or be starting again. Check it on your computer, then try again.",
+        ),
+        "MACHINE_KEY_CHANGED" | "UNAUTHENTICATED" => (
+            "Your computer did not accept this phone".to_owned(),
+            "Stop the preview and start it again.",
+        ),
+        _ => (
+            "Your computer cannot be reached".to_owned(),
+            "Check that it is on and connected, then try again.",
+        ),
+    };
+    *response.body_mut() = full(format!(
+        r#"<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark"><title>{title}</title>
+<style>body{{font:1.0625rem/1.5 system-ui,sans-serif;margin:0;padding:3rem 1.25rem}}
+h1{{font-size:1.375rem;line-height:1.3}}button{{font:inherit;min-height:3rem;padding:0 1.25rem}}
+small{{opacity:.7}}</style></head><body><h1>{title}</h1><p>{advice}</p>
+<p><button onclick="location.reload()">Try again</button></p>
+<p><small>{code}</small></p></body></html>"#
+    ));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    response
+}
+
 const ENTER_PAGE: &str = concat!(
     "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\">",
     "<title>Preview</title></head><body><script>",
@@ -885,7 +1000,7 @@ fn harden_response_headers(headers: &mut HeaderMap, site: &Site) {
 async fn upstream_sender(
     site: &Site,
     tasks: &ConnectionTasks,
-) -> Result<SendRequest<ProxyBody>, PreviewError> {
+) -> Result<SendRequest<ProxyBody>, DialError> {
     let io = site.dialer.dial().await?;
     let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io))
         .await
@@ -906,6 +1021,8 @@ async fn forward(
         .headers()
         .contains_key(header::UPGRADE)
         .then(|| hyper::upgrade::on(&mut request));
+    let page = wants_page(&request);
+    let fail = |code| failed(code, page, site.target.port());
     let (mut parts, body) = request.into_parts();
     rewrite_request_headers(&mut parts.headers, site);
     let limit = usize::try_from(site.config.max_body_bytes).unwrap_or(usize::MAX);
@@ -918,29 +1035,29 @@ async fn forward(
             Err(error) => {
                 if matches!(
                     error,
-                    PreviewError::Upstream(
+                    DialError::Failed(PreviewError::Upstream(
                         BridgeError::MachineKeyChanged | BridgeError::Unauthenticated
-                    )
+                    ))
                 ) {
                     // The machine no longer proves who it is: the whole site goes, not one request.
                     site.shutdown.notify_one();
                 }
-                return plain(StatusCode::BAD_GATEWAY, error.code());
+                return fail(error.code());
             }
         }
     }
     let Some(sender) = slot.as_mut() else {
-        return plain(StatusCode::BAD_GATEWAY, "PREVIEW_UPSTREAM_CLOSED");
+        return fail("PREVIEW_UPSTREAM_CLOSED");
     };
     if sender.ready().await.is_err() {
         *slot = None;
-        return plain(StatusCode::BAD_GATEWAY, "PREVIEW_UPSTREAM_CLOSED");
+        return fail("PREVIEW_UPSTREAM_CLOSED");
     }
     let mut response = match sender.send_request(outgoing).await {
         Ok(response) => response,
         Err(_) => {
             *slot = None;
-            return plain(StatusCode::BAD_GATEWAY, "PREVIEW_UPSTREAM_FAILED");
+            return fail("PREVIEW_UPSTREAM_FAILED");
         }
     };
     if response.status() == StatusCode::SWITCHING_PROTOCOLS {
@@ -1047,6 +1164,7 @@ pub async fn start_preview(
         target,
         tickets: Arc::clone(&tickets),
         pin_dir: dir.to_owned(),
+        on_v6: Arc::default(),
     });
     REGISTRY
         .start(
@@ -1132,7 +1250,7 @@ mod tests {
 
     impl UpstreamDialer for NeverDialer {
         fn dial(&self) -> UpstreamFuture {
-            Box::pin(async { Err(PreviewError::Upstream(BridgeError::Unreachable)) })
+            Box::pin(async { Err(PreviewError::Upstream(BridgeError::Unreachable).into()) })
         }
     }
 
@@ -1336,6 +1454,7 @@ mod tests {
             target,
             tickets: Arc::clone(&tickets),
             pin_dir: pins.path().to_path_buf(),
+            on_v6: Arc::default(),
         });
         let registry = Arc::new(PreviewRegistry::default());
         let started = registry
@@ -1412,6 +1531,7 @@ mod tests {
             target: dev,
             tickets: Arc::clone(&tickets),
             pin_dir: pins.path().to_path_buf(),
+            on_v6: Arc::default(),
         });
         let registry = Arc::new(PreviewRegistry::default());
         let started = registry
@@ -1581,6 +1701,148 @@ mod tests {
             .next()
             .await
             .is_none_or(|frame| frame.is_err() || matches!(frame, Ok(Message::Close(_)))));
+    }
+
+    /// The gateway as the machine has it: it connects first, and answers 502 when that fails.
+    async fn connecting_gateway(mut pipe: DuplexStream, asked: Arc<Mutex<Vec<SocketAddr>>>) {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let Ok(byte) = pipe.read_u8().await else {
+                return;
+            };
+            head.push(byte);
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        let field = |name: &str| {
+            let (_, rest) = head.split_once(name).expect("field");
+            rest.split(['&', ' ']).next().expect("value").to_owned()
+        };
+        let target = SocketAddr::new(
+            field("&host=").parse().expect("literal"),
+            field("&port=").parse().expect("port"),
+        );
+        asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(target);
+        let Ok(mut tcp) = TcpStream::connect(target).await else {
+            let _ = pipe
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            return;
+        };
+        let key = header_value(&head, "sec-websocket-key")
+            .expect("key")
+            .to_owned();
+        let accept = derive_accept_key(key.as_bytes());
+        let reply = format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n");
+        pipe.write_all(reply.as_bytes()).await.expect("accept");
+        let socket =
+            tokio_tungstenite::WebSocketStream::from_raw_socket(pipe, Role::Server, None).await;
+        let mut socket = WebSocketByteStream::new(socket);
+        let _ = tokio::io::copy_bidirectional(&mut socket, &mut tcp).await;
+    }
+
+    /// Starts a preview of a port; returns the local port and a cookie that lets requests in.
+    async fn preview_of(
+        port: u16,
+        asked: Arc<Mutex<Vec<SocketAddr>>>,
+        pins: &Path,
+    ) -> (Arc<PreviewRegistry>, u16, String) {
+        let machine = generate_attach_identity();
+        let machine_addr = test_machine::spawn(machine.clone(), "m1", "1", move |pipe| {
+            connecting_gateway(pipe, Arc::clone(&asked))
+        })
+        .await;
+        let tickets = Arc::new(TicketPool::new(Some("ticket-0".into()), || {}));
+        for index in 1..8 {
+            tickets.supply(format!("ticket-{index}")).expect("ticket");
+        }
+        let target = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
+        let dialer = Arc::new(TunnelDialer {
+            params: StreamParams {
+                machine_id: "m1".into(),
+                session_id: DIRECT_ATTACH_SESSION_ID.into(),
+                enrollment_epoch: "1".into(),
+                pinned_machine_attach_public_key: machine.public_key.clone(),
+                relay_origin: None,
+                direct_ws_url: Some(format!("ws://{machine_addr}")),
+            },
+            identity: generate_attach_identity(),
+            target,
+            tickets: Arc::clone(&tickets),
+            pin_dir: pins.to_path_buf(),
+            on_v6: Arc::default(),
+        });
+        let registry = Arc::new(PreviewRegistry::default());
+        let started = registry
+            .start(
+                "site-1".into(),
+                target,
+                dialer,
+                Some(tickets),
+                PreviewConfig::default(),
+            )
+            .await
+            .expect("start");
+        let token = started.url.split_once("#t=").expect("token").1.to_owned();
+        let host = format!("127.0.0.1:{}", started.port);
+        let length = token.len();
+        let entered = raw(started.port, format!("POST {ENTER_PATH} HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{token}")).await;
+        let cookie = header_value(&entered, "set-cookie").expect("cookie");
+        let cookie = cookie.split(';').next().expect("pair").to_owned();
+        (registry, started.port, cookie)
+    }
+
+    fn ask(port: u16, cookie: &str, accept: &str) -> String {
+        format!("GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: {accept}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n")
+    }
+
+    #[tokio::test]
+    async fn a_server_that_listens_on_the_v6_loopback_only_is_reached_and_remembered() {
+        let listener = TcpListener::bind(("::1", 0)).await.expect("bind v6");
+        let dev = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                read_head(&mut tcp).await;
+                let _ = tcp
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nv6")
+                    .await;
+            }
+        });
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let pins = tempfile::tempdir().expect("pins");
+        let (_registry, port, cookie) =
+            preview_of(dev.port(), Arc::clone(&asked), pins.path()).await;
+        for _ in 0..2 {
+            let answer = raw(port, ask(port, &cookie, "*/*")).await;
+            assert_eq!(status(&answer), 200, "{answer}");
+            assert!(answer.ends_with("v6"), "{answer}");
+        }
+        let v4 = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), dev.port());
+        assert_eq!(
+            *asked.lock().unwrap_or_else(PoisonError::into_inner),
+            [v4, dev, dev]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_port_that_nothing_listens_on_answers_with_a_page_for_a_person() {
+        let free = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let silent = free.local_addr().expect("addr").port();
+        drop(free);
+        let pins = tempfile::tempdir().expect("pins");
+        let (_registry, port, cookie) = preview_of(silent, Arc::default(), pins.path()).await;
+        let page = raw(port, ask(port, &cookie, "text/html,*/*;q=0.8")).await;
+        assert_eq!(status(&page), 502, "{page}");
+        assert_eq!(
+            header_value(&page, "content-type"),
+            Some("text/html; charset=utf-8")
+        );
+        assert!(page.contains("location.reload()"), "{page}");
+        let script = raw(port, ask(port, &cookie, "*/*")).await;
+        assert_eq!(status(&script), 502);
+        assert!(script.ends_with("PREVIEW_NOT_LISTENING"), "{script}");
     }
 
     #[tokio::test]
