@@ -1,4 +1,4 @@
-import { StyleSheet, View } from "react-native";
+import { ScrollView, StyleSheet, View } from "react-native";
 
 import { strings } from "../../strings";
 import { Button, ErrorNote, radius, space, Status, Text, useTheme } from "../../ui";
@@ -12,7 +12,7 @@ export function HandoffCards({ handoffs: { pending, busy, failed, answer }, open
   const { colors } = useTheme();
   if (pending.length === 0) return null;
   return (
-    <View style={styles.cards}>
+    <ScrollView style={styles.list} contentContainerStyle={styles.cards}>
       {pending.map(({ browserId, title, url, reason }) => (
         <View key={browserId} testID={`handoff-${browserId}`} style={[styles.card, { backgroundColor: colors.surface, borderColor: colors.border }]}>
           <Status kind="waiting" label={say.needed} />
@@ -28,11 +28,13 @@ export function HandoffCards({ handoffs: { pending, busy, failed, answer }, open
         </View>
       ))}
       {failed ? <ErrorNote message={say.failed} /> : null}
-    </View>
+    </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
+  // Several requests scroll, so that the page stays in sight.
+  list: { flexGrow: 0, maxHeight: "50%" },
   cards: { paddingHorizontal: space.l, paddingVertical: space.s, gap: space.s },
   card: { borderWidth: StyleSheet.hairlineWidth, borderRadius: radius.card, padding: space.m, gap: space.s },
   actions: { flexDirection: "row", flexWrap: "wrap", gap: space.s },

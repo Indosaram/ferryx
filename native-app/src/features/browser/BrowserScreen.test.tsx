@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
 import { State } from "react-native-gesture-handler";
 import { fireGestureHandler, getByGestureTestId } from "react-native-gesture-handler/jest-utils";
+import { useKeyboardState } from "react-native-keyboard-controller";
 
 import { App, fakeHost, MAC, pressHeader } from "../testing/fakes";
 import type { Tab } from "./reference";
@@ -206,6 +207,21 @@ test("a request for help is turned down with Cancel", async () => {
   await fireEvent.press(await screen.findByTestId("handoff-cancel"));
   await waitFor(() => expect(screen.queryByText("Sign in, please")).toBeNull());
   expect(host.asked.at(-1)?.body).toMatchObject({ outcome: "cancel" });
+});
+
+test("the keyboard leaves no room for a request for help, which shows once it is gone", async () => {
+  const keyboard = jest.mocked(useKeyboardState);
+  const hidden = keyboard.getMockImplementation();
+  const event = { height: 300, duration: 0, timestamp: 0, target: 0, type: "default", appearance: "light", isVisible: true } as const;
+  keyboard.mockImplementation((select) => select(event));
+  const pending = { requestId: "r", browserId: "headless-1", status: "pending", reason: "Sign in, please" };
+  const host = await open(new FakeBrowser(), [TAB], { "GET /api/v1/browser/headless-1/handoff-status": () => ({ json: pending }) });
+  await screen.findByTestId("page-address");
+  await waitFor(() => expect(host.of("/api/v1/browser/headless-1/handoff-status")).not.toHaveLength(0));
+  expect(screen.queryByText("Sign in, please")).toBeNull();
+  keyboard.mockImplementation(hidden);
+  await act(async () => host.socket("/api/v1/events")!.say({ type: "browserHandoffChanged", payload: { ...pending, requestId: "r2" } }));
+  expect(screen.getByText("Sign in, please")).toBeOnTheScreen();
 });
 
 test("a computer that can open no tab says so instead of offering a form", async () => {

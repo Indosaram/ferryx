@@ -11,6 +11,8 @@ const CHUNK = 100;
 const NARROWEST = 48;
 /** Column widths are for text of this size and grow with the reader's own. */
 const TEXT_PX = 17;
+/** The part of a width that stays: cell padding and the grip. */
+const MARGIN = 40;
 const textScale = () => (Number.parseFloat(document.documentElement.style.getPropertyValue("--font-size")) || TEXT_PX) / TEXT_PX;
 
 type Row = { cells: readonly string[]; number: number };
@@ -37,7 +39,7 @@ export function openCsv(content: Extract<PageDocument, { kind: "csv" }>, root: H
   const columns = Math.max(head.length, ...all.slice(0, SHOWN).map((row) => row.cells.length));
   const widths = Array.from({ length: columns }, (_, column) => {
     const longest = [head, ...all.slice(0, 200).map((row) => row.cells)].reduce((most, cells) => Math.max(most, cells[column]?.split(/\r?\n/, 1)[0]?.length ?? 0), 0);
-    return Math.min(320, Math.max(72, longest * 9 + 40));
+    return Math.min(320, Math.max(72, longest * 9 + MARGIN));
   });
   const grid = h("div", { class: "grid", role: "table" });
   const raw = codeBlock(content.text, null, true).code;
@@ -46,7 +48,7 @@ export function openCsv(content: Extract<PageDocument, { kind: "csv" }>, root: H
   let sort: Sort = null;
   let everything = false;
 
-  const layout = () => grid.style.setProperty("--columns", `${Math.max(3, String(all.length).length + 2)}ch ${widths.map((width) => `calc(var(--font-size,${TEXT_PX}px) * ${width / TEXT_PX})`).join(" ")}`);
+  const layout = () => grid.style.setProperty("--columns", `${Math.max(3, String(all.length).length + 2)}ch ${widths.map((width) => `calc(var(--font-size,${TEXT_PX}px) * ${(width - MARGIN) / TEXT_PX} + ${MARGIN}px)`).join(" ")}`);
 
   function title(column: number): HTMLElement {
     const name = head[column] ?? "";
