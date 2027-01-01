@@ -142,6 +142,23 @@ describe("deleting the account", () => {
   });
 });
 
+test("after the deletion a failure on this phone is called that, and only that part is tried again", async () => {
+  const phone = await openPhone({ stored: SIGNED_IN });
+  await phone.header(say.open);
+  await press("open-delete");
+  await fireEvent.changeText(screen.getByTestId("confirm-email"), "me@example.com");
+  jest.spyOn(phone.data, "signOut").mockRejectedValueOnce(new Error("no space"));
+  await press("confirm-delete");
+  await phone.settled();
+  expect(screen.getByText(say.remove.errors.notRemovedHere)).toBeTruthy();
+  expect(screen.queryByText(say.remove.errors.unreachable)).toBeNull();
+  await press("confirm-delete");
+  await phone.settled();
+  expect(phone.service.deleteAccount).toHaveBeenCalledTimes(1);
+  expect(phone.data.session()).toBeNull();
+  expect(screen.getByTestId("sign-in")).toBeTruthy();
+});
+
 describe("the plan limit", () => {
   const platform = Platform.OS;
   afterEach(() => void (Platform.OS = platform));

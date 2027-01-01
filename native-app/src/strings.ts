@@ -147,6 +147,7 @@ export const strings = {
         expired: "Your sign-in expired. Sign in again, then retry.",
         unreachable: "Couldn't reach Ferryx. Your account was not changed as far as this phone knows. Try again.",
         failed: "Couldn't delete the account. Try again in a moment.",
+        notRemovedHere: "Your account was deleted, but this phone could not remove its data. Free up some space, then press the button again.",
       },
     },
     plan: {
