@@ -17,6 +17,7 @@ const ready = (notices: string[] = []): Started => ({
 const blocked = (notice: MigrationNotice, choices: MigrationChoice[] = []): Started => ({ state: "blocked", notice, choices });
 const { notices, retry, choice: wordsOf, loading } = strings.migration;
 const fresh: MigrationChoice = { kind: "fresh" };
+const older: MigrationChoice = { kind: "older", missing: [], pictures: [] };
 const without: MigrationChoice = { kind: "without", missing: [], pictures: ["dusk.png"] };
 
 async function open() {
@@ -52,6 +53,23 @@ test("the first screen waits for the phone's data and shows after a second that 
   expect(screen.queryByTestId("start")).toBeNull();
 });
 
+test("a start without an answer ends in a notice, and trying again waits for that same start", async () => {
+  let finish!: (started: Started) => void;
+  mockStart.mockReturnValue(new Promise((resolve) => (finish = resolve)));
+  await open();
+  await act(async () => jest.advanceTimersByTimeAsync(29_999));
+  expect(screen.getByLabelText(loading)).toBeOnTheScreen();
+  await act(async () => jest.advanceTimersByTimeAsync(1));
+  expect(screen.getByRole("alert")).toHaveTextContent(notices.noAnswer);
+  await fireEvent.press(screen.getByText(retry));
+  expect(screen.getByLabelText(loading)).toBeOnTheScreen();
+  await act(async () => jest.advanceTimersByTimeAsync(30_000));
+  expect(screen.getByRole("alert")).toHaveTextContent(notices.noAnswer);
+  expect(mockStart).toHaveBeenCalledTimes(1);
+  await act(async () => finish(ready()));
+  expect(screen.getByTestId("facts")).toBeOnTheScreen();
+});
+
 test("what could not be carried over is said on the first screen", async () => {
   mockStart.mockResolvedValue(ready([notices.signInAgain]));
   await open();
@@ -68,17 +86,17 @@ test.each<MigrationNotice>(["oldDataUnread", "newerVersion", "locked", "storageF
   expect(screen.getByTestId("facts")).toBeOnTheScreen();
 });
 
-test("a choice says what is lost and goes into the next try; a fresh sign-in is asked for twice", async () => {
-  mockStart.mockResolvedValue(blocked("oldDataUnread", [without, fresh]));
+test.each([fresh, older])("a choice says what is lost and goes into the next try; $kind is asked for twice", async (final) => {
+  mockStart.mockResolvedValue(blocked("oldDataUnread", [without, final]));
   const asked = jest.spyOn(Alert, "alert").mockImplementation(() => undefined);
   await open();
   expect(screen.getByText(wordsOf(without).loses)).toBeOnTheScreen();
   await fireEvent.press(screen.getByText(wordsOf(without).label));
   expect(mockStart).toHaveBeenLastCalledWith(without);
-  await fireEvent.press(screen.getByText(wordsOf(fresh).label));
+  await fireEvent.press(screen.getByText(wordsOf(final).label));
   expect(mockStart).toHaveBeenCalledTimes(2);
   await act(async () => asked.mock.calls[0]![2]!.find(({ style }) => style === "destructive")!.onPress!());
-  expect(mockStart).toHaveBeenLastCalledWith(fresh);
+  expect(mockStart).toHaveBeenLastCalledWith(final);
 });
 
 test.each<MigrationNotice>(["background", "locked"])("after %s it goes on by itself when the app is in front", async (notice) => {
@@ -88,10 +106,16 @@ test.each<MigrationNotice>(["background", "locked"])("after %s it goes on by its
     return { remove: () => listeners.delete(listener as (state: AppStateStatus) => void) };
   });
   AppState.currentState = "background";
-  mockStart.mockResolvedValueOnce(blocked(notice)).mockResolvedValueOnce(ready());
+  let finish!: (started: Started) => void;
+  mockStart.mockResolvedValueOnce(blocked(notice)).mockReturnValueOnce(new Promise((resolve) => (finish = resolve)));
   await open();
+  await act(async () => jest.advanceTimersByTimeAsync(5_000));
   expect(mockStart).toHaveBeenCalledTimes(1);
   AppState.currentState = "active";
   await act(async () => [...listeners].forEach((listener) => listener("active")));
+  // This start shows that it loads too.
+  await act(async () => jest.advanceTimersByTimeAsync(1_000));
+  expect(screen.getByLabelText(loading)).toBeOnTheScreen();
+  await act(async () => finish(ready()));
   expect(screen.getByTestId("facts")).toBeOnTheScreen();
 });

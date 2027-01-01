@@ -41,13 +41,15 @@ async function open(stored: Record<string, string>, coreKey: () => Promise<strin
     }
   });
   const storage = new UpgradeStorage({ upgradeStoreRecord: record }, [...kept].map(([key, value]) => ({ key, value })));
+  const clearCar = jest.fn(async () => undefined as void);
   const data = await PhoneData.open(storage, {
+    clearCar,
     deviceName: "My phone", randomUUID: () => "new-id", sha256Hex: async (text) => sha256(text), attachPublicKey: coreKey,
   });
   // The writes without an answer are done once a later one is.
   const settle = () => storage.set({});
   const hosts = () => JSON.parse(kept.get("ferryx_remote_hosts")!) as { hosts: Record<string, Record<string, unknown>>; activeHostId: string | null };
-  return { data, kept, record, settle, hosts };
+  return { data, kept, record, settle, hosts, clearCar };
 }
 const inventory = (...rows: { hostId: string }[]) => ({
   ferryx_remote_hosts: JSON.stringify({ hosts: Object.fromEntries(rows.map((row) => [row.hostId, row])), activeHostId: rows[0]?.hostId ?? null, discovering: false }),
@@ -86,6 +88,31 @@ describe("the account", () => {
     const { data, kept } = await open({ ...SIGNED_IN, ...TEXTS, ...INSTALLATION });
     await data.signOut();
     expect([...kept.keys()]).toEqual(Object.keys(INSTALLATION));
+  });
+
+  it("signs the car out with the session, and with the account before", async () => {
+    const { data, clearCar, settle } = await open({ ...SIGNED_IN, ...INSTALLATION });
+    data.sessionEnded({ token: "account-0" });
+    expect(clearCar).not.toHaveBeenCalled();
+    data.sessionEnded({ token: "account-1" });
+    await settle();
+    expect(clearCar).toHaveBeenCalledTimes(1);
+    await data.signIn({ origin: RELAY, token: "account-2", accountId: "me" });
+    await data.signIn({ origin: RELAY, token: "other-1", accountId: "other" });
+    expect(clearCar).toHaveBeenCalledTimes(3);
+    await data.signOut();
+    expect(clearCar).toHaveBeenCalledTimes(4);
+  });
+
+  it("signs out although the car's credentials could not be cleared", async () => {
+    const warnings = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { data, clearCar } = await open({ ...SIGNED_IN, ...INSTALLATION });
+    clearCar.mockRejectedValue(new Error("s3cr3t"));
+    await data.signOut();
+    expect(data.session()).toBeNull();
+    expect(JSON.stringify(warnings.mock.calls)).toContain("The car");
+    expect(JSON.stringify(warnings.mock.calls)).not.toContain("s3cr3t");
+    warnings.mockRestore();
   });
 
   it("gives unsent texts to the same account or to the first one, never to another", async () => {

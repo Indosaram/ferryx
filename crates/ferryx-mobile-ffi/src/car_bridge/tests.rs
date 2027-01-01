@@ -54,7 +54,7 @@ struct MockHostState {
     answered: Mutex<Vec<(String, serde_json::Value)>>,
     seen_request_ids: Mutex<Vec<String>>,
     pair_exchange_calls: AtomicUsize,
-    paired_installations: Mutex<Vec<String>>,
+    paired_devices: Mutex<Vec<(String, String)>>,
     unknown_once: Mutex<bool>,
     fail_thread_not_found_once: Mutex<bool>,
     standby_holder_id: Mutex<Option<String>>,
@@ -75,7 +75,7 @@ impl MockHostState {
             answered: Mutex::new(Vec::new()),
             seen_request_ids: Mutex::new(Vec::new()),
             pair_exchange_calls: AtomicUsize::new(0),
-            paired_installations: Mutex::default(),
+            paired_devices: Mutex::default(),
             unknown_once: Mutex::new(false),
             fail_thread_not_found_once: Mutex::new(false),
             standby_holder_id: Mutex::new(None),
@@ -125,12 +125,12 @@ async fn handle_mock_host(
             );
         }
         state.pair_exchange_calls.fetch_add(1, Ordering::SeqCst);
-        let installation = parsed["installationId"].as_str().unwrap_or_default();
+        let text = |name: &str| parsed[name].as_str().unwrap_or_default().to_owned();
         state
-            .paired_installations
+            .paired_devices
             .lock()
             .unwrap()
-            .push(installation.to_owned());
+            .push((text("installationId"), text("deviceName")));
         let tok = state
             .next_pair_token
             .lock()
@@ -577,7 +577,6 @@ async fn spawn_recording_account_and_relay(
 
                         if method == Method::POST && path.ends_with("/grants") {
                             assert_eq!(parsed["grantScope"], "machine");
-                            assert_eq!(parsed["deviceLabel"], "Ferryx Car");
                             assert!(!parsed["attachPublicKey"].as_str().unwrap_or("").is_empty());
                             grant_calls.fetch_add(1, Ordering::SeqCst);
                             grants.lock().unwrap().push(parsed);
@@ -1180,25 +1179,29 @@ async fn the_car_asks_again_with_an_adopted_key_and_as_a_device_of_its_own() {
         Arc::clone(&grants),
     )
     .await;
+    // As the page sends them.
+    let origin = format!("http://{relay_addr}");
+    let credentials: CarCredentials = serde_json::from_value(serde_json::json!({
+        "mode": "account",
+        "accountOrigin": origin,
+        "relayOrigin": origin,
+        "accountSessionToken": "acct-tok",
+        "installationId": "inst-1",
+        "deviceName": " Android - Chrome ",
+        "holderMachineId": "m-1",
+        "machines": [{
+            "machineId": "m-1",
+            "machineRecordId": "rec-1",
+            "displayName": "Studio Mac",
+            "enrollmentEpoch": "1",
+            "attachPublicKey": machine.public_key,
+            "relayOrigin": origin,
+            "online": true
+        }]
+    }))
+    .unwrap();
     store
-        .save_credentials(&CarCredentials::Account {
-            account_origin: format!("http://{relay_addr}"),
-            relay_origin: format!("http://{relay_addr}"),
-            account_session_token: "acct-tok".into(),
-            installation_id: "inst-1".into(),
-            holder_machine_id: Some("m-1".into()),
-            bot_id: None,
-            machines: vec![CarAccountMachine {
-                machine_id: "m-1".into(),
-                machine_record_id: "rec-1".into(),
-                display_name: "Studio Mac".into(),
-                enrollment_epoch: "1".into(),
-                attach_public_key: machine.public_key.clone(),
-                relay_origin: Some(format!("http://{relay_addr}")),
-                home_relay_origin: None,
-                online: true,
-            }],
-        })
+        .save_credentials(&credentials)
         .expect("save creds");
 
     let client = CarClient::new(store.clone());
@@ -1209,11 +1212,13 @@ async fn the_car_asks_again_with_an_adopted_key_and_as_a_device_of_its_own() {
     assert_eq!(grants.len(), 2, "one grant for each key");
     assert_ne!(grants[0]["attachPublicKey"], adopted.public_key);
     assert_eq!(grants[1]["attachPublicKey"], adopted.public_key);
-    assert!(grants
-        .iter()
-        .all(|grant| grant["installationId"] == "inst-1.car"));
-    let paired = host_state.paired_installations.lock().unwrap();
-    assert_eq!(*paired, ["inst-1.car", "inst-1.car"]);
+    // The computer lists it beside the phone, by the phone's name.
+    let listed = ("inst-1.car".to_owned(), "Android - Chrome (car)".to_owned());
+    assert!(grants.iter().all(
+        |grant| grant["installationId"] == listed.0 && grant["deviceLabel"] == listed.1
+    ));
+    let paired = host_state.paired_devices.lock().unwrap();
+    assert_eq!(*paired, [listed.clone(), listed]);
 }
 
 #[tokio::test]

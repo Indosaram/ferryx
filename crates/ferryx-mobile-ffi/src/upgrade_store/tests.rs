@@ -116,6 +116,21 @@ impl Phone {
         attach_bridge::load_or_generate_identity(&self.attach_dir()).unwrap()
     }
 
+    fn damage_core_key(&self, bytes: &[u8]) {
+        std::fs::write(self.attach_dir().join("attach-identity.json"), bytes).unwrap();
+    }
+
+    /// No file can be read or written below a file. The result undoes it.
+    fn lock_core_key(&self) -> impl FnOnce() {
+        let (directory, aside) = (self.attach_dir(), self.dir.path().join("attach-aside"));
+        std::fs::rename(&directory, &aside).unwrap();
+        std::fs::write(&directory, b"").unwrap();
+        move || {
+            std::fs::remove_file(&directory).unwrap();
+            std::fs::rename(&aside, &directory).unwrap();
+        }
+    }
+
     fn car_tokens(&self) -> usize {
         self.car().load_device_tokens().unwrap().tokens.len()
     }
@@ -172,6 +187,10 @@ struct WebApp {
 }
 
 impl WebApp {
+    fn attach_key(&self) -> AttachIdentity {
+        parse_attach_key(&self.storage[ATTACH_KEY]).unwrap()
+    }
+
     fn exported(&self) -> BTreeMap<String, String> {
         let blobs = self
             .blobs
@@ -895,6 +914,77 @@ fn the_former_key_stays_until_the_tokens_of_the_car_are_gone() {
     phone.start_native(&web).unwrap();
     assert!(phone.core_key() != former);
     assert_eq!(phone.car_tokens(), 0);
+}
+
+#[test]
+fn a_damaged_core_key_gives_way_to_the_page_key_and_a_locked_one_does_not() {
+    for damaged in [&b""[..], b"{\"publicKey\":\"AA"] {
+        let phone = Phone::new();
+        let mut web = used_app();
+        web.start(&phone.store()).unwrap();
+        phone.use_car();
+        phone.damage_core_key(damaged);
+        phone.start_native(&web).unwrap();
+        assert!(phone.core_key() == web.attach_key());
+        assert_eq!(phone.car_tokens(), 0);
+    }
+
+    let phone = Phone::new();
+    let mut web = used_app();
+    web.start(&phone.store()).unwrap();
+    let former = phone.use_car();
+    let unlock = phone.lock_core_key();
+    assert_eq!(phone.start_native(&web), Err(StoreError::KeyUnavailable));
+    assert_eq!((owner(&phone), phone.car_tokens()), ("web", 1));
+    unlock();
+    assert!(phone.core_key() == former);
+    phone.start_native(&web).unwrap();
+    assert!(phone.core_key() == web.attach_key());
+}
+
+#[test]
+fn a_core_key_damaged_after_the_take_over_is_restored_at_the_next_start() {
+    let (phone, web) = native_phone();
+    assert!(phone.core_key() == web.attach_key());
+    phone.use_car();
+
+    // A locked one is left alone, and holds nothing up.
+    let unlock = phone.lock_core_key();
+    assert!(phone.store().open_native().unwrap().ready);
+    unlock();
+    assert!(phone.core_key() == web.attach_key());
+    assert_eq!(phone.car_tokens(), 1);
+
+    phone.damage_core_key(b"damaged");
+    assert!(phone.store().open_native().unwrap().ready);
+    assert!(phone.core_key() == web.attach_key());
+    assert_eq!(phone.car_tokens(), 0);
+}
+
+#[test]
+fn without_a_stored_key_a_damaged_core_key_is_replaced_by_a_new_one() {
+    let phone = Phone::new();
+    let store = phone.store();
+    store.take_over(None, TakeOverChoice::Fresh).unwrap();
+    let former = phone.use_car();
+    store.open_native().unwrap();
+    assert!(phone.core_key() == former);
+
+    phone.damage_core_key(b"damaged");
+    store.open_native().unwrap();
+    let new = phone.core_key();
+    assert!(new != former);
+    assert_eq!(phone.car_tokens(), 0);
+    store.open_native().unwrap();
+    assert!(phone.core_key() == new);
+
+    // The phone lost all its keys: the store starts empty, and the app can still connect.
+    phone.use_car();
+    phone.damage_core_key(b"damaged");
+    phone.keystore.lock().unwrap().secrets.clear();
+    let opened = phone.store().open_native().unwrap();
+    assert!(opened.ready && opened.unreadable);
+    assert!(phone.core_key() != new);
 }
 
 #[test]
