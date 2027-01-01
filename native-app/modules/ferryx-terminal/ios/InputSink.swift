@@ -17,6 +17,30 @@ func converts(language: String?, deviceLanguages: [String]) -> Bool {
   return languages.contains { tag in converting.contains { tag.hasPrefix($0) } }
 }
 
+/// Whether `committed` plausibly is `composing` corrected: the same but for case, or few edits away for
+/// its length. Korean is compared letter by letter. Correction.kt has the same rule, and
+/// fixtures/corrections.json the cases of both.
+func corrects(_ composing: String, _ committed: String) -> Bool {
+  if composing.isEmpty || committed.unicodeScalars.contains(where: { $0 == "\r" || $0 == "\n" }) { return false }
+  let a = Array(composing.lowercased().decomposedStringWithCanonicalMapping.unicodeScalars)
+  let b = Array(committed.lowercased().decomposedStringWithCanonicalMapping.unicodeScalars)
+  if a == b { return true }
+  let allowed = a.count < 2 ? 0 : max(1, a.count / 3)
+  return editDistance(a, b) <= allowed
+}
+
+/// Insertions, deletions, replacements and swaps of neighbours that turn `a` into `b`.
+private func editDistance(_ a: [Unicode.Scalar], _ b: [Unicode.Scalar]) -> Int {
+  var d = (0...a.count).map { i in (0...b.count).map { j in i == 0 ? j : j == 0 ? i : 0 } }
+  for i in stride(from: 1, through: a.count, by: 1) {
+    for j in stride(from: 1, through: b.count, by: 1) {
+      d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1))
+      if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] { d[i][j] = min(d[i][j], d[i - 2][j - 2] + 1) }
+    }
+  }
+  return d[a.count][b.count]
+}
+
 /// The control character Ctrl makes of `character`, or nil where there is none.
 func controlCharacter(_ character: String) -> String? {
   let others: [String: UInt8] = [
