@@ -357,6 +357,41 @@ describe("createLayoutSyncLoop", () => {
     }
   });
 
+  it("keeps an edit that was never sent when the owner lost the document and another window begins it first", async () => {
+    vi.useFakeTimers();
+    try {
+      const tab = (label: string): SharedTab => ({ id: "a", kind: "browser", label, pinned: false, paneTree: null, content: { paneKind: "browser", url: "https://a.test/" } });
+      let layout = [tab("old")];
+      let stored: SharedLayout = { ...emptyDoc(3), startId: "first", tabs: layout };
+      const begunMeanwhile: SharedLayout = { ...emptyDoc(1), startId: "second", tabs: [tab("old")] };
+      const loop = createLayoutSyncLoop({
+        isPaired: false,
+        transport: {
+          get: (after) => (after === null ? Promise.resolve(stored) : new Promise(() => {})),
+          put: async (base, tabs) => {
+            if (base === 0) stored = begunMeanwhile;
+            if (base !== stored.revision) return { layout: stored, conflict: true };
+            stored = { ...stored, revision: base + 1, tabs };
+            return { layout: stored, conflict: false };
+          },
+        },
+        readLocal: () => layout,
+        applyRemote: (doc) => { layout = doc.tabs; },
+      });
+      void loop.start();
+      await vi.advanceTimersByTimeAsync(0);
+      stored = emptyDoc(0);
+      layout = [tab("mine")];
+      loop.localChanged();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(stored).toMatchObject({ startId: "second", tabs: [{ label: "mine" }] });
+      expect(layout).toMatchObject([{ label: "mine" }]);
+      loop.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("sends an edit again once the document's owner is reachable", async () => {
     vi.useFakeTimers();
     try {
