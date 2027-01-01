@@ -331,7 +331,7 @@ describe("the document of the worktree on screen", () => {
     expect(shown.recoveryState ?? null).toBeNull();
   });
 
-  it("says who controls a pane whose owner had not answered yet when it was adopted", async () => {
+  it.each(["is still read", "was replaced meanwhile"])("says who controls a pane whose owner had not answered yet when it was adopted, and whose document %s", async (document) => {
     const failure = { kind: "disconnected", message: "CONTROL_CONFLICT", holder: "Phone", takeover: true };
     native.pairedTerminalReattach.mockResolvedValue("daemon-session:proxy");
     const paired = (state: string, refusal: typeof failure | null) =>
@@ -354,6 +354,8 @@ describe("the document of the worktree on screen", () => {
     stored = { workspaceId: "ws", worktreeKey: "main", revision: 2, tabs: [terminal("m"), web("w"), terminal("new")] };
 
     await window.pass();
+    // A worktree that was just listed is read under another name from then on.
+    window.isCurrent = document === "is still read";
     // The app may not listen yet, or know the pane yet, when the daemon announces the refusal.
     await vi.advanceTimersByTimeAsync(30_000);
 

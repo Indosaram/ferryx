@@ -16,6 +16,7 @@ import { pairedPaneRetry, type PairedOwnerAdapter } from "./pairedPaneRebind";
 const native = vi.hoisted(() => ({
   pairedTerminalReattach: vi.fn(async (_descriptor: unknown) => "daemon-session:replacement"),
   describeTerminal: vi.fn(async (_sessionId: string) => ({ incarnation: "inc-2" })),
+  getTerminalRemoteStatus: vi.fn(),
 }));
 vi.mock("./tauri", async (importOriginal) => ({ ...await importOriginal<typeof import("./tauri")>(), ...native }));
 vi.mock("./effectiveProjects", async (importOriginal) => ({
@@ -719,6 +720,7 @@ describe("paired panes whose owner restores them", () => {
       await vi.advanceTimersByTimeAsync(0);
       return {
         stop, refreshPaired, pane: (id = "pane-1") => state.sessions[id]!,
+        add: (session: TerminalSession) => { state = { ...state, sessions: { ...state.sessions, [session.id]: session } }; },
         status: (status: Partial<TerminalRemoteStatus>, backendSessionId = "paired-proxy-1") => emit({
           sessionId: backendSessionId, descriptor: matchingDescriptor({ backendSessionId }), generation: 0, replayGap: null, ...status,
         } as TerminalRemoteStatus),
@@ -739,6 +741,24 @@ describe("paired panes whose owner restores them", () => {
       expect(b.pane()).toMatchObject({ recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" }, ownerSessionId: "remote-1" });
       return { a, b };
     }
+
+    it.each([
+      ["before this window listened", 0],
+      ["while its project was not listed yet", PAIRED_REMOTE_WATCHER_RETRY_INTERVAL_MS],
+    ])("says who controls a pane whose refusal was announced %s", async (_when, wait) => {
+      const { owner } = sharedOwner();
+      native.getTerminalRemoteStatus.mockResolvedValue({ type: "remoteSessionDetailsOk", paired: { generation: 0, ...heldBy("Phone") } });
+      const adopted = pairedSession({ backendSessionId: "daemon-session:proxy-1", lifecycle: "working", remoteGeneration: undefined });
+      const window = await desktop(owner, wait === 0 ? [adopted] : []);
+      if (wait > 0) window.add(adopted);
+
+      await vi.advanceTimersByTimeAsync(wait);
+
+      expect(window.pane()).toMatchObject({ recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" }, remoteFailure: { holder: "Phone" } });
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(1);
+      native.getTerminalRemoteStatus.mockReset();
+      window.stop();
+    });
 
     it.each(["announced", "checked"] as const)("shows on both that its program ended, once the end is %s", async (how) => {
       const { shared, owner } = sharedOwner(async () => {
