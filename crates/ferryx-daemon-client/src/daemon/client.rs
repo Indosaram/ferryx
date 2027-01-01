@@ -774,6 +774,8 @@ pub fn request_is_retry_safe(req: &DaemonRequest) -> bool {
                     | ferryx_agent_control_proto::AgentControlOp::Wait { .. }
                     | ferryx_agent_control_proto::AgentControlOp::WaitMulti { .. }
                     | ferryx_agent_control_proto::AgentControlOp::TurnResult { .. }
+                    // Closing an id twice says the same.
+                    | ferryx_agent_control_proto::AgentControlOp::CloseRequest { .. }
                     | ferryx_agent_control_proto::AgentControlOp::HostResources(_),
                 ..
             }

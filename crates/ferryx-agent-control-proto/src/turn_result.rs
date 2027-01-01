@@ -12,6 +12,22 @@ use serde::{Deserialize, Serialize};
 /// correlated transcript-backed turn results.
 pub const AGENT_CONTROL_TURN_RESULT_CAPABILITY: &str = "agentControlTurnResultV1";
 
+/// Capability of `AgentControlOp::CloseRequest`. A peer without it is never asked, and its
+/// messages stay unknown.
+pub const AGENT_CONTROL_CLOSE_REQUEST_CAPABILITY: &str = "agentControlCloseRequestV1";
+
+/// The answer to `CloseRequest`. Only `closed` means the message was not received.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloseRequestAnswer {
+    /// The daemon never accepted the id and refuses it from now on.
+    #[serde(default)]
+    pub closed: bool,
+    /// What is known of a message that may have been received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<TurnResult>,
+}
+
 /// Error code emitted when the agent process exits during an active turn.
 pub const TURN_RESULT_AGENT_EXITED_CODE: &str = "AGENT_EXITED";
 

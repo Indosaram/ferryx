@@ -19,7 +19,8 @@ pub use result::{
     MAX_CHILD_RESULT_ARTIFACT_CHARS, MAX_CHILD_RESULT_ID_CHARS, MAX_CHILD_RESULT_SUMMARY_CHARS,
 };
 pub use turn_result::{
-    TurnResult, TurnResultEvent, TurnResultNotice, AGENT_CONTROL_TURN_RESULT_CAPABILITY,
+    CloseRequestAnswer, TurnResult, TurnResultEvent, TurnResultNotice,
+    AGENT_CONTROL_CLOSE_REQUEST_CAPABILITY, AGENT_CONTROL_TURN_RESULT_CAPABILITY,
     MAX_TURN_RESULT_MESSAGE_CHARS, MAX_TURN_RESULT_TEXT_CHARS, TURN_RESULT_AGENT_EXITED_CODE,
     TURN_RESULT_PROVIDER_ERROR_CODE, TURN_RESULT_QUOTA_EXCEEDED_CODE,
 };
@@ -531,6 +532,12 @@ pub enum AgentControlOp {
     TurnResult {
         request_id: String,
     },
+    /// Closes `request_id` against late delivery and says whether it had been received.
+    /// `age_ms` is how long ago the caller sent it, so two clocks are never compared.
+    CloseRequest {
+        request_id: String,
+        age_ms: u64,
+    },
     /// Replay observer readings after `after`. A cursor that fell out of the log is a gap.
     Events {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -631,6 +638,7 @@ impl AgentControlOp {
             | Self::Wait { .. }
             | Self::WaitMulti { .. }
             | Self::TurnResult { .. }
+            | Self::CloseRequest { .. }
             | Self::Events { .. }
             | Self::Acknowledge { .. } => false,
             Self::HostResources(_) => false,
@@ -648,7 +656,7 @@ impl AgentControlOp {
     /// Whether an accepted op changed a pane or stored state; the rest only read.
     pub fn mutates(&self) -> bool {
         self.is_input_mutation()
-            || matches!(self, Self::Acknowledge { .. })
+            || matches!(self, Self::Acknowledge { .. } | Self::CloseRequest { .. })
             || self
                 .team_machine_op()
                 .is_some_and(TeamMachineOp::is_state_mutation)
@@ -675,6 +683,7 @@ impl AgentControlOp {
             | Self::Wait { .. }
             | Self::WaitMulti { .. }
             | Self::TurnResult { .. }
+            | Self::CloseRequest { .. }
             | Self::Events { .. }
             | Self::Acknowledge { .. }
             | Self::HostResources(_) => None,
@@ -701,6 +710,7 @@ impl AgentControlOp {
             | Self::Wait { .. }
             | Self::WaitMulti { .. }
             | Self::TurnResult { .. }
+            | Self::CloseRequest { .. }
             | Self::Events { .. }
             | Self::Acknowledge { .. }
             | Self::Spawn { .. } => None,
@@ -727,6 +737,7 @@ impl AgentControlOp {
             | Self::Wait { .. }
             | Self::WaitMulti { .. }
             | Self::TurnResult { .. }
+            | Self::CloseRequest { .. }
             | Self::Events { .. }
             | Self::Acknowledge { .. }
             | Self::Spawn { .. } => None,
@@ -1014,6 +1025,9 @@ pub fn required_capability(op: &AgentControlOp, host_id: Option<&str>) -> &'stat
     }
     if matches!(op, AgentControlOp::TurnResult { .. }) {
         return AGENT_CONTROL_TURN_RESULT_CAPABILITY;
+    }
+    if matches!(op, AgentControlOp::CloseRequest { .. }) {
+        return AGENT_CONTROL_CLOSE_REQUEST_CAPABILITY;
     }
     if matches!(
         op,

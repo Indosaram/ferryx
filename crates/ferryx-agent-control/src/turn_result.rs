@@ -6,7 +6,7 @@
 //! message: the request's user turn must be the only one stamped at or after the moment it was
 //! typed, and only the agent's own record of the turn's end makes it finished.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -962,6 +962,8 @@ pub fn work_entries(kind: ReferenceNativeHistoryKind, bytes: &[u8]) -> Option<Ve
 pub enum TurnStoreError {
     #[error("the request id already names another message")]
     RequestConflict,
+    #[error("the request id was closed; its message is not typed")]
+    Closed,
     #[error("the turn result store failed: {0}")]
     Io(#[from] std::io::Error),
     #[error("the turn result store is corrupt: {0}")]
@@ -971,6 +973,30 @@ pub enum TurnStoreError {
 #[derive(Default, Serialize, Deserialize)]
 struct Persisted {
     records: Vec<TurnRecord>,
+    /// When the newest record dropped to make room was made. A store without it (new, unreadable
+    /// or written by an older build) starts with the time it was opened: what came before is not
+    /// known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dropped_at_ms: Option<u64>,
+    /// Ids no message is accepted under any more, with the time each was closed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    closed: BTreeMap<String, u64>,
+}
+
+/// How long a closed id stays refused. A sender never types a message this old.
+const CLOSED_KEPT_MS: u64 = 24 * 60 * 60 * 1000;
+/// How far before the send a dropped record still counts against "never received".
+const CLOSE_MARGIN_MS: u64 = 60 * 1000;
+
+/// What [`TurnResultStore::close`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Closing {
+    /// Never accepted, and refused from now on.
+    Closed,
+    /// A record of the message is held.
+    Held(Box<TurnRecord>),
+    /// No record, but one may have been dropped.
+    Unknown,
 }
 
 /// The durable request records of one daemon. Blocking: every change is written before it returns,
@@ -978,6 +1004,8 @@ struct Persisted {
 pub struct TurnResultStore {
     path: PathBuf,
     records: HashMap<String, TurnRecord>,
+    dropped_at_ms: u64,
+    closed: BTreeMap<String, u64>,
 }
 
 impl TurnResultStore {
@@ -988,23 +1016,72 @@ impl TurnResultStore {
             serde_json::from_slice::<Persisted>(&raw)
                 .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
         });
-        let records = match read {
-            Ok(persisted) => persisted.records,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        let persisted = match read {
+            Ok(persisted) => persisted,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Persisted::default(),
             Err(error) => {
                 let mut aside = path.as_os_str().to_os_string();
                 let stamp = OffsetDateTime::now_utc().unix_timestamp_nanos();
                 aside.push(format!(".corrupt-{stamp}"));
                 std::fs::rename(&path, &aside)?;
                 tracing::error!(%error, "the turn result store was unreadable and was moved aside");
-                Vec::new()
+                Persisted::default()
             }
         };
-        let records = records
-            .into_iter()
-            .map(|record| (record.request_id.clone(), record))
-            .collect();
-        Ok(Self { path, records })
+        let known_since = persisted.dropped_at_ms;
+        let mut store = Self {
+            path,
+            records: persisted
+                .records
+                .into_iter()
+                .map(|record| (record.request_id.clone(), record))
+                .collect(),
+            dropped_at_ms: known_since.unwrap_or_else(now_ms),
+            closed: persisted.closed,
+        };
+        if known_since.is_none() {
+            // Kept, so a later restart does not start over.
+            if let Err(error) = store.change(|_| {}) {
+                tracing::warn!(%error, "the turn result store could not be written");
+            }
+        }
+        Ok(store)
+    }
+
+    /// Closes `request_id`, sent `age_ms` before `now_ms`, unless it was or may have been
+    /// accepted. A spawn's first prompt also answers to the spawn's request id.
+    pub fn close(
+        &mut self,
+        request_id: &str,
+        age_ms: u64,
+        now_ms: u64,
+    ) -> Result<Closing, TurnStoreError> {
+        if self.closed.contains_key(request_id) {
+            return Ok(Closing::Closed);
+        }
+        if let Some(record) = self
+            .get(request_id)
+            .or_else(|| self.get(&format!("{request_id}:prompt")))
+        {
+            return Ok(Closing::Held(Box::new(record.clone())));
+        }
+        if self.dropped_at_ms >= now_ms.saturating_sub(age_ms.saturating_add(CLOSE_MARGIN_MS)) {
+            return Ok(Closing::Unknown);
+        }
+        let mut closed = self.closed.clone();
+        closed.retain(|_, at| now_ms.saturating_sub(*at) < CLOSED_KEPT_MS);
+        closed.insert(request_id.to_string(), now_ms);
+        let before = std::mem::replace(&mut self.closed, closed);
+        if let Err(error) = self.change(|_| {}) {
+            self.closed = before;
+            return Err(error);
+        }
+        Ok(Closing::Closed)
+    }
+
+    fn is_closed(&self, request_id: &str) -> bool {
+        let spawn = request_id.strip_suffix(":prompt").unwrap_or(request_id);
+        self.closed.contains_key(request_id) || self.closed.contains_key(spawn)
     }
 
     pub fn get(&self, request_id: &str) -> Option<&TurnRecord> {
@@ -1066,6 +1143,11 @@ impl TurnResultStore {
     /// alone; a message that was never typed may move to the pane that replaced its own. Returns
     /// what was held before, for [`Self::restore`].
     pub fn record(&mut self, mut record: TurnRecord) -> Result<Option<TurnRecord>, TurnStoreError> {
+        if self.is_closed(&record.request_id)
+            || record.alias.as_deref().is_some_and(|id| self.is_closed(id))
+        {
+            return Err(TurnStoreError::Closed);
+        }
         let previous = self.records.get(&record.request_id).cloned();
         if let Some(existing) = &previous {
             let other_pane = !existing.session_id.is_empty()
@@ -1086,10 +1168,12 @@ impl TurnResultStore {
             }
             record.alias = record.alias.or_else(|| existing.alias.clone());
         }
-        self.change(|records| {
-            records.insert(record.request_id.clone(), record);
-            evict(records);
-        })?;
+        let mut records = self.records.clone();
+        records.insert(record.request_id.clone(), record);
+        let dropped_at_ms = evict(&mut records).max(self.dropped_at_ms);
+        write_records(&self.path, &records, dropped_at_ms, &self.closed)?;
+        self.records = records;
+        self.dropped_at_ms = dropped_at_ms;
         Ok(previous)
     }
 
@@ -1181,29 +1265,47 @@ impl TurnResultStore {
     ) -> Result<(), TurnStoreError> {
         let mut records = self.records.clone();
         apply(&mut records);
-        write_records(&self.path, &records)?;
+        write_records(&self.path, &records, self.dropped_at_ms, &self.closed)?;
         self.records = records;
         Ok(())
     }
 }
 
-fn evict(records: &mut HashMap<String, TurnRecord>) {
+fn now_ms() -> u64 {
+    u64::try_from(OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000).unwrap_or(0)
+}
+
+/// Drops the oldest records over the limit and says when the newest dropped one was made.
+fn evict(records: &mut HashMap<String, TurnRecord>) -> u64 {
+    let mut dropped = 0;
     while records.len() > MAX_RECORDS {
         let oldest = records
             .values()
             .min_by_key(|record| (record.settled.is_none(), record.created_at_ms))
             .map(|record| record.request_id.clone());
         match oldest {
-            Some(id) => records.remove(&id),
+            Some(id) => {
+                if let Some(record) = records.remove(&id) {
+                    dropped = dropped.max(record.created_at_ms);
+                }
+            }
             None => break,
         };
     }
+    dropped
 }
 
 /// The records hold message and reply text, so the file is private to the owner.
-fn write_records(path: &Path, records: &HashMap<String, TurnRecord>) -> Result<(), TurnStoreError> {
+fn write_records(
+    path: &Path,
+    records: &HashMap<String, TurnRecord>,
+    dropped_at_ms: u64,
+    closed: &BTreeMap<String, u64>,
+) -> Result<(), TurnStoreError> {
     let payload = serde_json::to_vec(&Persisted {
         records: records.values().cloned().collect(),
+        dropped_at_ms: Some(dropped_at_ms),
+        closed: closed.clone(),
     })?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1909,6 +2011,8 @@ mod tests {
         let mut store = TurnResultStore {
             path: blocker.join("turns.json"),
             records: HashMap::new(),
+            dropped_at_ms: 0,
+            closed: BTreeMap::new(),
         };
         assert!(matches!(
             store.record(record("r", "s", "hi")),
@@ -2271,5 +2375,99 @@ mod tests {
         assert_eq!(later[0].text, "STRAY");
         assert_eq!(later[0].request_id, None);
         assert_eq!(later[0].after_ms, Some(1_798_582_500_000 + 2_000));
+    }
+
+    fn made_at(id: &str, created_at_ms: u64) -> TurnRecord {
+        TurnRecord {
+            request_id: id.to_string(),
+            session_id: "pane".to_string(),
+            agent: String::new(),
+            text: "do it".to_string(),
+            recorded_by: "run".to_string(),
+            typed: None,
+            settled: None,
+            alias: None,
+            published: false,
+            created_at_ms,
+        }
+    }
+
+    const HOUR_MS: u64 = 60 * 60 * 1000;
+
+    #[test]
+    fn a_closed_id_is_refused_afterwards_also_by_a_reopened_store() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("turns.json");
+        let mut store = TurnResultStore::open(path.clone()).expect("open");
+        let later = now_ms() + HOUR_MS;
+
+        assert_eq!(
+            store.close("r1", 1_000, later).expect("close"),
+            Closing::Closed
+        );
+        let mut store = TurnResultStore::open(path).expect("reopen");
+
+        assert_eq!(
+            store.close("r1", 1_000, later).expect("again"),
+            Closing::Closed
+        );
+        assert!(matches!(
+            store.record(made_at("r1", later)),
+            Err(TurnStoreError::Closed)
+        ));
+        assert!(matches!(
+            store.record(made_at("r1:prompt", later)),
+            Err(TurnStoreError::Closed)
+        ));
+    }
+
+    #[test]
+    fn a_recorded_message_is_held_and_never_closed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut store = TurnResultStore::open(dir.path().join("turns.json")).expect("open");
+        store.record(made_at("r1:prompt", 10)).expect("record");
+
+        let found = store.close("r1", 0, now_ms() + HOUR_MS).expect("close");
+
+        assert!(matches!(found, Closing::Held(held) if held.request_id == "r1:prompt"));
+    }
+
+    #[test]
+    fn a_store_that_cannot_know_answers_unknown() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("turns.json");
+        // New after the send.
+        let mut store = TurnResultStore::open(path.clone()).expect("open");
+        assert_eq!(
+            store.close("old", HOUR_MS, now_ms()).expect("new"),
+            Closing::Unknown
+        );
+        // Unreadable, so moved aside.
+        std::fs::write(&path, b"not json").expect("write");
+        let mut store = TurnResultStore::open(path).expect("reopen");
+        assert_eq!(
+            store.close("old", HOUR_MS, now_ms()).expect("corrupt"),
+            Closing::Unknown
+        );
+    }
+
+    #[test]
+    fn a_dropped_record_never_reads_as_not_received() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("turns.json");
+        let mut store = TurnResultStore::open(path.clone()).expect("open");
+        let sent = now_ms() + HOUR_MS;
+        store.record(made_at("first", sent)).expect("record");
+        for index in 0..MAX_RECORDS as u64 {
+            store
+                .record(made_at(&format!("r{index}"), sent + 1 + index))
+                .expect("fill");
+        }
+        assert!(store.get("first").is_none());
+
+        let mut store = TurnResultStore::open(path).expect("restart");
+        let found = store.close("first", 5_000, sent + 5_000).expect("close");
+
+        assert_eq!(found, Closing::Unknown);
     }
 }

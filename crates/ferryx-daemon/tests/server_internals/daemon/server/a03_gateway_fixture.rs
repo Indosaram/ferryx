@@ -146,6 +146,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_WAIT_MULTI_CAPABILITY);
     capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_CHILD_RESULT_CAPABILITY);
     capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_TURN_RESULT_CAPABILITY);
+    capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_CLOSE_REQUEST_CAPABILITY);
     #[cfg(feature = "hub")]
     {
         capabilities.push(crate::hub_runtime::SUPERVISOR_DISPATCH_CAPABILITY);
@@ -363,6 +364,7 @@ async fn scenario(root: &Path, machine: bool) -> anyhow::Result<()> {
             capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_WAIT_MULTI_CAPABILITY);
             capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_CHILD_RESULT_CAPABILITY);
             capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_TURN_RESULT_CAPABILITY);
+            capabilities.push(ferryx_agent_control_proto::AGENT_CONTROL_CLOSE_REQUEST_CAPABILITY);
             capabilities.push(crate::remote::machine_protocol::PANEL_SESSION_EVENTS_CAPABILITY);
             capabilities.push(crate::remote::machine_protocol::MACHINE_EVENTS_HEARTBEAT_CAPABILITY);
             // One browser command per request, on the same backend the remote UI drives.

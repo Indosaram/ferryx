@@ -11,14 +11,15 @@ use crate::agent_control::delivery::pane_ready;
 use crate::agent_control::events::AgentReplay;
 use crate::agent_control::turn_result::{
     exit_result, judge_turn, later_answers, locate_turn, stamp_of, typed_entry, work_entries,
-    LocatedTurn, TurnAnchor, TurnEnd, TurnEvidence, TurnRecord, TurnResultStore, TurnStoreError,
-    TurnVerdict, TypedTurn, WorkEntry, SLASH_COMMAND,
+    Closing, LocatedTurn, TurnAnchor, TurnEnd, TurnEvidence, TurnRecord, TurnResultStore,
+    TurnStoreError, TurnVerdict, TypedTurn, WorkEntry, SLASH_COMMAND,
 };
 use crate::remote::reference_chat::turn_fault::{turn_end, turn_fault};
 use ferryx_agent_control::delivery::{rederive_by_screen, Rederived, ScreenRead};
 use ferryx_agent_control_proto::{
-    TurnResult, TurnResultEvent, TurnResultNotice, TURN_RESULT_AGENT_EXITED_CODE,
-    TURN_RESULT_PROVIDER_ERROR_CODE, TURN_RESULT_QUOTA_EXCEEDED_CODE,
+    CloseRequestAnswer, TurnResult, TurnResultEvent, TurnResultNotice,
+    TURN_RESULT_AGENT_EXITED_CODE, TURN_RESULT_PROVIDER_ERROR_CODE,
+    TURN_RESULT_QUOTA_EXCEEDED_CODE,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -1002,6 +1003,68 @@ fn fault_wire(
     }
 }
 
+/// The `CloseRequest` operation. Every answer but a written close or a held result is unknown.
+pub(super) async fn close_request(
+    state: &Arc<RemoteGatewayState>,
+    request_id: String,
+    age_ms: u64,
+) -> Result<serde_json::Value, ScopeError> {
+    if request_id.trim().is_empty() {
+        return Err(reference_chat_scope(
+            ScopeErrorCode::InvalidRequest,
+            "requestId must not be empty",
+        ));
+    }
+    let tracker = match tracker(state).await {
+        Ok(Some(tracker)) => tracker,
+        Ok(None) => {
+            return Err(reference_chat_scope(
+                ScopeErrorCode::Unsupported,
+                "this daemon keeps no turn results",
+            ))
+        }
+        Err(error) => return Err(error),
+    };
+    let lost = {
+        let lost = tracker.lost.lock();
+        lost.contains_key(&request_id) || lost.contains_key(&spawn_prompt_id(&request_id))
+    };
+    let now_ms = reference_input::SystemReferenceClock.now_ms();
+    let id = request_id.clone();
+    let closing = if lost {
+        Closing::Unknown
+    } else {
+        tracker
+            .with(move |store| store.close(&id, age_ms, now_ms))
+            .await
+            .map_err(store_error)?
+    };
+    let mut session_id = None;
+    let answer = match closing {
+        Closing::Closed => CloseRequestAnswer {
+            closed: true,
+            result: None,
+        },
+        Closing::Held(record) => {
+            session_id = Some(record.session_id.clone());
+            CloseRequestAnswer {
+                closed: false,
+                result: Some(evaluate(state, &tracker, *record, false).await?),
+            }
+        }
+        Closing::Unknown => CloseRequestAnswer {
+            closed: false,
+            result: None,
+        },
+    };
+    let mut reply = serde_json::to_value(answer).map_err(store_error)?;
+    // Names the pane, so a remote reader is checked against it like a turn result's.
+    if let Some(session_id) = session_id {
+        reply["sessionId"] = serde_json::Value::String(session_id);
+    }
+    Ok(reply)
+}
+
 /// The `TurnResult` operation. A spawn's first prompt also answers to the spawn's request id.
 pub(super) async fn query(
     state: &Arc<RemoteGatewayState>,
@@ -1218,7 +1281,11 @@ impl Recorded {
 
 /// Writes `record`. A record that cannot be written is remembered as lost and the delivery goes
 /// on; only a request id that names another message refuses it.
-async fn insert(tracker: Arc<Tracker>, record: TurnRecord) -> Result<Option<Recorded>, ScopeError> {
+async fn insert(
+    tracker: Arc<Tracker>,
+    record: TurnRecord,
+    needs_record: bool,
+) -> Result<Option<Recorded>, ScopeError> {
     let request_id = record.request_id.clone();
     match tracker.with(move |store| store.record(record)).await {
         Ok(previous) => {
@@ -1232,6 +1299,16 @@ async fn insert(tracker: Arc<Tracker>, record: TurnRecord) -> Result<Option<Reco
         Err(error @ TurnStoreError::RequestConflict) => Err(reference_chat_scope(
             ScopeErrorCode::RequestConflict,
             error.to_string(),
+        )),
+        Err(error @ TurnStoreError::Closed) => Err(reference_chat_scope(
+            ScopeErrorCode::InvalidRequest,
+            error.to_string(),
+        )),
+        // A delivery with a receipt is asked about later: unrecorded, it could be closed as
+        // never received after it was typed.
+        Err(error) if needs_record => Err(reference_chat_scope(
+            ScopeErrorCode::ControlConflict,
+            format!("nothing was typed: its record could not be written: {error}"),
         )),
         Err(error) => {
             tracker.lose(&request_id, &error);
@@ -1294,7 +1371,7 @@ pub(super) async fn record_queued(
     };
     let mut record = new_record(state, request_id, session_id, text);
     record.alias = alias.map(str::to_string);
-    insert(tracker, record).await
+    insert(tracker, record, false).await
 }
 
 /// How long the transcript may take to read before a message is typed. A read that takes longer
@@ -1343,6 +1420,7 @@ pub(super) async fn record_typing(
     agent: Option<&str>,
     request_id: &str,
     text: &str,
+    needs_record: bool,
 ) -> Result<Option<Recorded>, ScopeError> {
     let Some(tracker) = tracker_or_log(state).await else {
         return Ok(None);
@@ -1395,7 +1473,7 @@ pub(super) async fn record_typing(
         ended: false,
         stopped: false,
     });
-    insert(tracker, record).await
+    insert(tracker, record, needs_record).await
 }
 
 /// `Stop` reached the pane: its typed, unsettled messages end as stopped once the pane stops
@@ -1845,6 +1923,56 @@ mod tests {
         let result = host.result("r-lost").await;
         assert_eq!(result["status"], "unknown");
         assert!(result["reason"].is_string());
+    }
+
+    async fn deliver(host: &Host, request_id: &str) -> Result<Value, ScopeError> {
+        let op = AgentControlOp::Deliver {
+            session_id: PANE.to_string(),
+            text: "go".to_string(),
+            request_id: request_id.to_string(),
+            observe_ms: 1,
+            expected_conversation_id: None,
+        };
+        dispatch(&host.state, op, "owner", None).await
+    }
+
+    /// Unrecorded, it could later be closed as never received after it was typed.
+    #[tokio::test]
+    async fn a_delivery_that_cannot_be_recorded_types_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir(dir.path().join(format!("{TURN_RESULT_STATE_FILE}.tmp")))
+            .expect("blocker");
+        let host = Host::in_dir(dir, vec![user("go")]);
+
+        let refused = deliver(&host, "r-unwritable").await.expect_err("refused");
+
+        assert!(refused.message.contains("nothing was typed"), "{refused:?}");
+        let transcript = std::fs::read_to_string(Host::transcript(host.dir.path())).expect("read");
+        assert!(transcript.is_empty(), "{transcript}");
+    }
+
+    #[tokio::test]
+    async fn a_delivery_after_its_id_was_closed_types_nothing() {
+        let host = Host::new(vec![user("go")]);
+        // A new store knows nothing before it was opened; open it a minute and a margin back.
+        std::fs::write(
+            host.dir.path().join(TURN_RESULT_STATE_FILE),
+            r#"{"records":[],"dropped_at_ms":0}"#,
+        )
+        .expect("store");
+
+        let closed = host
+            .run(AgentControlOp::CloseRequest {
+                request_id: "r-closed".to_string(),
+                age_ms: 1_000,
+            })
+            .await;
+        let refused = deliver(&host, "r-closed").await.expect_err("refused");
+
+        assert_eq!(closed, json!({"closed": true}));
+        assert!(refused.message.contains("closed"), "{refused:?}");
+        let transcript = std::fs::read_to_string(Host::transcript(host.dir.path())).expect("read");
+        assert!(transcript.is_empty(), "{transcript}");
     }
 
     #[tokio::test]

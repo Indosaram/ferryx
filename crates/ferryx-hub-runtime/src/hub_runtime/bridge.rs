@@ -69,6 +69,10 @@ pub fn to_agent_control_op(op: &AgentOp) -> Result<AgentControlOp, String> {
             instance: instance.clone(),
             after: *after,
         },
+        AgentOp::CloseRequest { request_id, age_ms } => AgentControlOp::CloseRequest {
+            request_id: request_id.clone(),
+            age_ms: *age_ms,
+        },
         // A read; its request id only correlates the reply, so a fresh one is minted.
         AgentOp::HostResources => {
             AgentControlOp::HostResources(ferryx_agent_control_proto::HostResourcesPayload {

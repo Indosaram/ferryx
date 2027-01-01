@@ -700,6 +700,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "agentControlWaitMultiV1",
             "agentControlChildResultV1",
             "agentControlTurnResultV1",
+            "agentControlCloseRequestV1",
             "panelSessionEventsV1",
             "machineEventsHeartbeatV1",
             "browserRemoteV1",

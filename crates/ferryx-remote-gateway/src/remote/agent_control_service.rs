@@ -1932,6 +1932,9 @@ pub async fn dispatch_with_runtime(
             })
         }
         AgentControlOp::TurnResult { request_id } => turns::query(state, request_id).await,
+        AgentControlOp::CloseRequest { request_id, age_ms } => {
+            turns::close_request(state, request_id, age_ms).await
+        }
         AgentControlOp::Events { instance, after } => Ok(replay_value(
             state
                 .agent_events
@@ -3793,6 +3796,7 @@ async fn send_text_async(
                     agent.as_deref(),
                     &request_id,
                     &payload.text,
+                    mode == crate::agent_control::delivery::TypingMode::WhenIdle,
                 );
                 match clock.exclude(write).await {
                     Ok(record) => *recorded.lock() = record,
@@ -5468,6 +5472,47 @@ pub async fn http_events(
         )
         .await,
     )
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloseRequestBody {
+    request_id: String,
+    age_ms: u64,
+}
+
+pub async fn http_close_request(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    // Closing refuses a later send, so it takes what sending takes.
+    let device = match http_device_async(&state, &headers, true).await {
+        Ok(device) => device,
+        Err(response) => return response,
+    };
+    let Ok(body) = serde_json::from_slice::<CloseRequestBody>(&body) else {
+        return reference_chat_error(
+            ScopeErrorCode::InvalidRequest,
+            "the close body is not readable",
+        );
+    };
+    let result = handle(
+        &state,
+        AgentControlOp::CloseRequest {
+            request_id: body.request_id,
+            age_ms: body.age_ms,
+        },
+    )
+    .await;
+    if let Ok(value) = &result {
+        if let Some(session_id) = value.get("sessionId").and_then(serde_json::Value::as_str) {
+            if let Err(response) = http_sees(&state, &device, [session_id]).await {
+                return response;
+            }
+        }
+    }
+    control_finish(result)
 }
 
 #[derive(serde::Deserialize)]

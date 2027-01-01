@@ -1010,6 +1010,28 @@ impl Operation {
                             Some(ferryx_agent_control_proto::AGENT_CONTROL_TURN_RESULT_CAPABILITY);
                         r.query.push(("requestId".into(), request_id.clone()));
                     }
+                    ferryx_agent_control_proto::AgentControlOp::CloseRequest {
+                        request_id,
+                        age_ms,
+                    } => {
+                        if request_id.trim().is_empty() {
+                            return Err(ClientError::local("INVALID_REQUEST"));
+                        }
+                        path = "agent-control/close-request";
+                        // A host that cannot close a request is never asked: its message
+                        // stays unknown.
+                        r.capability = Some(
+                            ferryx_agent_control_proto::AGENT_CONTROL_CLOSE_REQUEST_CAPABILITY,
+                        );
+                        r.method = Method::POST;
+                        r.body = Some(
+                            serde_json::to_vec(&serde_json::json!({
+                                "requestId": request_id,
+                                "ageMs": age_ms,
+                            }))
+                            .map_err(|_| ClientError::local("INVALID_REQUEST"))?,
+                        );
+                    }
                     ferryx_agent_control_proto::AgentControlOp::Spawn {
                         parent_session_id,
                         profile,
@@ -1162,6 +1184,7 @@ impl Operation {
                 | ferryx_agent_control_proto::AgentControlOp::WaitMulti { .. }
                 | ferryx_agent_control_proto::AgentControlOp::Events { .. }
                 | ferryx_agent_control_proto::AgentControlOp::TurnResult { .. }
+                | ferryx_agent_control_proto::AgentControlOp::CloseRequest { .. }
                 | ferryx_agent_control_proto::AgentControlOp::Spawn { .. }
                 | ferryx_agent_control_proto::AgentControlOp::HostResources(_) => {}
                 // The team-machine route names its op in the path; its body names the pane.
@@ -1579,6 +1602,7 @@ pub fn agent_control_body(
         | ferryx_agent_control_proto::AgentControlOp::Wait { .. }
         | ferryx_agent_control_proto::AgentControlOp::Events { .. }
         | ferryx_agent_control_proto::AgentControlOp::TurnResult { .. }
+        | ferryx_agent_control_proto::AgentControlOp::CloseRequest { .. }
         | ferryx_agent_control_proto::AgentControlOp::Acknowledge { .. }
         | ferryx_agent_control_proto::AgentControlOp::HostResources(_) => serde_json::Value::Null,
     };

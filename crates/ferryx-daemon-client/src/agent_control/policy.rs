@@ -78,6 +78,7 @@ pub fn audit_op_name(op: &AgentControlOp) -> &'static str {
         AgentControlOp::Wait { .. } => "wait",
         AgentControlOp::WaitMulti { .. } => "waitMulti",
         AgentControlOp::TurnResult { .. } => "turnResult",
+        AgentControlOp::CloseRequest { .. } => "closeRequest",
         AgentControlOp::Events { .. } => "events",
         AgentControlOp::Acknowledge { .. } => "ack",
         AgentControlOp::Spawn { .. } => "spawn",
@@ -111,6 +112,7 @@ pub fn audit_session(op: &AgentControlOp) -> Option<String> {
         AgentControlOp::InboxAnswer(_) | AgentControlOp::InboxCancel(_) => None,
         AgentControlOp::List
         | AgentControlOp::TurnResult { .. }
+        | AgentControlOp::CloseRequest { .. }
         | AgentControlOp::Events { .. }
         | AgentControlOp::HostResources(_) => None,
     }
@@ -123,7 +125,8 @@ pub fn audit_request(op: &AgentControlOp) -> Option<String> {
         | AgentControlOp::Stop { request_id, .. } => request_id.clone(),
         AgentControlOp::Deliver { request_id, .. }
         | AgentControlOp::Spawn { request_id, .. }
-        | AgentControlOp::TurnResult { request_id } => Some(request_id.clone()),
+        | AgentControlOp::TurnResult { request_id }
+        | AgentControlOp::CloseRequest { request_id, .. } => Some(request_id.clone()),
         AgentControlOp::Ask(_)
         | AgentControlOp::InboxAnswer(_)
         | AgentControlOp::InboxCancel(_)
@@ -169,6 +172,7 @@ pub fn audit_text(op: &AgentControlOp) -> Option<String> {
         | AgentControlOp::Wait { .. }
         | AgentControlOp::WaitMulti { .. }
         | AgentControlOp::TurnResult { .. }
+        | AgentControlOp::CloseRequest { .. }
         | AgentControlOp::Events { .. }
         | AgentControlOp::Acknowledge { .. }
         | AgentControlOp::Spawn { .. }

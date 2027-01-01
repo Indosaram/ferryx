@@ -53,6 +53,11 @@ pub enum AgentOp {
         #[serde(default, skip_serializing_if = "is_zero")]
         after: u64,
     },
+    /// Closes a request id nobody answered, and says whether it had been received.
+    CloseRequest {
+        request_id: String,
+        age_ms: u64,
+    },
     /// The host's resource sample for lane placement (`placement::ResourceSample`). A read.
     HostResources,
 }

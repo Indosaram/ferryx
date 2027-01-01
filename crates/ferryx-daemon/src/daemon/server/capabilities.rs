@@ -88,6 +88,7 @@ impl DaemonServer {
         capabilities.push(crate::agent_control::AGENT_CONTROL_WAIT_MULTI_CAPABILITY.into());
         capabilities.push(crate::agent_control::AGENT_CONTROL_CHILD_RESULT_CAPABILITY.into());
         capabilities.push(crate::agent_control::AGENT_CONTROL_TURN_RESULT_CAPABILITY.into());
+        capabilities.push(crate::agent_control::AGENT_CONTROL_CLOSE_REQUEST_CAPABILITY.into());
         #[cfg(feature = "hub")]
         {
             capabilities.push(crate::hub_runtime::SUPERVISOR_DISPATCH_CAPABILITY.into());
