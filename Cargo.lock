@@ -4604,6 +4604,7 @@ dependencies = [
  "ferryx-hub",
  "ferryx-hub-proto",
  "ferryx-hub-supervisor",
+ "ferryx-hub-work",
  "ferryx-mail",
  "ferryx-mail-proto",
  "ferryx-notify",

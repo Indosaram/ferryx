@@ -667,6 +667,12 @@ pub async fn rerun_outcome(
             "재실행 출력만으로 실제 작업 완료를 확인할 수 없습니다",
             "the rerun output alone does not show the work was done",
         )),
+        // An approved publish already happened, so a judge that cannot be asked does not hold
+        // it: the run's own output, assessed above, stands.
+        Err(error) if crate::schedule::publishing(job, payload) => {
+            tracing::warn!(%error, "cron completion judgment unavailable for a publishing job");
+            outcome
+        }
         Err(error) => {
             tracing::warn!(%error, "cron completion judgment unavailable");
             Outcome::Unverified(text(
@@ -1892,6 +1898,102 @@ impl Remediator {
         Ok(swept)
     }
 
+    /// Writes an attempt's decision once. The goal's publish hold reads the problem's status, so
+    /// a fix and the release of the hold are one commit.
+    async fn record_verdict(
+        &self,
+        problem: &Problem,
+        attempt: &str,
+        detail: &Detail,
+        status: &str,
+    ) -> Result<bool> {
+        let supervisor = self.runtime.supervisor();
+        let mut tx = self.pool.begin_write().await?;
+        let detail = detail.encode()?;
+        let owned = record_attempt_outcome(&mut *tx, problem.id, attempt, &detail, status).await?;
+        let released = match problem.lane_key.as_deref() {
+            Some(lane) if owned && status == "fixed" => {
+                release_publish_hold(&mut tx, &supervisor, lane).await?
+            }
+            _ => false,
+        };
+        tx.commit().await?;
+        if released {
+            supervisor.poke_wakes();
+            supervisor.poke_dispatcher();
+        }
+        Ok(owned)
+    }
+
+    /// Finishes the attempts left unrecorded for `min_age_secs` although their rerun had ended:
+    /// the decision is taken from the recorded run, and the job is not run again. At start the
+    /// age is zero; later passes catch a run that stale-run recovery ended afterwards.
+    pub async fn finish_unrecorded_attempts(&self, min_age_secs: i64) -> Result<()> {
+        let cutoff = (chrono::Utc::now() - chrono::TimeDelta::seconds(min_age_secs)).to_rfc3339();
+        let rows: Vec<ProblemRow> = sqlx::query_as(&format!(
+            "SELECT {PROBLEM_COLUMNS} WHERE status = 'remediating' AND json_valid(detail)
+                AND json_extract(detail, '$.attempt') IS NOT NULL
+                AND julianday(updated_at) <= julianday(?)"
+        ))
+        .bind(cutoff)
+        .fetch_all(&self.pool)
+        .await?;
+        for problem in rows.into_iter().map(problem_from) {
+            let mut detail = Detail::parse(&problem.detail);
+            let Some(attempt) = detail.attempt.clone() else {
+                continue;
+            };
+            let run: Option<(String, String, String, Option<String>)> = sqlx::query_as(
+                "SELECT r.id, r.status, r.output, r.error FROM cron_runs r, cron_problems p
+                  WHERE p.id = ? AND r.job_id = p.job_id AND r.started_by = ?
+                    AND r.finished_at IS NOT NULL
+                    AND julianday(r.started_at) >= julianday(p.created_at)
+                  ORDER BY julianday(r.started_at) DESC LIMIT 1",
+            )
+            .bind(problem.id.to_string())
+            .bind(crate::schedule::STARTED_BY_REMEDIATION)
+            .fetch_optional(&self.pool)
+            .await?;
+            // No ended run of this attempt: the stale sweep escalates it.
+            let Some((run_id, status, output, error)) =
+                run.filter(|run| detail.last_run_id.as_deref() != Some(run.0.as_str()))
+            else {
+                continue;
+            };
+            let receipt = RunReceipt {
+                job_id: problem.job_id.clone(),
+                run_id,
+                status,
+                output: Some(output),
+                last_delivery_error: None,
+                error,
+            };
+            let payload = job_payload(&self.pool, &problem.job_id).await?;
+            let outcome = rerun_outcome(&self.judge, &problem.job_id, &receipt, &payload).await?;
+            let ok = matches!(outcome, Outcome::Verified(_));
+            detail.outcome = Some(outcome.label().to_owned());
+            detail.last_run_id = Some(receipt.run_id.clone());
+            let status = if ok { "fixed" } else { "needs_owner" };
+            if !self
+                .record_verdict(&problem, &attempt, &detail, status)
+                .await?
+            {
+                continue;
+            }
+            if ok {
+                crate::schedule::close_cron_owner_items(&self.pool, &problem.job_id).await?;
+                forget_owner_ask(&self.pool, &problem.job_id).await?;
+                let runtime = self.runtime.supervisor();
+                reconcile_fixed(&self.pool, &runtime, &problem.job_id, Some(&receipt.run_id))
+                    .await?;
+            } else {
+                self.needs_owner(&problem, &outcome, detail.evidence.as_deref())
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
     pub async fn verify_once(&self, id: i64) -> Result<Option<RunReceipt>> {
         // Holds the attempt token while this verifier owns an unrecorded attempt, so an error
         // after the spend is fenced: a superseded attempt's failure touches nothing.
@@ -2008,26 +2110,10 @@ impl Remediator {
             outcome = outcome.label(),
             "cron rerun assessed from its own output"
         );
-        // The goal's publish hold reads the problem's status, so both change in one commit.
-        let supervisor = self.runtime.supervisor();
-        let mut tx = self.pool.begin_write().await?;
-        let owned = record_attempt_outcome(
-            &mut *tx,
-            id,
-            &attempt,
-            &detail.encode()?,
-            if ok { "fixed" } else { "needs_owner" },
-        )
-        .await?;
-        let released = match problem.lane_key.as_deref() {
-            Some(lane) if owned && ok => release_publish_hold(&mut tx, &supervisor, lane).await?,
-            _ => false,
-        };
-        tx.commit().await?;
-        if released {
-            supervisor.poke_wakes();
-            supervisor.poke_dispatcher();
-        }
+        let status = if ok { "fixed" } else { "needs_owner" };
+        let owned = self
+            .record_verdict(&problem, &attempt, &detail, status)
+            .await?;
         if owned {
             // Recorded once: later errors (notices) no longer belong to an open attempt.
             *claim = None;
@@ -3252,10 +3338,19 @@ pub async fn serve(
         }),
     });
     install(Arc::clone(&remediator));
+    if let Err(error) = remediator.finish_unrecorded_attempts(0).await {
+        tracing::warn!(%error, "unrecorded cron attempts were not finished");
+    }
     let mut ticks = tokio::time::interval(std::time::Duration::from_secs(5));
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticks.tick().await;
+        if let Err(error) = remediator
+            .finish_unrecorded_attempts(STALE_REMEDIATING_SECS)
+            .await
+        {
+            tracing::warn!(%error, "unrecorded cron attempts were not finished");
+        }
         if let Err(error) = dispatch_once(&pool, &remediator).await {
             tracing::warn!(%error, "cron remediation tick failed; events remain queued");
         }

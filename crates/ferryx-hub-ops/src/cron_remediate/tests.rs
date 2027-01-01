@@ -2131,6 +2131,88 @@ async fn an_approved_publish_rerun_fixes_the_problem_and_releases_the_hold_toget
     assert_eq!(open, 0);
 }
 
+/// A publish rerun through the real job path, stopped at each write after the run succeeded,
+/// ends fixed with its hold released once the next start finishes it.
+#[tokio::test]
+async fn a_succeeded_publish_rerun_ends_fixed_and_released_wherever_it_stops() {
+    let job = "omon-playstore-daily-publish";
+    for cut in [
+        Some("UPDATE ON scheduled_jobs WHEN json_extract(NEW.payload_json, '$.last_status') = 'succeeded'"),
+        Some("UPDATE ON cron_problems WHEN NEW.status = 'fixed'"),
+        Some("UPDATE ON work_blocks"),
+        None,
+    ] {
+        let (pool, id, goal_id) = followed_problem(job).await;
+        let command = "echo 'published https://play.google.com/store/apps/details?id=x'";
+        sqlx::query("UPDATE scheduled_jobs SET payload_json = ? WHERE id = ?")
+            .bind(json!({"command": command}).to_string())
+            .bind(job)
+            .execute(&pool)
+            .await
+            .unwrap();
+        ferryx_hub_work::testkit::put(
+            &pool,
+            &goal_id,
+            ferryx_hub_work::model::Phase::Checking,
+            &[(
+                ferryx_hub_work::model::BlockKind::OwnerDecision,
+                Some(ferryx_hub_work::model::BlockRef::Code(CRON_PUBLISH_APPROVAL.to_owned())),
+            )],
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE cron_problems SET status = 'needs_owner',
+                    detail = json_object('cause', 'x', 'owner_approved', json('true'))",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE cron_problems SET status = 'remediating'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        if let Some(cut) = cut {
+            sqlx::query(&format!(
+                "CREATE TRIGGER cut BEFORE {cut} BEGIN SELECT RAISE(ABORT, 'cut'); END"
+            ))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        let remediator = Remediator {
+            pool: pool.clone(),
+            judge: Judge::forced("no such choice"),
+            runtime: Arc::new(HubRuntime::new(pool.clone(), Some("owner-dm".into()))),
+        };
+
+        // The inner pass stands for a killed hub: nothing handles its error.
+        let stopped = remediator.verify_once_inner(id, &mut None).await;
+
+        assert_eq!(stopped.is_err(), cut.is_some(), "{cut:?}: {stopped:?}");
+        sqlx::query("DROP TRIGGER IF EXISTS cut").execute(&pool).await.unwrap();
+        remediator.finish_unrecorded_attempts(0).await.unwrap();
+        remediator.finish_unrecorded_attempts(0).await.unwrap();
+        let open: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM work_blocks WHERE goal_id = ? AND kind = 'owner_decision' AND closed_at_ms IS NULL",
+        )
+        .bind(&goal_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cron_runs WHERE job_id = ?")
+            .bind(job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            (status(&pool, id).await.0.as_str(), open, runs),
+            ("fixed", 0, 1),
+            "{cut:?}"
+        );
+    }
+}
+
 // A cron goal's worker leaves its fix uncommitted in the job's live checkout (its grant has no
 // Commit or Push); the job's verified run decides done.
 

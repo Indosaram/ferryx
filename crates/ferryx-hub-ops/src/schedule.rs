@@ -3469,6 +3469,7 @@ async fn settle_failures_before(pool: &SqlitePool, job_id: &str, at: &str) -> Re
     sqlx::query(
         "UPDATE cron_problems SET status = 'fixed', updated_at = ?
           WHERE job_id = ? AND status IN ('open', 'remediating', 'needs_owner')
+           AND NOT (json_valid(detail) AND json_extract(detail, '$.attempt') IS NOT NULL)
             AND julianday(COALESCE(updated_at, created_at)) <= julianday(?)",
     )
     .bind(now_rfc3339())

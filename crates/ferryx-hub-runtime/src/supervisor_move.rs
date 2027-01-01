@@ -52,11 +52,8 @@ pub async fn paired_host_views() -> Vec<crate::paired_host::inventory::HostView>
 
 /// Maps the host ids an earlier import left unmapped that this machine can map now (its own
 /// relay URL, a computer paired since), and lifts the holds on goals whose hosts are all mapped.
-/// Runs once when the hub opens; does nothing while no host id is unmapped.
+/// Runs once when the hub opens; a machine paired since an import is only seen by this pass.
 pub async fn remap_unmapped_hosts(pool: ferryx_hub::goals::SqlitePool) {
-    if ferryx_hub::control::unmapped_hosts(&pool).await.is_empty() {
-        return;
-    }
     let own = crate::hub_runtime::lease_machine_id().await;
     let paired: Vec<_> = paired_host_views()
         .await
@@ -66,8 +63,17 @@ pub async fn remap_unmapped_hosts(pool: ferryx_hub::goals::SqlitePool) {
             machine_id: host.machine_id,
         })
         .collect();
+    remap_hosts(&pool, &own, &paired).await;
+}
+
+/// [`remap_unmapped_hosts`] once this machine's id and its paired computers are known.
+async fn remap_hosts(
+    pool: &ferryx_hub::goals::SqlitePool,
+    own: &str,
+    paired: &[ferryx_hub::checkpoint::PairedHostMapping],
+) {
     let now = crate::hub_runtime::unix_now() as i64;
-    match ferryx_hub::checkpoint_import::map_host_ids(&pool, &own, &paired, now).await {
+    match ferryx_hub::checkpoint_import::map_host_ids(pool, own, paired, now).await {
         Ok(mapping) => tracing::info!(
             still_unmapped = mapping.unmapped_hosts.len(),
             restored = mapping.restored_goals.len(),
@@ -2495,5 +2501,44 @@ mod tests {
             refused.unwrap_err().code,
             ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD
         );
+    }
+}
+
+#[cfg(test)]
+mod remap_tests {
+    /// A goal held for a machine that was not paired (a `machine:<id>` host, no `unmapped:` id)
+    /// is released by the next hub open after the pairing.
+    #[tokio::test]
+    async fn a_goal_held_for_an_unpaired_machine_continues_once_it_is_paired() {
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let goal = ferryx_hub_work::testkit::admit_as(&pool, "remote", |request| {
+            request.target.host_id = "local".to_owned();
+        })
+        .await
+        .unwrap()
+        .goal_id;
+        sqlx::query("UPDATE supervisor_execution_bindings SET host_id = 'machine:machine-c'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let open = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM work_blocks WHERE goal_id = ? AND closed_at_ms IS NULL",
+            )
+            .bind(&goal)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        super::remap_hosts(&pool, "machine-a", &[]).await;
+        assert_eq!(open().await, 1);
+
+        let paired = [ferryx_hub::checkpoint::PairedHostMapping {
+            host_id: "paired-c".to_owned(),
+            machine_id: "machine-c".to_owned(),
+        }];
+        super::remap_hosts(&pool, "machine-a", &paired).await;
+
+        assert_eq!(open().await, 0);
     }
 }

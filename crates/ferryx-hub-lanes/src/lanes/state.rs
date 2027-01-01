@@ -435,3 +435,46 @@ pub async fn set_claim(
         .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
     Ok(())
 }
+
+#[cfg(test)]
+mod goalless_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_goal_lane_is_refused_by_the_goalless_end_and_stays_as_it_was() {
+        let pool = crate::storage::memory().await.unwrap();
+        ferryx_hub_work::testkit::admit(&pool, "owned")
+            .await
+            .unwrap();
+        let key: String = sqlx::query_scalar("SELECT lane_key FROM supervisor_goals")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let snapshot = || async {
+            sqlx::query_as::<_, (String, i64)>(
+                "SELECT status, (SELECT COUNT(*) FROM lane_history WHERE lane_key = lanes.key)
+                   FROM lanes WHERE key = ?",
+            )
+            .bind(&key)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+        let before = snapshot().await;
+        let mut conn = pool.acquire().await.unwrap();
+
+        let ended = end_without_goal_in(
+            &mut conn,
+            &key,
+            LaneStatus::Queued,
+            LaneStatus::Closed,
+            "test",
+        )
+        .await
+        .unwrap();
+
+        drop(conn);
+        assert!(!ended);
+        assert_eq!(snapshot().await, before);
+    }
+}

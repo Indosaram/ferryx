@@ -39,4 +39,5 @@ ferryx-hub-work = { path = "../ferryx-hub-work" }
 
 [dev-dependencies]
 ferryx-hub-policy = { path = "../ferryx-hub-policy", features = ["test-support"] }
+ferryx-hub-work = { path = "../ferryx-hub-work", features = ["test-support"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }

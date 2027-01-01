@@ -553,6 +553,9 @@ pub async fn map_host_ids(
         let (kind, reference) = block();
         let open = WorkCommand::OpenBlock { kind, reference };
         apply_in(&mut tx, &context, goal_id, open).await?;
+        if !held.contains(goal_id) {
+            ferryx_hub_work::store::drop_unsent_upgrade_notice(&mut tx, goal_id).await?;
+        }
     }
     for goal_id in held.difference(&blocked) {
         let (kind, reference) = block();
@@ -1030,7 +1033,13 @@ async fn stage_database(
 ) -> Result<HostMapping, ImportError> {
     let (from, to) = (unpacked_db.to_owned(), tmp.to_owned());
     crate::running_bot::spawn_blocking(move || -> io::Result<()> {
-        let _ = fs::remove_file(&to);
+        // A run that was cut off may have left a journal: SQLite would replay it into the copy.
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            match fs::remove_file(suffixed(&to, suffix)) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
+        }
         // Owner-only like every staging copy: the database carries the hub's whole state.
         let mut file = create_private(&to)?;
         io::copy(&mut fs::File::open(&from)?, &mut file)?;
@@ -1095,7 +1104,12 @@ async fn merge_staged(
     .await?;
     let previous = tokio::fs::try_exists(live).await?.then_some(live);
     let pool = crate::storage::connect_for_hub(merging).await?;
-    let settled = crate::cron_pin::settle_opened(&pool, previous, pinning).await;
+    let mut settled = crate::cron_pin::settle_opened(&pool, previous, pinning).await;
+    if let (Ok(()), Some(previous)) = (&settled, previous.and_then(|path| path.to_str())) {
+        settled = ferryx_hub_work::store::keep_accepted_notices(&pool, previous)
+            .await
+            .map_err(Into::into);
+    }
     crate::storage::close_fully(&pool).await;
     settled?;
     crate::storage::seal(merging).await
@@ -1985,6 +1999,148 @@ mod tests {
         fs::remove_dir_all(&fx.root).unwrap();
     }
 
+    /// A journal a cut-off conversion left beside the staging file is not replayed into the copy.
+    #[tokio::test]
+    async fn a_leftover_hot_journal_does_not_reach_the_new_staged_copy() {
+        let root = temp_root("hot-journal");
+        let unpacked = root.join("unpacked.sqlite");
+        old_shape_database(&unpacked).await;
+        let staged = root.join(INCOMING_TMP);
+        fs::copy(&unpacked, &staged).unwrap();
+        let pool = open_staged(&staged).await.unwrap();
+        // The cut run had committed this much: its next journal holds these pages as "original".
+        exec(&pool, "UPDATE lanes SET title = 'from the cut run'", &[]).await;
+        let mut conn = pool.acquire().await.unwrap();
+        for sql in [
+            "PRAGMA cache_size = 1",
+            "PRAGMA cache_spill = 1",
+            "BEGIN IMMEDIATE",
+            "CREATE TABLE cut(b BLOB)",
+            "UPDATE lanes SET title = 'uncommitted'",
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+             INSERT INTO cut SELECT randomblob(2000) FROM n",
+        ] {
+            sqlx::query(sql).execute(&mut *conn).await.unwrap();
+        }
+        let journal = suffixed(&staged, "-journal");
+        let hot = fs::read(&journal).unwrap();
+        sqlx::query("ROLLBACK").execute(&mut *conn).await.unwrap();
+        drop(conn);
+        pool.close().await;
+        fs::write(&journal, hot).unwrap();
+
+        stage_database(
+            &unpacked,
+            &staged,
+            "machine-a",
+            "machine-b",
+            &[],
+            1_800_000_000,
+        )
+        .await
+        .unwrap();
+
+        let pool = crate::storage::connect(&staged).await.unwrap();
+        let check: String = sqlx::query_scalar("PRAGMA integrity_check")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let title: String = sqlx::query_scalar("SELECT title FROM lanes WHERE key = 'lane-s'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        crate::storage::close_fully(&pool).await;
+        assert_eq!((check.as_str(), title.as_str()), ("ok", "Lane"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A goal the owner had paused, on a host nobody knows: two blocks, one notice, and an
+    /// import repeated after the notice went out does not send it again.
+    #[tokio::test]
+    async fn an_owner_paused_goal_on_an_unknown_host_is_told_once() {
+        let root = temp_root("paused-unknown");
+        let unpacked = root.join("unpacked.sqlite");
+        old_shape_database(&unpacked).await;
+        let pool = open_staged(&unpacked).await.unwrap();
+        exec(
+            &pool,
+            "UPDATE supervisor_goals SET held_detail = NULL, state_detail = NULL WHERE goal_id = ?",
+            &[G1],
+        )
+        .await;
+        pool.close().await;
+        let staged = root.join(INCOMING_TMP);
+        stage_database(
+            &unpacked,
+            &staged,
+            "machine-a",
+            "machine-b",
+            &[],
+            1_800_000_000,
+        )
+        .await
+        .unwrap();
+        let pool = crate::storage::connect(&staged).await.unwrap();
+        let (_, blocks, notices, _) = goal_state(&pool, G1).await;
+        assert_eq!((blocks.len(), notices), (2, 1), "{blocks:?}");
+        exec(&pool, "UPDATE work_outbox SET accepted_at_ms = 1", &[]).await;
+        crate::storage::close_fully(&pool).await;
+        let again = root.join("again.sqlite");
+        stage_database(
+            &unpacked,
+            &again,
+            "machine-a",
+            "machine-b",
+            &[],
+            1_800_000_000,
+        )
+        .await
+        .unwrap();
+
+        let pool = crate::storage::connect(&again).await.unwrap();
+        ferryx_hub_work::store::keep_accepted_notices(&pool, staged.to_str().unwrap())
+            .await
+            .unwrap();
+        let unsent: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM work_outbox WHERE accepted_at_ms IS NULL")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        crate::storage::close_fully(&pool).await;
+        assert_eq!(unsent, 0);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The same archive imported again after the hub opened the first one: the notice that went
+    /// out stays accepted.
+    #[tokio::test]
+    async fn a_repeated_import_after_an_open_does_not_send_an_accepted_notice_again() {
+        let fx = fixture("resend", &[("lane-s", G3, "stranger")], false).await;
+        let hub = fx.root.join("hub");
+        let live = hub.join(LIVE_DB);
+        for now in [1_800_000_000, 1_800_000_100] {
+            import(
+                &fx.archive,
+                &hub,
+                "machine-a",
+                &[],
+                options(&fx.root, &hub, now),
+            )
+            .await
+            .unwrap();
+            let pool = open_with_staged_swap(&live, now + 50).await.unwrap();
+            let unsent: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM work_outbox WHERE accepted_at_ms IS NULL")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(unsent, i64::from(now == 1_800_000_000), "{now}");
+            exec(&pool, "UPDATE work_outbox SET accepted_at_ms = 1", &[]).await;
+            crate::storage::close_fully(&pool).await;
+        }
+        fs::remove_dir_all(&fx.root).unwrap();
+    }
+
     #[tokio::test]
     async fn a_target_holding_another_supervisor_is_refused_and_an_archived_one_is_fresh() {
         let fx = fixture("identity", &[("lane-a", G1, "local")], false).await;
@@ -2295,6 +2451,10 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(goals_beside_own_rows(&live).await, [G1], "{step}");
+            let pool = crate::storage::connect(&live).await.unwrap();
+            let (_, _, notices, _) = goal_state(&pool, G1).await;
+            crate::storage::close_fully(&pool).await;
+            assert_eq!(notices, 0, "{step}: a mapped goal tells the owner nothing");
             assert!(!hub.join(INCOMING_DB).exists());
             assert_eq!(swap_leftovers(&hub), Vec::<String>::new());
             // The first backup is the database from before the take-over, also after a repeat.

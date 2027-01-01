@@ -157,3 +157,61 @@ pub(crate) async fn write_effects(
     write::describe(conn, next).await?;
     Ok(())
 }
+
+/// Drops the notice the upgrade left for a goal while it is unsent: a newer block's own notice
+/// tells the owner instead.
+///
+/// # Errors
+/// Storage errors.
+pub async fn drop_unsent_upgrade_notice(
+    conn: &mut sqlx::SqliteConnection,
+    goal_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM work_outbox WHERE notice_key = 'upgrade:' || ? AND accepted_at_ms IS NULL",
+    )
+    .bind(goal_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Marks as accepted every notice the database at `previous` had already delivered, so a copy
+/// that replaces it does not send them again.
+///
+/// # Errors
+/// Storage errors.
+pub async fn keep_accepted_notices(
+    pool: &sqlx::SqlitePool,
+    previous: &str,
+) -> Result<(), sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    sqlx::query("ATTACH DATABASE ? AS previous")
+        .bind(previous)
+        .execute(&mut *conn)
+        .await?;
+    let kept = async {
+        let converted: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM previous.sqlite_master WHERE name = 'work_outbox')",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        if converted {
+            sqlx::query(
+                "UPDATE work_outbox SET accepted_at_ms =
+                    (SELECT p.accepted_at_ms FROM previous.work_outbox p
+                      WHERE p.notice_key = work_outbox.notice_key)
+                  WHERE accepted_at_ms IS NULL AND notice_key IN
+                    (SELECT notice_key FROM previous.work_outbox WHERE accepted_at_ms IS NOT NULL)",
+            )
+            .execute(&mut *conn)
+            .await?;
+        }
+        Ok(())
+    }
+    .await;
+    sqlx::query("DETACH DATABASE previous")
+        .execute(&mut *conn)
+        .await?;
+    kept
+}
