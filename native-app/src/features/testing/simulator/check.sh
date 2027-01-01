@@ -2,7 +2,9 @@
 # Files, preview and browser on the iOS simulator, over the real tunnel of the test peer.
 # Run from the repository root on maho-mac. Prints images and logs as @@FILE blocks.
 set -uo pipefail
-w="$PWD"; n="$w/native-app"; d="$w/.sim17"; rm -rf "$d"; mkdir -p "$d/files" "$d/shots" "$d/UI" "$d/App"
+w="$PWD"; n="$w/native-app"; d="$w/.sim17"; rm -rf "$d"; dev=""
+trap 'kill $(cat "$d/pids") 2>/dev/null; [ -z "$dev" ] || xcrun simctl delete "$dev" >/dev/null 2>&1; rm -rf "$d"' EXIT
+mkdir -p "$d/files" "$d/shots" "$d/UI" "$d/App"
 here="$n/src/features/testing"; GW=18990; DIRECT=18991; SITE=18992
 emit(){ echo "@@FILE $1"; gzip -9c "$2" | base64 | tr -d '\n'; echo; echo "@@END"; }
 
@@ -136,7 +138,6 @@ RB
 
 rt=$(xcrun simctl list runtimes | grep -o 'com.apple.CoreSimulator.SimRuntime.iOS-[0-9-]*' | tail -1)
 dev=$(xcrun simctl create fx-files17 "iPhone 16" "$rt") || exit 1
-trap 'kill $(cat "$d/pids") 2>/dev/null; xcrun simctl delete "$dev" >/dev/null 2>&1' EXIT
 xcrun simctl boot "$dev"; xcrun simctl bootstatus "$dev" >/dev/null; xcrun simctl install "$dev" "$app"
 export TEST_RUNNER_APP="$id" TEST_RUNNER_STAGE="http://127.0.0.1:$GW" TEST_RUNNER_SHOTS="$d/shots" TEST_RUNNER_SITE="$d/site/main.js" TEST_RUNNER_SITEPORT=$SITE
 one(){ xcodebuild test -project P.xcodeproj -scheme P -destination "id=$dev" -derivedDataPath DD -only-testing:"U/T/$1" >"$d/test-$1.log" 2>&1; echo "TEST $1 rc=$?"; grep -E 'error:|FX |Executed' "$d/test-$1.log" | cut -c1-300 | head -40; }
@@ -147,4 +148,3 @@ echo "=== open loopback ports of the app"; lsof -nP -iTCP -sTCP:LISTEN 2>/dev/nu
 echo "=== gateway"; grep -v DRAWN "$d/gateway.log" | tail -90 | cut -c1-200
 echo "=== peer"; tail -5 "$d/peer.log" | cut -c1-200
 cd "$d/shots"; for f in *.png; do sips -Z 1100 -s format jpeg -s formatOptions 60 "$f" --out "$f.jpg" >/dev/null 2>&1; done; tar cf ../shots.tar *.jpg *.txt 2>/dev/null; emit shots ../shots.tar; emit gateway "$d/gateway.log"
-rm -rf "$d"
