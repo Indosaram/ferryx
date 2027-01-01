@@ -152,7 +152,7 @@ async function startRelay(peer: string, port: number) {
   const relay = startWatched(need("RELAY"), ["--port", String(port), "--machine-token", "machine-secret"], {
     FERRYX_ACCOUNT_DATA_DIR: directory(),
     FERRYX_ACCOUNT_ORIGIN: origin,
-    FERRYX_ACCOUNT_MODE: "selfhost",
+    FERRYX_DEPLOYMENT_MODE: "selfhost",
     RUST_LOG: "info",
     NO_COLOR: "1",
   });
