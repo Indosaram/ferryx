@@ -562,10 +562,7 @@ mod tests {
         client.feed(&snapshot.history);
         assert_eq!(client.grid_history_rows().unwrap(), 4001 - 39);
         let shown = client.visible_rows().unwrap().into_screen().text;
-        assert!(
-            shown.trim_end().ends_with("line 3999\nafter\n$"),
-            "{shown}"
-        );
+        assert!(shown.trim_end().ends_with("line 3999\nafter\n$"), "{shown}");
     }
 
     /// The screen alone is sent, and the client can ask for the rest.
@@ -594,7 +591,10 @@ mod tests {
     #[test]
     fn a_catch_up_that_cannot_be_rendered_follows_what_the_client_holds() {
         let image = "before-0\r\n\x1b_Ga=T,f=32,s=1,v=1;AAAAAA==\x1b\\\r\nbefore-1\r\n";
-        for (held, ran) in [(image, "after-1\r\n"), ("before-0\r\n", "\x1b[?1049hafter-1")] {
+        for (held, ran) in [
+            (image, "after-1\r\n"),
+            ("before-0\r\n", "\x1b[?1049hafter-1"),
+        ] {
             let hub = TerminalOutputHub::new(64 * 1024);
             hub.register_session("drawn");
             hub.record_initial_size("drawn", 62, 40);

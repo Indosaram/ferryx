@@ -182,15 +182,16 @@ export class Desktop extends Session {
       const { invoke, transformCallback } = window.__TAURI_INTERNALS__;
       const seen = new Map();
       setInterval(() => {
-        for (const pane of document.querySelectorAll('[data-leaf-id]')) {
+        for (const pane of document.querySelectorAll('[data-testid="native-terminal-viewport"]')) {
           let fiber = pane[Object.keys(pane).find((key) => key.startsWith("__reactFiber"))];
           while (fiber && !fiber.memoizedProps?.session) fiber = fiber.return ?? null;
           const session = fiber?.memoizedProps.session;
           if (!session) continue;
           const text = JSON.stringify(Object.fromEntries(["id", "backendSessionId", "daemonEpoch", "incarnation", "lifecycle", "remoteConnectionState", "remoteGeneration", "remoteFailure", "recoveryState", "backendUnavailableReason", "reconnectLifecycle"].map((key) => [key, session[key]])));
-          if (seen.get(pane.dataset.leafId) === text) continue;
-          seen.set(pane.dataset.leafId, text);
-          note({ leaf: pane.dataset.leafId, holds: JSON.parse(text) });
+          const card = pane.closest('[data-leaf-id]')?.querySelector('[data-testid="terminal-pane-overlay"]')?.textContent ?? null;
+          if (seen.get(session.id) === text + card) continue;
+          seen.set(session.id, text + card);
+          note({ holds: JSON.parse(text), card });
         }
       }, 20);
       return invoke("plugin:event|listen", { event: "terminal_remote_status", target: { kind: "Any" }, handler: transformCallback(({ payload }) => note({ status: payload })) }).then(() => null);`);

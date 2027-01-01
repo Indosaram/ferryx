@@ -1242,7 +1242,9 @@ fn shown_at(cols: u16, rows: u16, bytes: &[u8]) -> String {
 async fn output_written_for_another_size_keeps_its_rows_in_this_pane() {
     const PROMPT: &str = "root@ab8b19fe38c1:~/project/.ferryx-worktrees/project/third# ";
     let first = format!("{PROMPT}echo first\r\nfirst\r\n{PROMPT}");
-    let second = format!("\r\x1b[K\r{PROMPT}echo second\r\nsecond\r\n{PROMPT}\r\x1b[K\r\x1b[A\x1b[K\r{PROMPT}");
+    let second = format!(
+        "\r\x1b[K\r{PROMPT}echo second\r\nsecond\r\n{PROMPT}\r\x1b[K\r\x1b[A\x1b[K\r{PROMPT}"
+    );
     let pane = replayed(vec![((62, 40), 1, first), ((45, 20), 2, second)], (62, 40)).await;
     // A pane that attaches later reads the same screen.
     for bytes in [pane.published.as_slice(), pane.later.as_bytes()] {
