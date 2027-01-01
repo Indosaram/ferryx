@@ -609,7 +609,8 @@ mod tests {
                     extra_sessions: Vec::new(),
                     seeded: true,
                     epoch: 0,
-                })
+                ..DeviceGrant::default()
+            })
                 .expect("grant");
             assert_eq!(issued.epoch, 1);
         }
@@ -656,7 +657,7 @@ mod tests {
         store
             .seed_pre_grant(&["old".to_string(), "new".to_string()])
             .expect("no reseed");
-        assert!(store.list().is_empty());
+        assert!(store.grant_for("old").is_none() && store.grant_for("new").is_none());
     }
 
     #[test]
@@ -722,7 +723,8 @@ mod tests {
                 extra_sessions: Vec::new(),
                 seeded: true,
                 epoch: 0,
-            })
+            ..DeviceGrant::default()
+        })
             .expect("grant");
         let dropped = store.retain_devices(&|id| id != "old").expect("retain");
         assert_eq!(dropped, vec!["old".to_string()]);

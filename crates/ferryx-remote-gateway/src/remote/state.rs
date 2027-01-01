@@ -1792,9 +1792,7 @@ impl RemoteGatewayState {
         let session_id = crate::worktree::parse_host_scoped_session_id(session_id)
             .map_or(session_id, |(_, raw)| raw);
         let requested = RemoteActiveDesktopSelection {
-            workspace_id: Some(
-                crate::remote::server::session_workspace(self, session_id).await,
-            ),
+            workspace_id: Some(crate::remote::server::session_workspace(self, session_id).await),
             session_id: Some(session_id.to_string()),
             ..Default::default()
         };
@@ -1854,8 +1852,8 @@ impl RemoteGatewayState {
                     .unwrap_or_default();
                 let granted = grant.is_some();
                 let grant = grant.unwrap_or_default();
-                let machine = device.access_scope
-                    == crate::remote::auth::DeviceAccessScope::Machine;
+                let machine =
+                    device.access_scope == crate::remote::auth::DeviceAccessScope::Machine;
                 let restricted = !machine || self.device_grants.is_owner_scoped(&device.id);
                 crate::remote::protocol::RemoteGrantInfo {
                     machine,
@@ -1902,9 +1900,12 @@ impl RemoteGatewayState {
     /// Machine device that was never scoped is restricted to nothing. Returns false when there
     /// was no access to withdraw. Writes to disk.
     pub fn revoke_device_grant(&self, device_id: &str) -> Result<bool, String> {
-        let machine = self.auth_manager.live_device(device_id).is_some_and(|device| {
-            device.access_scope == crate::remote::auth::DeviceAccessScope::Machine
-        });
+        let machine = self
+            .auth_manager
+            .live_device(device_id)
+            .is_some_and(|device| {
+                device.access_scope == crate::remote::auth::DeviceAccessScope::Machine
+            });
         let removed = self.device_grants.revoke(device_id, machine);
         if !matches!(removed, Ok(false)) {
             self.auth_manager.disconnect_device(device_id);

@@ -47,12 +47,8 @@ pub async fn scoped_device_middleware(
     {
         return next.run(request).await;
     }
-    let token = extract_token(request.headers()).or_else(|| {
-        axum::extract::Query::<AuthQuery>::try_from_uri(request.uri())
-            .ok()
-            .and_then(|query| query.0.token)
-    });
-    if let Some(token) = token {
+    // A ticketed request was already checked when its ticket was issued.
+    if let Some(token) = extract_token(request.headers()) {
         if let Ok(device) = state.auth_manager.validate_token_async(&token).await {
             if device.access_scope == DeviceAccessScope::Machine && state.grant_scoped(&device) {
                 return grant_refusal_response(

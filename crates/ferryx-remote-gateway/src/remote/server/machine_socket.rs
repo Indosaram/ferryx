@@ -1203,9 +1203,7 @@ pub async fn handle_machine_terminal_socket(
                         // a held pane refuses its bytes before any reaches the program and tells
                         // the viewer who holds it.
                         if let Some(refusal) = input_fence_refusal_message(
-                            &crate::remote::input_fence::InputDevice::PairedHost(
-                                device.id.clone(),
-                            ),
+                            &crate::remote::input_fence::InputDevice::PairedHost(device.id.clone()),
                             &target.session_id,
                             &bytes,
                         ) {

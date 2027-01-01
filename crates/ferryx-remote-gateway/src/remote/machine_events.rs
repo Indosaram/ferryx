@@ -897,7 +897,8 @@ pub async fn serve(
                             && work_tx.try_send(observation).is_err()
                         {
                             panel.clear();
-                            if !outbound.send(&mut socket, panel_resync_frame("backlog", None, None))
+                            if !outbound
+                                .send(&mut socket, panel_resync_frame("backlog", None, None))
                                 .await
                             {
                                 return;

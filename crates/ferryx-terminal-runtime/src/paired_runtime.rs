@@ -1814,10 +1814,7 @@ impl Runtime {
     ) -> Result<super::remote::RemoteOperation, super::PtyError> {
         self.operation(id, Command::AcknowledgeOutcome)
     }
-    pub fn take_input(
-        &self,
-        id: &str,
-    ) -> Result<super::remote::RemoteOperation, super::PtyError> {
+    pub fn take_input(&self, id: &str) -> Result<super::remote::RemoteOperation, super::PtyError> {
         self.operation(id, Command::TakeInput)
     }
     pub fn interrupt(
