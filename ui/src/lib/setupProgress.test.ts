@@ -36,12 +36,12 @@ const empty: OnboardingContext = {
 };
 
 describe("buildSetupProgress", () => {
-  it("marks nothing done and points at the first project for a fresh install", () => {
+  it("marks nothing done and points at sign-in for a fresh install", () => {
     const summary = summarizeSetupProgress(buildSetupProgress(empty));
 
     expect(summary.done).toBe(0);
     expect(summary.total).toBe(6);
-    expect(summary.nextItem?.id).toBe("project");
+    expect(summary.nextItem?.id).toBe("account");
   });
 
   it("reports complete setup as complete with no next item", () => {
@@ -71,9 +71,9 @@ describe("buildSetupProgress", () => {
   it("counts a goal the wizard recorded even when the capability is still missing", () => {
     // The wizard marks non-optional steps completed when the user advances past them, so a
     // pending capability it already recorded must not resurface here as a chore.
-    const summary = summarizeSetupProgress(buildSetupProgress(empty, ["project", "cli"]));
+    const summary = summarizeSetupProgress(buildSetupProgress(empty, ["account", "cli"]));
 
-    expect(summary.nextItem?.id).toBe("agents");
+    expect(summary.nextItem?.id).toBe("project");
     expect(summary.done).toBe(2);
     expect(buildSetupProgress(empty, ["cli"]).find((item) => item.id === "cli")?.done).toBe(true);
   });

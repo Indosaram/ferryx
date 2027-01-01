@@ -370,10 +370,10 @@ describe("markOnboardingStepsCompleted", () => {
     expect(result1.completedSteps).toEqual(["intro", "agents"]);
 
     const result2 = markOnboardingStepsCompleted(["features", "intro"], storage);
-    expect(result2.completedSteps).toEqual(["intro", "features", "agents"]);
+    expect(result2.completedSteps).toEqual(["intro", "agents", "features"]);
 
     const stored = JSON.parse(storage.getItem(ONBOARDING_STORAGE_KEY) ?? "{}");
-    expect(stored.completedSteps).toEqual(["intro", "features", "agents"]);
+    expect(stored.completedSteps).toEqual(["intro", "agents", "features"]);
   });
 });
 
@@ -584,8 +584,8 @@ describe("pendingOnboardingSteps", () => {
       accountLinked: true,
     };
     expect(pendingOnboardingSteps(state, ctx)).toEqual([
-      "features",
       "project",
+      "features",
     ]);
   });
 
@@ -685,14 +685,14 @@ describe("wizardSteps", () => {
     };
     expect(wizardSteps(ctx)).toEqual([
       "intro",
-      "features",
+      "account",
+      "project",
       "agents",
       "cli",
-      "project",
       "supervisor",
       "try",
       "phone",
-      "account",
+      "features",
     ]);
   });
 
@@ -720,14 +720,14 @@ describe("wizardSteps", () => {
     };
     expect(wizardSteps(ctx)).toEqual([
       "intro",
-      "features",
+      "account",
+      "project",
       "agents",
       "cli",
-      "project",
       "supervisor",
       "try",
       "phone",
-      "account",
+      "features",
     ]);
   });
 });
@@ -753,13 +753,13 @@ describe("satisfiedOnboardingSteps", () => {
     };
     expect(satisfiedOnboardingSteps(state, ctx)).toEqual([
       "intro",
-      "features",
+      "account",
+      "project",
       "agents",
       "cli",
-      "project",
       "supervisor",
       "phone",
-      "account",
+      "features",
     ]);
   });
 
@@ -776,7 +776,7 @@ describe("satisfiedOnboardingSteps", () => {
       projectCount: 0,
       accountLinked: true,
     };
-    expect(satisfiedOnboardingSteps(state, ctx)).toEqual(["supervisor", "phone", "account"]);
+    expect(satisfiedOnboardingSteps(state, ctx)).toEqual(["account", "supervisor", "phone"]);
   });
 
   it("reports only cli when its status is unknown and nothing else is done", () => {
@@ -792,7 +792,7 @@ describe("satisfiedOnboardingSteps", () => {
       projectCount: 0,
       accountLinked: true,
     };
-    expect(satisfiedOnboardingSteps(state, ctx)).toEqual(["cli", "supervisor", "phone", "account"]);
+    expect(satisfiedOnboardingSteps(state, ctx)).toEqual(["account", "cli", "supervisor", "phone"]);
   });
 });
 
@@ -920,12 +920,12 @@ describe("features step", () => {
     expect(pendingOnboardingSteps(upgraded, satisfiedCtx)).toEqual(["features"]);
     expect(satisfiedOnboardingSteps(upgraded, satisfiedCtx)).toEqual([
       "intro",
+      "account",
+      "project",
       "agents",
       "cli",
-      "project",
       "supervisor",
       "phone",
-      "account",
     ]);
 
     const doneState = markOnboardingStepsCompleted(
@@ -970,7 +970,7 @@ describe("account step", () => {
     expect(isOnboardingStepSatisfied("account", { ...ctx, accountLinked: true })).toBe(true);
     const steps = wizardSteps(ctx);
     expect(steps[0]).toBe("intro");
-    expect(steps[steps.length - 1]).toBe("account");
+    expect(steps[1]).toBe("account");
   });
 });
 
@@ -983,9 +983,9 @@ describe("phone step", () => {
     accountLinked: true,
   };
 
-  it("sits right before the account step", () => {
+  it("sits right before the closing features step", () => {
     const steps = wizardSteps(ctx);
-    expect(steps.slice(-2)).toEqual(["phone", "account"]);
+    expect(steps.slice(-2)).toEqual(["phone", "features"]);
   });
 
   it("is pending only when no device is paired and never forces auto-open", () => {
@@ -1015,8 +1015,8 @@ describe("try step", () => {
 
   it("sits between the supervisor and phone steps", () => {
     const steps = wizardSteps(ctx);
-    const at = steps.indexOf("project");
-    expect(steps.slice(at, at + 4)).toEqual(["project", "supervisor", "try", "phone"]);
+    const at = steps.indexOf("supervisor");
+    expect(steps.slice(at, at + 3)).toEqual(["supervisor", "try", "phone"]);
   });
 
   it("is never pending, never forces auto-open, and is done only once recorded", () => {
@@ -1049,8 +1049,8 @@ describe("supervisor step", () => {
     dismissed: false,
   };
 
-  it("comes right after the project step", () => {
-    const at = ONBOARDING_STEP_ORDER.indexOf("project");
+  it("comes right after the cli step", () => {
+    const at = ONBOARDING_STEP_ORDER.indexOf("cli");
     expect(ONBOARDING_STEP_ORDER[at + 1]).toBe("supervisor");
   });
 
