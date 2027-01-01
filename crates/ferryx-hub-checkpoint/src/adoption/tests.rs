@@ -57,6 +57,25 @@ async fn submit(pool: &SqlitePool, request_id: &str, text: &str) -> String {
     answer["receipt"]["goal_id"].as_str().unwrap().to_owned()
 }
 
+/// Admits one open goal through the store and returns its goal id.
+async fn admit(pool: &SqlitePool, request_id: &str, text: &str) -> String {
+    ferryx_hub_work::testkit::admit_as(pool, request_id, |request| {
+        request.source_adapter = ChannelProvider::DESKTOP;
+        request.body = text.to_owned();
+        request.instruction = text.to_owned();
+        request.title = format!("Goal {request_id}");
+        request.requirements = vec![crate::goals::contract::RequirementSpec {
+            id: "r1".into(),
+            text: "result.txt contains READY".into(),
+            verifier: "verify.sh exits 0".into(),
+        }];
+        request.operation_grant = vec![OperationClass::Edit, OperationClass::Test];
+    })
+    .await
+    .unwrap()
+    .goal_id
+}
+
 /// A second machine's hub with its own identity: one open goal and one completed goal.
 ///
 /// Written through a file pool of exactly one connection (the hub's own options and
@@ -86,27 +105,9 @@ async fn second_machine(dir: &Path) -> (String, String, String) {
         .unwrap();
     crate::storage::migrate(&pool).await.unwrap();
     let supervisor_id = provisioned(&pool, "local").await;
-    let open = submit(&pool, "slack-1", "Create result.txt containing READY.").await;
-    let done = submit(&pool, "slack-2", "Write the release notes.").await;
-    // A terminal goal is only valid on a settled lane (migration 0067): settle the lane first,
-    // exactly as the goal path does.
-    let lane: String =
-        sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
-            .bind(&done)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    crate::lanes::state::transition(
-        &pool,
-        &lane,
-        crate::lanes::state::LaneStatus::VerifiedDone,
-        Some(crate::lanes::state::GOAL_CONVERGED_REASON),
-    )
-    .await
-    .unwrap();
-    sqlx::query("UPDATE supervisor_goals SET run_state = 'completed' WHERE goal_id = ?")
-        .bind(&done)
-        .execute(&pool)
+    let open = admit(&pool, "slack-1", "Create result.txt containing READY.").await;
+    let done = admit(&pool, "slack-2", "Write the release notes.").await;
+    ferryx_hub_work::testkit::put(&pool, &done, ferryx_hub_work::Phase::Done, &[])
         .await
         .unwrap();
     let connection = pool.acquire().await.unwrap().detach();
@@ -188,6 +189,39 @@ async fn standby_archives_once_and_lists_only_open_goals() {
     assert_eq!(listed[0].supervisor_id, supervisor_id);
     assert_eq!(listed[0].title, "Goal slack-1");
     assert!(listed.iter().all(|goal| goal.goal_id != done));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// An archive is read as it is, so one of a build without the work core lists its open goals too.
+#[tokio::test]
+async fn an_archive_of_the_old_shape_lists_its_open_goals() {
+    let dir = temp_dir("old-shape");
+    let path = dir.join(LIVE_DB);
+    let pool = ferryx_hub_work::testkit::old_database(&path).await.unwrap();
+    for sql in [
+        "INSERT INTO supervisor_identity(supervisor_id, owner_principal, created_at) VALUES('aaaaaaaa-0000-4000-8000-000000000001','owner:u1','now')",
+        "INSERT INTO supervisor_projects(project_id, supervisor_id, name, repo_identity, created_at)
+         VALUES('cccccccc-0000-4000-8000-000000000003','aaaaaaaa-0000-4000-8000-000000000001','ferryx','github.com/example/ferryx','now')",
+        "INSERT INTO lanes(key, title, lead_session_key, cwd, session_key, status, done_signals, last_activity_at)
+         VALUES('open','Open goal','lead','/tmp','lead','working','file a','now'),
+               ('done','Done goal','lead','/tmp','lead','verified_done','file a','now')",
+        "INSERT INTO lane_goal(lane_key, updated_at) VALUES('open','now'), ('done','now')",
+        "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key, owner_principal, run_state, created_at, updated_at)
+         VALUES('dddddddd-0000-4000-8000-000000000001','aaaaaaaa-0000-4000-8000-000000000001','cccccccc-0000-4000-8000-000000000003','open','owner:u1','running','now','now'),
+               ('dddddddd-0000-4000-8000-000000000002','aaaaaaaa-0000-4000-8000-000000000001','cccccccc-0000-4000-8000-000000000003','done','owner:u1','completed','now','now')",
+    ] {
+        sqlx::query(sql).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+    fs::rename(&path, dir.join(format!("{ARCHIVE_PREFIX}{NOW}"))).unwrap();
+
+    let goals = archived_goals(&dir).await.unwrap();
+
+    let found: Vec<(&str, &str)> = goals
+        .iter()
+        .map(|g| (g.goal_id.as_str(), g.run_state.as_str()))
+        .collect();
+    assert_eq!(found, [("dddddddd-0000-4000-8000-000000000001", "running")]);
     fs::remove_dir_all(&dir).unwrap();
 }
 

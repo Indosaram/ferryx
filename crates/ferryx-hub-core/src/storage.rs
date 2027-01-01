@@ -271,9 +271,10 @@ pub async fn backup_once(pool: &SqlitePool, target: &Path) -> Result<()> {
     })
     .await
     .map_err(|error| HubError::message(format!("database copy sync: {error}")))??;
+    // Checked before it takes its name: a damaged copy is written again by the next start.
+    check_copy(&partial).await?;
     tokio::fs::rename(&partial, target).await?;
     sync_parent(target).await?;
-    check_copy(target).await?;
     Ok(())
 }
 
@@ -1113,5 +1114,38 @@ mod tests {
                 [("supervisor_harness_bins".to_owned(), kept.to_owned())]
             );
         }
+    }
+
+    /// A source row its schema forbids: `VACUUM INTO` copies it, so the copy is damaged too.
+    #[tokio::test]
+    async fn a_damaged_copy_never_takes_its_name_and_is_written_again() {
+        let dir = std::env::temp_dir().join(format!("ferryx-copy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pool = connect_for_hub(&dir.join("hub.sqlite")).await.unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        for sql in [
+            "CREATE TABLE checked(n INTEGER)",
+            "INSERT INTO checked VALUES(NULL)",
+            "PRAGMA writable_schema = ON",
+            "UPDATE sqlite_master SET sql = 'CREATE TABLE checked(n INTEGER NOT NULL)' WHERE name = 'checked'",
+            "PRAGMA writable_schema = RESET",
+        ] {
+            sqlx::query(sql).execute(&mut *conn).await.unwrap();
+        }
+        drop(conn);
+        let target = dir.join("copy.sqlite");
+
+        let damaged = backup_once(&pool, &target).await;
+
+        assert!(damaged.is_err(), "{damaged:?}");
+        assert!(!target.exists(), "a damaged copy took the backup's name");
+        sqlx::query("DELETE FROM checked")
+            .execute(&pool)
+            .await
+            .unwrap();
+        backup_once(&pool, &target).await.unwrap();
+        assert!(target.exists());
+        close_fully(&pool).await;
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

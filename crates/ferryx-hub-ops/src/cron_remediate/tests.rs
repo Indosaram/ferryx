@@ -1749,6 +1749,21 @@ async fn count(pool: &SqlitePool, sql: &str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
 }
 
+/// A problem of `job` that follows a goal admitted through the store, on the goal's lane.
+async fn followed_problem(job: &str) -> (SqlitePool, i64, String) {
+    let (pool, id) = seeded(job, json!({"command": "true"}), "connection reset").await;
+    let goal_id = ferryx_hub_work::testkit::admit(&pool, job).await.unwrap().goal_id;
+    sqlx::query(
+        "UPDATE cron_problems SET status = 'remediating',
+                lane_key = (SELECT lane_key FROM supervisor_goals WHERE goal_id = ?)",
+    )
+    .bind(&goal_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    (pool, id, goal_id)
+}
+
 /// `(goal_id, lane_key, run_state, state_detail)` of the one goal.
 async fn the_goal(pool: &SqlitePool) -> (String, String, String, Option<String>) {
     sqlx::query_as("SELECT goal_id, lane_key, run_state, state_detail FROM supervisor_goals")
@@ -2014,47 +2029,43 @@ async fn a_natural_recovery_revokes_a_claimed_send_in_the_running_generation() {
 
 #[tokio::test]
 async fn a_cron_problem_follows_its_goal() {
-    let checkout = job_checkout(true);
-    let cwd = checkout.join("jobs");
-    let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report").await;
-    quiet_hub(&pool, &checkout).on_problem(id, "meta").await.unwrap();
-    let set = |state: &'static str, detail: &'static str| {
-        let pool = pool.clone();
+    use ferryx_hub_work::model::{BlockKind, BlockRef, Phase};
+    use ferryx_hub_work::testkit::put;
+    let (pool, id, goal_id) = followed_problem("nightly-report").await;
+    let follow = |phase: Phase, blocks: Vec<(BlockKind, Option<BlockRef>)>| {
+        let (pool, goal_id) = (pool.clone(), goal_id.clone());
         async move {
-            // A goal ends only with its lane (migration 0067): close the lane first.
-            if matches!(state, "completed" | "cancelled") {
-                sqlx::query("UPDATE lanes SET status = 'closed' WHERE key IN (SELECT lane_key FROM supervisor_goals)")
-                    .execute(&pool)
-                    .await
-                    .unwrap();
-            }
-            sqlx::query("UPDATE supervisor_goals SET run_state = ?, state_detail = ?")
-                .bind(state)
-                .bind(detail)
-                .execute(&pool)
-                .await
-                .unwrap();
+            put(&pool, &goal_id, phase, &blocks).await.unwrap();
             follow_goals(&pool).await.unwrap();
         }
     };
-    set("degraded", "LAUNCH_FAILED: no agent").await;
+    let launch_failed = Some(BlockRef::Code("LAUNCH_FAILED".to_owned()));
+    follow(Phase::Queued, vec![(BlockKind::SetupMissing, launch_failed)]).await;
     let (state, detail) = status(&pool, id).await;
     assert_eq!(state, "needs_owner");
     assert!(detail.evidence.as_deref().is_some_and(|evidence| evidence.contains("LAUNCH_FAILED")), "{detail:?}");
-    set("running", "").await;
+    follow(Phase::Running, Vec::new()).await;
     assert_eq!(status(&pool, id).await.0, "remediating");
-    set("cancelled", "OWNER_CANCELLED: by desktop").await;
-    assert_eq!(status(&pool, id).await.0, "ignored");
-    sqlx::query("UPDATE cron_problems SET status = 'remediating'").execute(&pool).await.unwrap();
-    set("completed", "VERIFIED: {}").await;
+    follow(Phase::Done, Vec::new()).await;
     assert_eq!(status(&pool, id).await.0, "fixed");
     // A problem following a goal is never swept as stale.
     sqlx::query("UPDATE cron_problems SET status = 'remediating', updated_at = '2000-01-01T00:00:00+00:00'")
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(quiet_hub(&pool, &checkout).sweep_stale_remediating().await.unwrap(), 0);
-    let _ = std::fs::remove_dir_all(checkout);
+    let r = remediator(&pool, "transient_retry_once", Arc::new(RecordingFake::default()));
+    assert_eq!(r.sweep_stale_remediating().await.unwrap(), 0);
+}
+
+/// The owner's cancel is read from the goal's state: no detail text names who cancelled.
+#[tokio::test]
+async fn a_cancelled_goal_leaves_its_unfinished_problem_ignored() {
+    let (pool, id, goal_id) = followed_problem("nightly-report").await;
+    ferryx_hub_work::testkit::put(&pool, &goal_id, ferryx_hub_work::model::Phase::Cancelled, &[])
+        .await
+        .unwrap();
+    follow_goals(&pool).await.unwrap();
+    assert_eq!(status(&pool, id).await.0, "ignored");
 }
 
 #[tokio::test]
@@ -2083,6 +2094,41 @@ async fn a_publishing_fix_waits_for_the_owner_after_its_staged_file_passes() {
     sqlx::query("UPDATE cron_problems SET status = 'fixed'").execute(&pool).await.unwrap();
     assert_eq!(publish_hold(&pool, &lane_key).await.unwrap(), None);
     let _ = std::fs::remove_dir_all(checkout);
+}
+
+/// The approved rerun that verified releases the goal's publish hold in the write that records
+/// the problem as fixed.
+#[tokio::test]
+async fn an_approved_publish_rerun_fixes_the_problem_and_releases_the_hold_together() {
+    use ferryx_hub_work::model::{BlockKind, BlockRef, Phase};
+    let (pool, id, goal_id) = followed_problem("omon-playstore-daily-publish").await;
+    ferryx_hub_work::testkit::put(
+        &pool,
+        &goal_id,
+        Phase::Checking,
+        &[(BlockKind::OwnerDecision, Some(BlockRef::Code(CRON_PUBLISH_APPROVAL.to_owned())))],
+    )
+    .await
+    .unwrap();
+    follow_goals(&pool).await.unwrap();
+    assert_eq!(status(&pool, id).await.0, "needs_owner");
+    let fake = Arc::new(RecordingFake::default());
+    fake.receipts
+        .lock()
+        .unwrap()
+        .push(receipt("succeeded", "published https://play.google.com/store/apps/details?id=x"));
+
+    remediator(&pool, "transient_retry_once", fake).approve_rerun(id).await.unwrap().unwrap();
+
+    assert_eq!(status(&pool, id).await.0, "fixed");
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM work_blocks WHERE goal_id = ? AND kind = 'owner_decision' AND closed_at_ms IS NULL",
+    )
+    .bind(&goal_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(open, 0);
 }
 
 // A cron goal's worker leaves its fix uncommitted in the job's live checkout (its grant has no

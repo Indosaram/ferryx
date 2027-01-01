@@ -53,5 +53,6 @@ ferryx-hub-checkpoint = { path = "../ferryx-hub-checkpoint", features = ["test-s
 ferryx-hub-core = { path = "../ferryx-hub-core", features = ["test-support"] }
 ferryx-hub-engine = { path = "../ferryx-hub-engine", features = ["test-support"] }
 ferryx-hub-sync = { path = "../ferryx-hub-sync", features = ["test-support"] }
+ferryx-hub-work = { path = "../ferryx-hub-work", features = ["test-support"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
 tower = { version = "0.5", features = ["util"] }

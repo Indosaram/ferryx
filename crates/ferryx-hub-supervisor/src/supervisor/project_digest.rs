@@ -439,6 +439,8 @@ fn cap(lines: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use chrono::{Duration, TimeZone};
+    use ferryx_hub_work::model::Phase;
+    use ferryx_hub_work::testkit;
     use serde_json::json;
 
     use super::*;
@@ -451,7 +453,6 @@ mod tests {
 
     struct Fixture {
         pool: SqlitePool,
-        supervisor_id: String,
         project_id: String,
     }
 
@@ -484,7 +485,6 @@ mod tests {
         .unwrap();
         Fixture {
             pool,
-            supervisor_id: identity.supervisor_id,
             project_id: project.project_id,
         }
     }
@@ -522,31 +522,30 @@ mod tests {
         goal: Option<&str>,
     ) {
         let pool = &fixture.pool;
-        sqlx::query(
-            "INSERT INTO lanes(key, title, lead_session_key, cwd, session_key, status,
-                    done_signals, last_activity_at, host_id)
-             VALUES(?,?,?,?,?,?,'file marker','2026-12-14T00:00:00Z','mac')",
-        )
-        .bind(key)
-        .bind(key)
-        .bind("lead")
-        .bind(cwd)
-        .bind("lead")
-        // A completed goal needs a verified lane (migration 0067's lifecycle trigger).
-        .bind(if goal == Some("completed") {
-            "verified_done"
-        } else {
-            "working"
-        })
-        .execute(pool)
-        .await
-        .unwrap();
+        // A goal's lane is the one admission gave it; a lane without a goal is named `key`.
+        let key = match goal {
+            Some(state) => goal_lane(fixture, key, cwd, state).await,
+            None => {
+                sqlx::query(
+                    "INSERT INTO lanes(key, title, lead_session_key, cwd, session_key, status,
+                            done_signals, last_activity_at, host_id)
+                     VALUES(?,?,'lead',?,'lead','working','file marker','2026-12-14T00:00:00Z','mac')",
+                )
+                .bind(key)
+                .bind(key)
+                .bind(cwd)
+                .execute(pool)
+                .await
+                .unwrap();
+                key.to_owned()
+            }
+        };
         sqlx::query(
             "INSERT INTO lane_pull_requests(lane_key, repo, pr_number, state, url, title,
                     head_branch, observed_at)
              VALUES(?,?,?,'open',?,?,?,'2026-12-14T00:00:00Z')",
         )
-        .bind(key)
+        .bind(&key)
         .bind(REPO)
         .bind(number)
         .bind(format!("https://github.com/{REPO}/pull/{number}"))
@@ -555,28 +554,44 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
-        let Some(run_state) = goal else {
-            return;
+    }
+
+    /// Admits a goal of the fixture's project through the store, brings it to `state` and
+    /// returns its lane, placed at `cwd` on `mac`.
+    async fn goal_lane(fixture: &Fixture, name: &str, cwd: &str, state: &str) -> String {
+        let pool = &fixture.pool;
+        let goal_id = testkit::admit_as(pool, name, |request| {
+            request.project_id.clone_from(&fixture.project_id);
+        })
+        .await
+        .unwrap()
+        .goal_id;
+        let phase = match state {
+            "completed" => Phase::Done,
+            "running" => Phase::Running,
+            other => panic!("no fixture for {other}"),
         };
-        sqlx::query("INSERT INTO lane_goal(lane_key, updated_at) VALUES(?,'2026-12-14T00:00:00Z')")
-            .bind(key)
-            .execute(pool)
-            .await
-            .unwrap();
+        testkit::put(pool, &goal_id, phase, &[]).await.unwrap();
         sqlx::query(
-            "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key,
-                    owner_principal, run_state, revision, operation_grant, created_at, updated_at)
-             VALUES(?,?,?,?,?,?,1,'[]','2026-12-14T00:00:00Z','2026-12-14T08:00:00Z')",
+            "UPDATE supervisor_goals SET updated_at = '2026-12-14T08:00:00Z' WHERE goal_id = ?",
         )
-        .bind(uuid::Uuid::new_v4().to_string())
-        .bind(&fixture.supervisor_id)
-        .bind(&fixture.project_id)
-        .bind(key)
-        .bind(OWNER)
-        .bind(run_state)
+        .bind(&goal_id)
         .execute(pool)
         .await
         .unwrap();
+        let lane: String =
+            sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
+                .bind(&goal_id)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        sqlx::query("UPDATE lanes SET cwd = ?, host_id = 'mac' WHERE key = ?")
+            .bind(cwd)
+            .bind(&lane)
+            .execute(pool)
+            .await
+            .unwrap();
+        lane
     }
 
     fn pr_lane(number: u64, head: &str, checks: CheckState) -> PrLane {

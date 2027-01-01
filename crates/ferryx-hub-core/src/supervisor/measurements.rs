@@ -761,9 +761,9 @@ mod tests {
         ] {
             sqlx::query(
                 "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key,
-                     owner_principal, run_state, created_at, updated_at)
+                     owner_principal, created_at, updated_at)
                  VALUES(?, '11111111-1111-4111-8111-111111111111',
-                        '22222222-2222-4222-8222-222222222222', ?, 'owner', 'ready', ?, ?)",
+                        '22222222-2222-4222-8222-222222222222', ?, 'owner', ?, ?)",
             )
             .bind(id)
             .bind(format!("k-{id}"))

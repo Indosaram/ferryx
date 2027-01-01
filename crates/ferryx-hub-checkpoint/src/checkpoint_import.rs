@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use ferryx_hub_core::supervisor::delivery::Revocations;
+use ferryx_hub_work::store::{apply_in, Context, StoreError};
+use ferryx_hub_work::{BlockKind, BlockRef, Command as WorkCommand};
 use serde::Serialize;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
@@ -41,9 +44,6 @@ const MERGING_DB: &str = "hub.sqlite.merging";
 pub const IMPORT_STATUS_FILE: &str = "checkpoint-import-status.json";
 /// A `hub.sqlite.pre-lease-<ts>` file marks an archived (handed-over) hub: it counts as fresh.
 const ARCHIVED_PREFIX: &str = "hub.sqlite.pre-lease-";
-/// Run states a hold may interrupt (the `held_from` CHECK of migration 0024).
-const HOLDABLE_STATES: &str = "'ready','dispatching','running','waiting_children',\
-    'waiting_event','awaiting_owner','verifying','degraded','delivery_uncertain'";
 
 /// Errors returned by checkpoint import.
 #[derive(Debug, thiserror::Error)]
@@ -70,6 +70,8 @@ pub enum ImportError {
     Sql(#[from] sqlx::Error),
     #[error(transparent)]
     Hub(#[from] crate::error::HubError),
+    #[error(transparent)]
+    Work(#[from] StoreError),
 }
 
 impl ImportError {
@@ -81,7 +83,7 @@ impl ImportError {
             Self::ProviderRollbackUnsupported { .. } => CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED,
             Self::Manifest(_) => "CHECKPOINT_MANIFEST_INVALID",
             Self::Memory(_) => "CHECKPOINT_MEMORY_RESTORE_FAILED",
-            Self::Io(_) | Self::Sql(_) | Self::Hub(_) => "CHECKPOINT_IMPORT_FAILED",
+            Self::Io(_) | Self::Sql(_) | Self::Hub(_) | Self::Work(_) => "CHECKPOINT_IMPORT_FAILED",
         }
     }
 }
@@ -120,7 +122,6 @@ pub struct ImportOutcome {
     pub staged_db: PathBuf,
     pub unmapped_hosts: Vec<String>,
     pub held_goals: Vec<String>,
-    pub released_dispatches: u64,
     pub memory: MemoryRestore,
     /// Owner-only files written: the merged hub env file when the checkpoint carried keys.
     pub secrets: Vec<PathBuf>,
@@ -133,7 +134,6 @@ pub struct HostMapping {
     pub held_goals: Vec<String>,
     /// Goals an earlier import held that this run released because their host is mapped now.
     pub restored_goals: Vec<String>,
-    pub released_dispatches: u64,
 }
 
 /// The local host id for an exported `machine:<id>` host id: `local` for this machine, the
@@ -446,8 +446,7 @@ async fn close_single_connection_pool(pool: &SqlitePool) {
 }
 
 /// Opens a staged database file as one connection in rollback-journal mode, so the result
-/// is a single file that can be renamed without WAL sidecars. No migration runs here: the
-/// real open migrates after the swap.
+/// is a single file that can be renamed without WAL sidecars.
 async fn open_staged(path: &Path) -> Result<SqlitePool, sqlx::Error> {
     let options = SqliteConnectOptions::new()
         .filename(path)
@@ -464,18 +463,16 @@ async fn open_staged(path: &Path) -> Result<SqlitePool, sqlx::Error> {
 ///
 /// `machine:<own>` becomes `local`, a paired machine becomes its paired host id, and any
 /// other id stays as it is. An `unmapped:<id>` host (the exporter could not scope it) is
-/// unmapped too. Every goal tied to an unmapped host (through its execution
-/// binding or its lane) has its ready dispatch released and is held `paused` with
-/// `held_detail = REMOTE_HOST_UNMAPPED`; it is never redirected to another pane. Run again
-/// (a later import, or after pairing), it maps hosts that became paired and restores the
-/// goals it held whose hosts are all mapped now.
+/// unmapped too. Every open goal tied to an unmapped host (through its execution binding or
+/// its lane) gets an `owner_decision` block `REMOTE_HOST_UNMAPPED`; it is never redirected to
+/// another pane. Run again (a later import, or after pairing), it maps hosts that became
+/// paired and closes the block of every goal whose hosts are all mapped now.
 pub async fn map_host_ids(
     pool: &SqlitePool,
     own_machine_id: &str,
     paired: &[PairedHostMapping],
     now_ts: i64,
-) -> Result<HostMapping, sqlx::Error> {
-    let now = timestamp(now_ts);
+) -> Result<HostMapping, ImportError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     // Export rewrites `host_id` only in tables that have the column; so does import.
     let mut tables = Vec::new();
@@ -524,8 +521,9 @@ pub async fn map_host_ids(
         }
         let goals: Vec<String> = sqlx::query_scalar(
             "SELECT goal_id FROM supervisor_goals
-             WHERE goal_id IN (SELECT goal_id FROM supervisor_execution_bindings WHERE host_id = ?)
-                OR lane_key IN (SELECT key FROM lanes WHERE host_id = ?)",
+             WHERE phase NOT IN ('done','cancelled')
+               AND (goal_id IN (SELECT goal_id FROM supervisor_execution_bindings WHERE host_id = ?)
+                    OR lane_key IN (SELECT key FROM lanes WHERE host_id = ?))",
         )
         .bind(&host)
         .bind(&host)
@@ -534,64 +532,35 @@ pub async fn map_host_ids(
         blocked.extend(goals);
         mapping.unmapped_hosts.push(host);
     }
-    for goal_id in &blocked {
-        let released = sqlx::query(
-            "UPDATE supervisor_dispatches
-             SET state = 'released', claimed_at = COALESCE(claimed_at, ?), updated_at = ?
-             WHERE goal_id = ? AND state = 'ready'",
-        )
-        .bind(&now)
-        .bind(&now)
-        .bind(goal_id)
-        .execute(&mut *tx)
-        .await?;
-        mapping.released_dispatches += released.rows_affected();
-        // SQLite evaluates every right-hand side against the old row: held_from keeps the
-        // state the hold interrupted.
-        sqlx::query(&format!(
-            "UPDATE supervisor_goals
-             SET held_from = run_state, held_detail = ?, run_state = 'paused', state_detail = ?,
-                 updated_at = ?
-             WHERE goal_id = ? AND run_state IN ({HOLDABLE_STATES})"
-        ))
-        .bind(REMOTE_HOST_UNMAPPED)
-        .bind(REMOTE_HOST_UNMAPPED)
-        .bind(&now)
-        .bind(goal_id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    let held: Vec<(String, Option<String>)> = sqlx::query_as(
-        "SELECT goal_id, held_from FROM supervisor_goals
-         WHERE run_state = 'paused' AND held_detail = ? ORDER BY goal_id",
+    // Neither command types anything, so the fence is never used.
+    let revocations = Revocations::default();
+    let context = Context {
+        revocations: &revocations,
+        now_ms: now_ts.saturating_mul(1000),
+        delivery: None,
+    };
+    let held: BTreeSet<String> = sqlx::query_scalar(
+        "SELECT goal_id FROM work_blocks WHERE kind = 'owner_decision' AND ref = ?
+           AND closed_at_ms IS NULL",
     )
     .bind(REMOTE_HOST_UNMAPPED)
     .fetch_all(&mut *tx)
-    .await?;
-    for (goal_id, held_from) in held {
-        if blocked.contains(&goal_id) {
-            mapping.held_goals.push(goal_id);
-            continue;
-        }
-        // Its host is mapped now. A dispatch released by the hold was never sent, so a goal
-        // held while ready or dispatching goes back to ready for a fresh dispatch.
-        let state = match held_from.as_deref() {
-            None | Some("ready") | Some("dispatching") => "ready",
-            Some(other) => other,
-        };
-        sqlx::query(
-            "UPDATE supervisor_goals
-             SET run_state = ?, state_detail = NULL, held_from = NULL, held_detail = NULL,
-                 updated_at = ?
-             WHERE goal_id = ?",
-        )
-        .bind(state)
-        .bind(&now)
-        .bind(&goal_id)
-        .execute(&mut *tx)
-        .await?;
-        mapping.restored_goals.push(goal_id);
+    .await?
+    .into_iter()
+    .collect();
+    let block = || (BlockKind::OwnerDecision, Some(BlockRef::RemoteHostUnmapped));
+    for goal_id in &blocked {
+        let (kind, reference) = block();
+        let open = WorkCommand::OpenBlock { kind, reference };
+        apply_in(&mut tx, &context, goal_id, open).await?;
     }
+    for goal_id in held.difference(&blocked) {
+        let (kind, reference) = block();
+        let close = WorkCommand::CloseBlock { kind, reference };
+        apply_in(&mut tx, &context, goal_id, close).await?;
+        mapping.restored_goals.push(goal_id.clone());
+    }
+    mapping.held_goals = blocked.into_iter().collect();
     tx.commit().await?;
     Ok(mapping)
 }
@@ -986,7 +955,6 @@ async fn import_staged(
         staged_db: target_hub_dir.join(INCOMING_DB),
         unmapped_hosts: mapping.unmapped_hosts,
         held_goals: mapping.held_goals,
-        released_dispatches: mapping.released_dispatches,
         memory,
         secrets,
         profile,
@@ -1048,7 +1016,8 @@ async fn clear_source_pane_sessions(pool: &SqlitePool) -> Result<(), sqlx::Error
     Ok(())
 }
 
-/// Copies the unpacked database to `tmp` and maps its host ids there. The checkpoint's source
+/// Copies the unpacked database to `tmp`, converts the copy to this build's schema and maps its
+/// host ids there. The checkpoint's source
 /// machine is recorded in it ([`crate::cron_pin::IMPORT_SOURCE_KEY`]) and a job the exporter
 /// left unpinned (a build from before pinning) is pinned to that machine, the one that ran it.
 async fn stage_database(
@@ -1070,6 +1039,10 @@ async fn stage_database(
     .await
     .map_err(io::Error::other)??;
     let pool = open_staged(tmp).await?;
+    if let Err(error) = crate::storage::migrate(&pool).await {
+        close_single_connection_pool(&pool).await;
+        return Err(error.into());
+    }
     let mapped = map_host_ids(&pool, own_machine_id, paired, now_ts).await;
     // An exporter that did not name itself leaves its rows to no known machine.
     let source = match source_machine_id.trim() {
@@ -1092,7 +1065,7 @@ async fn stage_database(
     close_single_connection_pool(&pool).await;
     pane_reset?;
     pinned?;
-    Ok(mapped?)
+    mapped
 }
 
 /// Runs blocking file work of the staged swap off the runtime.
@@ -1364,7 +1337,7 @@ mod tests {
         )
         .await;
         for &(lane, goal, host) in goals {
-            let request = format!("req-{lane}");
+            let request = ferryx_hub_core::supervisor::dispatch_request_id(goal, 1, 1);
             let git_dir = format!("/repo/{lane}");
             exec(
                 &pool,
@@ -1383,8 +1356,8 @@ mod tests {
             exec(
                 &pool,
                 "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key, owner_principal,
-                     run_state, created_at, updated_at)
-                 VALUES(?, ?, ?, ?, 'owner:u1', 'ready', ?, ?)",
+                     created_at, updated_at)
+                 VALUES(?, ?, ?, ?, 'owner:u1', ?, ?)",
                 &[goal, SUP, PROJECT, lane, NOW, NOW],
             )
             .await;
@@ -1799,6 +1772,114 @@ mod tests {
         fs::remove_dir_all(&fx.root).unwrap();
     }
 
+    /// A goal's state, the refs of its open blocks, how many notices and ready dispatches it has.
+    async fn goal_state(pool: &SqlitePool, goal: &str) -> (String, Vec<String>, i64, i64) {
+        let state = sqlx::query_scalar("SELECT run_state FROM supervisor_goals WHERE goal_id = ?")
+            .bind(goal)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let blocks = sqlx::query_scalar(
+            "SELECT ref FROM work_blocks WHERE goal_id = ? AND closed_at_ms IS NULL",
+        )
+        .bind(goal)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let notices = sqlx::query_scalar("SELECT COUNT(*) FROM work_outbox WHERE goal_id = ?")
+            .bind(goal)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        let dispatch = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM supervisor_dispatches WHERE goal_id = ? AND state = 'ready'",
+        )
+        .bind(goal)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        (state, blocks, notices, dispatch)
+    }
+
+    /// A staged copy made by a build without the work core: one goal it had paused for an
+    /// unmapped host.
+    async fn old_shape_database(path: &Path) {
+        let pool = ferryx_hub_work::testkit::old_database(path).await.unwrap();
+        seed_identity(&pool, SUP).await;
+        let request = ferryx_hub_core::supervisor::dispatch_request_id(G1, 1, 1);
+        for (sql, binds) in [
+            ("INSERT INTO supervisor_projects(project_id, supervisor_id, name, repo_identity, created_at)
+              VALUES(?, ?, 'ferryx', 'github.com/o/ferryx', ?)", vec![PROJECT, SUP, NOW]),
+            ("INSERT INTO lanes(key, title, lead_session_key, cwd, session_key, status, done_signals,
+                  last_activity_at, host_id)
+              VALUES('lane-s', 'Lane', 'lead', '/tmp', 'lead', 'blocked', 'file a', ?, 'machine:machine-c')", vec![NOW]),
+            ("INSERT INTO lane_goal(lane_key, updated_at) VALUES('lane-s', ?)", vec![NOW]),
+            ("INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key, owner_principal,
+                  run_state, state_detail, held_from, held_detail, created_at, updated_at)
+              VALUES(?, ?, ?, 'lane-s', 'owner:u1', 'paused', 'REMOTE_HOST_UNMAPPED', 'ready',
+                     'REMOTE_HOST_UNMAPPED', ?, ?)", vec![G1, SUP, PROJECT, NOW, NOW]),
+            ("INSERT INTO supervisor_execution_bindings(goal_id, kind, host_id, updated_at)
+              VALUES(?, 'pty', 'machine:machine-c', ?)", vec![G1, NOW]),
+            ("INSERT INTO supervisor_dispatches(goal_id, goal_revision, ordinal, request_id, generation,
+                  instruction, state, claimed_at, created_at, updated_at)
+              VALUES(?, 1, 1, ?, 1, 'continue', 'released', ?, ?, ?)", vec![G1, &request, NOW, NOW, NOW]),
+        ] {
+            exec(&pool, sql, &binds).await;
+        }
+        crate::storage::close_fully(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn an_old_checkpoint_is_converted_once_and_its_unmapped_goal_told_once() {
+        let root = temp_root("old-shape");
+        let unpacked = root.join("unpacked.sqlite");
+        old_shape_database(&unpacked).await;
+        let original = fs::read(&unpacked).unwrap();
+        let staged = root.join(INCOMING_TMP);
+
+        // The second run stands for one that was cut off after staging and started again.
+        for _ in 0..2 {
+            stage_database(
+                &unpacked,
+                &staged,
+                "machine-a",
+                "machine-b",
+                &[],
+                1_800_000_000,
+            )
+            .await
+            .unwrap();
+        }
+
+        assert_eq!(
+            fs::read(&unpacked).unwrap(),
+            original,
+            "the archive copy is only read"
+        );
+        let pool = crate::storage::connect(&staged).await.unwrap();
+        let (state, blocks, notices, _) = goal_state(&pool, G1).await;
+        assert_eq!(
+            (state.as_str(), blocks, notices),
+            ("awaiting_owner", vec![REMOTE_HOST_UNMAPPED.to_owned()], 1)
+        );
+
+        let mapped = map_host_ids(
+            &pool,
+            "machine-a",
+            &[paired("paired-c", "machine-c")],
+            1_800_000_100,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(mapped.restored_goals, [G1]);
+        let (state, blocks, notices, dispatch) = goal_state(&pool, G1).await;
+        assert_eq!((state.as_str(), blocks, notices), ("ready", Vec::new(), 1));
+        assert_eq!(dispatch, 1, "the queue sends it again");
+        crate::storage::close_fully(&pool).await;
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[tokio::test]
     async fn an_unmapped_host_holds_its_goal_visibly_until_that_machine_is_paired() {
         // `stranger` is neither local nor paired on machine-a: export marks it unmapped.
@@ -1809,6 +1890,16 @@ mod tests {
         ];
         let fx = fixture("unmapped", &goals, false).await;
         let hub = fx.root.join("hub");
+        // The same archive twice: the goal is held once and told once.
+        import(
+            &fx.archive,
+            &hub,
+            "machine-a",
+            &[],
+            options(&fx.root, &hub, 1_800_000_000),
+        )
+        .await
+        .unwrap();
         let outcome = import(
             &fx.archive,
             &hub,
@@ -1823,7 +1914,6 @@ mod tests {
             ["machine:machine-c", "unmapped:stranger"]
         );
         assert_eq!(outcome.held_goals, [G2, G3]);
-        assert_eq!(outcome.released_dispatches, 2);
         let status: serde_json::Value =
             serde_json::from_slice(&fs::read(hub.join(IMPORT_STATUS_FILE)).unwrap()).unwrap();
         assert_eq!(
@@ -1843,31 +1933,16 @@ mod tests {
         let manifest = extract_database(&fx.archive, &extracted).unwrap();
         assert_eq!(manifest.source_machine_id, "machine-a");
         assert!(extracted.exists(), "the database alone is extracted");
-        type Held = (String, Option<String>, Option<String>, Option<String>);
-        let held: Held = sqlx::query_as(
-            "SELECT run_state, state_detail, held_from, held_detail FROM supervisor_goals WHERE goal_id = ?",
-        )
-        .bind(G2)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        let code = Some(REMOTE_HOST_UNMAPPED.to_owned());
+        // Held by one owner block each; nothing is superseded or typed.
         assert_eq!(
-            held,
+            goal_state(&pool, G2).await,
             (
-                "paused".to_owned(),
-                code.clone(),
-                Some("ready".to_owned()),
-                code
+                "awaiting_owner".to_owned(),
+                vec![REMOTE_HOST_UNMAPPED.to_owned()],
+                1,
+                1
             )
         );
-        let dispatch: String =
-            sqlx::query_scalar("SELECT state FROM supervisor_dispatches WHERE goal_id = ?")
-                .bind(G2)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(dispatch, "released");
         // Never redirected: the binding still names the remote machine, not another pane.
         assert_eq!(
             host_of(&pool, "supervisor_execution_bindings", "goal_id", G2).await,
@@ -1901,13 +1976,10 @@ mod tests {
         );
         assert_eq!(later.held_goals, [G3]);
         assert_eq!(later.restored_goals, [G2]);
-        let restored: (String, Option<String>) =
-            sqlx::query_as("SELECT run_state, held_detail FROM supervisor_goals WHERE goal_id = ?")
-                .bind(G2)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(restored, ("ready".to_owned(), None));
+        assert_eq!(
+            goal_state(&pool, G2).await,
+            ("ready".to_owned(), Vec::new(), 1, 1)
+        );
         assert_eq!(host_of(&pool, "lanes", "key", "lane-c").await, "paired-c");
         crate::storage::close_fully(&pool).await;
         fs::remove_dir_all(&fx.root).unwrap();

@@ -33,12 +33,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use ferryx_hub_work::store::{apply_in, load, Context, StoreError};
+use ferryx_hub_work::{BlockKind, BlockRef, Command as WorkCommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
 use crate::cron_exec::EnvironmentFault;
 use crate::error::{HubError, Result};
+use crate::goals::types::GoalMode;
 use crate::judge::{Judge, Purpose};
 use crate::lanes::dispatch::sibling_claim_busy;
 use crate::lanes::signals::SignalResult;
@@ -149,7 +152,7 @@ async fn spend_attempt(
 /// problem. The write clears the token, so a second call with the same token matches no row.
 /// False when a newer attempt has claimed it or the decision is already recorded.
 async fn record_attempt_outcome(
-    pool: &SqlitePool,
+    db: impl sqlx::SqliteExecutor<'_>,
     id: i64,
     attempt: &str,
     detail: &str,
@@ -163,7 +166,7 @@ async fn record_attempt_outcome(
     .bind(update_stamp())
     .bind(id.to_string())
     .bind(attempt)
-    .execute(pool)
+    .execute(db)
     .await?;
     Ok(written.rows_affected() > 0)
 }
@@ -1829,25 +1832,25 @@ impl Remediator {
         .await?;
         let mut reaped = 0;
         for key in keys {
-            let now = now_rfc3339();
             let mut tx = pool.begin_write().await?;
-            let updated = sqlx::query(
-                "UPDATE lanes SET status = 'closed', updated_at = ?
-                  WHERE key = ? AND status = 'queued' AND turns_run = 0",
+            // Read again under the write lock: a turn may have started since the list was made.
+            let abandoned: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM lanes WHERE key = ? AND turns_run = 0)",
             )
-            .bind(&now)
             .bind(&key)
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
             .await?;
-            if updated.rows_affected() > 0 {
-                sqlx::query(
-                    "INSERT INTO lane_history(lane_key, at, from_status, to_status, reason)
-                     VALUES(?,?, 'queued', 'closed', 'abandoned queued remediation lane expired')",
+            if abandoned
+                && crate::lanes::state::end_without_goal_in(
+                    &mut tx,
+                    &key,
+                    crate::lanes::state::LaneStatus::Queued,
+                    crate::lanes::state::LaneStatus::Closed,
+                    "abandoned queued remediation lane expired",
                 )
-                .bind(&key)
-                .bind(&now)
-                .execute(&mut *tx)
-                .await?;
+                .await
+                .map_err(|error| HubError::message(error.to_string()))?
+            {
                 reaped += 1;
             }
             tx.commit().await?;
@@ -2005,14 +2008,26 @@ impl Remediator {
             outcome = outcome.label(),
             "cron rerun assessed from its own output"
         );
+        // The goal's publish hold reads the problem's status, so both change in one commit.
+        let supervisor = self.runtime.supervisor();
+        let mut tx = self.pool.begin_write().await?;
         let owned = record_attempt_outcome(
-            &self.pool,
+            &mut *tx,
             id,
             &attempt,
             &detail.encode()?,
             if ok { "fixed" } else { "needs_owner" },
         )
         .await?;
+        let released = match problem.lane_key.as_deref() {
+            Some(lane) if owned && ok => release_publish_hold(&mut tx, &supervisor, lane).await?,
+            _ => false,
+        };
+        tx.commit().await?;
+        if released {
+            supervisor.poke_wakes();
+            supervisor.poke_dispatcher();
+        }
         if owned {
             // Recorded once: later errors (notices) no longer belong to an open attempt.
             *claim = None;
@@ -2037,7 +2052,6 @@ impl Remediator {
             .await?;
             crate::schedule::close_cron_owner_items(&self.pool, &problem.job_id).await?;
             forget_owner_ask(&self.pool, &problem.job_id).await?;
-            release_publish_hold(&self.pool, &self.runtime.supervisor(), &problem).await?;
             // An environment fault reports one recovery for all of its jobs; when the rerun's
             // own clean finish already reported it, this job's fix is only recorded (the
             // problem's owner item was the fault's, so `outcome` keeps it for the digest).
@@ -2883,35 +2897,51 @@ pub async fn publish_hold(pool: &SqlitePool, lane_key: &str) -> Result<Option<St
     )))
 }
 
-/// After the owner's approved rerun of a publishing job verified, releases its goal's
-/// [`CRON_PUBLISH_APPROVAL`] hold, so the goal goes back to verification and completes.
+/// After the owner's approved rerun of a publishing job verified, approves its goal's
+/// [`CRON_PUBLISH_APPROVAL`] hold, so the goal is checked again and completes. The approval
+/// stands for the goal's remaining turns, so its lane runs in full mode. Returns whether a hold
+/// was open.
 async fn release_publish_hold(
-    pool: &SqlitePool,
+    conn: &mut sqlx::SqliteConnection,
     rt: &crate::supervisor::SupervisorRuntime,
-    problem: &Problem,
-) -> Result<()> {
-    let Some(lane) = problem.lane_key.as_deref() else {
-        return Ok(());
-    };
-    let Some((goal_id, _, state, detail)) = goal_of_lane(pool, lane).await? else {
-        return Ok(());
-    };
-    if state != "awaiting_owner"
-        || !detail
-            .as_deref()
-            .is_some_and(|detail| detail.starts_with(CRON_PUBLISH_APPROVAL))
-    {
-        return Ok(());
-    }
-    let Some(goal) = crate::supervisor::goal_of(pool, &goal_id)
-        .await
-        .map_err(supervisor_error)?
+    lane_key: &str,
+) -> Result<bool> {
+    let Some(goal_id) =
+        sqlx::query_scalar::<_, String>("SELECT goal_id FROM supervisor_goals WHERE lane_key = ?")
+            .bind(lane_key)
+            .fetch_optional(&mut *conn)
+            .await?
     else {
-        return Ok(());
+        return Ok(false);
     };
-    crate::supervisor::request::approve_goal(pool, rt, &goal, "ferryx hub cron approve-rerun")
+    let work = load(conn, &goal_id).await.map_err(work_error)?;
+    let held = work.blocks.iter().any(|block| {
+        block.kind == BlockKind::OwnerDecision
+            && matches!(&block.reference, Some(BlockRef::Code(code)) if code == CRON_PUBLISH_APPROVAL)
+    });
+    if !held {
+        return Ok(false);
+    }
+    let context = Context {
+        revocations: rt.revocations(),
+        now_ms: chrono::Utc::now().timestamp_millis(),
+        delivery: None,
+    };
+    let approve = WorkCommand::Approve {
+        revision: work.revision,
+        grant_present: false,
+    };
+    apply_in(conn, &context, &goal_id, approve)
         .await
-        .map_err(|failure| HubError::message(format!("{}: {}", failure.code, failure.message)))
+        .map_err(work_error)?;
+    crate::goals::contract::set_mode_in(conn, lane_key, GoalMode::Full)
+        .await
+        .map_err(|error| HubError::message(error.to_string()))?;
+    Ok(true)
+}
+
+fn work_error(error: StoreError) -> HubError {
+    HubError::message(error.to_string())
 }
 
 fn supervisor_error(error: crate::supervisor::SupervisorError) -> HubError {
@@ -2935,14 +2965,9 @@ pub async fn follow_goals(pool: &SqlitePool) -> Result<usize> {
         let mut detail = Detail::parse(&stored);
         let next = match state.as_str() {
             "completed" => "fixed",
-            "cancelled"
-                if goal_detail.as_deref().is_some_and(|d| {
-                    d.starts_with(crate::supervisor::request::OWNER_CANCELLED)
-                }) =>
-            {
-                "ignored"
-            }
-            "cancelled" => continue,
+            // A recovery cancels only a goal whose problem is already fixed, so an unfinished
+            // problem's goal was cancelled by the owner.
+            "cancelled" => "ignored",
             "awaiting_owner" | "degraded" => {
                 if detail.owner_approved {
                     continue;
@@ -3116,24 +3141,27 @@ pub async fn reconcile_fixed(
         .fetch_optional(pool)
         .await?;
         if let Some(from) = from {
-            let now = now_rfc3339();
+            let from = from
+                .parse::<crate::lanes::state::LaneStatus>()
+                .map_err(|error| HubError::message(error.to_string()))?;
             let mut tx = pool.begin_write().await?;
-            let closed = sqlx::query("UPDATE lanes SET status = 'verified_done', updated_at = ? WHERE key = ? AND status = ? AND NOT EXISTS (SELECT 1 FROM cron_problems WHERE lane_key = lanes.key AND status NOT IN ('fixed','ignored'))")
-                .bind(&now)
-                .bind(&key)
-                .bind(&from)
-                .execute(&mut *tx)
-                .await?;
-            if closed.rows_affected() == 0 {
-                tx.rollback().await?;
-                continue;
+            let reopened: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM cron_problems WHERE lane_key = ? AND status NOT IN ('fixed','ignored'))",
+            )
+            .bind(&key)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !reopened {
+                crate::lanes::state::end_without_goal_in(
+                    &mut tx,
+                    &key,
+                    from,
+                    crate::lanes::state::LaneStatus::VerifiedDone,
+                    "cron natural clean success",
+                )
+                .await
+                .map_err(|error| HubError::message(error.to_string()))?;
             }
-            sqlx::query("INSERT INTO lane_history(lane_key, at, from_status, to_status, reason) VALUES(?,?,?,'verified_done','cron natural clean success')")
-                .bind(&key)
-                .bind(&now)
-                .bind(from)
-                .execute(&mut *tx)
-                .await?;
             tx.commit().await?;
         }
     }

@@ -96,63 +96,43 @@ async fn to_verifying(pool: &SqlitePool, goal_id: &str) {
         .unwrap();
 }
 
+/// The goal's state is a column generated from its work, so no statement can set it apart from
+/// the phase and blocks the store writes, and ending the work ends the lane in that write.
 #[tokio::test]
-async fn a_disagreeing_goal_write_is_refused_by_the_trigger() {
+async fn a_goal_state_write_apart_from_its_work_is_refused() {
+    use ferryx_hub_work::model::Phase;
     let pool = fixture().await;
-    let (goal_id, lane_key) = admit(&pool, "m-1").await;
-    assert_eq!(lane_status(&pool, &lane_key).await, LaneStatus::Queued);
+    let goal_id = ferryx_hub_work::testkit::admit(&pool, "m-1")
+        .await
+        .unwrap()
+        .goal_id;
 
-    for terminal in ["completed", "cancelled"] {
-        let refused = sqlx::query("UPDATE supervisor_goals SET run_state = ? WHERE goal_id = ?")
-            .bind(terminal)
+    let refused =
+        sqlx::query("UPDATE supervisor_goals SET run_state = 'completed' WHERE goal_id = ?")
             .bind(&goal_id)
             .execute(&pool)
             .await
             .unwrap_err();
-        assert!(
-            refused.to_string().contains(MISMATCH),
-            "an open lane cannot hold a {terminal} goal: {refused}"
-        );
-    }
-    assert_eq!(run_state(&pool, &goal_id).await, RunState::Ready);
-    assert_eq!(lane_status(&pool, &lane_key).await, LaneStatus::Queued);
 
-    // The lane ends first, and the same write is then consistent.
-    state::transition(
-        &pool,
-        &lane_key,
-        LaneStatus::VerifiedDone,
-        Some(GOAL_CONVERGED_REASON),
-    )
-    .await
-    .unwrap();
-    sqlx::query("UPDATE supervisor_goals SET run_state = 'completed' WHERE goal_id = ?")
-        .bind(&goal_id)
-        .execute(&pool)
+    assert!(
+        refused.to_string().contains("generated column"),
+        "{refused}"
+    );
+    assert_eq!(run_state(&pool, &goal_id).await, RunState::Ready);
+    ferryx_hub_work::testkit::put(&pool, &goal_id, Phase::Done, &[])
         .await
         .unwrap();
     assert_eq!(run_state(&pool, &goal_id).await, RunState::Completed);
-
-    // A closed lane is terminal for either verdict.
-    let (other_goal, other_lane) = admit(&pool, "m-2").await;
-    for next in [
-        LaneStatus::Working,
-        LaneStatus::DoneClaimed,
-        LaneStatus::VerifiedDone,
-    ] {
-        state::transition(&pool, &other_lane, next, Some(GOAL_CONVERGED_REASON))
+    let lane_key: String =
+        sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
+            .bind(&goal_id)
+            .fetch_one(&pool)
             .await
             .unwrap();
-    }
-    state::transition(&pool, &other_lane, LaneStatus::Closed, None)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE supervisor_goals SET run_state = 'cancelled' WHERE goal_id = ?")
-        .bind(&other_goal)
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert_eq!(run_state(&pool, &other_goal).await, RunState::Cancelled);
+    assert_eq!(
+        lane_status(&pool, &lane_key).await,
+        LaneStatus::VerifiedDone
+    );
 }
 
 #[tokio::test]

@@ -497,51 +497,17 @@ async fn lane_detail_serves_the_panel_row_history_transcript_and_events() {
 
 #[tokio::test]
 async fn a_supervisor_owned_lane_is_refused_before_the_transition_is_judged() {
-    use crate::goals::contract::RequirementSpec;
-    use crate::supervisor::admission::{
-        submit_work, ActorContext, OperationClass, OwnerChoices, SubmitOutcome, SubmitWork,
-    };
     const OWNER: &str = "qa-owner";
     let pool = crate::storage::memory().await.unwrap();
     crate::supervisor::provision_owner(&pool, OWNER, "qa", "qa:qa", "host-a", "/work/qa/.git")
         .await
         .unwrap();
-    let actor = ActorContext {
-        principal: OWNER.into(),
-        source_adapter: crate::supervisor::ChannelProvider::CLI,
-        source_message_id: "m-1".into(),
-        source_body: "Create result.txt containing READY. Run the verifier.".into(),
-        original_body: None,
-        channel_binding_id: None,
-        choices: OwnerChoices::default(),
-    };
-    let work = SubmitWork {
-        project_id: None,
-        host_id: None,
-        kind: None,
-        title: "Write result.txt".into(),
-        instruction: "Create result.txt containing READY.".into(),
-        requirements: vec![RequirementSpec {
-            id: "r1".into(),
-            text: "result.txt contains READY".into(),
-            verifier: "verify.sh exits 0".into(),
-        }],
-        cwd: None,
-        operations: OperationClass::BASELINE.to_vec(),
-        turn_limit: None,
-    };
-    let key = match submit_work(
-        &pool,
-        &crate::supervisor::SupervisorRuntime::of_test_thread(),
-        &actor,
-        &work,
-    )
-    .await
-    .unwrap()
-    {
-        SubmitOutcome::Admitted(work) => work.receipt.lane_key,
-        other => panic!("expected an admitted goal, got {other:?}"),
-    };
+    let work = ferryx_hub_work::testkit::admit(&pool, "m-1").await.unwrap();
+    let key: String = sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
+        .bind(&work.goal_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     let status_of = || async {
         sqlx::query_scalar::<_, String>("SELECT status FROM lanes WHERE key = ?")
             .bind(&key)

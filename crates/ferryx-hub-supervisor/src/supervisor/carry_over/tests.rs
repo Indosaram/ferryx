@@ -228,7 +228,7 @@ async fn an_origin_main_hub_is_upgraded_and_carried_over_once() {
     let dir = TempDir::new("carry-over-upgrade");
     let db = dir.0.join("hub.db");
     fixture(&db).await;
-    let pool = crate::storage::connect(&db).await.expect("upgrade");
+    let pool = crate::storage::connect_for_hub(&db).await.expect("upgrade");
     let before = old_rows(&pool).await;
     let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
         .fetch_one(&pool)
@@ -351,7 +351,7 @@ async fn a_carry_over_cut_off_halfway_leaves_nothing_and_the_next_start_finishes
     let dir = TempDir::new("carry-over-crash");
     let db = dir.0.join("hub.db");
     fixture(&db).await;
-    let pool = crate::storage::connect(&db).await.expect("upgrade");
+    let pool = crate::storage::connect_for_hub(&db).await.expect("upgrade");
     let host = FakeHost::default();
 
     let cut = carry(&pool, &host, &defaults(), Some(2)).await;
@@ -396,7 +396,7 @@ async fn an_upgrade_cut_off_between_migrations_keeps_the_copy_of_the_earlier_bui
     let cut = open_at(&db, 960).await;
     cut.close().await;
 
-    let pool = crate::storage::connect(&db)
+    let pool = crate::storage::connect_for_hub(&db)
         .await
         .expect("the next start upgrades");
 
@@ -419,7 +419,7 @@ async fn a_core_agent_no_pane_runs_leaves_the_default_choice_with_the_reason() {
     let dir = TempDir::new("carry-over-choice");
     let db = dir.0.join("hub.db");
     fixture(&db).await;
-    let pool = crate::storage::connect(&db).await.expect("upgrade");
+    let pool = crate::storage::connect_for_hub(&db).await.expect("upgrade");
     sqlx::query("UPDATE hub_meta SET value = ? WHERE key = ?")
         .bind(r#"{"core":{"harness":"omp"}}"#)
         .bind(CORE_SETTINGS_KEY)
@@ -485,7 +485,7 @@ async fn an_update_never_types_a_turn_origin_main_started_into_the_new_session()
     )
     .await;
     main.close().await;
-    let pool = crate::storage::connect(&db).await.expect("upgrade");
+    let pool = crate::storage::connect_for_hub(&db).await.expect("upgrade");
     let host = FakeHost::default();
     run(&pool, &host, &defaults())
         .await

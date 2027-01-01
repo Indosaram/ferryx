@@ -383,9 +383,10 @@ async fn open_hub_pool() -> Result<SqlitePool, (Value, i32)> {
             )
         })?;
     }
-    ferryx_hub::storage::connect(&path)
-        .await
-        .map_err(|error| failure("STORAGE", &error.to_string()))
+    ferryx_hub::storage::connect(&path).await.map_err(|error| {
+        let (code, message) = crate::hub_runtime::setup::open_failure(&error);
+        failure(code, &message)
+    })
 }
 
 /// The owner's changes to the project assistant's settings; `None` keeps the stored value.

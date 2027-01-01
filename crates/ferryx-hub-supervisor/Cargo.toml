@@ -54,4 +54,5 @@ windows-sys = { version = "0.59", default-features = false, features = [
 [dev-dependencies]
 ferryx-hub-work = { path = "../ferryx-hub-work", features = ["test-support"] }
 ferryx-hub-lanes = { path = "../ferryx-hub-lanes", features = ["test-support"] }
+ferryx-hub-work = { path = "../ferryx-hub-work", features = ["test-support"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }

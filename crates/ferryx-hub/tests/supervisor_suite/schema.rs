@@ -1854,17 +1854,11 @@ async fn a_local_owner_moves_to_the_slack_owner_with_every_row_that_names_it() {
     let memory = ferryx_hub::storage::memory().await.unwrap();
     let fixture = fixture_of(memory, LOCAL).await;
     let pool = &fixture.pool;
-    let admitted = admit_request(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &AdmitRequest {
-            owner_principal: LOCAL.into(),
-            ..request(&fixture, "msg-1", BODY)
-        },
-    )
+    ferryx_hub_work::testkit::admit_as(pool, "msg-1", |request| {
+        request.project_id.clone_from(&fixture.project.project_id);
+    })
     .await
-    .unwrap()
-    .receipt;
+    .unwrap();
     let address = ChannelAddress {
         provider: ferryx_hub::chat::slack::PROVIDER,
         workspace_id: "T1".into(),
@@ -1898,22 +1892,6 @@ async fn a_local_owner_moves_to_the_slack_owner_with_every_row_that_names_it() {
     .execute(pool)
     .await
     .unwrap();
-    for sql in [
-        "UPDATE lanes SET status = 'verified_done' WHERE key = ?",
-        "UPDATE supervisor_goals SET run_state = 'completed' WHERE lane_key = ?",
-        "UPDATE lanes SET status = 'working' WHERE key = ?",
-    ] {
-        sqlx::query(sql)
-            .bind(&admitted.lane_key)
-            .execute(pool)
-            .await
-            .unwrap();
-    }
-    let guarded = "UPDATE supervisor_goals SET updated_at = updated_at";
-    assert!(
-        sqlx::query(guarded).execute(pool).await.is_err(),
-        "the lifecycle trigger refuses any update of the reopened goal"
-    );
     let triggers = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'";
     let trigger_count = count(pool, triggers).await;
     let before = principal_rows(pool, LOCAL).await;
@@ -1954,10 +1932,6 @@ async fn a_local_owner_moves_to_the_slack_owner_with_every_row_that_names_it() {
         .unwrap()
         .is_empty());
     assert_eq!(count(pool, triggers).await, trigger_count);
-    assert!(
-        sqlx::query(guarded).execute(pool).await.is_err(),
-        "the lifecycle trigger is back"
-    );
 
     assert_eq!(
         rekey_local_owner(pool, Some("T1"), Some("U-owner"))
@@ -3706,9 +3680,13 @@ async fn telegram_and_system_adapters_widen_keeping_every_row_id_and_sequence() 
     assert_eq!(
         indexes,
         [
+            "idx_supervisor_memory_sources_ingest_state",
             "idx_supervisor_memory_sources_receipt",
+            "idx_supervisor_questions_asked_by",
             "idx_supervisor_questions_open",
+            "idx_supervisor_questions_open_status",
             "idx_supervisor_requests_goal",
+            "idx_supervisor_requests_msg_id",
             "uq_supervisor_requests_one_adoption",
         ]
     );

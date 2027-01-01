@@ -179,6 +179,46 @@ pub async fn status_of_in(
     .transpose()
 }
 
+/// Ends a lane without a goal along a move the transition table does not hold (cron expiring an
+/// abandoned lane, or closing one whose job recovered), in the caller's write transaction. False,
+/// with nothing written, when the lane left `from` or a goal owns it.
+pub async fn end_without_goal_in(
+    conn: &mut SqliteConnection,
+    key: &str,
+    from: LaneStatus,
+    to: LaneStatus,
+    reason: &str,
+) -> Result<bool, LaneTransitionError> {
+    let now = now_rfc3339();
+    let storage = |error: sqlx::Error| LaneTransitionError::Storage(error.to_string());
+    let updated = sqlx::query(
+        "UPDATE lanes SET status = ?, updated_at = ? WHERE key = ? AND status = ?
+            AND NOT EXISTS(SELECT 1 FROM supervisor_goals WHERE lane_key = lanes.key)",
+    )
+    .bind(to.as_str())
+    .bind(&now)
+    .bind(key)
+    .bind(from.as_str())
+    .execute(&mut *conn)
+    .await
+    .map_err(storage)?;
+    if updated.rows_affected() == 0 {
+        return Ok(false);
+    }
+    sqlx::query(
+        "INSERT INTO lane_history(lane_key, at, from_status, to_status, reason) VALUES(?,?,?,?,?)",
+    )
+    .bind(key)
+    .bind(now)
+    .bind(from.as_str())
+    .bind(to.as_str())
+    .bind(reason)
+    .execute(&mut *conn)
+    .await
+    .map_err(storage)?;
+    Ok(true)
+}
+
 /// [`transition`] inside the caller's write transaction, so the lane move and its history entry
 /// commit with everything else the caller writes there. It is for a lane without a goal: a goal's
 /// lane is refused, as [`transition`] refuses it.

@@ -87,6 +87,8 @@ type LaneRow = (
     String,
 );
 
+/// Copies the lanes. The status of a lane a goal owns here is an output of that goal's state,
+/// so an import leaves it.
 async fn copy_lanes(from: &SqlitePool, into: &SqlitePool) -> Result<u64> {
     if !table_exists(from, "lanes").await? {
         return Ok(0);
@@ -117,8 +119,8 @@ async fn copy_lanes(from: &SqlitePool, into: &SqlitePool) -> Result<u64> {
         {
             let inserted = sqlx::query(
                 "INSERT INTO lanes(key,title,lead_session_key,cwd,brief_path,session_key,omo_thread_id,status,done_signals,claim_evidence,claim_at,turns_run,last_activity_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) \
-                 ON CONFLICT(key) DO UPDATE SET title = excluded.title, lead_session_key = excluded.lead_session_key, cwd = excluded.cwd, brief_path = excluded.brief_path, session_key = excluded.session_key, omo_thread_id = excluded.omo_thread_id, status = excluded.status, done_signals = excluded.done_signals, claim_evidence = excluded.claim_evidence, claim_at = excluded.claim_at, turns_run = excluded.turns_run, last_activity_at = excluded.last_activity_at \
-                 WHERE lanes.title IS NOT excluded.title OR lanes.lead_session_key IS NOT excluded.lead_session_key OR lanes.cwd IS NOT excluded.cwd OR lanes.brief_path IS NOT excluded.brief_path OR lanes.session_key IS NOT excluded.session_key OR lanes.omo_thread_id IS NOT excluded.omo_thread_id OR lanes.status IS NOT excluded.status OR lanes.done_signals IS NOT excluded.done_signals OR lanes.claim_evidence IS NOT excluded.claim_evidence OR lanes.claim_at IS NOT excluded.claim_at OR lanes.turns_run IS NOT excluded.turns_run OR lanes.last_activity_at IS NOT excluded.last_activity_at",
+                 ON CONFLICT(key) DO UPDATE SET title = excluded.title, lead_session_key = excluded.lead_session_key, cwd = excluded.cwd, brief_path = excluded.brief_path, session_key = excluded.session_key, omo_thread_id = excluded.omo_thread_id, status = CASE WHEN EXISTS(SELECT 1 FROM supervisor_goals g WHERE g.lane_key = lanes.key) THEN lanes.status ELSE excluded.status END, done_signals = excluded.done_signals, claim_evidence = excluded.claim_evidence, claim_at = excluded.claim_at, turns_run = excluded.turns_run, last_activity_at = excluded.last_activity_at \
+                 WHERE lanes.title IS NOT excluded.title OR lanes.lead_session_key IS NOT excluded.lead_session_key OR lanes.cwd IS NOT excluded.cwd OR lanes.brief_path IS NOT excluded.brief_path OR lanes.session_key IS NOT excluded.session_key OR lanes.omo_thread_id IS NOT excluded.omo_thread_id OR (lanes.status IS NOT excluded.status AND NOT EXISTS(SELECT 1 FROM supervisor_goals g WHERE g.lane_key = lanes.key)) OR lanes.done_signals IS NOT excluded.done_signals OR lanes.claim_evidence IS NOT excluded.claim_evidence OR lanes.claim_at IS NOT excluded.claim_at OR lanes.turns_run IS NOT excluded.turns_run OR lanes.last_activity_at IS NOT excluded.last_activity_at",
             )
             .bind(key)
             .bind(title)
@@ -978,6 +980,39 @@ mod tests {
         let again = import_once(&dest, &source).await;
         assert!(again.is_err(), "a second import must be refused");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_import_keeps_the_status_of_a_lane_a_goal_owns() {
+        let dir = std::env::temp_dir().join(format!("ferryx-hub-owned-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("omo.sqlite");
+        let dest = storage::memory().await.unwrap();
+        ferryx_hub_work::testkit::admit(&dest, "owned")
+            .await
+            .unwrap();
+        let key: String = sqlx::query_scalar("SELECT lane_key FROM supervisor_goals")
+            .fetch_one(&dest)
+            .await
+            .unwrap();
+        let source_pool = storage::connect(&source).await.unwrap();
+        sqlx::query("INSERT INTO lanes(key,title,lead_session_key,cwd,session_key,status,done_signals,last_activity_at) VALUES(?,'from omo','lead','/tmp','lead','blocked','file /tmp/x','2020-01-01T00:00:00Z')")
+            .bind(&key)
+            .execute(&source_pool)
+            .await
+            .unwrap();
+        source_pool.close().await;
+
+        import_once(&dest, &source).await.unwrap();
+
+        let (title, status): (String, String) =
+            sqlx::query_as("SELECT title, status FROM lanes WHERE key = ?")
+                .bind(&key)
+                .fetch_one(&dest)
+                .await
+                .unwrap();
+        assert_eq!((title.as_str(), status.as_str()), ("from omo", "queued"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

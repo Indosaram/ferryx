@@ -47,6 +47,17 @@ pub enum SetupError {
     StoppedAfterStep(&'static str),
 }
 
+/// The code and message of a hub database that did not open: its own code when it has one,
+/// which the message then does not repeat.
+pub(crate) fn open_failure(error: &ferryx_hub::error::HubError) -> (&'static str, String) {
+    let code = error.code().unwrap_or("STORAGE");
+    let message = error.to_string();
+    let message = message
+        .strip_prefix(&format!("{code}: "))
+        .map_or_else(|| message.clone(), str::to_owned);
+    (code, message)
+}
+
 /// The wire code of [`SetupError::SlackTeamUnresolved`]: retryable, nothing was provisioned.
 pub const SLACK_TEAM_UNRESOLVED: &str = "SLACK_TEAM_UNRESOLVED";
 
@@ -1057,9 +1068,10 @@ async fn setup_locally(args: &HubSetupArgs) -> Result<Value, (String, String)> {
             )
         })?;
     }
-    let pool = ferryx_hub::storage::connect(&path)
-        .await
-        .map_err(|error| ("STORAGE".to_owned(), error.to_string()))?;
+    let pool = ferryx_hub::storage::connect(&path).await.map_err(|error| {
+        let (code, message) = open_failure(&error);
+        (code.to_owned(), message)
+    })?;
     let answer = if args.status {
         setup::setup_status(&pool, CoreReading::default())
             .await
@@ -1266,14 +1278,15 @@ pub fn hub_doctor_cli(args: &[String]) -> i32 {
             match ferryx_hub::storage::connect_existing(&db_path).await {
                 Ok(pool) => pool,
                 Err(error) => {
+                    let (code, message) = open_failure(&error);
                     if json_mode {
                         println!(
                             "{}",
-                            json!({ "ok": false, "code": "STORAGE", "message": error.to_string() })
+                            json!({ "ok": false, "code": code, "message": message })
                         );
                     } else {
                         eprintln!("✖ Could not open hub database at {}", db_path.display());
-                        eprintln!("  Why: {error}");
+                        eprintln!("  Why: {message}");
                         eprintln!("  Fix: verify file permissions and ensure no incompatible process locks the SQLite file");
                         eprintln!("  Then run: ferryx hub doctor");
                     }
@@ -1373,6 +1386,17 @@ pub fn hub_setup_cli(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_database_still_to_be_converted_answers_its_own_code_once() {
+        let pending = ferryx_hub::error::HubError::UpgradePending("hub.sqlite".into());
+
+        let (code, message) = super::open_failure(&pending);
+
+        assert_eq!(code, ferryx_hub::storage::HUB_UPGRADE_PENDING);
+        assert!(!message.contains(code), "{message}");
+        assert!(message.starts_with("hub.sqlite"), "{message}");
+    }
+
     use super::*;
     use std::collections::BTreeMap;
 

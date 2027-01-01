@@ -15,7 +15,7 @@ hub-voice = ["ferryx-hub-supervisor/hub-voice", "dep:reqwest"]
 hub-telegram = ["ferryx-hub-supervisor/hub-telegram"]
 hub-mcp-client = ["ferryx-hub-supervisor/hub-mcp-client"]
 test-env-isolation = ["ferryx-hub-supervisor/test-env-isolation"]
-test-support = ["ferryx-hub-supervisor/test-support"]
+test-support = ["ferryx-hub-supervisor/test-support", "ferryx-hub-work/test-support"]
 
 [dependencies]
 async-trait = "0.1"
@@ -25,6 +25,7 @@ chrono-tz = "0.10"
 cron = "0.15"
 ferryx-calendar = { path = "../ferryx-calendar" }
 ferryx-hub-proto = { path = "../ferryx-hub-proto" }
+ferryx-hub-work = { path = "../ferryx-hub-work" }
 libc = "0.2"
 regex = "1"
 reqwest = { version = "0.12", optional = true, default-features = false, features = ["rustls-tls", "json", "multipart"] }
@@ -44,4 +45,5 @@ ferryx-hub-supervisor = { path = "../ferryx-hub-supervisor" }
 axum = { version = "0.8", features = ["json", "ws"] }
 ferryx-hub-chat = { path = "../ferryx-hub-chat", features = ["test-support"] }
 ferryx-hub-supervisor = { path = "../ferryx-hub-supervisor", features = ["test-support"] }
+ferryx-hub-work = { path = "../ferryx-hub-work", features = ["test-support"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }

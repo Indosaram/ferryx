@@ -769,6 +769,8 @@ pub async fn view(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ferryx_hub_work::model::{BlockKind, BlockRef, Phase};
+    use ferryx_hub_work::testkit;
 
     fn harness(id: &str, available: bool) -> HarnessInfo {
         HarnessInfo {
@@ -779,34 +781,18 @@ mod tests {
         }
     }
 
-    async fn goal(pool: &SqlitePool, goal_id: &str, lane: &str, state: &str) {
-        sqlx::query(
-            "INSERT INTO lanes(key, title, lead_session_key, cwd, session_key, status, done_signals, last_activity_at)
-             VALUES(?, ?, 'lead', '/w', 's', 'working', '[]', '2026-01-01T00:00:00Z')",
-        )
-        .bind(lane)
-        .bind(lane)
-        .execute(pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO lane_goal(lane_key, updated_at) VALUES(?, '2026-01-01T00:00:00Z')",
-        )
-        .bind(lane)
-        .execute(pool)
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key, owner_principal, run_state, created_at, updated_at)
-             SELECT ?, i.supervisor_id, p.project_id, ?, i.owner_principal, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
-             FROM supervisor_identity i JOIN supervisor_projects p ON p.supervisor_id = i.supervisor_id",
-        )
-        .bind(goal_id)
-        .bind(lane)
-        .bind(state)
-        .execute(pool)
-        .await
-        .unwrap();
+    /// A goal admitted through the store and brought to the state whose name is `state`.
+    async fn goal(pool: &SqlitePool, name: &str, state: &str) -> String {
+        let goal_id = testkit::admit(pool, name).await.unwrap().goal_id;
+        let blocks: &[(BlockKind, Option<BlockRef>)] = match state {
+            "waiting_children" => &[(BlockKind::ChildGoal, None)],
+            "ready" => &[],
+            other => panic!("no fixture for {other}"),
+        };
+        testkit::put(pool, &goal_id, Phase::Queued, blocks)
+            .await
+            .unwrap();
+        goal_id
     }
 
     async fn fixture() -> SqlitePool {
@@ -823,10 +809,8 @@ mod tests {
     #[tokio::test]
     async fn pane_turns_count_in_a_goal_s_tokens() {
         let pool = fixture().await;
-        let parent = "00000000-0000-0000-0000-000000000001";
-        let child = "00000000-0000-0000-0000-000000000002";
-        goal(&pool, parent, "sv-parent", "waiting_children").await;
-        goal(&pool, child, "sv-child", "ready").await;
+        let parent = &goal(&pool, "sv-parent", "waiting_children").await;
+        let child = &goal(&pool, "sv-child", "ready").await;
         sqlx::query(
             "INSERT INTO supervisor_goal_parts(child_goal_id, parent_goal_id, part_key, position, write_scope)
              VALUES(?, ?, 'api', 0, '[]')",
@@ -846,10 +830,8 @@ mod tests {
     #[tokio::test]
     async fn lists_parts_under_their_parent_with_the_latest_run() {
         let pool = fixture().await;
-        let parent = "00000000-0000-0000-0000-000000000001";
-        let child = "00000000-0000-0000-0000-000000000002";
-        goal(&pool, parent, "sv-parent", "waiting_children").await;
-        goal(&pool, child, "sv-child", "ready").await;
+        let parent = &goal(&pool, "sv-parent", "waiting_children").await;
+        let child = &goal(&pool, "sv-child", "ready").await;
         sqlx::query(
             "INSERT INTO supervisor_goal_parts(child_goal_id, parent_goal_id, part_key, position, write_scope)
              VALUES(?, ?, 'api', 0, '[\"src\"]')",
