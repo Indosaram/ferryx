@@ -90,6 +90,8 @@ public final class TerminalView: ExpoView, UITextInput {
     NotificationCenter.default.addObserver(self, selector: #selector(enteringForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
   }
 
+  deinit { stopRepeat?() }
+
   // MARK: Screen
 
   func setTheme(_ theme: Theme) {
@@ -168,6 +170,7 @@ public final class TerminalView: ExpoView, UITextInput {
 
   @objc private func enteredBackground() {
     inBackground = true
+    stopRepeating()
     abandon(upTo: frames)
   }
 
@@ -185,6 +188,7 @@ public final class TerminalView: ExpoView, UITextInput {
   func reset() {
     generation += 1
     screen = nil
+    stopRepeating()
     renderer.invalidateAll()
     clearField()
     setNeedsDisplay()
@@ -205,7 +209,10 @@ public final class TerminalView: ExpoView, UITextInput {
 
   public override func didMoveToWindow() {
     super.didMoveToWindow()
-    if window == nil { abandon(upTo: frames) }
+    if window == nil {
+      abandon(upTo: frames)
+      stopRepeating()
+    }
     restartBlink()
   }
 
@@ -258,9 +265,14 @@ public final class TerminalView: ExpoView, UITextInput {
 
   public override func resignFirstResponder() -> Bool {
     stopRepeating()
-    // Unconverted text was never meant for the program, so losing focus drops what of it was not sent.
-    if holdsUnconverted { clearField() } else { press("") }
+    endComposition()
     return super.resignFirstResponder()
+  }
+
+  /// Unconverted text was never meant for the program, so what ends a composition from outside (losing
+  /// focus, a paste) drops what of it was not sent. Anything else the keyboard holds is sent.
+  private func endComposition() {
+    if holdsUnconverted { clearField() } else { press("") }
   }
 
   /// Sends `text` after everything typed before it, also what the keyboard was still composing.
@@ -362,7 +374,7 @@ public final class TerminalView: ExpoView, UITextInput {
 
   /// Text that came in one piece, such as from the clipboard. What of it may be sent is not decided here.
   private func paste(text: String) {
-    press("")
+    endComposition()
     onPaste(["text": text])
   }
 
@@ -484,11 +496,12 @@ public final class TerminalView: ExpoView, UITextInput {
   ]
   private typealias Command = (input: String, flags: UIKeyModifierFlags)
 
-  private static func commands(optionAsMeta: Bool) -> [Command] {
-    let control: [UIKeyModifierFlags] = [.control, [.control, .shift]]
-    let alternate: [UIKeyModifierFlags] = [.alternate, [.alternate, .shift]]
-    let both: [UIKeyModifierFlags] = [[.control, .alternate], [.control, .alternate, .shift]]
-    let modified: [UIKeyModifierFlags] = control + alternate + both
+  /// The keys that type no character. Ctrl and Meta with a character are handled as presses only, so
+  /// that each chord is sent from one place.
+  private static let commands: [Command] = {
+    let modified: [UIKeyModifierFlags] = [
+      .control, [.control, .shift], .alternate, [.alternate, .shift], [.control, .alternate], [.control, .alternate, .shift]
+    ]
     let plain: [UIKeyModifierFlags] = [[], .shift]
     var commands: [Command] = []
     var special: [String] = ["\t"]
@@ -501,26 +514,13 @@ public final class TerminalView: ExpoView, UITextInput {
     for input in ["\r", "\u{8}"] {
       for flags in modified { commands.append((input, flags)) }
     }
-    // Option types what the keyboard layout has there, unless it is asked to be Meta.
-    let chorded = optionAsMeta ? control + alternate : control
-    for input in "abcdefghijklmnopqrstuvwxyz0123456789 `-=[]\\;',./".map({ String($0) }) {
-      // What Shift makes of a digit or of punctuation is the layout's to say, which only the pressed key does.
-      let layout = input != " " && input.first?.isLetter == false
-      // Ctrl+Shift+C is left to the system, for copying.
-      for flags in chorded where (input != "c" || flags != [.control, .shift]) && !(layout && flags.contains(.shift)) {
-        commands.append((input, flags))
-      }
-    }
     return commands
-  }
-
-  private static let plainCommands = commands(optionAsMeta: false)
-  private static let metaCommands = commands(optionAsMeta: true)
+  }()
 
   public override var keyCommands: [UIKeyCommand]? {
     // Arrows, Tab and Esc choose among the candidates of a keyboard that is still converting.
     if holdsUnconverted { return [] }
-    return (optionAsMeta ? TerminalView.metaCommands : TerminalView.plainCommands).map { key in
+    return TerminalView.commands.map { key in
       let command = UIKeyCommand(input: key.input, modifierFlags: key.flags, action: #selector(hardwareKey(_:)))
       command.wantsPriorityOverSystemBehavior = true
       return command
@@ -543,10 +543,6 @@ public final class TerminalView: ExpoView, UITextInput {
     case "\u{8}": return press(backspace)
     default: break
     }
-    if control && alternate { return }
-    if alternate { return press("\u{1B}" + (shift ? input.uppercased() : input)) }
-    if input == "v" { return paste(nil) }
-    if let sequence = controlCharacter(input) { press(sequence) }
   }
 
   public override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
@@ -555,7 +551,9 @@ public final class TerminalView: ExpoView, UITextInput {
   }
 
   public override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-    if presses.contains(where: { $0.key?.keyCode == .keyboardDeleteForward }) { stopRepeating() }
+    // Letting go of a modifier ends the chord too.
+    let modifiers = UIKeyboardHIDUsage.keyboardLeftControl.rawValue...UIKeyboardHIDUsage.keyboardRightGUI.rawValue
+    if presses.contains(where: { $0.key.map { $0.keyCode == repeatedKey || modifiers.contains($0.keyCode.rawValue) } == true }) { stopRepeating() }
     super.pressesEnded(presses, with: event)
   }
 
@@ -565,48 +563,66 @@ public final class TerminalView: ExpoView, UITextInput {
   }
 
   private var stopRepeat: (() -> Void)?
+  private var repeatedKey: UIKeyboardHIDUsage?
 
   private func stopRepeating() {
     stopRepeat?()
     stopRepeat = nil
+    repeatedKey = nil
+  }
+
+  /// Sends `sequence`, and again while the key is held: a press comes once, unlike a key command.
+  private func hold(_ key: UIKeyboardHIDUsage, _ sequence: String) {
+    press(sequence)
+    stopRepeating()
+    repeatedKey = key
+    stopRepeat = repeating { [weak self] in self?.press(sequence) }
   }
 
   /// Backspace is `inputDelete` to a key command; the key that deletes forwards has no name there.
   private func forwardDelete(_ pressed: UIPress) -> Bool {
     guard !holdsUnconverted, let key = pressed.key, key.keyCode == .keyboardDeleteForward, !key.modifierFlags.contains(.command) else { return false }
-    press("\u{1B}[3~")
-    // A press comes once however long the key is held, unlike a key command.
-    stopRepeating()
-    stopRepeat = repeating { [weak self] in self?.press("\u{1B}[3~") }
+    hold(key.keyCode, "\u{1B}[3~")
     return true
   }
 
-  /// Ctrl, or Option as Meta, with a key that has no command: digits and punctuation with Shift, and
-  /// characters of other layouts. The key says what its layout has there.
+  /// Ctrl, or Option as Meta, with a character.
   private func chord(_ pressed: UIPress) -> Bool {
     guard !holdsUnconverted, let key = pressed.key, !key.modifierFlags.contains(.command) else { return false }
     let control = key.modifierFlags.contains(.control)
     let alternate = key.modifierFlags.contains(.alternate)
     guard control != alternate, control || optionAsMeta else { return false }
-    // Ctrl+Shift+C is left for copying. A key that has a command is sent by the command alone.
-    let plain = key.charactersIgnoringModifiers.lowercased()
-    let flags = key.modifierFlags.intersection([.control, .alternate, .shift])
-    if control && flags.contains(.shift) && plain == "c" { return false }
-    let commands = optionAsMeta ? TerminalView.metaCommands : TerminalView.plainCommands
-    if commands.contains(where: { $0.input == plain && $0.flags == flags }) { return false }
+    let shift = key.modifierFlags.contains(.shift)
+    var plain = key.charactersIgnoringModifiers
+    // A Korean or Russian layout: the letter or digit printed on the key.
+    let foreign = !plain.unicodeScalars.allSatisfy(\.isASCII)
+    if foreign, let latin = latin(key.keyCode) { plain = latin }
+    // Ctrl+Shift+C is left for copying.
+    if control && shift && plain.lowercased() == "c" { return false }
     // Shift shows only in what was typed, which Ctrl or Option may have turned into something else.
-    let typed = key.modifierFlags.contains(.shift) && isPrintable(key.characters) ? key.characters : key.charactersIgnoringModifiers
+    let typed = !shift ? plain : isPrintable(key.characters) ? key.characters : foreign ? plain.uppercased() : plain
     guard isPrintable(typed) else { return false }
     if alternate {
-      press("\u{1B}" + typed)
-      return true
+      hold(key.keyCode, "\u{1B}" + typed)
+    } else if typed.lowercased() == "v" {
+      paste(nil)
+    } else if let sequence = controlCharacter(typed) {
+      hold(key.keyCode, sequence)
+    } else {
+      return false
     }
-    guard let sequence = controlCharacter(typed) else { return false }
-    press(sequence)
     return true
   }
 
+  private func latin(_ code: UIKeyboardHIDUsage) -> String? {
+    let letters = UIKeyboardHIDUsage.keyboardA.rawValue...UIKeyboardHIDUsage.keyboardZ.rawValue
+    if letters.contains(code.rawValue) { return String(UnicodeScalar(UInt8(97 + code.rawValue - letters.lowerBound))) }
+    // The digit row runs from 1 to 9, then 0.
+    let digits = UIKeyboardHIDUsage.keyboard1.rawValue...UIKeyboardHIDUsage.keyboard0.rawValue
+    return digits.contains(code.rawValue) ? String((code.rawValue - digits.lowerBound + 1) % 10) : nil
+  }
+
   private func isPrintable(_ text: String) -> Bool {
-    text.unicodeScalars.count == 1 && text.unicodeScalars.allSatisfy { (0x21...0x7E).contains($0.value) }
+    text.unicodeScalars.count == 1 && text.unicodeScalars.allSatisfy { (0x20...0x7E).contains($0.value) }
   }
 }

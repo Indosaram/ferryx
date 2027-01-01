@@ -23,7 +23,7 @@ internal fun converts(language: String?, deviceLanguages: List<String>): Boolean
 }
 
 /** Accents that a dead key writes before it knows the letter. */
-private const val DEAD_KEYS = "`^~\""
+private const val DEAD_KEYS = "`^~\"'"
 
 /**
  * Where the part a keyboard may still change starts, given its composing text from `composing` on.

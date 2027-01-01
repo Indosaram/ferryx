@@ -22,10 +22,15 @@ func converts(language: String?, deviceLanguages: [String]) -> Bool {
 /// fixtures/corrections.json the cases of both.
 func corrects(_ composing: String, _ committed: String) -> Bool {
   if composing.isEmpty || committed.unicodeScalars.contains(where: { $0 == "\r" || $0 == "\n" }) { return false }
-  let a = Array(composing.lowercased().decomposedStringWithCanonicalMapping.unicodeScalars)
-  let b = Array(committed.lowercased().decomposedStringWithCanonicalMapping.unicodeScalars)
+  // Separate Korean letters are joined first, as they are when sent.
+  let first = composeHangul(composing).lowercased()
+  let second = composeHangul(committed).lowercased()
+  let a = Array(first.decomposedStringWithCanonicalMapping.unicodeScalars)
+  let b = Array(second.decomposedStringWithCanonicalMapping.unicodeScalars)
   if a == b { return true }
-  let allowed = a.count < 2 ? 0 : max(1, a.count / 3)
+  // A short word must be equal: a command must not run by accident.
+  if first.unicodeScalars.count < 3 { return false }
+  let allowed = max(1, a.count / 3)
   return editDistance(a, b) <= allowed
 }
 
@@ -51,7 +56,7 @@ func controlCharacter(_ character: String) -> String? {
 }
 
 /// Accents that a dead key writes before it knows the letter.
-private let deadKeys: Set<UInt16> = Set("`^~\"".utf16)
+private let deadKeys: Set<UInt16> = Set("`^~\"'".utf16)
 
 /// Where the part a keyboard may still change starts, in UTF-16, given its marked text from `marked` on.
 /// Keyboards may keep whole Latin words marked, but a program has to get every key as it is typed; a

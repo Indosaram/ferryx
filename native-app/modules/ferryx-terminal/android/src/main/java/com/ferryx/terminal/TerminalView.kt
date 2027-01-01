@@ -219,7 +219,7 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
 
   /** Text that came in one piece, such as from the clipboard. What of it may be sent is not decided here. */
   private fun paste(text: String) {
-    press("")
+    endComposition()
     emitPaste(mapOf("text" to text))
   }
 
@@ -394,7 +394,14 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
 
   override fun onFocusChanged(gained: Boolean, direction: Int, previous: Rect?) {
     super.onFocusChanged(gained, direction, previous)
-    if (gained) return
+    if (!gained) endComposition()
+  }
+
+  /**
+   * Unconverted text was never meant for the program, so what ends a composition from outside (losing
+   * focus, a paste) drops what of it was not sent. Anything else the keyboard holds is sent.
+   */
+  private fun endComposition() {
     if (holdsUnconverted()) {
       clearField()
       keyboard.restartInput(this)
