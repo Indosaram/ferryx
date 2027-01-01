@@ -1791,6 +1791,12 @@ const paneKey = (tabId: string, leafId: string) => `${tabId}\u0000${leafId}`;
 const isOwnerPlaced = (key: string, { leafId }: SharedLeaf) => leafId.startsWith(OWNER_PANE_PREFIX)
   && key === paneKey(`${OWNER_TAB_PREFIX}${leafId.slice(OWNER_PANE_PREFIX.length)}`, leafId);
 
+/** Whether both keys name one pane, which keeps its leaf id in another tab. */
+function isSamePane(left: string, right: string): boolean {
+  const leafId = (key: string) => key.slice(key.indexOf("\u0000") + 1);
+  return left === right || (leafId(left) === leafId(right) && !SHARED_LEAF_IDS.has(leafId(left)));
+}
+
 function leavesByKey(tabs: readonly SharedTab[]): Map<string, SharedLeaf> {
   return new Map(tabs.flatMap((tab) => paneLeaves(tab.paneTree).map((leaf) => [paneKey(tab.id, leaf.leafId), leaf] as const)));
 }
@@ -1963,9 +1969,19 @@ export function mergeLayouts({
     const now = earlier.flatMap(([place, before]) => (place === key ? renamed.get(before) ?? [] : []))[0];
     if (now && isFormer(id)) renamed.set(id, now);
   }
-  const current = (id: string) => currentId(renamed.get(id) ?? id);
   const nameless = (leaf: SharedLeaf) => !leaf.paneKind
     && (!leaf.backendSessionId || isStandbyBackendSessionId(leaf.backendSessionId) || isLocalId(leaf.backendSessionId));
+  // A document from before a restart still has the earlier id, in a tab where another window put the pane.
+  // Without this the pane would look closed here, or as two.
+  const elsewhere = new Set([...theirLeaves].flatMap(([key, leaf]) => (mineLeaves.has(key) || !leaf.backendSessionId ? [] : [leaf.backendSessionId])));
+  for (const [key, leaf] of elsewhere.size > 0 ? mineLeaves : []) {
+    const id = leaf.backendSessionId;
+    if (leaf.paneKind || nameless(leaf) || theirIds.has(id)) continue;
+    for (const [place, before] of earlier) {
+      if (isSamePane(place, key) && elsewhere.has(before) && !renamed.has(before) && isFormer(before)) renamed.set(before, id);
+    }
+  }
+  const current = (id: string) => currentId(renamed.get(id) ?? id);
   /** The session a leaf shows, as the owner knows it; empty for a leaf that has none. */
   const sessionOf = (leaf: SharedLeaf) => (leaf.paneKind || nameless(leaf) ? "" : current(leaf.backendSessionId));
   const sessionsOf = (leaves: Iterable<SharedLeaf>) => new Set([...leaves].map(sessionOf).filter(Boolean));
@@ -2010,9 +2026,11 @@ export function mergeLayouts({
   const closedLeafIds = new Set([...hadLeaves.values()]
     .filter((leaf) => closedSessions.has(sessionOf(leaf)) && !theirSessions.has(sessionOf(leaf)) && !mineLeafIds.has(leaf.leafId) && !SHARED_LEAF_IDS.has(leaf.leafId))
     .map((leaf) => leaf.leafId));
-  const closedHere = (key: string, leaf: SharedLeaf) =>
-    ((contested.has(key) ? won : hadLeaves).has(key) && !mineLeaves.has(key)) || closedSessions.has(sessionOf(leaf))
-      || (closedLeafIds.has(leaf.leafId) && !hadLeaves.has(key) && Boolean(sessionOf(leaf)) && !hadSessions.has(sessionOf(leaf)));
+  // One that is still here was not closed, whatever id the document has for it: its session can have had
+  // another place before, and the owner gave it a new id since.
+  const closedHere = (key: string, leaf: SharedLeaf) => !mineLeaves.has(key)
+    && ((contested.has(key) ? won : hadLeaves).has(key) || closedSessions.has(sessionOf(leaf))
+      || (closedLeafIds.has(leaf.leafId) && !hadLeaves.has(key) && Boolean(sessionOf(leaf)) && !hadSessions.has(sessionOf(leaf))));
 
   /** This window's leaf where it says more than the document's: a change here, or a missing id. */
   const pick = (key: string, their: SharedLeaf): SharedLeaf => {
@@ -3003,7 +3021,7 @@ export function createLayoutSyncLoop({
   ): Promise<"shown" | "ahead" | "unshown"> {
     let shown = mine;
     // What is shown now replaces nothing: only edits and later documents do.
-    const replacedHere = replacedNow();
+    let replacedHere = replacedNow();
     if (check || absent.length > 0 || !same(merged.view, mine)) {
       if (Date.now() < applyAt) return "unshown";
       let answer: unknown;
@@ -3026,6 +3044,8 @@ export function createLayoutSyncLoop({
       else if (now) shown = now;
       else return notShown();
       if (!now) readAs(shown);
+      // An edit made while the document was being shown, also of a tab the document lacks.
+      if (answered) replacedHere = withReplaced(replacedHere, answered, lastMine);
       movedHere = ownMoves;
       failedApplies = 0;
     }
@@ -3397,11 +3417,12 @@ export function createLayoutSyncLoop({
     if (known && doc.revision === known.revision && leafSessions(doc.tabs) === leafSessions(known.tabs)
       && doc.startId === known.startId && isSameRevision(doc.tabs, known.tabs)) return "same";
     // The answer to a put was recorded while this read was out, and either can be the older one. Of a lower
-    // revision nothing is taken: should the owner have begun again, it answers the next read, which asks past
-    // what is held. A higher one of another start can be the document that the owner had before it lost it,
-    // and would undo what was done in the one begun since.
+    // revision nothing is taken, and a higher one of another start can be the document that the owner had
+    // before it lost it, and would undo what was done in the one begun since. The owner is asked again for
+    // whatever it has: once back at just the revision held here, it would let a read that asks past that wait.
+    // Without a document it has nothing to tell, and any later one is news.
     if (known && known !== held) {
-      if (doc.revision < known.revision) return "news";
+      if (doc.revision < known.revision) return doc.revision > 0 ? "late" : "news";
       if (doc.startId === undefined || doc.startId !== known.startId) return "late";
     }
     if (doc.revision === 0) {
@@ -3521,11 +3542,14 @@ export function createLayoutSyncLoop({
 
   async function start(): Promise<void> {
     runAs("loop");
+    let wasLate = false;
     while (!stopped) {
       // A poll that brought nothing either failed or timed out host-side; either way a
       // bounded pause keeps a broken transport from spinning.
       const outcome = await pollOnce();
-      let isWaiting = outcome !== "news" && outcome !== "late";
+      // Read again at once, it may say nothing new: the next read waits for news at the owner.
+      let isWaiting = outcome !== "news" && outcome !== "late" && !(wasLate && outcome === "same");
+      wasLate = outcome === "late";
       while (isWaiting && !stopped) {
         await pause();
         // While an apply waits for its next try, so does the read that brings its document.
