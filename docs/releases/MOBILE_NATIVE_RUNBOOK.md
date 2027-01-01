@@ -38,8 +38,9 @@ reaches a phone or a store** (for example `~/ferryx-releases/mobile/<build numbe
 can only be read with the symbols of exactly that build.
 
 Each build fails when two clean prebuilds differ, when an artifact holds a secret or a key file, and
-when it is above its budget in `native-app/scripts/release/size-budget.json`. Raise a budget only in a
-reviewed commit that says what grew.
+when it is above its budget in `native-app/scripts/release/size-budget.json`. Android is budgeted by
+what one phone of each ABI gets from the AAB (download and installed size; the universal APK has no
+budget), plus a loose total for the AAB. Raise a budget only in a reviewed commit that says what grew.
 
 ## Build numbers
 
