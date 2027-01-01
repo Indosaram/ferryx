@@ -1354,6 +1354,12 @@ export type SentLayout = { revision: number; tabs: string; mine: SharedTab[] };
 /** Something the loop comes back to. A single pass sets no timer: there it only marks what is left. */
 type Wait = { timer?: ReturnType<typeof setTimeout> };
 
+/** What a person gives a tab. The label of a terminal is its title. */
+type GivenField = "label" | "customLabel" | "pinned";
+
+/** A name or pin of a tab that a later one replaced, for all this window knows. */
+export type ReplacedValue = readonly [tabId: string, field: GivenField, value: string | boolean];
+
 /** What tells the unsent edits of a layout from the document, kept while nothing syncs it. */
 export type LayoutSyncMemory = {
   known: SharedLayout | null;
@@ -1381,6 +1387,8 @@ export type LayoutSyncMemory = {
   order?: readonly string[];
   /** The order this window had when `seen` was set, with its tabs `seen` lacks; left out when that is `seen`. */
   seenOrder?: readonly string[];
+  /** Tells an older name or pin from a newer one in a document that was begun again (see `baseOf`). */
+  replaced?: readonly ReplacedValue[];
 };
 
 /** A pane (see `paneKey`) and a session it showed. */
@@ -1740,6 +1748,8 @@ export type LayoutMergeInput = {
   theirs: SharedTab[];
   /** Whether the owner keeps the names people give tabs. One that does not is told only of new ones. */
   keepsNames?: boolean;
+  /** Whether `theirs` has a name or pin that the one here had replaced. */
+  isReplaced?: (tab: SharedTab, field: GivenField) => boolean;
   /** Whether a backend id means nothing outside this machine. */
   isLocalId?: (backendSessionId: string) => boolean;
   /** Asked about a pane that only this window has. */
@@ -1825,7 +1835,7 @@ const SHARED_LEAF_IDS: ReadonlySet<string> = new Set(["leaf-init", "leaf-replace
  * desktop may have opened that one: it keeps the pane, and a session opened here gets its own tab.
  */
 export function mergeLayouts({
-  base, isStart = false, seen, mine, offered = [], order: mineOrder = tabIdsOf(mine), seenOrder = tabIdsOf(seen ?? mine), shownSince = [], theirs, keepsNames = true, isLocalId = () => false, confirm = () => "live",
+  base, isStart = false, seen, mine, offered = [], order: mineOrder = tabIdsOf(mine), seenOrder = tabIdsOf(seen ?? mine), shownSince = [], theirs, keepsNames = true, isReplaced = () => false, isLocalId = () => false, confirm = () => "live",
   currentId = (id) => id, isFormer = () => true, contested = new Map(), isOver = () => false,
 }: LayoutMergeInput): MergedLayout {
   const baseTabs = new Map((base ?? []).map((tab) => [tab.id, tab]));
@@ -2050,7 +2060,11 @@ export function mergeLayouts({
       keptHere.set(their.id, name);
       return their.customLabel;
     };
-    const tab = withName({ ...their, label: mineOf("label"), pinned: mineOf("pinned") }, customLabel());
+    const tab = withName({
+      ...their,
+      label: own && isReplaced(their, "label") ? own.label : mineOf("label"),
+      pinned: own && isReplaced(their, "pinned") ? own.pinned : mineOf("pinned"),
+    }, own && isReplaced(their, "customLabel") ? own.customLabel ?? "" : customLabel());
     if (!their.paneTree) {
       if (hadTabs.has(their.id) && !own) return [];
       const content = mineOf("content") ?? their.content;
@@ -2215,7 +2229,33 @@ function sentAs(unanswered: readonly SentLayout[], doc: SharedLayout): SentLayou
 /** `memory` once `doc` turns out to be a put of it that arrived; `null` when it is none. */
 export function withAnswer<Memory extends LayoutSyncMemory>(memory: Memory, doc: SharedLayout): Memory | null {
   const sent = sentAs(memory.unanswered, doc);
-  return sent ? { ...memory, known: doc, seen: editBaseline(doc.tabs, doc.tabs, sent.mine), unanswered: [] } : null;
+  const replaced = memory.known && continues(doc, memory.known) ? withReplaced(memory.replaced ?? [], memory.known.tabs, doc.tabs) : memory.replaced;
+  return sent ? { ...memory, known: doc, seen: editBaseline(doc.tabs, doc.tabs, sent.mine), unanswered: [], replaced } : null;
+}
+
+/** Whether `doc` is `last` or a later revision of it (see `baseOf`). */
+function continues(doc: SharedLayout, last: SharedLayout): boolean {
+  return doc.startId
+    ? doc.startId === last.startId && doc.revision >= last.revision
+    : doc.revision > last.revision || (doc.revision === last.revision && isSameRevision(doc.tabs, last.tabs));
+}
+
+const GIVEN_FIELDS: readonly GivenField[] = ["label", "customLabel", "pinned"];
+
+/** How many earlier values of one field are kept. */
+const MAX_REPLACED = 4;
+
+/** `replaced` for the tabs of `now`, with what each had in `before` and has no more. */
+function withReplaced(replaced: readonly ReplacedValue[], before: SharedTab[], now: SharedTab[]): ReplacedValue[] {
+  const beforeTabs = new Map(before.map((tab) => [tab.id, tab]));
+  return now.flatMap((tab) => GIVEN_FIELDS.flatMap((field): ReplacedValue[] => {
+    if (field === "label" && tab.kind === "terminal") return [];
+    const value = tab[field] ?? "";
+    const last = beforeTabs.get(tab.id);
+    const values = replaced.flatMap(([id, name, old]) => (id === tab.id && name === field ? [old] : []));
+    return [...new Set([...values, ...(last ? [last[field] ?? ""] : [])])].filter((old) => old !== value)
+      .slice(-MAX_REPLACED).map((old) => [tab.id, field, old]);
+  }));
 }
 
 /** `shown` (see `LayoutSyncMemory.shownSince`) with the panes of `tabs`, less `left`, and without what `seen` names by now. */
@@ -2424,6 +2464,7 @@ export function createLayoutSyncLoop({
   let lastMine: SharedTab[] = resume?.mine ?? [];
   let order: readonly string[] = resume?.order ?? tabIdsOf(lastMine);
   let seenOrder: readonly string[] = resume?.seenOrder ?? tabIdsOf(resume?.seen ?? []);
+  let replaced = resume?.replaced ?? [];
   // `resume` was not compared yet with the layout as it is now (see `takenUp`).
   let isResuming = resume !== undefined;
   // A pending back-off after an empty poll. Its timer is separate from the publish debounce so a
@@ -2464,6 +2505,9 @@ export function createLayoutSyncLoop({
   }
 
   function record(doc: SharedLayout) {
+    // Without a document, what was not sent yet is compared with nothing any more.
+    if (known && doc.revision === 0) replaced = withReplaced(replaced, seen ?? [], lastMine);
+    else if (known && continues(doc, known)) replaced = withReplaced(replaced, known.tabs, doc.tabs);
     known = doc;
     if (!stopped) onDocument?.(doc);
     remembered(doc.tabs);
@@ -2510,18 +2554,17 @@ export function createLayoutSyncLoop({
    *   began it again. Nobody can tell a tab closed there from one its writer never saw, so nothing counts as
    *   closed: a closed tab that returns can be closed again, a lost one is gone. A tab both have does not
    *   help: the writer may have been away since an older revision.
-   * - Without the start of both, a guess: if the same daemon still runs and `doc` has a tab of the known
+   *   For the same reason a name or pin there counts as older only if this window knows that the one here
+   *   replaced it. Of two others the document's stays.
+   * - If `doc` names no start, a guess: if the same daemon still runs and `doc` has a tab of the known
    *   one that a window made, its writer knew that document, and what it left out was closed. An owner makes
    *   its own tabs again by itself, so those say nothing.
    */
   async function baseOf(doc: SharedLayout): Promise<SharedTab[] | null> {
     const last = known;
     if (!last) return null;
-    const isContinued = doc.startId
-      ? doc.startId === last.startId && doc.revision >= last.revision
-      : doc.revision > last.revision || (doc.revision === last.revision && isSameRevision(doc.tabs, last.tabs));
-    if (isContinued) return last.tabs;
-    if (doc.startId && last.startId) return heldBefore(doc.tabs, last.tabs);
+    if (continues(doc, last)) return last.tabs;
+    if (doc.startId) return heldBefore(doc.tabs, last.tabs);
     const made = new Set(last.tabs.flatMap(({ id }) => (id.startsWith(OWNER_TAB_PREFIX) ? [] : [id])));
     const isKnownToWriter = doc.tabs.some(({ id }) => made.has(id)) && await isSameOwner?.() === true;
     return isKnownToWriter ? last.tabs : heldBefore(doc.tabs, last.tabs);
@@ -2559,7 +2602,7 @@ export function createLayoutSyncLoop({
   }
 
   function memory(): LayoutSyncMemory {
-    return { known, seen, unanswered, doubted, mine: lastMine, named, ...(shownSince.length > 0 ? { shownSince } : {}), ...(namesDroppedBy ? { namesDroppedBy } : {}), ...(absent.length > 0 ? { absent } : {}),
+    return { known, seen, unanswered, doubted, mine: lastMine, named, ...(shownSince.length > 0 ? { shownSince } : {}), ...(namesDroppedBy ? { namesDroppedBy } : {}), ...(absent.length > 0 ? { absent } : {}), ...(replaced.length > 0 ? { replaced } : {}),
       ...(same(order, tabIdsOf(lastMine)) ? {} : { order }), ...(!seen || same(seenOrder, tabIdsOf(seen)) ? {} : { seenOrder }) };
   }
 
@@ -2614,6 +2657,9 @@ export function createLayoutSyncLoop({
     const since = fromStart !== undefined && seen
       ? startBaseline(seen, theirs, new Set(published && fromStart >= published.revision ? published.ids : []))
       : { base, seen };
+    const isBegunAgain = fromStart !== undefined || base !== known?.tabs;
+    const isReplaced = (tab: SharedTab, field: GivenField) =>
+      isBegunAgain && replaced.some(([id, name, value]) => id === tab.id && name === field && value === (tab[field] ?? ""));
     const questioned = new Set<string>();
     // As doubted when asked: the answer still judges these panes after the document was sent.
     const doubts = doubted;
@@ -2644,7 +2690,7 @@ export function createLayoutSyncLoop({
       return false;
     };
     const presumed = mergeLayouts({
-      ...since, isStart, mine: before, order, seenOrder, offered, shownSince, theirs, keepsNames: !namesDroppedBy, isLocalId, confirm: presume, isFormer: presumeFormer, isOver: presumeOver,
+      ...since, isStart, mine: before, order, seenOrder, offered, shownSince, theirs, keepsNames: !namesDroppedBy, isReplaced, isLocalId, confirm: presume, isFormer: presumeFormer, isOver: presumeOver,
     });
     const due = questionWait === null;
     const asked = new Set([...questioned].filter((session) => due || !askedAbout.has(session)));
@@ -2686,7 +2732,7 @@ export function createLayoutSyncLoop({
     const isOver = (session: string) => !live.has(session) && (hasEnded(session) || over.has(session)
       || [owner?.ended, owner?.crashed, owner?.lost].some((sessions) => sessions?.has(session)));
     const isFormer = (session: string) => !live.has(session) && !hasEnded(session) && !owner?.ended.has(session);
-    const merged = mergeLayouts({ ...since, isStart, mine, order, seenOrder, offered, shownSince, theirs, keepsNames: !namesDroppedBy, isLocalId, confirm, currentId, isFormer, isOver });
+    const merged = mergeLayouts({ ...since, isStart, mine, order, seenOrder, offered, shownSince, theirs, keepsNames: !namesDroppedBy, isReplaced, isLocalId, confirm, currentId, isFormer, isOver });
     const placeable = owner && tabless(owner, merged.tabs, mine);
     // A first document adds every pane, but one that a tab may be about to name, here or on another desktop, waits for it.
     const unplaced = seed && owner?.complete && placesTabless?.() === true
@@ -3075,8 +3121,9 @@ export function createLayoutSyncLoop({
       }
       // An owner without a document gets this window's: everything here is an addition to it. What
       // changed here since the start still counts against a first document from another window.
-      if (known) measureFrom([]);
+      const hadDocument = known !== null;
       record(doc);
+      if (hadDocument) measureFrom([]);
       if (!isPaired || ownerSessions) pending = true;
       return "news";
     }

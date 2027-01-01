@@ -395,6 +395,47 @@ describe("createLayoutSyncLoop", () => {
     }
   });
 
+  it.each([["its put", false], ["its read", true]])("keeps an edit that was never sent when %s finds the document lost and another window begins it first", async (_how, isRead) => {
+    vi.useFakeTimers();
+    try {
+      const tab = (label: string): SharedTab => ({ id: "a", kind: "browser", label, pinned: false, paneTree: null, content: { paneKind: "browser", url: "https://a.test/" } });
+      let layout = [tab("old")];
+      let stored: SharedLayout = { ...emptyDoc(3), startId: "first", tabs: layout };
+      const bases: number[] = [];
+      const begunMeanwhile: SharedLayout = { ...emptyDoc(1), startId: "second", tabs: [tab("old")] };
+      let answerRead = (_doc: SharedLayout) => {};
+      const loop = createLayoutSyncLoop({
+        isPaired: false,
+        transport: {
+          get: (after) => (after === null ? Promise.resolve(stored) : new Promise((resolve) => { answerRead = resolve; })),
+          put: async (base, tabs) => {
+            bases.push(base);
+            if (base === 0) stored = begunMeanwhile;
+            if (base !== stored.revision) return { layout: stored, conflict: true };
+            stored = { ...stored, revision: base + 1, tabs };
+            return { layout: stored, conflict: false };
+          },
+        },
+        readLocal: () => layout,
+        applyRemote: (doc) => { layout = doc.tabs; },
+      });
+      void loop.start();
+      await vi.advanceTimersByTimeAsync(0);
+      stored = emptyDoc(0);
+      layout = [tab("mine")];
+      loop.localChanged();
+      if (isRead) answerRead(stored);
+      await vi.advanceTimersByTimeAsync(5_000);
+      // The read came first only if nothing was ever sent onto the lost document.
+      expect(bases).toEqual(isRead ? [0, 1] : [3, 0, 1]);
+      expect(stored).toMatchObject({ startId: "second", tabs: [{ label: "mine" }] });
+      expect(layout).toMatchObject([{ label: "mine" }]);
+      loop.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("sends an edit again once the document's owner is reachable", async () => {
     vi.useFakeTimers();
     try {

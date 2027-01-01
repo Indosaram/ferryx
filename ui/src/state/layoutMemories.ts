@@ -17,6 +17,7 @@ import {
   type SentLayout,
   type SharedLayout,
   type SharedTab,
+  type ReplacedValue,
   type ShownPane,
   type UnshownSharedTab,
 } from "./layoutSync";
@@ -366,6 +367,11 @@ function decodeLayoutMemory(value: unknown): Pick<SavedRecord, "memory" | "workt
     }, "shownSince") }),
     ...(saved.order === undefined ? {} : { order: decodeList(saved.order, decodeText, "order") }),
     ...(saved.seenOrder === undefined ? {} : { seenOrder: decodeList(saved.seenOrder, decodeText, "seenOrder") }),
+    ...(saved.replaced === undefined ? {} : { replaced: decodeList(saved.replaced, (raw): ReplacedValue => {
+      const [tabId, field, value] = Array.isArray(raw) ? raw : invalid("replaced");
+      if (field === "pinned" ? typeof value !== "boolean" : (field !== "label" && field !== "customLabel") || typeof value !== "string") invalid("replaced");
+      return [decodeText(tabId), field, value];
+    }, "replaced") }),
     unshown: decodeList(saved.unshown, (raw): UnshownSharedTab => {
       const { index, tab } = raw as Record<keyof UnshownSharedTab, unknown>;
       return { index: decodeCount(index), tab: decodeTabs([tab])[0] ?? invalid("unshown") };

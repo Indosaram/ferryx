@@ -913,6 +913,40 @@ const memoryOf = (tabs: SharedTab[], revision = 1): LayoutMemory => ({
 });
 
 describe("saving what tells the unsent edits", () => {
+  it("keeps the replaced names and both orders in one record and reads them back from it", async () => {
+    owner.write([web("a"), web("b"), web("c")]);
+    const app = await start(null);
+    app.act({ type: "RENAME_TAB", tabId: "a", label: "mine" });
+    await advance();
+    expect(owner.doc().revision).toBe(2);
+    // Reads arrive from here on, puts do not.
+    native.layoutPut.mockRejectedValue(Object.assign(new Error("offline"), { code: "HOST_UNAVAILABLE" }));
+    app.act({
+      type: "ADD_TAB_WITH_SESSION", activate: false,
+      tab: { id: "new", kind: "browser", label: "new", browserId: "b-new", url: "https://new.test/", worktreePath: X.repoRoot },
+    });
+    await advance();
+    act(() => owner.write([web("a", "mine"), web("b"), web("c", "renamed there")]));
+    await advance();
+    app.act({ type: "CLOSE_TAB", tabId: "b" });
+    await advance();
+    const known = () => {
+      const { replaced, order, seenOrder } = getLayoutMemory({ workspaceId: "x", worktreeKey: "main" })!.memory;
+      return { replaced, order, seenOrder };
+    };
+    const before = known();
+    expect(before).toEqual({
+      replaced: [["a", "label", "a"], ["c", "label", "c"]], order: ["a", "b", "c", "new"], seenOrder: ["a", "b", "c", "new"],
+    });
+    const saved = app.save();
+    app.quit();
+    expect(saved.workspaces.x.layoutMemory).toMatchObject({ main: before });
+
+    clearWorkspaceSnapshot();
+    recallLayoutRecords(saved);
+    expect(known()).toEqual(before);
+  });
+
   it("asks for a save when a put is sent and when it is answered", async () => {
     owner.write([web("a")]);
     const app = await start(null);
