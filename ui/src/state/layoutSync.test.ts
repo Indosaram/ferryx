@@ -1483,6 +1483,19 @@ describe("layouts that converge", () => {
     };
     expect(inFolder("old/feat")).toEqual(["other"]);
     expect(inFolder("ws/fix/login")).toEqual(["deep"]);
+    expect(inFolder("ws/feat")).toEqual(["own"]);
+  });
+
+  it("tells two folders with the same slug apart by the directory of a session", () => {
+    const rows = ["/repo/.ferryx-worktrees/old/feat/src", "/repo/.ferryx-worktrees/ws/feat"].map((cwd, index) =>
+      ({ target: { sessionId: ["old", "ws"][index] }, cwd, worktree: null, running: true, providerSession: null })) as unknown as
+      Parameters<typeof ownerLayoutSessions>[0];
+    const listedIn = (key: string, path?: string) =>
+      ownerLayoutSessions(rows, key, "/repo", path, path ? [path] : []).filter((item) => item.inWorktree).map((item) => item.sessionId);
+    expect(listedIn("wt:feat", "/repo/.ferryx-worktrees/ws/feat")).toEqual(["ws"]);
+    expect(listedIn("path:0123456789abcdef", "/repo/.ferryx-worktrees/old/feat")).toEqual(["old"]);
+    // Without its own path the slug is all there is.
+    expect(listedIn("wt:feat")).toEqual(["old", "ws"]);
   });
 
   it("tells a worktree apart by its own path, whatever way Windows spells it", () => {

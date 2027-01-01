@@ -377,7 +377,8 @@ function decodeLayoutMemory(value: unknown): Pick<SavedRecord, "memory" | "workt
     }, "parted") }),
     ...(saved.replaced === undefined ? {} : { replaced: decodeList(saved.replaced, (raw): ReplacedValue => {
       const [tabId, field, value] = Array.isArray(raw) ? raw : invalid("replaced");
-      if (field === "pinned" ? typeof value !== "boolean" : (field !== "label" && field !== "customLabel") || typeof value !== "string") invalid("replaced");
+      if (field === "pinned" ? typeof value !== "boolean" : !["label", "customLabel", "panes", "place"].includes(field) || typeof value !== "string") invalid("replaced");
+      if (field === "panes") decodeTabs([{ id: "panes", kind: "terminal", label: "", pinned: false, paneTree: JSON.parse(value) }]);
       return [decodeText(tabId), field, value];
     }, "replaced") }),
     unshown: decodeList(saved.unshown, (raw): UnshownSharedTab => {

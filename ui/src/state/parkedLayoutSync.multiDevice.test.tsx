@@ -360,6 +360,8 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
   let uses = 0;
   /** When each document was last read or written, for the store that is full. */
   const usedAt = new Map<string, number>();
+  /** The panes each dropped document showed, until somebody begins it again (`evicted` of the daemon's store). */
+  const droppedPanes = new Map<string, string[]>();
   /** The documents the owner began again. What was closed in one before can return, once. */
   const begunAgain = new Set<string>();
   const ranks = new Map<string, Ranks>();
@@ -406,6 +408,9 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
       const session = sessionOf(leaf.backendSessionId);
       if (session) session.isNamed = true;
     }
+    const names = before.revision > 0 ? [] : droppedPanes.get(place.key) ?? [];
+    if (before.revision === 0) droppedPanes.delete(place.key);
+    for (const name of names) if (!placesOf(doc.tabs).has(name)) run(placeDropped(name, place));
     wake();
     for (const device of devices) announce(device, { workspaceId: place.project, worktreeKey: place.worktreeKey, revision: doc.revision });
   }
@@ -413,6 +418,7 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
   /** The owner has no document there any more; the next write begins it again. */
   function drop(place: Place) {
     for (const tab of docOf(place).tabs) held.delete(tab.id);
+    if (docOf(place).revision > 0) droppedPanes.set(place.key, [...placesOf(docOf(place).tabs).keys()]);
     docs.set(place.key, noDocument(place));
     usedAt.delete(place.key);
     ranks.delete(place.key);
@@ -488,7 +494,10 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
     const shown = readShared(device, place);
     const isHeldBack = (each: Edit) => each.by === device.id && each.field === "place"
       && placesOf(shown).has(each.target) && !placesOf(tabs).has(each.target);
-    const kept = withoutSessions(restoreHidden(docOf(place).tabs, withCurrentIds(tabs), hides), (id) => sessionOf(id)?.isRemoved === true);
+    // A pane that ended for good stays in the document that shows its end and is not brought into another.
+    const current = placesOf(docOf(place).tabs);
+    const isOver = (session: OwnedSession | undefined) => session !== undefined && (session.isRemoved || (!session.isLive && !current.has(session.name)));
+    const kept = withoutSessions(restoreHidden(docOf(place).tabs, withCurrentIds(tabs), hides), (id) => isOver(sessionOf(id)));
     write(place, keepOnePlace(place, kept), new Set([...known].filter((id) => !isHeldBack(edits[id]))));
     return { layout: serve(), conflict: false };
   }
@@ -507,12 +516,24 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
   async function placeWithoutDesktop(session: OwnedSession, wait: number) {
     await later(wait);
     while (isDown) await later(1_000);
-    if (session.isNamed || !session.isLive || !isListed(session.place)) return;
+    if (!session.isNamed) giveTab(session, session.place);
+  }
+
+  /** `place_dropped_panes`: a running pane that only the dropped document showed gets a tab in the one begun instead. */
+  async function placeDropped(name: string, place: Place) {
+    await later(10_000);
+    while (isDown) await later(1_000);
+    const session = sessions.get(name);
+    if (session && !places.some((each) => placesOf(docOf(each).tabs).has(name))) giveTab(session, place);
+  }
+
+  function giveTab(session: OwnedSession, place: Place) {
+    if (!session.isLive || !isListed(place)) return;
     const tab: SharedTab = {
       id: `tab:owner-${session.id}`, kind: "terminal", label: "Terminal", pinned: false,
       paneTree: { type: "leaf", leafId: `pane:owner-${session.id}`, backendSessionId: session.id },
     };
-    write(session.place, keepOnePlace(session.place, [...docOf(session.place).tabs, tab]), new Set());
+    write(place, keepOnePlace(place, [...docOf(place).tabs, tab]), new Set());
   }
 
   function panesChanged() {

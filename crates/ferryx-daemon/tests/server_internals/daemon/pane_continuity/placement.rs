@@ -747,6 +747,72 @@ async fn an_evicted_document_places_nothing_and_a_full_store_evicts_none_for_a_t
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_pane_is_back_when_its_evicted_document_is_begun_again_without_it() {
+    let host = Host::new();
+    let daemon = host.start();
+    let slugs = (0..MAX_LAYOUT_BUCKETS).map(|index| index.to_string());
+    host.folders(slugs.chain(["new".to_owned()]));
+    let panes = ["newest", "older", "shown"].map(|id| host.pane(id));
+    daemon.service.pane_records.adopt(panes.into()).await;
+    daemon.write_documents(MAX_LAYOUT_BUCKETS, 1, &["newest", "older"]);
+    let Ok(()) = daemon
+        .service
+        .pane_continuity
+        .update_layouts(|file| {
+            for layout in &mut file.layouts[1..] {
+                layout.tabs = vec![tab("t", "shown")];
+            }
+            Ok::<_, Infallible>(())
+        })
+        .await
+        .unwrap();
+    daemon.put(Some("wt:new"), vec![tab("t", "shown")]).await;
+    assert_eq!(daemon.service.layout_for("ws", Some("wt:0")).revision, 0);
+
+    // A desktop that was away since before the newest pane writes what it still has.
+    daemon.put(Some("wt:0"), vec![tab("older", "older")]).await;
+    pass(GRACE - Duration::from_secs(1)).await;
+    let of_first = || {
+        let leaves = daemon.leaves().into_iter();
+        leaves.filter(|leaf| leaf.0 == "wt:0").collect::<Vec<_>>()
+    };
+    assert_eq!(of_first(), [leaf("wt:0", "older", "older")]);
+    pass(Duration::from_secs(2)).await;
+    assert_eq!(
+        of_first(),
+        [leaf("wt:0", "older", "older"), placed("wt:0", "newest")]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pane_that_ended_for_good_is_not_brought_into_another_document() {
+    let host = Host::new();
+    let daemon = host.start();
+    let panes = ["closed", "exited", "crashed"].map(|id| host.pane(id));
+    daemon.service.pane_records.adopt(panes.into()).await;
+    let all = || ["closed", "exited", "crashed"].map(|id| tab(id, id)).to_vec();
+    daemon.put(MAIN, all()).await;
+    for (id, state, exit_code) in [
+        ("closed", PaneState::Closed, None),
+        ("exited", PaneState::Exited, Some(0)),
+        ("crashed", PaneState::Exited, Some(1)),
+    ] {
+        let mut ended = daemon.service.pane_records.get(id).unwrap();
+        ended.state = state;
+        ended.exit_code = exit_code;
+        daemon.service.pane_records.stage(ended);
+    }
+    daemon.put(MAIN, all()).await;
+    let ids = ["closed", "exited", "crashed"];
+    let shown = ids.map(|id| leaf("main", id, id));
+    assert_eq!(daemon.leaves(), shown, "its document still shows the end");
+
+    daemon.write_documents(0, 0, &[]);
+    daemon.put(MAIN, all()).await;
+    assert_eq!(daemon.leaves(), [leaf("main", "crashed", "crashed")]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_forgotten_document_and_a_removed_project_place_nothing() {
     let host = Host::new();
     let daemon = host.start();

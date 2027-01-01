@@ -13,7 +13,7 @@ use crate::daemon::pane_continuity::records::{
 };
 use crate::daemon::pane_continuity::recovery::{self, RecoveryPlan};
 use crate::daemon::pane_continuity::store::{
-    PaneContinuityStore, PaneLayouts, PaneProcess, PaneState, PaneStoreError,
+    pane_sessions, PaneContinuityStore, PaneLayouts, PaneProcess, PaneState, PaneStoreError,
 };
 use crate::daemon::protocol::{
     AgentProviderSessionKey, DaemonRemoteEvent, DaemonResponse, DaemonSessionDetails,
@@ -2506,6 +2506,12 @@ impl DaemonSessionService {
         let terminals = Arc::clone(&self.terminal_service);
         let generation = self.layout_generation.clone();
         let mut tabs = drop_retired_shared_panes(tabs);
+        // A window that was away can still show a pane whose end is on record.
+        let ended: HashSet<String> = pane_sessions(&tabs)
+            .into_iter()
+            .flat_map(|id| [id.to_owned(), self.pane_records.current_id(id)])
+            .filter(|id| self.ended_pane(id).is_some_and(|end| !end.may_return))
+            .collect();
         // The waiters are woken from the writing task, so a caller that goes away cannot leave a
         // saved revision unannounced.
         let written = ferryx_foundation::task::spawn_blocking(move || {
@@ -2543,6 +2549,11 @@ impl DaemonSessionService {
                             .is_some_and(|record| record.remove_panes)
                 });
                 drop(removed);
+                // The document that shows how a pane ended keeps it; another does not get it back.
+                let shown = pane_sessions(&current.tabs);
+                recovery::remove_leaves(&mut tabs, &|session_id| {
+                    ended.contains(session_id) && !shown.contains(session_id)
+                });
                 placement::keep_one_place(file, &key, &current.tabs, &mut tabs, &records.records);
                 let next = SharedLayout {
                     workspace_id: key.0.clone(),

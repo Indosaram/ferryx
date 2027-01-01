@@ -17,7 +17,7 @@
 use super::generation::{stamp_generation, PendingGeneration};
 use crate::daemon::protocol::PaneContinuityState;
 use crate::daemon::session_service::LayoutKey;
-use crate::remote::machine_protocol::{SharedLayout, SharedPane, WorkspaceView};
+use crate::remote::machine_protocol::{SharedLayout, SharedPane, SharedTab, WorkspaceView};
 use crate::worktree::WorktreeIdentity;
 use ferryx_foundation::agent_session::AgentProviderSession;
 use ferryx_foundation::remote_paths::write_private_json;
@@ -627,9 +627,13 @@ impl LayoutChange {
 
 /// The session of every leaf of `layout`.
 pub(super) fn leaf_sessions(layout: &SharedLayout) -> BTreeSet<&str> {
+    pane_sessions(&layout.tabs)
+}
+
+/// The sessions that the panes of `tabs` name.
+pub(in crate::daemon) fn pane_sessions(tabs: &[SharedTab]) -> BTreeSet<&str> {
     let mut sessions = BTreeSet::new();
-    let mut trees: Vec<&SharedPane> = layout
-        .tabs
+    let mut trees: Vec<&SharedPane> = tabs
         .iter()
         .filter_map(|tab| tab.pane_tree.as_ref())
         .collect();
@@ -648,12 +652,11 @@ pub(super) fn leaf_sessions(layout: &SharedLayout) -> BTreeSet<&str> {
 
 /// What `next` no longer names of `previous` and no document of a worktree in `after` names either.
 fn dropped_sessions(
-    previous: &SharedLayout,
+    mut dropped: BTreeSet<&str>,
     next: &SharedLayout,
     after: &PaneLayouts,
 ) -> Vec<String> {
     let kept = leaf_sessions(next);
-    let mut dropped = leaf_sessions(previous);
     dropped.retain(|id| !id.is_empty() && !kept.contains(id));
     for layout in after.seen_documents() {
         if dropped.is_empty() {
@@ -677,10 +680,14 @@ pub(super) fn is_rest(key: &LayoutKey) -> bool {
 
 const REST: &str = "rest:";
 
+/// The panes that each document showed when a full store evicted it, until somebody begins it again.
+type EvictedPanes = HashMap<LayoutKey, BTreeSet<String>>;
+
 fn layout_changes(
     before: &PaneLayouts,
     after: &PaneLayouts,
     evicted: Option<&LayoutKey>,
+    evicted_panes: &mut EvictedPanes,
 ) -> Vec<LayoutChange> {
     let key = |layout: &SharedLayout| (layout.workspace_id.clone(), layout.worktree_key.clone());
     let change = |(workspace_id, worktree_key): LayoutKey, revision, dropped| LayoutChange {
@@ -705,9 +712,14 @@ fn layout_changes(
             if previous == Some(layout) {
                 return None;
             }
-            let dropped = previous
-                .map(|previous| dropped_sessions(previous, layout, after))
-                .unwrap_or_default()
+            // A window that was away can begin an evicted document again without its newest panes.
+            let shown_before = evicted_panes.remove(&key(layout));
+            let was_shown = match (previous, &shown_before) {
+                (Some(previous), _) => leaf_sessions(previous),
+                (None, Some(panes)) => panes.iter().map(String::as_str).collect(),
+                (None, None) => BTreeSet::new(),
+            };
+            let dropped = dropped_sessions(was_shown, layout, after)
                 .into_iter()
                 .map(|id| (id, key(layout)))
                 .collect();
@@ -722,6 +734,14 @@ fn layout_changes(
             .filter(|key| old.contains_key(key) && Some(key) != evicted && !is_rest(key))
             .map(|key| change(key, 0, Vec::new())),
     );
+    // The panes of a removed project end with it.
+    for change in changes.iter().filter(|change| change.revision == 0) {
+        evicted_panes.retain(|(workspace_id, _), _| change.workspace_id.as_ref() != Some(workspace_id));
+    }
+    if let Some((evicted, layout)) = evicted.and_then(|key| Some((key, old.get(key)?))) {
+        let panes = leaf_sessions(layout).into_iter().map(str::to_owned);
+        evicted_panes.insert(evicted.clone(), panes.collect());
+    }
     changes
 }
 
@@ -735,6 +755,8 @@ fn layout_changes(
 pub struct PaneContinuityStore {
     layouts: Arc<Document<PaneLayouts>>,
     layout_changes: broadcast::Sender<LayoutChange>,
+    /// Not saved: a start looks for every pane without a tab anyway.
+    evicted_panes: Arc<Mutex<EvictedPanes>>,
     records: Arc<Document<PaneRecords>>,
     views: Arc<Document<WorkspaceViews>>,
     writes_closed: Arc<RwLock<bool>>,
@@ -758,6 +780,7 @@ impl PaneContinuityStore {
             )),
             // Changes that pile up past two such writes become one "read again", too.
             layout_changes: broadcast::Sender::new(2 * MAX_ANNOUNCED_DOCUMENTS),
+            evicted_panes: Arc::default(),
             records: Arc::new(Document::load(
                 directory.join(PANE_RECORDS_FILE_NAME),
                 Arc::clone(&writes_closed),
@@ -960,7 +983,12 @@ impl PaneContinuityStore {
         let updated = self
             .layouts
             .update_then(change, |before, after, (_, evicted)| {
-                let mut changes = layout_changes(before, after, evicted.as_ref());
+                let mut changes = layout_changes(
+                    before,
+                    after,
+                    evicted.as_ref(),
+                    &mut self.evicted_panes.lock(),
+                );
                 if changes.len() > MAX_ANNOUNCED_DOCUMENTS {
                     changes = vec![LayoutChange {
                         dropped: changes.into_iter().flat_map(|it| it.dropped).collect(),
