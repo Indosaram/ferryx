@@ -178,18 +178,39 @@ fn stored_identity(dir: &Path) -> Result<Option<AttachIdentity>, Unread> {
 }
 
 /// Gives a new identity to a phone whose own is lost for good; `before_change` as in [`adopt_identity`].
+/// An identity that reads well is never overwritten by a generated one: this holds the lock from the
+/// first look to the write, looks again right before it, and keeps what was damaged aside.
 pub fn replace_damaged_identity(
     dir: &Path,
     before_change: impl FnOnce() -> Result<(), BridgeError>,
 ) -> Result<(), BridgeError> {
-    let damaged = {
-        let _guard = STORE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        matches!(stored_identity(dir), Err(Unread::Damaged))
-    };
-    if damaged {
-        adopt_identity(dir, &generate_attach_identity(), before_change)?;
+    let _guard = STORE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let is_damaged = || matches!(stored_identity(dir), Err(Unread::Damaged));
+    if !is_damaged() {
+        return Ok(());
     }
-    Ok(())
+    before_change()?;
+    if !is_damaged() {
+        return Ok(());
+    }
+    identity_store::keep_damaged(dir)?;
+    let identity = generate_attach_identity();
+    let bytes =
+        Zeroizing::new(serialize_attach_identity(&identity).map_err(|_| BridgeError::StoreFailed)?);
+    identity_store::save(dir, &bytes)?;
+    match stored_identity(dir)? {
+        Some(stored) if stored == identity => Ok(()),
+        _ => Err(BridgeError::StoreFailed),
+    }
+}
+
+/// Moves a damaged identity file aside, if there is one.
+fn keep_file_aside(dir: &Path) -> Result<(), BridgeError> {
+    let file = dir.join(IDENTITY_FILE);
+    match std::fs::rename(&file, file.with_extension("json.damaged")) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(BridgeError::StoreFailed),
+        _ => Ok(()),
+    }
 }
 
 /// Makes `identity` this phone's attach identity, and proves it by reading it back. Before a different
@@ -238,6 +259,8 @@ mod identity_store {
         Ok(read_optional(&dir.join(IDENTITY_FILE))?)
     }
 
+    pub(super) use super::keep_file_aside as keep_damaged;
+
     pub(super) fn save(dir: &Path, bytes: &[u8]) -> Result<(), BridgeError> {
         write_private(&dir.join(IDENTITY_FILE), bytes).map_err(|_| BridgeError::StoreFailed)
     }
@@ -271,6 +294,11 @@ mod identity_store {
         platform::save(&bytes)?;
         remove_legacy(&legacy)?;
         Ok(Some(bytes))
+    }
+
+    pub(super) fn keep_damaged(dir: &Path) -> Result<(), BridgeError> {
+        platform::keep_damaged()?;
+        keep_file_aside(dir)
     }
 
     pub(super) fn save(_dir: &Path, bytes: &[u8]) -> Result<(), BridgeError> {
@@ -355,6 +383,11 @@ mod platform {
         Ok(Some(Zeroizing::new(data.bytes().to_vec())))
     }
 
+    /// An item that cannot be decrypted has nothing to copy.
+    pub(super) fn keep_damaged() -> Result<(), BridgeError> {
+        Ok(())
+    }
+
     pub(super) fn save(bytes: &[u8]) -> Result<(), BridgeError> {
         let access = SecAccessControl::create_with_protection(
             Some(ProtectionMode::AccessibleAfterFirstUnlockThisDeviceOnly),
@@ -435,6 +468,19 @@ mod platform {
             env.set_byte_array_region(&array, 0, &zeros)?;
             Ok(Some(plaintext))
         })
+    }
+
+    pub(super) fn keep_damaged() -> Result<(), BridgeError> {
+        with_bridge(|env, class, context| {
+            env.call_static_method(
+                class,
+                "keepDamagedDeviceKey",
+                "(Landroid/content/Context;)V",
+                &[JValue::Object(context)],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
     }
 
     pub(super) fn save(bytes: &[u8]) -> Result<(), BridgeError> {

@@ -29,7 +29,6 @@ object NotificationTapBridge {
   const val DEEP_LINK_EXTRA = "ferryx_deep_link"
   /** Marks a tap of the mail attention notice; Rust checks in instead of opening a link. */
   const val ATTENTION_LINK = "ferryx-mail-attention"
-  private const val KEYSTORE = "AndroidKeyStore"
   private const val ATTACH_KEY_ALIAS = "ferryx_attach_identity_v1"
   private const val ATTACH_BLOB = "ferryx-attach/identity.bin"
   /** The message for a blob that can never be opened again; `attach_bridge.rs` matches it. */
@@ -176,7 +175,7 @@ object NotificationTapBridge {
   private fun loadEncryptedPushSealKey(context: Context, prefKey: String): ByteArray? {
     val file = pushSealBlobFile(context, prefKey)
     if (!file.exists()) return null
-    val key = attachKeyStore().getKey(PUSH_SEAL_KEY_ALIAS, null) as? SecretKey
+    val key = KeystoreKeys.find(PUSH_SEAL_KEY_ALIAS)
       ?: throw IllegalStateException("PUSH_SEAL_KEY_MISSING")
     val bytes = file.readBytes()
     val ivLength = bytes.firstOrNull()?.toInt()?.and(0xFF)
@@ -191,8 +190,7 @@ object NotificationTapBridge {
 
   private fun storeEncryptedPushSealKey(context: Context, prefKey: String, rawKey: ByteArray) {
     try {
-      val key = attachKeyStore().getKey(PUSH_SEAL_KEY_ALIAS, null) as? SecretKey
-        ?: createKeystoreKey(PUSH_SEAL_KEY_ALIAS)
+      val key = KeystoreKeys.find(PUSH_SEAL_KEY_ALIAS) ?: KeystoreKeys.create(PUSH_SEAL_KEY_ALIAS)
       val cipher = Cipher.getInstance(TRANSFORMATION).apply { init(Cipher.ENCRYPT_MODE, key) }
       val sealed = cipher.doFinal(rawKey)
       val iv = cipher.iv
@@ -217,9 +215,7 @@ object NotificationTapBridge {
   fun loadDeviceKey(context: Context): ByteArray? {
     val file = File(context.noBackupFilesDir, ATTACH_BLOB)
     if (!file.exists()) return null
-    val keys = attachKeyStore()
-    check(keys.containsAlias(ATTACH_KEY_ALIAS)) { ATTACH_KEY_DAMAGED }
-    val key = checkNotNull(keys.getKey(ATTACH_KEY_ALIAS, null) as? SecretKey) { "ATTACH_KEY_UNREADABLE" }
+    val key = checkNotNull(KeystoreKeys.find(ATTACH_KEY_ALIAS)) { ATTACH_KEY_DAMAGED }
     val bytes = file.readBytes()
     val start = 1 + GCM_IV_LENGTH
     check(bytes.size >= start + GCM_TAG_LENGTH && bytes[0].toInt() == GCM_IV_LENGTH) { ATTACH_KEY_DAMAGED }
@@ -232,11 +228,18 @@ object NotificationTapBridge {
     }
   }
 
+  /** Moves a damaged blob aside before a new identity takes its place. */
+  @JvmStatic
+  fun keepDamagedDeviceKey(context: Context) {
+    val file = File(context.noBackupFilesDir, ATTACH_BLOB)
+    check(!file.exists() || file.renameTo(File(file.path + ".damaged"))) { "KEY_STORE_FAILED" }
+  }
+
   /** Seals and atomically replaces the attach identity; zeroes [value] either way. */
   @JvmStatic
   fun storeDeviceKey(context: Context, value: ByteArray) {
     try {
-      val key = attachKeyStore().getKey(ATTACH_KEY_ALIAS, null) as? SecretKey ?: createAttachKey()
+      val key = KeystoreKeys.find(ATTACH_KEY_ALIAS) ?: KeystoreKeys.create(ATTACH_KEY_ALIAS)
       val cipher = Cipher.getInstance(TRANSFORMATION).apply { init(Cipher.ENCRYPT_MODE, key) }
       val sealed = cipher.doFinal(value)
       val iv = cipher.iv
@@ -259,12 +262,29 @@ object NotificationTapBridge {
       throw IllegalStateException("KEY_STORE_FAILED")
     }
   }
+}
 
-  private fun attachKeyStore(): KeyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
+/** The AES keys this app wraps its secrets with. Generating over one loses everything it wrapped. */
+internal object KeystoreKeys {
+  private const val KEYSTORE = "AndroidKeyStore"
+  private const val PROBE_ALIAS = "ferryx_probe"
 
-  private fun createAttachKey(): SecretKey = createKeystoreKey(ATTACH_KEY_ALIAS)
+  /**
+   * The key, or null only when the keystore has none; any failure throws. `containsAlias` is false for
+   * every error, and up to Android 11 `getKey` is null for a lost connection too. Generating a key throws
+   * then, so the second null counts only after the keystore has made one.
+   */
+  @Synchronized
+  fun find(alias: String): SecretKey? = read(alias) ?: run {
+    create(PROBE_ALIAS)
+    read(alias).also { open().deleteEntry(PROBE_ALIAS) }
+  }
 
-  private fun createKeystoreKey(alias: String): SecretKey {
+  private fun open(): KeyStore = KeyStore.getInstance(KEYSTORE).apply { load(null) }
+
+  private fun read(alias: String) = open().getKey(alias, null) as SecretKey?
+
+  fun create(alias: String): SecretKey {
     val spec = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
       .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
       .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)

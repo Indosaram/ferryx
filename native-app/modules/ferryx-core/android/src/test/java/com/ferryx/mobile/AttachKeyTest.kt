@@ -160,6 +160,15 @@ class AttachKeyTest {
     }
   }
 
+  @Test
+  fun aDamagedBlobIsKeptAside() {
+    blob.writeBytes(byteArrayOf(99))
+    NotificationTapBridge.keepDamagedDeviceKey(context)
+    NotificationTapBridge.keepDamagedDeviceKey(context)
+    assertNull(NotificationTapBridge.loadDeviceKey(context))
+    assertArrayEquals(byteArrayOf(99), File(blob.path + ".damaged").readBytes())
+  }
+
   /** This key wraps every mail secret: taken for missing, or made anew, it loses them. */
   @Test
   fun theMailKeyIsNotMissingWhileTheKeystoreDoesNotAnswer() {
