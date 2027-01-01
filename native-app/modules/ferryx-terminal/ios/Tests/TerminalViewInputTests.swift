@@ -92,7 +92,11 @@ final class TerminalViewInputTests: XCTestCase {
       (UIKeyCommand.inputEnd, .shift, "\u{1B}[F"), ("\t", .control, "\t"), ("\r", .control, "\r")
     ]
     for (input, flags, bytes) in chords where !bytes.isEmpty {
-      XCTAssertTrue(key(input, flags), "no key command for \(input.debugDescription) \(flags.rawValue)")
+      if input.unicodeScalars.count == 1 && input >= " " {
+        press(flags.contains(.shift) ? input.uppercased() : input, input, flags)
+      } else {
+        XCTAssertTrue(key(input, flags), "no key command for \(input.debugDescription) \(flags.rawValue)")
+      }
       assertEvents(["input:\(bytes)"], input.debugDescription)
     }
     XCTAssertFalse(key("c", [.control, .shift]), "Ctrl+Shift+C is left for copying")
@@ -126,9 +130,9 @@ final class TerminalViewInputTests: XCTestCase {
 
   func testOptionAsMeta() {
     view.optionAsMeta = true
-    XCTAssertTrue(key("b", .alternate))
-    XCTAssertTrue(key("b", [.alternate, .shift]))
-    XCTAssertTrue(key("7", .alternate))
+    press("b", "b", .alternate)
+    press("B", "b", [.alternate, .shift])
+    press("7", "7", .alternate)
     assertEvents(["input:\u{1B}b", "input:\u{1B}B", "input:\u{1B}7"])
     // A German layout: Shift+7 is a slash, which the key says itself.
     press("/", "7", [.alternate, .shift])
@@ -144,12 +148,6 @@ final class TerminalViewInputTests: XCTestCase {
   func testControlShiftCIsLeftForCopying() {
     press("C", "c", [.control, .shift])
     press("\u{3}", "c", [.control, .shift])
-    assertEvents([])
-  }
-
-  func testAKeyWithACommandIsNotSentAgainAsAPress() {
-    press("\u{3}", "c", .control)
-    press("[", "[", .control)
     assertEvents([])
   }
 
@@ -190,7 +188,7 @@ final class TerminalViewInputTests: XCTestCase {
   }
 
   func testAnAsciiDeadKeyIsHeldUntilItIsResolved() {
-    for dead in ["`", "^", "~", "\""] {
+    for dead in ["`", "^", "~", "\"", "'"] {
       view.reset()
       events = []
       mark(dead)
@@ -200,9 +198,89 @@ final class TerminalViewInputTests: XCTestCase {
     }
   }
 
+  func testCharacterChordsHaveNoKeyCommand() {
+    for input in ["c", "d", "a", " ", "[", "7"] {
+      XCTAssertFalse(key(input, .control), input)
+    }
+    press("\u{3}", "c", .control)
+    assertEvents(["input:\u{3}"])
+  }
+
+  func testChordsOnAKoreanHardwareLayout() {
+    press("ㅊ", "ㅊ", .control, .keyboardC)
+    press("ㅊ", "ㅊ", [.control, .shift], .keyboardC)
+    press("ㅁ", "ㅁ", [.control, .shift], .keyboardA)
+    assertEvents(["input:\u{3}", "input:\u{1}"])
+    // AZERTY: the layout's letter, not the key's position.
+    press("a", "a", .control, .keyboardQ)
+    assertEvents(["input:\u{1}"])
+  }
+
+  private func fakeRepeat() -> (tick: () -> Void, stopped: () -> Int) {
+    var action: (() -> Void)?
+    var stops = 0
+    view.repeating = { next in
+      action = next
+      return { stops += 1; action = nil }
+    }
+    return ({ action?() }, { stops })
+  }
+
+  private var forward: Set<UIPress> { [Press(Key("\u{7F}", "\u{7F}", [], .keyboardDeleteForward))] }
+
+  func testAHeldChordRepeatsUntilItIsReleased() {
+    let timer = fakeRepeat()
+    let held: Set<UIPress> = [Press(Key("\u{4}", "d", .control, .keyboardD))]
+    view.pressesBegan(held, with: nil)
+    timer.tick()
+    view.pressesEnded(held, with: nil)
+    timer.tick()
+    assertEvents(["input:\u{4}", "input:\u{4}"])
+  }
+
+  func testResetBackgroundAndRemovalStopARepeat() {
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+    window.addSubview(view)
+    let ways: [(String, () -> Void)] = [
+      ("reset", { self.view.reset() }),
+      ("background", { NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil) }),
+      ("removal", { self.view.removeFromSuperview() })
+    ]
+    for (name, way) in ways {
+      let timer = fakeRepeat()
+      view.pressesBegan(forward, with: nil)
+      way()
+      XCTAssertEqual(timer.stopped(), 1, name)
+      events = []
+      timer.tick()
+      assertEvents([], name)
+    }
+  }
+
+  func testDeinitStopsARepeat() {
+    var stops = 0
+    autoreleasepool {
+      let other = TerminalView(appContext: nil)
+      other.repeating = { _ in { stops += 1 } }
+      other.pressesBegan(forward, with: nil)
+    }
+    XCTAssertEqual(stops, 1)
+  }
+
+  func testAPasteDropsUnconvertedText() {
+    for (name, text) in [("ja-JP", "ni"), ("zh-Hans", "hao")] {
+      language = name
+      view.reset()
+      events = []
+      mark(text)
+      view.insertText("a\nb")
+      assertEvents(["paste:a\nb"], name)
+    }
+  }
+
   func testAChordComesAfterTheHeldSyllable() {
     composeHan()
-    XCTAssertTrue(key("c", .control))
+    press("c", "c", .control)
     assertEvents(["input:한\u{3}"])
   }
 
@@ -210,7 +288,7 @@ final class TerminalViewInputTests: XCTestCase {
     // A test bundle without an app is refused the system pasteboard.
     view.clipboard = { "a\nb" }
     composeHan()
-    XCTAssertTrue(key("v", .control))
+    press("v", "v", .control)
     assertEvents(["input:한", "paste:a\nb"])
   }
 

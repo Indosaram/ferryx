@@ -20,19 +20,34 @@
   "corrects": true
  },
  {
-  "composing": "하",
+  "composing": "ㅎㅏㄴ",
   "committed": "한",
-  "corrects": true
- },
- {
-  "composing": "안뇽",
-  "committed": "안녕",
   "corrects": true
  },
  {
   "composing": "안녕",
   "committed": "안녕",
   "corrects": true
+ },
+ {
+  "composing": "안녕하새요",
+  "committed": "안녕하세요",
+  "corrects": true
+ },
+ {
+  "composing": "하",
+  "committed": "한",
+  "corrects": false
+ },
+ {
+  "composing": "안뇽",
+  "committed": "안녕",
+  "corrects": false
+ },
+ {
+  "composing": "ls",
+  "committed": "as",
+  "corrects": false
  },
  {
   "composing": "x",
@@ -52,6 +67,11 @@
  {
   "composing": "안",
   "committed": "삭제",
+  "corrects": false
+ },
+ {
+  "composing": "😀😀",
+  "committed": "😀😁",
   "corrects": false
  }
 ]

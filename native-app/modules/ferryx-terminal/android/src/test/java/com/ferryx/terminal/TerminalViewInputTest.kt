@@ -379,13 +379,25 @@ class TerminalViewInputTest {
   @Test
   fun anAsciiDeadKeyIsHeldUntilItIsResolved() {
     language = "en_US"
-    for (dead in listOf("`", "^", "~", "\"")) {
+    for (dead in listOf("`", "^", "~", "\"", "'")) {
       view.reset()
       events.clear()
       compose(dead)
       assertEvents(message = dead)
       keyboard.commitText("à", 1)
       assertEvents("input:à", message = dead)
+    }
+  }
+
+  @Test
+  fun aPasteDropsUnconvertedText() {
+    for ((name, text) in listOf("ja_JP" to "ni", "zh_CN" to "hao")) {
+      language = name
+      view.reset()
+      events.clear()
+      compose(text)
+      keyboard.commitText("a\nb", 1)
+      assertEvents("paste:a\nb", message = name)
     }
   }
 
