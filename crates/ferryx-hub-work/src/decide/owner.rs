@@ -86,6 +86,9 @@ pub(super) fn open_block(
             }
             run::add_wait(tx, dependency);
         }
+        // A question found while the run's work is checked has no live request to answer; a
+        // correction releases it.
+        BlockKind::WorkerQuestion if reference.is_none() => tx.require_phase(Phase::Checking)?,
         BlockKind::OwnerDecision
         | BlockKind::LimitReached
         | BlockKind::GrantMissing

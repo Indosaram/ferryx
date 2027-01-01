@@ -209,6 +209,26 @@ fn d3_objection_window_cannot_be_opened_to_skip_the_check() {
 }
 
 #[test]
+fn a_question_found_while_checking_holds_the_verdict_until_a_correction() {
+    let held = open(&checking(), BlockKind::WorkerQuestion, None);
+    let verdict = Command::CheckPassed {
+        request_revision: held.request_revision,
+        evidence_id: "e".to_owned(),
+    };
+
+    assert_eq!(refused(&held, verdict), Refusal::Blocked);
+    assert!(correct(&held, "answer").blocks.is_empty());
+    let while_queued = Command::OpenBlock {
+        kind: BlockKind::WorkerQuestion,
+        reference: None,
+    };
+    assert!(matches!(
+        refused(&queued(), while_queued),
+        Refusal::InvalidPhase(_)
+    ));
+}
+
+#[test]
 fn d4_only_holds_move_revision() {
     let running = running();
     assert_eq!(open(&running, BlockKind::Capacity, None).revision, 1);
