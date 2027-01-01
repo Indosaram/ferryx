@@ -83,7 +83,8 @@ export function App({ live, screen, params }: { live: LiveConnection | null; scr
 export async function pressHeader(label: string) {
   const options: NativeStackNavigationOptions = goTo.getCurrentOptions() ?? {};
   const items = options.unstable_headerRightItems?.({}) ?? [];
-  const entries = items.flatMap((item) => (item.type === "menu" ? item.menu.items : item.type === "button" ? [item] : []));
-  for (const entry of entries) if (entry.type !== "submenu" && entry.label === label) return act(async () => entry.onPress());
-  throw new Error(`the header has no "${label}"`);
+  const entries = items.flatMap((item): { type: string; label: string; onPress?: () => void }[] => (item.type === "menu" ? [...item.menu.items] : item.type === "button" ? [item] : []));
+  const entry = entries.find((one) => one.label === label && one.onPress);
+  if (!entry) throw new Error(`the header has no "${label}"`);
+  await act(async () => entry.onPress?.());
 }
