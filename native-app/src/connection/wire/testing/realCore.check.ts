@@ -8,6 +8,7 @@
 // WebRTC in TypeScript, in place of react-native-webrtc on the other.
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync } from "node:fs";
+import { request } from "node:http";
 import { networkInterfaces, tmpdir } from "node:os";
 import { createServer } from "node:net";
 import { join } from "node:path";
@@ -103,6 +104,26 @@ function coreHost() {
 const identity = join(directory(), "identity");
 let machineKey = "";
 
+/** The test environment of the app replaces `fetch`, so the relay is asked with node's own client. */
+const httpFetch = ((input: string, init: RequestInit = {}) =>
+  new Promise((resolve, reject) => {
+    const asked = request(input, { method: init.method, headers: init.headers as Record<string, string>, signal: init.signal ?? undefined }, async (answer) => {
+      let body = "";
+      for await (const chunk of answer) body += chunk;
+      const status = answer.statusCode ?? 0;
+      if (status >= 400) process.stderr.write(`${status} ${body}\n`);
+      resolve({
+        ok: status >= 200 && status < 300,
+        status,
+        headers: { get: (name: string) => answer.headers[name.toLowerCase()] ?? null },
+        text: async () => body,
+        json: async () => JSON.parse(body),
+      });
+    });
+    asked.on("error", () => reject(new TypeError("the relay cannot be reached")));
+    asked.end(init.body as string | undefined);
+  })) as unknown as WirePorts["fetch"];
+
 /** Starts a program whose output tells what happened in it. */
 function startWatched(program: string, args: string[], env: Record<string, string> = {}) {
   const child = spawn(program, args, { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env } });
@@ -179,11 +200,7 @@ function phone(addresses: string[], change: Partial<PairedComputer> = {}, webrtc
     clock: systemClock,
     crypto: { randomBytes: (length) => new Uint8Array(randomBytes(length)), sha1: async (data) => new Uint8Array(createHash("sha1").update(data).digest()) },
     fetch: change.relayOrigin
-      ? async (input, init) => {
-          const response = await fetch(input, init);
-          if (!response.ok) process.stderr.write(`${response.status} ${await response.clone().text()}\n`);
-          return response;
-        }
+      ? httpFetch
       : async () => {
           throw new Error("nothing here may ask a relay");
         },
