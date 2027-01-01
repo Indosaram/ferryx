@@ -127,7 +127,7 @@ fn list_or_none(lines: &[String]) -> String {
     }
 }
 
-/// The proof behind [`super::completion::VERIFIED`] is for the task's record, not for the owner.
+/// The proof of a checked goal is for the task's record, not for the owner.
 fn verified_words() -> String {
     crate::locale::text(
         "Ferryx가 모든 요구사항을 직접 확인했습니다.",
@@ -148,9 +148,6 @@ fn is_code(word: &str) -> bool {
 /// words.
 pub(crate) fn plain_reason(reason: &str) -> String {
     let reason = reason.trim();
-    if reason.starts_with(super::completion::VERIFIED) {
-        return verified_words();
-    }
     let parts: Vec<&str> = reason
         .split("; ")
         .map(|mut part| {
@@ -182,6 +179,8 @@ struct Facts<'a> {
     state: RunState,
     title: &'a str,
     detail: Option<&'a str>,
+    /// The goal is done and records the evidence it was done on.
+    verified: bool,
     change: Option<String>,
     run: Vec<String>,
     not_run: Vec<String>,
@@ -238,7 +237,7 @@ fn body_of(facts: &Facts<'_>) -> String {
         .map(str::trim)
         .filter(|detail| !detail.is_empty());
     let detail = match detail {
-        Some(detail) if detail.starts_with(super::completion::VERIFIED) => verified_words(),
+        _ if facts.verified => verified_words(),
         Some(detail) => detail.to_owned(),
         None => crate::locale::text("기록된 내용이 없습니다", "no detail was recorded"),
     };
@@ -647,7 +646,15 @@ pub async fn report_settled(
         .await
         .map_err(|error| SupervisorError::Storage(error.to_string()))?
         .filter(|_| goal.run_state == RunState::Completed);
+    let verified: bool = sqlx::query_scalar(
+        "SELECT phase = 'done' AND evidence_id IS NOT NULL AND evidence_revision IS NOT NULL
+           FROM supervisor_goals WHERE goal_id = ?",
+    )
+    .bind(goal_id)
+    .fetch_one(pool)
+    .await?;
     let body = body_of(&Facts {
+        verified,
         state: goal.run_state,
         title: &title,
         detail: goal.state_detail.as_deref(),

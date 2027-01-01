@@ -25,16 +25,12 @@
 //!
 //! The window is durable on the lane row (`claim_objection_until`, migration 0064). Its close is
 //! driven by [`super::settle_driver::DueDriver`], which sleeps until the earliest deadline and is
-//! woken by each new claim (never a poll); a lane with a supervisor goal also gets a scheduled
-//! [`crate::supervisor::wakes`] deadline.
+//! woken by each new claim (never a poll).
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
-use super::settle_checks::live_reasons;
-use super::settle_close::{
-    announce, finish_close, schedule_window, settle_wake_event, CloseRequest, CLAIM_EVENT,
-    OBJECTION_EVENT,
-};
+pub use super::settle_checks::live_reasons;
+use super::settle_close::{announce, CLAIM_EVENT, OBJECTION_EVENT};
 use super::settle_stop::SessionStopper;
 use super::signals::parse_signals;
 use super::state::{transition, LaneStatus};
@@ -43,7 +39,7 @@ use crate::storage::now_rfc3339;
 
 /// The close half of the gate, re-exported where callers already look for the settlement.
 pub use super::settle_close::{
-    close_intent, close_intent_json_for, record_close_intent, settle_wake_lane, SETTLE_WAKE_PREFIX,
+    close_intent, close_intent_json_for, finish_close, record_close_intent, CloseRequest,
 };
 
 /// How long the lead may object to a done claim before it settles: five minutes.
@@ -164,25 +160,7 @@ pub async fn claim_done(
     if status != LaneStatus::DoneClaimed.as_str() {
         transition(pool, key, LaneStatus::DoneClaimed, Some(CLAIM_REASON)).await?;
     }
-    let mut body = format!(
-        "done claimed: {}\ncloses at {} unless objected; stay idle until then",
-        request.evidence,
-        close_at.to_rfc3339()
-    );
-    if let Some(advisory) = request.advisory {
-        body.push_str(&format!(
-            "\nadvisory grading (not a settlement): {advisory}"
-        ));
-    }
-    announce(
-        pool,
-        key,
-        CLAIM_EVENT,
-        &body,
-        Some(&settle_wake_event(key, &stamp)),
-    )
-    .await?;
-    schedule_window(pool, rt, key, close_at).await?;
+    announce_claim(pool, key, request.evidence, close_at, request.advisory).await?;
     rt.due_signal().notify_one();
     Ok(Claim {
         close_at,
@@ -190,13 +168,33 @@ pub async fn claim_done(
     })
 }
 
+/// Tells the lead and the lane, once per window, that a done claim closes at `close_at`.
+pub async fn announce_claim(
+    pool: &SqlitePool,
+    key: &str,
+    evidence: &str,
+    close_at: DateTime<Utc>,
+    advisory: Option<&str>,
+) -> Result<()> {
+    let mut body = format!(
+        "done claimed: {evidence}\ncloses at {} unless objected; stay idle until then",
+        close_at.to_rfc3339()
+    );
+    if let Some(advisory) = advisory {
+        body.push_str(&format!(
+            "\nadvisory grading (not a settlement): {advisory}"
+        ));
+    }
+    let event = format!("claim:{key}:{}", close_at.to_rfc3339());
+    announce(pool, key, CLAIM_EVENT, &body, Some(&event)).await
+}
+
 /// The lead objects inside the window: the lane returns to `not_done` with the reasons and is
 /// told them. An objection after the close intent is recorded is refused: the close already
 /// happened or is finishing, and re-running the checks after that would be a second outcome.
 ///
-/// A lane the goal paths settle is not `done_claimed`, and `not_done` is reachable only from a
-/// claim, so there it keeps its state: the objection is recorded for the lead and its goal is
-/// held or stopped by the caller.
+/// The lane of a live goal shows its goal: the lane row is not written here, the goal is sent
+/// back (the claim is rejected) and the lane follows in that commit.
 pub async fn object_claim(
     pool: &SqlitePool,
     rt: &crate::supervisor::SupervisorRuntime,
@@ -212,15 +210,22 @@ pub async fn object_claim(
     } else {
         reasons.join("; ")
     };
+    let live_goal: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_goals
+          WHERE lane_key = ? AND run_state NOT IN ('completed','cancelled'))",
+    )
+    .bind(key)
+    .fetch_one(pool)
+    .await?;
     match status {
-        Some(LaneStatus::DoneClaimed) => {
+        Some(LaneStatus::DoneClaimed) if !live_goal => {
             sqlx::query("UPDATE lanes SET claim_objection_until = NULL WHERE key = ?")
                 .bind(key)
                 .execute(pool)
                 .await?;
             transition(pool, key, LaneStatus::NotDone, Some(OBJECTION_REASON)).await?;
         }
-        Some(LaneStatus::Working | LaneStatus::Blocked) => {}
+        Some(LaneStatus::DoneClaimed | LaneStatus::Working | LaneStatus::Blocked) => {}
         _ => return Ok(false),
     }
     announce(pool, key, OBJECTION_EVENT, &detail, None).await?;

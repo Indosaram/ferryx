@@ -1,34 +1,37 @@
 //! A supervisor goal's completion goes through its lane's settlement, like every other lane.
 //!
-//! 1. **Claim.** A converged grading ([`super::completion`]) is recorded on the lane
-//!    (`lanes.goal_claim_json`, migration 0077) and becomes a done claim
-//!    ([`crate::lanes::settle::claim_done`]): the objection window opens, the lead is told once
-//!    and a settlement wake is scheduled. The goal stays `verifying` with [`SETTLE_PENDING`].
+//! 1. **Claim.** A converged grading ([`super::completion`]) passes the live checks of step 3
+//!    and `CheckPassed`, with its record on the lane (`lanes.goal_claim_json`, migration 0077):
+//!    the objection window opens and the lead is told once. A part of a plan is done at once.
 //! 2. **Window.** For [`crate::lanes::settle::OBJECTION_WINDOW_SECS`] the lead (or the owner)
 //!    may object ([`crate::lanes::settle::object_claim`]).
 //! 3. **Settle.** When it closes, [`crate::lanes::settle::Settler::settle_claim`] re-runs every
 //!    non-waived requirement's check live ([`contract_checks`]), checks the worktree for
-//!    uncommitted or unpushed work and the lane for undelivered messages. A pass completes the
-//!    goal in one transaction with the close intent ([`complete_claim`]), so a crash resumes the
-//!    same close; the lane's worktree is then closed.
+//!    uncommitted or unpushed work and the lane for undelivered messages. A pass is `Finish`
+//!    ([`complete_claim`]), which records the close intent in the same commit, so a crash resumes
+//!    the same close; the lane's worktree is then closed.
 //! 4. **Reject.** Any failure, or an objection, is an automatic rejection ([`reject_claim`]): the
 //!    goal goes back to the worker with the reasons as a corrective run within its turn budget,
 //!    and the reasons are posted to the conversation the goal came from.
 use chrono::{DateTime, Utc};
 pub use ferryx_hub_lanes::supervisor::settlement::*;
+use ferryx_hub_work::store::{self, Applied, Context, StoreError};
+use ferryx_hub_work::{Command, Phase, Refusal, Work};
 use serde::{Deserialize, Serialize};
-use sqlx::SqlitePool;
+use sqlx::{SqliteConnection, SqlitePool};
 
-use super::completion::{
-    correct_goal, RunEvidence, REVISION_CONFLICT, SETTLE_PENDING, SETTLE_REFUSED, VERIFIED,
-};
+use super::completion::{correct_goal, RunEvidence, REVISION_CONFLICT, SETTLE_REFUSED};
 use super::dispatcher::LANE_PAUSED;
-use super::goal_delivery::{self, Mode};
+use super::goal_delivery::Mode;
 use super::{
-    check_revision, goal_of, require_binding, require_goal, require_holder, transition_goal_in,
-    RunState, SupervisorError, SupervisorGoal, SupervisorRuntime,
+    announce_work, goal_of, require_binding, require_holder, work_error, RunState, SupervisorError,
+    SupervisorGoal, SupervisorRuntime,
 };
 use crate::goals::types::RequirementStatus;
+use crate::lanes::settle::{
+    announce_claim, finish_close, live_reasons, CloseRequest, SettleTarget, SETTLED_REASON,
+};
+use crate::lanes::settle_stop::SessionStopper;
 use crate::storage::{now_rfc3339, WriteTx};
 
 /// What a converged grading claimed, kept on the lane until its window closes.
@@ -44,11 +47,25 @@ pub struct ClaimRecord {
     pub verdicts: Vec<(String, Vec<String>)>,
 }
 
+/// The check a claim passed, as [`record_claim`] takes it.
+#[derive(Clone, Copy)]
+pub struct PassedCheck<'a> {
+    /// The request revision that was judged.
+    pub request_revision: u64,
+    /// The worker's final report, told to the lead.
+    pub evidence: &'a str,
+    pub cwd: &'a str,
+    /// Stops the session of a goal that is done at once.
+    pub stopper: Option<&'a dyn SessionStopper>,
+}
+
 /// What [`record_claim`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Claimed {
     /// The claim is open until `close_at`.
     Open { close_at: DateTime<Utc> },
+    /// The live gate failed; nothing was written.
+    Refused(Vec<String>),
     /// Nothing claimed: the goal moved ([`REVISION_CONFLICT`]) or its lane is paused.
     Skipped(&'static str),
 }
@@ -71,43 +88,117 @@ async fn claim_record(
         .and_then(|json| serde_json::from_str(&json).ok()))
 }
 
-/// The goal has a done claim open on its lane for its current revision: the lane is
-/// `done_claimed` and its record names this goal at this revision.
-pub async fn claim_open(pool: &SqlitePool, goal: &SupervisorGoal) -> Result<bool, SupervisorError> {
-    let status: Option<String> = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
-        .bind(&goal.lane_key)
-        .fetch_optional(pool)
-        .await?;
-    if status.as_deref() != Some(crate::lanes::state::LaneStatus::DoneClaimed.as_str()) {
-        return Ok(false);
+/// Applies one verdict of the checker inside the caller's write transaction, in the same
+/// transaction that compares it with the request it judged. `None`: the goal is not in checking
+/// at `request_revision`, or something else holds it; nothing changed.
+pub(super) async fn verdict_in(
+    conn: &mut SqliteConnection,
+    rt: &SupervisorRuntime,
+    goal_id: &str,
+    request_revision: u64,
+    command: Command,
+    delivery: Option<(Mode, String)>,
+    now_ms: i64,
+) -> Result<Option<Applied>, SupervisorError> {
+    let work = load_work(conn, goal_id).await?;
+    if work.phase != Phase::Checking || work.request_revision != request_revision {
+        return Ok(None);
     }
-    Ok(claim_record(pool, &goal.lane_key)
-        .await?
-        .is_some_and(|record| {
-            record.goal_id == goal.goal_id && record.goal_revision == goal.revision
-        }))
+    let context = Context {
+        revocations: rt.revocations(),
+        now_ms,
+        delivery: delivery
+            .as_ref()
+            .map(|(mode, head)| (mode.as_str(), head.as_str())),
+    };
+    match store::apply_in(conn, &context, goal_id, command).await {
+        Ok(applied) => Ok(Some(applied)),
+        Err(StoreError::Refused(Refusal::Stale | Refusal::Blocked)) => Ok(None),
+        Err(error) => Err(work_error(goal_id, error)),
+    }
 }
 
-/// Records `claim` on the goal's lane, fenced on the goal's revision and `verifying` state, the
-/// run's generation and the lane pause, then opens the lane's claim with `evidence` (the
-/// worker's final report). The goal stays `verifying` with [`SETTLE_PENDING`] and the instant
-/// it closes.
+/// [`verdict_in`] in its own transaction, announced after the commit.
+pub(super) async fn verdict(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal_id: &str,
+    request_revision: u64,
+    command: Command,
+) -> Result<Option<Applied>, SupervisorError> {
+    require_holder(goal_id)?;
+    let mut tx = pool.begin_write().await?;
+    let now_ms = Utc::now().timestamp_millis();
+    let applied = verdict_in(
+        &mut tx,
+        rt,
+        goal_id,
+        request_revision,
+        command,
+        None,
+        now_ms,
+    )
+    .await?;
+    if let Some(applied) = &applied {
+        tx.commit().await?;
+        announce_work(rt, applied);
+    }
+    Ok(applied)
+}
+
+pub(super) async fn load_work(
+    conn: &mut SqliteConnection,
+    goal_id: &str,
+) -> Result<Work, SupervisorError> {
+    store::load(conn, goal_id)
+        .await
+        .map_err(|error| work_error(goal_id, error))
+}
+
+/// Everything that must hold, checked now, for a goal to pass its check: the parts, every
+/// non-waived requirement's own check, the worktree and the lane's messages.
+async fn gate(
+    pool: &SqlitePool,
+    goal_id: &str,
+    lane: &str,
+    cwd: &str,
+) -> crate::error::Result<Vec<String>> {
+    let to_hub = |error: SupervisorError| crate::error::HubError::message(error.to_string());
+    if let Some(reason) = super::parts_finish::completion_block(pool, goal_id)
+        .await
+        .map_err(to_hub)?
+    {
+        return Ok(vec![reason]);
+    }
+    let Some((signals, mut reasons)) = contract_checks(pool, lane).await? else {
+        return Ok(vec![format!("lane {lane} has no goal contract")]);
+    };
+    let target = SettleTarget { key: lane, cwd };
+    reasons.extend(live_reasons(pool, target, &signals).await?);
+    Ok(reasons)
+}
+
+/// Passes the check of `claim`'s run: the live gate first, then `CheckPassed` with the claim
+/// record in one transaction. A part of a plan is done in that commit; any other goal opens its
+/// objection window, and the lead is told once.
 pub async fn record_claim(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
     goal: &SupervisorGoal,
     claim: &ClaimRecord,
-    evidence: &str,
-    cwd: &str,
+    passed: PassedCheck<'_>,
 ) -> Result<Claimed, SupervisorError> {
     let record = serde_json::to_string(claim)
         .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
+    let reasons = gate(pool, &goal.goal_id, &goal.lane_key, passed.cwd)
+        .await
+        .map_err(storage)?;
+    if !reasons.is_empty() {
+        return Ok(Claimed::Refused(reasons));
+    }
+    let delivery = super::delivery_driver::pending_for(pool, &goal.goal_id).await?;
     require_holder(&goal.goal_id)?;
     let mut tx = pool.begin_write().await?;
-    let now = require_goal(&mut tx, &goal.goal_id).await?;
-    if check_revision(&now, goal.revision).is_err() || now.run_state != RunState::Verifying {
-        return Ok(Claimed::Skipped(REVISION_CONFLICT));
-    }
     if require_binding(&mut tx, &goal.goal_id).await?.generation != claim.generation {
         return Ok(Claimed::Skipped(REVISION_CONFLICT));
     }
@@ -120,68 +211,106 @@ pub async fn record_claim(
     if paused {
         return Ok(Claimed::Skipped(LANE_PAUSED));
     }
+    let command = Command::CheckPassed {
+        request_revision: passed.request_revision,
+        evidence_id: claim.run.request_id.clone(),
+    };
+    let now = Utc::now();
+    let Some(applied) = verdict_in(
+        &mut tx,
+        rt,
+        &goal.goal_id,
+        passed.request_revision,
+        command,
+        delivery,
+        now.timestamp_millis(),
+    )
+    .await?
+    else {
+        return Ok(Claimed::Skipped(REVISION_CONFLICT));
+    };
     sqlx::query("UPDATE lanes SET goal_claim_json = ? WHERE key = ?")
         .bind(&record)
         .bind(&goal.lane_key)
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
-    // A lane whose run started without the dispatcher's projection (an observed pane) is still
-    // queued; a claim is made from work, so it is working first.
-    if crate::lanes::state::status_of(pool, &goal.lane_key)
-        .await
-        .map_err(storage)?
-        == Some(crate::lanes::state::LaneStatus::Queued)
-    {
-        crate::lanes::state::transition(
-            pool,
-            &goal.lane_key,
-            crate::lanes::state::LaneStatus::Working,
-            Some("supervisor claim"),
-        )
-        .await
-        .map_err(storage)?;
+    let work = load_work(&mut tx, &goal.goal_id).await?;
+    let done = work.phase == Phase::Done;
+    if done {
+        mark_met(&mut tx, &goal.lane_key, claim).await?;
     }
-    let opened = crate::lanes::settle::claim_done(
+    let until: Option<String> =
+        sqlx::query_scalar("SELECT claim_objection_until FROM lanes WHERE key = ?")
+            .bind(&goal.lane_key)
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
+    announce_work(rt, &applied);
+    if done {
+        after_done(pool, rt, &goal.goal_id, &claim.run.request_id).await;
+        let request = CloseRequest {
+            key: &goal.lane_key,
+            reason: SETTLED_REASON,
+            resumed: false,
+            stopper: passed.stopper,
+        };
+        finish_close(pool, request).await.map_err(storage)?;
+        return Ok(Claimed::Open { close_at: now });
+    }
+    let close_at = until
+        .as_deref()
+        .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+        .map_or(now, |at| at.with_timezone(&Utc));
+    announce_claim(
         pool,
-        rt,
-        crate::lanes::settle::ClaimRequest {
-            target: crate::lanes::settle::SettleTarget {
-                key: &goal.lane_key,
-                cwd,
-            },
-            evidence,
-            advisory: Some("the supervisor's grading converged; the live re-check decides"),
-        },
-        Utc::now(),
+        &goal.lane_key,
+        passed.evidence,
+        close_at,
+        Some("the supervisor's grading converged; the live re-check decides"),
     )
     .await
     .map_err(storage)?;
-    let detail = format!(
-        "{SETTLE_PENDING}: done claim open until {}; every check re-runs then",
-        opened.close_at.to_rfc3339()
-    );
-    sqlx::query(
-        "UPDATE supervisor_goals SET state_detail = ?, updated_at = ?
-          WHERE goal_id = ? AND revision = ? AND run_state = 'verifying'",
-    )
-    .bind(&detail)
-    .bind(now_rfc3339())
-    .bind(&goal.goal_id)
-    .bind(goal.revision)
-    .execute(pool)
-    .await?;
-    rt.changes().announce(&goal.goal_id);
-    Ok(Claimed::Open {
-        close_at: opened.close_at,
-    })
+    rt.due_signal().notify_one();
+    Ok(Claimed::Open { close_at })
 }
 
-/// Completes the goal a passed settlement closes: in one transaction, fenced on the claimed
-/// goal revision, contract revision and generation, every graded requirement is marked met with
-/// its refs and the run's provenance, the goal moves `verifying` to `completed` (settling the
-/// lane `verified_done`), the close intent is recorded and the claim record cleared. A crash
-/// after the commit resumes the close from that intent.
+/// Marks every graded requirement met with its checks and the run it was proven on.
+async fn mark_met(
+    conn: &mut SqliteConnection,
+    lane: &str,
+    record: &ClaimRecord,
+) -> Result<(), SupervisorError> {
+    let provenance = record.run.provenance_ref();
+    let at = now_rfc3339();
+    for (req_id, refs) in &record.verdicts {
+        let mut evidence_refs = refs.clone();
+        evidence_refs.push(provenance.clone());
+        let evidence_json = serde_json::to_string(&evidence_refs)
+            .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
+        sqlx::query(
+            "UPDATE lane_goal_requirements SET status = ?, evidence_json = ?, updated_at = ?
+              WHERE lane_key = ? AND req_id = ?",
+        )
+        .bind(RequirementStatus::Met.as_str())
+        .bind(evidence_json)
+        .bind(&at)
+        .bind(lane)
+        .bind(req_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn after_done(pool: &SqlitePool, rt: &SupervisorRuntime, goal_id: &str, request_id: &str) {
+    super::after_settle(pool, rt, goal_id, RunState::Completed).await;
+    if let Err(error) = super::lessons::goal_completed(pool, goal_id, Some(request_id)).await {
+        tracing::warn!(%error, goal = %goal_id, "injected lessons were not marked helped");
+    }
+}
+
+/// Completes the goal whose objection window closed and whose live checks passed: `Finish`
+/// with the requirements marked met, in one transaction.
 pub async fn complete_claim(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
@@ -216,44 +345,34 @@ pub async fn complete_claim(
     {
         return Ok(ClaimClose::Stale(reason));
     }
-    let delivery = super::delivery_driver::pending_for(pool, &goal_id)
+    match finish_in_tx(pool, rt, lane, &record, close_at)
         .await
-        .map_err(to_hub)?;
-    match complete_in_tx(pool, rt, lane, &record, close_at, delivery).await {
-        Ok(None) => {}
-        Ok(Some(reason)) => return Ok(ClaimClose::Stale(reason)),
-        Err(error) => return Err(to_hub(error)),
-    }
-    super::after_settle(pool, rt, &goal_id, RunState::Completed).await;
-    rt.changes().announce(&goal_id);
-    if let Err(error) =
-        super::lessons::goal_completed(pool, &goal_id, Some(&record.run.request_id)).await
+        .map_err(to_hub)?
     {
-        tracing::warn!(%error, goal = %goal_id, "injected lessons were not marked helped");
+        Ok(applied) => announce_work(rt, &applied),
+        Err(reason) => return Ok(ClaimClose::Stale(reason)),
     }
-    rt.poke_wakes();
+    after_done(pool, rt, &goal_id, &record.run.request_id).await;
     Ok(ClaimClose::Completed)
 }
 
-/// `Ok(Some(reason))`: refused, nothing written.
-async fn complete_in_tx(
+/// `Ok(Err(reason))`: refused, nothing written.
+async fn finish_in_tx(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
     lane: &str,
     record: &ClaimRecord,
     close_at: DateTime<Utc>,
-    delivery: Option<(Mode, String)>,
-) -> Result<Option<String>, SupervisorError> {
+) -> Result<Result<Applied, String>, SupervisorError> {
+    let delivery = super::delivery_driver::pending_for(pool, &record.goal_id).await?;
+    require_holder(&record.goal_id)?;
     let mut tx = pool.begin_write().await?;
-    let goal = require_goal(&mut tx, &record.goal_id).await?;
-    if goal.revision != record.goal_revision || goal.run_state != RunState::Verifying {
-        return Ok(Some(format!(
-            "the goal moved during the objection window (now {} at revision {})",
-            goal.run_state, goal.revision
-        )));
-    }
-    if require_binding(&mut tx, &goal.goal_id).await?.generation != record.generation {
-        return Ok(Some(
+    let work = load_work(&mut tx, &record.goal_id).await?;
+    let Some(judged) = work.evidence.as_ref().map(|e| e.request_revision) else {
+        return Ok(Err("the goal has no passed check".into()));
+    };
+    if require_binding(&mut tx, &record.goal_id).await?.generation != record.generation {
+        return Ok(Err(
             "the goal's run was replaced during the objection window".into(),
         ));
     }
@@ -263,62 +382,31 @@ async fn complete_in_tx(
             .fetch_optional(&mut *tx)
             .await?;
     if contract_revision != Some(record.contract_revision) {
-        return Ok(Some(
+        return Ok(Err(
             "the goal's requirements changed during the objection window".into(),
         ));
     }
-    let provenance = record.run.provenance_ref();
-    let at = now_rfc3339();
-    for (req_id, refs) in &record.verdicts {
-        let mut evidence_refs = refs.clone();
-        evidence_refs.push(provenance.clone());
-        let evidence_json = serde_json::to_string(&evidence_refs)
-            .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
-        sqlx::query(
-            "UPDATE lane_goal_requirements SET status = ?, evidence_json = ?, updated_at = ?
-              WHERE lane_key = ? AND req_id = ?",
-        )
-        .bind(RequirementStatus::Met.as_str())
-        .bind(evidence_json)
-        .bind(&at)
-        .bind(lane)
-        .bind(req_id)
-        .execute(&mut *tx)
-        .await?;
-    }
-    let detail = format!(
-        "{VERIFIED}: {}",
-        serde_json::to_string(&record.run).unwrap_or_default()
-    );
-    transition_goal_in(
+    mark_met(&mut tx, lane, record).await?;
+    let command = Command::Finish {
+        request_revision: judged,
+    };
+    // The settlement's clock has passed the window it closes.
+    let now_ms = Utc::now().max(close_at).timestamp_millis();
+    let Some(applied) = verdict_in(
         &mut tx,
         rt,
-        &goal.goal_id,
-        goal.revision,
-        RunState::Verifying,
-        RunState::Completed,
-        Some(&detail),
+        &record.goal_id,
+        judged,
+        command,
+        delivery,
+        now_ms,
     )
-    .await?;
-    let intent =
-        crate::lanes::settle::close_intent_json_for(&mut tx, lane, "goal claim settled", close_at)
-            .await?;
-    sqlx::query(
-        "UPDATE lanes SET close_intent_json = ?, claim_objection_until = NULL,
-                goal_claim_json = NULL
-          WHERE key = ?",
-    )
-    .bind(intent)
-    .bind(lane)
-    .execute(&mut *tx)
-    .await?;
-    if let Some((mode, head)) = delivery {
-        goal_delivery::insert_delivery_in(&mut tx, &goal.goal_id, mode, &head)
-            .await
-            .map_err(|error| SupervisorError::Storage(error.to_string()))?;
-    }
+    .await?
+    else {
+        return Ok(Err("the goal moved during the objection window".into()));
+    };
     tx.commit().await?;
-    Ok(None)
+    Ok(Ok(applied))
 }
 
 /// The key of the line telling a goal's conversation that its done claim was refused.
@@ -327,10 +415,10 @@ pub fn refusal_key(goal_id: &str, claim_at: &str) -> String {
 }
 
 /// A claim on `lane` was refused (`reasons`): an objection inside the window or a failed live
-/// re-check. Its record is cleared; when the claimed goal is still `verifying` at the claimed
-/// revision, it goes back to the worker as one corrective run naming the reasons (held for the
-/// owner when its mode or budget does not allow one), and the refusal is posted once to the
-/// conversation the goal came from. Returns what the goal did, `None` without a claim record.
+/// re-check. A goal still checking the request it was judged on goes back to the worker as one
+/// corrective run naming the reasons (held for the owner when its mode or budget does not allow
+/// one), and the refusal is posted once to the conversation the goal came from. Returns what the
+/// goal did, `None` when there is no claimed goal to send back.
 pub async fn reject_claim(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
@@ -345,14 +433,14 @@ pub async fn reject_claim(
         .fetch_optional(pool)
         .await?
         .flatten();
-    sqlx::query("UPDATE lanes SET goal_claim_json = NULL WHERE key = ?")
-        .bind(lane)
-        .execute(pool)
-        .await?;
     let Some(goal) = goal_of(pool, &record.goal_id).await? else {
         return Ok(None);
     };
-    if goal.run_state != RunState::Verifying || goal.revision != record.goal_revision {
+    let mut conn = pool.acquire().await?;
+    let work = load_work(&mut conn, &goal.goal_id).await?;
+    drop(conn);
+    let judged = work.evidence.as_ref().map(|e| e.request_revision);
+    if work.phase != Phase::Checking || judged != Some(work.request_revision) {
         // The owner moved the goal meanwhile: their instruction is what goes out.
         return Ok(None);
     }
@@ -388,6 +476,7 @@ pub async fn reject_claim(
         rt,
         None,
         &goal,
+        work.request_revision,
         &instruction,
         &[],
         unmet,

@@ -452,21 +452,15 @@ async fn a_worker_report_becomes_one_wake_on_its_own_goal() {
     }
     assert_eq!(count().await, before);
 
-    // A goal that ended takes no more reports. The lane is the lifecycle authority, so it
-    // ends first and the goal's terminal state follows it (migration 0067).
-    ferryx_hub_engine::lanes::state::transition(
+    // A goal that ended takes no more reports.
+    ferryx_hub_work::testkit::put(
         &pool,
-        &other.lane_key,
-        ferryx_hub_engine::lanes::state::LaneStatus::Failed,
-        Some(ferryx_hub_engine::lanes::state::GOAL_CANCELLED_REASON),
+        &other.goal_id,
+        ferryx_hub_work::Phase::Cancelled,
+        &[],
     )
     .await
     .unwrap();
-    sqlx::query("UPDATE supervisor_goals SET run_state = 'cancelled' WHERE goal_id = ?")
-        .bind(&other.goal_id)
-        .execute(&pool)
-        .await
-        .unwrap();
     let ended = report_from_worker(
         &pool,
         &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),

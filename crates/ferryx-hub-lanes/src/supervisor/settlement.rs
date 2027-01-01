@@ -61,9 +61,6 @@ pub enum Verification {
         unmet: Vec<String>,
         turns_used: u32,
     },
-    /// The settled run answered an older revision; the owner's ready instruction at the
-    /// current revision goes out instead.
-    Resumed { request_id: String },
     /// Held for the owner, or degraded, with this detail.
     Held { state: RunState, detail: String },
     /// Nothing written: the goal is not verifying, its lane is paused, or it moved while the

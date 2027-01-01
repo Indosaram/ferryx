@@ -17,15 +17,14 @@ use ferryx_hub::goals::contract::RequirementSpec;
 use ferryx_hub::goals::types::GoalMode;
 use ferryx_hub::supervisor::wakes::{
     add_dependency, report, schedule_deadline, Deferral, DependencyError, StateHandler, WakeAck,
-    WakeClock, WakeHandler, WakeJudge, WakeScheduler, WakeTurn, DEADLINE_PASSED, DEPENDENCIES_MET,
-    DEPENDENCY_FAILED, STALE_SETTLE, WAKE_LIMIT,
+    WakeClock, WakeHandler, WakeJudge, WakeScheduler, WakeTurn, DEADLINE_PASSED, WAKE_LIMIT,
 };
 use ferryx_hub::supervisor::{
     add_wait, admit_request, advance_generation, attach_session, bind_project_host, claim_dispatch,
     confirm_claim_before_transmit, create_project, enqueue_dispatch, ensure_identity, goal_of,
     ready_dispatches, record_receipt, record_wait_event, revise_goal, transition_goal, waits_of,
-    AdmitRequest, ChannelProvider, ExecutionKind, ExecutionTarget, Receipt, RunState, WaitOutcome,
-    WaitState, WaitTarget, WakeCause, DEFAULT_TURN_LIMIT,
+    AdmitRequest, ExecutionKind, ExecutionTarget, Receipt, RunState, WaitOutcome, WaitState,
+    WaitTarget, WakeCause, DEFAULT_TURN_LIMIT,
 };
 
 const OWNER: &str = "slack:T1:U-owner";
@@ -637,6 +636,7 @@ async fn a_parent_waits_without_decisions_and_resumes_once_when_its_children_fin
     let parent = admit(&fixture, "parent").await;
     let a = admit(&fixture, "child-a").await;
     let b = admit(&fixture, "child-b").await;
+    let parent_run = start_run(pool, &parent, "run-p").await;
     add_dependency(
         pool,
         &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
@@ -662,13 +662,11 @@ async fn a_parent_waits_without_decisions_and_resumes_once_when_its_children_fin
     )
     .with_judge(judge.clone());
 
-    let parent_run = start_run(pool, &parent, "run-p").await;
     let a_run = start_run(pool, &a, "run-a").await;
     let b_run = start_run(pool, &b, "run-b").await;
     settle_run(pool, &parent_run, "run-p").await;
     let now = epoch();
     let first = scheduler.tick(now).await.unwrap();
-    assert_eq!(first.waiting, vec![parent.clone()]);
     assert_eq!(run_state(pool, &parent).await, RunState::WaitingChildren);
     assert!(first
         .deferred
@@ -697,8 +695,7 @@ async fn a_parent_waits_without_decisions_and_resumes_once_when_its_children_fin
 
     settle_run(pool, &a_run, "run-a").await;
     complete(pool, &a).await;
-    let one = scheduler.tick(now + secs(300)).await.unwrap();
-    assert_eq!(one.resolved_waits, 1);
+    scheduler.tick(now + secs(300)).await.unwrap();
     let states: Vec<WaitState> = waits_of(pool, &parent)
         .await
         .unwrap()
@@ -714,8 +711,7 @@ async fn a_parent_waits_without_decisions_and_resumes_once_when_its_children_fin
 
     settle_run(pool, &b_run, "run-b").await;
     complete(pool, &b).await;
-    let both = scheduler.tick(now + secs(301)).await.unwrap();
-    assert_eq!(both.resolved_waits, 1);
+    scheduler.tick(now + secs(301)).await.unwrap();
     let turns = handler.turns_for(&parent);
     assert_eq!(turns.len(), 1, "one resume when eligible");
     assert!(turns[0].urgent);
@@ -730,7 +726,6 @@ async fn a_parent_waits_without_decisions_and_resumes_once_when_its_children_fin
     );
     let resumed = goal_of(pool, &parent).await.unwrap().unwrap();
     assert_eq!(resumed.run_state, RunState::Verifying);
-    assert_eq!(resumed.state_detail.as_deref(), Some(DEPENDENCIES_MET));
     assert_eq!(judge.calls(), 0, "a dependency resume is never judged");
 
     let after = scheduler.tick(now + secs(400)).await.unwrap();
@@ -747,6 +742,7 @@ async fn a_failed_child_releases_its_parent_once_and_is_not_success() {
     let parent = admit(&fixture, "parent").await;
     let a = admit(&fixture, "child-a").await;
     let b = admit(&fixture, "child-b").await;
+    let parent_run = start_run(pool, &parent, "run-p").await;
     for child in [&a, &b] {
         add_dependency(
             pool,
@@ -763,7 +759,6 @@ async fn a_failed_child_releases_its_parent_once_and_is_not_success() {
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         handler.clone(),
     );
-    let parent_run = start_run(pool, &parent, "run-p").await;
     let a_run = start_run(pool, &a, "run-a").await;
     start_run(pool, &b, "run-b").await;
     settle_run(pool, &parent_run, "run-p").await;
@@ -781,7 +776,6 @@ async fn a_failed_child_releases_its_parent_once_and_is_not_success() {
     let held = goal_of(pool, &parent).await.unwrap().unwrap();
     assert_eq!(held.run_state, RunState::AwaitingOwner);
     let detail = held.state_detail.unwrap();
-    assert!(detail.starts_with(DEPENDENCY_FAILED), "{detail}");
     assert!(detail.contains(&b), "the failure names the child: {detail}");
     assert_ne!(held.run_state, RunState::Completed);
 
@@ -798,6 +792,7 @@ async fn duplicate_and_out_of_order_child_reports_do_not_unblock_twice() {
     let parent = admit(&fixture, "parent").await;
     let a = admit(&fixture, "child-a").await;
     let b = admit(&fixture, "child-b").await;
+    let parent_run = start_run(pool, &parent, "run-p").await;
     for child in [&a, &b] {
         add_dependency(
             pool,
@@ -814,7 +809,6 @@ async fn duplicate_and_out_of_order_child_reports_do_not_unblock_twice() {
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         handler.clone(),
     );
-    let parent_run = start_run(pool, &parent, "run-p").await;
     let a_run = start_run(pool, &a, "run-a").await;
     let b_run = start_run(pool, &b, "run-b").await;
     settle_run(pool, &parent_run, "run-p").await;
@@ -832,7 +826,6 @@ async fn duplicate_and_out_of_order_child_reports_do_not_unblock_twice() {
         .unwrap();
     let replay = scheduler.tick(epoch() + secs(1)).await.unwrap();
     assert!(replay.events > 0);
-    assert_eq!(replay.resolved_waits, 0);
     assert_eq!(count(pool, wait_events).await, recorded);
 
     let duplicate = record_wait_event(
@@ -862,7 +855,6 @@ async fn duplicate_and_out_of_order_child_reports_do_not_unblock_twice() {
         .unwrap();
         assert!(late.inserted);
         assert_eq!(late.wait.state, WaitState::Satisfied, "{event_id}");
-        assert!(late.wake.is_none(), "{event_id} wakes nothing");
     }
     assert!(handler.turns_for(&parent).is_empty());
 
@@ -1005,6 +997,7 @@ async fn a_restart_recovers_pending_ready_events_from_the_durable_cursor() {
     let pool = &fixture.pool;
     let parent = admit(&fixture, "parent").await;
     let child = admit(&fixture, "child").await;
+    let parent_run = start_run(pool, &parent, "run-p").await;
     add_dependency(
         pool,
         &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
@@ -1013,7 +1006,6 @@ async fn a_restart_recovers_pending_ready_events_from_the_durable_cursor() {
     )
     .await
     .unwrap();
-    let parent_run = start_run(pool, &parent, "run-p").await;
     let child_run = start_run(pool, &child, "run-c").await;
     settle_run(pool, &parent_run, "run-p").await;
     settle_run(pool, &child_run, "run-c").await;
@@ -1040,7 +1032,6 @@ async fn a_restart_recovers_pending_ready_events_from_the_durable_cursor() {
     .await
     .unwrap();
     assert_eq!(first.events as i64, logged);
-    assert_eq!(first.waiting, vec![parent.clone()]);
     assert_eq!(
         first.deferred,
         vec![(parent.clone(), Deferral::HandlerBusy)]
@@ -1328,7 +1319,6 @@ async fn a_correction_queued_while_running_does_not_hold_a_settled_goal_busy() {
     let verifying = goal_of(pool, &goal).await.unwrap().unwrap();
     assert_eq!(verifying.run_state, RunState::Verifying);
     let detail = verifying.state_detail.unwrap();
-    assert!(detail.starts_with(STALE_SETTLE), "{detail}");
     assert!(detail.contains(&request), "{detail}");
     assert_eq!(unconsumed(pool, &goal, "turn_settled").await, 0);
 
@@ -1483,7 +1473,6 @@ async fn a_child_end_applied_before_its_wait_existed_is_reconciled_by_the_sweep(
     );
     let before = scheduler.tick(epoch()).await.unwrap();
     assert!(before.events > 0);
-    assert_eq!(before.resolved_waits, 0, "no wait existed yet");
 
     // `add_wait` is the bare store write; `add_dependency` would reconcile the wait itself.
     add_wait(
@@ -1496,7 +1485,6 @@ async fn a_child_end_applied_before_its_wait_existed_is_reconciled_by_the_sweep(
     .unwrap();
     let swept = scheduler.tick(epoch() + secs(1)).await.unwrap();
     assert_eq!(swept.events, 0, "the log has nothing new");
-    assert_eq!(swept.resolved_waits, 1);
     assert_eq!(
         waits_of(pool, &parent).await.unwrap()[0].state,
         WaitState::Satisfied

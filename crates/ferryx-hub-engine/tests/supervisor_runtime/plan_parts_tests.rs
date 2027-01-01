@@ -324,14 +324,9 @@ async fn a_part_settles_without_the_objection_window_of_its_parent() {
         (parent.receipt.goal_id.clone(), OBJECTION_WINDOW_SECS),
     ] {
         let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
-        ferryx_hub_engine::lanes::state::transition(
-            &pool,
-            &goal.lane_key,
-            ferryx_hub_engine::lanes::state::LaneStatus::Working,
-            None,
-        )
-        .await
-        .unwrap();
+        ferryx_hub_work::testkit::put(&pool, &goal_id, ferryx_hub_work::Phase::Running, &[])
+            .await
+            .unwrap();
         let request = ClaimRequest {
             target: SettleTarget {
                 key: &goal.lane_key,

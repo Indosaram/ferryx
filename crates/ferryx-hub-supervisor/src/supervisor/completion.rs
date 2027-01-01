@@ -1,16 +1,14 @@
 //! Verified completion of supervisor goals, driven by durable run completion.
 //!
-//! A run's settle is a durable receipt (a transport's settle notice, or the hub observer's idle
-//! reading of a local PTY pane through [`super::receipts::record_pty_settle`]). The wake
-//! scheduler turns it into a `turn_settled` wake and [`StateHandler`] moves the goal to
-//! `verifying`; [`CompletionHandler`] then runs [`CompletionDriver::verify`] on that goal:
+//! A run that ended well leaves its goal in the `checking` phase. The wake scheduler takes up
+//! every checking goal that no block but the checker's own holds, and [`CompletionHandler`]
+//! runs [`CompletionDriver::verify`] on it. A check that has to wait (a busy or paused pane, an
+//! asked verdict, a running review, open parts) is a block with a limit, and every verdict
+//! names the request it judged: one about an older request changes nothing.
 //!
 //! - Only a settled run on the binding's current generation that no later instruction
-//!   superseded is graded. Owner holds (pause, awaiting the owner) bump the goal revision but do
-//!   not change what the worker was asked, so a run that outlived a pause is still graded. Only
-//!   an instruction queued after the run (an owner correction, which also bumps the revision
-//!   or the requirement set) makes it stale ([`STALE_SETTLE`]): that instruction goes out, or a
-//!   fresh run against the current requirements is started within the turn budget.
+//!   superseded is graded; a stale one starts a fresh run against the current requirements
+//!   within the turn budget.
 //! - Before grading, the bound pane is re-read: a pane that is not idle (a quiet-timer idle
 //!   that settled a run early) is not graded and the settle waits. A run during which the worker
 //!   asked the owner through the typed `lane_ask` tool ([`crate::lanes::ask`]) is not graded
@@ -50,11 +48,11 @@
 //!   ([`OWNER_CONFIRMS`]); the owner's waiver is the confirmation.
 //! - A goal judged complete is never completed on its verdict. It becomes a done claim on its
 //!   lane ([`super::settlement`]): the verdict is recorded, the lane's objection window opens
-//!   ([`crate::lanes::settle::claim_done`]) and the goal waits ([`SETTLE_PENDING`]). When the
-//!   window closes, the settlement re-runs every requirement's check live, checks the worktree
-//!   for unsent work and the lane for undelivered messages, and only then completes the goal and
-//!   records the close intent in one transaction; a failure sends the goal back to the worker
-//!   with the reasons, posted to the goal's thread.
+//!   after every requirement's check passes live and the worktree and the lane's messages are
+//!   clean. When the window closes the settlement runs the same checks again and only then
+//!   finishes the goal, with the close intent in the same commit; a failure or an objection
+//!   sends the goal back to the worker with the reasons, posted to the goal's thread. A part of
+//!   a plan has no window.
 //! - A split goal ([`super::parts_finish`]) is graded only once its parts completed and their
 //!   branches are merged in its own worktree, and claims completion only after an independent
 //!   review of that commit passed: defects go back to it once, then to the owner.
@@ -66,6 +64,7 @@ pub use ferryx_hub_lanes::supervisor::settlement::Verification;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use ferryx_hub_work::{BlockKind, BlockRef, Command, Phase};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
@@ -75,11 +74,10 @@ use super::goal_verdict::{self, Asker, Judgment, PaneAsker, Verdict};
 pub use super::goal_verdict::{VERDICT_MISSING, VERDICT_PENDING};
 use super::parts_finish::{self, Finisher, Integration, Review, REVIEW_MARKER};
 use super::run_queue::Workers;
-use super::wakes::{StateHandler, WakeAck, WakeHandler, WakeTurn, STALE_SETTLE};
+use super::wakes::{StateHandler, WakeAck, WakeHandler, WakeTurn};
 use super::{
-    check_revision, execution_binding_of, insert_dispatch, require_binding, require_goal,
-    transition_goal, transition_goal_in, ExecutionBinding, RunState, SupervisorError,
-    SupervisorGoal, SupervisorRuntime, WakeCause,
+    dispatch_request_id, execution_binding_of, ExecutionBinding, RunState, SupervisorError,
+    SupervisorGoal, SupervisorRuntime, WaitTarget,
 };
 use crate::agent_control::{AgentControl, AgentOp};
 use crate::goals::contract::{self, Contract};
@@ -88,11 +86,10 @@ use crate::goals::loop_driver::{verification_instruction, wrap_instruction};
 use crate::goals::types::{GoalMode, RequirementStatus};
 use crate::goals::{evidence, prompts};
 use crate::judge::Judge;
+use crate::lanes::settle_stop::AgentControlStopper;
 use crate::lanes::signals::DoneSignal;
-use crate::storage::{now_rfc3339, WriteTx};
+use crate::storage::WriteTx;
 
-/// State-detail prefix of a completed goal; the rest is its [`RunEvidence`] as JSON.
-pub const VERIFIED: &str = "VERIFIED";
 /// State-detail prefix of a goal sent back to work after its run failed verification.
 pub const VERIFIER_FAILED: &str = "VERIFIER_FAILED";
 /// Skip code of a decision whose goal moved (revision or state) while it was made.
@@ -230,8 +227,63 @@ impl CompletionDriver {
         self
     }
 
-    /// Judges the goal's settled run once, if the goal is `verifying`. See the module docs.
+    /// Takes the checking goal's settled run as far as it can be judged now. A check that has
+    /// to wait leaves a block with a limit: the open parts it waits for, or the checker's own.
     pub async fn verify(&self, goal_id: &str) -> Result<Verification, SupervisorError> {
+        let verification = self.check_run(goal_id).await?;
+        let Verification::Skipped { code } = &verification else {
+            return Ok(verification);
+        };
+        match code.as_str() {
+            PARTS_PENDING => self.wait_for_parts(goal_id).await?,
+            LANE_PAUSED | PANE_NOT_IDLE | VERDICT_PENDING | REVIEW_PENDING => {
+                self.wait_on_checker(goal_id).await?;
+            }
+            _ => {}
+        }
+        Ok(verification)
+    }
+
+    async fn wait_on_checker(&self, goal_id: &str) -> Result<(), SupervisorError> {
+        let mut conn = self.pool.acquire().await?;
+        let work = super::settlement::load_work(&mut conn, goal_id).await?;
+        drop(conn);
+        // An open block keeps its limit; writing it again would only wake the scheduler.
+        if work.has_block(BlockKind::CheckerUnavailable) {
+            return Ok(());
+        }
+        let command = Command::OpenBlock {
+            kind: BlockKind::CheckerUnavailable,
+            reference: None,
+        };
+        super::settlement::verdict(
+            &self.pool,
+            &self.runtime,
+            goal_id,
+            work.request_revision,
+            command,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn wait_for_parts(&self, goal_id: &str) -> Result<(), SupervisorError> {
+        let parts: Vec<String> = sqlx::query_scalar(
+            "SELECT g.goal_id FROM supervisor_goal_parts p
+               JOIN supervisor_goals g ON g.goal_id = p.child_goal_id
+              WHERE p.parent_goal_id = ? AND g.phase <> 'done' ORDER BY p.position",
+        )
+        .bind(goal_id)
+        .fetch_all(&self.pool)
+        .await?;
+        for part in parts {
+            let target = WaitTarget::ChildGoal(part);
+            super::add_wait_at(&self.pool, &self.runtime, goal_id, &target, None).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_run(&self, goal_id: &str) -> Result<Verification, SupervisorError> {
         let Some(goal) = crate::lanes::view_by_goal(&self.pool, goal_id)
             .await
             .map_err(|error| match error {
@@ -242,13 +294,25 @@ impl CompletionDriver {
         else {
             return Ok(skipped("NOT_FOUND"));
         };
-        if goal.run_state != RunState::Verifying {
+        let mut conn = self.pool.acquire().await?;
+        let work = super::settlement::load_work(&mut conn, goal_id).await?;
+        drop(conn);
+        if work.phase != Phase::Checking {
             return Ok(skipped(goal.run_state.as_str()));
         }
         // A done claim is open: the settlement decides it when the window closes.
-        if super::settlement::claim_open(&self.pool, &goal).await? {
+        if work.has_block(BlockKind::ObjectionWindow) {
             return Ok(skipped(SETTLE_PENDING));
         }
+        if work
+            .blocks
+            .iter()
+            .any(|block| block.kind != BlockKind::CheckerUnavailable)
+        {
+            return Ok(skipped(goal.run_state.as_str()));
+        }
+        // Every verdict below is about this request; a later one changes nothing.
+        let judged = work.request_revision;
         let Some(binding) = execution_binding_of(&self.pool, goal_id).await? else {
             return Ok(skipped("NOT_FOUND"));
         };
@@ -264,37 +328,57 @@ impl CompletionDriver {
                 "{OWNER_APPROVAL_REQUIRED}: lane {} has no goal contract",
                 goal.lane_key
             );
-            return self.hold(&goal, RunState::AwaitingOwner, detail).await;
+            return self.hold(&goal, judged, detail).await;
         };
-        let settled: Option<SettledRun> = sqlx::query_as(
-            "SELECT id, request_id, goal_revision, generation, run_id, provider_session_id,
-                    instruction
-               FROM supervisor_dispatches
-              WHERE goal_id = ? AND state = 'settled'
-              ORDER BY id DESC LIMIT 1",
-        )
-        .bind(goal_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        let current = match settled {
-            Some(run)
-                if run.generation == binding.generation
-                    && run.run_id.is_some()
-                    && !self.superseded(&goal, &run).await? =>
-            {
-                Some(run)
+        // A handed-over session has no run of the hub's: the binding names what it works on.
+        let current = match work.binding.as_ref().filter(|bound| bound.observed) {
+            Some(bound) => {
+                sqlx::query_as(
+                    "SELECT id, request_id, goal_revision, ? AS generation, ? AS run_id,
+                            ? AS provider_session_id, instruction
+                       FROM supervisor_dispatches WHERE request_id = ?",
+                )
+                .bind(binding.generation)
+                .bind(&bound.session)
+                .bind(&bound.session)
+                .bind(dispatch_request_id(
+                    goal_id,
+                    i64::try_from(bound.request.revision).unwrap_or(i64::MAX),
+                    i64::from(bound.request.ordinal),
+                ))
+                .fetch_optional(&self.pool)
+                .await?
             }
-            _ => None,
+            None => {
+                let settled: Option<SettledRun> = sqlx::query_as(
+                    "SELECT id, request_id, goal_revision, generation, run_id,
+                            provider_session_id, instruction
+                       FROM supervisor_dispatches
+                      WHERE goal_id = ? AND state = 'settled'
+                      ORDER BY id DESC LIMIT 1",
+                )
+                .bind(goal_id)
+                .fetch_optional(&self.pool)
+                .await?;
+                match settled {
+                    Some(run)
+                        if run.generation == binding.generation
+                            && run.run_id.is_some()
+                            && !self.superseded(&goal, &run).await? =>
+                    {
+                        Some(run)
+                    }
+                    _ => None,
+                }
+            }
         };
         let Some(run) = current else {
             return match parts_finish::integrate(&self.pool, &goal).await? {
-                Integration::NotParent => self.stale(&goal, &contract, None).await,
+                Integration::NotParent => self.stale(&goal, judged, &contract, None).await,
                 Integration::Waiting => Ok(skipped(PARTS_PENDING)),
-                Integration::Blocked(detail) => {
-                    self.hold(&goal, RunState::AwaitingOwner, detail).await
-                }
+                Integration::Blocked(detail) => self.hold(&goal, judged, detail).await,
                 Integration::Ready { brief, .. } => {
-                    self.stale(&goal, &contract, Some(&brief)).await
+                    self.stale(&goal, judged, &contract, Some(&brief)).await
                 }
             };
         };
@@ -307,7 +391,7 @@ impl CompletionDriver {
             crate::lanes::ask::open_question(&self.pool, &goal.lane_key, started_ms).await?
         {
             let detail = format!("{WORKER_BLOCKED}: {question}");
-            return self.hold(&goal, RunState::AwaitingOwner, detail).await;
+            return self.hold(&goal, judged, detail).await;
         }
         // The bound pane's agent-control read (its observer state), for the idle check below.
         // A hub run's thread is not a pane: it ended with the run, and nothing is read from it.
@@ -335,10 +419,10 @@ impl CompletionDriver {
                 Integration::NotParent | Integration::Ready { merged: true, .. } => {}
                 Integration::Waiting => return Ok(skipped(PARTS_PENDING)),
                 Integration::Blocked(detail) => {
-                    return self.hold(&goal, RunState::AwaitingOwner, detail).await;
+                    return self.hold(&goal, judged, detail).await;
                 }
                 Integration::Ready { brief, .. } => {
-                    return self.correct(&goal, &brief, Vec::new()).await;
+                    return self.correct(&goal, judged, &brief, Vec::new()).await;
                 }
             }
         }
@@ -355,7 +439,7 @@ impl CompletionDriver {
                 "{VERIFIER_NOT_RUNNABLE}: Ferryx cannot run the verifier of {}; the owner waives it or gives a command or file check",
                 unrunnable.join(", ")
             );
-            return self.hold(&goal, RunState::AwaitingOwner, detail).await;
+            return self.hold(&goal, judged, detail).await;
         }
         // `owner_confirms` requirements are the owner's to answer, never graded or run here.
         let confirms = owner_confirms(&contract);
@@ -375,7 +459,7 @@ impl CompletionDriver {
                     "{REMOTE_CHECK_UNAVAILABLE}: the run is on host {host}, which cannot run the checks of {} ({refusal})",
                     checked.join(", ")
                 );
-                return self.hold(&goal, RunState::AwaitingOwner, detail).await;
+                return self.hold(&goal, judged, detail).await;
             }
         }
         // A verifier script runs as it was at admission; one that cannot be (no admitted
@@ -388,7 +472,7 @@ impl CompletionDriver {
                 "{}; the owner waives the requirement or commits its verifier",
                 unpinned.join("; ")
             );
-            return self.hold(&goal, RunState::AwaitingOwner, detail).await;
+            return self.hold(&goal, judged, detail).await;
         }
         // An early settle (a quiet-timer idle) is not graded: the pane must read idle now.
         if let Some(read) = &pane {
@@ -412,6 +496,7 @@ impl CompletionDriver {
                 return self
                     .correct_with(
                         &goal,
+                        judged,
                         &report_instruction(&gaps),
                         Vec::new(),
                         REPORT_INCOMPLETE,
@@ -434,7 +519,16 @@ impl CompletionDriver {
             .any(|requirement| requirement.status != RequirementStatus::Waived)
         {
             return self
-                .claim(&goal, &binding, &run, &contract, &[], &confirms, report)
+                .claim(
+                    &goal,
+                    judged,
+                    &binding,
+                    &run,
+                    &contract,
+                    &[],
+                    &confirms,
+                    report,
+                )
                 .await;
         }
         let contract = graded;
@@ -478,7 +572,7 @@ impl CompletionDriver {
         let given = match judgment {
             Judgment::Pending => return Ok(skipped(VERDICT_PENDING)),
             Judgment::Missing(detail) => {
-                return self.hold(&goal, RunState::AwaitingOwner, detail).await;
+                return self.hold(&goal, judged, detail).await;
             }
             Judgment::Given(given) => given,
         };
@@ -496,12 +590,19 @@ impl CompletionDriver {
                         )
                     })
                     .collect();
-                self.claim(&goal, &binding, &run, &contract, &proven, &confirms, report)
-                    .await
+                self.claim(
+                    &goal, judged, &binding, &run, &contract, &proven, &confirms, report,
+                )
+                .await
             }
             Verdict::Complete => {
-                self.correct(&goal, &verification_instruction(&unchecked), unchecked)
-                    .await
+                self.correct(
+                    &goal,
+                    judged,
+                    &verification_instruction(&unchecked),
+                    unchecked,
+                )
+                .await
             }
             Verdict::Rework => {
                 correct_goal(
@@ -509,6 +610,7 @@ impl CompletionDriver {
                     &self.runtime,
                     Some(&self.judge),
                     &goal,
+                    judged,
                     &given.reason,
                     &given.operations,
                     unchecked,
@@ -572,58 +674,15 @@ impl CompletionDriver {
         }
     }
 
-    /// The settled run is not evidence for the current revision. The owner's instruction at
-    /// this revision goes out when there is one; otherwise a fresh run works against the
+    /// The settled run is not evidence for the current revision: a fresh run works against the
     /// current requirements, within the turn budget.
     async fn stale(
         &self,
         goal: &SupervisorGoal,
+        judged: u64,
         contract: &Contract,
         integration: Option<&str>,
     ) -> Result<Verification, SupervisorError> {
-        let ready: Option<String> = sqlx::query_scalar(
-            "SELECT request_id FROM supervisor_dispatches
-              WHERE goal_id = ? AND state = 'ready' AND goal_revision = ?
-              ORDER BY id LIMIT 1",
-        )
-        .bind(&goal.goal_id)
-        .bind(goal.revision)
-        .fetch_optional(&self.pool)
-        .await?;
-        if let Some(request_id) = ready {
-            if let Some(brief) = integration {
-                sqlx::query(
-                    "UPDATE supervisor_dispatches SET instruction = instruction || char(10, 10) || ?
-                      WHERE request_id = ? AND state = 'ready' AND instr(instruction, ?) = 0",
-                )
-                .bind(brief)
-                .bind(&request_id)
-                .bind(brief)
-                .execute(&self.pool)
-                .await?;
-            }
-            let detail = format!(
-                "{STALE_SETTLE}: the last run answered an older revision; {request_id} at revision {} goes out",
-                goal.revision
-            );
-            return match transition_goal(
-                &self.pool,
-                &self.runtime,
-                &goal.goal_id,
-                goal.revision,
-                RunState::Verifying,
-                RunState::Ready,
-                Some(&detail),
-            )
-            .await
-            {
-                Ok(_) => {
-                    self.runtime.poke_dispatcher();
-                    Ok(Verification::Resumed { request_id })
-                }
-                Err(error) => conflict_or(error),
-            };
-        }
         let unmet: Vec<String> = contract
             .requirements
             .iter()
@@ -648,7 +707,7 @@ impl CompletionDriver {
             Some(brief) => format!("{brief}\n\n{instruction}"),
             None => instruction,
         };
-        self.correct(goal, &instruction, unmet).await
+        self.correct(goal, judged, &instruction, unmet).await
     }
 
     /// The independent review a reviewable goal needs before it claims completion. `None`: not
@@ -656,6 +715,7 @@ impl CompletionDriver {
     async fn review_gate(
         &self,
         goal: &SupervisorGoal,
+        judged: u64,
     ) -> Result<Option<Verification>, SupervisorError> {
         if !super::parts_finish::reviewable(&self.pool, goal).await? {
             return Ok(None);
@@ -675,7 +735,7 @@ impl CompletionDriver {
                 return Ok(Some(
                     self.hold(
                         goal,
-                        RunState::AwaitingOwner,
+                        judged,
                         format!(
                             "{UNCOMMITTED_CHANGES}: {UNCOMMITTED_CHANGES_MARKER}: {dirty}; \
                              commit, delete or ignore them"
@@ -689,7 +749,7 @@ impl CompletionDriver {
                  to .gitignore before the change is reviewed."
             );
             return Ok(Some(
-                self.correct_with(goal, &instruction, Vec::new(), UNCOMMITTED_CHANGES)
+                self.correct_with(goal, judged, &instruction, Vec::new(), UNCOMMITTED_CHANGES)
                     .await?,
             ));
         }
@@ -697,7 +757,7 @@ impl CompletionDriver {
             Some(finisher) => finisher.review(goal).await?,
             None => Review::Unavailable("this hub has no agent host".into()),
         };
-        let held = |detail: String| self.hold(goal, RunState::AwaitingOwner, detail);
+        let held = |detail: String| self.hold(goal, judged, detail);
         Ok(match review {
             Review::Passed => None,
             Review::Pending => Some(skipped(REVIEW_PENDING)),
@@ -721,50 +781,48 @@ impl CompletionDriver {
                     defects.join("; ")
                 );
                 Some(
-                    self.correct_with(goal, &instruction, Vec::new(), REVIEW_DEFECTS)
+                    self.correct_with(goal, judged, &instruction, Vec::new(), REVIEW_DEFECTS)
                         .await?,
                 )
             }
         })
     }
 
-    /// Moves a still-verifying goal at the decision's revision to a hold.
+    /// Holds the checked goal for the owner under `detail`, which names the goal so that
+    /// approving a plan releases no hold of its parts.
     async fn hold(
         &self,
         goal: &SupervisorGoal,
-        to: RunState,
+        judged: u64,
         detail: String,
     ) -> Result<Verification, SupervisorError> {
-        match transition_goal(
+        hold_goal(
             &self.pool,
             &self.runtime,
-            &goal.goal_id,
-            goal.revision,
-            RunState::Verifying,
-            to,
-            Some(&detail),
+            goal,
+            judged,
+            BlockKind::OwnerDecision,
+            detail,
         )
         .await
-        {
-            Ok(_) => Ok(Verification::Held { state: to, detail }),
-            Err(error) => conflict_or(error),
-        }
     }
 
     /// One corrective run ([`correct_goal`]) with the [`VERIFIER_FAILED`] detail.
     async fn correct(
         &self,
         goal: &SupervisorGoal,
+        judged: u64,
         instruction: &str,
         unmet: Vec<String>,
     ) -> Result<Verification, SupervisorError> {
-        self.correct_with(goal, instruction, unmet, VERIFIER_FAILED)
+        self.correct_with(goal, judged, instruction, unmet, VERIFIER_FAILED)
             .await
     }
 
     async fn correct_with(
         &self,
         goal: &SupervisorGoal,
+        judged: u64,
         instruction: &str,
         unmet: Vec<String>,
         code: &str,
@@ -774,6 +832,7 @@ impl CompletionDriver {
             &self.runtime,
             Some(&self.judge),
             goal,
+            judged,
             instruction,
             &[],
             unmet,
@@ -791,6 +850,7 @@ impl CompletionDriver {
     async fn claim(
         &self,
         goal: &SupervisorGoal,
+        judged: u64,
         binding: &ExecutionBinding,
         run: &SettledRun,
         contract: &Contract,
@@ -809,7 +869,7 @@ impl CompletionDriver {
             .await
             .map_err(|error| SupervisorError::Invalid(error.to_string()))?
         {
-            return self.hold(goal, RunState::AwaitingOwner, detail).await;
+            return self.hold(goal, judged, detail).await;
         }
         if !confirms.is_empty() {
             let questions: Vec<String> = confirms
@@ -820,9 +880,9 @@ impl CompletionDriver {
                 "{OWNER_CONFIRMS}: {}; the owner waives a requirement to confirm it",
                 questions.join("; ")
             );
-            return self.hold(goal, RunState::AwaitingOwner, detail).await;
+            return self.hold(goal, judged, detail).await;
         }
-        if let Some(verification) = self.review_gate(goal).await? {
+        if let Some(verification) = self.review_gate(goal, judged).await? {
             return Ok(verification);
         }
         let source_revision = match cwd.as_deref() {
@@ -862,19 +922,29 @@ impl CompletionDriver {
                 claim.run.request_id
             )
         });
-        let claimed = super::settlement::record_claim(
-            &self.pool,
-            &self.runtime,
-            goal,
-            &claim,
-            &evidence,
-            cwd.as_deref().unwrap_or(""),
-        )
-        .await?;
-        Ok(match claimed {
-            super::settlement::Claimed::Open { close_at } => Verification::Claimed { close_at },
-            super::settlement::Claimed::Skipped(code) => skipped(code),
-        })
+        let stopper = AgentControlStopper(Arc::clone(&self.control));
+        let passed = super::settlement::PassedCheck {
+            request_revision: judged,
+            evidence: &evidence,
+            cwd: cwd.as_deref().unwrap_or(""),
+            stopper: Some(&stopper),
+        };
+        let claimed =
+            super::settlement::record_claim(&self.pool, &self.runtime, goal, &claim, passed)
+                .await?;
+        match claimed {
+            super::settlement::Claimed::Open { close_at } => Ok(Verification::Claimed { close_at }),
+            super::settlement::Claimed::Skipped(code) => Ok(skipped(code)),
+            super::settlement::Claimed::Refused(reasons) => {
+                let instruction = format!(
+                    "Your work did not pass Ferryx's live check: {}. Fix each reason (commit any unsent work), run every done check again, and report.",
+                    reasons.join("; ")
+                );
+                let unmet = claim.verdicts.iter().map(|(id, _)| id.clone()).collect();
+                self.correct_with(goal, judged, &instruction, unmet, SETTLE_REFUSED)
+                    .await
+            }
+        }
     }
 }
 
@@ -970,18 +1040,47 @@ async fn lessons_hurt(
     }
 }
 
-/// One corrective run at the decision's revision, counted as one continuation turn, in
-/// one transaction with the goal's move back to `ready`. Without `full` mode, or with the
-/// turn budget spent, or when `operations` holds one the grant withholds, the
-/// goal is held for the owner instead. A lane pause or an owner instruction already queued
-/// at this revision writes nothing. The instruction carries the persisted grant.
+/// Holds a checked goal at request `judged` under `detail`, as a block of `kind`. The stored
+/// detail names the goal, so the hold of a part is its own.
+async fn hold_goal(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal: &SupervisorGoal,
+    judged: u64,
+    kind: BlockKind,
+    detail: String,
+) -> Result<Verification, SupervisorError> {
+    let detail = format!("{detail} (goal {})", goal.goal_id);
+    let command = Command::OpenBlock {
+        kind,
+        reference: Some(BlockRef::Code(detail.clone())),
+    };
+    if super::settlement::verdict(pool, rt, &goal.goal_id, judged, command)
+        .await?
+        .is_none()
+    {
+        return Ok(skipped(REVISION_CONFLICT));
+    }
+    super::after_settle(pool, rt, &goal.goal_id, RunState::AwaitingOwner).await;
+    Ok(Verification::Held {
+        state: RunState::AwaitingOwner,
+        detail,
+    })
+}
+
+/// One corrective run for request `judged`: `CheckFailed`, which counts the rework turn and
+/// queues the run in one commit. Without `full` mode, with the turn budget spent, or when
+/// `operations` holds one the grant withholds, the goal is held for the owner instead. The
+/// grant and the report contract lead the instruction and the finding ends it, so the store
+/// shortens the finding and never the terms.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn correct_goal(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
     judge: Option<&Arc<Judge>>,
     goal: &SupervisorGoal,
-    instruction: &str,
+    judged: u64,
+    finding: &str,
     operations: &[OperationClass],
     unmet: Vec<String>,
     code: &str,
@@ -992,6 +1091,131 @@ pub(super) async fn correct_goal(
         .filter(|operation| !grant.contains(operation))
         .map(|operation| operation.as_str())
         .collect();
+    let unproven = if unmet.is_empty() {
+        "the goal".to_owned()
+    } else {
+        unmet.join(", ")
+    };
+    let terms: Option<(String, i64, i64)> =
+        sqlx::query_as("SELECT mode, turn_limit, turns_used FROM lane_goal WHERE lane_key = ?")
+            .bind(&goal.lane_key)
+            .fetch_optional(pool)
+            .await?;
+    let paused = crate::lanes::pause::is_paused(pool, &goal.lane_key)
+        .await
+        .unwrap_or(true);
+    if paused {
+        return Ok(skipped(LANE_PAUSED));
+    }
+    let asked = finding.trim();
+    let held = match terms {
+        None => Some((
+            BlockKind::OwnerDecision,
+            format!(
+                "{OWNER_APPROVAL_REQUIRED}: lane {} has no goal contract",
+                goal.lane_key
+            ),
+        )),
+        Some((mode, _, _)) if mode != GoalMode::Full.as_str() => Some((
+            BlockKind::OwnerDecision,
+            format!("{OWNER_APPROVAL_REQUIRED}: unproven {unproven}; a {mode} goal does not continue without the owner"),
+        )),
+        Some((_, limit, used)) if used >= limit => Some((
+            BlockKind::LimitReached,
+            format!("{TURN_LIMIT}: {used} of {limit} turns are used; unproven {unproven}"),
+        )),
+        Some(_) if !withheld.is_empty() => Some((
+            BlockKind::OwnerDecision,
+            format!(
+                "{GRANT_EXCEEDED}: the corrective instruction for {unproven} needs {}, which the grant withholds; the owner decides",
+                withheld.join(", ")
+            ),
+        )),
+        Some(_) => None,
+    };
+    if let Some((kind, detail)) = held {
+        let spent = kind == BlockKind::LimitReached;
+        let verification = hold_goal(pool, rt, goal, judged, kind, detail).await?;
+        // The turn budget ran out with requirements unproven: the goal ends unconverged.
+        if spent && matches!(verification, Verification::Held { .. }) {
+            let summary = format!("{asked} (the turn budget ran out with {unproven} unproven)");
+            let turn_ref = last_settled(pool, &goal.goal_id).await;
+            lessons_hurt(pool, judge, &goal.goal_id, &summary, turn_ref.as_deref()).await;
+        }
+        return Ok(verification);
+    }
+    let (instruction, injected) = corrective_instruction(pool, goal, asked, &grant).await?;
+    let command = Command::CheckFailed {
+        request_revision: judged,
+        correction: wrap_instruction(&instruction),
+    };
+    // The verdict, its lessons and the reason the owner reads are one commit.
+    super::require_holder(&goal.goal_id)?;
+    let mut tx = pool.begin_write().await?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let applied =
+        super::settlement::verdict_in(&mut tx, rt, &goal.goal_id, judged, command, None, now_ms)
+            .await?;
+    let Some(applied) = applied else {
+        return Ok(skipped(REVISION_CONFLICT));
+    };
+    let Some(work) = applied
+        .goals
+        .iter()
+        .find(|work| work.goal_id == goal.goal_id)
+    else {
+        return Ok(skipped(REVISION_CONFLICT));
+    };
+    let request_id: String = sqlx::query_scalar(
+        "SELECT request_id FROM supervisor_dispatches
+          WHERE goal_id = ? AND state = 'ready' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&goal.goal_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if let Err(error) = super::lessons::count_turn_injected(&mut tx, &request_id, &injected).await {
+        tracing::warn!(%error, %request_id, "turn lessons were not recorded");
+    }
+    // A later command describes the goal anew.
+    sqlx::query("UPDATE supervisor_goals SET state_detail = ? WHERE goal_id = ?")
+        .bind(format!(
+            "{code}: unproven {unproven}; corrective run {request_id}"
+        ))
+        .bind(&goal.goal_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    super::announce_work(rt, &applied);
+    tracing::info!(goal = %goal.goal_id, code, %unproven, %request_id, "a corrective run is queued");
+    Ok(Verification::Corrective {
+        request_id,
+        unmet,
+        turns_used: work.rework,
+    })
+}
+
+async fn last_settled(pool: &SqlitePool, goal_id: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT request_id FROM supervisor_dispatches
+          WHERE goal_id = ? AND state = 'settled' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(goal_id)
+    .fetch_optional(pool)
+    .await
+    .unwrap_or_else(|error| {
+        tracing::warn!(%error, "the lesson turn reference was not found");
+        None
+    })
+}
+
+/// The grant, the report contract, what was learned and told before, then the finding, and the
+/// lessons that were injected.
+async fn corrective_instruction(
+    pool: &SqlitePool,
+    goal: &SupervisorGoal,
+    asked: &str,
+    grant: &[OperationClass],
+) -> Result<(String, Vec<String>), SupervisorError> {
     let cwd: Option<String> = sqlx::query_scalar("SELECT cwd FROM lanes WHERE key = ?")
         .bind(&goal.lane_key)
         .fetch_optional(pool)
@@ -1000,192 +1224,39 @@ pub(super) async fn correct_goal(
         .await?
         .map(|binding| binding.host_id)
         .unwrap_or_default();
-    let asked = instruction.trim().to_owned();
-    let mut instruction = format!(
-        "{}\n\n{}\n\n{}",
-        instruction.trim(),
-        grant_text(cwd.as_deref().unwrap_or(""), &binding_host, &grant),
-        super::admission::REPORT_CONTRACT
-    );
-    let turn_block = match super::lessons::injection_block_with_ids_for_turn(
+    let mut blocks = vec![
+        grant_text(cwd.as_deref().unwrap_or(""), &binding_host, grant),
+        super::admission::REPORT_CONTRACT.to_owned(),
+    ];
+    let mut injected = Vec::new();
+    match super::lessons::injection_block_with_ids_for_turn(
         pool,
         super::lessons::LessonDomain::Goal,
         &goal.project_id,
-        &[&asked],
+        &[asked],
     )
     .await
     {
-        Ok(block) => block,
-        Err(error) => {
-            tracing::warn!(%error, "turn lessons were not injected");
-            None
+        Ok(Some((block, ids))) => {
+            blocks.push(block);
+            injected = ids;
         }
-    };
-    let mut injected_lessons = Vec::new();
-    if let Some((block, ids)) = turn_block {
-        instruction.push_str("\n\n");
-        instruction.push_str(&block);
-        injected_lessons = ids;
+        Ok(None) => {}
+        Err(error) => tracing::warn!(%error, "turn lessons were not injected"),
     }
     // What the owner told the supervisor before, relevant to this correction (advisory).
     if let Some(block) = super::owner_memory::context_block(
         pool,
-        &[&asked],
+        &[asked],
         Some(goal.project_id.as_str()),
         super::owner_memory::CONTEXT_LINES,
     )
     .await
     {
-        instruction.push_str("\n\n");
-        instruction.push_str(&block);
+        blocks.push(block);
     }
-    let mut tx = pool.begin_write().await?;
-    let now = require_goal(&mut tx, &goal.goal_id).await?;
-    if check_revision(&now, goal.revision).is_err() || now.run_state != RunState::Verifying {
-        return Ok(skipped(REVISION_CONFLICT));
-    }
-    if lane_paused_in(&mut tx, &goal.lane_key).await? {
-        return Ok(skipped(LANE_PAUSED));
-    }
-    let queued: Option<String> = sqlx::query_scalar(
-        "SELECT request_id FROM supervisor_dispatches
-          WHERE goal_id = ? AND state = 'ready' AND goal_revision = ?
-          ORDER BY id LIMIT 1",
-    )
-    .bind(&goal.goal_id)
-    .bind(goal.revision)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if let Some(request_id) = queued {
-        // An instruction is already waiting at this revision (an owner's): it goes out
-        // instead of a second one, and no turn is counted.
-        let detail =
-            format!("{request_id} was already queued; it goes out instead of a correction");
-        transition_goal_in(
-            &mut tx,
-            rt,
-            &goal.goal_id,
-            goal.revision,
-            RunState::Verifying,
-            RunState::Ready,
-            Some(&detail),
-        )
-        .await?;
-        tx.commit().await?;
-        rt.changes().announce(&goal.goal_id);
-        rt.poke_wakes();
-        rt.poke_dispatcher();
-        return Ok(Verification::Resumed { request_id });
-    }
-    let terms: Option<(String, i64, i64)> =
-        sqlx::query_as("SELECT mode, turn_limit, turns_used FROM lane_goal WHERE lane_key = ?")
-            .bind(&goal.lane_key)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let unproven = if unmet.is_empty() {
-        "the goal".to_owned()
-    } else {
-        unmet.join(", ")
-    };
-    let hold = match terms {
-        None => Some(format!(
-            "{OWNER_APPROVAL_REQUIRED}: lane {} has no goal contract",
-            goal.lane_key
-        )),
-        Some((mode, _, _)) if mode != GoalMode::Full.as_str() => Some(format!(
-            "{OWNER_APPROVAL_REQUIRED}: unproven {unproven}; a {mode} goal does not continue without the owner"
-        )),
-        Some((_, limit, used)) if used >= limit => Some(format!(
-            "{TURN_LIMIT}: {used} of {limit} turns are used; unproven {unproven}"
-        )),
-        Some(_) if !withheld.is_empty() => Some(format!(
-            "{GRANT_EXCEEDED}: the corrective instruction for {unproven} needs {}, which the grant withholds; the owner decides",
-            withheld.join(", ")
-        )),
-        Some(_) => None,
-    };
-    if let Some(detail) = hold {
-        transition_goal_in(
-            &mut tx,
-            rt,
-            &goal.goal_id,
-            goal.revision,
-            RunState::Verifying,
-            RunState::AwaitingOwner,
-            Some(&detail),
-        )
-        .await?;
-        tx.commit().await?;
-        super::after_settle(pool, rt, &goal.goal_id, RunState::AwaitingOwner).await;
-        rt.changes().announce(&goal.goal_id);
-        rt.poke_wakes();
-        // The turn budget ran out with requirements unproven: the goal ends unconverged.
-        if detail.starts_with(TURN_LIMIT) {
-            let summary = format!("{asked} (the turn budget ran out with {unproven} unproven)");
-            let turn_ref: Option<String> = sqlx::query_scalar(
-                "SELECT request_id FROM supervisor_dispatches
-                 WHERE goal_id = ? AND state = 'settled' ORDER BY id DESC LIMIT 1",
-            )
-            .bind(&goal.goal_id)
-            .fetch_optional(pool)
-            .await
-            .unwrap_or_else(|error| {
-                tracing::warn!(%error, "the lesson turn reference was not found");
-                None
-            });
-            lessons_hurt(pool, judge, &goal.goal_id, &summary, turn_ref.as_deref()).await;
-        }
-        return Ok(Verification::Held {
-            state: RunState::AwaitingOwner,
-            detail,
-        });
-    }
-    let turns_used: i64 = sqlx::query_scalar(
-        "UPDATE lane_goal SET turns_used = turns_used + 1, updated_at = ?
-          WHERE lane_key = ? RETURNING turns_used",
-    )
-    .bind(now_rfc3339())
-    .bind(&goal.lane_key)
-    .fetch_one(&mut *tx)
-    .await?;
-    let generation = require_binding(&mut tx, &goal.goal_id).await?.generation;
-    let dispatch = insert_dispatch(
-        &mut tx,
-        &goal.goal_id,
-        goal.revision,
-        generation,
-        &wrap_instruction(&instruction),
-        &now_rfc3339(),
-    )
-    .await?;
-    if let Err(error) =
-        super::lessons::count_turn_injected(&mut tx, &dispatch.request_id, &injected_lessons).await
-    {
-        tracing::warn!(%error, request_id = %dispatch.request_id, "turn lessons were not recorded");
-    }
-    let detail = format!(
-        "{code}: unproven {unproven}; corrective run {}",
-        dispatch.request_id
-    );
-    transition_goal_in(
-        &mut tx,
-        rt,
-        &goal.goal_id,
-        goal.revision,
-        RunState::Verifying,
-        RunState::Ready,
-        Some(&detail),
-    )
-    .await?;
-    tx.commit().await?;
-    rt.changes().announce(&goal.goal_id);
-    rt.poke_wakes();
-    rt.poke_dispatcher();
-    Ok(Verification::Corrective {
-        request_id: dispatch.request_id,
-        unmet,
-        turns_used: u32::try_from(turns_used).unwrap_or(u32::MAX),
-    })
+    blocks.push(asked.to_owned());
+    Ok((blocks.join("\n\n"), injected))
 }
 
 /// The pane reads idle with no pending prompt (`session.pending`). An unreadable pane counts as
@@ -1201,30 +1272,6 @@ fn pane_idle(read: Option<&serde_json::Value>) -> bool {
         .pointer("/session/pending")
         .is_some_and(|pending| !pending.is_null() && pending != &serde_json::json!([]));
     matches!(state, Some("idle" | "done")) && !prompt
-}
-
-/// A transition the goal's movement refused is a skip, not an error.
-fn conflict_or(error: SupervisorError) -> Result<Verification, SupervisorError> {
-    match error {
-        SupervisorError::RevisionConflict { .. }
-        | SupervisorError::StateConflict { .. }
-        | SupervisorError::IllegalTransition { .. }
-        | SupervisorError::GoalClosed { .. } => Ok(skipped(REVISION_CONFLICT)),
-        other => Err(other),
-    }
-}
-
-/// The lane has an active pause, read inside the caller's write transaction.
-async fn lane_paused_in(
-    conn: &mut sqlx::SqliteConnection,
-    lane_key: &str,
-) -> Result<bool, SupervisorError> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM lane_pauses WHERE lane_key = ? AND resumed_at IS NULL)",
-    )
-    .bind(lane_key)
-    .fetch_one(&mut *conn)
-    .await?)
 }
 
 /// Requirements whose check Ferryx ran from their own verifier did not pass. Waived
@@ -1308,70 +1355,17 @@ impl CompletionHandler {
             driver,
         }
     }
-
-    /// True when this turn's only work is a claim's objection window closing. The state handler
-    /// already settled that lane; grading its goal again would re-decide a closed settlement.
-    fn settlement_turn(turn: &WakeTurn) -> bool {
-        turn.wakes
-            .iter()
-            .filter(|wake| wake.cause == WakeCause::Deadline)
-            .all(|wake| crate::lanes::settle::settle_wake_lane(&wake.event_id).is_some())
-            && turn
-                .wakes
-                .iter()
-                .any(|wake| crate::lanes::settle::settle_wake_lane(&wake.event_id).is_some())
-    }
 }
 
 #[async_trait]
 impl WakeHandler for CompletionHandler {
     async fn handle(&self, turn: &WakeTurn) -> WakeAck {
-        let ack = self.state.handle(turn).await;
-        if ack != WakeAck::Done {
-            return ack;
-        }
-        if Self::settlement_turn(turn) {
-            // A crash between the completing commit and its report leaves this wake pending;
-            // the report is idempotent, so it is raised again here.
-            match super::goal_of(&self.driver.pool, &turn.goal_id).await {
-                Ok(Some(goal)) => {
-                    super::after_settle(
-                        &self.driver.pool,
-                        &self.driver.runtime,
-                        &goal.goal_id,
-                        goal.run_state,
-                    )
-                    .await;
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::warn!(%error, goal_id = %turn.goal_id, "a settled goal was not read");
-                    return WakeAck::Busy;
-                }
-            }
-            return ack;
-        }
-        match self.driver.verify(&turn.goal_id).await {
-            Ok(Verification::Skipped { code }) if code == REVISION_CONFLICT => WakeAck::Busy,
-            // Kept pending and re-offered: a paused lane until it resumes, a pane not idle
-            // until it is, an asked verdict until it comes (its tool call pokes the wakes).
-            Ok(Verification::Skipped { code })
-                if [
-                    LANE_PAUSED,
-                    PANE_NOT_IDLE,
-                    VERDICT_PENDING,
-                    PARTS_PENDING,
-                    REVIEW_PENDING,
-                ]
-                .contains(&code.as_str()) =>
-            {
-                WakeAck::NotApplicable
-            }
-            Ok(_) => WakeAck::Done,
-            Err(error) => {
-                tracing::warn!(%error, goal_id = %turn.goal_id, "a settled run was not verified; retrying later");
-                WakeAck::Busy
-            }
+        self.state.handle(turn).await
+    }
+
+    async fn check(&self, goal_id: &str) {
+        if let Err(error) = self.driver.verify(goal_id).await {
+            tracing::warn!(%error, goal_id, "a checking goal was not verified; retrying later");
         }
     }
 }

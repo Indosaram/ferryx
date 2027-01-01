@@ -9,7 +9,7 @@ use sqlx::SqlitePool;
 
 use super::types::{EvidenceSource, GoalError};
 use crate::agent_control::{AgentControl, AgentOp};
-use crate::lanes::signals::{check_signals, parse_signals, DoneSignal};
+use crate::lanes::signals::{check_signals, parse_signals, DoneSignal, SignalResult};
 
 /// Longest screen excerpt an evidence item carries, taken from the screen's tail.
 pub const SCREEN_EXCERPT_MAX_CHARS: usize = 4000;
@@ -357,7 +357,10 @@ fn script_index(argv: &[String]) -> Option<usize> {
 /// The source revision the lane's worker started from: the commit its task-owned worktree
 /// was created at, before any worker turn. A delivery repair works in the repaired goal's
 /// worktree and keeps the revision admitted for that one.
-async fn admitted_revision(pool: &SqlitePool, lane_key: &str) -> Result<Option<String>, GoalError> {
+pub(crate) async fn admitted_revision(
+    pool: &SqlitePool,
+    lane_key: &str,
+) -> Result<Option<String>, GoalError> {
     let lane_key = crate::supervisor::lane_origin::tree_lane(pool, lane_key).await?;
     Ok(sqlx::query_scalar(
         "SELECT start_commit FROM lane_owned_worktrees
@@ -484,6 +487,26 @@ async fn pin_signal(
 /// the admitted blob (present at `admitted`, no difference from it in the worktree); otherwise
 /// it is unpinned. Checked immediately before the run, on the host that runs it.
 /// A script whose output was fixed at admission runs as the work left it ([`runs_the_work`]).
+/// Runs `signal` with its verifier as it was at `admitted` ([`pin_signal`]). `Err` is why the
+/// verifier cannot be pinned.
+pub(crate) async fn check_admitted(
+    host: Option<&str>,
+    cwd: &str,
+    admitted: Option<&str>,
+    signal: DoneSignal,
+) -> Result<Option<SignalResult>, String> {
+    let (signal, pinned) = pin_for(host, cwd, admitted, signal).await?;
+    let check = crate::lanes::signals::check_signals_for_host(
+        std::slice::from_ref(&signal),
+        std::path::Path::new(cwd),
+        host,
+    )
+    .await
+    .pop();
+    drop(pinned);
+    Ok(check)
+}
+
 async fn pin_for(
     host: Option<&str>,
     cwd: &str,
@@ -646,31 +669,20 @@ pub async fn collect_for_run<C: AgentControl + ?Sized>(
             let Some(signal) = verifier_signal(&requirement.verifier) else {
                 continue;
             };
-            let (passed, detail) = match pin_for(host_id, &cwd, admitted.as_deref(), signal).await {
-                Err(detail) => (false, detail),
-                Ok((signal, pinned)) => {
-                    let own = if runs_the_work(&signal) {
-                        " (the program as this work left it)"
-                    } else {
-                        ""
-                    };
-                    let check = crate::lanes::signals::check_signals_for_host(
-                        std::slice::from_ref(&signal),
-                        std::path::Path::new(&cwd),
-                        host_id,
-                    )
-                    .await
-                    .pop();
-                    drop(pinned);
-                    match check {
-                        Some(check) => (
-                            check.passed,
-                            format!("{}: {}{own}", check.signal, check.detail),
-                        ),
-                        None => (false, "the check did not run".to_owned()),
-                    }
-                }
+            let own = if runs_the_work(&signal) {
+                " (the program as this work left it)"
+            } else {
+                ""
             };
+            let (passed, detail) =
+                match check_admitted(host_id, &cwd, admitted.as_deref(), signal).await {
+                    Err(detail) => (false, detail),
+                    Ok(Some(check)) => (
+                        check.passed,
+                        format!("{}: {}{own}", check.signal, check.detail),
+                    ),
+                    Ok(None) => (false, "the check did not run".to_owned()),
+                };
             items.push(EvidenceItem {
                 reference: requirement_check_ref(&requirement.id),
                 source: EvidenceSource::FerryxSignal,

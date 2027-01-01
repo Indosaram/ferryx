@@ -5,8 +5,9 @@ use sqlx::SqlitePool;
 
 use super::settle::SettleTarget;
 use super::settle_worktree::{remote_worktree_reasons, within_grant, worktree_reasons};
-use super::signals::{check_signals_for_host, DoneSignal};
-use crate::error::Result;
+use super::signals::{check_signals_for_host, DoneSignal, SignalResult};
+use crate::error::{HubError, Result};
+use crate::goals::evidence::{admitted_revision, check_admitted};
 
 /// The three checks, in order.
 pub async fn live_reasons(
@@ -39,9 +40,7 @@ pub async fn live_reasons(
     // claim; the rerun runs now, not read from the claim.
     let checks = match Box::pin(crate::ports::ports().cron_lane_checks(pool, target.key)).await? {
         Some(checks) => checks,
-        None => {
-            check_signals_for_host(signals, std::path::Path::new(target.cwd), host.as_deref()).await
-        }
+        None => admitted_checks(pool, target, host.as_deref(), signals).await?,
     };
     for check in checks.iter().filter(|check| !check.passed) {
         reasons.push(format!(
@@ -51,6 +50,35 @@ pub async fn live_reasons(
     }
     reasons.extend(undelivered_reasons(pool, target.key).await?);
     Ok(reasons)
+}
+
+/// Every done check run now. Where the lane has an admitted source revision, a verifier script
+/// runs as it was there, as in the evidence that opened the claim.
+async fn admitted_checks(
+    pool: &SqlitePool,
+    target: SettleTarget<'_>,
+    host: Option<&str>,
+    signals: &[DoneSignal],
+) -> Result<Vec<SignalResult>> {
+    let cwd = std::path::Path::new(target.cwd);
+    let admitted = admitted_revision(pool, target.key)
+        .await
+        .map_err(|error| HubError::message(error.to_string()))?;
+    let Some(admitted) = admitted else {
+        return Ok(check_signals_for_host(signals, cwd, host).await);
+    };
+    let mut checks = Vec::with_capacity(signals.len());
+    for signal in signals {
+        match check_admitted(host, target.cwd, Some(&admitted), signal.clone()).await {
+            Ok(check) => checks.extend(check),
+            Err(detail) => checks.push(SignalResult {
+                signal: "verifier".to_owned(),
+                passed: false,
+                detail,
+            }),
+        }
+    }
+    Ok(checks)
 }
 
 /// A lane event the lead never received, and an instruction a worker took but never started.

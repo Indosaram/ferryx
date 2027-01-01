@@ -17,7 +17,6 @@ use ferryx_hub::agent_control::RecordingControl;
 use ferryx_hub::error::Result;
 use ferryx_hub::goals::contract::RequirementSpec;
 use ferryx_hub::goals::types::GoalMode;
-use ferryx_hub::lanes::state::{self as lane, LaneStatus, GOAL_CONVERGED_REASON};
 use ferryx_hub::supervisor::admission::OperationClass;
 use ferryx_hub::supervisor::completion::{
     CompletionDriver, Verification, REVIEW_DEFECTS, REVIEW_PENDING,
@@ -254,18 +253,7 @@ impl Split {
 
     /// Completes a goal as a committed settlement does, without reporting it.
     pub(super) async fn complete(&self, goal_id: &str) {
-        let goal = goal_of(&self.pool, goal_id).await.unwrap().unwrap();
-        lane::transition(
-            &self.pool,
-            &goal.lane_key,
-            LaneStatus::VerifiedDone,
-            Some(GOAL_CONVERGED_REASON),
-        )
-        .await
-        .unwrap();
-        sqlx::query("UPDATE supervisor_goals SET run_state = 'completed' WHERE goal_id = ?")
-            .bind(goal_id)
-            .execute(&self.pool)
+        ferryx_hub_work::testkit::put(&self.pool, goal_id, ferryx_hub_work::Phase::Done, &[])
             .await
             .unwrap();
     }
@@ -277,6 +265,9 @@ impl Split {
 
     /// The goal's queued run settled and is about to be graded.
     pub(super) async fn settle(&self, goal_id: &str, run_id: &str) {
+        ferryx_hub_work::testkit::put(&self.pool, goal_id, ferryx_hub_work::Phase::Checking, &[])
+            .await
+            .unwrap();
         sqlx::query(
             "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, fap_thread,
                     state, created_at, ended_at)
@@ -299,18 +290,13 @@ impl Split {
         sqlx::query(
             "UPDATE supervisor_dispatches SET state = 'settled', run_id = ?,
                     provider_session_id = 'thread', claimed_at = updated_at
-              WHERE goal_id = ? AND state = 'ready'",
+              WHERE id = (SELECT MAX(id) FROM supervisor_dispatches WHERE goal_id = ?)",
         )
         .bind(run_id)
         .bind(goal_id)
         .execute(&self.pool)
         .await
         .unwrap();
-        sqlx::query("UPDATE supervisor_goals SET run_state = 'verifying' WHERE goal_id = ?")
-            .bind(goal_id)
-            .execute(&self.pool)
-            .await
-            .unwrap();
     }
 
     pub(super) fn driver(&self, turns: &[Turn], host: Arc<dyn AgentHost>) -> CompletionDriver {
@@ -412,6 +398,16 @@ pub(super) async fn verify_after_review(split: &Split, driver: &CompletionDriver
             code: REVIEW_PENDING.into()
         }
     );
+    let limited: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM work_blocks
+          WHERE goal_id = ? AND kind = 'checker_unavailable' AND closed_at_ms IS NULL
+            AND escalate_at_ms IS NOT NULL",
+    )
+    .bind(&split.parent)
+    .fetch_one(&split.pool)
+    .await
+    .unwrap();
+    assert_eq!(limited, 1, "a running review leaves a block with a limit");
     timeout(DEADLINE, async {
         loop {
             changes.recv().await.unwrap();

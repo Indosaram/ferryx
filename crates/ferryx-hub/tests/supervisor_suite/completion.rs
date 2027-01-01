@@ -36,8 +36,8 @@ use ferryx_hub::supervisor::answers::{
 use ferryx_hub::supervisor::completion::{
     CompletionDriver, CompletionHandler, RunEvidence, Verification, GRANT_EXCEEDED, OWNER_CONFIRMS,
     PANE_NOT_IDLE, REMOTE_CHECK_UNAVAILABLE, REPORT_INCOMPLETE, REVISION_CONFLICT, SETTLE_PENDING,
-    SETTLE_REFUSED, VERDICT_MISSING, VERDICT_PENDING, VERIFIED, VERIFIER_FAILED,
-    VERIFIER_NOT_RUNNABLE, WORKER_BLOCKED,
+    SETTLE_REFUSED, VERDICT_MISSING, VERDICT_PENDING, VERIFIER_FAILED, VERIFIER_NOT_RUNNABLE,
+    WORKER_BLOCKED,
 };
 use ferryx_hub::supervisor::dispatcher::{DispatchResult, LANE_PAUSED, TURN_LIMIT};
 use ferryx_hub::supervisor::goal_verdict::{self, AskState, Asker, Verdict};
@@ -1354,17 +1354,10 @@ async fn an_approved_verify_time_hold_grades_the_settled_run() {
         held.revision > verifying.revision,
         "the hold bumped the revision"
     );
-    // The approval: awaiting_owner -> verifying at the hold's revision, nothing queued.
-    let approved = sqlx::query(
-        "UPDATE supervisor_goals SET run_state = 'verifying', state_detail = 'OWNER_APPROVED: by owner'
-          WHERE goal_id = ? AND revision = ? AND run_state = 'awaiting_owner'",
-    )
-    .bind(&goal)
-    .bind(held.revision)
-    .execute(&pool)
-    .await
-    .unwrap();
-    assert_eq!(approved.rows_affected(), 1);
+    // The approval: the goal goes back to its check with nothing queued.
+    ferryx_hub_work::testkit::put(&pool, &goal, ferryx_hub_work::Phase::Checking, &[])
+        .await
+        .unwrap();
 
     let model = ScriptedSupervisor::new(&[COMPLETE]);
     let driver = completion_driver(&pool, &model, control.clone());
@@ -1376,13 +1369,8 @@ async fn an_approved_verify_time_hold_grades_the_settled_run() {
     close_claims(&pool).await;
     let (state, detail) = goal_state(&pool, &goal).await;
     assert_eq!(state, RunState::Completed, "{detail}");
-    let record: RunEvidence = serde_json::from_str(
-        detail
-            .strip_prefix(VERIFIED)
-            .unwrap()
-            .trim_start_matches(": "),
-    )
-    .unwrap();
+    let record: RunEvidence =
+        serde_json::from_value(claim_record(&pool, &goal).await["run"].clone()).unwrap();
     assert_eq!(record.goal_revision, held.revision);
     assert_eq!(record.request_id, sends(&control)[0]);
     assert_eq!(model.asks().len(), 1, "graded, not redone");
@@ -2142,7 +2130,6 @@ async fn a_mention_or_the_echoed_contract_on_agent_chrome_is_graded_normally() {
     for (name, screen) in screens {
         let (_, _, state, detail, prompts) = settle_with_screen(&screen).await;
         assert_eq!(state, RunState::Completed, "{name}: {detail}");
-        assert!(detail.starts_with(VERIFIED), "{name}: {detail}");
         assert_eq!(prompts, 1, "{name}: graded");
     }
 }
@@ -2519,8 +2506,8 @@ async fn a_stale_decision_cannot_overwrite_an_owner_correction() {
     let next = driver.verify(&goal).await.unwrap();
     assert_eq!(
         next,
-        Verification::Resumed {
-            request_id: instruction.request_id.clone()
+        Verification::Skipped {
+            code: RunState::Ready.as_str().to_owned()
         }
     );
     let ready = ready_dispatches(&pool, 10).await.unwrap();
@@ -2550,13 +2537,7 @@ async fn independent_goals_complete_independently_with_attached_evidence() {
 
     let (state, detail) = goal_state(&pool, &first).await;
     assert_eq!(state, RunState::Completed, "{detail}");
-    let record: Value = serde_json::from_str(
-        detail
-            .strip_prefix(VERIFIED)
-            .and_then(|rest| rest.strip_prefix(": "))
-            .unwrap(),
-    )
-    .unwrap();
+    let record = claim_record(&pool, &first).await["run"].clone();
     let goal = goal_of(&pool, &first).await.unwrap().unwrap();
     assert_eq!(record["projectId"], json!(goal.project_id));
     assert_eq!(record["hostId"], json!(HOST));
@@ -3375,4 +3356,17 @@ async fn an_owner_confirms_requirement_waits_for_the_owner() {
         claimed, None,
         "nothing is claimed for the owner's own check"
     );
+}
+
+/// The record of the done claim a goal was completed from.
+async fn claim_record(pool: &SqlitePool, goal: &str) -> Value {
+    let record: String = sqlx::query_scalar(
+        "SELECT l.goal_claim_json FROM lanes l
+           JOIN supervisor_goals g ON g.lane_key = l.key WHERE g.goal_id = ?",
+    )
+    .bind(goal)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    serde_json::from_str(&record).unwrap()
 }

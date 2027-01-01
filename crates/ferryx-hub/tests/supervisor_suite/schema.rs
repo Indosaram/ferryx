@@ -1084,7 +1084,6 @@ async fn waits_refuse_self_cycles_and_cross_owner_links_and_wake_once() {
     .unwrap();
     assert!(satisfied.inserted);
     assert_eq!(satisfied.wait.state, WaitState::Satisfied);
-    assert!(satisfied.wake.is_none(), "a's other wait is still pending");
     let replay = record_wait_event(
         pool,
         &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
@@ -1096,7 +1095,6 @@ async fn waits_refuse_self_cycles_and_cross_owner_links_and_wake_once() {
     .await
     .unwrap();
     assert!(!replay.inserted);
-    assert!(replay.wake.is_none());
     let progress = record_wait_event(
         pool,
         &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
@@ -1109,7 +1107,6 @@ async fn waits_refuse_self_cycles_and_cross_owner_links_and_wake_once() {
     .unwrap();
     assert!(progress.inserted);
     assert_eq!(progress.wait.state, WaitState::Pending);
-    assert!(progress.wake.is_none());
     let failed = record_wait_event(
         pool,
         &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
@@ -1121,12 +1118,13 @@ async fn waits_refuse_self_cycles_and_cross_owner_links_and_wake_once() {
     .await
     .unwrap();
     assert_eq!(failed.wait.state, WaitState::Failed);
-    let wake = failed.wake.expect("a failed dependency wakes its parent");
-    assert_eq!(wake.cause, WakeCause::DependencyFailed);
-    assert_eq!(
-        (wake.goal_id.as_str(), wake.goal_revision, wake.generation),
-        (a.as_str(), 1, 1)
-    );
+    let held: String =
+        sqlx::query_scalar("SELECT run_state FROM supervisor_goals WHERE goal_id = ?")
+            .bind(&a)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(held, "awaiting_owner", "a failed dependency asks the owner");
     assert_eq!(
         count(pool, "SELECT COUNT(*) FROM supervisor_wait_events").await,
         3
@@ -1134,13 +1132,7 @@ async fn waits_refuse_self_cycles_and_cross_owner_links_and_wake_once() {
 
     let due = Utc::now() + chrono::Duration::seconds(1);
     let pending = pending_wakes(pool, due, 10).await.unwrap();
-    assert_eq!(pending, std::slice::from_ref(&wake));
-    assert!(consume_wake(pool, wake.id).await.unwrap());
-    assert!(
-        !consume_wake(pool, wake.id).await.unwrap(),
-        "a wake is consumed once"
-    );
-    assert!(pending_wakes(pool, due, 10).await.unwrap().is_empty());
+    assert!(pending.is_empty(), "a dependency is a block, not a wake");
 
     let report = enqueue_wake(
         pool,
@@ -1163,6 +1155,11 @@ async fn waits_refuse_self_cycles_and_cross_owner_links_and_wake_once() {
     .await
     .unwrap();
     assert_eq!(report, again, "a replayed wake collapses onto its row");
+    assert!(consume_wake(pool, report.id).await.unwrap());
+    assert!(
+        !consume_wake(pool, report.id).await.unwrap(),
+        "a wake is consumed once"
+    );
 }
 
 #[tokio::test]

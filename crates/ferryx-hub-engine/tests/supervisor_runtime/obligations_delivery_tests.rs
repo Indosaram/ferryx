@@ -415,7 +415,7 @@ async fn a_failed_request_names_the_work_it_registered() {
     use ferryx_hub_engine::chat::slack_web::mock::serve_scripted;
 
     let pool = memory_pool_long_timeout().await;
-    let goal_id = admit_goal(&pool, "app:registered", "running").await;
+    let goal_id = admit_goal(&pool, "app:registered").await;
     sqlx::query(
         "UPDATE supervisor_requests SET source_adapter = 'slack', source_message_id = 'registered'",
     )
@@ -450,7 +450,7 @@ async fn an_answer_left_without_work_is_open_again_when_its_message_ends() {
     use ferryx_hub_engine::supervisor::{admission, app_work, questions, ChannelProvider};
 
     let pool = memory_pool_long_timeout().await;
-    admit_goal(&pool, "app:worked", "running").await;
+    admit_goal(&pool, "app:worked").await;
     let owner = admission::installation_owner(&pool).await.unwrap();
     let identity = ferryx_hub_engine::supervisor::identity_of(&pool, &owner)
         .await
@@ -554,7 +554,7 @@ async fn a_dead_hubs_question_goes_unless_the_transcript_shows_it() {
     };
 
     let pool = memory_pool_long_timeout().await;
-    admit_goal(&pool, "app:earlier", "running").await;
+    admit_goal(&pool, "app:earlier").await;
     let owner = admission::installation_owner(&pool).await.unwrap();
     let identity = ferryx_hub_engine::supervisor::identity_of(&pool, &owner)
         .await
@@ -664,7 +664,7 @@ async fn a_dead_hubs_question_goes_unless_the_transcript_shows_it() {
 }
 
 /// A goal the request admitted, with its lane title, in `run_state`.
-async fn admit_goal(pool: &SqlitePool, source_message_id: &str, run_state: &str) -> String {
+async fn admit_goal(pool: &SqlitePool, source_message_id: &str) -> String {
     use ferryx_hub_engine::supervisor::{bind_project_host, create_project, ensure_identity};
     let identity = ensure_identity(pool, "desktop:owner").await.unwrap();
     let project = match create_project(
@@ -727,10 +727,7 @@ async fn admit_goal(pool: &SqlitePool, source_message_id: &str, run_state: &str)
         }
         other => panic!("not admitted: {other:?}"),
     };
-    sqlx::query("UPDATE supervisor_goals SET run_state = ? WHERE goal_id = ?")
-        .bind(run_state)
-        .bind(&goal_id)
-        .execute(pool)
+    ferryx_hub_work::testkit::put(pool, &goal_id, ferryx_hub_work::Phase::Running, &[])
         .await
         .unwrap();
     goal_id

@@ -1,3 +1,5 @@
+use ferryx_hub_work::{BlockRef, Command, Dependency};
+
 use super::*;
 
 pub type WaitRow = (
@@ -40,16 +42,6 @@ pub fn wait_from_row(row: WaitRow) -> Result<Wait, SupervisorError> {
     })
 }
 
-/// True when `child_id` already reaches `goal_id` through pending child waits.
-pub const WAIT_CYCLE_SQL: &str = "WITH RECURSIVE reach(goal_id) AS (
-        SELECT child_goal_id FROM supervisor_waits
-         WHERE goal_id = ? AND state = 'pending' AND child_goal_id IS NOT NULL
-        UNION
-        SELECT w.child_goal_id FROM supervisor_waits w JOIN reach r ON w.goal_id = r.goal_id
-         WHERE w.state = 'pending' AND w.child_goal_id IS NOT NULL
-    )
-    SELECT EXISTS(SELECT 1 FROM reach WHERE goal_id = ?)";
-
 /// Makes `goal_id` wait on a child goal or a named external event. Self-waits, links to
 /// another owner's goal and dependency cycles are refused before commit.
 pub async fn add_wait(
@@ -62,9 +54,8 @@ pub async fn add_wait(
 }
 
 /// [`add_wait`] with an optional compare-and-set on the goal revision inside the same write
-/// transaction (`REVISION_CONFLICT` writes nothing). The revision is not bumped: a new wait
-/// does not invalidate the goal's instruction, and a bump would strand its unsent intent
-/// (claims only match the intent's own revision).
+/// transaction (`REVISION_CONFLICT` writes nothing). The wait is a `child_goal` or
+/// `external_event` block of the goal; a child that already ended settles it in the same commit.
 pub async fn add_wait_at(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
@@ -72,53 +63,42 @@ pub async fn add_wait_at(
     target: &WaitTarget,
     expected_revision: Option<i64>,
 ) -> Result<Wait, SupervisorError> {
-    if let WaitTarget::ExternalEvent(key) = target {
-        require_id("event key", key, MAX_ID_CHARS)?;
-    }
-    if matches!(target, WaitTarget::ChildGoal(child_id) if child_id == goal_id) {
-        return Err(SupervisorError::SelfWait(goal_id.to_owned()));
-    }
+    let dependency = match target {
+        WaitTarget::ChildGoal(child_id) => Dependency::Child(child_id.clone()),
+        WaitTarget::ExternalEvent(key) => {
+            require_id("event key", key, MAX_ID_CHARS)?;
+            Dependency::Event(key.clone())
+        }
+    };
     let mut tx = pool.begin_write().await?;
     let goal = require_goal(&mut tx, goal_id).await?;
     if let Some(expected) = expected_revision {
         check_revision(&goal, expected)?;
     }
     check_open(&goal)?;
-    let (kind, child_goal_id, event_key) = match target {
-        WaitTarget::ChildGoal(child_id) => {
-            let child = require_goal(&mut tx, child_id).await?;
-            if child.supervisor_id != goal.supervisor_id
-                || child.owner_principal != goal.owner_principal
-            {
-                return Err(SupervisorError::CrossOwner(format!("goal {child_id}")));
-            }
-            let cycle: bool = sqlx::query_scalar(WAIT_CYCLE_SQL)
-                .bind(child_id)
-                .bind(goal_id)
-                .fetch_one(&mut *tx)
-                .await?;
-            if cycle {
-                return Err(SupervisorError::WaitCycle {
-                    goal: goal_id.to_owned(),
-                    child: child_id.clone(),
-                });
-            }
-            (WaitKind::ChildGoal, Some(child_id.clone()), None)
-        }
-        WaitTarget::ExternalEvent(key) => (WaitKind::ExternalEvent, None, Some(key.clone())),
+    let (child, event) = match &dependency {
+        Dependency::Child(child) => (Some(child.clone()), None),
+        Dependency::Event(key) => (None, Some(key.clone())),
     };
-    let wait = insert_wait(
-        &mut tx,
-        &goal.supervisor_id,
-        goal_id,
-        kind,
-        child_goal_id,
-        event_key,
-    )
-    .await?;
+    let command = Command::OpenBlock {
+        kind: dependency.block_kind(),
+        reference: Some(BlockRef::Dependency(dependency)),
+    };
+    let applied = apply_work_in(&mut tx, rt, goal_id, command, None).await?;
+    let sql = format!(
+        "SELECT {WAIT_COLUMNS} FROM supervisor_waits
+          WHERE goal_id = ? AND child_goal_id IS ? AND event_key IS ?
+          ORDER BY rowid DESC LIMIT 1"
+    );
+    let row: WaitRow = sqlx::query_as(&sql)
+        .bind(goal_id)
+        .bind(child)
+        .bind(event)
+        .fetch_one(&mut *tx)
+        .await?;
     tx.commit().await?;
-    rt.changes().announce(goal_id);
-    Ok(wait)
+    announce_work(rt, &applied);
+    wait_from_row(row)
 }
 
 /// Writes one pending wait inside the caller's transaction. The caller has checked ownership
@@ -168,9 +148,9 @@ pub async fn waits_of(pool: &SqlitePool, goal_id: &str) -> Result<Vec<Wait>, Sup
     rows.into_iter().map(wait_from_row).collect()
 }
 
-/// Records one event for a wait, once per (wait, event). A satisfying or failing event
-/// resolves a pending wait and, in the same transaction, persists the wake: a failure always
-/// wakes the goal (it is not success), a satisfaction only once no other wait is pending.
+/// Records one event for a wait, once per (wait, event). A satisfying or failing event ends the
+/// dependency of its goal in the same transaction: the block closes and, on a failure, the goal
+/// waits for the owner.
 pub async fn record_wait_event(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
@@ -188,14 +168,13 @@ pub async fn record_wait_event(
         .bind(wait_id)
         .fetch_optional(&mut *tx)
         .await?;
-    let mut wait =
-        row.map(wait_from_row)
-            .transpose()?
-            .ok_or_else(|| SupervisorError::NotFound {
-                kind: "wait",
-                id: wait_id.to_owned(),
-            })?;
-    let now = now_rfc3339();
+    let wait = row
+        .map(wait_from_row)
+        .transpose()?
+        .ok_or_else(|| SupervisorError::NotFound {
+            kind: "wait",
+            id: wait_id.to_owned(),
+        })?;
     let inserted = sqlx::query(
         "INSERT INTO supervisor_wait_events(wait_id, event_id, outcome, evidence_json, received_at)
          VALUES(?,?,?,?,?) ON CONFLICT(wait_id, event_id) DO NOTHING",
@@ -204,55 +183,38 @@ pub async fn record_wait_event(
     .bind(event_id)
     .bind(outcome.as_str())
     .bind(&evidence_json)
-    .bind(&now)
+    .bind(now_rfc3339())
     .execute(&mut *tx)
     .await?
     .rows_affected()
         == 1;
-    let resolution = match outcome {
+    let failed = match outcome {
         WaitOutcome::Progress => None,
-        WaitOutcome::Satisfied => Some((WaitState::Satisfied, WakeCause::DependencyReady)),
-        WaitOutcome::Failed => Some((WaitState::Failed, WakeCause::DependencyFailed)),
+        WaitOutcome::Satisfied => Some(false),
+        WaitOutcome::Failed => Some(true),
     };
-    let Some((state, cause)) = resolution.filter(|_| inserted && wait.state == WaitState::Pending)
-    else {
+    let dependency = wait
+        .child_goal_id
+        .clone()
+        .map(Dependency::Child)
+        .or_else(|| wait.event_key.clone().map(Dependency::Event));
+    let ends = failed
+        .filter(|_| inserted && wait.state == WaitState::Pending)
+        .zip(dependency);
+    let Some((failed, dependency)) = ends else {
         tx.commit().await?;
-        return Ok(WaitEventReceipt {
-            inserted,
-            wait,
-            wake: None,
-        });
+        return Ok(WaitEventReceipt { inserted, wait });
     };
-    sqlx::query("UPDATE supervisor_waits SET state = ?, resolved_at = ? WHERE wait_id = ?")
-        .bind(state.as_str())
-        .bind(&now)
+    let command = Command::DependencyEnded { dependency, failed };
+    let applied = apply_work_in(&mut tx, rt, &wait.goal_id, command, None).await?;
+    let row: WaitRow = sqlx::query_as(&sql)
         .bind(wait_id)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
-    wait.state = state;
-    wait.resolved_at = Some(now.clone());
-    let others_pending: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM supervisor_waits WHERE goal_id = ? AND state = 'pending')",
-    )
-    .bind(&wait.goal_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let wake = if cause == WakeCause::DependencyFailed || !others_pending {
-        let goal = require_goal(&mut tx, &wait.goal_id).await?;
-        let generation = require_binding(&mut tx, &wait.goal_id).await?.generation;
-        let wake_event = format!("{wait_id}/{event_id}");
-        Some(insert_wake(&mut tx, &goal, generation, cause, &wake_event, &now).await?)
-    } else {
-        None
-    };
     tx.commit().await?;
-    rt.changes().announce(&wait.goal_id);
-    if wake.is_some() {
-        rt.poke_wakes();
-    }
+    announce_work(rt, &applied);
     Ok(WaitEventReceipt {
         inserted,
-        wait,
-        wake,
+        wait: wait_from_row(row)?,
     })
 }

@@ -3,35 +3,22 @@
 //! most one handler turn per goal and event set.
 //!
 //! Every tick ([`WakeScheduler::tick`]) runs in this order, all of it database work:
-//! 1. Apply the durable state-event log (migration 0021: triggers on `supervisor_goals` and
-//!    `supervisor_dispatches` write it in the transaction that made the change) from the
-//!    persisted cursor. A child goal that completed satisfies, and one that was cancelled
-//!    fails, every pending wait on it; a child hold is recorded on those waits as progress.
-//!    A run that settled on the current generation persists a `turn_settled` wake, and a
-//!    goal still running with pending waits moves to `waiting_children`/`waiting_event`. An
-//!    owner correction (revision bump in place), pause, cancel or resume persists an owner
-//!    wake. Every effect is keyed (wait + event id, goal + cause + event id), so replaying the
-//!    log after a crash before the cursor moved changes nothing.
-//! 2. Sweep pending child waits whose child already ended: events that arrived before the
-//!    wait existed are reconciled, with the same event ids as step 1.
-//! 3. Owner wakes of every goal go first, before any other wake of any goal: alone, at once,
-//!    with no batch and no judgment, whatever the goal does. A goal whose owner turn the
-//!    handler did not take keeps its other wakes pending behind it.
-//! 4. Then, per goal, deterministic state checks decide the other wakes, with no model call.
-//!    Every decisive wake of the goal is read, and its ordinary reports oldest first, at most
-//!    `WAKE_LIMIT` per goal and tick, so one goal's backlog never hides another goal:
+//! 1. Apply the durable state-event log from the persisted cursor: a child hold is recorded on
+//!    the waits of its parents as progress.
+//! 2. Per goal, deterministic state checks decide the stored wakes (reports and explicit
+//!    deadlines), with no model call. Every decisive wake of the goal is read, and its ordinary
+//!    reports oldest first, at most `WAKE_LIMIT` per goal and tick, so one goal's backlog never
+//!    hides another goal:
 //!    - wakes of an ended goal are closed;
 //!    - a held, degraded or uncertain goal, or a busy one (dispatch in flight, dispatching, or
 //!      `ready` with an unsent intent the dispatcher will claim), keeps its wakes pending and
 //!      only its status changes;
-//!    - with dependencies pending, only a dependency failure or a due deadline releases the
-//!      goal; dependency-ready and reports wait;
-//!    - a dependency, settle or due-deadline wake releases an idle goal at once, together with
-//!      every report queued for it, so the result needed for progress is never held back by
-//!      batching or the judge;
+//!    - with dependencies pending, only a due deadline releases the goal;
 //!    - ordinary reports alone follow the lane dispatcher's policy
 //!      ([`crate::lanes::dispatch::batch_window_elapsed`]): admitted once the oldest is 30s
 //!      old and the goal had no delivery in the last 30s, never extended by newer reports.
+//! 3. Every goal in checking that only the checker's own block holds is taken up
+//!    ([`WakeHandler::check`]): phase and blocks say what is due, not a stored wake.
 //! 5. Only then, and only for a report-only batch, the wake judge; its score is cached on the
 //!    turn row keyed by event set + goal revision + execution generation, and a failing judge
 //!    is asked again for that goal only after a doubling backoff. Then the handler.
@@ -48,18 +35,18 @@
 //! transition and owner correction), or the
 //! bounded [`WAKE_RESCAN`] (a database read): nothing calls a model while a goal waits.
 pub use super::{batch_window, report, schedule_deadline};
-use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use ferryx_hub_work::{BlockKind, BlockRef, Command};
 use sqlx::SqlitePool;
 use tokio::sync::{mpsc, Notify};
 
 use super::{
-    add_wait_at, enqueue_wake, execution_binding_of, goal_of, in_flight_dispatch,
-    record_wait_event, sha256_hex, transition_goal, wake_from_row, PendingWake, RunState,
+    add_wait_at, announce_work, apply_work_in, execution_binding_of, goal_of, in_flight_dispatch,
+    record_wait_event, sha256_hex, wake_from_row, work_error, PendingWake, RunState,
     SupervisorError, SupervisorGoal, SupervisorRuntime, Wait, WaitEventReceipt, WaitKind,
     WaitOutcome, WaitTarget, WakeCause, WakeRow, WAKE_COLUMNS,
 };
@@ -76,9 +63,6 @@ const EVENT_BATCH: i64 = 256;
 /// Ordinary reports read per goal and tick, oldest first. Decisive wakes (owner, dependency,
 /// settle, deadline) are never capped: each one can be the result the goal needs.
 pub const WAKE_LIMIT: i64 = 4096;
-
-/// Owner wake causes, as stored.
-const OWNER_CAUSES: &str = "'owner_control','owner_correction'";
 
 /// After the judge fails for a goal it is asked again only after this long, doubling per
 /// consecutive failure up to `JUDGE_RETRY_MAX_SECS`.
@@ -97,16 +81,12 @@ const EVENT_RETENTION: &str = "-7 days";
 
 const MAX_DETAIL_CHARS: usize = 2_000;
 
-/// `state_detail` prefixes the scheduler and [`StateHandler`] write.
+/// `state_detail` prefix of a goal parked on its open dependencies.
 pub const WAITING_ON: &str = "WAITING_ON";
-pub const DEPENDENCY_FAILED: &str = "DEPENDENCY_FAILED";
-pub const DEPENDENCIES_MET: &str = "DEPENDENCIES_MET";
+
+/// `state_detail` prefixes: a run that settled, and a passed deadline held for the owner.
 pub const TURN_SETTLED: &str = "TURN_SETTLED";
 pub const DEADLINE_PASSED: &str = "DEADLINE_PASSED";
-/// A settled run dispatched at an older goal revision than the goal has now (an owner
-/// correction or hold came after it): the worker is idle, but the run is not evidence for the
-/// current contract.
-pub const STALE_SETTLE: &str = "STALE_SETTLE";
 
 /// One handler turn: the wakes it consumes and the goal as the scheduler checked it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +125,9 @@ pub enum WakeAck {
 #[async_trait]
 pub trait WakeHandler: Send + Sync {
     async fn handle(&self, turn: &WakeTurn) -> WakeAck;
+
+    /// Takes up a goal in checking that no block but the checker's own holds.
+    async fn check(&self, _goal_id: &str) {}
 }
 
 /// Scores a report-only batch in `0.0..=1.0`; below 0.5 it is skipped.
@@ -202,10 +185,6 @@ pub enum Deferral {
 pub struct TickReport {
     /// State events applied from the log.
     pub events: usize,
-    /// Waits newly satisfied or failed.
-    pub resolved_waits: usize,
-    /// Goals moved into `waiting_children`/`waiting_event`.
-    pub waiting: Vec<String>,
     /// Turns the handler acknowledged.
     pub delivered: Vec<i64>,
     /// Report-only turns the judge skipped.
@@ -274,7 +253,7 @@ impl From<SupervisorError> for DependencyError {
 
 /// Makes `goal_id` wait on a child goal or an external event. Self-dependencies, cycles and
 /// links to another owner's goal are refused before commit. A child that already ended
-/// resolves the new wait at once (an event that arrived before the wait is never lost).
+/// settles the new wait in the same commit (an end that arrived before the wait is never lost).
 /// Returns the wait as created.
 pub async fn add_dependency(
     pool: &SqlitePool,
@@ -294,48 +273,7 @@ pub async fn add_dependency_at(
     target: &WaitTarget,
     expected_revision: Option<i64>,
 ) -> Result<Wait, DependencyError> {
-    let wait = add_wait_at(pool, rt, goal_id, target, expected_revision).await?;
-    if let WaitTarget::ChildGoal(child_id) = target {
-        if let Some(child) = goal_of(pool, child_id).await? {
-            if child.run_state.is_terminal() {
-                resolve_child_waits(pool, rt, child_id, child.run_state).await?;
-            }
-        }
-    }
-    rt.poke_wakes();
-    Ok(wait)
-}
-
-/// Moves a goal with pending waits into `waiting_children` (any child wait) or
-/// `waiting_event` (external waits only). Compare-and-set on revision and state.
-pub async fn enter_waiting(
-    pool: &SqlitePool,
-    rt: &SupervisorRuntime,
-    goal_id: &str,
-    expected_revision: i64,
-    expected_state: RunState,
-) -> Result<SupervisorGoal, SupervisorError> {
-    let pending = pending_wait_kinds(pool, goal_id).await?;
-    let to = if pending.contains(&WaitKind::ChildGoal) {
-        RunState::WaitingChildren
-    } else if pending.is_empty() {
-        return Err(SupervisorError::Invalid(format!(
-            "goal {goal_id} has no pending wait"
-        )));
-    } else {
-        RunState::WaitingEvent
-    };
-    let detail = format!("{WAITING_ON}: {} pending dependencies", pending.len());
-    transition_goal(
-        pool,
-        rt,
-        goal_id,
-        expected_revision,
-        expected_state,
-        to,
-        Some(&detail),
-    )
-    .await
+    Ok(add_wait_at(pool, rt, goal_id, target, expected_revision).await?)
 }
 
 /// Delivers one external event to every pending wait of `supervisor_id` on `event_key`.
@@ -373,12 +311,7 @@ struct StateEvent {
     seq: i64,
     goal_id: String,
     source: String,
-    request_id: Option<String>,
-    from_state: Option<String>,
     to_state: String,
-    from_revision: Option<i64>,
-    to_revision: Option<i64>,
-    generation: Option<i64>,
 }
 
 /// The turn `WakeScheduler::deliver` opened: its id, a cached judge score for the same wake
@@ -395,21 +328,6 @@ struct Batch {
     urgent: bool,
     /// Report-only: the judge decides before the handler.
     judged: bool,
-}
-
-fn is_owner(cause: WakeCause) -> bool {
-    matches!(cause, WakeCause::OwnerControl | WakeCause::OwnerCorrection)
-}
-
-/// Wakes whose loss would lose a run result, a dependency outcome or a deadline.
-fn is_decisive(cause: WakeCause) -> bool {
-    matches!(
-        cause,
-        WakeCause::TurnSettled
-            | WakeCause::DependencyReady
-            | WakeCause::DependencyFailed
-            | WakeCause::Deadline
-    )
 }
 
 /// A storage error that may pass on retry (busy database, pool, I/O). One that fails the same
@@ -432,30 +350,6 @@ fn transient(error: &SupervisorError) -> bool {
         _ => false,
     };
     !deterministic
-}
-
-/// The owner wake a goal state event carries: a revision bump in place is a correction;
-/// entering pause or cancel, or leaving an owner hold, is a control. A hold the system
-/// entered (`awaiting_owner`) wakes nothing: the goal now waits on the owner.
-fn owner_cause(
-    from: Option<RunState>,
-    to: RunState,
-    from_revision: Option<i64>,
-    to_revision: Option<i64>,
-) -> Option<WakeCause> {
-    let bumped = matches!((from_revision, to_revision), (Some(old), Some(new)) if new > old);
-    if bumped && from == Some(to) {
-        return Some(WakeCause::OwnerCorrection);
-    }
-    if matches!(to, RunState::Paused | RunState::Cancelled) {
-        return Some(WakeCause::OwnerControl);
-    }
-    if from.is_some_and(|from| matches!(from, RunState::Paused | RunState::AwaitingOwner))
-        && !to.is_owner_hold()
-    {
-        return Some(WakeCause::OwnerControl);
-    }
-    None
 }
 
 fn parse_time(text: &str, fallback: DateTime<Utc>) -> DateTime<Utc> {
@@ -532,36 +426,6 @@ async fn child_evidence(
     Ok(evidence)
 }
 
-/// Resolves every pending wait on a child that ended: completed satisfies, cancelled fails.
-/// The event id names the child and its final state, so every path that sees the same end
-/// (the log, the sweep, a new wait) records it once. Returns the waits it resolved.
-async fn resolve_child_waits(
-    pool: &SqlitePool,
-    rt: &SupervisorRuntime,
-    child_id: &str,
-    state: RunState,
-) -> Result<usize, SupervisorError> {
-    let outcome = match state {
-        RunState::Completed => WaitOutcome::Satisfied,
-        RunState::Cancelled => WaitOutcome::Failed,
-        _ => return Ok(0),
-    };
-    let waits = pending_child_waits(pool, child_id).await?;
-    if waits.is_empty() {
-        return Ok(0);
-    }
-    let evidence = child_evidence(pool, child_id, state).await?;
-    let event_id = format!("goal:{child_id}:{state}");
-    let mut resolved = 0;
-    for wait_id in waits {
-        let receipt = record_wait_event(pool, rt, &wait_id, &event_id, outcome, &evidence).await?;
-        if receipt.inserted && receipt.wait.resolved_at.is_some() {
-            resolved += 1;
-        }
-    }
-    Ok(resolved)
-}
-
 /// Records a child's hold on the waits of its parents as progress: status only, no wake.
 async fn note_child_progress(
     pool: &SqlitePool,
@@ -590,42 +454,30 @@ async fn note_child_progress(
     Ok(())
 }
 
-/// Every failed dependency of the goal, as hold detail.
-async fn failure_detail(pool: &SqlitePool, goal_id: &str) -> Result<String, SupervisorError> {
-    let rows: Vec<(String, String)> = sqlx::query_as(
-        "SELECT e.event_id, e.evidence_json FROM supervisor_wait_events e
-         JOIN supervisor_waits w ON w.wait_id = e.wait_id
-         WHERE w.goal_id = ? AND e.outcome = 'failed'
-         ORDER BY e.received_at, e.event_id",
+/// Every goal in checking with no block but the checker's own.
+async fn checking_goals(pool: &SqlitePool) -> Result<Vec<String>, SupervisorError> {
+    Ok(sqlx::query_scalar(
+        "SELECT goal_id FROM supervisor_goals g
+          WHERE phase = 'checking'
+            AND NOT EXISTS (SELECT 1 FROM work_blocks b
+                             WHERE b.goal_id = g.goal_id AND b.kind <> 'checker_unavailable')
+          ORDER BY goal_id",
     )
-    .bind(goal_id)
     .fetch_all(pool)
-    .await?;
-    let failures: Vec<String> = rows
-        .into_iter()
-        .map(|(event_id, evidence)| {
-            let evidence: Vec<String> = serde_json::from_str(&evidence).unwrap_or_default();
-            if evidence.is_empty() {
-                event_id
-            } else {
-                format!("{event_id} ({})", evidence.join("; "))
-            }
-        })
-        .collect();
-    Ok(truncate(&format!(
-        "{DEPENDENCY_FAILED}: {}; a failed dependency is not success",
-        failures.join(", ")
-    )))
+    .await?)
 }
 
-/// Every unconsumed owner wake of every goal, by goal, oldest first.
-async fn owner_wakes(pool: &SqlitePool) -> Result<Vec<PendingWake>, SupervisorError> {
-    let sql = format!(
-        "SELECT {WAKE_COLUMNS} FROM supervisor_pending_wakes
-         WHERE consumed_at IS NULL AND cause IN ({OWNER_CAUSES}) ORDER BY goal_id, id"
-    );
-    let rows: Vec<WakeRow> = sqlx::query_as(&sql).fetch_all(pool).await?;
-    rows.into_iter().map(wake_from_row).collect()
+/// Every running handed-over goal whose session filed its finished report.
+async fn observed_done_claims(pool: &SqlitePool) -> Result<Vec<String>, SupervisorError> {
+    Ok(sqlx::query_scalar(
+        "SELECT goal_id FROM supervisor_goals g
+          WHERE phase = 'running' AND observed = 1
+            AND EXISTS (SELECT 1 FROM lane_reports r
+                         WHERE r.lane_key = g.lane_key AND r.kind = 'finished')
+          ORDER BY goal_id",
+    )
+    .fetch_all(pool)
+    .await?)
 }
 
 /// Every goal with an unconsumed wake.
@@ -643,7 +495,7 @@ async fn goals_with_wakes(pool: &SqlitePool) -> Result<Vec<String>, SupervisorEr
 async fn goal_wakes(pool: &SqlitePool, goal_id: &str) -> Result<Vec<PendingWake>, SupervisorError> {
     let decisive = format!(
         "SELECT {WAKE_COLUMNS} FROM supervisor_pending_wakes
-         WHERE goal_id = ? AND consumed_at IS NULL AND cause NOT IN ({OWNER_CAUSES}, 'report')
+         WHERE goal_id = ? AND consumed_at IS NULL AND cause <> 'report'
          ORDER BY id"
     );
     let reports = format!(
@@ -854,8 +706,6 @@ impl WakeScheduler {
                         .unwrap_or(Duration::ZERO)
                         .min(self.rescan);
                     let made_progress = report.events > 0
-                        || report.resolved_waits > 0
-                        || !report.waiting.is_empty()
                         || !report.delivered.is_empty()
                         || !report.skipped.is_empty()
                         || report.closed > 0;
@@ -889,36 +739,7 @@ impl WakeScheduler {
             }
             tracing::warn!(%error, "supervisor state log stopped at an event that cannot apply; pending wakes are still scheduled");
         }
-        if let Err(error) = self.sweep_ended_children(&mut report).await {
-            if transient(&error) {
-                return Err(error);
-            }
-            tracing::warn!(%error, "supervisor child sweep failed; it is retried next tick");
-        }
-        // Owner precedence across goals: every goal's owner wakes before any other scheduling.
-        let mut owners = BTreeMap::<String, Vec<PendingWake>>::new();
-        for wake in owner_wakes(&self.pool).await? {
-            owners.entry(wake.goal_id.clone()).or_default().push(wake);
-        }
-        let mut owner_pending = BTreeSet::new();
-        for (goal_id, wakes) in owners {
-            let taken = match self.schedule_owner(&goal_id, wakes, now, &mut report).await {
-                Ok(taken) => taken,
-                Err(error) if transient(&error) => return Err(error),
-                Err(error) => {
-                    tracing::warn!(%error, goal_id = %goal_id, "supervisor owner wakes were not delivered; they stay pending");
-                    false
-                }
-            };
-            if !taken {
-                owner_pending.insert(goal_id);
-            }
-        }
         for goal_id in goals_with_wakes(&self.pool).await? {
-            if owner_pending.contains(&goal_id) {
-                // Nothing overtakes an owner wake the handler has not taken yet.
-                continue;
-            }
             let scheduled = match goal_wakes(&self.pool, &goal_id).await {
                 Ok(wakes) if wakes.is_empty() => Ok(()),
                 Ok(wakes) => self.schedule_goal(&goal_id, wakes, now, &mut report).await,
@@ -932,30 +753,37 @@ impl WakeScheduler {
                 }
             }
         }
+        // A handed-over session that filed its finished report has ended its work.
+        for goal_id in observed_done_claims(&self.pool).await? {
+            if let Err(error) = self.end_observed(&goal_id).await {
+                tracing::warn!(%error, goal_id = %goal_id, "a handed-over session's done claim was not taken up");
+            }
+        }
+        // A checking goal needs no stored wake: the handler's checker takes it up each tick
+        // until a verdict, or until a block other than the checker's own holds it.
+        for goal_id in checking_goals(&self.pool).await? {
+            self.handler.check(&goal_id).await;
+        }
         Ok(report)
     }
 
-    /// A goal's owner wakes, at once and alone, whatever the goal does. Returns whether they
-    /// were consumed; when not (the handler was busy) the goal's other wakes wait behind them.
-    async fn schedule_owner(
-        &self,
-        goal_id: &str,
-        wakes: Vec<PendingWake>,
-        now: DateTime<Utc>,
-        report: &mut TickReport,
-    ) -> Result<bool, SupervisorError> {
-        let Some(goal) = goal_of(&self.pool, goal_id).await? else {
-            return Ok(false);
+    async fn end_observed(&self, goal_id: &str) -> Result<(), SupervisorError> {
+        let mut tx = self.pool.begin_write().await?;
+        let work = ferryx_hub_work::store::load(&mut tx, goal_id)
+            .await
+            .map_err(|error| work_error(goal_id, error))?;
+        let Some(bound) = work.binding.as_ref().filter(|binding| binding.observed) else {
+            return Ok(());
         };
-        let generation = execution_binding_of(&self.pool, goal_id)
-            .await?
-            .map_or(0, |binding| binding.generation);
-        let batch = Batch {
-            wakes,
-            urgent: true,
-            judged: false,
+        let command = Command::ObservedEnded {
+            request: bound.request,
+            generation: work.generation,
+            pane_gone: false,
         };
-        self.deliver(&goal, generation, batch, now, report).await
+        let applied = apply_work_in(&mut tx, &self.runtime, goal_id, command, None).await?;
+        tx.commit().await?;
+        announce_work(&self.runtime, &applied);
+        Ok(())
     }
 
     /// The persisted deadline survives scheduler and hub restarts.
@@ -1014,8 +842,7 @@ impl WakeScheduler {
             .fetch_one(&self.pool)
             .await?;
             let events: Vec<StateEvent> = sqlx::query_as(
-                "SELECT seq, goal_id, source, request_id, from_state, to_state, from_revision,
-                        to_revision, generation
+                "SELECT seq, goal_id, source, to_state
                  FROM supervisor_state_events WHERE seq > ? ORDER BY seq LIMIT ?",
             )
             .bind(cursor)
@@ -1026,7 +853,7 @@ impl WakeScheduler {
                 return Ok(());
             };
             for event in &events {
-                match self.apply_state_event(event, now, report).await {
+                match self.apply_state_event(event).await {
                     Ok(()) => {}
                     Err(SupervisorError::Sql(error)) => return Err(SupervisorError::Sql(error)),
                     // One unusable event must not stall the log behind it.
@@ -1064,141 +891,20 @@ impl WakeScheduler {
         }
     }
 
-    async fn apply_state_event(
-        &self,
-        event: &StateEvent,
-        now: DateTime<Utc>,
-        report: &mut TickReport,
-    ) -> Result<(), SupervisorError> {
-        match event.source.as_str() {
-            "goal" => self.apply_goal_event(event, now, report).await,
-            "dispatch" if event.to_state == "settled" => {
-                self.apply_settle(event, now, report).await
-            }
-            _ => Ok(()),
+    /// A child's hold shows on the waits of its parents.
+    async fn apply_state_event(&self, event: &StateEvent) -> Result<(), SupervisorError> {
+        if event.source != "goal" {
+            return Ok(());
         }
-    }
-
-    async fn apply_goal_event(
-        &self,
-        event: &StateEvent,
-        now: DateTime<Utc>,
-        report: &mut TickReport,
-    ) -> Result<(), SupervisorError> {
         let to: RunState = event.to_state.parse()?;
-        let from = event
-            .from_state
-            .as_deref()
-            .map(str::parse::<RunState>)
-            .transpose()?;
-        match to {
-            RunState::Completed | RunState::Cancelled => {
-                report.resolved_waits +=
-                    resolve_child_waits(&self.pool, &self.runtime, &event.goal_id, to).await?;
-            }
+        if matches!(
+            to,
             RunState::Degraded
-            | RunState::AwaitingOwner
-            | RunState::DeliveryUncertain
-            | RunState::Paused => {
-                note_child_progress(&self.pool, &self.runtime, &event.goal_id, to, event.seq)
-                    .await?;
-            }
-            _ => {}
-        }
-        if let Some(cause) = owner_cause(from, to, event.from_revision, event.to_revision) {
-            let event_id = format!("state:{}", event.seq);
-            enqueue_wake(
-                &self.pool,
-                &self.runtime,
-                &event.goal_id,
-                cause,
-                &event_id,
-                now,
-            )
-            .await?;
-        }
-        Ok(())
-    }
-
-    /// A run settled: persist its `turn_settled` wake (never dropped, only deferred while
-    /// dependencies are pending) and, when the goal is still `running` with pending waits and
-    /// nothing in flight, move it to waiting without any model call. A settle from a fenced
-    /// generation is ignored.
-    ///
-    /// A settle whose dispatch answered an older goal revision is still kept: it is the only
-    /// sign that the worker went idle, and dropping it would strand a corrected or resumed goal
-    /// in `running`. It never counts as evidence for the current contract: [`StateHandler`]
-    /// marks such a move [`STALE_SETTLE`], and the decision handler must check the revision.
-    async fn apply_settle(
-        &self,
-        event: &StateEvent,
-        now: DateTime<Utc>,
-        report: &mut TickReport,
-    ) -> Result<(), SupervisorError> {
-        let Some(request_id) = event.request_id.as_deref() else {
-            return Ok(());
-        };
-        let Some(goal) = goal_of(&self.pool, &event.goal_id).await? else {
-            return Ok(());
-        };
-        // Whether the work is over is the lane's status, never the goal's run state.
-        if crate::lanes::view::lane_ended(&self.pool, &goal.lane_key).await? {
-            return Ok(());
-        }
-        let Some(binding) = execution_binding_of(&self.pool, &goal.goal_id).await? else {
-            return Ok(());
-        };
-        if event.generation != Some(binding.generation) {
-            return Ok(());
-        }
-        let event_id = format!("dispatch:{request_id}:settled");
-        enqueue_wake(
-            &self.pool,
-            &self.runtime,
-            &goal.goal_id,
-            WakeCause::TurnSettled,
-            &event_id,
-            now,
-        )
-        .await?;
-        if goal.run_state == RunState::Running
-            && !pending_wait_kinds(&self.pool, &goal.goal_id)
-                .await?
-                .is_empty()
-            && !goal_busy(&self.pool, &goal.goal_id).await?
-        {
-            match enter_waiting(
-                &self.pool,
-                &self.runtime,
-                &goal.goal_id,
-                goal.revision,
-                RunState::Running,
-            )
-            .await
-            {
-                Ok(_) => report.waiting.push(goal.goal_id.clone()),
-                Err(SupervisorError::Sql(error)) => return Err(SupervisorError::Sql(error)),
-                Err(error) => {
-                    tracing::debug!(%error, goal_id = %goal.goal_id, "goal did not move to waiting");
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Already-arrived child ends: pending waits whose child completed or was cancelled.
-    async fn sweep_ended_children(&self, report: &mut TickReport) -> Result<(), SupervisorError> {
-        let ended: Vec<(String, String)> = sqlx::query_as(
-            "SELECT DISTINCT g.goal_id, g.run_state FROM supervisor_waits w
-             JOIN supervisor_goals g ON g.goal_id = w.child_goal_id
-             WHERE w.state = 'pending' AND g.run_state IN ('completed','cancelled')",
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        for (child_id, state) in ended {
-            let state = state.parse::<RunState>()?;
-            report.resolved_waits +=
-                resolve_child_waits(&self.pool, &self.runtime, &child_id, state).await?;
+                | RunState::AwaitingOwner
+                | RunState::DeliveryUncertain
+                | RunState::Paused
+        ) {
+            note_child_progress(&self.pool, &self.runtime, &event.goal_id, to, event.seq).await?;
         }
         Ok(())
     }
@@ -1218,11 +924,7 @@ impl WakeScheduler {
         let generation = execution_binding_of(&self.pool, goal_id)
             .await?
             .map_or(0, |binding| binding.generation);
-        // Owner wakes went out before any goal was scheduled (see `tick`); never batch one.
-        let rest: Vec<PendingWake> = wakes
-            .into_iter()
-            .filter(|wake| !is_owner(wake.cause))
-            .collect();
+        let rest = wakes;
         if crate::lanes::view::lane_ended(&self.pool, &goal.lane_key).await? {
             let ids: Vec<i64> = rest.iter().map(|wake| wake.id).collect();
             settle_wakes(&self.pool, None, &ids, now).await?;
@@ -1266,12 +968,7 @@ impl WakeScheduler {
         let waits_pending = !pending_wait_kinds(&self.pool, goal_id).await?.is_empty();
         let decisive = present.iter().any(|wake| wake.cause != WakeCause::Report);
         if waits_pending {
-            let releases = present.iter().any(|wake| {
-                matches!(
-                    wake.cause,
-                    WakeCause::DependencyFailed | WakeCause::Deadline
-                )
-            });
+            let releases = present.iter().any(|wake| wake.cause == WakeCause::Deadline);
             if !releases {
                 report
                     .deferred
@@ -1335,7 +1032,7 @@ impl WakeScheduler {
     ) -> Result<bool, SupervisorError> {
         let mut ids: Vec<i64> = batch.wakes.iter().map(|wake| wake.id).collect();
         ids.sort_unstable();
-        let key = sha256_hex(&ids.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
+        let key = sha256_hex(ids.iter().map(i64::to_string).collect::<Vec<_>>().join(","));
         let mut causes: Vec<&'static str> =
             batch.wakes.iter().map(|wake| wake.cause.as_str()).collect();
         causes.sort_unstable();
@@ -1602,25 +1299,9 @@ impl WakeScheduler {
     }
 }
 
-/// The deterministic wake handler: it applies the run-state moves the execution contract
-/// fixes without judgment and calls no model.
-/// - A failed dependency holds the goal for the owner with the failure evidence
-///   ([`DEPENDENCY_FAILED`]); it is never success.
-/// - A passed deadline holds the goal for the owner ([`DEADLINE_PASSED`]).
-/// - With no wait pending, a dependency-ready or turn-settled wake moves a running or waiting
-///   goal to `verifying` ([`DEPENDENCIES_MET`], [`TURN_SETTLED`], or [`STALE_SETTLE`] when
-///   every settled run in the turn answered an older goal revision).
-/// - Owner wakes need nothing more: the revision bump that produced them already fences every
-///   decision made before them.
-/// - Reports are status only.
-///
-/// A decisive wake (settle, dependency, deadline) is never acknowledged without its effect:
-/// in a state this handler cannot act from (`ready` after a resume, `dispatching`, a hold),
-/// with a wait added since the scheduler checked, or after an error it cannot resolve, it
-/// answers [`WakeAck::NotApplicable`] and the wake stays pending for whoever can act on it. A
-/// goal that moved since the scheduler checked it (revision or state conflict), became busy,
-/// or a storage error answers `Busy`, so the wake is retried against the new state instead of
-/// being lost.
+/// The deterministic wake handler; it calls no model. A passed deadline holds the goal for the
+/// owner ([`DEADLINE_PASSED`]); reports are status only. Dependencies, settles and owner
+/// controls are phases and blocks of the goal, never wakes.
 pub struct StateHandler {
     pool: SqlitePool,
     runtime: Arc<SupervisorRuntime>,
@@ -1631,256 +1312,39 @@ impl StateHandler {
         Self { pool, runtime }
     }
 
-    /// Settles one lane whose claim window closed, on live checks. Logged, never fatal: the
-    /// deadline stays durable, so a failure is retried by the next read of the lane row.
-    async fn settle_claim(&self, lane: &str) {
-        let cwd: Option<String> = match sqlx::query_scalar("SELECT cwd FROM lanes WHERE key = ?")
-            .bind(lane)
-            .fetch_optional(&self.pool)
-            .await
-        {
-            Ok(cwd) => cwd,
-            Err(error) => {
-                tracing::warn!(lane, %error, "a claim's objection window was not read");
-                return;
-            }
-        };
-        let Some(cwd) = cwd else { return };
-        match crate::lanes::settle::settle_claim(
-            &self.pool,
-            &self.runtime,
-            crate::lanes::settle::SettleTarget {
-                key: lane,
-                cwd: &cwd,
-            },
-            chrono::Utc::now(),
-        )
-        .await
-        {
-            Ok(settlement) => tracing::info!(
-                lane,
-                passed = settlement.passed(),
-                detail = %settlement.detail(),
-                "a claim's objection window closed"
-            ),
-            Err(error) => {
-                tracing::warn!(lane, %error, "a claim's objection window was not settled")
-            }
-        }
-    }
-
-    async fn apply(&self, turn: &WakeTurn) -> Result<WakeAck, SupervisorError> {
-        if turn.has(WakeCause::OwnerControl) || turn.has(WakeCause::OwnerCorrection) {
-            return Ok(WakeAck::Done);
-        }
-        // A settlement wake is a claim's objection window closing. It is about the lane, not the
-        // goal, so it runs whatever the goal's run state is, and a turn made only of them is
-        // finished here.
-        let settlement: Vec<&str> = turn
+    async fn apply(&self, turn: &WakeTurn) -> Result<(), SupervisorError> {
+        let deadlines: Vec<&str> = turn
             .wakes
             .iter()
             .filter(|wake| wake.cause == WakeCause::Deadline)
-            .filter_map(|wake| crate::lanes::settle::settle_wake_lane(&wake.event_id))
+            .map(|wake| wake.event_id.as_str())
             .collect();
-        if !settlement.is_empty() {
-            for lane in &settlement {
-                self.settle_claim(lane).await;
-            }
-            if turn.wakes.iter().all(|wake| {
-                wake.cause == WakeCause::Deadline
-                    && crate::lanes::settle::settle_wake_lane(&wake.event_id).is_some()
-            }) {
-                return Ok(WakeAck::Done);
-            }
+        if deadlines.is_empty() {
+            return Ok(());
         }
-        let Some(goal) = goal_of(&self.pool, &turn.goal_id).await? else {
-            return Ok(WakeAck::Done);
+        let command = Command::OpenBlock {
+            kind: BlockKind::OwnerDecision,
+            reference: Some(BlockRef::Code(truncate(&format!(
+                "{DEADLINE_PASSED}: {}",
+                deadlines.join(", ")
+            )))),
         };
-        let decisive = turn.wakes.iter().any(|wake| is_decisive(wake.cause));
-        if !matches!(
-            goal.run_state,
-            RunState::Running
-                | RunState::WaitingChildren
-                | RunState::WaitingEvent
-                | RunState::Verifying
-        ) {
-            // Reports are status only and an ended goal's wakes are closed. From any other
-            // state nothing here can act on a decisive wake, and receipting it as delivered
-            // would lose the very result progress needs.
-            return Ok(if decisive && !goal.run_state.is_terminal() {
-                WakeAck::NotApplicable
-            } else {
-                WakeAck::Done
-            });
-        }
-        if goal_busy(&self.pool, &goal.goal_id).await? {
-            return Ok(WakeAck::Busy);
-        }
-        if turn.has(WakeCause::DependencyFailed) {
-            let detail = failure_detail(&self.pool, &goal.goal_id).await?;
-            transition_goal(
-                &self.pool,
-                &self.runtime,
-                &goal.goal_id,
-                goal.revision,
-                goal.run_state,
-                RunState::AwaitingOwner,
-                Some(&detail),
-            )
-            .await?;
-            return Ok(WakeAck::Done);
-        }
-        if turn.has(WakeCause::Deadline) {
-            let deadlines: Vec<&str> = turn
-                .wakes
-                .iter()
-                .filter(|wake| wake.cause == WakeCause::Deadline)
-                .map(|wake| wake.event_id.as_str())
-                .filter(|event| crate::lanes::settle::settle_wake_lane(event).is_none())
-                .collect();
-            if deadlines.is_empty() {
-                return Ok(WakeAck::Done);
-            }
-            let detail = truncate(&format!("{DEADLINE_PASSED}: {}", deadlines.join(", ")));
-            transition_goal(
-                &self.pool,
-                &self.runtime,
-                &goal.goal_id,
-                goal.revision,
-                goal.run_state,
-                RunState::AwaitingOwner,
-                Some(&detail),
-            )
-            .await?;
-            return Ok(WakeAck::Done);
-        }
-        let ended = turn.has(WakeCause::DependencyReady) || turn.has(WakeCause::TurnSettled);
-        if !ended || goal.run_state == RunState::Verifying {
-            return Ok(WakeAck::Done);
-        }
-        if !pending_wait_kinds(&self.pool, &goal.goal_id)
-            .await?
-            .is_empty()
-        {
-            // A wait added after the scheduler checked: the result waits for it.
-            return Ok(WakeAck::NotApplicable);
-        }
-        // A goal that waited before its first send (a plan's parent or a dependent part) starts
-        // its own worker now; there is no run of its own to verify yet.
-        if turn.has(WakeCause::DependencyReady)
-            && matches!(
-                goal.run_state,
-                RunState::WaitingChildren | RunState::WaitingEvent
-            )
-            && has_unsent_intent(&self.pool, &goal.goal_id, goal.revision).await?
-        {
-            transition_goal(
-                &self.pool,
-                &self.runtime,
-                &goal.goal_id,
-                goal.revision,
-                goal.run_state,
-                RunState::Ready,
-                Some(DEPENDENCIES_MET),
-            )
-            .await?;
-            self.runtime.poke_dispatcher();
-            return Ok(WakeAck::Done);
-        }
-        let detail = if turn.has(WakeCause::DependencyReady) {
-            DEPENDENCIES_MET.to_owned()
-        } else {
-            settle_detail(&self.pool, turn, goal.revision).await?
-        };
-        transition_goal(
-            &self.pool,
-            &self.runtime,
-            &goal.goal_id,
-            goal.revision,
-            goal.run_state,
-            RunState::Verifying,
-            Some(&detail),
-        )
-        .await?;
-        Ok(WakeAck::Done)
+        let mut tx = self.pool.begin_write().await?;
+        let applied = apply_work_in(&mut tx, &self.runtime, &turn.goal_id, command, None).await?;
+        tx.commit().await?;
+        announce_work(&self.runtime, &applied);
+        Ok(())
     }
-}
-
-async fn has_unsent_intent(
-    pool: &SqlitePool,
-    goal_id: &str,
-    revision: i64,
-) -> Result<bool, SupervisorError> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM supervisor_dispatches
-          WHERE goal_id = ? AND state = 'ready' AND goal_revision = ?)",
-    )
-    .bind(goal_id)
-    .bind(revision)
-    .fetch_one(pool)
-    .await?)
-}
-
-/// [`TURN_SETTLED`], or [`STALE_SETTLE`] when every settled run in the turn was dispatched at
-/// an older goal revision than `revision`.
-async fn settle_detail(
-    pool: &SqlitePool,
-    turn: &WakeTurn,
-    revision: i64,
-) -> Result<String, SupervisorError> {
-    let mut older = Vec::new();
-    for wake in turn
-        .wakes
-        .iter()
-        .filter(|wake| wake.cause == WakeCause::TurnSettled)
-    {
-        let Some(request_id) = wake
-            .event_id
-            .strip_prefix("dispatch:")
-            .and_then(|rest| rest.strip_suffix(":settled"))
-        else {
-            return Ok(TURN_SETTLED.to_owned());
-        };
-        let dispatched: Option<i64> = sqlx::query_scalar(
-            "SELECT goal_revision FROM supervisor_dispatches WHERE request_id = ?",
-        )
-        .bind(request_id)
-        .fetch_optional(pool)
-        .await?;
-        match dispatched {
-            Some(at) if at < revision => older.push(format!("{request_id} (revision {at})")),
-            _ => return Ok(TURN_SETTLED.to_owned()),
-        }
-    }
-    if older.is_empty() {
-        return Ok(TURN_SETTLED.to_owned());
-    }
-    Ok(truncate(&format!(
-        "{STALE_SETTLE}: {} settled before goal revision {revision}; not evidence for the current contract",
-        older.join(", ")
-    )))
 }
 
 #[async_trait]
 impl WakeHandler for StateHandler {
     async fn handle(&self, turn: &WakeTurn) -> WakeAck {
         match self.apply(turn).await {
-            Ok(ack) => ack,
-            Err(error) if matches!(error, SupervisorError::Sql(_)) => {
+            Ok(()) | Err(SupervisorError::GoalClosed { .. }) => WakeAck::Done,
+            Err(error) => {
                 tracing::warn!(%error, turn_id = turn.turn_id, "wake turn was not applied; retrying later");
                 WakeAck::Busy
-            }
-            Err(error) if error.code() == "REVISION_CONFLICT" => {
-                tracing::debug!(%error, turn_id = turn.turn_id, "goal moved before its wake applied; rechecking");
-                WakeAck::Busy
-            }
-            Err(error) if turn.wakes.iter().any(|wake| is_decisive(wake.cause)) => {
-                tracing::warn!(%error, turn_id = turn.turn_id, "decisive wake could not be applied; it stays pending");
-                WakeAck::NotApplicable
-            }
-            Err(error) => {
-                tracing::warn!(%error, turn_id = turn.turn_id, "wake turn needs no state change");
-                WakeAck::Done
             }
         }
     }

@@ -879,8 +879,6 @@ pub struct WaitEventReceipt {
     /// False when this (wait, event) pair was already recorded; nothing changed.
     pub inserted: bool,
     pub wait: Wait,
-    /// The wake persisted by this event, if it made the goal eligible to resume.
-    pub wake: Option<PendingWake>,
 }
 
 /// Lane key of an admitted goal: deterministic from the goal id.

@@ -1,5 +1,5 @@
 //! The close half of the settlement gate: the durable close intent, the non-forced worktree
-//! removal, the scheduled window wake, and the notices the lead and the lane receive.
+//! removal, and the notices the lead and the lane receive.
 //!
 //! The intent is what makes a close crash-safe. It is recorded before anything is stopped or
 //! removed, and once recorded it is finished rather than re-decided: a restart resumes the same
@@ -16,22 +16,6 @@ use crate::storage::now_rfc3339;
 /// Lane event kinds of a recorded claim and of an objection (automatic or the lead's).
 pub const CLAIM_EVENT: &str = "settlement_claim";
 pub const OBJECTION_EVENT: &str = "settlement_objection";
-
-/// Event-id prefix of the scheduled wake that re-opens a lane at its objection deadline.
-pub const SETTLE_WAKE_PREFIX: &str = "settle:";
-
-/// The scheduled wake's event id for one claim: `settle:<lane key>:<claim time>`.
-pub fn settle_wake_event(key: &str, claim_at: &str) -> String {
-    format!("{SETTLE_WAKE_PREFIX}{key}:{claim_at}")
-}
-
-/// The lane a settlement wake names, or `None` for any other deadline.
-pub fn settle_wake_lane(event_id: &str) -> Option<&str> {
-    event_id
-        .strip_prefix(SETTLE_WAKE_PREFIX)
-        .and_then(|rest| rest.split(':').next())
-        .filter(|lane| !lane.is_empty())
-}
 
 /// What a recorded intent is bound to: the claim and the contract revision it was decided for.
 /// An intent from an earlier cycle matches neither and is never resumed or short-circuited.
@@ -168,38 +152,6 @@ pub async fn finish_close(pool: &SqlitePool, request: CloseRequest<'_>) -> Resul
         }
     }
     Ok(())
-}
-
-/// Wakes the goal's scheduler at `close_at` instead of polling the lane row. A lane without a
-/// supervisor goal has no wake service; its durable deadline is read by its own driver.
-pub async fn schedule_window(
-    pool: &SqlitePool,
-    rt: &crate::supervisor::SupervisorRuntime,
-    key: &str,
-    close_at: DateTime<Utc>,
-) -> Result<Option<String>> {
-    let goal: Option<String> = sqlx::query_scalar(
-        "SELECT goal_id FROM supervisor_goals WHERE lane_key = ? AND run_state NOT IN ('completed','cancelled')",
-    )
-    .bind(key)
-    .fetch_optional(pool)
-    .await?;
-    let Some(goal) = goal else {
-        return Ok(None);
-    };
-    let claim_at: Option<String> = sqlx::query_scalar("SELECT claim_at FROM lanes WHERE key = ?")
-        .bind(key)
-        .fetch_optional(pool)
-        .await?
-        .flatten();
-    let event = settle_wake_event(key, claim_at.as_deref().unwrap_or("claim"));
-    match crate::supervisor::schedule_deadline(pool, rt, &goal, &event, close_at).await {
-        Ok(_) => Ok(Some(event)),
-        Err(error) => {
-            tracing::warn!(lane = key, %error, "the settlement wake was not scheduled; the deadline stays durable");
-            Ok(None)
-        }
-    }
 }
 
 /// Records a notice for the lead and the lane's own transcript, once per `source_event_id`, and

@@ -126,7 +126,9 @@ async fn receipt(split: &Split, head: &str) {
     let goal = goal_of(&split.pool, &split.parent).await.unwrap().unwrap();
     sqlx::query(
         "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state,
-                created_at) VALUES(?, ?, 1, 'other', 'succeeded', '2026-12-26T00:00:00Z')",
+                created_at)
+         SELECT ?1, ?2, COALESCE(MAX(attempt), 0) + 1, 'other', 'succeeded', '2026-12-26T00:00:00Z'
+           FROM supervisor_goal_runs WHERE goal_id = ?2",
     )
     .bind(format!(
         "review:{}:r{}:{head}:1",

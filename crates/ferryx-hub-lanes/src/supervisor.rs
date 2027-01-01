@@ -6,5 +6,7 @@ pub mod hold;
 pub mod lane_origin;
 pub mod settlement;
 mod store;
+mod work;
 
 pub use store::*;
+pub use work::*;
