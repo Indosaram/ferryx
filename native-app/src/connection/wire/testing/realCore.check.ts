@@ -104,19 +104,27 @@ let machineKey = "";
 
 /** Starts a program whose output tells what happened in it. */
 function startWatched(program: string, args: string[], env: Record<string, string> = {}) {
-  const child = spawn(program, args, { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, ...env } });
+  const child = spawn(program, args, { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env } });
   children.push(child);
   const log: string[] = [];
-  const waiting: [RegExp, (line: string) => void][] = [];
-  createInterface({ input: child.stdout! }).on("line", (line) => {
-    log.push(line);
-    for (const [pattern, tell] of waiting) if (pattern.test(line)) tell(line);
-  });
+  const waiting: [RegExp, (line: string) => void, (error: Error) => void][] = [];
+  // The relay tells what it does on stderr.
+  for (const input of [child.stdout!, child.stderr!]) {
+    createInterface({ input }).on("line", (line) => {
+      log.push(line);
+      for (const [pattern, tell] of waiting) if (pattern.test(line)) tell(line);
+    });
+  }
   const line = (pattern: RegExp) => {
     const known = log.find((text) => pattern.test(text));
-    return known ? Promise.resolve(known) : new Promise<string>((resolve) => waiting.push([pattern, resolve]));
+    return known ? Promise.resolve(known) : new Promise<string>((resolve, reject) => waiting.push([pattern, resolve, reject]));
   };
-  const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  const exited = new Promise<void>((resolve) =>
+    child.once("close", () => {
+      resolve();
+      for (const [pattern, , fail] of waiting) fail(new Error(`${program} ended without ${pattern}: ${log.slice(-15).join("\n")}`));
+    }),
+  );
   return { log, line, async kill() { child.kill("SIGKILL"); await exited; } };
 }
 
@@ -186,6 +194,7 @@ function phone(addresses: string[], change: Partial<PairedComputer> = {}, webrtc
   const hints = addresses.map((address): RouteHint => ({ type: "lan", url: `http://${address}`, priority: 30 }));
   const open = createPairedOpener({ hostId: "h", machineId: "test-peer", deviceToken: "device", attachPublicKey: machineKey, enrollmentEpoch: "1", hints, ...change }, ports);
   const link = createLink(open, false, { clock: systemClock, network: network.port, app: app.port, access: access.port, random: Math.random, warn: (message) => warnings.push(message) });
+  if (process.env.VERBOSE) link.subscribe(() => process.stderr.write(`${JSON.stringify(link.state())} ${warnings.at(-1)}\n`));
   return { link, app, network, opened, warnings, core };
 }
 
