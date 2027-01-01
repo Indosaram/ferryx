@@ -82,8 +82,6 @@ export async function scenario({ cluster, plan, options, report }) {
   // ---- the shared server ------------------------------------------------------------------
   const frontPort = reserveFreePort();
   cluster.accountOrigin = `http://127.0.0.1:${frontPort}`;
-  // Five sign-in mails an hour are right for a person, and too few for a run that starts many phones.
-  process.env.FERRYX_ACCOUNT_LOGIN_PER_HOUR = '1000';
   await cluster.startAccountService();
   const phoneDist = path.join(plan.runDir, 'phone');
   cpSync(plan.binaries.phoneDist, phoneDist, { recursive: true });
@@ -181,12 +179,13 @@ export async function scenario({ cluster, plan, options, report }) {
   };
 
   const phones = { env: { PATH: process.env.PATH, ...OFFLINE_ENV, HOME: path.join(plan.runDir, 'phones'), XDG_RUNTIME_DIR: path.join(plan.runDir, 'phones/xdg'), LANG: 'C.UTF-8', GDK_BACKEND: 'x11', LIBGL_ALWAYS_SOFTWARE: '1', NO_AT_BRIDGE: '1' } };
-  const phoneOf = async (name) => {
+  const phoneOf = async (name, signedIn = null) => {
     const port = reserveFreePort();
     start(`driver-${name}`, [plan.tools.webKitWebDriver, `--port=${port}`], { env: phones.env });
     const phone = await Phone.launch(name, port, plan.tools.miniBrowser, evidence);
     clients.push(phone);
-    await phone.signIn(cluster.accountOrigin, EMAIL, approve);
+    if (signedIn) await phone.resume(cluster.accountOrigin, signedIn);
+    else await phone.signIn(cluster.accountOrigin, EMAIL, approve);
     return phone;
   };
 
@@ -482,15 +481,19 @@ export async function scenario({ cluster, plan, options, report }) {
     mkdirSync(phones.env.XDG_RUNTIME_DIR, { recursive: true, mode: 0o700 });
     await display('phones', phones.env);
     if (options.until === 'phones') {
+      // The account server sends five sign-in mails an hour: later phones start with the sign-in of
+      // the one before, in a browser that holds nothing else.
+      let signedIn = null;
       for (let round = 1; round <= Number(options.rounds); round += 1) {
         const since = Date.now();
-        const phone = await phoneOf(`phone-start-${round}`);
+        const phone = await phoneOf(`phone-start-${round}`, signedIn);
         await phone.home();
         await phone.record();
         const record = readFileSync(path.join(evidence, `page-${phone.name}.log`), 'utf8');
         const row = { client: phone.name, ms: Date.now() - since, failedLoads: record.split('Account machine list failed').length - 1 };
         (report.starts ??= []).push(row);
         log(`${row.client} lists the worktrees after ${row.ms} ms`);
+        if (round > 3) signedIn = await phone.signInState();
         await phone.call('DELETE', '');
         clients.splice(clients.indexOf(phone), 1);
       }

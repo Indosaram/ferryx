@@ -476,6 +476,17 @@ export class Phone extends Session {
     await this.click('[data-testid="phone-panel-start-session"]');
   }
 
+  signInState() { return this.run('return Object.entries(localStorage);'); }
+
+  /** Starts the app in a browser that holds only another page's sign-in. */
+  async resume(origin, entries) {
+    await this.resize(400, 860);
+    await this.navigate(`${origin}/native-stand-ins.js`);
+    await this.run(`for (const [key, value] of ${JSON.stringify(entries)}) localStorage.setItem(key, value);`);
+    await this.navigate(origin);
+    await this.until('home', () => this.count('[data-testid="mobile-home"]'), 60_000);
+  }
+
   nativeCalls() { return this.run('return window.nativeCalls'); }
 
   /** The worktrees the home lists, every group unfolded. */
