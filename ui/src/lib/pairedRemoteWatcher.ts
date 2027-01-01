@@ -240,6 +240,11 @@ function descriptorMatchesSession(
   return true;
 }
 
+/** Shown as connected since it was given its proxy, which has reported nothing that is still shown. */
+function isUnreported(session: TerminalSession): boolean {
+  return session.remoteConnectionState === "connected" && session.remoteGeneration == null && !session.recoveryState;
+}
+
 function findMatchingPairedSession(
   projects: readonly PairedRemoteWatcherProject[],
   getState: (workspaceId: string) => WorkspaceState | null,
@@ -297,23 +302,29 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     }
   };
 
-  // Panes that are being asked who controls them.
+  // Proxies being asked who controls them, and those whose answer told nothing, until the next check.
   const asked = new Set<string>();
+  const told = new Set<string>();
   /**
-   * Asks about each pane that has a proxy no report reached: the daemon announces a refusal once,
-   * which a window that did not listen yet, or did not list the project yet, has missed.
+   * Asks about each pane that has a proxy and shows nothing its proxy reported: the daemon announces
+   * a refusal once, which the window misses while it does not listen, does not list the project, or
+   * when an older copy of the panes is written after it.
    */
   const askUnreportedPanes = () => {
     if (stopped) return;
     for (const { workspaceId } of options.listProjects().filter(isPairedProject)) {
       for (const session of Object.values(options.getState(workspaceId)?.sessions ?? {})) {
         const proxy = session.backendSessionId;
-        if (!proxy || !isPairedProxySessionId(proxy) || asked.has(proxy)) continue;
-        if (session.remoteConnectionState !== "connected" || session.remoteGeneration != null || session.recoveryState) continue;
+        if (!proxy || !isPairedProxySessionId(proxy) || asked.has(proxy) || told.has(proxy)) continue;
+        if (!isUnreported(session)) continue;
         asked.add(proxy);
         void showRefusal(
           { ...options, getState: (id) => (stopped ? null : options.getState(id)) }, workspaceId, session.id,
-        ).finally(() => asked.delete(proxy));
+        ).finally(() => {
+          asked.delete(proxy);
+          const latest = options.getState(workspaceId)?.sessions[session.id];
+          if (latest?.backendSessionId === proxy && isUnreported(latest)) told.add(proxy);
+        });
       }
     }
   };
@@ -591,6 +602,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
       }
     }
     unattachedHosts.forEach(followChangedPanes);
+    told.clear();
     askUnreportedPanes();
   };
 
@@ -601,6 +613,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     if (stopped) return;
     seedReachability();
     ensureStatusSubscription();
+    askUnreportedPanes();
   });
 
   const unsubscribeReachability = subscribeReachability(() => {
