@@ -933,8 +933,9 @@ async fn test_active_desktop_terminal_contract_and_safe_selection_bridge() {
     );
 
     // Control device selects registered workspace -> 200 OK. The selection is
-    // recorded as the REQUESTING DEVICE'S OWN focus (todo 11): no desktop event
-    // is emitted, and the desktop's own selection is left untouched.
+    // recorded as the REQUESTING DEVICE'S OWN focus (todo 11), the gateway's
+    // desktop selection is left untouched, and the desktop is sent the request
+    // so it can open the pane.
     let (status, body) = http_request(
         addr,
         "POST",
@@ -951,11 +952,15 @@ async fn test_active_desktop_terminal_contract_and_safe_selection_bridge() {
         !body.contains(repo_root.to_str().unwrap()),
         "Selection payload must never expose repo root or local absolute paths"
     );
-    // No desktop selection event: the phone never moves the desktop's focus.
+    let received = event_received.lock().take().expect("event was emitted");
+    assert_eq!(received.0, "remote_selection_requested");
+    assert_eq!(received.1["workspaceId"], "ws1");
     assert!(
-        event_received.lock().is_none(),
-        "remote selection must not emit a desktop focus event (todo 11, IS-4)"
+        !received.1.to_string().contains(repo_root.to_str().unwrap()),
+        "Event payload must never expose repo root or local absolute paths"
     );
+    let desktop = state.active_selection().expect("desktop selection");
+    assert_eq!(desktop.session_id.as_deref(), Some(s1.as_str()));
     // The device's own selection recorded the workspace focus.
     let own = state
         .device_selection(&device_ctrl.id)
@@ -974,7 +979,7 @@ async fn test_active_desktop_terminal_contract_and_safe_selection_bridge() {
         })
         .expect("create worktree");
 
-    // Select valid worktree: recorded as the device's own focus, no desktop event.
+    // Select valid worktree: recorded as the device's own focus and requested.
     let (status, body) = http_request(
         addr,
         "POST",
@@ -993,10 +998,21 @@ async fn test_active_desktop_terminal_contract_and_safe_selection_bridge() {
         !body.contains(wt_path.to_str().unwrap()),
         "Worktree selection payload must not leak local path"
     );
+    let received_wt = event_received.lock().take().expect("wt event emitted");
+    assert_eq!(received_wt.0, "remote_selection_requested");
+    assert_eq!(received_wt.1["worktreeSlug"], "feat");
+    assert_eq!(received_wt.1["worktree"]["wsId"], "ws1");
+    assert_eq!(received_wt.1["worktree"]["slug"], "feat");
     assert!(
-        event_received.lock().is_none(),
-        "remote worktree selection must not emit a desktop focus event"
+        !received_wt
+            .1
+            .to_string()
+            .contains(wt_path.to_str().unwrap()),
+        "Worktree event payload must not leak local path"
     );
+    let desktop = state.active_selection().expect("desktop selection");
+    assert_eq!(desktop.worktree_slug, None);
+    assert_eq!(desktop.session_id.as_deref(), Some(s1.as_str()));
     let own_wt = state
         .device_selection(&device_ctrl.id)
         .expect("device selection recorded");
@@ -3255,12 +3271,11 @@ async fn test_remote_select_workspace_with_tab_selector_and_primary_worktree() {
     assert_eq!(select_resp["worktreeSlug"], "feature-tab");
     assert_eq!(select_resp["tabId"], "tab-term-selected");
 
-    // Per-device selection (todo 11, IS-4): the selection is recorded as the
-    // requesting device's own focus; no desktop focus event is emitted.
-    assert!(
-        event_received.lock().is_none(),
-        "remote selection must not emit a desktop focus event"
-    );
+    // Per-device selection (todo 11): the selection is recorded as the requesting
+    // device's own focus, and the desktop is sent the request.
+    let received = event_received.lock().take().expect("select event");
+    assert_eq!(received.0, "remote_selection_requested");
+    assert_eq!(received.1["tabId"], "tab-term-selected");
     let own = state
         .device_selection(&device_ctrl.id)
         .expect("device selection recorded");
@@ -3298,18 +3313,25 @@ async fn test_remote_select_workspace_with_tab_selector_and_primary_worktree() {
         .await;
         assert_eq!(status, expected, "{body}");
         if expected == 200 {
-            // The response carries the selection payload; no desktop focus event
-            // is emitted, and no local path leaks.
+            // The response carries the selection payload, the desktop is asked to
+            // create the terminal, and no local path leaks.
             let payload: serde_json::Value = serde_json::from_str(&body).expect("select json");
             assert_eq!(payload["createTerminal"], true);
             assert_eq!(payload["workspaceId"], workspace_id);
             assert_eq!(payload["worktreeSlug"], slug);
             assert!(payload.get("tabId").is_none());
             assert!(!body.contains(&repo_root.to_string_lossy().to_string()));
+            let received = event_received.lock().take().expect("create event");
+            assert_eq!(received.0, "remote_selection_requested");
+            assert_eq!(received.1["createTerminal"], true);
+            assert!(!received
+                .1
+                .to_string()
+                .contains(&repo_root.to_string_lossy().to_string()));
         }
         assert!(
             event_received.lock().is_none(),
-            "remote selection must not emit a desktop focus event"
+            "a rejected selection must not reach the desktop"
         );
     }
 
@@ -3351,11 +3373,8 @@ async fn test_remote_select_workspace_with_tab_selector_and_primary_worktree() {
             || select_primary_resp["worktreeSlug"].is_null()
     );
 
-    // Per-device selection, not a desktop focus event.
-    assert!(
-        event_received.lock().is_none(),
-        "remote selection must not emit a desktop focus event"
-    );
+    let received = event_received.lock().take().expect("primary select event");
+    assert_eq!(received.1["tabId"], "tab-primary-2");
     let own_primary = state
         .device_selection(&device_ctrl.id)
         .expect("device selection recorded");
