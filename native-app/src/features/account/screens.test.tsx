@@ -150,7 +150,7 @@ describe("the plan limit", () => {
 
   test("Android opens the prices in the browser", async () => {
     Platform.OS = "android";
-    const opened = jest.spyOn(Linking, "openURL").mockResolvedValue(true);
+    const opened = jest.spyOn(Linking, "openURL").mockResolvedValue(undefined);
     await openPhone({ stored: SIGNED_IN, service: { computers: limited() } });
     await press("pricing");
     expect(opened).toHaveBeenCalledWith(PRICING_URL);

@@ -133,7 +133,7 @@ describe("the account", () => {
   });
 
   it("keeps the address of the account as long as its session", async () => {
-    const { data, kept } = await open({ ...SIGNED_IN, ...INSTALLATION });
+    const { data, kept, settle } = await open({ ...SIGNED_IN, ...INSTALLATION });
     expect(data.accountEmail()).toBe("me@example.com");
     await data.signIn({ origin: RELAY, token: "other-1", accountId: "other", email: "other@example.com" });
     expect(kept.get("ferryx.account.email")).toBe("other@example.com");

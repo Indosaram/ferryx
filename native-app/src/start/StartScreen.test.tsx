@@ -25,10 +25,6 @@ async function open() {
   await render(<App />);
   await act(async () => jest.advanceTimersByTimeAsync(0));
 }
-async function home() {
-  const layout = { x: 0, y: 0, width: 390, height: 700 };
-  await fireEvent(screen.getByTestId("facts"), "layout", { nativeEvent: { layout } });
-}
 
 beforeEach(() => {
   jest.useFakeTimers();
@@ -44,13 +40,13 @@ test("the first screen waits for the phone's data and shows after a second that 
   let finish!: (started: Started) => void;
   mockStart.mockReturnValue(new Promise((resolve) => (finish = resolve)));
   await open();
-  expect(screen.queryByTestId("facts")).toBeNull();
+  expect(screen.queryByTestId("sign-in")).toBeNull();
   await act(async () => jest.advanceTimersByTimeAsync(999));
   expect(screen.queryByLabelText(loading)).toBeNull();
   await act(async () => jest.advanceTimersByTimeAsync(1));
   expect(screen.getByLabelText(loading)).toBeOnTheScreen();
   await act(async () => finish(ready()));
-  expect(screen.getByTestId("facts")).toBeOnTheScreen();
+  expect(screen.getByTestId("sign-in")).toBeOnTheScreen();
   expect(screen.queryByTestId("start")).toBeNull();
 });
 
@@ -68,13 +64,12 @@ test("a start without an answer ends in a notice, and trying again waits for tha
   expect(screen.getByRole("alert")).toHaveTextContent(notices.noAnswer);
   expect(mockStart).toHaveBeenCalledTimes(1);
   await act(async () => finish(ready()));
-  expect(screen.getByTestId("facts")).toBeOnTheScreen();
+  expect(screen.getByTestId("sign-in")).toBeOnTheScreen();
 });
 
 test("what could not be carried over is said on the first screen", async () => {
   mockStart.mockResolvedValue(ready([notices.signInAgain]));
   await open();
-  await home();
   expect(screen.getByRole("alert")).toHaveTextContent(notices.signInAgain);
 });
 
@@ -98,7 +93,6 @@ test("a key that cannot be used yet is said, tried again, and no longer said onc
     return { remove: () => back.splice(back.indexOf(listener), 1) } as never;
   });
   await open();
-  await home();
   expect(screen.getByRole("alert")).toHaveTextContent(strings.migration.keyMissing);
   await act(async () => jest.advanceTimersByTimeAsync(5_000));
   expect(retryIdentity).toHaveBeenCalledTimes(1);
@@ -118,7 +112,6 @@ test("a key that cannot be used yet is said, tried again, and no longer said onc
 test("a session that the service ended is said on the first screen", async () => {
   mockStart.mockResolvedValue(ready([], phoneData({ sessionExpired: () => true })));
   await open();
-  await home();
   expect(screen.getByRole("alert")).toHaveTextContent(strings.connection.signedOut);
 });
 
@@ -128,7 +121,7 @@ test.each<MigrationNotice>(["oldDataUnread", "newerVersion", "locked", "storageF
   expect(screen.getByRole("alert")).toHaveTextContent(notices[notice]);
   await fireEvent.press(screen.getByText(retry));
   expect(mockStart).toHaveBeenLastCalledWith(undefined);
-  expect(screen.getByTestId("facts")).toBeOnTheScreen();
+  expect(screen.getByTestId("sign-in")).toBeOnTheScreen();
 });
 
 test.each([fresh, older])("a choice says what is lost and goes into the next try; $kind is asked for twice", async (final) => {
@@ -162,5 +155,5 @@ test.each<MigrationNotice>(["background", "locked"])("after %s it goes on by its
   await act(async () => jest.advanceTimersByTimeAsync(1_000));
   expect(screen.getByLabelText(loading)).toBeOnTheScreen();
   await act(async () => finish(ready()));
-  expect(screen.getByTestId("facts")).toBeOnTheScreen();
+  expect(screen.getByTestId("sign-in")).toBeOnTheScreen();
 });

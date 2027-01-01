@@ -17,34 +17,41 @@ async function open(internal: boolean) {
   mockExtra.internal = internal;
   await render(<App />);
   await act(async () => undefined);
-  const layout = { x: 0, y: 0, width: 390, height: 700 };
-  await fireEvent(screen.getByTestId("facts"), "layout", { nativeEvent: { layout } });
+}
+async function layOutFacts() {
+  await fireEvent(screen.getByTestId("facts"), "layout", { nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 700 } } });
 }
 
-test("the app opens on the home screen", async () => {
+test("a phone without an account starts with the sign-in", async () => {
   await open(false);
-  expect(screen.getByText("JavaScript engine")).toBeOnTheScreen();
+  expect(screen.getByTestId("sign-in")).toBeOnTheScreen();
+  expect(screen.queryByTestId("machines")).toBeNull();
 });
 
-test("an internal build opens the component gallery from the home screen", async () => {
+test("an internal build leads to its version facts and the component gallery", async () => {
   await open(true);
+  await fireEvent.press(screen.getByTestId("open-build-info"));
+  await layOutFacts();
+  expect(screen.getByText("JavaScript engine")).toBeOnTheScreen();
   await fireEvent.press(screen.getByTestId("open-gallery"));
   expect(await screen.findByTestId("page-buttons")).toBeOnTheScreen();
 });
 
-test("a store build has no way to the component gallery", async () => {
+test("a store build has no way to them", async () => {
   await open(false);
-  expect(screen.queryByTestId("open-gallery")).toBeNull();
+  expect(screen.queryByTestId("open-build-info")).toBeNull();
 });
 
-test("the home screen says when connections cannot work, and why", async () => {
+test("a start without Rust says that connections cannot work, and why", async () => {
   mockCoreFailure = "TypeError: Rust could not start";
   await open(false);
+  await layOutFacts();
+  expect(screen.queryByText("JavaScript engine")).toBeNull();
   expect(screen.getByRole("alert")).toHaveTextContent("Connections are unavailable in this app. (TypeError: Rust could not start)");
   mockCoreFailure = null;
 });
 
-test("the home screen shows no notice when Rust started", async () => {
+test("the sign-in shows no notice when nothing went wrong", async () => {
   await open(false);
   expect(screen.queryByRole("alert")).toBeNull();
 });

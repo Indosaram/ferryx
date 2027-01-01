@@ -19,6 +19,7 @@ export function SignInScreen({ navigation, notices, children }: SignInScreenProp
   const { signIn } = useAccount();
   const { email: known, sending, error } = useSyncExternalStore(signIn.subscribe, signIn.state);
   const expired = usePhoneData((data) => data.sessionExpired());
+  const keyMissing = usePhoneData((data) => data.attachIdentity() === "importing");
   const [email, setEmail] = useState(known);
   const say = strings.account.signIn;
   const send = async () => {
@@ -29,6 +30,7 @@ export function SignInScreen({ navigation, notices, children }: SignInScreenProp
     <Screen testID="sign-in">
       <View style={styles.page}>
         {expired ? <ErrorNote message={strings.connection.signedOut} /> : null}
+        {keyMissing ? <ErrorNote message={strings.migration.keyMissing} /> : null}
         {notices.map((notice) => (
           <ErrorNote key={notice} message={notice} />
         ))}

@@ -1,4 +1,4 @@
-import { fireEvent, render as renderNative, screen } from "@testing-library/react-native";
+import { act, fireEvent, render as renderNative, screen } from "@testing-library/react-native";
 import { notificationAsync } from "expo-haptics";
 import type { ReactElement } from "react";
 import { Platform } from "react-native";
@@ -123,8 +123,8 @@ test("a failure is felt as the platform's error", () => {
 
 test.each(Object.keys(pages) as PageName[])("the gallery shows the %s page", async page => {
   await renderNative(<App />);
-  const layout = { x: 0, y: 0, width: 390, height: 700 };
-  await fireEvent(screen.getByTestId("facts"), "layout", { nativeEvent: { layout } });
+  await act(async () => undefined);
+  await fireEvent.press(screen.getByTestId("open-build-info"));
   await fireEvent.press(screen.getByTestId("open-gallery"));
   await fireEvent.press(await screen.findByTestId(`page-${page}`));
   expect(screen.getByTestId(page === "list" ? "list" : `content-${page}`)).toBeOnTheScreen();
