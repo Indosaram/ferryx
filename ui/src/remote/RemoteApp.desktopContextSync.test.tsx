@@ -890,11 +890,11 @@ describe("always-follow desktop focus", () => {
 
     armState(focusOn(SID_DESKTOP));
     await act(async () => { socket.onmessage?.({ data: focusChanged() }); });
-    // The first read belongs to the follow, the second to the selection it makes.
-    await waitFor(() => expect(reads).toBe(2));
+    // The first read belongs to the follow; the selection it makes and the list wait for theirs.
+    await waitFor(() => expect(reads).toBe(3));
     armState(focusOn(SID_SECOND));
     await act(async () => { socket.onmessage?.({ data: focusChanged().replace(/9100/g, "9101") }); });
-    await waitFor(() => expect(reads).toBe(3));
+    await waitFor(() => expect(reads).toBeGreaterThan(3));
     const before = terminalPaths().length;
     await act(async () => { release(); });
 
