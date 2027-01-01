@@ -29,6 +29,8 @@ import { createPairedOpener } from "../paired";
 import type { WirePorts } from "../ports";
 
 const need = (name: string) => process.env[name] ?? (() => { throw new Error(`${name} is not set`); })();
+/** What happens in a run, for one that fails: VERBOSE=1. */
+const say = (text: string) => void (process.env.VERBOSE && process.stderr.write(`${text}\n`));
 const children: ChildProcess[] = [];
 const links: Link[] = [];
 const directory = () => mkdtempSync(join(tmpdir(), "ferryx-conn-"));
@@ -113,7 +115,7 @@ const httpFetch = ((input: string, init: RequestInit = {}) =>
       let body = "";
       for await (const chunk of answer) body += chunk;
       const status = answer.statusCode ?? 0;
-      if (status >= 400) process.stderr.write(`${status} ${body}\n`);
+      if (status >= 400) say(`${status} ${body}`);
       resolve({
         ok: status >= 200 && status < 300,
         status,
@@ -188,7 +190,11 @@ async function startRelay(peer: string, port: number) {
 
 const createPeerConnection = ((configuration) => {
   const { RTCPeerConnection } = require(need("WERIFT"));
-  return new RTCPeerConnection(configuration);
+  const peer = new RTCPeerConnection(configuration);
+  for (const name of ["iceconnectionstatechange", "connectionstatechange", "icegatheringstatechange"]) {
+    peer.addEventListener(name, () => say(`${name}: ice ${peer.iceConnectionState}, peer ${peer.connectionState}, gathering ${peer.iceGatheringState}`));
+  }
+  return peer;
 }) as CreatePeerConnection;
 
 /**
@@ -212,7 +218,7 @@ function phone(addresses: string[], change: Partial<PairedComputer> = {}, accoun
   const warnings: string[] = [];
   const warn = (message: string) => {
     warnings.push(message);
-    if (process.env.VERBOSE) process.stderr.write(`${message}\n`);
+    say(message);
   };
   const ports: WirePorts = {
     core,
@@ -239,7 +245,7 @@ function phone(addresses: string[], change: Partial<PairedComputer> = {}, accoun
   const open = account ? createAccountOpener("test-peer", ports) : createPairedOpener({ hostId: "h", machineId: "test-peer", deviceToken: "device", attachPublicKey: machineKey, enrollmentEpoch: "1", hints, ...change }, ports);
   const link = createLink(open, account !== undefined, { clock: systemClock, network: network.port, app: app.port, access: access.port, random: Math.random, warn });
   links.push(link);
-  if (process.env.VERBOSE) link.subscribe(() => process.stderr.write(`${JSON.stringify(link.state())}\n`));
+  link.subscribe(() => say(JSON.stringify(link.state())));
   return { link, app, network, opened, warnings, core };
 }
 
@@ -389,12 +395,14 @@ describe("over a real relay", () => {
     link.want();
     await reach(link, "connected");
     const connection = link.connection()!;
+    connection.onRoute((route) => say(`route ${route}`));
     await new Promise<void>((resolve) => {
       const stop = connection.onRoute((route) => route === "webrtc" && resolve(stop()));
       if (connection.route === "webrtc") resolve();
     });
     const body = "w".repeat(2 * 1024 * 1024);
     await connection.fetch("/report", { method: "POST", body, timeoutMs: 60_000 });
+    say("the computer has it");
     await peer.line(/REPORT/);
     expect(peer.log.filter((line) => line.includes(`REPORT ${body}`))).toHaveLength(1);
     expect(relay.machine.log.some((line) => line.includes("REPORT"))).toBe(false);
