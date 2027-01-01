@@ -60,9 +60,11 @@ export const strings = {
     choice,
     loading: "Getting your Ferryx data ready",
     machineKeysPending: "Some security keys of your computers could not be saved yet. Ferryx tries again the next time it opens.",
-    keyMissing: "The key your computers know this phone by could not be read or saved, so Ferryx does not connect yet. It tries again the next time it opens.",
+    keyMissing: "The key your computers know this phone by could not be read or saved, so Ferryx does not connect yet. It keeps trying while it is open.",
   },
   connection: {
+    signedOut: "Your session expired. Sign in again to reach your computers. Unsent messages are still here.",
+    phoneKeyUnread: "The security keys on this phone could not be read, so Ferryx can't connect. It keeps trying; unlocking the phone or restarting it can help.",
     reconnecting: (name: string) => `Reconnecting to ${name}`,
     slow: "Still connecting... your computer may be asleep.",
     sessionExpired: (name: string) => `Your session expired. Sign in again to reconnect to ${name}.`,

@@ -25,10 +25,13 @@ function hintsOf(origins: readonly PublishedOriginRecord[]): RouteHint[] {
   });
 }
 
+/** `storeFailed`: the package has no code for a phone that could not read its own key or pins. */
+type Raced = DirectRouteDecision & { storeFailed: boolean };
 type Direct = Extract<DirectRouteDecision, { transport: "direct" }>;
 
 /** Why no address may be used. A refusal comes from the computer itself, as only it has the pinned key. */
-function noRoute({ rejected }: DirectRouteDecision, otherwise: string): ConnectionError {
+function noRoute({ rejected, storeFailed }: Raced, otherwise: string): ConnectionError {
+  if (storeFailed) return new ConnectionError("ATTACH_STORE_FAILED", "the phone could not read its key or its pins");
   const code = ["MACHINE_KEY_CHANGED", "UNAUTHENTICATED"].find((known) => rejected.some((route) => route.code === known));
   const noneUnderstood = rejected.length > 0 && rejected.every((route) => route.code === "HANDSHAKE_FAILED");
   return new ConnectionError(code ?? (noneUnderstood ? "HANDSHAKE_FAILED" : otherwise), "no direct address proved the pinned key");
@@ -76,17 +79,25 @@ export function createPairedOpener(computer: PairedComputer, ports: WirePorts) {
         },
       });
 
-    const race = (preference: "auto" | "direct") =>
-      raceNativeDirectRoute({
+    const race = async (preference: "auto" | "direct"): Promise<Raced> => {
+      const probe = nativeDirectProbe(ports.core);
+      let storeFailed = false;
+      const decision = await raceNativeDirectRoute({
         candidates: candidates(relayOrigin !== null),
         machineId,
         enrollmentEpoch,
         machineAttachPublicKey: attachPublicKey,
-        nativeDirectProbe: nativeDirectProbe(ports.core),
+        async nativeDirectProbe(request, until) {
+          const answer = await probe(request, until);
+          storeFailed ||= !answer.ok && answer.code === "ATTACH_STORE_FAILED";
+          return answer;
+        },
         runtime: "native-mobile",
         transportPreference: preference,
         clock: ports.clock,
       });
+      return { ...decision, storeFailed };
+    };
 
     const openDirect = async ({ candidate, route: proven }: Direct, until?: AbortSignal): Promise<DirectRoute> => {
       const openStream = async () =>

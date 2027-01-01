@@ -133,6 +133,8 @@ export type FaultCode =
   | "MACHINE_KEY_CHANGED"
   | "ACCOUNT_MISMATCH"
   | "REPAIR_REQUIRED"
+  /** The phone could not read its own key or its pins. The pairing is as good as before. */
+  | "ATTACH_STORE_FAILED"
   | "UPDATE_REQUIRED"
   | "RATE_LIMITED"
   | "DIRECT_ROUTE_UNAVAILABLE"

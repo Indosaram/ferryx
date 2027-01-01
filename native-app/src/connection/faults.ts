@@ -32,7 +32,7 @@ const CODES: Readonly<Record<string, FaultCode>> = {
   // The computer finished the handshake but does not know this phone's key.
   UNAUTHENTICATED: "REPAIR_REQUIRED",
   PAIRING_REFUSED: "REPAIR_REQUIRED",
-  ATTACH_STORE_FAILED: "REPAIR_REQUIRED",
+  ATTACH_STORE_FAILED: "ATTACH_STORE_FAILED",
   // None of these changes by asking again: one side speaks what the other does not.
   ALLOCATE_SESSION_NOT_FOUND: "UPDATE_REQUIRED",
   INVALID_RELAY_ORIGIN: "UPDATE_REQUIRED",
@@ -61,5 +61,5 @@ export function faultOf(error: unknown): Fault {
 
 /** Faults that waiting can end. Every other one needs the person, so it is never retried alone. */
 export function isTransient({ code }: Fault): boolean {
-  return code === "TRANSPORT_ERROR" || code === "MACHINE_OFFLINE" || code === "RATE_LIMITED";
+  return code === "TRANSPORT_ERROR" || code === "MACHINE_OFFLINE" || code === "RATE_LIMITED" || code === "ATTACH_STORE_FAILED";
 }

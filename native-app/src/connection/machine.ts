@@ -17,7 +17,8 @@ export type Phase =
   | { name: "idle" }
   /** Waiting for the phone: its stored identity, a network, or the app to be on screen. */
   | { name: "paused"; reason: "identity" | "network" | "hidden" }
-  | { name: "connecting" }
+  /** `after` is what ended the attempt before. */
+  | { name: "connecting"; after?: Fault }
   | { name: "connected" }
   | { name: "checking" }
   | { name: "retrying"; fault: Fault }
@@ -112,7 +113,7 @@ function begin(state: LinkState, now: number): Step {
   }
   const generation = state.generation + 1;
   return {
-    state: { ...state, generation, phase: { name: "connecting" } },
+    state: { ...state, generation, phase: { name: "connecting", ...(state.phase.name === "retrying" ? { after: state.phase.fault } : {}) } },
     effects: [...before, { type: "open", generation }],
   };
 }
