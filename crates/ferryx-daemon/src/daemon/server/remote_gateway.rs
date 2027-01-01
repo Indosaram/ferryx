@@ -292,7 +292,7 @@ impl DaemonServer {
                     Err(error) => DaemonResponse::Error {
                         code: Some(error.code.into()),
                         message: error.message,
-                        details: None,
+                        details: error.details.map(serde_json::Value::Object),
                     },
                 }
             }

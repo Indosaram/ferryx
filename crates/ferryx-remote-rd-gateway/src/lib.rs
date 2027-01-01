@@ -114,6 +114,8 @@ pub fn classify_host_error_code(message: &str) -> &'static str {
 pub struct RdError {
     pub code: &'static str,
     pub message: String,
+    /// The structured part of an agent failure (`reason`, `next`, `applied`).
+    pub details: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl RdError {
@@ -121,6 +123,7 @@ impl RdError {
         Self {
             code,
             message: message.into(),
+            details: None,
         }
     }
 
@@ -2201,20 +2204,21 @@ fn rd_error_response(error: &RdError) -> Response {
 /// Wire error response for paired-host `/remote-desktop/agent` and `/handoff/resolve` routes,
 /// formatted as [`ferryx_remote_core::machine_error::ErrorEnvelope`] so `MachineClient` preserves
 /// every typed `RD_*` error code across direct and relay transports.
-fn rd_agent_error_response(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+fn rd_agent_error_response(error: RdError) -> Response {
+    let status = error.status();
     let envelope = ferryx_remote_core::machine_error::ErrorEnvelope {
         error: ferryx_remote_core::machine_error::MachineError {
-            code: code.to_owned(),
-            message: message.into(),
+            code: error.code.to_owned(),
+            message: error.message,
             retryable: matches!(
-                code,
+                error.code,
                 "RD_SESSION_DISCONNECTED"
                     | "RD_NO_FRAME"
                     | "RD_HOST_UNAVAILABLE"
                     | "RD_DRIVER_BUSY"
             ),
             request_id: uuid::Uuid::new_v4().to_string(),
-            details: serde_json::Map::new(),
+            details: error.details.unwrap_or_default(),
         },
     };
     (
@@ -2384,11 +2388,10 @@ async fn agent_handler(
         Err(response) => return *response,
     };
     let Ok(Json(req)) = body else {
-        return rd_agent_error_response(
-            StatusCode::BAD_REQUEST,
+        return rd_agent_error_response(RdError::new(
             "INVALID_REQUEST",
             "invalid remote desktop agent JSON body",
-        );
+        ));
     };
     let caller = agent::RdAgentCaller {
         controller_id: req.controller_id,
@@ -2403,7 +2406,7 @@ async fn agent_handler(
             Json(value),
         )
             .into_response(),
-        Err(error) => rd_agent_error_response(error.status(), error.code, error.message),
+        Err(error) => rd_agent_error_response(error),
     }
 }
 
@@ -2444,7 +2447,7 @@ async fn handoff_resolve_handler(
             Json(serde_json::json!({ "ok": true, "handoff": handoff })),
         )
             .into_response(),
-        Err(error) => rd_agent_error_response(error.status(), error.code, error.message),
+        Err(error) => rd_agent_error_response(error),
     }
 }
 
@@ -4558,11 +4561,10 @@ mod tests {
             assert_eq!(disabled_done.code, "RD_AGENT_DISABLED");
 
             // rd_agent_error_response emits a valid ErrorEnvelope for paired-host MachineClient.
-            let resp = rd_agent_error_response(
-                StatusCode::CONFLICT,
+            let resp = rd_agent_error_response(RdError::new(
                 "RD_DRIVER_BUSY",
                 "another controller holds the lease",
-            );
+            ));
             assert_eq!(resp.status(), StatusCode::CONFLICT);
             let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
                 .await
@@ -4571,6 +4573,7 @@ mod tests {
                 serde_json::from_slice(&body).expect("valid ErrorEnvelope");
             assert_eq!(envelope.error.code, "RD_DRIVER_BUSY");
             assert!(envelope.error.retryable);
+            assert!(envelope.error.details.is_empty());
 
             // kick_sync still sends Reset even when warm session is active.
             host.set_with_agent(true, true, true, true, Some(true))
@@ -4586,6 +4589,101 @@ mod tests {
                 .lock()
                 .unwrap()
                 .contains(&ferryx_rd_proto::InputEventType::Reset));
+        }
+
+        /// Accepts `capacity` input events, then fails.
+        struct LimitedAgentBackend {
+            capacity: std::sync::Mutex<usize>,
+        }
+
+        impl ferryx_rd_app::agent_server::AgentServerBackend for LimitedAgentBackend {
+            fn send_input_event(&self, _event: ferryx_rd_proto::InputEvent) -> Result<(), String> {
+                let mut capacity = self.capacity.lock().unwrap();
+                *capacity = capacity
+                    .checked_sub(1)
+                    .ok_or("scripted transmission failure")?;
+                Ok(())
+            }
+            fn get_screen_info(&self) -> ferryx_rd_app::agent_input::ScreenInfo {
+                ferryx_rd_app::agent_input::ScreenInfo {
+                    width: 128,
+                    height: 64,
+                    scale: 1.0,
+                    logical_width: None,
+                    logical_height: None,
+                    monitors: vec![],
+                    connected_host: "fake-host".into(),
+                }
+            }
+            fn get_latest_frame_nv12(&self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+                None
+            }
+        }
+
+        #[tokio::test]
+        async fn rd_agent_input_failures_keep_reason_next_and_applied() {
+            use ferryx_daemon_protocol::protocol::{RdAgentInputAction, RdAgentOp};
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let host = Arc::new(RemoteDesktopHost::new(Some(dir.path().to_path_buf())));
+            host.agent_service()
+                .set_test_backend(Some(Arc::new(LimitedAgentBackend {
+                    capacity: std::sync::Mutex::new(4),
+                })));
+            let caller = agent::RdAgentCaller {
+                controller_id: "ctrl-a".into(),
+                controller_label: "Agent A".into(),
+                source_machine_id: None,
+            };
+            let claimed = host
+                .execute_agent_op(
+                    caller.clone(),
+                    RdAgentOp::DriverClaim { ttl_secs: Some(30) },
+                )
+                .await
+                .expect("claim");
+            let token = claimed["leaseToken"].as_str().unwrap().to_owned();
+            let type_text = |text: String| {
+                host.execute_agent_op(
+                    caller.clone(),
+                    RdAgentOp::Action {
+                        action: RdAgentInputAction::TypeText {
+                            text,
+                            delay_ms: 0,
+                            paste_mode: false,
+                        },
+                        lease_token: Some(token.clone()),
+                    },
+                )
+            };
+
+            let refused = type_text("a".repeat(2049)).await.unwrap_err();
+            assert_eq!(refused.code, "INVALID_REQUEST");
+            let details = refused.details.expect("structured refusal");
+            assert_eq!(details["reason"], "action_too_large");
+            assert!(!details.contains_key("applied"));
+
+            // Two key events per character: 4 accepted events typed "ab".
+            let failed = type_text("abc".into()).await.unwrap_err();
+            assert_eq!(failed.code, "RD_INPUT_FAILED");
+            let expected = serde_json::json!({
+                "reason": "backend_error",
+                "next": [
+                    "rd_release_all",
+                    "rd_get_screen_info",
+                    "rd_type_text {\"text\":\"<the same text from character 2 (0-based) on>\"}",
+                ],
+                "applied": 4,
+            });
+            assert_eq!(serde_json::json!(failed.details), expected);
+
+            let resp = rd_agent_error_response(failed);
+            let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .expect("read body");
+            let envelope: ferryx_remote_core::machine_error::ErrorEnvelope =
+                serde_json::from_slice(&body).expect("valid ErrorEnvelope");
+            assert_eq!(serde_json::json!(envelope.error.details), expected);
         }
     }
 }
