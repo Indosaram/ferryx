@@ -39,6 +39,11 @@ pub type ExitStatusSlot = Arc<RwLock<Option<i32>>>;
 pub type TerminalAlertPublisher =
     Arc<dyn Fn(&str, super::screen_mirror::TerminalAlerts) + Send + Sync>;
 
+/// The notice a pane shows where output is missing; its text is
+/// [`GAP_SEAM_TEXT`](super::screen_mirror::GAP_SEAM_TEXT).
+pub const GAP_SEAM: &[u8] =
+    b"\r\n\x1b[0m\x1b[33m[Ferryx: output stream gap - some terminal output was missed]\x1b[0m\r\n";
+
 /// Output after which the screen holds nothing drawn earlier: a full reset (RIS), an erase of
 /// the whole display (ED 2), or entering the alternate screen, which starts blank.
 fn resets_whole_screen(bytes: &[u8]) -> bool {
@@ -2217,7 +2222,6 @@ impl TerminalOutputHub {
     pub fn publish_gap(&self, session_id: &str) -> Option<OutputChunk> {
         let session_hub = self.sessions.read().get(session_id).cloned()?;
         let mut hub = session_hub.write();
-        const GAP_SEAM: &[u8] = b"\r\n\x1b[0m\x1b[33m[Ferryx: output stream gap - some terminal output was missed]\x1b[0m\r\n";
         let sequence = hub.buffer.push(GAP_SEAM.to_vec())?.sequence;
         // Retained text coalesces across chunks; output after the seam starts its own record so
         // retention past the gap floor stays addressable by sequence.

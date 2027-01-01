@@ -1,6 +1,6 @@
 //! Daemon relay transport, deliberately independent of the SSH helper runtime.
 //! The owner drives receive and keepalive; no task, process or PTY is spawned here.
-use super::output_hub::TerminalOutputHub;
+use super::output_hub::{TerminalOutputHub, GAP_SEAM};
 use ferryx_daemon_client::remote::machine_protocol as m;
 use ferryx_foundation::scoped_contracts::Epoch;
 #[cfg(test)]
@@ -1012,6 +1012,16 @@ impl Proxy {
                 // Only a frame with a gap carries the reset that keeps old output from repeating.
                 if restart && gap.is_none() {
                     bytes.splice(0..0, HARD_RESET.iter().copied());
+                }
+                // That reset also erases the notice of the gap, so a pane that held output says
+                // it again. A restart replays everything the owner still has.
+                if gap.is_some()
+                    && !restart
+                    && self.descriptor.after_sequence.is_some()
+                    && bytes.starts_with(HARD_RESET)
+                {
+                    let after = HARD_RESET.len();
+                    bytes.splice(after..after, GAP_SEAM.iter().copied());
                 }
                 // Sliced, so one large frame does not empty the recovery ring.
                 for slice in bytes.chunks(BACKFILL_PUBLISH_BYTES) {

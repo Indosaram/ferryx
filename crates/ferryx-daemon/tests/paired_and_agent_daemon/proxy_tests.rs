@@ -1121,6 +1121,14 @@ async fn a_live_catch_up_leaves_the_older_history_loadable() {
         assert!(chunk.bytes.len() <= 64 * 1024);
         published.extend_from_slice(&chunk.bytes);
     }
+    // The catch-up resets the pane, so the notice that output was missed follows the reset.
+    let text = String::from_utf8_lossy(&published);
+    let notice = text
+        .find(crate::terminal::screen_mirror::GAP_SEAM_TEXT)
+        .expect("the pane says that output was missed");
+    let reset = text.find("\x1bc").expect("the catch-up resets the pane");
+    assert!(text.find("FIRST").unwrap() < reset && reset < notice);
+    assert!(notice < text.find("NNNN").unwrap());
     let marker = crate::terminal::paired_daemon::HISTORY_REBUILT;
     let rebuilt = [b"\x1bcFIRST-IMAGES-NEWEST".as_slice(), marker].concat();
     assert!(published.ends_with(&rebuilt));
