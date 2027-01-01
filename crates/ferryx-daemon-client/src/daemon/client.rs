@@ -2863,6 +2863,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                 DaemonRequest::RegisterWorkspace {
                     workspace_id: workspace_id.into(),
                     repo_root: repo_root.into(),
+                    is_listed: false,
                 },
                 identity,
                 deadline,
@@ -5413,12 +5414,23 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         workspace_id: &str,
         repo_root: &str,
     ) -> Result<(), IpcError> {
+        self.register_project(workspace_id, repo_root, false).await
+    }
+
+    /// Registers a project, unless `is_listed` and it was removed: then nobody asked to add it.
+    pub async fn register_project(
+        &self,
+        workspace_id: &str,
+        repo_root: &str,
+        is_listed: bool,
+    ) -> Result<(), IpcError> {
         // Registration precedes every spawn, so it rides the spawn pool: concurrent batch
         // spawns must not serialize on the shared general connection here.
         let resp = self
             .send_on_spawn_pool(DaemonRequest::RegisterWorkspace {
                 workspace_id: workspace_id.to_string(),
                 repo_root: repo_root.to_string(),
+                is_listed,
             })
             .await?;
 

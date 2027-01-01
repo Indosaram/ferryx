@@ -642,7 +642,10 @@ export function reportLocalRegistrationFailure(project: RegisteredProject, error
 
 // Restored workspace tabs spawn as soon as the shell mounts. Boot awaits the active project
 // before publishing the bootstrap, then heals the inactive projects in the background.
-export async function ensureLocalProjectsRegistered(projects: RegisteredProject[]): Promise<void> {
+/** With `isListed`, one that was removed stays away; without it, a person wants the project. */
+export async function ensureLocalProjectsRegistered(
+  projects: RegisteredProject[], options: { isListed?: true } = {},
+): Promise<void> {
   if (!isTauriRuntime()) return;
   const pending = projects.filter(
     (project) =>
@@ -656,7 +659,7 @@ export async function ensureLocalProjectsRegistered(projects: RegisteredProject[
   await Promise.all(
     pending.map(async (project) => {
       try {
-        await registerProject({ workspaceId: project.workspaceId, repoPath: project.repoRoot });
+        await registerProject({ workspaceId: project.workspaceId, repoPath: project.repoRoot, ...options });
         healedLocalWorkspaceIds.add(project.workspaceId);
       } catch (error) {
         console.warn("Local workspace registration skipped:", project.workspaceId, error);
@@ -1040,7 +1043,7 @@ export function App() {
         ]);
         if (!cancelled) {
           setBootstrap(prepared);
-          void ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId !== prepared.activeProjectId));
+          void ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId !== prepared.activeProjectId), { isListed: true });
         }
       })
       .catch(async (error) => {
@@ -1099,7 +1102,7 @@ export function App() {
           ]);
           if (!cancelled) {
             setBootstrap(prepared);
-            void ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId !== prepared.activeProjectId));
+            void ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId !== prepared.activeProjectId), { isListed: true });
           }
         }
       });

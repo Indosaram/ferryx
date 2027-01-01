@@ -1196,12 +1196,19 @@ impl DaemonServer {
                 Ok(DaemonRequest::RegisterWorkspace {
                     workspace_id,
                     repo_root,
+                    is_listed,
                 }) => {
                     if Box::pin(self.session_service.removal_pending(&workspace_id)).await {
                         DaemonResponse::Error {
                             message: "The earlier removal of this project is not finished".into(),
                             code: Some("MACHINE_SERVICE_UNAVAILABLE".into()),
                             details: Some(serde_json::json!({ "retryable": true })),
+                        }
+                    } else if is_listed && !self.session_service.takes_layouts_of(&workspace_id).await {
+                        DaemonResponse::Error {
+                            message: "The project was removed".into(),
+                            code: Some("PROJECT_NOT_FOUND".into()),
+                            details: None,
                         }
                     } else {
                         let service = Arc::clone(&self.session_service.workspace_service);

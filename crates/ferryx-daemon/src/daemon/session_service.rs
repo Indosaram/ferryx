@@ -2694,7 +2694,7 @@ impl DaemonSessionService {
     }
 
     /// Whether the layouts of a project may be written: not after its removal, until it is added again.
-    async fn takes_layouts_of(&self, workspace_id: &str) -> bool {
+    pub(super) async fn takes_layouts_of(&self, workspace_id: &str) -> bool {
         if !self.is_removed(workspace_id) {
             return true;
         }

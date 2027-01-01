@@ -7,8 +7,8 @@ use super::records::{current_id_in, is_background, named_sessions, TAB_GRACE_MS}
 use super::recovery::remove_leaves;
 use super::store::{rest_of, LayoutChange, PaneLayouts, PaneRecord, PaneState, PaneTab};
 use crate::daemon::session_service::{
-    bump_layout_generation, eviction_for, is_layout_of, new_layout_start, store_bucket, touch_layout,
-    validate_layout_tabs, DaemonSessionService, LayoutKey, MAX_SHARED_LAYOUT_TABS,
+    bump_layout_generation, eviction_for, is_layout_of, new_layout_start, store_bucket,
+    touch_layout, validate_layout_tabs, DaemonSessionService, LayoutKey, MAX_SHARED_LAYOUT_TABS,
 };
 use crate::daemon::ssh_layouts::target_path;
 use crate::remote::machine_protocol::{SharedLayout, SharedPane, SharedProviderSession, SharedTab};
@@ -252,14 +252,14 @@ pub(super) fn join_documents(
     let count = moved.len();
     let mut rest = Vec::new();
     for mut tab in moved {
-        if !rest.is_empty() {
-            rest.push(tab);
-            continue;
-        }
         let own = tab.id.clone();
         let mut copy = 1;
         let is_there = |id: &str| tabs.iter().any(|other| other.id == id);
         if tab.pane_tree.is_none() && is_there(&own) {
+            continue;
+        }
+        if !rest.is_empty() {
+            rest.push(tab);
             continue;
         }
         while is_there(&tab.id) {

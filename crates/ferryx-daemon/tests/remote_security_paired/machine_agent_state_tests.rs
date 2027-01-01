@@ -6492,3 +6492,29 @@ async fn an_ssh_project_added_again_is_kept_here_again() {
     fixture.close().await;
     outcome.unwrap();
 }
+
+/// The daemon removes an SSH project before the list of SSH projects drops it. A window that writes
+/// in between must not undo the removal.
+#[tokio::test]
+async fn a_write_before_an_ssh_project_is_off_its_list_does_not_undo_the_removal() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let (desktop, ssh_id) = ssh_desktop(&fixture, &root.path().join("viewer"), &workspace);
+    let sessions = desktop.session_service();
+    let mut tabs = one_leaf("");
+    tabs[0].id = "t".into();
+    sessions.handle_unregister_workspace(&ssh_id).await.unwrap();
+    let listed = sessions
+        .put_layout_for(&ssh_id, Some("main"), 0, tabs.clone())
+        .await;
+    assert_eq!(listed.unwrap().revision, 1);
+
+    let store = sessions.ssh_store_path_for_test();
+    crate::ssh::projects::unregister(&store, &ssh_id).unwrap();
+    let late = sessions
+        .put_layout_for(&ssh_id, Some("main"), 1, tabs)
+        .await;
+    assert!(late.is_err());
+    fixture.close().await;
+}

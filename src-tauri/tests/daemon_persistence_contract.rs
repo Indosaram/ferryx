@@ -366,6 +366,7 @@ impl TestDaemonClient {
             .send_request(&DaemonRequest::RegisterWorkspace {
                 workspace_id: workspace_id.to_string(),
                 repo_root: repo_root.to_string_lossy().to_string(),
+                is_listed: false,
             })
             .await?;
         match resp {

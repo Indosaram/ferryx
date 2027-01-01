@@ -245,6 +245,7 @@ async fn project_registration_returns_canonical_root_and_lists_local_branches() 
         RegisterProjectRequest {
             workspace_id: "project-a".into(),
             repo_path: nested,
+            is_listed: false,
         },
     )
     .await
@@ -302,6 +303,7 @@ async fn project_registration_is_idempotent_for_the_same_workspace_and_root() {
     let request = RegisterProjectRequest {
         workspace_id: "project-a".into(),
         repo_path: repo.path().to_path_buf(),
+        is_listed: false,
     };
 
     let first = cmd_project_register(
@@ -448,6 +450,7 @@ async fn project_registration_enforces_one_workspace_id_per_canonical_root() {
         RegisterProjectRequest {
             workspace_id: "project-a".into(),
             repo_path: repo.path().to_path_buf(),
+            is_listed: false,
         },
     )
     .await
@@ -466,6 +469,7 @@ async fn project_registration_enforces_one_workspace_id_per_canonical_root() {
             RegisterProjectRequest {
                 workspace_id: requested_id.into(),
                 repo_path,
+                is_listed: false,
             },
         )
         .await
@@ -492,6 +496,7 @@ async fn project_registration_enforces_one_workspace_id_per_canonical_root() {
         RegisterProjectRequest {
             workspace_id: "project-b".into(),
             repo_path: other_repo.path().to_path_buf(),
+            is_listed: false,
         },
     )
     .await
@@ -507,6 +512,7 @@ async fn project_registration_enforces_one_workspace_id_per_canonical_root() {
         RegisterProjectRequest {
             workspace_id: "project-a".into(),
             repo_path: third_repo.path().to_path_buf(),
+            is_listed: false,
         },
     )
     .await
@@ -621,6 +627,7 @@ async fn project_registration_accepts_non_git_roots_and_rejects_unregistered_bra
         RegisterProjectRequest {
             workspace_id: "plain-project".into(),
             repo_path: non_repo.path().to_path_buf(),
+            is_listed: false,
         },
     )
     .await

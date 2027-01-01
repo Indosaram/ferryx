@@ -93,6 +93,7 @@ pub async fn cmd_project_register(
 ) -> Result<RegisteredProject, IpcError> {
     let registry = (*registry).clone();
     let client = daemon_client.inner().clone();
+    let is_listed = request.is_listed;
     let registered = run_blocking(move || {
         register_canonical_project(
             &registry,
@@ -103,9 +104,10 @@ pub async fn cmd_project_register(
     .await?;
 
     client
-        .register_workspace(
+        .register_project(
             &registered.workspace_id,
             &registered.repo_root.to_string_lossy(),
+            is_listed,
         )
         .await?;
 

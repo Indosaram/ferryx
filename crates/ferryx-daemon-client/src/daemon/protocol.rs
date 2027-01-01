@@ -886,6 +886,9 @@ pub enum DaemonRequest {
     RegisterWorkspace {
         workspace_id: String,
         repo_root: String,
+        /// The client only repeats what it lists: a project that was removed is not added again.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_listed: bool,
     },
     #[serde(rename_all = "camelCase")]
     UnregisterWorkspace {
@@ -5529,6 +5532,7 @@ mod tests {
         let reg_req = DaemonRequest::RegisterWorkspace {
             workspace_id: "ws-123".to_string(),
             repo_root: "/path/to/repo".to_string(),
+            is_listed: false,
         };
         let reg_json = serde_json::to_string(&reg_req).expect("serialize register");
         assert!(reg_json.contains(r#""workspaceId":"ws-123""#));

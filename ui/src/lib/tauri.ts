@@ -336,7 +336,8 @@ export async function isDemoMode(): Promise<boolean> {
   }
 }
 
-export async function registerProject(request: { workspaceId: string; repoPath: string }) {
+/** `isListed`: a window repeats what it lists, so the daemon adds no project that was removed. */
+export async function registerProject(request: { workspaceId: string; repoPath: string; isListed?: boolean }) {
   return invokeCommand<RegisteredProject>("cmd_project_register", { request });
 }
 

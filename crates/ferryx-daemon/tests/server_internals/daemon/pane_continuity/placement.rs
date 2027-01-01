@@ -1859,3 +1859,62 @@ async fn a_removed_ssh_project_takes_no_layouts() {
     assert!(matches!(written, Err(LayoutPutError::Unavailable)));
     assert!(daemon.service.pane_continuity.layouts().layouts.is_empty());
 }
+
+/// A file tab that both documents have is not kept for later, where it would outlive its closing.
+#[tokio::test(start_paused = true)]
+async fn a_closed_tab_that_both_documents_had_stays_closed() {
+    let host = Host::new();
+    let key = digest_key(&host.worktree(".ferryx-worktrees/old/feat"));
+    let mut full: Vec<SharedTab> = (0..127).map(|at| web(&format!("new{at}"))).collect();
+    full.push(web("both"));
+    host.store_as_older_version(vec![
+        stored("wt:feat", 4, vec![web("old0"), web("old1"), web("both")]),
+        stored(&key, 2, full.clone()),
+    ]);
+    let daemon = host.restart_with(&[]).await;
+    full.truncate(100);
+    daemon.put(Some(&key), full.clone()).await;
+    full.extend([web("old0"), web("old1")]);
+    assert_eq!(daemon.service.layout_for("ws", Some(&key)).tabs, full);
+}
+
+/// Tabs that wait for room follow at the next start too, and no client hears of where they wait.
+#[tokio::test(start_paused = true)]
+async fn waiting_tabs_follow_at_a_start_and_are_not_announced() {
+    let host = Host::new();
+    let key = digest_key(&host.worktree(".ferryx-worktrees/old/feat"));
+    let waiting = format!("rest:{key}");
+    let many = |count: usize| -> Vec<SharedTab> {
+        (0..count).map(|at| web(&format!("new{at}"))).collect()
+    };
+    host.store_as_older_version(vec![
+        stored(&waiting, 1, vec![web("old0"), web("old1")]),
+        stored(&key, 2, many(127)),
+    ]);
+    let daemon = host.restart_with(&[]).await;
+    assert_eq!(names(&daemon, &key)[127..], ["old0"]);
+
+    let mut changes = daemon.service.pane_continuity.subscribe_layout_changes();
+    daemon.put(Some(&key), many(1)).await;
+    assert_eq!(names(&daemon, &key), ["new0", "old1"]);
+    let told = std::iter::from_fn(|| changes.try_recv().ok());
+    let told: Vec<_> = told.map(|it| it.worktree_key.unwrap()).collect();
+    assert_eq!(told, [&*key, &*key]);
+}
+
+/// A document keeps its start when it only changes its key, so its clients go on from what they read.
+#[tokio::test(start_paused = true)]
+async fn a_moved_document_keeps_its_start() {
+    let host = Host::new();
+    let key = digest_key(&host.worktree(".ferryx-worktrees/old/feat"));
+    let mut old = stored("wt:feat", 4, vec![web("w")]);
+    old.start_id = Some("first".into());
+    host.store_as_older_version(vec![old]);
+    let daemon = host.restart_with(&[]).await;
+    let moved = daemon.service.layout_for("ws", Some(&key));
+    assert_eq!(
+        (moved.revision, moved.start_id.as_deref()),
+        (5, Some("first"))
+    );
+    assert_eq!(moved.tabs, [web("w")]);
+}

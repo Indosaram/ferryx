@@ -866,7 +866,7 @@ describe("App project workspace flow", () => {
       expect(upToBootstrap).toMatch(/await Promise\.all\(\[[\s\S]*withTimeout\(/);
       expect(upToBootstrap).toContain("ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId === prepared.activeProjectId))");
       const afterBootstrap = branch.slice(branch.indexOf("setBootstrap(prepared)"));
-      expect(afterBootstrap).toContain("ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId !== prepared.activeProjectId))");
+      expect(afterBootstrap).toContain("ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId !== prepared.activeProjectId), { isListed: true })");
     }
   });
 
@@ -994,6 +994,19 @@ describe("App project workspace flow", () => {
     expect(native.registerProject).toHaveBeenCalledWith({ workspaceId: "heal-unit-a", repoPath: "/repo/heal-unit-a" });
     expect(native.registerProject).toHaveBeenCalledWith({ workspaceId: "heal-unit-b", repoPath: "/repo/heal-unit-b" });
     expect(native.registerProject).not.toHaveBeenCalledWith(expect.objectContaining({ workspaceId: "default" }));
+  });
+
+  it("registers saved projects as listed ones, and adds one again only when a person retries", async () => {
+    native.isTauriRuntime.mockReturnValue(true);
+    native.registerProject.mockClear();
+    const saved = { workspaceId: "heal-removed", repoRoot: "/repo/heal-removed", gitRoot: null };
+    native.registerProject.mockRejectedValueOnce(new Error("removed"));
+    await ensureLocalProjectsRegistered([saved], { isListed: true });
+    expect(native.registerProject.mock.calls).toEqual([
+      [{ workspaceId: "heal-removed", repoPath: "/repo/heal-removed", isListed: true }],
+    ]);
+    await ensureLocalProjectsRegistered([saved]);
+    expect(native.registerProject).toHaveBeenLastCalledWith({ workspaceId: "heal-removed", repoPath: "/repo/heal-removed" });
   });
 
   it("reports a runtime error in plain words, without its code or details", async () => {
