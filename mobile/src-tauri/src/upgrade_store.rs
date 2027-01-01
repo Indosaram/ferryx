@@ -1,7 +1,7 @@
 //! Commands over [`ferryx_mobile_ffi::upgrade_store`]: the copy of the page's storage that the
 //! React Native app takes over. `ui/src/remote/upgradeSnapshot.ts` calls them.
 
-use ferryx_mobile_ffi::upgrade_store::api::{self, PageChanges, WebSnapshot, WebSync};
+use ferryx_mobile_ffi::upgrade_store::api::{self, WebRequest};
 use ferryx_mobile_ffi::upgrade_store::keys::KeyRule;
 use ferryx_mobile_ffi::upgrade_store::StoreError;
 
@@ -27,31 +27,8 @@ pub fn upgrade_store_rules() -> Vec<KeyRule> {
 }
 
 #[tauri::command]
-pub async fn upgrade_store_sync(snapshot: WebSnapshot) -> Result<WebSync, UpgradeStoreError> {
-    Ok(api::sync_web(snapshot).await?)
-}
-
-#[tauri::command]
-pub async fn upgrade_store_record(changes: PageChanges) -> Result<String, UpgradeStoreError> {
-    Ok(api::record_web(changes).await?)
-}
-
-#[tauri::command]
-pub async fn upgrade_store_put_blob(
-    cursor: Option<String>,
-    key: String,
-    value: String,
-    data: String,
-) -> Result<String, UpgradeStoreError> {
-    Ok(api::put_web_blob(cursor, key, value, data).await?)
-}
-
-#[tauri::command]
-pub async fn upgrade_store_blob(key: String) -> Result<Option<String>, UpgradeStoreError> {
-    Ok(api::web_blob(key).await?)
-}
-
-#[tauri::command]
-pub async fn upgrade_store_settle(settled: bool) -> Result<(), UpgradeStoreError> {
-    Ok(api::settle_web(settled).await?)
+pub async fn upgrade_store_request(
+    request: WebRequest,
+) -> Result<serde_json::Value, UpgradeStoreError> {
+    Ok(api::web_request(request).await?)
 }

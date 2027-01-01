@@ -1,18 +1,16 @@
-//! Two apps on one phone: `WebApp` stands for 1.4.0, the bridge and the rollback build, whose state is
-//! its own storage; the new app is the store itself.
+//! Two apps on one phone: `WebApp` is the page of 1.4.0, the bridge and the rollback build and starts
+//! by the rules of `ui/src/remote/upgradeSnapshot.ts`; the new app is the store itself.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use ferryx_attach_core::generate_attach_identity;
 
 use super::disk::crash;
-use super::document::PageSession;
 use super::*;
 use crate::attach_bridge::{check_pin, prove_direct_route, test_machine, NativeDirectProbeRequest};
 
+mod measure;
 mod page_server;
-mod pages;
 mod sequence;
 
 const ORIGIN_KEY: &str = "ferryx.account.tokenOrigin";
@@ -22,6 +20,7 @@ const DRAFT: &str = "ferryx.chatDraft.thread";
 const HOSTS: &str = "ferryx_remote_hosts";
 const APPEARANCE: &str = "ferryx.settings.appearance";
 const BACKGROUND: &str = "idb:ferryx.themeBackgrounds/theme-1";
+const QUEUE: &str = "ferryx.referenceChat.queue:h1|s1";
 const PIN: &str = "ferryx.account.machine_attach_key_pin.m1";
 
 #[derive(Default)]
@@ -93,130 +92,174 @@ impl Phone {
         self.store().entries().unwrap()
     }
 
-    /// The new app starts, with the hidden page of the old origin when it asks for it.
-    fn start_native(&self, web: &WebApp) -> ImportReport {
+    /// The new app starts and may read the old storage.
+    fn start_native(&self, web: &WebApp) -> Result<(), StoreError> {
         let store = self.store();
-        if store.open_native().unwrap().needs_web_export {
-            let (merge, _) = store.sync_web(web.exported(), &web.page()).unwrap();
-            for key in merge.wanted_blobs {
-                let (value, bytes) = &web.blobs[&key];
-                store
-                    .put_blob(Writer::Web, key, value.clone(), bytes)
-                    .unwrap();
-            }
+        if store.open_native()?.ready {
+            return Ok(());
         }
-        store.finish_import(&self.attach_dir(), false).unwrap()
+        let page = web.copy();
+        for key in store.plan_take_over(Some(&page))?.wanted_blobs {
+            let (value, bytes) = &web.blobs[&key];
+            store.stage_blob(key, value.clone(), bytes)?;
+        }
+        store.take_over(Some(&page), TakeOverChoice::Nothing)
     }
 
     fn native(&self, changes: &[(&str, Option<&str>)]) {
-        self.store().record(Writer::Native, owned(changes)).unwrap();
+        self.store().record(owned(changes)).unwrap();
     }
-}
 
-fn sent(changes: &[(&str, Option<&str>)]) -> Vec<PageChange> {
-    owned(changes)
-        .into_iter()
-        .map(|(key, value)| PageChange {
-            key,
-            value,
-            base: None,
-        })
-        .collect()
+    fn fail_keystore(&self, error: Option<KeystoreError>) {
+        self.keystore.lock().unwrap().error = error;
+    }
 }
 
 fn owned(changes: &[(&str, Option<&str>)]) -> Vec<Change> {
     changes
         .iter()
-        .map(|(key, value)| (key.to_string(), value.map(str::to_string)))
+        .map(|(key, value)| ((*key).to_string(), value.map(str::to_string)))
         .collect()
 }
 
-/// The web app: localStorage and IndexedDB, and the cursor it keeps beside them.
+/// The page's own storage.
 #[derive(Clone, Default)]
 struct WebApp {
     storage: BTreeMap<String, String>,
     blobs: BTreeMap<String, (String, Vec<u8>)>,
-    cursor: Option<String>,
-    session: Option<PageSession>,
-    held: Option<String>,
+    mark: Option<(Uuid, u64)>,
+    unread: Databases,
 }
 
 impl WebApp {
-    fn page(&self) -> Page {
-        Page {
-            cursor: self.cursor.clone(),
-            session: self.session,
-            held: self.held.clone(),
-        }
-    }
-
     fn exported(&self) -> BTreeMap<String, String> {
-        let mut all = self.storage.clone();
-        all.extend(
-            self.blobs
-                .iter()
-                .map(|(key, (value, _))| (key.clone(), value.clone())),
-        );
+        let blobs = self
+            .blobs
+            .iter()
+            .map(|(key, (value, _))| (key.clone(), value.clone()));
+        let mut all: BTreeMap<String, String> =
+            self.storage.clone().into_iter().chain(blobs).collect();
+        all.retain(|key, _| keys::scope(key).is_some() && !self.unread.holds(key));
         all
     }
 
-    /// A change in 1.4.0, or one whose export did not happen.
+    fn copy(&self) -> PageCopy {
+        PageCopy {
+            id: self.mark.map(|(id, _)| id),
+            edit: self.mark.map_or(0, |(_, edit)| edit),
+            entries: self.exported(),
+            unread: self.unread,
+        }
+    }
+
+    /// 1.4.0 changes its storage.
     fn change(&mut self, changes: &[(&str, Option<&str>)]) {
         for (key, value) in changes {
             match value {
-                Some(value) => self.storage.insert(key.to_string(), value.to_string()),
+                Some(value) => self
+                    .storage
+                    .insert((*key).to_string(), (*value).to_string()),
                 None => self.storage.remove(*key),
             };
         }
     }
 
-    /// The bridge or the rollback build starts.
-    fn start(&mut self, phone: &Phone) {
-        self.try_start(&phone.store()).unwrap();
+    fn sign_in(&mut self, token: &str) {
+        self.change(&session(token, &identity(token)));
     }
 
-    fn try_start(&mut self, store: &UpgradeStore) -> Result<(), StoreError> {
-        let (merge, cursor) = store.sync_web(self.exported(), &self.page())?;
-        for (key, value) in merge.apply {
-            match (keys::scope(&key), value) {
-                (Some(KeyScope::Blob), Some(value)) => {
-                    let bytes = store.blob(&key)?.expect("a stored background");
-                    self.blobs.insert(key, (value, bytes));
-                }
-                (Some(KeyScope::Blob), None) => {
-                    self.blobs.remove(&key);
-                }
-                (_, Some(value)) => {
-                    self.storage.insert(key, value);
-                }
-                (_, None) => {
-                    self.storage.remove(&key);
-                }
-            }
+    /// The bridge raises its mark first.
+    fn edit(&mut self, changes: &[(&str, Option<&str>)]) {
+        if let Some((_, edit)) = &mut self.mark {
+            *edit += 1;
         }
-        self.cursor = Some(cursor);
-        self.session = None;
-        for key in merge.wanted_blobs {
-            let (value, bytes) = self.blobs[&key].clone();
-            self.cursor = Some(store.put_blob(Writer::Web, key, value, &bytes)?);
+        self.change(changes);
+    }
+
+    fn export(&self, store: &UpgradeStore) -> Result<(), StoreError> {
+        for key in store.export_web(self.copy(), false)? {
+            let (value, bytes) = &self.blobs[&key];
+            store.stage_blob(key, value.clone(), bytes)?;
         }
+        assert!(store.export_web(self.copy(), false)?.is_empty());
         Ok(())
     }
 
-    /// A change in the running bridge, which exports it.
-    fn use_bridge(&mut self, phone: &Phone, changes: &[(&str, Option<&str>)]) {
-        self.change(changes);
-        self.cursor = Some(
-            phone
-                .store()
-                .record_web(&self.page(), sent(changes))
-                .unwrap(),
-        );
-        self.session = None;
+    /// Starts the bridge. An error is the blocking notice; the page has not started then.
+    fn start(&mut self, store: &UpgradeStore) -> Result<(), StoreError> {
+        store.mark_pending()?;
+        let token = self.storage.get(TOKEN_KEY).cloned();
+        let state = store.web_state(token.as_deref())?;
+        let current = self
+            .mark
+            .is_some_and(|(id, edit)| state.id == Some(id.to_string()) && edit >= state.edit);
+        match state.owner {
+            "none" => {
+                self.mark.get_or_insert((Uuid::new_v4(), 0));
+                // The page is the truth; its copy may fail.
+                return ignore_lock(self.export(store));
+            }
+            "web" if current => {
+                // 1.4.0 can have changed the page without raising the number.
+                if let Some((_, edit)) = &mut self.mark {
+                    *edit += 1;
+                }
+                if state.ended {
+                    self.storage.retain(|key, _| {
+                        !matches!(
+                            keys::scope(key),
+                            Some(KeyScope::Session | KeyScope::Account)
+                        )
+                    });
+                }
+                return ignore_lock(self.export(store));
+            }
+            "unknown" => return Err(StoreError::Unreadable),
+            _ => {}
+        }
+        let handover = store.begin_web(self.copy())?;
+        self.mark = None;
+        crash::point()?;
+        self.storage.clear();
+        self.blobs.clear();
+        for (key, value) in handover.entries {
+            crash::point()?;
+            if let Some(bytes) = store.blob(&key)? {
+                self.blobs.insert(key, (value, bytes));
+            } else {
+                self.storage.insert(key, value);
+            }
+        }
+        self.mark = Some((handover.id, handover.edit));
+        crash::point()?;
+        store.commit_web(handover.id, Databases::default())
     }
 
-    fn sign_in(&mut self, token: &str) {
-        self.change(&session(token, &identity(token)));
+    /// The explicit choice after a failed start: the older data of this phone.
+    fn start_older(&mut self, store: &UpgradeStore) -> Result<(), StoreError> {
+        self.mark = None;
+        let bytes = self.blobs.clone();
+        let entries = store.older_data(self.exported())?;
+        self.storage = entries
+            .iter()
+            .filter(|(key, _)| !bytes.contains_key(*key))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        self.blobs = bytes;
+        self.mark = Some((Uuid::new_v4(), 0));
+        for key in store.export_web(self.copy(), true)? {
+            let (value, bytes) = &self.blobs[&key];
+            store.stage_blob(key, value.clone(), bytes)?;
+        }
+        store.export_web(self.copy(), true).map(drop)
+    }
+}
+
+/// A copy that fails does not hold up the page. A crash does.
+fn ignore_lock(result: Result<(), StoreError>) -> Result<(), StoreError> {
+    match result {
+        Err(StoreError::KeyUnavailable | StoreError::NewerFormat) => Ok(()),
+        result => result,
     }
 }
 
@@ -280,344 +323,418 @@ fn storage_error(kind: &str) -> StoreError {
     }
 }
 
-#[test]
-fn the_bridge_hands_everything_to_the_new_app() {
+fn owner(phone: &Phone) -> &'static str {
+    phone.store().web_state(None).unwrap().owner
+}
+
+/// A phone the new app owns, and the page the bridge left.
+fn native_phone() -> (Phone, WebApp) {
     let phone = Phone::new();
     let mut web = used_app();
-    let before = web.exported();
-    web.start(&phone);
-    assert!(web.exported() == before, "the export changed the web app");
-    phone.store().settle_web(true).unwrap();
-    assert!(!phone.store().open_native().unwrap().needs_web_export);
+    web.start(&phone.store()).unwrap();
+    phone.start_native(&web).unwrap();
+    (phone, web)
+}
 
-    let report = phone.start_native(&WebApp::default());
-    assert_eq!(
-        report,
-        ImportReport {
-            already_imported: false,
-            signed_in: true,
-            attach_key: AttachKeyState::Valid,
-            pins: 1,
-            pins_pending: false,
-            web_waiting: false,
-            web_given_up: false,
-        }
-    );
+#[test]
+fn every_owner_has_all_earlier_changes() {
+    let phone = Phone::new();
+    let mut web = used_app();
+    web.start(&phone.store()).unwrap();
     assert_same(&phone, &web);
-    assert!(phone.start_native(&WebApp::default()).already_imported);
-}
+    web.edit(&[(DRAFT, Some("bridge")), (HOSTS, None)]);
+    web.export(&phone.store()).unwrap();
+    web.edit(&[(APPEARANCE, Some("not exported"))]);
 
-#[test]
-fn a_user_without_the_bridge_is_taken_over_from_the_old_origin_once() {
-    let phone = Phone::new();
-    let web = used_app();
-    let report = phone.start_native(&web);
-    assert!(report.signed_in && !report.already_imported);
+    phone.start_native(&web).unwrap();
+    assert_eq!(owner(&phone), "native");
     assert_same(&phone, &web);
-    assert!(!phone.store().open_native().unwrap().needs_web_export);
-}
-
-#[test]
-fn only_listed_keys_are_kept_whoever_sends_them() {
-    let phone = Phone::new();
-    let mut web = used_app();
-    web.change(&[
-        ("ferryx.projects", Some("desktop")),
-        ("ferryx.account.entitlement:https://relay", Some("cache")),
-        ("somebody.else", Some("x")),
-        ("ferryx.chatDraft.", Some("no thread")),
-    ]);
-    web.start(&phone);
-    for key in ["ferryx.projects", "somebody.else"] {
-        phone.native(&[(key, Some("x"))]);
-        assert!(web.storage.contains_key(key), "{key} was touched");
-    }
-    let stored = phone.values();
-    assert!(stored.keys().all(|key| keys::scope(key).is_some()));
-    assert_eq!(stored.len(), used_app().exported().len());
-}
-
-/// 1.4.0, bridge, new, rollback, new, with a change to one key at every step.
-#[test]
-fn the_latest_change_wins_through_the_whole_round_trip() {
-    let phone = Phone::new();
-    let mut web = used_app();
-    web.change(&[(DRAFT, Some("1.4.0"))]);
-
-    web.start(&phone);
-    web.use_bridge(&phone, &[(DRAFT, Some("bridge")), (HOSTS, Some("bridge"))]);
-
-    phone.start_native(&web);
-    assert_eq!(phone.values()[DRAFT], "bridge");
-    phone.native(&[
-        (DRAFT, Some("new")),
-        (APPEARANCE, None),
-        ("ferryx_remote_token_h2", Some("paired in the new app")),
-    ]);
+    phone.native(&[(DRAFT, Some("new app")), (HOSTS, Some("h2"))]);
     phone
         .store()
-        .put_blob(Writer::Native, BACKGROUND.into(), "new".into(), b"new png")
+        .put_blob(BACKGROUND.into(), "new".into(), b"new png")
         .unwrap();
 
-    web.start(&phone);
-    assert_eq!(web.storage[DRAFT], "new");
-    assert_eq!(web.storage[HOSTS], "bridge");
-    assert!(!web.storage.contains_key(APPEARANCE));
-    assert_eq!(
-        web.storage["ferryx_remote_token_h2"],
-        "paired in the new app"
-    );
+    web.start(&phone.store()).unwrap();
+    assert_eq!(owner(&phone), "web");
+    assert_same(&phone, &web);
+    assert_eq!(web.storage[DRAFT], "new app");
     assert_eq!(web.blobs[BACKGROUND].1, b"new png");
+    web.edit(&[(DRAFT, Some("rollback"))]);
+
+    phone.start_native(&web).unwrap();
+    assert_eq!(phone.values()[DRAFT], "rollback");
+    assert_eq!(phone.values()[HOSTS], "h2");
+}
+
+#[test]
+fn the_new_app_reads_1_4_0_directly_and_never_twice() {
+    let phone = Phone::new();
+    let mut web = used_app();
+    phone.start_native(&web).unwrap();
     assert_same(&phone, &web);
-    web.use_bridge(
-        &phone,
-        &[(DRAFT, Some("rollback")), (APPEARANCE, Some("dark"))],
+    web.change(&[(DRAFT, Some("later in the old app"))]);
+    let before = phone.values();
+    phone.start_native(&web).unwrap();
+    assert!(phone.values() == before);
+    assert_eq!(
+        phone
+            .store()
+            .take_over(Some(&web.copy()), TakeOverChoice::Fresh),
+        Err(StoreError::NotOwner)
+    );
+}
+
+#[test]
+fn changes_1_4_0_made_after_the_bridge_are_taken() {
+    let phone = Phone::new();
+    let mut web = used_app();
+    web.start(&phone.store()).unwrap();
+    let (id, edit) = web.mark.unwrap();
+    phone.store().settle_web(true, id, edit).unwrap();
+    assert!(!phone.file(PENDING_FILE).exists());
+    web.change(&[(DRAFT, Some("1.4.0 again"))]);
+    phone.start_native(&web).unwrap();
+    assert_eq!(phone.values()[DRAFT], "1.4.0 again");
+}
+
+#[test]
+fn a_page_that_was_emptied_or_went_back_is_restored() {
+    for emptied in [true, false] {
+        let phone = Phone::new();
+        let mut web = used_app();
+        web.start(&phone.store()).unwrap();
+        let earlier = web.clone();
+        web.edit(&[(DRAFT, Some("newest"))]);
+        web.export(&phone.store()).unwrap();
+        let mut page = if emptied { WebApp::default() } else { earlier };
+        let mut taken = page.clone();
+        page.start(&phone.store()).unwrap();
+        assert_eq!(page.storage[DRAFT], "newest");
+        assert_same(&phone, &page);
+
+        // The new app takes the store too, whole.
+        taken.unread = Databases::default();
+        phone.start_native(&taken).unwrap();
+        assert!(phone.values() == page.exported());
+    }
+}
+
+#[test]
+fn a_page_that_lost_the_hand_over_is_restored() {
+    let (phone, before) = native_phone();
+    phone.native(&[(DRAFT, Some("new app"))]);
+    let mut web = before.clone();
+    web.start(&phone.store()).unwrap();
+    // WebKit had not written any of it.
+    let mut web = before;
+    web.start(&phone.store()).unwrap();
+    assert_eq!(web.storage[DRAFT], "new app");
+}
+
+#[test]
+fn the_page_cannot_write_what_it_does_not_own() {
+    let (phone, mut web) = native_phone();
+    let values = phone.values();
+    web.edit(&[(DRAFT, Some("stale")), (TOKEN_KEY, None)]);
+    assert_eq!(web.export(&phone.store()), Err(StoreError::NotOwner));
+    web.mark = None;
+    assert!(web.export(&phone.store()).is_err());
+    assert!(phone.values() == values);
+
+    web.start(&phone.store()).unwrap();
+    assert_eq!(
+        phone.store().record(owned(&[(DRAFT, Some("x"))])),
+        Err(StoreError::NotOwner)
+    );
+}
+
+#[test]
+fn an_ended_session_is_in_no_copy() {
+    let (phone, mut web) = native_phone();
+    phone.native(&[(TOKEN_KEY, None)]);
+    assert!(!phone.values().contains_key(IDENTITY) && !phone.values().contains_key(LAST_TARGET));
+    assert!(phone.values().contains_key(DRAFT));
+    let stale = web.clone();
+    web.start(&phone.store()).unwrap();
+    assert!(!web.storage.contains_key(TOKEN_KEY));
+
+    // Not from older data, nor after the store was lost, nor by 1.4.0.
+    std::fs::remove_file(phone.file(STORE_FILE)).unwrap();
+    let mut old = WebApp {
+        mark: None,
+        ..stale
+    };
+    phone.start_native(&old).unwrap();
+    assert!(!phone.values().contains_key(TOKEN_KEY));
+    std::fs::write(phone.file(STORE_FILE), b"damaged").unwrap();
+    old.start_older(&phone.store()).unwrap();
+    assert!(!old.storage.contains_key(TOKEN_KEY));
+
+    old.edit(&session("token-2", &identity("token-2")));
+    old.export(&phone.store()).unwrap();
+    phone.start_native(&old).unwrap();
+    assert_eq!(phone.values()[TOKEN_KEY], "token-2");
+}
+
+/// The page writes the ended token down before its copy, without needing the key.
+#[test]
+fn a_sign_out_counts_when_only_its_list_was_written() {
+    let phone = Phone::new();
+    let mut web = used_app();
+    web.start(&phone.store()).unwrap();
+    let not_flushed = web.clone();
+    phone.fail_keystore(Some(KeystoreError::Unavailable("locked".into())));
+    phone.store().end_session("token-1").unwrap();
+    phone.fail_keystore(None);
+    let mut web = not_flushed;
+    web.start(&phone.store()).unwrap();
+    assert!(!web.storage.contains_key(TOKEN_KEY));
+    assert!(!phone.values().contains_key(TOKEN_KEY));
+}
+
+#[test]
+fn an_unread_database_keeps_its_copy_or_is_asked_about() {
+    let account = Databases::named(&["idb:ferryx.account/".to_string()]);
+    let phone = Phone::new();
+    let mut web = used_app();
+    web.start(&phone.store()).unwrap();
+    let key = web.storage[ATTACH_KEY].clone();
+    web.unread = account;
+    web.edit(&[(DRAFT, Some("newer"))]);
+    web.export(&phone.store()).unwrap();
+    assert_eq!(phone.values()[ATTACH_KEY], key);
+    phone.start_native(&web).unwrap();
+    assert_eq!(phone.values()[ATTACH_KEY], key);
+    assert_eq!(phone.values()[DRAFT], "newer");
+
+    let phone = Phone::new();
+    let mut web = used_app();
+    web.unread = account;
+    web.start(&phone.store()).unwrap();
+    for bridged in [true, false] {
+        if !bridged {
+            std::fs::remove_file(phone.file(STORE_FILE)).unwrap();
+        }
+        let store = phone.store();
+        let plan = store.plan_take_over(Some(&web.copy())).unwrap();
+        assert_eq!(plan.missing, account.names());
+    }
+    assert_eq!(phone.start_native(&web), Err(StoreError::Incomplete));
+    let store = phone.store();
+    let blob = &web.blobs[BACKGROUND];
+    store
+        .stage_blob(BACKGROUND.into(), blob.0.clone(), &blob.1)
+        .unwrap();
+    store
+        .take_over(Some(&web.copy()), TakeOverChoice::WithoutMissing)
+        .unwrap();
+    assert_same(&phone, &web);
+}
+
+#[test]
+fn a_database_the_page_could_not_take_back_is_not_exported() {
+    let account = Databases::named(&["idb:ferryx.account/".to_string()]);
+    let (phone, mut web) = native_phone();
+    let store = phone.store();
+    let key = phone.values()[ATTACH_KEY].clone();
+    let handover = store.begin_web(web.copy()).unwrap();
+    web.mark = Some((handover.id, handover.edit));
+    web.change(&[(ATTACH_KEY, Some("a key the page made itself"))]);
+    store.commit_web(handover.id, account).unwrap();
+    assert_eq!(
+        store.web_state(None).unwrap().restore_pending,
+        account.names()
     );
 
-    phone.start_native(&WebApp::default());
-    assert_same(&phone, &web);
-    assert_eq!(phone.values()[DRAFT], "rollback");
-}
-
-/// 1.4.0 put over the bridge by hand changes localStorage and leaves the cursor as it was.
-#[test]
-fn changes_of_an_app_without_the_exporter_are_not_undone() {
-    let phone = Phone::new();
-    let mut web = used_app();
-    web.start(&phone);
-    web.change(&[(DRAFT, None), (HOSTS, Some("1.4.0 again"))]);
-    web.change(&[(TOKEN_KEY, None), (ORIGIN_KEY, None), (IDENTITY, None)]);
-    web.start(&phone);
-    let stored = phone.values();
-    assert_eq!(stored[HOSTS], "1.4.0 again");
-    assert!(!stored.contains_key(DRAFT) && !stored.contains_key(TOKEN_KEY));
-}
-
-/// WebKit writes localStorage some time later, so a killed app can come back with older values.
-#[test]
-fn values_local_storage_lost_come_back_from_the_store() {
-    let phone = Phone::new();
-    let mut web = used_app();
-    web.start(&phone);
-    let on_disk = web.clone();
-    web.use_bridge(&phone, &[(TOKEN_KEY, Some("rotated")), (DRAFT, Some("a"))]);
-    web.use_bridge(&phone, &[(DRAFT, Some("ab"))]);
-
-    let mut web = on_disk;
-    web.start(&phone);
-    assert_eq!(web.storage[TOKEN_KEY], "rotated");
-    assert_eq!(web.storage[DRAFT], "ab");
+    web.edit(&[(DRAFT, Some("goes on"))]);
+    web.export(&store).unwrap();
+    assert_eq!(phone.values()[ATTACH_KEY], key);
+    assert_eq!(phone.values()[DRAFT], "goes on");
+    assert_eq!(
+        store.restore_entries().unwrap(),
+        BTreeMap::from([(ATTACH_KEY.to_string(), key.clone())])
+    );
+    web.change(&[(ATTACH_KEY, Some(&key))]);
+    store.restored(account).unwrap();
+    assert!(store.web_state(None).unwrap().restore_pending.is_empty());
 }
 
 #[test]
-fn a_change_that_was_never_exported_is_newer_than_the_store() {
+fn the_user_decides_when_the_old_storage_cannot_be_read() {
+    // Everything was copied: nothing to ask.
     let phone = Phone::new();
     let mut web = used_app();
-    web.start(&phone);
-    web.change(&[(DRAFT, Some("typed before the crash"))]);
-    // The bridge died in front of the user, so the new app looks at the old origin once more.
-    assert!(phone.store().open_native().unwrap().needs_web_export);
-    phone.start_native(&web);
-    assert_eq!(phone.values()[DRAFT], "typed before the crash");
-}
-
-#[test]
-fn a_missing_attach_key_or_background_is_restored_not_deleted() {
-    let phone = Phone::new();
-    let mut web = used_app();
-    web.start(&phone);
-    let whole = web.exported();
-    web.storage.remove(ATTACH_KEY);
-    web.blobs.clear();
-    web.start(&phone);
-    assert!(web.exported() == whole);
-
-    let mut removed = web.clone();
-    removed.blobs.clear();
+    web.change(&[(
+        QUEUE,
+        Some(r#"{"version":1,"messages":[{"id":"1","text":"waiting"}]}"#),
+    )]);
+    web.start(&phone.store()).unwrap();
+    let (id, edit) = web.mark.unwrap();
+    phone.store().settle_web(true, id, edit).unwrap();
     phone
         .store()
-        .record(Writer::Web, owned(&[(BACKGROUND, None)]))
+        .take_over(None, TakeOverChoice::Nothing)
         .unwrap();
-    assert_eq!(phone.store().blob(BACKGROUND).unwrap(), None);
-    assert_eq!(std::fs::read_dir(phone.file(BLOBS)).unwrap().count(), 0);
-}
+    assert_same(&phone, &web);
 
-#[test]
-fn an_account_signed_out_in_the_new_app_never_returns() {
-    let phone = Phone::new();
-    let web = used_app();
-    phone.start_native(&web);
-    phone.native(&[(TOKEN_KEY, None)]);
-    let stored = phone.values();
-    for key in [TOKEN_KEY, ORIGIN_KEY, IDENTITY, LAST_TARGET] {
-        assert!(!stored.contains_key(key), "{key}");
-    }
-    assert_eq!(
-        stored[DRAFT], web.storage[DRAFT],
-        "a draft is not the account"
-    );
-
-    // localStorage still has the token, once with its cursor and once without.
-    for cursor in [
-        None,
-        Some(
-            phone
-                .store()
-                .load(&mut phone.store().lock().unwrap())
-                .unwrap()
-                .cursor(),
-        ),
-    ] {
-        let mut rollback = web.clone();
-        rollback.cursor = cursor;
-        rollback.change(&[(
-            "ferryx.account.preferred_session.v2.x",
-            Some("never exported"),
-        )]);
-        rollback.start(&phone);
-        for key in [
-            TOKEN_KEY,
-            ORIGIN_KEY,
-            IDENTITY,
-            LAST_TARGET,
-            "ferryx.account.preferred_session.v2.x",
-        ] {
-            assert!(!rollback.storage.contains_key(key), "{key} stayed");
+    for choice in [TakeOverChoice::Copy, TakeOverChoice::Fresh] {
+        let phone = Phone::new();
+        web.mark = None;
+        web.start(&phone.store()).unwrap();
+        let store = phone.store();
+        assert!(store.open_native().unwrap().copy_saved_at.is_some());
+        assert!(store.plan_take_over(None).unwrap().may_be_old);
+        assert_eq!(
+            store.take_over(None, TakeOverChoice::Nothing),
+            Err(StoreError::Incomplete)
+        );
+        assert_eq!(owner(&phone), "web");
+        store.take_over(None, choice).unwrap();
+        assert!(phone.store().open_native().unwrap().ready);
+        let values = phone.values();
+        if choice == TakeOverChoice::Fresh {
+            assert!(values.is_empty() && phone.file(REPLACED_FILE).exists());
+        } else {
+            // It may have been sent since.
+            assert!(!values.contains_key(QUEUE));
+            assert_eq!(values["ferryx.referenceChat.draft:h1|s1"], "waiting");
+            assert_eq!(values[TOKEN_KEY], "token-1");
         }
-        assert!(!phone.values().contains_key(TOKEN_KEY));
     }
-}
-
-#[test]
-fn a_signed_out_token_is_refused_even_after_the_store_was_lost() {
-    let phone = Phone::new();
-    let mut web = used_app();
-    let old = web.clone();
-    web.start(&phone);
-    web.use_bridge(&phone, &[(TOKEN_KEY, Some("rotated"))]);
-    phone.start_native(&web);
-    phone.native(&[(TOKEN_KEY, None)]);
-    std::fs::write(phone.file(STORE_FILE), b"damaged").unwrap();
-
-    // Both the last token and the one before it.
-    for mut rollback in [web, old] {
-        rollback.start(&phone);
-        assert!(!rollback.storage.contains_key(TOKEN_KEY));
-        assert!(!rollback.storage.contains_key(IDENTITY));
-        assert!(!phone.values().contains_key(TOKEN_KEY));
-        assert_eq!(phone.values()[HOSTS], rollback.storage[HOSTS]);
-    }
-}
-
-#[test]
-fn signing_in_again_supersedes_the_sign_out() {
-    let phone = Phone::new();
-    let mut web = used_app();
-    web.start(&phone);
-    phone.start_native(&web);
-    phone.native(&[(TOKEN_KEY, None)]);
-    phone.native(&session("token-2", &identity("token-2")));
-    assert_eq!(phone.values()[TOKEN_KEY], "token-2");
-
-    web.start(&phone);
-    assert_eq!(web.storage[TOKEN_KEY], "token-2");
-    assert_eq!(web.storage[IDENTITY], identity("token-2"));
-
-    // The same in the bridge: out, and in again.
-    web.use_bridge(
-        &phone,
-        &[(TOKEN_KEY, None), (ORIGIN_KEY, None), (IDENTITY, None)],
-    );
-    assert!(!phone.values().contains_key(IDENTITY));
-    let next = identity("token-3");
-    web.use_bridge(&phone, &session("token-3", &next));
-    phone.start_native(&web);
-    assert_eq!(phone.values()[TOKEN_KEY], "token-3");
-    phone.native(&[(TOKEN_KEY, Some("token-1"))]);
+    let empty = Phone::new();
     assert_eq!(
-        phone.values()[TOKEN_KEY],
-        "token-3",
-        "an ended session came back"
+        empty.store().plan_take_over(None),
+        Err(StoreError::Incomplete)
     );
+    empty
+        .store()
+        .take_over(None, TakeOverChoice::Fresh)
+        .unwrap();
+    assert!(empty.store().open_native().unwrap().ready);
 }
 
 #[test]
-fn a_session_is_never_mixed_from_two_accounts() {
-    let phone = Phone::new();
-    let mut web = used_app();
-    web.start(&phone);
-    phone.native(&[
-        (TOKEN_KEY, Some("new-token")),
-        (IDENTITY, Some("new-identity")),
-    ]);
-    // Only the origin was changed in the web app after its last export.
-    web.change(&[(ORIGIN_KEY, Some("https://other"))]);
-    web.start(&phone);
-    assert_eq!(web.storage[TOKEN_KEY], "new-token");
-    assert_eq!(web.storage[IDENTITY], "new-identity");
-    assert_eq!(web.storage[ORIGIN_KEY], "https://relay");
+fn messages_of_older_data_are_never_sent_by_themselves() {
+    let held = "ferryx.supervisorPane.outbox.default";
+    let mut entries: BTreeMap<String, String> = owned(&[
+        (
+            QUEUE,
+            Some(r#"{"version":1,"messages":[{"id":"1","text":"one"},{"id":"2","text":"two"}]}"#),
+        ),
+        ("ferryx.referenceChat.draft:h1|s1", Some("typed")),
+        ("ferryx.referenceChat.followUp:h1|s2", Some("plain")),
+        (
+            held,
+            Some(r#"[{"session":"s","text":"t"},{"session":"s","text":"u","reason":"failed"}]"#),
+        ),
+    ])
+    .into_iter()
+    .map(|(key, value)| (key, value.unwrap()))
+    .collect();
+    hold_messages(&mut entries);
+    assert_eq!(
+        entries["ferryx.referenceChat.draft:h1|s1"],
+        "typed\n\none\n\ntwo"
+    );
+    assert_eq!(entries["ferryx.referenceChat.draft:h1|s2"], "plain");
+    assert!(!entries.contains_key(QUEUE));
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&entries[held]).unwrap();
+    assert!(rows[0]["reason"].is_string());
+    assert_eq!(rows[1]["reason"], "failed");
 }
 
-/// Ends the process at every crash point of `work`, then lets `recover` start again.
-fn at_every_crash_point(
-    prepare: impl Fn() -> (Phone, WebApp),
-    work: impl Fn(&Phone, &mut WebApp) -> Result<(), StoreError>,
-    recover: impl Fn(&Phone, &mut WebApp, u32),
+/// Runs `work` on a copy of the phone once for each crash point it has.
+fn at_every_crash_point<T: Clone>(
+    prepare: impl Fn() -> (Phone, T),
+    work: impl Fn(&Phone, &mut T) -> Result<(), StoreError>,
+    after: impl Fn(&Phone, &mut T),
 ) {
     for point in 0.. {
-        assert!(point < 500, "the work never finishes");
-        let (phone, mut web) = prepare();
-        if !crash::at(point, || work(&phone, &mut web)) {
-            assert!(point > 5, "only {point} crash points");
+        let (phone, mut state) = prepare();
+        let crashed = crash::at(point, || work(&phone, &mut state));
+        after(&phone, &mut state);
+        if !crashed {
+            assert!(point > 5, "there were no crash points");
             return;
         }
-        recover(&phone, &mut web, point);
     }
 }
 
 #[test]
-fn a_crash_anywhere_in_the_export_loses_nothing() {
+fn a_crash_anywhere_in_a_hand_over_loses_nothing() {
     at_every_crash_point(
-        || (Phone::new(), used_app()),
-        |phone, web| web.try_start(&phone.store()),
-        |phone, web, point| {
-            let kept = used_app();
-            // Its own storage is as it was, and either app can go on from here.
-            assert_eq!(web.storage.len(), kept.storage.len(), "point {point}");
-            let mut bridge = web.clone();
-            phone.start_native(web);
-            assert_same(phone, web);
-            bridge.start(phone);
-            assert_same(phone, &bridge);
+        || {
+            let (phone, web) = native_phone();
+            phone.native(&[(DRAFT, Some("new app")), (QUEUE, Some("[]"))]);
+            (phone, web)
+        },
+        |phone, web| web.start(&phone.store()),
+        |phone, web| {
+            let expected = phone.values();
+            assert_eq!(expected[DRAFT], "new app");
+            // Whichever app comes next has everything.
+            let copy = web.clone();
+            if owner(phone) == "native" {
+                phone.start_native(&copy).unwrap();
+                assert!(phone.values() == expected);
+                // The page can still go back to what it had.
+                let older = phone.store().older_data(web.exported()).unwrap();
+                assert_eq!(older[DRAFT], used_app().storage[DRAFT]);
+            }
+            web.start(&phone.store()).unwrap();
+            assert!(web.exported() == expected);
+            assert_eq!(owner(phone), "web");
+            web.start(&phone.store()).unwrap();
+            assert!(!phone.file(BEFORE_FILE).exists());
         },
     );
 }
 
 #[test]
-fn a_crash_anywhere_in_the_import_ends_in_one_import() {
+fn a_crash_anywhere_in_a_take_over_ends_in_one_take_over() {
     at_every_crash_point(
-        || (Phone::new(), used_app()),
-        |phone, web| {
-            let store = phone.store();
-            if store.open_native()?.needs_web_export {
-                let (merge, _) = store.sync_web(web.exported(), &Page::default())?;
-                for key in merge.wanted_blobs {
-                    let (value, bytes) = web.blobs[&key].clone();
-                    store.put_blob(Writer::Web, key, value, &bytes)?;
-                }
-            }
-            store.finish_import(&phone.attach_dir(), false).map(drop)
+        || {
+            let phone = Phone::new();
+            let mut web = used_app();
+            web.start(&phone.store()).unwrap();
+            web.edit(&[(DRAFT, Some("newest"))]);
+            (phone, web)
         },
-        |phone, web, point| {
-            let report = phone.start_native(web);
-            assert!(report.signed_in, "point {point}");
+        |phone, web| phone.start_native(web),
+        |phone, web| {
+            if owner(phone) == "web" {
+                let mut bridge = web.clone();
+                bridge.start(&phone.store()).unwrap();
+                assert!(bridge.exported() == web.exported());
+            }
+            phone.start_native(web).unwrap();
             assert_same(phone, web);
-            assert!(phone.start_native(&WebApp::default()).already_imported);
-            assert_eq!(
-                check_pin(&phone.attach_dir(), "m1", "3", "another-key"),
-                Err(BridgeError::MachineKeyChanged),
-                "point {point}"
-            );
+            let report = phone.store().add_pins(&phone.attach_dir()).unwrap();
+            assert_eq!((report.pins, report.pending), (1, false));
+            assert_eq!(phone.store().add_pins(&phone.attach_dir()).unwrap().pins, 0);
+        },
+    );
+}
+
+#[test]
+fn a_crash_anywhere_in_an_export_loses_nothing() {
+    at_every_crash_point(
+        || {
+            let phone = Phone::new();
+            let mut web = used_app();
+            web.start(&phone.store()).unwrap();
+            web.edit(&[(DRAFT, Some("newest"))]);
+            web.blobs
+                .insert(BACKGROUND.into(), ("new".into(), b"new".to_vec()));
+            (phone, web)
+        },
+        |phone, web| web.export(&phone.store()),
+        |phone, web| {
+            let expected = web.exported();
+            web.start(&phone.store()).unwrap();
+            assert!(web.exported() == expected);
+            assert_same(phone, web);
         },
     );
 }
@@ -625,186 +742,244 @@ fn a_crash_anywhere_in_the_import_ends_in_one_import() {
 #[test]
 fn a_crash_anywhere_in_a_sign_out_leaves_one_whole_session_or_none() {
     at_every_crash_point(
-        || {
-            let phone = Phone::new();
-            let mut web = used_app();
-            web.start(&phone);
-            phone.start_native(&web);
-            (phone, web)
-        },
-        |phone, _| {
-            phone
-                .store()
-                .record(Writer::Native, owned(&[(TOKEN_KEY, None)]))
-                .map(drop)
-        },
-        |phone, web, point| {
-            let stored = phone.values();
-            let session: Vec<bool> = [TOKEN_KEY, ORIGIN_KEY, IDENTITY]
-                .iter()
-                .map(|key| stored.contains_key(*key))
-                .collect();
-            assert!(
-                session == [true; 3] || session == [false; 3],
-                "point {point}: {session:?}"
-            );
-            // What the new app shows after the crash is also what the rollback build gets.
-            web.start(phone);
-            assert_eq!(web.storage.contains_key(TOKEN_KEY), session[0]);
+        native_phone,
+        |phone, _| phone.store().record(owned(&[(TOKEN_KEY, None)])),
+        |phone, web| {
+            let signed_in = phone.values().contains_key(TOKEN_KEY);
+            assert_eq!(phone.values().contains_key(IDENTITY), signed_in);
+            web.start(&phone.store()).unwrap();
+            assert_eq!(web.storage.contains_key(TOKEN_KEY), signed_in);
         },
     );
 }
 
 #[test]
-fn a_crash_while_a_background_is_replaced_keeps_a_whole_one() {
+fn a_crash_anywhere_in_a_choice_asks_again_or_is_final() {
     at_every_crash_point(
         || {
-            let phone = Phone::new();
-            let mut web = used_app();
-            web.start(&phone);
+            let (phone, web) = native_phone();
+            phone.native(&[(DRAFT, Some("new app"))]);
             (phone, web)
         },
-        |phone, _| {
-            phone
-                .store()
-                .put_blob(Writer::Native, BACKGROUND.into(), "2".into(), b"second")
-                .map(drop)
-        },
-        |phone, _, point| {
-            let expected: &[u8] = if phone.values()[BACKGROUND] == "2" {
-                b"second"
+        |phone, web| web.start_older(&phone.store()),
+        |phone, web| {
+            if owner(phone) == "native" {
+                assert_eq!(phone.values()[DRAFT], "new app");
+                web.start(&phone.store()).unwrap();
+                assert_eq!(web.storage[DRAFT], "new app");
             } else {
-                b"png"
-            };
-            let bytes = phone.store().blob(BACKGROUND).unwrap();
-            assert_eq!(bytes.as_deref(), Some(expected), "point {point}");
-            phone
-                .store()
-                .put_blob(Writer::Native, BACKGROUND.into(), "3".into(), b"third")
-                .unwrap();
-            assert_eq!(std::fs::read_dir(phone.file(BLOBS)).unwrap().count(), 1);
+                let older = used_app().storage[DRAFT].clone();
+                web.start(&phone.store()).unwrap();
+                assert_eq!(web.storage[DRAFT], older);
+                assert!(phone.file(REPLACED_FILE).exists());
+            }
         },
     );
 }
 
 #[test]
-fn every_damaged_or_cut_store_is_set_aside_and_sign_in_is_shown() {
+fn a_damaged_store_never_stops_an_app() {
     let phone = Phone::new();
     let mut web = used_app();
-    web.start(&phone);
+    web.start(&phone.store()).unwrap();
     let whole = std::fs::read(phone.file(STORE_FILE)).unwrap();
-    let mut damaged: Vec<Vec<u8>> = (0..64).map(|length| whole[..length].to_vec()).collect();
-    damaged.push(whole[..whole.len() / 2].to_vec());
-    damaged.push(whole[..whole.len() - 1].to_vec());
-    for position in [0, 7, 20, 40, whole.len() - 1] {
-        let mut flipped = whole.clone();
-        flipped[position] ^= 1;
-        damaged.push(flipped);
-    }
-    // Format 0 never shipped.
-    let mut older = whole.clone();
-    older[7] = 0;
-    damaged.push(older);
-
-    for bytes in damaged {
+    let mut flipped = whole.clone();
+    *flipped.last_mut().unwrap() ^= 1;
+    let cut = whole[..whole.len() / 2].to_vec();
+    for bytes in [flipped, cut] {
         std::fs::write(phone.file(STORE_FILE), &bytes).unwrap();
-        let opened = phone.store().open_native();
-        // Flipping the low format byte can only make a format that is not 1.
-        assert_eq!(
-            opened,
-            Ok(Opened {
-                needs_web_export: false,
-                unreadable: true,
-            })
-        );
+        // The page is the truth, for both apps.
+        assert_eq!(phone.store().open_native().unwrap().copy_saved_at, None);
+        web.start(&phone.store()).unwrap();
+        assert_same(&phone, &web);
         assert_eq!(std::fs::read(phone.file(UNREADABLE_FILE)).unwrap(), bytes);
-        let report = phone
-            .store()
-            .finish_import(&phone.attach_dir(), false)
-            .unwrap();
-        assert!(!report.signed_in);
+    }
 
-        // The bridge still has everything itself, and exports it again.
+    phone.start_native(&web).unwrap();
+    let whole = std::fs::read(phone.file(STORE_FILE)).unwrap();
+    for (position, unknown) in [(0, true), (8, true), (whole.len() - 1, false), (20, false)] {
+        let mut bytes = whole.clone();
+        bytes[position] ^= 0x40;
         std::fs::write(phone.file(STORE_FILE), &bytes).unwrap();
-        let mut bridge = web.clone();
-        bridge.start(&phone);
-        assert!(bridge.exported() == web.exported());
-        assert_same(&phone, &bridge);
+        assert_eq!(owner(&phone), if unknown { "unknown" } else { "native" });
+        let mut page = web.clone();
+        assert_eq!(page.start(&phone.store()), Err(StoreError::Unreadable));
+        assert!(page.exported() == web.exported());
+        let store = phone.store();
+        let opened = store.open_native().unwrap();
+        assert!(opened.ready != unknown && opened.unreadable);
+        if unknown {
+            // The page may be older than the lost data, so nothing is taken without a question.
+            let page = web.copy();
+            for key in store.plan_take_over(Some(&page)).unwrap().wanted_blobs {
+                let (value, bytes) = &web.blobs[&key];
+                store.stage_blob(key, value.clone(), bytes).unwrap();
+            }
+            assert!(store.plan_take_over(Some(&page)).unwrap().may_be_old);
+            for page in [None, Some(&page)] {
+                let taken = store.take_over(page, TakeOverChoice::Nothing);
+                assert_eq!(taken, Err(StoreError::Incomplete));
+                assert_eq!(std::fs::read(phone.file(STORE_FILE)).unwrap(), bytes);
+            }
+            store
+                .take_over(Some(&page), TakeOverChoice::WithoutMissing)
+                .unwrap();
+            let mut older = web.exported();
+            hold_messages(&mut older);
+            assert!(phone.values() == older);
+        } else {
+            assert!(phone.values().is_empty());
+        }
+        assert_eq!(std::fs::read(phone.file(UNREADABLE_FILE)).unwrap(), bytes);
     }
 }
 
 #[test]
-fn a_store_of_a_newer_build_is_refused_and_unchanged() {
+fn a_store_of_a_newer_build_is_unchanged_until_the_user_chooses() {
+    for native in [true, false] {
+        let (phone, mut web) = native_phone();
+        if !native {
+            web.start(&phone.store()).unwrap();
+        }
+        let mut newer = std::fs::read(phone.file(STORE_FILE)).unwrap();
+        newer[6..8].copy_from_slice(&(disk::FORMAT + 1).to_be_bytes());
+        std::fs::write(phone.file(STORE_FILE), &newer).unwrap();
+        assert_eq!(phone.store().open_native(), Err(StoreError::NewerFormat));
+        let started = web.start(&phone.store());
+        assert_eq!(
+            started,
+            if native {
+                Err(StoreError::NewerFormat)
+            } else {
+                Ok(())
+            }
+        );
+        assert_eq!(std::fs::read(phone.file(STORE_FILE)).unwrap(), newer);
+
+        web.start_older(&phone.store()).unwrap();
+        assert_eq!(std::fs::read(phone.file(REPLACED_FILE)).unwrap(), newer);
+        assert_same(&phone, &web);
+    }
+}
+
+#[test]
+fn a_locked_phone_changes_nothing() {
+    let locked = || Some(KeystoreError::Unavailable("locked".into()));
     let phone = Phone::new();
     let mut web = used_app();
-    web.start(&phone);
-    let mut newer = std::fs::read(phone.file(STORE_FILE)).unwrap();
-    newer[6..8].copy_from_slice(&(disk::FORMAT + 1).to_be_bytes());
-    std::fs::write(phone.file(STORE_FILE), &newer).unwrap();
-    let store = phone.store();
+    web.start(&phone.store()).unwrap();
+    let whole = std::fs::read(phone.file(STORE_FILE)).unwrap();
+    phone.fail_keystore(locked());
+    // The bridge is the owner and goes on; its copy waits.
+    web.edit(&[(DRAFT, Some("while locked"))]);
+    web.start(&phone.store()).unwrap();
+    assert_eq!(phone.store().open_native(), Err(StoreError::KeyUnavailable));
+    assert_eq!(std::fs::read(phone.file(STORE_FILE)).unwrap(), whole);
+    phone.fail_keystore(None);
+    phone.start_native(&web).unwrap();
+    assert_eq!(phone.values()[DRAFT], "while locked");
+
+    phone.fail_keystore(locked());
     let before = web.exported();
-    assert_eq!(store.open_native(), Err(StoreError::NewerFormat));
-    assert_eq!(
-        store.finish_import(&phone.attach_dir(), false),
-        Err(StoreError::NewerFormat)
-    );
-    assert_eq!(web.try_start(&store), Err(StoreError::NewerFormat));
-    assert_eq!(
-        store.record(Writer::Web, owned(&[(TOKEN_KEY, None)])),
-        Err(StoreError::NewerFormat)
-    );
-    assert!(web.exported() == before, "the bridge lost data");
-    assert_eq!(std::fs::read(phone.file(STORE_FILE)).unwrap(), newer);
-    assert!(!phone.file(UNREADABLE_FILE).exists());
+    assert_eq!(web.start(&phone.store()), Err(StoreError::KeyUnavailable));
+    assert!(web.exported() == before);
+    phone.fail_keystore(None);
+
+    // A key that is gone for good is another matter.
+    phone.fail_keystore(Some(KeystoreError::Malformed));
+    let opened = phone.store().open_native().unwrap();
+    assert!(opened.ready && opened.unreadable);
 }
 
-/// An older build of the same format has fewer fields, a newer one more. Both are kept.
 #[test]
-fn documents_with_fewer_or_more_fields_are_read_and_nothing_is_dropped() {
-    let phone = Phone::new();
+fn fields_of_a_newer_build_are_kept() {
+    let (phone, _) = native_phone();
     let key = Zeroizing::new([7u8; 32]);
     MailPlatform::store(&phone, KEY_NAME, &key).unwrap();
-    phone.store().settle_web(true).unwrap();
     let document = format!(
-        r#"{{"storeId":"s","generation":4,"later":{{"a":1}},
-            "records":{{"{DRAFT}":{{"generation":4,"writer":"web","value":"d","alsoLater":true}}}}}}"#
+        r#"{{"later":{{"a":1}},"entries":{{"{DRAFT}":{{"value":"d","alsoLater":true}}}}}}"#
     );
-    let sealed = disk::seal(&key, STORE_FILE, document.as_bytes()).unwrap();
+    let sealed = disk::seal(&key, STORE_FILE, Some(&native_head(4)), document.as_bytes()).unwrap();
     std::fs::write(phone.file(STORE_FILE), sealed).unwrap();
-
-    phone.native(&[(DRAFT, Some("e"))]);
+    phone.native(&[(HOSTS, Some("e"))]);
     let sealed = std::fs::read(phone.file(STORE_FILE)).unwrap();
-    let plaintext = disk::unseal(&key, STORE_FILE, &sealed).unwrap();
+    let plaintext = disk::unseal(&key, STORE_FILE, true, &sealed).unwrap();
     let written: serde_json::Value = serde_json::from_slice(&plaintext).unwrap();
     assert_eq!(written["later"]["a"], 1);
-    assert_eq!(written["generation"], 5);
-    assert_eq!(written["records"][DRAFT]["alsoLater"], true);
-    assert_eq!(written["records"][DRAFT]["value"], "e");
+    assert_eq!(written["entries"][DRAFT]["alsoLater"], true);
+    assert_eq!(Head::read(&sealed).unwrap().edit, 6);
 }
 
 #[test]
-fn a_locked_keystore_changes_nothing_and_a_lost_key_means_signing_in() {
+fn only_listed_keys_are_kept_whoever_sends_them() {
     let phone = Phone::new();
     let mut web = used_app();
-    web.start(&phone);
-    let whole = std::fs::read(phone.file(STORE_FILE)).unwrap();
-    let fail = |error| phone.keystore.lock().unwrap().error = error;
+    web.storage
+        .insert("ferryx.projects".into(), "desktop".into());
+    let mut page = web.copy();
+    page.entries
+        .insert("ferryx.projects".into(), "desktop".into());
+    page.id = Some(Uuid::new_v4());
+    let (value, bytes) = &web.blobs[BACKGROUND];
+    let store = phone.store();
+    store
+        .stage_blob(BACKGROUND.into(), value.clone(), bytes)
+        .unwrap();
+    store.export_web(page, false).unwrap();
+    assert!(!phone.values().contains_key("ferryx.projects"));
+    phone.start_native(&web).unwrap();
+    phone.native(&[("ferryx.projects", Some("x"))]);
+    assert!(!phone.values().contains_key("ferryx.projects"));
+}
 
-    fail(Some(KeystoreError::Unavailable("locked".into())));
-    assert_eq!(phone.store().open_native(), Err(StoreError::KeyUnavailable));
+#[test]
+fn the_new_app_keeps_no_more_than_the_page_can_take() {
+    let (phone, _) = native_phone();
+    let large = "가".repeat(PAGE_LIMIT / 2);
     assert_eq!(
-        web.try_start(&phone.store()),
-        Err(StoreError::KeyUnavailable)
+        phone.store().record(owned(&[(DRAFT, Some(&large))])),
+        Err(StoreError::Full)
     );
-    assert_eq!(std::fs::read(phone.file(STORE_FILE)).unwrap(), whole);
-    fail(None);
-    assert!(phone.values().contains_key(TOKEN_KEY));
+    assert_eq!(phone.values()[DRAFT], used_app().storage[DRAFT]);
+    phone.native(&[(DRAFT, Some(&large[..large.len() / 2]))]);
+    phone.native(&[(DRAFT, None)]);
+}
 
-    fail(Some(KeystoreError::Malformed));
-    let opened = phone.store().open_native().unwrap();
-    assert!(opened.unreadable && !opened.needs_web_export);
-    assert_eq!(std::fs::read(phone.file(UNREADABLE_FILE)).unwrap(), whole);
-    assert!(!phone.start_native(&web).signed_in);
+#[test]
+fn machine_keys_never_hold_up_a_take_over() {
+    let (phone, _) = native_phone();
+    let dir = phone.attach_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    attach_bridge::record_pin(&dir, "m9", "1", "key").unwrap();
+    let file = std::fs::read_dir(&dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let pins = std::fs::read(&file).unwrap();
+    std::fs::write(&file, b"{damaged").unwrap();
+    assert!(phone.store().add_pins(&dir).unwrap().pending);
+    assert_eq!(std::fs::read(&file).unwrap(), b"{damaged");
+    std::fs::write(&file, pins).unwrap();
+    let report = phone.store().add_pins(&dir).unwrap();
+    assert_eq!((report.pins, report.pending), (1, false));
+    assert_eq!(
+        check_pin(&dir, "m1", "3", "another-key"),
+        Err(BridgeError::MachineKeyChanged)
+    );
+}
+
+#[test]
+fn a_pin_the_new_app_proved_itself_stays() {
+    let (phone, _) = native_phone();
+    let dir = phone.attach_dir();
+    attach_bridge::record_pin(&dir, "m1", "4", "newer-key").unwrap();
+    assert_eq!(phone.store().add_pins(&dir).unwrap().pins, 0);
+    assert_eq!(
+        check_pin(&dir, "m1", "4", "machine-key"),
+        Err(BridgeError::MachineKeyChanged)
+    );
 }
 
 #[test]
@@ -818,25 +993,22 @@ fn an_attach_key_of_two_halves_is_reported() {
         one.public_key, other.private_key
     );
     web.change(&[(ATTACH_KEY, Some(&mixed))]);
-    assert_eq!(phone.start_native(&web).attach_key, AttachKeyState::Invalid);
+    phone.start_native(&web).unwrap();
+    assert_eq!(
+        phone.store().attach_key_state(),
+        Ok(AttachKeyState::Invalid)
+    );
     assert_eq!(phone.store().attach_identity(), Ok(None));
 }
 
 #[test]
-fn a_pin_the_new_app_replaced_is_not_put_back() {
-    let phone = Phone::new();
-    let web = used_app();
-    let dir = phone.attach_dir();
-    // The native pin file already has a key of a later enrollment.
-    attach_bridge::record_pin(&dir, "m1", "4", "newer-key").unwrap();
-    assert_eq!(phone.start_native(&web).pins, 0);
-    assert_eq!(
-        check_pin(&dir, "m1", "4", "machine-key"),
-        Err(BridgeError::MachineKeyChanged)
-    );
-    attach_bridge::clear_pin(&dir, "m1").unwrap();
-    phone.start_native(&web);
-    assert_eq!(check_pin(&dir, "m1", "4", "any-key"), Ok(()));
+fn a_new_install_is_known_by_its_missing_web_storage() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("no_backup").join(DIRECTORY);
+    assert!(old_web_storage(&store, None));
+    assert!(!old_web_storage(&store, Some("app_webview")));
+    std::fs::create_dir(root.path().join("app_webview")).unwrap();
+    assert!(old_web_storage(&store, Some("app_webview")));
 }
 
 #[tokio::test]
@@ -850,7 +1022,8 @@ async fn the_imported_key_opens_a_paired_machine_and_a_changed_host_key_is_refus
         (ATTACH_KEY, Some(&value)),
         (PIN, Some(&pin("3", &machine.public_key))),
     ]);
-    phone.start_native(&web);
+    phone.start_native(&web).unwrap();
+    phone.store().add_pins(&phone.attach_dir()).unwrap();
 
     let identity = phone.store().attach_identity().unwrap().unwrap();
     assert_eq!(identity, phone_key);
@@ -881,8 +1054,9 @@ fn no_secret_is_in_a_file_an_error_or_debug_output() {
     let secret = "s3cr3t-token";
     let mut web = used_app();
     web.sign_in(secret);
-    web.start(&phone);
-    phone.start_native(&web);
+    web.start(&phone.store()).unwrap();
+    phone.start_native(&web).unwrap();
+    phone.store().begin_web(web.copy()).unwrap();
     phone.native(&[(TOKEN_KEY, None)]);
     let mut directories = vec![phone.dir.path().join(DIRECTORY)];
     while let Some(directory) = directories.pop() {
@@ -907,15 +1081,15 @@ fn no_secret_is_in_a_file_an_error_or_debug_output() {
         value: Some(secret.to_string()),
     };
     let snapshot = api::WebSnapshot {
-        cursor: None,
-        session: None,
-        held: Some(secret.to_string()),
+        id: None,
+        edit: 0,
         entries: vec![entry.clone()],
+        unread: Vec::new(),
     };
-    let change = api::PageEntry {
-        key: TOKEN_KEY.to_string(),
-        value: Some(secret.to_string()),
-        base: Some(secret.to_string()),
+    let handover = api::WebHandover {
+        id: String::new(),
+        edit: 0,
+        entries: vec![entry.clone()],
     };
     let path = phone.file("missing/file");
     let errors = [
@@ -929,7 +1103,7 @@ fn no_secret_is_in_a_file_an_error_or_debug_output() {
     let mut printed = vec![
         format!("{entry:?}"),
         format!("{snapshot:?}"),
-        format!("{change:?}"),
+        format!("{handover:?}"),
     ];
     printed.extend(
         errors

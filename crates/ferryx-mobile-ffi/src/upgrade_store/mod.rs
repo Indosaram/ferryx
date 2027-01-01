@@ -1,18 +1,9 @@
-//! What keeps a user signed in when one app replaces the other: an encrypted, versioned store in the
-//! app container that both apps write.
+//! The data of the phone app while the React Native app replaces the Tauri one, and back again.
 //!
-//! The web app keeps living on its own localStorage and copies every change here; at launch it first
-//! takes what the other app changed since ([`UpgradeStore::sync_web`]). The React Native app has no
-//! other storage for these values ([`UpgradeStore::entries`], [`UpgradeStore::record`]).
-//!
-//! - [`keys`]: which keys take part.
-//! - [`document`]: records, generations, sign-outs and who wins.
-//! - [`disk`]: sealing and atomic writes.
-//! - [`api`]: the functions both apps call.
-//!
-//! The rename of the store file commits a change. A sign-out is durable one step earlier, in
-//! `signed-out.json`: it holds only hashes, needs no key, and outlives a damaged store, so no copy of
-//! an old token can bring the account back.
+//! One app owns the data at a time, and the head of the store file says which. While the web app
+//! does, its own storage is the truth and the store is a copy of all of it. A change of owner copies
+//! everything and then commits with one rename. Nothing is merged. The states, crash points and
+//! notices are in the design note of todo 5 (`5-happy/design.md`).
 
 pub mod api;
 mod disk;
@@ -21,31 +12,39 @@ pub mod keys;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::UNIX_EPOCH;
 
 use ferryx_attach_core::{parse_attach_identity, AttachIdentity};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::attach_bridge::{self, BridgeError};
 use crate::mail::keystore::{load_or_create_secret, KeystoreError, MailKeyError, MailPlatform};
-use disk::{Key, Unsealed};
-use document::{BlobRef, Change, Document, Merge, Page, PageChange, SignOuts, Writer};
-use keys::{KeyScope, ATTACH_KEY, PIN_PREFIX, TOKEN_KEY};
+use disk::{Head, Key, Owner, Unsealed};
+use document::{hold_messages, BlobRef, Change, Document, Ended, Entry};
+use keys::{Databases, KeyScope, ATTACH_KEY, PIN_PREFIX, TOKEN_KEY};
 
 const KEY_NAME: &str = "ferryx-upgrade-store-key";
 const DIRECTORY: &str = "upgrade-store";
 const STORE_FILE: &str = "store";
+/// The last store that could not be read, as it was.
 const UNREADABLE_FILE: &str = "store.unreadable";
+/// The last store the user chose not to go on with.
+const REPLACED_FILE: &str = "store.replaced";
+const BEFORE_FILE: &str = "page.before";
 const SIGNED_OUT_FILE: &str = "signed-out.json";
 const PENDING_FILE: &str = "web-pending";
 const BLOBS: &str = "blobs";
-/// How many starts try to read the old web storage before the new app goes on without it.
-const WEB_ATTEMPTS: u32 = 5;
 /// The largest theme background the app takes (`MAX_THEME_BACKGROUND_BYTES`).
 const MAX_BLOB: usize = 16 * 1024 * 1024;
+/// What the new app may keep, in bytes of UTF-16: WebKit gives a page 5 MiB, and its own caches need
+/// some. More could not be handed back.
+const PAGE_LIMIT: usize = 9 * 1024 * 1024 / 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, uniffi::Error)]
 pub enum StoreError {
@@ -55,6 +54,18 @@ pub enum StoreError {
     /// A newer version of the app wrote the store. It was left as it is.
     #[error("a newer version of Ferryx wrote the saved data")]
     NewerFormat,
+    /// The saved data is damaged. It was left as it is.
+    #[error("the saved data is damaged")]
+    Unreadable,
+    /// The caller's app does not own the data, or has older data than the store.
+    #[error("the saved data belongs to the other version of Ferryx")]
+    NotOwner,
+    /// Part of the old data could not be read and has no copy. The user has to decide.
+    #[error("part of the earlier data could not be read")]
+    Incomplete,
+    /// The change would not fit the storage of the previous version.
+    #[error("there is no room left for this change")]
+    Full,
     #[error("the saved data could not be read or written ({kind})")]
     Storage { kind: String },
     #[error("the request was not valid")]
@@ -66,6 +77,10 @@ impl StoreError {
         match self {
             Self::KeyUnavailable => "UPGRADE_KEY_UNAVAILABLE",
             Self::NewerFormat => "UPGRADE_NEWER_FORMAT",
+            Self::Unreadable => "UPGRADE_UNREADABLE",
+            Self::NotOwner => "UPGRADE_NOT_OWNER",
+            Self::Incomplete => "UPGRADE_INCOMPLETE",
+            Self::Full => "UPGRADE_FULL",
             Self::Storage { .. } => "UPGRADE_STORAGE",
             Self::InvalidRequest => "UPGRADE_INVALID_REQUEST",
         }
@@ -93,31 +108,81 @@ impl From<KeystoreError> for StoreError {
     }
 }
 
+/// Whose the data is, read without the key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebState {
+    /// `none`, `web`, `native`, or `unknown` when the head of the store is damaged.
+    pub owner: &'static str,
+    pub id: Option<String>,
+    pub edit: u64,
+    /// Databases the page still has to take back.
+    pub restore_pending: Vec<String>,
+    /// The session the page has was ended elsewhere.
+    pub ended: bool,
+}
+
+/// All the page has.
+#[derive(Clone, Default)]
+pub struct PageCopy {
+    /// Of the page's mark; nothing when it has none.
+    pub id: Option<Uuid>,
+    pub edit: u64,
+    pub entries: BTreeMap<String, String>,
+    /// Databases that could not be read: nothing is known about them.
+    pub unread: Databases,
+}
+
+/// What a page takes over from the store.
+pub struct Handover {
+    pub id: Uuid,
+    pub edit: u64,
+    pub entries: BTreeMap<String, String>,
+}
+
 /// What the new app finds at its start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
 pub struct Opened {
-    /// The web app left data this store does not have.
-    pub needs_web_export: bool,
+    /// The data is the new app's. Otherwise it has to take it over first.
+    pub ready: bool,
     /// An earlier store could not be read and was set aside.
     pub unreadable: bool,
+    /// The web app's own storage may exist. `false` on a new install.
+    pub old_storage: bool,
+    /// The web app left a copy that can be used, saved at this time (milliseconds since 1970).
+    pub copy_saved_at: Option<u64>,
 }
 
-/// What the new app took over.
+/// What a take-over would do.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct TakeOverPlan {
+    /// Theme backgrounds whose bytes have to be sent first.
+    pub wanted_blobs: Vec<String>,
+    /// Databases without a copy that could not be read. Going on without them is the user's choice.
+    pub missing: Vec<String>,
+    /// The data to take may be older than what the phone had last: the user has to choose. The old
+    /// storage could not be read, or the store cannot say whose the data is.
+    pub may_be_old: bool,
+}
+
+/// What the user chose when a take-over could not be completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum TakeOverChoice {
+    Nothing,
+    /// Go on with the saved copy, although it may be older.
+    Copy,
+    /// Go on without the databases that could not be read.
+    WithoutMissing,
+    /// Start empty.
+    Fresh,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
-pub struct ImportReport {
-    /// An earlier launch had finished the import.
-    pub already_imported: bool,
-    pub signed_in: bool,
-    pub attach_key: AttachKeyState,
-    /// Machine key pins given to the native pin file.
+pub struct PinReport {
+    /// Machine keys given to the native pin file.
     pub pins: u32,
-    /// The native pin file could not be used. Its pins are tried again at the next start.
-    pub pins_pending: bool,
-    /// The old web storage could not be read, and is tried again at the next start. Until then a
-    /// stored session can be one the web app has ended.
-    pub web_waiting: bool,
-    /// It could not be read at [`WEB_ATTEMPTS`] starts in a row, and is not tried again.
-    pub web_given_up: bool,
+    /// The pin file could not be used. They are tried again at the next start.
+    pub pending: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -128,11 +193,21 @@ pub enum AttachKeyState {
     Valid,
 }
 
+/// The page's own data before a hand over began to replace it.
+#[derive(Serialize, Deserialize)]
+struct Before {
+    /// The id of the store that was being handed over.
+    from: Uuid,
+    entries: BTreeMap<String, String>,
+}
+
 pub struct UpgradeStore {
     platform: Box<dyn MailPlatform>,
     directory: PathBuf,
     /// The keystore key once it was read, and the lock every operation holds.
     key: Mutex<Option<Key>>,
+    /// Theme backgrounds on disk that the next commit will name, by key and description.
+    staged: Mutex<HashMap<(String, String), BlobRef>>,
 }
 
 type Locked<'a> = MutexGuard<'a, Option<Key>>;
@@ -144,6 +219,7 @@ impl UpgradeStore {
             platform,
             directory,
             key: Mutex::new(None),
+            staged: Mutex::default(),
         })
     }
 
@@ -179,212 +255,415 @@ impl UpgradeStore {
         Ok(key)
     }
 
-    fn signed_out(&self) -> Result<SignOuts, StoreError> {
+    fn ended(&self) -> Result<Ended, StoreError> {
         // A damaged list is made whole again from the copy in the store.
         Ok(disk::read(&self.path(SIGNED_OUT_FILE))?
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default())
     }
 
-    /// The current content, or an empty document when there is no store or it cannot be read. In
-    /// that second case the file is set aside first.
-    fn load(&self, locked: &mut Locked<'_>) -> Result<Document, StoreError> {
-        let mut document = match disk::read(&self.path(STORE_FILE))? {
-            None => Document::new(),
-            Some(sealed) => match self.unseal(locked, &sealed)? {
-                Some(document) => document,
-                None => {
-                    disk::rename(&self.path(STORE_FILE), &self.path(UNREADABLE_FILE))?;
-                    Document::new()
-                }
-            },
-        };
-        document.signed_out.merge(self.signed_out()?);
-        if document.finish_sign_out() {
-            self.save(locked, &document)?;
+    fn save_ended(&self, ended: &Ended) -> Result<(), StoreError> {
+        if self.ended()? == *ended {
+            return Ok(());
         }
+        let list = serde_json::to_vec(ended).map_err(|_| StoreError::InvalidRequest)?;
+        disk::write(&self.path(SIGNED_OUT_FILE), &list)
+    }
+
+    /// The store file with its head. `Err(Unreadable)` when the head is damaged.
+    fn file(&self) -> Result<Option<(Head, Vec<u8>)>, StoreError> {
+        let Some(sealed) = disk::read(&self.path(STORE_FILE))? else {
+            return Ok(None);
+        };
+        let head = Head::read(&sealed).ok_or(StoreError::Unreadable)?;
+        Ok(Some((head, sealed)))
+    }
+
+    /// The content of the store. An ended session is never part of it.
+    fn open(&self, locked: &mut Locked<'_>, sealed: &[u8]) -> Result<Document, StoreError> {
+        let plaintext = self.unseal(locked, STORE_FILE, true, sealed)?;
+        let mut document: Document =
+            serde_json::from_slice(&plaintext).map_err(|_| StoreError::Unreadable)?;
+        document.ended.tokens.extend(self.ended()?.tokens);
+        document.drop_ended_session();
         Ok(document)
     }
 
     fn unseal(
         &self,
         locked: &mut Locked<'_>,
+        context: &str,
+        has_head: bool,
         sealed: &[u8],
-    ) -> Result<Option<Document>, StoreError> {
-        // Before the key: a newer format may keep its key elsewhere.
-        let plaintext = match disk::check_format(sealed) {
-            Ok(()) => disk::unseal(&self.keystore_key(locked)?, STORE_FILE, sealed),
+    ) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+        let opened = match disk::check_format(sealed) {
+            // Before the key: a newer format may keep its key elsewhere.
             Err(error) => Err(error),
+            Ok(()) => disk::unseal(&self.keystore_key(locked)?, context, has_head, sealed),
         };
-        match plaintext {
-            Ok(plaintext) => Ok(serde_json::from_slice(&plaintext).ok()),
-            Err(Unsealed::Newer) => Err(StoreError::NewerFormat),
-            Err(Unsealed::Unreadable) => Ok(None),
-        }
+        opened.map_err(|error| match error {
+            Unsealed::Newer => StoreError::NewerFormat,
+            Unsealed::Unreadable => StoreError::Unreadable,
+        })
     }
 
-    fn save(&self, locked: &mut Locked<'_>, document: &Document) -> Result<(), StoreError> {
+    /// The commit: the list of ended sessions, then one rename of the store.
+    fn save(
+        &self,
+        locked: &mut Locked<'_>,
+        head: Head,
+        document: &mut Document,
+    ) -> Result<(), StoreError> {
         let key = self.keystore_key(locked)?;
-        if self.signed_out()? != document.signed_out {
-            let list =
-                serde_json::to_vec(&document.signed_out).map_err(|_| StoreError::InvalidRequest)?;
-            disk::write(&self.path(SIGNED_OUT_FILE), &list)?;
-        }
+        document.ended.tokens.extend(self.ended()?.tokens);
+        document.drop_ended_session();
+        self.save_ended(&document.ended)?;
         let plaintext =
             Zeroizing::new(serde_json::to_vec(document).map_err(|_| StoreError::InvalidRequest)?);
-        disk::write(
-            &self.path(STORE_FILE),
-            &disk::seal(&key, STORE_FILE, &plaintext)?,
-        )
+        let sealed = disk::seal(&key, STORE_FILE, Some(&head), &plaintext)?;
+        disk::write(&self.path(STORE_FILE), &sealed)
     }
 
-    fn mark_pending(&self) -> Result<(), StoreError> {
+    /// Keeps the bytes of the store under another name before something replaces it.
+    fn set_aside(&self, name: &str) -> Result<(), StoreError> {
+        match disk::read(&self.path(STORE_FILE))? {
+            Some(sealed) => disk::write(&self.path(name), &sealed),
+            None => Ok(()),
+        }
+    }
+
+    /// The store may be behind the page from now on. The app's shell calls it before the page runs.
+    pub fn mark_pending(&self) -> Result<(), StoreError> {
         let path = self.path(PENDING_FILE);
         if disk::exists(&path)? {
             return Ok(());
         }
+        std::fs::create_dir_all(&self.directory)?;
         disk::write(&path, b"")
     }
 
-    /// The launch of the web app: takes the newer side of every key and returns what the page has to
-    /// change in its own storage, with the cursor to keep once it has. The new app calls it too, with
-    /// what the hidden page of the old origin read, as if the web app had started once more.
-    pub fn sync_web(
-        &self,
-        local: BTreeMap<String, String>,
-        page: &Page,
-    ) -> Result<(Merge, String), StoreError> {
-        let mut locked = self.lock()?;
-        // First of all: from here on the page may have changes that do not get here.
-        self.mark_pending()?;
-        let mut document = self.load(&mut locked)?;
-        let (merge, changed) = document.merge_web(local, page);
-        // A cursor names a store, so there has to be one even when nothing was exported.
-        if changed || !disk::exists(&self.path(STORE_FILE))? {
-            self.save(&mut locked, &document)?;
-        }
-        Ok((merge, document.cursor()))
+    /// Whose the data is. Needs no key, so it also answers while the phone is locked.
+    pub fn web_state(&self, token: Option<&str>) -> Result<WebState, StoreError> {
+        let _locked = self.lock()?;
+        let ended = match token {
+            Some(token) => self.ended()?.lists(token),
+            None => false,
+        };
+        let (owner, head) = match self.file() {
+            Ok(None) => ("none", None),
+            Ok(Some((head, _))) => match head.owner {
+                Owner::Web => ("web", Some(head)),
+                Owner::Native => ("native", Some(head)),
+            },
+            Err(StoreError::Unreadable) => ("unknown", None),
+            Err(error) => return Err(error),
+        };
+        Ok(WebState {
+            owner,
+            id: head.map(|head| head.id.to_string()),
+            edit: head.map_or(0, |head| head.edit),
+            restore_pending: head.map_or_else(Vec::new, |head| head.restore_pending.names()),
+            ended,
+        })
     }
 
-    /// Changes of the running web app. Returns the new cursor.
+    /// The page signed out of this session or replaced it. Needs no key.
+    pub fn end_session(&self, token: &str) -> Result<(), StoreError> {
+        let _locked = self.lock()?;
+        let mut ended = self.ended()?;
+        if ended.add(token) {
+            self.save_ended(&ended)?;
+        }
+        Ok(())
+    }
+
+    /// Copies all the page has. Returns the theme backgrounds whose bytes are missing; nothing was
+    /// saved then, and the page sends them with [`Self::stage_blob`] and calls again.
     ///
-    /// The page says which state of the store it knows. It can run without having taken what the new
-    /// app changed, and then must not overwrite that: see [`Document::record_page`].
-    pub fn record_web(&self, page: &Page, changes: Vec<PageChange>) -> Result<String, StoreError> {
+    /// `replace`: the user chose this page's data over the store, which is kept aside.
+    pub fn export_web(&self, page: PageCopy, replace: bool) -> Result<Vec<String>, StoreError> {
+        let id = page.id.ok_or(StoreError::InvalidRequest)?;
         let mut locked = self.lock()?;
-        self.mark_pending()?;
-        let mut document = self.load(&mut locked)?;
-        let removes_blob = changes
-            .iter()
-            .any(|change| keys::scope(&change.key) == Some(KeyScope::Blob));
-        if document.record_page(page, changes) {
-            self.save(&mut locked, &document)?;
+        let file = match self.file() {
+            Ok(Some((head, _))) if !replace => {
+                if head.owner != Owner::Web || head.id != id || page.edit < head.edit {
+                    return Err(StoreError::NotOwner);
+                }
+                self.file()?
+            }
+            Ok(None) => None,
+            Err(error) if !replace => return Err(error),
+            _ => None,
+        };
+        let stored = match &file {
+            None => None,
+            Some((head, sealed)) => match self.open(&mut locked, sealed) {
+                Ok(document) => Some((*head, document)),
+                Err(StoreError::Unreadable) => {
+                    self.set_aside(UNREADABLE_FILE)?;
+                    None
+                }
+                Err(error) => return Err(error),
+            },
+        };
+        let (mut document, wanted) = self.copy_of(
+            &page,
+            stored.as_ref().map(|(head, document)| (head, document)),
+        );
+        if !wanted.is_empty() {
+            return Ok(wanted);
         }
-        if removes_blob {
+        let pending = stored.as_ref().map(|(head, _)| head.restore_pending);
+        let head = Head {
+            owner: Owner::Web,
+            id,
+            edit: page.edit,
+            restore_pending: pending.unwrap_or_default(),
+        };
+        if let Some((_, stored)) = &stored {
+            self.end_replaced(stored, &mut document);
+        }
+        if stored.as_ref() != Some(&(head, document.clone())) {
+            if replace {
+                self.set_aside(REPLACED_FILE)?;
+            }
+            self.save(&mut locked, head, &mut document)?;
             self.collect_blobs(&document)?;
         }
-        Ok(document.cursor())
+        disk::remove(&self.path(BEFORE_FILE))?;
+        Ok(Vec::new())
     }
 
-    /// A theme background of the web app. See [`Self::put_blob`].
-    pub fn put_web_blob(
+    /// Lists the stored token as ended when the page has another one or none.
+    fn end_replaced(&self, stored: &Document, page: &mut Document) {
+        if let Some(token) = stored.value(TOKEN_KEY) {
+            if page.value(TOKEN_KEY) != Some(token) {
+                page.ended.add(token);
+            }
+        }
+    }
+
+    /// The page's data as a document. Databases it could not read, or never got back, come from the
+    /// store. Also returns the theme backgrounds without bytes.
+    fn copy_of(
         &self,
-        page: &Page,
-        key: String,
-        value: String,
-        bytes: &[u8],
-    ) -> Result<String, StoreError> {
-        self.write_blob(Writer::Web, Some(page), key, value, bytes)
+        page: &PageCopy,
+        stored: Option<(&Head, &Document)>,
+    ) -> (Document, Vec<String>) {
+        let staged = self.staged.lock().unwrap_or_else(PoisonError::into_inner);
+        let keep = match stored {
+            Some((head, _)) => page.unread.and(head.restore_pending),
+            None => page.unread,
+        };
+        let mut document = Document::default();
+        let mut wanted = Vec::new();
+        if let Some((_, stored)) = stored {
+            document.ended = stored.ended.clone();
+            document.rest = stored.rest.clone();
+            document.never_read = stored.never_read.both(keep);
+            let kept = stored.entries.iter().filter(|(key, _)| keep.holds(key));
+            document
+                .entries
+                .extend(kept.map(|(key, entry)| (key.clone(), entry.clone())));
+        } else {
+            document.never_read = keep;
+        }
+        for (key, value) in &page.entries {
+            let Some(scope) = keys::scope(key).filter(|_| !keep.holds(key)) else {
+                continue;
+            };
+            let same = stored
+                .and_then(|(_, stored)| stored.entries.get(key))
+                .filter(|entry| entry.value == *value);
+            let entry = match (same, scope) {
+                (Some(entry), _) => entry.clone(),
+                (None, KeyScope::Blob) => match staged.get(&(key.clone(), value.clone())) {
+                    Some(blob) => Entry::new(value.clone(), Some(blob.clone())),
+                    None => {
+                        wanted.push(key.clone());
+                        continue;
+                    }
+                },
+                (None, _) => Entry::new(value.clone(), None),
+            };
+            document.entries.insert(key.clone(), entry);
+        }
+        (document, wanted)
     }
 
-    /// Changes the user just made. Returns the new cursor.
-    pub fn record(&self, writer: Writer, changes: Vec<Change>) -> Result<String, StoreError> {
+    /// Puts the bytes of a theme background on disk for the next commit that names it.
+    pub fn stage_blob(&self, key: String, value: String, bytes: &[u8]) -> Result<(), StoreError> {
         let mut locked = self.lock()?;
-        let mut document = self.load(&mut locked)?;
-        let removes_blob = changes
-            .iter()
-            .any(|(key, _)| keys::scope(key) == Some(KeyScope::Blob));
-        if document.record(writer, changes) {
-            self.save(&mut locked, &document)?;
-        }
-        if removes_blob {
-            self.collect_blobs(&document)?;
-        }
-        Ok(document.cursor())
-    }
-
-    /// Stores a theme background: the bytes first, then the record that names them.
-    pub fn put_blob(
-        &self,
-        writer: Writer,
-        key: String,
-        value: String,
-        bytes: &[u8],
-    ) -> Result<String, StoreError> {
-        self.write_blob(writer, None, key, value, bytes)
+        let blob = self.write_blob(&mut locked, &key, bytes)?;
+        self.staged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((key, value), blob);
+        Ok(())
     }
 
     fn write_blob(
         &self,
-        writer: Writer,
-        page: Option<&Page>,
-        key: String,
-        value: String,
+        locked: &mut Locked<'_>,
+        key: &str,
         bytes: &[u8],
-    ) -> Result<String, StoreError> {
-        if keys::scope(&key) != Some(KeyScope::Blob) || bytes.is_empty() || bytes.len() > MAX_BLOB {
+    ) -> Result<BlobRef, StoreError> {
+        if keys::scope(key) != Some(KeyScope::Blob) || bytes.is_empty() || bytes.len() > MAX_BLOB {
             return Err(StoreError::InvalidRequest);
-        }
-        let mut locked = self.lock()?;
-        if writer == Writer::Web {
-            self.mark_pending()?;
-        }
-        let mut document = self.load(&mut locked)?;
-        if page.is_some_and(|page| document.hides_from(page, &key)) {
-            return Ok(document.cursor());
         }
         let blob = BlobRef {
             sha256: hex(&Sha256::digest(bytes)),
         };
-        let key_material = self.keystore_key(&mut locked)?;
-        disk::write(
-            &self.blob_path(&blob),
-            &disk::seal(&key_material, &blob.sha256, bytes)?,
-        )?;
-        document.record_blob(writer, key, value, blob);
-        self.save(&mut locked, &document)?;
-        self.collect_blobs(&document)?;
-        Ok(document.cursor())
+        let sealed = disk::seal(&self.keystore_key(locked)?, &blob.sha256, None, bytes)?;
+        disk::write(&self.blob_path(&blob), &sealed)?;
+        Ok(blob)
+    }
+
+    /// Starts giving the store's data to the page: saves what the page has, and returns everything it
+    /// has to take. The owner stays as it is until [`Self::commit_web`].
+    pub fn begin_web(&self, page: PageCopy) -> Result<Handover, StoreError> {
+        let mut locked = self.lock()?;
+        let (head, sealed) = self.file()?.ok_or(StoreError::InvalidRequest)?;
+        let document = self.open(&mut locked, &sealed)?;
+        // What an interrupted hand over of the same store saved is from before it touched the page.
+        if self.before(&mut locked, head.id)?.is_none() {
+            let before = Before {
+                from: head.id,
+                entries: page.entries,
+            };
+            let plaintext = Zeroizing::new(
+                serde_json::to_vec(&before).map_err(|_| StoreError::InvalidRequest)?,
+            );
+            let sealed = disk::seal(
+                &self.keystore_key(&mut locked)?,
+                BEFORE_FILE,
+                None,
+                &plaintext,
+            )?;
+            disk::write(&self.path(BEFORE_FILE), &sealed)?;
+        }
+        Ok(Handover {
+            id: Uuid::new_v4(),
+            edit: head.edit,
+            entries: values(&document),
+        })
+    }
+
+    fn before(&self, locked: &mut Locked<'_>, from: Uuid) -> Result<Option<Before>, StoreError> {
+        let Some(sealed) = disk::read(&self.path(BEFORE_FILE))? else {
+            return Ok(None);
+        };
+        let before = match self.unseal(locked, BEFORE_FILE, false, &sealed) {
+            Ok(plaintext) => serde_json::from_slice::<Before>(&plaintext).ok(),
+            Err(StoreError::KeyUnavailable) => return Err(StoreError::KeyUnavailable),
+            Err(_) => None,
+        };
+        Ok(before.filter(|before| before.from == from))
+    }
+
+    /// The page has everything except `not_written`: the data is the web app's from now on.
+    pub fn commit_web(&self, id: Uuid, not_written: Databases) -> Result<(), StoreError> {
+        let mut locked = self.lock()?;
+        let (head, sealed) = self.file()?.ok_or(StoreError::InvalidRequest)?;
+        let mut document = self.open(&mut locked, &sealed)?;
+        self.mark_pending()?;
+        let head = Head {
+            owner: Owner::Web,
+            id,
+            restore_pending: not_written,
+            ..head
+        };
+        self.save(&mut locked, head, &mut document)?;
+        disk::remove(&self.path(BEFORE_FILE))
+    }
+
+    /// The values the page still has to take back, for a later try.
+    pub fn restore_entries(&self) -> Result<BTreeMap<String, String>, StoreError> {
+        let mut locked = self.lock()?;
+        let Some((head, sealed)) = self.file()? else {
+            return Ok(BTreeMap::new());
+        };
+        let mut entries = values(&self.open(&mut locked, &sealed)?);
+        entries.retain(|key, _| head.restore_pending.holds(key));
+        Ok(entries)
+    }
+
+    pub fn restored(&self, databases: Databases) -> Result<(), StoreError> {
+        let mut locked = self.lock()?;
+        let (head, sealed) = self.file()?.ok_or(StoreError::InvalidRequest)?;
+        let mut document = self.open(&mut locked, &sealed)?;
+        let head = Head {
+            restore_pending: head.restore_pending.without(databases),
+            ..head
+        };
+        self.save(&mut locked, head, &mut document)
+    }
+
+    /// The older data the page can start with instead of the store's: what it had before a hand over
+    /// that did not finish, or what the caller still has. Messages that wait are made unsent.
+    pub fn older_data(
+        &self,
+        mut page: BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, String>, StoreError> {
+        let mut locked = self.lock()?;
+        let from = match self.file() {
+            Ok(Some((head, _))) => Some(head.id),
+            Ok(None) | Err(StoreError::Unreadable) => None,
+            Err(error) => return Err(error),
+        };
+        if let Some(from) = from {
+            if let Some(before) = self.before(&mut locked, from)? {
+                page = before.entries;
+            }
+        }
+        page.retain(|key, _| keys::scope(key).is_some());
+        let ended = self.ended()?;
+        if page.get(TOKEN_KEY).is_some_and(|token| ended.lists(token)) {
+            page.retain(|key, _| {
+                !matches!(
+                    keys::scope(key),
+                    Some(KeyScope::Session | KeyScope::Account)
+                )
+            });
+        }
+        hold_messages(&mut page);
+        Ok(page)
     }
 
     /// The bytes of a theme background; nothing when there is none or its file is damaged.
     pub fn blob(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
         let mut locked = self.lock()?;
-        let document = self.load(&mut locked)?;
+        let Some((_, sealed)) = self.file()? else {
+            return Ok(None);
+        };
+        let document = self.open(&mut locked, &sealed)?;
         let Some(blob) = document
-            .records
+            .entries
             .get(key)
-            .and_then(|record| record.blob.as_ref())
+            .and_then(|entry| entry.blob.as_ref())
         else {
             return Ok(None);
         };
         let Some(sealed) = disk::read(&self.blob_path(blob))? else {
             return Ok(None);
         };
-        let key_material = self.keystore_key(&mut locked)?;
-        match disk::unseal(&key_material, &blob.sha256, &sealed) {
+        match self.unseal(&mut locked, &blob.sha256, false, &sealed) {
             Ok(bytes) => Ok(Some(bytes.to_vec())),
-            Err(Unsealed::Newer) => Err(StoreError::NewerFormat),
-            Err(Unsealed::Unreadable) => Ok(None),
+            Err(StoreError::Unreadable) => Ok(None),
+            Err(error) => Err(error),
         }
     }
 
-    /// Removes the background files no record names, also those of an interrupted write.
+    /// Removes the background files the store does not name, also those of an interrupted write.
     fn collect_blobs(&self, document: &Document) -> Result<(), StoreError> {
+        self.staged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
         let named: BTreeSet<&str> = document
-            .records
+            .entries
             .values()
-            .filter_map(|record| Some(record.blob.as_ref()?.sha256.as_str()))
+            .filter_map(|entry| Some(entry.blob.as_ref()?.sha256.as_str()))
             .collect();
         for entry in std::fs::read_dir(self.path(BLOBS))? {
             let entry = entry?;
@@ -399,136 +678,325 @@ impl UpgradeStore {
         Ok(())
     }
 
-    /// The page says whether everything it changed was recorded: yes when it goes to the background
-    /// with nothing queued, no when it comes back.
-    pub fn settle_web(&self, settled: bool) -> Result<(), StoreError> {
+    /// The page goes to the background with all of this state copied, or comes back.
+    pub fn settle_web(&self, settled: bool, id: Uuid, edit: u64) -> Result<(), StoreError> {
         let _locked = self.lock()?;
-        if settled {
+        let whole = self.file().ok().flatten().is_some_and(|(head, _)| {
+            head.owner == Owner::Web && head.id == id && head.edit == edit
+        });
+        if settled && whole {
             disk::remove(&self.path(PENDING_FILE))
         } else {
             self.mark_pending()
         }
     }
 
-    /// The start of the new app. A store that cannot be read is set aside here. The web data is not
-    /// asked for then: it can be older than what was lost.
+    /// The start of the new app. Its own store that cannot be read is set aside, and an empty one
+    /// takes its place: the web app's storage is older than what was lost. When not even the owner can
+    /// be read, the web app's storage may be older, and taking it is the user's choice.
     pub fn open_native(&self) -> Result<Opened, StoreError> {
         let mut locked = self.lock()?;
-        self.load(&mut locked)?;
-        let unreadable = disk::exists(&self.path(UNREADABLE_FILE))?;
-        let has_store = disk::exists(&self.path(STORE_FILE))?;
-        Ok(Opened {
-            needs_web_export: if has_store {
-                disk::exists(&self.path(PENDING_FILE))?
-            } else {
-                !unreadable
+        let opened = |ready, unreadable, copy_saved_at| Opened {
+            ready,
+            unreadable,
+            old_storage: old_web_storage(&self.directory, WEB_STORAGE),
+            copy_saved_at,
+        };
+        match self.file() {
+            Ok(None) => Ok(opened(false, false, None)),
+            Ok(Some((head, sealed))) => match (self.open(&mut locked, &sealed), head.owner) {
+                (Ok(_), Owner::Native) => Ok(opened(true, false, None)),
+                (Ok(_), Owner::Web) => Ok(opened(false, false, Some(self.saved_at()?))),
+                (Err(StoreError::Unreadable), Owner::Web) => Ok(opened(false, false, None)),
+                (Err(StoreError::Unreadable), Owner::Native) => {
+                    self.start_empty(&mut locked, UNREADABLE_FILE, head.edit)?;
+                    Ok(opened(true, true, None))
+                }
+                (Err(error), _) => Err(error),
             },
-            unreadable: unreadable && !has_store,
-        })
+            Err(StoreError::Unreadable) => Ok(opened(false, true, None)),
+            Err(error) => Err(error),
+        }
     }
 
-    /// Ends the first launch: gives the machine pins to the native pin file, checks the attach key
-    /// and marks the import done. Every step can run again after a crash; the mark is set once.
-    ///
-    /// `web_unread`: the old web storage was needed and could not be read in full. The import then
-    /// stays open for the next starts, up to [`WEB_ATTEMPTS`] in a row.
-    pub fn finish_import(
+    fn saved_at(&self) -> Result<u64, StoreError> {
+        let modified = std::fs::metadata(self.path(STORE_FILE))?.modified()?;
+        let since = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
+        Ok(since.as_millis().try_into().unwrap_or(u64::MAX))
+    }
+
+    fn start_empty(
         &self,
-        attach_dir: &Path,
-        web_unread: bool,
-    ) -> Result<ImportReport, StoreError> {
+        locked: &mut Locked<'_>,
+        aside: &str,
+        edit: u64,
+    ) -> Result<(), StoreError> {
+        self.set_aside(aside)?;
+        let mut document = Document::default();
+        self.save(locked, native_head(edit), &mut document)?;
+        self.collect_blobs(&document)
+    }
+
+    /// What taking over from the web app would bring. `page` is what the hidden page read from the
+    /// old storage, or nothing when it could not.
+    pub fn plan_take_over(&self, page: Option<&PageCopy>) -> Result<TakeOverPlan, StoreError> {
         let mut locked = self.lock()?;
-        let mut document = self.load(&mut locked)?;
-        let already_imported = document.imported;
-        let waiting = web_unread && document.web_failures + 1 < WEB_ATTEMPTS;
-        let mut pins = 0;
-        let mut pins_pending = false;
-        for (key, record) in &document.records {
-            let Some(machine) = key.strip_prefix(PIN_PREFIX) else {
-                continue;
-            };
-            if record.generation <= document.pins_generation {
-                continue;
+        Ok(self.take_over_from(&mut locked, page)?.0)
+    }
+
+    /// Chooses between the page and the store, whole. The page wins unless it was emptied or went
+    /// back: then its mark is missing or older.
+    fn take_over_from(
+        &self,
+        locked: &mut Locked<'_>,
+        page: Option<&PageCopy>,
+    ) -> Result<(TakeOverPlan, Document, u64), StoreError> {
+        let mut owner_unknown = false;
+        let stored = match self.file() {
+            Ok(Some((head, _))) if head.owner == Owner::Native => return Err(StoreError::NotOwner),
+            Ok(Some((head, sealed))) => match self.open(locked, &sealed) {
+                Ok(document) => Some((head, document)),
+                Err(StoreError::Unreadable) => None,
+                Err(error) => return Err(error),
+            },
+            Ok(None) => None,
+            Err(StoreError::Unreadable) => {
+                owner_unknown = true;
+                None
             }
-            if let Some(pin) = record.value.as_deref().and_then(parse_pin) {
-                match attach_bridge::record_pin(
-                    attach_dir,
-                    machine,
-                    &pin.enrollment_epoch,
-                    &pin.attach_public_key,
-                ) {
-                    Ok(()) => pins += 1,
-                    // The native app proved another key itself: its pin stays, and stays strict.
-                    Err(BridgeError::MachineKeyChanged) => {}
-                    // The pin file is damaged or cannot be written. It is not replaced, which would
-                    // trust any key again; connections go on refusing until it can be read.
-                    Err(_) => {
-                        pins_pending = true;
-                        break;
-                    }
+            Err(error) => return Err(error),
+        };
+        let edit = stored.as_ref().map_or(0, |(head, _)| head.edit);
+        let mut plan = TakeOverPlan {
+            wanted_blobs: Vec::new(),
+            missing: Vec::new(),
+            may_be_old: owner_unknown,
+        };
+        let current = page.filter(|page| match &stored {
+            Some((head, _)) => page.id == Some(head.id) && page.edit >= head.edit,
+            None => true,
+        });
+        let document = match (current, stored) {
+            (Some(page), stored) => {
+                let (mut document, wanted) = self.copy_of(
+                    page,
+                    stored.as_ref().map(|(head, document)| (head, document)),
+                );
+                if let Some((_, stored)) = &stored {
+                    self.end_replaced(stored, &mut document);
+                }
+                plan.wanted_blobs = wanted;
+                plan.missing = document.never_read.names();
+                document
+            }
+            (None, Some((_, document))) => {
+                plan.may_be_old = page.is_none() && disk::exists(&self.path(PENDING_FILE))?;
+                plan.missing = document.never_read.names();
+                document
+            }
+            (None, None) => return Err(StoreError::Incomplete),
+        };
+        Ok((
+            plan,
+            document,
+            edit.max(current.map_or(0, |page| page.edit)),
+        ))
+    }
+
+    /// Takes everything over: the data is the new app's from now on, and the old storage is never
+    /// read again.
+    pub fn take_over(
+        &self,
+        page: Option<&PageCopy>,
+        choice: TakeOverChoice,
+    ) -> Result<(), StoreError> {
+        let mut locked = self.lock()?;
+        if choice == TakeOverChoice::Fresh {
+            if matches!(self.file(), Ok(Some((head, _))) if head.owner == Owner::Native) {
+                return Err(StoreError::NotOwner);
+            }
+            self.start_empty(&mut locked, REPLACED_FILE, 0)?;
+            return disk::remove(&self.path(PENDING_FILE));
+        }
+        let page = page.filter(|_| choice != TakeOverChoice::Copy);
+        let (plan, mut document, edit) = self.take_over_from(&mut locked, page)?;
+        let accepted = choice != TakeOverChoice::Nothing;
+        if !plan.wanted_blobs.is_empty()
+            || !accepted && (plan.may_be_old || !plan.missing.is_empty())
+        {
+            return Err(StoreError::Incomplete);
+        }
+        if plan.may_be_old {
+            let mut entries = values(&document);
+            hold_messages(&mut entries);
+            document.entries.retain(|key, _| entries.contains_key(key));
+            for (key, value) in entries {
+                if document.value(&key) != Some(&value) {
+                    document.entries.insert(key, Entry::new(value, None));
                 }
             }
         }
-        if web_unread {
-            document.waiting_since.get_or_insert(document.generation);
+        if matches!(self.file(), Err(StoreError::Unreadable)) {
+            self.set_aside(UNREADABLE_FILE)?;
         }
-        if waiting {
-            // Before the store exists, so that its first version is not taken for a whole one.
-            self.mark_pending()?;
-            document.web_failures += 1;
-        } else {
-            document.web_failures = 0;
+        document.pins_pending = true;
+        document.never_read = Databases::default();
+        self.save(&mut locked, native_head(edit), &mut document)?;
+        self.collect_blobs(&document)?;
+        disk::remove(&self.path(PENDING_FILE))?;
+        disk::remove(&self.path(BEFORE_FILE))
+    }
+
+    fn native(&self, locked: &mut Locked<'_>) -> Result<(Head, Document), StoreError> {
+        match self.file()? {
+            Some((head, sealed)) if head.owner == Owner::Native => {
+                Ok((head, self.open(locked, &sealed)?))
+            }
+            _ => Err(StoreError::NotOwner),
         }
-        document.imported |= !waiting;
-        if !pins_pending {
-            document.pins_generation = document.generation;
+    }
+
+    /// Gives the machine keys of the web app to the native pin file. They never hold up a start.
+    pub fn add_pins(&self, attach_dir: &Path) -> Result<PinReport, StoreError> {
+        let mut locked = self.lock()?;
+        let (head, mut document) = self.native(&mut locked)?;
+        let mut report = PinReport {
+            pins: 0,
+            pending: false,
+        };
+        if !document.pins_pending {
+            return Ok(report);
         }
-        // A start that changes nothing writes nothing.
-        if web_unread
-            || !already_imported
-            || pins > 0
-            || disk::exists(&self.path(PENDING_FILE))?
-            || !disk::exists(&self.path(STORE_FILE))?
-        {
-            self.save(&mut locked, &document)?;
+        for (key, entry) in &document.entries {
+            let Some(machine) = key.strip_prefix(PIN_PREFIX) else {
+                continue;
+            };
+            let Some(pin) = parse_pin(&entry.value) else {
+                continue;
+            };
+            match attach_bridge::record_pin(
+                attach_dir,
+                machine,
+                &pin.enrollment_epoch,
+                &pin.attach_public_key,
+            ) {
+                Ok(()) => report.pins += 1,
+                // The native app proved another key itself: its pin stays, and stays strict.
+                Err(BridgeError::MachineKeyChanged) => {}
+                // The pin file is damaged or cannot be written. It is not replaced, which would
+                // trust any key again; connections go on refusing until it can be read.
+                Err(_) => {
+                    report.pending = true;
+                    return Ok(report);
+                }
+            }
         }
-        if !waiting {
-            disk::remove(&self.path(PENDING_FILE))?;
-        }
-        Ok(ImportReport {
-            already_imported,
-            signed_in: document.value(TOKEN_KEY).is_some(),
-            attach_key: match document.value(ATTACH_KEY).map(parse_attach_key) {
-                None => AttachKeyState::Missing,
-                Some(None) => AttachKeyState::Invalid,
-                Some(Some(_)) => AttachKeyState::Valid,
-            },
-            pins,
-            pins_pending,
-            web_waiting: waiting,
-            web_given_up: web_unread && !waiting,
+        document.pins_pending = false;
+        self.save(&mut locked, head, &mut document)?;
+        Ok(report)
+    }
+
+    /// Changes the user just made in the new app, all or none.
+    pub fn record(&self, changes: Vec<Change>) -> Result<(), StoreError> {
+        self.change(|_, document| {
+            document.change(changes);
+            Ok(())
         })
+    }
+
+    /// Stores a theme background of the new app: the bytes first, then the entry that names them.
+    pub fn put_blob(&self, key: String, value: String, bytes: &[u8]) -> Result<(), StoreError> {
+        self.change(|locked, document| {
+            let blob = self.write_blob(locked, &key, bytes)?;
+            document.entries.insert(key, Entry::new(value, Some(blob)));
+            Ok(())
+        })
+    }
+
+    fn change(
+        &self,
+        edit: impl FnOnce(&mut Locked<'_>, &mut Document) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let mut locked = self.lock()?;
+        let (head, mut document) = self.native(&mut locked)?;
+        let stored = document.clone();
+        edit(&mut locked, &mut document)?;
+        if document == stored {
+            return Ok(());
+        }
+        let size = document.page_size();
+        if size > PAGE_LIMIT && size > stored.page_size() {
+            return Err(StoreError::Full);
+        }
+        let head = Head {
+            edit: head.edit + 1,
+            ..head
+        };
+        self.save(&mut locked, head, &mut document)?;
+        self.collect_blobs(&document)
     }
 
     /// Every value the store holds.
     pub fn entries(&self) -> Result<BTreeMap<String, String>, StoreError> {
         let mut locked = self.lock()?;
-        Ok(self
-            .load(&mut locked)?
-            .records
-            .into_iter()
-            .filter_map(|(key, record)| Some((key, record.value?)))
-            .collect())
+        match self.file()? {
+            Some((_, sealed)) => Ok(values(&self.open(&mut locked, &sealed)?)),
+            None => Ok(BTreeMap::new()),
+        }
+    }
+
+    pub fn attach_key_state(&self) -> Result<AttachKeyState, StoreError> {
+        Ok(match self.entries()?.get(ATTACH_KEY) {
+            None => AttachKeyState::Missing,
+            Some(pair) if parse_attach_key(pair).is_none() => AttachKeyState::Invalid,
+            Some(_) => AttachKeyState::Valid,
+        })
     }
 
     /// The key pair paired machines admit. The native attach identity is another key.
     pub fn attach_identity(&self) -> Result<Option<AttachIdentity>, StoreError> {
-        let mut locked = self.lock()?;
         Ok(self
-            .load(&mut locked)?
-            .value(ATTACH_KEY)
-            .and_then(parse_attach_key))
+            .entries()?
+            .get(ATTACH_KEY)
+            .and_then(|pair| parse_attach_key(pair)))
     }
+}
+
+/// The directory the system keeps a web view's storage in, beside one that holds the store.
+const WEB_STORAGE: Option<&str> = if cfg!(target_os = "android") {
+    Some("app_webview")
+} else if cfg!(target_os = "ios") {
+    Some("WebKit")
+} else {
+    None
+};
+
+/// `false` only when it is sure that no web app ran here.
+fn old_web_storage(directory: &Path, name: Option<&str>) -> bool {
+    name.is_none_or(|name| {
+        directory
+            .ancestors()
+            .skip(1)
+            .take(3)
+            .any(|parent| parent.join(name).is_dir())
+    })
+}
+
+fn native_head(edit: u64) -> Head {
+    Head {
+        owner: Owner::Native,
+        id: Uuid::new_v4(),
+        edit: edit + 1,
+        restore_pending: Databases::default(),
+    }
+}
+
+fn values(document: &Document) -> BTreeMap<String, String> {
+    document
+        .entries
+        .iter()
+        .map(|(key, entry)| (key.clone(), entry.value.clone()))
+        .collect()
 }
 
 fn hex(bytes: &[u8]) -> String {

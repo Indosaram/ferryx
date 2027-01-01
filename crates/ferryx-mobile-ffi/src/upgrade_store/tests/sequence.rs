@@ -1,14 +1,16 @@
-//! Random use of one phone with 1.4.0, the bridge, the new app and the rollback build: failed syncs,
-//! lost and emptied localStorage, crashes and sign-outs. The seeds are fixed.
+//! Random use of one phone with 1.4.0, the bridge, the new app and the rollback build, with fixed
+//! seeds: crashes, lost and emptied page storage, a locked phone, databases and a whole old storage
+//! that cannot be read, and the choices a user makes then.
 //!
-//! Two things have to hold at every start: a value the store has taken is there unless the user
-//! changed it later in an app that had seen it, and a token that was signed out is in neither app.
+//! There is one true state. Every owner has to start with exactly that, entry by entry. Only a logged
+//! choice may drop something from it.
 
 use super::*;
 
 const SEEDS: u64 = 600;
 const STEPS: u32 = 60;
-const CHECKED: [&str; 4] = [TOKEN_KEY, DRAFT, HOSTS, ATTACH_KEY];
+const STASH: &str = "ferryx.chat.composerStash:v1";
+const LISTS: [&str; 3] = [HOSTS, QUEUE, STASH];
 
 /// SplitMix64.
 struct Random(u64);
@@ -29,371 +31,408 @@ impl Random {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum App {
-    /// 1.4.0: no store, no marks.
+    /// Nothing runs, or the notice is shown.
+    Closed,
     Old,
-    /// The bridge or the rollback build, whose launch sync worked.
-    Synced,
-    /// The same after a failed sync: it only queues.
-    Waiting,
-    /// The same after a later merge while it runs.
-    Merged,
+    Bridge,
     New,
 }
 
-/// The values a key may have at the next start, and who wrote the one in the store.
-#[derive(Clone)]
-struct Known {
-    stored: Option<String>,
-    native: bool,
-    allowed: BTreeSet<Option<String>>,
-}
+type Values = BTreeMap<String, String>;
 
 struct Run {
     random: Random,
     phone: Phone,
     web: WebApp,
-    /// What localStorage on disk was some writes ago. Not further back than the last time the store
-    /// compared it: an older value that was never sent cannot be told from a new one.
-    earlier: Vec<WebApp>,
+    /// What WebKit had on disk some changes ago.
+    flushed: Vec<WebApp>,
+    /// The store has all of the page.
+    copied: bool,
+    /// The page holds the true state, or can be restored to it.
+    page_lost: bool,
+    /// 1.4.0 ran after the page was settled, so nothing says that the copy is behind.
+    unannounced: bool,
     app: App,
-    known: BTreeMap<&'static str, Known>,
+    truth: Values,
     ended: BTreeSet<String>,
     count: u32,
     log: Vec<String>,
 }
 
+fn rows(values: &Values, key: &str) -> Vec<String> {
+    let list = values
+        .get(key)
+        .map(|value| serde_json::from_str(value).unwrap());
+    list.unwrap_or_default()
+}
+
 impl Run {
     fn new(seed: u64) -> Self {
-        let nothing = Known {
-            stored: None,
-            native: false,
-            allowed: BTreeSet::from([None]),
-        };
+        let mut web = WebApp::default();
+        web.change(&[("ferryx.remote.installation-id", Some("phone"))]);
         Self {
             random: Random(seed),
             phone: Phone::new(),
-            web: WebApp::default(),
-            earlier: Vec::new(),
+            truth: web.exported(),
+            web,
+            flushed: Vec::new(),
+            copied: false,
+            page_lost: false,
+            unannounced: false,
             app: App::Old,
-            known: CHECKED.map(|key| (key, nothing.clone())).into(),
             ended: BTreeSet::new(),
             count: 0,
             log: vec![format!("seed {seed}")],
         }
     }
 
+    fn note(&mut self, text: impl Into<String>) {
+        self.log.push(text.into());
+    }
+
     fn fail(&self, what: &str) -> ! {
-        panic!("{what}\n{}", self.log.join("\n"))
+        panic!("{what}\n    {}", self.log.join("\n    "))
     }
 
-    fn check(&self, place: &str, values: &BTreeMap<String, String>) {
-        for key in CHECKED {
-            let value = values.get(key).cloned();
-            if !self.known[key].allowed.contains(&value) {
-                let allowed = &self.known[key].allowed;
-                self.fail(&format!("{place}: {key} is {value:?}, not {allowed:?}"));
+    fn check(&self, place: &str, values: &Values) {
+        for key in LISTS {
+            let (have, want) = (rows(values, key), rows(&self.truth, key));
+            for row in &want {
+                if !have.contains(row) {
+                    self.fail(&format!("{place}: {row} is missing from {key}"));
+                }
+            }
+            for row in &have {
+                if !want.contains(row) {
+                    self.fail(&format!("{place}: {row} came back to {key}"));
+                }
             }
         }
-        if let Some(token) = values.get(TOKEN_KEY) {
-            if self.ended.contains(token) {
-                self.fail(&format!("{place}: {token} is back"));
+        let keys: BTreeSet<&String> = values.keys().chain(self.truth.keys()).collect();
+        for key in keys {
+            let (have, want) = (values.get(key), self.truth.get(key));
+            if have != want {
+                self.fail(&format!("{place}: {key} is {have:?}, not {want:?}"));
             }
         }
-    }
-
-    /// The store has these values and no other app has newer ones.
-    fn settle(&mut self, values: &BTreeMap<String, String>, native: bool) {
-        for (key, known) in &mut self.known {
-            let value = values.get(*key).cloned();
-            if known.stored != value {
-                known.native = native;
-            }
-            known.allowed = BTreeSet::from([value.clone()]);
-            known.stored = value;
+        if values
+            .get(TOKEN_KEY)
+            .is_some_and(|token| self.ended.contains(token))
+        {
+            self.fail(&format!("{place}: an ended session is back"));
         }
     }
 
-    /// A change only the page has. It counts when the page knew the stored value, or when no other
-    /// app wrote that.
-    fn page_has(&mut self, key: &'static str, before: Option<String>, value: Option<String>) {
-        let signs_in = key == TOKEN_KEY && value.is_some() && self.app != App::Old;
-        let known = self.known.get_mut(key).unwrap();
-        let fresh_key = key == ATTACH_KEY && known.stored.is_some();
-        if !fresh_key && (signs_in || !known.native || known.allowed.contains(&before)) {
-            known.allowed.insert(value);
-        }
+    fn owner(&self) -> &'static str {
+        owner(&self.phone)
     }
 
-    fn start_page(&mut self) {
-        let before = self.web.clone();
-        let store = self.phone.store();
-        // A sync marks the page's storage as possibly newer before anything can fail. A disk that
-        // refuses even that is not part of this test.
-        store.settle_web(false).unwrap();
-        if self.random.one_in(4) {
-            self.app = App::Waiting;
+    fn lock(&mut self) -> bool {
+        let locked = self.random.one_in(8);
+        if locked {
+            self.note("  locked");
+            self.phone
+                .fail_keystore(Some(KeystoreError::Unavailable("locked".into())));
+        }
+        locked
+    }
+
+    fn start_old(&mut self) {
+        // Over the new app it shows its own older data: a known limit, as is an emptied storage.
+        if self.owner() == "native" || self.page_lost {
             return;
         }
-        if self.random.one_in(6) {
-            let point = self.random.below(12) as u32;
-            let web = &mut self.web;
-            if crash::at(point, || web.try_start(&store)) {
-                // The page had not taken the answer yet.
-                self.web = before;
-                self.app = App::Waiting;
-                self.log.push(format!("  crashed at {point}"));
-                // The store may have taken the page's values already.
-                let values = self.phone.values();
-                for (key, known) in &mut self.known {
-                    if known.stored.as_ref() != values.get(*key) {
-                        known.stored = values.get(*key).cloned();
-                        known.native = false;
-                    }
-                }
-                return;
-            }
+        self.note("1.4.0");
+        self.app = App::Old;
+        self.unannounced |= !self.phone.file(PENDING_FILE).exists();
+    }
+
+    fn start_bridge(&mut self) {
+        self.note("bridge");
+        self.app = App::Closed;
+        let was_native = self.owner() == "native";
+        let locked = self.lock();
+        let store = self.phone.store();
+        let point = if self.random.one_in(4) {
+            self.random.below(60) as u32
         } else {
-            self.web.start(&self.phone);
+            u32::MAX
+        };
+        let web = &mut self.web;
+        let mut outcome = Ok(());
+        let crashed = crash::at(point, || {
+            outcome = web.start(&store);
+            match &outcome {
+                Err(error @ StoreError::Storage { .. }) => Err(error.clone()),
+                _ => Ok(()),
+            }
+        });
+        self.phone.fail_keystore(None);
+        if crashed {
+            self.note(format!("  crashed at {point}"));
+            self.copied = false;
+            // The page may be half written now. Only the store decides until the next start.
+            self.page_lost |= self.web.mark.is_none() && self.owner() != "none";
+            return;
         }
-        self.app = App::Synced;
-        let values = self.phone.values();
-        self.check("page", &self.web.storage.clone());
-        self.check("store", &values);
-        self.settle(&values, false);
+        match outcome {
+            Ok(()) => {}
+            Err(StoreError::KeyUnavailable) if locked => {
+                return self.note("  waits for the unlock")
+            }
+            Err(error) => self.fail(&format!("bridge: {error:?}")),
+        }
+        self.app = App::Bridge;
+        self.copied = !locked;
+        self.page_lost = false;
+        self.unannounced = false;
+        if was_native || self.random.one_in(3) {
+            self.flushed.clear();
+        }
+        self.check("page", &self.web.exported());
+        if self.copied {
+            self.check("store", &self.phone.values());
+        }
     }
 
     fn start_new(&mut self) {
-        self.app = App::New;
+        self.note("new app");
+        self.app = App::Closed;
         let store = self.phone.store();
-        let needed = store.open_native().unwrap().needs_web_export;
-        let unread = needed && self.random.one_in(3);
-        if needed && !unread {
-            store
-                .sync_web(self.web.exported(), &self.web.page())
-                .unwrap();
+        if self.owner() != "native" {
+            if self.lock() {
+                let opened = store
+                    .open_native()
+                    .map(drop)
+                    .and(store.take_over(None, TakeOverChoice::Nothing));
+                self.phone.fail_keystore(None);
+                if self.owner() == "native" || opened.is_ok() {
+                    self.fail("a locked phone changed the owner");
+                }
+                return;
+            }
+            match self.random.below(6) {
+                0 => {
+                    if !self.take_copy() {
+                        return;
+                    }
+                }
+                1 => {
+                    let point = self.random.below(40) as u32;
+                    let (phone, web) = (self.phone.clone(), self.web.clone());
+                    if crash::at(point, || phone.start_native(&web)) {
+                        self.note(format!("  crashed at {point}"));
+                    }
+                    if self.owner() != "native" {
+                        return;
+                    }
+                }
+                _ => self.phone.start_native(&self.web).unwrap(),
+            }
         }
-        store
-            .finish_import(&self.phone.attach_dir(), unread)
-            .unwrap();
-        self.log.push(format!("  needed {needed}, unread {unread}"));
-        let values = self.phone.values();
-        if unread {
-            // Also once it gives up: the page keeps its changes, and brings them if it runs again.
-            return;
-        }
-        self.check("new app", &values);
-        if needed {
-            self.settle(&values, false);
-        }
-        // Else 1.4.0 can have run after the bridge had settled. The page has its changes still, and
-        // brings them at its next sync.
+        self.app = App::New;
+        self.copied = false;
+        self.check("new app", &self.phone.values());
     }
 
-    fn start(&mut self) {
-        self.earlier.clear();
-        let next = self.random.below(4);
-        self.log.push(format!("start {next}"));
-        match next {
-            // 1.4.0 leaves the page's session mark as it is, so its own sign-in would get that date.
-            // It can only be put over a bridge by hand.
-            0 if self.web.session.is_none() => self.app = App::Old,
-            0..=2 => self.start_page(),
-            _ => self.start_new(),
+    /// The old storage cannot be read.
+    fn take_copy(&mut self) -> bool {
+        if self.unannounced || self.owner() == "none" {
+            return false;
         }
+        self.note("  old storage unreadable");
+        let store = self.phone.store();
+        match store.take_over(None, TakeOverChoice::Nothing) {
+            Ok(()) => return true,
+            Err(StoreError::Incomplete) => {}
+            Err(error) => self.fail(&format!("take over: {error:?}")),
+        }
+        if self.random.one_in(2) {
+            return false;
+        }
+        let mut copy = self.phone.values();
+        hold_messages(&mut copy);
+        self.note("  CHOICE: the last saved copy");
+        store.take_over(None, TakeOverChoice::Copy).unwrap();
+        self.truth = copy;
+        true
+    }
+
+    /// The user goes on with the older data of the phone after a failed hand over.
+    fn choose_older(&mut self) {
+        if self.owner() != "native" || self.app != App::Closed {
+            return;
+        }
+        let mut older = self.phone.store().older_data(self.web.exported()).unwrap();
+        self.note("  CHOICE: the older data");
+        older.retain(|key, _| {
+            keys::scope(key) != Some(KeyScope::Blob) || self.web.blobs.contains_key(key)
+        });
+        self.web.start_older(&self.phone.store()).unwrap();
+        self.truth = older;
+        self.flushed.clear();
+        self.page_lost = false;
+        self.unannounced = false;
+        self.copied = true;
+        self.app = App::Bridge;
+        self.check("older page", &self.web.exported());
     }
 
     fn lose_storage(&mut self) {
-        if self.random.one_in(2) || self.earlier.is_empty() {
-            self.log.push("storage emptied".to_string());
+        // What was never copied is lost with the page, as in 1.4.0.
+        if self.owner() == "none" || (self.owner() == "web" && !self.copied) {
+            return;
+        }
+        self.app = App::Closed;
+        self.page_lost = true;
+        if self.flushed.is_empty() || self.random.one_in(2) {
+            self.note("storage emptied");
             self.web = WebApp::default();
         } else {
-            let index = self.random.below(self.earlier.len() as u64) as usize;
-            self.log.push("storage lost its last writes".to_string());
-            self.web = self.earlier[index].clone();
+            self.note("storage went back");
+            let index = self.random.below(self.flushed.len() as u64) as usize;
+            self.web = self.flushed[index].clone();
         }
-        self.start();
     }
 
-    fn next_value(&mut self) -> (&'static str, Option<String>) {
+    /// The next change: one entry of a list, a draft, or the session.
+    fn next_change(&mut self) -> Vec<(String, Option<String>)> {
         self.count += 1;
         let count = self.count;
-        match self.random.below(8) {
-            0 => (TOKEN_KEY, Some(format!("token-{count}"))),
-            1 => (TOKEN_KEY, None),
-            2 => (DRAFT, None),
-            3 | 4 => (HOSTS, Some(format!("hosts {count}"))),
-            _ => (DRAFT, Some(format!("text {count}"))),
+        let choice = self.random.below(10);
+        if choice < 5 {
+            let key = LISTS[self.random.below(3) as usize];
+            let mut list = rows(&self.truth, key);
+            if !list.is_empty() && self.random.one_in(3) {
+                list.remove(self.random.below(list.len() as u64) as usize);
+            } else {
+                list.push(format!("row {count}"));
+            }
+            return vec![(key.to_string(), Some(json(&list)))];
+        }
+        let token = format!("token-{count}");
+        let identity = identity(&token);
+        match choice {
+            5 => owned(&session(&token, &identity)),
+            6 => owned(&[
+                (TOKEN_KEY, None),
+                (ORIGIN_KEY, None),
+                (IDENTITY, None),
+                (LAST_TARGET, None),
+            ]),
+            7 => owned(&[(LAST_TARGET, Some("machine"))]),
+            8 => owned(&[(DRAFT, None)]),
+            _ => owned(&[(DRAFT, Some(&token))]),
         }
     }
 
-    fn change_in_new(&mut self, key: &'static str, value: Option<String>) {
-        let values = self.phone.values();
-        if values.get(key) == value.as_ref() {
-            // Removing what the new app never had removes nothing from a page it could not read.
+    fn change(&mut self) {
+        if self.app == App::Closed {
             return;
         }
-        let ended = values.get(TOKEN_KEY).cloned();
-        let identity = identity(value.as_deref().unwrap_or_default());
-        let changes = match (key, value.as_deref()) {
-            (TOKEN_KEY, Some(token)) => owned(&session(token, &identity)),
-            (key, value) => owned(&[(key, value)]),
-        };
-        let store = self.phone.store();
-        let point = self.random.below(40) as u32;
-        let crashed = crash::at(point, || store.record(Writer::Native, changes).map(drop));
-        let known = self.known.get_mut(key).unwrap();
-        known.allowed.insert(value.clone());
-        if crashed {
-            self.log.push("  crashed".to_string());
-            self.start_new();
+        let changes = self.next_change();
+        self.note(format!("  {:?}: {changes:?}", self.app));
+        let token = self.truth.get(TOKEN_KEY).cloned();
+        let mut truth = self.truth.clone();
+        for (key, value) in &changes {
+            match value {
+                Some(value) => truth.insert(key.clone(), value.clone()),
+                None => truth.remove(key),
+            };
+        }
+        let replaced = token.filter(|token| truth.get(TOKEN_KEY) != Some(token));
+        if self.app == App::New {
+            let store = self.phone.store();
+            let point = if self.random.one_in(5) {
+                self.random.below(12) as u32
+            } else {
+                u32::MAX
+            };
+            if crash::at(point, || store.record(changes)) {
+                self.note("  crashed");
+                self.app = App::Closed;
+                // One of both, whole. The user had no answer yet.
+                if self.phone.values() != truth {
+                    truth = self.truth.clone();
+                    if self.phone.values() != truth {
+                        // The ended session went first.
+                        truth.retain(|key, _| {
+                            !matches!(
+                                keys::scope(key),
+                                Some(KeyScope::Session | KeyScope::Account)
+                            )
+                        });
+                    }
+                }
+            }
+            self.truth = truth;
+            if let Some(token) = replaced.filter(|token| self.truth.get(TOKEN_KEY) != Some(token)) {
+                self.ended.insert(token);
+            }
+            self.check("new app after a change", &self.phone.values());
             return;
         }
-        known.stored = value.clone();
-        known.native = true;
-        known.allowed = BTreeSet::from([value.clone()]);
-        if key == TOKEN_KEY && value.is_none() {
-            self.ended.extend(ended);
+        self.flushed.push(self.web.clone());
+        if self.flushed.len() > 6 {
+            self.flushed.remove(0);
         }
-    }
-
-    fn change_in_page(&mut self, key: &'static str, value: Option<String>) {
-        let before = self.web.storage.get(key).cloned();
-        if before == value {
-            return;
-        }
-        self.earlier.push(self.web.clone());
-        if self.earlier.len() > 5 {
-            self.earlier.remove(0);
-        }
-        let identity = identity(value.as_deref().unwrap_or_default());
-        let changes = match (key, value.as_deref()) {
-            (TOKEN_KEY, Some(token)) => session(token, &identity).to_vec(),
-            (TOKEN_KEY, None) => vec![(TOKEN_KEY, None), (ORIGIN_KEY, None), (IDENTITY, None)],
-            (key, value) => vec![(key, value)],
-        };
-        let mut sent = sent(&changes);
-        for change in &mut sent {
-            change.base = self.web.storage.get(&change.key).cloned();
-        }
-        self.web.change(&changes);
-        self.page_has(key, before.clone(), value.clone());
+        let changes: Vec<(&str, Option<&str>)> = changes
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_deref()))
+            .collect();
+        self.truth = truth;
+        self.copied = false;
         if self.app == App::Old {
+            self.web.change(&changes);
             return;
         }
-        if key == TOKEN_KEY {
-            if self.web.session.is_none() {
-                self.web.held = before.clone();
-            }
-            self.web.session = Some(match value {
-                Some(_) => PageSession::SignedIn,
-                None => PageSession::SignedOut,
-            });
+        self.web.edit(&changes);
+        let store = self.phone.store();
+        if let Some(token) = replaced {
+            store.end_session(&token).unwrap();
+            self.ended.insert(token);
         }
-        if self.app == App::Waiting || self.random.one_in(8) {
-            // Not copied, and the process may end before it is.
-            if self.app != App::Waiting {
-                self.app = App::Waiting;
-                self.start();
-            }
-            return;
+        // The copy fails now and then, or the process ends before it.
+        if !self.lock() && !self.random.one_in(5) {
+            self.web.export(&store).unwrap();
+            self.copied = true;
+            self.check("store after a change", &self.phone.values());
         }
-        let cursor = self
-            .phone
-            .store()
-            .record_web(&self.web.page(), sent)
-            .unwrap();
-        if self.app == App::Synced {
-            self.web.cursor = Some(cursor);
-        }
-        self.web.session = None;
-        self.web.held = None;
-        let values = self.phone.values();
-        self.check("store after a change", &values);
-        if self.app == App::Synced && values.get(key) != value.as_ref() {
-            self.fail("a change of a synced page was refused");
-        }
-        self.settle(&values, false);
-        if key == TOKEN_KEY && value.is_none() {
-            self.ended.extend(before);
-        }
+        self.phone.fail_keystore(None);
     }
 
-    /// A page whose launch sync failed gets through later.
-    fn merge_late(&mut self) {
-        self.earlier.clear();
-        let held = self.web.held.clone();
-        let signed_out = self.web.session == Some(PageSession::SignedOut);
-        self.phone
-            .store()
-            .sync_web(self.web.exported(), &self.web.page())
-            .unwrap();
-        self.web.session = None;
-        self.web.held = None;
-        self.app = App::Merged;
-        if signed_out {
-            self.ended.extend(held);
-        }
-        let values = self.phone.values();
-        self.check("store after a late merge", &values);
-        self.settle(&values, false);
-    }
-
-    fn needs_attach_key(&mut self) {
-        let (_, fresh) = attach_key();
-        if self.app == App::New || self.web.storage.contains_key(ATTACH_KEY) {
+    fn settle(&mut self) {
+        if self.app != App::Bridge {
             return;
         }
-        self.change_in_page(ATTACH_KEY, Some(fresh));
+        let (id, edit) = self.web.mark.unwrap();
+        self.phone.store().settle_web(true, id, edit).unwrap();
+        if self.phone.file(PENDING_FILE).exists() == self.copied {
+            self.fail("the marker is wrong");
+        }
+        self.app = App::Closed;
+        self.note("to the background");
     }
 
     fn step(&mut self) {
-        match self.random.below(12) {
-            0..=2 => self.start(),
-            3 if self.random.one_in(3) => self.lose_storage(),
-            4 | 5 if self.app == App::Waiting => {
-                self.log.push("late merge".to_string());
-                self.merge_late();
-            }
-            6 => {
-                self.log.push("attach key".to_string());
-                self.needs_attach_key();
-            }
-            7 if self.app == App::Synced => {
-                self.log.push("goes to the background".to_string());
-                self.phone.store().settle_web(true).unwrap();
-            }
-            _ => {
-                if self.app == App::Synced && self.random.one_in(20) {
-                    // More often than a record remembers.
-                    for _ in 0..17 {
-                        if self.app != App::Synced {
-                            // The process ended on the way.
-                            break;
-                        }
-                        self.count += 1;
-                        self.change_in_page(HOSTS, Some(format!("hosts {}", self.count)));
-                    }
-                    self.log
-                        .push(format!("many changes, to hosts {}", self.count));
-                    return;
-                }
-                let (key, value) = self.next_value();
-                self.log.push(format!("{:?}: {key} = {value:?}", self.app));
-                if self.app == App::New {
-                    self.change_in_new(key, value);
-                } else {
-                    if self.app == App::Synced {
-                        self.phone.store().settle_web(false).unwrap();
-                    }
-                    self.change_in_page(key, value);
-                }
-            }
+        match self.random.below(16) {
+            0 => self.start_old(),
+            1 | 2 => self.start_bridge(),
+            3 | 4 => self.start_new(),
+            5 => self.lose_storage(),
+            6 => self.settle(),
+            7 if self.random.one_in(4) => self.choose_older(),
+            _ => self.change(),
         }
     }
 }
 
+fn json(list: &[String]) -> String {
+    serde_json::to_string(list).unwrap()
+}
+
 #[test]
-fn random_use_loses_no_newer_value_and_brings_no_ended_session_back() {
+fn random_use_loses_nothing_without_a_choice() {
     let next = std::sync::atomic::AtomicU64::new(0);
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     std::thread::scope(|scope| {

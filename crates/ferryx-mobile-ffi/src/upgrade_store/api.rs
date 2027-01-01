@@ -7,10 +7,14 @@ use std::sync::OnceLock;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
-use super::document::{Change, Page, PageChange, PageSession, Writer};
-use super::keys::{self, KeyRule};
-use super::{hex, ImportReport, Opened, StoreError, UpgradeStore};
+use super::document::Change;
+use super::keys::{self, Databases, KeyRule};
+use super::{
+    hex, AttachKeyState, Opened, PageCopy, PinReport, StoreError, TakeOverChoice, TakeOverPlan,
+    UpgradeStore, WebState,
+};
 use crate::attach_bridge::{self, BridgeError, NativeDirectProbeRequest, ProvenRoute};
 use crate::mail::keystore::app_platform;
 use crate::platform;
@@ -30,57 +34,26 @@ redacted_debug!(StoreEntry {
     hide: [value]
 });
 
-/// The exported part of the page's storage, and what it kept beside it.
-#[derive(Clone, Deserialize, uniffi::Record)]
+/// All listed values of the page's storage, with its mark.
+#[derive(Debug, Clone, Deserialize, uniffi::Record)]
 pub struct WebSnapshot {
+    /// The handover id of the page's mark.
     #[serde(default)]
-    pub cursor: Option<String>,
-    /// "signedIn" or "signedOut" while the store has not taken the page's last sign-in or sign-out.
+    pub id: Option<String>,
     #[serde(default)]
-    pub session: Option<String>,
-    /// The token a sign-out ended, while the page still knows it.
-    #[serde(default)]
-    pub held: Option<String>,
+    pub edit: u64,
     pub entries: Vec<StoreEntry>,
+    /// The starts of the keys in databases that could not be read.
+    #[serde(default)]
+    pub unread: Vec<String>,
 }
 
-redacted_debug!(WebSnapshot {
-    show: [cursor, session, entries],
-    hide: [held]
-});
-
-/// A change in a running page, with the value it had before when the page knows that.
-#[derive(Clone, Deserialize)]
-pub struct PageEntry {
-    pub key: String,
-    #[serde(default)]
-    pub value: Option<String>,
-    #[serde(default)]
-    pub base: Option<String>,
-}
-
-redacted_debug!(PageEntry {
-    show: [key],
-    hide: [value, base]
-});
-
-/// What a running page changed since the store last took something from it.
-#[derive(Debug, Clone, Deserialize)]
-pub struct PageChanges {
-    #[serde(default)]
-    pub cursor: Option<String>,
-    pub entries: Vec<PageEntry>,
-}
-
-/// What the page has to do after its launch sync.
+/// What a page has to write before it may start.
 #[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WebSync {
-    /// To keep once every change of `apply` is made.
-    pub cursor: String,
-    pub apply: Vec<StoreEntry>,
-    /// Theme backgrounds whose bytes the store does not have yet.
-    pub wanted_blobs: Vec<String>,
+pub struct WebHandover {
+    pub id: String,
+    pub edit: u64,
+    pub entries: Vec<StoreEntry>,
 }
 
 /// The SHA-256 of one value, to compare two installs without showing the value.
@@ -109,11 +82,27 @@ fn values(entries: Vec<StoreEntry>) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn changes(entries: Vec<StoreEntry>) -> Vec<Change> {
-    entries
+fn entries(values: BTreeMap<String, String>) -> Vec<StoreEntry> {
+    values
         .into_iter()
-        .map(|entry| (entry.key, entry.value))
+        .map(|(key, value)| StoreEntry {
+            key,
+            value: Some(value),
+        })
         .collect()
+}
+
+fn page(snapshot: WebSnapshot) -> PageCopy {
+    PageCopy {
+        id: snapshot.id.and_then(|id| Uuid::parse_str(&id).ok()),
+        edit: snapshot.edit,
+        entries: values(snapshot.entries),
+        unread: Databases::named(&snapshot.unread),
+    }
+}
+
+fn mark_id(id: &str) -> Result<Uuid, StoreError> {
+    Uuid::parse_str(id).map_err(|_| StoreError::InvalidRequest)
 }
 
 /// Which keys of the web storage take part.
@@ -122,94 +111,107 @@ pub fn upgrade_store_rules() -> Vec<KeyRule> {
     keys::rules().to_vec()
 }
 
-fn split(snapshot: WebSnapshot) -> (BTreeMap<String, String>, Page) {
-    let page = Page {
-        cursor: snapshot.cursor,
-        session: snapshot.session.as_deref().and_then(PageSession::from_mark),
-        held: snapshot.held,
-    };
-    (values(snapshot.entries), page)
+/// What a page asks, one variant for each command. The exporter's tests send the same requests.
+#[derive(Deserialize)]
+#[serde(tag = "command", rename_all = "camelCase")]
+pub enum WebRequest {
+    /// Whose the data is, and whether the page's session was ended elsewhere.
+    State {
+        token: Option<String>,
+    },
+    /// A copy of the whole page. Answers the theme backgrounds to send first.
+    Export {
+        snapshot: WebSnapshot,
+        replace: bool,
+    },
+    StageBlob {
+        key: String,
+        value: String,
+        data: String,
+    },
+    EndSession {
+        token: String,
+    },
+    /// See [`UpgradeStore::begin_web`].
+    Begin {
+        snapshot: WebSnapshot,
+    },
+    Commit {
+        id: String,
+        #[serde(rename = "notWritten")]
+        not_written: Vec<String>,
+    },
+    /// The values of databases the page could not write at its hand over.
+    RestoreEntries,
+    Restored {
+        databases: Vec<String>,
+    },
+    OlderData {
+        entries: Vec<StoreEntry>,
+    },
+    Blob {
+        key: String,
+    },
+    Settle {
+        settled: bool,
+        id: String,
+        edit: u64,
+    },
 }
 
-pub(super) fn page_sync(
+pub(super) fn answer(
     store: &UpgradeStore,
-    snapshot: WebSnapshot,
-) -> Result<WebSync, StoreError> {
-    let (local, page) = split(snapshot);
-    let (merge, cursor) = store.sync_web(local, &page)?;
-    Ok(WebSync {
-        cursor,
-        apply: merge
-            .apply
-            .into_iter()
-            .map(|(key, value)| StoreEntry { key, value })
-            .collect(),
-        wanted_blobs: merge.wanted_blobs,
+    request: WebRequest,
+) -> Result<serde_json::Value, StoreError> {
+    use serde_json::json;
+    Ok(match request {
+        WebRequest::State { token } => {
+            // The page may change its storage from now on, so the next version has to read it. The
+            // app waits for this answer. Without the hint it still starts.
+            if let Err(error) = store.mark_pending() {
+                eprintln!("the upgrade store could not be marked: {error}");
+            }
+            let state: WebState = store.web_state(token.as_deref())?;
+            json!(state)
+        }
+        WebRequest::Export { snapshot, replace } => {
+            json!(store.export_web(page(snapshot), replace)?)
+        }
+        WebRequest::StageBlob { key, value, data } => {
+            let bytes = BASE64
+                .decode(data)
+                .map_err(|_| StoreError::InvalidRequest)?;
+            json!(store.stage_blob(key, value, &bytes)?)
+        }
+        WebRequest::EndSession { token } => json!(store.end_session(&token)?),
+        WebRequest::Begin { snapshot } => {
+            let handover = store.begin_web(page(snapshot))?;
+            json!(WebHandover {
+                id: handover.id.to_string(),
+                edit: handover.edit,
+                entries: entries(handover.entries),
+            })
+        }
+        WebRequest::Commit { id, not_written } => {
+            json!(store.commit_web(mark_id(&id)?, Databases::named(&not_written))?)
+        }
+        WebRequest::RestoreEntries => json!(entries(store.restore_entries()?)),
+        WebRequest::Restored { databases } => {
+            json!(store.restored(Databases::named(&databases))?)
+        }
+        WebRequest::OlderData { entries: page } => {
+            json!(entries(store.older_data(values(page))?))
+        }
+        WebRequest::Blob { key } => json!(store.blob(&key)?.map(|bytes| BASE64.encode(bytes))),
+        WebRequest::Settle { settled, id, edit } => {
+            json!(store.settle_web(settled, mark_id(&id)?, edit)?)
+        }
     })
 }
 
-pub(super) fn page_record(
-    store: &UpgradeStore,
-    changes: PageChanges,
-) -> Result<String, StoreError> {
-    let page = Page {
-        cursor: changes.cursor,
-        ..Page::default()
-    };
-    let entries = changes
-        .entries
-        .into_iter()
-        .map(|PageEntry { key, value, base }| PageChange { key, value, base })
-        .collect();
-    store.record_web(&page, entries)
-}
-
-pub(super) fn page_put_blob(
-    store: &UpgradeStore,
-    cursor: Option<String>,
-    key: String,
-    value: String,
-    data: String,
-) -> Result<String, StoreError> {
-    let bytes = BASE64
-        .decode(data)
-        .map_err(|_| StoreError::InvalidRequest)?;
-    let page = Page {
-        cursor,
-        ..Page::default()
-    };
-    store.put_web_blob(&page, key, value, &bytes)
-}
-
-/// The launch of the web app, and the first contact of a page whose launch had none. See
-/// [`UpgradeStore::sync_web`].
-pub async fn sync_web(snapshot: WebSnapshot) -> Result<WebSync, StoreError> {
-    run_blocking(move || with_store(|store| page_sync(store, snapshot))).await
-}
-
-/// Changes the web app just made in its own storage. Returns the new cursor.
-pub async fn record_web(changes: PageChanges) -> Result<String, StoreError> {
-    run_blocking(move || with_store(|store| page_record(store, changes))).await
-}
-
-/// Stores a theme background of the web app. Its bytes cross the bridge as base64.
-pub async fn put_web_blob(
-    cursor: Option<String>,
-    key: String,
-    value: String,
-    data: String,
-) -> Result<String, StoreError> {
-    run_blocking(move || with_store(|store| page_put_blob(store, cursor, key, value, data))).await
-}
-
-pub async fn web_blob(key: String) -> Result<Option<String>, StoreError> {
-    let bytes = upgrade_store_blob(key).await?;
-    Ok(bytes.map(|bytes| BASE64.encode(bytes)))
-}
-
-/// See [`UpgradeStore::settle_web`].
-pub async fn settle_web(settled: bool) -> Result<(), StoreError> {
-    run_blocking(move || with_store(|store| store.settle_web(settled))).await
+/// A request of the page in the Tauri app.
+pub async fn web_request(request: WebRequest) -> Result<serde_json::Value, StoreError> {
+    run_blocking(move || with_store(|store| answer(store, request))).await
 }
 
 /// The bytes of a stored theme background.
@@ -240,61 +242,66 @@ pub async fn upgrade_store_open() -> Result<Opened, StoreError> {
     run_blocking(|| with_store(UpgradeStore::open_native)).await
 }
 
-/// Takes what the hidden page of the old origin read, and returns the theme backgrounds to fetch.
+/// See [`UpgradeStore::plan_take_over`].
 #[uniffi::export]
-pub async fn upgrade_store_import_web(snapshot: WebSnapshot) -> Result<Vec<String>, StoreError> {
-    run_blocking(move || {
-        with_store(|store| {
-            let (local, page) = split(snapshot);
-            Ok(store.sync_web(local, &page)?.0.wanted_blobs)
-        })
-    })
-    .await
+pub async fn upgrade_store_plan_take_over(
+    snapshot: Option<WebSnapshot>,
+) -> Result<TakeOverPlan, StoreError> {
+    let page = snapshot.map(page);
+    run_blocking(move || with_store(|store| store.plan_take_over(page.as_ref()))).await
 }
 
-/// A theme background of the old origin, in base64 as its page sends it.
+/// A theme background of the old storage, in base64 as its page sends it.
 #[uniffi::export]
-pub async fn upgrade_store_import_web_blob(
+pub async fn upgrade_store_stage_blob(
     key: String,
     value: String,
     data: String,
 ) -> Result<(), StoreError> {
-    put_web_blob(None, key, value, data).await.map(drop)
+    web_request(WebRequest::StageBlob { key, value, data })
+        .await
+        .map(drop)
 }
 
-/// Ends the import of a launch, also when there was nothing to take over. `web_unread` says that the
-/// old web storage was needed and could not be read in full. See [`UpgradeStore::finish_import`].
+/// See [`UpgradeStore::take_over`].
 #[uniffi::export]
-pub async fn upgrade_store_finish_import(web_unread: bool) -> Result<ImportReport, StoreError> {
-    run_blocking(move || {
+pub async fn upgrade_store_take_over(
+    snapshot: Option<WebSnapshot>,
+    choice: TakeOverChoice,
+) -> Result<(), StoreError> {
+    let page = snapshot.map(page);
+    run_blocking(move || with_store(|store| store.take_over(page.as_ref(), choice))).await
+}
+
+/// See [`UpgradeStore::add_pins`].
+#[uniffi::export]
+pub async fn upgrade_store_add_pins() -> Result<PinReport, StoreError> {
+    run_blocking(|| {
         let attach_dir = attach_dir().map_err(|_| StoreError::KeyUnavailable)?;
-        with_store(|store| store.finish_import(&attach_dir, web_unread))
+        with_store(|store| store.add_pins(&attach_dir))
     })
     .await
+}
+
+#[uniffi::export]
+pub async fn upgrade_store_attach_key() -> Result<AttachKeyState, StoreError> {
+    run_blocking(|| with_store(UpgradeStore::attach_key_state)).await
 }
 
 #[uniffi::export]
 pub async fn upgrade_store_entries() -> Result<Vec<StoreEntry>, StoreError> {
-    run_blocking(|| {
-        Ok(with_store(UpgradeStore::entries)?
-            .into_iter()
-            .map(|(key, value)| StoreEntry {
-                key,
-                value: Some(value),
-            })
-            .collect())
-    })
-    .await
+    run_blocking(|| Ok(entries(with_store(UpgradeStore::entries)?))).await
 }
 
 /// Changes of the React Native app, all or none. Removing the account token signs out: it also
 /// removes the identity and what was kept for the account.
 #[uniffi::export]
 pub async fn upgrade_store_record(entries: Vec<StoreEntry>) -> Result<(), StoreError> {
-    run_blocking(move || {
-        with_store(|store| store.record(Writer::Native, changes(entries)).map(drop))
-    })
-    .await
+    let changes: Vec<Change> = entries
+        .into_iter()
+        .map(|entry| (entry.key, entry.value))
+        .collect();
+    run_blocking(move || with_store(|store| store.record(changes))).await
 }
 
 #[uniffi::export]
@@ -303,10 +310,7 @@ pub async fn upgrade_store_put_blob(
     value: String,
     bytes: Vec<u8>,
 ) -> Result<(), StoreError> {
-    run_blocking(move || {
-        with_store(|store| store.put_blob(Writer::Native, key, value, &bytes).map(drop))
-    })
-    .await
+    run_blocking(move || with_store(|store| store.put_blob(key, value, &bytes))).await
 }
 
 fn attach_dir() -> Result<std::path::PathBuf, BridgeError> {
