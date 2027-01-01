@@ -9849,13 +9849,14 @@ export const RemoteHostConnection: React.FC<{
     </div>
   ) : null;
 
+  const selectsByItself = (option: RemoteContextOption | null) => option !== null &&
+    (option === followSelectionRef.current || initialAccountTarget?.continuitySource === "restore");
   const selectAccountOption = async (accountOpt: AccountWorktreeOption, source: "explicit" | "restore" = "explicit", createTerminal = false, launchOptions?: SelectContextLaunchOptions): Promise<boolean> => {
     if (planLimitSuspendedRef.current) return false;
-    // A tap goes before the last session this page is still reopening by itself.
-    const supersedes = (earlier: "explicit" | "restore" | "follow" | undefined) => source === "explicit" && earlier === "restore";
-    if (accountAcquireInFlightRef.current && !supersedes(accountAcquireInFlightRef.current.source)) return false;
+    // A tap goes before what this page is doing by itself: reopening the last session, following the desktop.
+    if (accountAcquireInFlightRef.current && !(source === "explicit" && accountAcquireInFlightRef.current.source === "restore")) return false;
     if (pendingSelectionRef.current) {
-      if (!supersedes(initialAccountTargetRef.current?.continuitySource)) return false;
+      if (source !== "explicit" || !selectsByItself(pendingSelectionRef.current)) return false;
       clearPendingSelection();
     }
     const continuityPublication = source === "explicit" ? beginContinuityPublication() : null;
@@ -10669,8 +10670,8 @@ export const RemoteHostConnection: React.FC<{
       <RemoteWorkspaceMirror
         inline
         model={effectiveModel}
-        // The page reopening the last session by itself does not lock the list: a tap goes first.
-        pending={initialAccountTarget?.continuitySource === "restore" ? null : pending}
+        // A selection the page makes by itself does not lock the list: a tap goes first.
+        pending={selectsByItself(pending) ? null : pending}
         selectorOpen
         onSelectorOpenChange={() => {}}
         activeMachineId={activeMachineId}

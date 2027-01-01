@@ -4,7 +4,7 @@ import { findSidebarRow, SIDEBAR_PATH, sidebarBody } from "./remoteSidebarTestUt
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RemoteApp, desktopContextSyncDecision } from "./RemoteApp";
 import { REMOTE_DESKTOP_SIDEBAR_QUERY, normalizeRemoteWorkspaceState } from "./RemoteSessionList";
-import { clearStoredAccountSessionToken, storeAccountSessionToken } from "./accountSession";
+import { clearAccountLastSelectedTarget, clearStoredAccountSessionToken, getAccountLastSelectedTarget, storeAccountSessionToken } from "./accountSession";
 import * as accountSessionModule from "./accountSession";
 import * as attachTunnelModule from "./attachTunnel";
 import * as accountAttachModule from "./accountAttach";
@@ -899,6 +899,33 @@ describe("always-follow desktop focus", () => {
     await act(async () => { release(); });
 
     await waitFor(() => expect(terminalPaths().slice(before).some((entry) => entry.includes(SID_SECOND))).toBe(true));
+  });
+
+  it("opens the worktree a phone taps while it follows the desktop", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false,
+    }));
+    armState(focusOn(SID_SECOND));
+    storeAccountSessionToken(TOKEN, window.location.origin);
+    render(<RemoteApp />);
+    fireEvent.click(await findSidebarRow("ws-ferryx", "main"));
+    const socket = await eventsSocket();
+    await waitFor(() => expect(getAccountLastSelectedTarget(window.location.origin)).toMatchObject({ worktreeSlug: "main" }));
+    fireEvent.click(await screen.findByTestId("mobile-session-back"));
+    await screen.findByTestId("mobile-home");
+    await waitFor(async () => expect(await findSidebarRow("ws-ferryx", "main")).toBeEnabled());
+    clearAccountLastSelectedTarget(window.location.origin);
+    let reads = 0;
+    sessionsRead = () => { reads += 1; return reads > 1 ? new Promise<void>(() => {}) : undefined; };
+    armState(focusOn(SID_DESKTOP));
+    await act(async () => { socket.onmessage?.({ data: focusChanged() }); });
+    await waitFor(() => expect(reads).toBe(3));
+
+    const row = await findSidebarRow("ws-ferryx", "main");
+    await act(async () => { fireEvent.click(row); });
+
+    expect(screen.getByTestId("phone-session-screen")).toBeTruthy();
+    expect(getAccountLastSelectedTarget(window.location.origin)).toMatchObject({ worktreeSlug: "main" });
   });
 
   it("preserves Terminal mode across worktree focus changes while following the desktop", async () => {
