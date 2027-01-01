@@ -264,7 +264,11 @@ async fn poisoned_requested_cwd_falls_back_to_the_worktree_root() {
     let details = cmd_terminal_describe(client_state.clone(), spawned.session_id.clone())
         .await
         .expect("describe spawned session");
-    let cwd = details.cwd.expect("session cwd");
+    // A pane another device opened is attached with the epoch its description names.
+    let shown = serde_json::to_value(&details).unwrap();
+    assert_eq!(shown["daemonEpoch"], spawned.daemon_epoch.as_str());
+    assert_eq!(shown["sessionId"], spawned.session_id.as_str());
+    let cwd = details.session.cwd.expect("session cwd");
     assert!(
         !cwd.contains("rtd info"),
         "a poisoned cwd must never be stored or served: {cwd}"
@@ -4416,7 +4420,7 @@ async fn native_session_has_one_output_attach_and_one_control_attach() {
         .await
         .expect("describe after spawn");
     assert_eq!(
-        described.stream_attachments,
+        described.session.stream_attachments,
         Some(StreamAttachmentCounts {
             output: 0,
             control: 1
@@ -4433,7 +4437,7 @@ async fn native_session_has_one_output_attach_and_one_control_attach() {
         .await
         .expect("describe with a surface");
     assert_eq!(
-        described.stream_attachments,
+        described.session.stream_attachments,
         Some(StreamAttachmentCounts {
             output: 1,
             control: 1

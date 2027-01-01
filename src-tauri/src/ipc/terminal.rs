@@ -41,15 +41,15 @@ pub use ferryx_foundation::util::process_cwd;
 pub(crate) use ferryx_paired_host_runtime::client_error_map::map_client_error;
 #[allow(unused_imports)]
 pub(crate) use ferryx_terminal_runtime::ipc_terminal::{
-    apply_recovered_paired_workspace_id, effective_paired_repo_root, get_terminal_cwd,
-    infer_worktree_slug, inherited_split_cwd, is_paired_remote_absolute_path,
+    apply_recovered_paired_workspace_id, describe_terminal, effective_paired_repo_root,
+    get_terminal_cwd, infer_worktree_slug, inherited_split_cwd, is_paired_remote_absolute_path,
     is_plausible_absolute_cwd, is_plausible_session_cwd_text, is_retryable_paired_transport_error,
     is_usable_terminal_cwd, is_windows_remote_path, list_terminal_sessions,
-    map_remote_agent_launch_error, paired_remote_startup, paired_resume_startup,
-    paired_spawn_epoch, paired_spawn_needs_preflight_projects, qa_pinned_shell,
-    register_pending_create, require_agent_launch, require_setup_command,
-    require_terminal_continue, resolve_paired_spawn_target, resolve_spawn_cwd,
-    select_requested_cwd, send_paired_create_session, should_attempt_paired_workspace_recovery,
+    map_remote_agent_launch_error, paired_remote_startup, paired_resume_startup, paired_spawn_epoch,
+    paired_spawn_needs_preflight_projects, qa_pinned_shell, register_pending_create,
+    require_agent_launch, require_setup_command, require_terminal_continue,
+    resolve_paired_spawn_target, resolve_spawn_cwd, select_requested_cwd,
+    send_paired_create_session, should_attempt_paired_workspace_recovery,
     should_reconcile_create_error, spawn_dimension, spawn_epoch, split_stage_deadline,
     split_wire_epoch, strip_paired_remote_prefix, terminal_agent_launch_to_machine_startup,
     DEFAULT_SPAWN_COLS, DEFAULT_SPAWN_ROWS,
@@ -62,8 +62,8 @@ pub use ferryx_terminal_runtime::ipc_terminal::{
     start_pending_create_reaper, update_cached_cwd, AttachTerminalResponse, CleanupOutcome,
     CleanupRecord, PendingCreateRecord, PendingCreateStatus, SpawnTerminalBatchEntry,
     SpawnTerminalBatchRequest, SpawnTerminalResponse, TerminalCellMetricsResponse,
-    TerminalCwdResponse, TerminalLifecyclePayload, TerminalLifecycleState, TerminalReplayGap,
-    TerminalSessionInventory, TerminalSessionSummary, TerminalSignalRequest,
+    TerminalCwdResponse, TerminalDescription, TerminalLifecyclePayload, TerminalLifecycleState,
+    TerminalReplayGap, TerminalSessionInventory, TerminalSessionSummary, TerminalSignalRequest,
     TERMINAL_LIFECYCLE_EVENT,
 };
 
@@ -1507,8 +1507,8 @@ pub async fn cmd_terminal_history_snapshot(
 pub async fn cmd_terminal_describe(
     daemon_client: State<'_, Arc<DaemonClient>>,
     session_id: String,
-) -> Result<crate::daemon::protocol::DaemonSessionDetails, IpcError> {
-    daemon_client.describe_session(&session_id).await
+) -> Result<TerminalDescription, IpcError> {
+    describe_terminal(daemon_client.inner(), &session_id).await
 }
 
 #[cfg(feature = "desktop")]

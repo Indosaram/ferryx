@@ -74,7 +74,6 @@ import {
   resizeTerminalRemote,
   onTerminalRemoteStatus,
   closeTerminal,
-  describeTerminal,
   describeRejection,
   getAccountEnrollmentStatus,
   enrollThisMachine,
@@ -87,23 +86,6 @@ import {
   replacementSessionId,
 } from "./tauri";
 import { registerDurableNativeBinding, resetNativeTerminalLifecycleForTest } from "./nativeTerminalLifecycle";
-
-describe("describeTerminal", () => {
-  beforeEach(() => {
-    core.invoke.mockReset();
-    core.isTauri.mockReturnValue(true);
-  });
-
-  it("names the epoch of the daemon that owns the session, which a pane is attached with", async () => {
-    // What `cmd_terminal_describe` answers: the daemon puts its epoch on the evidence alone.
-    const answer = {
-      sessionId: "s-new", running: true, cols: 80, rows: 24, incarnation: "i-1",
-      recoveryAuthority: { status: "running", incarnation: "i-1", daemonEpoch: "7", isPairedProxy: false },
-    };
-    core.invoke.mockResolvedValueOnce(answer);
-    expect(await describeTerminal("s-new")).toEqual({ ...answer, daemonEpoch: "7" });
-  });
-});
 
 describe("closeTerminal", () => {
   const tuple = {

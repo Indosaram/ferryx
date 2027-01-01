@@ -1311,10 +1311,7 @@ export async function getTerminalHistorySnapshot(sessionId: string): Promise<str
 
 export async function describeTerminal(sessionId: string): Promise<TerminalDescribeResult | null> {
   if (!isTauri()) return null;
-  const details = await invokeCommand<TerminalDescribeResult | null>("cmd_terminal_describe", { sessionId });
-  // The daemon names its epoch on the evidence alone, and a pane without it is never attached.
-  const daemonEpoch = details?.daemonEpoch ?? details?.recoveryAuthority?.daemonEpoch;
-  return details && daemonEpoch ? { ...details, daemonEpoch } : details;
+  return invokeCommand<TerminalDescribeResult>("cmd_terminal_describe", { sessionId });
 }
 
 export async function getTerminalCwd(sessionId: string): Promise<string | null> {
