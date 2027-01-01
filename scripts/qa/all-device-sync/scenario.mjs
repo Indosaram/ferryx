@@ -664,6 +664,9 @@ export async function scenario({ cluster, plan, options, report }) {
         const [out, error, code] = await Promise.all([new Response(restart.stdout).text(), new Response(restart.stderr).text(), restart.exited]);
         const row = { round, code, ms: Date.now() - since, out: out.trim(), error: error.trim() };
         (report.handovers ??= []).push(row);
+        // What grows from round to round, if anything does.
+        row.memory = (await command(['ps', '-eo', 'rss=,comm=', '--sort=-rss'])).split('\n').slice(0, 8).map((line) => line.trim());
+        row.available = readFileSync('/proc/meminfo', 'utf8').match(/^MemAvailable:\s+(.*)$/m)[1];
         log(`handover ${round}: ${JSON.stringify(row)}`);
         const pid = Number(out.match(/pid (\d+) -> \d+/)?.[1]);
         if (code !== 0 || !pid) throw new Error(`handover ${round} failed: ${row.out} ${row.error}`);
