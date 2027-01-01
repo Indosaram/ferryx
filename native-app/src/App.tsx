@@ -4,6 +4,8 @@ import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-context";
 
+import { ConnectionProvider } from "./connection/ConnectionProvider";
+import { waitingAccess, waitingRoutes } from "./connection/waiting";
 import { RootStack } from "./navigation/RootStack";
 import { createMemoryThemeStorage, navigationTheme, ThemeProvider, useTheme } from "./ui";
 
@@ -16,7 +18,9 @@ export function App() {
       <SafeAreaProvider initialMetrics={initialWindowMetrics}>
         <KeyboardProvider>
           <ThemeProvider storage={themeStorage}>
-            <Navigation />
+            <ConnectionProvider access={waitingAccess} routes={waitingRoutes}>
+              <Navigation />
+            </ConnectionProvider>
           </ThemeProvider>
         </KeyboardProvider>
       </SafeAreaProvider>
