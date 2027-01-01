@@ -7673,6 +7673,10 @@ const uniffiCallbackInterfacePreviewEvents: { vtable: any; register: () => void;
 
 /**
  * The plaintext byte stream of one tunnel. Reads and writes may overlap each other.
+ *
+ * `None` from a read means the peer ended the transport. A relay can still cut it between two
+ * frames and look the same, so a caller that must detect truncation needs HTTP lengths or mux
+ * framing.
  */
 export interface TunnelLike {
     
@@ -7686,8 +7690,10 @@ export interface TunnelLike {
  */
     read(asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<ArrayBuffer | undefined>;
 /**
- * Sends `bytes` in order and resolves when the transport has taken them, so awaiting each
- * write bounds what is buffered.
+ * Sends `bytes` and resolves when the transport has taken them. The bindings first poll this
+ * one microtask after the call, in call order, and writes go out in that order; a write
+ * cancelled before that poll is never sent. Awaiting each write bounds what is buffered; on a
+ * stalled link, writes nobody awaits are bounded only by the caller.
  */
     write(bytes: ArrayBuffer, asyncOpts_?: { signal: AbortSignal }) /*throws*/: Promise<void>;
 }
@@ -7699,6 +7705,10 @@ export type TunnelInterface = TunnelLike;
 
 /**
  * The plaintext byte stream of one tunnel. Reads and writes may overlap each other.
+ *
+ * `None` from a read means the peer ended the transport. A relay can still cut it between two
+ * frames and look the same, so a caller that must detect truncation needs HTTP lengths or mux
+ * framing.
  */
 export class Tunnel extends UniffiAbstractObject implements TunnelLike {
 
@@ -7789,8 +7799,10 @@ private constructor(pointer: UniffiHandle) {
     }
     
 /**
- * Sends `bytes` in order and resolves when the transport has taken them, so awaiting each
- * write bounds what is buffered.
+ * Sends `bytes` and resolves when the transport has taken them. The bindings first poll this
+ * one microtask after the call, in call order, and writes go out in that order; a write
+ * cancelled before that poll is never sent. Awaiting each write bounds what is buffered; on a
+ * stalled link, writes nobody awaits are bounded only by the caller.
  */
     async write(bytes: ArrayBuffer, asyncOpts_?: { signal: AbortSignal }): Promise<void> /*throws*/ {
     const __stack = uniffiIsDebug ? new Error().stack : undefined;
@@ -8166,7 +8178,7 @@ function uniffiEnsureInitialized() {
     if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_method_tunnel_read() !== 63451) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_ferryx_mobile_ffi_checksum_method_tunnel_read");
     }
-    if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_method_tunnel_write() !== 14654) {
+    if (nativeModule().ubrn_uniffi_ferryx_mobile_ffi_checksum_method_tunnel_write() !== 20260) {
         throw new UniffiInternalError.ApiChecksumMismatch("uniffi_ferryx_mobile_ffi_checksum_method_tunnel_write");
     }
 
