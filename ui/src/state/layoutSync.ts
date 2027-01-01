@@ -572,15 +572,16 @@ function withMoves(movedHere: readonly string[], from: readonly string[], to: re
 
 /**
  * Where `sequence[index]` agrees with the places of most ids of `target`, `strays` counting half; of
- * several, the one at the closest neighbour in `sequence` that is no sure stray, the one before it first.
+ * several, the one closest to where it was among them, `old`; without one, the one at the closest neighbour
+ * in `sequence` that is no sure stray, the one before it first.
  */
 function bestSlot(
-  target: readonly string[], sequence: readonly string[], index: number, strays: ReadonlySet<string>, unsure: ReadonlySet<string>,
+  target: readonly string[], sequence: readonly string[], index: number, strays: ReadonlySet<string>, unsure: ReadonlySet<string>, old?: number,
 ): number {
   const distance = (id: string) => sequence.indexOf(id) - index;
-  const [closest] = target.filter((id) => sequence.includes(id) && (!strays.has(id) || unsure.has(id)))
+  const [closest] = old !== undefined ? [] : target.filter((id) => sequence.includes(id) && (!strays.has(id) || unsure.has(id)))
     .sort((left, right) => Math.abs(distance(left)) - Math.abs(distance(right)) || distance(left) - distance(right));
-  const near = closest === undefined ? target.length : target.indexOf(closest) + (distance(closest) < 0 ? 1 : 0);
+  const near = closest === undefined ? old ?? target.length : target.indexOf(closest) + (distance(closest) < 0 ? 1 : 0);
   let cost = 0;
   let best = { at: 0, cost };
   target.forEach((id, position) => {
@@ -1389,7 +1390,7 @@ export type SentLayout = {
   revision: number;
   tabs: string;
   mine: SharedTab[];
-  /** Set where the owner was out of reach: that the document has one of its edits is then no sign that it arrived. */
+  /** Set where it did not get into the document: that this has one of its edits is then no sign that it did. */
   isUnreached?: true;
 };
 
@@ -2105,9 +2106,7 @@ export function mergeLayouts({
       ...tab, pinned: false, customLabel: undefined,
       paneTree: mapPane(tab.paneTree, (leaf) => (isOwnerPlaced(paneKey(tab.id, leaf.leafId), leaf) ? leaf : null)),
     });
-    const gone = own && seenTabs.has(their.id) ? undefined : parted.find(({ now }) => now.id === their.id);
-    // Who brings it back with its name knew it, so that a missing pin was taken off.
-    const left = gone && !gone.isEdited && gone.now.customLabel && gone.now.customLabel === their.customLabel ? undefined : gone;
+    const left = own && seenTabs.has(their.id) ? undefined : parted.find(({ now }) => now.id === their.id);
     const edited = own ?? left?.now;
     const seenTab = left ? left.before : isPlacedTwice && own ? asPlaced(own) : seenTabs.get(their.id);
     const baseTab = left ? left.before : isPlacedTwice ? asPlaced(their) : baseTabs.get(their.id);
@@ -2173,7 +2172,7 @@ export function mergeLayouts({
   const strays: ReadonlySet<string> = new Set(slots.filter((id) => (theirMoves.has(id) || unsure.has(id) || (base && !baseTabs.has(id)) || !mineTabs.has(id)) && slots.some((other) => mineOrder.includes(id) && mineOrder.includes(other)
     && (theirOrder.indexOf(other) < theirOrder.indexOf(id)) !== (mineOrder.indexOf(other) < mineOrder.indexOf(id)))));
   const insertTab = (target: SharedTab[], tab: SharedTab) => {
-    if (!slots.includes(tab.id)) slots.splice(bestSlot(slots, mineOrder, mineOrder.indexOf(tab.id), strays, unsure), 0, tab.id);
+    if (!slots.includes(tab.id)) slots.splice(bestSlot(slots, mineOrder, mineOrder.indexOf(tab.id), strays, unsure, theirTabs.has(tab.id) ? slots.filter((id) => theirOrder.indexOf(id) < theirOrder.indexOf(tab.id)).length : undefined), 0, tab.id);
     target.push(tab);
   };
   const inMineOrder = [...mine].sort((left, right) => mineOrder.indexOf(left.id) - mineOrder.indexOf(right.id));
@@ -2945,16 +2944,16 @@ export function createLayoutSyncLoop({
 
   /**
    * Keeps the name and pin of each tab of `mine` that `view` lacks, as others took its panes, and that
-   * the name of a tab still to be sent was cleared: the document has no such tab that could tell.
+   * others may know a name of a tab still to be sent: the document has no such tab that could tell.
    */
   function part(mine: SharedTab[], { view, tabs }: MergedLayout, theirs: SharedTab[]) {
     const ids = new Set(tabIdsOf(view));
-    const cleared = tabs.flatMap((tab): PartedTab[] => {
-      if (tab.customLabel !== "" || !tab.paneTree || theirs.some((their) => their.id === tab.id)) return [];
-      const noted = parted.find(({ now }) => now.id === tab.id);
-      if (noted) return [noted];
-      const before = seen?.find((other) => other.id === tab.id);
-      return before ? [{ before: { ...before, paneTree: null }, now: { ...withName(before, undefined), paneTree: null }, isEdited: true }] : [];
+    const unsent = tabs.flatMap((tab): PartedTab[] => {
+      if (tab.customLabel === undefined || !tab.paneTree || theirs.some((their) => their.id === tab.id)) return [];
+      const before = parted.find(({ now }) => now.id === tab.id)?.before ?? seen?.find((other) => other.id === tab.id);
+      if (!before?.customLabel) return [];
+      const now = withName({ ...before, paneTree: null }, tab.customLabel || undefined);
+      return [{ before: { ...before, paneTree: null }, now, isEdited: now.customLabel !== before.customLabel }];
     });
     const gone = mine.flatMap((now): PartedTab[] => {
       const before = seen?.find((tab) => tab.id === now.id);
@@ -2965,7 +2964,7 @@ export function createLayoutSyncLoop({
       const from = isEdited ? before : withName({ ...before, pinned: false }, undefined);
       return [{ before: { ...from, paneTree: null }, now: { ...now, paneTree: null }, isEdited }];
     });
-    parted = [...parted.filter(({ now }) => !ids.has(now.id)), ...cleared, ...gone].slice(-MAX_PARTED_TABS);
+    parted = [...parted.filter(({ now }) => !ids.has(now.id)), ...unsent, ...gone].slice(-MAX_PARTED_TABS);
   }
 
   /** An apply that failed or wrote nothing: the next one waits longer each time, until a local edit. */
@@ -3023,6 +3022,11 @@ export function createLayoutSyncLoop({
     }
     onPut?.();
     return { layout, conflict, isOwn: sent !== undefined };
+  }
+
+  /** `put` did not get into the document. */
+  function missed(put: SentLayout) {
+    unanswered = unanswered.map((sent) => (isSamePut(sent, put) ? { ...sent, isUnreached: true } : sent));
   }
 
   async function publishNow(): Promise<void> {
@@ -3112,7 +3116,7 @@ export function createLayoutSyncLoop({
       // A put that got no answer may have been the last to get through; the reads tell.
       if (isOwnerUnreached(error) && (error as { code?: unknown }).code !== "TIMEOUT") {
         isReached = false;
-        if (!isArrivable) unanswered = unanswered.map((sent) => (isSamePut(sent, put) ? { ...sent, isUnreached: true } : sent));
+        if (!isArrivable) missed(put);
         readAgain?.();
       }
       if (mode === "pass" || isOwnerUnreached(error)) retryPublish();
@@ -3130,6 +3134,7 @@ export function createLayoutSyncLoop({
         if (place) placeLater(PLACEMENT_RETRY_MS);
         return;
       }
+      if (!isArrivable) missed(put);
       // Another writer got there first: re-apply this window's changes onto its document.
       const ontoBase = await baseOf(layout) ?? [];
       if (stopped) return;
