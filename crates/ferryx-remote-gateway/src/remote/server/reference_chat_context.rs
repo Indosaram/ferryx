@@ -261,9 +261,38 @@ pub fn reference_chat_error(code: ScopeErrorCode, message: impl Into<String>) ->
     )
 }
 
+/// The scope error of a device-grant refusal. Its details carry the typed code the terminal
+/// socket refuses with (`SESSION_NOT_GRANTED_TO_DEVICE` / `SESSION_OUT_OF_DEVICE_SCOPE`) and
+/// the action the client takes on it.
+fn reference_chat_grant_refusal(refusal: crate::remote::device_grants::GrantRefusal) -> ScopeError {
+    let mut error = reference_chat_scope(
+        ScopeErrorCode::Forbidden,
+        "this device's grant does not cover that session",
+    );
+    error.details = serde_json::json!({
+        "grantCode": refusal.code(),
+        "action": refusal.action().as_str(),
+    });
+    error
+}
+
+/// The wire code of a scope error: a device-grant refusal names its typed code.
+fn reference_chat_error_code(error: &ScopeError) -> &str {
+    error
+        .details
+        .get("grantCode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_else(|| reference_chat_wire_code(error.code))
+}
+
 /// A refusal that carries a frozen ScopeError.
 pub fn reference_chat_refusal(error: &ScopeError) -> Response {
-    reference_chat_error(error.code, error.message.clone())
+    machine_error_with_details(
+        reference_chat_status(error.code),
+        reference_chat_error_code(error),
+        &error.message,
+        error.details.as_object().cloned().unwrap_or_default(),
+    )
 }
 
 /// The same refusal as a chat reply, for a caller that answers the daemon rather than an HTTP peer.
@@ -273,7 +302,7 @@ pub fn reference_chat_refusal_reply(
     use crate::remote::machine_protocol::{ErrorEnvelope, MachineError};
     let envelope = ErrorEnvelope {
         error: MachineError {
-            code: reference_chat_wire_code(error.code).into(),
+            code: reference_chat_error_code(error).into(),
             message: error.message.clone(),
             retryable: error.retryable,
             request_id: uuid::Uuid::new_v4().to_string(),
@@ -324,7 +353,7 @@ pub fn reference_chat_result_failure(request_id: &str, error: &ScopeError) -> Re
         Json(serde_json::json!({
             "ok": false,
             "error": {
-                "code": reference_chat_wire_code(error.code),
+                "code": reference_chat_error_code(error),
                 "message": error.message,
                 "retryable": error.retryable,
                 "details": error.details,
@@ -503,25 +532,62 @@ pub fn reference_chat_unknown_session() -> ScopeError {
     )
 }
 
-/// Hide a machine-only session from a Mirror device, the same predicate the mirror events socket uses.
+/// What a Mirror device may address by session id: only what its grant covers, and never a
+/// machine-only session (the predicate the mirror events socket uses).
 ///
 /// A Machine-scope device is unaffected. With no machine services there is nothing to hide. An
 /// ownership lookup that fails is hidden, matching the events socket.
 pub async fn reference_chat_ensure_visible(
-    state: &RemoteGatewayState,
+    state: &Arc<RemoteGatewayState>,
     device: &DeviceInfo,
     session_id: &str,
 ) -> Result<(), ScopeError> {
     if device.access_scope == DeviceAccessScope::Machine {
         return Ok(());
     }
-    let Some(services) = state.machine_services.as_ref() else {
-        return Ok(());
-    };
-    match mirror_session_exposed(&services.sessions, session_id).await {
-        Ok(true) => Ok(()),
-        Ok(false) | Err(()) => Err(reference_chat_unknown_session()),
+    // The grant first: a device it refuses learns nothing about whether the session exists.
+    reference_chat_ensure_granted(state, device, session_id).await?;
+    if let Some(services) = state.machine_services.as_ref() {
+        if !matches!(
+            mirror_session_exposed(&services.sessions, session_id).await,
+            Ok(true)
+        ) {
+            return Err(reference_chat_unknown_session());
+        }
     }
+    Ok(())
+}
+
+/// The terminal socket's admission rule for one session: a device outside Machine scope reaches
+/// it only through its grant, whatever the desktop views.
+pub async fn reference_chat_ensure_granted(
+    state: &Arc<RemoteGatewayState>,
+    device: &DeviceInfo,
+    session_id: &str,
+) -> Result<(), ScopeError> {
+    if device.access_scope == DeviceAccessScope::Machine {
+        return Ok(());
+    }
+    let workspace_id = session_workspace(state, session_id).await;
+    reference_chat_admit(state, &device.id, workspace_id, session_id)
+}
+
+/// [`reference_chat_ensure_granted`] for a caller that already resolved the session's workspace
+/// and cannot await.
+pub fn reference_chat_admit(
+    state: &RemoteGatewayState,
+    device_id: &str,
+    workspace_id: String,
+    session_id: &str,
+) -> Result<(), ScopeError> {
+    let requested = RemoteActiveDesktopSelection {
+        workspace_id: Some(workspace_id),
+        session_id: Some(session_id.to_string()),
+        ..Default::default()
+    };
+    state
+        .admit_device_selection(device_id, Some(&requested))
+        .map_err(reference_chat_grant_refusal)
 }
 
 /// Authenticate, fence the target, and resolve the owning identity for one read.
@@ -740,6 +806,8 @@ pub fn reference_chat_authorize(
                     "the caller's device may no longer control this machine",
                 ));
             }
+            reference_chat_ensure_granted(&state, &device, &target.target.backend_session_id)
+                .await?;
             reference_chat_ensure_provider(&state, &target)
         }
     }))

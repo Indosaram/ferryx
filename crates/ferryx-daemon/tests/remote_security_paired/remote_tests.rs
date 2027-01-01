@@ -2700,6 +2700,152 @@ async fn device_paired_after_start_is_approved_and_revoked_over_the_daemon_socke
     server_task.abort();
 }
 
+/// F1 N1: a paired Mirror device reads a pane's conversation and screen, and types into it,
+/// only while its grant covers the pane. Never approved and revoked both refuse with the
+/// terminal socket's typed codes.
+#[tokio::test]
+async fn reference_chat_is_refused_outside_the_device_grant() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let (_daemon_dir, daemon_client, server, server_task) = setup_test_daemon_with_remote_paths(
+        Some(dir.path().join("remote-config.json")),
+        Some(dir.path().join("remote-auth.json")),
+    )
+    .await;
+    let workspace = "ws-chat-grant";
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo directory");
+    crate::worktree::run_git(&repo, &["init"]).expect("git init");
+    daemon_client
+        .register_workspace(workspace, repo.to_str().expect("utf-8 path"))
+        .await
+        .expect("register workspace");
+    daemon_client
+        .remote_configure(RemoteGatewayConfig {
+            mode: RemoteNetworkMode::LocalNetwork,
+            port: 0,
+            allow_control: true,
+            relay_url: None,
+        })
+        .await
+        .expect("configure remote listener");
+    let addr: std::net::SocketAddr = daemon_client
+        .remote_get_status()
+        .await
+        .expect("remote status")
+        .bound_address
+        .expect("bound address")
+        .parse()
+        .expect("parse bound address");
+    let code = server
+        .remote_state()
+        .auth_manager
+        .issue_mirror_test_grant(DevicePermission::Control);
+    let (token, device) = server
+        .remote_state()
+        .auth_manager
+        .exchange_pairing_code(&code, "chat-device")
+        .expect("pair after start");
+    let session_id = daemon_client
+        .spawn_terminal(
+            uuid::Uuid::new_v4().to_string(),
+            workspace.to_string(),
+            crate::daemon::session_service::SpawnOptions {
+                worktree: None,
+                cwd: Some(repo.to_str().expect("utf-8 path").to_string()),
+                cols: 80,
+                rows: 24,
+                shell: None,
+            },
+        )
+        .await
+        .expect("spawn daemon terminal");
+
+    let identity = crate::remote::server::desktop_reference_chat_identity(&server.remote_state());
+    let chat = format!("/api/v1/reference-chat/{session_id}");
+    let query = format!(
+        "hostId={}&ownerId={}&epoch={}&registryId=claude",
+        identity.host_id, identity.owner_id, identity.epoch
+    );
+    let mutation = |params: serde_json::Value| {
+        serde_json::json!({
+            "requestId": uuid::Uuid::new_v4().to_string(),
+            "target": {
+                "hostId": identity.host_id,
+                "ownerId": identity.owner_id,
+                "epoch": identity.epoch,
+                "backendSessionId": session_id,
+            },
+            "params": params,
+        })
+        .to_string()
+    };
+    let reads = [
+        format!("{chat}/history?{query}"),
+        format!("{chat}/screen?{query}"),
+        format!("{chat}/prompt?{query}"),
+        format!("{chat}/files?{query}"),
+        format!("/api/v1/agent-history/{session_id}"),
+    ];
+    let writes = [
+        (
+            format!("{chat}/submit"),
+            mutation(serde_json::json!({ "text": "echo leaked", "origin": "chat" })),
+        ),
+        (
+            format!("{chat}/stop"),
+            mutation(serde_json::json!({ "capability": "providerInterrupt" })),
+        ),
+    ];
+    let assert_refused = |code: &'static str, action: &'static str| {
+        let (reads, writes, token) = (&reads, &writes, &token);
+        async move {
+            let requests = reads
+                .iter()
+                .map(|path| ("GET", path, None))
+                .chain(writes.iter().map(|(path, body)| ("POST", path, Some(body))));
+            for (method, path, body) in requests {
+                let (status, reply) =
+                    http_request(addr, method, path, Some(token), body.map(String::as_str)).await;
+                assert_eq!(status, 403, "{method} {path}: {reply}");
+                assert!(reply.contains(code), "{method} {path}: {reply}");
+                assert!(reply.contains(action), "{method} {path}: {reply}");
+            }
+        }
+    };
+
+    assert_refused("SESSION_NOT_GRANTED_TO_DEVICE", "approve").await;
+
+    daemon_client
+        .remote_approve_grant(&device.id, Vec::new(), Vec::new())
+        .await
+        .expect("approve");
+    let (status, reply) = http_request(addr, "GET", &reads[1], Some(&token), None).await;
+    assert_eq!(status, 200, "granted screen read: {reply}");
+    let (status, reply) =
+        http_request(addr, "POST", &writes[1].0, Some(&token), Some(&writes[1].1)).await;
+    assert_eq!(status, 200, "granted stop: {reply}");
+
+    daemon_client
+        .remote_revoke_grant(&device.id)
+        .await
+        .expect("revoke");
+    assert_refused("SESSION_NOT_GRANTED_TO_DEVICE", "approve").await;
+
+    grant_device(
+        &server.remote_state(),
+        &device.id,
+        "another-workspace",
+        None,
+    );
+    assert_refused("SESSION_OUT_OF_DEVICE_SCOPE", "reselect").await;
+
+    daemon_client
+        .close_terminal(&session_id)
+        .await
+        .expect("close terminal");
+    server_task.abort();
+}
+
 #[tokio::test]
 async fn test_daemon_remote_worktree_selection_then_grid_terminal_control() {
     let dir = tempfile::TempDir::new().expect("tempdir");

@@ -248,10 +248,13 @@ async fn test_phase4_gateway_browser_ws_single_use_ticket_admission() {
     let pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token, _device) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&pin, "s5-device")
         .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
     let test_backend = Arc::new(crate::remote::browser_backend::InProcessTestBackend::new());
     test_backend.sessions.lock().await.push(
         crate::remote::browser_backend::RemoteBrowserSessionSummary {
@@ -812,10 +815,13 @@ async fn test_r4_3_desktop_scope_is_derived_server_side_not_from_query() {
     let pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token, _) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&pin, "scope-device")
         .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
 
     let backend = Arc::new(ScopeProbeBackend::with_inventory(&[
         ("b-shared", "ws-shared", "main"),
@@ -980,6 +986,9 @@ async fn test_r4_4_live_socket_terminates_on_device_revocation() {
         .auth_manager
         .exchange_pairing_code(&pin, "revoke-device")
         .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
 
     let backend = Arc::new(ScopeProbeBackend::with_inventory(&[("b1", "ws1", "main")]));
     state.set_browser_backend(backend.clone());
@@ -1061,10 +1070,13 @@ async fn test_r4_6_receiver_attachment_is_passive_and_teardown_halts_capture() {
     let pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token, _) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&pin, "viewer-device")
         .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
 
     let backend = Arc::new(ScopeProbeBackend::with_inventory(&[("b1", "ws1", "main")]));
     state.set_browser_backend(backend.clone());
@@ -1189,6 +1201,9 @@ async fn a03_identity_runs_offthread_and_revocation_fences_response() {
         .auth_manager
         .exchange_pairing_code(&pin, "fixture")
         .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
     let runtime_thread = std::thread::current().id();
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let entered_tx = std::sync::Mutex::new(Some(entered_tx));
@@ -1853,10 +1868,13 @@ async fn push_routes_answer_under_api_v1_like_their_aliases() {
     let code = state
         .auth_manager
         .issue_mirror_test_grant(crate::remote::auth::DevicePermission::Control);
-    let (token, _) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&code, "PushRouteClient")
         .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn({
@@ -2021,10 +2039,13 @@ async fn test_headless_auto_spawns_default_shell() {
     let code = state
         .auth_manager
         .issue_mirror_test_grant(crate::remote::auth::DevicePermission::Control);
-    let (token, _) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&code, "HeadlessClient")
         .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
 
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -2404,10 +2425,13 @@ async fn test_workspace_worktrees_scoped_request_and_not_found() {
     let code = state
         .auth_manager
         .issue_mirror_test_grant(crate::remote::auth::DevicePermission::Control);
-    let (token, _) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&code, "Client")
         .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2555,10 +2579,13 @@ async fn test_worktree_list_failure_returns_structured_error_not_200_empty() {
     let code = state
         .auth_manager
         .issue_mirror_test_grant(crate::remote::auth::DevicePermission::Control);
-    let (token, _) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&code, "Client")
         .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
 
     let (handle, addr) = start_remote_server(Arc::clone(&state)).await.unwrap();
 
@@ -2641,10 +2668,13 @@ async fn test_r5_4_scope_watch_terminates_socket_during_await() {
     let pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token, _) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&pin, "scope-watch-device")
         .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
 
     let backend = Arc::new(ScopeProbeBackend::with_inventory(&[(
         "b-shared",
@@ -2704,10 +2734,13 @@ async fn test_r5_14_writer_ordering_barrier_and_bounded_shutdown() {
     let pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token, _) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&pin, "barrier-device")
         .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
 
     let backend = Arc::new(ScopeProbeBackend::with_inventory(&[(
         "b-shared",
@@ -2784,10 +2817,13 @@ async fn test_r6_4_scope_change_interrupts_inline_dispatch_await() {
     let pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token, _) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&pin, "scope-interrupt-device")
         .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
 
     // Slow backend that hangs during snapshot execution
     struct SlowSnapshotBackend {
@@ -3317,10 +3353,13 @@ async fn test_agent_history_falls_through_to_the_remote_branch_and_degrades_quie
     let pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token, _device) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&pin, "agent-remote-miss-device")
         .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -3409,10 +3448,13 @@ async fn test_agent_history_route_serves_the_conversation_from_a_transcript() {
     let pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token, _device) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&pin, "agent-history-device")
         .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -3576,10 +3618,13 @@ async fn test_agent_history_resolves_the_transcript_by_session_cwd() {
     let pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token, _device) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&pin, "agent-cwd-device")
         .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -3746,10 +3791,13 @@ async fn test_agent_history_never_guesses_when_two_sessions_share_a_cwd() {
     let pin1 = state1
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token1, _device1) = state1
+    let (token1, device1) = state1
         .auth_manager
         .exchange_pairing_code(&pin1, "agent-shared-cwd-device-1")
         .unwrap();
+    state1
+        .approve_device_grant(&device1.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
 
     let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr1 = listener1.local_addr().unwrap();
@@ -3803,10 +3851,13 @@ async fn test_agent_history_never_guesses_when_two_sessions_share_a_cwd() {
     let pin2 = state2
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token2, _device2) = state2
+    let (token2, device2) = state2
         .auth_manager
         .exchange_pairing_code(&pin2, "agent-shared-cwd-device-2")
         .unwrap();
+    state2
+        .approve_device_grant(&device2.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
 
     let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr2 = listener2.local_addr().unwrap();
@@ -3881,10 +3932,13 @@ async fn test_agent_history_reports_continuation_pagination() {
     let pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token, _device) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&pin, "agent-pager-device")
         .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -4043,10 +4097,13 @@ async fn test_agent_history_walks_a_long_transcript_back_to_its_first_message() 
     let pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (token, _device) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&pin, "agent-long-pager-device")
         .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -4818,6 +4875,9 @@ async fn socket_tickets_redeem_on_machine_sockets_as_the_live_device() {
         .auth_manager
         .exchange_pairing_code(&pin, "Phone")
         .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
     let base = format!("http://{addr}");
     let client = reqwest::Client::builder()
         .no_proxy()

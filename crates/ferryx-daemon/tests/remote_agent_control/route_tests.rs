@@ -327,10 +327,13 @@ async fn fixture() -> ReferenceRouteFixture {
     let view_pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::View);
-    let (view, _) = state
+    let (view, device) = state
         .auth_manager
         .exchange_pairing_code(&view_pin, "reference-route-view")
         .expect("view token");
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
     let server = ReferenceRouteServer::start(Arc::clone(&state)).await;
     let create = serde_json::json!({
         "requestId": uuid::Uuid::new_v4().to_string(),
@@ -2487,10 +2490,13 @@ async fn r23_repeated_accepted_route_turns_obey_aggregate_preview_budget() {
     let pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (control, _) = state
+    let (control, device) = state
         .auth_manager
         .exchange_pairing_code(&pin, "budget")
         .expect("token");
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
     let server = ReferenceRouteServer::start(Arc::clone(&state)).await;
     let fixture = ReferenceRouteFixture {
         _root: root,
@@ -2852,10 +2858,13 @@ async fn reference_provider_rotation_case(rotation: &str, named: Option<&str>) {
     let pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (control, _) = state
+    let (control, device) = state
         .auth_manager
         .exchange_pairing_code(&pin, "provider-test")
         .expect("token");
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
     let server = ReferenceRouteServer::start(Arc::clone(&state)).await;
     let mut body: serde_json::Value =
         serde_json::from_str(&unhubbed_submit(&state, &session_id, "hello")).expect("submit");
@@ -2957,10 +2966,13 @@ async fn reference_attachment_cleanup_case(outcome: &str, delete_first: bool) {
     let pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (control, _) = state
+    let (control, device) = state
         .auth_manager
         .exchange_pairing_code(&pin, "attachment-test")
         .expect("token");
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
     let server = ReferenceRouteServer::start(Arc::clone(&state)).await;
     let fixture = ReferenceRouteFixture {
         _root: root,
@@ -3142,10 +3154,13 @@ async fn a_chat_submit_is_refused_when_the_screen_cannot_be_read_whole() {
     let pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (control, _) = state
+    let (control, device) = state
         .auth_manager
         .exchange_pairing_code(&pin, "reference-route-truncated")
         .expect("control token");
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
     let server = ReferenceRouteServer::start(Arc::clone(&state)).await;
     let epoch = state
         .daemon_epoch
@@ -3207,10 +3222,13 @@ async fn a_chat_submit_without_a_registry_id_is_still_delivered() {
     let pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (control, _) = state
+    let (control, device) = state
         .auth_manager
         .exchange_pairing_code(&pin, "reference-route-no-registry")
         .expect("control token");
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
     let server = ReferenceRouteServer::start(Arc::clone(&state)).await;
     let epoch = state
         .daemon_epoch
@@ -3563,10 +3581,13 @@ async fn r25_history_and_prompt_preserve_real_resolver_selection_matrix() {
         let pin = state
             .auth_manager
             .issue_mirror_test_grant(DevicePermission::Control);
-        let (control, _) = state
+        let (control, device) = state
             .auth_manager
             .exchange_pairing_code(&pin, case)
             .expect("token");
+        state
+            .approve_device_grant(&device.id, Vec::new(), Vec::new())
+            .expect("grant the fixture device");
         let query = serde_json::from_value(serde_json::json!({
             "hostId":identity.target.target.host_id, "ownerId":identity.target.target.owner_id,
             "epoch":identity.target.target.epoch.0.to_string(), "backendSessionId":session,
@@ -3869,10 +3890,13 @@ async fn an_answer_whose_caller_leaves_after_navigation_still_finishes_its_keys(
     let pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (control, _) = state
+    let (control, device) = state
         .auth_manager
         .exchange_pairing_code(&pin, session_id)
         .expect("control token");
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
     let mut mirror =
         crate::remote::mirror::RemoteTerminalMirror::new(160, 30).expect("fixture mirror");
     let snapshot = super::screen::snapshot_reference_screen(&mut mirror, Some(&[screen]))
@@ -4118,10 +4142,13 @@ async fn a_chat_submit_is_refused_when_the_screen_history_has_a_replay_gap() {
     let pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (control, _) = state
+    let (control, device) = state
         .auth_manager
         .exchange_pairing_code(&pin, "reference-route-post-gap")
         .expect("control token");
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
     let server = ReferenceRouteServer::start(Arc::clone(&state)).await;
     let epoch = state
         .daemon_epoch
@@ -4183,10 +4210,13 @@ async fn a_chat_submit_to_an_agent_without_a_prompt_detector_ignores_a_replay_ga
     let pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (control, _) = state
+    let (control, device) = state
         .auth_manager
         .exchange_pairing_code(&pin, "reference-route-post-gap-no-detector")
         .expect("control token");
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
     let server = ReferenceRouteServer::start(Arc::clone(&state)).await;
     let epoch = state
         .daemon_epoch
@@ -5254,10 +5284,13 @@ async fn history_after_negotiates_a_delta_and_leaves_rev2_bytes_unchanged() {
     let pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (control, _) = state
+    let (control, device) = state
         .auth_manager
         .exchange_pairing_code(&pin, session)
         .expect("token");
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
     let resolve = |home: &std::path::Path,
                    identity: &super::history::ReferenceHistoryIdentity,
                    siblings: &[super::history::ReferenceHistorySibling]| {
@@ -5580,6 +5613,11 @@ async fn a_mirror_device_cannot_see_a_machine_only_session() {
         .exchange_pairing_code(&mirror_pin, "reference-route-mirror")
         .expect("mirror control token");
     assert_eq!(mirror_device.access_scope, DeviceAccessScope::Mirror);
+    // Granted every local pane, so only the machine-only rule stands between it and the session.
+    fixture
+        .state
+        .approve_device_grant(&mirror_device.id, Vec::new(), Vec::new())
+        .expect("grant the fixture device");
 
     let query = fixture.read_query(
         "droid",
