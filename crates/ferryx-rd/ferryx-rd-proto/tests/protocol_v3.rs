@@ -1010,10 +1010,10 @@ fn mic_control_messages_round_trip_and_require_mic_uplink() {
         assert!(!message_type.supported_by(without_mic, Capabilities::all()));
         assert!(!message_type.supported_by(Capabilities::empty(), Capabilities::empty()));
     }
-    assert_eq!(ControlMessageType::ALL.len(), 44);
+    assert_eq!(ControlMessageType::ALL.len(), 48);
     assert!(matches!(
-        ControlMessage::decode(&[44]),
-        Err(CodecError::UnknownControlMessageType(44))
+        ControlMessage::decode(&[48]),
+        Err(CodecError::UnknownControlMessageType(48))
     ));
     assert_eq!(
         ControlMessage::decode(&ControlMessage::InputUnavailable.encode().unwrap()).unwrap(),

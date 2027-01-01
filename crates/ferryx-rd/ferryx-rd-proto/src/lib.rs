@@ -7,6 +7,7 @@
 mod audio_time;
 mod codec;
 mod control;
+mod control_payloads;
 mod cursor;
 mod direct_path;
 mod error;
@@ -21,6 +22,8 @@ mod packet;
 mod pairing;
 mod parity;
 mod relay;
+mod share_grant;
+mod viewer_timing;
 
 pub use audio_time::*;
 pub use control::*;
@@ -36,6 +39,8 @@ pub use packet::*;
 pub use pairing::*;
 pub use parity::*;
 pub use relay::*;
+pub use share_grant::*;
+pub use viewer_timing::*;
 
 /// A value with a complete version 3 wire encoding.
 pub trait WireCodec: Sized {

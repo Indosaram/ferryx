@@ -5,6 +5,8 @@ use crate::{
     SecureAttentionResponse, SessionEnded, UnicodeText, WireCodec,
 };
 
+pub use crate::control_payloads::*;
+
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 4096;
 pub const MAX_HOST_DISPLAYS: usize = 16;
 pub const MAX_HOST_DISPLAY_NAME_BYTES: usize = 64;
@@ -58,10 +60,14 @@ pub enum ControlMessageType {
     MicStatus = 41,
     MicStats = 42,
     InputUnavailable = 43,
+    TakeControl = 44,
+    ReleaseControl = 45,
+    ControlOwnerChanged = 46,
+    StreamState = 47,
 }
 
 impl ControlMessageType {
-    pub const ALL: [Self; 44] = [
+    pub const ALL: [Self; 48] = [
         Self::RequestKeyFrame,
         Self::StartStream,
         Self::StopStream,
@@ -106,10 +112,16 @@ impl ControlMessageType {
         Self::MicStatus,
         Self::MicStats,
         Self::InputUnavailable,
+        Self::TakeControl,
+        Self::ReleaseControl,
+        Self::ControlOwnerChanged,
+        Self::StreamState,
     ];
 
     /// Additional capability required on both peers for parity extensions.
     /// Legacy message negotiation remains governed by its existing contract.
+    /// `TakeControl` to `StreamState` have no capability bit yet, so `supported_by` cannot tell
+    /// whether the peer knows them.
     pub const fn required_capability(self) -> Option<Capabilities> {
         match self {
             Self::SecureAttentionRequest | Self::SecureAttentionResponse => {
@@ -197,6 +209,10 @@ impl TryFrom<u8> for ControlMessageType {
             41 => Ok(Self::MicStatus),
             42 => Ok(Self::MicStats),
             43 => Ok(Self::InputUnavailable),
+            44 => Ok(Self::TakeControl),
+            45 => Ok(Self::ReleaseControl),
+            46 => Ok(Self::ControlOwnerChanged),
+            47 => Ok(Self::StreamState),
             unknown => Err(CodecError::UnknownControlMessageType(unknown)),
         }
     }
@@ -650,7 +666,10 @@ impl TryFrom<u8> for StreamCodecPreference {
     }
 }
 
-fn decode_bool(decoder: &mut Decoder<'_>, field: &'static str) -> Result<bool, CodecError> {
+pub(crate) fn decode_bool(
+    decoder: &mut Decoder<'_>,
+    field: &'static str,
+) -> Result<bool, CodecError> {
     match decoder.u8(field)? {
         0 => Ok(false),
         1 => Ok(true),
@@ -1290,6 +1309,14 @@ pub enum ControlMessage {
     MicStatus(MicStatus),
     MicStats(MicStats),
     InputUnavailable,
+    /// Shares `ControlMessageType::TakeControl` with its response; only the request has an empty
+    /// body. `ReleaseControl` works the same way.
+    TakeControlRequest(TakeControlRequest),
+    TakeControlResponse(TakeControlResponse),
+    ReleaseControlRequest(ReleaseControlRequest),
+    ReleaseControlResponse(ReleaseControlResponse),
+    ControlOwnerChanged(ControlOwnerChanged),
+    StreamState(StreamStateUpdate),
 }
 
 impl ControlMessage {
@@ -1339,6 +1366,14 @@ impl ControlMessage {
             Self::MicStatus(_) => ControlMessageType::MicStatus,
             Self::MicStats(_) => ControlMessageType::MicStats,
             Self::InputUnavailable => ControlMessageType::InputUnavailable,
+            Self::TakeControlRequest(_) | Self::TakeControlResponse(_) => {
+                ControlMessageType::TakeControl
+            }
+            Self::ReleaseControlRequest(_) | Self::ReleaseControlResponse(_) => {
+                ControlMessageType::ReleaseControl
+            }
+            Self::ControlOwnerChanged(_) => ControlMessageType::ControlOwnerChanged,
+            Self::StreamState(_) => ControlMessageType::StreamState,
         }
     }
 }
@@ -1388,6 +1423,12 @@ impl WireCodec for ControlMessage {
             Self::MicState(value) => value.encode()?,
             Self::MicStatus(value) => value.encode()?,
             Self::MicStats(value) => value.encode()?,
+            Self::TakeControlRequest(value) => value.encode()?,
+            Self::TakeControlResponse(value) => value.encode()?,
+            Self::ReleaseControlRequest(value) => value.encode()?,
+            Self::ReleaseControlResponse(value) => value.encode()?,
+            Self::ControlOwnerChanged(value) => value.encode()?,
+            Self::StreamState(value) => value.encode()?,
         };
         output.extend_from_slice(&body);
         Ok(output)
@@ -1513,6 +1554,24 @@ impl WireCodec for ControlMessage {
             ControlMessageType::MicState => Ok(Self::MicState(MicState::decode(body)?)),
             ControlMessageType::MicStatus => Ok(Self::MicStatus(MicStatus::decode(body)?)),
             ControlMessageType::MicStats => Ok(Self::MicStats(MicStats::decode(body)?)),
+            ControlMessageType::TakeControl if body.is_empty() => {
+                Ok(Self::TakeControlRequest(TakeControlRequest {}))
+            }
+            ControlMessageType::TakeControl => Ok(Self::TakeControlResponse(
+                TakeControlResponse::decode(body)?,
+            )),
+            ControlMessageType::ReleaseControl if body.is_empty() => {
+                Ok(Self::ReleaseControlRequest(ReleaseControlRequest {}))
+            }
+            ControlMessageType::ReleaseControl => Ok(Self::ReleaseControlResponse(
+                ReleaseControlResponse::decode(body)?,
+            )),
+            ControlMessageType::ControlOwnerChanged => Ok(Self::ControlOwnerChanged(
+                ControlOwnerChanged::decode(body)?,
+            )),
+            ControlMessageType::StreamState => {
+                Ok(Self::StreamState(StreamStateUpdate::decode(body)?))
+            }
         }
     }
 }
