@@ -746,9 +746,16 @@ impl RestartRefusal {
     /// user does next. The retired keeper is never named, whatever the legacy refusal detail
     /// strings said.
     pub fn banner(&self) -> String {
-        "The background service stopped and was not restarted automatically. \
-         Quit and reopen Ferryx to start it again; terminals that were open are closed."
-            .to_string()
+        let cause = match self {
+            Self::NoLiveKeeper { .. } => "",
+            Self::NoKeeperOwnership { .. } => {
+                " The session host that answered does not own new sessions."
+            }
+        };
+        format!(
+            "The background service stopped and was not restarted automatically.{cause} \
+             Quit and reopen Ferryx to start it again; terminals that were open are closed."
+        )
     }
 
     /// The `reason=` token the restart log carries.
