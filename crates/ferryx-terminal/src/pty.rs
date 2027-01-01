@@ -4745,12 +4745,15 @@ mod tests {
             }
         );
         assert_eq!(successor_hub.exit_code(&session_id), None);
-        // The successor tore down its end of the shared master, so the shell may already have
-        // exited and been reaped by the predecessor (its real parent): a gone session is fine here.
+        // The successor tore down its end of the shared master, so the shell may be exiting on its
+        // own. The predecessor (its real parent) reaps it before dropping the session, so the Kill
+        // can find the session gone, or still registered with no child left to signal. Either is
+        // fine: what cleanup needs is that the predecessor ends up without the session.
         match predecessor.signal(&session_id, TerminalSignal::Kill) {
-            Ok(()) | Err(PtyError::SessionNotFound(_)) => {}
+            Ok(()) | Err(PtyError::SessionNotFound(_) | PtyError::KillError(_)) => {}
             Err(error) => panic!("end the shell: {error:?}"),
         }
+        await_session_removed(&predecessor, &session_id).await;
     }
 
     /// Regression: closing an adopted session whose shell is running a foreground job.
