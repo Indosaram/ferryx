@@ -5,9 +5,11 @@ import android.content.Intent
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
 import java.security.MessageDigest
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -21,7 +23,7 @@ import javax.crypto.spec.GCMParameterSpec
  * It also seals the device attach identity for `mobile/src-tauri/src/attach_bridge.rs`
  * ([loadDeviceKey] / [storeDeviceKey]): an AES-256-GCM blob in no-backup storage under a Keystore
  * key that needs no user authentication, so a background reconnect never prompts. Any failure
- * throws; Rust treats it as a store error and never falls back to plaintext.
+ * throws, and never falls back to plaintext. Only [ATTACH_KEY_DAMAGED] lets Rust replace the identity.
  */
 object NotificationTapBridge {
   const val DEEP_LINK_EXTRA = "ferryx_deep_link"
@@ -30,6 +32,10 @@ object NotificationTapBridge {
   private const val KEYSTORE = "AndroidKeyStore"
   private const val ATTACH_KEY_ALIAS = "ferryx_attach_identity_v1"
   private const val ATTACH_BLOB = "ferryx-attach/identity.bin"
+  /** The message for a blob that can never be opened again; `attach_bridge.rs` matches it. */
+  private const val ATTACH_KEY_DAMAGED = "ATTACH_KEY_DAMAGED"
+  private const val GCM_IV_LENGTH = 12
+  private const val GCM_TAG_LENGTH = 16
   private const val PUSH_SEAL_KEY_ALIAS = "ferryx_push_seal_wrap_v1"
   private const val PUSH_SEAL_DIR = "ferryx-push-seal"
   private const val TRANSFORMATION = "AES/GCM/NoPadding"
@@ -196,11 +202,7 @@ object NotificationTapBridge {
         "${target.name}.${System.nanoTime()}.${Thread.currentThread().id}.tmp",
       )
       try {
-        staging.writeBytes(byteArrayOf(iv.size.toByte()) + iv + sealed)
-        if (!staging.renameTo(target)) {
-          staging.delete()
-          throw IllegalStateException("SEAL_KEY_STORE_FAILED")
-        }
+        replaceDurably(target, staging, byteArrayOf(iv.size.toByte()) + iv + sealed)
       } catch (e: Exception) {
         staging.delete()
         throw e
@@ -215,14 +217,19 @@ object NotificationTapBridge {
   fun loadDeviceKey(context: Context): ByteArray? {
     val file = File(context.noBackupFilesDir, ATTACH_BLOB)
     if (!file.exists()) return null
-    val key = attachKeyStore().getKey(ATTACH_KEY_ALIAS, null) as? SecretKey
-      ?: throw IllegalStateException("ATTACH_KEY_MISSING")
+    val keys = attachKeyStore()
+    check(keys.containsAlias(ATTACH_KEY_ALIAS)) { ATTACH_KEY_DAMAGED }
+    val key = checkNotNull(keys.getKey(ATTACH_KEY_ALIAS, null) as? SecretKey) { "ATTACH_KEY_UNREADABLE" }
     val bytes = file.readBytes()
-    val ivLength = bytes.firstOrNull()?.toInt() ?: throw IllegalStateException("ATTACH_BLOB_CORRUPT")
-    if (ivLength <= 0 || bytes.size <= 1 + ivLength) throw IllegalStateException("ATTACH_BLOB_CORRUPT")
+    val start = 1 + GCM_IV_LENGTH
+    check(bytes.size >= start + GCM_TAG_LENGTH && bytes[0].toInt() == GCM_IV_LENGTH) { ATTACH_KEY_DAMAGED }
     val cipher = Cipher.getInstance(TRANSFORMATION)
-    cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes, 1, ivLength))
-    return cipher.doFinal(bytes, 1 + ivLength, bytes.size - 1 - ivLength)
+    cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes, 1, GCM_IV_LENGTH))
+    return try {
+      cipher.doFinal(bytes, start, bytes.size - start)
+    } catch (_: AEADBadTagException) {
+      throw IllegalStateException(ATTACH_KEY_DAMAGED)
+    }
   }
 
   /** Seals and atomically replaces the attach identity; zeroes [value] either way. */
@@ -235,13 +242,21 @@ object NotificationTapBridge {
       val iv = cipher.iv
       val target = File(context.noBackupFilesDir, ATTACH_BLOB).apply { parentFile?.mkdirs() }
       val staging = File(target.parentFile, "${target.name}.tmp")
-      staging.writeBytes(byteArrayOf(iv.size.toByte()) + iv + sealed)
-      if (!staging.renameTo(target)) {
-        staging.delete()
-        throw IllegalStateException("ATTACH_STORE_FAILED")
-      }
+      replaceDurably(target, staging, byteArrayOf(iv.size.toByte()) + iv + sealed)
     } finally {
       value.fill(0)
+    }
+  }
+
+  /** Synced before the rename, so a power cut leaves the old file or the new one and never an empty one. */
+  private fun replaceDurably(target: File, staging: File, bytes: ByteArray) {
+    FileOutputStream(staging).use {
+      it.write(bytes)
+      it.fd.sync()
+    }
+    if (!staging.renameTo(target)) {
+      staging.delete()
+      throw IllegalStateException("KEY_STORE_FAILED")
     }
   }
 

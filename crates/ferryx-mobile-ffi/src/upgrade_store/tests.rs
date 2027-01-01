@@ -3,8 +3,6 @@
 
 use std::sync::Arc;
 
-use ferryx_attach_core::generate_attach_identity;
-
 use super::disk::crash;
 use super::*;
 use crate::attach_bridge::{check_pin, prove_direct_route, test_machine, NativeDirectProbeRequest};

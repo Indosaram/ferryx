@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::UNIX_EPOCH;
 
-use ferryx_attach_core::{parse_attach_identity, AttachIdentity};
+use ferryx_attach_core::{generate_attach_identity, parse_attach_identity, AttachIdentity};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -262,10 +262,18 @@ pub struct PhoneKey {
 }
 
 impl PhoneKey {
+    /// A key that is lost anyway gives way to a new one; the phone has to be paired again.
+    fn replace_damaged(&self) -> Result<(), StoreError> {
+        if attach_bridge::identity_is_damaged(&self.attach_dir) {
+            self.adopt(&generate_attach_identity())?;
+        }
+        Ok(())
+    }
+
     /// Makes the page's key the core's: it is the one paired machines admit. The car's device
     /// tokens go first, because a machine that gave one may admit only the former key.
-    fn adopt(&self, page: &AttachIdentity) -> Result<(), StoreError> {
-        attach_bridge::adopt_identity(&self.attach_dir, page, || {
+    fn adopt(&self, key: &AttachIdentity) -> Result<(), StoreError> {
+        attach_bridge::adopt_identity(&self.attach_dir, key, || {
             self.car
                 .save_device_tokens(&DeviceTokenCache::default())
                 .map_err(|_| BridgeError::StoreFailed)
@@ -766,7 +774,10 @@ impl UpgradeStore {
         match self.file() {
             Ok(None) => Ok(opened(false, false, None)),
             Ok(Some((head, sealed))) => match (self.open(&mut locked, &sealed), head.owner) {
-                (Ok(_), Owner::Native) => Ok(opened(true, false, None)),
+                (Ok(document), Owner::Native) => {
+                    self.repair_phone_key(document.value(ATTACH_KEY).and_then(parse_attach_key));
+                    Ok(opened(true, false, None))
+                }
                 (Ok(_), Owner::Web) => Ok(opened(false, false, Some(self.saved_at()?))),
                 // The page is the owner, and it is in its own storage.
                 (Err(StoreError::Unreadable | StoreError::NewerFormat), Owner::Web) => {
@@ -774,12 +785,25 @@ impl UpgradeStore {
                 }
                 (Err(StoreError::Unreadable), Owner::Native) => {
                     self.start_empty(&mut locked, UNREADABLE_FILE, head.edit)?;
+                    self.repair_phone_key(None);
                     Ok(opened(true, true, None))
                 }
                 (Err(error), _) => Err(error),
             },
             Err(StoreError::Unreadable) => Ok(opened(false, true, None)),
             Err(error) => Err(error),
+        }
+    }
+
+    /// The core's key can be damaged at any time. This runs at the start, when no tunnel is open. What
+    /// cannot be repaired now is tried again at the next start, and never holds this one up.
+    fn repair_phone_key(&self, stored: Option<AttachIdentity>) {
+        let repaired = (self.phone_key)().and_then(|phone| match &stored {
+            Some(key) => phone.adopt(key),
+            None => phone.replace_damaged(),
+        });
+        if let Err(error) = repaired {
+            eprintln!("the key of this phone could not be checked: {error}");
         }
     }
 
@@ -896,6 +920,7 @@ impl UpgradeStore {
                 return Err(StoreError::NotOwner);
             }
             self.start_empty(&mut locked, REPLACED_FILE, 0)?;
+            self.repair_phone_key(None);
             return disk::remove(&self.path(PENDING_FILE));
         }
         let page = page.filter(|_| choice != TakeOverChoice::Copy);
@@ -920,6 +945,8 @@ impl UpgradeStore {
         // this phone, and nothing would try again.
         if let Some(page) = document.value(ATTACH_KEY).and_then(parse_attach_key) {
             (self.phone_key)()?.adopt(&page)?;
+        } else {
+            self.repair_phone_key(None);
         }
         let replaces_unread = match self.file() {
             Ok(file) => file.is_some_and(|(_, sealed)| disk::check_format(&sealed).is_err()),

@@ -141,8 +141,8 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Loads this phone's attach identity, creating it on first use.
 pub fn load_or_generate_identity(dir: &Path) -> Result<AttachIdentity, BridgeError> {
     let _guard = STORE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(bytes) = identity_store::load(dir)? {
-        return parse_attach_identity(&bytes).map_err(|_| BridgeError::StoreFailed);
+    if let Some(identity) = stored_identity(dir)? {
+        return Ok(identity);
     }
     let identity = generate_attach_identity();
     let bytes =
@@ -151,9 +151,41 @@ pub fn load_or_generate_identity(dir: &Path) -> Result<AttachIdentity, BridgeErr
     Ok(identity)
 }
 
+/// Why the stored identity was not read.
+enum Unread {
+    /// It can never be read again: what is stored is damaged, or the key that sealed it is gone.
+    Damaged,
+    /// The store gave no answer, which a later try can change.
+    Unavailable,
+}
+
+impl From<Unread> for BridgeError {
+    fn from(_: Unread) -> Self {
+        Self::StoreFailed
+    }
+}
+
+impl From<BridgeError> for Unread {
+    fn from(_: BridgeError) -> Self {
+        Self::Unavailable
+    }
+}
+
+fn stored_identity(dir: &Path) -> Result<Option<AttachIdentity>, Unread> {
+    identity_store::load(dir)?
+        .map(|bytes| parse_attach_identity(&bytes).map_err(|_| Unread::Damaged))
+        .transpose()
+}
+
+/// Whether this phone's attach identity is lost for good. A store without an answer is not damaged.
+pub fn identity_is_damaged(dir: &Path) -> bool {
+    let _guard = STORE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    matches!(stored_identity(dir), Err(Unread::Damaged))
+}
+
 /// Makes `identity` this phone's attach identity, and proves it by reading it back. Before a different
 /// one is replaced, `before_change` has to drop what only works with that; the same one stays as it is.
-/// A store that cannot be read or written changes nothing. Call it only while no tunnel is open.
+/// A damaged one counts as another. A store that gives no answer changes nothing. Call it only while no tunnel is open.
 pub fn adopt_identity(
     dir: &Path,
     identity: &AttachIdentity,
@@ -163,12 +195,10 @@ pub fn adopt_identity(
     let bytes =
         Zeroizing::new(serialize_attach_identity(identity).map_err(|_| BridgeError::StoreFailed)?);
     let wanted = parse_attach_identity(&bytes).map_err(|_| BridgeError::StoreFailed)?;
-    let is_stored = || {
-        Ok::<_, BridgeError>(
-            identity_store::load(dir)?
-                .and_then(|stored| parse_attach_identity(&stored).ok())
-                .is_some_and(|stored| stored == wanted),
-        )
+    let is_stored = || match stored_identity(dir) {
+        Ok(stored) => Ok(stored.as_ref() == Some(&wanted)),
+        Err(Unread::Damaged) => Ok(false),
+        Err(Unread::Unavailable) => Err(BridgeError::StoreFailed),
     };
     if is_stored()? {
         return Ok(());
@@ -195,8 +225,8 @@ fn read_optional(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, BridgeError>
 mod identity_store {
     use super::*;
 
-    pub(super) fn load(dir: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, BridgeError> {
-        read_optional(&dir.join(IDENTITY_FILE))
+    pub(super) fn load(dir: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, Unread> {
+        Ok(read_optional(&dir.join(IDENTITY_FILE))?)
     }
 
     pub(super) fn save(dir: &Path, bytes: &[u8]) -> Result<(), BridgeError> {
@@ -218,7 +248,7 @@ mod identity_store {
         }
     }
 
-    pub(super) fn load(dir: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, BridgeError> {
+    pub(super) fn load(dir: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, Unread> {
         let legacy = dir.join(IDENTITY_FILE);
         if let Some(bytes) = platform::load()? {
             remove_legacy(&legacy)?;
@@ -228,7 +258,7 @@ mod identity_store {
             return Ok(None);
         };
         // Keep the registered identity across the move, but never import a corrupt one.
-        parse_attach_identity(&bytes).map_err(|_| BridgeError::StoreFailed)?;
+        parse_attach_identity(&bytes).map_err(|_| Unread::Damaged)?;
         platform::save(&bytes)?;
         remove_legacy(&legacy)?;
         Ok(Some(bytes))
@@ -258,8 +288,10 @@ mod platform {
     use security_framework_sys::keychain_item::{SecItemAdd, SecItemCopyMatching, SecItemDelete};
     use zeroize::Zeroizing;
 
-    use super::BridgeError;
+    use super::{BridgeError, Unread};
 
+    /// Security.framework's `errSecDecode`: the item is there and cannot be decrypted.
+    const ERR_SEC_DECODE: i32 = -26275;
     const SERVICE: &str = "com.ferryx.mobile.attach-identity";
     const ACCOUNT: &str = "default";
 
@@ -289,7 +321,7 @@ mod platform {
         ]
     }
 
-    pub(super) fn load() -> Result<Option<Zeroizing<Vec<u8>>>, BridgeError> {
+    pub(super) fn load() -> Result<Option<Zeroizing<Vec<u8>>>, Unread> {
         let mut query = item_query();
         query.push((
             key(unsafe { kSecReturnData }),
@@ -303,8 +335,11 @@ mod platform {
         if status == errSecItemNotFound {
             return Ok(None);
         }
+        if status == ERR_SEC_DECODE {
+            return Err(Unread::Damaged);
+        }
         if status != errSecSuccess || result.is_null() {
-            return Err(BridgeError::StoreFailed);
+            return Err(Unread::Unavailable);
         }
         // SAFETY: with kSecReturnData the result is an owned CFData.
         let data = unsafe { CFData::wrap_under_create_rule(result as CFDataRef) };
@@ -345,9 +380,21 @@ mod platform {
     use jni::JNIEnv;
     use zeroize::Zeroizing;
 
-    use super::BridgeError;
+    use super::{BridgeError, Unread};
+    use crate::android::BridgeCallError;
 
     const BRIDGE_CLASS: &str = "com.ferryx.mobile.NotificationTapBridge";
+    /// The message of the bridge exception for a blob that can never be opened.
+    const DAMAGED: &str = "ATTACH_KEY_DAMAGED";
+
+    impl From<BridgeCallError> for Unread {
+        fn from(error: BridgeCallError) -> Self {
+            match error {
+                BridgeCallError::Exception { text, .. } if text.ends_with(DAMAGED) => Self::Damaged,
+                _ => Self::Unavailable,
+            }
+        }
+    }
 
     fn with_bridge<T>(
         work: impl for<'local> FnOnce(
@@ -355,11 +402,11 @@ mod platform {
             &JClass<'local>,
             &JObject<'static>,
         ) -> jni::errors::Result<T>,
-    ) -> Result<T, BridgeError> {
-        crate::android::with_class(BRIDGE_CLASS, work).map_err(|_| BridgeError::StoreFailed)
+    ) -> Result<T, Unread> {
+        Ok(crate::android::with_class(BRIDGE_CLASS, work)?)
     }
 
-    pub(super) fn load() -> Result<Option<Zeroizing<Vec<u8>>>, BridgeError> {
+    pub(super) fn load() -> Result<Option<Zeroizing<Vec<u8>>>, Unread> {
         with_bridge(|env, class, context| {
             let value = env
                 .call_static_method(
@@ -392,7 +439,8 @@ mod platform {
                 &[JValue::Object(context), JValue::Object(&value)],
             )?;
             Ok(())
-        })
+        })?;
+        Ok(())
     }
 }
 
