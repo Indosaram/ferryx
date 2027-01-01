@@ -138,6 +138,7 @@ export class Desktop extends Session {
   /** Terminals on screen that show nothing yet. */
   blankPanes() {
     return this.run(`return [...document.querySelectorAll('[data-testid="native-terminal-pane"][data-native-terminal-visible="true"][data-native-terminal-presented="false"]')]
+      .filter((pane) => !pane.closest("[data-leaf-id]")?.querySelector('[data-testid="terminal-pane-overlay"]'))
       .map((pane) => pane.closest("[data-leaf-id]")?.dataset.leafId ?? "unknown");`);
   }
 
@@ -500,6 +501,11 @@ export class Phone extends Session {
   async takeOver() {
     const button = await this.find('[data-testid="remote-terminal-takeover"]');
     if (button) await this.call('POST', `/element/${button}/click`, {});
+    // One taken away while the phone was coming back says so first, and offers to ask again.
+    else if (await this.count('[data-testid="remote-terminal-outcome"]')) {
+      const retry = await this.find('[data-testid="remote-terminal-outcome"] button', 'Retry');
+      if (retry) await this.call('POST', `/element/${retry}/click`, {});
+    }
     return Boolean(button);
   }
 

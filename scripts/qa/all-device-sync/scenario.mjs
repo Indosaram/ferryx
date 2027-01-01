@@ -261,7 +261,13 @@ export async function scenario({ cluster, plan, options, report }) {
     const twice = sessionsWithSeveralLeaves(Object.values(row.documents));
     if (twice.length > 0) failure(`sessions in several leaves: ${twice.join(', ')}`);
     for (const client of clients.filter((candidate) => !candidate.offline)) {
-      if (client instanceof Desktop) (row.blankPanes ??= {})[client.name] = await client.blankPanes();
+      if (client instanceof Desktop) {
+        const blank = (row.blankPanes ??= {})[client.name] = {};
+        const started = Date.now();
+        await client.until('a picture in every pane', async () => (blank.panes = await client.blankPanes()).length === 0, CONTENT_LIMIT_MS)
+          .catch(() => failure(`${client.name} shows nothing in ${blank.panes.join(', ')}`));
+        blank.ms = Date.now() - started;
+      }
       row.screenshots.push(await client.screenshot(step.replace(/[^a-z0-9]+/gi, '-').toLowerCase()));
     }
     log(`${step}: document ${row.documentMs} ms; ${Object.entries(row.clients).map(([name, { delayMs }]) => `${name} ${delayMs} ms`).join(', ')}`);
@@ -333,6 +339,11 @@ export async function scenario({ cluster, plan, options, report }) {
           }
         }
       }
+    }
+    if (rows.length === 0) {
+      const text = `${step}: no content was compared in ${key}: ${(await document(key)).tabs.length} tabs, shown by ${clients.filter((client) => client.shows === key && !client.offline).length} clients`;
+      log(`FAIL ${text}`);
+      report.failures.push(text);
     }
     for (const client of clients.filter((candidate) => candidate.shows === key && !candidate.offline)) await client.screenshot(`content-${step.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}-${key.replace(':', '-')}`);
     log(`${step}: content of ${key}: ${rows.filter((row) => !row.after || row.ms === null).map((row) => `${row.client} ${row.ms} ms${row.tookOver ? ' taken over' : ''}${row.colors === undefined ? '' : ` ${row.colors} colors`}`).join(', ')}`);
@@ -593,7 +604,7 @@ export async function scenario({ cluster, plan, options, report }) {
     // The phone takes the terminal from desktop B and reads what was typed there.
     await phone2.openSession(typedTab.sessions[0]);
     const { elapsedMs } = await phone2.until(`the text ${words}`, async () => !(await phone2.takeOver()) && (await phone2.screenText()).split(words).length > 2, 15_000);
-    await compare('step 6: text typed on desktop B shows on phone 2', since, () => true);
+    await compare('step 6: text typed on desktop B shows on phone 2', since, (docs) => session(docs, 'main').includes(typedTab.sessions[0]));
     report.steps.at(-1).textMs = elapsedMs;
 
     // Two devices open an empty worktree at the same moment.
@@ -605,7 +616,7 @@ export async function scenario({ cluster, plan, options, report }) {
     for (const key of keys) {
       await Promise.all([desktopA, desktopB2, phone1, phone2].map((client) => open(client, key)));
       if (mixed) await refocus();
-      await compare(`step 7: every client opens ${key}`, since = Date.now(), () => true);
+      await compare(`step 7: every client opens ${key}`, since = Date.now(), (docs) => session(docs, key).length > 0);
       await compareContent('step 7', key);
     }
   } catch (error) {
