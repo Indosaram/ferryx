@@ -425,6 +425,7 @@ impl UpgradeStore {
         }
         if stored.as_ref() != Some(&(head, document.clone())) {
             if replace {
+                self.mark_pending()?;
                 self.set_aside(REPLACED_FILE)?;
             }
             self.save(&mut locked, head, &mut document)?;

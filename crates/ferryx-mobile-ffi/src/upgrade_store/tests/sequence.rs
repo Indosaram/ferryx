@@ -276,6 +276,9 @@ impl Run {
         self.copied = true;
         self.app = App::Bridge;
         self.check("older page", &self.web.exported());
+        if !self.phone.file(PENDING_FILE).exists() {
+            self.fail("nothing says that the page is in use again");
+        }
     }
 
     fn lose_storage(&mut self) {

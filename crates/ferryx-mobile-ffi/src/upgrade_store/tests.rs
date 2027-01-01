@@ -195,7 +195,9 @@ impl WebApp {
             .is_some_and(|(id, edit)| state.id == Some(id.to_string()) && edit >= state.edit);
         match state.owner {
             "none" => {
-                self.mark.get_or_insert((Uuid::new_v4(), 0));
+                // Also a mark of an earlier start, as 1.4.0 can have changed the page since.
+                let (id, edit) = self.mark.unwrap_or((Uuid::new_v4(), 0));
+                self.mark = Some((id, edit + 1));
                 // The page is the truth; its copy may fail.
                 return ignore_lock(self.export(store));
             }
