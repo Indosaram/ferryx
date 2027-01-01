@@ -1176,7 +1176,8 @@ mod tests {
             for run in runs {
                 // The run ends the history, or a row of it below the run does.
                 for below in [30, 31, 35] {
-                    let after: String = (0..below).map(|line| format!("\r\nafter {line}")).collect();
+                    let after: String =
+                        (0..below).map(|line| format!("\r\nafter {line}")).collect();
                     let mut first = ScreenMirror::new(60, 30).unwrap();
                     let printed = blank.repeat(run) + &after[2..];
                     // The change of style is written at the start of the first blank row.
