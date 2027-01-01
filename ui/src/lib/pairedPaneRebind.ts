@@ -19,7 +19,7 @@ import { isPairedProxySessionId, isPairedWorkspaceId, resolvePairedStartup } fro
 import { coalesceListCalls } from "./sshRecovery";
 import { isStandbyBackendSessionId } from "./sessionLifecycle";
 import { describeTerminal, getTerminalRemoteStatus, pairedTerminalReattach, replacementSessionId, toIpcError } from "./tauri";
-import type { OwnerSessionRef, PaneContinuity, TerminalRemoteStatus, TerminalSession } from "./types";
+import type { OwnerSessionRef, PairedSessionStatus, PaneContinuity, TerminalRemoteStatus, TerminalSession } from "./types";
 
 export type PairedOwnerAdapter = Pick<PairedDaemonProjectAdapter, "context" | "capabilities" | "sessions" | "session">;
 
@@ -172,15 +172,19 @@ export async function showRefusal(
   const given = context.getState(workspaceId)?.sessions[sessionId];
   if (!given?.backendSessionId) return;
   const { backendSessionId } = given;
-  const paired = await getTerminalRemoteStatus(backendSessionId).then((status) => status.paired).catch((error: unknown) => {
+  let paired: PairedSessionStatus | null | undefined;
+  let isAnswered = false;
+  try {
+    ({ paired } = await getTerminalRemoteStatus(backendSessionId));
+    isAnswered = paired?.state !== "reconnecting";
+  } catch (error) {
     console.warn("Could not read who controls a pane:", error);
-    return undefined;
-  });
+  }
   const state = context.getState(workspaceId);
   const session = state?.sessions[sessionId];
   if (!state || !session || session.backendSessionId !== backendSessionId || session.recoveryState) return;
   const isAnnounced = session.remoteConnectionState !== given.remoteConnectionState || session.remoteGeneration !== given.remoteGeneration;
-  if (paired === undefined || paired?.state === "reconnecting") {
+  if (!isAnswered) {
     if (isAnnounced) return;
     await new Promise((resolve) => setTimeout(resolve, retryMs));
     if (context.getState(workspaceId)?.sessions[sessionId]?.backendSessionId !== backendSessionId) return;
