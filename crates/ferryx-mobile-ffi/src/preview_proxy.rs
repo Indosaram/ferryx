@@ -24,8 +24,9 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
@@ -39,7 +40,7 @@ use hyper_util::rt::TokioIo;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio::task::{JoinHandle, JoinSet};
@@ -230,6 +231,56 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> UpstreamIo for T {}
 pub type UpstreamFuture =
     Pin<Box<dyn Future<Output = Result<Box<dyn UpstreamIo>, PreviewError>> + Send>>;
 
+/// A pipe whose end is an error once `cut` is set. Without it a body that states no length, which
+/// only its end completes, looks whole when the tunnel was cut in the middle of it.
+pub(crate) struct CutReported<S> {
+    io: S,
+    cut: Arc<AtomicBool>,
+}
+
+impl<S> CutReported<S> {
+    pub(crate) fn new(io: S, cut: Arc<AtomicBool>) -> Self {
+        Self { io, cut }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CutReported<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let before = buffer.filled().len();
+        let read = Pin::new(&mut this.io).poll_read(cx, buffer);
+        let ended = matches!(read, Poll::Ready(Ok(())))
+            && buffer.filled().len() == before
+            && buffer.remaining() > 0;
+        if ended && this.cut.load(Ordering::SeqCst) {
+            return Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()));
+        }
+        read
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CutReported<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().io).poll_write(cx, bytes)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+}
+
 /// Opens one upstream connection per local connection.
 pub trait UpstreamDialer: Send + Sync + 'static {
     fn dial(&self) -> UpstreamFuture;
@@ -285,7 +336,9 @@ impl UpstreamDialer for TunnelDialer {
             .await
             .map_err(|_| PreviewError::Upstream(BridgeError::Timeout))?
             .map_err(|_| PreviewError::Upstream(BridgeError::Unreachable))?;
-            Ok(Box::new(WebSocketByteStream::new(socket)) as Box<dyn UpstreamIo>)
+            let stream = WebSocketByteStream::new(socket);
+            let cut = stream.cut_flag();
+            Ok(Box::new(CutReported::new(stream, cut)) as Box<dyn UpstreamIo>)
         })
     }
 }

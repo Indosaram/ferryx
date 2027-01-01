@@ -35,6 +35,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::attach_bridge::{self, BridgeError, CommandError, StreamParams};
+use crate::preview_proxy::CutReported;
 
 /// Why a stream could not start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, uniffi::Error)]
@@ -523,7 +524,10 @@ async fn handle_media_request(
     };
     let (mut sender, conn) = match tokio::time::timeout(
         UPSTREAM_TIMEOUT,
-        hyper::client::conn::http1::handshake(TokioIo::new(pipe)),
+        hyper::client::conn::http1::handshake(TokioIo::new(CutReported::new(
+            pipe,
+            Arc::clone(&entry.mux.dead),
+        ))),
     )
     .await
     {
