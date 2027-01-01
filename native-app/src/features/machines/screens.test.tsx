@@ -115,10 +115,10 @@ test("the camera reads the code of this service once and ignores another", async
 });
 
 test("Android reads the code with the scanner of the system, which asks for no permission", async () => {
-  jest.replaceProperty(Platform, "OS", "android");
   const findRequest = jest.fn(async () => request);
   const phone = await openPhone({ stored: SIGNED_IN, service: { findRequest } });
   await phone.header(say.add);
+  jest.replaceProperty(Platform, "OS", "android");
   const scan = jest.mocked(scanCode);
   scan.mockResolvedValueOnce(null);
   await press("open-scanner");
