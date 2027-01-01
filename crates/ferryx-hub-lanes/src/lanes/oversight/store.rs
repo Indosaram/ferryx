@@ -257,10 +257,11 @@ pub(super) async fn note_pass(pool: &SqlitePool, now_ms: i64) -> Result<bool> {
 /// Releases the lanes an earlier build held at their ceiling while nothing of theirs ran: it
 /// counted the time a goal waited for its grading or its next instruction. Only the first pass
 /// on a database does this, as such a hold cannot be told from one after spent time. A released
-/// run starts its time anew; the reminders it had stay sent.
+/// run starts its time anew; the reminders it had stay sent. A goal that cannot be released stays
+/// held and is logged; the others are released.
 async fn release_ceiling_holds_in(conn: &mut SqliteConnection, now_ms: i64) -> Result<bool> {
-    let lanes: Vec<String> = sqlx::query_scalar(
-        "SELECT g.lane_key FROM supervisor_goals g
+    let held: Vec<(String, String)> = sqlx::query_as(
+        "SELECT g.goal_id, g.lane_key FROM supervisor_goals g
            JOIN work_blocks b ON b.goal_id = g.goal_id
             AND b.kind = 'ceiling_pause' AND b.closed_at_ms IS NULL
           WHERE g.phase IN ('checking', 'queued')
@@ -269,21 +270,71 @@ async fn release_ceiling_holds_in(conn: &mut SqliteConnection, now_ms: i64) -> R
     )
     .fetch_all(&mut *conn)
     .await?;
-    for lane in &lanes {
-        crate::lanes::pause::resume_in(conn, lane).await?;
-        crate::supervisor::hold::clear_active_in(conn, lane).await?;
-        sqlx::query(
-            "UPDATE lane_oversight SET run_started_at_ms = ?1, last_progress_at_ms = ?1,
-                    fingerprint = NULL, fingerprint_at_ms = NULL, ceiling_reported = 0,
-                    deadline_at_ms = NULL
-              WHERE lane_key = ?2",
-        )
-        .bind(now_ms)
-        .bind(lane)
-        .execute(&mut *conn)
-        .await?;
+    let mut released = false;
+    for (goal, lane) in &held {
+        let mut one = sqlx::Connection::begin(&mut *conn).await?;
+        match release_ceiling_hold(&mut one, lane, now_ms).await {
+            Ok(()) => {
+                one.commit().await?;
+                released = true;
+            }
+            Err(error) => {
+                one.rollback().await?;
+                tracing::warn!(%error, %goal, %lane, "a ceiling hold was not released");
+            }
+        }
     }
-    Ok(!lanes.is_empty())
+    Ok(released)
+}
+
+async fn release_ceiling_hold(conn: &mut SqliteConnection, lane: &str, now_ms: i64) -> Result<()> {
+    crate::lanes::pause::resume_in(conn, lane).await?;
+    crate::supervisor::hold::clear_active_in(conn, lane).await?;
+    sqlx::query(
+        "UPDATE lane_oversight SET run_started_at_ms = ?1, last_progress_at_ms = ?1,
+                fingerprint = NULL, fingerprint_at_ms = NULL, ceiling_reported = 0,
+                deadline_at_ms = NULL
+          WHERE lane_key = ?2",
+    )
+    .bind(now_ms)
+    .bind(lane)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Gives a continued run its time anew and arms its ceiling again. A token or cost ceiling the run
+/// has already passed is dropped: the owner continued past it, and it cannot be unspent.
+pub(super) async fn rearm_ceiling(
+    pool: &SqlitePool,
+    lane: &str,
+    run: i64,
+    now_ms: i64,
+) -> Result<Row> {
+    let totals = totals(pool, lane, run).await?;
+    let spent = |total| match total {
+        Total::Known(spent) => Some(spent),
+        Total::Unknown => None,
+    };
+    let mut tx = pool.begin_write().await?;
+    sqlx::query(
+        "UPDATE lane_oversight SET ceiling_reported = 0, run_started_at_ms = ?1, deadline_at_ms = NULL,
+             token_ceiling = CASE WHEN token_ceiling <= ?2 THEN NULL ELSE token_ceiling END,
+             cost_ceiling_micros =
+                 CASE WHEN cost_ceiling_micros <= ?3 THEN NULL ELSE cost_ceiling_micros END
+          WHERE lane_key = ?4",
+    )
+    .bind(now_ms)
+    .bind(spent(totals.tokens))
+    .bind(spent(totals.cost_micros))
+    .bind(lane)
+    .execute(&mut *tx)
+    .await?;
+    let row = load_in(&mut tx, lane)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)?;
+    tx.commit().await?;
+    Ok(row)
 }
 
 /// Lets the stopped clocks of `lane`'s run go on: each moves by the time it stood still. One that

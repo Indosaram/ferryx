@@ -3,7 +3,7 @@
 //! while the agent is idle (at most two), one stall alert to the lead at 40, the stuck rule (20
 //! minutes busy, 20 minutes without new evidence and an unchanged worktree fingerprint: one
 //! alert to the lead), and per-run ceilings that post an obstacle report and hold the lane
-//! through [`crate::supervisor::hold::hold_lane`]. All of it applies only while the agent could
+//! through [`crate::supervisor::hold::hold_at_ceiling`]. All of it applies only while the agent could
 //! work or its grading could run: time in which anything else holds the run, or in which no hub
 //! was running, counts toward none of it ([`held::held_by_us`]).
 //!

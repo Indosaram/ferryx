@@ -853,7 +853,7 @@ async fn a_lane_held_at_the_ceiling_through_a_wait_is_released_once() {
             .unwrap();
         let hold = || async {
             let runtime = ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread();
-            ferryx_hub_engine::supervisor::hold::hold_lane(&rig.pool, &runtime, "ledger", by)
+            ferryx_hub_engine::lanes::pause::pause(&rig.pool, &runtime, "ledger", by)
                 .await
                 .unwrap()
         };

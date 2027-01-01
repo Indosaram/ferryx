@@ -15,23 +15,29 @@ pub const QUIET_KEY: &str = "supervisor_hold_released:";
 /// `lane_events` kind of that surfacing: the lead's once-per-active-stretch notice.
 pub const HELD_LANE_ACTIVE: &str = "held_lane_active";
 
-/// Whether a Slack thread owns at least one active (`working` or `waiting`) lane.
+/// The lanes of the thread `?` that work goes on in: a goal's lane until its goal ends, whatever
+/// its status shows of the goal's blocks; a lane without a goal while it is `working` or `waiting`.
+const LIVE_THREAD_LANES: &str = "FROM lanes l LEFT JOIN supervisor_goals g ON g.lane_key = l.key
+     WHERE l.thread_channel_id = ?
+       AND (g.goal_id IS NULL AND l.status IN ('working', 'waiting')
+            OR g.phase NOT IN ('done', 'cancelled'))";
+
+/// Whether a Slack thread owns at least one live lane.
 pub async fn thread_has_active_lane(
     pool: &SqlitePool,
     channel: &str,
     thread_ts: &str,
 ) -> crate::error::Result<bool> {
     let thread = crate::lanes::threads::thread_ref(channel, thread_ts);
-    Ok(sqlx::query_scalar::<_, i64>(
-        "SELECT EXISTS(SELECT 1 FROM lanes WHERE thread_channel_id = ? AND status IN ('working', 'waiting'))",
+    Ok(
+        sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 {LIVE_THREAD_LANES})"))
+            .bind(thread)
+            .fetch_one(pool)
+            .await?,
     )
-    .bind(thread)
-    .fetch_one(pool)
-    .await?
-        != 0)
 }
 
-/// Owner command over every working lane rooted in one Slack thread.
+/// Owner command over every live lane rooted in one Slack thread.
 pub async fn slack_thread_command(
     pool: &SqlitePool,
     rt: &super::SupervisorRuntime,
@@ -44,12 +50,16 @@ pub async fn slack_thread_command(
         .begin_write()
         .await
         .map_err(|error| RequestFailure::new("STORAGE", error.to_string()))?;
-    let lanes: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT key, status, lead_session_key FROM lanes WHERE thread_channel_id = ? AND status IN ('working', 'waiting') ORDER BY key",
-    ).bind(&thread).fetch_all(&mut *tx).await.map_err(|error| RequestFailure::new("STORAGE", error.to_string()))?;
+    let lanes: Vec<(String, String)> = sqlx::query_as(&format!(
+        "SELECT l.key, l.lead_session_key {LIVE_THREAD_LANES} ORDER BY l.key"
+    ))
+    .bind(&thread)
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(|error| RequestFailure::new("STORAGE", error.to_string()))?;
     let mut changed = Vec::new();
     let mut held = Vec::new();
-    for (key, _status, lead) in lanes {
+    for (key, lead) in lanes {
         let paused = match goal_of_lane(&mut tx, &key).await? {
             Some(goal) if goal.run_state == RunState::Paused => false,
             Some(goal) => {
@@ -155,9 +165,9 @@ pub async fn session_held(pool: &SqlitePool, session: &SessionRef) -> crate::err
          JOIN supervisor_goals g ON g.goal_id = b.goal_id
          JOIN lanes l ON l.key = g.lane_key AND l.status NOT IN {ended}
          WHERE b.host_id = ? AND b.provider_session_id = ?
-           AND (g.run_state = 'paused' OR EXISTS(SELECT 1 FROM lane_pauses p
-                WHERE p.lane_key = g.lane_key AND p.resumed_at IS NULL)))",
-        ended = crate::lanes::view::ENDED_SQL
+           AND g.lane_key IN {paused})",
+        ended = crate::lanes::view::ENDED_SQL,
+        paused = crate::lanes::pause::PAUSED_LANES
     ))
     .bind(session.host_id())
     .bind(session.backend_session_id())
@@ -169,12 +179,12 @@ pub async fn session_held(pool: &SqlitePool, session: &SessionRef) -> crate::err
     if session.host_id() != "local" {
         return Ok(false);
     }
-    let lane_paused: bool = sqlx::query_scalar(
+    let lane_paused: bool = sqlx::query_scalar(&format!(
         "SELECT EXISTS(SELECT 1 FROM lanes l
-         JOIN lane_pauses p ON p.lane_key = l.key
          WHERE (l.omo_thread_id = ? OR l.lead_session_key = ? OR l.session_key = ?)
-           AND p.resumed_at IS NULL)",
-    )
+           AND l.key IN {})",
+        crate::lanes::pause::PAUSED_LANES
+    ))
     .bind(session.backend_session_id())
     .bind(session.backend_session_id())
     .bind(session.backend_session_id())
@@ -212,14 +222,10 @@ pub async fn resume_slack_thread(
     thread_ts: &str,
 ) -> Result<Vec<String>, RequestFailure> {
     let thread = crate::lanes::threads::thread_ref(channel, thread_ts);
-    let keys: Vec<String> = sqlx::query_scalar(
-        "SELECT l.key FROM lanes l
-          WHERE l.thread_channel_id = ? AND l.status NOT IN ('closed','failed','verified_done')
-            AND (EXISTS(SELECT 1 FROM lane_pauses p WHERE p.lane_key = l.key AND p.resumed_at IS NULL)
-              OR EXISTS(SELECT 1 FROM supervisor_goals g
-                  WHERE g.lane_key = l.key AND g.run_state = 'paused'))
-          ORDER BY l.key",
-    )
+    let keys: Vec<String> = sqlx::query_scalar(&format!(
+        "SELECT l.key {LIVE_THREAD_LANES} AND l.key IN {} ORDER BY l.key",
+        crate::lanes::pause::PAUSED_LANES
+    ))
     .bind(thread)
     .fetch_all(pool)
     .await?;

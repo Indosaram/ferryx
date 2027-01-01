@@ -20,7 +20,13 @@ use ferryx_hub_engine::supervisor::{
     ExecutionTarget, SupervisorRuntime,
 };
 use ferryx_hub_work::store::{self, Context, NewGoal};
-use ferryx_hub_work::{testkit, BlockKind, Command, Phase, Work};
+use ferryx_hub_work::{
+    testkit, Attempt, BlockKind, BlockRef, Command, Phase, RequestId, RunFailure, RunOutcome,
+    SendResolution, Work,
+};
+
+#[path = "../../../ferryx-hub-core/tests/support/old_states.rs"]
+mod old_states;
 
 const MINUTE_MS: i64 = 60_000;
 const T0: i64 = 1_800_000_000_000;
@@ -101,7 +107,14 @@ struct Rig {
 
 impl Rig {
     async fn new(backend: Backend, state: AgentState) -> Self {
-        let pool = ferryx_hub_engine::storage::memory().await.unwrap();
+        Self::on(
+            ferryx_hub_engine::storage::memory().await.unwrap(),
+            backend,
+            state,
+        )
+    }
+
+    fn on(pool: SqlitePool, backend: Backend, state: AgentState) -> Self {
         let clock = Arc::new(FakeClock(AtomicI64::new(T0)));
         let states = Arc::new(FixedStates(Mutex::new((backend, state))));
         let sent = Arc::new(Sent::default());
@@ -238,6 +251,21 @@ impl Rig {
         sqlx::query_scalar(sql).fetch_one(&self.pool).await.unwrap()
     }
 
+    async fn runnable(&self) -> usize {
+        let mut conn = self.pool.acquire().await.unwrap();
+        store::runnable(&mut conn, chrono::Utc::now().timestamp_millis())
+            .await
+            .unwrap()
+            .len()
+    }
+
+    async fn obstacles(&self) -> Vec<String> {
+        sqlx::query_scalar("SELECT body FROM lane_events WHERE kind = 'lane_obstacle' ORDER BY id")
+            .fetch_all(&self.pool)
+            .await
+            .unwrap()
+    }
+
     async fn used_minutes(&self, lane: &str, minute: i64) -> i64 {
         let shown = status(&self.pool, lane, T0 + minute * MINUTE_MS)
             .await
@@ -271,18 +299,46 @@ async fn pausing_a_handed_over_goal_sends_nothing_to_its_pane() {
     assert_eq!(rig.sent().len(), 0, "{:?}", rig.sent());
     assert_eq!(rig.lane_status(&lane).await, "blocked");
     assert!(rig.work(&goal).await.has_block(BlockKind::OwnerPause));
+
+    // The store asks no worker of an observed goal to stop; it does ask a goal's own worker.
+    let observed = Rig::new(Backend::MhcPane, AgentState::Idle).await;
+    let (handed, _) = observed.admit(Some(("local", "owners-pane")), true).await;
+    let own = Rig::new(Backend::MhcPane, AgentState::Idle).await;
+    let (running, _) = own.running().await;
+    for (rig, goal, stops) in [(&observed, handed, 0), (&own, running, 1)] {
+        let revision = rig.work(&goal).await.revision;
+        let revocations = Revocations::default();
+        let applied = store::apply(
+            &rig.pool,
+            &context(&revocations),
+            &goal,
+            Command::Pause { revision },
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied.stop_workers.len(), stops, "{goal}");
+    }
 }
 
 #[tokio::test]
 async fn a_handed_over_session_at_its_ceiling_is_held_and_not_stopped() {
-    let rig = Rig::new(Backend::MhcPane, AgentState::Working).await;
+    let rig = Rig::new(Backend::MhcPane, AgentState::Idle).await;
     let (goal, lane) = rig.admit(Some(("local", "owners-pane")), true).await;
 
     rig.minutes(0, DEFAULT_WALL_MINUTES).await;
 
     assert!(rig.work(&goal).await.has_block(BlockKind::CeilingPause));
     assert!(pause::is_paused(&rig.pool, &lane).await.unwrap());
+    // Idle for hours: no reminder is typed into the owner's pane, and the lead hears of the stall.
     assert_eq!(rig.sent().len(), 0, "{:?}", rig.sent());
+    assert_eq!(
+        rig.count("SELECT COUNT(*) FROM lane_events WHERE kind = 'lane_stall'")
+            .await,
+        1
+    );
+    let notices = rig.obstacles().await;
+    assert_eq!(notices.len(), 1);
+    assert!(!notices[0].contains("stopped at"), "{notices:?}");
 }
 
 #[tokio::test]
@@ -407,13 +463,26 @@ async fn a_pane_that_dies_under_the_owners_pause_ends_its_run_and_starts_nothing
     assert!(ended.has_block(BlockKind::UnknownSend));
     assert_eq!(rig.lane_status(&lane).await, "blocked");
     let mut conn = rig.pool.acquire().await.unwrap();
-    assert!(store::runnable(&mut conn, T0).await.unwrap().is_empty());
     drop(conn);
     // A second pass finds the end recorded and reports nothing again.
     let again = reconcile_open_lanes(&rig.pool, &Probe::new(false), None)
         .await
         .unwrap();
     assert_eq!(again.lost, 0);
+    // With the send answered the goal is queued, and only the pause still keeps it from starting.
+    let revision = rig.work(&goal).await.revision;
+    rig.command(
+        &goal,
+        Command::ResolveSend {
+            revision,
+            resolution: SendResolution::Resend,
+        },
+    )
+    .await;
+    assert_eq!(rig.work(&goal).await.phase, Phase::Queued);
+    assert_eq!(rig.runnable().await, 0);
+    assert!(pause::resume(&rig.pool, &lane).await.unwrap());
+    assert_eq!(rig.runnable().await, 1);
 }
 
 #[tokio::test]
@@ -498,4 +567,248 @@ async fn a_lane_move_and_its_history_commit_together() {
         .await
         .unwrap();
     assert_eq!(status, "queued");
+}
+
+#[tokio::test]
+async fn pause_and_continue_in_a_chat_thread_work_in_every_open_phase() {
+    use ferryx_hub_engine::chat::owner_turn::hub_command;
+    let question = (
+        BlockKind::WorkerQuestion,
+        Some(BlockRef::Request(RequestId {
+            revision: 1,
+            ordinal: 0,
+        })),
+    );
+    for (phase, blocks) in [
+        (Phase::Queued, vec![]),
+        (Phase::Sending, vec![]),
+        (Phase::Running, vec![]),
+        (Phase::Running, vec![question]),
+        (Phase::Checking, vec![]),
+    ] {
+        let rig = Rig::new(Backend::Claude, AgentState::Idle).await;
+        let (goal, lane) = rig.admit(None, false).await;
+        testkit::put(&rig.pool, &goal, phase, &blocks).await.unwrap();
+        sqlx::query("UPDATE lanes SET thread_channel_id = ? WHERE key = ?")
+            .bind(ferryx_hub_engine::lanes::threads::thread_ref("C1", "50.1"))
+            .bind(&lane)
+            .execute(&rig.pool)
+            .await
+            .unwrap();
+        let say = |text| hub_command(&rig.pool, Some(("C1", "50.1")), Some("owner"), text);
+
+        let held = say("pause").await;
+        assert!(
+            rig.work(&goal).await.has_block(BlockKind::OwnerPause),
+            "{phase:?} {blocks:?}: {held:?}"
+        );
+        let continued = say("continue").await;
+        assert!(
+            !rig.work(&goal).await.has_pause(),
+            "{phase:?} {blocks:?}: {continued:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_database_held_at_its_ceiling_passes_its_check_after_the_upgrade() {
+    use ferryx_hub_engine::supervisor::completion::RunEvidence;
+    use ferryx_hub_engine::supervisor::settlement::{
+        record_claim, ClaimRecord, Claimed, PassedCheck,
+    };
+    use ferryx_hub_engine::supervisor::{goal_of, hold::session_held, panel_contract::SessionRef};
+
+    let dir = ferryx_hub_core::test_dirs::ShortDir::new("ceiling-upgrade");
+    let pool = testkit::old_database(&dir.join("hub.db")).await.unwrap();
+    let mut case = old_states::named()
+        .into_iter()
+        .find(|case| case.name == "verifying")
+        .unwrap();
+    case.lane_paused = Some("oversight:ceiling");
+    old_states::fill(&pool, &[case]).await;
+    ferryx_hub_core::storage::migrator().run(&pool).await.unwrap();
+    let (goal, lane) = (old_states::goal_id(0), old_states::lane_key(0));
+    let rig = Rig::on(pool, Backend::Claude, AgentState::Idle);
+    assert_eq!(
+        rig.count("SELECT COUNT(*) FROM lane_pauses WHERE resumed_at IS NULL")
+            .await,
+        0
+    );
+
+    rig.minutes(0, 0).await;
+
+    let work = rig.work(&goal).await;
+    assert!(!work.has_pause(), "{:?}", work.blocks);
+    assert!(!session_held(&rig.pool, &SessionRef::new("h", "ses")).await.unwrap());
+    // A row some later path leaves behind says nothing about a goal's lane either.
+    sqlx::query("UPDATE lane_pauses SET resumed_at = NULL WHERE lane_key = ?")
+        .bind(&lane)
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+    assert!(!session_held(&rig.pool, &SessionRef::new("h", "ses")).await.unwrap());
+    let supervised = goal_of(&rig.pool, &goal).await.unwrap().unwrap();
+    let contract_revision: i64 =
+        sqlx::query_scalar("SELECT revision FROM lane_goal WHERE lane_key = ?")
+            .bind(&lane)
+            .fetch_one(&rig.pool)
+            .await
+            .unwrap();
+    let record = ClaimRecord {
+        goal_id: goal.clone(),
+        goal_revision: supervised.revision,
+        contract_revision,
+        generation: 1,
+        run: RunEvidence {
+            project_id: supervised.project_id.clone(),
+            goal_id: goal.clone(),
+            goal_revision: supervised.revision,
+            host_id: "h".to_owned(),
+            run_id: "run".to_owned(),
+            request_id: "request".to_owned(),
+            provider_session_id: None,
+            source_revision: None,
+            evidence_refs: Vec::new(),
+        },
+        verdicts: Vec::new(),
+    };
+    let passed = PassedCheck {
+        request_revision: work.request_revision,
+        evidence: "report",
+        cwd: "/",
+        stopper: None,
+    };
+    let claimed = record_claim(
+        &rig.pool,
+        &SupervisorRuntime::of_test_thread(),
+        &supervised,
+        &record,
+        passed,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(claimed, Claimed::Open { .. }), "{claimed:?}");
+}
+
+#[tokio::test]
+async fn a_ceiling_hold_that_failed_is_tried_again_and_told_once() {
+    let rig = Rig::new(Backend::MhcPane, AgentState::Working).await;
+    let (goal, _) = rig.running().await;
+    sqlx::query(
+        "CREATE TRIGGER fail_hold BEFORE INSERT ON work_blocks WHEN NEW.kind = 'ceiling_pause'
+         BEGIN SELECT RAISE(ABORT, 'hold'); END",
+    )
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+
+    rig.minutes(0, DEFAULT_WALL_MINUTES + 3).await;
+
+    assert!(!rig.work(&goal).await.has_pause());
+    assert_eq!(rig.obstacles().await.len(), 1);
+    sqlx::query("DROP TRIGGER fail_hold")
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+    rig.minutes(DEFAULT_WALL_MINUTES + 4, DEFAULT_WALL_MINUTES + 4)
+        .await;
+    assert!(rig.work(&goal).await.has_block(BlockKind::CeilingPause));
+}
+
+#[tokio::test]
+async fn a_second_ceiling_after_a_resume_holds_again_and_its_stopped_run_waits() {
+    let rig = Rig::new(Backend::MhcPane, AgentState::Working).await;
+    let (goal, lane) = rig.running().await;
+    rig.minutes(0, DEFAULT_WALL_MINUTES).await;
+    assert!(pause::resume(&rig.pool, &lane).await.unwrap());
+
+    // The continued run has its whole time again.
+    rig.minutes(DEFAULT_WALL_MINUTES + 1, 2 * DEFAULT_WALL_MINUTES)
+        .await;
+    assert!(!rig.work(&goal).await.has_pause());
+    rig.minutes(2 * DEFAULT_WALL_MINUTES + 1, 2 * DEFAULT_WALL_MINUTES + 1)
+        .await;
+
+    let held = rig.work(&goal).await;
+    assert!(held.has_block(BlockKind::CeilingPause));
+    assert_eq!(rig.obstacles().await.len(), 2);
+    // The stop ends the run: the goal is queued and starts only after the release.
+    let dispatch = held.attempt().unwrap();
+    let run = held.run.as_ref().unwrap();
+    rig.command(
+        &goal,
+        Command::RunEnded {
+            attempt: Attempt {
+                request: dispatch.request,
+                generation: dispatch.generation,
+                run_id: run.run_id.clone(),
+            },
+            outcome: RunOutcome::Interrupted {
+                failure: RunFailure {
+                    code: "STOPPED".to_owned(),
+                    text: "stopped at the ceiling".to_owned(),
+                },
+            },
+            usage: None,
+        },
+    )
+    .await;
+    assert_eq!(rig.work(&goal).await.phase, Phase::Queued);
+    assert_eq!(rig.runnable().await, 0);
+    assert!(pause::resume(&rig.pool, &lane).await.unwrap());
+    assert_eq!(rig.runnable().await, 1);
+}
+
+#[tokio::test]
+async fn continuing_past_a_spent_token_ceiling_keeps_the_time_ceiling() {
+    let rig = Rig::new(Backend::Claude, AgentState::Working).await;
+    let (goal, lane) = rig.running().await;
+    let ceilings = Ceilings {
+        tokens: Some(10),
+        ..Ceilings::default()
+    };
+    start_run(&rig.pool, &lane, ceilings, T0).await.unwrap();
+    record_usage(&rig.pool, &lane, Some(20), None, T0)
+        .await
+        .unwrap();
+    rig.minutes(0, 0).await;
+    assert!(rig.work(&goal).await.has_block(BlockKind::CeilingPause));
+    assert!(pause::resume(&rig.pool, &lane).await.unwrap());
+
+    rig.minutes(1, 60).await;
+    assert!(!rig.work(&goal).await.has_pause());
+    rig.minutes(61, DEFAULT_WALL_MINUTES + 1).await;
+
+    assert!(rig.work(&goal).await.has_block(BlockKind::CeilingPause));
+}
+
+#[tokio::test]
+async fn one_goal_that_refuses_its_release_does_not_stop_the_pass_for_the_others() {
+    let rig = Rig::new(Backend::Claude, AgentState::Idle).await;
+    let mut goals = Vec::new();
+    for name in ["broken", "fine"] {
+        let goal = testkit::admit(&rig.pool, name).await.unwrap().goal_id;
+        testkit::put(
+            &rig.pool,
+            &goal,
+            Phase::Checking,
+            &[(BlockKind::CeilingPause, None)],
+        )
+        .await
+        .unwrap();
+        goals.push(goal);
+    }
+    sqlx::query(&format!(
+        "CREATE TRIGGER fail_release BEFORE UPDATE ON work_blocks WHEN OLD.goal_id = '{}'
+         BEGIN SELECT RAISE(ABORT, 'release'); END",
+        goals[0]
+    ))
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+
+    rig.minutes(0, 0).await;
+
+    assert!(rig.work(&goals[0]).await.has_pause());
+    assert!(!rig.work(&goals[1]).await.has_pause());
 }

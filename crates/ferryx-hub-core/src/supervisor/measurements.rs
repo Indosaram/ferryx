@@ -213,7 +213,7 @@ pub async fn rollup_day(pool: &SqlitePool, day: &str) -> Result<DailyMeasurement
     .bind(day)
     .fetch_one(pool)
     .await?;
-    // A confirmed hold is the durable notice `hold_lane` writes once per lane; counting distinct
+    // A confirmed hold is the durable notice a held lane gets once when it works on; counting distinct
     // lanes keeps a retried notice from inflating the day's measure.
     let holds: i64 = sqlx::query_scalar(
         "SELECT COUNT(DISTINCT lane_key) FROM lane_events

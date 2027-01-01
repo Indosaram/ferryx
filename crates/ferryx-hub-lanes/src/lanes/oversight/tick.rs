@@ -1,5 +1,5 @@
 //! The effectful pass of lane oversight: read lane states, act on what is due, re-arm.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,8 +8,8 @@ use sqlx::SqlitePool;
 
 use super::held::{held_by_us, recovering};
 use super::store::{
-    ensure_run_in, load, load_in, note_fingerprint, note_pass, record_usage_total, restart_clocks,
-    stop_clocks_except, store_deadline_in, totals,
+    ensure_run_in, load, load_in, note_fingerprint, note_pass, rearm_ceiling, record_usage_total,
+    restart_clocks, stop_clocks_except, store_deadline_in, totals,
 };
 use super::{
     deadline, decide, reminder_text, stuck, stuck_text, AgentState, Backend, Due, StateSource,
@@ -30,11 +30,13 @@ pub(super) const FINGERPRINT_CONCURRENCY: usize = 8;
 /// usage limit. A wait that recovery still follows is not bounded by it.
 const PROVIDER_WAIT_MS: i64 = 6 * 3_600_000;
 
-/// One overseen lane row: key, lead, pane, host and worktree.
-type OverseenRow = (String, String, Option<String>, Option<String>, String);
+/// One overseen lane row: key, lead, whether the session was handed over, pane, host and worktree.
+type OverseenRow = (String, String, bool, Option<String>, Option<String>, String);
 
 struct PreparedLane<'a> {
     lane: &'a LaneRef,
+    /// A handed-over session: nothing is typed into it.
+    observed: bool,
     reading: LaneReading,
     backend: Backend,
     state: AgentState,
@@ -170,7 +172,7 @@ impl Oversight {
         // the dispatcher started or the owner handed over. The goal's phase says whether it runs;
         // its lane's status only shows that.
         let rows: Vec<OverseenRow> = sqlx::query_as(
-            "SELECT l.key, l.lead_session_key,
+            "SELECT l.key, l.lead_session_key, COALESCE(g.observed, 0),
                     COALESCE(b.provider_session_id, l.omo_thread_id),
                     CASE WHEN b.provider_session_id IS NOT NULL
                          THEN NULLIF(b.host_id, 'local') ELSE l.host_id END,
@@ -189,10 +191,15 @@ impl Oversight {
         .fetch_all(&self.pool)
         .await?;
         let mut lanes = Vec::with_capacity(rows.len());
-        for (key, lead, pane, host, cwd) in rows {
+        // The lanes of handed-over sessions, as read together with their panes.
+        let mut handed_over = HashSet::new();
+        for (key, lead, observed, pane, host, cwd) in rows {
             // A held lane is never reminded, alerted or held again, and its pane is not read.
             if held_by_us(&self.pool, &key, None).await? {
                 continue;
+            }
+            if observed {
+                handed_over.insert(key.clone());
             }
             lanes.push(LaneRef {
                 key,
@@ -218,7 +225,9 @@ impl Oversight {
                     sequence: None,
                     ..(Backend::Unknown, AgentState::Unknown).into()
                 });
-            if let Some(item) = self.prepare_lane(lane, reading, now).await? {
+            let observed = handed_over.contains(&lane.key);
+            if let Some(mut item) = self.prepare_lane(lane, reading, now).await? {
+                item.observed = observed;
                 prepared.push(item);
             }
         }
@@ -304,9 +313,14 @@ impl Oversight {
             )
             .await?;
         }
+        // A watched lane whose ceiling was reported has been continued since.
+        if row.snapshot.ceiling_reported {
+            row = rearm_ceiling(&self.pool, &lane.key, row.run, now).await?;
+        }
         let needs_fingerprint = backend.active() && state == AgentState::Working;
         Ok(Some(PreparedLane {
             lane,
+            observed: false,
             reading,
             backend,
             state,
@@ -323,6 +337,7 @@ impl Oversight {
     ) -> Result<Option<i64>> {
         let PreparedLane {
             lane,
+            observed,
             reading,
             backend,
             state,
@@ -344,6 +359,8 @@ impl Oversight {
         {
             due_items.push(Due::Stuck);
         }
+        // Nothing is ever typed into a handed-over session; its lead still hears of a stall.
+        due_items.retain(|due| !(observed && matches!(due, Due::Remind(_))));
         let acted = !due_items.is_empty();
         for due in due_items {
             self.act(lane, row.run, &due).await?;
@@ -414,16 +431,16 @@ impl Oversight {
                 }
             }
             Due::Ceiling(why) => {
-                if !self.mark(lane, run, "ceiling_reported = 1").await? {
-                    return Ok(());
-                }
-                let held = crate::supervisor::hold::hold_lane(
+                let held = crate::supervisor::hold::hold_at_ceiling(
                     &self.pool,
                     &self.runtime,
                     &lane.key,
-                    super::CEILING_HOLD,
+                    run,
                 )
                 .await;
+                if matches!(held, Ok(false)) {
+                    return Ok(());
+                }
                 // A handed-over session is the owner's own: nothing stops it.
                 let observed: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM supervisor_goals WHERE lane_key = ? AND observed = 1)",
@@ -431,18 +448,43 @@ impl Oversight {
                 .bind(&lane.key)
                 .fetch_one(&self.pool)
                 .await?;
-                let body = match &held {
-                    Ok(_) => format!("Lane {} stopped at its ceiling: {why}. The lane is held until the lead or owner continues it.", lane.key),
-                    Err(error) => format!("Lane {} reached its ceiling ({why}) but is not held: {error}", lane.key),
-                };
-                crate::lanes::dispatch::enqueue(
-                    &self.pool,
-                    &lane.key,
-                    &lane.lead,
-                    super::OBSTACLE_EVENT,
-                    &body,
-                )
-                .await?;
+                match &held {
+                    Ok(_) => {
+                        let stopped = if observed {
+                            format!("reached its ceiling: {why}. It is a handed-over session, so its agent was left running.")
+                        } else {
+                            format!("stopped at its ceiling: {why}.")
+                        };
+                        let body = format!(
+                            "Lane {} {stopped} The lane is held until the lead or owner continues it.",
+                            lane.key
+                        );
+                        crate::lanes::dispatch::enqueue(
+                            &self.pool,
+                            &lane.key,
+                            &lane.lead,
+                            super::OBSTACLE_EVENT,
+                            &body,
+                        )
+                        .await?;
+                    }
+                    // Tried again every pass; the same failure is told once.
+                    Err(error) => {
+                        tracing::warn!(%error, lane = %lane.key, "a lane at its ceiling was not held");
+                        let body = format!(
+                            "Lane {} reached its ceiling ({why}) but is not held: {error}",
+                            lane.key
+                        );
+                        crate::lanes::settle_close::announce(
+                            &self.pool,
+                            &lane.key,
+                            super::OBSTACLE_EVENT,
+                            &body,
+                            None,
+                        )
+                        .await?;
+                    }
+                }
                 if held.is_ok() && !observed {
                     self.effects.interrupt(lane).await;
                 }

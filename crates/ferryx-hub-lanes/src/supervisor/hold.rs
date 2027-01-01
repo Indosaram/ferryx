@@ -9,22 +9,36 @@ pub use crate::lanes::pause::is_paused as lane_held;
 
 pub const HOLD_UNCONFIRMED: &str = "HOLD_UNCONFIRMED";
 
-/// Holds one lane on the hub-loop fence (oversight ceilings), as
-/// [`crate::lanes::pause::pause_in`] does; a failure is `HOLD_UNCONFIRMED` and changes nothing. `Ok(false)` when the lane was already held. Only an explicit continue
-/// releases it.
-pub async fn hold_lane(
+/// Holds the lane of `run` at its ceiling on the hub-loop fence: the ceiling is noted as
+/// reported in the same transaction as the hold, so one without the other never stays. A failure
+/// is `HOLD_UNCONFIRMED` and changes nothing. `Ok(false)` when the run moved on. Only an explicit
+/// continue releases it.
+pub async fn hold_at_ceiling(
     pool: &SqlitePool,
     rt: &super::SupervisorRuntime,
     lane: &str,
-    by: &str,
+    run: i64,
 ) -> Result<bool, RequestFailure> {
+    let unconfirmed = |error: crate::error::HubError| {
+        RequestFailure::new(HOLD_UNCONFIRMED, format!("not held: {error}"))
+    };
     let mut tx = pool.begin_write().await?;
-    let changed = crate::lanes::pause::pause_in(&mut tx, rt, lane, by)
+    let noted = sqlx::query(
+        "UPDATE lane_oversight SET ceiling_reported = 1 WHERE lane_key = ? AND run = ?",
+    )
+    .bind(lane)
+    .bind(run)
+    .execute(&mut *tx)
+    .await?;
+    if noted.rows_affected() != 1 {
+        return Ok(false);
+    }
+    crate::lanes::pause::pause_in(&mut tx, rt, lane, crate::lanes::oversight::CEILING_HOLD)
         .await
-        .map_err(|error| RequestFailure::new(HOLD_UNCONFIRMED, format!("not held: {error}")))?;
+        .map_err(unconfirmed)?;
     tx.commit().await?;
     rt.poke_wakes();
-    Ok(changed)
+    Ok(true)
 }
 
 /// `hub_meta` prefix of a held session whose current working stretch was already surfaced.

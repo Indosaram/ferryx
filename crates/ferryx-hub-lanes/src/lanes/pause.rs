@@ -14,16 +14,22 @@ use crate::storage::{now_rfc3339, WriteTx};
 
 /// The keys of every paused lane: an open pause block of its goal, or, for a lane without a goal,
 /// an unresumed pause row. A row of a goal's lane is left from before blocks and says nothing.
-pub(crate) const PAUSED_LANES: &str = "(SELECT p.lane_key FROM lane_pauses p
+pub const PAUSED_LANES: &str = "(SELECT p.lane_key FROM lane_pauses p
       WHERE p.resumed_at IS NULL
         AND NOT EXISTS(SELECT 1 FROM supervisor_goals g WHERE g.lane_key = p.lane_key)
     UNION SELECT g.lane_key FROM supervisor_goals g JOIN work_blocks b ON b.goal_id = g.goal_id
       WHERE b.closed_at_ms IS NULL AND b.kind IN ('owner_pause', 'ceiling_pause'))";
 
 pub async fn is_paused(pool: &SqlitePool, key: &str) -> Result<bool> {
+    let mut conn = pool.acquire().await?;
+    is_paused_in(&mut conn, key).await
+}
+
+/// [`is_paused`] inside the caller's transaction.
+pub async fn is_paused_in(conn: &mut SqliteConnection, key: &str) -> Result<bool> {
     Ok(sqlx::query_scalar(&format!("SELECT ? IN {PAUSED_LANES}"))
         .bind(key)
-        .fetch_one(pool)
+        .fetch_one(conn)
         .await?)
 }
 

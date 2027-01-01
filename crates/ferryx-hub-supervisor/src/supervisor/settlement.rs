@@ -202,13 +202,10 @@ pub async fn record_claim(
     if require_binding(&mut tx, &goal.goal_id).await?.generation != claim.generation {
         return Ok(Claimed::Skipped(REVISION_CONFLICT));
     }
-    let paused: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM lane_pauses WHERE lane_key = ? AND resumed_at IS NULL)",
-    )
-    .bind(&goal.lane_key)
-    .fetch_one(&mut *tx)
-    .await?;
-    if paused {
+    if crate::lanes::pause::is_paused_in(&mut tx, &goal.lane_key)
+        .await
+        .map_err(storage)?
+    {
         return Ok(Claimed::Skipped(LANE_PAUSED));
     }
     let command = Command::CheckPassed {

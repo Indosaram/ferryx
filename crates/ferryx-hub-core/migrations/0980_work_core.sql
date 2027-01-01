@@ -288,6 +288,10 @@ SELECT goal_id, CASE WHEN EXISTS(SELECT 1 FROM lane_pauses p WHERE p.lane_key = 
     OR (run_state NOT IN ('completed','cancelled') AND EXISTS(
         SELECT 1 FROM lane_pauses p WHERE p.lane_key = supervisor_goals.lane_key AND p.resumed_at IS NULL));
 
+-- A goal's lane is paused by its goal's blocks alone from here on.
+UPDATE lane_pauses SET resumed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+ WHERE resumed_at IS NULL AND EXISTS(SELECT 1 FROM supervisor_goals g WHERE g.lane_key = lane_pauses.lane_key);
+
 INSERT INTO work_blocks(goal_id, kind, releaser, ref, detail, goal_revision, opened_at_ms, notice_key)
 SELECT d.goal_id, 'unknown_send', 'owner', d.request_id, ifnull(d.uncertain_code,''), g.revision, clock.now, 'upgrade:' || d.goal_id
   FROM supervisor_dispatches d JOIN supervisor_goals g USING(goal_id), clock
