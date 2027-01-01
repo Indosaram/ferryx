@@ -137,7 +137,8 @@ pub async fn start_run(
              ceiling_reported = 0, waiting_on_owner = 0, ended = 0, deadline_at_ms = NULL,
              stuck_alerted = 0, fingerprint = NULL, fingerprint_at_ms = NULL,
              wall_ceiling_min = excluded.wall_ceiling_min, token_ceiling = excluded.token_ceiling,
-             cost_ceiling_micros = excluded.cost_ceiling_micros
+             cost_ceiling_micros = excluded.cost_ceiling_micros, token_allowance = NULL,
+             cost_allowance_micros = NULL
          RETURNING run",
     )
     .bind(lane).bind(now_ms).bind(now_ms)
@@ -304,7 +305,7 @@ async fn release_ceiling_hold(conn: &mut SqliteConnection, lane: &str, now_ms: i
 }
 
 /// Gives a continued run its time anew and arms its ceiling again. A token or cost ceiling the run
-/// has already passed is dropped: the owner continued past it, and it cannot be unspent.
+/// has reached becomes the use so far plus what that ceiling first allowed.
 pub(super) async fn rearm_ceiling(
     pool: &SqlitePool,
     lane: &str,
@@ -319,9 +320,13 @@ pub(super) async fn rearm_ceiling(
     let mut tx = pool.begin_write().await?;
     sqlx::query(
         "UPDATE lane_oversight SET ceiling_reported = 0, run_started_at_ms = ?1, deadline_at_ms = NULL,
-             token_ceiling = CASE WHEN token_ceiling <= ?2 THEN NULL ELSE token_ceiling END,
-             cost_ceiling_micros =
-                 CASE WHEN cost_ceiling_micros <= ?3 THEN NULL ELSE cost_ceiling_micros END
+             token_allowance = COALESCE(token_allowance, token_ceiling),
+             token_ceiling = CASE WHEN token_ceiling <= ?2
+                 THEN ?2 + COALESCE(token_allowance, token_ceiling) ELSE token_ceiling END,
+             cost_allowance_micros = COALESCE(cost_allowance_micros, cost_ceiling_micros),
+             cost_ceiling_micros = CASE WHEN cost_ceiling_micros <= ?3
+                 THEN ?3 + COALESCE(cost_allowance_micros, cost_ceiling_micros)
+                 ELSE cost_ceiling_micros END
           WHERE lane_key = ?4",
     )
     .bind(now_ms)

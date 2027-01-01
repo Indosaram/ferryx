@@ -588,7 +588,9 @@ async fn pause_and_continue_in_a_chat_thread_work_in_every_open_phase() {
     ] {
         let rig = Rig::new(Backend::Claude, AgentState::Idle).await;
         let (goal, lane) = rig.admit(None, false).await;
-        testkit::put(&rig.pool, &goal, phase, &blocks).await.unwrap();
+        testkit::put(&rig.pool, &goal, phase, &blocks)
+            .await
+            .unwrap();
         sqlx::query("UPDATE lanes SET thread_channel_id = ? WHERE key = ?")
             .bind(ferryx_hub_engine::lanes::threads::thread_ref("C1", "50.1"))
             .bind(&lane)
@@ -626,7 +628,10 @@ async fn a_database_held_at_its_ceiling_passes_its_check_after_the_upgrade() {
         .unwrap();
     case.lane_paused = Some("oversight:ceiling");
     old_states::fill(&pool, &[case]).await;
-    ferryx_hub_core::storage::migrator().run(&pool).await.unwrap();
+    ferryx_hub_core::storage::migrator()
+        .run(&pool)
+        .await
+        .unwrap();
     let (goal, lane) = (old_states::goal_id(0), old_states::lane_key(0));
     let rig = Rig::on(pool, Backend::Claude, AgentState::Idle);
     assert_eq!(
@@ -639,14 +644,18 @@ async fn a_database_held_at_its_ceiling_passes_its_check_after_the_upgrade() {
 
     let work = rig.work(&goal).await;
     assert!(!work.has_pause(), "{:?}", work.blocks);
-    assert!(!session_held(&rig.pool, &SessionRef::new("h", "ses")).await.unwrap());
+    assert!(!session_held(&rig.pool, &SessionRef::new("h", "ses"))
+        .await
+        .unwrap());
     // A row some later path leaves behind says nothing about a goal's lane either.
     sqlx::query("UPDATE lane_pauses SET resumed_at = NULL WHERE lane_key = ?")
         .bind(&lane)
         .execute(&rig.pool)
         .await
         .unwrap();
-    assert!(!session_held(&rig.pool, &SessionRef::new("h", "ses")).await.unwrap());
+    assert!(!session_held(&rig.pool, &SessionRef::new("h", "ses"))
+        .await
+        .unwrap());
     let supervised = goal_of(&rig.pool, &goal).await.unwrap().unwrap();
     let contract_revision: i64 =
         sqlx::query_scalar("SELECT revision FROM lane_goal WHERE lane_key = ?")
@@ -780,6 +789,87 @@ async fn continuing_past_a_spent_token_ceiling_keeps_the_time_ceiling() {
     rig.minutes(61, DEFAULT_WALL_MINUTES + 1).await;
 
     assert!(rig.work(&goal).await.has_block(BlockKind::CeilingPause));
+}
+
+/// Continuing past a spent limit grants its original amount once more from the use so far; a limit
+/// the run has not reached keeps its value.
+async fn a_spent_limit_is_granted_once_more(spend_tokens: i64, spend_cost: i64) {
+    let rig = Rig::new(Backend::Claude, AgentState::Working).await;
+    let (goal, lane) = rig.running().await;
+    let spent_limit = |tokens: bool| if tokens { 10 } else { 1000 };
+    let tokens_spent = spend_tokens > 0;
+    let ceilings = Ceilings {
+        tokens: Some(spent_limit(tokens_spent)),
+        cost_micros: Some(spent_limit(!tokens_spent)),
+        ..Ceilings::default()
+    };
+    start_run(&rig.pool, &lane, ceilings, T0).await.unwrap();
+    // One unit is 1 token or 1 micro-USD of the limit that gets spent, whose allowance is 10.
+    let spend = |units: i64| {
+        record_usage(
+            &rig.pool,
+            &lane,
+            Some(units * spend_tokens),
+            Some(units * spend_cost),
+            T0,
+        )
+    };
+    let limits = |minute: i64| {
+        let (pool, lane) = (rig.pool.clone(), lane.clone());
+        async move {
+            let shown = status(&pool, &lane, T0 + minute * MINUTE_MS)
+                .await
+                .unwrap()
+                .unwrap();
+            let limit = |view| match view {
+                CeilingView::Known { limit, .. } => limit,
+                other => panic!("no limit: {other:?}"),
+            };
+            if tokens_spent {
+                (limit(shown.tokens), limit(shown.cost_micros))
+            } else {
+                (limit(shown.cost_micros), limit(shown.tokens))
+            }
+        }
+    };
+
+    spend(20).await.unwrap();
+    rig.minutes(0, 0).await;
+    assert!(rig.work(&goal).await.has_block(BlockKind::CeilingPause));
+    assert!(pause::resume(&rig.pool, &lane).await.unwrap());
+    rig.minutes(1, 1).await;
+    assert_eq!(limits(1).await, (30, 1000));
+
+    // A resume of the owner's own pause grants nothing.
+    assert!(rig.pause(&lane).await);
+    assert!(pause::resume(&rig.pool, &lane).await.unwrap());
+    rig.minutes(2, 2).await;
+    assert_eq!(limits(2).await, (30, 1000));
+
+    spend(9).await.unwrap();
+    rig.minutes(3, 3).await;
+    assert!(!rig.work(&goal).await.has_pause());
+    spend(3).await.unwrap();
+    rig.minutes(4, 4).await;
+    assert!(rig.work(&goal).await.has_block(BlockKind::CeilingPause));
+
+    // The second resume gives the use so far plus the original allowance, not a doubled one.
+    assert!(pause::resume(&rig.pool, &lane).await.unwrap());
+    rig.minutes(5, 5).await;
+    assert_eq!(limits(5).await, (42, 1000));
+    spend(10).await.unwrap();
+    rig.minutes(6, 6).await;
+    assert!(rig.work(&goal).await.has_block(BlockKind::CeilingPause));
+}
+
+#[tokio::test]
+async fn a_spent_token_ceiling_is_granted_once_more_and_holds_again() {
+    a_spent_limit_is_granted_once_more(1, 0).await;
+}
+
+#[tokio::test]
+async fn a_spent_cost_ceiling_is_granted_once_more_and_holds_again() {
+    a_spent_limit_is_granted_once_more(0, 1).await;
 }
 
 #[tokio::test]
