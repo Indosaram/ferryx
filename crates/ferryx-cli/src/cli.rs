@@ -2923,6 +2923,36 @@ fn remote_auth_manager() -> Result<crate::remote::AuthManager, String> {
     )))
 }
 
+/// One `grants list` line: id, name, then the granted scope or what is being asked for.
+fn render_remote_grant(grant: &crate::remote::protocol::RemoteGrantInfo) -> String {
+    let scope = if grant.granted {
+        let mut parts = Vec::new();
+        if !grant.allowed_workspaces.is_empty() {
+            parts.push(format!("workspaces={}", grant.allowed_workspaces.join(",")));
+        }
+        if let Some(sessions) = &grant.allowed_sessions {
+            parts.push(format!("limitedTo={}", sessions.join(",")));
+        }
+        if !grant.extra_sessions.is_empty() {
+            parts.push(format!("sessions={}", grant.extra_sessions.join(",")));
+        }
+        format!("granted {}", parts.join(" "))
+    } else {
+        "not-granted".to_string()
+    };
+    let requested = [
+        ("workspace", &grant.requested_workspace_id),
+        ("session", &grant.requested_session_id),
+    ]
+    .into_iter()
+    .filter_map(|(kind, id)| id.as_ref().map(|id| format!(" requested-{kind}={id}")))
+    .collect::<String>();
+    format!(
+        "{}\t{}\t{scope}{requested}",
+        grant.device_id, grant.device_name
+    )
+}
+
 /// Prints the devices paired with this machine.
 pub fn run_pair_list_cli() -> Result<(), String> {
     let devices = remote_auth_manager()?.list_devices();
@@ -2949,6 +2979,19 @@ pub enum RemoteCliCommand {
     },
     /// Devices paired with this machine.
     PairList,
+    /// Every paired device with what it may attach.
+    GrantsList {
+        json: bool,
+    },
+    /// Replaces a device's grant; naming nothing grants every local pane.
+    GrantsApprove {
+        device: String,
+        workspaces: Vec<String>,
+        sessions: Vec<String>,
+    },
+    GrantsRevoke {
+        device: String,
+    },
     /// Machines this daemon has paired with, and why any of them cannot be used.
     Hosts {
         json: bool,
@@ -2967,7 +3010,45 @@ pub enum RemoteCliCommand {
     SshGrant,
 }
 
-const REMOTE_USAGE: &str = "expected `ferryx remote <status|pair|hosts|repair|forget|ssh-grant>`\n  status [--json]\n  pair list\n  hosts [--json]\n  repair [--json]   re-pair account machines whose enrollment changed\n  forget <host-id|machine-id>\n  ssh-grant         reads an attach public key on stdin, prints a machine grant (JSON)";
+const REMOTE_USAGE: &str = "expected `ferryx remote <status|pair|grants|hosts|repair|forget|ssh-grant>`\n  status [--json]\n  pair list\n  grants list [--json]\n  grants approve <device-id> [--workspace <id>]... [--session <id>]...\n                    replaces the device's grant; with neither, every local pane\n  grants revoke <device-id>\n  hosts [--json]\n  repair [--json]   re-pair account machines whose enrollment changed\n  forget <host-id|machine-id>\n  ssh-grant         reads an attach public key on stdin, prints a machine grant (JSON)";
+
+fn parse_remote_grants(args: &[String], json: bool) -> Result<RemoteCliCommand, String> {
+    let usage = || REMOTE_USAGE.to_string();
+    let device = || {
+        args.get(1)
+            .filter(|device| !device.starts_with('-'))
+            .cloned()
+            .ok_or_else(usage)
+    };
+    match args.first().map(String::as_str) {
+        Some("list") if args.len() == 1 || (args.len() == 2 && json) => {
+            Ok(RemoteCliCommand::GrantsList { json })
+        }
+        Some("revoke") if args.len() == 2 => {
+            Ok(RemoteCliCommand::GrantsRevoke { device: device()? })
+        }
+        Some("approve") => {
+            let device = device()?;
+            let (mut workspaces, mut sessions) = (Vec::new(), Vec::new());
+            for pair in args[2..].chunks(2) {
+                let [flag, value] = pair else {
+                    return Err(usage());
+                };
+                match flag.as_str() {
+                    "--workspace" => workspaces.push(value.clone()),
+                    "--session" => sessions.push(value.clone()),
+                    _ => return Err(usage()),
+                }
+            }
+            Ok(RemoteCliCommand::GrantsApprove {
+                device,
+                workspaces,
+                sessions,
+            })
+        }
+        _ => Err(usage()),
+    }
+}
 
 pub fn parse_remote_cli<I, T>(args: I) -> Result<RemoteCliCommand, String>
 where
@@ -2985,6 +3066,7 @@ where
     match args.get(2).map(String::as_str) {
         Some("status") => Ok(RemoteCliCommand::Status { json }),
         Some("pair") if args.len() == 4 && args[3] == "list" => Ok(RemoteCliCommand::PairList),
+        Some("grants") => parse_remote_grants(&args[3..], json),
         Some("hosts") => Ok(RemoteCliCommand::Hosts { json }),
         Some("repair") => Ok(RemoteCliCommand::Repair { json }),
         Some("ssh-grant") if args.len() == 3 => Ok(RemoteCliCommand::SshGrant),
@@ -5185,6 +5267,48 @@ pub fn run_remote_cli_with_wait(
             Ok(())
         }
         RemoteCliCommand::PairList => run_pair_list_cli(),
+        RemoteCliCommand::GrantsList { json } => {
+            let runtime = account_cli_runtime().map_err(|error| error.message)?;
+            let client = crate::daemon::DaemonClient::existing_only(daemon_wait);
+            let grants = runtime
+                .block_on(client.remote_list_grants())
+                .map_err(|error| format!("{}: {}", error.code, error.message))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string(&grants).map_err(|error| error.to_string())?
+                );
+            } else if grants.is_empty() {
+                println!("No paired devices");
+            } else {
+                for grant in &grants {
+                    println!("{}", render_remote_grant(grant));
+                }
+            }
+            Ok(())
+        }
+        RemoteCliCommand::GrantsApprove {
+            device,
+            workspaces,
+            sessions,
+        } => {
+            let runtime = account_cli_runtime().map_err(|error| error.message)?;
+            let client = crate::daemon::DaemonClient::existing_only(daemon_wait);
+            runtime
+                .block_on(client.remote_approve_grant(&device, workspaces, sessions))
+                .map_err(|error| format!("{}: {}", error.code, error.message))?;
+            println!("Approved {device}");
+            Ok(())
+        }
+        RemoteCliCommand::GrantsRevoke { device } => {
+            let runtime = account_cli_runtime().map_err(|error| error.message)?;
+            let client = crate::daemon::DaemonClient::existing_only(daemon_wait);
+            runtime
+                .block_on(client.remote_revoke_grant(&device))
+                .map_err(|error| format!("{}: {}", error.code, error.message))?;
+            println!("Revoked the grant of {device}");
+            Ok(())
+        }
         RemoteCliCommand::Hosts { json } => {
             let runtime = account_cli_runtime().map_err(|error| error.message)?;
             let client = crate::daemon::DaemonClient::existing_only(daemon_wait);
@@ -13076,8 +13200,48 @@ mod tests {
             parse_remote_cli(["ferryx", "remote", "status", "--json"]).unwrap(),
             RemoteCliCommand::Status { json: true }
         );
+        assert_eq!(
+            parse_remote_cli(["ferryx", "remote", "grants", "list", "--json"]).unwrap(),
+            RemoteCliCommand::GrantsList { json: true }
+        );
+        assert_eq!(
+            parse_remote_cli([
+                "ferryx",
+                "remote",
+                "grants",
+                "approve",
+                "dev-1",
+                "--workspace",
+                "ws",
+                "--session",
+                "s-1",
+            ])
+            .unwrap(),
+            RemoteCliCommand::GrantsApprove {
+                device: "dev-1".into(),
+                workspaces: vec!["ws".into()],
+                sessions: vec!["s-1".into()],
+            }
+        );
+        assert_eq!(
+            parse_remote_cli(["ferryx", "remote", "grants", "revoke", "dev-1"]).unwrap(),
+            RemoteCliCommand::GrantsRevoke {
+                device: "dev-1".into()
+            }
+        );
         for invalid in [
             &["ferryx", "remote"][..],
+            &["ferryx", "remote", "grants"],
+            &["ferryx", "remote", "grants", "approve"],
+            &[
+                "ferryx",
+                "remote",
+                "grants",
+                "approve",
+                "dev-1",
+                "--workspace",
+            ],
+            &["ferryx", "remote", "grants", "revoke", "a", "b"],
             &["ferryx", "remote", "ssh-grant", "key"],
             &["ferryx", "remote", "forget"],
             &["ferryx", "remote", "forget", "--json"],

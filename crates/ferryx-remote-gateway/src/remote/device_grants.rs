@@ -25,43 +25,68 @@ use crate::remote::protocol::RemoteActiveDesktopSelection;
 /// File name of the grant store, kept in the canonical remote data directory.
 pub const DEVICE_GRANTS_FILE: &str = "remote-device-grants.json";
 
+/// `allowed_workspaces` entry that covers every local pane of this host, current
+/// and future. SSH-backed and paired-backed panes stream another machine's
+/// bytes, so this entry never covers them: the owner names their workspace or
+/// session explicitly.
+pub const ALL_LOCAL_WORKSPACES: &str = "*";
+
 /// What a paired device may access. Independent of `DevicePermission` (which
 /// decides view vs. input *inside* the granted scope) and of
 /// `DeviceAccessScope` (which picks the mirror vs. machine transport).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceGrant {
     pub device_id: String,
-    /// Workspaces this device may see. A device with a paired-host scope policy
-    /// holds exactly one entry: the host's synthetic workspace id.
+    /// Workspaces this device may see, or [`ALL_LOCAL_WORKSPACES`]. A workspace
+    /// entry covers the sessions created in it later.
     pub allowed_workspaces: Vec<String>,
-    /// Sessions this device may attach. `None` means every session inside an
-    /// allowed workspace is granted; `Some` pins the device to a subset
-    /// (a seeded snapshot or an owner-narrowed list).
+    /// `None` means every session inside an allowed workspace is granted; `Some`
+    /// pins the workspaces to a subset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_sessions: Option<Vec<String>>,
-    /// True once the one-time seed for a pre-grant paired device ran. The marker
-    /// is persisted, so the seed never runs twice, not even after a crash,
-    /// reboot or upgrade between the first seed and a later device change.
+    /// Sessions granted one by one, whatever their workspace: the ones the
+    /// device created itself and the ones the owner approved by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_sessions: Vec<String>,
+    /// True for a grant issued to a device paired before the grant model existed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub seeded: bool,
-    /// Grant revision: bumped on every `grant`/`revoke` so a holder can fence a
-    /// stale view of the grant (same epoch-fencing pattern as the formal kernel
+    /// Grant revision: bumped on every `grant` so a holder can fence a stale view
+    /// of the grant (same epoch-fencing pattern as the formal kernel
     /// `ferryx_core::protocol_kernels::DeviceGrantKernel`).
     #[serde(default)]
     pub epoch: u64,
 }
 
 impl DeviceGrant {
-    /// Whether this grant admits `session` inside `workspace`.
-    pub fn admits(&self, workspace_id: &str, session_id: Option<&str>) -> bool {
-        if !self.allowed_workspaces.iter().any(|id| id == workspace_id) {
+    fn names_session(&self, session_id: &str) -> bool {
+        self.extra_sessions.iter().any(|id| id == session_id)
+    }
+
+    fn covers_workspace(&self, workspace_id: &str, remote_backed: bool) -> bool {
+        self.allowed_workspaces
+            .iter()
+            .any(|id| id == workspace_id || (!remote_backed && id == ALL_LOCAL_WORKSPACES))
+    }
+
+    /// Whether this grant admits `session` inside `workspace`. `remote_backed`
+    /// says the session is an SSH-backed or paired-backed pane.
+    pub fn admits(
+        &self,
+        workspace_id: &str,
+        session_id: Option<&str>,
+        remote_backed: bool,
+    ) -> bool {
+        if session_id.is_some_and(|session| self.names_session(session)) {
+            return true;
+        }
+        if !self.covers_workspace(workspace_id, remote_backed) {
             return false;
         }
         match (&self.allowed_sessions, session_id) {
             (Some(sessions), Some(session)) => sessions.iter().any(|id| id == session),
-            (None, _) => true,
-            (Some(_), None) => true,
+            _ => true,
         }
     }
 }
@@ -148,46 +173,12 @@ impl std::fmt::Display for GrantRefusal {
 
 impl std::error::Error for GrantRefusal {}
 
-/// Classification of a pane for grant seeding and the paired-host scope policy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PaneExposure {
-    /// A local PTY of this host: grantable without further approval.
-    Local,
-    /// An SSH-backed pane (`remote` runtime): exposing it streams bytes of
-    /// another machine, so it needs explicit owner approval and is never seeded.
-    SshBacked,
-    /// A paired-host-backed pane (`paired` runtime): exposing it streams bytes
-    /// of another paired host, so it needs explicit owner approval and is never
-    /// seeded.
-    PairedBacked,
-}
-
-/// The paired-host scope policy (IS-11): a paired-host device sees only its
-/// granted scope, and its seed contains exactly the local panes of the host
-/// workspace — SSH-backed and paired-backed panes are excluded because they
-/// need owner approval.
-pub fn paired_host_seed_scope(
-    host_workspace_id: &str,
-    local_session_ids: &[String],
-) -> (Vec<String>, Option<Vec<String>>) {
-    (
-        vec![host_workspace_id.to_string()],
-        Some(local_session_ids.to_vec()),
-    )
-}
-
-/// Classify one pane by which terminal runtime owns it, matching the exposure
-/// rule `mirror_lists_session` already applies: `remote().details(id).is_some()`
-/// is SSH-backed, `paired().contains(id)` is paired-backed, anything else is a
-/// local pane of this host.
-pub fn classify_pane(ssh_backed: bool, paired_backed: bool) -> PaneExposure {
-    if ssh_backed {
-        PaneExposure::SshBacked
-    } else if paired_backed {
-        PaneExposure::PairedBacked
-    } else {
-        PaneExposure::Local
-    }
+/// What an ungranted or out-of-scope device last asked to attach, kept so the
+/// owner can see what an approval would answer. Cleared by approve and revoke.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GrantRequest {
+    pub workspace_id: Option<String>,
+    pub session_id: Option<String>,
 }
 
 /// In-memory grant map plus its durable file. All mutations persist before they
@@ -196,6 +187,7 @@ pub fn classify_pane(ssh_backed: bool, paired_backed: bool) -> PaneExposure {
 #[derive(Debug)]
 pub struct DeviceGrantStore {
     grants: RwLock<HashMap<String, DeviceGrant>>,
+    requests: RwLock<HashMap<String, GrantRequest>>,
     path: Option<PathBuf>,
 }
 
@@ -238,6 +230,7 @@ impl DeviceGrantStore {
             .unwrap_or_default();
         Self {
             grants: RwLock::new(grants),
+            requests: RwLock::new(HashMap::new()),
             path,
         }
     }
@@ -279,6 +272,7 @@ impl DeviceGrantStore {
 
     /// Deletes the device's grant (revocation path). Returns whether one existed.
     pub fn revoke(&self, device_id: &str) -> Result<bool, String> {
+        self.requests.write().remove(device_id);
         let removed = self.grants.write().remove(device_id).is_some();
         if removed {
             self.persist()?;
@@ -286,35 +280,87 @@ impl DeviceGrantStore {
         Ok(removed)
     }
 
+    /// Replaces the device's grant with the owner's choice and clears its
+    /// pending request. Naming nothing grants every local pane.
+    pub fn approve(
+        &self,
+        device_id: &str,
+        mut workspaces: Vec<String>,
+        sessions: Vec<String>,
+    ) -> Result<DeviceGrant, String> {
+        if workspaces.is_empty() && sessions.is_empty() {
+            workspaces.push(ALL_LOCAL_WORKSPACES.to_string());
+        }
+        let grant = self.grant(DeviceGrant {
+            device_id: device_id.to_string(),
+            allowed_workspaces: workspaces,
+            extra_sessions: sessions,
+            ..DeviceGrant::default()
+        })?;
+        self.requests.write().remove(device_id);
+        Ok(grant)
+    }
+
+    /// Grants a session the device created itself.
+    pub fn grant_created_session(
+        &self,
+        device_id: &str,
+        workspace_id: &str,
+        session_id: &str,
+    ) -> Result<(), String> {
+        let mut grant = self.grant_for(device_id).unwrap_or_else(|| DeviceGrant {
+            device_id: device_id.to_string(),
+            ..DeviceGrant::default()
+        });
+        if grant.admits(workspace_id, Some(session_id), false) {
+            return Ok(());
+        }
+        grant.extra_sessions.push(session_id.to_string());
+        grant.epoch = 0;
+        self.grant(grant).map(drop)
+    }
+
+    pub fn record_request(&self, device_id: &str, request: GrantRequest) {
+        self.requests.write().insert(device_id.to_string(), request);
+    }
+
+    pub fn request_for(&self, device_id: &str) -> Option<GrantRequest> {
+        self.requests.read().get(device_id).cloned()
+    }
+
     /// Admission gate: refuses when `selection` is not a subset of the device's
     /// grant. A `None` selection (the device views nothing yet) is always
-    /// admissible; a device with no grant is refused outright.
+    /// admissible; a device with no grant is refused outright. A tab backed by
+    /// another machine is not covered by [`ALL_LOCAL_WORKSPACES`] and is hidden
+    /// from the device rather than refusing the local panes beside it.
     pub fn admit(
         &self,
         device_id: &str,
         selection: Option<&RemoteActiveDesktopSelection>,
+        remote_backed: &dyn Fn(&str) -> bool,
     ) -> Result<(), GrantRefusal> {
         let Some(selection) = selection else {
             return Ok(());
         };
         let grant = self.grant_for(device_id).ok_or(GrantRefusal::NoGrant)?;
         let workspace = selection.workspace_id.as_deref().unwrap_or_default();
-        if workspace.is_empty()
-            || !grant
-                .allowed_workspaces
-                .iter()
-                .any(|id| id.as_str() == workspace)
+        let session = selection.session_id.as_deref();
+        let session_remote = session.is_some_and(remote_backed);
+        if !session.is_some_and(|id| grant.names_session(id))
+            && (workspace.is_empty() || !grant.covers_workspace(workspace, session_remote))
         {
             return Err(GrantRefusal::WorkspaceNotGranted);
         }
-        if !grant.admits(workspace, selection.session_id.as_deref()) {
+        if !grant.admits(workspace, session, session_remote) {
             return Err(GrantRefusal::SessionNotGranted);
         }
-        // Every tab the selection names must also lie inside the grant: a
+        // Every local tab the selection names must also lie inside the grant: a
         // selection is only admissible as a whole subset, never piecemeal.
         for tab in &selection.terminal_tabs {
-            if let Some(session_id) = tab.session_id.as_deref() {
-                if !grant.admits(workspace, Some(session_id)) {
+            if let Some(id) = tab.session_id.as_deref() {
+                let remote = remote_backed(id);
+                let hidden = remote && !grant.covers_workspace(workspace, true);
+                if !hidden && !grant.admits(workspace, Some(id), remote) {
                     return Err(GrantRefusal::SessionNotGranted);
                 }
             }
@@ -322,61 +368,43 @@ impl DeviceGrantStore {
         Ok(())
     }
 
-    /// Whether a session id may be exposed to `device_id` at all. Used by the
-    /// paired-host scope policy (IS-11): a device never sees a pane outside its
-    /// granted scope, regardless of what the desktop currently views.
+    /// Whether a session may be exposed to `device_id` at all (IS-11): a device
+    /// never sees a pane outside its grant, whatever the desktop views.
     pub fn session_exposed_to(
         &self,
         device_id: &str,
         workspace_id: &str,
         session_id: &str,
+        remote_backed: bool,
     ) -> bool {
         self.grant_for(device_id)
-            .is_some_and(|grant| grant.admits(workspace_id, Some(session_id)))
+            .is_some_and(|grant| grant.admits(workspace_id, Some(session_id), remote_backed))
     }
 
-    /// One-time seed for a device paired before the grant model existed. The
-    /// seed grants exactly `access_scope` plus the exposure filters: local panes
-    /// are granted, SSH-backed and paired-backed panes are EXCLUDED (they need
-    /// explicit owner approval). The persisted `seeded` marker guarantees this
-    /// runs once: a store that already carries the marker for the device is
-    /// returned unchanged.
-    pub fn seed_pre_grant_device(
-        &self,
-        device_id: &str,
-        allowed_workspaces: Vec<String>,
-        local_session_ids: Option<Vec<String>>,
-    ) -> Result<DeviceGrant, String> {
-        if let Some(existing) = self.grant_for(device_id) {
-            return Ok(existing);
+    /// One-time migration of devices paired before the grant model existed: they
+    /// keep every local pane. The store file is the marker that it ran, so it is
+    /// written even with no device, and a later pairing, a revoked grant or an
+    /// unreadable file never seeds again.
+    pub fn seed_pre_grant(&self, device_ids: &[String]) -> Result<(), String> {
+        if self.path.as_deref().is_none_or(Path::exists) {
+            return Ok(());
         }
-        let grant = DeviceGrant {
-            device_id: device_id.to_string(),
-            allowed_workspaces,
-            allowed_sessions: local_session_ids,
-            seeded: true,
-            epoch: 0,
-        };
-        self.grant(grant)
-    }
-
-    /// Marks a device's grant seeded without changing its scope (idempotent).
-    pub fn mark_seeded(&self, device_id: &str) -> Result<Option<DeviceGrant>, String> {
-        let updated = {
+        {
             let mut grants = self.grants.write();
-            match grants.get_mut(device_id) {
-                Some(grant) if !grant.seeded => {
-                    grant.seeded = true;
-                    grant.epoch = grant.epoch.saturating_add(1);
-                    Some(grant.clone())
-                }
-                other => other.cloned(),
+            for device_id in device_ids {
+                grants.insert(
+                    device_id.clone(),
+                    DeviceGrant {
+                        device_id: device_id.clone(),
+                        allowed_workspaces: vec![ALL_LOCAL_WORKSPACES.to_string()],
+                        seeded: true,
+                        epoch: 1,
+                        ..DeviceGrant::default()
+                    },
+                );
             }
-        };
-        if updated.as_ref().is_some_and(|grant| grant.seeded) {
-            self.persist()?;
         }
-        Ok(updated)
+        self.persist()
     }
 
     /// Drops grants whose device is no longer paired (idle expiry, journal
@@ -436,6 +464,10 @@ mod tests {
         sel
     }
 
+    fn local_only(_: &str) -> bool {
+        false
+    }
+
     fn temp_store() -> (tempfile::TempDir, DeviceGrantStore) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join(DEVICE_GRANTS_FILE);
@@ -450,6 +482,7 @@ mod tests {
                 device_id: "phone".into(),
                 allowed_workspaces: vec!["ws-a".into()],
                 allowed_sessions: Some(vec!["s-1".into()]),
+                extra_sessions: Vec::new(),
                 seeded: false,
                 epoch: 0,
             })
@@ -457,62 +490,36 @@ mod tests {
 
         // Subset: admitted.
         assert!(store
-            .admit("phone", Some(&selection("ws-a", Some("s-1"))))
+            .admit("phone", Some(&selection("ws-a", Some("s-1"))), &local_only)
             .is_ok());
-        assert!(store.admit("phone", Some(&selection("ws-a", None))).is_ok());
-        assert!(store.admit("phone", None).is_ok());
+        assert!(store
+            .admit("phone", Some(&selection("ws-a", None)), &local_only)
+            .is_ok());
+        assert!(store.admit("phone", None, &local_only).is_ok());
 
         // selection ⊄ grant: refused.
         assert_eq!(
-            store.admit("phone", Some(&selection("ws-a", Some("s-2")))),
+            store.admit("phone", Some(&selection("ws-a", Some("s-2"))), &local_only),
             Err(GrantRefusal::SessionNotGranted)
         );
         assert_eq!(
-            store.admit("phone", Some(&selection("ws-b", None))),
+            store.admit("phone", Some(&selection("ws-b", None)), &local_only),
             Err(GrantRefusal::WorkspaceNotGranted)
         );
         // A selection naming an ungranted session inside a tab is refused as a whole.
         assert_eq!(
             store.admit(
                 "phone",
-                Some(&selection_with_tab("ws-a", Some("s-1"), "s-9"))
+                Some(&selection_with_tab("ws-a", Some("s-1"), "s-9")),
+                &local_only
             ),
             Err(GrantRefusal::SessionNotGranted)
         );
         // No grant at all: refused.
         assert_eq!(
-            store.admit("stranger", Some(&selection("ws-a", None))),
+            store.admit("stranger", Some(&selection("ws-a", None)), &local_only),
             Err(GrantRefusal::NoGrant)
         );
-    }
-
-    #[test]
-    fn paired_host_scope_policy_limits_device_to_granted_scope() {
-        let (workspaces, sessions) =
-            paired_host_seed_scope("paired-host:ws", &["local-1".into(), "local-2".into()]);
-        assert_eq!(workspaces, vec!["paired-host:ws".to_string()]);
-        let sessions = sessions.expect("paired host seed pins its sessions");
-        assert_eq!(sessions, vec!["local-1".to_string(), "local-2".to_string()]);
-
-        // SSH-backed and paired-backed panes classify out of the seed scope.
-        assert_eq!(classify_pane(true, false), PaneExposure::SshBacked);
-        assert_eq!(classify_pane(false, true), PaneExposure::PairedBacked);
-        assert_eq!(classify_pane(false, false), PaneExposure::Local);
-
-        let (_dir, store) = temp_store();
-        store
-            .grant(DeviceGrant {
-                device_id: "viewer".into(),
-                allowed_workspaces: workspaces,
-                allowed_sessions: Some(sessions),
-                seeded: true,
-                epoch: 0,
-            })
-            .expect("grant");
-        // The policy admits only the granted scope and nothing beyond it.
-        assert!(store.session_exposed_to("viewer", "paired-host:ws", "local-1"));
-        assert!(!store.session_exposed_to("viewer", "paired-host:ws", "ssh-9"));
-        assert!(!store.session_exposed_to("viewer", "other-ws", "local-1"));
     }
 
     #[test]
@@ -527,6 +534,7 @@ mod tests {
                     device_id: "phone".into(),
                     allowed_workspaces: vec!["ws-a".into()],
                     allowed_sessions: None,
+                    extra_sessions: Vec::new(),
                     seeded: true,
                     epoch: 0,
                 })
@@ -561,52 +569,62 @@ mod tests {
     }
 
     #[test]
-    fn pre_grant_device_seeding_runs_once_and_excludes_ssh_and_paired_panes() {
+    fn pre_grant_seed_runs_once_and_covers_future_local_sessions_only() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join(DEVICE_GRANTS_FILE);
-        // A View device paired before the grant model existed: the seed grants
-        // the desktop workspace and ONLY the local panes; the SSH-backed pane
-        // and the paired-backed pane the desktop also shows stay out.
-        let local_panes: Vec<String> = ["local-1", "local-2"]
-            .iter()
-            .filter(|_| true)
-            .map(|id| id.to_string())
-            .collect();
         {
             let store = DeviceGrantStore::load(Some(path.clone()));
-            let seeded = store
-                .seed_pre_grant_device(
-                    "view-device",
-                    vec!["ws-a".into()],
-                    Some(local_panes.clone()),
-                )
-                .expect("seed");
-            assert!(seeded.seeded);
-            assert_eq!(
-                seeded.allowed_sessions.as_deref(),
-                Some(local_panes.as_slice())
-            );
-            assert!(!store.session_exposed_to("view-device", "ws-a", "ssh-backed-1"));
-            assert!(!store.session_exposed_to("view-device", "ws-a", "paired-backed-1"));
-            assert!(store.session_exposed_to("view-device", "ws-a", "local-1"));
+            store.seed_pre_grant(&["old".to_string()]).expect("seed");
+            assert!(store.session_exposed_to("old", "any-ws", "later-session", false));
+            assert!(!store.session_exposed_to("old", "any-ws", "ssh-pane", true));
+            assert!(store.revoke("old").expect("revoke"));
+        }
+        // A restart neither restores a revoked grant nor seeds a new pairing.
+        let store = DeviceGrantStore::load(Some(path));
+        store
+            .seed_pre_grant(&["old".to_string(), "new".to_string()])
+            .expect("no reseed");
+        assert!(store.list().is_empty());
+    }
 
-            // The 'seeded' marker makes the seed run exactly once: a second
-            // attempt returns the existing grant instead of widening it.
-            let again = store
-                .seed_pre_grant_device("view-device", vec!["ws-a".into(), "ws-b".into()], None)
-                .expect("second seed is a no-op");
-            assert_eq!(again, seeded);
-        }
-        // The marker survives a restart, so the seed still does not rerun.
-        {
-            let store = DeviceGrantStore::load(Some(path.clone()));
-            let loaded = store.grant_for("view-device").expect("persisted");
-            assert!(loaded.seeded);
-            let again = store
-                .seed_pre_grant_device("view-device", vec!["ws-b".into()], None)
-                .expect("no reseed after restart");
-            assert_eq!(again, loaded);
-        }
+    #[test]
+    fn approve_request_and_created_session_grants() {
+        let (_dir, store) = temp_store();
+        let wanted = selection("ws-a", Some("s-1"));
+        assert_eq!(
+            store.admit("phone", Some(&wanted), &local_only),
+            Err(GrantRefusal::NoGrant)
+        );
+        store.record_request("phone", GrantRequest::default());
+
+        store
+            .approve("phone", Vec::new(), Vec::new())
+            .expect("approve");
+        assert!(store.request_for("phone").is_none());
+        assert!(store.admit("phone", Some(&wanted), &local_only).is_ok());
+        // Another machine's pane beside a local one is hidden, not a refusal.
+        let mixed = selection_with_tab("ws-a", Some("s-1"), "ssh-pane");
+        let ssh = |id: &str| id == "ssh-pane";
+        assert!(store.admit("phone", Some(&mixed), &ssh).is_ok());
+        assert_eq!(
+            store.admit("phone", Some(&selection("ws-a", Some("ssh-pane"))), &ssh),
+            Err(GrantRefusal::WorkspaceNotGranted)
+        );
+
+        // Naming a scope replaces the grant; a named workspace covers its later
+        // sessions and a named session covers only itself.
+        store
+            .approve("phone", vec!["ws-b".into()], vec!["s-1".into()])
+            .expect("narrow");
+        assert!(store.session_exposed_to("phone", "ws-b", "later", false));
+        assert!(store.session_exposed_to("phone", "ws-a", "s-1", false));
+        assert!(!store.session_exposed_to("phone", "ws-a", "s-2", false));
+
+        store
+            .grant_created_session("phone", "ws-a", "made")
+            .expect("auto grant");
+        assert!(store.session_exposed_to("phone", "ws-a", "made", false));
+        assert!(!store.session_exposed_to("phone", "ws-a", "s-2", false));
     }
 
     #[test]
@@ -616,7 +634,7 @@ mod tests {
         std::fs::write(&path, b"not json").expect("write corrupt store");
         let store = DeviceGrantStore::load(Some(path));
         assert_eq!(
-            store.admit("phone", Some(&selection("ws-a", None))),
+            store.admit("phone", Some(&selection("ws-a", None)), &local_only),
             Err(GrantRefusal::NoGrant)
         );
     }
@@ -629,6 +647,7 @@ mod tests {
                 device_id: "old".into(),
                 allowed_workspaces: vec!["ws-a".into()],
                 allowed_sessions: None,
+                extra_sessions: Vec::new(),
                 seeded: true,
                 epoch: 0,
             })
@@ -649,6 +668,7 @@ mod tests {
                 device_id: "phone".into(),
                 allowed_workspaces: vec!["ws-a".into()],
                 allowed_sessions: Some(vec!["s-1".into()]),
+                extra_sessions: Vec::new(),
                 seeded: false,
                 epoch: 0,
             })
@@ -657,7 +677,11 @@ mod tests {
         // Case 1: the device was never granted -> SESSION_NOT_GRANTED_TO_DEVICE,
         // action approve.
         let not_granted = store
-            .admit("stranger", Some(&selection("ws-a", Some("s-1"))))
+            .admit(
+                "stranger",
+                Some(&selection("ws-a", Some("s-1"))),
+                &local_only,
+            )
             .expect_err("a device with no grant is refused");
         assert_eq!(not_granted.code(), SESSION_NOT_GRANTED_TO_DEVICE);
         assert_eq!(not_granted.action(), GrantAction::Approve);
@@ -666,7 +690,7 @@ mod tests {
         // Case 2: the device holds a grant but the session is outside its scope
         // -> SESSION_OUT_OF_DEVICE_SCOPE, action reselect.
         let out_of_scope = store
-            .admit("phone", Some(&selection("ws-a", Some("s-2"))))
+            .admit("phone", Some(&selection("ws-a", Some("s-2"))), &local_only)
             .expect_err("a session outside the granted scope is refused");
         assert_eq!(out_of_scope.code(), SESSION_OUT_OF_DEVICE_SCOPE);
         assert_eq!(out_of_scope.action(), GrantAction::Reselect);
@@ -675,7 +699,7 @@ mod tests {
         // A workspace outside the grant is a scope problem too, so it shares the
         // re-select code and action.
         let wrong_workspace = store
-            .admit("phone", Some(&selection("ws-b", None)))
+            .admit("phone", Some(&selection("ws-b", None)), &local_only)
             .expect_err("a workspace outside the grant is refused");
         assert_eq!(wrong_workspace.code(), SESSION_OUT_OF_DEVICE_SCOPE);
         assert_eq!(wrong_workspace.action(), GrantAction::Reselect);

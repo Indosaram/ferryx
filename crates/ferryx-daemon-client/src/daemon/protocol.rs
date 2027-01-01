@@ -1676,6 +1676,20 @@ pub enum DaemonRequest {
     RemoteRevokeDevice {
         device_id: String,
     },
+    RemoteListGrants,
+    /// Owner approval. Naming no workspace or session grants every local pane.
+    #[serde(rename_all = "camelCase")]
+    RemoteApproveGrant {
+        device_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        workspaces: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        sessions: Vec<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    RemoteRevokeGrant {
+        device_id: String,
+    },
     /// Owner-only role change for a paired device; only the desktop sends it.
     #[serde(rename_all = "camelCase")]
     RemoteSetDevicePermission {
@@ -2827,6 +2841,12 @@ pub enum DaemonResponse {
         devices: Vec<DeviceInfo>,
     },
     RemoteRevokeDeviceOk,
+    #[serde(rename_all = "camelCase")]
+    RemoteListGrantsOk {
+        grants: Vec<crate::remote::protocol::RemoteGrantInfo>,
+    },
+    RemoteApproveGrantOk,
+    RemoteRevokeGrantOk,
     #[serde(rename_all = "camelCase")]
     RemoteSetDevicePermissionOk {
         device: DeviceInfo,

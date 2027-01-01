@@ -333,6 +333,10 @@ impl MachineTestFixture {
         assert_eq!(status, 201, "failed to create machine session: {body}");
         let created: serde_json::Value = serde_json::from_str(&body).unwrap();
         let session_id = created["target"]["sessionId"].as_str().unwrap().to_string();
+        assert!(
+            state.session_exposed_to_device(&device.id, &workspace, &session_id),
+            "a device-created session is granted to its creator"
+        );
         let epoch = created["target"]["daemonEpoch"]
             .as_str()
             .unwrap()

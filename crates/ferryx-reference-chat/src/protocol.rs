@@ -1,6 +1,6 @@
 pub use ferryx_daemon_client::remote::protocol::{
-    RemoteActiveDesktopSelection, RemoteGridCursor, RemoteGridCursorVisualStyle, RemoteGridFrame,
-    RemoteGridLine, RemoteGridRun, RemoteSessionAttention, RemoteTerminalTabInfo,
+    RemoteActiveDesktopSelection, RemoteGrantInfo, RemoteGridCursor, RemoteGridCursorVisualStyle,
+    RemoteGridFrame, RemoteGridLine, RemoteGridRun, RemoteSessionAttention, RemoteTerminalTabInfo,
     RemoteWorktreeAttention,
 };
 use ferryx_worktree::WorktreeIdentity;

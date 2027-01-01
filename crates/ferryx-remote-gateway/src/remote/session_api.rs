@@ -495,6 +495,20 @@ async fn mutation(
         }
         check().map_err(|e| failure(&e, &id))?;
         let response = if let Some(session) = created_session {
+            // A device may attach what it created without a separate approval.
+            let grants = state.device_grants.clone();
+            let (owner, workspace, session_id) = (
+                device.id.clone(),
+                session.workspace_id.clone(),
+                session.target.session_id.clone(),
+            );
+            ferryx_foundation::blocking::run_blocking(move || {
+                grants
+                    .grant_created_session(&owner, &workspace, &session_id)
+                    .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+            })
+            .await
+            .map_err(|_| failure("OPERATION_OUTCOME_UNKNOWN", &id))?;
             json(201, session)
         } else {
             let record = reconcile(services.workspaces.clone(), device.id.clone(), id.clone())

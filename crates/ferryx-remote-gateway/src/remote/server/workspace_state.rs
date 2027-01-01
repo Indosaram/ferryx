@@ -604,11 +604,8 @@ pub async fn list_legacy_sessions(
     // grant, even when the desktop mirror would otherwise expose them.
     let workspace_of = active.as_ref().and_then(|a| a.workspace_id.as_deref());
     if let Some(workspace) = workspace_of {
-        sessions.retain(|row| {
-            state
-                .device_grants
-                .session_exposed_to(&device.id, workspace, &row.session_id)
-        });
+        sessions
+            .retain(|row| state.session_exposed_to_device(&device.id, workspace, &row.session_id));
     }
     Ok(Json(sessions))
 }

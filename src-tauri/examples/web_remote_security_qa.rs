@@ -119,6 +119,7 @@ async fn main() -> Result<()> {
                                     device_id: device.id.clone(),
                                     allowed_workspaces: vec!["qa-workspace".to_string()],
                                     allowed_sessions: None,
+                                    extra_sessions: Vec::new(),
                                     seeded: true,
                                     epoch: 0,
                                 },

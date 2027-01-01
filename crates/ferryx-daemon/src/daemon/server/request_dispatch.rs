@@ -3257,6 +3257,38 @@ impl DaemonServer {
                         Err(err) => daemon_error(format!("Failed to persist revocation: {err}"),),
                     }
                 }
+                Ok(DaemonRequest::RemoteListGrants) => {
+                    let grants = self.remote_state.list_device_grants();
+                    DaemonResponse::RemoteListGrantsOk { grants }
+                }
+                Ok(DaemonRequest::RemoteApproveGrant { device_id, workspaces, sessions }) => {
+                    let state = Arc::clone(&self.remote_state);
+                    let target = device_id.clone();
+                    match ferryx_foundation::blocking::run_blocking(move || {
+                        Ok(state.approve_device_grant(&target, workspaces, sessions))
+                    })
+                    .await
+                    {
+                        Ok(Ok(true)) => DaemonResponse::RemoteApproveGrantOk,
+                        Ok(Ok(false)) => daemon_error(format!("Device '{device_id}' not found"),),
+                        Ok(Err(err)) => daemon_error(format!("Failed to persist grant: {err}"),),
+                        Err(err) => daemon_error(format!("Failed to persist grant: {err}"),),
+                    }
+                }
+                Ok(DaemonRequest::RemoteRevokeGrant { device_id }) => {
+                    let state = Arc::clone(&self.remote_state);
+                    let target = device_id.clone();
+                    match ferryx_foundation::blocking::run_blocking(move || {
+                        Ok(state.revoke_device_grant(&target))
+                    })
+                    .await
+                    {
+                        Ok(Ok(true)) => DaemonResponse::RemoteRevokeGrantOk,
+                        Ok(Ok(false)) => daemon_error(format!("Device '{device_id}' has no grant"),),
+                        Ok(Err(err)) => daemon_error(format!("Failed to persist revocation: {err}"),),
+                        Err(err) => daemon_error(format!("Failed to persist revocation: {err}"),),
+                    }
+                }
                 Ok(DaemonRequest::RemoteSetDevicePermission { device_id, permission }) => {
                     let auth = Arc::clone(&self.remote_state.auth_manager);
                     match ferryx_foundation::blocking::run_blocking(move || {

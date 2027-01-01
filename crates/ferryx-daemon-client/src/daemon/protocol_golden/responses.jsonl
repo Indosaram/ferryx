@@ -25,3 +25,6 @@
 {"type":"remoteStatusOk","status":{"mode":"relay","port":1,"allowControl":true,"isRunning":true,"boundAddress":"a","relayUrl":"u","machineId":"m","relayConnected":true,"relayReconnectCount":1,"relayLastDisconnectAt":2,"relayLastError":"e","relayConnectedSince":3,"controlChannelConnected":true,"gateStatus":{"insecureLanGated":{"address":"127.0.0.1:1","reason":"r"}},"gateReason":"g","insecureModes":["x"],"tokenConfigured":true}}
 {"type":"remoteListDevicesOk","devices":[{"id":"d","name":"n","permission":"control","accessScope":"machine","createdAt":1,"lastSeenAt":2,"revoked":false,"installationId":"i","attachPublicKey":"k","accountMachineId":"m","sshLoginGrant":true}]}
 {"type":"vaultStatusV1Ok","status":{"ready":false,"code":"BROKER_BUSY","writerEpoch":1}}
+{"type":"remoteListGrantsOk","grants":[{"deviceId":"d","deviceName":"n","granted":true,"allowedWorkspaces":["*"]}]}
+{"type":"remoteApproveGrantOk"}
+{"type":"remoteRevokeGrantOk"}

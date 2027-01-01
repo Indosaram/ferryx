@@ -11,7 +11,7 @@ use crate::daemon::protocol::{
 };
 use crate::daemon::runtime_fs::validate_runtime_socket_path;
 use crate::remote::auth::{DeviceInfo, DevicePermission};
-use crate::remote::protocol::RemoteActiveDesktopSelection;
+use crate::remote::protocol::{RemoteActiveDesktopSelection, RemoteGrantInfo};
 use crate::remote::state::RemoteGatewayConfig;
 use crate::session::PersistedWorkspaceSession;
 use crate::terminal::output_hub::ReplayGap;
@@ -645,6 +645,14 @@ pub fn acknowledge_outcome_response(resp: DaemonResponse) -> Result<(), IpcError
 
 /// A layout or view request without a document. The code tells a refusal from an owner whose document
 /// is unknown for now.
+fn grant_request_error(response: DaemonResponse) -> IpcError {
+    let message = match response {
+        DaemonResponse::Error { message, .. } => message,
+        _ => "Unexpected daemon response".to_string(),
+    };
+    IpcError::new(IpcErrorCode::InternalError, message)
+}
+
 fn document_refusal(response: DaemonResponse) -> IpcError {
     let DaemonResponse::Error { message, code, .. } = response else {
         return IpcError::internal("Unexpected daemon response");
@@ -1034,6 +1042,9 @@ pub fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::RemoteConfigure { .. } => "remoteConfigure",
         DaemonRequest::RemoteListDevices => "remoteListDevices",
         DaemonRequest::RemoteRevokeDevice { .. } => "remoteRevokeDevice",
+        DaemonRequest::RemoteListGrants => "remoteListGrants",
+        DaemonRequest::RemoteApproveGrant { .. } => "remoteApproveGrant",
+        DaemonRequest::RemoteRevokeGrant { .. } => "remoteRevokeGrant",
         DaemonRequest::RemoteSetDevicePermission { .. } => "remoteSetDevicePermission",
         DaemonRequest::RemoteSetActiveSelection { .. } => "remoteSetActiveSelection",
         DaemonRequest::RemoteGetActiveSelection => "remoteGetActiveSelection",
@@ -8338,6 +8349,40 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                 IpcErrorCode::InternalError,
                 "Unexpected daemon response",
             )),
+        }
+    }
+
+    pub async fn remote_list_grants(&self) -> Result<Vec<RemoteGrantInfo>, IpcError> {
+        match self.send_request(DaemonRequest::RemoteListGrants).await? {
+            DaemonResponse::RemoteListGrantsOk { grants } => Ok(grants),
+            other => Err(grant_request_error(other)),
+        }
+    }
+
+    pub async fn remote_approve_grant(
+        &self,
+        device_id: &str,
+        workspaces: Vec<String>,
+        sessions: Vec<String>,
+    ) -> Result<(), IpcError> {
+        let request = DaemonRequest::RemoteApproveGrant {
+            device_id: device_id.to_string(),
+            workspaces,
+            sessions,
+        };
+        match self.send_request(request).await? {
+            DaemonResponse::RemoteApproveGrantOk => Ok(()),
+            other => Err(grant_request_error(other)),
+        }
+    }
+
+    pub async fn remote_revoke_grant(&self, device_id: &str) -> Result<(), IpcError> {
+        let request = DaemonRequest::RemoteRevokeGrant {
+            device_id: device_id.to_string(),
+        };
+        match self.send_request(request).await? {
+            DaemonResponse::RemoteRevokeGrantOk => Ok(()),
+            other => Err(grant_request_error(other)),
         }
     }
 

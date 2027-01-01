@@ -86,6 +86,7 @@ fn pair(
                 device_id: device.id.clone(),
                 allowed_workspaces: vec![workspace_id],
                 allowed_sessions: None,
+                extra_sessions: Vec::new(),
                 seeded: true,
                 epoch: 0,
             })
@@ -105,6 +106,7 @@ fn grant_workspace(state: &RemoteGatewayState, device_id: &str, workspace_id: &s
             device_id: device_id.to_string(),
             allowed_workspaces: vec![workspace_id.to_string()],
             allowed_sessions: None,
+            extra_sessions: Vec::new(),
             seeded: true,
             epoch: 0,
         })
