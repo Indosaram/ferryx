@@ -4139,17 +4139,7 @@ impl DaemonSessionService {
         let service = Arc::clone(self);
         let target = target.clone();
         ferryx_foundation::task::spawn_blocking(move || {
-            service
-                .validate_machine_target_blocking(&target)
-                .map_err(|code| {
-                    if code == "SESSION_EXPIRED"
-                        && service.expiry_is_provisional(&target.session_id)
-                    {
-                        "MACHINE_SERVICE_UNAVAILABLE".into()
-                    } else {
-                        code
-                    }
-                })
+            service.validate_machine_target_blocking(&target)
         })
         .await
         .map_err(|error| format!("Machine target validation task failed: {error}"))?
@@ -4200,7 +4190,21 @@ impl DaemonSessionService {
         .map_err(|error| format!("Machine terminal admission task failed: {error}"))?
     }
 
+    /// A provisional exit (stopping daemon, unplanned recovery) is not a final SESSION_EXPIRED.
     fn validate_machine_target_blocking(
+        &self,
+        target: &crate::remote::machine_protocol::RemoteTerminalTarget,
+    ) -> Result<crate::remote::machine_protocol::Session, String> {
+        self.machine_target_record_blocking(target).map_err(|code| {
+            if code == "SESSION_EXPIRED" && self.expiry_is_provisional(&target.session_id) {
+                "MACHINE_SERVICE_UNAVAILABLE".into()
+            } else {
+                code
+            }
+        })
+    }
+
+    fn machine_target_record_blocking(
         &self,
         target: &crate::remote::machine_protocol::RemoteTerminalTarget,
     ) -> Result<crate::remote::machine_protocol::Session, String> {
