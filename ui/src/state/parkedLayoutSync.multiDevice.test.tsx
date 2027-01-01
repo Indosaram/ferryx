@@ -321,6 +321,9 @@ type Flight = { place: Place; by: string; known: ReadonlySet<number>; sent: Shar
 /** How often each thing was checked, or was not. */
 type Counts = Map<string, number>;
 type Verdict = { wrong: string[]; excused: string[]; counts: Counts };
+/** The pin and the name a document gives each tab, each as one word to compare. */
+const valueWord = (field: "label" | "pinned", id: string, value: unknown) => `${field} ${id} ${String(value)}`;
+const valuesOf = (tabs: SharedTab[]) => new Set(tabs.flatMap((tab) => [valueWord("pinned", tab.id, tab.pinned), valueWord("label", tab.id, givenNameOf(tab))]));
 /** What one device knows of one document. */
 type Known = { seen: Set<number>; read: Set<number>; order: string[]; received: SharedLayout | null };
 type Device = {
@@ -398,6 +401,24 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
   const isRestoring = () => Date.now() < restoresUntil;
   const sessions = new Map<string, OwnedSession>();
   const history = new Map<string, ReadonlySet<number>>();
+  const documents = new Map<string, SharedTab[]>();
+  /** Of each window and document: the newest start it had, and what it still said of the dropped one that the one begun instead did not. */
+  const carried = new Map<string, { begun: number; values: Set<string> }>();
+  /**
+   * The values in each document that came over from the dropped one: with a window that had only that one until
+   * then, which cannot tell a pin or a name changed since from one that the new document never held.
+   */
+  const carriedOver = new Map<string, Set<string>>();
+  const numberOf = (startId: string | undefined) => Number(startId?.slice("start-".length) ?? 0);
+  function hear(device: Device, place: Place, shared: SharedLayout) {
+    const begun = numberOf(shared.startId);
+    const key = `${device.id} ${place.key}`;
+    const had = carried.get(key);
+    const raw = documents.get(versionOf(place, shared));
+    if (!raw || begun <= (had?.begun ?? 0)) return;
+    const said = valuesOf(raw);
+    carried.set(key, { begun, values: new Set([...valuesOf([...readShared(device, place), ...shared.tabs])].filter((value) => !said.has(value))) });
+  }
   const polls = new Set<() => void>();
   const wake = () => { for (const poll of [...polls]) poll(); };
   const sessionOf = (id: string) => sessions.get(nameOf(id));
@@ -415,13 +436,25 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
     else emit(device, "workspace_layout_changed", payload);
   }
 
-  function write(place: Place, tabs: SharedTab[], known: ReadonlySet<number>) {
+  function write(place: Place, tabs: SharedTab[], known: ReadonlySet<number>, by?: Device) {
     const before = docOf(place);
+    const said = valuesOf(before.tabs);
     for (const tab of before.tabs) if (tab.paneTree && !tabs.some((other) => other.id === tab.id)) goneTabs.add(tab.id);
     const doc = { ...before, startId: before.startId ?? `start-${starts += 1}`, revision: before.revision + 1, tabs: wire(tabs) };
     docs.set(place.key, doc);
     usedAt.set(place.key, uses += 1);
     for (const tab of doc.tabs) held.add(tab.id);
+    documents.set(versionOf(place, doc), doc.tabs);
+    const had = by && carried.get(`${by.id} ${place.key}`);
+    const over = carriedOver.get(place.key) ?? new Set<string>();
+    carriedOver.set(place.key, over);
+    for (const value of valuesOf(doc.tabs)) {
+      if (!said.has(value)) {
+        if (by && begunAgain.has(place.key) && ((had?.begun ?? 0) < numberOf(doc.startId) || had?.values.has(value))) over.add(value);
+        else over.delete(value);
+      }
+      had?.values.delete(value);
+    }
     const taken = new Set([...historyOf(place, before), ...known]);
     const rank = ranks.get(place.key) ?? new Map<number, number>();
     for (const id of taken) if (!rank.has(id)) rank.set(id, rank.size);
@@ -448,6 +481,7 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
     docs.set(place.key, noDocument(place));
     usedAt.delete(place.key);
     ranks.delete(place.key);
+    carriedOver.delete(place.key);
     begunAgain.add(place.key);
     wake();
   }
@@ -525,7 +559,7 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
     const current = placesOf(docOf(place).tabs);
     const isOver = (session: OwnedSession | undefined) => session !== undefined && (session.isRemoved || (!session.isLive && !current.has(session.name)));
     const kept = withoutSessions(restoreHidden(docOf(place).tabs, withCurrentIds(tabs), hides), (id) => isOver(sessionOf(id)));
-    write(place, keepOnePlace(place, withOneLeaf(docOf(place).tabs, kept)), new Set([...known].filter((id) => !isHeldBack(edits[id]))));
+    write(place, keepOnePlace(place, withOneLeaf(docOf(place).tabs, kept)), new Set([...known].filter((id) => !isHeldBack(edits[id]))), device);
     return { layout: serve(), conflict: false };
   }
 
@@ -815,6 +849,7 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
         const place = knownOf(shared.workspaceId, shared.worktreeKey ?? "");
         if (!place || !isAlive()) return;
         const known = device.known[place.key];
+        hear(device, place, shared);
         if (isApplied) {
           known.received = null;
           known.order = idsOf(shared.tabs);
@@ -1528,7 +1563,8 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
           // Such a window can still find the edit in its saved file, and then sends it.
           const isSentLater = value !== expected && unsent.includes(value);
           if (unsent.length > 0) skip(`${isSentLater ? "value of an" : "whether a window sends an"} unsent ${what} of a worktree removed in it`);
-          if (value !== expected && !isSentLater) wrong.push(`${field}: ${tab.id} has ${String(value)}, not ${String(expected)}${last.length > 1 ? `, which the owner took before ${last.slice(1).map((each) => String(each.value)).join(" and ")}` : ""}${begun(place)}`);
+          const isCarriedOver = value !== expected && carriedOver.get(place.key)?.has(valueWord(field, tab.id, value));
+          if (value !== expected && !isSentLater) (isCarriedOver ? excused : wrong).push(`${isCarriedOver ? "carried over from a dropped document, " : ""}${field}: ${tab.id} has ${String(value)}, not ${String(expected)}${last.length > 1 ? `, which the owner took before ${last.slice(1).map((each) => String(each.value)).join(" and ")}` : ""}${begun(place)}`);
         }
         if (tree.length > 1 && !isGivenUp) skip("panes of a tab changed by several at once");
         const shape = shapeOf(tab);
