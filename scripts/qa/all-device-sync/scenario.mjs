@@ -773,9 +773,11 @@ export async function scenario({ cluster, plan, options, report }) {
     log(`desktop B lists the project again after ${report.reconnectMs} ms`);
     await compare('step 4: desktop B returns', since, (docs) => {
       const tabs = documentTabs(docs['wt:third']);
-      return tabs.length === 2 && tabs.some((tab) => tab.id === kept) && tabs.some((tab) => tab.id === renamedByA) && isNamed(desktopA, 'wt:third', renamedByA, 'named by A')(docs);
+      return (desktopB2.old || tabs.length === 2) && tabs.some((tab) => tab.id === kept) && tabs.some((tab) => tab.id === renamedByA) && isNamed(desktopA, 'wt:third', renamedByA, 'named by A')(docs);
       // What B did offline arrives over its link first: each other client has its own limit after that.
     }, { fromDocument: true });
+    const left = documentTabs(await document('wt:third')).filter((tab) => [browser, doomed].includes(tab.id));
+    if (left.length > 0) inform(desktopB2, 'step 4', `did not pass on that it closed ${left.map((tab) => tab.id).join(', ')} while offline`);
     // Checked apart from the rest, so that losing it hides no other difference.
     if (documentTabs(await document('wt:third')).find((tab) => tab.id === kept)?.givenName !== 'named by B') {
       const text = 'the name desktop B gave right before its window closed is lost';
