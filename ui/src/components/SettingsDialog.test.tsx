@@ -664,12 +664,20 @@ describe("SettingsDialog", () => {
     }
   });
 
-  it("states that authorized devices reconnect while Remote remains enabled", () => {
+  it("states that authorized devices reconnect while Remote remains enabled", async () => {
+    native.getRemoteStatus.mockResolvedValue({
+      enabled: true,
+      mode: "localNetwork",
+      port: 43821,
+      boundAddress: "0.0.0.0:43821",
+      localIp: "10.0.0.8",
+    });
     render(<SettingsDialog open onClose={vi.fn()} />);
     fireEvent.click(screen.getByRole("button", { name: "Remote" }));
     fireEvent.click(screen.getByRole("tab", { name: "This machine" }));
 
     const remote = screen.getByRole("region", { name: "Remote Access" });
+    await waitFor(() => expect(screen.getByRole("switch", { name: "Remote Access" })).toBeChecked());
     expect(remote).toHaveTextContent(/authorized devices reconnect automatically while this stays on/i);
     expect(screen.queryByRole("button", { name: /generate qr|regenerate/i })).toBeNull();
   });

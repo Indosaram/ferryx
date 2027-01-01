@@ -340,6 +340,14 @@ describe("NotificationsSection", () => {
     expect(screen.queryByRole("button", { name: /request permission/i })).not.toBeInTheDocument();
   });
 
+  it("turns finished-command alerts off from its own switch", async () => {
+    await act(async () => { render(<NotificationsSection />); });
+
+    expect(loadNotificationSettings().notifyOnFinish).toBe(true);
+    fireEvent.click(screen.getByRole("switch", { name: "Finished Commands" }));
+    expect(loadNotificationSettings().notifyOnFinish).toBe(false);
+  });
+
   it("keeps attentionFrame enabled even when OS alert notifications are disabled, exposes new toggles, and loads diagnostics", async () => {
     saveNotificationSettings({
       enabled: false,
@@ -376,9 +384,8 @@ describe("NotificationsSection", () => {
     const privacyToggle = screen.getByRole("switch", { name: "Privacy Silence" });
     expect(oscToggle).toBeInTheDocument();
     const finishToggle = screen.getByRole("switch", { name: "Finished Commands" });
-    expect(loadNotificationSettings().notifyOnFinish).toBe(true);
-    fireEvent.click(finishToggle);
-    expect(loadNotificationSettings().notifyOnFinish).toBe(false);
+    // Finished-command alerts are OS notifications, so the master switch gates them.
+    expect(finishToggle).toBeDisabled();
     expect(mailBadgeToggle).toBeInTheDocument();
     expect(privacyToggle).toBeInTheDocument();
 

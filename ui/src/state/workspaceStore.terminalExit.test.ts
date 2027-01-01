@@ -431,6 +431,7 @@ describe("workspaceStore SESSION_BACKEND_UNAVAILABLE compare-and-set reducer", (
         token: 1,
         key: "local:ws-local:backend-1:inc-1",
         exitCode: 0,
+        exitReason: null,
         reason: null,
       });
       expect(currentState.sessions["term-1"].lifecycle).toBe("exited");
