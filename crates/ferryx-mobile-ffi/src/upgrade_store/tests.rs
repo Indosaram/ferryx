@@ -27,6 +27,7 @@ const PIN: &str = "ferryx.account.machine_attach_key_pin.m1";
 struct Keystore {
     secrets: HashMap<String, Vec<u8>>,
     error: Option<KeystoreError>,
+    no_directory: bool,
 }
 
 #[derive(Clone)]
@@ -37,6 +38,9 @@ struct Phone {
 
 impl MailPlatform for Phone {
     fn data_dir(&self) -> Result<PathBuf, KeystoreError> {
+        if self.keystore.lock().unwrap().no_directory {
+            return Err(KeystoreError::Unavailable("locked".into()));
+        }
         Ok(self.dir.path().to_path_buf())
     }
 
@@ -965,7 +969,7 @@ fn the_new_app_takes_the_page_over_a_newer_builds_copy() {
 #[test]
 fn the_shell_knows_the_owner_without_a_lock_or_a_key() {
     let phone = Phone::new();
-    let shell = || WebState::before_page(phone.dir.path());
+    let shell = || WebState::before_page(&phone);
     assert_eq!(shell().owner, "none");
     assert!(phone.file(PENDING_FILE).exists());
 
@@ -1002,6 +1006,13 @@ fn the_shell_knows_the_owner_without_a_lock_or_a_key() {
         "unknown",
         "unreadable is not the same as absent"
     );
+
+    let other = Phone::new();
+    other.keystore.lock().unwrap().no_directory = true;
+    assert_eq!(WebState::before_page(&other).owner, "unknown");
+    // The page always gets its list of keys, also where the store cannot be reached at all.
+    let script = api::page_script();
+    assert!(script.contains("\"rules\":[{") && script.contains("\"owner\":\"unknown\""));
 }
 
 #[test]

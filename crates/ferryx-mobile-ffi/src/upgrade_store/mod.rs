@@ -144,21 +144,34 @@ impl WebState {
 
     /// For the shell, before it opens the page: notes that the page will run, and reads whose the
     /// data is. It takes no lock and needs no key, so what can stop the store cannot stop this.
-    pub fn before_page(directory: &Path) -> Self {
-        let directory = directory.join(DIRECTORY);
+    pub fn before_page(platform: &dyn MailPlatform) -> Self {
+        let directory = match platform.data_dir() {
+            Ok(directory) => directory.join(DIRECTORY),
+            Err(error) => {
+                eprintln!(
+                    "the upgrade store has no directory: {}",
+                    StoreError::from(error)
+                );
+                return Self::unknown();
+            }
+        };
         if let Err(error) = mark_pending(&directory) {
             eprintln!("the upgrade store could not be marked: {error}");
         }
         Self::read(&directory).unwrap_or_else(|error| {
             eprintln!("the owner of the upgrade store could not be read: {error}");
-            Self {
-                owner: "unknown",
-                id: None,
-                edit: 0,
-                restore_pending: Vec::new(),
-                ended: false,
-            }
+            Self::unknown()
         })
+    }
+
+    fn unknown() -> Self {
+        Self {
+            owner: "unknown",
+            id: None,
+            edit: 0,
+            restore_pending: Vec::new(),
+            ended: false,
+        }
     }
 }
 

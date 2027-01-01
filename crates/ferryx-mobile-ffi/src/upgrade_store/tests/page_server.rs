@@ -12,7 +12,7 @@ fn answer(phone: &Phone, store: &mut UpgradeStore, request: &Value) -> Result<Va
     let args = &request["args"];
     Ok(match request["command"].as_str().unwrap_or_default() {
         // What the shell hands to a page of a new process.
-        "shell" => serde_json::from_str(&api::page_start(phone.dir.path())).unwrap(),
+        "shell" => serde_json::from_str(&api::page_start(WebState::before_page(phone))).unwrap(),
         "upgrade_store_request" => api::answer(
             store,
             serde_json::from_value(args["request"].clone()).unwrap(),

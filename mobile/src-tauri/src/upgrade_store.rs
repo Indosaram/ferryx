@@ -34,9 +34,7 @@ impl<R: tauri::Runtime> tauri::plugin::Plugin<R> for PageStart {
         if let Err(error) = remember_context() {
             eprintln!("the application context could not be kept: {error}");
         }
-        api::page_script()
-            .inspect_err(|error| eprintln!("the page gets no upgrade state: {error}"))
-            .ok()
+        Some(api::page_script())
     }
 }
 

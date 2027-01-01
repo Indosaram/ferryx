@@ -154,7 +154,7 @@ impl Run {
         self.note("bridge");
         self.app = App::Closed;
         let was_native = self.owner() == "native";
-        let shell = WebState::before_page(self.phone.dir.path());
+        let shell = WebState::before_page(&self.phone);
         if self.random.one_in(5) {
             self.note("  the store does not answer");
             if self.web.start_unanswered(&shell) {

@@ -2,7 +2,6 @@
 //! ones for the web app, `native-app/modules/ferryx-migration` the others through UniFFI.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::OnceLock;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -113,7 +112,7 @@ pub fn upgrade_store_rules() -> Vec<KeyRule> {
 }
 
 /// What the page finds when it starts, as JSON: the keys that take part, and whose the data was.
-pub fn page_start(data_dir: &Path) -> String {
+pub(super) fn page_start(state: WebState) -> String {
     #[derive(Serialize)]
     struct PageStart {
         rules: Vec<KeyRule>,
@@ -122,15 +121,21 @@ pub fn page_start(data_dir: &Path) -> String {
     }
     let start = PageStart {
         rules: upgrade_store_rules(),
-        state: WebState::before_page(data_dir),
+        state,
     };
     serde_json::to_string(&start).expect("names, numbers and ids")
 }
 
 /// The script with [`page_start`] that the shell runs before the first one of the page.
-pub fn page_script() -> Result<String, platform::PlatformError> {
-    let start = page_start(&platform::app_data_dir()?);
-    Ok(format!("window.__FERRYX_UPGRADE__ = {start};"))
+pub fn page_script() -> String {
+    let state = app_platform().map_or_else(
+        |error| {
+            eprintln!("the upgrade store cannot be reached: {error}");
+            WebState::unknown()
+        },
+        |platform| WebState::before_page(platform.as_ref()),
+    );
+    format!("window.__FERRYX_UPGRADE__ = {};", page_start(state))
 }
 
 /// What a page asks, one variant for each command. The exporter's tests send the same requests.

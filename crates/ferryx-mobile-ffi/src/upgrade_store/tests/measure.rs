@@ -41,7 +41,7 @@ fn large_data() {
     web.edit(&[(DRAFT, Some("one change"))]);
     let start = Instant::now();
     for _ in 0..1000 {
-        super::super::api::page_start(phone.dir.path());
+        super::super::api::page_start(WebState::before_page(&phone));
         phone.store().web_state(Some("token-1")).unwrap();
     }
     // A thousandth of the milliseconds is microseconds.
