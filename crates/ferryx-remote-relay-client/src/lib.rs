@@ -382,15 +382,18 @@ fn jittered(backoff: Duration, rng: &mut impl Rng) -> Duration {
     half + Duration::from_nanos(rng.gen_range(0..=(backoff - half).as_nanos() as u64))
 }
 
-/// Waits before the next connect, and tells whether it ended early.
+/// Waits before the next connect, and tells whether it ended early: a relay that answers other
+/// requests of this machine again is worth a try. `may_hurry` is false after a try that came of it
+/// and failed, so a relay that answers requests but drops the channel causes no storm.
 async fn wait_to_reconnect(
     delay: Duration,
     answered: &mut watch::Receiver<u64>,
     may_hurry: bool,
 ) -> bool {
-    let _ = (answered, may_hurry);
-    tokio::time::sleep(delay).await;
-    false
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => false,
+        Ok(()) = answered.changed(), if may_hurry => true,
+    }
 }
 
 /// Notification pushed down the control channel when a client asks to open
@@ -982,6 +985,8 @@ impl RelayClient {
     async fn run_directory_channel(&self, mut local_route: LocalRouteLink) {
         let mut backoff = INITIAL_BACKOFF;
         let mut first_attempt = true;
+        let mut relay_answered = ferryx_paired_host_runtime::client::RELAY_ANSWERED.subscribe();
+        let mut hurried = false;
         // Data channels outlive the control session that announced them: each has its own relay
         // socket and liveness, so a same-network control reconnect must not cut a running terminal
         // or exec. If the control link comes back on a DIFFERENT non-loopback local IP (Wi-Fi/VPN
@@ -1025,7 +1030,12 @@ impl RelayClient {
             // Computed in its own statement: the thread-local rng is !Send and must not be
             // held across the await.
             let delay = jittered(backoff, &mut rand::thread_rng());
-            tokio::time::sleep(delay).await;
+            relay_answered.mark_unchanged();
+            let refused = self
+                .last_control_close_reason()
+                .is_some_and(|reason| is_terminal_rejection(&reason));
+            let may_hurry = !hurried && !refused;
+            hurried = wait_to_reconnect(delay, &mut relay_answered, may_hurry).await;
             backoff = std::cmp::min(backoff * 2, MAX_BACKOFF);
         }
     }
