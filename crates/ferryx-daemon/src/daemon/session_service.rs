@@ -89,6 +89,11 @@ pub(super) fn touch_layout(recency: &LayoutRecency, key: LayoutKey) {
     recency.lock().insert(key, access);
 }
 
+/// Whether a write that is under way lost its project. The list of SSH projects is asked before it.
+fn is_refused(file: &super::pane_continuity::store::PaneLayouts, workspace_id: &str) -> bool {
+    file.removed.contains(workspace_id) && !crate::ssh::projects::is_remote(workspace_id)
+}
+
 pub(super) fn bump_layout_generation(sender: &tokio::sync::watch::Sender<u64>) {
     sender.send_modify(|generation| {
         *generation = generation.wrapping_add(1);
@@ -2385,9 +2390,6 @@ impl DaemonSessionService {
                     .layouts
                     .iter()
                     .position(|stored| is_layout_of(stored, &key));
-                if file.removed.contains(&key.0) {
-                    return Ok((false, None));
-                }
                 if position.is_some_and(|index| file.layouts[index] == layout) {
                     touch_layout(&recency, key.clone());
                     return Ok::<_, std::convert::Infallible>((false, None));
@@ -2470,7 +2472,7 @@ impl DaemonSessionService {
                     }
                     None => SharedLayout::empty_for(&key.0, key.1.as_deref()),
                 };
-                if current.revision != base_revision || file.removed.contains(&key.0) {
+                if current.revision != base_revision || is_refused(file, &key.0) {
                     return Err(current);
                 }
                 // A client that has not seen a recovery still names the replaced ids.
@@ -2516,9 +2518,12 @@ impl DaemonSessionService {
                 if !self.pane_continuity.layouts().unlisted.contains(&stored) {
                     self.pane_records.mark_named(&layout).await;
                 }
+                self.take_rest(&stored).await;
                 Ok(named_as(layout))
             }
-            Ok(Ok(Err(_))) if self.is_removed(workspace_id) => Err(LayoutPutError::Unavailable),
+            Ok(Ok(Err(_))) if is_refused(&self.pane_continuity.layouts(), workspace_id) => {
+                Err(LayoutPutError::Unavailable)
+            }
             Ok(Ok(Err(current))) => Err(LayoutPutError::Conflict(named_as(current))),
             Ok(Err(error)) => {
                 tracing::warn!(%error, workspace_id, "Could not save a shared layout");
@@ -2660,6 +2665,27 @@ impl DaemonSessionService {
         if !self.is_removed(workspace_id) {
             return true;
         }
+        if !self.is_added(workspace_id).await {
+            return false;
+        }
+        // The list of SSH projects drops one only after its removal here, so the mark has to outlast
+        // a write in between. It refuses nothing while the project is in that list.
+        if crate::ssh::projects::is_remote(workspace_id) {
+            return true;
+        }
+        let workspace = workspace_id.to_owned();
+        let taken = self
+            .pane_continuity
+            .update_layouts(move |file| {
+                file.removed.remove(&workspace);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .await;
+        taken.is_ok()
+    }
+
+    /// Whether the project is one of this machine, or in its list of SSH projects.
+    async fn is_added(&self, workspace_id: &str) -> bool {
         let (workspaces, ssh_store) = (
             Arc::clone(&self.workspace_service),
             self.ssh_store_path.clone(),
@@ -2672,22 +2698,10 @@ impl DaemonSessionService {
             let catalog = workspaces.catalog();
             catalog.is_ok_and(|catalog| placement::project_root(&catalog, &workspace).is_some())
         });
-        let is_back = is_back.await.unwrap_or_else(|error| {
+        is_back.await.unwrap_or_else(|error| {
             tracing::error!(%error, workspace_id, "Looking for a removed project failed");
             false
-        });
-        if !is_back {
-            return false;
-        }
-        let workspace = workspace_id.to_owned();
-        let taken = self
-            .pane_continuity
-            .update_layouts(move |file| {
-                file.removed.remove(&workspace);
-                Ok::<_, std::convert::Infallible>(())
-            })
-            .await;
-        taken.is_ok()
+        })
     }
 
     /// Records on disk that a project is being removed, before the catalog drops it.
@@ -2842,10 +2856,18 @@ impl DaemonSessionService {
                 service.finish_recorded_removals().await;
             });
         }
+        // A window sends what it lists at each focus, and may not have heard of a removal. Adding a
+        // project registers it first.
+        let mut listed = Vec::with_capacity(projects.len());
+        for project in projects {
+            if self.takes_layouts_of(&project.workspace_id).await {
+                listed.push(project);
+            }
+        }
         let service = Arc::clone(&self.workspace_service);
         ferryx_foundation::blocking::run_blocking(move || {
             service
-                .sync_desktop_local_projects(projects)
+                .sync_desktop_local_projects(listed)
                 .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await

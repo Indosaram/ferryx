@@ -1697,3 +1697,158 @@ async fn asking_for_folders_without_a_worktree_wakes_nobody() {
     }
     assert_eq!(woken(), before);
 }
+
+fn listed(host: &Host) -> Vec<ferryx_daemon::remote::workspace_catalog::DesktopLocalProject> {
+    let project = serde_json::json!({ "workspaceId": "ws", "repoRoot": host.repo.path() });
+    vec![serde_json::from_value(project).unwrap()]
+}
+
+/// A window sends the projects it lists each time it is focused. That adds none that was removed.
+#[tokio::test(start_paused = true)]
+async fn a_list_that_still_names_a_removed_project_adds_it_not_again() {
+    for restarts in [false, true] {
+        let host = Host::new();
+        let mut daemon = host.start();
+        let sync = |daemon: &Daemon| {
+            let service = daemon.service.clone();
+            let projects = listed(&host);
+            async move { service.sync_desktop_local_projects(projects).await.unwrap() }
+        };
+        let members = |daemon: &Daemon| {
+            let catalog = daemon.service.workspace_service.catalog().unwrap();
+            catalog.desktop_local_projects.unwrap_or_default().len()
+        };
+        sync(&daemon).await;
+        daemon.put(MAIN, vec![web("w")]).await;
+        daemon
+            .service
+            .handle_unregister_workspace("ws")
+            .await
+            .unwrap();
+        if restarts {
+            drop(daemon);
+            daemon = host.start_as_it_was_left();
+        }
+        sync(&daemon).await;
+        assert_eq!(members(&daemon), 0, "{restarts}");
+        let write = || daemon.service.write_layout("ws", MAIN, 0, vec![web("w")]);
+        assert!(matches!(write().await, Err(LayoutPutError::Unavailable)));
+
+        let folder = host.repo.path().to_str().unwrap();
+        daemon
+            ._server
+            .handle_register_workspace("ws", folder)
+            .unwrap();
+        sync(&daemon).await;
+        assert_eq!(members(&daemon), 1, "{restarts}");
+        assert_eq!(write().await.unwrap().revision, 1);
+    }
+}
+
+fn names(daemon: &Daemon, key: &str) -> Vec<String> {
+    let tabs = daemon.service.layout_for("ws", Some(key)).tabs;
+    tabs.into_iter().map(|tab| tab.id).collect()
+}
+
+/// Two documents of a worktree with more tabs than one can hold: what fits is there at once, the
+/// rest as soon as there is room, also after a restart and for no folder made later.
+#[tokio::test(start_paused = true)]
+async fn tabs_that_do_not_fit_into_one_document_come_when_there_is_room() {
+    let host = Host::new();
+    let key = digest_key(&host.worktree(".ferryx-worktrees/old/feat"));
+    let many = |name: &str, from: usize, to: usize| -> Vec<SharedTab> {
+        (from..to).map(|at| web(&format!("{name}{at}"))).collect()
+    };
+    let ids =
+        |tabs: Vec<SharedTab>| -> Vec<String> { tabs.into_iter().map(|tab| tab.id).collect() };
+    host.store_as_older_version(vec![
+        stored("wt:feat", 4, many("old", 0, 70)),
+        stored(&key, 2, many("new", 0, 70)),
+    ]);
+    let daemon = host.restart_with(&[]).await;
+    let full = ids([many("new", 0, 70), many("old", 0, 58)].concat());
+    assert_eq!(names(&daemon, &key), full);
+    drop(daemon);
+    host.worktree(".ferryx-worktrees/ws/feat");
+    let daemon = host.restart_with(&[]).await;
+    assert_eq!(names(&daemon, &key), full);
+    assert_eq!(names(&daemon, "wt:feat"), Vec::<String>::new());
+
+    daemon.put(Some(&key), many("new", 0, 120)).await;
+    let now = ids([many("new", 0, 120), many("old", 58, 66)].concat());
+    assert_eq!(names(&daemon, &key), now);
+    daemon.put(Some(&key), many("new", 0, 1)).await;
+    let now = ids([many("new", 0, 1), many("old", 66, 70)].concat());
+    assert_eq!(names(&daemon, &key), now);
+    daemon.put(Some(&key), Vec::new()).await;
+    assert_eq!(names(&daemon, &key), Vec::<String>::new());
+}
+
+/// Git fails at the first start of this version, and the worktree goes before anybody reads it.
+#[tokio::test(start_paused = true)]
+async fn an_own_document_is_settled_when_git_fails_and_hides_no_external_one() {
+    let host = Host::new();
+    let own = host.worktree(".ferryx-worktrees/ws/feat");
+    let other_key = digest_key(&host.worktree(".ferryx-worktrees/old/feat"));
+    host.store_as_older_version(vec![
+        stored("wt:feat", 4, vec![web("mine")]),
+        stored(&other_key, 2, vec![web("theirs"), tab("t", "p")]),
+    ]);
+    let (head, aside) = (
+        host.repo.path().join(".git/HEAD"),
+        host.repo.path().join(".git/aside"),
+    );
+    std::fs::rename(&head, &aside).unwrap();
+    let daemon = host.restart_with(&[host.pane("p")]).await;
+    // Nothing says that the folder is gone, so its pane needs no other tab.
+    daemon
+        .service
+        .read_layout("ws", Some(&other_key))
+        .await
+        .unwrap();
+    daemon.service.settle_pending_restores().await;
+    pass(GRACE * 6).await;
+    assert_eq!(names(&daemon, "main"), Vec::<String>::new());
+    drop(daemon);
+    std::fs::rename(&aside, &head).unwrap();
+    host.remove_worktree(&own);
+    let daemon = host.restart_with(&[]).await;
+    assert_eq!(names(&daemon, &other_key), ["theirs", "t"]);
+    assert_eq!(names(&daemon, "wt:feat"), ["mine"]);
+}
+
+/// The document that showed a pane last gets it back only while people can open that document.
+#[tokio::test(start_paused = true)]
+async fn a_pane_does_not_go_back_to_the_document_of_a_removed_worktree() {
+    let host = Host::new();
+    let folder = host.worktree("side");
+    let side = digest_key(&folder);
+    let daemon = host.restart_with(&[host.pane("p")]).await;
+    daemon.put(Some(&side), vec![tab("t", "p"), web("w")]).await;
+    daemon.put(Some(&side), vec![web("w")]).await;
+    host.remove_worktree(&folder);
+    daemon.service.read_layout("ws", Some(&side)).await.unwrap();
+    pass(GRACE * 6).await;
+    assert_eq!(names(&daemon, &side), ["w"]);
+    assert_eq!(names(&daemon, "main"), ["tab:owner-p"]);
+}
+
+/// A removed SSH project takes no layouts while it is out of the list of SSH projects.
+#[tokio::test(start_paused = true)]
+async fn a_removed_ssh_project_takes_no_layouts() {
+    let host = Host::new();
+    let daemon = host.start();
+    let id = format!("ssh:{}", "a".repeat(64));
+    assert!(ferryx_foundation::ssh_prefix::is_remote(&id));
+    daemon
+        .service
+        .handle_unregister_workspace(&id)
+        .await
+        .unwrap();
+    let written = daemon
+        .service
+        .write_layout(&id, MAIN, 0, vec![web("w")])
+        .await;
+    assert!(matches!(written, Err(LayoutPutError::Unavailable)));
+    assert!(daemon.service.pane_continuity.layouts().layouts.is_empty());
+}

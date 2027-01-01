@@ -335,6 +335,10 @@ impl ContinuityFile for PaneLayouts {
                 .map(|layout| (layout.workspace_id.clone(), layout.worktree_key.clone()))
                 .collect()
         });
+        let keys = layouts
+            .iter()
+            .map(|layout| (layout.workspace_id.clone(), layout.worktree_key.clone()));
+        self.unlisted.extend(keys.filter(is_rest));
         self
     }
 }
@@ -662,6 +666,18 @@ fn dropped_sessions(
     dropped.into_iter().map(str::to_owned).collect()
 }
 
+/// Where the tabs are kept that did not fit into the document `key`. No client can name that.
+pub(super) fn rest_of(key: &LayoutKey) -> LayoutKey {
+    let document = key.1.as_deref().unwrap_or_default();
+    (key.0.clone(), Some(format!("{REST}{document}")))
+}
+
+pub(super) fn is_rest(key: &LayoutKey) -> bool {
+    key.1.as_deref().is_some_and(|key| key.starts_with(REST))
+}
+
+const REST: &str = "rest:";
+
 fn layout_changes(
     before: &PaneLayouts,
     after: &PaneLayouts,
@@ -684,6 +700,9 @@ fn layout_changes(
         .iter()
         .filter_map(|layout| {
             let previous = old.remove(&key(layout));
+            if is_rest(&key(layout)) {
+                return None;
+            }
             if previous == Some(layout) {
                 return None;
             }
@@ -701,7 +720,7 @@ fn layout_changes(
             .layouts
             .iter()
             .map(key)
-            .filter(|key| old.contains_key(key) && Some(key) != evicted)
+            .filter(|key| old.contains_key(key) && Some(key) != evicted && !is_rest(key))
             .map(|key| change(key, 0, Vec::new())),
     );
     changes

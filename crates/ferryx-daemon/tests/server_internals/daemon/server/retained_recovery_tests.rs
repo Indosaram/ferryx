@@ -196,11 +196,15 @@ async fn a_project_is_not_added_again_before_its_removal_is_finished() {
             .expect("the desktop is asked for its list again");
         let synced = request(&daemon, sync()).await;
         assert!(matches!(synced, DaemonResponse::RegisterWorkspaceOk));
-        assert_eq!(members(), 1, "{file}");
+        // The list alone does not add the project again; the request below does.
+        assert_eq!(members(), 0, "{file}");
         let records = service.pane_continuity.records();
         assert_eq!(records.records["a"].state, PaneState::Closed, "{file}");
         let added = request(&daemon, register("ws", repo.path())).await;
         assert!(matches!(added, DaemonResponse::RegisterWorkspaceOk));
+        let synced = request(&daemon, sync()).await;
+        assert!(matches!(synced, DaemonResponse::RegisterWorkspaceOk));
+        assert_eq!(members(), 1, "{file}");
         assert_eq!(service.layout("ws").revision, 0, "{file}");
 
         let next = DaemonServer::new_with_paths(

@@ -6434,3 +6434,49 @@ async fn the_phones_ssh_delete_refuses_while_a_panes_folder_is_unknown() {
     fixture.close().await;
     outcome.unwrap();
 }
+
+/// What its machine answers is kept for when it does not answer, also after the project was removed
+/// and added again.
+#[tokio::test]
+async fn an_ssh_project_added_again_is_kept_here_again() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let host = fixture.pair().await?;
+        register_workspace(&fixture.host_state, &workspace).await?;
+        let (desktop, ssh_id) = ssh_desktop(&fixture, &root.path().join("viewer"), &workspace);
+        fixture
+            .paired_service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, SSH_HOST.into())
+            .await
+            .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
+        let sessions = desktop.session_service();
+        let slug = Some("wt:feat");
+        let mut tabs = one_leaf("");
+        tabs[0].id = "t".into();
+        let read = sessions.read_layout(&ssh_id, slug).await.expect("linked");
+        sessions
+            .write_layout(&ssh_id, slug, read.revision, tabs.clone())
+            .await
+            .map_err(|error| anyhow::anyhow!("put: {error:?}"))?;
+        sessions
+            .handle_unregister_workspace(&ssh_id)
+            .await
+            .map_err(|error| anyhow::anyhow!(error))?;
+        // The same host and folder give the same id, and the project is in the store again.
+        let read = sessions.read_layout(&ssh_id, slug).await.expect("linked");
+        let mut more = tabs.clone();
+        more[0].id = "u".into();
+        let put = sessions
+            .write_layout(&ssh_id, slug, read.revision, more)
+            .await;
+        sessions.read_layout(&ssh_id, slug).await;
+        let kept = sessions.layout_for(&ssh_id, slug).tabs.len();
+        anyhow::ensure!(kept == 1, "nothing is kept here any more");
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    fixture.close().await;
+    outcome.unwrap();
+}

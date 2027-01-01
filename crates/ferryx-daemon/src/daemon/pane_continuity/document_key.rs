@@ -8,9 +8,12 @@
 //! After that the key is only that of the project's own folder. When this worktree is removed, its
 //! document stays under the key, counts for no pane, and is there again for a worktree in the same
 //! folder.
+//!
+//! Tabs that do not fit into the document they move to wait beside it, under a key no client can name,
+//! and follow when a write makes room (`take_rest`).
 
 use super::placement::{join_documents, keep_each_in_one_place, project_root, resolved};
-use super::store::PaneLayouts;
+use super::store::{is_rest, rest_of, PaneLayouts};
 use crate::daemon::plain_ssh_targets::plain_layout_key;
 use crate::daemon::session_service::{
     bump_layout_generation, is_layout_of, layout_key, DaemonSessionService, LayoutKey,
@@ -235,8 +238,13 @@ impl DaemonSessionService {
     }
 
     /// Finds out whether people can open the document of a slug, and moves one that an earlier
-    /// version kept there for another folder, once. `listed` is what Git records, where that is known.
-    async fn settle_slug(&self, document: &LayoutKey, slug: &str, listed: Option<Recorded>) {
+    /// version kept there for another folder, once. `listed` is what Git answered, where it was asked.
+    async fn settle_slug(
+        &self,
+        document: &LayoutKey,
+        slug: &str,
+        listed: Option<Option<Recorded>>,
+    ) {
         let (workspaces, workspace) = (Arc::clone(&self.workspace_service), document.0.clone());
         let own_slug = slug.to_owned();
         let has_own = ferryx_foundation::task::spawn_blocking(move || {
@@ -257,7 +265,7 @@ impl DaemonSessionService {
             Some(false) if !is_unsettled(&self.pane_continuity.layouts()) => false,
             Some(false) => {
                 let listed = match listed {
-                    Some(listed) => Some(listed),
+                    Some(listed) => listed,
                     None => self.recorded_worktrees(&document.0).await,
                 };
                 let Some(listed) = listed else {
@@ -329,6 +337,15 @@ impl DaemonSessionService {
         asked
     }
 
+    /// Takes over tabs that had no room in this document, as far as there is some now.
+    pub(in crate::daemon) async fn take_rest(&self, document: &LayoutKey) {
+        let rest = rest_of(document);
+        let layouts = self.pane_continuity.layouts();
+        if layouts.layouts.iter().any(|it| is_layout_of(it, &rest)) {
+            self.join_stored(rest, document.clone()).await;
+        }
+    }
+
     /// `false` when the write failed; the next request tries again.
     async fn join_stored(&self, from: LayoutKey, to: LayoutKey) -> bool {
         // A target that gets Ferryx later takes over what is noted as kept here.
@@ -355,13 +372,8 @@ impl DaemonSessionService {
                     }
                 }
                 let joined = join_documents(file, &from, &to, &records.records);
-                file.unlisted.remove(&from);
-                if file.layouts.iter().any(|it| is_layout_of(it, &from)) {
-                    tracing::warn!(
-                        workspace_id = from.0,
-                        "Two layouts of a worktree do not fit into one"
-                    );
-                    file.unlisted.insert(from.clone());
+                if !file.layouts.iter().any(|it| is_layout_of(it, &from)) {
+                    file.unlisted.remove(&from);
                 }
                 // Nobody closed the document that went, so it is not announced.
                 Ok::<_, std::convert::Infallible>((joined, Some(from)))
@@ -436,6 +448,11 @@ impl DaemonSessionService {
             let Some(key) = document.1.clone().filter(|key| key != "main") else {
                 continue;
             };
+            if is_rest(&document) {
+                let owner = key.split_once(':').map(|(_, owner)| owner.to_owned());
+                self.take_rest(&(document.0, owner)).await;
+                continue;
+            }
             if crate::ssh::projects::is_remote(&document.0) {
                 self.ssh_document_of(document, &key).await;
                 continue;
@@ -444,16 +461,12 @@ impl DaemonSessionService {
                 let recorded = self.recorded_worktrees(&document.0).await;
                 listed.insert(document.0.clone(), recorded);
             }
-            // Git answers no better a moment later.
-            let Some(recorded) = listed[&document.0].clone() else {
-                continue;
-            };
-            match key.strip_prefix("wt:") {
-                Some(slug) => self.settle_slug(&document, slug, Some(recorded)).await,
-                None => {
-                    self.digest_document_of(document, &key, Some(recorded))
-                        .await;
-                }
+            // Git answers no better a moment later. An own folder is found without it.
+            let recorded = listed[&document.0].clone();
+            if let Some(slug) = key.strip_prefix("wt:") {
+                self.settle_slug(&document, slug, Some(recorded)).await;
+            } else if recorded.is_some() {
+                self.digest_document_of(document, &key, recorded).await;
             }
         }
         // A worktree that an earlier daemon missed may be there again.

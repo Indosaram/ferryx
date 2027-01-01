@@ -5,7 +5,7 @@
 use super::document_key::is_checkout;
 use super::records::{current_id_in, is_background, named_sessions, TAB_GRACE_MS};
 use super::recovery::remove_leaves;
-use super::store::{LayoutChange, PaneLayouts, PaneRecord, PaneState, PaneTab};
+use super::store::{rest_of, LayoutChange, PaneLayouts, PaneRecord, PaneState, PaneTab};
 use crate::daemon::session_service::{
     bump_layout_generation, eviction_for, is_layout_of, store_bucket, touch_layout,
     validate_layout_tabs, DaemonSessionService, LayoutKey, MAX_SHARED_LAYOUT_TABS,
@@ -214,8 +214,8 @@ pub(super) fn keep_each_in_one_place(
 }
 
 /// Moves the tabs of the document `from` into `to`, which is the one of the same worktree. A tab both
-/// have stays as it is in `to`, and a pane that a window placed in either keeps that tab. `None` when
-/// one document cannot hold them all.
+/// have stays as it is in `to`, and a pane that a window placed in either keeps that tab. What one
+/// document cannot hold is kept beside it, until there is room. `None` when nothing could move.
 pub(super) fn join_documents(
     file: &mut PaneLayouts,
     from: &LayoutKey,
@@ -248,7 +248,13 @@ pub(super) fn join_documents(
             || here.window.contains(&id)
             || (here.daemon.contains(&id) && !there.window.contains(&id))
     });
+    let count = moved.len();
+    let mut rest = Vec::new();
     for mut tab in moved {
+        if !rest.is_empty() {
+            rest.push(tab);
+            continue;
+        }
         let own = tab.id.clone();
         let mut copy = 1;
         let is_there = |id: &str| tabs.iter().any(|other| other.id == id);
@@ -260,11 +266,27 @@ pub(super) fn join_documents(
             tab.id = format!("{own}-{copy}");
         }
         tabs.push(tab);
+        if !validate_layout_tabs(&tabs) {
+            rest.extend(tabs.pop().map(|tab| SharedTab { id: own, ..tab }));
+        }
     }
-    if !validate_layout_tabs(&tabs) {
+    let kept = rest_of(to);
+    if from == &kept && count > 0 && rest.len() == count {
         return None;
     }
     file.layouts.retain(|layout| !is_layout_of(layout, from));
+    if !rest.is_empty() {
+        tracing::info!(tabs = rest.len(), "A layout has no room for older tabs yet");
+        match position(file, &kept) {
+            Some(at) => file.layouts[at].tabs.extend(rest),
+            None => file.layouts.push(SharedLayout {
+                revision: 1,
+                tabs: rest,
+                ..SharedLayout::empty_for(&kept.0, kept.1.as_deref())
+            }),
+        }
+        file.unlisted.insert(kept);
+    }
     keep_one_place(file, to, &current.tabs, &mut tabs, records);
     let joined = SharedLayout {
         // Later than both, so that a client of either reads it.
