@@ -128,12 +128,17 @@ impl Received {
     }
 }
 
-/// The numbers of the complete lines in `bytes`, in their order.
+/// The numbers of the complete lines in `bytes`, in their order. A line ends at its line break or at
+/// an escape sequence: a repaint moves the cursor from its history to its screen with one. Only a line
+/// with its whole text counts.
 fn numbers(bytes: &[u8]) -> Vec<u32> {
     let complete = bytes.iter().rposition(|byte| *byte == b'\n').unwrap_or(0);
     String::from_utf8_lossy(&bytes[..complete])
-        .split('\n')
-        .filter_map(|line| number_of(line.trim_end_matches('\r')))
+        .split(['\n', '\x1b'])
+        .filter_map(|text| {
+            let text = text.trim_end_matches('\r');
+            number_of(text).filter(|line| text.ends_with(&numbered(*line)))
+        })
         .collect()
 }
 
@@ -689,7 +694,7 @@ async fn scenario_m_a_pane_more_lines_behind_than_are_retained_is_told_what_it_l
 }
 
 /// Fewer lines than are retained, but coloured, and so more bytes than the ring holds. The gap comes from
-/// the ring, and the retained lines fill it: the pane is told, and has every line.
+/// the ring, and the retained lines fill it: the stream reports it, and the pane has every line.
 #[tokio::test(flavor = "multi_thread")]
 async fn scenario_m_a_pane_more_bytes_behind_than_the_ring_holds_is_told_what_it_lost() {
     let mut session = Session::start().await;
@@ -726,10 +731,12 @@ fn assert_told(session: &Session, cut: &Cut, last: u32) {
 }
 
 /// The person at the pane, not only its stream, is told: right above the oldest line the pane still has.
-/// The coloured output is all there again, as the owner retains it, and the notice then stands on top.
+/// The coloured output is all there again, as the owner retains it, and then nothing says otherwise.
 #[tokio::test(flavor = "multi_thread")]
 async fn scenario_m_a_pane_that_missed_output_says_so_on_screen() {
-    for (command, seen, last) in [("lines", 3000, 9000), ("coloured", 500, 2500)] {
+    for (command, seen, last, misses) in
+        [("lines", 3000, 9000, true), ("coloured", 500, 2500, false)]
+    {
         let mut session = Session::start().await;
         session.print(command, 1, seen).await;
         session.print_unseen(command, seen + 1, last).await;
@@ -739,7 +746,14 @@ async fn scenario_m_a_pane_that_missed_output_says_so_on_screen() {
             "{command}: shows lines from {first}, notices above {:?}",
             shown.notices
         ));
-        assert_eq!(shown.notices, BTreeSet::from([first]), "{command}");
+        let notices = if misses {
+            assert!(first > seen + 1, "{command}: nothing was missed");
+            BTreeSet::from([first])
+        } else {
+            assert_eq!(first, 1, "{command}: a line is missing");
+            BTreeSet::new()
+        };
+        assert_eq!(shown.notices, notices, "{command}");
     }
 }
 
