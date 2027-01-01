@@ -2,9 +2,10 @@
 // Two real Ferryx desktops and two phone pages on isolated daemons, compared with the owner's
 // documents after every step of the all-device continuity plan. Linux only.
 //   bun scripts/qa/all-device-sync/run.mjs --evidence DIR [--old-machine a|b] [--until gate|paired]
-//     [--cut b] [--build DIR]
+//     [--rounds N] [--cut b] [--build DIR]
 // --old-machine  that machine runs the build of the commit before the change (OLD_COMMIT)
-// --until        stop after an earlier stage
+// --until        stop after an earlier stage; takeovers hands every terminal of two worktrees round
+//                all four clients --rounds times instead of the steps
 // --cut b        take desktop B's link down before the first step: the comparison has to fail
 // --build DIR    keep the built programs there and use what an earlier run left; by default every
 //                run builds this checkout
@@ -27,13 +28,15 @@ const { values: options } = parseArgs({ options: {
   evidence: { type: 'string' },
   'old-machine': { type: 'string' },
   until: { type: 'string', default: 'steps' },
+  rounds: { type: 'string', default: '10' },
   cut: { type: 'string' },
   build: { type: 'string' },
 } });
 const fail = (message) => { console.error(`all-device-sync: ${message}`); process.exit(2); };
 if (process.platform !== 'linux') fail('Linux only');
 if (!options.evidence) fail('--evidence DIR is required');
-if (!['gate', 'paired', 'steps'].includes(options.until)) fail('--until takes gate, paired or steps');
+if (!['gate', 'paired', 'takeovers', 'steps'].includes(options.until)) fail('--until takes gate, paired, takeovers or steps');
+if (!(Number(options.rounds) > 0)) fail('--rounds takes a number');
 if (![undefined, 'a', 'b'].includes(options['old-machine'])) fail('--old-machine takes a or b');
 if (![undefined, 'b'].includes(options.cut)) fail('--cut takes b');
 

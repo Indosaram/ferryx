@@ -6,6 +6,8 @@
 import { appendFileSync, closeSync, copyFileSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
+import net from 'node:net';
+
 import { reserveFreePort, waitUntil } from '../browser-vault-everywhere/cluster.mjs';
 import { serveFront } from '../supervisor-f3/web-front.mjs';
 import { Desktop, NATIVE_STAND_INS, Phone } from './clients.mjs';
@@ -272,6 +274,7 @@ export async function scenario({ cluster, plan, options, report }) {
    */
   const compareContent = async (step, key) => {
     const rows = [];
+    const read = async (client, leafId) => (client instanceof Phone ? { text: await client.screenText() } : await client.paneContent(leafId));
     (report.content ??= []).push({ step, key, rows });
     for (const tab of (await document(key)).tabs) {
       for (const { leafId, backendSessionId } of leavesOf(tab.paneTree).filter((leaf) => leaf.backendSessionId)) {
@@ -279,6 +282,8 @@ export async function scenario({ cluster, plan, options, report }) {
         const word = `shown-${number}-everywhere`;
         const answer = await cluster.machines.get('a').daemonRpc({ type: 'write', sessionId: backendSessionId, data: Buffer.from(`printf 'shown-%s-everywhere\\n\\n\\n\\n' ${number}\r`).toString('base64') });
         if (answer.type !== 'writeOk') throw new Error(`write to ${backendSessionId}: ${JSON.stringify(answer)}`);
+        record('a', backendSessionId);
+        const showing = [];
         // One after the other: a machine gives a terminal to one other device at a time, and the
         // next one has to take it over, as the client tells its person.
         for (const client of clients.filter((candidate) => candidate.shows === key && !candidate.offline)) {
@@ -288,27 +293,69 @@ export async function scenario({ cluster, plan, options, report }) {
           try {
             if (client instanceof Phone) await client.openSession(backendSessionId);
             else await client.selectTab(tab.id);
+            if (client instanceof Desktop && client.machine.role === 'b') record('b', client.sessionOf(leafId));
             await client.until(`the word ${word}`, async () => {
               if (!tookOver) tookOver = await client.takeOver();
-              last = client instanceof Phone ? { text: await client.screenText() } : await client.paneContent(leafId);
+              last = await read(client, leafId);
               return last.text.includes(word) && (last.colors === undefined || last.colors > CURSOR_COLORS);
             }, CONTENT_LIMIT_MS);
             rows.push({ client: client.name, session: backendSessionId, ms: Date.now() - since, tookOver, colors: last.colors });
+            showing.push(client);
+            // Taking a terminal over empties it on no other client either.
+            for (const other of tookOver ? showing : []) {
+              let seen = {};
+              const row = { client: other.name, session: backendSessionId, after: client.name };
+              rows.push(row);
+              await other.until(`the word ${word} after ${client.name} took the terminal over`, async () => {
+                seen = await read(other, leafId);
+                return seen.text.includes(word);
+              }, CONTENT_LIMIT_MS).then(({ elapsedMs }) => { row.ms = elapsedMs; }, async (error) => {
+                Object.assign(row, { ms: null, ...seen });
+                const text = `${step}: ${other.name} lost what session ${backendSessionId} of ${key} printed: ${error.message}; it shows ${JSON.stringify(seen)}`;
+                log(`FAIL ${text}`);
+                report.failures.push(text);
+                await other.dump(`content-${number}-after-${client.name}`);
+              });
+            }
           } catch (error) {
             const text = `${step}: ${client.name} does not show what session ${backendSessionId} of ${key} printed: ${error.message}; it shows ${JSON.stringify(last)}`;
             log(`FAIL ${text}`);
             report.failures.push(text);
             const row = { client: client.name, session: backendSessionId, ms: null, tookOver, ...last };
             rows.push(row);
-            if (client instanceof Desktop) row.pane = await client.paneState(leafId);
+            row.owner = await cluster.machines.get('a').daemonRpc({ type: 'attach', sessionId: backendSessionId });
+            if (client instanceof Desktop) {
+              row.pane = await client.paneState(leafId);
+              row.daemon = await client.machine.daemonRpc({ type: 'attach', sessionId: client.sessionOf(leafId) });
+            }
             await client.dump(`content-${number}`);
           }
         }
       }
     }
     for (const client of clients.filter((candidate) => candidate.shows === key && !candidate.offline)) await client.screenshot(`content-${step.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}-${key.replace(':', '-')}`);
-    log(`${step}: content of ${key}: ${rows.map((row) => `${row.client} ${row.ms} ms${row.tookOver ? ' taken over' : ''}${row.colors === undefined ? '' : ` ${row.colors} colors`}`).join(', ')}`);
+    log(`${step}: content of ${key}: ${rows.filter((row) => !row.after || row.ms === null).map((row) => `${row.client} ${row.ms} ms${row.tookOver ? ' taken over' : ''}${row.colors === undefined ? '' : ` ${row.colors} colors`}`).join(', ')}`);
   };
+  /** Notes, with its time, what a machine's daemon sends whoever shows a session; changes nothing. */
+  const recorded = new Set();
+  const record = (role, sessionId) => {
+    if (!sessionId || recorded.has(`${role} ${sessionId}`)) return;
+    recorded.add(`${role} ${sessionId}`);
+    const socket = net.createConnection({ path: path.join(cluster.machines.get(role).layout.runtimeDir, 'daemon.sock') });
+    let rest = '';
+    socket.setEncoding('utf8');
+    socket.on('data', (chunk) => {
+      const lines = (rest + chunk).split('\n');
+      rest = lines.pop();
+      for (const line of lines) appendFileSync(path.join(evidence, 'streams.jsonl'), `{"at":${Date.now()},"role":"${role}","session":"${sessionId}","message":${line}}\n`);
+    });
+    // A daemon that restarts or a session that ends closes it; the next check records again.
+    socket.on('error', (error) => log(`recording ${role} ${sessionId}: ${error.message}`));
+    socket.on('close', () => recorded.delete(`${role} ${sessionId}`));
+    socket.write(`${JSON.stringify({ type: 'attach', sessionId })}\n`);
+    recordings.push(socket);
+  };
+  const recordings = [];
   /** A mixed pair agrees once the window regains focus after its last full pass. */
   const refocus = async () => {
     for (const { env } of clients.filter((client) => client instanceof Desktop)) {
@@ -417,6 +464,18 @@ export async function scenario({ cluster, plan, options, report }) {
     await compare('paired: desktop B opens a tab', since, (docs) => docs.main.tabs.some((tab) => tab.id === second));
     await compareContent('paired', 'main');
     if (options.until === 'paired') return;
+    if (options.until === 'takeovers') {
+      await open(desktopB, 'wt:third');
+      const [{ id: split }] = await desktopB.tabs();
+      await desktopB.splitTab(split);
+      for (let round = 1; round <= Number(options.rounds); round += 1) {
+        for (const key of ['wt:third', 'main']) {
+          await Promise.all([desktopA, desktopB, phone1, phone2].map((client) => open(client, key)));
+          await compareContent(`round ${round}`, key);
+        }
+      }
+      return;
+    }
     if (options.cut === 'b') gate.cut(b.layout.root);
 
     // ---- the seven steps --------------------------------------------------------------------
@@ -428,6 +487,7 @@ export async function scenario({ cluster, plan, options, report }) {
     await compare('step 1: phone 1 opens a session in worktree 2', since, (docs) => session(docs, 'wt:second').length === 1);
     if (options.cut) return;
     const [opened] = session(await documents(), 'wt:second');
+    await compareContent('step 1', 'wt:second');
 
     await open(desktopB, 'wt:third');
     const [{ id: kept }] = await desktopB.tabs();
@@ -444,6 +504,8 @@ export async function scenario({ cluster, plan, options, report }) {
 
     // The emptied worktree has nothing to look at any more.
     await open(phone1, 'main');
+    await compareContent('step 3', 'main');
+    await compareContent('step 3', 'wt:third');
 
     // Step 4 needs a browser tab, a terminal, and two tabs to rename in the same worktree.
     const doomed = await desktopB.newTab('terminal');
@@ -504,6 +566,7 @@ export async function scenario({ cluster, plan, options, report }) {
     const [openedByPhone] = session(await documents(), 'wt:fourth');
     await phone1.openSession(openedByPhone);
     await phone1.until('prompt', async () => (await phone1.screenText()).includes('#'));
+    await compareContent('step 5', 'wt:fourth');
     // Not by typing `exit`: a shell that ends by itself keeps its tab on every device, and a phone
     // has no control that closes one.
     since = await desktopA.killSession(openedByPhone);
@@ -536,6 +599,7 @@ export async function scenario({ cluster, plan, options, report }) {
     since = Date.now();
     await Promise.all([open(phone1, 'wt:fifth'), open(desktopA, 'wt:fifth')]);
     await compare('also: phone 1 and desktop A open an empty worktree at once', since, (docs) => session(docs, 'wt:fifth').length > 0);
+    await compareContent('at once', 'wt:fifth');
 
     for (const key of keys) {
       await Promise.all([desktopA, desktopB2, phone1, phone2].map((client) => open(client, key)));
@@ -554,6 +618,7 @@ export async function scenario({ cluster, plan, options, report }) {
     throw error;
   } finally {
     stopping = true;
+    for (const socket of recordings) socket.destroy();
     for (const client of clients) await client.close().catch(() => {});
     for (const [role, { layout }] of cluster.machines) {
       for (const file of [layout.daemonLog, path.join(layout.dataDir, 'logs', 'daemon.log')]) {

@@ -170,6 +170,9 @@ export class Desktop extends Session {
     return { saved, status: sessionId && await this.run('return window.__TAURI_INTERNALS__.invoke("cmd_terminal_remote_status", { sessionId: arguments[0] }).catch((error) => ({ error }))', sessionId) };
   }
 
+  /** The name this desktop's own daemon has for the session of a leaf. */
+  sessionOf(leafId) { return this.savedSession(leafId); }
+
   /** Presses "Use here" when the shown pane says another device controls it, and tells whether it did. */
   async takeOver() {
     const button = await this.find('[data-testid="terminal-pane-overlay"] button', 'Use here');
