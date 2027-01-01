@@ -10,6 +10,11 @@ const say = strings.machines;
 const press = (testID: string) => fireEvent.press(screen.getByTestId(testID));
 const online = () => openComputer().connection;
 type Phone = Awaited<ReturnType<typeof openPhone>>;
+/** Presses the destructive answer of the last question. Fails when nothing was asked. */
+async function confirm() {
+  const answer = jest.mocked(Alert.alert).mock.lastCall?.[2]?.find(({ style }) => style === "destructive");
+  await act(async () => answer!.onPress!());
+}
 beforeEach(() => void jest.spyOn(Alert, "alert").mockImplementation(() => undefined));
 afterEach(() => jest.restoreAllMocks());
 
@@ -137,8 +142,8 @@ test("a pairing that the computer refuses is replaced through the sign-in, and d
   await openRow("machine-paired:https://relay.ferryx.dev/host/attic");
   await phone.settled();
   await fireEvent.press(screen.getByText(strings.connection.signInAgain));
-  const asked = jest.mocked(Alert.alert).mock.lastCall?.[2];
-  if (asked) await act(async () => asked.find(({ style }) => style === "destructive")?.onPress?.());
+  expect(phone.data.hosts()).toHaveLength(1);
+  await confirm();
   await phone.settled();
   expect(screen.getByTestId("sign-in")).toBeTruthy();
   expect(phone.data.hosts()).toHaveLength(0);
@@ -148,7 +153,7 @@ test("a pairing that the computer refuses is replaced through the sign-in, and d
 test("the plan limit closes the connections, and says what is used and until when", async () => {
   Platform.OS = "ios";
   const studio = openComputer();
-  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => studio.connection });
+  const phone = await openPhone({ stored: { ...SIGNED_IN, ...DRAFT }, computers: [computer("studio")], open: async () => studio.connection });
   expect(studio.connection).toMatchObject({ closes: 0 });
   jest.mocked(phone.service.entitlement).mockResolvedValue({ plan: "free", status: "stopped", limit: 1, used: 3, graceEndsAt: 1_798_000_000 });
   jest.mocked(phone.service.computers).mockRejectedValue(refused("REMOTE_SUSPENDED", 402, { plan: "free", status: "stopped", graceEndsAt: 1_798_000_000 }));
@@ -158,10 +163,13 @@ test("the plan limit closes the connections, and says what is used and until whe
   expect(screen.getByText(/Grace period end/)).toBeTruthy();
   expect(studio.connection).toMatchObject({ closes: 1 });
   await press("plan-sign-out");
-  const asked = jest.mocked(Alert.alert).mock.lastCall?.[2];
-  if (asked) await act(async () => asked.find(({ style }) => style === "destructive")?.onPress?.());
+  await phone.settled();
+  expect(jest.mocked(Alert.alert).mock.lastCall?.slice(0, 2)).toEqual([strings.account.signOutQuestion, strings.account.signOutDetail]);
+  expect(phone.kept.has("ferryx.chatDraft.a")).toBe(true);
+  await confirm();
   await phone.settled();
   expect(screen.getByTestId("sign-in")).toBeTruthy();
+  expect(phone.kept.has("ferryx.chatDraft.a")).toBe(false);
 });
 
 test("a computer whose key is unknown is not called unpaired", () => {

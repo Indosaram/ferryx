@@ -132,6 +132,8 @@ export const strings = {
     signOut: "Sign out",
     signOutQuestion: "Sign out of Ferryx?",
     signOutDetail: "Unsent messages and drafts on this phone are removed. Your computers keep running.",
+    signOutFailed: "You are still signed in",
+    signOutFailedDetail: "This phone could not remove the account's data. Free up some space, then sign out again.",
     cancel: "Cancel",
     remove: {
       open: "Delete account",

@@ -1,10 +1,11 @@
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
-import { Alert, View } from "react-native";
+import { View } from "react-native";
 
 import { internalBuild } from "../../internalBuild";
 import { strings } from "../../strings";
-import { haptic, Row, RowGroup, Screen, Sheet, useTheme } from "../../ui";
+import { Row, RowGroup, Screen, Sheet, useTheme } from "../../ui";
 import { useAccount, usePhoneData } from "./AccountProvider";
+import { askSignOut } from "./askSignOut";
 import type { AccountEntries, AccountParams } from "./screens";
 
 /** The account and what belongs to it. */
@@ -13,18 +14,6 @@ export function AccountSheet({ navigation, entries }: NativeStackScreenProps<Acc
   const { mode } = useTheme();
   const email = usePhoneData((data) => data.accountEmail());
   const say = strings.account;
-  const askSignOut = () =>
-    Alert.alert(say.signOutQuestion, say.signOutDetail, [
-      { text: say.cancel, style: "cancel" },
-      {
-        text: say.signOut,
-        style: "destructive",
-        onPress: () => {
-          haptic("warning");
-          void signOut();
-        },
-      },
-    ]);
   return (
     <Sheet title={say.title} scrolls onClose={navigation.goBack}>
       <Screen testID="account">
@@ -39,7 +28,7 @@ export function AccountSheet({ navigation, entries }: NativeStackScreenProps<Acc
             {internalBuild() ? <Row testID="open-build-info" icon="settings" title={say.buildInfo} opens onPress={() => navigation.navigate("BuildInfo")} /> : null}
           </RowGroup>
           <RowGroup>
-            <Row testID="sign-out" icon="undo" title={say.signOut} onPress={askSignOut} />
+            <Row testID="sign-out" icon="undo" title={say.signOut} onPress={() => askSignOut(signOut)} />
             <Row testID="open-delete" icon="delete" title={say.remove.open} opens onPress={() => navigation.navigate("DeleteAccount")} />
           </RowGroup>
         </View>

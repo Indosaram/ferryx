@@ -97,6 +97,17 @@ test("signing out is asked first, tells the service and shows the sign-in", asyn
   expect(screen.queryByText(strings.connection.signedOut)).toBeNull();
 });
 
+test("a sign-out that this phone could not store says so", async () => {
+  const phone = await openPhone({ stored: SIGNED_IN });
+  await phone.header(say.open);
+  await press("sign-out");
+  jest.spyOn(phone.data, "signOut").mockRejectedValue(new Error("no space"));
+  await confirm();
+  await phone.settled();
+  expect(jest.mocked(Alert.alert).mock.lastCall?.[0]).toBe(say.signOutFailed);
+  expect(screen.getByTestId("account")).toBeTruthy();
+});
+
 describe("deleting the account", () => {
   async function open(service = {}) {
     const phone = await openPhone({ stored: SIGNED_IN, service });
