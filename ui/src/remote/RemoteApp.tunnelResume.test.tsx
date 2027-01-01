@@ -141,9 +141,10 @@ describe("RemoteApp account tunnel resume", () => {
   });
 
   it.each([
-    ["at once", 0, true],
-    ["long after it was opened", TAKEOVER_PRESS_LIFETIME_MS, false],
-  ])("names the phone as the opener of a first shell started before the host's capabilities are known, and its terminal shown %s", async (_when, waitedMs, takes) => {
+    ["at once", 0, true, false],
+    ["long after it was opened", TAKEOVER_PRESS_LIFETIME_MS, false, false],
+    ["as the connection breaks", 0, true, true],
+  ])("names the phone as the opener of a first shell started before the host's capabilities are known, and its terminal shown %s", async (_when, waitedMs, takes, breaks) => {
     const created: Record<string, unknown>[] = [];
     const tunnel = makeTunnel();
     const answer = tunnel.fetchLike.getMockImplementation()!;
@@ -176,7 +177,10 @@ describe("RemoteApp account tunnel resume", () => {
       }
       return Promise.resolve(new Response("Not Found", { status: 404 }));
     });
-    vi.spyOn(attachTunnelModule, "openAccountTunnel").mockResolvedValue({ transport: tunnel as never, close: () => tunnel.close() });
+    vi.spyOn(attachTunnelModule, "openAccountTunnel").mockImplementation(async () => {
+      tunnel.isClosed = false;
+      return { transport: tunnel as never, close: () => tunnel.close() };
+    });
     vi.spyOn(accountAttachModule, "getOrCreateAttachKey").mockResolvedValue({
       publicKey: "phone-initiator-pub-key-base64",
       privateKey: "phone-initiator-priv-key-base64",
@@ -192,14 +196,29 @@ describe("RemoteApp account tunnel resume", () => {
     expect(created[0]).toMatchObject({ startup: { kind: "shell" }, opener: "viewer" });
 
     // A desktop that shows the new tab may have attached to it first: the person who opened it gets it, once.
-    tunnel.openWebSocket.mockImplementation(async (path: string) => new MockSocket(path));
+    const answered: string[] = [];
+    let isBroken = false;
+    tunnel.openWebSocket.mockImplementation(async (path: string) => {
+      if (path.startsWith("/api/v1/terminal/first")) {
+        if (breaks && !isBroken) {
+          isBroken = true;
+          tunnel.isClosed = true;
+        }
+        if (tunnel.isClosed) throw new TunnelError("STREAM_CLOSED", "transport has been closed");
+        answered.push(path);
+      }
+      return new MockSocket(path);
+    });
     await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
     const shownAt = Date.now() + waitedMs;
     vi.spyOn(Date, "now").mockImplementation(() => shownAt);
     await act(async () => { openRemoteTerminalView(); });
     const dials = () => tunnel.openWebSocket.mock.calls.map(([path]) => String(path)).filter((path) => path.startsWith("/api/v1/terminal/first"));
     await waitFor(() => expect(dials()).not.toHaveLength(0));
-    expect(dials().filter((path) => path.includes("takeover=1"))).toEqual(takes ? [dials()[0]] : []);
+    // Becoming visible, the page replaces a broken connection at once.
+    if (breaks) await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    await waitFor(() => expect(answered).not.toHaveLength(0));
+    expect(answered.filter((path) => path.includes("takeover=1"))).toEqual(takes ? [answered[0]] : []);
   });
 
   it("opens a first shell before the phone gives up on it when the host never says what it supports", async () => {

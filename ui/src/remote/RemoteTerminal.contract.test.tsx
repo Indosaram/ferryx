@@ -1127,6 +1127,37 @@ describe("remote terminal grid contract", () => {
     expect(onTakeoverConsumed).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps the takeover until the machine answers a dial", async () => {
+    vi.useFakeTimers();
+    const onTakeoverConsumed = vi.fn();
+    const paths: string[] = [];
+    const sockets: MockWebSocket[] = [];
+    const createWebSocket = vi.fn((path: string) => {
+      paths.push(path);
+      // The connection broke before the machine could answer.
+      if (paths.length === 1) return Promise.reject(new TunnelError("STREAM_CLOSED", "transport has been closed"));
+      const socket = new MockWebSocket("mock://answered");
+      sockets.push(socket);
+      return Promise.resolve(socket);
+    });
+    await act(async () => {
+      render(<RemoteTerminal sessionId="unanswered" token="token" daemonEpoch="1" isAccountSession
+        createWebSocket={createWebSocket} takeover onTakeoverConsumed={onTakeoverConsumed} onTakeOver={() => {}} />);
+    });
+    expect(paths).toHaveLength(1);
+    expect(onTakeoverConsumed).not.toHaveBeenCalled();
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+    expect(paths).toHaveLength(2);
+    expect(paths[1]).toContain("takeover=1");
+    expect(onTakeoverConsumed).toHaveBeenCalledTimes(1);
+
+    act(() => { sockets[0].onclose?.(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
+    expect(paths).toHaveLength(3);
+    expect(paths[2]).not.toContain("takeover=1");
+  });
+
   it("reports failure and avoids sending an empty or guessed value when daemonEpoch is genuinely unknown in account mode", async () => {
     const createWebSocket = vi.fn();
     const onTransportFailure = vi.fn();
