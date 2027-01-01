@@ -2734,10 +2734,13 @@ impl DaemonServer {
                         error: crate::paired_host::service::ServiceError::unavailable(),
                     },
                 },
-                Ok(DaemonRequest::PairedHostForget { host_id, expected_generation }) => match self.paired_hosts.forget(host_id, expected_generation).await {
-                    Ok(()) => DaemonResponse::PairedHostForgetOk,
-                    Err(error) => DaemonResponse::PairedHostError { error },
-                },
+                Ok(DaemonRequest::PairedHostForget { host_id, expected_generation }) => {
+                    tracing::info!(%host_id, generation = expected_generation.0, "a local client asked to forget a paired host");
+                    match self.paired_hosts.forget(host_id, expected_generation).await {
+                        Ok(()) => DaemonResponse::PairedHostForgetOk,
+                        Err(error) => DaemonResponse::PairedHostError { error },
+                    }
+                }
                 Ok(DaemonRequest::PairedHostRevoke { host_id, generation }) => {
                     // Sent only after an operation answered UNAUTHORIZED: revoked only when a
                     // fresh Capabilities re-check confirms the rejection.

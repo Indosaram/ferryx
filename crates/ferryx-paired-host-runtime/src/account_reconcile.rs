@@ -696,6 +696,7 @@ impl PairedHostService {
         if targets.is_empty() {
             return Vec::new();
         }
+        tracing::info!(hosts = ?targets, "forgetting paired hosts the account no longer covers");
         match self.forget_many(targets).await {
             Ok(forgotten) => forgotten,
             Err(error) => {
