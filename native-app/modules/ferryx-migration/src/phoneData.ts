@@ -107,6 +107,8 @@ export type PhoneDataOptions = {
   sha256Hex(text: string): Promise<string>;
   /** The key the Rust core opens tunnels with. */
   attachPublicKey(): Promise<string>;
+  /** Gives the core the stored key again, if it holds another one or none. Only while no tunnel is open. */
+  repairKey(): Promise<void>;
   /** Forgets what CarPlay, Android Auto and Live Voice sign in with while the app is not running. */
   clearCar(): Promise<void>;
 };
@@ -115,6 +117,7 @@ export type PhoneDataOptions = {
 export class PhoneData {
   private readonly listeners = new Set<() => void>();
   private identity: "importing" | "ready" = "importing";
+  private expired = false;
 
   private constructor(
     private readonly storage: UpgradeStorage,
@@ -161,7 +164,7 @@ export class PhoneData {
       [IDENTITY_KEY]: JSON.stringify({ tokenHash, origin, accountId }),
       [ORIGIN_KEY]: origin === DEFAULT_ORIGIN ? null : origin,
       [DRAFT_OWNER_KEY]: owner,
-    });
+    }, () => (this.expired = false));
   }
 
   /** The user signs out: unsent texts go too. */
@@ -173,8 +176,14 @@ export class PhoneData {
   sessionEnded(session: Pick<AccountSession, "token">): void {
     // The answer can be about a token that was replaced meanwhile.
     if (this.storage.get(TOKEN_KEY) !== session.token) return;
+    this.expired = true;
     this.keep("The ended session", this.withoutSession());
     void this.signOutCar();
+  }
+
+  /** Whether the service ended the session in this run, and nobody signed in since. */
+  sessionExpired(): boolean {
+    return this.expired;
   }
 
   subscribe(listener: () => void): () => void {
@@ -187,6 +196,16 @@ export class PhoneData {
   /** Ready once the core was seen to hold the key that paired computers know. */
   attachIdentity(): "importing" | "ready" {
     return this.identity;
+  }
+
+  /** Looks again for a key that could not be used so far. Connections wait for it, so no tunnel is open. */
+  async retryIdentity(): Promise<void> {
+    if (this.identity === "ready") return;
+    await this.options.repairKey().catch((error: unknown) => console.warn("The key of this phone could not be repaired", storeErrorName(error)));
+    // Another call can have been first.
+    if (!(await this.coreHasImportedKey()) || this.attachIdentity() === "ready") return;
+    this.identity = "ready";
+    this.tell();
   }
 
   // Paired computers.
@@ -332,8 +351,13 @@ export class PhoneData {
     return gone([STASH_KEY, DRAFT_OWNER_KEY, ...DRAFT_PREFIXES.flatMap((prefix) => this.storage.keys(prefix))]);
   }
 
-  private async change(changes: Record<string, string | null>): Promise<void> {
+  private async change(changes: Record<string, string | null>, stored?: () => void): Promise<void> {
     await this.storage.set(changes);
+    stored?.();
+    this.tell();
+  }
+
+  private tell(): void {
     for (const listener of [...this.listeners]) listener();
   }
 

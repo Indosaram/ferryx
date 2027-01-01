@@ -7,9 +7,8 @@ import { ConnectionStrip } from "./ConnectionStrip";
 import type { Engine } from "./engine";
 import type { Link } from "./link";
 import { initialState, type Phase } from "./machine";
-import { fakeAccess } from "./testing/fakes";
+import { fakeAccess, fakeHosts } from "./testing/fakes";
 import type { RoutePreferences, Target } from "./types";
-import { memoryHosts } from "./waiting";
 
 const TARGET: Target = { kind: "account", machineId: "m", name: "Mac" };
 
@@ -53,7 +52,7 @@ async function show(phase: Phase, target: Target = TARGET) {
   const fake = fakeEngine(phase);
   const onSignIn = jest.fn();
   const access = fakeAccess().port;
-  const hosts = memoryHosts();
+  const hosts = fakeHosts().port;
   const themes = createMemoryThemeStorage();
   const screenOf = (target: Target) => (
     <ThemeProvider storage={themes}>

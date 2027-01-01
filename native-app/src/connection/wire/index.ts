@@ -39,14 +39,14 @@ function isPairedAnew({ record, ownToken }: Entry, next: Target): boolean {
 export const createEngine: typeof CreateEngine = ({ access, hosts: stored, network, app, clientBuild }) => {
   const links = new Map<string, Entry>();
   const listeners = new Set<() => void>();
-  const hosts: HostMemory = {
-    ...stored,
-    replaceToken(hostId, previous, fresh) {
+  // On top of `stored` and not a copy of it, which would lose the methods of a class.
+  const hosts: HostMemory = Object.assign(Object.create(stored) as HostMemory, {
+    replaceToken(hostId: string, previous: string, fresh: string) {
       const entry = links.get(`paired:${hostId}`);
       if (entry) entry.ownToken = fresh;
       return stored.replaceToken(hostId, previous, fresh);
     },
-  };
+  });
   /** One object per choice, because React compares by identity. */
   const choices = new Map<string, RoutePreferences>();
   const preferencesOf = (hostId: string): RoutePreferences => {

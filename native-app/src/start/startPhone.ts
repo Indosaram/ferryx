@@ -30,12 +30,13 @@ export async function startPhone(choice?: MigrationChoice): Promise<Started> {
       randomUUID: () => Crypto.randomUUID(),
       sha256Hex: (text) => Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256, text),
       attachPublicKey: () => bindings.attachPublicKey(),
+      // Opening the store gives its key to the core again.
+      repairKey: async () => void (await bindings.upgradeStoreOpen()),
       clearCar: () => bindings.clearCarCredentials(),
     });
     const notices = [
       ...(notice ? [strings.migration.notices[notice]] : []),
       ...(machineKeysPending ? [strings.migration.machineKeysPending] : []),
-      ...(data.attachIdentity() === "ready" ? [] : [strings.migration.keyMissing]),
     ];
     return { state: "ready", phone: { data, themes: createStoredThemeStorage(storage), notices } };
   } catch {

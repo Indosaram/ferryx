@@ -1,4 +1,5 @@
 import { type NavigationProp, useNavigation } from "@react-navigation/native";
+import { useCallback, useSyncExternalStore } from "react";
 import { StyleSheet, View } from "react-native";
 import Animated, { FadeIn } from "react-native-reanimated";
 
@@ -15,7 +16,7 @@ const facts = runtimeFacts();
 /** Placeholder until the machine list replaces it: shows what the build runs on. */
 export function HomeScreen() {
   const navigation = useNavigation<NavigationProp<RootStackParamList>>();
-  const phone = usePhone();
+  const notices = useNotices();
   return (
     <Animated.View entering={FadeIn} style={styles.screen}>
       <List
@@ -28,7 +29,7 @@ export function HomeScreen() {
           <>
             <View style={styles.notes}>
               {coreFailure ? <ErrorNote message={strings.connectionsUnavailable(coreFailure)} /> : null}
-              {phone?.notices.map((notice) => <ErrorNote key={notice} message={notice} />)}
+              {notices.map((notice) => <ErrorNote key={notice} message={notice} />)}
             </View>
             {internalBuild() ? (
               <Row testID="open-gallery" icon="palette" title="Component gallery" opens onPress={() => navigation.navigate("Gallery")} />
@@ -38,6 +39,19 @@ export function HomeScreen() {
       />
     </Animated.View>
   );
+}
+
+/** What is wrong with the phone's stored state, as it is now. */
+function useNotices(): string[] {
+  const phone = usePhone();
+  const subscribe = useCallback((listener: () => void) => phone?.data.subscribe(listener) ?? (() => {}), [phone]);
+  const expired = useSyncExternalStore(subscribe, () => phone?.data.sessionExpired() ?? false);
+  const keyMissing = useSyncExternalStore(subscribe, () => phone?.data.attachIdentity() === "importing");
+  return [
+    ...(expired ? [strings.connection.signedOut] : []),
+    ...(keyMissing ? [strings.migration.keyMissing] : []),
+    ...(phone?.notices ?? []),
+  ];
 }
 
 const styles = StyleSheet.create({ screen: { flex: 1 }, notes: { gap: space.s } });
