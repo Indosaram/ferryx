@@ -2880,9 +2880,10 @@ pub async fn probe_paired_hosts(client: &MachineClient, service: &PairedHostServ
 
 /// Probes paired hosts on demand until `alive` reports false. While `watched` holds (a client
 /// subscribed to the inventory, or a paired session is live) a pass runs at start and then every
-/// `cadence.watched`; otherwise every `cadence.idle`. `wake` and a direct route coming up or
-/// going down start a pass at once, at most one per [`WAKE_PROBE_GAP`]; wakes and route
-/// changes still queued when a pass starts are covered by it, so a burst costs one pass.
+/// `cadence.watched`; otherwise every `cadence.idle`. `wake`, a direct route coming up or going
+/// down and, while `watched`, [`OFFLINE_PAUSE_ENDED`] start a pass at once, at most one per
+/// [`WAKE_PROBE_GAP`]; wakes and route changes still queued when a pass starts are covered by
+/// it, so a burst costs one pass.
 /// `watched` is re-read after every pass and wake, so whoever starts watching must also notify
 /// `wake`. The daemon passes [`PROBE_CADENCE`], [`PROBE_WAKE`] and the global route events;
 /// tests inject their own.
@@ -2910,6 +2911,7 @@ pub async fn run_probe_loop(
                 _ = tokio::time::sleep_until(since + interval) => false,
                 _ = wake.notified() => true,
                 _ = next_route_change(&mut routes) => true,
+                _ = OFFLINE_PAUSE_ENDED.notified(), if watched() => true,
             };
             if !alive() {
                 break;

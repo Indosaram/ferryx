@@ -608,11 +608,17 @@ async fn allocate_past_offline_pause(
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| "-".to_owned());
-        if relay_code == "MACHINE_OFFLINE" {
+        let now = std::time::Instant::now();
+        // A dial that passes the pause is refused like any other: only the first refusal after a
+        // pause starts the next, longer one.
+        if relay_code == "MACHINE_OFFLINE" && !offline_gate_active(origin, machine_id, now) {
             // One WARN per offline streak: an asleep machine would otherwise warn on every
             // retry for as long as it stays asleep.
-            let (pause, first) =
-                record_machine_offline(origin, machine_id, std::time::Instant::now());
+            let (pause, first) = record_machine_offline(origin, machine_id, now);
+            ferryx_foundation::task::spawn(async move {
+                tokio::time::sleep(pause).await;
+                super::client::OFFLINE_PAUSE_ENDED.notify_one();
+            });
             if first {
                 tracing::warn!(
                     machine_id = %machine_id,
@@ -632,7 +638,7 @@ async fn allocate_past_offline_pause(
                     "relay refused the egress session allocation"
                 );
             }
-        } else {
+        } else if relay_code != "MACHINE_OFFLINE" {
             tracing::warn!(
                 machine_id = %machine_id,
                 kind = ?kind,
