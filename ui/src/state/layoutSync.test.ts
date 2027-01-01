@@ -1207,6 +1207,55 @@ function windowOn(
   return { loop, shown, edit: (tabs: SharedTab[]) => { shown.tabs = tabs; loop.localChanged(); } };
 }
 
+describe("a pane whose session the owner gave a new id, in a document from before that", () => {
+  const leaf = (leafId: string, backendSessionId: string): SharedPane => ({ type: "leaf", leafId, backendSessionId });
+  /** Where the owner puts a session that no window placed. */
+  const byOwner = (id: string): SharedTab => ({ id: `tab:owner-${id}`, kind: "terminal", label: "Terminal", pinned: false, paneTree: leaf(`pane:owner-${id}`, id) });
+  const at = (tab: string, id: string) => paneTab(tab, leaf("leaf-k", id));
+  const twice = [byOwner("old"), at("k", "old")];
+
+  it("keeps its tab when it had another place before", () => {
+    const { tabs, view } = mergeLayouts({ base: twice, seen: twice, mine: [at("k", "new")], theirs: [at("k", "old")] });
+    expect(tabs).toEqual([at("k", "old")]);
+    expect(view).toEqual([at("k", "old")]);
+  });
+
+  it("goes where another window moved it", () => {
+    const moved = [at("m", "old"), paneTab("b")];
+    expect(mergeLayouts({ base: twice, seen: twice, mine: [at("k", "new")], theirs: moved }).tabs).toEqual(moved);
+  });
+
+  it("is in one tab after the owner lost the documents that had it", () => {
+    const mine = [at("k", "new")];
+    const theirs = [paneTab("m", leaf("leaf-m", "old"))];
+    const shownSince: [string, string][] = [["tab-k\0leaf-k", "old"], ["tab:owner-old\0pane:owner-old", "old"]];
+    expect(mergeLayouts({ base: mine, seen: mine, mine, shownSince, isBegunAgain: true, theirs }).tabs).toEqual(theirs);
+  });
+
+  it("is not taken for the one that was attached in its place and runs beside it", () => {
+    const base = [at("k", "other")];
+    const theirs = [at("k", "other"), paneTab("m", leaf("leaf-m", "old"))];
+    const shownSince: [string, string][] = [["tab-k\0leaf-k", "old"]];
+    const { tabs } = mergeLayouts({ base, seen: base, mine: [at("k", "next")], shownSince, theirs, isFormer: () => false });
+    expect(tabs.map(({ id }) => id)).toEqual(["tab-k", "tab-m"]);
+  });
+
+  it.each([
+    ["where it was", [at("k", "old")]],
+    ["where the owner had put it", [byOwner("old")]],
+    ["in the tab another window moved it to", [at("m", "old")]],
+    ["under its new id", [at("m", "new")]],
+  ])("stays closed when somebody closed it, %s", (_where, theirs) => {
+    const shownSince: [string, string][] = [["tab-k\0leaf-k", "new"]];
+    expect(mergeLayouts({ base: twice, seen: twice, mine: [], shownSince, theirs }).view).toEqual([]);
+    // Another pane that stays says nothing about it.
+    const others = [...twice, at("o", "other")].map((tab) => (tab.id === "tab-o" ? paneTab("o", leaf("leaf-o", "other")) : tab));
+    expect(mergeLayouts({
+      base: others, seen: others, mine: [paneTab("o", leaf("leaf-o", "other-new"))], shownSince, theirs: [...theirs, others[2]],
+    }).view).toEqual([others[2]]);
+  });
+});
+
 describe("edits of two windows in one document", () => {
   it("keeps a pane closed that was moved here while its process still ends", () => {
     const base = [paneTab("a", split(pane("s1"), pane("s2")))];
@@ -1375,6 +1424,51 @@ describe("a document begun again by a window that was away", () => {
   it("gets the tab of a pane back", async () => {
     const moved = [paneTab("a"), paneTab("b")];
     expect(await afterwards(at(0.5), moved, at(0.5))).toEqual(moved);
+  });
+
+  it("gets the tab back of a pane that was moved while a document without its old tab was being shown", async () => {
+    const old = [paneTab("t", split(pane("a"), pane("b"))), web("w")];
+    const edited = [paneTab("t", pane("a")), web("w"), paneTab("u", pane("b"))];
+    let stored: SharedLayout = { ...emptyDoc(3), startId: "one", tabs: old };
+    let between: SharedTab[] | undefined = old;
+    let isMoving = false;
+    const shown = { tabs: old };
+    const loop = createLayoutSyncLoop({
+      isPaired: true,
+      transport: {
+        get: async () => stored,
+        put: async (base, tabs) => {
+          // Another window that was away brings the old tab back first.
+          if (between) {
+            stored = { ...stored, revision: stored.revision + 1, tabs: between };
+            between = undefined;
+          }
+          if (base !== stored.revision) return { layout: stored, conflict: true };
+          stored = { ...stored, revision: base + 1, tabs };
+          return { layout: stored, conflict: false };
+        },
+      },
+      ownerSessions: async () => listed("a", "b"),
+      canSeed: () => true,
+      readLocal: () => shown.tabs,
+      applyRemote: async (doc) => {
+        shown.tabs = doc.tabs;
+        await Promise.resolve();
+        if (isMoving) shown.tabs = edited;
+        isMoving = false;
+        return doc.tabs;
+      },
+    });
+    await pass(loop);
+    expect(shown.tabs).toEqual(old);
+    stored = { ...emptyDoc(1), startId: "two", tabs: [web("w")] };
+    isMoving = true;
+    await pass(loop);
+    await pass(loop);
+    for (const tabs of [stored.tabs, shown.tabs]) {
+      expect(tabs.find(({ id }) => id === "tab-t")?.paneTree).toEqual(pane("a"));
+      expect(tabs.find(({ id }) => id === "tab-u")?.paneTree).toEqual(pane("b"));
+    }
   });
 
   it("leaves a tab unpinned that came back after its pin was taken off, also where it was known as pinned", async () => {
@@ -3043,6 +3137,101 @@ describe("a read sent before the owner lost its documents and delivered after th
   });
 });
 
+describe("a read that an answered put overtook", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  const tabs = [paneTab("a"), paneTab("b")];
+  const docOf = (startId: string | undefined, revision: number, more: string): SharedLayout =>
+    ({ ...emptyDoc(revision), ...(startId ? { startId } : {}), tabs: [...tabs, web(more)] });
+
+  /**
+   * A window that held revision 7 of one start, and while its read was out put revision 3 of the next:
+   * `next` is what the owner has by the time that read is answered.
+   */
+  function overtaken(startId: string | undefined, next: SharedLayout) {
+    let stored: SharedLayout = { ...emptyDoc(7), ...(startId ? { startId: "lost" } : {}), tabs };
+    const begin = () => { stored = { ...emptyDoc(1), ...(startId ? { startId } : {}), tabs }; };
+    const answer = deferred<SharedLayout>();
+    const asked: (number | null)[] = [];
+    const one = windowOn(ownerMock(), tabs, undefined, {
+      transport: {
+        get: async (after) => {
+          asked.push(after);
+          if (asked.length === 2) return answer.promise;
+          return after === stored.revision ? new Promise<never>(() => {}) : stored;
+        },
+        put: async (base, sent, baseStartId) => {
+          if (base !== stored.revision || baseStartId !== stored.startId) return { layout: stored, conflict: true };
+          stored = { ...stored, revision: base + 1, tabs: sent };
+          return { layout: stored, conflict: false };
+        },
+      },
+    });
+    const edit = async () => {
+      begin();
+      for (const more of ["one", "two"]) {
+        one.edit([...tabs, web(more)]);
+        await one.loop.flush();
+      }
+      expect(stored).toEqual(docOf(startId, 3, "two"));
+    };
+    return { one, asked, edit, answer: (late: SharedLayout) => { stored = next; answer.resolve(late); } };
+  }
+
+  it.each([["begun"], [undefined]])("shows at once what the owner begins again at just the revision held here (start %s)", async (startId) => {
+    for (const late of [docOf(startId && "third", 2, "late"), docOf(startId, 2, "late")]) {
+      const { one, asked, edit, answer } = overtaken(startId, docOf(late.startId, 3, "new"));
+      void one.loop.start();
+      await vi.advanceTimersByTimeAsync(0);
+      await edit();
+      answer(late);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(idsOf(one.shown.tabs)).toContain("new");
+      expect(asked.slice(0, 4)).toEqual([null, 7, null, 3]);
+      one.loop.stop();
+    }
+  });
+
+  it("is read again without a pause, and the next one waits for news", async () => {
+    const { one, asked, edit, answer } = overtaken("begun", docOf("begun", 3, "two"));
+    void one.loop.start();
+    await vi.advanceTimersByTimeAsync(0);
+    await edit();
+    answer({ ...emptyDoc(8), startId: "lost", tabs });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(asked).toEqual([null, 7, null, 3]);
+    expect(one.shown.tabs).toEqual(docOf("begun", 3, "two").tabs);
+    one.loop.stop();
+  });
+
+  it("is shown from the answer itself when it goes on from the put", async () => {
+    const next = docOf("begun", 4, "three");
+    const { one, asked, edit, answer } = overtaken("begun", next);
+    void one.loop.start();
+    await vi.advanceTimersByTimeAsync(0);
+    await edit();
+    answer(next);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(one.shown.tabs).toEqual(next.tabs);
+    expect(asked).toEqual([null, 7, 4]);
+    one.loop.stop();
+  });
+
+  it("is read again within the same pass", async () => {
+    const next = docOf("begun", 4, "three");
+    const { one, asked, edit, answer } = overtaken("begun", next);
+    expect(await pass(one.loop)).toBe("settled");
+    const passing = one.loop.syncOnce();
+    await vi.advanceTimersByTimeAsync(0);
+    await edit();
+    answer({ ...emptyDoc(8), startId: "lost", tabs });
+    expect(await passing).toBe("settled");
+    expect(asked).toEqual([null, null, null]);
+    expect(one.shown.tabs).toEqual(next.tabs);
+  });
+});
+
 describe("a first read delivered after a put was answered", () => {
   it("does not bring back a tab that another desktop closed in between", async () => {
     vi.useFakeTimers();
@@ -3068,7 +3257,7 @@ describe("a first read delivered after a put was answered", () => {
       first.resolve({ ...emptyDoc(4), tabs: [paneTab("a"), paneTab("b")] });
       await vi.advanceTimersByTimeAsync(0);
       expect(one.shown.tabs).toEqual([paneTab("a"), paneTab("mine")]);
-      expect(asked).toEqual([null, 6]);
+      expect(asked).toEqual([null, null]);
       one.loop.stop();
     } finally {
       vi.useRealTimers();

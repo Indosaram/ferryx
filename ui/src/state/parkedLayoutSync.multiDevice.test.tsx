@@ -1016,9 +1016,14 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
     for (const device of devices) for (const tab of readShared(device, place)) leftBehind.delete(tab.id);
   }
 
-  function openPlace(device: Device, place: Place) {
-    device.shown = { ...device.shown, open: device.projects[place.project] };
-    act(() => device.view!.rerender(device.shown));
+  async function openPlace(device: Device, place: Place) {
+    if (device.shown.open !== device.projects[place.project]) {
+      device.shown = { ...device.shown, open: device.projects[place.project] };
+      act(() => device.view!.rerender(device.shown));
+      // A project lists its worktrees when it is opened, and only a listed one can be selected.
+      listSoon(device);
+      await advance(7_000);
+    }
     act(() => device.view!.result.current.store.dispatchWorkspaceAction({ type: "SELECT_WORKTREE", path: place.path }));
   }
 
@@ -1626,7 +1631,7 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
     const [device] = devices;
     for (const { place, tab } of back) {
       // A pane is closed where it is on screen.
-      openPlace(device, place);
+      await openPlace(device, place);
       await advance(2_000);
       for (const leaf of leavesOf(tab.paneTree)) {
         if (closedSessions.has(nameOf(leaf.backendSessionId))) edit(device, place, { type: "CLOSE_PANE", tabId: tab.id, leafId: leaf.leafId });
@@ -1694,7 +1699,7 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
         if (shows.length > 0) forced.set("dropped document that came back only when its worktree was opened", (forced.get("dropped document that came back only when its worktree was opened") ?? 0) + 1);
         for (const device of new Set([...shows, ...devices])) {
           if (docOf(place).revision > 0) break;
-          openPlace(device, place);
+          await openPlace(device, place);
           await advance(IDLE_MS);
         }
       }
