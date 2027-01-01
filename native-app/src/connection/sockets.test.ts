@@ -81,7 +81,7 @@ describe("events", () => {
     }
   });
 
-  test("a short absence keeps the socket, 30 seconds replace it", async () => {
+  test("a short absence keeps the socket, 30 seconds close it until the return", async () => {
     const t = setup();
     await events(t);
     const first = t.last();
@@ -92,9 +92,11 @@ describe("events", () => {
     expect(t.last()).toBe(first);
     t.app.show(false);
     t.clock.advance(30_000);
+    expect(first.readyState).toBe(3);
+    await settle();
+    expect(t.live.sockets).toHaveLength(1);
     t.app.show(true);
     await settle();
-    expect(first.readyState).toBe(3);
     expect(t.live.sockets).toHaveLength(2);
   });
 

@@ -1,6 +1,6 @@
 # Connection routes
 
-One row per route to a computer or service, with when today's app chooses it. Lines are those of commit 45e0b72be.
+One row per route to a computer or service, with when today's app chooses it. RT-24 and later are the security rules of these routes. Lines are those of commit 45e0b72be.
 
 | ID | Screen | Behavior | Source | Platform | Reachability |
 |---|---|---|---|---|---|
@@ -27,3 +27,16 @@ One row per route to a computer or service, with when today's app chooses it. Li
 | RT-21 | Push through APNs | Push through APNs: the only alert route on iOS; works with the app closed | mobile/src-tauri/src/apns.rs:822 | iOS | reachable |
 | RT-22 | Push through FCM | Push through FCM: the only alert route on Android; present only in builds with Google services | mobile/android-templates/FerryxMessagingService.kt:39 | Android | reachable |
 | RT-23 | Browser version of the phone page | Browser version of the phone page: relay only, because a web page cannot use direct addresses | ui/src/lib/directPathUpgrade.ts:253 | web | phone-hidden (gate ui/src/lib/directPathUpgrade.ts:253) |
+| RT-24 | Changed key of an account computer | Changed key of an account computer: a key that differs from the pinned one without a later enrollment is refused before the computer is dialed | ui/src/remote/accountSession.ts:1213 | iOS+Android | reachable |
+| RT-25 | Changed key of a paired computer | Changed key of a paired computer: a stored pairing whose key differs from the pin is refused, and nothing is dialed | crates/ferryx-mobile-ffi/src/attach_bridge.rs:770 | iOS+Android | reachable |
+| RT-26 | Key that fails the handshake | Key that fails the handshake: the key is pinned only after the computer proved it, and a failed proof is not followed by another path | crates/ferryx-mobile-ffi/src/attach_bridge.rs:772 | iOS+Android | reachable |
+| RT-27 | WebRTC key proof | WebRTC key proof: the data channel must prove the same pinned key, else the traffic stays on the relay | crates/ferryx-mobile-ffi/src/tunnel.rs:300 | iOS+Android | reachable |
+| RT-28 | No unencrypted relay path | No unencrypted relay path: a relay without end-to-end sessions is refused; the phone never falls back to plain requests | packages/remote-core/src/relayE2E.ts:263; packages/remote-core/src/relayE2E.ts:398 | iOS+Android | reachable |
+| RT-29 | No unencrypted direct path | No unencrypted direct path: a computer paired through a relay is not moved to an address without encryption of its own | packages/remote-core/src/relayE2E.ts:579 | iOS+Android | reachable |
+| RT-30 | Direct only | Direct only: with the direct route chosen the relay is never used | packages/remote-core/src/directRoute.ts:287 | iOS+Android | reachable |
+| RT-31 | Computer of another account | Computer of another account: a computer that the account does not list is not asked for a grant or a tunnel | ui/src/remote/accountSession.ts:1186 | iOS+Android | reachable |
+| RT-32 | Account change while connecting | Account change while connecting: an answer for the previous account leaves no tunnel and no pin | ui/src/remote/useAccountWorktrees.ts:925 | iOS+Android | reachable |
+| RT-33 | Expired account session | Expired account session: only HTTP 401 of the computer list ends the session; a refusal by one computer signs nobody out | ui/src/remote/accountSession.ts:1186; ui/src/remote/useAccountWorktrees.ts:939 | iOS+Android | reachable |
+| RT-34 | Revoked phone, account computer | Revoked phone, account computer: a device token the computer no longer accepts is replaced by one new pairing on a fresh tunnel | ui/src/remote/useAccountWorktrees.ts:331; ui/src/remote/useAccountWorktrees.ts:552 | iOS+Android | reachable |
+| RT-35 | Revoked phone, paired computer | Revoked phone, paired computer: a device token that the computer or the relay refuses ends the connection and keeps the account signed in | packages/remote-core/src/relayE2E.ts:390 | iOS+Android | reachable |
+| RT-36 | Phone identity | Phone identity: no tunnel is opened before the phone's own attach identity is there | crates/ferryx-mobile-ffi/src/attach_bridge.rs:797 | iOS+Android | reachable |

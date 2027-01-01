@@ -63,6 +63,7 @@ export function createResumingSocket(link: Link, options: SocketOptions, ports: 
   let current: SocketLike | null = null;
   let carrier = link.connection();
   let cancelTimer: () => void = () => {};
+  let cancelHidden: () => void = () => {};
   let hiddenAt: number | null = app.visible() ? null : clock.now();
   let over = false;
 
@@ -151,9 +152,18 @@ export function createResumingSocket(link: Link, options: SocketOptions, ports: 
     }),
     app.subscribe((visible) => {
       if (!visible) {
-        hiddenAt ??= clock.now();
+        if (hiddenAt !== null) return;
+        hiddenAt = clock.now();
+        // A phone left in a pocket holds no sockets. A system that suspends the app skips this
+        // timer, and the return below replaces the socket instead.
+        cancelHidden = clock.after(HIDDEN_REPLACE_MS, () => {
+          if (state.name === "stopped") return;
+          drop();
+          enter({ name: "waiting" });
+        });
         return;
       }
+      cancelHidden();
       const away = hiddenAt === null ? 0 : clock.now() - hiddenAt;
       hiddenAt = null;
       if (away >= HIDDEN_REPLACE_MS || state.name === "waiting" || state.name === "retrying") again();
@@ -174,6 +184,7 @@ export function createResumingSocket(link: Link, options: SocketOptions, ports: 
     close() {
       over = true;
       for (const stop of stops) stop();
+      cancelHidden();
       drop();
     },
   };
