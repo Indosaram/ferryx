@@ -45,6 +45,11 @@ pub use receiver_trace::*;
 #[path = "session_recovery.rs"]
 mod recovery;
 
+#[path = "stream_path.rs"]
+mod stream_path;
+use stream_path::StreamPathCollector;
+pub use stream_path::{StreamLink, StreamPathReason, StreamPathState};
+
 #[path = "session_parity.rs"]
 mod parity;
 pub use parity::{ReconnectState, SessionInfo, SessionStats};
@@ -567,6 +572,7 @@ pub struct ClientSession {
     direct_path: Arc<Mutex<direct_path::DirectPathClient>>,
     /// Set while a switched direct path is watched by `check_direct_path`.
     direct_path_watched: Arc<AtomicBool>,
+    stream_path: Arc<StreamPathCollector>,
     trace: ReceiverTrace,
     #[cfg(test)]
     tcp_wait: Arc<Mutex<Option<mpsc::Sender<()>>>>,
@@ -612,6 +618,7 @@ impl ClientSession {
             relay_worker: Arc::new(Mutex::new(None)),
             direct_path: Arc::new(Mutex::new(direct_path::DirectPathClient::default())),
             direct_path_watched: Arc::new(AtomicBool::new(false)),
+            stream_path: Arc::new(StreamPathCollector::default()),
             trace: std::env::var_os("MAHO_RECEIVER_TRACE_PATH")
                 .map(|path| ReceiverTrace::at_path(path.into()))
                 .unwrap_or_default(),
@@ -1092,10 +1099,7 @@ impl ClientSession {
             let Some(endpoint) = endpoint else {
                 return Err(direct_error);
             };
-            *self
-                .relay_endpoint
-                .lock()
-                .map_err(|_| SessionError::Poisoned)? = Some(endpoint);
+            self.use_relay(endpoint, StreamPathReason::DirectConnectFailed)?;
             self.connect_with_psk(psk, SessionState::AwaitingPairing)?;
         }
         self.send_packet(
@@ -1199,6 +1203,7 @@ impl ClientSession {
             .relay_endpoint
             .lock()
             .map_err(|_| SessionError::Poisoned)? = pinned.clone();
+        self.stream_path.dialing_relay(None);
 
         // Pinned endpoints or pairings without a relay URL connect straight to the target.
         if pinned.is_some() || pairing.relay_url.is_none() {
@@ -1213,10 +1218,7 @@ impl ClientSession {
         // dial relay immediately (0 ms stagger) while DirectPathClient upgrades in the background.
         if self.last_connected_via_relay.load(Ordering::SeqCst) {
             if let Some(endpoint) = self.open_relay_fallback(&pairing) {
-                *self
-                    .relay_endpoint
-                    .lock()
-                    .map_err(|_| SessionError::Poisoned)? = Some(endpoint);
+                self.use_relay(endpoint, StreamPathReason::RelayResumed)?;
                 match self.connect_with_psk(psk.clone(), SessionState::AwaitingHandshakeAck) {
                     Ok(()) => {
                         self.last_connected_via_relay.store(true, Ordering::SeqCst);
@@ -1248,10 +1250,7 @@ impl ClientSession {
                     return Err(SessionError::Cancelled);
                 }
                 if let Some(endpoint) = self.open_relay_fallback(&pairing) {
-                    *self
-                        .relay_endpoint
-                        .lock()
-                        .map_err(|_| SessionError::Poisoned)? = Some(endpoint);
+                    self.use_relay(endpoint, StreamPathReason::DirectConnectFailed)?;
                     self.connect_with_psk(psk, SessionState::AwaitingHandshakeAck)?;
                     self.last_connected_via_relay.store(true, Ordering::SeqCst);
                     return self.begin_handshake(pairing);
@@ -1287,10 +1286,7 @@ impl ClientSession {
                             return Err(SessionError::Cancelled);
                         }
                         if let Some(endpoint) = self.open_relay_fallback(&pairing) {
-                            *self
-                                .relay_endpoint
-                                .lock()
-                                .map_err(|_| SessionError::Poisoned)? = Some(endpoint);
+                            self.use_relay(endpoint, StreamPathReason::DirectConnectFailed)?;
                             self.connect_with_psk(psk, SessionState::AwaitingHandshakeAck)?;
                             self.last_connected_via_relay.store(true, Ordering::SeqCst);
                             self.begin_handshake(pairing)
@@ -1300,11 +1296,13 @@ impl ClientSession {
                     }
                 }
             }
-            HappyEyeballsOutcome::Relay(endpoint) => {
-                *self
-                    .relay_endpoint
-                    .lock()
-                    .map_err(|_| SessionError::Poisoned)? = Some(endpoint);
+            HappyEyeballsOutcome::Relay(endpoint, direct_failed) => {
+                let reason = if direct_failed {
+                    StreamPathReason::DirectConnectFailed
+                } else {
+                    StreamPathReason::DirectConnectSlow
+                };
+                self.use_relay(endpoint, reason)?;
                 self.connect_with_psk(psk, SessionState::AwaitingHandshakeAck)?;
                 self.last_connected_via_relay.store(true, Ordering::SeqCst);
                 self.begin_handshake(pairing)
@@ -1340,6 +1338,7 @@ impl ClientSession {
         if let Ok(mut endpoint) = self.relay_endpoint.lock() {
             *endpoint = None;
         }
+        self.stream_path.dialing_relay(None);
     }
 
     fn open_relay_fallback(&self, pairing: &PairingRecord) -> Option<(String, u16, u16)> {
@@ -1659,6 +1658,7 @@ impl ClientSession {
         if let Some(controller) = state.abr.as_mut() {
             controller.set_profile(profile);
         }
+        self.stream_path.tunnel_route(profile);
         Ok(())
     }
 
@@ -1929,10 +1929,12 @@ impl ClientSession {
                                 p.trust == ferryx_rd_proto::PairingTrust::GuestOnce
                             })
                         {
+                            session.stream_path.set_link(StreamLink::Closed);
                             output.push(Err(error));
                             break;
                         }
                         let pairing = pairing.expect("eligible stored pairing");
+                        session.stream_path.set_link(StreamLink::Reconnecting);
                         tracing::warn!(%error, ?error, "remote desktop session lost; reconnecting");
                         worker_reconnecting.store(true, Ordering::SeqCst);
                         let deadline = std::time::Instant::now() + Duration::from_secs(60);
@@ -2011,6 +2013,7 @@ impl ClientSession {
                         }
                         if !recovered {
                             tracing::warn!(%reason, "remote desktop reconnect gave up");
+                            session.stream_path.set_link(StreamLink::Closed);
                             output.push(Err(error));
                             break;
                         }
@@ -2349,6 +2352,7 @@ impl ClientSession {
     pub fn disconnect(&self) -> Result<(), SessionError> {
         self.stop_relay_bridge();
         self.interrupt();
+        self.stream_path.set_link(StreamLink::Closed);
         let trace_result = self
             .receiver_snapshot()
             .and_then(|snapshot| self.trace.write(&snapshot).map_err(SessionError::Io));
@@ -2463,6 +2467,7 @@ impl ClientSession {
         if self.cancelled.load(Ordering::SeqCst) {
             return Err(SessionError::Cancelled);
         }
+        self.stream_path.set_link(StreamLink::Reconnecting);
         {
             self.mic_lane.store(false, Ordering::Release);
             let mut state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
@@ -2812,6 +2817,10 @@ impl ClientSession {
         state.server = Some(server);
         state.state = SessionState::Ready;
         self.mic_lane.store(mic_lane, Ordering::Release);
+        // Under the state lock, so a concurrent `set_abr_profile` is either read here or
+        // reported after it.
+        self.stream_path
+            .connected(udp_address.ip().is_loopback(), state.abr_profile);
         drop(state);
         self.emit_progress(ConnectPhase::StartingVideo);
         self.offer_direct_path(udp_address);
@@ -3130,6 +3139,7 @@ impl ClientSession {
                             ..InputEvent::unicode_char(0, 0.0, 0.0)
                         });
                         self.interrupt();
+                        self.stream_path.set_link(StreamLink::Closed);
                         self.state.lock().map_err(|_| SessionError::Poisoned)?.state =
                             SessionState::Disconnected;
                         Ok(SessionEvent::StreamConfig(ControlMessage::SessionEnded(
@@ -3975,7 +3985,8 @@ impl Drop for SessionRuntime {
 
 enum HappyEyeballsOutcome<D, R> {
     Direct(D),
-    Relay(R),
+    /// The relay won; whether direct had already failed rather than being slower.
+    Relay(R, bool),
     Failed(io::Error),
     Cancelled,
 }
@@ -4100,7 +4111,7 @@ where
                 direct_err = Some(err);
             }
             Ok(RaceMsg::Relay(Some(relay))) => {
-                return HappyEyeballsOutcome::Relay(relay);
+                return HappyEyeballsOutcome::Relay(relay, direct_done);
             }
             Ok(RaceMsg::Relay(None)) => {
                 relay_done = true;
@@ -5754,7 +5765,7 @@ mod input_clipboard_overhaul_tests {
             || {},
         );
         let elapsed = t0.elapsed();
-        assert!(matches!(out, HappyEyeballsOutcome::Relay(_)));
+        assert!(matches!(out, HappyEyeballsOutcome::Relay(_, false)));
         assert!(
             elapsed < Duration::from_millis(500),
             "relay fallback should win right after stagger, took {elapsed:?}"
@@ -5772,7 +5783,7 @@ mod input_clipboard_overhaul_tests {
         );
         assert!(matches!(
             out,
-            HappyEyeballsOutcome::Relay("relay-immediate")
+            HappyEyeballsOutcome::Relay("relay-immediate", true)
         ));
         assert!(t1.elapsed() < Duration::from_millis(500));
 

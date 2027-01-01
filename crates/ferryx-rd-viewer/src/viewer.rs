@@ -15,7 +15,7 @@ use ferryx_rd_decode::{
 };
 use ferryx_rd_proto::{
     ControlMessage, DisplayModeStatus, StreamCodecPreference, StreamOptionsActive,
-    StreamOptionsRequest,
+    StreamOptionsRequest, StreamPath,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -165,8 +165,21 @@ impl ViewerRuntime {
             .display_mode_result
             .filter(|result| result.status != DisplayModeStatus::Applied)
             .map(|result| result.message);
+        // The bridge's route only stands in until the session has a path of its own: a direct
+        // upgrade leaves a relay bridge in place.
+        let (route, route_reason) = match session.stream_path() {
+            Some(state) => (
+                match state.update.path {
+                    StreamPath::Direct => "direct",
+                    StreamPath::Relay => "relay",
+                },
+                Some(state.update.reason),
+            ),
+            None => (*self.route.lock(), None),
+        };
         RdSessionMeta {
-            route: (*self.route.lock()).to_owned(),
+            route: route.to_owned(),
+            route_reason,
             host_name: self.host_name.lock().clone(),
             displays,
             active_display,
@@ -1336,13 +1349,17 @@ fn run_session(
     // interval is enough, and media datagrams in between are handled without them.
     const HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(5);
     let mut last_housekeeping: Option<Instant> = None;
+    let mut stream_path = session.subscribe_stream_path();
 
     while !stop.load(Ordering::SeqCst) && ended.is_none() {
         if signals.viewer_closed.load(Ordering::SeqCst) {
             ended = Some("The viewer closed".to_owned());
             break;
         }
-        let mut meta_dirty = false;
+        let mut meta_dirty = stream_path.has_changed().unwrap_or(false);
+        if meta_dirty {
+            stream_path.mark_unchanged();
+        }
         while let Ok(event) = tcp_runtime.events().try_recv() {
             match event {
                 Ok(SessionEvent::StreamConfig(ControlMessage::SessionEnded(_))) => {

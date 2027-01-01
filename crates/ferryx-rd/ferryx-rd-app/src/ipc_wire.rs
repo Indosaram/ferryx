@@ -90,7 +90,11 @@ pub struct RdDisplayModes {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RdSessionMeta {
+    /// The path carrying media (`"direct"` or `"relay"`), or the last known one.
     pub route: String,
+    /// Why `route` is in use; `None` until the session is first ready.
+    #[serde(default)]
+    pub route_reason: Option<String>,
     pub host_name: String,
     pub displays: Vec<RdDisplayInfo>,
     pub active_display: u8,
@@ -1187,6 +1191,7 @@ mod tests {
     fn meta_audio_and_clipboard_messages_encode_wire_headers() {
         let meta = RdSessionMeta {
             route: "direct".to_owned(),
+            route_reason: Some("direct upgraded".to_owned()),
             host_name: "Studio".to_owned(),
             displays: vec![RdDisplayInfo {
                 index: 0,
@@ -1230,6 +1235,8 @@ mod tests {
         };
         let encoded_meta = encode_meta_message(&meta);
         assert_eq!(encoded_meta[0], FRAME_KIND_META);
+        let json: serde_json::Value = serde_json::from_slice(&encoded_meta[1..]).unwrap();
+        assert_eq!(json["routeReason"], "direct upgraded");
         let decoded: RdSessionMeta = serde_json::from_slice(&encoded_meta[1..]).expect("meta json");
         assert_eq!(decoded, meta);
 
