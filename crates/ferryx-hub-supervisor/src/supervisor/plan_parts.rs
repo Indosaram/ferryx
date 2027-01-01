@@ -356,6 +356,7 @@ pub async fn submit_plan(
             .chain(std::iter::once((parent_id.as_str(), &goal_id)));
         for (waiting, on) in waits {
             let wait = Command::OpenBlock {
+                detail: None,
                 kind: BlockKind::ChildGoal,
                 reference: Some(BlockRef::Dependency(Dependency::Child(on.clone()))),
             };

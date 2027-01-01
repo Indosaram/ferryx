@@ -213,7 +213,7 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
     .await;
     assert_eq!(
         the_goal(&pool).await.2,
-        "running",
+        "verifying",
         "a verified fix is not cancelled as a recovery"
     );
 
@@ -226,7 +226,7 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
         LOCAL_HOST_ID,
     )
     .with_asker(Arc::new(CompleteAsker(pool.clone())));
-    // The settle's wake moves the goal to verifying and grades it, as the daemon does.
+    // The scheduler's tick takes up the checking goal and grades it, as the daemon does.
     let tick = ferryx_hub_engine::supervisor::wakes::WakeScheduler::new(
         pool.clone(),
         ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
@@ -239,7 +239,7 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
     )
     .await
     .unwrap();
-    assert_eq!(tick.delivered.len(), 1, "{tick:?}");
+    assert!(tick.deferred.is_empty(), "{tick:?}");
     // The converged grading is a done claim; its window closes on the job's verified run.
     assert_eq!(the_goal(&pool).await.2, "verifying");
     let after = chrono::Utc::now()

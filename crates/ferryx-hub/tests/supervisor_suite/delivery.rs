@@ -1500,17 +1500,17 @@ esac
     async fn complete_repair(split: &Split) {
         let repair = row(split, &split.parent).await.repair_goal_id.unwrap();
         // A goal is completed only on a verified lane.
-        for sql in [
+        sqlx::query(
             "UPDATE lanes SET status = 'verified_done'
               WHERE key = (SELECT lane_key FROM supervisor_goals WHERE goal_id = ?)",
-            "UPDATE supervisor_goals SET run_state = 'completed' WHERE goal_id = ?",
-        ] {
-            sqlx::query(sql)
-                .bind(&repair)
-                .execute(&split.pool)
-                .await
-                .unwrap();
-        }
+        )
+        .bind(&repair)
+        .execute(&split.pool)
+        .await
+        .unwrap();
+        crate::work::start(&split.pool, &repair, "run-repair", "pane-repair").await;
+        crate::work::succeed(&split.pool, &repair).await;
+        crate::work::complete(&split.pool, &repair).await;
     }
 
     #[tokio::test]

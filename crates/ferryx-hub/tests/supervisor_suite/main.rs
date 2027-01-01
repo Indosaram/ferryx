@@ -40,6 +40,8 @@ mod recovery;
 mod request;
 mod schema;
 mod setup;
+mod store_sends;
 mod transcript;
 mod wakes;
+mod work;
 mod work_list;

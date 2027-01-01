@@ -2005,17 +2005,25 @@ async fn a_natural_recovery_revokes_a_claimed_send_in_the_running_generation() {
     let (pool, id) = goal_hub(&checkout, &cwd, "nightly-report").await;
     quiet_hub(&pool, &checkout).on_problem(id, "meta").await.unwrap();
     let (goal_id, ..) = the_goal(&pool).await;
-    let (request_id, revision, generation): (String, i64, i64) = sqlx::query_as(
-        "SELECT d.request_id, d.goal_revision, b.generation FROM supervisor_dispatches d
-           JOIN supervisor_execution_bindings b ON b.goal_id = d.goal_id
-          WHERE d.goal_id = ? ORDER BY d.id DESC LIMIT 1",
+    let request_id: String = sqlx::query_scalar(
+        "SELECT request_id FROM supervisor_dispatches WHERE goal_id = ? ORDER BY id DESC LIMIT 1",
     )
     .bind(&goal_id)
     .fetch_one(&pool)
     .await
     .unwrap();
     let live = crate::supervisor::SupervisorRuntime::new();
-    crate::supervisor::claim_dispatch(&pool, &live, &request_id, revision, generation).await.unwrap();
+    let claim = ferryx_hub_work::Command::Claim {
+        run_id: "run-claimed".to_owned(),
+        harness_id: String::new(),
+        account_id: String::new(),
+    };
+    let context = ferryx_hub_work::store::Context {
+        revocations: live.revocations(),
+        now_ms: chrono::Utc::now().timestamp_millis(),
+        delivery: None,
+    };
+    ferryx_hub_work::store::apply(&pool, &context, &goal_id, claim).await.unwrap();
     crate::supervisor::SupervisorRuntime::install_current(&live);
     clean_run(&pool, "nightly-report", "s1", crate::schedule::STARTED_BY_SCHEDULED).await;
     crate::supervisor::SupervisorRuntime::clear_current(live.id());

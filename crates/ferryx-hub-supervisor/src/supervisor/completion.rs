@@ -253,7 +253,7 @@ impl CompletionDriver {
         match code.as_str() {
             PARTS_PENDING => self.wait_for_parts(goal_id).await?,
             LANE_PAUSED | PANE_NOT_IDLE | VERDICT_PENDING | REVIEW_PENDING => {
-                self.wait_on_checker(goal_id).await?;
+                self.wait_on_checker(goal_id, code).await?;
             }
             _ => {}
         }
@@ -289,7 +289,7 @@ impl CompletionDriver {
             .map(Some)
     }
 
-    async fn wait_on_checker(&self, goal_id: &str) -> Result<(), SupervisorError> {
+    async fn wait_on_checker(&self, goal_id: &str, why: &str) -> Result<(), SupervisorError> {
         let mut conn = self.pool.acquire().await?;
         let work = super::settlement::load_work(&mut conn, goal_id).await?;
         drop(conn);
@@ -300,6 +300,7 @@ impl CompletionDriver {
         let command = Command::OpenBlock {
             kind: BlockKind::CheckerUnavailable,
             reference: None,
+            detail: Some(why.to_owned()),
         };
         super::settlement::verdict(
             &self.pool,
@@ -356,11 +357,6 @@ impl CompletionDriver {
         {
             return Ok(skipped(goal.run_state.as_str()));
         }
-        // Every verdict below is about this request; a later one changes nothing.
-        let judged = work.request_revision;
-        let Some(binding) = execution_binding_of(&self.pool, goal_id).await? else {
-            return Ok(skipped("NOT_FOUND"));
-        };
         // A person's lane pause gates ongoing decisions as well as unsent work.
         if crate::lanes::pause::is_paused(&self.pool, &goal.lane_key)
             .await
@@ -368,6 +364,11 @@ impl CompletionDriver {
         {
             return Ok(skipped(LANE_PAUSED));
         }
+        // Every verdict below is about this request; a later one changes nothing.
+        let judged = work.request_revision;
+        let Some(binding) = execution_binding_of(&self.pool, goal_id).await? else {
+            return Ok(skipped("NOT_FOUND"));
+        };
         let Some(contract) = contract::contract_of(&self.pool, &goal.lane_key).await? else {
             let detail = format!(
                 "{OWNER_APPROVAL_REQUIRED}: lane {} has no goal contract",
@@ -627,6 +628,13 @@ impl CompletionDriver {
         let given = match judgment {
             Judgment::Pending => return Ok(skipped(VERDICT_PENDING)),
             Judgment::Missing(detail) => {
+                // A pause that arrived while the verdict was asked is why there is none.
+                if crate::lanes::pause::is_paused(&self.pool, &goal.lane_key)
+                    .await
+                    .unwrap_or(true)
+                {
+                    return Ok(skipped(LANE_PAUSED));
+                }
                 return self.hold(&goal, judged, detail).await;
             }
             Judgment::Given(given) => given,
@@ -994,13 +1002,24 @@ impl CompletionDriver {
             super::settlement::Claimed::Open { close_at } => Ok(Verification::Claimed { close_at }),
             super::settlement::Claimed::Skipped(code) => Ok(skipped(code)),
             super::settlement::Claimed::Refused(reasons) => {
+                let detail = reasons.join("; ");
                 let instruction = format!(
-                    "Your work did not pass Ferryx's live check: {}. Fix each reason (commit any unsent work), run every done check again, and report.",
-                    reasons.join("; ")
+                    "Your work did not pass Ferryx's live check: {detail}. Fix each reason (commit any unsent work), run every done check again, and report."
                 );
                 let unmet = claim.verdicts.iter().map(|(id, _)| id.clone()).collect();
-                self.correct_with(goal, judged, &instruction, unmet, SETTLE_REFUSED)
-                    .await
+                let outcome = self
+                    .correct_with(goal, judged, &instruction, unmet, SETTLE_REFUSED)
+                    .await?;
+                let request = &claim.run.request_id;
+                super::settlement::post_refusal(
+                    &self.pool,
+                    &goal.goal_id,
+                    request,
+                    &detail,
+                    &outcome,
+                )
+                .await?;
+                Ok(outcome)
             }
         }
     }
@@ -1142,14 +1161,15 @@ async fn open_hold(
     reference: Option<BlockRef>,
     detail: &str,
 ) -> Result<Option<Applied>, SupervisorError> {
-    let command = Command::OpenBlock { kind, reference };
+    let command = Command::OpenBlock {
+        kind,
+        reference,
+        detail: Some(detail.to_owned()),
+    };
     let now_ms = chrono::Utc::now().timestamp_millis();
     let applied =
         super::settlement::verdict_in(conn, rt, &goal.goal_id, judged, command, None, now_ms)
             .await?;
-    if applied.is_some() {
-        set_detail(conn, &goal.goal_id, detail).await?;
-    }
     Ok(applied)
 }
 
@@ -1311,7 +1331,8 @@ pub(super) async fn correct_goal(
     let detail = if spent {
         format!(
             "{TURN_LIMIT}: {} of {} corrective turns are used; unproven {unproven}",
-            work.rework, work.max_rework
+            work.rework.min(work.max_rework),
+            work.max_rework
         )
     } else {
         format!("{code}: unproven {unproven}; corrective run {request_id}")

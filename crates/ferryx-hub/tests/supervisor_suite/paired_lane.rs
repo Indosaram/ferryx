@@ -2,6 +2,7 @@
 //! guarantees as a local one, each decided from the host's own facts; a typed refusal when the
 //! host cannot; and an unreachable host that holds the goal until it returns, never re-sending
 //! what may already have run.
+use crate::work::transition_goal;
 use std::sync::Arc;
 
 use sqlx::SqlitePool;
@@ -378,70 +379,22 @@ async fn a_started_run_whose_host_went_offline_is_watched_again_never_resent() {
         session_id: Some("remote-pane".into()),
         ..OwnerChoices::default()
     };
-    let (goal_id, request_id, _) = admit_with(&pool, "m-1", pane).await;
-    let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
-    claim_dispatch(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        goal.revision,
-        1,
-    )
-    .await
-    .unwrap();
-    confirm_claim_before_transmit(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-    )
-    .await
-    .unwrap();
-    record_receipt(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        1,
-        &Receipt::Accepted,
-    )
-    .await
-    .unwrap();
+    let (goal_id, _, _) = admit_with(&pool, "m-1", pane).await;
     let run_id = pty_run_id("remote-pane", RecordingControl::EPOCH, 1);
-    let started = Receipt::Started {
-        run_id: run_id.clone(),
-        provider_session_id: "remote-pane".into(),
+    crate::work::start(&pool, &goal_id, "run-paired", "remote-pane").await;
+    sqlx::query("UPDATE supervisor_goal_runs SET target_run = ? WHERE run_id = 'run-paired'")
+        .bind(&run_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let hold = ferryx_hub_work::Command::OpenBlock {
+        kind: ferryx_hub_work::BlockKind::HostUnreachable,
+        reference: None,
+        detail: Some(format!(
+            "{PAIRED_HOST_UNREACHABLE}: its end was not observed"
+        )),
     };
-    record_receipt(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        1,
-        &started,
-    )
-    .await
-    .unwrap();
-    let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal_id,
-        goal.revision,
-        RunState::Dispatching,
-        RunState::Running,
-        None,
-    )
-    .await
-    .unwrap();
-    let detail = format!("{PAIRED_HOST_UNREACHABLE}: its end was not observed");
-    assert!(hold_live_run(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal_id,
-        &request_id,
-        &run_id,
-        &detail
-    )
-    .await
-    .unwrap());
+    crate::work::command(&pool, &goal_id, hold).await;
 
     // The host's waits never answer here, so the watch armed again stays on the run.
     let control = Arc::new(RecordingControl::observing());
@@ -588,7 +541,11 @@ async fn an_owner_pause_between_claim_and_transmit_sends_nothing() {
     let dispatcher = dispatcher(&pool, control.clone());
     let drained = scoped(host.clone(), dispatcher.drain()).await;
     assert!(
-        matches!(drained.as_slice(), [DispatchResult::Released { code, .. }] if code == "SUPERSEDED"),
+        matches!(
+            drained.as_slice(),
+            [DispatchResult::Held { state: RunState::Paused, detail, .. }]
+                if detail.starts_with("LANE_PAUSED")
+        ),
         "{drained:?}"
     );
     assert!(

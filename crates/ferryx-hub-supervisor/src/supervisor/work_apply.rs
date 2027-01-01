@@ -1,0 +1,294 @@
+//! The dispatcher's and the settle observers' writes, as commands of the work store: one
+//! transaction per step, then the goal's change is announced.
+
+use super::stop_workers::{stop_asked_workers, Stop};
+use crate::agent_control::AgentControl;
+use ferryx_hub_work::store::{self, Applied, Context, StoreError};
+use ferryx_hub_work::{
+    Attempt, BlockKind, BlockRef, Command, NotSentReason, Phase, RunOutcome, Work,
+};
+use sqlx::{SqliteConnection, SqlitePool};
+
+use super::{SupervisorError, SupervisorRuntime};
+use crate::storage::WriteTx;
+
+/// The run id the target named when `request_id` started, while its run lives. A PTY run id
+/// carries the pane's start reading, which its settle is ordered against.
+pub(super) async fn target_run_of(
+    pool: &SqlitePool,
+    request_id: &str,
+) -> Result<Option<String>, SupervisorError> {
+    Ok(sqlx::query_scalar(
+        "SELECT r.target_run FROM supervisor_dispatches d
+           JOIN supervisor_goal_runs r ON r.run_id = d.run_id
+          WHERE d.request_id = ?",
+    )
+    .bind(request_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten())
+}
+
+pub(super) fn store_error(error: StoreError) -> SupervisorError {
+    match error {
+        StoreError::Supervisor(error) => error,
+        StoreError::Sql(error) => SupervisorError::Sql(error),
+        StoreError::Refused(refusal) => SupervisorError::Invalid(refusal.to_string()),
+    }
+}
+
+pub(super) async fn load(pool: &SqlitePool, goal_id: &str) -> Result<Work, SupervisorError> {
+    let mut conn = pool.acquire().await?;
+    store::load(&mut conn, goal_id).await.map_err(store_error)
+}
+
+async fn apply_in(
+    conn: &mut SqliteConnection,
+    rt: &SupervisorRuntime,
+    goal_id: &str,
+    command: Command,
+) -> Result<Applied, StoreError> {
+    let context = Context {
+        revocations: rt.revocations(),
+        now_ms: chrono::Utc::now().timestamp_millis(),
+        delivery: None,
+    };
+    store::apply_in(conn, &context, goal_id, command).await
+}
+
+/// Announces the committed goals and tells the owner about those that now wait or ended. The
+/// report is keyed by goal, revision and state, so announcing twice writes it once.
+async fn announce(pool: &SqlitePool, rt: &SupervisorRuntime, applied: &Applied) {
+    for work in &applied.goals {
+        rt.changes().announce(&work.goal_id);
+    }
+    rt.poke_wakes();
+    for work in &applied.goals {
+        match work.run_state().parse() {
+            Ok(state) => super::after_settle(pool, rt, &work.goal_id, state).await,
+            Err(_) => tracing::error!(goal_id = %work.goal_id, "the goal's state is unreadable"),
+        }
+    }
+}
+
+/// Applies `commands` to one goal in one transaction.
+pub(super) async fn apply(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal_id: &str,
+    commands: Vec<Command>,
+) -> Result<Applied, StoreError> {
+    let mut tx = pool.begin_write().await?;
+    let mut all = Applied::default();
+    for command in commands {
+        let applied = apply_in(&mut tx, rt, goal_id, command).await?;
+        all.goals = applied.goals;
+        all.stop_workers.extend(applied.stop_workers);
+    }
+    tx.commit().await?;
+    announce(pool, rt, &all).await;
+    Ok(all)
+}
+
+/// Gives back a claim whose instruction was never typed, and opens what now holds the goal.
+pub(super) async fn not_sent(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal_id: &str,
+    attempt: &Attempt,
+    reason: NotSentReason,
+    then: Option<Command>,
+) -> Result<Applied, StoreError> {
+    let mut commands = vec![Command::NotSent {
+        attempt: attempt.clone(),
+        reason,
+    }];
+    commands.extend(then);
+    apply(pool, rt, goal_id, commands).await
+}
+
+/// The target's start receipt: the goal runs, and the target's run id is kept with it.
+pub(super) async fn started(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal_id: &str,
+    attempt: &Attempt,
+    (target_run, session): (&str, &str),
+) -> Result<Applied, StoreError> {
+    let mut tx = pool.begin_write().await?;
+    let command = Command::Started {
+        attempt: attempt.clone(),
+        session: session.to_owned(),
+    };
+    let applied = apply_in(&mut tx, rt, goal_id, command).await?;
+    sqlx::query("UPDATE supervisor_goal_runs SET target_run = ? WHERE run_id = ?")
+        .bind(target_run)
+        .bind(&attempt.run_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    announce(pool, rt, &applied).await;
+    Ok(applied)
+}
+
+/// The live attempt of the goal's run `run_id`, while the goal is running it.
+fn live_attempt(work: &Work, run_id: &str) -> Option<Attempt> {
+    if work.phase != Phase::Running {
+        return None;
+    }
+    let run = work.run.as_ref().filter(|run| run.run_id == run_id)?;
+    Some(Attempt {
+        request: *run.requests.last()?,
+        generation: work.generation,
+        run_id: run.run_id.clone(),
+    })
+}
+
+/// Ends the goal's live run `run_id`. `false` when the goal is not running it.
+pub(super) async fn end_run(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal_id: &str,
+    run_id: &str,
+    outcome: RunOutcome,
+    then: Option<Command>,
+) -> Result<bool, SupervisorError> {
+    let Some(attempt) = live_attempt(&load(pool, goal_id).await?, run_id) else {
+        return Ok(false);
+    };
+    let ended = Command::RunEnded {
+        attempt,
+        outcome,
+        usage: None,
+    };
+    let commands = std::iter::once(ended).chain(then).collect();
+    apply(pool, rt, goal_id, commands)
+        .await
+        .map_err(store_error)?;
+    Ok(true)
+}
+
+/// Settles a run whose row an earlier build ended without moving its goal: the row is live
+/// again only inside the transaction that ends it through the store.
+pub(super) async fn end_recorded_run(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal_id: &str,
+    run_id: &str,
+    outcome: RunOutcome,
+) -> Result<(), SupervisorError> {
+    let mut tx = pool.begin_write().await?;
+    sqlx::query("UPDATE supervisor_goal_runs SET state = 'running' WHERE run_id = ?")
+        .bind(run_id)
+        .execute(&mut *tx)
+        .await?;
+    let work = store::load(&mut tx, goal_id).await.map_err(store_error)?;
+    // Another sweep settled it, or it is not the run this goal is on.
+    let Some(attempt) = live_attempt(&work, run_id) else {
+        return Ok(());
+    };
+    let command = Command::RunEnded {
+        attempt,
+        outcome,
+        usage: None,
+    };
+    let applied = apply_in(&mut tx, rt, goal_id, command)
+        .await
+        .map_err(store_error)?;
+    tx.commit().await?;
+    announce(pool, rt, &applied).await;
+    Ok(())
+}
+
+/// Holds the goal of a run on a host that cannot be reached; the run is still its live run.
+pub(super) async fn hold_unreachable(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal_id: &str,
+    run_id: &str,
+) -> Result<(), SupervisorError> {
+    if live_attempt(&load(pool, goal_id).await?, run_id).is_none() {
+        return Ok(());
+    }
+    let command = Command::OpenBlock {
+        kind: BlockKind::HostUnreachable,
+        reference: None,
+        detail: None,
+    };
+    apply(pool, rt, goal_id, vec![command])
+        .await
+        .map_err(store_error)?;
+    Ok(())
+}
+
+/// The block of a goal whose worker could not be told to stop: nothing is claimed while the
+/// stop is outstanding, and the owner is told why when the host limit passes.
+pub(super) const STOP_UNDELIVERED: &str = "WORKER_STOP_UNDELIVERED";
+
+/// Carries out the recorded stops ([`stop_asked_workers`]) and shows on each goal whether one is
+/// still outstanding.
+pub(super) async fn stop_asked(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    control: &dyn AgentControl,
+    local_host_id: &str,
+    only: Option<&str>,
+) -> Result<Vec<Stop>, SupervisorError> {
+    let stops = stop_asked_workers(pool, control, local_host_id, only).await?;
+    for stop in &stops {
+        let Some(error) = &stop.error else {
+            continue;
+        };
+        let command = Command::OpenBlock {
+            kind: BlockKind::HostUnreachable,
+            reference: Some(BlockRef::Code(STOP_UNDELIVERED.to_owned())),
+            detail: Some(format!(
+                "{STOP_UNDELIVERED}: the worker in {} was not told to stop ({error}); \
+                 nothing is sent until it is",
+                stop.session
+            )),
+        };
+        if let Err(error) = apply(pool, rt, &stop.goal_id, vec![command]).await {
+            tracing::warn!(%error, goal_id = %stop.goal_id, "an outstanding stop was not shown");
+        }
+    }
+    close_delivered_stops(pool, rt).await?;
+    Ok(stops)
+}
+
+/// Closes the undelivered-stop block of every goal that owes no stop any more, whoever recorded
+/// the pane closed and however long ago.
+async fn close_delivered_stops(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+) -> Result<(), SupervisorError> {
+    let blocked: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT goal_id FROM work_blocks
+          WHERE kind = 'host_unreachable' AND closed_at_ms IS NULL",
+    )
+    .fetch_all(pool)
+    .await?;
+    let reference = Some(BlockRef::Code(STOP_UNDELIVERED.to_owned()));
+    for goal_id in blocked {
+        let work = load(pool, &goal_id).await?;
+        if !work.blocks.iter().any(|block| block.reference == reference) {
+            continue;
+        }
+        let mut conn = pool.acquire().await?;
+        let owed = store::stop_owed(&mut conn, &goal_id)
+            .await
+            .map_err(store_error)?;
+        drop(conn);
+        if owed {
+            continue;
+        }
+        let command = Command::CloseBlock {
+            kind: BlockKind::HostUnreachable,
+            reference: reference.clone(),
+        };
+        if let Err(error) = apply(pool, rt, &goal_id, vec![command]).await {
+            tracing::warn!(%error, %goal_id, "a delivered stop's block was not closed");
+        }
+    }
+    Ok(())
+}

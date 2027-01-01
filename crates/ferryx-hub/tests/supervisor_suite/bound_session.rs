@@ -2,6 +2,10 @@
 //! paired-host goal is delivered through the paired path instead of being held
 //! `REMOTE_LAUNCH_UNAVAILABLE`; the choice comes only from the owner's adapter; a pane another
 //! open goal holds is refused; and the dispatch status reader writes nothing.
+use crate::work::claim_dispatch;
+use crate::work::confirm_claim_before_transmit;
+use crate::work::record_receipt;
+use crate::work::transition_goal;
 use std::sync::Arc;
 
 use sqlx::SqlitePool;
@@ -108,6 +112,16 @@ fn dispatcher(pool: &SqlitePool, control: Arc<RecordingControl>) -> Dispatcher {
     )
 }
 
+/// The run id the target named for the attempt `run_id`.
+async fn target_run_of(pool: &SqlitePool, run_id: Option<&str>) -> Option<String> {
+    sqlx::query_scalar("SELECT target_run FROM supervisor_goal_runs WHERE run_id = ?")
+        .bind(run_id)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+        .flatten()
+}
+
 #[tokio::test]
 async fn a_goal_bound_to_a_paired_pane_is_delivered_through_the_paired_path() {
     let pool = owner_pool().await;
@@ -177,8 +191,8 @@ async fn a_goal_bound_to_a_paired_pane_is_delivered_through_the_paired_path() {
     assert_eq!(dispatches.len(), 1);
     assert_eq!(dispatches[0].state, DispatchState::Started);
     assert_eq!(
-        dispatches[0].run_id.as_deref(),
-        Some(pty_run_id(PANE, RecordingControl::EPOCH, 1).as_str())
+        target_run_of(&pool, dispatches[0].run_id.as_deref()).await,
+        Some(pty_run_id(PANE, RecordingControl::EPOCH, 1))
     );
     // The run's end is then watched on the paired host in the background (covered by
     // `receipts`); the goal is not asserted here because that watch may already hold it.
@@ -206,11 +220,8 @@ async fn a_paired_pane_that_accepts_without_a_start_receipt_stays_uncertain_and_
     );
     let dispatch = &dispatches_of(&pool, &goal_id).await.unwrap()[0];
     assert_eq!(dispatch.state, DispatchState::Uncertain);
-    assert!(
-        dispatch.accepted_at.is_some()
-            && dispatch.started_at.is_none()
-            && dispatch.run_id.is_none()
-    );
+    assert!(dispatch.accepted_at.is_some() && dispatch.started_at.is_none());
+    assert_eq!(target_run_of(&pool, dispatch.run_id.as_deref()).await, None);
     assert_eq!(
         goal_of(&pool, &goal_id).await.unwrap().unwrap().run_state,
         RunState::DeliveryUncertain

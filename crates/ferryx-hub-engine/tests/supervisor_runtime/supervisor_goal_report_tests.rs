@@ -9,7 +9,7 @@ use ferryx_hub_engine::supervisor::ChannelProvider;
 use ferryx_hub_engine::supervisor::RunState;
 use ferryx_hub_engine::supervisor::{
     admit_request_bound, bind_channel, bind_project_host, create_project, ensure_identity,
-    transition_goal, AdmitRequest, AdmitTerms, ChannelAddress, ExecutionKind, ExecutionTarget,
+    AdmitRequest, AdmitTerms, ChannelAddress, ExecutionKind, ExecutionTarget,
 };
 
 const OWNER: &str = "slack:T1:U-owner";
@@ -86,30 +86,10 @@ impl Fixture {
 /// A terminal state settles its lane first, in the same write order the goal path uses
 /// (migration 0067 refuses a goal that outran its lane).
 async fn settle(pool: &SqlitePool, goal_id: &str, state: RunState, detail: Option<&str>) {
-    use ferryx_hub_engine::lanes::state::{
-        self as lane, LaneStatus, GOAL_CANCELLED_REASON, GOAL_CONVERGED_REASON,
-    };
-    if state.is_terminal() {
-        let goal = ferryx_hub_engine::supervisor::goal_of(pool, goal_id)
-            .await
-            .unwrap()
-            .unwrap();
-        let (target, reason) = match state {
-            RunState::Completed => (LaneStatus::VerifiedDone, GOAL_CONVERGED_REASON),
-            _ => (LaneStatus::Failed, GOAL_CANCELLED_REASON),
-        };
-        let ended = matches!(
-            lane::status_of(pool, &goal.lane_key).await.unwrap(),
-            Some(LaneStatus::VerifiedDone | LaneStatus::Closed | LaneStatus::Failed)
-        );
-        if !ended {
-            lane::transition(pool, &goal.lane_key, target, Some(reason))
-                .await
-                .unwrap();
-        }
-    }
-    sqlx::query("UPDATE supervisor_goals SET run_state = ?, state_detail = ? WHERE goal_id = ?")
-        .bind(state.as_str())
+    ferryx_hub_work::testkit::show(pool, goal_id, state.as_str())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE supervisor_goals SET state_detail = ? WHERE goal_id = ?")
         .bind(detail)
         .bind(goal_id)
         .execute(pool)
@@ -196,17 +176,26 @@ async fn an_awaiting_owner_goal_is_queued_into_its_slack_thread() {
         .unwrap()
         .unwrap();
     // The transition hook is what reports a settle, so the goal moves the real way.
-    transition_goal(
+    let hold = ferryx_hub_work::Command::OpenBlock {
+        kind: ferryx_hub_work::BlockKind::OwnerDecision,
+        reference: None,
+        detail: Some("which project should this run in?".to_owned()),
+    };
+    let context = ferryx_hub_work::store::Context {
+        revocations: fx.rt.revocations(),
+        now_ms: chrono::Utc::now().timestamp_millis(),
+        delivery: None,
+    };
+    ferryx_hub_work::store::apply(&fx.pool, &context, &goal.goal_id, hold)
+        .await
+        .unwrap();
+    ferryx_hub_engine::supervisor::after_settle(
         &fx.pool,
         &fx.rt,
         &goal_id,
-        goal.revision,
-        goal.run_state,
         RunState::AwaitingOwner,
-        Some("which project should this run in?"),
     )
-    .await
-    .unwrap();
+    .await;
     let session = session_of(
         ferryx_hub_engine::chat::slack::PROVIDER,
         "C1",

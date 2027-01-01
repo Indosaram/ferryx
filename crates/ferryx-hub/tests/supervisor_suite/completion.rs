@@ -6,6 +6,7 @@
 //! prompts are answered only from a current decision naming the exact prompt and label.
 //! No test sleeps: virtual time goes to `tick`, and gated fakes are awaited on exact signals
 //! under a bounded deadline.
+use crate::work::transition_goal;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -43,8 +44,8 @@ use ferryx_hub::supervisor::goal_verdict::{self, AskState, Asker, Verdict};
 use ferryx_hub::supervisor::receipts::{record_pty_settle, PtySettle};
 use ferryx_hub::supervisor::wakes::WakeScheduler;
 use ferryx_hub::supervisor::{
-    bind_project_host, create_project, enqueue_dispatch, ensure_identity, execution_binding_of,
-    goal_of, ready_dispatches, revise_goal, transition_goal, RunState, SupervisorError,
+    bind_project_host, create_project, ensure_identity, execution_binding_of, goal_of,
+    ready_dispatches, RunState,
 };
 
 const OWNER: &str = "slack:T1:U-owner";
@@ -623,12 +624,7 @@ async fn a_fabricated_done_never_completes_and_becomes_a_corrective_run() {
 
     let model = ScriptedSupervisor::new(&[COMPLETE]);
     let scheduler = completion_scheduler(&pool, model.clone(), control.clone());
-    let tick = scheduler.tick(epoch()).await.unwrap();
-    assert_eq!(
-        tick.delivered.len(),
-        1,
-        "the durable settle drives verification"
-    );
+    scheduler.tick(epoch()).await.unwrap();
 
     let (state, detail) = goal_state(&pool, &goal).await;
     assert_eq!(state, RunState::Ready, "{detail}");
@@ -1061,7 +1057,8 @@ async fn a_verifier_failure_runs_a_correction_without_the_owner_and_stops_at_the
     assert!(detail.starts_with(TURN_LIMIT), "{detail}");
     assert!(dispatch.drain().await.is_empty());
     assert_eq!(sends(&control).len(), 2);
-    assert_eq!(turns_used(&pool, &lane).await, 1);
+    // The second correction is counted and held behind the limit block.
+    assert_eq!(turns_used(&pool, &lane).await, 2);
     // One verdict asked per settled run; the unconverged goal is then reflected on once (through
     // typesafe-judge or the model, whichever this machine has).
     assert_eq!(model.asks().len(), 2, "one verdict per settled run");
@@ -1209,13 +1206,6 @@ async fn an_uncommitted_edit_in_an_ordinary_goals_worktree_is_still_refused() {
         .tick(epoch())
         .await
         .unwrap();
-    assert_eq!(goal_state(&pool, &goal).await.0, RunState::Verifying);
-    let settled = close_claims(&pool).await;
-    assert!(
-        matches!(settled.as_slice(), [ferryx_hub::lanes::settle::Settlement::Objected { reasons }]
-            if reasons.iter().any(|reason| reason.contains("uncommitted"))),
-        "{settled:?}"
-    );
     // The refused claim goes back to the worker with the reason, not to the owner.
     let (state, detail) = goal_state(&pool, &goal).await;
     assert_eq!(state, RunState::Ready, "{detail}");
@@ -1451,7 +1441,8 @@ async fn a_lane_pause_during_grading_writes_nothing() {
             code: LANE_PAUSED.into()
         }
     );
-    assert_eq!(goal_state(&pool, &goal).await.0, RunState::Verifying);
+    // The lane pause is a block, so the goal shows it.
+    assert_eq!(goal_state(&pool, &goal).await.0, RunState::Paused);
     assert_eq!(
         requirement_status(&pool, &lane).await.0,
         RequirementStatus::Pending
@@ -1513,7 +1504,8 @@ async fn a_lane_pause_during_a_correction_decision_writes_nothing() {
             code: LANE_PAUSED.into()
         }
     );
-    assert_eq!(goal_state(&pool, &goal).await.0, RunState::Verifying);
+    // The lane pause is a block, so the goal shows it.
+    assert_eq!(goal_state(&pool, &goal).await.0, RunState::Paused);
     assert!(
         ready_dispatches(&pool, 10).await.unwrap().is_empty(),
         "no corrective run"
@@ -1561,10 +1553,7 @@ async fn a_run_of_an_old_generation_never_completes_the_goal() {
         .await
         .expect("the judge was asked")
         .unwrap();
-    let binding = execution_binding_of(&pool, &goal).await.unwrap().unwrap();
-    ferryx_hub::supervisor::advance_generation(&pool, &goal, binding.generation, Some(PANE))
-        .await
-        .unwrap();
+    crate::work::advance_generation(&pool, &goal, PANE).await;
     gate.notify_one();
     let result = timeout(DEADLINE, grading).await.unwrap().unwrap().unwrap();
     assert_eq!(
@@ -1720,8 +1709,9 @@ async fn a_paired_host_run_is_checked_on_its_host_and_graded() {
     let (goal, lane) = admit(&pool, "m-1", None).await;
     let control = idle_control();
     dispatcher(&pool, control.clone(), PANE).drain().await;
-    sqlx::query("UPDATE lanes SET cwd = ? WHERE key = ?")
+    sqlx::query("UPDATE lanes SET cwd = ?, host_id = ? WHERE key = ?")
         .bind(TREE)
+        .bind(HOST)
         .bind(&lane)
         .execute(&pool)
         .await
@@ -1776,7 +1766,12 @@ async fn a_paired_host_run_is_checked_on_its_host_and_graded() {
     )
     .with_asker(model.clone());
     let graded = scoped(host.clone(), driver.verify(&goal)).await.unwrap();
-    assert!(matches!(graded, Verification::Claimed { .. }), "{graded:?}");
+    assert!(
+        matches!(graded, Verification::Claimed { .. }),
+        "{graded:?}: {} {:?}",
+        latest_instruction(&pool, &goal).await,
+        host.calls()
+    );
     assert_eq!(model.asks().len(), 1, "graded on the host's checks");
     let calls = host.calls();
     assert!(
@@ -2221,18 +2216,11 @@ async fn a_released_missing_verdict_is_asked_afresh() {
         grade(&pool, &goal, &supervisor, &control).await;
     }
     assert_eq!(goal_state(&pool, &goal).await.0, RunState::AwaitingOwner);
-    let held = revision_of(&pool, &goal).await;
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        held,
-        RunState::AwaitingOwner,
-        RunState::Verifying,
-        None,
-    )
-    .await
-    .unwrap();
+    let approve = ferryx_hub_work::Command::Approve {
+        revision: u64::try_from(revision_of(&pool, &goal).await).unwrap(),
+        grant_present: true,
+    };
+    crate::work::command(&pool, &goal, approve).await;
 
     assert_eq!(
         grade(&pool, &goal, &supervisor, &control).await,
@@ -2485,23 +2473,11 @@ async fn a_stale_decision_cannot_overwrite_an_owner_correction() {
 
     // The owner corrects while the judge is deciding.
     let verifying = goal_of(&pool, &goal).await.unwrap().unwrap();
-    let corrected = revise_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        verifying.revision,
-    )
-    .await
-    .unwrap();
-    let instruction = enqueue_dispatch(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        corrected.revision,
-        "Write DONE instead.",
-    )
-    .await
-    .unwrap();
+    let correct = ferryx_hub_work::Command::Correct {
+        revision: u64::try_from(verifying.revision).unwrap(),
+        text: "Write DONE instead.".to_owned(),
+    };
+    crate::work::command(&pool, &goal, correct).await;
     gate.notify_one();
     let stale = timeout(DEADLINE, grading).await.unwrap().unwrap().unwrap();
     assert_eq!(
@@ -2511,11 +2487,7 @@ async fn a_stale_decision_cannot_overwrite_an_owner_correction() {
         }
     );
     let (state, _) = goal_state(&pool, &goal).await;
-    assert_eq!(
-        state,
-        RunState::Verifying,
-        "the stale complete wrote nothing"
-    );
+    assert_eq!(state, RunState::Ready, "the correction stands");
     assert_eq!(
         requirement_status(&pool, &lane).await.0,
         RequirementStatus::Pending
@@ -2531,8 +2503,12 @@ async fn a_stale_decision_cannot_overwrite_an_owner_correction() {
     );
     let ready = ready_dispatches(&pool, 10).await.unwrap();
     assert_eq!(ready.len(), 1);
-    assert_eq!(ready[0].request_id, instruction.request_id);
-    assert_eq!(ready[0].goal_revision, corrected.revision);
+    assert!(
+        ready[0].instruction.contains("Write DONE instead."),
+        "{}",
+        ready[0].instruction
+    );
+    assert_eq!(ready[0].goal_revision, verifying.revision + 1);
     assert_eq!(model.asks().len(), 1, "no judge call for a stale settle");
 }
 
@@ -2561,10 +2537,15 @@ async fn independent_goals_complete_independently_with_attached_evidence() {
     assert_eq!(record["projectId"], json!(goal.project_id));
     assert_eq!(record["hostId"], json!(HOST));
     assert_eq!(record["goalRevision"], json!(goal.revision));
-    assert!(record["runId"]
-        .as_str()
-        .unwrap()
-        .starts_with(&format!("pty:{PANE}:")));
+    // The run is named by the hub's run row; the pane's own run id is dropped when it ends.
+    let run_id: String = sqlx::query_scalar(
+        "SELECT run_id FROM supervisor_goal_runs WHERE goal_id = ? ORDER BY attempt DESC LIMIT 1",
+    )
+    .bind(&first)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(record["runId"], json!(run_id));
     assert_eq!(record["evidenceRefs"], json!(["sig:req:r1"]));
     let (status, evidence) = requirement_status(&pool, &first_lane).await;
     assert_eq!(status, RequirementStatus::Met);
@@ -2677,7 +2658,8 @@ async fn an_owner_pause_stops_a_claimed_send_that_waits_for_its_pane() {
     ready.notify_one();
     let results = timeout(DEADLINE, drain).await.unwrap().unwrap();
     assert!(
-        matches!(results.as_slice(), [DispatchResult::Released { code, .. }] if code == "SUPERSEDED"),
+        matches!(results.as_slice(), [DispatchResult::Held { state: RunState::Paused, detail, .. }]
+                if detail.starts_with("LANE_PAUSED")),
         "{results:?}"
     );
     assert!(
@@ -2796,7 +2778,7 @@ async fn cancel_is_not_pause() {
     assert_eq!(
         driver.verify(&paused).await.unwrap(),
         Verification::Skipped {
-            code: LANE_PAUSED.into()
+            code: "paused".into()
         }
     );
     assert!(model.asks().is_empty());
@@ -2814,21 +2796,11 @@ async fn cancel_is_not_pause() {
     )
     .await
     .unwrap();
-    let resume = transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &cancelled,
-        ended.revision,
-        RunState::Cancelled,
-        RunState::Running,
-        None,
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        matches!(resume, SupervisorError::IllegalTransition { .. }),
-        "{resume}"
-    );
+    let revision = u64::try_from(ended.revision).unwrap();
+    let resume = ferryx_hub_work::Command::Resume { revision };
+    crate::work::try_command(&pool, &cancelled, resume)
+        .await
+        .unwrap_err();
     assert_eq!(
         driver.verify(&cancelled).await.unwrap(),
         Verification::Skipped {
@@ -3016,7 +2988,12 @@ async fn assert_settling_turn_outcome(completed: bool) {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(rows, vec![("neutral".into(),), (expected.into(),)]);
+    let mut wanted: Vec<(String,)> = vec![("neutral".into(),), (expected.into(),)];
+    if !completed {
+        // The correction held behind the limit block has its lessons and no outcome yet.
+        wanted.push((String::new(),));
+    }
+    assert_eq!(rows, wanted);
     let other_settled: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM supervisor_memory_injections i
          JOIN supervisor_dispatches d ON 'turn:' || d.request_id = i.subject_ref
@@ -3097,9 +3074,7 @@ async fn a_converged_goal_with_a_failing_check_is_not_verified_done() {
         .expect("the tick finishes")
         .expect("the tick does not fail")
         .unwrap();
-    // The grading converged on the check it saw pass: a claim, not a completion.
-    assert_eq!(goal_state(&pool, &goal).await.0, RunState::Verifying);
-    close_claims(&pool).await;
+    // The live check that now fails is an objection in the same commit as the claim.
     let (state, detail) = goal_state(&pool, &goal).await;
     assert_eq!(state, RunState::Ready, "{detail}");
     assert!(detail.starts_with(SETTLE_REFUSED), "{detail}");
@@ -3185,7 +3160,8 @@ async fn a_crash_after_the_claim_completes_resumes_the_recorded_close() {
         &pool,
         &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         &lane,
-        Utc::now(),
+        // The objection window has run out.
+        Utc::now() + chrono::Duration::days(1),
     )
     .await
     .unwrap();

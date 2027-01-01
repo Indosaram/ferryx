@@ -291,10 +291,12 @@ mod status {
     }
 
     use super::*;
+    use crate::work;
     use ferryx_hub::supervisor::core_agent::CoreStatus;
     use ferryx_hub::supervisor::setup::{
         set_setup_flags, setup_status, CoreReading, NextAction, MODEL_REQUIRED_KEY,
     };
+    use ferryx_hub_work::{BlockKind, Command};
 
     fn ready() -> CoreReading {
         CoreReading {
@@ -671,16 +673,29 @@ mod status {
         goal_id
     }
 
+    /// Holds the goal with the words production writes, or lets it run again.
     async fn set_goal(pool: &SqlitePool, goal_id: &str, state: &str, detail: &str) {
-        sqlx::query(
-            "UPDATE supervisor_goals SET run_state = ?, state_detail = ? WHERE goal_id = ?",
-        )
-        .bind(state)
-        .bind(detail)
-        .bind(goal_id)
-        .execute(pool)
-        .await
-        .unwrap();
+        let hold = |kind| Command::OpenBlock {
+            kind,
+            reference: None,
+            detail: Some(detail.to_owned()),
+        };
+        match state {
+            "degraded" => work::command(pool, goal_id, hold(BlockKind::SetupMissing)).await,
+            "awaiting_owner" => {
+                work::command(pool, goal_id, hold(BlockKind::OwnerDecision)).await;
+            }
+            "running" => {
+                // The owner's retry releases the hold.
+                let retry = Command::Retry {
+                    revision: work::load(pool, goal_id).await.revision,
+                    grant_present: true,
+                };
+                work::command(pool, goal_id, retry).await;
+                work::start(pool, goal_id, "run-setup", "pane-setup").await;
+            }
+            other => panic!("unexpected state {other}"),
+        }
     }
 
     #[tokio::test]

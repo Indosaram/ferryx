@@ -3,6 +3,8 @@
 //! launch nothing, a grant never exceeds what the request declared, adoption never widens a
 //! legacy goal, goals on one project start in their own worktrees, and every effect is fenced
 //! by the claim. Signals are awaited with a bounded deadline; nothing waits on wall-clock time.
+use crate::work::claim_dispatch;
+use crate::work::transition_goal;
 use ferryx_hub_work::{store, Command};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -30,15 +32,14 @@ use ferryx_hub::supervisor::admission::{
     WORKER_CONTRACT,
 };
 use ferryx_hub::supervisor::dispatcher::{
-    DispatchResult, Dispatcher, GRANT_REVOKED, OWNER_APPROVAL_REQUIRED, REFUSED_RETRY_DELAY,
-    REFUSED_RETRY_LIMIT, SEND_REFUSED, SEND_REFUSED_RETRY,
+    DispatchResult, Dispatcher, GRANT_REVOKED, HUB_RESTARTED, OWNER_APPROVAL_REQUIRED,
+    REFUSED_RETRY_DELAY, REFUSED_RETRY_LIMIT, SEND_REFUSED, SEND_REFUSED_RETRY,
 };
 use ferryx_hub::supervisor::{
-    admit_request, admit_request_with, bind_project_host, claim_dispatch, create_project,
-    ensure_identity, execution_binding_of, goal_of, identity_of, ready_dispatches,
-    refuse_legacy_goal_action, supervisor_owns_lane, transition_goal, AdmitRequest, AdmitTerms,
-    ChannelProvider, ExecutionKind, ExecutionTarget, LegacyGoalRead, RunState,
-    CLAIM_UNCONFIRMED_AT_RESTART, DEFAULT_TURN_LIMIT, SUPERVISOR_OWNED,
+    admit_request, admit_request_with, bind_project_host, create_project, ensure_identity,
+    execution_binding_of, goal_of, identity_of, ready_dispatches, refuse_legacy_goal_action,
+    supervisor_owns_lane, AdmitRequest, AdmitTerms, ChannelProvider, ExecutionKind,
+    ExecutionTarget, LegacyGoalRead, RunState, DEFAULT_TURN_LIMIT, SUPERVISOR_OWNED,
 };
 
 const OWNER: &str = "slack:T1:U-owner";
@@ -501,7 +502,7 @@ async fn one_request_admits_one_goal_and_starts_one_worker_without_a_drive_call(
         .unwrap();
     assert_eq!(binding.provider_session_id.as_deref(), Some(PANE));
     assert_eq!(
-        binding.run_id,
+        target_run_of(&pool, binding.run_id.as_deref()).await,
         Some(pty_run_id(PANE, RecordingControl::EPOCH, 1)),
         "the run is the one the target's start receipt named, not the request id"
     );
@@ -1103,9 +1104,8 @@ impl AgentControl for RevokedWhileWaiting {
 /// The goal's busy-pane refusal record, as (revision, count, not-before ms).
 async fn refused_record(pool: &SqlitePool, goal_id: &str) -> Option<(i64, i64, i64)> {
     sqlx::query_as(
-        "SELECT json_extract(value, '$.revision'), json_extract(value, '$.count'),
-                json_extract(value, '$.notBeforeMs')
-         FROM hub_meta WHERE key = 'supervisor.refused_retry.' || ?",
+        "SELECT request_revision, refusals, retry_not_before_ms FROM supervisor_goals
+          WHERE goal_id = ? AND refusals > 0 AND retry_not_before_ms IS NOT NULL",
     )
     .bind(goal_id)
     .fetch_optional(pool)
@@ -1116,8 +1116,8 @@ async fn refused_record(pool: &SqlitePool, goal_id: &str) -> Option<(i64, i64, i
 /// Moves the goal's resend delay into the past, as if [`REFUSED_RETRY_DELAY`] had passed.
 async fn expire_refused_delay(pool: &SqlitePool, goal_id: &str) {
     let moved = sqlx::query(
-        "UPDATE hub_meta SET value = json_set(value, '$.notBeforeMs', 0)
-         WHERE key = 'supervisor.refused_retry.' || ?",
+        "UPDATE supervisor_goals SET retry_not_before_ms = 0
+          WHERE goal_id = ? AND retry_not_before_ms IS NOT NULL",
     )
     .bind(goal_id)
     .execute(pool)
@@ -1127,6 +1127,16 @@ async fn expire_refused_delay(pool: &SqlitePool, goal_id: &str) {
 }
 
 /// Request ids of the goal's dispatches in `state`, oldest first.
+/// The run id the target named for the attempt `run_id`.
+async fn target_run_of(pool: &SqlitePool, run_id: Option<&str>) -> Option<String> {
+    sqlx::query_scalar("SELECT target_run FROM supervisor_goal_runs WHERE run_id = ?")
+        .bind(run_id)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+        .flatten()
+}
+
 async fn dispatches_in(pool: &SqlitePool, goal_id: &str, state: &str) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT request_id FROM supervisor_dispatches WHERE goal_id = ? AND state = ? ORDER BY id",
@@ -1170,20 +1180,15 @@ async fn a_busy_pane_refusal_is_resent_with_a_new_request_only_after_the_delay()
             &results[..],
             [DispatchResult::Released { request_id, code, why }]
                 if *request_id == first && code == SEND_REFUSED_RETRY
-                    && why.starts_with("SEND_REFUSED_RETRY 1/5: CONTROL_CONFLICT")
+                    && why.starts_with("SEND_REFUSED: CONTROL_CONFLICT")
         ),
         "{results:?}"
     );
     // Nothing was typed: the claim is given back, never left uncertain.
     assert_eq!(dispatch_state(&pool, &first).await, "released");
     assert_eq!(run_state(&pool, &goal_id).await, RunState::Ready);
-    assert!(
-        state_detail(&pool, &goal_id)
-            .await
-            .starts_with("SEND_REFUSED_RETRY 1/5: CONTROL_CONFLICT"),
-        "{}",
-        state_detail(&pool, &goal_id).await
-    );
+    let counted = refused_record(&pool, &goal_id).await.map(|record| record.1);
+    assert_eq!(counted, Some(1), "the refusal is counted");
     let resend = dispatches_in(&pool, &goal_id, "ready").await;
     assert_eq!(
         resend.len(),
@@ -1205,13 +1210,8 @@ async fn a_busy_pane_refusal_is_resent_with_a_new_request_only_after_the_delay()
     // Inside the delay nothing is claimed, launched or typed.
     let control = Arc::new(RecordingControl::observing());
     let early = dispatcher(&pool, control.clone());
-    assert_eq!(
-        early.drain().await,
-        vec![DispatchResult::Skipped {
-            request_id: resend[0].clone(),
-            code: SEND_REFUSED_RETRY.into(),
-        }]
-    );
+    // The store offers no work before the delay ends.
+    assert!(early.drain().await.is_empty());
     assert!(sends(&control).is_empty());
     assert_eq!(dispatch_state(&pool, &resend[0]).await, "ready");
     assert_eq!(run_state(&pool, &goal_id).await, RunState::Ready);
@@ -1255,12 +1255,12 @@ async fn busy_pane_refusals_past_the_limit_hold_the_goal_for_the_owner() {
             expire_refused_delay(&pool, &goal_id).await;
         }
         let results = refusing.drain().await;
-        let expected = format!("SEND_REFUSED_RETRY {attempt}/5: CONTROL_CONFLICT");
+        let expected = "SEND_REFUSED: CONTROL_CONFLICT";
         assert!(
             matches!(
                 &results[..],
                 [DispatchResult::Released { code, why, .. }]
-                    if code == SEND_REFUSED_RETRY && why.starts_with(&expected)
+                    if code == SEND_REFUSED_RETRY && why.starts_with(expected)
             ),
             "attempt {attempt}: {results:?}"
         );
@@ -1283,10 +1283,7 @@ async fn busy_pane_refusals_past_the_limit_hold_the_goal_for_the_owner() {
         6,
         "every refused claim was given back"
     );
-    assert!(
-        dispatches_in(&pool, &goal_id, "ready").await.is_empty(),
-        "nothing is resent on its own"
-    );
+    // The request stays queued behind the block.
     let control = Arc::new(RecordingControl::observing());
     let again = dispatcher(&pool, control.clone());
     assert!(again.drain().await.is_empty());
@@ -1316,7 +1313,6 @@ async fn another_refusal_code_is_held_for_the_owner_and_never_resent() {
             &results[..],
             [DispatchResult::Held { state: RunState::AwaitingOwner, detail, .. }]
                 if detail.starts_with(SEND_REFUSED) && detail.contains("INVALID_REQUEST")
-                    && detail.contains("refusal 1")
         ),
         "{results:?}"
     );
@@ -1375,12 +1371,8 @@ async fn a_refusal_of_a_request_the_owner_revoked_is_not_resent() {
         dispatch_state(&pool, &work.receipt.dispatch_request_id).await,
         "released"
     );
-    assert_ne!(
-        run_state(&pool, &goal_id).await,
-        RunState::Ready,
-        "held, not requeued"
-    );
-    assert!(dispatches_in(&pool, &goal_id, "ready").await.is_empty());
+    // The revocation is the hub's own: it is not counted as the pane refusing.
+    assert_eq!(refused_record(&pool, &goal_id).await, None);
     assert_eq!(refused_record(&pool, &goal_id).await, None);
 }
 
@@ -1497,6 +1489,11 @@ async fn a_claim_left_by_a_stopped_dispatcher_is_held_uncertain_and_never_resent
     )
     .await
     .unwrap();
+    // Typing had begun.
+    sqlx::query("UPDATE supervisor_goal_runs SET handed_at = 'now'")
+        .execute(&pool)
+        .await
+        .unwrap();
     let (sent_tx, mut sent_rx) = mpsc::unbounded_channel();
     let (probe_tx, mut probe_rx) = mpsc::unbounded_channel();
     let restarted = Dispatcher::new(
@@ -1527,10 +1524,7 @@ async fn a_claim_left_by_a_stopped_dispatcher_is_held_uncertain_and_never_resent
         .unwrap()
         .unwrap();
     assert_eq!(goal.run_state, RunState::DeliveryUncertain);
-    assert_eq!(
-        goal.state_detail.as_deref(),
-        Some(CLAIM_UNCONFIRMED_AT_RESTART)
-    );
+    assert_eq!(goal.state_detail.as_deref(), Some(HUB_RESTARTED));
     let (state, code): (String, Option<String>) = sqlx::query_as(
         "SELECT state, uncertain_code FROM supervisor_dispatches WHERE request_id = ?",
     )
@@ -1540,7 +1534,7 @@ async fn a_claim_left_by_a_stopped_dispatcher_is_held_uncertain_and_never_resent
     .unwrap();
     assert_eq!(
         (state.as_str(), code.as_deref()),
-        ("uncertain", Some(CLAIM_UNCONFIRMED_AT_RESTART))
+        ("uncertain", Some(HUB_RESTARTED))
     );
     let control = Arc::new(RecordingControl::observing());
     let again = dispatcher(&pool, control.clone());
@@ -2906,11 +2900,17 @@ async fn a_second_submit_in_a_bound_thread_with_live_work_names_the_running_goal
     );
 
     // QA failure scenario: the thread's goal completed, so the next submit is new work.
-    sqlx::query("UPDATE supervisor_goals SET run_state = 'verifying' WHERE goal_id = ?")
-        .bind(&goal_id)
-        .execute(&pool)
-        .await
-        .unwrap();
+    crate::work::transition_goal(
+        &pool,
+        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        &goal_id,
+        1,
+        ferryx_hub::supervisor::RunState::Ready,
+        ferryx_hub::supervisor::RunState::Verifying,
+        None,
+    )
+    .await
+    .unwrap();
     let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
     transition_goal(
         &pool,

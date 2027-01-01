@@ -24,7 +24,7 @@ use ferryx_hub::supervisor::dispatcher::{
     DispatchResult, Dispatcher, MHC_WORKER_UNAVAILABLE, START_NOT_RECORDED,
 };
 use ferryx_hub::supervisor::receipts::{
-    record_pty_settle, IdleLedger, PtySettle, PtyWorker, SettleWatch, PAIRED_SETTLE_UNOBSERVED,
+    record_pty_settle, IdleLedger, PtySettle, PtyWorker, SettleWatch,
 };
 use ferryx_hub::supervisor::{
     attach_session, bind_project_host, create_project, ensure_identity, execution_binding_of,
@@ -147,7 +147,10 @@ async fn dispatch_row(
     request_id: &str,
 ) -> (String, Option<String>, Option<String>) {
     sqlx::query_as(
-        "SELECT state, uncertain_code, run_id FROM supervisor_dispatches WHERE request_id = ?",
+        // The attempt's id is the hub's own; what the target calls the run is on its run row.
+        "SELECT d.state, d.uncertain_code, r.target_run FROM supervisor_dispatches d
+           LEFT JOIN supervisor_goal_runs r ON r.run_id = d.run_id
+          WHERE d.request_id = ?",
     )
     .bind(request_id)
     .fetch_one(pool)
@@ -160,11 +163,15 @@ async fn run_state(pool: &SqlitePool, goal_id: &str) -> RunState {
 }
 
 async fn bound_run(pool: &SqlitePool, goal_id: &str) -> Option<String> {
-    execution_binding_of(pool, goal_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .run_id
+    sqlx::query_scalar(
+        "SELECT r.target_run FROM supervisor_execution_bindings b
+           LEFT JOIN supervisor_goal_runs r ON r.run_id = b.run_id
+          WHERE b.goal_id = ?",
+    )
+    .bind(goal_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -382,7 +389,13 @@ async fn only_a_later_idle_reading_of_the_bound_pane_settles_a_pty_run() {
         .unwrap(),
         PtySettle::OtherEpoch {
             request_id: request_id.clone(),
-            run_id: run.clone()
+            run_id: sqlx::query_scalar(
+                "SELECT run_id FROM supervisor_dispatches WHERE request_id = ?"
+            )
+            .bind(&request_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
         }
     );
     assert_eq!(dispatch_row(&pool, &request_id).await.0, "started");
@@ -400,7 +413,10 @@ async fn only_a_later_idle_reading_of_the_bound_pane_settles_a_pty_run() {
         panic!("the next idle reading of the run's epoch settles it");
     };
     assert_eq!(settled.state, DispatchState::Settled);
-    assert_eq!(settled.run_id.as_deref(), Some(run.as_str()));
+    assert!(
+        settled.run_id.is_some_and(|id| id != run),
+        "the attempt's own id"
+    );
     assert_eq!(bound_run(&pool, &goal_id).await, None, "the live run ended");
     // A second idle reading has no live run to settle.
     assert_eq!(
@@ -495,11 +511,11 @@ async fn an_idle_reading_before_the_start_commits_still_settles_the_run() {
     );
     assert_eq!(
         dispatch_row(&pool, &request_id).await,
-        ("settled".to_owned(), None, Some(pty_run_id(PANE, EPOCH, 1))),
+        ("settled".to_owned(), None, None),
         "the dispatcher settled it from the ledger right after its commit"
     );
     assert_eq!(bound_run(&pool, &goal_id).await, None);
-    assert_eq!(run_state(&pool, &goal_id).await, RunState::Running);
+    assert_eq!(run_state(&pool, &goal_id).await, RunState::Verifying);
     assert_eq!(
         probe_rx.try_recv().ok().as_deref(),
         Some(request_id.as_str())
@@ -532,7 +548,7 @@ async fn a_settle_right_after_the_start_never_strands_the_goal_in_dispatching() 
         panic!("the idle reading after the start settles the run");
     };
     assert_eq!(settled.request_id, request_id);
-    assert_eq!(run_state(&pool, &goal_id).await, RunState::Running);
+    assert_eq!(run_state(&pool, &goal_id).await, RunState::Verifying);
     assert_eq!(bound_run(&pool, &goal_id).await, None);
 }
 
@@ -542,8 +558,8 @@ async fn a_start_that_cannot_commit_with_its_running_goal_writes_no_start_and_is
     let (goal_id, request_id) = admit(&pool, None, "Create result.txt containing READY.").await;
     // An injected store failure on exactly the goal's move to running.
     sqlx::query(
-        "CREATE TRIGGER refuse_running BEFORE UPDATE OF run_state ON supervisor_goals
-         WHEN NEW.run_state = 'running'
+        "CREATE TRIGGER refuse_running BEFORE UPDATE OF phase ON supervisor_goals
+         WHEN NEW.phase = 'running'
          BEGIN SELECT RAISE(ABORT, 'injected store failure'); END",
     )
     .execute(&pool)
@@ -647,7 +663,7 @@ async fn a_paired_host_run_settles_from_a_wait_on_that_host() {
     assert_eq!(noticed.as_deref(), Some(request_id.as_str()));
     assert_eq!(
         dispatch_row(&pool, &request_id).await,
-        ("settled".to_owned(), None, Some(pty_run_id(PANE, EPOCH, 1)))
+        ("settled".to_owned(), None, None)
     );
     assert_eq!(bound_run(&pool, &goal_id).await, None);
     assert_eq!(
@@ -745,18 +761,11 @@ async fn a_paired_host_run_whose_end_cannot_be_observed_holds_its_goal() {
         .expect("unobserved probe");
     assert_eq!(noticed.as_deref(), Some(request_id.as_str()));
     let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
-    assert_eq!(goal.run_state, RunState::Degraded);
-    assert!(
-        goal.state_detail
-            .as_deref()
-            .is_some_and(|detail| detail.starts_with(PAIRED_SETTLE_UNOBSERVED)),
-        "{:?}",
-        goal.state_detail
-    );
+    assert_eq!(goal.run_state, RunState::DeliveryUncertain);
     assert_eq!(
         dispatch_row(&pool, &request_id).await.0,
-        "started",
-        "the run may still be going: it stays in flight"
+        "uncertain",
+        "the run may still be going: nothing is sent again"
     );
     assert_eq!(host_waits(&control).len(), 3, "bounded: three failed waits");
     assert!(dispatcher.drain().await.is_empty());

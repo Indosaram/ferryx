@@ -199,8 +199,10 @@ async fn thread_goal(
         SubmitOutcome::Admitted(work) => work.receipt.goal_id,
         other => panic!("expected an admitted goal, got {other:?}"),
     };
-    sqlx::query("UPDATE supervisor_goals SET run_state = ?, state_detail = ? WHERE goal_id = ?")
-        .bind(state.as_str())
+    ferryx_hub_work::testkit::show(pool, &goal_id, state.as_str())
+        .await
+        .unwrap();
+    sqlx::query("UPDATE supervisor_goals SET state_detail = ? WHERE goal_id = ?")
         .bind(detail)
         .bind(&goal_id)
         .execute(pool)
@@ -210,9 +212,9 @@ async fn thread_goal(
 }
 
 async fn set_retry_count(pool: &SqlitePool, goal_id: &str, count: u32) {
-    sqlx::query("INSERT OR REPLACE INTO hub_meta(key, value) VALUES(?, ?)")
-        .bind(format!("supervisor.auto_retry.{goal_id}"))
-        .bind(json!({"count": count, "lastAt": "2000-01-01T00:00:00+00:00"}).to_string())
+    sqlx::query("UPDATE supervisor_goals SET setup_retries = ? WHERE goal_id = ?")
+        .bind(count)
+        .bind(goal_id)
         .execute(pool)
         .await
         .unwrap();

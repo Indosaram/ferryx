@@ -1587,56 +1587,6 @@ pub async fn tell_job_dialog(
     .await
 }
 
-/// Tells the owner, once per run, that run `run_id` of goal `goal_id` is held for him because
-/// what became of it is not known (`why`, such as a daemon or hub that stopped under it): it is
-/// never run again by itself, so it cannot run twice, and he decides what happens next.
-pub async fn tell_run_unconfirmed(
-    pool: &SqlitePool,
-    goal_id: &str,
-    run_id: &str,
-    why: &str,
-) -> Result<()> {
-    tell_owner(
-        pool,
-        &format!("unconfirmed-run:{run_id}"),
-        &crate::locale::text(
-            &format!("목표 {goal_id}의 실행 {run_id}이 어떻게 끝났는지 알 수 없어 멈춰 두었습니다: {why}\n두 번 실행되지 않도록 저절로 다시 시작하지 않습니다. 작업 폴더나 패널을 확인한 뒤 앱에서 목표를 다시 시작하거나 취소하세요."),
-            &format!("Run {run_id} of goal {goal_id} is held for you because what became of it is not known: {why}\nIt never starts again by itself, so it cannot run twice. Check its folder or pane, then resume or cancel the goal in the app."),
-        ),
-    )
-    .await
-}
-
-/// Tells the owner, once per run, that the update to this version cut off run `run_id` of goal
-/// `goal_id` while an earlier version worked on it, `asked` being what it was doing: it may be
-/// partly done, so it never starts again by itself; approving the goal goes on with it once, and
-/// cancelling drops it. Its thread ran on a harness host this version no longer has, so the owner
-/// checks that it no longer runs. The key is the one of [`tell_run_unconfirmed`], so a run is told
-/// about once.
-pub async fn tell_run_cut_off(
-    pool: &SqlitePool,
-    goal_id: &str,
-    run_id: &str,
-    asked: Option<&str>,
-) -> Result<()> {
-    const QUOTED: usize = 200;
-    let asked = asked.unwrap_or_default().trim();
-    let mut quoted: String = asked.chars().take(QUOTED).collect();
-    if asked.chars().count() > QUOTED {
-        quoted.push_str("...");
-    }
-    let mut text = crate::locale::text(
-        &format!("업데이트로 목표 {goal_id}의 작업 단계가 처리 도중 끊겼습니다. 요청: \"{quoted}\"\n일부만 처리됐을 수 있어 저절로 다시 시작하지 않습니다. 이어서 하려면 앱에서 이 목표를 승인하세요. 한 번 이어서 진행하며, 이미 된 부분부터 확인합니다. 필요 없으면 `cancel goal {goal_id}`로 취소하세요."),
-        &format!("The update cut off a step of goal {goal_id} while it was handled. It asked: \"{quoted}\"\nIt may be partly done, so it never starts again by itself. To go on, approve the goal in the app: it continues once and checks first what is already done. If it is no longer needed, cancel it with `cancel goal {goal_id}`."),
-    );
-    text.push(' ');
-    text.push_str(&crate::locale::text(
-        "이전 버전의 작업자를 멈추지 못했으니, 아직 실행 중인지 먼저 확인하세요.",
-        "Its worker in the earlier version could not be stopped from here, so check first that it no longer runs.",
-    ));
-    tell_owner(pool, &format!("unconfirmed-run:{run_id}"), &text).await
-}
-
 /// Tells the owner, once a day per goal, that goal `goal_id` waits because this computer is short
 /// of disk or memory; `why` names what is low and the free space it needs.
 pub async fn tell_lane_resources(pool: &SqlitePool, goal_id: &str, why: &str) -> Result<()> {

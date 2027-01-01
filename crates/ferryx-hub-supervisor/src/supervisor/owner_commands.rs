@@ -338,7 +338,10 @@ async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
     announce_stop_change();
     let runs: Vec<(String, Option<String>, bool)> = sqlx::query_as(
         "UPDATE supervisor_goal_runs SET state = 'stopped', ended_at = ?
-          WHERE state = 'running' RETURNING run_id, fap_thread, pane_state IS NOT NULL",
+          WHERE state = 'running' OR (state = 'queued' AND run_id IN
+                (SELECT run_id FROM supervisor_dispatches
+                  WHERE state = 'claimed' AND run_id IS NOT NULL))
+          RETURNING run_id, fap_thread, pane_state IS NOT NULL",
     )
     .bind(&now)
     .fetch_all(pool)

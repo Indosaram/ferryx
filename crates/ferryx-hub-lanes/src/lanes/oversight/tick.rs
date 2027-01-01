@@ -182,9 +182,12 @@ impl Oversight {
                LEFT JOIN supervisor_execution_bindings b ON b.goal_id = g.goal_id AND b.kind = 'pty'
               WHERE (g.goal_id IS NULL AND l.status IN ('working','not_done')
                      OR g.phase IN ('running','checking') AND l.status <> 'closed')
-                -- A hub run is followed by the run queue; its thread is no pane.
+                -- A run queue's run is followed by the queue. A pane the dispatcher typed
+                -- into is overseen here.
                 AND NOT EXISTS(SELECT 1 FROM supervisor_goal_runs r
                      WHERE r.goal_id = g.goal_id AND r.fap_thread IS NOT NULL
+                       AND (r.pane_state IS NULL OR r.pane_request IS NOT NULL
+                            OR r.pane_guard IS NOT NULL)
                        AND (r.state = 'running' OR r.fap_thread = b.provider_session_id))
               ORDER BY l.key",
         )
@@ -448,6 +451,14 @@ impl Oversight {
                 .bind(&lane.key)
                 .fetch_one(&self.pool)
                 .await?;
+                // A goal's worker is stopped by what the hold recorded; only a lane without a
+                // goal is interrupted here.
+                let has_goal: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM supervisor_goals WHERE lane_key = ?)",
+                )
+                .bind(&lane.key)
+                .fetch_one(&self.pool)
+                .await?;
                 match &held {
                     Ok(_) => {
                         let stopped = if observed {
@@ -485,7 +496,7 @@ impl Oversight {
                         .await?;
                     }
                 }
-                if held.is_ok() && !observed {
+                if held.is_ok() && !has_goal {
                     self.effects.interrupt(lane).await;
                 }
             }
@@ -686,11 +697,11 @@ pub(super) async fn probe_fingerprints(
     for (idx, lane) in lanes {
         let effects = Arc::clone(effects);
         let semaphore = Arc::clone(&semaphore);
-        join_set.spawn(async move {
+        join_set.spawn(crate::running_bot::carry(async move {
             let _permit = semaphore.acquire_owned().await.ok();
             let fp = effects.fingerprint(&lane).await;
             (idx, fp)
-        });
+        }));
     }
     let mut out = HashMap::new();
     while let Some(joined) = join_set.join_next().await {

@@ -431,7 +431,8 @@ async fn reconcile_goal(
     };
     let hub_run: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs
-          WHERE goal_id = ? AND fap_thread IS NOT NULL AND (state = 'running' OR fap_thread = ?))",
+          WHERE goal_id = ? AND fap_thread IS NOT NULL AND (state = 'running' OR fap_thread = ?)
+            AND (pane_state IS NULL OR pane_request IS NOT NULL OR pane_guard IS NOT NULL))",
     )
     .bind(goal)
     .bind(&binding.session)
@@ -470,6 +471,11 @@ async fn reconcile_goal(
             .await?;
     drop(conn);
     let host = Some(host.as_str()).filter(|host| *host != LOCAL_HOST_ID);
+    // A paired host keeps the result of a run that ended while the hub was down; the
+    // dispatcher's watch reads it, and reports the run unobserved when there is none.
+    if host.is_some() && !binding.observed {
+        return Ok(waiting);
+    }
     match probe.alive(host, &binding.session).await {
         Ok(true) if work.has_pause() => Ok(Step::Parked),
         Ok(true) => Ok(Step::Reattached),

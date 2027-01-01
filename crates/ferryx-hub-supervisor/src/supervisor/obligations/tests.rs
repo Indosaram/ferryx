@@ -532,10 +532,7 @@ pub async fn admit_goal(pool: &SqlitePool, source_message_id: &str, run_state: &
         | crate::supervisor::admission::SubmitOutcome::AwaitingOwner(work) => work.receipt.goal_id,
         other => panic!("not admitted: {other:?}"),
     };
-    sqlx::query("UPDATE supervisor_goals SET run_state = ? WHERE goal_id = ?")
-        .bind(run_state)
-        .bind(&goal_id)
-        .execute(pool)
+    ferryx_hub_work::testkit::show(pool, &goal_id, run_state)
         .await
         .unwrap();
     goal_id
@@ -596,9 +593,7 @@ async fn a_running_goal_gets_a_progress_line_every_15_minutes_until_it_settles()
         "never more than one per 15 minutes: {wait:?}"
     );
     // The goal stops running (a settled goal needs its lane closed first; paused is not active).
-    sqlx::query("UPDATE supervisor_goals SET run_state = 'paused' WHERE goal_id = ?")
-        .bind(&goal_id)
-        .execute(&pool)
+    ferryx_hub_work::testkit::show(&pool, &goal_id, "paused")
         .await
         .unwrap();
     recorder.release.notify_waiters();
@@ -770,7 +765,7 @@ async fn started_line_matches_exact_and_hash_parts_only() {
         .unwrap();
         sqlx::query(
             "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key, owner_principal,
-                run_state, revision, operation_grant, created_at, updated_at)
+                phase, revision, operation_grant, created_at, updated_at)
              VALUES (?, ?, ?, ?, 'owner-1', 'running', 1, '[]', 'now', 'now')",
         )
         .bind(goal)

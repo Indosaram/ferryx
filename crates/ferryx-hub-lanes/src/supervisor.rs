@@ -5,6 +5,7 @@ pub mod health;
 pub mod hold;
 pub mod lane_origin;
 pub mod settlement;
+pub mod stop_workers;
 mod store;
 mod work;
 

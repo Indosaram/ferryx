@@ -5,15 +5,15 @@
 //!
 //! `repair` runs migration 0067 itself over a fixture of mixed, disagreeing rows, the state an
 //! upgraded hub finds: the repair keeps the lane's verdict and the triggers then hold.
+use crate::work::transition_goal;
 use sqlx::SqlitePool;
 
 use ferryx_hub::goals::contract::RequirementSpec;
 use ferryx_hub::goals::types::GoalMode;
 use ferryx_hub::lanes::state::{self, LaneStatus, GOAL_CONVERGED_REASON};
 use ferryx_hub::supervisor::{
-    admit_request, bind_project_host, create_project, ensure_identity, goal_of, transition_goal,
-    AdmitRequest, ChannelProvider, ExecutionKind, ExecutionTarget, RunState, SupervisorError,
-    DEFAULT_TURN_LIMIT,
+    admit_request, bind_project_host, create_project, ensure_identity, goal_of, AdmitRequest,
+    ExecutionKind, ExecutionTarget, RunState, DEFAULT_TURN_LIMIT,
 };
 
 const OWNER: &str = "slack:T1:U-owner";
@@ -89,11 +89,17 @@ async fn run_state(pool: &SqlitePool, goal_id: &str) -> RunState {
 /// The goal straight to `verifying`, the state the completion path grades from. Not terminal, so
 /// the schema has no say; the run itself is what the completion tests drive.
 async fn to_verifying(pool: &SqlitePool, goal_id: &str) {
-    sqlx::query("UPDATE supervisor_goals SET run_state = 'verifying' WHERE goal_id = ?")
-        .bind(goal_id)
-        .execute(pool)
-        .await
-        .unwrap();
+    crate::work::transition_goal(
+        pool,
+        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        goal_id,
+        1,
+        ferryx_hub::supervisor::RunState::Ready,
+        ferryx_hub::supervisor::RunState::Verifying,
+        None,
+    )
+    .await
+    .unwrap();
 }
 
 /// The goal's state is a column generated from its work, so no statement can set it apart from
@@ -165,10 +171,14 @@ async fn a_terminal_goal_transition_settles_lane_and_goal_together() {
     .fetch_all(&pool)
     .await
     .unwrap();
+    let done: Vec<_> = history
+        .iter()
+        .filter(|row| row.1 == "verified_done")
+        .collect();
     assert_eq!(
-        history,
-        vec![(
-            Some("queued".to_owned()),
+        done,
+        [&(
+            Some("done_claimed".to_owned()),
             "verified_done".to_owned(),
             Some(GOAL_CONVERGED_REASON.to_owned())
         )],
@@ -191,30 +201,15 @@ async fn a_terminal_goal_transition_settles_lane_and_goal_together() {
     assert_eq!(cancelled.run_state, RunState::Cancelled);
     assert_eq!(lane_status(&pool, &stopped_lane).await, LaneStatus::Failed);
 
-    // The lane is the authority: when it cannot reach the status the goal needs, nothing is
-    // written for either of them.
-    let (blocked_goal, blocked_lane) = admit(&pool, "m-3").await;
-    to_verifying(&pool, &blocked_goal).await;
-    state::transition(&pool, &blocked_lane, LaneStatus::Failed, None)
+    // A goal's lane follows the goal: nothing else can end it while the goal is at work.
+    let (working_goal, working_lane) = admit(&pool, "m-3").await;
+    to_verifying(&pool, &working_goal).await;
+    let before = lane_status(&pool, &working_lane).await;
+    state::transition(&pool, &working_lane, LaneStatus::Failed, None)
         .await
-        .unwrap();
-    let refused = transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &blocked_goal,
-        1,
-        RunState::Verifying,
-        RunState::Completed,
-        Some("verified"),
-    )
-    .await
-    .unwrap_err();
-    assert!(
-        matches!(refused, SupervisorError::Invalid(_)),
-        "a failed lane cannot hold a completed goal: {refused}"
-    );
-    assert_eq!(run_state(&pool, &blocked_goal).await, RunState::Verifying);
-    assert_eq!(lane_status(&pool, &blocked_lane).await, LaneStatus::Failed);
+        .unwrap_err();
+    assert_eq!(run_state(&pool, &working_goal).await, RunState::Verifying);
+    assert_eq!(lane_status(&pool, &working_lane).await, before);
 }
 
 /// Every migration before the lifecycle authority, over one in-memory connection.

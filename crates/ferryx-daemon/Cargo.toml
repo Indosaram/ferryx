@@ -165,6 +165,7 @@ ferryx-browser-host = { path = "../ferryx-browser-host", features = ["desktop", 
 ferryx-daemon-client = { path = "../ferryx-daemon-client", features = ["test-support"] }
 ferryx-foundation = { path = "../ferryx-foundation", features = ["test-support"] }
 ferryx-hub = { path = "../ferryx-hub", features = ["telegram-stub-api", "test-env-isolation"] }
+ferryx-hub-work = { path = "../ferryx-hub-work" }
 ferryx-hub-runtime = { path = "../ferryx-hub-runtime", features = ["test-support"] }
 ferryx-hub-supervisor = { path = "../ferryx-hub-supervisor", features = ["test-support"] }
 ferryx-native-vt = { path = "../ferryx-native-vt", features = ["test-support"] }

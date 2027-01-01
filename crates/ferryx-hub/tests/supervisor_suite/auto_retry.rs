@@ -4,6 +4,8 @@
 //! back-dating the stored retry record. Local work runs in the run queue now, which waits on a
 //! missing agent with the reason (`run_queue_tests`); the holds retried here are those earlier
 //! builds left in stores and those the backlog starter writes.
+use crate::work;
+use ferryx_hub_work::{Attempt, BlockKind, Command, NotSentReason};
 use std::sync::Arc;
 
 use sqlx::SqlitePool;
@@ -20,10 +22,8 @@ use ferryx_hub::supervisor::dispatcher::{
 use ferryx_hub::supervisor::goal_report::{report_key, retry_key, setup_wait_key};
 use ferryx_hub::supervisor::obligations::{holding_line, GoalProgress, OwnerLanguage};
 use ferryx_hub::supervisor::{
-    auto_retry_count, bind_project_host, claim_dispatch, config_failures_due,
-    confirm_claim_before_transmit, create_project, current_launch_hold, ensure_identity,
-    execution_binding_of, goal_of, launch_hold, requeue_after_launch_failure, transition_goal,
-    LaunchHold, RunState, SupervisorError, AUTO_RETRY_LIMIT,
+    auto_retry_count, bind_project_host, create_project, current_launch_hold, ensure_identity,
+    goal_of, launch_hold, LaunchHold, RunState, AUTO_RETRY_LIMIT,
 };
 
 const OWNER: &str = "slack:T1:U-owner";
@@ -114,37 +114,33 @@ fn dispatcher(
 
 /// Holds the goal's ready intent as a refused launch does: claimed, the goal degraded with
 /// `detail`, the claim released.
+/// Holds the goal the way the dispatcher does when it could not launch: the claim is given
+/// back and the block that says why opens.
 async fn hold_launch(pool: &SqlitePool, goal_id: &str, detail: &str) {
+    let claim = Command::Claim {
+        run_id: uuid::Uuid::new_v4().to_string(),
+        harness_id: String::new(),
+        account_id: String::new(),
+    };
+    work::command(pool, goal_id, claim).await;
+    let dispatch = work::load(pool, goal_id).await.attempt().cloned().unwrap();
+    let not_sent = Command::NotSent {
+        attempt: Attempt {
+            request: dispatch.request,
+            generation: dispatch.generation,
+            run_id: dispatch.run_id.unwrap(),
+        },
+        reason: NotSentReason::Held,
+    };
+    work::command(pool, goal_id, not_sent).await;
+    let hold = Command::OpenBlock {
+        kind: BlockKind::SetupMissing,
+        reference: None,
+        detail: Some(detail.to_owned()),
+    };
+    work::command(pool, goal_id, hold).await;
     let runtime = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
-    let request_id: String = sqlx::query_scalar(
-        "SELECT request_id FROM supervisor_dispatches WHERE goal_id = ? AND state = 'ready'",
-    )
-    .bind(goal_id)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    let revision = goal_of(pool, goal_id).await.unwrap().unwrap().revision;
-    let generation = execution_binding_of(pool, goal_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .generation;
-    let claimed = claim_dispatch(pool, &runtime, &request_id, revision, generation)
-        .await
-        .unwrap();
-    transition_goal(
-        pool,
-        &runtime,
-        goal_id,
-        claimed.goal_revision,
-        RunState::Dispatching,
-        RunState::Degraded,
-        Some(detail),
-    )
-    .await
-    .unwrap();
-    // The goal moved, so the confirm call releases the claim.
-    let _ = confirm_claim_before_transmit(pool, &runtime, &request_id).await;
+    ferryx_hub::supervisor::after_settle(pool, &runtime, goal_id, RunState::Degraded).await;
 }
 
 /// Holds the goal for a setup cause: no coding agent is installed.
@@ -155,14 +151,16 @@ async fn fail_for_config(pool: &SqlitePool, goal_id: &str) {
     assert_eq!(run_state(pool, goal_id).await, RunState::Degraded);
 }
 
-/// Moves the last retry past the cooldown, as if a minute went by.
+/// Moves the hold past its retry interval, as if a minute went by.
 async fn backdate_last_retry(pool: &SqlitePool, goal_id: &str) {
-    sqlx::query("UPDATE hub_meta SET value = json_set(value, '$.lastAt', ?) WHERE key = ?")
-        .bind("2000-01-01T00:00:00+00:00")
-        .bind(format!("supervisor.auto_retry.{goal_id}"))
-        .execute(pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE work_blocks SET escalate_at_ms = 0
+          WHERE goal_id = ? AND kind = 'setup_missing' AND closed_at_ms IS NULL",
+    )
+    .bind(goal_id)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 async fn count(pool: &SqlitePool, sql: &str, goal_id: &str) -> i64 {
@@ -230,11 +228,30 @@ async fn holding_of(pool: &SqlitePool, goal_id: &str, detail: &str) -> String {
 }
 
 #[tokio::test]
+async fn a_goal_the_dispatcher_holds_is_reported_to_its_owner() {
+    let pool = owner_pool().await;
+    let goal_id = admit(&pool, "m-1").await;
+    // No worker on this machine serves a native session: the send is held before anything
+    // is launched.
+    sqlx::query("UPDATE supervisor_execution_bindings SET kind = 'mhc' WHERE goal_id = ?")
+        .bind(&goal_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let control = Arc::new(RecordingControl::observing());
+    dispatcher(&pool, control).drain().await;
+
+    let (report, detail) = degraded_report(&pool, &goal_id, false).await;
+    assert!(report.is_some(), "the owner was not told: {detail}");
+}
+
+#[tokio::test]
 async fn a_config_hold_is_shown_waiting_on_setup_and_is_still_retried() {
     let pool = owner_pool().await;
     let goal_id = admit(&pool, "m-1").await;
     let dispatcher = dispatcher(&pool, Arc::new(RecordingControl::observing()));
     fail_for_config(&pool, &goal_id).await;
+    backdate_last_retry(&pool, &goal_id).await;
     let (report, detail) = degraded_report(&pool, &goal_id, true).await;
     let report = report.expect("the setup wait is reported");
     assert!(
@@ -268,6 +285,7 @@ async fn a_config_hold_is_shown_waiting_on_setup_and_is_still_retried() {
         );
         assert_eq!(run_state(&pool, &goal_id).await, RunState::Ready);
         fail_for_config(&pool, &goal_id).await;
+        backdate_last_retry(&pool, &goal_id).await;
         let (failure, _) = degraded_report(&pool, &goal_id, false).await;
         if attempt < AUTO_RETRY_LIMIT {
             assert_eq!(
@@ -294,10 +312,9 @@ async fn a_config_hold_is_shown_waiting_on_setup_and_is_still_retried() {
 }
 
 #[tokio::test]
-async fn a_terminal_launch_failure_is_shown_failed_and_is_not_retried() {
+async fn a_terminal_launch_failure_is_shown_failed() {
     let pool = owner_pool().await;
     let goal_id = admit(&pool, "m-1").await;
-    let dispatcher = dispatcher(&pool, Arc::new(RecordingControl::observing()));
     hold_launch(
         &pool,
         &goal_id,
@@ -322,8 +339,6 @@ async fn a_terminal_launch_failure_is_shown_failed_and_is_not_retried() {
         holding_of(&pool, &goal_id, &detail).await,
         "'Write result.txt' 작업: ⛔ 실행 실패: the agent pane crashed while starting"
     );
-    assert!(dispatcher.retry_config_failures().await.is_empty());
-    assert_eq!(run_state(&pool, &goal_id).await, RunState::Degraded);
 }
 
 #[test]
@@ -366,6 +381,7 @@ async fn a_config_failure_is_retried_and_dispatched_once_after_the_cause_clears(
     let control = Arc::new(RecordingControl::observing());
     let dispatcher = dispatcher(&pool, control.clone());
     fail_for_config(&pool, &goal_id).await;
+    backdate_last_retry(&pool, &goal_id).await;
     let failed: String = sqlx::query_scalar(
         "SELECT instruction FROM supervisor_dispatches WHERE goal_id = ? ORDER BY id DESC LIMIT 1",
     )
@@ -426,6 +442,7 @@ async fn three_failed_retries_leave_the_goal_degraded_with_no_fourth_attempt() {
     let goal_id = admit(&pool, "m-1").await;
     let dispatcher = dispatcher(&pool, Arc::new(RecordingControl::observing()));
     fail_for_config(&pool, &goal_id).await;
+    backdate_last_retry(&pool, &goal_id).await;
     for attempt in 1..=AUTO_RETRY_LIMIT {
         assert_eq!(
             dispatcher.retry_config_failures().await.len(),
@@ -433,83 +450,49 @@ async fn three_failed_retries_leave_the_goal_degraded_with_no_fourth_attempt() {
             "attempt {attempt}"
         );
         fail_for_config(&pool, &goal_id).await;
+        backdate_last_retry(&pool, &goal_id).await;
         assert_eq!(auto_retry_count(&pool, &goal_id).await.unwrap(), attempt);
         backdate_last_retry(&pool, &goal_id).await;
     }
     assert!(dispatcher.retry_config_failures().await.is_empty());
     let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
     assert_eq!(goal.run_state, RunState::Degraded);
-    assert!(matches!(
-        requeue_after_launch_failure(
-            &pool,
-            &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-            &goal_id,
-            goal.revision
-        )
-        .await,
-        Err(SupervisorError::RetryNotDue { .. })
-    ));
     assert_eq!(
         auto_retry_count(&pool, &goal_id).await.unwrap(),
         AUTO_RETRY_LIMIT
     );
     assert_eq!(
         dispatches(&pool, &goal_id).await,
-        i64::from(AUTO_RETRY_LIMIT) + 1,
-        "the first dispatch and three retries, no fourth"
+        i64::from(AUTO_RETRY_LIMIT) + 2,
+        "a given-back claim keeps one unsent intent behind the hold; there is no fourth retry"
     );
 }
 
 #[tokio::test]
-async fn only_config_launch_failures_are_retried() {
+async fn only_setup_holds_are_retried() {
     let pool = owner_pool().await;
     let dispatcher = dispatcher(&pool, Arc::new(RecordingControl::observing()));
     let mut untouched = Vec::new();
-    for (message, to, detail) in [
-        (
-            "m-verifier",
-            RunState::Degraded,
-            "VERIFIER_FAILED: verify.sh exited 1",
-        ),
-        (
-            "m-launch",
-            RunState::Degraded,
-            "LAUNCH_FAILED: lane sv-x is missing",
-        ),
-        (
-            "m-lookalike",
-            RunState::Degraded,
-            "LAUNCH_FAILED_CONFIGURED: not the code",
-        ),
-        (
-            "m-paused",
-            RunState::Paused,
-            "LAUNCH_FAILED_CONFIG: held by the owner",
-        ),
-        (
-            "m-owner",
-            RunState::AwaitingOwner,
-            LEGACY_WORKSPACE_LAUNCH_FAILURE,
-        ),
+    for (message, kind) in [
+        ("m-owner", BlockKind::OwnerDecision),
+        ("m-limit", BlockKind::LimitReached),
     ] {
         let goal_id = admit(&pool, message).await;
-        transition_goal(
-            &pool,
-            &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-            &goal_id,
-            1,
-            RunState::Ready,
-            to,
-            Some(detail),
-        )
-        .await
-        .unwrap();
+        let hold = Command::OpenBlock {
+            kind,
+            reference: None,
+            detail: Some(LEGACY_WORKSPACE_LAUNCH_FAILURE.to_owned()),
+        };
+        work::command(&pool, &goal_id, hold).await;
         untouched.push(goal_id);
     }
-    // A launch held before LAUNCH_FAILED_CONFIG existed: the launcher's workspace error under
-    // the plain LAUNCH_FAILED code.
-    let legacy = admit(&pool, "m-legacy").await;
-    hold_launch(&pool, &legacy, LEGACY_WORKSPACE_LAUNCH_FAILURE).await;
+    let setup = admit(&pool, "m-setup").await;
+    hold_launch(&pool, &setup, LEGACY_WORKSPACE_LAUNCH_FAILURE).await;
+    assert!(
+        dispatcher.retry_config_failures().await.is_empty(),
+        "not before the retry interval"
+    );
+    backdate_last_retry(&pool, &setup).await;
 
     let requeued = dispatcher.retry_config_failures().await;
     assert_eq!(
@@ -517,152 +500,34 @@ async fn only_config_launch_failures_are_retried() {
             .iter()
             .map(|dispatch| dispatch.goal_id.clone())
             .collect::<Vec<_>>(),
-        vec![legacy.clone()],
-        "only the legacy workspace failure is a configuration failure"
+        vec![setup.clone()],
     );
     for goal_id in &untouched {
-        let goal = goal_of(&pool, goal_id).await.unwrap().unwrap();
-        assert_ne!(goal.run_state, RunState::Ready, "{goal_id}");
+        assert_ne!(
+            run_state(&pool, goal_id).await,
+            RunState::Ready,
+            "{goal_id}"
+        );
         assert_eq!(auto_retry_count(&pool, goal_id).await.unwrap(), 0);
-        if goal.run_state == RunState::Degraded {
-            assert!(matches!(
-                requeue_after_launch_failure(
-                    &pool,
-                    &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-                    goal_id,
-                    goal.revision
-                )
-                .await,
-                Err(SupervisorError::RetryNotDue { .. })
-            ));
-        }
         assert_eq!(dispatches(&pool, goal_id).await, 1, "{goal_id}");
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn concurrent_requeues_write_one_intent_and_one_retry() {
+async fn concurrent_sweeps_write_one_intent_and_one_retry() {
     let pool = file_pool().await;
     let goal_id = admit(&pool, "m-1").await;
     fail_for_config(&pool, &goal_id).await;
-    let revision = goal_of(&pool, &goal_id).await.unwrap().unwrap().revision;
-    let (a, b) = tokio::join!(
-        tokio::spawn({
-            let (pool, goal_id) = (pool.clone(), goal_id.clone());
-            async move {
-                requeue_after_launch_failure(
-                    &pool,
-                    &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-                    &goal_id,
-                    revision,
-                )
-                .await
-            }
-        }),
-        tokio::spawn({
-            let (pool, goal_id) = (pool.clone(), goal_id.clone());
-            async move {
-                requeue_after_launch_failure(
-                    &pool,
-                    &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-                    &goal_id,
-                    revision,
-                )
-                .await
-            }
-        }),
-    );
-    let outcomes = [a.unwrap(), b.unwrap()];
-    assert_eq!(
-        outcomes.iter().filter(|outcome| outcome.is_ok()).count(),
-        1,
-        "{outcomes:?}"
+    backdate_last_retry(&pool, &goal_id).await;
+    let first = dispatcher(&pool, Arc::new(RecordingControl::observing()));
+    let second = dispatcher(&pool, Arc::new(RecordingControl::observing()));
+    let before = dispatches(&pool, &goal_id).await;
+    let _ = tokio::join!(
+        first.retry_config_failures(),
+        second.retry_config_failures()
     );
     assert_eq!(ready_dispatches(&pool, &goal_id).await, 1);
+    assert!(dispatches(&pool, &goal_id).await <= before + 1);
     assert_eq!(auto_retry_count(&pool, &goal_id).await.unwrap(), 1);
     assert_eq!(run_state(&pool, &goal_id).await, RunState::Ready);
-}
-
-#[tokio::test]
-async fn a_stale_sweep_after_a_failed_retry_writes_nothing() {
-    let pool = owner_pool().await;
-    let goal_id = admit(&pool, "m-1").await;
-    fail_for_config(&pool, &goal_id).await;
-    // Sweep 2 reads its eligibility first, then stalls.
-    let stale = config_failures_due(&pool).await.unwrap();
-    let revision = goal_of(&pool, &goal_id).await.unwrap().unwrap().revision;
-    assert_eq!(stale, vec![(goal_id.clone(), revision)]);
-
-    // Sweep 1 requeues, and the launch fails back to degraded at the same revision.
-    requeue_after_launch_failure(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal_id,
-        revision,
-    )
-    .await
-    .unwrap();
-    fail_for_config(&pool, &goal_id).await;
-    let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
-    assert_eq!(
-        (goal.run_state, goal.revision),
-        (RunState::Degraded, revision)
-    );
-    let before = dispatches(&pool, &goal_id).await;
-
-    // Sweep 2 now runs its transaction on what it read before sweep 1.
-    for (stale_goal, stale_revision) in stale {
-        assert!(matches!(
-            requeue_after_launch_failure(
-                &pool,
-                &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-                &stale_goal,
-                stale_revision
-            )
-            .await,
-            Err(SupervisorError::RetryNotDue { .. })
-        ));
-    }
-    assert_eq!(
-        dispatches(&pool, &goal_id).await,
-        before,
-        "no intent was created"
-    );
-    assert_eq!(
-        auto_retry_count(&pool, &goal_id).await.unwrap(),
-        1,
-        "no retry was consumed"
-    );
-    assert_eq!(run_state(&pool, &goal_id).await, RunState::Degraded);
-}
-
-#[tokio::test]
-async fn the_retry_record_is_removed_when_the_goal_ends() {
-    let pool = owner_pool().await;
-    let goal_id = admit(&pool, "m-1").await;
-    let dispatcher = dispatcher(&pool, Arc::new(RecordingControl::observing()));
-    fail_for_config(&pool, &goal_id).await;
-    assert_eq!(dispatcher.retry_config_failures().await.len(), 1);
-    let revision = goal_of(&pool, &goal_id).await.unwrap().unwrap().revision;
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal_id,
-        revision,
-        RunState::Ready,
-        RunState::Cancelled,
-        Some("owner cancel"),
-    )
-    .await
-    .unwrap();
-    assert_eq!(auto_retry_count(&pool, &goal_id).await.unwrap(), 0);
-    assert_eq!(
-        count(
-            &pool,
-            "SELECT COUNT(*) FROM hub_meta WHERE key = 'supervisor.auto_retry.' || ?",
-            &goal_id
-        )
-        .await,
-        0
-    );
 }

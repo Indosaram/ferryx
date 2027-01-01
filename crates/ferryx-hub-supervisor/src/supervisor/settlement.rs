@@ -487,21 +487,32 @@ pub async fn reject_claim(
         )
         .await?
     };
-    let next = match &outcome {
+    let claim = claim_at.as_deref().unwrap_or("claim");
+    post_refusal(pool, &goal_id, claim, &detail, &outcome).await?;
+    Ok(Some(outcome))
+}
+
+/// Tells the goal's conversation once, per `claim`, that a done claim was refused and where the
+/// goal went.
+pub(super) async fn post_refusal(
+    pool: &SqlitePool,
+    goal_id: &str,
+    claim: &str,
+    detail: &str,
+    outcome: &Verification,
+) -> Result<(), SupervisorError> {
+    let next = match outcome {
         Verification::Corrective { .. } => "Sent back to the worker.",
         Verification::Held { .. } => "It now waits for the owner.",
-        _ => return Ok(Some(outcome)),
+        _ => return Ok(()),
     };
     // A part's refusals are progress; its parent reports once.
-    if super::plan_parts::parent_of(pool, &goal_id)
-        .await?
-        .is_none()
-    {
+    if super::plan_parts::parent_of(pool, goal_id).await?.is_none() {
         let line = format!("{SETTLE_REFUSED}: the done claim was refused: {detail}. {next}");
-        let key = refusal_key(&goal_id, claim_at.as_deref().unwrap_or("claim"));
-        if let Err(error) = super::goal_report::report_line(pool, &goal_id, &key, &line).await {
+        let key = refusal_key(goal_id, claim);
+        if let Err(error) = super::goal_report::report_line(pool, goal_id, &key, &line).await {
             tracing::warn!(%error, goal = %goal_id, "the claim refusal was not posted to the goal's thread");
         }
     }
-    Ok(Some(outcome))
+    Ok(())
 }

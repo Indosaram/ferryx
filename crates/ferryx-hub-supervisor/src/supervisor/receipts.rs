@@ -1,7 +1,7 @@
 //! Causal worker receipts for supervisor dispatches.
 //!
 //! A dispatch is transmitted once by one [`WorkerTransport`] and recorded stage by stage, each
-//! as its own fact ([`record_receipt`]):
+//! as its own fact, through the work store:
 //! - accepted: the target took the bytes;
 //! - started: the target attributes a run to exactly this request id on the bound session.
 //!   The dispatcher checks [`StartReceipt::names`] before recording it, so a receipt for
@@ -36,7 +36,9 @@ use serde_json::Value;
 use sqlx::SqlitePool;
 use tokio::sync::oneshot;
 
-use super::{record_receipt, Dispatch, Receipt, SupervisorError};
+use ferryx_hub_work::RunOutcome;
+
+use super::{work_apply, Dispatch, SupervisorError};
 use crate::agent_control::{
     pty_run_start, AgentControl, AgentOp, Delivery, StartReceipt, WorkerSend,
 };
@@ -349,22 +351,23 @@ pub async fn record_pty_settle(
             goal_id: format!("on session {session_id}"),
         });
     }
-    let live: Option<(String, i64, String)> = sqlx::query_as(
-        "SELECT d.request_id, d.generation, d.run_id FROM supervisor_dispatches d
+    let live: Option<(String, String, String, String)> = sqlx::query_as(
+        "SELECT d.goal_id, d.request_id, d.run_id, r.target_run FROM supervisor_dispatches d
            JOIN supervisor_execution_bindings b
              ON b.goal_id = d.goal_id AND b.generation = d.generation
+           JOIN supervisor_goal_runs r ON r.run_id = d.run_id
           WHERE b.kind = 'pty' AND b.host_id = ? AND b.provider_session_id = ?
-            AND d.state = 'started' AND d.run_id = b.run_id AND d.run_id LIKE 'pty:%'
+            AND d.state = 'started' AND d.run_id = b.run_id AND r.target_run LIKE 'pty:%'
           ORDER BY d.id DESC LIMIT 1",
     )
     .bind(host_id)
     .bind(session_id)
     .fetch_optional(pool)
     .await?;
-    let Some((request_id, generation, run_id)) = live else {
+    let Some((goal_id, request_id, run_id, target_run)) = live else {
         return Ok(PtySettle::Ignored);
     };
-    let started = pty_run_start(&run_id, session_id)
+    let started = pty_run_start(&target_run, session_id)
         .filter(|(epoch, _)| *epoch == instance)
         .map(|(_, started)| started);
     let Some(started) = started else {
@@ -373,13 +376,31 @@ pub async fn record_pty_settle(
     if sequence <= started {
         return Ok(PtySettle::Ignored);
     }
-    let settled = Receipt::Settled {
-        run_id,
-        provider_session_id: session_id.to_owned(),
-    };
-    record_receipt(pool, rt, &request_id, generation, &settled)
-        .await
-        .map(|dispatch| PtySettle::Settled(Box::new(dispatch)))
+    settle(pool, rt, &goal_id, &request_id, &run_id).await
+}
+
+/// The run of `request_id` ended on its own: the goal goes to its check.
+async fn settle(
+    pool: &SqlitePool,
+    rt: &super::SupervisorRuntime,
+    goal_id: &str,
+    request_id: &str,
+    run_id: &str,
+) -> Result<PtySettle, SupervisorError> {
+    if !work_apply::end_run(pool, rt, goal_id, run_id, settled_outcome(), None).await? {
+        return Ok(PtySettle::Ignored);
+    }
+    let mut conn = pool.acquire().await?;
+    let dispatch = super::require_dispatch(&mut conn, request_id).await?;
+    Ok(PtySettle::Settled(Box::new(dispatch)))
+}
+
+/// An idle reading carries no response and no wait.
+pub(super) fn settled_outcome() -> RunOutcome {
+    RunOutcome::Ok {
+        response: String::new(),
+        waits: Vec::new(),
+    }
 }
 
 /// [`record_pty_settle`] for the hub observer after a daemon restart. The live run of a local
@@ -410,22 +431,16 @@ pub async fn record_pty_settle_across_restart(
             PtySettle::OtherEpoch { request_id, run_id } => (request_id, run_id),
             other => return Ok(other),
         };
-    let generation: Option<i64> = sqlx::query_scalar(
-        "SELECT generation FROM supervisor_dispatches
+    let goal_id: Option<String> = sqlx::query_scalar(
+        "SELECT goal_id FROM supervisor_dispatches
           WHERE request_id = ? AND state = 'started' AND run_id = ?",
     )
     .bind(&request_id)
     .bind(&run_id)
     .fetch_optional(pool)
     .await?;
-    let Some(generation) = generation else {
+    let Some(goal_id) = goal_id else {
         return Ok(PtySettle::Ignored);
     };
-    let settled = Receipt::Settled {
-        run_id,
-        provider_session_id: session_id.to_owned(),
-    };
-    record_receipt(pool, rt, &request_id, generation, &settled)
-        .await
-        .map(|dispatch| PtySettle::Settled(Box::new(dispatch)))
+    settle(pool, rt, &goal_id, &request_id, &run_id).await
 }

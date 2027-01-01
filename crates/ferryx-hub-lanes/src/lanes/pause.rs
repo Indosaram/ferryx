@@ -106,6 +106,8 @@ pub async fn pause(
     let mut tx = pool.begin_write().await?;
     let changed = pause_in(&mut tx, rt, key, by).await?;
     tx.commit().await?;
+    // A worker this asked to stop is recorded on its run row; the sweep stops it now.
+    rt.poke_dispatcher();
     crate::lanes::oversight::poke();
     Ok(changed)
 }
@@ -128,6 +130,7 @@ pub async fn pause_in(
                 return Ok(false);
             }
             Command::OpenBlock {
+                detail: None,
                 kind: BlockKind::CeilingPause,
                 reference: None,
             }

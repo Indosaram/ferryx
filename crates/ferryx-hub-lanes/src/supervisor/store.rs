@@ -2,13 +2,11 @@ mod admit;
 mod dispatch;
 mod goal;
 mod identity;
-mod receipt;
 mod retry;
 mod wait;
 mod wake;
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
 use sqlx::{SqliteConnection, SqlitePool};
 use uuid::Uuid;
 
@@ -21,7 +19,6 @@ pub use admit::*;
 pub use dispatch::*;
 pub use goal::*;
 pub use identity::*;
-pub use receipt::*;
 pub use retry::*;
 pub use wait::*;
 pub use wake::*;
@@ -46,14 +43,6 @@ pub struct DispatchRow {
     uncertain_at: Option<String>,
     owner_resolved_at: Option<String>,
     created_at: String,
-}
-
-/// A goal's automatic retries so far (`hub_meta`, JSON `{"count":n,"lastAt":"<rfc3339>"}`).
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RetryRecord {
-    count: u32,
-    last_at: Option<String>,
 }
 
 pub fn is_unique_violation(error: &sqlx::Error) -> bool {

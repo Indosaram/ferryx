@@ -62,6 +62,11 @@ ALTER TABLE supervisor_goals ADD COLUMN retry_not_before_ms INTEGER;
 ALTER TABLE supervisor_goals ADD COLUMN setup_retries INTEGER NOT NULL DEFAULT 0 CHECK(setup_retries >= 0);
 ALTER TABLE supervisor_goals ADD COLUMN evidence_id TEXT;
 ALTER TABLE supervisor_goals ADD COLUMN evidence_revision INTEGER;
+-- When the instruction was about to be typed (none: proof it never was), the target's run id
+-- while the run lives, and when the worker was asked to stop.
+ALTER TABLE supervisor_goal_runs ADD COLUMN handed_at TEXT;
+ALTER TABLE supervisor_goal_runs ADD COLUMN target_run TEXT;
+ALTER TABLE supervisor_goal_runs ADD COLUMN stop_asked_at TEXT;
 
 -- Admission writes a goal's binding with it; a goal that lost it could not be sent, checked or ended.
 INSERT INTO supervisor_execution_bindings(goal_id, kind, host_id, provider_session_id, generation, updated_at)
@@ -221,6 +226,8 @@ SELECT d.id, d.goal_id, d.state FROM supervisor_dispatches d JOIN supervisor_goa
 UPDATE supervisor_dispatches SET run_id = coalesce(
        (SELECT r.run_id FROM supervisor_goal_runs r
          WHERE r.goal_id = supervisor_dispatches.goal_id AND r.state IN ('queued','running')
+           -- A review run is the reviewer's own, never the worker's attempt.
+           AND instr(r.run_id, 'review:') <> 1
            AND NOT EXISTS(SELECT 1 FROM supervisor_dispatches o WHERE o.run_id = r.run_id)
          ORDER BY r.attempt DESC LIMIT 1), 'upgrade-' || request_id)
  WHERE run_id IS NULL AND id IN (SELECT id FROM temp.in_flight);
@@ -230,7 +237,9 @@ UPDATE supervisor_dispatches SET claimed_at = coalesce(uncertain_at, updated_at)
 INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state, created_at)
 SELECT d.run_id, d.goal_id,
        ifnull((SELECT max(r.attempt) FROM supervisor_goal_runs r WHERE r.goal_id = d.goal_id), 0) + 1,
-       ifnull((SELECT r.harness_id FROM supervisor_goal_runs r WHERE r.goal_id = d.goal_id ORDER BY r.attempt DESC LIMIT 1), ''),
+       ifnull((SELECT r.harness_id FROM supervisor_goal_runs r
+                WHERE r.goal_id = d.goal_id AND instr(r.run_id, 'review:') <> 1
+                ORDER BY r.attempt DESC LIMIT 1), ''),
        CASE f.state WHEN 'started' THEN 'running' ELSE 'queued' END, strftime('%Y-%m-%dT%H:%M:%fZ','now')
   FROM temp.in_flight f JOIN supervisor_dispatches d USING(id)
  WHERE f.state <> 'uncertain' AND NOT EXISTS(SELECT 1 FROM supervisor_goal_runs r WHERE r.run_id = d.run_id)
@@ -239,7 +248,11 @@ SELECT d.run_id, d.goal_id,
 UPDATE supervisor_goal_runs SET state = 'stopped', failure = 'RUN_UNOBSERVED', ended_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
  WHERE state IN ('queued','running')
    AND run_id NOT IN (SELECT d.run_id FROM temp.in_flight f JOIN supervisor_dispatches d USING(id)
-                       WHERE d.run_id IS NOT NULL);
+                       WHERE d.run_id IS NOT NULL)
+   -- A queued row no attempt names only records the harness and account chosen for open work.
+   AND NOT (state = 'queued' AND instr(run_id, 'review:') <> 1
+            AND run_id NOT IN (SELECT run_id FROM supervisor_dispatches WHERE run_id IS NOT NULL)
+            AND goal_id IN (SELECT goal_id FROM supervisor_goals WHERE phase NOT IN ('done','cancelled')));
 
 -- A child that ended before the upgrade sends no further word: settle its parent's wait here. A
 -- failure the old hub recorded but did not act on yet is an unconsumed wake.

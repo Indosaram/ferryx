@@ -84,6 +84,7 @@ pub mod transcript;
 pub mod undo;
 pub mod wait_words;
 pub mod wakes;
+mod work_apply;
 pub mod work_call;
 pub mod work_list;
 pub mod work_router;

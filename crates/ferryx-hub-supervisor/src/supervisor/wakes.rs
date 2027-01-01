@@ -457,7 +457,8 @@ async fn checking_goals(pool: &SqlitePool) -> Result<Vec<String>, SupervisorErro
         "SELECT goal_id FROM supervisor_goals g
           WHERE phase = 'checking'
             AND NOT EXISTS (SELECT 1 FROM work_blocks b
-                             WHERE b.goal_id = g.goal_id AND b.kind <> 'checker_unavailable')
+                             WHERE b.goal_id = g.goal_id AND b.closed_at_ms IS NULL
+                               AND b.kind <> 'checker_unavailable')
           ORDER BY goal_id",
     )
     .fetch_all(pool)
@@ -1330,6 +1331,7 @@ impl StateHandler {
                 "{DEADLINE_PASSED}: {}",
                 deadlines.join(", ")
             )))),
+            detail: None,
         };
         let mut tx = self.pool.begin_write().await?;
         let applied = apply_work_in(&mut tx, &self.runtime, &turn.goal_id, command, None).await?;

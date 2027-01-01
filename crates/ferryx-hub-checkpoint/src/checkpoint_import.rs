@@ -551,7 +551,11 @@ pub async fn map_host_ids(
     let block = || (BlockKind::OwnerDecision, Some(BlockRef::RemoteHostUnmapped));
     for goal_id in &blocked {
         let (kind, reference) = block();
-        let open = WorkCommand::OpenBlock { kind, reference };
+        let open = WorkCommand::OpenBlock {
+            kind,
+            reference,
+            detail: None,
+        };
         apply_in(&mut tx, &context, goal_id, open).await?;
         if !held.contains(goal_id) {
             ferryx_hub_work::store::drop_unsent_upgrade_notice(&mut tx, goal_id).await?;

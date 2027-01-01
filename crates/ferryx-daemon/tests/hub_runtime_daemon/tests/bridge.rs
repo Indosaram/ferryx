@@ -113,13 +113,34 @@ async fn a_paired_send_is_refused_when_the_goal_moved_after_its_claim() {
         let supervisor = ferryx_hub::supervisor::SupervisorRuntime::new();
         let receipt = sv::admit_request(&pool, &supervisor, &request).await.unwrap().receipt;
         let request_id = receipt.dispatch_request_id.clone();
-        sv::claim_dispatch(&pool, &supervisor, &request_id, 1, 1).await.unwrap();
-        sv::confirm_claim_before_transmit(&pool, &supervisor, &request_id).await.unwrap();
+        let claim = ferryx_hub_work::Command::Claim {
+            run_id: "run-claimed".to_owned(),
+            harness_id: String::new(),
+            account_id: String::new(),
+        };
+        let context = ferryx_hub_work::store::Context {
+            revocations: supervisor.revocations(),
+            now_ms: i64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+            )
+            .unwrap(),
+            delivery: None,
+        };
+        ferryx_hub_work::store::apply(&pool, &context, &receipt.goal_id, claim).await.unwrap();
         let bridge = DaemonBridge::new(DaemonClient::new(), None).for_generation(&supervisor, pool.clone());
         assert!(bridge.paired_claim_moved(&request_id).await.is_none(), "an unchanged claim may be sent");
 
         let elsewhere = ferryx_hub::supervisor::SupervisorRuntime::new();
-        sv::revise_goal(&pool, &elsewhere, &receipt.goal_id, 1).await.unwrap();
+        let correction = ferryx_hub_work::Command::Correct { revision: 1, text: "Use DONE instead.".to_owned() };
+        let context = ferryx_hub_work::store::Context {
+            revocations: elsewhere.revocations(),
+            now_ms: context.now_ms,
+            delivery: None,
+        };
+        ferryx_hub_work::store::apply(&pool, &context, &receipt.goal_id, correction).await.unwrap();
         assert!(
             supervisor.revocations().check_before_typing(&request_id).is_ok(),
             "the correction revoked nothing in this generation"

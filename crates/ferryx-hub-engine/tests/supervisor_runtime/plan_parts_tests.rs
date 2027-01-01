@@ -13,8 +13,8 @@ use ferryx_hub_engine::supervisor::plan_parts::{parse_parts, parts_of, PlanRefus
 use ferryx_hub_engine::supervisor::request::cancel_goal;
 use ferryx_hub_engine::supervisor::wakes::{StateHandler, WakeScheduler};
 use ferryx_hub_engine::supervisor::{
-    bind_project_host, create_project, ensure_identity, goal_of, ready_dispatches, transition_goal,
-    RunState, SupervisorRuntime,
+    bind_project_host, create_project, ensure_identity, goal_of, ready_dispatches, RunState,
+    SupervisorRuntime,
 };
 
 const OWNER: &str = "slack:T1:U-owner";
@@ -256,23 +256,7 @@ async fn parts_wait_for_their_dependencies_and_the_parent_for_all_after_a_restar
         Arc::new(StateHandler::new(pool.clone(), Arc::clone(&rt))),
     );
     for (index, part) in stored.iter().enumerate() {
-        sqlx::query("UPDATE supervisor_goals SET run_state = 'verifying' WHERE goal_id = ?")
-            .bind(&part.goal_id)
-            .execute(&pool)
-            .await
-            .unwrap();
-        let goal = goal_of(&pool, &part.goal_id).await.unwrap().unwrap();
-        transition_goal(
-            &pool,
-            &rt,
-            &part.goal_id,
-            goal.revision,
-            RunState::Verifying,
-            RunState::Completed,
-            Some("verified"),
-        )
-        .await
-        .unwrap();
+        finish(&pool, &rt, &part.goal_id).await;
         scheduler.tick(Utc::now()).await.unwrap();
         if index == 0 {
             assert_eq!(state(&pool, &stored[1].goal_id).await, RunState::Ready);
@@ -309,34 +293,46 @@ async fn unpushed_work_only_counts_against_a_goal_that_may_push() {
 
 #[tokio::test]
 async fn a_part_settles_without_the_objection_window_of_its_parent() {
-    use ferryx_hub_engine::lanes::settle::{
-        claim_done, ClaimRequest, SettleTarget, OBJECTION_WINDOW_SECS,
-    };
+    use ferryx_hub_work::{store, BlockKind, Command, Phase};
     let pool = owner_pool().await;
     let rt = SupervisorRuntime::of_test_thread();
     let parent = admitted(plan(&pool, &rt, "m-1", &[part("a", &[])]).await.unwrap());
     let child = parts_of(&pool, &parent.receipt.goal_id).await.unwrap()[0]
         .goal_id
         .clone();
-    let now = chrono::Utc::now();
     for (goal_id, window) in [
         (child, 0),
-        (parent.receipt.goal_id.clone(), OBJECTION_WINDOW_SECS),
+        (
+            parent.receipt.goal_id.clone(),
+            ferryx_hub_engine::lanes::settle::OBJECTION_WINDOW_SECS,
+        ),
     ] {
-        let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
-        ferryx_hub_work::testkit::put(&pool, &goal_id, ferryx_hub_work::Phase::Running, &[])
+        let work = ferryx_hub_work::testkit::put(&pool, &goal_id, Phase::Checking, &[])
             .await
             .unwrap();
-        let request = ClaimRequest {
-            target: SettleTarget {
-                key: &goal.lane_key,
-                cwd: "/tmp",
-            },
-            evidence: "done",
-            advisory: None,
+        let context = store::Context {
+            revocations: rt.revocations(),
+            now_ms: chrono::Utc::now().timestamp_millis(),
+            delivery: None,
         };
-        let claim = claim_done(&pool, &rt, request, now).await.unwrap();
-        assert_eq!((claim.close_at - now).num_seconds(), window);
+        let passed = Command::CheckPassed {
+            request_revision: work.request_revision,
+            evidence_id: "done".to_owned(),
+        };
+        store::apply(&pool, &context, &goal_id, passed)
+            .await
+            .unwrap();
+        let mut conn = pool.acquire().await.unwrap();
+        let after = store::load(&mut conn, &goal_id).await.unwrap();
+        let open_for = after
+            .blocks
+            .iter()
+            .find(|block| block.kind == BlockKind::ObjectionWindow)
+            .and_then(|block| block.escalate_at_ms)
+            .map_or(0, |due| {
+                (i64::try_from(due).unwrap() - context.now_ms) / 1000
+            });
+        assert_eq!(open_for, window);
     }
 }
 
@@ -356,5 +352,65 @@ async fn cancelling_a_parent_cancels_its_parts() {
     assert_eq!(state(&pool, &goal.goal_id).await, RunState::Cancelled);
     for part in parts_of(&pool, &goal.goal_id).await.unwrap() {
         assert_eq!(part.run_state, RunState::Cancelled, "{}", part.key);
+    }
+}
+
+/// Runs the goal to done by the commands production uses.
+async fn finish(pool: &SqlitePool, rt: &SupervisorRuntime, goal_id: &str) {
+    use ferryx_hub_work::store::{self, Context};
+    use ferryx_hub_work::{Attempt, Command, RunOutcome};
+    let apply = |command, later_ms| async move {
+        let context = Context {
+            revocations: rt.revocations(),
+            now_ms: Utc::now().timestamp_millis() + later_ms,
+            delivery: None,
+        };
+        store::apply(pool, &context, goal_id, command)
+            .await
+            .unwrap();
+    };
+    let run_id = format!("run-{goal_id}");
+    let claim = Command::Claim {
+        run_id: run_id.clone(),
+        harness_id: String::new(),
+        account_id: String::new(),
+    };
+    apply(claim, 0).await;
+    let mut conn = pool.acquire().await.unwrap();
+    let work = store::load(&mut conn, goal_id).await.unwrap();
+    drop(conn);
+    let dispatch = work.attempt().expect("a claimed attempt");
+    let attempt = Attempt {
+        request: dispatch.request,
+        generation: dispatch.generation,
+        run_id,
+    };
+    let started = Command::Started {
+        attempt: attempt.clone(),
+        session: format!("pane-{goal_id}"),
+    };
+    apply(started, 0).await;
+    let ended = Command::RunEnded {
+        attempt,
+        outcome: RunOutcome::Ok {
+            response: "done".to_owned(),
+            waits: Vec::new(),
+        },
+        usage: None,
+    };
+    apply(ended, 0).await;
+    let request_revision = work.request_revision;
+    let passed = Command::CheckPassed {
+        request_revision,
+        evidence_id: "verified".to_owned(),
+    };
+    apply(passed, 0).await;
+    // A part has no objection window: its passed check already ended it.
+    let mut conn = pool.acquire().await.unwrap();
+    let phase = store::load(&mut conn, goal_id).await.unwrap().phase;
+    drop(conn);
+    if phase != ferryx_hub_work::Phase::Done {
+        let week_ms = 7 * 24 * 60 * 60 * 1000;
+        apply(Command::Finish { request_revision }, week_ms).await;
     }
 }

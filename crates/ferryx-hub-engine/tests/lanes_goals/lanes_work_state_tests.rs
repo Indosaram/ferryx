@@ -286,6 +286,77 @@ fn context(revocations: &Revocations) -> Context<'_> {
     }
 }
 
+/// A goal whose instruction the dispatcher typed into a pane on `host`.
+async fn typed_into_a_pane(rig: &Rig, host: &str) -> (String, String) {
+    let (goal, lane) = rig.admit(Some((host, "typed-pane")), false).await;
+    let claim = Command::Claim {
+        run_id: "run-typed".into(),
+        harness_id: String::new(),
+        account_id: String::new(),
+    };
+    rig.command(&goal, claim).await;
+    let dispatch = rig.work(&goal).await.attempt().cloned().unwrap();
+    let started = Command::Started {
+        attempt: ferryx_hub_work::Attempt {
+            request: dispatch.request,
+            generation: dispatch.generation,
+            run_id: "run-typed".into(),
+        },
+        session: "typed-pane".into(),
+    };
+    rig.command(&goal, started).await;
+    sqlx::query(
+        "UPDATE supervisor_goal_runs SET fap_thread = 'typed-pane', pane_state = 'open'
+          WHERE run_id = 'run-typed'",
+    )
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+    (goal, lane)
+}
+
+#[tokio::test]
+async fn a_dispatchers_pane_worker_keeps_its_ceiling_and_is_asked_to_stop() {
+    let rig = Rig::new(Backend::MhcPane, AgentState::Working).await;
+    let (goal, _) = typed_into_a_pane(&rig, "local").await;
+
+    rig.minutes(0, DEFAULT_WALL_MINUTES + 1).await;
+
+    assert!(rig.work(&goal).await.has_block(BlockKind::CeilingPause));
+    let asked = rig
+        .count("SELECT COUNT(*) FROM supervisor_goal_runs WHERE stop_asked_at IS NOT NULL")
+        .await;
+    assert_eq!(asked, 1);
+}
+
+#[tokio::test]
+async fn a_dispatchers_pane_that_died_ends_its_run() {
+    let rig = Rig::new(Backend::MhcPane, AgentState::Idle).await;
+    let (goal, _) = typed_into_a_pane(&rig, "local").await;
+
+    let report = reconcile_open_lanes(&rig.pool, &Probe::new(false), None)
+        .await
+        .unwrap();
+
+    assert_eq!(report.lost, 1);
+    assert!(rig.work(&goal).await.run.is_none());
+}
+
+#[tokio::test]
+async fn a_paired_run_is_left_for_its_hosts_recorded_result() {
+    let rig = Rig::new(Backend::MhcPane, AgentState::Idle).await;
+    let (goal, _) = typed_into_a_pane(&rig, "box").await;
+
+    // The host may hold the run's result: the dispatcher's watch reads it, or reports the run
+    // unobserved. A session that is gone says neither.
+    let report = reconcile_open_lanes(&rig.pool, &Probe::new(false), None)
+        .await
+        .unwrap();
+
+    assert_eq!(report.lost, 0);
+    assert_eq!(rig.work(&goal).await.phase, Phase::Running);
+}
+
 #[tokio::test]
 async fn pausing_a_handed_over_goal_sends_nothing_to_its_pane() {
     let rig = Rig::new(Backend::MhcPane, AgentState::Idle).await;
@@ -352,7 +423,8 @@ async fn a_lane_at_its_ceiling_is_paused_once_and_goes_on_in_its_phase() {
     assert!(held.has_block(BlockKind::CeilingPause));
     assert_eq!((held.phase, held.run_state()), (Phase::Running, "paused"));
     assert_eq!(rig.lane_status(&lane).await, "blocked");
-    assert_eq!(rig.sent(), vec![format!("stop {lane}")]);
+    // A goal's worker is stopped by what the store recorded, never by the pane read for the lane.
+    assert_eq!(rig.sent().len(), 0, "{:?}", rig.sent());
     assert_eq!(
         rig.count("SELECT COUNT(*) FROM lane_events WHERE kind = 'lane_obstacle'")
             .await,
@@ -387,6 +459,7 @@ async fn open_blocks_hold_a_run_for_as_long_as_the_old_conditions_did() {
     let block = |kind, open| {
         if open {
             Command::OpenBlock {
+                detail: None,
                 kind,
                 reference: None,
             }

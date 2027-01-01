@@ -1,0 +1,652 @@
+//! The dispatcher's sends go through the work store: what the fake pane is typed, and what the
+//! store holds afterwards.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use ferryx_hub::agent_control::{
+    AgentControl, AgentOp, Delivery, StartReceipt, WorkerSend, LOCAL_HOST_ID,
+};
+use ferryx_hub::goals::contract::RequirementSpec;
+use ferryx_hub::storage::WriteTx;
+use ferryx_hub::supervisor::dispatcher::Dispatcher;
+use ferryx_hub::supervisor::receipts::{
+    record_pty_settle, PtySettle, SettleNotice, WorkerTransport,
+};
+use ferryx_hub::supervisor::run_queue::RunQueue;
+use ferryx_hub::supervisor::*;
+use ferryx_hub_core::supervisor::delivery::Revocations;
+use ferryx_hub_work::store::{self, Context, NewGoal};
+use ferryx_hub_work::{BlockKind, Command, NotSentReason, Phase, SendResolution, Work};
+use sqlx::SqlitePool;
+use uuid::Uuid;
+
+const PANE: &str = "pane-chosen";
+
+/// What the pane answers next; it is typed into only when the bytes left the hub.
+#[derive(Clone, Copy)]
+enum Answer {
+    Start,
+    Refuse(&'static str),
+    Lost,
+}
+
+#[derive(Default)]
+struct Pane {
+    answers: Mutex<VecDeque<Answer>>,
+    typed: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl WorkerTransport for Pane {
+    async fn deliver(&self, send: &WorkerSend, _settled: SettleNotice) -> Delivery {
+        let answer = self
+            .answers
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(Answer::Start);
+        if let Answer::Refuse(code) = answer {
+            return Delivery::from_error_code(Some(code));
+        }
+        self.typed.lock().unwrap().push(send.session_id.clone());
+        match answer {
+            Answer::Start => Delivery::Started(StartReceipt {
+                request_id: send.request_id.clone(),
+                session_id: send.session_id.clone(),
+                run_id: format!("pty:{}:1:1", send.session_id),
+            }),
+            Answer::Lost | Answer::Refuse(_) => Delivery::Uncertain {
+                accepted: true,
+                code: "REPLY_LOST".to_owned(),
+            },
+        }
+    }
+}
+
+/// The agent control of every machine: stops fail while `refusing`.
+#[derive(Default)]
+struct Control {
+    refusing: std::sync::atomic::AtomicBool,
+    stops: Mutex<Vec<(Option<String>, String)>>,
+}
+
+#[async_trait::async_trait]
+impl AgentControl for Control {
+    async fn execute(
+        &self,
+        host: Option<&str>,
+        op: AgentOp,
+    ) -> ferryx_hub::error::Result<serde_json::Value> {
+        if let AgentOp::Stop { session_id, .. } = op {
+            self.stops
+                .lock()
+                .unwrap()
+                .push((host.map(str::to_owned), session_id));
+            if self.refusing.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ferryx_hub::error::HubError::Message("offline".to_owned()));
+            }
+        }
+        Ok(serde_json::json!({ "sessions": [] }))
+    }
+}
+
+struct World {
+    pool: SqlitePool,
+    pane: Arc<Pane>,
+    control: Arc<Control>,
+    dispatcher: Dispatcher,
+    goal: String,
+}
+
+impl World {
+    /// One admitted goal whose owner chose the pane `PANE`.
+    async fn new(answers: &[Answer]) -> Self {
+        let pool = ferryx_hub::storage::memory().await.unwrap();
+        let (identity, project, _) = provision_owner(
+            &pool,
+            "owner",
+            "project",
+            "repo",
+            LOCAL_HOST_ID,
+            "/tmp/.git",
+        )
+        .await
+        .unwrap();
+        let request = AdmitRequest {
+            supervisor_id: identity.supervisor_id,
+            owner_principal: "owner".to_owned(),
+            source_adapter: ChannelProvider::CLI,
+            source_message_id: "m1".to_owned(),
+            body: "do it".to_owned(),
+            project_id: project.project_id,
+            channel_binding_id: None,
+            target: ExecutionTarget {
+                kind: ExecutionKind::Pty,
+                host_id: LOCAL_HOST_ID.to_owned(),
+            },
+            title: "title".to_owned(),
+            cwd: "/tmp".to_owned(),
+            instruction: "do it".to_owned(),
+            requirements: vec![RequirementSpec {
+                id: "r1".to_owned(),
+                text: "it works".to_owned(),
+                verifier: "owner".to_owned(),
+            }],
+            mode: ferryx_hub::goals::types::GoalMode::Full,
+            turn_limit: 3,
+            operation_grant: Vec::new(),
+        };
+        let session = BoundSession {
+            host_id: LOCAL_HOST_ID.to_owned(),
+            session_id: PANE.to_owned(),
+        };
+        let goal_id = Uuid::new_v4();
+        let new = NewGoal {
+            request: &request,
+            goal_id,
+            source_message_id: "m1",
+            done_signals: "[]",
+            session: Some(&session),
+            observed: false,
+            blocks: Vec::new(),
+        };
+        let revocations = Revocations::default();
+        let context = Context {
+            revocations: &revocations,
+            now_ms: 1,
+            delivery: None,
+        };
+        let mut tx = pool.begin_write().await.unwrap();
+        store::admit_in(&mut tx, &context, &new).await.unwrap();
+        tx.commit().await.unwrap();
+        let pane = Arc::new(Pane {
+            answers: Mutex::new(answers.iter().copied().collect()),
+            typed: Mutex::default(),
+        });
+        let runtime = SupervisorRuntime::of_test_thread();
+        let control = Arc::new(Control::default());
+        let dispatcher = Dispatcher::new(
+            pool.clone(),
+            Arc::clone(&runtime),
+            Arc::clone(&control) as Arc<dyn AgentControl>,
+            RunQueue::new(pool.clone(), runtime),
+            LOCAL_HOST_ID,
+        )
+        .with_pty_worker(Arc::clone(&pane) as Arc<dyn WorkerTransport>);
+        Self {
+            pool,
+            pane,
+            control,
+            dispatcher,
+            goal: goal_id.to_string(),
+        }
+    }
+
+    async fn work(&self) -> Work {
+        let mut conn = self.pool.acquire().await.unwrap();
+        store::load(&mut conn, &self.goal).await.unwrap()
+    }
+
+    async fn next_run_id(&self) -> String {
+        let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM supervisor_goal_runs")
+            .fetch_one(&self.pool)
+            .await
+            .unwrap();
+        if runs == 0 {
+            "left".to_owned()
+        } else {
+            format!("left-{runs}")
+        }
+    }
+
+    /// The 90 s between two refusals have passed.
+    async fn wait_out_refusal(&self) {
+        sqlx::query("UPDATE supervisor_goals SET retry_not_before_ms = 0 WHERE goal_id = ?")
+            .bind(&self.goal)
+            .execute(&self.pool)
+            .await
+            .unwrap();
+    }
+
+    fn typed(&self) -> Vec<String> {
+        self.pane.typed.lock().unwrap().clone()
+    }
+
+    async fn notices(&self) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM work_outbox WHERE goal_id = ?")
+            .bind(&self.goal)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn an_instruction_refused_twice_is_typed_once() {
+    let w = World::new(&[
+        Answer::Refuse("CONTROL_CONFLICT"),
+        Answer::Refuse("CONTROL_CONFLICT"),
+        Answer::Start,
+    ])
+    .await;
+    w.dispatcher.drain().await;
+    // Not before the delay.
+    w.dispatcher.drain().await;
+    assert_eq!(w.work().await.refusals, 1);
+    for _ in 0..2 {
+        w.wait_out_refusal().await;
+        w.dispatcher.drain().await;
+    }
+    let work = w.work().await;
+    assert_eq!(
+        (work.phase, work.refusals),
+        (Phase::Running, 2),
+        "{:?}",
+        work.blocks
+    );
+    assert_eq!(w.typed(), [PANE]);
+}
+
+#[tokio::test]
+async fn a_lost_lease_leaves_the_goal_queued_without_a_pause() {
+    for code in ["SUPERVISOR_NOT_HOLDER", "STALE_SUPERVISOR_FENCE"] {
+        let w = World::new(&[Answer::Refuse(code)]).await;
+        w.dispatcher.drain().await;
+        let work = w.work().await;
+        assert_eq!((work.phase, work.refusals), (Phase::Queued, 0), "{code}");
+        assert!(work.blocks.is_empty(), "{code}: {:?}", work.blocks);
+        let claims: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM supervisor_goal_runs WHERE goal_id = ?")
+                .bind(&w.goal)
+                .fetch_one(&w.pool)
+                .await
+                .unwrap();
+        assert_eq!(claims, 1, "{code}: the send was claimed");
+        assert!(w.typed().is_empty(), "{code}");
+    }
+}
+
+#[tokio::test]
+async fn a_lost_reply_is_an_unknown_send_told_once_and_never_typed_again() {
+    let w = World::new(&[Answer::Lost]).await;
+    w.dispatcher.drain().await;
+    w.dispatcher.drain().await;
+    let work = w.work().await;
+    assert_eq!(work.phase, Phase::Sending);
+    assert!(work.has_block(BlockKind::UnknownSend));
+    assert_eq!(w.notices().await, 1);
+    assert_eq!(w.typed(), [PANE]);
+}
+
+#[tokio::test]
+async fn an_open_pane_of_a_stopped_run_blocks_a_second_worker() {
+    let w = World::new(&[]).await;
+    sqlx::query(
+        "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state, created_at,
+                fap_thread, pane_state)
+         VALUES('old', ?, 1, 'omo', 'stopped', 'now', 'pane-old', 'open')",
+    )
+    .bind(&w.goal)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    w.dispatcher.drain().await;
+    let work = w.work().await;
+    assert_eq!(work.phase, Phase::Queued);
+    assert!(
+        work.has_block(BlockKind::OwnerDecision),
+        "{:?}",
+        work.blocks
+    );
+    assert!(w.typed().is_empty());
+}
+
+#[tokio::test]
+async fn an_idle_reading_of_the_pane_ends_the_run_once() {
+    let w = World::new(&[]).await;
+    w.dispatcher.drain().await;
+    let runtime = SupervisorRuntime::of_test_thread();
+    for expected in [true, false] {
+        let settled = record_pty_settle(&w.pool, &runtime, LOCAL_HOST_ID, PANE, "1", 2)
+            .await
+            .unwrap();
+        assert_eq!(matches!(settled, PtySettle::Settled(_)), expected);
+    }
+    assert_eq!(w.work().await.phase, Phase::Checking);
+}
+
+/// The hub stops right after the claim; `handed` is its record that typing had begun.
+async fn claimed_and_gone(w: &World, handed: bool) {
+    let revocations = Revocations::default();
+    let context = Context {
+        revocations: &revocations,
+        now_ms: chrono::Utc::now().timestamp_millis(),
+        delivery: None,
+    };
+    let claim = Command::Claim {
+        run_id: w.next_run_id().await,
+        harness_id: String::new(),
+        account_id: String::new(),
+    };
+    store::apply(&w.pool, &context, &w.goal, claim)
+        .await
+        .unwrap();
+    if handed {
+        sqlx::query("UPDATE supervisor_goal_runs SET handed_at = 'now' WHERE run_id LIKE 'left%'")
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_succeeded_run_row_left_running_goes_to_its_check() {
+    let w = World::new(&[]).await;
+    w.dispatcher.drain().await;
+    sqlx::query("UPDATE supervisor_goal_runs SET state = 'succeeded' WHERE goal_id = ?")
+        .bind(&w.goal)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.dispatcher.sweep().await;
+    assert_eq!(w.work().await.phase, Phase::Checking);
+    assert_eq!(w.typed(), [PANE]);
+}
+
+#[tokio::test]
+async fn a_claim_never_typed_goes_out_again_by_itself() {
+    let w = World::new(&[]).await;
+    claimed_and_gone(&w, false).await;
+    w.dispatcher.sweep().await;
+    assert_eq!(w.work().await.phase, Phase::Queued);
+    w.dispatcher.drain().await;
+    assert_eq!(w.typed(), [PANE]);
+}
+
+#[tokio::test]
+async fn a_claim_being_typed_is_an_unknown_send_even_when_two_hubs_start() {
+    let w = World::new(&[]).await;
+    claimed_and_gone(&w, true).await;
+    tokio::join!(w.dispatcher.sweep(), w.dispatcher.sweep());
+    w.dispatcher.drain().await;
+    let work = w.work().await;
+    assert!(work.has_block(BlockKind::UnknownSend), "{:?}", work.blocks);
+    assert_eq!(w.notices().await, 1);
+    assert!(w.typed().is_empty());
+}
+
+async fn stop_is_repeated(host: Option<&str>) {
+    let w = World::new(&[]).await;
+    w.dispatcher.drain().await;
+    if let Some(host) = host {
+        sqlx::query("UPDATE supervisor_execution_bindings SET host_id = ? WHERE goal_id = ?")
+            .bind(host)
+            .bind(&w.goal)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    let revocations = Revocations::default();
+    let context = Context {
+        revocations: &revocations,
+        now_ms: 1,
+        delivery: None,
+    };
+    let pause = Command::Pause {
+        revision: w.work().await.revision,
+    };
+    // The hub stops between this commit and the stop.
+    store::apply(&w.pool, &context, &w.goal, pause)
+        .await
+        .unwrap();
+    let set = |refusing| {
+        w.control
+            .refusing
+            .store(refusing, std::sync::atomic::Ordering::SeqCst)
+    };
+    let rows: Vec<(String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT state, fap_thread, pane_state, stop_asked_at FROM supervisor_goal_runs",
+    )
+    .fetch_all(&w.pool)
+    .await
+    .unwrap();
+    assert!(rows.iter().any(|r| r.3.is_some()), "{rows:?}");
+    set(true);
+    w.dispatcher.sweep().await;
+    set(false);
+    w.dispatcher.sweep().await;
+    w.dispatcher.sweep().await;
+    let asked = (host.map(str::to_owned), PANE.to_owned());
+    assert_eq!(*w.control.stops.lock().unwrap(), [asked.clone(), asked]);
+}
+
+#[tokio::test]
+async fn a_stop_lost_in_a_crash_is_repeated_until_the_pane_closes() {
+    stop_is_repeated(None).await;
+}
+
+#[tokio::test]
+async fn a_stop_reaches_the_paired_host_of_the_worker() {
+    stop_is_repeated(Some("paired")).await;
+}
+
+#[tokio::test]
+async fn a_pane_launched_but_never_typed_into_is_stopped_before_the_next_send() {
+    let w = World::new(&[]).await;
+    claimed_and_gone(&w, false).await;
+    sqlx::query(
+        "UPDATE supervisor_goal_runs SET fap_thread = 'pane-launched', pane_state = 'open',
+                pane_request = 'left' WHERE run_id LIKE 'left%'",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    w.dispatcher.sweep().await;
+    w.dispatcher.drain().await;
+    let stopped = [(None, "pane-launched".to_owned())];
+    assert_eq!(*w.control.stops.lock().unwrap(), stopped);
+    assert_eq!(w.typed(), [PANE]);
+}
+
+#[tokio::test]
+async fn a_restart_after_the_start_types_nothing_again() {
+    let w = World::new(&[]).await;
+    w.dispatcher.drain().await;
+    w.dispatcher.sweep().await;
+    w.dispatcher.drain().await;
+    assert_eq!(w.work().await.phase, Phase::Running);
+    assert_eq!(w.typed(), [PANE]);
+    assert_eq!(w.notices().await, 0);
+}
+
+#[tokio::test]
+async fn a_launch_held_on_setup_is_retried_three_times_and_typed_once() {
+    let w = World::new(&[]).await;
+    let revocations = Revocations::default();
+    let context = Context {
+        revocations: &revocations,
+        now_ms: 1,
+        delivery: None,
+    };
+    for round in 0..4 {
+        claimed_and_gone(&w, false).await;
+        let claimed = w.work().await;
+        let claimed = claimed.attempt().unwrap();
+        let attempt = ferryx_hub_work::Attempt {
+            request: claimed.request,
+            generation: claimed.generation,
+            run_id: sqlx::query_scalar(
+                "SELECT run_id FROM supervisor_dispatches WHERE goal_id = ? AND state = 'claimed'",
+            )
+            .bind(&w.goal)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap(),
+        };
+        let held = [
+            Command::NotSent {
+                attempt,
+                reason: NotSentReason::Held,
+            },
+            Command::OpenBlock {
+                kind: BlockKind::SetupMissing,
+                reference: None,
+                detail: Some("no coding agent is installed".to_owned()),
+            },
+        ];
+        for command in held {
+            store::apply(&w.pool, &context, &w.goal, command)
+                .await
+                .unwrap();
+        }
+        let retried = w.dispatcher.retry_config_failures().await;
+        assert_eq!(!retried.is_empty(), round < 3, "round {round}");
+        if round == 3 {
+            break;
+        }
+        assert!(!w.work().await.has_block(BlockKind::SetupMissing));
+    }
+    assert!(w.typed().is_empty());
+}
+
+#[tokio::test]
+async fn a_stop_left_over_never_reaches_a_pane_a_newer_run_uses() {
+    let w = World::new(&[]).await;
+    w.dispatcher.drain().await;
+    sqlx::query(
+        "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state, created_at,
+                fap_thread, pane_state, stop_asked_at)
+         VALUES('old', ?, 9, 'omo', 'stopped', 'now', ?, 'open', 'now')",
+    )
+    .bind(&w.goal)
+    .bind(PANE)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    w.dispatcher.sweep().await;
+    assert!(w.control.stops.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_launch_whose_pane_was_never_answered_waits_for_the_owner() {
+    let w = World::new(&[]).await;
+    claimed_and_gone(&w, false).await;
+    sqlx::query(
+        "UPDATE supervisor_goal_runs SET pane_launch = 'left:launch' WHERE run_id LIKE 'left%'",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    w.dispatcher.sweep().await;
+    w.dispatcher.drain().await;
+    let work = w.work().await;
+    assert!(
+        work.has_block(BlockKind::OwnerDecision),
+        "{:?}",
+        work.blocks
+    );
+    assert!(w.typed().is_empty());
+}
+
+#[tokio::test]
+async fn a_resend_answered_before_a_crash_stops_the_first_worker_before_it_sends() {
+    let w = World::new(&[Answer::Lost]).await;
+    w.dispatcher.drain().await;
+    let revocations = Revocations::default();
+    let context = Context {
+        revocations: &revocations,
+        now_ms: 1,
+        delivery: None,
+    };
+    let resend = Command::ResolveSend {
+        revision: w.work().await.revision,
+        resolution: SendResolution::Resend,
+    };
+    // The hub stops between this commit and the stop; the host does not answer at first.
+    store::apply(&w.pool, &context, &w.goal, resend)
+        .await
+        .unwrap();
+    w.control
+        .refusing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    w.dispatcher.drain().await;
+    let work = w.work().await;
+    assert!(
+        work.has_block(BlockKind::HostUnreachable),
+        "{:?}",
+        work.blocks
+    );
+    assert_eq!(w.typed(), [PANE]);
+    w.control
+        .refusing
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    w.dispatcher.drain().await;
+    let work = w.work().await;
+    assert!(
+        !work.has_block(BlockKind::HostUnreachable),
+        "{:?}",
+        work.blocks
+    );
+    let asked = (None, PANE.to_owned());
+    assert_eq!(*w.control.stops.lock().unwrap(), [asked.clone(), asked]);
+    assert_eq!(w.typed(), [PANE, PANE]);
+}
+
+/// The undelivered stop's block is open and the pane is then recorded closed by `closing`, with
+/// nothing closing the block: the next sweep closes it and the instruction goes out.
+async fn a_closed_pane_releases_the_stop_block(closing: &'static str) {
+    let w = World::new(&[Answer::Lost]).await;
+    w.dispatcher.drain().await;
+    let revocations = Revocations::default();
+    let context = Context {
+        revocations: &revocations,
+        now_ms: 1,
+        delivery: None,
+    };
+    let resend = Command::ResolveSend {
+        revision: w.work().await.revision,
+        resolution: SendResolution::Resend,
+    };
+    store::apply(&w.pool, &context, &w.goal, resend)
+        .await
+        .unwrap();
+    w.control
+        .refusing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    w.dispatcher.drain().await;
+    assert!(w.work().await.has_block(BlockKind::HostUnreachable));
+    sqlx::query(closing)
+        .bind(PANE)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.dispatcher.sweep().await;
+    let work = w.work().await;
+    assert!(
+        !work.has_block(BlockKind::HostUnreachable),
+        "{:?}",
+        work.blocks
+    );
+    w.dispatcher.drain().await;
+    assert_eq!(w.typed(), [PANE, PANE]);
+}
+
+#[tokio::test]
+async fn a_crash_after_the_stopped_pane_is_recorded_leaves_no_block() {
+    a_closed_pane_releases_the_stop_block(
+        "UPDATE supervisor_goal_runs SET pane_state = 'closed'
+          WHERE fap_thread = ? AND stop_asked_at IS NOT NULL",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_pane_the_run_queue_closed_first_leaves_no_block() {
+    // The statement of the run queue's own stop.
+    a_closed_pane_releases_the_stop_block(
+        "UPDATE supervisor_goal_runs SET pane_state = 'closed'
+          WHERE fap_thread = ? AND pane_state IN ('open','kept')",
+    )
+    .await;
+}

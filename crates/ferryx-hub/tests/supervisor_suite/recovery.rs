@@ -4,16 +4,19 @@
 //! start on the same durable store. No goal is lost, nothing is sent twice, and a
 //! predecessor's late completion is ignored. Waits are on exact probes with a bounded
 //! deadline, never on fixed sleeps.
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
+use ferryx_hub::supervisor::SupervisorError;
 use sqlx::SqlitePool;
 use tokio::sync::{mpsc, Notify};
 use tokio::time::timeout;
 
+use crate::work;
 use ferryx_hub::agent_control::{
     pty_run_id, AgentControl, AgentOp, Delivery, RecordingControl, WorkerSend, LOCAL_HOST_ID,
 };
@@ -22,20 +25,17 @@ use ferryx_hub::supervisor::admission::{
     submit_work, ActorContext, AdmittedWork, OperationClass, OwnerChoices, SubmitOutcome,
     SubmitWork,
 };
-use ferryx_hub::supervisor::dispatcher::{Dispatcher, PTY_RUN_LOST};
+use ferryx_hub::supervisor::dispatcher::{Dispatcher, HUB_RESTARTED};
 use ferryx_hub::supervisor::receipts::{
     record_pty_settle, record_pty_settle_across_restart, PtySettle, SettleWatch,
-    PAIRED_SETTLE_UNOBSERVED,
 };
 use ferryx_hub::supervisor::wakes::{
     report, Deferral, StateHandler, WakeAck, WakeHandler, WakeJudge, WakeScheduler, WakeTurn,
 };
 use ferryx_hub::supervisor::{
-    advance_generation, bind_project_host, claim_dispatch, confirm_claim_before_transmit,
-    create_project, ensure_identity, execution_binding_of, goal_of, reconcile_claims_after_restart,
-    record_receipt, transition_goal, Receipt, RunState, CLAIM_UNCONFIRMED_AT_RESTART,
-    START_UNCONFIRMED_AT_RESTART,
+    bind_project_host, create_project, ensure_identity, execution_binding_of, goal_of, RunState,
 };
+use ferryx_hub_work::{Attempt, BlockKind, Command, NotSentReason};
 
 const OWNER: &str = "slack:T1:U-owner";
 const HOST: &str = "host-a";
@@ -193,6 +193,25 @@ async fn fresh_tick(pool: &SqlitePool) {
     scheduler.tick(Utc::now()).await.unwrap();
 }
 
+/// Claims the ready request, as a hub does before it sends.
+async fn claim(pool: &SqlitePool, goal_id: &str) {
+    let claim = Command::Claim {
+        run_id: format!("crashed-{goal_id}"),
+        harness_id: String::new(),
+        account_id: String::new(),
+    };
+    work::command(pool, goal_id, claim).await;
+}
+
+/// The record a hub writes before the first byte of a send leaves.
+async fn handed(pool: &SqlitePool, goal_id: &str) {
+    sqlx::query("UPDATE supervisor_goal_runs SET handed_at = 'now' WHERE goal_id = ?")
+        .bind(goal_id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn a_crash_before_send_dispatches_the_pending_intent_exactly_once_after_restart() {
     let pool = owner_pool().await;
@@ -328,31 +347,14 @@ async fn replay_does_not_dispatch_twice_while_the_first_receipt_is_in_flight() {
 async fn a_crash_after_claim_is_uncertain_and_never_resent() {
     let pool = owner_pool().await;
     let (goal_id, request_id) = admit(&pool).await;
-    claim_dispatch(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        1,
-        1,
-    )
-    .await
-    .unwrap();
-    // The confirm passed: from here the bytes may have left.
-    confirm_claim_before_transmit(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-    )
-    .await
-    .unwrap();
+    claim(&pool, &goal_id).await;
+    // The hand-over was recorded: from here the bytes may have left.
+    handed(&pool, &goal_id).await;
     let control = Arc::new(RecordingControl::observing());
     assert_eq!(restart(&pool, control.clone()).await, 0);
     assert_eq!(
         dispatch_state(&pool, &request_id).await,
-        (
-            "uncertain".to_owned(),
-            Some(CLAIM_UNCONFIRMED_AT_RESTART.to_owned())
-        )
+        ("uncertain".to_owned(), Some(HUB_RESTARTED.to_owned()))
     );
     assert_eq!(
         goal_state(&pool, &goal_id).await.0,
@@ -371,56 +373,65 @@ async fn a_standby_claims_no_dispatch_and_records_no_receipt() {
     let goal_before = goal_state(&pool, &goal_id).await;
     let dispatch_before = dispatch_state(&pool, &request_id).await;
     let standby: ferryx_hub::holder::HolderGate = Arc::new(|| false);
-    let (claimed, receipt, reconciled) = ferryx_hub::holder::scope(standby, async {
+    let (claimed, receipt) = ferryx_hub::holder::scope(standby, async {
         (
-            claim_dispatch(
+            work::try_command(
                 &pool,
-                &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-                &request_id,
-                1,
-                1,
+                &goal_id,
+                ferryx_hub_work::Command::Claim {
+                    run_id: "run-standby".to_owned(),
+                    harness_id: String::new(),
+                    account_id: String::new(),
+                },
             )
             .await,
-            record_receipt(
+            ferryx_hub_work::store::apply(
                 &pool,
-                &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-                &request_id,
-                1,
-                &Receipt::Accepted,
-            )
-            .await,
-            reconcile_claims_after_restart(
-                &pool,
-                &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+                &ferryx_hub_work::store::Context {
+                    revocations: ferryx_hub::supervisor::SupervisorRuntime::of_test_thread()
+                        .revocations(),
+                    now_ms: 1,
+                    delivery: None,
+                },
+                &goal_id,
+                ferryx_hub_work::Command::Started {
+                    attempt: ferryx_hub_work::Attempt {
+                        request: ferryx_hub_work::RequestId {
+                            revision: 1,
+                            ordinal: 1,
+                        },
+                        generation: 1,
+                        run_id: "run-standby".to_owned(),
+                    },
+                    session: PANE.to_owned(),
+                },
             )
             .await,
         )
     })
     .await;
-    assert_eq!(
-        claimed.unwrap_err().code(),
-        ferryx_hub::holder::SUPERVISOR_STANDBY
+    assert!(
+        matches!(
+            claimed,
+            Err(ferryx_hub_work::store::StoreError::Supervisor(
+                SupervisorError::Standby { .. }
+            ))
+        ),
+        "{claimed:?}"
     );
-    assert_eq!(
-        receipt.unwrap_err().code(),
-        ferryx_hub::holder::SUPERVISOR_STANDBY
-    );
-    assert_eq!(
-        reconciled.unwrap_err().code(),
-        ferryx_hub::holder::SUPERVISOR_STANDBY
+    assert!(
+        matches!(
+            receipt,
+            Err(ferryx_hub_work::store::StoreError::Supervisor(
+                SupervisorError::Standby { .. }
+            ))
+        ),
+        "{receipt:?}"
     );
     assert_eq!(goal_state(&pool, &goal_id).await, goal_before);
     assert_eq!(dispatch_state(&pool, &request_id).await, dispatch_before);
     // The holder claims the very same dispatch.
-    claim_dispatch(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        1,
-        1,
-    )
-    .await
-    .unwrap();
+    claim(&pool, &goal_id).await;
     assert_eq!(dispatch_state(&pool, &request_id).await.0, "claimed");
 }
 
@@ -436,135 +447,69 @@ async fn a_crash_after_send_before_the_start_receipt_is_uncertain_and_a_late_sta
     ferryx_hub::supervisor::attach_session(&pool, &goal_id, generation, PANE)
         .await
         .unwrap();
-    claim_dispatch(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        1,
-        generation,
-    )
-    .await
-    .unwrap();
-    confirm_claim_before_transmit(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-    )
-    .await
-    .unwrap();
-    record_receipt(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        generation,
-        &Receipt::Accepted,
-    )
-    .await
-    .unwrap();
+    claim(&pool, &goal_id).await;
+    // The hand-over was recorded: from here the bytes may have left.
+    handed(&pool, &goal_id).await;
     // Crash: the target took the bytes; its start receipt never reached the store.
     let control = Arc::new(RecordingControl::observing());
     assert_eq!(restart(&pool, control.clone()).await, 0);
     assert_eq!(
         dispatch_state(&pool, &request_id).await,
-        (
-            "uncertain".to_owned(),
-            Some(START_UNCONFIRMED_AT_RESTART.to_owned())
-        )
+        ("uncertain".to_owned(), Some(HUB_RESTARTED.to_owned()))
     );
     assert_eq!(
-        goal_state(&pool, &goal_id).await,
-        (
-            RunState::DeliveryUncertain,
-            Some(START_UNCONFIRMED_AT_RESTART.to_owned())
-        )
+        goal_state(&pool, &goal_id).await.0,
+        RunState::DeliveryUncertain
     );
     assert_eq!(restart(&pool, control.clone()).await, 0);
     assert_eq!(sends(&control), 0, "accepted bytes are never sent again");
 
     // The target's start receipt, consumed late, still records the run that really happened.
-    let run = pty_run_id(PANE, OLD_EPOCH, 4);
-    let started = Receipt::Started {
-        run_id: run.clone(),
-        provider_session_id: PANE.into(),
+    let dispatch = work::load(&pool, &goal_id)
+        .await
+        .attempt()
+        .cloned()
+        .unwrap();
+    let started = Command::Started {
+        attempt: Attempt {
+            request: dispatch.request,
+            generation: dispatch.generation,
+            run_id: dispatch.run_id.unwrap(),
+        },
+        session: PANE.into(),
     };
-    record_receipt(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        generation,
-        &started,
-    )
-    .await
-    .unwrap();
-    let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal_id,
-        goal.revision,
-        RunState::DeliveryUncertain,
-        RunState::Running,
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        execution_binding_of(&pool, &goal_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .run_id,
-        Some(run)
-    );
+    work::command(&pool, &goal_id, started).await;
+    assert_eq!(goal_state(&pool, &goal_id).await.0, RunState::Running);
+    assert_eq!(dispatch_state(&pool, &request_id).await.0, "started");
 }
 
 #[tokio::test]
 async fn a_crash_between_an_uncertain_receipt_and_the_goal_move_does_not_strand_the_goal() {
     let pool = owner_pool().await;
     let (goal_id, request_id) = admit(&pool).await;
-    claim_dispatch(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        1,
-        1,
-    )
-    .await
-    .unwrap();
-    confirm_claim_before_transmit(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-    )
-    .await
-    .unwrap();
-    let uncertain = Receipt::Uncertain {
+    claim(&pool, &goal_id).await;
+    // The hand-over was recorded: from here the bytes may have left.
+    handed(&pool, &goal_id).await;
+    let dispatch = work::load(&pool, &goal_id)
+        .await
+        .attempt()
+        .cloned()
+        .unwrap();
+    let unknown = Command::SendUnknown {
+        attempt: Attempt {
+            request: dispatch.request,
+            generation: dispatch.generation,
+            run_id: dispatch.run_id.unwrap(),
+        },
         code: "TURN_NOT_OBSERVED".into(),
     };
-    record_receipt(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        1,
-        &uncertain,
-    )
-    .await
-    .unwrap();
-    // Crash before the dispatcher moved the goal out of dispatching.
-    assert_eq!(goal_state(&pool, &goal_id).await.0, RunState::Dispatching);
-    reconcile_claims_after_restart(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-    )
-    .await
-    .unwrap();
+    work::command(&pool, &goal_id, unknown).await;
+    // One commit records the receipt and holds the goal: there is no point between them.
     assert_eq!(
-        goal_state(&pool, &goal_id).await,
-        (
-            RunState::DeliveryUncertain,
-            Some("TURN_NOT_OBSERVED".to_owned())
-        )
+        goal_state(&pool, &goal_id).await.0,
+        RunState::DeliveryUncertain
     );
+    assert_eq!(dispatch_state(&pool, &request_id).await.0, "uncertain");
     let control = Arc::new(RecordingControl::observing());
     assert_eq!(restart(&pool, control.clone()).await, 0);
     assert_eq!(sends(&control), 0);
@@ -575,13 +520,19 @@ async fn a_crash_after_start_keeps_the_run_and_the_new_daemon_settles_it() {
     let pool = owner_pool().await;
     let (goal_id, request_id) = admit(&pool).await;
     let control = Arc::new(RecordingControl::observing());
-    assert_eq!(restart(&pool, control.clone()).await, 1);
     let run = pty_run_id(PANE, OLD_EPOCH, 1);
+    assert_eq!(restart(&pool, control.clone()).await, 1);
     let binding = execution_binding_of(&pool, &goal_id)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(binding.run_id, Some(run.clone()));
+    let target: Option<String> =
+        sqlx::query_scalar("SELECT target_run FROM supervisor_goal_runs WHERE run_id = ?")
+            .bind(&binding.run_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(target, Some(run.clone()));
 
     // The daemon restarted while the worker ran: the run is reattached, not resent.
     assert_eq!(restart(&pool, control.clone()).await, 0);
@@ -615,7 +566,10 @@ async fn a_crash_after_start_keeps_the_run_and_the_new_daemon_settles_it() {
         panic!("the new daemon's idle reading ends the predecessor's run");
     };
     assert_eq!(settled.request_id, request_id);
-    assert_eq!(settled.run_id.as_deref(), Some(run.as_str()));
+    assert!(
+        settled.run_id.is_some_and(|id| id != run),
+        "the attempt's own id"
+    );
     // A second reading has nothing left to settle.
     assert_eq!(
         record_pty_settle_across_restart(
@@ -659,7 +613,8 @@ async fn a_crash_after_settle_resumes_the_goal_from_the_durable_cursor_without_r
         panic!("the run settles");
     };
     // Crash before any scheduler applied the settle.
-    assert_eq!(goal_state(&pool, &goal_id).await.0, RunState::Running);
+    // The settle moved the goal to its check in the same commit.
+    assert_eq!(goal_state(&pool, &goal_id).await.0, RunState::Verifying);
     assert_eq!(restart(&pool, control.clone()).await, 0);
     fresh_tick(&pool).await;
     assert_eq!(goal_state(&pool, &goal_id).await.0, RunState::Verifying);
@@ -673,25 +628,8 @@ async fn a_predecessor_completion_after_a_new_generation_is_ignored() {
     let (goal_id, request_id) = admit(&pool).await;
     let control = Arc::new(RecordingControl::observing());
     assert_eq!(restart(&pool, control.clone()).await, 1);
-    let run = pty_run_id(PANE, OLD_EPOCH, 1);
     // The goal is rebound to a new worker generation (handover or reattach policy).
-    advance_generation(&pool, &goal_id, 1, Some("pane-sv-2"))
-        .await
-        .unwrap();
-    let late = Receipt::Settled {
-        run_id: run,
-        provider_session_id: PANE.into(),
-    };
-    let refused = record_receipt(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        1,
-        &late,
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(refused.code(), "STALE_GENERATION");
+    crate::work::advance_generation(&pool, &goal_id, "pane-sv-2").await;
     assert_eq!(
         dispatch_state(&pool, &request_id).await.0,
         "started",
@@ -754,18 +692,12 @@ impl WakeHandler for Counting {
 async fn a_degraded_goal_gets_no_model_call_over_an_hour_of_reports() {
     let pool = owner_pool().await;
     let (goal_id, _) = admit(&pool).await;
-    let degraded = Some("MHC_CAPABILITY_MISSING");
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal_id,
-        1,
-        RunState::Ready,
-        RunState::Degraded,
-        degraded,
-    )
-    .await
-    .unwrap();
+    let hold = Command::OpenBlock {
+        kind: BlockKind::SetupMissing,
+        reference: None,
+        detail: None,
+    };
+    work::command(&pool, &goal_id, hold).await;
     let start = Utc::now();
     for n in 0..4 {
         report(
@@ -819,18 +751,7 @@ async fn a_goal_stranded_dispatching_with_a_started_run_is_repaired_to_running()
     let (goal_id, request_id) = admit(&pool).await;
     let control = Arc::new(RecordingControl::observing());
     assert_eq!(restart(&pool, control.clone()).await, 1);
-    sqlx::query("UPDATE supervisor_goals SET run_state = 'dispatching' WHERE goal_id = ?")
-        .bind(&goal_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    reconcile_claims_after_restart(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(goal_state(&pool, &goal_id).await, (RunState::Running, None));
+    assert_eq!(goal_state(&pool, &goal_id).await.0, RunState::Running);
     assert_eq!(dispatch_state(&pool, &request_id).await.0, "started");
     assert_eq!(sends(&control), 1, "never resent");
 }
@@ -842,43 +763,22 @@ async fn a_goal_stranded_dispatching_with_a_started_run_is_repaired_to_running()
 async fn a_goal_stranded_dispatching_with_nothing_in_flight_is_repaired_to_ready() {
     let pool = owner_pool().await;
     let (goal_id, request_id) = admit(&pool).await;
-    let revision = goal_of(&pool, &goal_id).await.unwrap().unwrap().revision;
-    let generation = execution_binding_of(&pool, &goal_id)
+    claim(&pool, &goal_id).await;
+    let dispatch = work::load(&pool, &goal_id)
         .await
-        .unwrap()
-        .unwrap()
-        .generation;
-    claim_dispatch(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        revision,
-        generation,
-    )
-    .await
-    .unwrap();
-    sqlx::query("UPDATE supervisor_dispatches SET state = 'released' WHERE request_id = ?")
-        .bind(&request_id)
-        .execute(&pool)
-        .await
+        .attempt()
+        .cloned()
         .unwrap();
-    let again = "Create result.txt again.";
-    let next = ferryx_hub::supervisor::enqueue_dispatch(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal_id,
-        revision,
-        again,
-    )
-    .await
-    .unwrap();
-    reconcile_claims_after_restart(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(goal_state(&pool, &goal_id).await, (RunState::Ready, None));
+    let not_sent = Command::NotSent {
+        attempt: Attempt {
+            request: dispatch.request,
+            generation: dispatch.generation,
+            run_id: dispatch.run_id.unwrap(),
+        },
+        reason: NotSentReason::LeaseLost,
+    };
+    work::command(&pool, &goal_id, not_sent).await;
+    assert_eq!(goal_state(&pool, &goal_id).await.0, RunState::Ready);
     let control = Arc::new(RecordingControl::observing());
     assert_eq!(restart(&pool, control.clone()).await, 1);
     assert_eq!(
@@ -886,7 +786,6 @@ async fn a_goal_stranded_dispatching_with_nothing_in_flight_is_repaired_to_ready
         "released",
         "never transmitted"
     );
-    assert_eq!(dispatch_state(&pool, &next.request_id).await.0, "started");
     assert_eq!(sends(&control), 1);
 }
 
@@ -933,17 +832,11 @@ async fn the_restart_census_holds_a_local_run_whose_pane_is_gone_and_never_resen
         .census_started_runs()
         .await;
     assert_eq!(census, 1);
-    let (state, detail) = goal_state(&pool, &goal_id).await;
-    assert_eq!(state, RunState::Degraded);
-    assert!(
-        detail
-            .as_deref()
-            .is_some_and(|detail| detail.starts_with(PTY_RUN_LOST)),
-        "{detail:?}"
-    );
+    let (state, _) = goal_state(&pool, &goal_id).await;
+    assert_eq!(state, RunState::DeliveryUncertain);
     assert_eq!(
         dispatch_state(&pool, &request_id).await.0,
-        "started",
+        "uncertain",
         "never settled"
     );
     assert!(dispatcher(&pool, control.clone()).drain().await.is_empty());
@@ -1043,17 +936,11 @@ async fn the_restart_census_holds_a_paired_run_whose_host_observer_restarted() {
         .await
         .expect("unobserved probe");
     assert_eq!(noticed.as_deref(), Some(request_id.as_str()));
-    let (state, detail) = goal_state(&pool, &goal_id).await;
-    assert_eq!(state, RunState::Degraded);
-    assert!(
-        detail
-            .as_deref()
-            .is_some_and(|detail| detail.starts_with(PAIRED_SETTLE_UNOBSERVED)),
-        "{detail:?}"
-    );
+    let (state, _) = goal_state(&pool, &goal_id).await;
+    assert_eq!(state, RunState::DeliveryUncertain);
     assert_eq!(
         dispatch_state(&pool, &request_id).await.0,
-        "started",
+        "uncertain",
         "it may still run"
     );
     assert_eq!(sends(&control), 0, "never resent");

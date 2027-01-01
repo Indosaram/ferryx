@@ -189,8 +189,8 @@ async fn a_stale_fence_releases_the_dispatch_and_holds_the_goal_without_completi
     assert!(
         matches!(
             &results[..],
-            [DispatchResult::Held { request_id: held, state: RunState::Paused, detail }]
-                if *held == request_id && detail.starts_with(STALE_SUPERVISOR_FENCE)
+            [DispatchResult::Released { request_id: held, code, .. }]
+                if *held == request_id && code == STALE_SUPERVISOR_FENCE
         ),
         "{results:?}"
     );
@@ -202,29 +202,24 @@ async fn a_stale_fence_releases_the_dispatch_and_holds_the_goal_without_completi
     let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
     assert_eq!(
         goal.run_state,
-        RunState::Paused,
-        "held, never settled or completed"
+        RunState::Ready,
+        "queued for the next holder, not paused, never settled or completed"
     );
-    let (held_from, held_detail): (Option<String>, Option<String>) =
-        sqlx::query_as("SELECT held_from, held_detail FROM supervisor_goals WHERE goal_id = ?")
-            .bind(&goal_id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(held_from.as_deref(), Some("ready"));
-    assert_eq!(held_detail.as_deref(), Some(STALE_SUPERVISOR_FENCE));
     assert!(sends(&control).is_empty(), "nothing was typed");
     assert!(gate.stood_down(), "the hub stands down");
     assert_eq!(*push.stood_down.lock().expect("stood down"), 1);
-    // A stood-down holder dispatches nothing more.
+    // A stood-down holder dispatches nothing more, the released goal included.
     let (_other, other_request) = admit_on(&pool, "m-after", "pane-remote-2").await;
-    assert_eq!(
-        dispatcher.drain().await,
-        vec![DispatchResult::Skipped {
-            request_id: other_request.clone(),
-            code: SUPERVISOR_FENCE_PENDING.into(),
-        }]
+    let after = dispatcher.drain().await;
+    assert!(
+        after.len() == 2
+            && after.iter().all(|result| matches!(
+                result,
+                DispatchResult::Skipped { code, .. } if code == "SUPERVISOR_FENCE_PENDING"
+            )),
+        "{after:?}"
     );
+    assert!(sends(&control).is_empty());
     assert_eq!(dispatch_state(&pool, &other_request).await, "ready");
 }
 
@@ -256,8 +251,8 @@ async fn the_fence_reaches_every_daemon_before_the_first_dispatch() {
 }
 
 /// The sending machine did not hold the lease at the send (a clock jump re-check): nothing
-/// was sent, the intent goes back to `ready` with its goal, nothing stands down, and the same
-/// request id is dispatched once the lease is held again.
+/// was sent, the claim is given back, the goal is queued again, nothing stands down, and a new
+/// request goes out once the lease is held again.
 #[tokio::test]
 async fn not_holding_the_lease_at_the_send_requeues_without_standing_down() {
     let pool = owner_pool().await;
@@ -269,18 +264,16 @@ async fn not_holding_the_lease_at_the_send_requeues_without_standing_down() {
     let gate = Arc::new(FenceGate::new(push.clone()));
     let dispatcher = dispatcher(&pool, control.clone()).with_fence_gate(gate.clone());
 
-    assert_eq!(
-        dispatcher.drain().await,
-        vec![DispatchResult::Skipped {
-            request_id: request_id.clone(),
-            code: SUPERVISOR_NOT_HOLDER.into(),
-        }]
+    let results = dispatcher.drain().await;
+    assert!(
+        matches!(
+            &results[..],
+            [DispatchResult::Released { request_id: back, code, .. }]
+                if *back == request_id && code == SUPERVISOR_NOT_HOLDER
+        ),
+        "{results:?}"
     );
-    assert_eq!(
-        dispatch_state(&pool, &request_id).await,
-        "ready",
-        "the same intent waits"
-    );
+    assert_eq!(dispatch_state(&pool, &request_id).await, "released");
     assert_eq!(
         goal_of(&pool, &goal_id).await.unwrap().unwrap().run_state,
         RunState::Ready
@@ -295,14 +288,15 @@ async fn not_holding_the_lease_at_the_send_requeues_without_standing_down() {
 
     // The lease is held again: the same request id goes out.
     *control.receipts.lock().expect("receipts") = Some(ReceiptScript::Echo);
+    let next = format!("{}2", request_id.trim_end_matches('1'));
     assert_eq!(
         dispatcher.drain().await,
         vec![DispatchResult::Transmitted {
-            request_id: request_id.clone(),
+            request_id: next.clone(),
             outcome: SendOutcome::Started,
         }]
     );
-    assert_eq!(sends(&control), vec![(Some(PAIRED.to_owned()), request_id)]);
+    assert_eq!(sends(&control), vec![(Some(PAIRED.to_owned()), next)]);
 }
 
 /// A fence push the sending side refused because it does not hold the lease at this instant.

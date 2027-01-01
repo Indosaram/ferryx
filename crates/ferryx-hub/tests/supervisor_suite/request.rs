@@ -1,5 +1,7 @@
 //! The shared supervisor request service: every action's happy path, its typed refusal, and
 //! no write at all for a malformed envelope or payload. Nothing here waits on time.
+use crate::work::claim_dispatch;
+use crate::work::confirm_claim_before_transmit;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -16,10 +18,9 @@ use ferryx_hub::supervisor::request::{
 };
 use ferryx_hub::supervisor::wakes::{StateHandler, WakeScheduler};
 use ferryx_hub::supervisor::{
-    admit_request, admit_request_with, attach_session, bind_project_host, claim_dispatch,
-    confirm_claim_before_transmit, create_project, ensure_identity, execution_binding_of, goal_of,
-    ready_dispatches, record_receipt, transition_goal, waits_of, AdmitRequest, AdmitTerms,
-    ChannelProvider, ExecutionKind, ExecutionTarget, Receipt, RunState, WaitState,
+    admit_request, admit_request_with, attach_session, bind_project_host, create_project,
+    ensure_identity, execution_binding_of, goal_of, ready_dispatches, waits_of, AdmitRequest,
+    AdmitTerms, ChannelProvider, ExecutionKind, ExecutionTarget, RunState, WaitState,
     DEFAULT_TURN_LIMIT,
 };
 use ferryx_hub_work::{
@@ -211,6 +212,15 @@ async fn claim_on(pool: &SqlitePool, goal_id: &str, session: &str) -> String {
     .unwrap();
     attach_session(pool, goal_id, 1, session).await.unwrap();
     apply(pool, goal_id, claim_command(goal_id)).await;
+    // As the dispatcher does before it types: the run records the pane it goes into.
+    sqlx::query(
+        "UPDATE supervisor_goal_runs SET fap_thread = ?, pane_state = 'open' WHERE run_id = ?",
+    )
+    .bind(session)
+    .bind(format!("run-{goal_id}"))
+    .execute(pool)
+    .await
+    .unwrap();
     request_id
 }
 
@@ -1131,6 +1141,7 @@ async fn approve_requeues_a_released_send_refused_intent_and_a_stale_approve_cha
     };
     apply(&fixture.pool, &goal_id, refused_send).await;
     let hold = Command::OpenBlock {
+        detail: None,
         kind: BlockKind::OwnerDecision,
         reference: None,
     };
@@ -1290,83 +1301,27 @@ async fn every_autonomous_goal_write_announces_the_goal_after_commit() {
         .subscribe();
     let goal_id = admit(&fixture, "n1").await;
     assert!(announced(&mut changes, &goal_id), "admission");
-    let request_id: String = sqlx::query_scalar(
-        "SELECT request_id FROM supervisor_dispatches WHERE goal_id = ? AND state = 'ready'",
-    )
-    .bind(&goal_id)
-    .fetch_one(&fixture.pool)
-    .await
-    .unwrap();
-    attach_session(&fixture.pool, &goal_id, 1, "pane-1")
-        .await
-        .unwrap();
-    let _ = announced(&mut changes, &goal_id);
-    claim_dispatch(
-        &fixture.pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        1,
-        1,
-    )
-    .await
-    .unwrap();
-    assert!(announced(&mut changes, &goal_id), "claim");
-    confirm_claim_before_transmit(
-        &fixture.pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-    )
-    .await
-    .unwrap();
-    record_receipt(
-        &fixture.pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        1,
-        &Receipt::Accepted,
-    )
-    .await
-    .unwrap();
-    assert!(announced(&mut changes, &goal_id), "accepted receipt");
-    let started = Receipt::Started {
-        run_id: "run-1".into(),
-        provider_session_id: "pane-1".into(),
-    };
-    record_receipt(
-        &fixture.pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        1,
-        &started,
-    )
-    .await
-    .unwrap();
-    assert!(announced(&mut changes, &goal_id), "started receipt");
-    transition_goal(
-        &fixture.pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal_id,
-        1,
-        RunState::Dispatching,
-        RunState::Running,
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(announced(&mut changes, &goal_id), "transition");
+    let control = super::completion::idle_control();
+    let dispatcher =
+        super::pane_dispatch::PaneDispatcher::new(&fixture.pool, control, HOST, "pane-1");
+    let results = dispatcher.drain().await;
+    assert!(
+        matches!(
+            results.as_slice(),
+            [ferryx_hub::supervisor::dispatcher::DispatchResult::Transmitted { .. }]
+        ),
+        "{results:?}"
+    );
+    assert!(announced(&mut changes, &goal_id), "claim and start");
+    let pause = goal_call("pause", &goal_id, 1, json!({}));
+    handle(&fixture.pool, &context(OWNER), pause).await.unwrap();
+    assert!(announced(&mut changes, &goal_id), "owner action");
     // A refused write commits nothing and announces nothing.
-    transition_goal(
-        &fixture.pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal_id,
-        1,
-        RunState::Ready,
-        RunState::Paused,
-        None,
-    )
-    .await
-    .unwrap_err();
-    assert!(!announced(&mut changes, &goal_id), "refused transition");
+    let stale = goal_call("cancel", &goal_id, 1, json!({}));
+    handle(&fixture.pool, &context(OWNER), stale)
+        .await
+        .unwrap_err();
+    assert!(!announced(&mut changes, &goal_id), "refused write");
 }
 
 #[tokio::test]
@@ -1609,6 +1564,16 @@ async fn make_uncertain(pool: &SqlitePool, goal_id: &str) -> String {
     request_id
 }
 
+/// The recorded stops are carried out, as the dispatcher does before it sends again.
+async fn carry_out_stops(pool: &SqlitePool) {
+    sqlx::query(
+        "UPDATE supervisor_goal_runs SET pane_state = 'closed' WHERE stop_asked_at IS NOT NULL",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 /// `(state, owner_resolved_at, run_id, instruction)` of one dispatch.
 async fn dispatch_row(
     pool: &SqlitePool,
@@ -1687,7 +1652,8 @@ async fn resolve_not_delivered_queues_a_new_dispatch_and_never_resends_the_uncer
         (ready[0].request_id.as_str(), ready[0].goal_revision),
         (resend.as_str(), 1)
     );
-    // A new attempt has its own run.
+    // A new attempt has its own run, once the first worker is stopped.
+    carry_out_stops(pool).await;
     let claim = Command::Claim {
         run_id: format!("run-{resend}"),
         harness_id: "omo".into(),
@@ -2091,6 +2057,7 @@ async fn an_open_part_of_a_cancelled_parent_is_cleared_by_the_owner() {
     let hold = Command::OpenBlock {
         kind: BlockKind::OwnerDecision,
         reference: None,
+        detail: None,
     };
     apply(&fixture.pool, &part, hold).await;
     assert_eq!(ready_instructions(&fixture.pool, &part).await.len(), 1);
@@ -2404,6 +2371,7 @@ async fn a_late_answer_for_an_answered_send_never_answers_the_next_one() {
         goal_call("resolve_delivery", &goal_id, 1, payload)
     };
     handle(pool, &context(OWNER), answer(None)).await.unwrap();
+    carry_out_stops(pool).await;
 
     // The resend goes out and is lost too, at the same revision.
     let second: String = sqlx::query_scalar(

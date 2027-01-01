@@ -1,5 +1,6 @@
 //! The panel's work list (plan todo 16): every open supervisor goal with its origin and what
 //! done means for it, plus the goals that ended inside the panel's window.
+use crate::work::transition_goal;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -11,7 +12,7 @@ use ferryx_hub::supervisor::admission::{
 use ferryx_hub::supervisor::panel_contract::{WorkItem, WorkOrigin};
 use ferryx_hub::supervisor::system_work::{self, tests::owner_pool, tests::OWNER};
 use ferryx_hub::supervisor::work_list::SqliteWorkList;
-use ferryx_hub::supervisor::{transition_goal, ChannelProvider, RunState};
+use ferryx_hub::supervisor::{ChannelProvider, RunState};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 

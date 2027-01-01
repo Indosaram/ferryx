@@ -9,7 +9,7 @@
 //! `lanes.status` is the one lifecycle authority (migration 0067): a goal's [`RunState`] keeps
 //! only the scheduling sub-states and its terminal states (`completed`, `cancelled`) are derived
 //! from the lane, so a goal can never outrun its lane. A terminal transition settles the lane
-//! first, in the same transaction ([`transition_goal_in`]). A lane without a `supervisor_goals`
+//! first, in the same transaction. A lane without a `supervisor_goals`
 //! row stays historical until an explicit adoption. Requirements stay in
 //! `lane_goal_requirements`; a supervisor goal references its `lane_goal` rather than copying
 //! them. `supervisor_goals.revision` is the
@@ -24,8 +24,8 @@
 //! owner. A claim, a move into `ready` (which would allow a claim) and a released claim's
 //! `dispatching -> ready` reset are refused or skipped while another dispatch is in flight
 //! (`DISPATCH_IN_FLIGHT`); a partial unique index enforces the same invariant in the schema.
-//! Only the owner releases an uncertain dispatch ([`resolve_uncertain_delivery`], or the
-//! owner's `resolve_delivery` request in [`request`]); its row and evidence stay, and it is
+//! Only the owner releases an uncertain dispatch (the owner's `resolve_delivery` request in
+//! [`request`]); its row and evidence stay, and it is
 //! never transmitted again: a resend is a new dispatch with its own request id. A claim given
 //! back before transmission is `released`: never sent, never in flight.
 use std::str::FromStr;
@@ -117,11 +117,6 @@ pub enum SupervisorError {
     GoalClosed { goal_id: String, state: RunState },
     #[error("execution generation changed (expected {expected}, found {actual})")]
     StaleGeneration { expected: i64, actual: i64 },
-    /// An automatic retry of a configuration launch failure that is not allowed now: the goal
-    /// is no longer held for that cause, its retries are spent, or the last one is too recent.
-    /// Nothing was written.
-    #[error("goal {goal_id} is not due for an automatic retry: {why}")]
-    RetryNotDue { goal_id: String, why: String },
     #[error("goal {goal_id} already has an unsent dispatch")]
     DispatchPending { goal_id: String },
     #[error("dispatch {request_id} cannot be claimed: {why}")]
@@ -214,7 +209,6 @@ impl SupervisorError {
             SupervisorError::GoalClosed { .. } => "GOAL_CLOSED",
             SupervisorError::StaleGeneration { .. } => "STALE_GENERATION",
             SupervisorError::DispatchPending { .. } => "DISPATCH_PENDING",
-            SupervisorError::RetryNotDue { .. } => "RETRY_NOT_DUE",
             SupervisorError::NotClaimable { .. } => "NOT_CLAIMABLE",
             SupervisorError::ReceiptOutOfOrder { .. } => "RECEIPT_OUT_OF_ORDER",
             SupervisorError::RunMismatch { .. } => "RUN_MISMATCH",

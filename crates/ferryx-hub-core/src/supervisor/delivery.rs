@@ -1,7 +1,6 @@
 //! The last owner check before a claimed dispatch is typed.
 //!
-//! A local PTY delivery may wait up to the pane-ready bound after its claim was confirmed
-//! ([`super::confirm_claim_before_transmit`]). An owner pause, cancel or correction that
+//! A local PTY delivery may wait up to the pane-ready bound after its claim was checked. An owner pause, cancel or correction that
 //! commits during that wait must still stop the bytes. Every owner hold and correction that
 //! commits while a dispatch of the goal is `claimed` revokes that request here (before its
 //! transaction commits; a revoke whose commit then fails only refuses a send, it never

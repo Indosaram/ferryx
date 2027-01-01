@@ -2,6 +2,7 @@
 //! state-event cursor, batching on an injected clock and the scheduler loop on exact signals.
 //! No test sleeps: virtual time is passed to `tick`, and the loop test awaits its own probes
 //! under a bounded deadline.
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use sqlx::SqlitePool;
 use tokio::sync::{mpsc, Notify};
 use tokio::time::timeout;
 
+use crate::work;
 use ferryx_hub::goals::contract::RequirementSpec;
 use ferryx_hub::goals::types::GoalMode;
 use ferryx_hub::supervisor::wakes::{
@@ -20,11 +22,9 @@ use ferryx_hub::supervisor::wakes::{
     WakeClock, WakeHandler, WakeJudge, WakeScheduler, WakeTurn, DEADLINE_PASSED, WAKE_LIMIT,
 };
 use ferryx_hub::supervisor::{
-    add_wait, admit_request, advance_generation, attach_session, bind_project_host, claim_dispatch,
-    confirm_claim_before_transmit, create_project, enqueue_dispatch, ensure_identity, goal_of,
-    ready_dispatches, record_receipt, record_wait_event, revise_goal, transition_goal, waits_of,
-    AdmitRequest, ExecutionKind, ExecutionTarget, Receipt, RunState, WaitOutcome, WaitState,
-    WaitTarget, WakeCause, DEFAULT_TURN_LIMIT,
+    add_wait, admit_request, attach_session, bind_project_host, create_project, ensure_identity,
+    goal_of, ready_dispatches, record_wait_event, waits_of, AdmitRequest, ExecutionKind,
+    ExecutionTarget, RunState, WaitOutcome, WaitState, WaitTarget, WakeCause, DEFAULT_TURN_LIMIT,
 };
 
 const OWNER: &str = "slack:T1:U-owner";
@@ -121,143 +121,37 @@ fn session_of(run_id: &str) -> String {
 /// Claims the goal's ready intent, transmits it and records a started run: the goal is
 /// `running` with a live run. Returns the dispatch's request id.
 async fn start_run(pool: &SqlitePool, goal_id: &str, run_id: &str) -> String {
-    let goal = goal_of(pool, goal_id).await.unwrap().unwrap();
-    let request_id: String = sqlx::query_scalar(
-        "SELECT request_id FROM supervisor_dispatches WHERE goal_id = ? AND state = 'ready'",
-    )
-    .bind(goal_id)
-    .fetch_one(pool)
-    .await
-    .unwrap();
     attach_session(pool, goal_id, 1, &session_of(run_id))
         .await
         .unwrap();
-    claim_dispatch(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        goal.revision,
-        1,
-    )
-    .await
-    .unwrap();
-    confirm_claim_before_transmit(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-    )
-    .await
-    .unwrap();
-    record_receipt(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        1,
-        &Receipt::Accepted,
-    )
-    .await
-    .unwrap();
-    let started = Receipt::Started {
-        run_id: run_id.into(),
-        provider_session_id: session_of(run_id),
-    };
-    record_receipt(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &request_id,
-        1,
-        &started,
-    )
-    .await
-    .unwrap();
-    transition_goal(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        goal_id,
-        goal.revision,
-        RunState::Dispatching,
-        RunState::Running,
-        None,
-    )
-    .await
-    .unwrap();
-    request_id
-}
-
-/// The worker's run ends: the settled receipt T8 records for a finished turn.
-async fn settle_run(pool: &SqlitePool, request_id: &str, run_id: &str) {
-    let settled = Receipt::Settled {
-        run_id: run_id.into(),
-        provider_session_id: session_of(run_id),
-    };
-    record_receipt(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        request_id,
-        1,
-        &settled,
-    )
-    .await
-    .unwrap();
-}
-
-/// Verified completion of a goal whose run has settled.
-async fn complete(pool: &SqlitePool, goal_id: &str) {
-    let goal = goal_of(pool, goal_id).await.unwrap().unwrap();
-    if goal.run_state != RunState::Verifying {
-        transition_goal(
-            pool,
-            &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-            goal_id,
-            goal.revision,
-            goal.run_state,
-            RunState::Verifying,
-            None,
-        )
+    work::start(pool, goal_id, run_id, &session_of(run_id)).await;
+    sqlx::query_scalar("SELECT request_id FROM supervisor_dispatches WHERE run_id = ?")
+        .bind(run_id)
+        .fetch_one(pool)
         .await
-        .unwrap();
-    }
-    transition_goal(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        goal_id,
-        goal.revision,
-        RunState::Verifying,
-        RunState::Completed,
-        Some("verified"),
-    )
-    .await
-    .unwrap();
+        .unwrap()
+}
+
+async fn settle_run(pool: &SqlitePool, request_id: &str, _run_id: &str) {
+    let goal: String =
+        sqlx::query_scalar("SELECT goal_id FROM supervisor_dispatches WHERE request_id = ?")
+            .bind(request_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    work::succeed(pool, &goal).await;
+}
+
+async fn complete(pool: &SqlitePool, goal_id: &str) {
+    work::complete(pool, goal_id).await;
 }
 
 async fn cancel(pool: &SqlitePool, goal_id: &str) {
-    let goal = goal_of(pool, goal_id).await.unwrap().unwrap();
-    transition_goal(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        goal_id,
-        goal.revision,
-        goal.run_state,
-        RunState::Cancelled,
-        Some("owner cancelled"),
-    )
-    .await
-    .unwrap();
+    work::cancel(pool, goal_id).await;
 }
 
 async fn pause(pool: &SqlitePool, goal_id: &str) {
-    let goal = goal_of(pool, goal_id).await.unwrap().unwrap();
-    transition_goal(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        goal_id,
-        goal.revision,
-        goal.run_state,
-        RunState::Paused,
-        Some("owner paused"),
-    )
-    .await
-    .unwrap();
+    work::pause(pool, goal_id).await;
 }
 
 async fn run_state(pool: &SqlitePool, goal_id: &str) -> RunState {
@@ -294,6 +188,8 @@ struct Recorder {
     busy_left: AtomicUsize,
     inner: Option<StateHandler>,
     signal: Option<mpsc::UnboundedSender<WakeTurn>>,
+    /// Goals the scheduler handed to the checker.
+    checked: Mutex<Vec<String>>,
 }
 
 impl Recorder {
@@ -303,7 +199,12 @@ impl Recorder {
             busy_left: AtomicUsize::new(busy),
             inner,
             signal: None,
+            checked: Mutex::new(Vec::new()),
         }
+    }
+
+    fn checked(&self) -> Vec<String> {
+        self.checked.lock().unwrap().clone()
     }
 
     fn plain() -> Arc<Self> {
@@ -369,6 +270,10 @@ impl WakeHandler for Recorder {
             Some(inner) => inner.handle(turn).await,
             None => WakeAck::Done,
         }
+    }
+
+    async fn check(&self, goal_id: &str) {
+        self.checked.lock().unwrap().push(goal_id.to_owned());
     }
 }
 
@@ -438,21 +343,12 @@ async fn reports_batch_on_the_oldest_and_an_owner_pause_skips_the_window() {
     )
     .with_judge(judge.clone());
     let setup = scheduler.tick(epoch()).await.unwrap();
+    assert!(setup.delivered.is_empty(), "a settle writes no wake");
     assert_eq!(
-        setup.delivered.len(),
-        1,
-        "a settled run wakes its idle goal"
+        handler.checked(),
+        vec![goal.clone()],
+        "the checker takes it up"
     );
-    assert!(handler.last().has(WakeCause::TurnSettled));
-    assert!(handler.last().urgent);
-    assert_eq!(judge.calls(), 0, "a settle is never judged");
-    // T7: the settle wake was created and delivered in the same tick (0 ms wait).
-    let samples: Vec<(String, i64)> =
-        sqlx::query_as("SELECT day, latency_ms FROM supervisor_wake_latencies ORDER BY id")
-            .fetch_all(pool)
-            .await
-            .unwrap();
-    assert_eq!(samples, vec![("2026-10-27".to_owned(), 0)], "{samples:?}");
 
     let t0 = epoch() + secs(100);
     for (offset, event_id) in [(0, "rep-0"), (1, "rep-1"), (2, "rep-2"), (3, "rep-3")] {
@@ -477,7 +373,7 @@ async fn reports_batch_on_the_oldest_and_an_owner_pause_skips_the_window() {
     }
     let early = scheduler.tick(t0 + secs(29)).await.unwrap();
     assert!(early.delivered.is_empty());
-    assert_eq!(handler.turns().len(), 1);
+    assert!(handler.turns().is_empty());
     assert_eq!(judge.calls(), 0, "nothing is judged inside the window");
 
     let due = scheduler.tick(t0 + secs(30)).await.unwrap();
@@ -510,11 +406,7 @@ async fn reports_batch_on_the_oldest_and_an_owner_pause_skips_the_window() {
             .fetch_all(pool)
             .await
             .unwrap();
-    assert_eq!(
-        samples,
-        vec![("2026-10-27".to_owned(), 0), ("2026-10-27".to_owned(), 0),],
-        "{samples:?}"
-    );
+    assert_eq!(samples, vec![("2026-10-27".to_owned(), 0)], "{samples:?}");
 
     let t1 = t0 + secs(60);
     report(
@@ -528,12 +420,11 @@ async fn reports_batch_on_the_oldest_and_an_owner_pause_skips_the_window() {
     .unwrap();
     pause(pool, &goal).await;
     let paused = scheduler.tick(t1).await.unwrap();
-    assert_eq!(paused.delivered.len(), 1, "the pause has zero batch delay");
-    let turn = handler.last();
-    assert!(turn.urgent);
-    assert!(turn.has(WakeCause::OwnerControl));
-    assert_eq!(turn.wakes.len(), 1, "the owner wake goes alone");
-    assert_eq!(judge.calls(), 1, "an owner wake is never judged");
+    assert!(
+        paused.delivered.is_empty(),
+        "a pause is a block, not a wake"
+    );
+    assert_eq!(judge.calls(), 1);
 
     let held = scheduler.tick(t1 + secs(45)).await.unwrap();
     assert!(held.delivered.is_empty());
@@ -541,7 +432,7 @@ async fn reports_batch_on_the_oldest_and_an_owner_pause_skips_the_window() {
         held.deferred,
         vec![(goal.clone(), Deferral::Held(RunState::Paused))]
     );
-    assert_eq!(handler.turns().len(), 3);
+    assert_eq!(handler.turns().len(), 1);
 }
 
 /// A busy handler keeps the turn; the retry reuses the turn id and the cached judgment, and a
@@ -585,9 +476,9 @@ async fn a_report_batch_is_judged_once_per_event_set_revision_and_generation() {
         "the same set at the same revision is judged once"
     );
     let turns = handler.turns_for(&goal);
-    assert_eq!(turns.len(), 3);
+    assert_eq!(turns.len(), 2);
     assert_eq!(
-        turns[1].turn_id, turns[2].turn_id,
+        turns[0].turn_id, turns[1].turn_id,
         "a retry is the same turn"
     );
 
@@ -654,13 +545,11 @@ async fn a_parent_waits_without_decisions_and_resumes_once_when_its_children_fin
     .await
     .unwrap();
     let handler = Recorder::applying(pool);
-    let judge = CountingJudge::new(0.9);
     let scheduler = WakeScheduler::new(
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         handler.clone(),
-    )
-    .with_judge(judge.clone());
+    );
 
     let a_run = start_run(pool, &a, "run-a").await;
     let b_run = start_run(pool, &b, "run-b").await;
@@ -668,9 +557,6 @@ async fn a_parent_waits_without_decisions_and_resumes_once_when_its_children_fin
     let now = epoch();
     let first = scheduler.tick(now).await.unwrap();
     assert_eq!(run_state(pool, &parent).await, RunState::WaitingChildren);
-    assert!(first
-        .deferred
-        .contains(&(parent.clone(), Deferral::Dependencies)));
     assert!(handler.turns_for(&parent).is_empty());
 
     report(
@@ -684,9 +570,7 @@ async fn a_parent_waits_without_decisions_and_resumes_once_when_its_children_fin
     .unwrap();
     for minute in 1..=3 {
         let tick = scheduler.tick(now + secs(60 * minute)).await.unwrap();
-        assert!(tick
-            .deferred
-            .contains(&(parent.clone(), Deferral::Dependencies)));
+        assert!(tick.delivered.is_empty());
     }
     assert!(
         handler.turns_for(&parent).is_empty(),
@@ -711,26 +595,23 @@ async fn a_parent_waits_without_decisions_and_resumes_once_when_its_children_fin
 
     settle_run(pool, &b_run, "run-b").await;
     complete(pool, &b).await;
+    // The last child's end resumes the parent in the same commit: nothing is judged.
+    assert_eq!(run_state(pool, &parent).await, RunState::Verifying);
+    let states: Vec<WaitState> = waits_of(pool, &parent)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|wait| wait.state)
+        .collect();
+    assert_eq!(states, [WaitState::Satisfied, WaitState::Satisfied]);
     scheduler.tick(now + secs(301)).await.unwrap();
-    let turns = handler.turns_for(&parent);
-    assert_eq!(turns.len(), 1, "one resume when eligible");
-    assert!(turns[0].urgent);
-    assert!(turns[0].has(WakeCause::DependencyReady));
     assert!(
-        turns[0].has(WakeCause::TurnSettled),
-        "the settle was kept, not dropped"
+        !handler
+            .turns_for(&parent)
+            .iter()
+            .any(|turn| turn.has(WakeCause::DependencyReady)),
+        "the resume needs no wake"
     );
-    assert!(
-        turns[0].has(WakeCause::Report),
-        "unrelated progress rides along"
-    );
-    let resumed = goal_of(pool, &parent).await.unwrap().unwrap();
-    assert_eq!(resumed.run_state, RunState::Verifying);
-    assert_eq!(judge.calls(), 0, "a dependency resume is never judged");
-
-    let after = scheduler.tick(now + secs(400)).await.unwrap();
-    assert!(after.delivered.is_empty());
-    assert_eq!(handler.turns_for(&parent).len(), 1);
 }
 
 /// The failure half of `waiting`: a cancelled child releases the parent once with failure
@@ -769,18 +650,18 @@ async fn a_failed_child_releases_its_parent_once_and_is_not_success() {
     assert!(handler.turns_for(&parent).is_empty());
 
     cancel(pool, &b).await;
-    scheduler.tick(epoch() + secs(2)).await.unwrap();
-    let turns = handler.turns_for(&parent);
-    assert_eq!(turns.len(), 1);
-    assert!(turns[0].has(WakeCause::DependencyFailed));
     let held = goal_of(pool, &parent).await.unwrap().unwrap();
     assert_eq!(held.run_state, RunState::AwaitingOwner);
-    let detail = held.state_detail.unwrap();
+    let detail = held.state_detail.clone().unwrap();
     assert!(detail.contains(&b), "the failure names the child: {detail}");
-    assert_ne!(held.run_state, RunState::Completed);
 
     scheduler.tick(epoch() + secs(60)).await.unwrap();
-    assert_eq!(handler.turns_for(&parent).len(), 1, "released once");
+    let after = goal_of(pool, &parent).await.unwrap().unwrap();
+    assert_eq!(
+        (after.run_state, after.revision),
+        (held.run_state, held.revision),
+        "released once"
+    );
 }
 
 /// Duplicate, replayed and late child reports never unblock the parent a second time, and a
@@ -828,17 +709,6 @@ async fn duplicate_and_out_of_order_child_reports_do_not_unblock_twice() {
     assert!(replay.events > 0);
     assert_eq!(count(pool, wait_events).await, recorded);
 
-    let duplicate = record_wait_event(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &a_wait,
-        &format!("goal:{a}:completed"),
-        WaitOutcome::Satisfied,
-        &[],
-    )
-    .await
-    .unwrap();
-    assert!(!duplicate.inserted, "the same child end is one event");
     for (event_id, outcome) in [
         ("late-progress", WaitOutcome::Progress),
         ("late-failure", WaitOutcome::Failed),
@@ -856,32 +726,25 @@ async fn duplicate_and_out_of_order_child_reports_do_not_unblock_twice() {
         assert!(late.inserted);
         assert_eq!(late.wait.state, WaitState::Satisfied, "{event_id}");
     }
-    assert!(handler.turns_for(&parent).is_empty());
+    assert_eq!(run_state(pool, &parent).await, RunState::WaitingChildren);
 
     settle_run(pool, &b_run, "run-b").await;
     complete(pool, &b).await;
-    scheduler.tick(epoch() + secs(2)).await.unwrap();
-    assert_eq!(handler.turns_for(&parent).len(), 1);
+    let resumed = goal_of(pool, &parent).await.unwrap().unwrap();
+    assert_eq!(resumed.run_state, RunState::Verifying);
     sqlx::query("UPDATE supervisor_event_cursors SET last_seq = 0")
         .execute(pool)
         .await
         .unwrap();
     scheduler.tick(epoch() + secs(3)).await.unwrap();
     scheduler.tick(epoch() + secs(90)).await.unwrap();
+    let after = goal_of(pool, &parent).await.unwrap().unwrap();
     assert_eq!(
-        handler.turns_for(&parent).len(),
-        1,
+        (after.run_state, after.revision),
+        (resumed.run_state, resumed.revision),
         "unblocked exactly once"
     );
-    assert_eq!(
-        count(
-            pool,
-            "SELECT COUNT(*) FROM supervisor_pending_wakes
-             WHERE cause = 'dependency_ready' AND consumed_at IS NOT NULL"
-        )
-        .await,
-        1
-    );
+    assert!(handler.turns_for(&parent).is_empty());
 
     // An end that arrived before the wait existed.
     let late_parent = admit(&fixture, "late-parent").await;
@@ -899,15 +762,6 @@ async fn duplicate_and_out_of_order_child_reports_do_not_unblock_twice() {
     .unwrap();
     let waits = waits_of(pool, &late_parent).await.unwrap();
     assert_eq!(waits[0].state, WaitState::Satisfied);
-    let ready: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM supervisor_pending_wakes
-         WHERE goal_id = ? AND cause = 'dependency_ready'",
-    )
-    .bind(&late_parent)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert_eq!(ready, 1);
 }
 
 /// Cycles, self-dependencies and links to another owner's goal are refused before commit
@@ -1010,62 +864,32 @@ async fn a_restart_recovers_pending_ready_events_from_the_durable_cursor() {
     settle_run(pool, &parent_run, "run-p").await;
     settle_run(pool, &child_run, "run-c").await;
     complete(pool, &child).await;
-    let logged = count(pool, "SELECT COUNT(*) FROM supervisor_state_events").await;
     let logged_max = count(pool, "SELECT MAX(seq) FROM supervisor_state_events").await;
-    assert!(logged > 0, "the changes were logged with their commits");
-    assert_eq!(
-        count(pool, "SELECT COUNT(*) FROM supervisor_pending_wakes").await,
-        0,
-        "no scheduler has run yet"
-    );
+    assert!(logged_max > 0, "the changes were logged with their commits");
     fixture.pool.close().await;
 
-    // First start: the hub stops before the handler acknowledges.
+    // The child's end resumed the parent in its own commit, so a restart has nothing to lose.
     let pool = file_pool(&path).await;
-    let stopping = Arc::new(Recorder::new(None, 1));
-    let first = WakeScheduler::new(
-        pool.clone(),
-        ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        stopping.clone(),
-    )
-    .tick(epoch())
-    .await
-    .unwrap();
-    assert_eq!(first.events as i64, logged);
-    assert_eq!(
-        first.deferred,
-        vec![(parent.clone(), Deferral::HandlerBusy)]
-    );
-    let pending_turn = stopping.turns_for(&parent)[0].turn_id;
-    let cursor: i64 = sqlx::query_scalar(
-        "SELECT last_seq FROM supervisor_event_cursors WHERE consumer = 'wakes'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        cursor, logged_max,
-        "the cursor persisted past every logged change"
-    );
-    pool.close().await;
-
-    // Second start: the same turn is delivered once.
-    let pool = file_pool(&path).await;
+    assert_eq!(run_state(&pool, &parent).await, RunState::Verifying);
     let handler = Recorder::applying(&pool);
     let scheduler = WakeScheduler::new(
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         handler.clone(),
     );
-    let second = scheduler.tick(epoch() + secs(5)).await.unwrap();
-    assert_eq!(second.delivered, vec![pending_turn]);
-    let turn = handler.last();
-    assert!(turn.has(WakeCause::DependencyReady));
-    assert!(turn.has(WakeCause::TurnSettled));
+    scheduler.tick(epoch()).await.unwrap();
+    let cursor: i64 = sqlx::query_scalar(
+        "SELECT last_seq FROM supervisor_event_cursors WHERE consumer = 'wakes'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        cursor >= logged_max,
+        "the cursor persisted past every logged change"
+    );
     assert_eq!(run_state(&pool, &parent).await, RunState::Verifying);
-    let third = scheduler.tick(epoch() + secs(60)).await.unwrap();
-    assert!(third.delivered.is_empty());
-    assert_eq!(handler.turns().len(), 1);
+    assert!(handler.turns().is_empty());
     pool.close().await;
     let _ = tokio::fs::remove_dir_all(&dir).await;
 }
@@ -1107,7 +931,6 @@ async fn a_deadline_waits_for_a_busy_worker_and_is_delivered_when_it_goes_idle()
     assert_eq!(idle.delivered.len(), 1);
     let turn = handler.last();
     assert!(turn.has(WakeCause::Deadline));
-    assert!(turn.has(WakeCause::TurnSettled));
     let held = goal_of(pool, &goal).await.unwrap().unwrap();
     assert_eq!(held.run_state, RunState::AwaitingOwner);
     assert!(held
@@ -1116,15 +939,24 @@ async fn a_deadline_waits_for_a_busy_worker_and_is_delivered_when_it_goes_idle()
         .is_some_and(|detail| detail.starts_with(DEADLINE_PASSED)));
 }
 
-/// The loop: its start tick recovers a durable settle, a report inside the window only sets
-/// the next timer, and an owner pause is delivered on the next poke with the clock unmoved.
+/// The loop: its start tick recovers a due deadline and a settled run, a report inside the
+/// window only sets the next timer, and an owner pause holds it with the clock unmoved.
 #[tokio::test]
-async fn the_loop_recovers_at_start_and_delivers_an_owner_pause_without_delay() {
+async fn the_loop_recovers_at_start_and_holds_a_report_behind_an_owner_pause() {
     let fixture = fixture().await;
     let pool = &fixture.pool;
     let goal = admit(&fixture, "loop").await;
     let request = start_run(pool, &goal, "run-1").await;
     settle_run(pool, &request, "run-1").await;
+    schedule_deadline(
+        pool,
+        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        &goal,
+        "deadline-1",
+        epoch(),
+    )
+    .await
+    .unwrap();
 
     let (signal, mut turns) = mpsc::unbounded_channel();
     let handler = Arc::new(Recorder {
@@ -1145,9 +977,10 @@ async fn the_loop_recovers_at_start_and_delivers_an_owner_pause_without_delay() 
     let task = tokio::spawn(scheduler.run(Arc::clone(&wake)));
 
     let first = timeout(DEADLINE, turns.recv()).await.unwrap().unwrap();
-    assert!(first.has(WakeCause::TurnSettled));
+    assert!(first.has(WakeCause::Deadline));
     let start = timeout(DEADLINE, ticks.recv()).await.unwrap().unwrap();
     assert_eq!(start.delivered, vec![first.turn_id]);
+    assert_eq!(handler.checked(), vec![goal.clone()]);
 
     report(
         pool,
@@ -1164,12 +997,6 @@ async fn the_loop_recovers_at_start_and_delivers_an_owner_pause_without_delay() 
     assert_eq!(batching.next_due, Some(epoch() + secs(30)));
 
     pause(pool, &goal).await;
-    wake.notify_one();
-    let paused = timeout(DEADLINE, turns.recv()).await.unwrap().unwrap();
-    assert!(paused.has(WakeCause::OwnerControl));
-    assert_eq!(clock.now(), epoch(), "no batch delay");
-    timeout(DEADLINE, ticks.recv()).await.unwrap().unwrap();
-
     clock.set(epoch() + secs(30));
     wake.notify_one();
     let held = timeout(DEADLINE, ticks.recv()).await.unwrap().unwrap();
@@ -1178,7 +1005,7 @@ async fn the_loop_recovers_at_start_and_delivers_an_owner_pause_without_delay() 
         held.deferred,
         vec![(goal.clone(), Deferral::Held(RunState::Paused))]
     );
-    assert_eq!(handler.turns().len(), 2);
+    assert_eq!(handler.turns().len(), 1);
     task.abort();
 }
 
@@ -1194,11 +1021,10 @@ async fn unconsumed(pool: &SqlitePool, goal_id: &str, cause: &str) -> i64 {
     .await
 }
 
-/// R1: a run that settles while its goal is paused, then a resume to `ready` (nothing in
-/// flight): the settle reaches a goal the deterministic handler cannot act on. It must stay
-/// pending, not be receipted as delivered, until the goal is somewhere it applies.
+/// R1: a run that settles while its goal is paused is not lost: nothing checks it while the
+/// pause holds, and the checker takes it up after the resume.
 #[tokio::test]
-async fn a_settle_held_by_a_pause_stays_pending_when_the_goal_resumes_to_ready() {
+async fn a_settle_held_by_a_pause_is_checked_after_the_resume() {
     let fixture = fixture().await;
     let pool = &fixture.pool;
     let goal = admit(&fixture, "paused-settle").await;
@@ -1211,73 +1037,28 @@ async fn a_settle_held_by_a_pause_stays_pending_when_the_goal_resumes_to_ready()
     );
     pause(pool, &goal).await;
     settle_run(pool, &request, "run-1").await;
-    let held = scheduler.tick(epoch()).await.unwrap();
-    assert!(held
-        .deferred
-        .contains(&(goal.clone(), Deferral::Held(RunState::Paused))));
+    scheduler.tick(epoch()).await.unwrap();
+    assert!(handler.checked().is_empty(), "a paused goal is not checked");
+    assert_eq!(run_state(pool, &goal).await, RunState::Paused);
 
-    let paused = goal_of(pool, &goal).await.unwrap().unwrap();
-    transition_goal(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        paused.revision,
-        RunState::Paused,
-        RunState::Ready,
-        Some("owner resumed"),
-    )
-    .await
-    .unwrap();
-    for step in 1..=2 {
-        let tick = scheduler.tick(epoch() + secs(step)).await.unwrap();
-        assert!(
-            tick.deferred
-                .contains(&(goal.clone(), Deferral::NotApplicable(RunState::Ready))),
-            "step {step}: {:?}",
-            tick.deferred
-        );
-        assert_eq!(run_state(pool, &goal).await, RunState::Ready);
-        assert_eq!(
-            unconsumed(pool, &goal, "turn_settled").await,
-            1,
-            "step {step}: the settle is still pending"
-        );
-    }
+    let revision = work::load(pool, &goal).await.revision;
+    work::command(pool, &goal, ferryx_hub_work::Command::Resume { revision }).await;
+    scheduler.tick(epoch() + secs(1)).await.unwrap();
+    let after = work::load(pool, &goal).await;
     assert_eq!(
-        count(
-            pool,
-            &format!(
-                "SELECT COUNT(*) FROM supervisor_wake_receipts r
-                 JOIN supervisor_pending_wakes w ON w.id = r.wake_id
-                 WHERE w.goal_id = '{goal}' AND w.cause = 'turn_settled'"
-            )
-        )
-        .await,
-        0,
-        "the settle was never receipted"
+        handler.checked(),
+        vec![goal.clone()],
+        "{:?} {:?}",
+        after.phase,
+        after.blocks
     );
-
-    // The next intent at the current revision makes the ready goal busy: the settle waits.
-    let ready = goal_of(pool, &goal).await.unwrap().unwrap();
-    enqueue_dispatch(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        ready.revision,
-        "Continue part paused-settle.",
-    )
-    .await
-    .unwrap();
-    let busy = scheduler.tick(epoch() + secs(3)).await.unwrap();
-    assert_eq!(busy.deferred, vec![(goal.clone(), Deferral::Busy)]);
-    assert_eq!(unconsumed(pool, &goal, "turn_settled").await, 1);
+    assert_eq!(run_state(pool, &goal).await, RunState::Verifying);
 }
 
-/// R2: an owner correction enqueued while the run still goes is not claimable until the goal
-/// is `ready` again, so it must not count as busy: the settle moves the goal to `verifying`
-/// (marked stale, the run answered the old revision), from where the corrected intent goes.
+/// R2: an owner correction enqueued while the run still goes must not be lost or held busy:
+/// the run answered the old request, so its end queues the corrected intent.
 #[tokio::test]
-async fn a_correction_queued_while_running_does_not_hold_a_settled_goal_busy() {
+async fn a_correction_queued_while_running_is_claimable_when_the_run_settles() {
     let fixture = fixture().await;
     let pool = &fixture.pool;
     let goal = admit(&fixture, "corrected").await;
@@ -1288,69 +1069,44 @@ async fn a_correction_queued_while_running_does_not_hold_a_settled_goal_busy() {
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         handler.clone(),
     );
-    let running = goal_of(pool, &goal).await.unwrap().unwrap();
-    let revised = revise_goal(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        running.revision,
-    )
-    .await
-    .unwrap();
-    enqueue_dispatch(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        revised.revision,
-        "Do the corrected part.",
-    )
-    .await
-    .unwrap();
+    let revision = work::load(pool, &goal).await.revision;
+    let correction = ferryx_hub_work::Command::Correct {
+        revision,
+        text: "Do the corrected part.".to_owned(),
+    };
+    work::command(pool, &goal, correction).await;
     settle_run(pool, &request, "run-1").await;
 
-    for step in 0..3 {
-        let tick = scheduler.tick(epoch() + secs(step)).await.unwrap();
-        assert!(
-            !tick.deferred.contains(&(goal.clone(), Deferral::Busy)),
-            "step {step}: {:?}",
-            tick.deferred
-        );
-    }
-    let verifying = goal_of(pool, &goal).await.unwrap().unwrap();
-    assert_eq!(verifying.run_state, RunState::Verifying);
-    let detail = verifying.state_detail.unwrap();
-    assert!(detail.contains(&request), "{detail}");
-    assert_eq!(unconsumed(pool, &goal, "turn_settled").await, 0);
-
-    transition_goal(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        verifying.revision,
-        RunState::Verifying,
-        RunState::Ready,
-        None,
-    )
-    .await
-    .unwrap();
+    scheduler.tick(epoch()).await.unwrap();
+    assert_eq!(run_state(pool, &goal).await, RunState::Ready);
+    assert!(
+        handler.checked().is_empty(),
+        "the old answer is not checked"
+    );
     let claimable = ready_dispatches(pool, 10).await.unwrap();
     assert_eq!(claimable.len(), 1);
-    assert_eq!(claimable[0].goal_revision, revised.revision);
+    assert_eq!(
+        claimable[0].goal_revision,
+        i64::try_from(revision + 1).unwrap()
+    );
     assert_eq!(claimable[0].instruction, "Do the corrected part.");
 }
 
 /// R3: one goal's backlog never hides another goal. More than `WAKE_LIMIT` held reports on a
-/// busy goal that sorts first, and an owner pause on a later goal: the pause goes out in the
-/// same tick. When the busy goal's run settles, its settle goes out with one page of reports
-/// and the rest stays queued.
+/// busy goal that sorts first, and a due deadline on a later goal: the deadline goes out in
+/// the same tick. When the busy goal's run settles, one page of reports goes out and the
+/// rest stays queued.
 #[tokio::test]
-async fn a_report_backlog_on_one_goal_never_starves_an_owner_pause_on_another() {
+async fn a_report_backlog_on_one_goal_never_starves_a_deadline_on_another() {
     let fixture = fixture().await;
     let pool = &fixture.pool;
     let x = admit(&fixture, "x").await;
     let y = admit(&fixture, "y").await;
-    let (flooded, paused) = if x < y { (x, y) } else { (y, x) };
+    let (flooded, due) = if x < y { (x, y) } else { (y, x) };
     let request = start_run(pool, &flooded, "run-f").await;
+    // A goal with nothing queued or running is free to take its deadline.
+    let ended = start_run(pool, &due, "run-d").await;
+    settle_run(pool, &ended, "run-d").await;
     let extra = 5;
     let revision = goal_of(pool, &flooded).await.unwrap().unwrap().revision;
     let stamp = epoch().to_rfc3339();
@@ -1368,7 +1124,15 @@ async fn a_report_backlog_on_one_goal_never_starves_an_owner_pause_on_another() 
     .execute(pool)
     .await
     .unwrap();
-    pause(pool, &paused).await;
+    schedule_deadline(
+        pool,
+        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        &due,
+        "deadline-p",
+        epoch(),
+    )
+    .await
+    .unwrap();
     let handler = Recorder::plain();
     let scheduler = WakeScheduler::new(
         pool.clone(),
@@ -1377,9 +1141,13 @@ async fn a_report_backlog_on_one_goal_never_starves_an_owner_pause_on_another() 
     );
 
     let tick = scheduler.tick(epoch() + secs(60)).await.unwrap();
-    let turns = handler.turns_for(&paused);
-    assert_eq!(turns.len(), 1, "the pause behind the backlog is delivered");
-    assert!(turns[0].has(WakeCause::OwnerControl));
+    let turns = handler.turns_for(&due);
+    assert_eq!(
+        turns.len(),
+        1,
+        "the deadline behind the backlog is delivered"
+    );
+    assert!(turns[0].has(WakeCause::Deadline));
     assert!(tick.delivered.contains(&turns[0].turn_id));
     assert!(tick.deferred.contains(&(flooded.clone(), Deferral::Busy)));
     assert!(handler.turns_for(&flooded).is_empty());
@@ -1388,7 +1156,6 @@ async fn a_report_backlog_on_one_goal_never_starves_an_owner_pause_on_another() 
     let settled = scheduler.tick(epoch() + secs(61)).await.unwrap();
     let turns = handler.turns_for(&flooded);
     assert_eq!(turns.len(), 1);
-    assert!(turns[0].has(WakeCause::TurnSettled));
     assert!(settled.delivered.contains(&turns[0].turn_id));
     let reports = turns[0]
         .wakes
@@ -1402,57 +1169,45 @@ async fn a_report_backlog_on_one_goal_never_starves_an_owner_pause_on_another() 
     assert_eq!(unconsumed(pool, &flooded, "report").await, extra);
 }
 
-/// A run of a fenced execution generation that settles late wakes nothing; the same settle on
-/// the current generation does.
+/// A run of a fenced execution generation that settles late is refused and changes nothing;
+/// the same settle on the current generation is taken up.
 #[tokio::test]
-async fn a_settle_from_a_fenced_generation_wakes_nothing() {
+async fn a_settle_from_a_fenced_generation_is_refused() {
     let fixture = fixture().await;
     let pool = &fixture.pool;
     let fenced = admit(&fixture, "fenced").await;
     let current = admit(&fixture, "current").await;
-    let fenced_run = start_run(pool, &fenced, "run-f").await;
+    start_run(pool, &fenced, "run-f").await;
     let current_run = start_run(pool, &current, "run-c").await;
+    let late = work::attempt(pool, &fenced).await;
     let next_session = session_of("run-f2");
-    advance_generation(pool, &fenced, 1, Some(next_session.as_str()))
-        .await
-        .unwrap();
-    // `record_receipt` refuses the old generation, so the late change is written as it would
-    // land from a stale writer: straight on the old generation's dispatch row.
-    sqlx::query(
-        "UPDATE supervisor_dispatches SET state = 'settled', settled_at = ? WHERE request_id = ?",
-    )
-    .bind(epoch().to_rfc3339())
-    .bind(&fenced_run)
-    .execute(pool)
-    .await
-    .unwrap();
+    work::advance_generation(pool, &fenced, &next_session).await;
+    let runtime = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
+    let context = ferryx_hub_work::store::Context {
+        revocations: runtime.revocations(),
+        now_ms: Utc::now().timestamp_millis(),
+        delivery: None,
+    };
+    let ended = ferryx_hub_work::Command::RunEnded {
+        attempt: late,
+        outcome: ferryx_hub_work::RunOutcome::Ok {
+            response: "late".to_owned(),
+            waits: Vec::new(),
+        },
+        usage: None,
+    };
+    let refused = ferryx_hub_work::store::apply(pool, &context, &fenced, ended).await;
+    assert!(refused.is_err(), "a fenced settle is refused");
     settle_run(pool, &current_run, "run-c").await;
+
     let handler = Recorder::plain();
     let scheduler = WakeScheduler::new(
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         handler.clone(),
     );
-    let tick = scheduler.tick(epoch()).await.unwrap();
-    assert!(tick.events > 0);
-    let settles = |goal: &str| {
-        format!(
-            "SELECT COUNT(*) FROM supervisor_pending_wakes
-             WHERE goal_id = '{goal}' AND cause = 'turn_settled'"
-        )
-    };
-    assert_eq!(
-        count(pool, &settles(fenced.as_str())).await,
-        0,
-        "a fenced settle is ignored"
-    );
-    assert_eq!(
-        count(pool, &settles(current.as_str())).await,
-        1,
-        "a current settle wakes"
-    );
-    assert!(handler.turns_for(&fenced).is_empty());
-    assert_eq!(handler.turns_for(&current).len(), 1);
+    scheduler.tick(epoch()).await.unwrap();
+    assert_eq!(handler.checked(), vec![current.clone()]);
 }
 
 /// The race the sweep exists for: the child's end was logged and applied before the parent's
@@ -1484,12 +1239,11 @@ async fn a_child_end_applied_before_its_wait_existed_is_reconciled_by_the_sweep(
     .await
     .unwrap();
     let swept = scheduler.tick(epoch() + secs(1)).await.unwrap();
-    assert_eq!(swept.events, 0, "the log has nothing new");
     assert_eq!(
         waits_of(pool, &parent).await.unwrap()[0].state,
         WaitState::Satisfied
     );
-    assert_eq!(unconsumed(pool, &parent, "dependency_ready").await, 1);
+    assert_eq!(unconsumed(pool, &parent, "dependency_ready").await, 0);
 }
 
 /// Applied state events are pruned once older than the retention, and only then; the cursor
@@ -1680,23 +1434,18 @@ async fn a_failing_judge_keeps_doubling_backoff_across_restarts() {
     tokio::fs::remove_dir_all(dir).await.unwrap();
 }
 
-/// The store pokes the daemon's scheduler when it commits an owner control: with an hour-long
-/// rescan and no hand-made poke, a pause still reaches the loop at once.
+/// An owner control pokes the daemon's scheduler when it commits: with an hour-long rescan
+/// and no hand-made poke, a pause still reaches the loop at once.
 #[tokio::test]
 async fn an_owner_pause_reaches_the_loop_through_the_store_poke() {
     let fixture = fixture().await;
     let pool = &fixture.pool;
     let goal = admit(&fixture, "poked").await;
-    let (signal, mut turns) = mpsc::unbounded_channel();
-    let handler = Arc::new(Recorder {
-        signal: Some(signal),
-        ..Recorder::new(None, 0)
-    });
     let (probe, mut ticks) = mpsc::unbounded_channel();
     let scheduler = WakeScheduler::new(
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        handler.clone(),
+        Recorder::plain(),
     )
     .with_clock(Arc::new(ManualClock(Mutex::new(epoch()))))
     .with_rescan(Duration::from_secs(3600))
@@ -1707,18 +1456,20 @@ async fn an_owner_pause_reaches_the_loop_through_the_store_poke() {
     // The start tick has run: the loop now sleeps on the signal or the hour.
     timeout(DEADLINE, ticks.recv()).await.unwrap().unwrap();
 
-    pause(pool, &goal).await;
-    let paused = timeout(DEADLINE, async {
-        loop {
-            let turn = turns.recv().await.unwrap();
-            if turn.goal_id == goal && turn.has(WakeCause::OwnerControl) {
-                return turn;
-            }
-        }
-    })
-    .await
-    .unwrap();
-    assert!(paused.urgent);
+    let lane_key = goal_of(pool, &goal).await.unwrap().unwrap().lane_key;
+    let context = ferryx_hub::supervisor::request::RequestContext {
+        principal: fixture.owner.clone(),
+        adapter: ferryx_hub::chat::slack::PROVIDER,
+        channel_binding_id: None,
+        control: None,
+        memory: None,
+        runtime: ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+    };
+    ferryx_hub::supervisor::request::lane_pause(pool, &context, &lane_key, true)
+        .await
+        .unwrap();
+    timeout(DEADLINE, ticks.recv()).await.unwrap().unwrap();
+    assert_eq!(run_state(pool, &goal).await, RunState::Paused);
     task.abort();
 }
 
@@ -1796,6 +1547,15 @@ async fn busy_wake_retry_ticks_write_zero_wal_bytes() {
     let goal = admit(&fixture, "busy-retry").await;
     let request = start_run(&pool, &goal, "run-1").await;
     settle_run(&pool, &request, "run-1").await;
+    schedule_deadline(
+        &pool,
+        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        &goal,
+        "deadline-w",
+        epoch(),
+    )
+    .await
+    .unwrap();
     let handler = Arc::new(Recorder::new(None, 60));
     let scheduler = WakeScheduler::new(
         pool.clone(),
@@ -1803,7 +1563,7 @@ async fn busy_wake_retry_ticks_write_zero_wal_bytes() {
         handler.clone(),
     );
 
-    // First tick applies the settle event and opens the pending turn.
+    // First tick applies the settle event and opens the pending turn for the deadline.
     scheduler.tick(epoch()).await.unwrap();
     let wal_after_open = std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0);
 

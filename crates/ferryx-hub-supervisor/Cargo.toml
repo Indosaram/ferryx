@@ -24,6 +24,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 chrono-tz = "0.10"
 ferryx-calendar = { path = "../ferryx-calendar" }
 ferryx-hub-proto = { path = "../ferryx-hub-proto" }
+ferryx-hub-work = { path = "../ferryx-hub-work" }
 ferryx-remote-chat = { path = "../ferryx-remote-chat" }
 futures-util = "0.3"
 libc = "0.2"
@@ -38,7 +39,6 @@ tracing = "0.1"
 url = "2.5.8"
 uuid = { version = "1", features = ["v4"] }
 ferryx-hub-lanes = { path = "../ferryx-hub-lanes" }
-ferryx-hub-work = { path = "../ferryx-hub-work" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", default-features = false, features = [

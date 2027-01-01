@@ -33,11 +33,12 @@ use super::dispatcher::TURN_LIMIT;
 use super::memory::{ForgetPayload, TeachPayload};
 use super::plan_parts::{self, PlanError};
 use super::wakes::{self, DependencyError};
+use super::work_apply;
 use super::{
     goal_of, identity_of, waits_of, ChannelProvider, OperationClass, RunState, SupervisorError,
     SupervisorGoal, SupervisorRuntime, WaitState, WaitTarget,
 };
-use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
+use crate::agent_control::{AgentControl, LOCAL_HOST_ID};
 use crate::goals::contract::{self, RequirementSpec};
 use crate::goals::types::GoalMode;
 use crate::storage::WriteTx;
@@ -929,22 +930,19 @@ pub async fn cancel_goal(
     for work in applied.goals.iter().filter(|w| w.phase == Phase::Cancelled) {
         note_in(&mut tx, &work.goal_id, detail).await?;
     }
-    // Every worker to stop is read with the cancel, so no later read can lose one.
-    let target = stop_target(&mut tx, &applied, goal_id).await?;
-    let mut parts = Vec::new();
-    for work in applied.goals.iter().filter(|w| w.goal_id != goal_id) {
-        if work.phase == Phase::Cancelled {
-            let target = stop_target(&mut tx, &applied, &work.goal_id).await?;
-            parts.push((work.goal_id.clone(), target));
-        }
-    }
+    let parts: Vec<String> = applied
+        .goals
+        .iter()
+        .filter(|w| w.goal_id != goal_id && w.phase == Phase::Cancelled)
+        .map(|w| w.goal_id.clone())
+        .collect();
     tx.commit().await?;
     // The run queue stops a hub run when it hears of the cancel.
     announce(rt, &applied);
-    let mut stop = send_stop(control, target).await;
+    let mut stop = stop_worker(pool, rt, control, &applied, goal_id).await;
     let mut stops = Vec::new();
-    for (part, target) in parts {
-        let stopped = send_stop(control, target).await;
+    for part in parts {
+        let stopped = stop_worker(pool, rt, control, &applied, &part).await;
         stops.push(json!({"goalId": part, "workerStop": stopped}));
     }
     if let (false, Some(fields)) = (stops.is_empty(), stop.as_object_mut()) {
@@ -1417,11 +1415,10 @@ async fn resolve_delivery(
         ),
     };
     note_released(&mut tx, &applied, &note).await?;
-    // The session is the one of the send answered for, and it is stopped before the
-    // dispatcher hears that the instruction may go out again.
-    let target = stop_target(&mut tx, &applied, goal_id).await?;
     tx.commit().await?;
-    send_stop(control, target).await;
+    // The worker of the send answered for is stopped before the dispatcher hears that the
+    // instruction may go out again.
+    stop_worker(pool, rt, control, &applied, goal_id).await;
     announce(rt, &applied);
     Ok(Resolved { uncertain, resend })
 }
@@ -1584,84 +1581,52 @@ fn corrected_instruction(carried: bool, revision: i64, correct: &CorrectPayload)
     text
 }
 
-/// The worker one attempt's stop is for, read with the command that asked for it.
-pub(super) struct StopTarget {
-    session: String,
-    host: Option<String>,
-    run_id: String,
-}
-
-/// The pane `applied` asks to stop for `goal_id`: none when nothing was asked, or when the run
-/// queue stops its own run. Read inside the transaction that asked, never afterwards, when the
-/// goal may already be bound to the next attempt's worker.
-pub(super) async fn stop_target(
-    conn: &mut sqlx::SqliteConnection,
-    applied: &Applied,
-    goal_id: &str,
-) -> Result<Option<StopTarget>, sqlx::Error> {
-    let Some((_, attempt)) = applied.stop_workers.iter().find(|(id, _)| id == goal_id) else {
-        return Ok(None);
-    };
-    let bound: Option<(String, String)> = sqlx::query_as(
-        "SELECT provider_session_id, host_id FROM supervisor_execution_bindings b
-          WHERE goal_id = ? AND provider_session_id IS NOT NULL
-            AND NOT EXISTS(SELECT 1 FROM supervisor_goal_runs r
-                 WHERE r.fap_thread = b.provider_session_id)",
-    )
-    .bind(goal_id)
-    .fetch_optional(conn)
-    .await?;
-    Ok(bound.map(|(session, host)| StopTarget {
-        session,
-        host: (host != LOCAL_HOST_ID).then_some(host),
-        run_id: attempt.run_id.clone(),
-    }))
-}
-
-/// Sends one stop and reports what became of it. The request id is the attempt's, so a repeat of
-/// it is one stop and the next attempt's stop is another.
-pub(super) async fn send_stop(
-    control: Option<&Arc<dyn AgentControl>>,
-    target: Option<StopTarget>,
-) -> Value {
-    let Some(StopTarget {
-        session,
-        host,
-        run_id,
-    }) = target
-    else {
-        return json!({"state": "no_live_run"});
-    };
-    let Some(control) = control else {
-        return json!({"state": "not_available", "sessionId": session,
-            "detail": "this process does not reach agent control; stop the worker explicitly"});
-    };
-    let op = AgentOp::Stop {
-        session_id: session.clone(),
-        request_id: format!("work-stop:{run_id}"),
-    };
-    match control.execute(host.as_deref(), op).await {
-        Ok(_) => json!({"state": "sent", "sessionId": session}),
-        Err(error) => json!({"state": "failed", "sessionId": session, "detail": error.to_string()}),
-    }
-}
-
-/// [`stop_target`] and [`send_stop`] for a command already committed. A target that cannot be
-/// read is reported, so the stops after it are still sent.
+/// Stops the worker `applied` asked to stop for `goal_id`, when it is a pane: the run queue
+/// stops its own runs. The request is already on the attempt's run row, so a hub that dies here
+/// or a stop that fails is repeated by the next sweep, and nothing is claimed until then.
 pub(super) async fn stop_worker(
     pool: &SqlitePool,
+    rt: &SupervisorRuntime,
     control: Option<&Arc<dyn AgentControl>>,
     applied: &Applied,
     goal_id: &str,
 ) -> Value {
-    let read = async { stop_target(&mut *pool.acquire().await?, applied, goal_id).await };
-    match read.await {
-        Ok(target) => send_stop(control, target).await,
-        Err(error) => {
-            tracing::warn!(%error, %goal_id, "a worker to stop was not read");
-            json!({"state": "failed", "detail": error.to_string()})
-        }
-    }
+    let Some((_, attempt)) = applied.stop_workers.iter().find(|(id, _)| id == goal_id) else {
+        return json!({"state": "no_live_run"});
+    };
+    let run_id = attempt.run_id.as_str();
+    let sent = async {
+        let Some(control) = control else {
+            let session: Option<String> = sqlx::query_scalar(
+                "SELECT fap_thread FROM supervisor_goal_runs
+                  WHERE run_id = ? AND pane_state = 'open'",
+            )
+            .bind(run_id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+            return Ok(session.map_or_else(
+                || json!({"state": "no_live_run"}),
+                |session| json!({"state": "not_available", "sessionId": session,
+                    "detail": "this process does not reach agent control; stop the worker explicitly"}),
+            ));
+        };
+        let stops =
+            work_apply::stop_asked(pool, rt, control.as_ref(), LOCAL_HOST_ID, Some(run_id)).await?;
+        Ok::<_, SupervisorError>(stops.into_iter().next().map_or_else(
+            || json!({"state": "no_live_run"}),
+            |stop| match stop.error {
+                None => json!({"state": "sent", "sessionId": stop.session}),
+                Some(error) => {
+                    json!({"state": "failed", "sessionId": stop.session, "detail": error})
+                }
+            },
+        ))
+    };
+    sent.await.unwrap_or_else(|error| {
+        tracing::warn!(%error, %goal_id, "a worker to stop was not read");
+        json!({"state": "failed", "detail": error.to_string()})
+    })
 }
 
 /// Clears a legacy lane pause row on a supervisor goal's lane, with its history line, inside

@@ -13,7 +13,7 @@ use ferryx_hub_engine::lanes::oversight::*;
 use ferryx_hub_engine::lanes::state::{insert_lane, set_pane, transition, LaneStatus};
 use ferryx_hub_engine::supervisor::panel_contract::HealthKind;
 use ferryx_hub_engine::supervisor::{create_project, ensure_identity};
-use ferryx_hub_work::{testkit, BlockKind, Phase};
+use ferryx_hub_work::testkit;
 
 const T0: i64 = 1_800_000_000_000;
 
@@ -119,27 +119,12 @@ async fn goal_of_ledger(pool: &SqlitePool, run_state: &str) {
 
 /// Puts the goal of `ledger` where `run_state` shows it.
 async fn put_ledger(pool: &SqlitePool, run_state: &str) {
-    let (phase, block) = match run_state {
-        "ready" => (Phase::Queued, None),
-        "dispatching" => (Phase::Sending, None),
-        "running" => (Phase::Running, None),
-        "verifying" => (Phase::Checking, None),
-        "checker_unavailable" => (Phase::Checking, Some(BlockKind::CheckerUnavailable)),
-        "waiting_children" => (Phase::Checking, Some(BlockKind::ChildGoal)),
-        "waiting_event" => (Phase::Checking, Some(BlockKind::ExternalEvent)),
-        "awaiting_owner" => (Phase::Running, Some(BlockKind::OwnerDecision)),
-        "paused" => (Phase::Running, Some(BlockKind::OwnerPause)),
-        "degraded" => (Phase::Running, Some(BlockKind::HostUnreachable)),
-        "delivery_uncertain" => (Phase::Running, Some(BlockKind::UnknownSend)),
-        other => panic!("no such state: {other}"),
-    };
     let goal: String =
         sqlx::query_scalar("SELECT goal_id FROM supervisor_goals WHERE lane_key = 'ledger'")
             .fetch_one(pool)
             .await
             .unwrap();
-    let blocks: Vec<_> = block.into_iter().map(|kind| (kind, None)).collect();
-    testkit::put(pool, &goal, phase, &blocks).await.unwrap();
+    testkit::show(pool, &goal, run_state).await.unwrap();
 }
 
 struct Rig {
@@ -1200,4 +1185,73 @@ async fn the_ceiling_does_not_end_a_run_that_recovery_is_retrying() {
         assert!(lane_held().await.unwrap(), "{session}");
         assert_eq!(rig.events(OBSTACLE_EVENT).await.len(), 1, "{session}");
     }
+}
+
+/// A goal running in a pane the dispatcher typed into; returns its lane key.
+async fn dispatcher_pane_goal(pool: &SqlitePool) -> String {
+    let goal = testkit::admit(pool, "typed").await.unwrap().goal_id;
+    testkit::show(pool, &goal, "running").await.unwrap();
+    let key: String = sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
+        .bind(&goal)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    set_pane(pool, &key, "pane-typed").await.unwrap();
+    let marked = sqlx::query(
+        "UPDATE supervisor_goal_runs SET fap_thread = 'pane-typed', pane_state = 'open'
+          WHERE goal_id = ? AND state = 'running'",
+    )
+    .bind(&goal)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(marked.rows_affected(), 1);
+    key
+}
+
+async fn stops_recorded(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_goal_runs WHERE stop_asked_at IS NOT NULL")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_goal_worker_in_a_dispatcher_pane_is_still_reminded() {
+    let rig = rig(Backend::Claude, AgentState::Idle).await;
+    let key = dispatcher_pane_goal(&rig.pool).await;
+    rig.minutes(0, 10).await;
+    assert!(
+        rig.reminders().contains(&reminder_text(&key, 10)),
+        "{:?}",
+        rig.reminders()
+    );
+}
+
+#[tokio::test]
+async fn a_held_goal_lane_records_the_stop_and_types_no_interrupt() {
+    let rig = rig(Backend::MhcPane, AgentState::Working).await;
+    let key = dispatcher_pane_goal(&rig.pool).await;
+    let ceilings = Ceilings {
+        wall_minutes: Some(30),
+        tokens: None,
+        cost_micros: None,
+    };
+    start_run(&rig.pool, &key, ceilings, T0).await.unwrap();
+    rig.minutes(0, 30).await;
+    assert_eq!(stops_recorded(&rig.pool).await, 1);
+    assert!(!rig.effects.interrupts.lock().unwrap().contains(&key));
+}
+
+#[tokio::test]
+async fn a_lane_pause_records_the_stop_of_the_goals_worker() {
+    let rig = rig(Backend::Claude, AgentState::Working).await;
+    let key = dispatcher_pane_goal(&rig.pool).await;
+    let runtime = ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread();
+    assert!(
+        ferryx_hub_engine::lanes::pause::pause(&rig.pool, &runtime, &key, "owner")
+            .await
+            .unwrap()
+    );
+    assert_eq!(stops_recorded(&rig.pool).await, 1);
 }

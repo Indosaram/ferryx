@@ -417,9 +417,8 @@ mod tests {
         assert_eq!(waiting.attempts, 0);
         assert_eq!(goal_state(&pool, &goal_id).await, "degraded");
 
-        sqlx::query("INSERT INTO hub_meta(key, value) VALUES(?, ?)")
-            .bind(format!("supervisor.auto_retry.{goal_id}"))
-            .bind(r#"{"count":3,"lastAt":null}"#)
+        sqlx::query("UPDATE supervisor_goals SET setup_retries = 3 WHERE goal_id = ?")
+            .bind(&goal_id)
             .execute(&pool)
             .await
             .unwrap();
@@ -466,7 +465,7 @@ mod tests {
         let rt = SupervisorRuntime::new();
         let (item_id, goal_id) = started_item(&pool, &rt).await;
         // The claim is taken, then the hub restarts before any start is confirmed.
-        let dispatch = claim_ready(&pool, &rt).await;
+        claim_ready(&pool, &rt).await;
         lose_claims(&pool, &rt).await;
 
         for _ in 0..2 {
@@ -585,6 +584,11 @@ mod tests {
             delivery: None,
         };
         store::apply(&pool, &context, &dispatch.goal_id, started)
+            .await
+            .unwrap();
+        // As the dispatcher does before it types: the run records the pane it goes into.
+        sqlx::query("UPDATE supervisor_goal_runs SET fap_thread = 'pane-1', pane_state = 'open'")
+            .execute(&pool)
             .await
             .unwrap();
 

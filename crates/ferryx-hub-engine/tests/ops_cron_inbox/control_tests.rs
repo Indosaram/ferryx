@@ -598,11 +598,17 @@ async fn a_goal_that_cannot_launch_fails_the_check() {
         panic!("expected an admitted goal");
     };
     let set = |state: &'static str, detail: &'static str| {
-        sqlx::query("UPDATE supervisor_goals SET run_state = ?, state_detail = ? WHERE goal_id = ?")
-            .bind(state)
-            .bind(detail)
-            .bind(work.receipt.goal_id.clone())
-            .execute(&pool)
+        let (pool, goal_id) = (pool.clone(), work.receipt.goal_id.clone());
+        async move {
+            ferryx_hub_work::testkit::show(&pool, &goal_id, state)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE supervisor_goals SET state_detail = ? WHERE goal_id = ?")
+                .bind(detail)
+                .bind(goal_id)
+                .execute(&pool)
+                .await
+        }
     };
 
     set("degraded", "VERIFIER_FAILED: verify.sh exited 1")
