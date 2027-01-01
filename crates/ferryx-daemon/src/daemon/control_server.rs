@@ -244,7 +244,7 @@ impl DaemonServer {
             // this response unwritten.
             let guard = match self
                 .handover_manager
-                .retain_request(Arc::clone(&self.terminal_service))
+                .retain_request_for("control socket", Arc::clone(&self.terminal_service))
             {
                 Ok(guard) => guard,
                 Err(_) => return,

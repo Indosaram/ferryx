@@ -575,13 +575,26 @@ export async function scenario({ cluster, plan, options, report }) {
         await compareLines(`after the ${label} cut`, 'main', { ...lines, label, count, since: `start${label}-50-line` });
       }
       if (options.until === 'outages') return;
-      // The daemon hands over while the session prints.
-      await print(`seq -f 'start-%g-line' 50; for i in $(seq 600); do echo handover-$i-line; sleep 0.02; done`);
-      const { proc } = a;
-      log(`handover: ${await command([cluster.binaries.cli, 'service', 'restart'], a.env)}`);
-      await proc.exited;
-      await compareLines('after the handover', 'main', { ...lines, label: 'handover', count: 600, since: 'start-50-line' });
-      await compareContent('after the handover', 'main');
+      // The daemon hands over while the session prints, each time to another successor.
+      const sessionsOf = async () => (await a.daemonRpc({ type: 'listSessions' })).sessions.toSorted();
+      const before = await sessionsOf();
+      for (let round = 1; round <= Number(options.rounds); round += 1) {
+        await print(`seq -f 'start${round}-%g-line' 50; for i in $(seq 600); do echo handover${round}-$i-line; sleep 0.02; done`);
+        const since = Date.now();
+        const restart = Bun.spawn([cluster.binaries.cli, 'service', 'restart'], { env: a.env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
+        const [out, error, code] = await Promise.all([new Response(restart.stdout).text(), new Response(restart.stderr).text(), restart.exited]);
+        const row = { round, code, ms: Date.now() - since, out: out.trim(), error: error.trim() };
+        (report.handovers ??= []).push(row);
+        log(`handover ${round}: ${JSON.stringify(row)}`);
+        const pid = Number(out.match(/pid (\d+) -> \d+/)?.[1]);
+        if (code !== 0 || !pid) throw new Error(`handover ${round} failed: ${row.out} ${row.error}`);
+        if (/deferred/.test(error)) report.failures.push(`handover ${round} had to wait: ${row.error}`);
+        await waitUntil(() => !processesOf(a.layout.root).includes(pid), { timeoutMs: 60_000, label: `the daemon before handover ${round} gone` });
+        await compareLines(`after handover ${round}`, 'main', { ...lines, label: `handover${round}`, count: 600, since: `start${round}-50-line` });
+        const after = await sessionsOf();
+        if (JSON.stringify(after) !== JSON.stringify(before)) report.failures.push(`handover ${round}: sessions ${JSON.stringify(before)} became ${JSON.stringify(after)}`);
+      }
+      await compareContent('after the handovers', 'main');
       return;
     }
     if (options.until === 'takeovers') {
@@ -741,7 +754,10 @@ export async function scenario({ cluster, plan, options, report }) {
     for (const socket of recordings) socket.destroy();
     for (const client of clients) await client.close().catch(() => {});
     for (const [role, { layout }] of cluster.machines) {
-      for (const file of [layout.daemonLog, path.join(layout.dataDir, 'logs', 'daemon.log')]) {
+      // Where the stand-in for the service manager keeps the output of each successor.
+      const units = path.join(layout.root, 'xdg/systemd/units');
+      const successors = existsSync(units) ? readdirSync(units).filter((name) => name.endsWith('.log')).map((name) => path.join(units, name)) : [];
+      for (const file of [layout.daemonLog, path.join(layout.dataDir, 'logs', 'daemon.log'), ...successors]) {
         if (existsSync(file)) copyFileSync(file, path.join(evidence, 'logs', `${role}-${path.basename(file)}`));
       }
     }

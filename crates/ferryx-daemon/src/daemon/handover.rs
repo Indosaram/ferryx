@@ -275,6 +275,8 @@ pub fn count_live(sessions: &[crate::daemon::protocol::LiveSessionInfo]) -> (u32
 pub struct RetirementGuard {
     manager: Arc<HandoverManager>,
     terminals: Arc<TerminalService>,
+    /// What holds it, for the refusal of a commit that waited for it in vain.
+    what: std::borrow::Cow<'static, str>,
 }
 
 /// The public listeners a daemon can hand to its successor (todo 8).
@@ -318,6 +320,15 @@ impl Drop for RetirementGuard {
     fn drop(&mut self) {
         let mut requests = self.manager.in_flight.lock();
         *requests -= 1;
+        {
+            let mut holders = self.manager.request_holders.lock();
+            if let Some(count) = holders.get_mut(&self.what) {
+                *count -= 1;
+                if *count == 0 {
+                    holders.remove(&self.what);
+                }
+            }
+        }
         if *requests == 0 {
             self.manager.in_flight_zero.notify_all();
             self.manager.check_retirement_locked(&self.terminals);
@@ -380,6 +391,8 @@ pub struct HandoverManager {
     canonical_socket_path: PathBuf,
     is_draining: Arc<AtomicBool>,
     pub in_flight: Mutex<usize>,
+    /// What the guards counted in `in_flight` are held for. Locked only under `in_flight`.
+    request_holders: Mutex<std::collections::BTreeMap<std::borrow::Cow<'static, str>, usize>>,
     /// Signalled whenever in_flight returns to zero; the Committing gate waits on it.
     in_flight_zero: parking_lot::Condvar,
     commit_fault: Mutex<Option<CommitFault>>,
@@ -758,6 +771,7 @@ impl HandoverManager {
             canonical_socket_path,
             is_draining: Arc::new(AtomicBool::new(false)),
             in_flight: Mutex::new(0),
+            request_holders: Mutex::default(),
             in_flight_zero: parking_lot::Condvar::new(),
             commit_fault: Mutex::new(None),
             transferred_locals: Mutex::new(std::collections::HashSet::new()),
@@ -1367,9 +1381,10 @@ impl HandoverManager {
         // gate, so the predecessor keeps serving and the candidate aborts.
         self.close_commit_gate()?;
         if !self.wait_in_flight_drained(COMMIT_DRAIN_DEADLINE) {
+            let holders = self.request_holder_names();
             self.reopen_commit_gate();
             return Err(format!(
-                "{HANDOVER_BUSY}: in-flight requests did not finish within {COMMIT_DRAIN_DEADLINE:?}"
+                "{HANDOVER_BUSY}: in-flight requests did not finish within {COMMIT_DRAIN_DEADLINE:?}: {holders}"
             ));
         }
         // Closed before the decision: once it is readable, the successor may read the store, so
@@ -1538,10 +1553,30 @@ impl HandoverManager {
         Ok(())
     }
 
+    /// What holds the in-flight requests, for a log line: a name and how often.
+    fn request_holder_names(&self) -> String {
+        self.request_holders
+            .lock()
+            .iter()
+            .map(|(what, count)| format!("{what} ({count})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     pub fn retain_request(
         self: &Arc<Self>,
         terminals: Arc<TerminalService>,
     ) -> Result<RetirementGuard, String> {
+        self.retain_request_for("request", terminals)
+    }
+
+    /// Keeps the daemon from retiring, and a commit from being decided, while `what` is served.
+    pub fn retain_request_for(
+        self: &Arc<Self>,
+        what: impl Into<std::borrow::Cow<'static, str>>,
+        terminals: Arc<TerminalService>,
+    ) -> Result<RetirementGuard, String> {
+        let what = what.into();
         let mut requests = self.in_flight.lock();
         match self.status() {
             HandoverStatus::Retired => return Err("HOST_UNAVAILABLE".into()),
@@ -1551,9 +1586,11 @@ impl HandoverManager {
             _ => {}
         }
         *requests = requests.checked_add(1).ok_or("CAPACITY_EXCEEDED")?;
+        *self.request_holders.lock().entry(what.clone()).or_default() += 1;
         Ok(RetirementGuard {
             manager: self.clone(),
             terminals,
+            what,
         })
     }
 

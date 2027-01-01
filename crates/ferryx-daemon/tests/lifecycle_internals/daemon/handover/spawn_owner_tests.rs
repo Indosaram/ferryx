@@ -57,6 +57,18 @@ fn the_commit_gate_ends_reply_waits_before_the_drain() {
     assert!(closed, "the waits were told the gate closed");
 }
 
+/// A refused commit says what it waited for, so a daemon that cannot be updated tells why.
+#[test]
+fn a_refused_commit_names_the_requests_it_waited_for() {
+    let (_root, manager, terminals, _legacy) = committing_fixture();
+    let _first = manager.retain_request_for("GET /slow", terminals.clone());
+    let _second = manager.retain_request_for("GET /slow", terminals.clone());
+    drop(manager.retain_request_for("GET /done", terminals.clone()));
+    let refusal = manager.commit_handover_v5(&terminals).unwrap_err();
+    assert!(refusal.starts_with("HANDOVER_BUSY"), "{refusal}");
+    assert!(refusal.ends_with(": GET /slow (2)"), "{refusal}");
+}
+
 fn committing_fixture() -> (
     tempfile::TempDir,
     Arc<HandoverManager>,

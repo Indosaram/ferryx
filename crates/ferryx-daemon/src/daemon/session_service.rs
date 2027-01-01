@@ -5461,7 +5461,7 @@ impl DaemonSessionService {
             remove_panes,
             check,
         } = close;
-        let _retirement = self.retain_machine_request()?;
+        let _retirement = self.retain_machine_request("machine close")?;
         let spawn = self.spawn_lock.lock().await;
         let controllers = self.machine_controllers.lock().await;
         check()?;
@@ -5660,10 +5660,11 @@ impl DaemonSessionService {
 
     pub(crate) fn retain_machine_request(
         &self,
+        what: impl Into<std::borrow::Cow<'static, str>>,
     ) -> Result<Option<super::handover::RetirementGuard>, String> {
         self.handover_manager
             .upgrade()
-            .map(|manager| manager.retain_request(self.terminal_service.clone()))
+            .map(|manager| manager.retain_request_for(what, self.terminal_service.clone()))
             .transpose()
     }
 

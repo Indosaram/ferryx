@@ -587,7 +587,7 @@ impl DaemonSessionService {
             ));
         };
         let _retirement = handover
-            .retain_request(self.terminal_service.clone())
+            .retain_request_for("predecessor retirement", self.terminal_service.clone())
             .map_err(retain_refusal)?;
         self.retire_locked(
             pid,

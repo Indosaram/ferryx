@@ -90,17 +90,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> axum::serve::Listener f
 }
 
 /// Holds the guard `admit` returns for exactly as long as one HTTP request is being served; a
-/// refused admission answers 503 with the refusal code.
+/// refused admission answers 503 with the refusal code. `admit` is told the method and path.
 pub fn guard_each_request<G, F>(router: axum::Router, admit: F) -> axum::Router
 where
     G: Send + 'static,
-    F: Fn() -> Result<Option<G>, String> + Clone + Send + Sync + 'static,
+    F: Fn(String) -> Result<Option<G>, String> + Clone + Send + Sync + 'static,
 {
     router.layer(axum::middleware::from_fn(
         move |request: axum::extract::Request, next: axum::middleware::Next| {
             let admit = admit.clone();
             async move {
-                let _guard = match admit() {
+                let what = format!("{} {}", request.method(), request.uri().path());
+                let _guard = match admit(what) {
                     Ok(guard) => guard,
                     Err(error) => {
                         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, error)
@@ -128,7 +129,7 @@ where
         .map(|services| Arc::clone(&services.sessions));
     if let Some(sessions) = &sessions {
         if let Err(error) = crate::daemon::session_service::daemon_sessions(sessions.as_ref())
-            .retain_machine_request()
+            .retain_machine_request("gateway connection")
         {
             tracing::warn!(%error, "Retiring machine gateway rejected connection");
             return;
@@ -145,12 +146,12 @@ where
     };
     let router = guard_each_request(
         crate::remote::server::create_remote_router(state),
-        move || {
+        move |what| {
             sessions
                 .as_ref()
                 .map(|sessions| {
                     crate::daemon::session_service::daemon_sessions(sessions.as_ref())
-                        .retain_machine_request()
+                        .retain_machine_request(what)
                 })
                 .transpose()
                 .map(Option::flatten)

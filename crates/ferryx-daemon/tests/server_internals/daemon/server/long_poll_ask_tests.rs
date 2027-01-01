@@ -1,5 +1,7 @@
-use super::{is_long_poll_ask, wait_for_disconnect, DaemonRequest};
+use super::{holds_retirement_guard, is_long_poll_ask, wait_for_disconnect, DaemonRequest};
 use crate::agent_control::{AgentControlOp, AskHold, AskPayload};
+use crate::paired_host::client::{Operation, OperationRequest};
+use crate::scoped_contracts::Epoch;
 use std::time::Duration;
 
 fn ask(blocking: bool) -> DaemonRequest {
@@ -39,4 +41,39 @@ async fn only_a_blocking_ask_is_a_long_poll_and_its_wait_ends_when_the_caller_ha
     tokio::time::timeout(Duration::from_secs(5), wait_for_disconnect(&mut reader))
         .await
         .expect("a closed peer ends the disconnect wait");
+}
+
+/// The daemon of a desktop that follows a paired machine's documents waits for that machine, up
+/// to 25 s: its own handover must not wait for that.
+#[test]
+fn a_forwarded_document_poll_holds_no_guard() {
+    let forwarded = |operation| DaemonRequest::PairedHostOperation {
+        request: OperationRequest {
+            host_id: "host".into(),
+            generation: Epoch(1),
+            operation,
+        },
+    };
+    let layout = |after_revision| {
+        forwarded(Operation::LayoutGet {
+            workspace_id: "ws".into(),
+            worktree_key: None,
+            worktree_folder: None,
+            after_revision,
+        })
+    };
+    let view = |after_revision| {
+        forwarded(Operation::ViewGet {
+            workspace_id: "ws".into(),
+            after_revision,
+        })
+    };
+    for (name, request, holds) in [
+        ("layout poll", layout(Some(3)), false),
+        ("view poll", view(Some(3)), false),
+        ("layout read", layout(None), true),
+        ("view read", view(None), true),
+    ] {
+        assert_eq!(holds_retirement_guard(&request), holds, "{name}");
+    }
 }

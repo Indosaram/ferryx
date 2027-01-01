@@ -186,7 +186,8 @@ impl DaemonSessionService {
             .handover_manager
             .upgrade()
             .ok_or_else(|| "HOST_UNAVAILABLE".to_owned())?;
-        let _retirement = handover.retain_request(self.terminal_service.clone())?;
+        let _retirement = handover
+            .retain_request_for("retained recovery", self.terminal_service.clone())?;
         if !peer.confirmed_dead().await {
             return Ok(());
         }
@@ -261,7 +262,8 @@ impl DaemonSessionService {
             .handover_manager
             .upgrade()
             .ok_or_else(|| "HOST_UNAVAILABLE".to_owned())?;
-        let _retirement = handover.retain_request(self.terminal_service.clone())?;
+        let _retirement = handover
+            .retain_request_for("retained recovery", self.terminal_service.clone())?;
 
         // Verify we have a restorable descriptor BEFORE asking the predecessor to release.
         let source = match self.load_retained_source(id).await {

@@ -4884,6 +4884,12 @@ fn map_control_restart_outcome(
 /// `service restart`: restarts the daemon via rolling `SCM_RIGHTS` handover when a daemon is
 /// answering (preserving live local PTY sessions), or starts it cleanly via `install_service` when
 /// absent. Never kills a running daemon if handover is unsupported, refused, or aborted.
+/// Waits before a deferred restart is asked for again.
+#[cfg(unix)]
+fn pause_before_retry(runtime: &tokio::runtime::Runtime, delay: std::time::Duration) {
+    runtime.block_on(tokio::time::sleep(delay));
+}
+
 pub fn restart_service(runtime: &tokio::runtime::Runtime) -> Result<ServiceReport, UpCliError> {
     let Some(previous_pid) = answering_daemon_pid(runtime) else {
         let mut report = install_service(runtime);
@@ -4964,7 +4970,7 @@ pub fn restart_service(runtime: &tokio::runtime::Runtime) -> Result<ServiceRepor
                         retries + 1,
                         HANDOVER_BUSY_RETRY_DELAYS.len()
                     );
-                    runtime.block_on(tokio::time::sleep(delay));
+                    pause_before_retry(runtime, delay);
                     retries += 1;
                     continue;
                 }
@@ -9222,6 +9228,13 @@ mod tests {
         .unwrap_err();
         assert_eq!(refused.code, SERVICE_RESTART_REFUSED);
         assert!(refused.message.contains("HANDOVER_BUSY"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_deferred_restart_waits_without_a_running_reactor() {
+        let runtime = account_cli_runtime().expect("runtime");
+        pause_before_retry(&runtime, std::time::Duration::ZERO);
     }
 
     #[test]
