@@ -2550,6 +2550,8 @@ export const RemoteHostConnection: React.FC<{
     generation: 0, takeoverSessionId: null,
   });
   const pendingSelectionRef = useRef<RemoteContextOption | null>(null);
+  /** The last selection made by following the desktop, not by the person. */
+  const followSelectionRef = useRef<RemoteContextOption | null>(null);
   const optimisticSocketSessionIdRef = useRef<string | null>(null);
   const optimisticSocketClosedRef = useRef(false);
   const selectionRequestAcceptedRef = useRef(false);
@@ -4462,6 +4464,7 @@ export const RemoteHostConnection: React.FC<{
       ...(modelRef.current.context.activeTerminal ? [modelRef.current.context.activeTerminal.sessionId] : []),
     ]) : null;
     pendingSelectionRef.current = option;
+    if (source === "follow") followSelectionRef.current = option;
     selectionRequestAcceptedRef.current = false;
     selectionEventReceivedRef.current = false;
     optimisticSocketClosedRef.current = false;
@@ -5278,7 +5281,9 @@ export const RemoteHostConnection: React.FC<{
     const machineId = connection.machine.machineId;
     // Decided before any await: a pick that is still settling when this connection comes
     // up is an explicit choice, and only a later desktop focus change may replace it.
-    const explicitPick = Boolean(initialAccountTargetRef.current || pendingSelectionRef.current);
+    // The focus before this one may still be settling: that is no choice, and this one comes after it.
+    const explicitPick = Boolean(initialAccountTargetRef.current ||
+      (pendingSelectionRef.current && pendingSelectionRef.current !== followSelectionRef.current));
     const readingBaseline = restoredFocusBaseline.current === connection;
     let cancelled = false;
     void (async () => {

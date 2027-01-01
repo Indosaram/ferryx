@@ -86,6 +86,8 @@ let stateDeferreds: Array<{ promise: Promise<TunnelResponse>; resolve: (value: T
 let openedSocketPaths: string[] = [];
 let eventSockets: MockSocket[] = [];
 let worktreeIdentitySlug: string | null = "main";
+/** Called for every read of the sessions; the answer waits for what it returns. */
+let sessionsRead: () => Promise<void> | undefined = () => undefined;
 
 function addPath(input: RequestInfo | URL, init?: RequestInit) {
   const raw =
@@ -264,6 +266,7 @@ beforeEach(() => {
   openedSocketPaths = [];
   eventSockets = [];
   worktreeIdentitySlug = "main";
+  sessionsRead = () => undefined;
   sessionsCompleteness = "complete";
   sessionsPayload = [
     session(SID_FIRST, "first shell"),
@@ -366,6 +369,7 @@ beforeEach(() => {
         if ((init?.method ?? "GET") === "POST") {
           return respond({ revision: "1", ...session(SID_FIRST, "spawned session") });
         }
+        await sessionsRead();
         return respond({ revision: "1", completeness: sessionsCompleteness, sessions: sessionsPayload });
       }
       if (path.startsWith("/api/v1/workspace/state")) {
@@ -871,6 +875,30 @@ describe("always-follow desktop focus", () => {
     expect(terminalPaths().every((entry) => !entry.includes("dddddddd"))).toBe(true);
     expect(marked(sessionRow(SID_SECOND))).toBe(true);
     expect(postSelectPaths()).toHaveLength(0);
+  });
+
+  it("follows the desktop to the last session when its focus moves twice at once", async () => {
+    armState(focusOn(SID_SECOND));
+    await mountAccountApp();
+    await pickSession(SID_FIRST);
+    await waitFor(() => expect(terminalPaths().some((entry) => entry.includes(SID_FIRST))).toBe(true));
+    const socket = await eventsSocket();
+    let reads = 0;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    sessionsRead = () => { reads += 1; return reads > 1 ? held : undefined; };
+
+    armState(focusOn(SID_DESKTOP));
+    await act(async () => { socket.onmessage?.({ data: focusChanged() }); });
+    // The first read belongs to the follow, the second to the selection it makes.
+    await waitFor(() => expect(reads).toBe(2));
+    armState(focusOn(SID_SECOND));
+    await act(async () => { socket.onmessage?.({ data: focusChanged().replace(/9100/g, "9101") }); });
+    await waitFor(() => expect(reads).toBe(3));
+    const before = terminalPaths().length;
+    await act(async () => { release(); });
+
+    await waitFor(() => expect(terminalPaths().slice(before).some((entry) => entry.includes(SID_SECOND))).toBe(true));
   });
 
   it("preserves Terminal mode across worktree focus changes while following the desktop", async () => {
