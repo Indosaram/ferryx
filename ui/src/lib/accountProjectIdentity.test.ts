@@ -234,6 +234,25 @@ describe("account project identity", () => {
     expect(hostProjects).toHaveBeenCalledTimes(2);
   });
 
+  it("asks again after a peer's inventory could not be read and opens the entry", async () => {
+    vi.useFakeTimers();
+    const peer = host(PEER);
+    const hostProjects = vi.fn(async (): Promise<readonly AccountInventoryRow[]> => [inventoryRow(peer.hostId, "ferryx", "/home/b/ferryx")]);
+    hostProjects.mockRejectedValueOnce(new Error("offline")).mockRejectedValueOnce(new Error("offline"));
+    const { identity } = setup({ hostProjects });
+    // As the window does: every announcement resolves the entry again.
+    const resolved: unknown[] = [];
+    const resolve = async () => { resolved.push(await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 3)); };
+    identity.subscribe(() => { void resolve(); });
+    await resolve();
+    expect(resolved).toEqual([expect.objectContaining({ unavailable: "machineOffline" })]);
+    await vi.advanceTimersByTimeAsync(LAST_RETRY_MS);
+    expect(hostProjects).toHaveBeenCalledTimes(3);
+    expect(resolved[resolved.length - 1]).toMatchObject({ workspaceId: MINTED, repoRoot: "/home/b/ferryx" });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(hostProjects).toHaveBeenCalledTimes(3);
+  });
+
   it("marks a peer entry notOnHost after the fourth miss and retries again on a new revision", async () => {
     vi.useFakeTimers();
     const peer = host(PEER);

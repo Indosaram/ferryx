@@ -146,6 +146,9 @@ export const INVENTORY_RETRY_OFFSETS_MS = [0, 1_000, 3_000, 10_000] as const;
 /** How long one try may take before it counts as a miss and the retry schedule moves on. */
 export const INVENTORY_ATTEMPT_TIMEOUT_MS = 10_000;
 
+/** The wait after the nth failed read of a machine's inventory; the last one repeats. */
+const INVENTORY_FAILURE_DELAYS_MS = [1_000, 2_000, 5_000, 15_000, 30_000] as const;
+
 /** True once `promise` settles; false after `timeoutMs`, so a hung call counts as a miss. */
 function withinTimeout(promise: Promise<unknown>, timeoutMs: number): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
@@ -189,6 +192,8 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
   // Bumped by every inventory call of a host, so an answer from a call that was dropped as hung and
   // replaced never overwrites the rows of the call that replaced it.
   const calls = new Map<string, number>();
+  // Failed reads in a row; an answer clears them.
+  const failures = new Map<string, number>();
   const retries = new Map<string, RetryState>();
   const listeners = new Set<() => void>();
   const notify = () => { for (const listener of [...listeners]) listener(); };
@@ -209,10 +214,19 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
       (rows) => {
         release();
         if (calls.get(host.hostId) !== call) return;
+        failures.delete(host.hostId);
         inventories.set(host.hostId, { generation: host.generation, rows });
         if (announce) notify();
       },
-      release,
+      () => {
+        release();
+        if (!announce || calls.get(host.hostId) !== call) return;
+        // Nothing else says that the machine can answer now: its entries are resolved again later,
+        // which reads it again, for as long as one of them waits for it.
+        const failed = failures.get(host.hostId) ?? 0;
+        failures.set(host.hostId, failed + 1);
+        setTimeout(notify, INVENTORY_FAILURE_DELAYS_MS[Math.min(failed, INVENTORY_FAILURE_DELAYS_MS.length - 1)]);
+      },
     );
     loading.set(host.hostId, load);
     return load;

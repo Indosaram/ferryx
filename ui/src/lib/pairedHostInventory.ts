@@ -1,5 +1,6 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getPairedHostReachability, subscribePairedHostReachability } from "./pairedHostReachability";
 import { bootTrace } from "./tauri";
 import { remoteHostKey, remoteHostStore, REMOTE_HOST_STORAGE_KEY, type HostEndpoint, type RemoteHostStore } from "../state/remoteHostStore";
 
@@ -398,6 +399,20 @@ export function createPairedHostInventory(store: RemoteHostStore, commands = nat
     }
   }
 
+  /**
+   * Marks listed machines that the daemon has reached since the list was read: it announces their
+   * return on the reachability event alone. A loss is not copied, so a dropped connection never
+   * closes the projects that are open on a machine.
+   */
+  function noteReturnedHosts(): void {
+    for (const host of Object.values(store.getState().hosts)) {
+      const reached = getPairedHostReachability(host.hostId).entry;
+      if (!host.online && reached?.state === "online" && reached.generation === host.generation) {
+        store.upsertHost({ ...host, online: true });
+      }
+    }
+  }
+
   async function subscribeAppWide(): Promise<InventoryUnlisten> {
     if (appWideUnlisten) return appWideUnlisten;
     if (isTauri()) {
@@ -411,7 +426,9 @@ export function createPairedHostInventory(store: RemoteHostStore, commands = nat
           if (store.getState().nativeStatus === "unavailable") void refresh();
         };
         window.addEventListener("focus", refreshIfUnavailable);
+        const stopReachability = subscribePairedHostReachability(noteReturnedHosts);
         appWideUnlisten = () => {
+          stopReachability();
           window.removeEventListener("focus", refreshIfUnavailable);
           unlisten();
           appWideUnlisten = null;
@@ -480,6 +497,8 @@ export function createPairedHostInventory(store: RemoteHostStore, commands = nat
       }
       proxyAvailable = capability.pairedDaemonProxyV1 === true;
       store.setHosts(hosts);
+      // One of them may have returned after the daemon answered this list.
+      noteReturnedHosts();
       store.setState(s => ({ ...s, nativeStatus: "ready", machineFeaturesEnabled: true }));
     } catch {
       // Only "unavailable" is asked again on focus, so a first read that fails must always say so.
