@@ -8,16 +8,17 @@ const app = path.resolve(here, "../../../..");
 
 /**
  * The character maps of the PDF standard for Korean and Japanese, which a file may name without
- * carrying them. Chinese ones would take the app over its size budget. Of the two Unicode spellings only UTF-16 comes along.
+ * carrying them. Chinese ones, and the one that finds a phone's font for Japanese text without its
+ * font, would take the app over its size budget. Of the two Unicode spellings only UTF-16 comes along.
  */
-const MAPS = /^(Adobe-(Korea1|Japan1)-UCS2|Uni(KS|JIS)-UTF16-[HV]|UniJIS-UCS2-HW-[HV]|KSC(-EUC|ms-UHC|ms-UHC-HW)-[HV]|KSCpc-EUC-H|(83pv|90pv)-RKSJ-H|(90ms|90msp|Add|Ext)-RKSJ-[HV]|EUC-[HV]|H|V)\.bcmap$/;
-/** Scans are often JBIG2 or JPEG 2000, which no web view draws by itself. */
-const DECODERS = ["openjpeg.wasm", "jbig2.wasm"];
+const MAPS = /^(Adobe-Korea1-UCS2|Uni(KS|JIS)-UTF16-[HV]|UniJIS-UCS2-HW-[HV]|KSC(-EUC|ms-UHC|ms-UHC-HW)-[HV]|KSCpc-EUC-H|(90ms|90msp)-RKSJ-[HV]|EUC-[HV]|H|V)\.bcmap$/;
+/** For scans in black and white. JPEG 2000 would take another 70 kB of the budget. */
+const DECODERS = ["jbig2.wasm"];
 
 const root = path.join(app, "node_modules/pdfjs-dist");
 
 /** Compressed on its own: text of base64 over raw bytes would hide from the compression around it what repeats. */
-const packed = (bytes: Buffer<ArrayBuffer>) => Buffer.from(Bun.gzipSync(bytes, { level: 9 })).toString("base64");
+const packed = (bytes: Buffer<ArrayBuffer>) => Buffer.from(Bun.gzipSync(bytes, { library: "libdeflate", level: 12 })).toString("base64");
 
 function pdfFiles(): string {
   const files = [
