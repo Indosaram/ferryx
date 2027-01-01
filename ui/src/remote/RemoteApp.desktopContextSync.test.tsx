@@ -971,6 +971,40 @@ describe("always-follow desktop focus", () => {
     expect(getAccountLastSelectedTarget(window.location.origin)).toMatchObject({ worktreeSlug: "main" });
   });
 
+  it("opens the session a phone taps while it follows the desktop", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false,
+    }));
+    sessionsPayload = [session(SID_FIRST, "first shell"), session(SID_SECOND, "second shell"), session(SID_DESKTOP, "desktop shell")];
+    armState(focusOn(SID_SECOND));
+    storeAccountSessionToken(TOKEN, window.location.origin);
+    render(<RemoteApp />);
+    fireEvent.click(await findSidebarRow("ws-ferryx", "main"));
+    const socket = await eventsSocket();
+    await waitFor(() => expect(getAccountLastSelectedTarget(window.location.origin)).toMatchObject({ worktreeSlug: "main" }));
+    await waitFor(() => expect(screen.getByTestId("mobile-topbar-session-switcher")).toBeEnabled());
+    let reads = 0;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    sessionsRead = () => { reads += 1; return reads === 2 || reads === 3 ? held : undefined; };
+    armState(focusOn(SID_DESKTOP));
+    await act(async () => { socket.onmessage?.({ data: focusChanged() }); });
+    await waitFor(() => expect(reads).toBe(3));
+    const before = terminalPaths().length;
+
+    fireEvent.click(screen.getByTestId("mobile-topbar-session-switcher"));
+    const sheet = await screen.findByTestId("mobile-session-switcher-sheet");
+    const row = within(sheet).getAllByRole("button").find((button) =>
+      button.dataset.testid?.startsWith("session-switcher-tab-") && button.textContent?.includes("first shell"));
+    expect(row).toBeEnabled();
+    await act(async () => { fireEvent.click(row!); });
+    await act(async () => { release(); });
+
+    await waitFor(() => expect(terminalPaths().slice(before).some((entry) => entry.includes(SID_FIRST))).toBe(true));
+    await act(async () => {});
+    expect(terminalPaths().at(-1)).toContain(SID_FIRST);
+  });
+
   it("preserves Terminal mode across worktree focus changes while following the desktop", async () => {
     const SID_OTHER_WT = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeee5";
     sessionsPayload = [
