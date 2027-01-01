@@ -78,7 +78,10 @@ impl MachineAttachment {
         self.history_ranges = vec![HistoryRange {
             start: 0,
             end: history.len(),
-            ..self.history_ranges.pop().expect("a replay of several sizes")
+            ..self
+                .history_ranges
+                .pop()
+                .expect("a replay of several sizes")
         }];
         self.snapshot.value.history = history;
         self
@@ -333,10 +336,7 @@ impl TerminalOutputHub {
             // The client holds the screen before this delta but not the sizes its parts were
             // written for ([`MachineAttachment::at_session_size`]): it gets the screen after them.
             if after_sequence.is_some() && deferred.is_none() && spans_sizes(&history_ranges) {
-                if let Some(seed) = hub
-                    .screen_seed()
-                    .filter(|seed| seed.bytes.len() < payload)
-                {
+                if let Some(seed) = hub.screen_seed().filter(|seed| seed.bytes.len() < payload) {
                     // The frame of a gap already starts with the reset.
                     let mut screen = Vec::from(if snapshot.gap.is_none() { RESET } else { b"" });
                     screen.extend_from_slice(&seed.bytes);
@@ -474,9 +474,11 @@ mod tests {
             hub.publish("sizes", ran.into_bytes());
             hub.record_resize("sizes", 45, 20);
             hub.publish("sizes", format!("\r\x1b[K\r{PROMPT}").into_bytes());
-            hub.record_resize("sizes", 62, 40);
             let redrawn = format!("\r\x1b[K\r\x1b[A\x1b[K\r{PROMPT}");
-            hub.publish("sizes", redrawn.into_bytes());
+            for (cols, rows) in [(45, 24), (62, 40)] {
+                hub.record_resize("sizes", cols, rows);
+                hub.publish("sizes", redrawn.clone().into_bytes());
+            }
         }
         for after in [None, Some(held.sequence)] {
             let attachment = hub

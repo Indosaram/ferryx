@@ -1052,7 +1052,11 @@ impl Proxy {
                     let after = HARD_RESET.len();
                     bytes.splice(after..after, GAP_SEAM.iter().copied());
                 }
-                let repaint = if live { None } else { self.at_pane_size(&bytes) };
+                let repaint = if live {
+                    None
+                } else {
+                    self.at_pane_size(&bytes)
+                };
                 // Sliced, so one large frame does not empty the recovery ring.
                 for slice in bytes.chunks(BACKFILL_PUBLISH_BYTES) {
                     self.hub.publish(&self.id, slice.to_vec());
