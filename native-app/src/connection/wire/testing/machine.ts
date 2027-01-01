@@ -166,7 +166,11 @@ export function fakeMachine() {
     pins.set(params.machineId, { epoch: params.enrollmentEpoch, key: params.pinnedMachineAttachPublicKey });
     const down = pipe();
     const write = serveTunnel(params.sessionId, (bytes) => down.push(new Uint8Array(bytes)));
-    const stream = { via: params.sessionId, break: () => down.end(new FerryxCoreError("UNREACHABLE", "cut")), finish: () => down.end(null) };
+    const stream = { via: params.sessionId, break: () => over(new FerryxCoreError("UNREACHABLE", "cut")), finish: () => over(null) };
+    function over(error: Error | null) {
+      streams.delete(stream);
+      down.end(error);
+    }
     streams.add(stream);
     return {
       read: () => down.read(),

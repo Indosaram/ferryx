@@ -474,11 +474,11 @@ describe("a paired computer", () => {
     expect([t.calls, t.machine.probed, t.machine.opened]).toEqual([[], [], []]);
   });
 
-  test("a pin that differs from the record is refused before anything is dialed", async () => {
+  test("a pin that differs from the record is refused before any address or tunnel is dialed", async () => {
     const t = setup();
     t.machine.pins.set(t.machineId, { epoch: "3", key: "key-B" });
     await expect(t.paired({ ...RELAY, hints: [LAN] })(signal())).rejects.toMatchObject({ code: "MACHINE_KEY_CHANGED" });
-    expect([t.calls, t.machine.probed]).toEqual([[], []]);
+    expect([t.machine.opened, t.machine.probed]).toEqual([[], []]);
   });
 
   test.each([

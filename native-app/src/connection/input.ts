@@ -69,7 +69,7 @@ export function createInput(ports: InputPorts, handlers: InputHandlers) {
     attempt(
       JSON.stringify({
         type: "remoteWrite",
-        generation: bound.generation,
+        generation: bound?.generation,
         data: frame.data,
         clientInstanceId: ports.clientInstanceId,
         ptyIncarnation: of.ptyIncarnation,
