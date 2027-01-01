@@ -164,44 +164,43 @@ export class Desktop extends Session {
 
   /**
    * Every row the pane of a leaf can scroll to, its last one last; the pane ends where it was. The
-   * pane can move while a page is read row by row, so a page counts once two reads of it agree.
+   * pane gets another height while it is read when a notice above it goes: then it is read anew.
    */
   async paneHistory(leafId) {
     const sessionId = this.savedSession(leafId);
-    const rows = [];
+    if (!sessionId) return { text: '', rereads: 0 };
+    let rows = [];
+    let shape = null;
     let rereads = 0;
-    for (let isDone = !sessionId; !isDone;) {
+    await this.until('a pane that keeps its height', async () => {
       const part = await this.run(`
-        const [sessionId, from] = arguments;
+        const [sessionId, from, shape] = arguments;
         const invoke = window.__TAURI_INTERNALS__.invoke;
         const scroll = (behavior) => invoke("cmd_native_terminal_scroll", { sessionId, behavior });
+        const bar = () => invoke("cmd_native_terminal_scrollbar", { sessionId });
         return (async () => {
+          const { total, len } = shape ?? await bar();
+          const keeps = (now) => now.total === total && now.len === len;
           const rows = [];
-          let rereads = 0;
-          const readPage = async (next, len) => {
-            await scroll({ type: "row", offset: next });
-            const { offset } = await invoke("cmd_native_terminal_scrollbar", { sessionId });
-            const page = await Promise.all(Array.from({ length: len }, (_, row) => invoke("cmd_native_terminal_line_at", { sessionId, col: 0, row })));
-            // The last page starts where it is full.
-            return page.slice(next - offset).map((line) => line.text);
-          };
-          const { total, len } = await invoke("cmd_native_terminal_scrollbar", { sessionId });
           for (let next = from; next < total && rows.length < 2000; next += len) {
-            let page = await readPage(next, len);
-            for (let again; ; page = again, rereads += 1) {
-              again = await readPage(next, len);
-              if (JSON.stringify(again) === JSON.stringify(page)) break;
-              if (rereads > 50) throw new Error("the pane does not stand still at row " + next);
-            }
-            rows.push(...page);
+            await scroll({ type: "row", offset: next });
+            const before = await bar();
+            if (!keeps(before)) return null;
+            const page = await Promise.all(Array.from({ length: len }, (_, row) => invoke("cmd_native_terminal_line_at", { sessionId, col: 0, row })))
+              .catch(async (error) => { if (keeps(await bar())) throw error; return null; });
+            const after = await bar();
+            if (!page || !keeps(after) || after.offset !== before.offset) return null;
+            // The last page starts where it is full.
+            rows.push(...page.slice(next - before.offset).map((line) => line.text));
           }
           await scroll({ type: "bottom" });
-          return { rows, total, rereads };
-        })();`, sessionId, rows.length);
-      rows.push(...part.rows);
-      rereads += part.rereads;
-      isDone = part.rows.length === 0 || rows.length >= part.total;
-    }
+          return { rows, shape: { total, len } };
+        })();`, sessionId, rows.length, shape);
+      if (part) rows.push(...part.rows);
+      else { rows = []; rereads += 1; }
+      shape = part?.shape ?? null;
+      return part !== null && (part.rows.length === 0 || rows.length >= part.shape.total);
+    }, 60_000);
     return { text: rows.join('\n'), rereads };
   }
 
