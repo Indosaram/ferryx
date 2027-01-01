@@ -17,7 +17,7 @@ describe('before anything starts', () => {
     const installs = path.join(root, 'installs');
     mkdirSync(bin);
     symlinkSync(Bun.which('mkdir'), path.join(bin, 'mkdir'));
-    for (const [name, body] of Object.entries({ uname: 'echo Linux', id: 'echo 1000', sudo: 'exit 1', 'apt-get': `echo "$@" >> ${installs}` })) {
+    for (const [name, body] of Object.entries({ uname: 'echo Linux', id: 'echo 1000', sudo: 'exit 1', pacman: `echo "$@" >> ${installs}` })) {
       writeFileSync(path.join(bin, name), `#!/bin/sh\n${body}\n`);
       chmodSync(path.join(bin, name), 0o755);
     }
