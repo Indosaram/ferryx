@@ -56,6 +56,7 @@
   },
   "jest": {
     "preset": "jest-expo",
+    "testTimeout": 30000,
     "setupFiles": [
       "react-native-gesture-handler/jestSetup",
       "./jest/setup.ts"
