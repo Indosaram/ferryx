@@ -1127,35 +1127,51 @@ describe("remote terminal grid contract", () => {
     expect(onTakeoverConsumed).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps the takeover until the machine answers a dial", async () => {
+  const takeoverFrom = { takenGeneration: 3, holder: "Studio" };
+  it.each([
+    ["the same device still holds it", 3, "Studio", true],
+    ["somebody took it since", 5, "Laptop", false],
+    ["another device holds it since", 3, "Laptop", false],
+    ["an older machine cannot say who took it", undefined, "Studio", false],
+  ])("after a takeover whose answer was lost asks first, and when %s", async (_case, takenGeneration, holder, repeats) => {
     vi.useFakeTimers();
     const onTakeoverConsumed = vi.fn();
+    const onTakeoverAsked = vi.fn();
     const paths: string[] = [];
-    const sockets: MockWebSocket[] = [];
     const createWebSocket = vi.fn((path: string) => {
       paths.push(path);
-      // The connection broke before the machine could answer.
+      // The connection broke: whether the machine carried the takeover out is not known.
       if (paths.length === 1) return Promise.reject(new TunnelError("STREAM_CLOSED", "transport has been closed"));
-      const socket = new MockWebSocket("mock://answered");
-      sockets.push(socket);
-      return Promise.resolve(socket);
+      if (!path.includes("takeover=1")) {
+        return Promise.reject(new TunnelError("CONTROL_CONFLICT", "refused", 409, holder, true, takenGeneration));
+      }
+      return Promise.resolve(new MockWebSocket("mock://answered"));
     });
     await act(async () => {
       render(<RemoteTerminal sessionId="unanswered" token="token" daemonEpoch="1" isAccountSession
-        createWebSocket={createWebSocket} takeover onTakeoverConsumed={onTakeoverConsumed} onTakeOver={() => {}} />);
+        createWebSocket={createWebSocket} takeover takeoverFrom={takeoverFrom} onTakeoverAsked={onTakeoverAsked}
+        onTakeoverConsumed={onTakeoverConsumed} onTakeOver={() => {}} />);
     });
     expect(paths).toHaveLength(1);
+    expect(onTakeoverAsked).toHaveBeenCalledTimes(1);
     expect(onTakeoverConsumed).not.toHaveBeenCalled();
 
     await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
-    expect(paths).toHaveLength(2);
-    expect(paths[1]).toContain("takeover=1");
+    expect(paths[1]).not.toContain("takeover=1");
+    expect(paths.slice(2).map((path) => path.includes("takeover=1&takenGeneration=3"))).toEqual(repeats ? [true] : []);
     expect(onTakeoverConsumed).toHaveBeenCalledTimes(1);
+    expect(screen.queryAllByTestId("remote-terminal-takeover")).toHaveLength(repeats ? 0 : 1);
+  });
 
-    act(() => { sockets[0].onclose?.(); });
-    await act(async () => { await vi.advanceTimersByTimeAsync(6000); });
-    expect(paths.length).toBeGreaterThanOrEqual(3);
-    expect(paths[2]).not.toContain("takeover=1");
+  it("tells who held the terminal when the person takes it over", async () => {
+    const onTakeOver = vi.fn();
+    const createWebSocket = vi.fn(() => Promise.reject(new TunnelError("CONTROL_CONFLICT", "refused", 409, "Studio", true, 3)));
+    await act(async () => {
+      render(<RemoteTerminal sessionId="held" token="token" daemonEpoch="1" isAccountSession
+        createWebSocket={createWebSocket} onTakeOver={onTakeOver} />);
+    });
+    fireEvent.click(screen.getByTestId("remote-terminal-takeover"));
+    expect(onTakeOver).toHaveBeenCalledWith(takeoverFrom);
   });
 
   it("reports failure and avoids sending an empty or guessed value when daemonEpoch is genuinely unknown in account mode", async () => {

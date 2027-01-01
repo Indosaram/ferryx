@@ -141,10 +141,11 @@ describe("RemoteApp account tunnel resume", () => {
   });
 
   it.each([
-    ["at once", 0, true, false],
-    ["long after it was opened", TAKEOVER_PRESS_LIFETIME_MS, false, false],
-    ["as the connection breaks", 0, true, true],
-  ])("names the phone as the opener of a first shell started before the host's capabilities are known, and its terminal shown %s", async (_when, waitedMs, takes, breaks) => {
+    ["at once", 0, true, null],
+    ["long after it was opened", TAKEOVER_PRESS_LIFETIME_MS, false, null],
+    ["as the connection breaks", 0, true, 0],
+    ["as the connection breaks and somebody takes it meanwhile", 0, false, 4],
+  ])("names the phone as the opener of a first shell started before the host's capabilities are known, and its terminal shown %s", async (_when, waitedMs, takes, takenMeanwhile) => {
     const created: Record<string, unknown>[] = [];
     const tunnel = makeTunnel();
     const answer = tunnel.fetchLike.getMockImplementation()!;
@@ -209,12 +210,15 @@ describe("RemoteApp account tunnel resume", () => {
     let isBroken = false;
     tunnel.openWebSocket.mockImplementation(async (path: string) => {
       if (path.startsWith("/api/v1/terminal/first")) {
-        if (breaks && !isBroken) {
+        if (takenMeanwhile !== null && !isBroken) {
           isBroken = true;
           for (const transport of opened) transport.isClosed = true;
           throw new TunnelError("STREAM_CLOSED", "transport has been closed");
         }
         answered.push(path);
+        if (takenMeanwhile !== null && !path.includes("takeover=1")) {
+          throw new TunnelError("CONTROL_CONFLICT", "refused", 409, "Studio", true, takenMeanwhile);
+        }
       }
       return new MockSocket(path);
     });
@@ -225,9 +229,13 @@ describe("RemoteApp account tunnel resume", () => {
     const dials = () => tunnel.openWebSocket.mock.calls.map(([path]) => String(path)).filter((path) => path.startsWith("/api/v1/terminal/first"));
     await waitFor(() => expect(dials()).not.toHaveLength(0));
     // Becoming visible, the page replaces a broken connection at once.
-    if (breaks) await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    if (takenMeanwhile !== null) await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
     await waitFor(() => expect(answered).not.toHaveLength(0));
-    expect(answered.filter((path) => path.includes("takeover=1"))).toEqual(takes ? [answered[0]] : []);
+    if (takes) await waitFor(() => expect(answered.some((path) => path.includes("takeover=1"))).toBe(true));
+    else if (takenMeanwhile !== null) await screen.findByTestId("remote-terminal-takeover");
+    // Whether the lost takeover was carried out is not known, so the phone asks before it repeats it.
+    const asksFirst = takenMeanwhile === null ? [] : [false];
+    expect(answered.map((path) => path.includes("takeover=1"))).toEqual(takes ? [...asksFirst, true] : [false]);
   });
 
   it("opens a first shell before the phone gives up on it when the host never says what it supports", async () => {
