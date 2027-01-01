@@ -1,4 +1,6 @@
 import { createNavigationContainerRef, NavigationContainer, type ParamListBase } from "@react-navigation/native";
+import type { NativeStackNavigationOptions } from "@react-navigation/native-stack";
+import { act } from "@testing-library/react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-context";
 
@@ -75,4 +77,13 @@ export function App({ live, screen, params }: { live: LiveConnection | null; scr
       </SafeAreaProvider>
     </GestureHandlerRootView>
   );
+}
+
+/** Presses a button of the native header or an entry of its menu. The system draws both, so no test finds them on the screen. */
+export async function pressHeader(label: string) {
+  const options: NativeStackNavigationOptions = goTo.getCurrentOptions() ?? {};
+  const items = options.unstable_headerRightItems?.({}) ?? [];
+  const entries = items.flatMap((item) => (item.type === "menu" ? item.menu.items : item.type === "button" ? [item] : []));
+  for (const entry of entries) if (entry.type !== "submenu" && entry.label === label) return act(async () => entry.onPress());
+  throw new Error(`the header has no "${label}"`);
 }

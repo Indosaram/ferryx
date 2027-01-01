@@ -32,6 +32,11 @@ beforeEach(() => {
   // jsdom lays nothing out and decodes nothing: a screen of 400 by 400 and a picture of 800 by 800.
   for (const side of ["clientWidth", "clientHeight"]) Object.defineProperty(Element.prototype, side, { configurable: true, get: () => SCREEN });
   for (const side of ["naturalWidth", "naturalHeight"]) Object.defineProperty(HTMLImageElement.prototype, side, { configurable: true, get: () => EDGE });
+  window.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
   applyLook({ scheme: "light", colors: {}, fontSize: 16, bottomInset: 0, words: WORDS });
   root = document.createElement("main");
   document.body.replaceChildren(root);

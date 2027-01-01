@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-
 import { State } from "react-native-gesture-handler";
 import { fireGestureHandler, getByGestureTestId } from "react-native-gesture-handler/jest-utils";
 
-import { App, fakeHost, MAC } from "../testing/fakes";
+import { App, fakeHost, MAC, pressHeader } from "../testing/fakes";
 import type { Tab } from "./reference";
 import { FakeBrowser } from "./testing/fakeBrowser";
 
@@ -192,7 +192,7 @@ test("control is given back with Release, and the next touch takes it again", as
 
 test.each([["Tab"], ["Escape"], ["ArrowDown"], ["Backspace"]])("the key %s goes to the page", async (key) => {
   const { browser } = await live();
-  await fireEvent.press(screen.getByTestId("tools-toggle"));
+  await fireEvent.press(screen.getByTestId("type-toggle"));
   await fireEvent.press(screen.getByTestId(`key-${key}`));
   await waitFor(() => expect(browser.commandsSent()).toMatchObject([{ command: "keypress", key }]));
 });
@@ -209,7 +209,22 @@ test("a request for help is turned down with Cancel", async () => {
 });
 
 test("a computer that can open no tab says so instead of offering a form", async () => {
-  await open(null, [], { [CAPABILITIES]: () => ({ json: { capabilities: [] } }) });
+  await open(null, [], { "POST /api/v1/browser/sessions": () => ({ status: 409, json: { error: { code: "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED", message: "x" } } }) });
+  await fireEvent.changeText(await screen.findByTestId("new-tab-address"), "example.com");
+  await fireEvent.press(screen.getByTestId("new-tab-open"));
   expect(await screen.findByText("This computer can't open tabs from a phone")).toBeOnTheScreen();
   expect(screen.queryByTestId("new-tab-address")).toBeNull();
+});
+
+test("a tab of the phone closes from the menu, and the form for a new one comes back", async () => {
+  const tabs = [TAB];
+  const { host } = await live(undefined, tabs, {
+    "DELETE /api/v1/browser/sessions/headless-1": () => {
+      tabs.length = 0;
+      return { json: {} };
+    },
+  });
+  await pressHeader("Close tab");
+  expect(await screen.findByTestId("new-tab-address")).toBeOnTheScreen();
+  expect(host.asked.some(({ method }) => method === "DELETE")).toBe(true);
 });

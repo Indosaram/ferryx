@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
 import { BackHandler } from "react-native";
 
-import { App, fakeHost, goTo, MAC } from "../testing/fakes";
+import { App, fakeHost, goTo, MAC, pressHeader } from "../testing/fakes";
 import { webViews } from "../testing/webview";
 
 const mockCopied = jest.fn(async (_text: string) => true);
@@ -40,7 +40,7 @@ test("find steps through the matches and counts them", async () => {
   await open("docs/a.md");
   await screen.findByTestId("viewer-page");
   await say({ on: "ready" });
-  await fireEvent.press(screen.getByLabelText("Find in file"));
+  await pressHeader("Find in file");
   await fireEvent.changeText(screen.getByTestId("find-input"), "A");
   expect(asked()).toContain('"do":"find"');
   await say({ on: "found", query: "A", count: 3, index: 1, more: false });
@@ -92,4 +92,30 @@ test("an empty file is no error", async () => {
   await open("empty.txt");
   await waitFor(() => expect(screen.queryByTestId("file-error")).toBeNull());
   expect(await screen.findByText("This file is empty.")).toBeOnTheScreen();
+});
+
+test("the path and the text of a file are copied from the menu", async () => {
+  await open("docs/a.md");
+  await screen.findByTestId("viewer-page");
+  await pressHeader("Copy path");
+  expect(mockCopied).toHaveBeenLastCalledWith("docs/a.md");
+  await pressHeader("Copy contents");
+  expect(mockCopied).toHaveBeenLastCalledWith("# A");
+});
+
+test("a web page shows its source, which wraps on request, and goes back to the page", async () => {
+  await open("docs/page.html");
+  await pressHeader("View source");
+  await say({ on: "ready" });
+  await pressHeader("Wrap lines");
+  expect(asked()).toContain('"do":"wrap","on":true');
+  await pressHeader("View rendered");
+  await expect(pressHeader("Wrap lines")).rejects.toThrow("no");
+});
+
+test("reload reads the file again", async () => {
+  const host = await open("docs/a.md");
+  await screen.findByTestId("viewer-page");
+  await pressHeader("Reload");
+  await waitFor(() => expect(host.of("/api/v1/workspace/worktree-file-read")).toHaveLength(2));
 });
