@@ -853,4 +853,15 @@ mod tests {
         let deferred = attachment.deferred.expect("the image is held back whole");
         assert!(deferred.history.starts_with(b"\x1b_Ga=T,f=100;AAAA"));
     }
+
+    #[test]
+    fn retained_output_fills_a_gap_only_from_its_start_and_without_an_image() {
+        let missing = super::super::misses_output;
+        assert!(!missing(10, Some(1), b"text"));
+        assert!(!missing(10, Some(11), b"text"));
+        assert!(missing(10, Some(12), b"text"));
+        assert!(missing(10, None, b"text"));
+        // The text between an old image and the newest lines may be gone.
+        assert!(missing(10, Some(1), b"\x1b_Ga=T;AAAA\x1b\\text"));
+    }
 }

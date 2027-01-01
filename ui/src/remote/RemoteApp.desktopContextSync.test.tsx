@@ -995,14 +995,14 @@ describe("always-follow desktop focus", () => {
     fireEvent.click(screen.getByTestId("mobile-topbar-session-switcher"));
     const sheet = await screen.findByTestId("mobile-session-switcher-sheet");
     const row = within(sheet).getAllByRole("button").find((button) =>
-      button.dataset.testid?.startsWith("session-switcher-tab-") && button.textContent?.includes("first shell"));
+      button.dataset.testid?.startsWith("session-switcher-tab-") && button.textContent?.includes("second shell"));
     expect(row).toBeEnabled();
     await act(async () => { fireEvent.click(row!); });
     await act(async () => { release(); });
 
-    await waitFor(() => expect(terminalPaths().slice(before).some((entry) => entry.includes(SID_FIRST))).toBe(true));
+    await waitFor(() => expect(terminalPaths().slice(before).some((entry) => entry.includes(SID_SECOND))).toBe(true));
     await act(async () => {});
-    expect(terminalPaths().at(-1)).toContain(SID_FIRST);
+    expect(terminalPaths().at(-1)).toContain(SID_SECOND);
   });
 
   it("preserves Terminal mode across worktree focus changes while following the desktop", async () => {
