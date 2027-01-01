@@ -1014,6 +1014,68 @@ mod tests {
         assert_eq!(&rows[..2], ["one", "rewritten"]);
     }
 
+    /// A pane can be shorter than the machine that rendered its screen still thought: its notice bar
+    /// took rows, or it was resized while another device had the terminal.
+    #[test]
+    fn a_repaint_keeps_its_rows_in_a_terminal_of_another_height() {
+        let history: String = (0..60).map(|line| format!("history {line}\r\n")).collect();
+        let shown = "$ run\r\nfirst\r\n\r\n\r\n$ ";
+        for before in [String::new(), format!("{history}\x1b[H\x1b[2J")] {
+            let mut mirror = ScreenMirror::new(62, 49).unwrap();
+            mirror.feed(format!("{before}{shown}").as_bytes());
+            let repaint = mirror.repaint().unwrap();
+            for rows in [3, 20, 35, 49, 60] {
+                let mut pane = ScreenMirror::new(62, rows).unwrap();
+                pane.feed(&repaint);
+                // What a shell writes once it is told the size.
+                pane.feed(b"\r\x1b[K\r$ ");
+                pane.resize(62, 49);
+                pane.feed(b"\r\x1b[K\r$ ");
+                let all = mirror_rows(&pane);
+                let text = all.join("\n");
+                assert!(
+                    text.trim_end().ends_with("$ run\nfirst\n\n\n$"),
+                    "{rows} rows: {text}"
+                );
+                assert_eq!(text.matches("first").count(), 1, "{rows} rows: {text}");
+                if rows >= 20 {
+                    assert_eq!(screen_rows(&pane)[1], "first", "{rows} rows: {text}");
+                }
+                if !before.is_empty() {
+                    assert!(text.contains("history 0\nhistory 1\n"), "{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_repaint_wraps_again_in_a_terminal_of_another_width() {
+        let prompt = "root@ab8b19fe38c1:~/project/.ferryx-worktrees/project/third# ";
+        let wide = "가".repeat(30);
+        let mut mirror = ScreenMirror::new(45, 20).unwrap();
+        mirror.feed(format!("{prompt}echo {wide}\r\n{wide}\r\n\x1b[31m{prompt}").as_bytes());
+        let mut pane = ScreenMirror::from_seed(&mirror.seed().unwrap()).unwrap();
+        assert_eq!(mirror_rows(&pane), mirror_rows(&mirror));
+        for screen in [&mut mirror, &mut pane] {
+            screen.resize(140, 20);
+        }
+        assert_eq!(mirror_rows(&pane), mirror_rows(&mirror));
+        assert_eq!(mirror_rows(&pane)[2], prompt.trim_end());
+    }
+
+    /// The viewer has a theme of its own.
+    #[test]
+    fn a_repaint_sets_only_the_colors_a_program_changed() {
+        let mut mirror = ScreenMirror::new(40, 10).unwrap();
+        mirror.feed(b"\x1b[31mred\x1b[0m\r\n");
+        let text = |mirror: &ScreenMirror| String::from_utf8(mirror.repaint().unwrap()).unwrap();
+        assert!(!text(&mirror).contains("\x1b]4;"), "{:?}", text(&mirror));
+        mirror.feed(b"\x1b]4;3;rgb:12/34/56\x1b\\");
+        let changed = text(&mirror);
+        assert_eq!(changed.matches("\x1b]4;").count(), 1, "{changed:?}");
+        assert!(changed.contains("\x1b]4;3;rgb:12/34/56"), "{changed:?}");
+    }
+
     #[test]
     fn seed_round_trips_through_serde() {
         let mut mirror = ScreenMirror::new(20, 5).unwrap();

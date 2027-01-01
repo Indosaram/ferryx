@@ -502,6 +502,88 @@ mod tests {
         }
     }
 
+    fn attach(hub: &TerminalOutputHub, session: &str, after: Option<u64>) -> MachineAttachment {
+        hub.subscribe_machine(session, after)
+            .expect("session exists")
+            .expect("attach admitted")
+            .at_session_size()
+    }
+
+    /// Another device had the terminal while this one was away and gave it back at the same size.
+    fn given_back(hub: &TerminalOutputHub, session: &str, ran: &str) {
+        hub.record_resize(session, 45, 20);
+        hub.publish(session, ran.as_bytes().to_vec());
+        hub.record_resize(session, 62, 40);
+        hub.publish(session, b"$ ".to_vec());
+    }
+
+    #[test]
+    fn a_catch_up_over_several_sizes_brings_the_whole_history() {
+        let hub = TerminalOutputHub::new(64 * 1024);
+        hub.register_session("long");
+        hub.record_initial_size("long", 62, 40);
+        let lines: String = (0..5000).map(|line| format!("line {line}\r\n")).collect();
+        let held = hub.publish("long", lines.clone().into_bytes()).unwrap();
+        given_back(&hub, "long", "after\r\n");
+        let attachment = attach(&hub, "long", Some(held.sequence));
+        let snapshot = &attachment.snapshot.value;
+        assert!(snapshot.history.starts_with(RESET));
+        assert!(snapshot.gap.is_none() && attachment.deferred.is_none());
+        assert!(attachment.receiver.pending_bytes() >= snapshot.history.len());
+        let mut client = ScreenMirror::new(62, 40).unwrap();
+        client.set_grid_history_unlimited().unwrap();
+        client.feed(lines.as_bytes());
+        client.feed(&snapshot.history);
+        assert_eq!(client.grid_history_rows().unwrap(), 5001 - 39);
+        let shown = client.visible_rows().unwrap().into_screen().text;
+        assert!(
+            shown.trim_end().ends_with("line 4999\nafter\n$"),
+            "{shown}"
+        );
+    }
+
+    /// The screen alone is sent, and the client can ask for the rest.
+    #[test]
+    fn a_catch_up_over_several_sizes_past_the_budget_offers_the_history() {
+        let hub = TerminalOutputHub::new(4 * MACHINE_OUTPUT_BYTES);
+        hub.register_session("huge");
+        hub.record_initial_size("huge", 62, 40);
+        let line = format!("{}\r\n", "x".repeat(60));
+        let held = hub
+            .publish("huge", line.repeat(20_000).into_bytes())
+            .unwrap();
+        given_back(&hub, "huge", "after\r\n");
+        let attachment = attach(&hub, "huge", Some(held.sequence));
+        assert!(attachment.snapshot.value.gap.is_some());
+        assert!(attachment.deferred.unwrap().history.len() > MACHINE_OUTPUT_BYTES);
+        let mut client = ScreenMirror::new(62, 40).unwrap();
+        client.feed(&attachment.snapshot.value.history);
+        let shown = client.visible_rows().unwrap().into_screen().text;
+        assert!(shown.trim_end().ends_with("after\n$"), "{shown}");
+    }
+
+    /// Neither an image nor a full-screen program can be put into text: what the client holds stays,
+    /// and the output follows it as it was written.
+    #[test]
+    fn a_catch_up_that_cannot_be_rendered_follows_what_the_client_holds() {
+        let image = "before-0\r\n\x1b_Ga=T,f=32,s=1,v=1;AAAAAA==\x1b\\\r\nbefore-1\r\n";
+        for (held, ran) in [(image, "after-1\r\n"), ("before-0\r\n", "\x1b[?1049hafter-1")] {
+            let hub = TerminalOutputHub::new(64 * 1024);
+            hub.register_session("drawn");
+            hub.record_initial_size("drawn", 62, 40);
+            let end = hub.publish("drawn", held.as_bytes().to_vec()).unwrap();
+            given_back(&hub, "drawn", ran);
+            let attachment = attach(&hub, "drawn", Some(end.sequence));
+            let delta = format!("{ran}$ ");
+            assert_eq!(attachment.snapshot.value.history, delta.as_bytes());
+            let full = attach(&hub, "drawn", None);
+            assert_eq!(
+                full.snapshot.value.history,
+                format!("{held}{delta}").as_bytes()
+            );
+        }
+    }
+
     #[test]
     fn machine_full_replay_strips_device_queries_and_remaps_ranges() {
         let hub = TerminalOutputHub::new(4096);

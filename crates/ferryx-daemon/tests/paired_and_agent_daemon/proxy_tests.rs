@@ -1142,26 +1142,31 @@ async fn a_live_catch_up_leaves_the_older_history_loadable() {
     root.close().unwrap();
 }
 
-/// What ran while a narrower device controlled the terminal is replayed at that device's size:
-/// bash starts a redraw one row up where its prompt takes two rows, which at this pane's width is
-/// the output above the prompt.
-#[tokio::test]
-async fn output_written_for_another_size_keeps_its_rows_in_this_pane() {
+/// A pane of `size` after one attach per entry of `replays`: the owner's size, where its replay
+/// ends, and its bytes.
+struct Replayed {
+    published: Vec<u8>,
+    /// What the next pane that attaches from the start is sent.
+    later: String,
+    /// Whether scrolling up past the top asks the owner for more.
+    asks_for_history: bool,
+}
+
+async fn replayed(replays: Vec<((u16, u16), u64, String)>, size: (u16, u16)) -> Replayed {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-    const PROMPT: &str = "root@ab8b19fe38c1:~/project/.ferryx-worktrees/project/third# ";
     let attaches = Arc::new(AtomicUsize::new(0));
+    let served = Arc::clone(&attaches);
+    let count = replays.len();
+    let replays = Arc::new(replays);
     let gateway = terminal_gateway(get(move |ws: WebSocketUpgrade| {
-        let connection = attaches.fetch_add(1, SeqCst);
+        let connection = served.fetch_add(1, SeqCst).min(count - 1);
+        let replays = Arc::clone(&replays);
         async move {
             ws.on_upgrade(move |mut socket| async move {
-                let ((cols, rows), end, replay) = if connection == 0 {
-                    ((62, 40), 1, format!("{PROMPT}echo first\r\nfirst\r\n{PROMPT}"))
-                } else {
-                    ((45, 20), 2, format!("\r\x1b[K\r{PROMPT}echo second\r\nsecond\r\n{PROMPT}\r\x1b[K\r\x1b[A\x1b[K\r{PROMPT}"))
-                };
+                let ((cols, rows), end, replay) = &replays[connection];
                 let attached = json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":"7","cols":cols,"rows":rows,"startSequence":"1","endSequence":end.to_string(),"replayGap":null});
                 socket.send(Message::Text(attached.to_string().into())).await.unwrap();
-                let metadata = Metadata::Replay { start: Some(end), end: Some(end), gap: None };
+                let metadata = Metadata::Replay { start: Some(*end), end: Some(*end), gap: None };
                 let frame = encode_frame(metadata, replay.as_bytes(), false).unwrap();
                 socket.send(Message::Binary(frame.into())).await.unwrap();
                 while let Some(Ok(_)) = socket.recv().await {}
@@ -1188,8 +1193,8 @@ async fn output_written_for_another_size_keeps_its_rows_in_this_pane() {
         .subscribe_with_sequence(proxy.id(), None)
         .unwrap()
         .receiver;
-    proxy.remember_geometry(62, 40);
-    for _ in 0..2 {
+    proxy.remember_geometry(size.0, size.1);
+    for _ in 0..count {
         proxy
             .reattach(&MachineClient::new(), &service)
             .await
@@ -1197,14 +1202,43 @@ async fn output_written_for_another_size_keeps_its_rows_in_this_pane() {
         let frame = tokio::time::timeout(Duration::from_secs(5), proxy.receive());
         frame.await.unwrap().unwrap();
     }
-    let mut pane = crate::terminal::screen_mirror::ScreenMirror::new(62, 40).unwrap();
+    let mut published = Vec::new();
     while let Ok(chunk) = output.try_recv() {
-        pane.feed(&chunk.bytes);
+        published.extend_from_slice(&chunk.bytes);
     }
-    let pane = pane.visible_rows().unwrap().into_screen().text;
+    let later = hub.subscribe_with_sequence(proxy.id(), None).unwrap();
+    let later = String::from_utf8(later.snapshot.history).unwrap();
+    proxy.load_history().await.unwrap();
+    let asks_for_history = attaches.load(SeqCst) > count;
+    drop(proxy);
+    relay.shutdown().await;
+    drop(service);
+    root.close().unwrap();
+    Replayed {
+        published,
+        later,
+        asks_for_history,
+    }
+}
+
+fn shown_at(cols: u16, rows: u16, bytes: &[u8]) -> String {
+    let mut pane = crate::terminal::screen_mirror::ScreenMirror::new(cols, rows).unwrap();
+    pane.feed(bytes);
+    pane.visible_rows().unwrap().into_screen().text
+}
+
+/// What ran while a narrower device controlled the terminal is replayed at that device's size:
+/// bash starts a redraw one row up where its prompt takes two rows, which at this pane's width is
+/// the output above the prompt.
+#[tokio::test]
+async fn output_written_for_another_size_keeps_its_rows_in_this_pane() {
+    const PROMPT: &str = "root@ab8b19fe38c1:~/project/.ferryx-worktrees/project/third# ";
+    let first = format!("{PROMPT}echo first\r\nfirst\r\n{PROMPT}");
+    let second = format!("\r\x1b[K\r{PROMPT}echo second\r\nsecond\r\n{PROMPT}\r\x1b[K\r\x1b[A\x1b[K\r{PROMPT}");
+    let pane = replayed(vec![((62, 40), 1, first), ((45, 20), 2, second)], (62, 40)).await;
     // A pane that attaches later reads the same screen.
-    let later = hub.visible_screen_text(proxy.id()).unwrap().text;
-    for shown in [pane, later] {
+    for bytes in [pane.published.as_slice(), pane.later.as_bytes()] {
+        let shown = shown_at(62, 40, bytes);
         for word in ["first", "second"] {
             assert!(
                 shown.lines().any(|line| line.trim_end() == word),
@@ -1212,8 +1246,36 @@ async fn output_written_for_another_size_keeps_its_rows_in_this_pane() {
             );
         }
     }
-    drop(proxy);
-    relay.shutdown().await;
-    drop(service);
-    root.close().unwrap();
+    // What the rendered screen replaced is not sent again.
+    assert_eq!(pane.later.matches("echo second").count(), 1);
+    assert!(pane.asks_for_history, "the rendered screen is short");
+    let marker = crate::terminal::paired_daemon::HISTORY_REBUILT;
+    assert!(pane.published.ends_with(marker));
+}
+
+/// "Use here" is a bar in the pane, so the size the daemon remembers and the terminal's own can
+/// differ by its rows when the replay arrives.
+#[tokio::test]
+async fn a_takeover_keeps_its_rows_in_a_pane_shorter_than_remembered() {
+    let replay = "$ run\r\nfirst\r\n\r\n\r\n\r\n$ ".to_owned();
+    let pane = replayed(vec![((55, 50), 1, replay)], (124, 49)).await;
+    let redraw = b"\r\x1b[K\r$ ";
+    let shown = shown_at(124, 35, &[pane.published.as_slice(), redraw].concat());
+    assert_eq!(shown.trim_end(), "$ run\nfirst\n\n\n\n$", "{shown}");
+}
+
+/// The owner replaced what the pane holds with all it has; a reader who scrolled up stays there.
+#[tokio::test]
+async fn a_replay_that_replaces_the_pane_puts_the_reader_back() {
+    let pane = replayed(
+        vec![
+            ((62, 40), 1, "first\r\n".into()),
+            ((62, 40), 2, "\x1bcfirst\r\nsecond\r\n".into()),
+        ],
+        (62, 40),
+    )
+    .await;
+    let marker = crate::terminal::paired_daemon::HISTORY_REBUILT;
+    assert!(pane.published.ends_with(marker));
+    assert!(!pane.asks_for_history);
 }
