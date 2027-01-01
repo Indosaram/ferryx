@@ -12,6 +12,7 @@ import * as accountAttachModule from "./accountAttach";
 import { MACHINE_EVENTS_HIDDEN_GRACE_MS } from "./home/machineSupervisorSources";
 import { remoteHostStore } from "../state/remoteHostStore";
 import { deviceDiagnosticsRing } from "../lib/deviceDiagnostics";
+import { TAKEOVER_PRESS_LIFETIME_MS } from "../lib/takeoverPresses";
 
 const MACHINE = "2773ab38-d556-4a81-ae49-18a3b0fb83af";
 const WS = "project-2a54aface19a497491abc9ed791fd65d";
@@ -139,7 +140,10 @@ describe("RemoteApp account tunnel resume", () => {
     expect(screen.queryByText(/STREAM_CLOSED/)).toBeNull();
   });
 
-  it("names the phone as the opener of a first shell started before the host's capabilities are known", async () => {
+  it.each([
+    ["at once", 0, true],
+    ["long after it was opened", TAKEOVER_PRESS_LIFETIME_MS, false],
+  ])("names the phone as the opener of a first shell started before the host's capabilities are known, and its terminal shown %s", async (_when, waitedMs, takes) => {
     const created: Record<string, unknown>[] = [];
     const tunnel = makeTunnel();
     const answer = tunnel.fetchLike.getMockImplementation()!;
@@ -190,10 +194,12 @@ describe("RemoteApp account tunnel resume", () => {
     // A desktop that shows the new tab may have attached to it first: the person who opened it gets it, once.
     tunnel.openWebSocket.mockImplementation(async (path: string) => new MockSocket(path));
     await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
+    const shownAt = Date.now() + waitedMs;
+    vi.spyOn(Date, "now").mockImplementation(() => shownAt);
     await act(async () => { openRemoteTerminalView(); });
     const dials = () => tunnel.openWebSocket.mock.calls.map(([path]) => String(path)).filter((path) => path.startsWith("/api/v1/terminal/first"));
     await waitFor(() => expect(dials()).not.toHaveLength(0));
-    expect(dials().filter((path) => path.includes("takeover=1"))).toEqual([dials()[0]]);
+    expect(dials().filter((path) => path.includes("takeover=1"))).toEqual(takes ? [dials()[0]] : []);
   });
 
   it("opens a first shell before the phone gives up on it when the host never says what it supports", async () => {
