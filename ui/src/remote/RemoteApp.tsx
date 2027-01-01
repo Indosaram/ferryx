@@ -20,6 +20,7 @@ import {
 import { classifySchemaCompatibility } from "../lib/canonicalOutcome";
 import { cn } from "../lib/cn";
 import { TAKEOVER_PRESS_LIFETIME_MS } from "../lib/takeoverPresses";
+import type { TakeoverFrom } from "./RemoteTerminal";
 import { usePaneToOpen } from "./usePaneToOpen";
 import { SCHEMA_MAJOR, type SchemaCompatibility, type SchemaGate } from "../lib/scopedContracts";
 import { plainLaneWorkspaceId } from "../lib/sidebarPersistence";
@@ -2547,7 +2548,7 @@ export const RemoteHostConnection: React.FC<{
   const [directRouteFailure, setDirectRouteFailure] = useState<ReconnectFailure | null>(null);
   const [routeRaceAttempt, setRouteRaceAttempt] = useState(0);
   const [optimisticSessionId, setOptimisticSessionId] = useState<string | null>(null);
-  const [terminalRetry, setTerminalRetry] = useState<{ generation: number; takeoverSessionId: string | null; grantedAt: number }>({
+  const [terminalRetry, setTerminalRetry] = useState<{ generation: number; takeoverSessionId: string | null; grantedAt: number; takeoverFrom?: TakeoverFrom; isAsked?: boolean }>({
     generation: 0, takeoverSessionId: null, grantedAt: 0,
   });
   const pendingSelectionRef = useRef<RemoteContextOption | null>(null);
@@ -4882,7 +4883,7 @@ export const RemoteHostConnection: React.FC<{
           }));
           // A desktop that follows the document can attach to the new session first. It is the person
           // opening it here who controls it.
-          if (sid && isOpenedHere) setTerminalRetry((current) => ({ ...current, takeoverSessionId: sid, grantedAt: Date.now() }));
+          if (sid && isOpenedHere) setTerminalRetry((current) => ({ ...current, takeoverSessionId: sid, grantedAt: Date.now(), takeoverFrom: { takenGeneration: 0 }, isAsked: false }));
 
           setInitialAccountTarget(null);
           // A late answer that lands supersedes its own timeout banner.
@@ -5415,10 +5416,10 @@ export const RemoteHostConnection: React.FC<{
     }
   }, [currentIndex, model.context.workspaceId, model.context.worktreeLabel, model.context.worktreePath, model.context.worktreeSlug, selectContext, swipePanes]);
 
-  const handleTakeOverTerminal = useCallback((sessionId: string) => {
+  const handleTakeOverTerminal = useCallback((sessionId: string, takeoverFrom: TakeoverFrom) => {
     // Keep the remount and its authority atomic even when React batches retry updates.
     // RemoteTerminal consumes the authority on its first dial, including a lazy mount.
-    setTerminalRetry((current) => ({ generation: current.generation + 1, takeoverSessionId: sessionId, grantedAt: Date.now() }));
+    setTerminalRetry((current) => ({ generation: current.generation + 1, takeoverSessionId: sessionId, grantedAt: Date.now(), takeoverFrom }));
   }, []);
 
   const handleSwipeNextTab = useCallback(() => {
@@ -11630,9 +11631,13 @@ export const RemoteHostConnection: React.FC<{
               // Opened from the chat much later, the terminal may be in use on a desktop by then.
               takeover={terminalRetry.takeoverSessionId === effectiveSessionId &&
                 Date.now() - terminalRetry.grantedAt < TAKEOVER_PRESS_LIFETIME_MS}
+              takeoverFrom={terminalRetry.takeoverFrom}
+              takeoverAsked={terminalRetry.isAsked === true}
+              onTakeoverAsked={() => setTerminalRetry((current) => current.grantedAt === terminalRetry.grantedAt
+                ? { ...current, isAsked: true } : current)}
               onTakeoverConsumed={() => setTerminalRetry((current) => current.grantedAt === terminalRetry.grantedAt
                 ? { ...current, takeoverSessionId: null } : current)}
-              onTakeOver={() => handleTakeOverTerminal(effectiveSessionId)}
+              onTakeOver={(from) => handleTakeOverTerminal(effectiveSessionId, from)}
               connectionNoticeShown={Boolean(connectionStripModel && token)}
               ownerRestoresPanes={chatGateway?.capabilities.includes(PANE_CONTINUITY_CAPABILITY) === true}
               restoring={selectedSessionRestoring}

@@ -136,6 +136,7 @@ pub async fn machine_terminal_upgrade(
         Some("1") => true,
         Some(_) => return Err(machine_socket_error("INVALID_REQUEST")),
     };
+    let meant_for = query.taken_generation;
     let epoch = query
         .daemon_epoch
         .ok_or_else(|| machine_socket_error("STALE_EPOCH"))?;
@@ -183,6 +184,12 @@ pub async fn machine_terminal_upgrade(
         {
             return Err("STALE_GENERATION".into());
         }
+        let takeover = takeover
+            && meant_for.is_none_or(|seen| {
+                controllers
+                    .get(&target.session_id)
+                    .is_none_or(|holder| holder.taken_generation.unwrap_or(0) == seen)
+            });
         let lease = match crate::daemon::session_service::acquire_machine_controller_with(
             &mut controllers,
             &target.session_id,
