@@ -77,7 +77,7 @@ const nameOf = (sessionId: string) => sessionId.replace(/-r\d+$/, "");
 const placesOf = (tabs: SharedTab[]) => new Map(tabs.flatMap((tab) => leavesOf(tab.paneTree).map((leaf) => [nameOf(leaf.backendSessionId), tab.id] as const)));
 const shapeOf = (tab: SharedTab) => canonicalJson([leavesOf(tab.paneTree).map((leaf) => nameOf(leaf.backendSessionId)).sort(), rootRatio(tab)]);
 const givenNameOf = (tab: SharedTab) => (tab.paneTree ? tab.customLabel ?? "" : tab.label);
-const asRead = (tabs: SharedTab[]) => tabs.map(({ customLabel, ...tab }) => (customLabel ? { ...tab, customLabel } : tab));
+const asRead = (tabs: SharedTab[]) => tabs.map(({ customLabel, unpinned: _mark, ...tab }) => (customLabel ? { ...tab, customLabel } : tab));
 const panesOf = (shape: unknown) => canonicalJson((JSON.parse(String(shape)) as unknown[])[0]);
 
 function mapLeaves(pane: SharedPane, change: (leaf: Leaf) => SharedPane | null): SharedPane | null {
@@ -92,6 +92,18 @@ const withoutSessions = (tabs: SharedTab[], isGone: (sessionId: string) => boole
   const paneTree = mapLeaves(tab.paneTree, (leaf) => (isGone(leaf.backendSessionId) ? null : leaf));
   return paneTree ? [{ ...tab, paneTree }] : [];
 });
+/** `keep_one_leaf` of the daemon: a new leaf of a pane that still has the one `stored` shows it in goes. */
+function withOneLeaf(stored: SharedTab[], tabs: SharedTab[]): SharedTab[] {
+  const leaves = (of: SharedTab[]) => of.flatMap((tab) => leavesOf(tab.paneTree).map((leaf) => ({ name: nameOf(leaf.backendSessionId), key: `${tab.id} ${leaf.leafId}` })));
+  const before = new Set(leaves(stored).map(({ name, key }) => `${name} ${key}`));
+  const shown = new Set(leaves(tabs).filter(({ name, key }) => before.has(`${name} ${key}`)).map(({ name }) => name));
+  const isSpare = (name: string, key: string) => shown.has(name) && !before.has(`${name} ${key}`);
+  return tabs.flatMap((tab) => {
+    if (!tab.paneTree) return [tab];
+    const paneTree = mapLeaves(tab.paneTree, (leaf) => (isSpare(nameOf(leaf.backendSessionId), `${tab.id} ${leaf.leafId}`) ? null : leaf));
+    return paneTree ? [{ ...tab, paneTree }] : [];
+  });
+}
 const beside = (first: SharedPane, second: SharedPane): SharedPane => ({ type: "split", direction: "horizontal", ratio: 0.5, first, second });
 
 /** `validate_layout_tabs` of the daemon. */
@@ -344,6 +356,8 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
   const letGo: LetGo[] = [];
   /** Browser tabs no document held yet when a restart left all browser tabs out. */
   const unrestored = new Set<string>();
+  /** Browser tabs whose document a full store dropped while their worktree was removed. */
+  const leftBehind = new Set<string>();
   const closers = new Map<string, string>();
   const closedAt = new Map<string, number>();
   const goneTabs = new Set<string>();
@@ -417,7 +431,10 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
 
   /** The owner has no document there any more; the next write begins it again. */
   function drop(place: Place) {
-    for (const tab of docOf(place).tabs) held.delete(tab.id);
+    for (const tab of docOf(place).tabs) {
+      held.delete(tab.id);
+      if (!tab.paneTree && missing.has(place.key)) leftBehind.add(tab.id);
+    }
     if (docOf(place).revision > 0) droppedPanes.set(place.key, [...placesOf(docOf(place).tabs).keys()]);
     docs.set(place.key, noDocument(place));
     usedAt.delete(place.key);
@@ -456,7 +473,8 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
       }
       const visible = withoutSessions([tab], hides)[0]?.paneTree ?? null;
       const shown = tabs[index].paneTree;
-      tabs[index] = { ...tabs[index], paneTree: deepEqualJson(shown, visible) ? tab.paneTree : withLost(shown) };
+      const pinned = tabs[index].pinned || (tab.pinned && visible === null && !tabs[index].unpinned);
+      tabs[index] = { ...tabs[index], pinned, paneTree: deepEqualJson(shown, visible) ? tab.paneTree : withLost(shown) };
     });
     return tabs;
   }
@@ -498,7 +516,7 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
     const current = placesOf(docOf(place).tabs);
     const isOver = (session: OwnedSession | undefined) => session !== undefined && (session.isRemoved || (!session.isLive && !current.has(session.name)));
     const kept = withoutSessions(restoreHidden(docOf(place).tabs, withCurrentIds(tabs), hides), (id) => isOver(sessionOf(id)));
-    write(place, keepOnePlace(place, kept), new Set([...known].filter((id) => !isHeldBack(edits[id]))));
+    write(place, keepOnePlace(place, withOneLeaf(docOf(place).tabs, kept)), new Set([...known].filter((id) => !isHeldBack(edits[id]))));
     return { layout: serve(), conflict: false };
   }
 
@@ -948,6 +966,12 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
     for (const place of own) device.known[place.key] = nothingKnown();
   }
 
+  /** A window that shows its tabs until then can give them back. */
+  function makeAgain(place: Place) {
+    missing.delete(place.key);
+    for (const device of devices) for (const tab of readShared(device, place)) leftBehind.delete(tab.id);
+  }
+
   function openPlace(device: Device, place: Place) {
     device.shown = { ...device.shown, open: device.projects[place.project] };
     act(() => device.view!.rerender(device.shown));
@@ -1203,7 +1227,7 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
       case "make worktree again": {
         const gone = pick(places.filter((each) => missing.has(each.key) && lists(device, each.project)), a);
         if (!gone || !isReached || removed.has(gone.project)) return null;
-        missing.delete(gone.key);
+        makeAgain(gone);
         for (const each of devices) listSoon(each);
         return `${who} makes the worktree ${gone.key} again`;
       }
@@ -1393,6 +1417,7 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
       else wrong.push(problem);
     };
     /** Edits nobody sent before their window let go of the worktree, as it was removed. */
+    const wasCloseSent = (id: string, place: Place) => edits.some((each) => each.target === id && each.by === closers.get(id) && each.id >= closedAt.get(id)! && ranks.get(place.key)?.has(each.id));
     const wentWithWorktree = (by: string, place: Place, at: number) => letGo.some((gone) => gone.by === by && gone.place === place && at < gone.upTo);
     /** The edits nobody replaced knowingly. One alone has to be there; of several it is the one the owner took first. */
     const standing = (field: Edit["field"], targets: string[], by = (_edit: Edit) => true) => {
@@ -1425,11 +1450,13 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
       // One that is there although it was closed is as its sender had it: what others did to it went with the close.
       if (closedTabs.has(id)) goneTabs.add(id);
       if (closedTabs.has(id) && all.includes(id) && wentWithWorktree(closers.get(id)!, place, closedAt.get(id) ?? Infinity)) excused.push(`unsent with a removed worktree, returned: ${id}`);
+      else if (closedTabs.has(id) && all.includes(id) && missing.has(place.key) && !wasCloseSent(id, place)) excused.push(`unsent to a worktree that is still removed, returned: ${id}`);
       else if (closedTabs.has(id) && all.includes(id)) judge(`returned: ${id}`, [id], unanswered.some((flight) => flight.by !== closers.get(id) && isNewIn(flight, id)), begunAgain.has(place.key));
       if (!closedTabs.has(id) && !all.includes(id)) {
         if (removed.has(place.project)) skip("browser tab of a project that is still removed");
         else if (missing.has(place.key) && !held.has(id)) skip("browser tab of a worktree that is still removed, in no document");
         else if (!held.has(id) && wentWithWorktree(by, place, at)) skip("unsent browser tab of a worktree removed in its window");
+        else if (leftBehind.has(id) && !held.has(id)) skip("browser tab of a removed worktree whose document a full store dropped before it was made again");
         else if (unrestored.has(id)) skip("browser tab no document held when its window restarted with the restore of browser tabs turned off");
         else wrong.push(`lost: ${id}`);
       }
@@ -1608,7 +1635,7 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
       // In half of the worlds somebody adds and makes again what is still removed.
       if ((seed >> 1) % 2) {
         for (const project of [...removed]) addProject(devices.find((device) => !lists(device, project)) ?? devices[0], project);
-        missing.clear();
+        for (const place of places) if (missing.has(place.key)) makeAgain(place);
       }
       for (const device of devices) {
         for (const project of projectIds) if (!removed.has(project) && !lists(device, project)) addProject(device, project);
@@ -1618,11 +1645,13 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
       // A window gives a dropped document back when its worktree is opened there, not before.
       for (const place of places) {
         if (!isListed(place) || !begunAgain.has(place.key) || docOf(place).revision > 0) continue;
-        const device = devices.find((each) => readShared(each, place).length > 0);
-        if (!device) continue;
-        forced.set("dropped document that came back only when its worktree was opened", (forced.get("dropped document that came back only when its worktree was opened") ?? 0) + 1);
-        openPlace(device, place);
-        await advance(IDLE_MS);
+        const shows = devices.filter((each) => readShared(each, place).length > 0);
+        if (shows.length > 0) forced.set("dropped document that came back only when its worktree was opened", (forced.get("dropped document that came back only when its worktree was opened") ?? 0) + 1);
+        for (const device of new Set([...shows, ...devices])) {
+          if (docOf(place).revision > 0) break;
+          openPlace(device, place);
+          await advance(IDLE_MS);
+        }
       }
     },
     async end() {

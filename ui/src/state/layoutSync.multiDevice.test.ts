@@ -78,7 +78,7 @@ const shapeOf = (tab: SharedTab) => canonicalJson([leavesOf(tab.paneTree).map((l
 /** The name a person can give a tab: a terminal's stands beside its automatic title, a browser tab has one name. */
 const givenNameOf = (tab: SharedTab) => (tab.paneTree ? tab.customLabel ?? "" : tab.label);
 /** A document as a window reads it back: a name taken back is no name. */
-const asRead = (tabs: SharedTab[]) => tabs.map(({ customLabel, ...tab }) => (customLabel ? { ...tab, customLabel } : tab));
+const asRead = (tabs: SharedTab[]) => tabs.map(({ customLabel, unpinned: _mark, ...tab }) => (customLabel ? { ...tab, customLabel } : tab));
 const panesOf = (shape: unknown) => canonicalJson((JSON.parse(String(shape)) as unknown[])[0]);
 
 function mapLeaves(pane: SharedPane, change: (leaf: Leaf) => SharedPane | null): SharedPane | null {
@@ -93,6 +93,18 @@ const withoutSessions = (tabs: SharedTab[], isGone: (sessionId: string) => boole
   const paneTree = mapLeaves(tab.paneTree, (leaf) => (isGone(leaf.backendSessionId) ? null : leaf));
   return paneTree ? [{ ...tab, paneTree }] : [];
 });
+/** `keep_one_leaf` of the daemon: a new leaf of a pane that still has the one `stored` shows it in goes. */
+function withOneLeaf(stored: SharedTab[], tabs: SharedTab[]): SharedTab[] {
+  const leaves = (of: SharedTab[]) => of.flatMap((tab) => leavesOf(tab.paneTree).map((leaf) => ({ name: nameOf(leaf.backendSessionId), key: `${tab.id} ${leaf.leafId}` })));
+  const before = new Set(leaves(stored).map(({ name, key }) => `${name} ${key}`));
+  const shown = new Set(leaves(tabs).filter(({ name, key }) => before.has(`${name} ${key}`)).map(({ name }) => name));
+  const isSpare = (name: string, key: string) => shown.has(name) && !before.has(`${name} ${key}`);
+  return tabs.flatMap((tab) => {
+    if (!tab.paneTree) return [tab];
+    const paneTree = mapLeaves(tab.paneTree, (leaf) => (isSpare(nameOf(leaf.backendSessionId), `${tab.id} ${leaf.leafId}`) ? null : leaf));
+    return paneTree ? [{ ...tab, paneTree }] : [];
+  });
+}
 const beside = (first: SharedPane, second: SharedPane): SharedPane => ({ type: "split", direction: "horizontal", ratio: 0.5, first, second });
 
 /** `validate_layout_tabs` of the daemon. */
@@ -224,13 +236,16 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
   const documents = new Map<string, SharedTab[]>();
   /** The panes of the document that was lost, until somebody begins it again. */
   let droppedPanes: string[] = [];
+  /** The tab each window had each pane in when the document was lost last, as `pane tab`. */
+  let shownAtLoss = new Set<string>();
   let starts = 0;
   const historyOf = (revision: number) => history.get(`${generation}/${revision}`) ?? new Set<number>();
 
   function write(tabs: SharedTab[], known: ReadonlySet<number>) {
     for (const tab of doc.tabs) if (tab.paneTree && !tabs.some((other) => other.id === tab.id)) goneTabs.add(tab.id);
     // An owner of an earlier version does not know the field.
-    const kept = dropsNames ? tabs.map(({ customLabel: _dropped, ...tab }) => tab) : tabs;
+    const named = dropsNames ? tabs.map(({ customLabel: _dropped, ...tab }) => tab) : tabs;
+    const kept = namesStarts ? named : named.map(({ unpinned: _dropped, ...tab }) => tab);
     const dropped = doc.revision === 0 ? droppedPanes : [];
     if (doc.revision === 0) droppedPanes = [];
     const startId = namesStarts ? doc.startId ?? `start-${starts += 1}` : undefined;
@@ -284,7 +299,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       const shown = tabs[index].paneTree;
       tabs[index] = {
         ...tabs[index],
-        pinned: tabs[index].pinned || (tab.pinned && visible === null),
+        pinned: tabs[index].pinned || (tab.pinned && visible === null && !tabs[index].unpinned),
         paneTree: deepEqualJson(shown, visible) ? tab.paneTree : lost.reduce<SharedPane | null>((tree, leaf) => (tree ? beside(tree, leaf) : leaf), shown),
       };
     });
@@ -315,8 +330,11 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
     const shown = readShared(device);
     const isHeldBack = (each: Edit) => each.by === device.id && each.field === "place"
       && placesOf(shown).has(each.target) && !placesOf(tabs).has(each.target);
+    // A pane that ended for good stays in the document that shows its end and is not brought into another.
+    const named = placesOf(doc.tabs);
+    const isOver = (session: OwnedSession | undefined) => session !== undefined && (session.isRemoved || (!session.isLive && !named.has(session.name)));
     write(
-      withoutSessions(restoreHidden(current, hides), (id) => sessionOf(id)?.isRemoved === true),
+      withOneLeaf(doc.tabs, withoutSessions(restoreHidden(current, hides), (id) => isOver(sessionOf(id)))),
       new Set([...known].filter((id) => !isHeldBack(edits[id]))),
     );
     return { layout: serve(), conflict: false };
@@ -684,7 +702,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       return edits[id];
     };
     const placedBefore = placesOf(before);
-    for (const [name, tab] of placesOf(after)) if (placedBefore.get(name) !== tab) note("place", name, tab);
+    for (const [name, tab] of placesOf(after)) if (placedBefore.get(name) !== tab) note("place", name, tab, false, placedBefore.get(name));
     for (const tab of after) {
       const old = before.find((other) => other.id === tab.id);
       if (!old) note("order", tab.id, idsOf(after), action.type === "DETACH_PANE_TO_TAB", idsOf(before));
@@ -767,6 +785,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
     if (op === "owner loses its documents") {
       generation += 1;
       held.clear();
+      shownAtLoss = new Set(devices.flatMap((each) => [...placesOf(readShared(each))].map(([name, tab]) => `${name} ${tab}`)));
       if (doc.revision > 0) droppedPanes = [...placesOf(doc.tabs).keys()];
       doc = { workspaceId: doc.workspaceId, worktreeKey: doc.worktreeKey, revision: 0, tabs: [] };
       wake();
@@ -1063,7 +1082,12 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       const isThere = place[0]?.by === "owner" ? tab.startsWith(String(place[0].value)) : place[0]?.value === tab;
       const placeIn = (tabs: SharedTab[]) => placesOf(tabs).get(name);
       if (place.length > 1) skip("place of a pane two moved");
-      if (place.length === 1 && !isThere) judge(`place: ${name} is in ${tab}, not in ${String(place[0].value)}`, [tab],
+      // A pane went to another tab and back. A window that had seen only the first move when the document was lost
+      // cannot tell that the tab it left is the newer one, and with the document went the only record of it.
+      const isBackUnseen = place.length === 1 && shownAtLoss.has(`${name} ${tab}`) && edits.some((each) => each.field === "place"
+        && each.target === name && each.from === place[0].value && place[0].before.has(each.id));
+      if (place.length === 1 && !isThere && isBackUnseen) excused.push(`moved back unseen, place: ${name} is in ${tab}`);
+      else if (place.length === 1 && !isThere) judge(`place: ${name} is in ${tab}, not in ${String(place[0].value)}`, [tab],
         isSentAgain([name], place, placeIn, (each) => each.value));
     }
     const settledIds = ids.filter((id) => !goneTabs.has(id) && !standing("tree", [id]).some((each) => each.value === GONE));
@@ -1193,9 +1217,9 @@ function maybeMoved(from: readonly string[], to: readonly string[], among: reado
 
 /**
  * Which tabs were closed or changed is gone with the documents of an owner that lost them, so only these are
- * counted apart. A running session and an open browser tab have to be there all the same.
+ * counted apart. A running session and an open browser tab have to be there all the same, each pane in its tab.
  */
-const LOST_WITH_DOCUMENTS = ["returned", "label", "pinned", "ratio", "place", "order"];
+const LOST_WITH_DOCUMENTS = ["returned", "label", "pinned", "ratio", "order"];
 
 /** Plays `count` seeds from FROM on; throws with the shortest form of the first seed for each kind of failure. */
 async function sweep(count: number, extraOf: (seed: number) => readonly Op[], counted: readonly string[] = [], namesStarts = false) {
@@ -1240,7 +1264,7 @@ describe("several desktops and a phone on one layout", () => {
 
   it("agree on every tab once all are back, whatever each did meanwhile", async () => {
     // Odd seeds lose an answer only when a device or the owner goes away before it arrives.
-    const { excused, skipped } = await sweep(SEEDS, (seed) => (seed % 2 ? [] : LOSSES));
+    const { excused, skipped } = await sweep(SEEDS, (seed) => (seed % 2 ? [] : LOSSES), [], true);
     console.info(`multi-device simulation: ${SEEDS} seeds from ${FROM}; excused after puts without an answer or restarts without browser tabs: ${JSON.stringify(excused)}; not judged: ${JSON.stringify(skipped)}`);
   }, 60_000 * Math.max(1, SEEDS / 200));
 
@@ -1878,7 +1902,7 @@ describe("several desktops and a phone on one layout", () => {
   // Such an owner takes a put onto the lost document for one onto the new document of the same number,
   // and that can leave out a tab or pane only the new one shows.
   it("still agree when an older owner, which names no start of a document, lost its documents", async () => {
-    const { excused: counts } = await sweep(Math.ceil(SEEDS / 5), () => ["owner loses its documents"], [...LOST_WITH_DOCUMENTS, "lost", "unplaced"]);
+    const { excused: counts } = await sweep(Math.ceil(SEEDS / 5), () => ["owner loses its documents"], [...LOST_WITH_DOCUMENTS, "place", "lost", "unplaced"]);
     console.info(`multi-device simulation: after an older owner lost its documents: ${JSON.stringify(counts)}`);
   }, 60_000 * Math.max(1, SEEDS / 200));
 });
