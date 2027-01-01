@@ -393,6 +393,37 @@ describe("the document of the worktree on screen", () => {
     expect(native.getTerminalRemoteStatus.mock.calls.length).toBeLessThan(inFirstMinute + 16);
   });
 
+  it("leaves a pane alone once an announcement says what its proxy does", async () => {
+    native.pairedTerminalReattach.mockResolvedValue("daemon-session:proxy");
+    const project: RegisteredProject = {
+      workspaceId: "ws", repoRoot: MAIN, target: { kind: "pairedDaemon", hostId: "host" }, remoteWorkspaceId: "remote",
+    };
+    const adapter = {
+      context: { hostId: "host", generation: "1" },
+      layoutGet: async () => ({ layout: stored }),
+      sessions: async () => ({ completeness: "complete", sessions: ["s-m", "s-new"].map((sessionId) => ({
+        target: { sessionId, daemonEpoch: "7", machineId: "machine" }, cwd: MAIN, worktree: null, running: true,
+      })) }),
+    } as unknown as PairedDaemonProjectAdapter;
+    const window = desktop([web("a")], { project, adapter, worktreePath: MAIN, wireKey: "main" });
+    stored = { workspaceId: "ws", worktreeKey: "main", revision: 2, tabs: [terminal("new"), web("w")] };
+    native.getTerminalRemoteStatus.mockImplementation(async () => {
+      const state = window.state();
+      const session = state.sessions["layout-sync:s-new"];
+      window.restore({ ...state, sessions: {
+        ...state.sessions, [session.id]: { ...session, remoteConnectionState: "reconnecting", remoteGeneration: 1 },
+      } });
+      return { type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false, paired: { state: "reconnecting", generation: 1, failure: null } };
+    });
+
+    await window.pass();
+    const asked = native.getTerminalRemoteStatus.mock.calls.length;
+    expect(asked).toBeGreaterThan(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(asked);
+  });
+
   it("says who controls a pane whose first attempt was announced while the refusal was read", async () => {
     const failure = { kind: "disconnected", message: "CONTROL_CONFLICT", holder: "Phone", takeover: true };
     native.pairedTerminalReattach.mockResolvedValue("daemon-session:proxy");

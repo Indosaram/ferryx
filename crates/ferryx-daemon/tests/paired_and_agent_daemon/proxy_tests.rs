@@ -1303,17 +1303,16 @@ async fn a_takeover_keeps_its_rows_in_a_pane_shorter_than_remembered() {
 /// The owner replaced what the pane holds with all it has; a reader who scrolled up stays there.
 #[tokio::test]
 async fn a_replay_that_replaces_the_pane_puts_the_reader_back() {
-    let pane = replayed(
-        vec![
+    for owner in [(62, 40), (45, 20)] {
+        let replays = vec![
             ((62, 40), 1, "first\r\n".into()),
-            ((62, 40), 2, "\x1bcfirst\r\nsecond\r\n".into()),
-        ],
-        (62, 40),
-    )
-    .await;
-    let marker = crate::terminal::paired_daemon::HISTORY_REBUILT;
-    assert!(pane.published.ends_with(marker));
-    assert!(!pane.asks_for_history);
+            (owner, 2, "\x1bcfirst\r\nsecond\r\n".into()),
+        ];
+        let pane = replayed(replays, (62, 40)).await;
+        let marker = crate::terminal::paired_daemon::HISTORY_REBUILT;
+        assert!(pane.published.ends_with(marker));
+        assert!(!pane.asks_for_history, "the owner has sent all it has");
+    }
 }
 
 /// What the owner retains takes the place of all the pane holds, which may reach back further:

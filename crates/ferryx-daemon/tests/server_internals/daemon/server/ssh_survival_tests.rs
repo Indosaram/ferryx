@@ -1199,7 +1199,7 @@ async fn a_proxied_session_keeps_or_reports_the_output_its_predecessor_lagged_be
     let messages = [
         "{\"type\":\"output\",\"sessionId\":\"s\",\"sequence\":4,\"data\":\"eA==\"}\n".to_string(),
         lagged(4, 5, 7, b"continued", true),
-        lagged(7, 20, 30, b"newest", false),
+        lagged(7, 20, 30, b"\x1b[Htop\r\nnewest", false),
         "{\"type\":\"output\",\"sessionId\":\"s\",\"sequence\":31,\"data\":\"eA==\"}\n".to_string(),
     ]
     .concat();
@@ -1248,10 +1248,14 @@ async fn a_proxied_session_keeps_or_reports_the_output_its_predecessor_lagged_be
         text.starts_with("\x1bc") && text.ends_with("newest"),
         "{text:?}"
     );
-    assert!(
-        text.contains(crate::terminal::screen_mirror::GAP_SEAM_TEXT),
-        "{text:?}"
-    );
+    // What replaces the screen starts at its top, and is not written over the notice.
+    let mut pane = crate::terminal::screen_mirror::ScreenMirror::new(80, 24).unwrap();
+    pane.feed(text.as_bytes());
+    let shown = pane.visible_rows().unwrap().into_screen().text;
+    assert!(shown.trim_end().ends_with("top\nnewest"), "{shown}");
+    let notice = crate::terminal::screen_mirror::GAP_SEAM_TEXT;
+    let rebuilt = String::from_utf8(pane.repaint().unwrap()).unwrap();
+    assert!(rebuilt.contains(notice), "{rebuilt:?}");
 }
 
 #[test]

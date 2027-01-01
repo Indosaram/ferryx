@@ -1077,6 +1077,51 @@ mod tests {
         assert_eq!(mirror_rows(&pane)[2], prompt.trim_end());
     }
 
+    /// What a terminal of the same size repaints is what it was repainted with.
+    #[test]
+    fn a_repaint_keeps_colors_margins_and_the_cursor() {
+        let history = "\x1b[41mred\r\n\x1b[0mplain\r\n".repeat(20);
+        for shown in [
+            "\x1b[41m\r\n\r\nlast".to_string(),
+            format!("{}\x1b[42m", "\r\n".repeat(12)),
+            "\x1b[3;7rtop\r\n\r\nin\x1b[5;2H".to_string(),
+            "x".repeat(40),
+            "one\r\ntwo\r\nthree\x1b[2A\x1b[2D".to_string(),
+        ] {
+            let mut mirror = ScreenMirror::new(40, 12).unwrap();
+            mirror.feed(format!("{history}{shown}").as_bytes());
+            let repaint = mirror.repaint().unwrap();
+            let mut pane = ScreenMirror::new(40, 12).unwrap();
+            pane.feed(&repaint);
+            // What comes next lands in the same place, with the same colors.
+            for next in ["", "next", "\r\n\r\n\r\n\r\nafter"] {
+                mirror.feed(next.as_bytes());
+                pane.feed(next.as_bytes());
+                let bytes = |mirror: &ScreenMirror| {
+                    String::from_utf8_lossy(&mirror.repaint().unwrap()).into_owned()
+                };
+                assert_eq!(bytes(&pane), bytes(&mirror), "{shown:?} then {next:?}");
+            }
+        }
+    }
+
+    /// The cursor of a screen with text below it stays in its row in a pane of another height.
+    #[test]
+    fn a_repaint_keeps_the_cursor_in_its_row_at_any_height() {
+        let shown: String = (0..20).map(|line| format!("line {line}\r\n")).collect();
+        let end = "\x1b[4A\x1b[3C";
+        let mut mirror = ScreenMirror::new(40, 24).unwrap();
+        mirror.feed(format!("{shown}{end}").as_bytes());
+        let repaint = mirror.repaint().unwrap();
+        for rows in [8, 24, 50] {
+            let mut pane = ScreenMirror::new(40, rows).unwrap();
+            pane.feed(&repaint);
+            pane.feed(b"HERE");
+            let text = mirror_rows(&pane).join("\n");
+            assert!(text.contains("line 15\nlinHERE\nline 17"), "{rows} rows: {text}");
+        }
+    }
+
     /// A pane can be narrower than the screen its repaint was made for, which wraps the history to
     /// more rows than that screen had.
     #[test]

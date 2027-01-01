@@ -591,14 +591,21 @@ mod tests {
             .map(|_| hub.publish("huge", line.repeat(100).into_bytes()).unwrap())
             .last()
             .unwrap();
-        given_back(&hub, "huge", "after\r\n");
+        let prompt = format!("{}# ", "p".repeat(58));
+        let redraw = format!("\r\x1b[K\r\x1b[A\x1b[K\r{prompt}");
+        hub.publish("huge", format!("after\r\n{prompt}").into_bytes());
+        for (cols, rows) in [(45, 20), (62, 40)] {
+            hub.record_resize("huge", cols, rows);
+            hub.publish("huge", redraw.clone().into_bytes());
+        }
         let attachment = attach(&hub, "huge", Some(held.sequence));
         assert!(attachment.snapshot.value.gap.is_some());
         assert!(attachment.deferred.unwrap().history.len() > MACHINE_OUTPUT_BYTES);
         let mut client = ScreenMirror::new(62, 40).unwrap();
         client.feed(&attachment.snapshot.value.history);
         let shown = client.visible_rows().unwrap().into_screen().text;
-        assert!(shown.trim_end().ends_with("after\n$"), "{shown}");
+        let end = format!("after\n{}", prompt.trim_end());
+        assert!(shown.trim_end().ends_with(&end), "{shown}");
     }
 
     /// Neither an image nor a full-screen program can be put into text: what the client holds stays,
