@@ -23,6 +23,8 @@ import { createLink, type Link } from "../../link";
 import type { Phase } from "../../machine";
 import { fakeAccess, fakeApp, fakeHosts, fakeNetwork } from "../../testing/fakes";
 import type { PairedComputer, RouteHint } from "../../types";
+import { createAccountOpener } from "../account";
+import { createComputerList } from "../accountApi";
 import { createPairedOpener } from "../paired";
 import type { WirePorts } from "../ports";
 
@@ -189,17 +191,36 @@ const createPeerConnection = ((configuration) => {
   return new RTCPeerConnection(configuration);
 }) as CreatePeerConnection;
 
-function phone(addresses: string[], change: Partial<PairedComputer> = {}, webrtc = false) {
+/**
+ * The relay knows no account here, so the three account calls are answered in its place: the list,
+ * the grant, and the allocation, which the relay gets as the one of a paired phone.
+ */
+const accountFetch = ((input: string, init: RequestInit = {}) => {
+  const { pathname } = new URL(input);
+  const answer = (body: unknown) => Promise.resolve({ ok: true, status: 200, headers: { get: () => null }, json: async () => body, text: async () => JSON.stringify(body) });
+  if (pathname === "/api/account/v1/machines") return answer([{ machineId: "test-peer", machineRecordId: "r1", enrollmentEpoch: "1" }]);
+  if (pathname === "/api/account/v1/machines/r1/grants") return answer({ pairingToken: "grant", machineAttachPublicKey: machineKey });
+  return httpFetch(`${input}?e2e=1`, { ...init, headers: { ...(init.headers as Record<string, string>), Authorization: "Bearer device" } });
+}) as unknown as WirePorts["fetch"];
+
+/** `account` is the origin of a relay whose account the computer belongs to; such a phone has WebRTC. */
+function phone(addresses: string[], change: Partial<PairedComputer> = {}, account?: string) {
   const { core, opened } = coreHost();
-  const access = fakeAccess();
+  const access = fakeAccess(account ? { session: { token: "session", origin: account, deviceName: "phone", installationId: "i1" } } : undefined);
   const app = fakeApp();
   const network = fakeNetwork();
   const warnings: string[] = [];
+  const warn = (message: string) => {
+    warnings.push(message);
+    if (process.env.VERBOSE) process.stderr.write(`${message}\n`);
+  };
   const ports: WirePorts = {
     core,
     clock: systemClock,
     crypto: { randomBytes: (length) => new Uint8Array(randomBytes(length)), sha1: async (data) => new Uint8Array(createHash("sha1").update(data).digest()) },
-    fetch: change.relayOrigin
+    fetch: account
+      ? accountFetch
+      : change.relayOrigin
       ? httpFetch
       : async () => {
           throw new Error("nothing here may ask a relay");
@@ -207,17 +228,18 @@ function phone(addresses: string[], change: Partial<PairedComputer> = {}, webrtc
     app: app.port,
     access: access.port,
     hosts: fakeHosts().port,
-    computers: async () => [],
+    computers: (session, by, fresh) => computers(session, by, fresh),
     preferences: () => ({ transport: "auto", directPath: true }),
-    createPeerConnection: webrtc ? createPeerConnection : undefined,
+    createPeerConnection: account ? createPeerConnection : undefined,
     clientBuild: "check",
-    warn: (message) => warnings.push(message),
+    warn,
   };
   const hints = addresses.map((address): RouteHint => ({ type: "lan", url: `http://${address}`, priority: 30 }));
-  const open = createPairedOpener({ hostId: "h", machineId: "test-peer", deviceToken: "device", attachPublicKey: machineKey, enrollmentEpoch: "1", hints, ...change }, ports);
-  const link = createLink(open, false, { clock: systemClock, network: network.port, app: app.port, access: access.port, random: Math.random, warn: (message) => warnings.push(message) });
+  const computers = createComputerList(ports);
+  const open = account ? createAccountOpener("test-peer", ports) : createPairedOpener({ hostId: "h", machineId: "test-peer", deviceToken: "device", attachPublicKey: machineKey, enrollmentEpoch: "1", hints, ...change }, ports);
+  const link = createLink(open, account !== undefined, { clock: systemClock, network: network.port, app: app.port, access: access.port, random: Math.random, warn });
   links.push(link);
-  if (process.env.VERBOSE) link.subscribe(() => process.stderr.write(`${JSON.stringify(link.state())} ${warnings.at(-1)}\n`));
+  if (process.env.VERBOSE) link.subscribe(() => process.stderr.write(`${JSON.stringify(link.state())}\n`));
   return { link, app, network, opened, warnings, core };
 }
 
@@ -363,7 +385,7 @@ describe("over a real relay", () => {
   test("a WebRTC channel takes over and carries the requests", async () => {
     const peer = await startPeer();
     const relay = await startRelay(peer.direct, await freePort());
-    const { link } = phone([], { relayOrigin: relay.origin }, true);
+    const { link } = phone([], {}, relay.origin);
     link.want();
     await reach(link, "connected");
     const connection = link.connection()!;
