@@ -993,6 +993,7 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
         if (!hasLeft) scope.onError?.(error);
       },
       debounceMs,
+      ownerEpoch: () => listedEpoch,
       listWait,
       ...(parked ? {
         isEvicted: async () => {

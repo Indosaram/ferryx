@@ -566,6 +566,52 @@ async fn a_session_the_keeper_recovered_blocks_a_duplicate_requested_id() {
     drop(root);
 }
 
+#[tokio::test]
+async fn a_listed_session_carries_the_name_a_person_gave_its_layout_tab() {
+    let (_root, owner, request) = fixture().await;
+    let service = owner.session_service.clone();
+    let workspace = request.workspace_id.clone();
+    let id = service
+        .spawn_machine(
+            request,
+            "device".into(),
+            "digest".into(),
+            target(),
+            Instant::now() + Duration::from_secs(10),
+            Arc::new(|| Ok(())),
+        )
+        .await
+        .unwrap();
+    let mut revision = 0;
+    for (name, expected) in [
+        (None, None),
+        (Some("release"), Some("release")),
+        (Some(""), None),
+    ] {
+        let tab = SharedTab {
+            id: "tab".into(),
+            kind: "terminal".into(),
+            label: "zsh".into(),
+            pinned: false,
+            custom_label: name.map(str::to_owned),
+            content: None,
+            pane_tree: Some(SharedPane::leaf("leaf", id.as_str())),
+        };
+        revision = service
+            .put_layout_for(&workspace, Some("main"), revision, vec![tab])
+            .await
+            .unwrap()
+            .revision;
+        let listed = service.machine_sessions_routed(Epoch(1)).await.unwrap();
+        let row = listed
+            .sessions
+            .iter()
+            .find(|row| row.target.session_id == id)
+            .unwrap();
+        assert_eq!(row.tab_name.as_deref(), expected);
+    }
+}
+
 /// After a daemon replacement the launch arguments may be all this daemon learned about a pane.
 #[tokio::test]
 async fn a_launch_argument_conversation_titles_no_other_row_and_is_not_resumed_twice() {
@@ -848,6 +894,7 @@ async fn recover_keeper_session(
         end_sequence: Epoch(0),
         pid: None,
         thread_title: None,
+        tab_name: None,
         foreground: None,
         launch_provider_session: None,
         continuity: None,

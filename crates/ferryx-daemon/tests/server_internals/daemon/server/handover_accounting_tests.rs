@@ -205,6 +205,7 @@ async fn a_slow_answer_for_one_session_does_not_cost_the_others_their_conversati
             end_sequence: epoch(0),
             pid: None,
             thread_title: None,
+            tab_name: None,
             foreground: None,
         };
         DaemonResponse::MachineSessionDetailOk {

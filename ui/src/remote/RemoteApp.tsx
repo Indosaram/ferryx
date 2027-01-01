@@ -283,7 +283,7 @@ import {
   isPathWithinWorktree,
   mergeSessionInventory,
   normalizeRemotePath,
-  isSessionBoundary,
+  changesSessionList,
   parseInventoryEvent,
   parseMachineAgentStateFrame,
   parseSessionsPayload,
@@ -2313,6 +2313,7 @@ export function machineTabsFromInventory(
     return [{
       id: entry.sessionId,
       label: sessionLabel(entry, worktreeLabel),
+      ...(entry.givenName ? { givenName: entry.givenName } : {}),
       ...(hasOwnName(entry, worktreeLabel) ? {} : { unnamed: true as const }),
       sessionId: entry.sessionId,
       ...(worktreeSlug ? { worktreeSlug } : {}),
@@ -4222,7 +4223,7 @@ export const RemoteHostConnection: React.FC<{
           applyParsedInventoryEvent(activeTunnelConnection.machine.machineId, inventoryEvent);
           scheduleInventoryRefreshRef.current();
         }
-        if (inventoryEvent.kind === "ignored" && isSessionBoundary(inventoryEvent.type)) {
+        if (inventoryEvent.kind === "ignored" && changesSessionList(inventoryEvent.type)) {
           scheduleInventoryRefreshRef.current();
           return;
         }
@@ -4239,7 +4240,7 @@ export const RemoteHostConnection: React.FC<{
       } else {
         supervisorBus.emit(DIRECT_SIDEBAR_MACHINE, text);
         const inventoryEvent = parseInventoryEvent(DIRECT_SIDEBAR_MACHINE, text);
-        if (inventoryEvent.kind !== "ignored" || isSessionBoundary(inventoryEvent.type)) {
+        if (inventoryEvent.kind !== "ignored" || changesSessionList(inventoryEvent.type)) {
           scheduleInventoryRefreshRef.current();
           return;
         }

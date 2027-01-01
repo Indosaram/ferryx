@@ -69,6 +69,11 @@ describe("machineTabsFromInventory", () => {
     const tabs = machineTabsFromInventory([entry("live", true), entry("exited", false)], "ferryx", "feature", "feature");
     expect(tabs.map((tab) => tab.sessionId)).toEqual(["live"]);
   });
+
+  it("shows the name a person gave the tab before the session's own title", () => {
+    const [tab] = machineTabsFromInventory([{ ...entry("live", true), title: "Fix the login bug", givenName: "release" }], "ferryx", "feature", "feature");
+    expect(tab).toMatchObject({ label: "release", givenName: "release" });
+  });
 });
 
 describe("selectionErrorMessage", () => {

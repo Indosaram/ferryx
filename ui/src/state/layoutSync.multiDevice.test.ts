@@ -149,7 +149,7 @@ type OwnedSession = { name: string; id: string; isLive: boolean; isUnclaimed: bo
 const nameOf = (sessionId: string) => sessionId.replace(/-r\d+$/, "");
 
 /** A put: what its device knew when it left, and what it says of each tab otherwise than the owner's document did. */
-type Flight = { by: string; known: ReadonlySet<number>; isKilled: boolean; sent: SharedTab[]; onto: SharedTab[] };
+type Flight = { by: string; known: ReadonlySet<number>; isKilled: boolean; hasArrived: boolean; sent: SharedTab[]; onto: SharedTab[] };
 type Device = {
   id: string;
   isPaired: boolean;
@@ -171,7 +171,8 @@ type Device = {
   run: { edited: () => void; announced: () => void; panesChanged: () => void; end: () => Promise<void> } | null;
 };
 
-function simulation(seed: number, count: number, { isQuick = false, dropsNames = false } = {}) {
+function simulation(seed: number, count: number, { isQuick = false, dropsNames: isOldOwner = false } = {}) {
+  let dropsNames = isOldOwner;
   const random = randomFrom(seed ^ 0x5bd1e995);
   const latency = () => {
     const kind = random();
@@ -263,8 +264,11 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames =
     const hides = (id: string) => isHidden(device, id);
     const serve = () => wire({ ...doc, tabs: withoutSessions(doc.tabs, hides) });
     if (doc.revision !== baseRevision) return { layout: serve(), conflict: true };
+    // `keep_names`: a writer that does not say a name does not take it away.
+    const storedName = (id: string) => doc.tabs.find((other) => other.id === id)?.customLabel;
     const current = tabs.map((tab) => ({
       ...tab,
+      ...(tab.customLabel === undefined && storedName(tab.id) !== undefined ? { customLabel: storedName(tab.id) } : {}),
       paneTree: tab.paneTree && mapLeaves(tab.paneTree, (leaf) => ({ ...leaf, backendSessionId: sessionOf(leaf.backendSessionId)?.id ?? leaf.backendSessionId })),
     }));
     // A pane the loop holds back until the owner confirms it is not in the document yet.
@@ -338,7 +342,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames =
       const { loss } = device;
       device.loss = null;
       const known = new Set(device.read);
-      const flight: Flight = { by: device.id, known, isKilled: false, sent: wire(tabs), onto: doc.tabs };
+      const flight: Flight = { by: device.id, known, isKilled: false, hasArrived: false, sent: wire(tabs), onto: doc.tabs };
       device.flights.add(flight);
       await later(latency());
       if (isDown) {
@@ -349,6 +353,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames =
       if (!isAccepted(tabs)) crashes.push(new Error(`the owner refuses ${canonicalJson(tabs)}`));
       // Whoever goes offline, or loses the owner, meanwhile gets no answer.
       const answer = loss === "put" || !device.isOnline ? null : put(device, baseRevision, tabs, known);
+      flight.hasArrived = answer?.conflict === false;
       await later(Math.max(latency(), device.answerWait));
       device.flights.delete(flight);
       if (answer && !loss && device.isOnline && !isDown && !flight.isKilled) return answer;
@@ -868,28 +873,29 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames =
     const wrong = crashes.map((error) => `crash: ${error instanceof Error ? error.stack : String(error)}`);
     const excused: string[] = [];
     /**
-     * An owner that never answered a put may have it or not. If another device writes next, the sender
-     * cannot tell: what it changed since in the same thing gives way, and what it first sent then stays
-     * when another device closed it, or comes back when another device changed it. Nothing else is excused.
+     * An owner that took a put but never answered it, and has another device's document by now: what the
+     * put brought there first stays when another device closed it, and what another device set back to
+     * just what the sender's document said before looks as if the put had never arrived. Nothing else
+     * is excused, and no edit made since.
      */
-    const isInDoubt = (tabs: string[], own: Edit[], isTouched: (flight: Flight, tab: string) => boolean) => unanswered.some((flight) =>
-      tabs.some((tab) => isTouched(flight, tab)) && own.some((each) => each.by === flight.by && !flight.known.has(each.id)));
+    const arrived = unanswered.filter((flight) => flight.hasArrived);
     const isNewIn = ({ sent, onto }: Flight, id: string) => idsOf(sent).includes(id) && !idsOf(onto).includes(id);
-    /** Whether the tab has just what a put without an answer said, sent again after another device replaced it. */
-    const isSentAgain = (id: string, last: Edit[], read: (tab: SharedTab) => unknown) => unanswered.some((flight) => {
-      const [sent, now] = [flight.sent, doc.tabs].map((tabs) => tabs.find((tab) => tab.id === id));
-      return Boolean(sent && now) && deepEqualJson(read(sent!), read(now!)) && changes(read)(flight, id)
-        && last.every((each) => each.by !== flight.by && edits.some((own) => own.by === flight.by && own.target === id && flight.known.has(own.id) && each.before.has(own.id)));
-    });
+    /**
+     * Whether the document has what such a put said of `targets`, sent again after `last` set it back:
+     * `read` answers it for a document, `valueOf` for an edit.
+     */
+    const isSentAgain = (targets: string[], last: Edit[], read: (tabs: SharedTab[]) => unknown, valueOf: (each: Edit) => unknown) => arrived.some((flight) =>
+      deepEqualJson(read(flight.sent), read(doc.tabs)) && last.every((each) => each.by !== flight.by
+        && deepEqualJson(valueOf(each), read(flight.onto)) && !deepEqualJson(valueOf(each), read(flight.sent))
+        && edits.some((own) => own.by === flight.by && own.field === each.field && targets.includes(own.target) && flight.known.has(own.id) && each.before.has(own.id))));
+    const inTab = (id: string, read: (tab: SharedTab) => unknown) => (tabs: SharedTab[]) => {
+      const tab = tabs.find((other) => other.id === id);
+      return tab ? read(tab) : null;
+    };
     const judge = (problem: string, tabs: string[], isExcused: boolean) => {
       if (isExcused) excused.push(problem);
       else if (tabs.some((id) => unrestored.has(id))) excused.push(`not restored, ${problem}`);
       else wrong.push(problem);
-    };
-    /** Whether `read` answers something else for the tab in the put than in the document it met. */
-    const changes = (read: (tab: SharedTab) => unknown) => (flight: Flight, id: string) => {
-      const [sent, onto] = [flight.sent, flight.onto].map((tabs) => tabs.find((tab) => tab.id === id));
-      return Boolean(sent) && (!onto || !deepEqualJson(read(sent!), read(onto)));
     };
 
     for (const device of devices) {
@@ -906,7 +912,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames =
       if (shown.length > 1) wrong.push(`session: ${session.name} is shown ${shown.length} times`);
       if (session.isLive && shown.some((leaf) => leaf.id !== session.id)) wrong.push(`session: ${session.name} is shown under an old id`);
       if (session.isLive === closedSessions.has(session.name)) wrong.push(`session: ${session.name} was ${session.isLive ? "" : "not "}closed`);
-      if (!session.isLive && shown.length > 0) judge(`returned: closed ${session.name}`, [], unanswered.some((flight) => flight.by !== closers.get(session.name)
+      if (!session.isLive && shown.length > 0) judge(`returned: closed ${session.name}`, [], arrived.some((flight) => flight.by !== closers.get(session.name)
         && placesOf(flight.sent).has(session.name) && !placesOf(flight.onto).has(session.name)));
     }
     const ids = idsOf(doc.tabs);
@@ -914,7 +920,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames =
     for (const id of openedTabs) {
       // One that is there although it was closed is as its sender had it: what others did to it went with the close.
       if (closedTabs.has(id)) goneTabs.add(id);
-      if (closedTabs.has(id) && ids.includes(id)) judge(`returned: ${id}`, [id], unanswered.some((flight) => flight.by !== closers.get(id) && isNewIn(flight, id)));
+      if (closedTabs.has(id) && ids.includes(id)) judge(`returned: ${id}`, [id], arrived.some((flight) => flight.by !== closers.get(id) && isNewIn(flight, id)));
       if (!closedTabs.has(id) && !ids.includes(id)) {
         if (unrestored.has(id)) excused.push(`not restored, lost: ${id}`);
         else wrong.push(`lost: ${id}`);
@@ -937,20 +943,22 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames =
         const value = read(tab);
         if (last.length > 0 && !last.some((each) => each.value === value)) {
           judge(`${field}: ${tab.id} has ${String(value)}, not ${last.map((each) => String(each.value)).join(" or ")}`,
-            [tab.id], isInDoubt([tab.id], last, changes(read)) || isSentAgain(tab.id, last, read));
+            [tab.id], isSentAgain([tab.id], last, inTab(tab.id, read), (each) => each.value));
         }
       }
       const shape = shapeOf(tab);
       if (tree.length === 1 && !isGivenUp && panesOf(tree[0].value) === panesOf(shape) && tree[0].value !== shape) {
         judge(`ratio: ${tab.id} is ${shape}, not ${String(tree[0].value)}`, [tab.id],
-          isInDoubt([tab.id], tree, changes(shapeOf)) || isSentAgain(tab.id, tree, shapeOf));
+          isSentAgain([tab.id], tree, inTab(tab.id, shapeOf), (each) => each.value));
       }
     }
     for (const { tab, name } of leaves) {
       const people = standing("place", [name], (each) => each.by !== "owner");
       const place = people.length > 0 ? people : standing("place", [name]);
       const isThere = place[0]?.by === "owner" ? tab.startsWith(String(place[0].value)) : place[0]?.value === tab;
-      if (place.length === 1 && !isThere) judge(`place: ${name} is in ${tab}, not in ${String(place[0].value)}`, [tab], isInDoubt([tab], place, ({ sent, onto }) => placesOf(sent).get(name) !== placesOf(onto).get(name)));
+      const placeIn = (tabs: SharedTab[]) => placesOf(tabs).get(name);
+      if (place.length === 1 && !isThere) judge(`place: ${name} is in ${tab}, not in ${String(place[0].value)}`, [tab],
+        isSentAgain([name], place, placeIn, (each) => each.value));
     }
     const settledIds = ids.filter((id) => !goneTabs.has(id) && !standing("tree", [id]).some((each) => each.value === GONE));
     settledIds.forEach((first, index) => {
@@ -963,7 +971,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames =
         const isContested = edits.some((each) => each.field === "order" && each.isMove && each.by !== last.by && !each.before.has(last.id) && !last.before.has(each.id));
         if (isContested || !order.includes(first) || !order.includes(second)) continue;
         if (order.indexOf(first) > order.indexOf(second)) judge(`order: ${second} is not before ${first} as ${last.by} left it`,
-          [first, second], isInDoubt([first], [last], (flight) => isNewIn(flight, first) || isNewIn(flight, second) || isBefore(flight.sent) !== isBefore(flight.onto)));
+          [first, second], isSentAgain([first, second], [last], (tabs) => (idsOf(tabs).includes(first) && idsOf(tabs).includes(second) ? isBefore(tabs) : null), () => false));
       }
     });
 
@@ -1002,6 +1010,8 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames =
     },
     settle,
     verdict,
+    /** The owner is replaced by another version of it, which keeps names or drops them. */
+    replaceOwner(isOld: boolean) { dropsNames = isOld; },
     async end() {
       for (const device of devices) run(device.run?.end() ?? Promise.resolve());
       await vi.advanceTimersByTimeAsync(0);
@@ -1235,6 +1245,113 @@ describe("several desktops and a phone on one layout", () => {
       [32, "reorder", 3, 310, 143, 824], [33, "go offline", 3, 20000, 156, 94], [34, "close browser", 2, 310, 22, 889],
       [35, "open browser", 2, 0, 449, 63],
     ]],
+    ["keep every running pane in its tab when an answer about a move is lost and the owner restarts", 5001098, 3, [
+      [0, "come back", 0, 20000, 576, 372], [2, "detach pane", 0, 2000, 745, 498], [6, "restart without browser tabs", 0, 310, 754, 936],
+      [7, "lose an answer", 1, 6000, 403, 19], [8, "go offline", 1, 6000, 160, 121], [9, "phone launch", 0, 6000, 205, 624],
+      [10, "come back", 1, 310, 731, 519], [11, "reorder", 1, 310, 459, 860], [12, "close pane", 0, 2000, 739, 221],
+      [13, "detach pane", 1, 310, 859, 476], [14, "split", 1, 20000, 849, 706], [15, "name terminal", 1, 0, 368, 820],
+      [16, "reorder", 0, 6000, 426, 204], [18, "lose an answer", 0, 0, 334, 389], [19, "come back", 1, 20000, 652, 358],
+      [21, "merge tabs", 0, 310, 750, 398], [22, "ratio", 0, 2000, 684, 579], [23, "owner restarts", 2, 0, 199, 803],
+      [24, "merge tabs", 0, 700, 194, 795],
+    ]],
+    ["keep a pane that was moved twice while an answer was lost and the owner restarted", 5001284, 3, [
+      [1, "reorder", 2, 310, 418, 183], [2, "go offline", 2, 310, 933, 610], [4, "come back", 0, 2000, 145, 376],
+      [5, "close browser", 1, 310, 930, 705], [7, "ratio", 2, 310, 509, 567], [8, "ratio", 1, 310, 776, 955],
+      [9, "restart without browser tabs", 2, 310, 365, 945], [10, "ratio", 0, 2000, 866, 120], [12, "slow apply", 0, 310, 581, 933],
+      [13, "ratio", 0, 2000, 557, 455], [14, "ratio", 1, 2000, 140, 162], [16, "merge tabs", 1, 700, 306, 837],
+      [18, "ratio", 0, 310, 475, 576], [20, "close browser", 1, 310, 188, 637], [23, "kill", 1, 0, 374, 614],
+      [25, "phone launch", 1, 0, 246, 536], [26, "lose a put", 1, 310, 785, 823], [27, "open terminal", 1, 50, 325, 454],
+      [28, "phone launch", 2, 2000, 444, 989], [29, "rename", 2, 2000, 927, 934], [31, "reorder", 0, 310, 349, 429],
+      [32, "phone launch", 0, 310, 98, 613], [33, "open terminal", 0, 700, 744, 380], [35, "merge tabs", 0, 0, 207, 791],
+      [37, "come back", 0, 700, 335, 335], [38, "close browser", 2, 2000, 388, 546], [39, "detach pane", 0, 700, 582, 395],
+      [41, "owner restarts", 2, 700, 905, 390], [42, "close terminal", 2, 310, 891, 582],
+    ]],
+    ["keep a pane that was moved offline and followed only one of two owner restarts", 5002275, 2, [
+      [0, "go offline", 0, 6000, 631, 324], [2, "detach pane", 0, 6000, 164, 364], [5, "reorder", 1, 700, 639, 352],
+      [6, "go offline", 1, 20000, 59, 209], [7, "close pane", 1, 20000, 767, 375], [9, "come back", 1, 50, 848, 404],
+      [11, "ratio", 0, 6000, 234, 792], [14, "merge tabs", 0, 700, 393, 497], [15, "rename", 1, 0, 354, 301],
+      [16, "restart", 1, 310, 91, 907], [17, "name terminal", 0, 6000, 13, 354], [20, "open terminal", 0, 2000, 841, 365],
+      [21, "come back", 1, 20000, 349, 348], [22, "reorder", 1, 20000, 785, 240], [24, "restart without browser tabs", 1, 6000, 828, 127],
+      [25, "owner restarts", 0, 0, 552, 900], [26, "go offline", 1, 6000, 428, 619], [31, "mount or park", 1, 310, 53, 942],
+      [36, "owner restarts", 1, 50, 298, 960], [37, "mount or park", 1, 700, 68, 22],
+    ]],
+    ["leave a phone pane where another desktop put it back while this one was away", 5001546, 3, [
+      [3, "lose an answer", 0, 0, 22, 459], [6, "restart without browser tabs", 2, 700, 680, 715], [7, "phone launch", 1, 20000, 153, 122],
+      [8, "go offline", 1, 50, 283, 869], [9, "close pane", 0, 20000, 355, 503], [10, "open terminal", 2, 6000, 161, 65],
+      [11, "merge tabs", 0, 700, 146, 671], [13, "owner restarts", 1, 700, 324, 368], [14, "name terminal", 2, 310, 403, 180],
+      [15, "open terminal", 2, 700, 730, 608], [16, "mount or park", 2, 700, 475, 838], [17, "open terminal", 0, 0, 261, 291],
+      [20, "detach pane", 0, 20000, 882, 402], [22, "name terminal", 2, 310, 634, 630], [24, "go offline", 0, 700, 297, 507],
+      [25, "restart", 2, 6000, 881, 645], [27, "restart", 2, 0, 75, 691], [29, "owner restarts", 2, 20000, 134, 643],
+      [31, "close terminal", 2, 0, 505, 294], [35, "merge tabs", 2, 700, 529, 657],
+    ]],
+    ["leave a phone pane where another desktop put it back over several owner restarts", 5002580, 4, [
+      [1, "phone launch", 3, 20000, 965, 683], [2, "detach pane", 3, 2000, 159, 14], [3, "ratio", 2, 6000, 906, 511],
+      [4, "split", 3, 310, 420, 143], [5, "owner restarts", 2, 310, 936, 720], [6, "ratio", 3, 6000, 197, 323],
+      [7, "open browser", 0, 310, 270, 443], [8, "open terminal", 3, 310, 546, 570], [9, "detach pane", 2, 310, 336, 792],
+      [10, "lose an answer", 2, 2000, 582, 715], [11, "owner restarts", 3, 310, 267, 711], [12, "kill", 3, 2000, 307, 968],
+      [13, "reorder", 0, 310, 937, 917], [14, "detach pane", 1, 0, 625, 49], [15, "come back", 1, 2000, 941, 812],
+      [17, "phone launch", 3, 50, 879, 438], [18, "detach pane", 2, 700, 855, 75], [19, "restart without browser tabs", 0, 50, 425, 775],
+      [21, "merge tabs", 3, 50, 197, 294], [22, "owner restarts", 3, 700, 318, 322],
+    ]],
+    ["keep a new tab behind one that was closed here but stays for another pane", 5006675, 2, [
+      [0, "phone launch", 1, 2000, 194, 403], [1, "open browser", 1, 50, 363, 604], [2, "rename", 0, 20000, 629, 723],
+      [3, "name terminal", 0, 310, 694, 410], [4, "reorder", 0, 2000, 163, 984], [5, "split", 0, 700, 683, 805],
+      [8, "phone launch", 1, 0, 483, 929], [9, "open browser", 1, 700, 679, 537], [11, "close terminal", 1, 0, 519, 557],
+      [13, "ratio", 0, 6000, 546, 547], [22, "split", 1, 50, 940, 97],
+    ]],
+    ["keep a move past a tab that a desktop and the owner placed at once", 5008960, 2, [
+      [1, "phone launch", 0, 0, 121, 820], [2, "open terminal", 1, 20000, 752, 276], [3, "name terminal", 1, 700, 107, 443],
+      [4, "go offline", 1, 0, 976, 597], [7, "phone launch", 1, 6000, 431, 114], [8, "close terminal", 0, 310, 235, 714],
+      [9, "lose a put", 1, 20000, 802, 267], [14, "pin", 0, 20000, 593, 298], [15, "phone launch", 0, 310, 140, 949],
+      [16, "phone launch", 1, 700, 662, 639], [20, "reorder", 0, 20000, 194, 295],
+    ]],
+    ["keep a second move when the answer about the first was lost and another desktop wrote", 5012681, 2, [
+      [0, "phone launch", 0, 50, 608, 979], [1, "restart", 0, 6000, 105, 708], [2, "go offline", 1, 2000, 954, 350],
+      [3, "open browser", 0, 50, 258, 274], [4, "open browser", 0, 310, 528, 237], [5, "go offline", 0, 700, 385, 674],
+      [8, "come back", 1, 50, 864, 115], [9, "split", 0, 310, 329, 488], [10, "close browser", 1, 0, 425, 264],
+      [13, "phone launch", 1, 50, 489, 281], [14, "reorder", 0, 20000, 634, 41], [16, "detach pane", 1, 310, 793, 494],
+      [17, "ratio", 0, 310, 710, 456], [18, "close without the layouts", 0, 6000, 473, 939], [19, "open browser", 0, 0, 653, 738],
+      [20, "split", 1, 2000, 264, 74], [23, "reorder", 1, 700, 62, 331], [24, "phone launch", 1, 20000, 249, 559],
+      [25, "close browser", 0, 310, 339, 11], [27, "reorder", 1, 310, 942, 246], [28, "split", 1, 6000, 971, 185],
+      [29, "come back", 0, 2000, 550, 373], [30, "restart", 0, 700, 616, 652], [31, "go offline", 0, 0, 285, 287],
+      [32, "reorder", 0, 2000, 927, 461], [33, "pin", 1, 0, 126, 52],
+    ]],
+    ["keep a move to the front when the answer about another was lost", 5003243, 2, [
+      [1, "go offline", 1, 2000, 404, 199], [3, "restart without browser tabs", 1, 50, 701, 555], [4, "restart", 0, 2000, 631, 552],
+      [5, "reorder", 1, 2000, 424, 869], [6, "restart without browser tabs", 0, 0, 28, 721], [7, "open browser", 0, 310, 626, 745],
+      [8, "come back", 1, 310, 720, 802], [9, "pin", 1, 6000, 813, 641], [10, "restart", 0, 0, 928, 547],
+      [12, "open terminal", 0, 0, 75, 75], [14, "reorder", 1, 0, 655, 825], [15, "open browser", 0, 700, 670, 482],
+      [17, "go offline", 1, 0, 352, 495], [21, "reorder", 1, 6000, 31, 452],
+    ]],
+    ["keep moving a tab whose first move was saved without an answer", 5001481, 2, [
+      [0, "restart without browser tabs", 0, 2000, 221, 647], [2, "open browser", 1, 2000, 922, 585],
+      [3, "restart without browser tabs", 0, 20000, 413, 591], [4, "open terminal", 0, 20000, 719, 861], [5, "go offline", 1, 310, 527, 960],
+      [6, "restart without browser tabs", 0, 20000, 89, 999], [7, "come back", 0, 6000, 864, 462], [10, "open terminal", 0, 310, 213, 126],
+      [11, "reorder", 0, 310, 403, 368], [12, "go offline", 0, 310, 8, 706], [17, "come back", 1, 2000, 982, 404],
+      [18, "open browser", 1, 700, 38, 208], [29, "reorder", 0, 6000, 800, 298],
+    ]],
+    ["keep a new tab behind one that outlived the tab moved past it", 3277, 3, [
+      [1, "split", 1, 50, 700, 876], [2, "close browser", 2, 20000, 615, 238], [3, "open browser", 0, 310, 412, 772],
+      [6, "mount or park", 2, 20000, 675, 374], [10, "reorder", 1, 700, 899, 306], [13, "go offline", 1, 50, 519, 868],
+      [16, "close browser", 1, 700, 477, 26], [21, "reorder", 1, 310, 46, 259], [37, "close browser", 1, 20000, 198, 281],
+      [39, "detach pane", 1, 310, 438, 328],
+    ]],
+    ["keep a move of a tab whose own put got no answer", 18987, 3, [
+      [0, "open browser", 0, 50, 987, 877], [2, "rename", 2, 2000, 443, 433], [3, "go offline", 0, 50, 807, 882],
+      [4, "reorder", 0, 2000, 819, 797], [5, "phone launch", 2, 700, 881, 577],
+    ]],
+    ["keep a new tab where it was opened beside a tab moved and closed", 5000779, 2, [
+      [3, "close terminal", 1, 310, 110, 560], [4, "pin", 1, 20000, 96, 976], [5, "close terminal", 1, 6000, 937, 261],
+      [6, "reorder", 1, 50, 154, 863], [8, "open browser", 0, 700, 95, 369], [9, "name terminal", 0, 20000, 333, 442],
+      [10, "go offline", 1, 700, 993, 303], [16, "reorder", 1, 2000, 723, 680], [22, "close browser", 1, 50, 307, 443],
+      [32, "open browser", 1, 0, 480, 265], [34, "close browser", 1, 700, 288, 468],
+    ]],
+    ["keep two new tabs behind a third after moves of tabs that were closed", 5017699, 2, [
+      [4, "open browser", 1, 20000, 146, 941], [5, "go offline", 1, 310, 642, 575], [6, "open browser", 1, 700, 212, 527],
+      [17, "pin", 1, 20000, 924, 930], [20, "close browser", 1, 50, 306, 872], [21, "reorder", 1, 2000, 761, 595],
+      [22, "close browser", 1, 6000, 264, 951], [23, "open browser", 1, 50, 263, 444], [25, "open browser", 1, 6000, 570, 297],
+      [34, "close browser", 1, 2000, 819, 798], [35, "restart", 0, 50, 751, 51],
+    ]],
   ];
   it.each(found)("%s (seed %i)", async (_what, seed, devices, listed) => {
     const { wrong, story } = await playSteps(seed, devices, asSteps(listed));
@@ -1316,6 +1433,79 @@ describe("several desktops and a phone on one layout", () => {
     await sim.settle();
     expect(names()).toEqual([undefined, undefined, undefined]);
     expect((await sim.verdict()).wrong).toEqual([]);
+    await sim.end();
+  });
+
+  it("leave a phone pane where another desktop put it back when one that did nothing returns after an owner restart", async () => {
+    for (const idle of [0, 1]) {
+      const sim = simulation(1, 3, { isQuick: true });
+      const act = async (device: number, action: (tabs: SharedTab[]) => WorkspaceAction) => {
+        sim.edit(sim.devices[device], action(sim.readShared(sim.devices[device])));
+        await vi.advanceTimersByTimeAsync(5_000);
+      };
+      const paneOf = (tabs: SharedTab[], id: string, session: string) =>
+        leavesOf(tabs.find((tab) => tab.id === id)?.paneTree).find((leaf) => nameOf(leaf.backendSessionId) === session)!.leafId;
+      const intoPhoneTab = (source: string, beside: string) => (tabs: SharedTab[]): WorkspaceAction => ({
+        type: "MOVE_TAB_TO_PANE_SPLIT", sourceTabId: source, targetTabId: "tab:owner-phone-1", targetLeafId: paneOf(tabs, "tab:owner-phone-1", beside),
+        direction: "horizontal", position: "second", movedLeafId: `leaf-${source}`,
+      });
+      await sim.start(FIRST);
+      await sim.step({ at: 1, op: "phone launch", device: 0, a: 0, b: 0, gap: 15_000 });
+      await sim.step({ at: 2, op: "open terminal", device: 2, a: 0, b: 0, gap: 5_000 });
+      await act(2, intoPhoneTab("term-2", "phone-1"));
+      await act(idle, (tabs) => ({
+        type: "DETACH_PANE_TO_TAB", sourceTabId: "tab:owner-phone-1", leafId: paneOf(tabs, "tab:owner-phone-1", "phone-1"), newTab: { id: "term-5", label: "term-5", sessionId: "" },
+      }));
+      await sim.step({ at: 6, op: "go offline", device: idle, a: 0, b: 0, gap: 1_000 });
+      await sim.step({ at: 7, op: "owner restarts", device: 0, a: 0, b: 0, gap: 20_000 });
+      await act(2, intoPhoneTab("term-5", "s-2"));
+      const { tabs } = sim.document();
+      expect(placesOf(tabs).get("phone-1")).toBe("tab:owner-phone-1");
+      await sim.settle();
+      expect(sim.document().tabs).toEqual(tabs);
+      const { wrong, excused } = await sim.verdict();
+      expect([...wrong, ...excused]).toEqual([]);
+      await sim.end();
+    }
+  });
+
+  it("keep the name of a terminal cleared although the owner lost its documents before", async () => {
+    const sim = simulation(1, 2, { isQuick: true });
+    await sim.start(FIRST);
+    const name = async (device: number, label: string) => {
+      sim.edit(sim.devices[device], { type: "RENAME_TAB", tabId: "term-a", label });
+      await vi.advanceTimersByTimeAsync(5_000);
+    };
+    await name(0, "old name");
+    await name(0, "older name");
+    await sim.step({ at: 1, op: "go offline", device: 1, a: 0, b: 0, gap: 1_000 });
+    await sim.step({ at: 2, op: "owner loses its documents", device: 0, a: 0, b: 0, gap: 5_000 });
+    await name(0, "");
+    await sim.settle();
+    for (const device of sim.devices) expect(sim.readShared(device)[1]).not.toHaveProperty("customLabel");
+    await sim.end();
+  });
+
+  it("share the names given before an owner was replaced by one that keeps them, without a restart of the app", async () => {
+    const sim = simulation(1, 3, { isQuick: true, dropsNames: true });
+    await sim.start(FIRST);
+    const names = () => [...sim.devices.map((device) => sim.readShared(device)), sim.document().tabs].map((tabs) => tabs[1].customLabel);
+    sim.edit(sim.devices[0], { type: "RENAME_TAB", tabId: "term-a", label: "logs" });
+    await sim.settle();
+    expect(names()).toEqual(["logs", undefined, undefined, undefined]);
+    // Newer, older again, newer again: a name given meanwhile is there in the end as well.
+    for (const isOld of [false, true, false]) {
+      sim.replaceOwner(isOld);
+      await sim.step({ at: 1, op: "owner restarts", device: 0, a: 0, b: 0, gap: 0 });
+      await sim.settle();
+      if (isOld) sim.edit(sim.devices[1], { type: "RENAME_TAB", tabId: "term-a", label: "other logs" });
+      else expect(new Set(names()).size).toBe(1);
+      await sim.settle();
+    }
+    expect(names()[0]).toBeTruthy();
+    const { revision } = sim.document();
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(sim.document().revision).toBe(revision);
     await sim.end();
   });
 

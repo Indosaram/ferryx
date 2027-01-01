@@ -54,6 +54,7 @@ import {
   type WorkspaceTab,
   type Worktree,
 } from "./types";
+import { tabName } from "./wellFormedText";
 
 export const WORKSPACE_SESSION_VERSION = 3;
 
@@ -1223,7 +1224,7 @@ export function deserializeWorkspaceState(
           kind: "file",
           label: persistedTab.label,
           ...(typeof persistedTab.customTitle === "string" && persistedTab.customTitle.trim()
-            ? { customLabel: persistedTab.customTitle.trim().slice(0, 200) }
+            ? { customLabel: tabName(persistedTab.customTitle.trim()) }
             : {}),
           path: file.path,
           ...(file.remote ? { remote: file.remote } : {}),
@@ -1238,7 +1239,7 @@ export function deserializeWorkspaceState(
       }
 
       const primarySessionId = persistedTab.terminal?.primarySessionId ?? persistedTab.sessionId ?? "";
-      const customLabel = typeof persistedTab.customTitle === "string" ? persistedTab.customTitle.trim().slice(0, 200) : "";
+      const customLabel = typeof persistedTab.customTitle === "string" ? tabName(persistedTab.customTitle.trim()) : "";
       const tab: TerminalTab = {
         id: persistedTab.id,
         kind: "terminal",
@@ -1504,7 +1505,7 @@ export function deserializeWorkspaceState(
                 path: file.path,
                 ...(file.remote ? { remote: file.remote } : {}),
                 ...(typeof persistedTab.customTitle === "string" && persistedTab.customTitle.trim()
-                  ? { customLabel: persistedTab.customTitle.trim().slice(0, 200) }
+                  ? { customLabel: tabName(persistedTab.customTitle.trim()) }
                   : {}),
                 backendSessionId: file.backendSessionId,
                 line: file.line,

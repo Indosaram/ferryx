@@ -4008,6 +4008,7 @@ fn describe_session_exposes_daemon_agent_identity_and_clears_after_release() {
             end_sequence: crate::scoped_contracts::Epoch(0),
             pid: None,
             thread_title: None,
+            tab_name: None,
             foreground: None,
             continuity: None,
         }),

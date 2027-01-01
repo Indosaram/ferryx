@@ -526,6 +526,7 @@ fn journal_exit(daemon: &Daemon, session_id: &str, code: Option<i32>) {
         end_sequence: Epoch(0),
         pid: None,
         thread_title: None,
+        tab_name: None,
         foreground: None,
         launch_provider_session: None,
         continuity: None,

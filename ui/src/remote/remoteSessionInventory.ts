@@ -49,6 +49,8 @@ export type RemoteSessionInventoryEntry = {
   readonly title: string | null;
   /** The agent conversation's first prompt, one line; absent from older hosts. */
   readonly threadTitle?: string;
+  /** The name a person gave the tab that shows the session; absent from older hosts. */
+  readonly givenName?: string;
   /** The program in the pane's foreground when it is no agent; absent from older hosts. */
   readonly foreground?: SessionForeground;
   readonly running: boolean;
@@ -323,6 +325,7 @@ export function parseSessionsPayload(
     const worktreeSlug = text(worktree?.slug);
     const cwd = text(row.cwd);
     const threadTitle = text(row.threadTitle);
+    const givenName = text(row.tabName);
     const foregroundRow = record(row.foreground);
     const foregroundName = text(foregroundRow?.name);
     entries.push({
@@ -335,6 +338,7 @@ export function parseSessionsPayload(
       daemonEpoch,
       title: text(row.title),
       ...(threadTitle ? { threadTitle } : {}),
+      ...(givenName ? { givenName } : {}),
       ...(foregroundName ? { foreground: { name: foregroundName, shell: foregroundRow?.shell === true } } : {}),
       running: row.running,
       agentType: text(row.agentType ?? row.agent_type),
@@ -481,9 +485,9 @@ export type InventoryEvent =
   | { kind: "partial"; sequence: string | null; error: string | null }
   | { kind: "ignored"; type: string | null };
 
-/** Whether an owner event says that a session began or ended; it carries no list, so one is read. */
-export function isSessionBoundary(type: string | null): boolean {
-  return type === "sessionStarted" || type === "sessionExited";
+/** Whether an owner event says that a session began or ended, or got another tab name; it carries no list, so one is read. */
+export function changesSessionList(type: string | null): boolean {
+  return type === "sessionStarted" || type === "sessionExited" || type === "workspaceLayoutChanged";
 }
 
 /**

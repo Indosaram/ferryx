@@ -406,6 +406,10 @@ pub struct Session {
     /// live when the inventory is listed and never journaled; absent from older hosts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thread_title: Option<String>,
+    /// The name a person gave the tab that shows the session. Read live when the inventory is
+    /// listed and never journaled; absent where none was given and from older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_name: Option<String>,
     /// The program holding the pane's foreground when it is not an agent (absent from older
     /// hosts and for an agent pane). Read live when the inventory is listed, never journaled.
     #[serde(default, skip_serializing_if = "Option::is_none")]

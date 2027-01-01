@@ -23,6 +23,7 @@ import {
   sharedUrl,
   isValidSharedFileRelPath,
   isValidSharedWorktreeKey,
+  mergeLayouts,
   notePublished,
   publishedFor,
   recallPublished,
@@ -123,6 +124,42 @@ describe("toSharedLayout", () => {
     if (tree?.type !== "split") throw new Error("expected a split");
     expect(tree.first).toMatchObject({ type: "leaf", backendSessionId: "" });
     expect(tree.second).toMatchObject({ type: "leaf", backendSessionId: "backend-2" });
+  });
+});
+
+describe("text the owner could not read", () => {
+  /** Half of an emoji: Rust refuses the JSON of a document that holds one. */
+  const HALF = "\uD83D";
+  const isReadable = (value: unknown) => !/\\ud[89a-f]/i.test(JSON.stringify(value));
+
+  it("cuts a long name between two characters", () => {
+    const named = (customLabel: string) => toSharedLayout(createLayoutState([{ id: "a", label: "a", sessionId: "s1", customLabel }], "a"), {})[0].customLabel;
+    expect(named(`${"a".repeat(199)}\u{1F600} tail`)).toBe("a".repeat(199));
+    expect(named(`${"a".repeat(198)}\u{1F600} tail`)).toBe(`${"a".repeat(198)}\u{1F600}`);
+    expect(named(`${"b".repeat(250)}`)).toBe("b".repeat(200));
+  });
+
+  it("leaves out an agent identity that holds any control character the owner refuses", () => {
+    const pane = { ...session("s1", "b"), agentType: "cla\u0085ude", providerSession: { key: "session_id" as const, id: "c\u009f" } };
+    const [tab] = toSharedLayout(createLayoutState([{ id: "a", label: "a", sessionId: "s1" }], "a"), { s1: pane });
+    expect(tab.paneTree).not.toHaveProperty("agentType");
+    expect(tab.paneTree).not.toHaveProperty("providerSession");
+  });
+
+  it("replaces half a character in every field of the document", () => {
+    const pane = { ...session("s1", `b${HALF}`), agentType: `claude${HALF}`, providerSession: { key: "session_id" as const, id: `c${HALF}` } };
+    const layout = createLayoutState([
+      { id: `t${HALF}`, label: `title ${HALF}`, sessionId: "s1", customLabel: `${HALF} name` },
+      { id: "web", kind: "browser", label: HALF, browserId: "b", url: `https://a.test/${HALF}` },
+      { id: "file", kind: "file", label: HALF, customLabel: HALF, path: `/repo/${HALF}.md`, backendSessionId: "", line: null, col: null, workspaceId: null, previewId: "file" },
+      { id: "desktop", kind: "remoteDesktop", label: HALF, hostId: `h${HALF}`, sessionId: "" },
+    ], "web");
+    const tabs = toSharedLayout(layout, { s1: pane }, undefined, "/repo");
+    expect(isReadable(HALF)).toBe(false);
+    expect(isReadable(tabs)).toBe(true);
+    expect(tabs.map((tab) => tab.label)).toEqual(["title \uFFFD", "\uFFFD", "\uFFFD", "\uFFFD"]);
+    expect(tabs[2].content).toEqual({ paneKind: "file", fileRelPath: "\uFFFD.md" });
+    expect(tabs[0].paneTree).toMatchObject({ backendSessionId: "b\uFFFD", agentType: "claude\uFFFD", providerSession: { id: "c\uFFFD" } });
   });
 });
 
@@ -1105,14 +1142,119 @@ function windowOn(
     published: options.published,
     resume: options.resume,
     onDocument: options.onDocument,
+    ownerEpoch: options.ownerEpoch,
   });
   return { loop, shown, edit: (tabs: SharedTab[]) => { shown.tabs = tabs; loop.localChanged(); } };
 }
+
+describe("edits of two windows in one document", () => {
+  it("keeps a pane closed that was moved here while its process still ends", () => {
+    const base = [paneTab("a", split(pane("s1"), pane("s2")))];
+    const { tabs } = mergeLayouts({
+      base, seen: base, mine: [paneTab("a", pane("s1")), paneTab("b", pane("s2"))], theirs: [paneTab("a", pane("s1"))], confirm: () => "live",
+    });
+    expect(tabs).toEqual([paneTab("a", pane("s1"))]);
+  });
+
+  it("keeps two ratios of one tab that two windows changed", () => {
+    const at = (ratio: number, first: SharedPane, second: SharedPane): SharedPane => ({ type: "split", direction: "vertical", ratio, first, second });
+    const tree = (outer: number, inner: number, last = "s3") => at(outer, pane("s1"), at(inner, pane("s2"), { type: "leaf", leafId: "leaf-s3", backendSessionId: last }));
+    const base = [paneTab("a", tree(0.5, 0.5))];
+    const merge = (mine: SharedPane, theirs: SharedPane) => mergeLayouts({ base, seen: base, mine: [paneTab("a", mine)], theirs: [paneTab("a", theirs)] }).tabs;
+    expect(merge(tree(0.3, 0.5), tree(0.5, 0.7))).toEqual([paneTab("a", tree(0.3, 0.7))]);
+    expect(merge(tree(0.5, 0.7), tree(0.3, 0.5, "s3-restarted"))).toEqual([paneTab("a", tree(0.3, 0.7, "s3-restarted"))]);
+    // The same ratio changed on both sides stays as the document has it.
+    expect(merge(tree(0.3, 0.7), tree(0.4, 0.5))).toEqual([paneTab("a", tree(0.4, 0.7))]);
+  });
+
+  it("goes on from a put without an answer that the document has", () => {
+    const tab = (fields: Partial<SharedTab>, ratio: number) => [{ ...paneTab("a", { type: "split", direction: "vertical", ratio, first: pane("s1"), second: pane("s2") }), ...fields }];
+    const base = tab({}, 0.5);
+    const sent = tab({ label: "once", customLabel: "once", pinned: true }, 0.3);
+    const mine = tab({ label: "twice", customLabel: "" }, 0.7);
+    // Another desktop opened a tab on top of it.
+    const merge = (theirs: SharedTab[]) => mergeLayouts({ base, seen: base, offered: [sent], mine, theirs: [...theirs, paneTab("b")] }).tabs[0];
+    expect(merge(sent)).toEqual(mine[0]);
+    // What another desktop changed since stays.
+    expect(merge(tab({ label: "other", customLabel: "other" }, 0.4))).toEqual(tab({ label: "other", customLabel: "other" }, 0.4)[0]);
+  });
+
+  it("orders tabs as they lay beside one that was closed here or came from both sides", () => {
+    const tabs = (...names: string[]) => names.map((name) => paneTab(name));
+    const order = (input: Parameters<typeof mergeLayouts>[0]) => mergeLayouts(input).tabs.map((tab) => tab.label).join("");
+    const abc = tabs("a", "b", "c");
+    // A browser tab opened between two others.
+    const web: SharedTab = { id: "tab-w", kind: "browser", label: "w", pinned: false, paneTree: null, content: { paneKind: "browser", url: "https://w.test/" } };
+    expect(order({ base: tabs("a", "b"), seen: tabs("a", "b"), mine: [...tabs("a"), web, ...tabs("b")], theirs: tabs("a", "b", "x") })).toBe("awbx");
+    // c was closed here behind the new tab n, and another desktop has a pane in it.
+    expect(order({ base: abc, seen: abc, mine: tabs("a", "b", "n"), order: ["tab-a", "tab-b", "tab-c", "tab-n"], theirs: abc.map((tab) =>
+      (tab.label === "c" ? { ...tab, paneTree: split(pane("c"), pane("other")) } : tab)) })).toBe("abcn");
+    // b was moved before c, and then c was closed here.
+    expect(order({ base: abc, seen: abc, mine: tabs("b", "n"), order: ["tab-b", "tab-a", "tab-c", "tab-n"], theirs: abc.map((tab) =>
+      (tab.label === "b" ? tab : { ...tab, paneTree: split(pane(tab.label), pane(`${tab.label}2`)) })) })).toBe("bacn");
+    // c was closed here in front of the new n, and x came before c there.
+    expect(order({ base: tabs("a", "c"), seen: tabs("a", "c"), mine: tabs("a", "n"), order: ["tab-a", "tab-c", "tab-n"], theirs: tabs("a", "x", "c") })).toBe("axn");
+    // c was moved behind a here and then closed.
+    expect(order({ base: tabs("c", "b", "a"), seen: tabs("c", "b", "a"), mine: tabs("a", "n"), order: ["tab-b", "tab-a", "tab-c", "tab-n"], theirs: tabs("c", "b", "a") })).toBe("an");
+    // c came with a put that got no answer, and was moved to the front since.
+    expect(order({ base: tabs("a", "b"), seen: tabs("a", "b"), offered: [abc], mine: tabs("c", "a", "b"), theirs: tabs("a", "b", "c", "x") })).toBe("cabx");
+    // a has only a pane that waits for its id, and x was opened behind it there.
+    const waiting = { ...paneTab("a"), paneTree: { type: "leaf", leafId: "leaf-new", backendSessionId: "local-1" } as const };
+    expect(mergeLayouts({ base: tabs("a"), seen: tabs("a"), mine: [waiting], theirs: tabs("a", "x"), isLocalId: (id) => id.startsWith("local-") })
+      .view.map((tab) => tab.label).join("")).toBe("ax");
+    // n was there before b was moved behind it, and the owner has it by now too.
+    expect(order({ base: abc, seen: abc, seenOrder: ["tab-a", "tab-b", "tab-c", "tab-n"], mine: tabs("a", "c", "n", "b"), theirs: tabs("a", "b", "c", "n") })).toBe("acnb");
+  });
+
+  it("asks the owner whether an unknown id is an earlier one of the pane or a new session", () => {
+    const base = [paneTab("a", split(pane("s1"), pane("s2")))];
+    const moved = (id: string) => [paneTab("a", pane("s2")), paneTab("b", { type: "leaf", leafId: "leaf-moved", backendSessionId: id })];
+    const merge = (isFormer: boolean) => mergeLayouts({
+      base, seen: base, offered: [moved("s1")], mine: moved("s1-once"), isFormer: () => isFormer,
+      theirs: [paneTab("a", split({ type: "leaf", leafId: "leaf-s1", backendSessionId: "s1-twice" }, pane("s2")))],
+    }).tabs;
+    expect(merge(true)).toEqual(moved("s1-twice"));
+    expect(merge(false)).toEqual(moved("s1-once"));
+  });
+});
 
 describe("layouts that converge", () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.useRealTimers(); });
   const settle = () => vi.advanceTimersByTimeAsync(3_000);
+
+  it("sends the names that an older owner dropped once another run of it answers", async () => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [paneTab("a")] });
+    const transport = owner.transport();
+    let epoch = "1";
+    let puts = 0;
+    const one = windowOn(owner, [], undefined, {
+      ownerEpoch: () => epoch,
+      transport: {
+        get: transport.get,
+        put: (base, tabs) => {
+          puts += 1;
+          return transport.put(base, epoch === "1" ? tabs.map(({ customLabel: _dropped, ...tab }) => tab) : tabs);
+        },
+      },
+    });
+    const otherWrites = () => transport.put(owner.stored().revision, owner.stored().tabs);
+    void one.loop.start();
+    await settle();
+    one.edit([{ ...paneTab("a"), customLabel: "logs" }]);
+    await settle();
+    await otherWrites();
+    await settle();
+    expect(owner.stored().tabs).toEqual([paneTab("a")]);
+    expect(puts).toBe(1);
+
+    epoch = "2";
+    await otherWrites();
+    await settle();
+    expect(owner.stored().tabs).toEqual([{ ...paneTab("a"), customLabel: "logs" }]);
+    expect(puts).toBe(2);
+    one.loop.stop();
+  });
 
   it("takes a paired client's first document and shows it to a third machine", async () => {
     const owner = ownerMock();
