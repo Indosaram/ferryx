@@ -11218,7 +11218,7 @@ export const RemoteHostConnection: React.FC<{
       />
       <RemoteWorkspaceMirror
         model={effectiveModel}
-        pending={pending}
+        pending={selectsByItself(pending) ? null : pending}
         selectorOpen={selectorOpen}
         onSelectorOpenChange={setSelectorOpen}
         // Account mode never exposes a machine chooser; sign-out stays reachable in the picker.
@@ -11661,7 +11661,7 @@ export const RemoteHostConnection: React.FC<{
         tabs={sessionSheetTabs}
         activeTabId={activeSessionSheetId}
         worktreeLabel={model.context.worktreeLabel}
-        pending={pending}
+        pending={selectsByItself(pending) ? null : pending}
         disabled={pending !== null || !model.context.workspaceId}
         onSelectTab={(picked) => {
           const tab = sessionStripTabs.find((candidate) => (candidate.pane?.id ?? candidate.key) === picked.id);
