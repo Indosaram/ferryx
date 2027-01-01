@@ -6,7 +6,6 @@ import { isDesktopShell, isMobileCompanion } from "./lib/clientRuntime";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { BUILD_STAMP } from "./lib/buildStamp";
-import { APPEARANCE_SETTINGS_EVENT } from "./lib/appearanceSettings";
 import { installSettingsRuntimeBridge } from "./lib/settingsRuntimeBridge";
 import { installContextMenuGuard } from "./lib/contextMenuGuard";
 import { ContextMenuHost } from "./components/ui/ContextMenuHost";
@@ -16,13 +15,19 @@ import { installPageHiddenAttribute } from "./lib/pageVisibility";
 import { isSwitchDebugEnabled, switchDebug } from "./lib/switchDebug";
 import { bootTrace, describeRejection } from "./lib/tauri";
 import { applyCachedTerminalBackground } from "./lib/terminalSettings";
+import { startUpgradeSnapshot } from "./remote/upgradeSnapshot";
 import "./index.css";
 import "./settings-runtime.css";
 
 document.documentElement.classList.toggle("platform-macos", isMacShortcutPlatform());
 installTauriEventUnlistenGuard();
-installSettingsRuntimeBridge();
-applyCachedTerminalBackground();
+const applyStoredSettings = () => {
+  installSettingsRuntimeBridge();
+  applyCachedTerminalBackground();
+};
+// The phone app can get newer data first, so nothing may read its storage before.
+const phoneStorageReady = isMobileCompanion() ? startUpgradeSnapshot().then(applyStoredSettings) : null;
+if (!phoneStorageReady) applyStoredSettings();
 const stopPageHiddenAttribute = installPageHiddenAttribute();
 import.meta.hot?.dispose(stopPageHiddenAttribute);
 
@@ -167,13 +172,7 @@ async function boot() {
     return;
   }
 
-  if (isMobileCompanion()) {
-    const { startUpgradeSnapshot } = await import("./remote/upgradeSnapshot");
-    await startUpgradeSnapshot();
-    // The start can bring another theme than the one applied above.
-    applyCachedTerminalBackground();
-    window.dispatchEvent(new CustomEvent(APPEARANCE_SETTINGS_EVENT));
-  }
+  await phoneStorageReady;
   const { RemoteApp } = await import("./remote/RemoteApp");
   ReactDOM.createRoot(el).render(
     <React.StrictMode>

@@ -1,35 +1,45 @@
 import { isMobileCompanion } from "../lib/clientRuntime";
+import { appLanguage } from "../mail/app/i18n/language";
 
 /**
- * Keeps an encrypted copy of this phone app's storage for the React Native app that replaces it, and
- * takes back what that app changed when the user returns to this one. The rules, the merge and the
- * file are in `crates/ferryx-mobile-ffi/src/upgrade_store`; here is only the page's side.
+ * The phone app's side of the change to the React Native app and back. One app owns the data at a
+ * time; `crates/ferryx-mobile-ffi/src/upgrade_store` has the rules and says whose it is.
  *
- * Nothing here may stop or break the app: a failed copy is tried again, a failed start is skipped.
+ * While this app is the owner, its storage is the truth and the store is a copy of all of it. A copy
+ * that fails is tried again and never stops the app. When the other app is the owner, or this storage
+ * was emptied or went back, the app waits until it has all of the store's data, or until the user
+ * decides to go on without.
  */
 
-/** Which generation of the store this storage has seen. It stays in localStorage on purpose: when
- * the two part, the store tells which side is newer. */
-const CURSOR_KEY = "ferryx.upgrade.cursor";
-/** "signedIn" or "signedOut" while the store has not taken the page's last sign-in or sign-out, which
- * no cursor can date. */
-const SESSION_KEY = "ferryx.upgrade.session";
+/** `<handover id>:<edit number>`. Raised before each change, so that an older storage shows. */
+const MARK_KEY = "ferryx.upgrade.mark";
 const TOKEN_KEY = "ferryx_remote_token_account";
-/** The longest the first screen waits for the store. */
-const START_BUDGET_MS = 3_000;
 /** Drafts change with every key press; the session is copied at once. */
 const EXPORT_DELAY_MS = 1_000;
+/** How long a hand over may stand still while the app is in front. */
+const STALL_MS = 10_000;
+const PROGRESS_AFTER_MS = 1_000;
+const LOCKED_RETRY_MS = 1_000;
 
 export const ATTACH_KEY_ENTRY = "idb:ferryx.account/ferryx.account.attachKey";
+const ACCOUNT_DATABASE = "idb:ferryx.account/";
 const BACKGROUND_PREFIX = "idb:ferryx.themeBackgrounds/";
+const DATABASES = [ACCOUNT_DATABASE, BACKGROUND_PREFIX] as const;
 
 export const themeBackgroundEntry = (themeId: string): string => `${BACKGROUND_PREFIX}${themeId}`;
 
 type KeyRule = { key?: string; prefix?: string; scope: string };
 type Entry = { key: string; value: string | null };
-type Sync = { cursor: string; apply: Entry[]; wantedBlobs: string[] };
-type Invoke = <T>(command: string, args?: Record<string, unknown>) => Promise<T>;
+type Mark = { id: string; edit: number };
+type Snapshot = { id: string | null; edit: number; entries: Entry[]; unread: string[] };
+type State = { owner: "none" | "web" | "native" | "unknown"; id: string | null; edit: number; restorePending: string[]; ended: boolean };
 type StoredBackground = { themeId: string; mimeType: string; fileName: string; updatedAt: number; blob: Blob };
+
+// The app sees no write of this module: it keeps the methods it found.
+const write = Storage.prototype.setItem;
+const remove = Storage.prototype.removeItem;
+const store = (key: string, value: string) => write.call(localStorage, key, value);
+const drop = (key: string) => remove.call(localStorage, key);
 
 function openDatabase(name: string, store: string, keyPath?: string): Promise<IDBDatabase | null> {
   if (typeof indexedDB === "undefined") return Promise.resolve(null);
@@ -50,6 +60,7 @@ async function inStore<T>(
   key: string,
   mode: IDBTransactionMode,
   work: (store: IDBObjectStore, recordKey: string) => IDBRequest<T>,
+  signal?: AbortSignal,
 ): Promise<T | null> {
   const [database, recordKey] = key === ATTACH_KEY_ENTRY
     ? [await openDatabase("ferryx.account", "keys"), key.slice("idb:ferryx.account/".length)]
@@ -60,6 +71,7 @@ async function inStore<T>(
       const transaction = database.transaction(key === ATTACH_KEY_ENTRY ? "keys" : "backgrounds", mode);
       const request = work(transaction.objectStore(key === ATTACH_KEY_ENTRY ? "keys" : "backgrounds"), recordKey);
       const failed = () => reject(new Error("IndexedDB could not be used"));
+      signal?.addEventListener("abort", () => transaction.abort(), { once: true });
       transaction.oncomplete = () => resolve(request.result);
       transaction.onerror = failed;
       transaction.onabort = failed;
@@ -69,23 +81,20 @@ async function inStore<T>(
   }
 }
 
-/** Property order is part of the value: both apps compare it as text. */
+/** Property order is part of the value: it is compared as text. */
 function describeBackground({ themeId, mimeType, fileName, updatedAt }: StoredBackground): string {
   return JSON.stringify({ themeId, mimeType, fileName, updatedAt });
 }
 
-async function readEntry(key: string): Promise<{ value: string | null; blob?: Blob }> {
-  if (key === ATTACH_KEY_ENTRY) {
+async function readDatabase(prefix: string): Promise<Entry[]> {
+  if (prefix === ACCOUNT_DATABASE) {
     const pair = await inStore<{ publicKey: string; privateKey: string } | undefined>(
-      key, "readonly", (store, recordKey) => store.get(recordKey));
-    return { value: pair ? JSON.stringify({ publicKey: pair.publicKey, privateKey: pair.privateKey }) : null };
+      ATTACH_KEY_ENTRY, "readonly", (records, key) => records.get(key));
+    if (!pair) return [];
+    return [{ key: ATTACH_KEY_ENTRY, value: JSON.stringify({ publicKey: pair.publicKey, privateKey: pair.privateKey }) }];
   }
-  if (key.startsWith(BACKGROUND_PREFIX)) {
-    const record = await inStore<StoredBackground | undefined>(
-      key, "readonly", (store, recordKey) => store.get(recordKey));
-    return record ? { value: describeBackground(record), blob: record.blob } : { value: null };
-  }
-  return { value: localStorage.getItem(key) };
+  const records = await inStore<StoredBackground[]>(prefix, "readonly", (all) => all.getAll());
+  return (records ?? []).map((record) => ({ key: themeBackgroundEntry(record.themeId), value: describeBackground(record) }));
 }
 
 async function toBase64(blob: Blob): Promise<string> {
@@ -111,328 +120,498 @@ function errorCode(error: unknown): string {
   return typeof code === "string" ? code : "UPGRADE_COPY_FAILED";
 }
 
-/** The value before a change; undefined when the page does not know it. */
-type Base = string | null | undefined;
+let core: Promise<typeof import("@tauri-apps/api/core")> | null = null;
+const tauri = () => (core ??= import("@tauri-apps/api/core"));
 
-class UpgradeSnapshot {
-  /** Changed keys with the value each had when the store last took it from here. */
-  private readonly queued = new Map<string, Base>();
+async function request<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
+  const { invoke } = await tauri();
+  return invoke<T>("upgrade_store_request", { request: { command, ...args } });
+}
+
+function readMark(): Mark | null {
+  const [id, edit] = (localStorage.getItem(MARK_KEY) ?? "").split(":");
+  return id && /^\d+$/.test(edit ?? "") ? { id, edit: Number(edit) } : null;
+}
+
+function writeMark({ id, edit }: Mark): void {
+  const value = `${id}:${edit}`;
+  store(MARK_KEY, value);
+  if (localStorage.getItem(MARK_KEY) !== value) throw new Error("The storage does not keep what is written");
+}
+
+/** Resolves once the app is in front. A start for a notification must not move any data. */
+function inFront(): Promise<void> {
+  if (!document.hidden) return Promise.resolve();
+  return new Promise((resolve) => {
+    const check = () => {
+      if (document.hidden) return;
+      document.removeEventListener("visibilitychange", check);
+      resolve();
+    };
+    document.addEventListener("visibilitychange", check);
+  });
+}
+
+/** Ends a hand over that stands still. Time in the background does not count. */
+class Progress {
+  private readonly stop = new AbortController();
+  private left = STALL_MS;
+  private readonly timer = setInterval(() => {
+    if (document.hidden) return;
+    this.left -= 250;
+    if (this.left <= 0) this.stop.abort();
+  }, 250);
+  readonly signal = this.stop.signal;
+
+  /** Awaits one step. Nothing more is written once the hand over was stopped. */
+  async step<T>(work: () => Promise<T> | T): Promise<T> {
+    const stopped = () => new Error("The hand over stood still");
+    if (this.signal.aborted) throw stopped();
+    const result = await new Promise<T>((resolve, reject) => {
+      const abort = () => reject(stopped());
+      this.signal.addEventListener("abort", abort, { once: true });
+      Promise.resolve().then(work).then(resolve, reject).finally(() => this.signal.removeEventListener("abort", abort));
+    });
+    this.left = STALL_MS;
+    return result;
+  }
+
+  end(): void {
+    clearInterval(this.timer);
+  }
+}
+
+class PhoneStorage {
+  private rules: KeyRule[] = [];
+  private mark: Mark | null = readMark();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running: Promise<void> = Promise.resolve();
-  /** The store compared this page's storage with its own in this run. Until then changes only queue:
-   * the page may be behind, and single changes would overwrite newer values. */
-  private met = false;
-  /** The storage took everything the store had, so a new cursor is true. */
-  private synced = false;
-  /** The writes of a start come from the store and need no copy. */
-  private taking = true;
-  /** Databases that could not be read, by the start of their keys. The store does not have them. */
-  private unread: string[] = [];
-  private cursor: string | null = localStorage.getItem(CURSOR_KEY);
   private settling: Promise<void> = Promise.resolve();
-  private native: Promise<{ invoke: Invoke; rules: KeyRule[] }> | null = null;
-  private rules: KeyRule[] | null = null;
-  /** Turns true once the app started without waiting any longer. */
-  private readonly expired: () => boolean;
-
-  constructor(expired: () => boolean) {
-    this.expired = expired;
-  }
-
-  /** The commands, once the rules are known. Asked again after a failure. */
-  private async connect(): Promise<Invoke> {
-    this.native ??= (async () => {
-      const { invoke } = await import("@tauri-apps/api/core");
-      return { invoke, rules: await invoke<KeyRule[]>("upgrade_store_rules") };
-    })();
-    try {
-      const { invoke, rules } = await this.native;
-      this.rules = rules;
-      return invoke;
-    } catch (error) {
-      this.native = null;
-      throw error;
-    }
-  }
+  private changes = false;
+  /** How long the last copy took. Large data is copied less often. */
+  private cost = 0;
+  /** What the databases had when they were last read. `null`: unreadable. */
+  private readonly databases = new Map<string, Entry[] | null>();
+  private restorePending: string[] = [];
 
   private rule(key: string): KeyRule | undefined {
-    return this.rules?.find((rule) => rule.key === key)
-      ?? this.rules?.find((rule) => rule.prefix !== undefined && key.startsWith(rule.prefix) && key !== rule.prefix);
+    return this.rules.find((rule) => rule.key === key)
+      ?? this.rules.find((rule) => rule.prefix !== undefined && key.startsWith(rule.prefix) && key !== rule.prefix);
   }
 
-  /** Each source on its own: a database that does not open says nothing about localStorage. */
-  private async collect(): Promise<Entry[]> {
-    const entries: Entry[] = [];
-    for (let index = 0; index < localStorage.length; index += 1) {
-      const key = localStorage.key(index)!;
-      if (this.rule(key)) entries.push({ key, value: localStorage.getItem(key) });
-    }
-    this.unread = [];
-    const sources: Array<[string, () => Promise<string[]>]> = [
-      [ATTACH_KEY_ENTRY, async () => [ATTACH_KEY_ENTRY]],
-      [BACKGROUND_PREFIX, async () => {
-        const themes = await inStore<IDBValidKey[]>(BACKGROUND_PREFIX, "readonly", (store) => store.getAllKeys());
-        return (themes ?? []).map((themeId) => themeBackgroundEntry(String(themeId)));
-      }],
-    ];
-    for (const [prefix, list] of sources) {
-      try {
-        const found: Entry[] = [];
-        for (const key of await list()) {
-          const { value } = await readEntry(key);
-          if (value !== null) found.push({ key, value });
-        }
-        entries.push(...found);
-      } catch {
+  private listedKeys(): string[] {
+    return Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index)!)
+      .filter((key) => this.rule(key));
+  }
+
+  /** All listed data. Each database on its own: one that does not open says nothing about the rest. */
+  private async collect(): Promise<Snapshot> {
+    for (const prefix of DATABASES) {
+      if (this.databases.get(prefix)) continue;
+      this.databases.set(prefix, await readDatabase(prefix).catch(() => {
         // The error can name what was stored.
         console.warn("Ferryx could not read a database for its storage copy");
-        this.unread.push(prefix);
-      }
+        return null;
+      }));
     }
-    return entries;
+    // After the databases, so that the mark and the values are of one moment.
+    const entries = this.listedKeys().map((key) => ({ key, value: localStorage.getItem(key) }));
+    for (const found of this.databases.values()) entries.push(...(found ?? []));
+    const unread = DATABASES.filter((prefix) => !this.databases.get(prefix));
+    return { id: this.mark?.id ?? null, edit: this.mark?.edit ?? 0, entries, unread };
   }
 
-  /** Lets the store compare this page's storage with its own. */
-  private async compare(invoke: Invoke, held: Base): Promise<Sync> {
-    const token = localStorage.getItem(TOKEN_KEY);
-    const session = localStorage.getItem(SESSION_KEY);
-    const entries = await this.collect();
-    const sync = await invoke<Sync>("upgrade_store_sync", {
-      snapshot: { cursor: this.cursor, session, held: token === null ? held ?? null : null, entries },
-    });
-    this.taken(token);
-    return sync;
-  }
-
-  /** The store has this session of the page. */
-  private taken(token: string | null): void {
-    if (localStorage.getItem(TOKEN_KEY) === token) localStorage.removeItem(SESSION_KEY);
-  }
-
-  private async apply({ key, value }: Entry): Promise<void> {
-    if (key === ATTACH_KEY_ENTRY) {
-      if (value === null) return;
-      const pair: unknown = JSON.parse(value);
-      await inStore(key, "readwrite", (store, recordKey) => store.put(pair, recordKey));
-    } else if (key.startsWith(BACKGROUND_PREFIX)) {
-      if (value === null) {
-        await inStore(key, "readwrite", (store, recordKey) => store.delete(recordKey));
-        return;
-      }
-      const data = await (await this.connect())<string | null>("upgrade_store_blob", { key });
-      // The store lost the image; the one here, if any, is better than none.
-      if (data === null) return;
-      const record = JSON.parse(value) as Omit<StoredBackground, "blob">;
-      const blob = new Blob([fromBase64(data)], { type: record.mimeType });
-      await inStore(key, "readwrite", (store) => store.put({ ...record, blob }));
-    } else if (value === null) {
-      localStorage.removeItem(key);
-    } else {
-      localStorage.setItem(key, value);
-    }
-  }
-
-  /** Takes over what the other app changed, before the app reads its storage. */
+  /** Returns once the app may start. */
   async start(): Promise<void> {
-    try {
-      const sync = await this.compare(await this.connect(), undefined);
-      for (const entry of sync.apply) {
-        if (this.expired()) return;
-        if (!this.unread.some((prefix) => entry.key.startsWith(prefix))) await this.apply(entry);
+    for (;;) {
+      try {
+        if (await this.open()) return;
+      } catch (error) {
+        console.warn("Ferryx could not load its data", errorCode(error));
+        if (errorCode(error) === "UPGRADE_KEY_UNAVAILABLE") {
+          // Locked. The data is there, so there is nothing to choose.
+          void showNotice(text().locked, []);
+          await new Promise((resolve) => setTimeout(resolve, LOCKED_RETRY_MS));
+          continue;
+        }
+        if (await this.askUser()) return;
       }
-      if (this.expired()) return;
-      this.met = true;
-      this.synced = true;
-      // Last, so an interrupted start is done again.
-      this.seen(sync.cursor);
-      this.taking = false;
-      for (const key of sync.wantedBlobs) this.changed(key);
+    }
+  }
+
+  private async open(): Promise<boolean> {
+    const { invoke } = await tauri();
+    this.rules = await invoke<KeyRule[]>("upgrade_store_rules");
+    const state = await request<State>("state", { token: localStorage.getItem(TOKEN_KEY) });
+    if (state.owner === "unknown") throw new Error("The store is damaged");
+    const current = this.mark !== null && this.mark.id === state.id && this.mark.edit >= state.edit;
+    if (state.owner === "native" || (state.owner === "web" && !current)) {
+      await inFront();
+      await this.takeBack();
+      return true;
+    }
+    if (state.ended) this.dropSession();
+    this.restorePending = state.restorePending;
+    try {
+      // Also with a mark: 1.4.0 can have changed the values without raising it.
+      const mark = { id: this.mark?.id ?? crypto.randomUUID(), edit: (this.mark?.edit ?? 0) + 1 };
+      writeMark(mark);
+      this.mark = mark;
+      this.changes = true;
+    } catch {
+      console.warn("Ferryx has no room to mark its storage");
+    }
+    await this.restoreDatabases();
+    return true;
+  }
+
+  /** The session was ended in the other app, or this storage lost the sign-out. */
+  private dropSession(): void {
+    for (const key of this.listedKeys()) {
+      if (["session", "account"].includes(this.rule(key)!.scope)) drop(key);
+    }
+  }
+
+  /** Replaces this storage by all of the store's data. */
+  private async takeBack(): Promise<void> {
+    const progress = new Progress();
+    const notice = setTimeout(() => void showNotice(text().loading, []), PROGRESS_AFTER_MS);
+    try {
+      this.databases.clear();
+      const page = await progress.step(() => this.collect());
+      const handover = await progress.step(() => request<Mark & { entries: Entry[] }>("begin", { snapshot: page }));
+      const notWritten = await this.replaceStorage(handover.entries, handover, progress);
+      await progress.step(() => request("commit", { id: handover.id, notWritten }));
+      this.restorePending = notWritten;
     } finally {
-      this.taking = false;
+      clearTimeout(notice);
+      progress.end();
     }
   }
 
   /**
-   * The first contact of a page whose start had none. The store takes what is newer here. What is
-   * newer there waits for the next launch: this page already works with its values, and above all its
-   * session must not change under it. So the cursor stays where it was, and the store refuses later
-   * changes of this page to those records.
+   * The mark goes first and comes back last, so an interrupted storage never looks whole. Returns the
+   * databases that could not be written.
    */
-  private async meet(): Promise<void> {
-    const queued = new Map(this.queued);
-    this.queued.clear();
+  private async replaceStorage(entries: Entry[], mark: Mark, progress: Progress): Promise<string[]> {
+    const before = this.listedKeys().map((key) => [key, localStorage.getItem(key)!] as const);
+    drop(MARK_KEY);
+    this.mark = null;
     try {
-      const sync = await this.compare(await this.connect(), queued.get(TOKEN_KEY));
-      this.met = true;
-      for (const key of sync.wantedBlobs) this.changed(key);
-      // Databases have no state to compare but their own entries.
-      for (const [key, base] of queued) {
-        if (this.unread.some((prefix) => key.startsWith(prefix))) this.requeue(key, base);
+      for (const key of this.listedKeys()) drop(key);
+      for (const { key, value } of entries) {
+        if (value !== null && !key.startsWith("idb:")) store(key, value);
       }
     } catch (error) {
-      for (const [key, base] of queued) this.requeue(key, base);
+      // No room. Put back what was here.
+      for (const key of this.listedKeys()) drop(key);
+      for (const [key, value] of before) store(key, value);
       throw error;
     }
+    const notWritten: string[] = [];
+    for (const prefix of DATABASES) {
+      try {
+        await this.writeDatabase(prefix, entries.filter(({ key }) => key.startsWith(prefix)), progress);
+      } catch (error) {
+        if (progress.signal.aborted) throw error;
+        console.warn("Ferryx could not write a database");
+        notWritten.push(prefix);
+      }
+    }
+    this.databases.clear();
+    writeMark(mark);
+    this.mark = { id: mark.id, edit: mark.edit };
+    return notWritten;
   }
 
-  private requeue(key: string, base: Base): void {
-    // The older base: the store has not seen the change between.
-    this.queued.set(key, base);
+  private async writeDatabase(prefix: string, entries: Entry[], progress: Progress): Promise<void> {
+    const records: Array<[string, unknown]> = [];
+    for (const { key, value } of entries) {
+      if (key === ATTACH_KEY_ENTRY) {
+        records.push([key, JSON.parse(value!)]);
+        continue;
+      }
+      const data = await progress.step(() => request<string | null>("blob", { key }));
+      // The store lost the image; the theme works without.
+      if (data === null) continue;
+      const record = JSON.parse(value!) as Omit<StoredBackground, "blob">;
+      records.push([key, { ...record, blob: new Blob([fromBase64(data)], { type: record.mimeType }) }]);
+    }
+    await progress.step(() => inStore(prefix, "readwrite", (all) => all.clear(), progress.signal));
+    for (const [key, record] of records) {
+      await progress.step(() => inStore(key, "readwrite", (all, recordKey) =>
+        key === ATTACH_KEY_ENTRY ? all.put(record, recordKey) : all.put(record), progress.signal));
+    }
   }
 
-  /** Watches the storage for changes of the listed keys. */
+  /** Tries the databases again that an earlier hand over could not write. */
+  private async restoreDatabases(): Promise<void> {
+    if (this.restorePending.length === 0) return;
+    const progress = new Progress();
+    try {
+      const entries = await progress.step(() => request<Entry[]>("restoreEntries"));
+      for (const prefix of [...this.restorePending]) {
+        await this.writeDatabase(prefix, entries.filter(({ key }) => key.startsWith(prefix)), progress);
+        await progress.step(() => request("restored", { databases: [prefix] }));
+        this.restorePending = this.restorePending.filter((pending) => pending !== prefix);
+      }
+    } catch (error) {
+      console.warn("Ferryx could not restore a database", errorCode(error));
+    } finally {
+      progress.end();
+    }
+  }
+
+  /** True when the user chose to go on with this phone's older data. */
+  private async askUser(): Promise<boolean> {
+    const page = await this.collect();
+    const entries = await request<Entry[]>("olderData", { entries: page.entries }).catch(() => null);
+    const t = text();
+    if (entries === null) {
+      // The store does not answer at all. Nothing here is changed, and its data is not touched.
+      return (await showNotice(t.failed, [{ label: t.retry }, { label: t.older, explain: t.olderLoses }])) === 1;
+    }
+    const signedIn = entries.some(({ key }) => key === TOKEN_KEY);
+    const choice = signedIn
+      ? { label: t.older, explain: t.olderLoses }
+      : { label: t.fresh, explain: t.freshLoses };
+    const chosen = await showNotice(t.failed, [{ label: t.retry }, choice]);
+    if (chosen !== 1) return false;
+    void showNotice(t.loading, []);
+    const progress = new Progress();
+    try {
+      // The pictures here stay: a theme without one still works.
+      const kept = entries.filter(({ key }) => !key.startsWith(BACKGROUND_PREFIX));
+      const before = this.listedKeys().map((key) => [key, localStorage.getItem(key)!] as const);
+      try {
+        drop(MARK_KEY);
+        for (const [key] of before) drop(key);
+        for (const { key, value } of kept) if (value !== null && !key.startsWith("idb:")) store(key, value);
+      } catch (error) {
+        for (const key of this.listedKeys()) drop(key);
+        for (const [key, value] of before) store(key, value);
+        throw error;
+      }
+      await this.writeDatabase(ACCOUNT_DATABASE, kept.filter(({ key }) => key.startsWith(ACCOUNT_DATABASE)), progress)
+        .catch((error: unknown) => {
+          if (progress.signal.aborted) throw error;
+        });
+      this.databases.clear();
+      this.mark = { id: crypto.randomUUID(), edit: 0 };
+      writeMark(this.mark);
+      await this.copy(true, progress);
+      this.restorePending = [];
+      return true;
+    } catch (error) {
+      console.warn("Ferryx could not go on with the older data", errorCode(error));
+      drop(MARK_KEY);
+      this.mark = null;
+      return false;
+    } finally {
+      progress.end();
+    }
+  }
+
+  /** Watches the storage from now on. */
   observe(): void {
-    const before = (storage: Storage, key: string) => (storage === localStorage ? storage.getItem(key) : null);
-    const changed = (storage: Storage, key: string, base: string | null) => {
-      if (storage === localStorage && storage.getItem(key) !== base) this.changed(key, base);
+    const { clear } = Storage.prototype;
+    const page = this;
+    Storage.prototype.setItem = function setItem(key: string, value: string) {
+      const name = String(key);
+      const listed = this === localStorage && page.rule(name) !== undefined;
+      const before = listed ? this.getItem(name) : null;
+      if (!listed || before === String(value)) return write.call(this, key, value);
+      // First the mark: without room for it the change fails, as it would without room for itself.
+      page.raise();
+      write.call(this, key, value);
+      page.changed(name, before);
     };
-    const everything = (storage: Storage) =>
-      Array.from({ length: storage.length }, (_, index) => storage.key(index)!)
-        .map((key) => [key, before(storage, key)] as const);
-    const { setItem, removeItem, clear } = Storage.prototype;
-    Storage.prototype.setItem = function (key, value) {
-      const base = before(this, key);
-      setItem.call(this, key, value);
-      changed(this, String(key), base);
+    Storage.prototype.removeItem = function removeItem(key: string) {
+      const name = String(key);
+      const before = this === localStorage && page.rule(name) ? this.getItem(name) : null;
+      if (before === null) return remove.call(this, key);
+      page.raise();
+      remove.call(this, key);
+      page.changed(name, before);
     };
-    Storage.prototype.removeItem = function (key) {
-      const base = before(this, key);
-      removeItem.call(this, key);
-      changed(this, String(key), base);
-    };
-    Storage.prototype.clear = function () {
-      const entries = everything(this);
+    Storage.prototype.clear = function clearStorage() {
+      if (this !== localStorage) return clear.call(this);
+      const token = this.getItem(TOKEN_KEY);
       clear.call(this);
-      for (const [key, base] of entries) changed(this, key, base);
+      page.raise();
+      page.changed(TOKEN_KEY, token);
     };
-    document.addEventListener("visibilitychange", () => {
+    const settle = () => {
       if (document.hidden) void this.flush();
       else void this.settle(false);
-    });
+    };
+    document.addEventListener("visibilitychange", settle);
     window.addEventListener("pagehide", () => void this.flush());
+    if (this.changes) void this.flush();
   }
 
-  changed(key: string, base?: string | null): void {
-    if (this.taking && !this.expired()) return;
-    if (key === CURSOR_KEY || key === SESSION_KEY) return;
-    const rule = this.rule(key);
-    if (this.rules && !rule) return;
-    if (key === TOKEN_KEY) {
-      localStorage.setItem(SESSION_KEY, localStorage.getItem(key) === null ? "signedOut" : "signedIn");
+  private raise(): void {
+    if (!this.mark) return;
+    const next = { id: this.mark.id, edit: this.mark.edit + 1 };
+    store(MARK_KEY, `${next.id}:${next.edit}`);
+    this.mark = next;
+  }
+
+  /** A listed value changed. `before` is known for localStorage only. */
+  changed(key: string, before: string | null = null): void {
+    if (!this.rule(key)) return;
+    this.changes = true;
+    const scope = this.rule(key)!.scope;
+    if (key === TOKEN_KEY && before !== null && localStorage.getItem(key) !== before) {
+      request("endSession", { token: before }).catch((error: unknown) =>
+        console.warn("Ferryx could not note a sign-out", errorCode(error)));
     }
-    if (!this.queued.has(key)) this.queued.set(key, base);
-    if (key === TOKEN_KEY || rule?.scope === "session" || rule?.scope === "attachKey") {
+    if (scope === "session" || scope === "attachKey") {
       // After the code that writes token, issuer and identity one by one.
       queueMicrotask(() => void this.flush());
       return;
     }
-    this.timer ??= setTimeout(() => void this.flush(), EXPORT_DELAY_MS);
+    this.timer ??= setTimeout(() => void this.flush(), Math.max(EXPORT_DELAY_MS, 20 * this.cost));
   }
 
-  /** Copies every queued change. What fails stays queued for the next one. */
+  /** A change in IndexedDB, which has no event of its own. */
+  databaseChanged(key: string): void {
+    const prefix = DATABASES.find((name) => key.startsWith(name));
+    if (!prefix) return;
+    this.databases.delete(prefix);
+    try {
+      this.raise();
+    } catch {
+      console.warn("Ferryx has no room to mark its storage");
+    }
+    this.changed(key);
+  }
+
+  /** Copies what changed. A failure leaves it for the next change or the next start. */
   flush(): Promise<void> {
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = null;
-    this.running = this.running.then(() => this.drain());
+    this.running = this.running.then(async () => {
+      try {
+        while (this.changes) await this.copy(false);
+        if (document.hidden) await this.settle(true);
+      } catch (error) {
+        this.changes = true;
+        console.warn("Ferryx could not copy its storage for the next version", errorCode(error));
+      }
+    });
     return this.running;
   }
 
-  private async drain(): Promise<void> {
-    if (this.taking && !this.expired()) return;
-    try {
-      if (!this.met) await this.meet();
-      while (this.queued.size > 0) {
-        const changes = [...this.queued];
-        this.queued.clear();
-        if (!(await this.copy(changes))) return;
+  private async copy(replace: boolean, progress?: Progress): Promise<void> {
+    const step = <T>(work: () => Promise<T>) => (progress ? progress.step(work) : work());
+    this.changes = false;
+    // Without a mark the next app reads this storage itself.
+    if (!this.mark) return;
+    const started = performance.now();
+    const snapshot = await step(() => this.collect());
+    const wanted = await step(() => request<string[]>("export", { snapshot, replace }));
+    for (const key of wanted) {
+      const record = await step(() => inStore<StoredBackground | undefined>(
+        key, "readonly", (records, themeId) => records.get(themeId)));
+      const value = snapshot.entries.find((entry) => entry.key === key)!.value;
+      if (!record || describeBackground(record) !== value) {
+        // It changed meanwhile.
+        this.databases.delete(BACKGROUND_PREFIX);
+        this.changes = true;
+        if (replace) throw new Error("The pictures changed");
+        return;
       }
-    } catch (error) {
-      console.warn("Ferryx could not copy its storage for the next version", errorCode(error));
-      return;
+      const data = await step(() => toBase64(record.blob));
+      await step(() => request("stageBlob", { key, value, data }));
     }
-    if (document.hidden) await this.settle(true);
-  }
-
-  /** False when a part could not be read. It waits; the rest is copied. */
-  private async copy(changes: Array<[string, Base]>): Promise<boolean> {
-    const invoke = await this.connect();
-    const entries: Array<Entry & { base?: Base }> = [];
-    const sent: Array<[string, Base]> = [];
-    let complete = true;
-    for (const [key, base] of changes) {
-      if (!this.rule(key)) continue;
-      try {
-        const { value, blob } = await readEntry(key);
-        if (blob && value !== null) {
-          const data = await toBase64(blob);
-          this.seen(await invoke<string>("upgrade_store_put_blob", { cursor: this.cursor, key, value, data }));
-        } else {
-          entries.push(base === undefined ? { key, value } : { key, value, base });
-          sent.push([key, base]);
-        }
-      } catch (error) {
-        console.warn("Ferryx could not copy a stored value for the next version", errorCode(error));
-        this.requeue(key, base);
-        complete = false;
-      }
+    if (wanted.length > 0 && (await step(() => request<string[]>("export", { snapshot, replace }))).length > 0) {
+      throw new Error("The pictures were not taken");
     }
-    if (entries.length === 0) return complete;
-    try {
-      this.seen(await invoke<string>("upgrade_store_record", { changes: { cursor: this.cursor, entries } }));
-    } catch (error) {
-      for (const [key, base] of sent) this.requeue(key, base);
-      throw error;
-    }
-    const token = entries.find(({ key }) => key === TOKEN_KEY);
-    if (token) this.taken(token.value);
-    return complete;
-  }
-
-  private seen(cursor: string): void {
-    if (!this.synced) return;
-    this.cursor = cursor;
-    localStorage.setItem(CURSOR_KEY, cursor);
+    this.cost = performance.now() - started;
   }
 
   /** Tells the store whether it has all this page has. If not, the next app reads the page's storage. */
   private settle(settled: boolean): Promise<void> {
-    if (settled && (!this.synced || this.unread.length > 0)) return this.settling;
+    const mark = this.mark;
+    if (!mark) return this.settling;
+    const whole = DATABASES.every((prefix) => this.databases.get(prefix));
     // One after the other: going away and coming back must not swap places.
     this.settling = this.settling
-      .then(async () => (await this.connect())<void>("upgrade_store_settle", { settled }))
+      .then(() => request<void>("settle", { settled: settled && whole, ...mark }))
       .catch((error: unknown) => console.warn("Ferryx could not mark its storage copy", errorCode(error)));
     return this.settling;
   }
 }
 
-let snapshot: UpgradeSnapshot | null = null;
+const TEXT = {
+  en: {
+    loading: "Loading your data...",
+    locked: "Unlock your phone to open Ferryx.",
+    failed: "Your newest data could not be loaded.",
+    retry: "Try again",
+    older: "Start with the older data on this phone",
+    olderLoses: "Changes made in the new app are lost. You may have to sign in again. Messages that were waiting come back as drafts.",
+    fresh: "Sign in fresh",
+    freshLoses: "Changes made in the new app are lost, and you have to sign in again.",
+  },
+  ko: {
+    loading: "데이터를 불러오는 중...",
+    locked: "Ferryx를 열려면 휴대폰의 잠금을 해제하세요.",
+    failed: "최신 데이터를 불러오지 못했습니다.",
+    retry: "다시 시도",
+    older: "이 휴대폰의 이전 데이터로 시작",
+    olderLoses: "새 앱에서 바꾼 내용은 사라집니다. 다시 로그인해야 할 수 있습니다. 전송을 기다리던 메시지는 초안으로 돌아옵니다.",
+    fresh: "새로 로그인",
+    freshLoses: "새 앱에서 바꾼 내용은 사라지고 다시 로그인해야 합니다.",
+  },
+} as const;
+const text = () => TEXT[appLanguage() === "ko" ? "ko" : "en"];
 
-/** Before the phone app reads its storage. Never throws and never waits longer than its budget. */
-export async function startUpgradeSnapshot(): Promise<void> {
-  if (snapshot || !isMobileCompanion() || !("__TAURI_INTERNALS__" in window)) return;
-  let expired = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const budget = new Promise<void>((resolve) => {
-    timer = setTimeout(() => {
-      expired = true;
-      resolve();
-    }, START_BUDGET_MS);
+/** Plain DOM: nothing of the app has run yet. Resolves with the index of the button. */
+function showNotice(message: string, buttons: Array<{ label: string; explain?: string }>): Promise<number> {
+  const screen = document.createElement("main");
+  screen.setAttribute("role", "alert");
+  screen.style.cssText =
+    "min-height:100dvh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:1rem;" +
+    "padding:max(env(safe-area-inset-top),1.5rem) 1.5rem max(env(safe-area-inset-bottom),1.5rem);" +
+    "font:1rem/1.5 system-ui,sans-serif;text-align:center;box-sizing:border-box";
+  const paragraph = (content: string) => {
+    const element = document.createElement("p");
+    element.textContent = content;
+    element.style.cssText = "margin:0;max-width:24rem";
+    return element;
+  };
+  screen.append(paragraph(message));
+  const chosen = new Promise<number>((resolve) => {
+    buttons.forEach(({ label, explain }, index) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.textContent = label;
+      button.style.cssText = "font:inherit;min-height:44px;padding:.5rem 1.25rem;border:1px solid currentColor;border-radius:.5rem;background:none;color:inherit";
+      button.addEventListener("click", () => {
+        for (const other of screen.querySelectorAll("button")) other.disabled = true;
+        resolve(index);
+      });
+      screen.append(button, ...(explain ? [paragraph(explain)] : []));
+    });
   });
-  const started = new UpgradeSnapshot(() => expired);
-  snapshot = started;
-  // Before the start, which can fail or be late: what the user does then, above all a sign-out, is
-  // not lost.
-  started.observe();
-  await Promise.race([
-    started.start().catch((error: unknown) => {
-      console.warn("Ferryx starts without its storage copy", errorCode(error));
-    }),
-    budget,
-  ]);
-  clearTimeout(timer);
+  document.getElementById("root")?.replaceChildren(screen);
+  return chosen;
 }
 
-/** For writers of IndexedDB, which has no event of its own. */
+let page: PhoneStorage | null = null;
+
+/** Before the phone app reads its storage. Only data of the other app can hold up the start. */
+export async function startUpgradeSnapshot(): Promise<void> {
+  if (page || !isMobileCompanion() || !("__TAURI_INTERNALS__" in window)) return;
+  page = new PhoneStorage();
+  await page.start();
+  document.getElementById("root")?.replaceChildren();
+  page.observe();
+}
+
+/** For writers of IndexedDB. */
 export function noteUpgradeSnapshotChange(key: string): void {
-  snapshot?.changed(key);
+  page?.databaseChanged(key);
 }
