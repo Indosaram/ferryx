@@ -229,14 +229,18 @@ export async function scenario({ cluster, plan, options, report }) {
   const keys = ['main', ...SLUGS.map((slug) => `wt:${slug}`)];
   const documents = async () => Object.fromEntries(await Promise.all(keys.map(async (key) => [key, await document(key)])));
 
+  /** An old owner's document has no field for a name: a name desktop B gave is then B's alone, and has to stay there. */
+  const namesOfB = new Map();
+  const tabsFor = async (client, key) => documentTabs(await document(key)).map((tab) => (options['old-machine'] === 'a' && client.machine?.role === 'b'
+    ? { ...tab, givenName: tab.givenName ?? namesOfB.get(tab.id) ?? null } : tab));
   /** What a worktree that is not on screen will show: the app's own saved list. */
   const hiddenDifferences = async (client, key) => {
-    const expected = documentTabs(await document(key));
+    const expected = await tabsFor(client, key);
     const saved = client.savedTabs(worktrees[key].path, key === 'main') ?? [];
     return desktopDifferences(expected, saved);
   };
   const differencesOf = async (client, key) => {
-    if (client instanceof Desktop) return desktopDifferences(documentTabs(await document(key)), await client.tabs());
+    if (client instanceof Desktop) return desktopDifferences(await tabsFor(client, key), await client.tabs());
     const shown = await client.sessions();
     const differences = phoneDifferences(documentTabs(await document(key)), shown);
     // A phone follows the worktree its machine's desktop moves to; then that one's list counts.
@@ -489,8 +493,8 @@ export async function scenario({ cluster, plan, options, report }) {
       if ([tab.id, ...tab.sessions].some((id) => ids.includes(id))) for (const id of [tab.id, ...tab.sessions]) closed.add(id);
     }
   };
-  /** An older build keeps a given name to itself. */
-  const isNamed = (by, key, id, name) => (docs) => by.old || documentTabs(docs[key]).some((tab) => tab.id === id && tab.givenName === name);
+  /** An older build keeps a given name to itself, and an old owner drops the name it is sent. */
+  const isNamed = (by, key, id, name) => (docs) => by.old || options['old-machine'] === 'a' || documentTabs(docs[key]).some((tab) => tab.id === id && tab.givenName === name);
   /** Notes every revision of every document as it appears: evidence for whatever a step finds. */
   const watchDocuments = async () => {
     const last = {};
@@ -724,6 +728,7 @@ export async function scenario({ cluster, plan, options, report }) {
     await desktopB.until('two tabs closed', async () => (await desktopB.tabs()).length === 2);
     // The window closes right after the rename: that edit has to survive as well.
     await desktopB.renameTab(kept, 'named by B');
+    namesOfB.set(kept, 'named by B');
     await quit(desktopB);
     if (desktopA.old && !(await desktopA.tabs()).some((tab) => tab.id === renamedByA)) inform(desktopA, 'step 4', `does not list the tab ${renamedByA} it was to name`);
     else {
@@ -736,7 +741,7 @@ export async function scenario({ cluster, plan, options, report }) {
     // The limit is for a connected desktop: it counts once the project's worktrees are back.
     const restored = Date.now();
     gate.restore();
-    const online = desktopA.until('machine B no longer called offline', async () => !(await desktopA.callsOffline()), 2 * RETURN_LIMIT_MS)
+    const online = desktopA.old ? null : desktopA.until('machine B no longer called offline', async () => !(await desktopA.callsOffline()), 2 * RETURN_LIMIT_MS)
       .then(() => { report.returnMs = Date.now() - restored; }, (error) => { report.returnMs = null; log(error.message); });
     const projectBack = () => waitUntil(async () => {
       const row = (await desktopB2.worktrees()).find((candidate) => candidate.path === worktrees['wt:third'].path);
@@ -766,18 +771,19 @@ export async function scenario({ cluster, plan, options, report }) {
     // Checked apart from the rest, so that losing it hides no other difference.
     if (documentTabs(await document('wt:third')).find((tab) => tab.id === kept)?.givenName !== 'named by B') {
       const text = 'the name desktop B gave right before its window closed is lost';
-      if (desktopB2.old) inform(desktopB2, 'step 4', text);
+      if (desktopB2.old || desktopA.old) inform(desktopB2, 'step 4', desktopB2.old ? text : 'keeps the name it gave: the old owner has no field for it');
       else {
         log(`FAIL step 4: ${text}`);
         report.failures.push(`step 4: ${text}`);
       }
     }
     await online;
-    log(`desktop A calls machine B online again after ${report.returnMs} ms`);
+    if (!desktopA.old) log(`desktop A calls machine B online again after ${report.returnMs} ms`);
     if (!desktopA.old && !(report.returnMs <= RETURN_LIMIT_MS && report.returnMs !== null)) report.failures.push(`step 4: desktop A calls machine B offline ${report.returnMs ?? `more than ${2 * RETURN_LIMIT_MS}`} ms after it returned`);
     if (desktopA.old) {
-      // The name the old desktop could not give; the new one gives it to everyone.
+      // The name the old desktop could not give.
       await desktopB2.renameTab(renamedByA, 'named by A');
+      namesOfB.set(renamedByA, 'named by A');
       await compare('step 4: desktop B names the tab desktop A was to name', desktopB2.tappedAt, isNamed(desktopB2, 'wt:third', renamedByA, 'named by A'));
     }
     await compareContent('step 4', 'wt:third');
