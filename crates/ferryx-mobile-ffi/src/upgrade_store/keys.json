@@ -149,7 +149,8 @@
       "ferryx.diffNotes.*"
     ],
     "upgrade bookkeeping": [
-      "ferryx.upgrade.cursor"
+      "ferryx.upgrade.cursor",
+      "ferryx.upgrade.session"
     ],
     "diagnostics": [
       "ferryx.remote.deviceDiagnostics:v1"

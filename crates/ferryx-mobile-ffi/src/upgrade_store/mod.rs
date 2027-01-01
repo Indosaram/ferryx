@@ -32,7 +32,7 @@ use zeroize::Zeroizing;
 use crate::attach_bridge::{self, BridgeError};
 use crate::mail::keystore::{load_or_create_secret, KeystoreError, MailKeyError, MailPlatform};
 use disk::{Key, Unsealed};
-use document::{BlobRef, Change, Document, Merge, SignOuts, Writer};
+use document::{BlobRef, Change, Document, Merge, Page, PageChange, SignOuts, Writer};
 use keys::{KeyScope, ATTACH_KEY, PIN_PREFIX, TOKEN_KEY};
 
 const KEY_NAME: &str = "ferryx-upgrade-store-key";
@@ -42,6 +42,8 @@ const UNREADABLE_FILE: &str = "store.unreadable";
 const SIGNED_OUT_FILE: &str = "signed-out.json";
 const PENDING_FILE: &str = "web-pending";
 const BLOBS: &str = "blobs";
+/// How many starts try to read the old web storage before the new app goes on without it.
+const WEB_ATTEMPTS: u32 = 5;
 /// The largest theme background the app takes (`MAX_THEME_BACKGROUND_BYTES`).
 const MAX_BLOB: usize = 16 * 1024 * 1024;
 
@@ -109,6 +111,13 @@ pub struct ImportReport {
     pub attach_key: AttachKeyState,
     /// Machine key pins given to the native pin file.
     pub pins: u32,
+    /// The native pin file could not be used. Its pins are tried again at the next start.
+    pub pins_pending: bool,
+    /// The old web storage could not be read, and is tried again at the next start. Until then a
+    /// stored session can be one the web app has ended.
+    pub web_waiting: bool,
+    /// It could not be read at [`WEB_ATTEMPTS`] starts in a row, and is not tried again.
+    pub web_given_up: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -243,13 +252,13 @@ impl UpgradeStore {
     pub fn sync_web(
         &self,
         local: BTreeMap<String, String>,
-        cursor: Option<&str>,
+        page: &Page,
     ) -> Result<(Merge, String), StoreError> {
         let mut locked = self.lock()?;
         // First of all: from here on the page may have changes that do not get here.
         self.mark_pending()?;
         let mut document = self.load(&mut locked)?;
-        let (merge, changed) = document.merge_web(local, cursor);
+        let (merge, changed) = document.merge_web(local, page);
         // A cursor names a store, so there has to be one even when nothing was exported.
         if changed || !disk::exists(&self.path(STORE_FILE))? {
             self.save(&mut locked, &document)?;
@@ -257,12 +266,40 @@ impl UpgradeStore {
         Ok((merge, document.cursor()))
     }
 
+    /// Changes of the running web app. Returns the new cursor.
+    ///
+    /// The page says which state of the store it knows. It can run without having taken what the new
+    /// app changed, and then must not overwrite that: see [`Document::record_page`].
+    pub fn record_web(&self, page: &Page, changes: Vec<PageChange>) -> Result<String, StoreError> {
+        let mut locked = self.lock()?;
+        self.mark_pending()?;
+        let mut document = self.load(&mut locked)?;
+        let removes_blob = changes
+            .iter()
+            .any(|change| keys::scope(&change.key) == Some(KeyScope::Blob));
+        if document.record_page(page, changes) {
+            self.save(&mut locked, &document)?;
+        }
+        if removes_blob {
+            self.collect_blobs(&document)?;
+        }
+        Ok(document.cursor())
+    }
+
+    /// A theme background of the web app. See [`Self::put_blob`].
+    pub fn put_web_blob(
+        &self,
+        page: &Page,
+        key: String,
+        value: String,
+        bytes: &[u8],
+    ) -> Result<String, StoreError> {
+        self.write_blob(Writer::Web, Some(page), key, value, bytes)
+    }
+
     /// Changes the user just made. Returns the new cursor.
     pub fn record(&self, writer: Writer, changes: Vec<Change>) -> Result<String, StoreError> {
         let mut locked = self.lock()?;
-        if writer == Writer::Web {
-            self.mark_pending()?;
-        }
         let mut document = self.load(&mut locked)?;
         let removes_blob = changes
             .iter()
@@ -284,6 +321,17 @@ impl UpgradeStore {
         value: String,
         bytes: &[u8],
     ) -> Result<String, StoreError> {
+        self.write_blob(writer, None, key, value, bytes)
+    }
+
+    fn write_blob(
+        &self,
+        writer: Writer,
+        page: Option<&Page>,
+        key: String,
+        value: String,
+        bytes: &[u8],
+    ) -> Result<String, StoreError> {
         if keys::scope(&key) != Some(KeyScope::Blob) || bytes.is_empty() || bytes.len() > MAX_BLOB {
             return Err(StoreError::InvalidRequest);
         }
@@ -292,6 +340,9 @@ impl UpgradeStore {
             self.mark_pending()?;
         }
         let mut document = self.load(&mut locked)?;
+        if page.is_some_and(|page| document.hides_from(page, &key)) {
+            return Ok(document.cursor());
+        }
         let blob = BlobRef {
             sha256: hex(&Sha256::digest(bytes)),
         };
@@ -378,11 +429,20 @@ impl UpgradeStore {
 
     /// Ends the first launch: gives the machine pins to the native pin file, checks the attach key
     /// and marks the import done. Every step can run again after a crash; the mark is set once.
-    pub fn finish_import(&self, attach_dir: &Path) -> Result<ImportReport, StoreError> {
+    ///
+    /// `web_unread`: the old web storage was needed and could not be read in full. The import then
+    /// stays open for the next starts, up to [`WEB_ATTEMPTS`] in a row.
+    pub fn finish_import(
+        &self,
+        attach_dir: &Path,
+        web_unread: bool,
+    ) -> Result<ImportReport, StoreError> {
         let mut locked = self.lock()?;
         let mut document = self.load(&mut locked)?;
         let already_imported = document.imported;
+        let waiting = web_unread && document.web_failures + 1 < WEB_ATTEMPTS;
         let mut pins = 0;
+        let mut pins_pending = false;
         for (key, record) in &document.records {
             let Some(machine) = key.strip_prefix(PIN_PREFIX) else {
                 continue;
@@ -400,20 +460,41 @@ impl UpgradeStore {
                     Ok(()) => pins += 1,
                     // The native app proved another key itself: its pin stays, and stays strict.
                     Err(BridgeError::MachineKeyChanged) => {}
+                    // The pin file is damaged or cannot be written. It is not replaced, which would
+                    // trust any key again; connections go on refusing until it can be read.
                     Err(_) => {
-                        return Err(StoreError::Storage {
-                            kind: "pins".to_string(),
-                        })
+                        pins_pending = true;
+                        break;
                     }
                 }
             }
         }
-        if !already_imported || pins > 0 || !disk::exists(&self.path(STORE_FILE))? {
-            document.imported = true;
+        if web_unread {
+            document.waiting_since.get_or_insert(document.generation);
+        }
+        if waiting {
+            // Before the store exists, so that its first version is not taken for a whole one.
+            self.mark_pending()?;
+            document.web_failures += 1;
+        } else {
+            document.web_failures = 0;
+        }
+        document.imported |= !waiting;
+        if !pins_pending {
             document.pins_generation = document.generation;
+        }
+        // A start that changes nothing writes nothing.
+        if web_unread
+            || !already_imported
+            || pins > 0
+            || disk::exists(&self.path(PENDING_FILE))?
+            || !disk::exists(&self.path(STORE_FILE))?
+        {
             self.save(&mut locked, &document)?;
         }
-        disk::remove(&self.path(PENDING_FILE))?;
+        if !waiting {
+            disk::remove(&self.path(PENDING_FILE))?;
+        }
         Ok(ImportReport {
             already_imported,
             signed_in: document.value(TOKEN_KEY).is_some(),
@@ -423,6 +504,9 @@ impl UpgradeStore {
                 Some(Some(_)) => AttachKeyState::Valid,
             },
             pins,
+            pins_pending,
+            web_waiting: waiting,
+            web_given_up: web_unread && !waiting,
         })
     }
 

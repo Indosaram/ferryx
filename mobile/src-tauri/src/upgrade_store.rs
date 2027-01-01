@@ -1,7 +1,7 @@
 //! Commands over [`ferryx_mobile_ffi::upgrade_store`]: the copy of the page's storage that the
 //! React Native app takes over. `ui/src/remote/upgradeSnapshot.ts` calls them.
 
-use ferryx_mobile_ffi::upgrade_store::api::{self, StoreEntry, WebSnapshot, WebSync};
+use ferryx_mobile_ffi::upgrade_store::api::{self, PageChanges, WebSnapshot, WebSync};
 use ferryx_mobile_ffi::upgrade_store::keys::KeyRule;
 use ferryx_mobile_ffi::upgrade_store::StoreError;
 
@@ -32,17 +32,18 @@ pub async fn upgrade_store_sync(snapshot: WebSnapshot) -> Result<WebSync, Upgrad
 }
 
 #[tauri::command]
-pub async fn upgrade_store_record(entries: Vec<StoreEntry>) -> Result<String, UpgradeStoreError> {
-    Ok(api::record_web(entries).await?)
+pub async fn upgrade_store_record(changes: PageChanges) -> Result<String, UpgradeStoreError> {
+    Ok(api::record_web(changes).await?)
 }
 
 #[tauri::command]
 pub async fn upgrade_store_put_blob(
+    cursor: Option<String>,
     key: String,
     value: String,
     data: String,
 ) -> Result<String, UpgradeStoreError> {
-    Ok(api::put_web_blob(key, value, data).await?)
+    Ok(api::put_web_blob(cursor, key, value, data).await?)
 }
 
 #[tauri::command]

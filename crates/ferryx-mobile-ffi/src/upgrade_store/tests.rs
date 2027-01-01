@@ -7,8 +7,13 @@ use std::sync::Arc;
 use ferryx_attach_core::generate_attach_identity;
 
 use super::disk::crash;
+use super::document::PageSession;
 use super::*;
 use crate::attach_bridge::{check_pin, prove_direct_route, test_machine, NativeDirectProbeRequest};
+
+mod page_server;
+mod pages;
+mod sequence;
 
 const ORIGIN_KEY: &str = "ferryx.account.tokenOrigin";
 const IDENTITY: &str = "ferryx.account.identity";
@@ -92,9 +97,7 @@ impl Phone {
     fn start_native(&self, web: &WebApp) -> ImportReport {
         let store = self.store();
         if store.open_native().unwrap().needs_web_export {
-            let (merge, _) = store
-                .sync_web(web.exported(), web.cursor.as_deref())
-                .unwrap();
+            let (merge, _) = store.sync_web(web.exported(), &web.page()).unwrap();
             for key in merge.wanted_blobs {
                 let (value, bytes) = &web.blobs[&key];
                 store
@@ -102,12 +105,23 @@ impl Phone {
                     .unwrap();
             }
         }
-        store.finish_import(&self.attach_dir()).unwrap()
+        store.finish_import(&self.attach_dir(), false).unwrap()
     }
 
     fn native(&self, changes: &[(&str, Option<&str>)]) {
         self.store().record(Writer::Native, owned(changes)).unwrap();
     }
+}
+
+fn sent(changes: &[(&str, Option<&str>)]) -> Vec<PageChange> {
+    owned(changes)
+        .into_iter()
+        .map(|(key, value)| PageChange {
+            key,
+            value,
+            base: None,
+        })
+        .collect()
 }
 
 fn owned(changes: &[(&str, Option<&str>)]) -> Vec<Change> {
@@ -123,9 +137,19 @@ struct WebApp {
     storage: BTreeMap<String, String>,
     blobs: BTreeMap<String, (String, Vec<u8>)>,
     cursor: Option<String>,
+    session: Option<PageSession>,
+    held: Option<String>,
 }
 
 impl WebApp {
+    fn page(&self) -> Page {
+        Page {
+            cursor: self.cursor.clone(),
+            session: self.session,
+            held: self.held.clone(),
+        }
+    }
+
     fn exported(&self) -> BTreeMap<String, String> {
         let mut all = self.storage.clone();
         all.extend(
@@ -152,7 +176,7 @@ impl WebApp {
     }
 
     fn try_start(&mut self, store: &UpgradeStore) -> Result<(), StoreError> {
-        let (merge, cursor) = store.sync_web(self.exported(), self.cursor.as_deref())?;
+        let (merge, cursor) = store.sync_web(self.exported(), &self.page())?;
         for (key, value) in merge.apply {
             match (keys::scope(&key), value) {
                 (Some(KeyScope::Blob), Some(value)) => {
@@ -171,6 +195,7 @@ impl WebApp {
             }
         }
         self.cursor = Some(cursor);
+        self.session = None;
         for key in merge.wanted_blobs {
             let (value, bytes) = self.blobs[&key].clone();
             self.cursor = Some(store.put_blob(Writer::Web, key, value, &bytes)?);
@@ -181,7 +206,13 @@ impl WebApp {
     /// A change in the running bridge, which exports it.
     fn use_bridge(&mut self, phone: &Phone, changes: &[(&str, Option<&str>)]) {
         self.change(changes);
-        self.cursor = Some(phone.store().record(Writer::Web, owned(changes)).unwrap());
+        self.cursor = Some(
+            phone
+                .store()
+                .record_web(&self.page(), sent(changes))
+                .unwrap(),
+        );
+        self.session = None;
     }
 
     fn sign_in(&mut self, token: &str) {
@@ -267,6 +298,9 @@ fn the_bridge_hands_everything_to_the_new_app() {
             signed_in: true,
             attach_key: AttachKeyState::Valid,
             pins: 1,
+            pins_pending: false,
+            web_waiting: false,
+            web_given_up: false,
         }
     );
     assert_same(&phone, &web);
@@ -280,17 +314,6 @@ fn a_user_without_the_bridge_is_taken_over_from_the_old_origin_once() {
     let report = phone.start_native(&web);
     assert!(report.signed_in && !report.already_imported);
     assert_same(&phone, &web);
-    assert!(!phone.store().open_native().unwrap().needs_web_export);
-}
-
-#[test]
-fn an_old_origin_that_cannot_be_read_means_signing_in_and_is_not_asked_again() {
-    let phone = Phone::new();
-    let store = phone.store();
-    assert!(store.open_native().unwrap().needs_web_export);
-    let report = store.finish_import(&phone.attach_dir()).unwrap();
-    assert!(!report.signed_in);
-    assert_eq!(report.attach_key, AttachKeyState::Missing);
     assert!(!phone.store().open_native().unwrap().needs_web_export);
 }
 
@@ -577,13 +600,13 @@ fn a_crash_anywhere_in_the_import_ends_in_one_import() {
         |phone, web| {
             let store = phone.store();
             if store.open_native()?.needs_web_export {
-                let (merge, _) = store.sync_web(web.exported(), None)?;
+                let (merge, _) = store.sync_web(web.exported(), &Page::default())?;
                 for key in merge.wanted_blobs {
                     let (value, bytes) = web.blobs[&key].clone();
                     store.put_blob(Writer::Web, key, value, &bytes)?;
                 }
             }
-            store.finish_import(&phone.attach_dir()).map(drop)
+            store.finish_import(&phone.attach_dir(), false).map(drop)
         },
         |phone, web, point| {
             let report = phone.start_native(web);
@@ -695,7 +718,10 @@ fn every_damaged_or_cut_store_is_set_aside_and_sign_in_is_shown() {
             })
         );
         assert_eq!(std::fs::read(phone.file(UNREADABLE_FILE)).unwrap(), bytes);
-        let report = phone.store().finish_import(&phone.attach_dir()).unwrap();
+        let report = phone
+            .store()
+            .finish_import(&phone.attach_dir(), false)
+            .unwrap();
         assert!(!report.signed_in);
 
         // The bridge still has everything itself, and exports it again.
@@ -719,7 +745,7 @@ fn a_store_of_a_newer_build_is_refused_and_unchanged() {
     let before = web.exported();
     assert_eq!(store.open_native(), Err(StoreError::NewerFormat));
     assert_eq!(
-        store.finish_import(&phone.attach_dir()),
+        store.finish_import(&phone.attach_dir(), false),
         Err(StoreError::NewerFormat)
     );
     assert_eq!(web.try_start(&store), Err(StoreError::NewerFormat));
@@ -882,7 +908,14 @@ fn no_secret_is_in_a_file_an_error_or_debug_output() {
     };
     let snapshot = api::WebSnapshot {
         cursor: None,
+        session: None,
+        held: Some(secret.to_string()),
         entries: vec![entry.clone()],
+    };
+    let change = api::PageEntry {
+        key: TOKEN_KEY.to_string(),
+        value: Some(secret.to_string()),
+        base: Some(secret.to_string()),
     };
     let path = phone.file("missing/file");
     let errors = [
@@ -893,7 +926,11 @@ fn no_secret_is_in_a_file_an_error_or_debug_output() {
         StoreError::InvalidRequest,
     ];
     assert_eq!(errors[0], storage_error("NotFound"));
-    let mut printed = vec![format!("{entry:?}"), format!("{snapshot:?}")];
+    let mut printed = vec![
+        format!("{entry:?}"),
+        format!("{snapshot:?}"),
+        format!("{change:?}"),
+    ];
     printed.extend(
         errors
             .iter()

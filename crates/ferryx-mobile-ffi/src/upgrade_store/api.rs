@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 
-use super::document::{Change, Writer};
+use super::document::{Change, Page, PageChange, PageSession, Writer};
 use super::keys::{self, KeyRule};
 use super::{hex, ImportReport, Opened, StoreError, UpgradeStore};
 use crate::attach_bridge::{self, BridgeError, NativeDirectProbeRequest, ProvenRoute};
@@ -30,12 +30,46 @@ redacted_debug!(StoreEntry {
     hide: [value]
 });
 
-/// The exported part of the page's storage, and the cursor it kept.
-#[derive(Debug, Clone, Deserialize, uniffi::Record)]
+/// The exported part of the page's storage, and what it kept beside it.
+#[derive(Clone, Deserialize, uniffi::Record)]
 pub struct WebSnapshot {
     #[serde(default)]
     pub cursor: Option<String>,
+    /// "signedIn" or "signedOut" while the store has not taken the page's last sign-in or sign-out.
+    #[serde(default)]
+    pub session: Option<String>,
+    /// The token a sign-out ended, while the page still knows it.
+    #[serde(default)]
+    pub held: Option<String>,
     pub entries: Vec<StoreEntry>,
+}
+
+redacted_debug!(WebSnapshot {
+    show: [cursor, session, entries],
+    hide: [held]
+});
+
+/// A change in a running page, with the value it had before when the page knows that.
+#[derive(Clone, Deserialize)]
+pub struct PageEntry {
+    pub key: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub base: Option<String>,
+}
+
+redacted_debug!(PageEntry {
+    show: [key],
+    hide: [value, base]
+});
+
+/// What a running page changed since the store last took something from it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PageChanges {
+    #[serde(default)]
+    pub cursor: Option<String>,
+    pub entries: Vec<PageEntry>,
 }
 
 /// What the page has to do after its launch sync.
@@ -88,40 +122,84 @@ pub fn upgrade_store_rules() -> Vec<KeyRule> {
     keys::rules().to_vec()
 }
 
-/// The launch of the web app. See [`UpgradeStore::sync_web`].
-pub async fn sync_web(snapshot: WebSnapshot) -> Result<WebSync, StoreError> {
-    run_blocking(move || {
-        with_store(|store| {
-            let (merge, cursor) =
-                store.sync_web(values(snapshot.entries), snapshot.cursor.as_deref())?;
-            Ok(WebSync {
-                cursor,
-                apply: merge
-                    .apply
-                    .into_iter()
-                    .map(|(key, value)| StoreEntry { key, value })
-                    .collect(),
-                wanted_blobs: merge.wanted_blobs,
-            })
-        })
+fn split(snapshot: WebSnapshot) -> (BTreeMap<String, String>, Page) {
+    let page = Page {
+        cursor: snapshot.cursor,
+        session: snapshot.session.as_deref().and_then(PageSession::from_mark),
+        held: snapshot.held,
+    };
+    (values(snapshot.entries), page)
+}
+
+pub(super) fn page_sync(
+    store: &UpgradeStore,
+    snapshot: WebSnapshot,
+) -> Result<WebSync, StoreError> {
+    let (local, page) = split(snapshot);
+    let (merge, cursor) = store.sync_web(local, &page)?;
+    Ok(WebSync {
+        cursor,
+        apply: merge
+            .apply
+            .into_iter()
+            .map(|(key, value)| StoreEntry { key, value })
+            .collect(),
+        wanted_blobs: merge.wanted_blobs,
     })
-    .await
+}
+
+pub(super) fn page_record(
+    store: &UpgradeStore,
+    changes: PageChanges,
+) -> Result<String, StoreError> {
+    let page = Page {
+        cursor: changes.cursor,
+        ..Page::default()
+    };
+    let entries = changes
+        .entries
+        .into_iter()
+        .map(|PageEntry { key, value, base }| PageChange { key, value, base })
+        .collect();
+    store.record_web(&page, entries)
+}
+
+pub(super) fn page_put_blob(
+    store: &UpgradeStore,
+    cursor: Option<String>,
+    key: String,
+    value: String,
+    data: String,
+) -> Result<String, StoreError> {
+    let bytes = BASE64
+        .decode(data)
+        .map_err(|_| StoreError::InvalidRequest)?;
+    let page = Page {
+        cursor,
+        ..Page::default()
+    };
+    store.put_web_blob(&page, key, value, &bytes)
+}
+
+/// The launch of the web app, and the first contact of a page whose launch had none. See
+/// [`UpgradeStore::sync_web`].
+pub async fn sync_web(snapshot: WebSnapshot) -> Result<WebSync, StoreError> {
+    run_blocking(move || with_store(|store| page_sync(store, snapshot))).await
 }
 
 /// Changes the web app just made in its own storage. Returns the new cursor.
-pub async fn record_web(entries: Vec<StoreEntry>) -> Result<String, StoreError> {
-    run_blocking(move || with_store(|store| store.record(Writer::Web, changes(entries)))).await
+pub async fn record_web(changes: PageChanges) -> Result<String, StoreError> {
+    run_blocking(move || with_store(|store| page_record(store, changes))).await
 }
 
 /// Stores a theme background of the web app. Its bytes cross the bridge as base64.
-pub async fn put_web_blob(key: String, value: String, data: String) -> Result<String, StoreError> {
-    run_blocking(move || {
-        let bytes = BASE64
-            .decode(data)
-            .map_err(|_| StoreError::InvalidRequest)?;
-        with_store(|store| store.put_blob(Writer::Web, key, value, &bytes))
-    })
-    .await
+pub async fn put_web_blob(
+    cursor: Option<String>,
+    key: String,
+    value: String,
+    data: String,
+) -> Result<String, StoreError> {
+    run_blocking(move || with_store(|store| page_put_blob(store, cursor, key, value, data))).await
 }
 
 pub async fn web_blob(key: String) -> Result<Option<String>, StoreError> {
@@ -167,9 +245,8 @@ pub async fn upgrade_store_open() -> Result<Opened, StoreError> {
 pub async fn upgrade_store_import_web(snapshot: WebSnapshot) -> Result<Vec<String>, StoreError> {
     run_blocking(move || {
         with_store(|store| {
-            let (merge, _) =
-                store.sync_web(values(snapshot.entries), snapshot.cursor.as_deref())?;
-            Ok(merge.wanted_blobs)
+            let (local, page) = split(snapshot);
+            Ok(store.sync_web(local, &page)?.0.wanted_blobs)
         })
     })
     .await
@@ -182,16 +259,16 @@ pub async fn upgrade_store_import_web_blob(
     value: String,
     data: String,
 ) -> Result<(), StoreError> {
-    put_web_blob(key, value, data).await.map(drop)
+    put_web_blob(None, key, value, data).await.map(drop)
 }
 
-/// Ends the first launch, also when there was nothing to take over. See
-/// [`UpgradeStore::finish_import`].
+/// Ends the import of a launch, also when there was nothing to take over. `web_unread` says that the
+/// old web storage was needed and could not be read in full. See [`UpgradeStore::finish_import`].
 #[uniffi::export]
-pub async fn upgrade_store_finish_import() -> Result<ImportReport, StoreError> {
-    run_blocking(|| {
+pub async fn upgrade_store_finish_import(web_unread: bool) -> Result<ImportReport, StoreError> {
+    run_blocking(move || {
         let attach_dir = attach_dir().map_err(|_| StoreError::KeyUnavailable)?;
-        with_store(|store| store.finish_import(&attach_dir))
+        with_store(|store| store.finish_import(&attach_dir, web_unread))
     })
     .await
 }

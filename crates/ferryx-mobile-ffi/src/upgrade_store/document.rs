@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::keys::{self, KeyScope, IDENTITY_KEY, TOKEN_KEY};
+use super::keys::{self, KeyScope, ATTACH_KEY, IDENTITY_KEY, TOKEN_KEY};
 
 /// How many former values a record remembers by hash.
 const HISTORY: usize = 16;
@@ -104,6 +104,13 @@ pub struct Document {
     /// Machine key pins up to this generation are in the native pin file.
     #[serde(default)]
     pub pins_generation: u64,
+    /// Starts in a row at which the old web storage was needed and could not be read.
+    #[serde(default)]
+    pub web_failures: u32,
+    /// The generation at the first of them, until that storage is read. What the new app wrote later
+    /// is newer than it.
+    #[serde(default)]
+    pub waiting_since: Option<u64>,
     #[serde(flatten)]
     pub rest: serde_json::Map<String, serde_json::Value>,
 }
@@ -122,6 +129,43 @@ fn hash_of(value: Option<&str>) -> String {
 
 /// A change of one key; without a value it removes the key.
 pub type Change = (String, Option<String>);
+
+/// What the page did to its session since the store last took one from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageSession {
+    SignedIn,
+    SignedOut,
+}
+
+impl PageSession {
+    /// Reads the mark `upgradeSnapshot.ts` keeps in localStorage.
+    pub fn from_mark(mark: &str) -> Option<Self> {
+        match mark {
+            "signedIn" => Some(Self::SignedIn),
+            "signedOut" => Some(Self::SignedOut),
+            _ => None,
+        }
+    }
+}
+
+/// What the page knows when it sends values.
+#[derive(Clone, Default)]
+pub struct Page {
+    /// The state of the store its storage had taken.
+    pub cursor: Option<String>,
+    pub session: Option<PageSession>,
+    /// The token it held before the change, while it still knows it.
+    pub held: Option<String>,
+}
+
+/// A change in a running page.
+#[derive(Clone)]
+pub struct PageChange {
+    pub key: String,
+    pub value: Option<String>,
+    /// The value the page had before, when it knows it.
+    pub base: Option<String>,
+}
 
 enum Side {
     Same,
@@ -147,6 +191,8 @@ impl Document {
             signed_out: SignOuts::default(),
             imported: false,
             pins_generation: 0,
+            web_failures: 0,
+            waiting_since: None,
             rest: serde_json::Map::new(),
         }
     }
@@ -230,6 +276,104 @@ impl Document {
         changed
     }
 
+    /// The new app wrote this record after the page last took something from the store.
+    fn is_unseen(&self, key: &str, seen: u64) -> bool {
+        self.records
+            .get(key)
+            .is_some_and(|record| record.writer == Writer::Native && record.generation > seen)
+    }
+
+    /// The page may not change this key: the new app did, and the page has not taken that.
+    pub fn hides_from(&self, page: &Page, key: &str) -> bool {
+        self.is_unseen(key, self.cursor_generation(page.cursor.as_deref()))
+    }
+
+    /// Applies changes of a running page, which may have started without taking what the new app
+    /// changed: those records win, and only a sign-in counts against them. `true` when the store or
+    /// its list of ended sessions changed.
+    pub fn record_page(&mut self, page: &Page, changes: Vec<PageChange>) -> bool {
+        let seen = self.cursor_generation(page.cursor.as_deref());
+        let mut accepted = Vec::new();
+        let mut ended = false;
+        let mut signs_in = false;
+        let mut foreign_sign_out = false;
+        for PageChange { key, value, base } in &changes {
+            if key != TOKEN_KEY {
+                continue;
+            }
+            match value {
+                Some(token) => signs_in = !self.signed_out.lists(token),
+                None => {
+                    ended = base.as_deref().is_some_and(|held| self.end_token(held));
+                    foreign_sign_out = !self.is_session_of(base.as_deref(), seen);
+                }
+            }
+        }
+        for PageChange { key, value, base } in changes {
+            let Some(scope) = keys::scope(&key) else {
+                continue;
+            };
+            let knows = base.is_some() && base.as_deref() == self.value(&key);
+            let accept = match scope {
+                KeyScope::Session | KeyScope::Account if signs_in => true,
+                KeyScope::Session | KeyScope::Account if foreign_sign_out => false,
+                // Machines admit the stored one. A page makes another only when it lost that.
+                KeyScope::AttachKey => {
+                    !self.has_attach_key() || self.records[&key].generation <= seen
+                }
+                _ => knows || !self.is_unseen(&key, seen),
+            };
+            if accept {
+                accepted.push((key, value));
+            }
+        }
+        if signs_in {
+            self.leave_unseen_session(seen, &mut accepted);
+        }
+        self.record(Writer::Web, accepted) || ended
+    }
+
+    /// A sign-in on a page that had not seen the session of the new app replaces all of it.
+    fn leave_unseen_session(&self, seen: u64, changes: &mut Vec<Change>) {
+        for key in self.account_keys() {
+            if self.is_unseen(&key, seen) && !changes.iter().any(|(changed, _)| *changed == key) {
+                changes.push((key, None));
+            }
+        }
+    }
+
+    /// Lists one token as signed out, whatever session is stored now. `false` when it was.
+    fn end_token(&mut self, token: &str) -> bool {
+        if self.signed_out.lists(token) {
+            return false;
+        }
+        self.signed_out.add(SignOut {
+            // Its account is not known here. Only the token counts.
+            account: hash(token),
+            generation: self.generation,
+            tokens: BTreeSet::from([hash(token)]),
+        });
+        true
+    }
+
+    /// The page signed out of the stored session: of the token it held, or, when it does not know
+    /// that any more, of one the new app did not put there unseen.
+    fn is_session_of(&self, held: Option<&str>, seen: u64) -> bool {
+        match (held, self.records.get(TOKEN_KEY)) {
+            (_, None) => true,
+            (Some(held), Some(record)) => {
+                record.value.as_deref().is_none_or(|token| token == held)
+                    || !self.is_unseen(TOKEN_KEY, seen) && record.history.contains(&hash(held))
+            }
+            (None, Some(_)) => !self.is_unseen(TOKEN_KEY, seen),
+        }
+    }
+
+    fn has_attach_key(&self) -> bool {
+        self.value(ATTACH_KEY)
+            .is_some_and(|pair| super::parse_attach_key(pair).is_some())
+    }
+
     /// Records a theme background whose bytes are already on disk.
     pub fn record_blob(&mut self, writer: Writer, key: String, value: String, blob: BlobRef) {
         self.generation += 1;
@@ -287,13 +431,9 @@ impl Document {
 
     /// Compares the web app's state with the store and takes the newer side of each key.
     /// `true` when the store changed.
-    pub fn merge_web(
-        &mut self,
-        mut local: BTreeMap<String, String>,
-        cursor: Option<&str>,
-    ) -> (Merge, bool) {
+    pub fn merge_web(&mut self, mut local: BTreeMap<String, String>, page: &Page) -> (Merge, bool) {
         local.retain(|key, _| keys::scope(key).is_some());
-        let cursor = self.cursor_generation(cursor);
+        let seen = self.cursor_generation(page.cursor.as_deref());
         let mut merge = Merge::default();
 
         // A session that was signed out is no session, whoever still has it.
@@ -312,14 +452,52 @@ impl Document {
                 merge.apply.push((key, stored));
             }
         }
+        // The page's own sign-in or sign-out, which no cursor can date.
+        let ended = match page.held.as_deref() {
+            Some(held) if page.session == Some(PageSession::SignedOut) => self.end_token(held),
+            _ => false,
+        };
+        let unseen_since = self.waiting_since.unwrap_or(u64::MAX);
+        let newer_in_new_app = self.is_unseen(TOKEN_KEY, unseen_since.max(seen));
+        let page_session = match (page.session, local.get(TOKEN_KEY)) {
+            // A token the store had is no new sign-in: the page may not know that it got here.
+            (Some(PageSession::SignedIn), Some(token)) => {
+                let token = hash(token);
+                !newer_in_new_app
+                    && self
+                        .records
+                        .get(TOKEN_KEY)
+                        .is_none_or(|record| !record.history.contains(&token))
+            }
+            (Some(PageSession::SignedOut), None) => self.is_session_of(page.held.as_deref(), seen),
+            _ => false,
+        };
         let answered: BTreeSet<String> = merge.apply.iter().map(|(key, _)| key.clone()).collect();
 
+        let read = self.waiting_since.take().is_some();
+        // What belongs to a session follows its token.
+        let token_side = if page_session {
+            Side::Local
+        } else {
+            self.newer(TOKEN_KEY, local.get(TOKEN_KEY).map(String::as_str), seen)
+        };
         let mut session = Vec::new();
         let mut take_local = Vec::new();
         let mut take_stored = Vec::new();
         let all: BTreeSet<String> = local.keys().chain(self.records.keys()).cloned().collect();
         for key in all.into_iter().filter(|key| !answered.contains(key)) {
-            let side = self.newer(&key, local.get(&key).map(String::as_str), cursor);
+            let side = self.newer(&key, local.get(&key).map(String::as_str), seen);
+            if matches!(side, Side::Same) {
+                continue;
+            }
+            if of_account(&key) && !matches!(token_side, Side::Same) {
+                if matches!(token_side, Side::Local) {
+                    take_local.push(key);
+                } else {
+                    take_stored.push(key);
+                }
+                continue;
+            }
             if keys::scope(&key) == Some(KeyScope::Session) {
                 session.push((key, side));
                 continue;
@@ -339,7 +517,9 @@ impl Document {
             }
         }
 
+        let mut refused = false;
         for key in take_stored {
+            refused |= self.remember(&key, local.get(&key));
             let value = self.value(&key).map(str::to_string);
             merge.apply.push((key, value));
         }
@@ -352,22 +532,45 @@ impl Document {
                 changes.push((key, value));
             }
         }
-        let changed = self.record(Writer::Web, changes);
+        let changed = self.record(Writer::Web, changes) || ended || read || refused;
         (merge, changed)
     }
 
-    fn newer(&self, key: &str, local: Option<&str>, cursor: u64) -> Side {
+    /// Counts a value that lost against the stored one among its former values. Without this it would
+    /// look new when the page brings it again. `false` when it was known.
+    fn remember(&mut self, key: &str, lost: Option<&String>) -> bool {
+        let (Some(lost), Some(record)) = (lost, self.records.get_mut(key)) else {
+            return false;
+        };
+        let lost = hash(lost);
+        let new = !record.history.contains(&lost);
+        if new {
+            record.history.insert(0, lost);
+            record.history.truncate(HISTORY);
+        }
+        new
+    }
+
+    fn newer(&self, key: &str, local: Option<&str>, seen: u64) -> Side {
         let Some(record) = self.records.get(key) else {
-            return Side::Local;
+            return match local {
+                Some(_) => Side::Local,
+                None => Side::Same,
+            };
         };
         if record.value.as_deref() == local {
             return Side::Same;
         }
-        // The cursor says what localStorage had seen, not what IndexedDB kept.
-        if local.is_none() && keys::in_indexed_db(key) {
+        // A missing value is a removal only when this storage had the value: localStorage can be
+        // emptied, and the cursor does not say what IndexedDB kept.
+        if local.is_none() && (keys::in_indexed_db(key) || record.generation > seen) {
             return Side::Stored;
         }
-        if record.generation <= cursor {
+        // Machines admit the stored one. A page makes another only when it lost that.
+        if key == ATTACH_KEY && self.has_attach_key() {
+            return Side::Stored;
+        }
+        if record.generation <= seen {
             return Side::Local;
         }
         if record.writer == Writer::Native || record.history.contains(&hash_of(local)) {
