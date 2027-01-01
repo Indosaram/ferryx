@@ -27,6 +27,7 @@ import type { WirePorts } from "../ports";
 
 const need = (name: string) => process.env[name] ?? (() => { throw new Error(`${name} is not set`); })();
 const children: ChildProcess[] = [];
+const links: Link[] = [];
 const directory = () => mkdtempSync(join(tmpdir(), "ferryx-conn-"));
 
 function coreHost() {
@@ -178,7 +179,11 @@ function phone(addresses: string[], change: Partial<PairedComputer> = {}, webrtc
     clock: systemClock,
     crypto: { randomBytes: (length) => new Uint8Array(randomBytes(length)), sha1: async (data) => new Uint8Array(createHash("sha1").update(data).digest()) },
     fetch: change.relayOrigin
-      ? (input, init) => fetch(input, init)
+      ? async (input, init) => {
+          const response = await fetch(input, init);
+          if (!response.ok) process.stderr.write(`${response.status} ${await response.clone().text()}\n`);
+          return response;
+        }
       : async () => {
           throw new Error("nothing here may ask a relay");
         },
@@ -194,6 +199,7 @@ function phone(addresses: string[], change: Partial<PairedComputer> = {}, webrtc
   const hints = addresses.map((address): RouteHint => ({ type: "lan", url: `http://${address}`, priority: 30 }));
   const open = createPairedOpener({ hostId: "h", machineId: "test-peer", deviceToken: "device", attachPublicKey: machineKey, enrollmentEpoch: "1", hints, ...change }, ports);
   const link = createLink(open, false, { clock: systemClock, network: network.port, app: app.port, access: access.port, random: Math.random, warn: (message) => warnings.push(message) });
+  links.push(link);
   if (process.env.VERBOSE) link.subscribe(() => process.stderr.write(`${JSON.stringify(link.state())} ${warnings.at(-1)}\n`));
   return { link, app, network, opened, warnings, core };
 }
@@ -212,6 +218,10 @@ const reach = (link: Link, name: Phase["name"]) =>
 beforeAll(async () => {
   const child = spawn(need("TEST_PEER"), ["keygen", identity], { stdio: ["ignore", "pipe", "inherit"] });
   for await (const line of createInterface({ input: child.stdout! })) machineKey = line.trim();
+});
+// A test that fails leaves nothing that goes on asking.
+afterEach(() => {
+  for (const link of links.splice(0)) link.dispose();
 });
 afterAll(() => {
   for (const child of children) child.kill("SIGKILL");
@@ -233,7 +243,6 @@ test("proves the pinned key, then carries requests of every size", async () => {
   expect(reports).toHaveLength(1);
   expect(reports[0]!.endsWith(body)).toBe(true);
   expect(await connection.probe()).toBe("alive");
-  link.dispose();
 }, 60_000);
 
 test("a daemon that is killed and started again is found again without anyone asking", async () => {
@@ -251,7 +260,6 @@ test("a daemon that is killed and started again is found again without anyone as
   await second.line(/REPORT once/);
   expect(second.log.filter((line) => line.endsWith("REPORT once"))).toHaveLength(1);
   expect(opened.length).toBeGreaterThan(1);
-  link.dispose();
 }, 60_000);
 
 test("a move to another network in the middle of a request fails it once and never repeats it", async () => {
@@ -269,7 +277,6 @@ test("a move to another network in the middle of a request fails it once and nev
   await link.connection()!.fetch("/report", { method: "POST", body: "after" });
   await peer.line(/REPORT after/);
   expect(peer.log.filter((line) => line.includes("REPORT y")).length).toBeLessThanOrEqual(1);
-  link.dispose();
 }, 60_000);
 
 test("a computer that cannot prove the pinned key gets no request", async () => {
@@ -283,7 +290,6 @@ test("a computer that cannot prove the pinned key gets no request", async () => 
   // Only the first message of the handshake ever left the phone.
   expect(seen).toMatch(/messages from the phone: \[\d+\] bytes/);
   expect(warnings.length).toBeGreaterThan(0);
-  link.dispose();
 }, 60_000);
 
 test("a key that differs from the one this phone pinned is refused without dialing", async () => {
@@ -293,7 +299,6 @@ test("a key that differs from the one this phone pinned is refused without diali
   await reach(link, "connected");
   const params = { machineId: "test-peer", sessionId: "direct", enrollmentEpoch: "1", pinnedMachineAttachPublicKey: Buffer.alloc(32, 9).toString("base64"), directWsUrl: `ws://${peer.direct}` };
   await expect(core.openTunnel(params, { timeoutMs: 5_000 })).rejects.toMatchObject({ code: "MACHINE_KEY_CHANGED" });
-  link.dispose();
 }, 60_000);
 
 describe("over a real relay", () => {
@@ -326,8 +331,7 @@ describe("over a real relay", () => {
     });
     await link.connection()!.fetch("/report", { method: "POST", body: "after" });
     await second.machine.line(/REPORT after/);
-    link.dispose();
-  }, 120_000);
+  }, 60_000);
 
   test("a token that the computer does not take stops the phone", async () => {
     const peer = await startPeer();
@@ -337,7 +341,6 @@ describe("over a real relay", () => {
     await reach(link, "stopped");
     expect(link.state().phase).toEqual({ name: "stopped", fault: { code: "REPAIR_REQUIRED" } });
     expect(relay.machine.log.some((line) => line.includes("REPORT"))).toBe(false);
-    link.dispose();
   }, 60_000);
 
   test("a WebRTC channel takes over and carries the requests", async () => {
@@ -366,6 +369,5 @@ describe("over a real relay", () => {
     await connection.fetch("/report", { method: "POST", body: "back", timeoutMs: 60_000 });
     await relay.machine.line(/REPORT back/);
     expect(relay.machine.log.filter((line) => line === "REPORT back")).toHaveLength(1);
-    link.dispose();
-  }, 120_000);
+  }, 60_000);
 });
