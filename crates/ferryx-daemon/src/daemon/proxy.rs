@@ -169,7 +169,7 @@ fn lagged_chunk(sequence: u64, gap: ReplayGap, history: &[u8], is_delta: bool) -
         bytes.extend_from_slice(ferryx_remote_core::terminal_wire::HARD_RESET);
     }
     if is_lossy {
-        bytes.extend_from_slice(crate::terminal::output_hub::GAP_SEAM);
+        bytes.extend_from_slice(&crate::terminal::output_hub::notice_above());
     }
     bytes.extend_from_slice(history);
     OutputChunk {

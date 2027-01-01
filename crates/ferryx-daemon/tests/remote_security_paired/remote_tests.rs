@@ -1993,8 +1993,8 @@ async fn a_grid_started_over_says_when_output_is_missing() {
         let backend = Arc::new(GapChunkTestBackend {
             session_id: session_id.clone(),
             tx: tx.clone(),
-            // A repaint of the whole screen, as an owner sends it, starts with a reset.
-            snapshot_history: b"\x1bcRETAINED\r\n".to_vec(),
+            // An owner that repaints the screen starts with a reset and at the top.
+            snapshot_history: b"\x1bc\x1b[HRETAINED\r\n".to_vec(),
             snapshot_start: 1.into(),
             snapshot_sequence: 10.into(),
         });
@@ -2043,10 +2043,18 @@ async fn a_grid_started_over_says_when_output_is_missing() {
             shown = render_frame_text(&read_grid_text_frame(&mut stream).await);
         }
         assert!(shown.contains("RETAINED"), "{shown}");
+        // What a person sees who scrolls up.
+        let scroll = br#"{"type":"scroll","rows":-5}"#;
+        let masked = [&[0x81, 0x80 | scroll.len() as u8, 0, 0, 0, 0][..], scroll].concat();
+        tokio::io::AsyncWriteExt::write_all(&mut stream, &masked)
+            .await
+            .expect("scroll up");
+        let above = render_frame_text(&read_grid_text_frame(&mut stream).await);
+        assert!(above.contains("RETAINED"), "{above}");
         assert_eq!(
-            shown.contains(notice),
+            above.contains(notice),
             start > 11,
-            "from {start}, lagged {lagged}: {shown}"
+            "from {start}, lagged {lagged}: {above}"
         );
         handle.stop();
     }

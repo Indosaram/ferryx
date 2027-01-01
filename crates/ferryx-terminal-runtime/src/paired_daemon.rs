@@ -1,7 +1,7 @@
 //! Daemon relay transport, deliberately independent of the SSH helper runtime.
 //! The owner drives receive and keepalive; no task, process or PTY is spawned here.
 use super::output_hub::{
-    machine_output::contains_image, misses_output, TerminalOutputHub, GAP_SEAM,
+    machine_output::contains_image, misses_output, notice_above, TerminalOutputHub,
 };
 use super::screen_mirror::ScreenMirror;
 use ferryx_daemon_client::remote::machine_protocol as m;
@@ -962,11 +962,10 @@ impl Proxy {
             .missed_after
             .filter(|seen| misses_output(*seen, start, &backfill.history));
         self.hub.publish_gap(&self.id);
-        let mut bytes =
-            Vec::with_capacity(backfill.history.len() + backfill.live.len() + 2 * GAP_SEAM.len());
+        let mut bytes = Vec::with_capacity(backfill.history.len() + backfill.live.len());
         bytes.extend_from_slice(HARD_RESET);
         if self.missed_after.is_some() {
-            bytes.extend_from_slice(GAP_SEAM);
+            bytes.extend_from_slice(&notice_above());
         }
         bytes.extend_from_slice(&backfill.history);
         bytes.extend_from_slice(&backfill.live);
@@ -1071,7 +1070,7 @@ impl Proxy {
                 }
                 if seen.is_some() && self.missed_after.is_some() && bytes.starts_with(HARD_RESET) {
                     let after = HARD_RESET.len();
-                    bytes.splice(after..after, GAP_SEAM.iter().copied());
+                    bytes.splice(after..after, notice_above());
                 }
                 let repaint = if live {
                     None

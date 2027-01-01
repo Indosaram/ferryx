@@ -1144,12 +1144,12 @@ async fn older_history_after_a_catch_up(oldest: u64) {
     // Attaching from the start replays everything there is: no notice after its reset.
     assert!(text.contains("\x1bcNEWEST"));
     let marker = crate::terminal::paired_daemon::HISTORY_REBUILT;
-    let notice: &[u8] = if oldest > 11 {
-        crate::terminal::output_hub::GAP_SEAM
+    let notice = if oldest > 11 {
+        crate::terminal::output_hub::notice_above()
     } else {
-        b""
+        Vec::new()
     };
-    let rebuilt = [b"\x1bc", notice, b"FIRST-IMAGES-NEWEST", marker].concat();
+    let rebuilt = [&b"\x1bc"[..], &notice, b"FIRST-IMAGES-NEWEST", marker].concat();
     assert!(published.ends_with(&rebuilt));
     drop(proxy);
     relay.shutdown().await;

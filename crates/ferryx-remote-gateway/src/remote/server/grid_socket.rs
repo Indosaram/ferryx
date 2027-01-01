@@ -1,7 +1,7 @@
 //! The terminal grid WebSocket and focus watching.
 
 use super::*;
-use crate::terminal::output_hub::{machine_output::contains_image, misses_output, GAP_SEAM};
+use crate::terminal::output_hub::{machine_output::contains_image, misses_output, notice_above};
 
 pub const GRID_OUTBOUND_CAPACITY: usize = 64;
 
@@ -63,7 +63,7 @@ fn misses(seen: Option<u64>, snapshot: &AttachmentSnapshot) -> bool {
 /// erase a notice written before.
 fn with_notice(history: &[u8]) -> Vec<u8> {
     let (erased, shown) = history.split_at(last_reset_end(history).unwrap_or(0));
-    [erased, GAP_SEAM, shown].concat()
+    [erased, &notice_above(), shown].concat()
 }
 
 fn last_reset_end(bytes: &[u8]) -> Option<usize> {

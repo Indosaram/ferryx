@@ -44,6 +44,12 @@ pub type TerminalAlertPublisher =
 pub const GAP_SEAM: &[u8] =
     b"\r\n\x1b[0m\x1b[33m[Ferryx: output stream gap - some terminal output was missed]\x1b[0m\r\n";
 
+/// [`GAP_SEAM`] above what an empty screen is filled with next. A repaint starts at the top of the
+/// screen and would write over the notice, so that goes into the scrollback first (ED 22).
+pub fn notice_above() -> Vec<u8> {
+    [GAP_SEAM, b"\x1b[22J\x1b[H"].concat()
+}
+
 /// Whether a viewer that had everything up to `seen` lacks output when it is started over with
 /// `history`, which the owner retains from `start` on. Images are retained for longer than the
 /// text between them, so the start proves nothing for a history that holds one.
