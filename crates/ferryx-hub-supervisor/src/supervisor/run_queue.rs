@@ -535,7 +535,7 @@ impl RunQueue {
         goal_id: &str,
         request_id: &str,
         answer: Value,
-    ) -> Result<(), SupervisorError> {
+    ) -> Result<question::Answered, SupervisorError> {
         self.answer_command(goal_id, request_id, &answer).await
     }
 
@@ -1405,8 +1405,11 @@ impl RunQueue {
     }
 
     async fn stop_if_held(&self, goal_id: &str, pane: &pane::WorkerPane) -> bool {
-        match goal_of(&self.pool, goal_id).await {
-            Ok(Some(goal)) if goal.run_state.is_owner_hold() => stop_worker(pane).await,
+        match work_apply::load(&self.pool, goal_id).await {
+            // A pause or a cancel stops the worker; any other block leaves it working.
+            Ok(work) if work.has_pause() || work.phase == Phase::Cancelled => {
+                stop_worker(pane).await
+            }
             Ok(_) => false,
             Err(error) => {
                 tracing::warn!(%error, goal_id, "the goal of a run was not read");
@@ -1435,94 +1438,116 @@ impl RunQueue {
     /// correction the run's dispatch and its request the one whose result counts; otherwise stops
     /// the run, and the next one gets the stopped instruction together with the correction. True
     /// once the run was stopped.
+    ///
+    /// The store records the steer before a byte is typed. One whose outcome was never recorded
+    /// is an unknown send when the run ends, and its request is never typed again.
     async fn correct_live(
         &self,
         run: &mut AdmittedRun,
         pane: &mut pane::WorkerPane,
     ) -> Result<bool, SupervisorError> {
+        let goal_id = run.goal.goal_id.clone();
+        let work = work_apply::load(&self.pool, &goal_id).await?;
+        // While a send is unknown the worker goes on; the correction waits for the run's end.
+        if work.phase != Phase::Running
+            || work.attempt_revision >= work.request_revision
+            || work.has_block(BlockKind::UnknownSend)
+        {
+            return Ok(false);
+        }
         let waiting: Option<(String, String)> = sqlx::query_as(
-            "SELECT d.request_id, d.instruction FROM supervisor_dispatches d
-               JOIN supervisor_goals g ON g.goal_id = d.goal_id AND g.revision = d.goal_revision
-              WHERE d.goal_id = ? AND d.state = 'ready' AND g.run_state = 'running'",
+            "SELECT request_id, instruction FROM supervisor_dispatches
+              WHERE goal_id = ? AND state = 'ready'",
         )
-        .bind(&run.goal.goal_id)
+        .bind(&goal_id)
         .fetch_optional(&self.pool)
         .await?;
         let Some((request_id, instruction)) = waiting else {
             return Ok(false);
         };
-        let now = now_rfc3339();
-        if run.harness.steer {
-            let instruction =
-                super::admission::for_send(&self.pool, &run.goal.lane_key, &instruction).await?;
-            let text = super::admission::for_hub_run(&instruction);
-            let (handed, earlier) = pane.steer(&request_id, &text).await;
-            match handed {
-                Handover::Typed | Handover::Queued { .. } | Handover::Unknown { .. } => {
-                    if let Handover::Unknown { code, message } = &handed {
-                        // It may be in the turn: it is never typed again, and its result counts.
-                        tracing::warn!(
-                            code,
-                            message,
-                            request_id,
-                            "a correction may not have reached the run"
-                        );
-                    }
-                    run.earlier.extend(earlier);
-                    let mut tx = self.pool.begin_write().await?;
-                    sqlx::query(
-                        "UPDATE supervisor_dispatches SET state = 'superseded', updated_at = ?
-                          WHERE request_id = ?",
-                    )
-                    .bind(&now)
-                    .bind(&run.dispatch.request_id)
-                    .execute(&mut *tx)
-                    .await?;
-                    sqlx::query(
-                        "UPDATE supervisor_dispatches SET state = 'started', updated_at = ?1,
-                                (run_id, provider_session_id, claimed_at, accepted_at, started_at) =
-                                (SELECT run_id, provider_session_id, claimed_at, accepted_at, started_at
-                                   FROM supervisor_dispatches WHERE request_id = ?2)
-                          WHERE request_id = ?3",
-                    )
-                    .bind(&now)
-                    .bind(&run.dispatch.request_id)
-                    .bind(&request_id)
-                    .execute(&mut *tx)
-                    .await?;
-                    sqlx::query(
-                        "UPDATE supervisor_goal_runs SET pane_request = ? WHERE run_id = ?",
-                    )
-                    .bind(&request_id)
-                    .bind(&run.run_id)
-                    .execute(&mut *tx)
-                    .await?;
-                    let steered = super::require_dispatch(&mut tx, &request_id).await?;
-                    tx.commit().await?;
-                    self.runtime.revocations().forget(&run.dispatch.request_id);
-                    run.dispatch = steered;
-                    return Ok(false);
-                }
-                Handover::Refused { code, message } => {
-                    tracing::warn!(code, message, "a run was not steered; it is restarted");
-                }
+        if !run.harness.steer {
+            return Ok(stop_worker(pane).await);
+        }
+        let instruction =
+            super::admission::for_send(&self.pool, &run.goal.lane_key, &instruction).await?;
+        let text = super::admission::for_hub_run(&instruction);
+        let steer = Command::Steer {
+            harness_can_steer: true,
+        };
+        match work_apply::apply(&self.pool, &self.runtime, &goal_id, vec![steer]).await {
+            Ok(_) => {}
+            // The goal moved on, or an earlier steer is still open.
+            Err(store::StoreError::Refused(refusal)) => {
+                tracing::debug!(%refusal, %goal_id, "a correction waits");
+                return Ok(false);
             }
+            Err(error) => return Err(work_apply::store_error(error)),
         }
-        if !stop_worker(pane).await {
+        let work = work_apply::load(&self.pool, &goal_id).await?;
+        let Some(claimed) = work.attempt() else {
             return Ok(false);
+        };
+        let attempt = Attempt {
+            request: claimed.request,
+            generation: claimed.generation,
+            run_id: run.run_id.clone(),
+        };
+        // Revoked since the record: nothing is typed, as for a refusal of the pane.
+        let revoked = self
+            .runtime
+            .revocations()
+            .check_before_typing(&request_id)
+            .is_err();
+        let handed = if revoked {
+            None
+        } else {
+            Some(pane.steer(&request_id, &text).await)
+        };
+        let (result, earlier) = match handed {
+            Some((Handover::Typed | Handover::Queued { .. }, earlier)) => {
+                (Command::Steered { attempt }, earlier)
+            }
+            Some((Handover::Unknown { code, message }, earlier)) => {
+                tracing::warn!(%code, %message, %request_id, "a correction may not have reached the run");
+                (
+                    Command::SteerUnknown {
+                        attempt,
+                        code: code.to_string(),
+                    },
+                    earlier,
+                )
+            }
+            refused => {
+                if let Some((Handover::Refused { code, message }, _)) = refused {
+                    tracing::warn!(%code, %message, "a run was not steered; it is restarted");
+                }
+                work_apply::steer_refused(&self.pool, &self.runtime, &goal_id, attempt)
+                    .await
+                    .map_err(work_apply::store_error)?;
+                // The sweep repeats a stop that fails; nothing is claimed until then.
+                stop_worker(pane).await;
+                return Ok(true);
+            }
+        };
+        run.earlier.extend(earlier);
+        match work_apply::apply(&self.pool, &self.runtime, &goal_id, vec![result]).await {
+            Ok(_) => {}
+            Err(store::StoreError::Refused(refusal)) => {
+                tracing::debug!(%refusal, %goal_id, "the run moved on while it was steered");
+                return Ok(false);
+            }
+            Err(error) => return Err(work_apply::store_error(error)),
         }
-        sqlx::query(
-            "UPDATE supervisor_dispatches SET updated_at = ?, instruction =
-                    (SELECT instruction FROM supervisor_dispatches WHERE request_id = ?)
-                    || char(10, 10) || instruction
-              WHERE request_id = ? AND state = 'ready'",
-        )
-        .bind(&now)
-        .bind(&run.dispatch.request_id)
-        .bind(&request_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(true)
+        sqlx::query("UPDATE supervisor_goal_runs SET pane_request = ? WHERE run_id = ?")
+            .bind(&request_id)
+            .bind(&run.run_id)
+            .execute(&self.pool)
+            .await?;
+        let mut conn = self.pool.acquire().await?;
+        let steered = super::require_dispatch(&mut conn, &request_id).await?;
+        self.runtime.revocations().forget(&run.dispatch.request_id);
+        run.dispatch = steered;
+        Ok(false)
     }
 
     /// Records a run's end and what follows from it for its goal, in one transaction.

@@ -1,17 +1,19 @@
 //! A command of a live run that [`super::super::command_guard`] holds is the owner's alone: it is
-//! asked where the work was asked and answered with `answer <code> <number or text>`. A question
-//! whose run ends is reported closed. A harness's own question is a prompt in the worker's pane,
-//! answered there or through the fleet's session prompt gate.
+//! asked where the work was asked and answered with `answer <code> <number or text>`. While it
+//! waits the goal holds a `worker_question` block. A question whose run ends, or whose command
+//! stopped waiting, is closed and its answer goes to the next run as a correction. A harness's own
+//! question is a prompt in the worker's pane, answered there or through the fleet's session prompt
+//! gate.
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use ferryx_hub_work::{store, Attempt, BlockKind, BlockRef, Command, Phase};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
 use super::{RunQueue, RUN_NEEDS_ANSWER};
-use crate::storage::now_rfc3339;
-use crate::supervisor::{SupervisorError, SupervisorGoal};
+use crate::supervisor::{work_apply, SupervisorError, SupervisorGoal};
 
 /// `hub_meta` key prefix of a goal's question waiting for the owner.
 const QUESTION_KEY: &str = "run_question:";
@@ -19,6 +21,17 @@ const QUESTION_KEY: &str = "run_question:";
 const COMMAND_REQUEST: &str = "command:";
 /// The waiting commands of a queue and its clones.
 pub(super) type Commands = Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>;
+
+/// Where an owner's answer went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answered {
+    /// To the command still waiting in the run that asked.
+    ThatRun,
+    /// The run no longer waits: the next one gets it.
+    NextRun,
+    /// The goal is over; nothing will run again.
+    TooLate,
+}
 
 /// The question of a command being waited for. Dropped unanswered (the wait timed out, or the
 /// command's process is gone) it is closed.
@@ -37,7 +50,7 @@ impl Drop for Waiting {
         let goal_id = std::mem::take(&mut self.goal_id);
         let request_id = std::mem::take(&mut self.request_id);
         crate::running_bot::spawn(async move {
-            if let Err(error) = queue.answered(&goal_id, &request_id).await {
+            if let Err(error) = queue.stopped_waiting(&goal_id, &request_id).await {
                 tracing::warn!(%error, %goal_id, "an abandoned command question was not closed");
             }
         });
@@ -51,6 +64,9 @@ struct OpenQuestion {
     /// `(option id, label)`, in the order shown.
     options: Vec<(String, String)>,
     question: String,
+    /// No command waits for it any more.
+    #[serde(default)]
+    closed: bool,
 }
 
 impl RunQueue {
@@ -87,6 +103,7 @@ impl RunQueue {
                 ("deny".to_owned(), crate::locale::text("거절", "Refuse")),
             ],
             question: format!("{asked}\n{command}"),
+            closed: false,
         };
         let key = format!("{QUESTION_KEY}{goal_id}#{request_id}");
         self.open_question(&key, goal_id, run_id, open).await?;
@@ -106,41 +123,125 @@ impl RunQueue {
         goal_id: &str,
         request_id: &str,
         answer: &Value,
-    ) -> Result<(), SupervisorError> {
-        let Some(waiting) = self.take_command(request_id) else {
+    ) -> Result<Answered, SupervisorError> {
+        let found = self
+            .questions()
+            .await?
+            .into_iter()
+            .find(|(goal, open)| goal == goal_id && open.request_id == request_id);
+        let Some((_, open)) = found else {
             return Err(SupervisorError::NotFound {
                 kind: "waiting command",
                 id: request_id.to_owned(),
             });
         };
-        self.answered(goal_id, request_id).await?;
-        if waiting.send(answer["optionId"] == "allow").is_err() {
-            tracing::warn!(goal_id, "the command stopped waiting before its answer");
+        let waiting = self.take_command(request_id);
+        let allowed = answer["optionId"] == "allow";
+        if let Some(waiting) = waiting.filter(|waiting| !waiting.is_closed()) {
+            self.forget_question(goal_id, request_id).await?;
+            self.close_block(goal_id).await?;
+            if waiting.send(allowed).is_ok() {
+                return Ok(Answered::ThatRun);
+            }
         }
-        Ok(())
+        // The answer is kept until the next run has it.
+        let sent = self.carry(goal_id, &open.question, allowed).await?;
+        self.forget_question(goal_id, request_id).await?;
+        self.close_block(goal_id).await?;
+        Ok(sent)
     }
 
-    /// Forgets the question `request_id` and the goal's wait for it.
-    pub(super) async fn answered(
+    /// Queues the answer to a question nobody waits on for the goal's next run.
+    async fn carry(
+        &self,
+        goal_id: &str,
+        question: &str,
+        allowed: bool,
+    ) -> Result<Answered, SupervisorError> {
+        let work = work_apply::load(&self.pool, goal_id).await?;
+        if matches!(work.phase, Phase::Done | Phase::Cancelled) {
+            return Ok(Answered::TooLate);
+        }
+        // A correction carries an unsent instruction along by itself; a sent one is repeated here,
+        // so the next run is not handed the answer alone.
+        let sent: Option<String> = sqlx::query_scalar(
+            "SELECT instruction FROM supervisor_dispatches
+              WHERE goal_id = ?1 AND NOT EXISTS(SELECT 1 FROM supervisor_dispatches
+                     WHERE goal_id = ?1 AND state = 'ready')
+              ORDER BY id DESC LIMIT 1",
+        )
+        .bind(goal_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        let said = if allowed {
+            crate::locale::text("허용", "allowed")
+        } else {
+            crate::locale::text("거절", "refused")
+        };
+        let correction = Command::Correct {
+            revision: work.revision,
+            text: format!(
+                "{}The owner answered your earlier question: {said}.\n{question}",
+                sent.map(|text| format!("{text}\n\n")).unwrap_or_default()
+            ),
+        };
+        work_apply::apply(&self.pool, &self.runtime, goal_id, vec![correction])
+            .await
+            .map_err(work_apply::store_error)?;
+        Ok(Answered::NextRun)
+    }
+
+    /// The command of `request_id` gave up: its question is closed, and still takes an answer.
+    async fn stopped_waiting(
         &self,
         goal_id: &str,
         request_id: &str,
     ) -> Result<(), SupervisorError> {
-        self.forget_question(goal_id, request_id).await?;
         sqlx::query(
-            "UPDATE supervisor_goals SET state_detail = NULL, updated_at = ?
-              WHERE goal_id = ? AND run_state = 'running' AND instr(state_detail, ?) = 1",
+            "UPDATE hub_meta SET value = json_set(value, '$.closed', json('true'))
+              WHERE key = ?",
         )
-        .bind(now_rfc3339())
-        .bind(goal_id)
-        .bind(format!("{RUN_NEEDS_ANSWER}: {request_id}:"))
+        .bind(format!("{QUESTION_KEY}{goal_id}#{request_id}"))
         .execute(&self.pool)
         .await?;
-        self.runtime.changes().announce(goal_id);
-        Ok(())
+        self.close_block(goal_id).await
     }
 
-    /// Stores `open` under `key` and asks it where the goal's work was asked.
+    /// Closes the goal's live question once no command of it waits.
+    async fn close_block(&self, goal_id: &str) -> Result<(), SupervisorError> {
+        if self
+            .asking_goals()
+            .await?
+            .iter()
+            .any(|goal| goal == goal_id)
+        {
+            return Ok(());
+        }
+        let work = work_apply::load(&self.pool, goal_id).await?;
+        let live = work
+            .blocks
+            .iter()
+            .find_map(|block| match (block.kind, &block.reference) {
+                (BlockKind::WorkerQuestion, Some(BlockRef::Request(request))) => Some(*request),
+                _ => None,
+            });
+        let Some(request) = live else {
+            return Ok(());
+        };
+        let answer = Command::Answer {
+            revision: work.revision,
+            request,
+            text: String::new(),
+        };
+        match work_apply::apply(&self.pool, &self.runtime, goal_id, vec![answer]).await {
+            // The run's end closed it first.
+            Ok(_) | Err(store::StoreError::Refused(_)) => Ok(()),
+            Err(error) => Err(work_apply::store_error(error)),
+        }
+    }
+
+    /// Stores `open` under `key`, holds the goal with the live question and asks it where the
+    /// goal's work was asked.
     async fn open_question(
         &self,
         key: &str,
@@ -159,18 +260,28 @@ impl RunQueue {
         .bind(stored)
         .execute(&self.pool)
         .await?;
-        sqlx::query(
-            "UPDATE supervisor_goals SET state_detail = ?, updated_at = ?
-              WHERE goal_id = ? AND run_state = 'running'",
-        )
-        .bind(format!(
-            "{RUN_NEEDS_ANSWER}: {request_id}: {}",
-            open.question
-        ))
-        .bind(now_rfc3339())
-        .bind(goal_id)
-        .execute(&self.pool)
-        .await?;
+        let work = work_apply::load(&self.pool, goal_id).await?;
+        let running = work
+            .run
+            .as_ref()
+            .filter(|run| work.phase == Phase::Running && run.run_id == run_id)
+            .and_then(|run| run.requests.last());
+        if let Some(request) = running {
+            let asked = Command::Asked {
+                attempt: Attempt {
+                    request: *request,
+                    generation: work.generation,
+                    run_id: run_id.to_owned(),
+                },
+                detail: Some(format!(
+                    "{RUN_NEEDS_ANSWER}: {request_id}: {}",
+                    open.question
+                )),
+            };
+            work_apply::apply(&self.pool, &self.runtime, goal_id, vec![asked])
+                .await
+                .map_err(work_apply::store_error)?;
+        }
         self.runtime.changes().announce(goal_id);
         let choices: String = open
             .options
@@ -229,11 +340,21 @@ impl RunQueue {
             };
             json!({ "optionId": option_id })
         };
-        self.answer(&goal_id, &open.request_id, answer).await?;
-        Ok(Some(crate::locale::text(
-            "답을 전달했습니다. 작업이 이어집니다.",
-            "The answer was passed on. The task continues.",
-        )))
+        let said = match self.answer(&goal_id, &open.request_id, answer).await? {
+            Answered::ThatRun => crate::locale::text(
+                "답을 전달했습니다. 작업이 이어집니다.",
+                "The answer was passed on. The task continues.",
+            ),
+            Answered::NextRun => crate::locale::text(
+                "물었던 실행은 끝났습니다. 답은 다음 실행에 전달합니다.",
+                "The run that asked has ended. The answer goes to the next one.",
+            ),
+            Answered::TooLate => crate::locale::text(
+                "작업이 이미 끝나 답을 쓸 수 없습니다.",
+                "The task has already ended, so the answer was not used.",
+            ),
+        };
+        Ok(Some(said))
     }
 
     async fn questions(&self) -> Result<Vec<(String, OpenQuestion)>, SupervisorError> {
@@ -270,45 +391,60 @@ impl RunQueue {
         Ok(())
     }
 
-    /// Tells the owner that the open questions of `goal` can no longer be answered.
+    /// Closes the open questions of `goal`, whose run no longer waits, and tells the owner. One
+    /// of a goal that goes on still takes an answer, for its next run.
     pub(super) async fn close_question(
         &self,
         goal: &SupervisorGoal,
         why: &str,
     ) -> Result<(), SupervisorError> {
-        let stored: Vec<String> = sqlx::query_scalar(
-            "DELETE FROM hub_meta WHERE key = ?1 OR instr(key, ?1 || '#') = 1 RETURNING value",
-        )
-        .bind(format!("{QUESTION_KEY}{}", goal.goal_id))
-        .fetch_all(&self.pool)
-        .await?;
-        for stored in stored {
-            let open: OpenQuestion = serde_json::from_str(&stored)
-                .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+        let goal_id = &goal.goal_id;
+        let open: Vec<OpenQuestion> = self
+            .questions()
+            .await?
+            .into_iter()
+            .filter(|(id, open)| id == goal_id && !open.closed)
+            .map(|(_, open)| open)
+            .collect();
+        if open.is_empty() {
+            return Ok(());
+        }
+        let work = work_apply::load(&self.pool, goal_id).await?;
+        let over = matches!(work.phase, Phase::Done | Phase::Cancelled);
+        for open in open {
             // A command still waiting is refused.
             drop(self.take_command(&open.request_id));
-            let body = crate::locale::text(
-                &format!(
-                    "질문({})은 더 답할 수 없습니다: {why}\n{}",
-                    open.code, open.question
-                ),
-                &format!(
-                    "Question {} can no longer be answered: {why}\n{}",
-                    open.code, open.question
-                ),
-            );
-            let key = format!("run-question-lost:{}:{}", goal.goal_id, open.request_id);
-            super::super::goal_report::report_line(&self.pool, &goal.goal_id, &key, &body).await?;
+            let (code, question) = (&open.code, &open.question);
+            let body = if over {
+                self.forget_question(goal_id, &open.request_id).await?;
+                crate::locale::text(
+                    &format!("질문({code})은 더 답할 수 없습니다: {why}\n{question}"),
+                    &format!("Question {code} can no longer be answered: {why}\n{question}"),
+                )
+            } else {
+                self.stopped_waiting(goal_id, &open.request_id).await?;
+                crate::locale::text(
+                    &format!(
+                        "질문({code})을 물은 실행이 끝났습니다: {why}\n{question}\n'answer {code} <번호 또는 답>'으로 답하면 다음 실행에 전달합니다."
+                    ),
+                    &format!(
+                        "The run that asked question {code} no longer waits: {why}\n{question}\nReply 'answer {code} <number or text>' and the next run gets it."
+                    ),
+                )
+            };
+            let key = format!("run-question-lost:{goal_id}:{}", open.request_id);
+            super::super::goal_report::report_line(&self.pool, goal_id, &key, &body).await?;
         }
         Ok(())
     }
 
-    /// The goals with a question waiting for the owner.
+    /// The goals with a question a command waits on.
     pub(super) async fn asking_goals(&self) -> Result<Vec<String>, SupervisorError> {
         Ok(self
             .questions()
             .await?
             .into_iter()
+            .filter(|(_, open)| !open.closed)
             .map(|(goal, _)| goal)
             .collect())
     }

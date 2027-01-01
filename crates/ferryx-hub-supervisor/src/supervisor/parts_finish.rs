@@ -19,6 +19,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use sqlx::SqlitePool;
 
+use ferryx_hub_work::store;
+
 use super::orchestration::HarnessInfo;
 use super::pane_host::{PaneRole, TurnOutcome};
 use super::plan_parts::{parts_of, PartStatus};
@@ -700,25 +702,20 @@ impl Finisher {
                 return Ok(Review::Pending);
             }
         }
-        let inserted = sqlx::query(
-            "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state,
-                    created_at)
-             SELECT ?, ?, COALESCE(MAX(attempt), 0) + 1, ?, 'running', ?
-               FROM supervisor_goal_runs WHERE goal_id = ?",
-        )
-        .bind(&run_id)
-        .bind(&goal.goal_id)
-        .bind(&harness)
-        .bind(now_rfc3339())
-        .bind(&goal.goal_id)
-        .execute(&self.pool)
+        let inserted = async {
+            let mut conn = self.pool.acquire().await?;
+            let at = now_rfc3339();
+            store::open_side_run(&mut conn, &goal.goal_id, &run_id, &harness, &at)
+                .await
+                .map_err(super::work_apply::store_error)
+        }
         .await;
         if let Err(error) = inserted {
             self.live
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .remove(&run_id);
-            return Err(error.into());
+            return Err(error);
         }
         // A reviewer reads; it never uses the vault.
         let spec = WorkerSpec {
@@ -771,16 +768,10 @@ impl Finisher {
         state: &str,
         failure: Option<&str>,
     ) -> Result<(), SupervisorError> {
-        sqlx::query(
-            "UPDATE supervisor_goal_runs SET state = ?, failure = ?, ended_at = ?
-              WHERE run_id = ? AND state = 'running'",
-        )
-        .bind(state)
-        .bind(failure)
-        .bind(now_rfc3339())
-        .bind(run_id)
-        .execute(&self.pool)
-        .await?;
+        let mut conn = self.pool.acquire().await?;
+        store::end_side_run(&mut conn, run_id, state, failure, &now_rfc3339())
+            .await
+            .map_err(super::work_apply::store_error)?;
         Ok(())
     }
 

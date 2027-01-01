@@ -5,10 +5,12 @@ use super::stop_workers::{stop_asked_workers, Stop};
 use crate::agent_control::AgentControl;
 use ferryx_hub_work::store::{self, Applied, Context, StoreError};
 use ferryx_hub_work::{
-    Attempt, BlockKind, BlockRef, Command, NotSentReason, Phase, RunOutcome, Work,
+    Attempt, BlockKind, BlockRef, Command, DispatchState, NotSentReason, Phase, RunFailure,
+    RunOutcome, Work,
 };
 use sqlx::{SqliteConnection, SqlitePool};
 
+use super::dispatcher::HUB_RESTARTED;
 use super::{SupervisorError, SupervisorRuntime};
 use crate::storage::WriteTx;
 
@@ -131,6 +133,104 @@ pub(super) async fn started(
     Ok(applied)
 }
 
+/// The pane refused a steered correction: the run ends once its worker stops, and the next one
+/// carries both texts.
+pub(super) async fn steer_refused(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal_id: &str,
+    attempt: Attempt,
+) -> Result<(), StoreError> {
+    let mut tx = pool.begin_write().await?;
+    sqlx::query(
+        "UPDATE supervisor_goal_runs SET stop_asked_at = ? WHERE run_id = ? AND stop_asked_at IS NULL",
+    )
+    .bind(chrono::Utc::now().to_rfc3339())
+    .bind(&attempt.run_id)
+    .execute(&mut *tx)
+    .await?;
+    let applied = apply_in(&mut tx, rt, goal_id, Command::SteerRefused { attempt }).await?;
+    tx.commit().await?;
+    announce(pool, rt, &applied).await;
+    Ok(())
+}
+
+/// The owner stopped everything: records the end of the run `run_id`, having first asked for its
+/// pane to be stopped, so a hub that dies before it does repeats the stop.
+pub(super) async fn end_stopped(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal_id: &str,
+    run_id: &str,
+    handed: bool,
+) -> Result<(), SupervisorError> {
+    let now = chrono::Utc::now().to_rfc3339();
+    sqlx::query(
+        "UPDATE supervisor_goal_runs SET stop_asked_at = ?
+          WHERE run_id = ? AND pane_state = 'open' AND stop_asked_at IS NULL",
+    )
+    .bind(&now)
+    .bind(run_id)
+    .execute(pool)
+    .await?;
+    if run_id.starts_with("review:") {
+        let mut conn = pool.acquire().await?;
+        return store::end_side_run(&mut conn, run_id, "stopped", None, &now)
+            .await
+            .map_err(store_error);
+    }
+    let work = load(pool, goal_id).await?;
+    let claimed = work
+        .attempt()
+        .filter(|d| work.phase == Phase::Sending && d.run_id.as_deref() == Some(run_id));
+    let Some(claimed) = claimed else {
+        let outcome = RunOutcome::Interrupted {
+            failure: RunFailure {
+                code: OWNER_STOPPED.to_owned(),
+                text: String::new(),
+            },
+        };
+        return end_run(pool, rt, goal_id, run_id, outcome, None)
+            .await
+            .map(drop);
+    };
+    let attempt = Attempt {
+        request: claimed.request,
+        generation: claimed.generation,
+        run_id: run_id.to_owned(),
+    };
+    // Once typing began it may have reached the worker.
+    let command = if handed {
+        Command::SendUnknown {
+            attempt,
+            code: OWNER_STOPPED.to_owned(),
+        }
+    } else {
+        Command::NotSent {
+            attempt,
+            reason: NotSentReason::Held,
+        }
+    };
+    match apply(pool, rt, goal_id, vec![command]).await {
+        Ok(_) | Err(StoreError::Refused(_)) => Ok(()),
+        Err(error) => Err(store_error(error)),
+    }
+}
+
+const OWNER_STOPPED: &str = "OWNER_STOPPED";
+
+/// A steered correction whose outcome was never recorded may have been typed: before its run
+/// ends it becomes an unknown send, so its request is never typed again.
+fn unrecorded_steer(work: &Work, attempt: &Attempt) -> Option<Command> {
+    let open = work
+        .attempt()
+        .is_some_and(|d| d.state == DispatchState::Claimed && !d.earlier.is_empty());
+    open.then(|| Command::SteerUnknown {
+        attempt: attempt.clone(),
+        code: HUB_RESTARTED.to_owned(),
+    })
+}
+
 /// The live attempt of the goal's run `run_id`, while the goal is running it.
 fn live_attempt(work: &Work, run_id: &str) -> Option<Attempt> {
     if work.phase != Phase::Running {
@@ -153,15 +253,17 @@ pub(super) async fn end_run(
     outcome: RunOutcome,
     then: Option<Command>,
 ) -> Result<bool, SupervisorError> {
-    let Some(attempt) = live_attempt(&load(pool, goal_id).await?, run_id) else {
+    let work = load(pool, goal_id).await?;
+    let Some(attempt) = live_attempt(&work, run_id) else {
         return Ok(false);
     };
+    let unrecorded = unrecorded_steer(&work, &attempt);
     let ended = Command::RunEnded {
         attempt,
         outcome,
         usage: None,
     };
-    let commands = std::iter::once(ended).chain(then).collect();
+    let commands = unrecorded.into_iter().chain([ended]).chain(then).collect();
     apply(pool, rt, goal_id, commands)
         .await
         .map_err(store_error)?;
@@ -187,6 +289,11 @@ pub(super) async fn end_recorded_run(
     let Some(attempt) = live_attempt(&work, run_id) else {
         return Ok(());
     };
+    if let Some(unrecorded) = unrecorded_steer(&work, &attempt) {
+        apply_in(&mut tx, rt, goal_id, unrecorded)
+            .await
+            .map_err(store_error)?;
+    }
     let command = Command::RunEnded {
         attempt,
         outcome,

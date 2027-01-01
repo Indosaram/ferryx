@@ -1,7 +1,10 @@
 use ferryx_hub_engine::supervisor::owner_commands::*;
 use ferryx_hub_engine::supervisor::owner_decision;
 use ferryx_hub_engine::supervisor::usage_limits::{self};
+use ferryx_hub_work::{Attempt, Command};
 use sqlx::SqlitePool;
+
+use crate::run_queue_tests::{admit, command, OWNER};
 
 #[tokio::test]
 async fn stop_blocks_starts_and_stops_running_runs_until_resume() {
@@ -10,18 +13,46 @@ async fn stop_blocks_starts_and_stops_running_runs_until_resume() {
         .execute(&pool)
         .await
         .unwrap();
-    for (run, state) in [("r1", "running"), ("r2", "queued")] {
-        sqlx::query(
-            "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state, created_at)
-             VALUES(?, ?, 1, 'h', ?, 'now')",
-        )
-        .bind(run)
-        .bind(run)
-        .bind(state)
-        .execute(&pool)
+    // A run that works and a queued choice row, of a real goal: a stop records the end of a
+    // run through a command, which needs the goal it belongs to.
+    ferryx_hub_engine::supervisor::provision_owner(
+        &pool,
+        OWNER,
+        "qa-supervisor",
+        "qa:qa-supervisor",
+        ferryx_hub_engine::agent_control::LOCAL_HOST_ID,
+        env!("CARGO_MANIFEST_DIR"),
+    )
+    .await
+    .unwrap();
+    let goal = admit(&pool, "m-1").await;
+    let claim = Command::Claim {
+        run_id: "r1".into(),
+        harness_id: "h".into(),
+        account_id: String::new(),
+    };
+    command(&pool, &goal, claim).await;
+    let work = ferryx_hub_work::store::load(&mut pool.acquire().await.unwrap(), &goal)
         .await
         .unwrap();
-    }
+    let claimed = work.attempt().unwrap();
+    let started = Command::Started {
+        attempt: Attempt {
+            request: claimed.request,
+            generation: claimed.generation,
+            run_id: "r1".into(),
+        },
+        session: "s-1".into(),
+    };
+    command(&pool, &goal, started).await;
+    sqlx::query(
+        "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state, created_at)
+         VALUES('r2', ?, 2, 'h', 'queued', 'now')",
+    )
+    .bind(&goal)
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO scheduled_jobs(id, expression, payload_json, enabled, next_run_at, delivery_json)
          VALUES('job', 'every 10m', '{}', 1, '2020-01-01T00:00:00Z', '[]')",

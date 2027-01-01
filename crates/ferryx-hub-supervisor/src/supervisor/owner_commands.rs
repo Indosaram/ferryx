@@ -336,16 +336,22 @@ async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
         }
     };
     announce_stop_change();
-    let runs: Vec<(String, Option<String>, bool)> = sqlx::query_as(
-        "UPDATE supervisor_goal_runs SET state = 'stopped', ended_at = ?
+    // A run row, and a claim nothing has started yet.
+    let live: Vec<(String, String, Option<String>, bool, bool)> = sqlx::query_as(
+        "SELECT run_id, goal_id, fap_thread, pane_state IS NOT NULL, handed_at IS NOT NULL
+           FROM supervisor_goal_runs
           WHERE state = 'running' OR (state = 'queued' AND run_id IN
                 (SELECT run_id FROM supervisor_dispatches
-                  WHERE state = 'claimed' AND run_id IS NOT NULL))
-          RETURNING run_id, fap_thread, pane_state IS NOT NULL",
+                  WHERE state = 'claimed' AND run_id IS NOT NULL))",
     )
-    .bind(&now)
     .fetch_all(pool)
     .await?;
+    let runtime = SupervisorRuntime::current();
+    let mut runs = Vec::with_capacity(live.len());
+    for (run_id, goal_id, thread, in_pane, handed) in live {
+        super::work_apply::end_stopped(pool, &runtime, &goal_id, &run_id, handed).await?;
+        runs.push((run_id, thread, in_pane));
+    }
     let workers: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT DISTINCT b.goal_id, b.host_id, b.provider_session_id
            FROM supervisor_execution_bindings b

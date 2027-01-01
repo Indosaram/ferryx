@@ -37,6 +37,7 @@ pub use super::{
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::storage::WriteTx;
 use ferryx_hub_work::{store, Attempt, BlockKind, Command, NotSentReason, RunFailure, RunOutcome};
 use sqlx::SqlitePool;
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -51,7 +52,7 @@ use super::receipts::{
 use super::run_queue::{LiveRun, RunAdmission, RunQueue, RUN_QUEUED};
 use super::work_apply::{self, store_error};
 use super::{
-    attach_session, claim_moved, execution_binding_of, goal_of, identity_of, Dispatch, DispatchRow,
+    attach_session_in, claim_moved, execution_binding_of, goal_of, identity_of, Dispatch, DispatchRow,
     ExecutionBinding, ExecutionKind, RunState, SupervisorError, SupervisorGoal, SupervisorRuntime,
     DISPATCH_COLUMNS,
 };
@@ -1432,20 +1433,22 @@ impl Dispatcher {
         attempt: &Attempt,
         session: &str,
     ) -> Result<(), SupervisorError> {
+        let mut tx = self.pool.begin_write().await?;
         sqlx::query(
             "UPDATE supervisor_goal_runs SET fap_thread = ?, pane_state = 'open' WHERE run_id = ?",
         )
         .bind(session)
         .bind(&attempt.run_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        attach_session(
-            &self.pool,
+        attach_session_in(
+            &mut tx,
             &claimed.goal_id,
             i64::try_from(attempt.generation).unwrap_or(i64::MAX),
             session,
         )
         .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1665,6 +1668,12 @@ impl Dispatcher {
             .await
             .map_err(|error| SupervisorError::Storage(error.to_string()))?;
         let lane = super::lane_launch::context(&self.pool, goal, host, &cwd).await?;
+        // On record first: a hub that dies around the launch asks the owner, as the pane may exist.
+        sqlx::query("UPDATE supervisor_goal_runs SET pane_launch = ? WHERE run_id = ?")
+            .bind(&attempt.run_id)
+            .bind(&attempt.run_id)
+            .execute(&self.pool)
+            .await?;
         match paired.launch_agent_pane(host, &cwd, &lane).await {
             Ok(launched) => self.bind_launched(goal, claimed, attempt, launched).await,
             Err(refusal) => {

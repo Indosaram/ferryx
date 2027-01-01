@@ -258,9 +258,21 @@ pub async fn attach_session(
     generation: i64,
     provider_session_id: &str,
 ) -> Result<ExecutionBinding, SupervisorError> {
-    require_id("provider session id", provider_session_id, MAX_ID_CHARS)?;
     let mut tx = pool.begin_write().await?;
-    let binding = require_binding(&mut tx, goal_id).await?;
+    let binding = attach_session_in(&mut tx, goal_id, generation, provider_session_id).await?;
+    tx.commit().await?;
+    Ok(binding)
+}
+
+/// [`attach_session`] inside the caller's write transaction.
+pub async fn attach_session_in(
+    conn: &mut SqliteConnection,
+    goal_id: &str,
+    generation: i64,
+    provider_session_id: &str,
+) -> Result<ExecutionBinding, SupervisorError> {
+    require_id("provider session id", provider_session_id, MAX_ID_CHARS)?;
+    let binding = require_binding(conn, goal_id).await?;
     check_generation(binding.generation, generation)?;
     match binding.provider_session_id.as_deref() {
         Some(existing) if existing == provider_session_id => return Ok(binding),
@@ -279,9 +291,8 @@ pub async fn attach_session(
     .bind(provider_session_id)
     .bind(&now)
     .bind(goal_id)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
-    tx.commit().await?;
     Ok(ExecutionBinding {
         provider_session_id: Some(provider_session_id.to_owned()),
         updated_at: now,
