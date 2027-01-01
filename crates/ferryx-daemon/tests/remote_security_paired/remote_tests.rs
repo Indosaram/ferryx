@@ -1986,14 +1986,15 @@ async fn recovery_consistency_grid_socket_non_empty_gap_chunk_covered_by_snapsho
 async fn a_grid_started_over_says_when_output_is_missing() {
     use std::sync::atomic::Ordering::SeqCst;
     let notice = crate::terminal::screen_mirror::GAP_SEAM_TEXT;
-    for (start, lagged) in [(30, false), (30, true), (11, false), (11, true)] {
+    for (start, lagged) in [(30, false), (45, false), (30, true), (11, false), (11, true)] {
         // One subscriber slower than this falls behind: nothing else runs while the test sends.
         let (tx, _) = tokio::sync::broadcast::channel(16);
         let session_id = "test-gap-notice".to_string();
         let backend = Arc::new(GapChunkTestBackend {
             session_id: session_id.clone(),
             tx: tx.clone(),
-            snapshot_history: b"RETAINED\r\n".to_vec(),
+            // A repaint of the whole screen, as an owner sends it, starts with a reset.
+            snapshot_history: b"\x1bcRETAINED\r\n".to_vec(),
             snapshot_start: 1.into(),
             snapshot_sequence: 10.into(),
         });
@@ -2036,11 +2037,15 @@ async fn a_grid_started_over_says_when_output_is_missing() {
         } else {
             backend_test_send_gap(&tx, 40);
         }
-        let shown = render_frame_text(&read_grid_text_frame(&mut stream).await);
+        let mut shown = render_frame_text(&read_grid_text_frame(&mut stream).await);
+        if start > 40 {
+            // Everything retained came after the gap: the empty grid is sent first.
+            shown = render_frame_text(&read_grid_text_frame(&mut stream).await);
+        }
         assert!(shown.contains("RETAINED"), "{shown}");
         assert_eq!(
             shown.contains(notice),
-            start == 30,
+            start > 11,
             "from {start}, lagged {lagged}: {shown}"
         );
         handle.stop();

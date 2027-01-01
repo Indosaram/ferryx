@@ -705,11 +705,13 @@ describe("paired panes whose owner restores them", () => {
       let state = { ...makeState(panes), activityBySessionId: {} } as WorkspaceState;
       let emit: (status: TerminalRemoteStatus) => void = () => {};
       let panesChanged: (hostId: string) => void = () => {};
+      let saved: () => void = () => {};
       const refreshPaired = vi.fn(() => () => undefined);
       const stop = startPairedRemoteWatcher({
         listProjects: () => [project],
         getState: () => state,
-        dispatch: (_id, action) => { state = workspaceReducer(state, action); },
+        dispatch: (_id, action) => { state = workspaceReducer(state, action); saved(); },
+        subscribeSnapshots: (listener) => { saved = listener; return () => undefined; },
         refreshPaired,
         ownerFor: () => owner as unknown as PairedOwnerAdapter,
         subscribeStatus: async (handler) => { emit = handler; return () => undefined; },
@@ -720,7 +722,7 @@ describe("paired panes whose owner restores them", () => {
       await vi.advanceTimersByTimeAsync(0);
       return {
         stop, refreshPaired, pane: (id = "pane-1") => state.sessions[id]!,
-        add: (session: TerminalSession) => { state = { ...state, sessions: { ...state.sessions, [session.id]: session } }; },
+        add: (session: TerminalSession) => { state = { ...state, sessions: { ...state.sessions, [session.id]: session } }; saved(); },
         status: (status: Partial<TerminalRemoteStatus>, backendSessionId = "paired-proxy-1") => emit({
           sessionId: backendSessionId, descriptor: matchingDescriptor({ backendSessionId }), generation: 0, replayGap: null, ...status,
         } as TerminalRemoteStatus),
@@ -743,19 +745,41 @@ describe("paired panes whose owner restores them", () => {
     }
 
     it.each([
-      ["before this window listened", 0],
-      ["while its project was not listed yet", PAIRED_REMOTE_WATCHER_RETRY_INTERVAL_MS],
-    ])("says who controls a pane whose refusal was announced %s", async (_when, wait) => {
+      ["before this window listened", true],
+      ["before the pane had its proxy", false],
+    ])("says who controls a pane whose refusal was announced %s", async (_when, isShown) => {
       const { owner } = sharedOwner();
       native.getTerminalRemoteStatus.mockResolvedValue({ type: "remoteSessionDetailsOk", paired: { generation: 0, ...heldBy("Phone") } });
       const adopted = pairedSession({ backendSessionId: "daemon-session:proxy-1", lifecycle: "working", remoteGeneration: undefined });
-      const window = await desktop(owner, wait === 0 ? [adopted] : []);
-      if (wait > 0) window.add(adopted);
+      const window = await desktop(owner, isShown ? [adopted] : []);
+      if (!isShown) window.add(adopted);
 
-      await vi.advanceTimersByTimeAsync(wait);
+      await vi.advanceTimersByTimeAsync(0);
 
       expect(window.pane()).toMatchObject({ recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" }, remoteFailure: { holder: "Phone" } });
       expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(1);
+
+      // An older copy of the panes written back does not hide it for good.
+      window.add(adopted);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(window.pane()).toMatchObject({ remoteFailure: { holder: "Phone" } });
+      native.getTerminalRemoteStatus.mockReset();
+      window.stop();
+    });
+
+    it("asks once about a pane whose proxy tells nothing, until the next check", async () => {
+      const { owner } = sharedOwner();
+      native.getTerminalRemoteStatus.mockResolvedValue({ type: "remoteSessionDetailsOk", paired: { state: "connected", generation: 1, failure: null } });
+      const adopted = pairedSession({ backendSessionId: "daemon-session:proxy-1", lifecycle: "working", remoteGeneration: undefined });
+      const window = await desktop(owner, [adopted]);
+      for (let change = 0; change < 3; change += 1) {
+        window.add(adopted);
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(PAIRED_REMOTE_WATCHER_RETRY_INTERVAL_MS);
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(2);
       native.getTerminalRemoteStatus.mockReset();
       window.stop();
     });
