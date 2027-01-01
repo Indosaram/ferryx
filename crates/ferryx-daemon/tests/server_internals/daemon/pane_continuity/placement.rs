@@ -1887,19 +1887,22 @@ async fn waiting_tabs_follow_at_a_start_and_are_not_announced() {
     let many = |count: usize| -> Vec<SharedTab> {
         (0..count).map(|at| web(&format!("new{at}"))).collect()
     };
+    let wait = ["old0", "old1", "old2"].map(web);
     host.store_as_older_version(vec![
-        stored(&waiting, 1, vec![web("old0"), web("old1")]),
+        stored(&waiting, 1, wait.into()),
         stored(&key, 2, many(127)),
     ]);
     let daemon = host.restart_with(&[]).await;
     assert_eq!(names(&daemon, &key)[127..], ["old0"]);
 
     let mut changes = daemon.service.pane_continuity.subscribe_layout_changes();
+    daemon.put(Some(&key), many(127)).await;
+    assert_eq!(names(&daemon, &key)[127..], ["old1"]);
     daemon.put(Some(&key), many(1)).await;
-    assert_eq!(names(&daemon, &key), ["new0", "old1"]);
+    assert_eq!(names(&daemon, &key), ["new0", "old2"]);
     let told = std::iter::from_fn(|| changes.try_recv().ok());
     let told: Vec<_> = told.map(|it| it.worktree_key.unwrap()).collect();
-    assert_eq!(told, [&*key, &*key]);
+    assert_eq!(told, [&*key; 4]);
 }
 
 /// A document keeps its start when it only changes its key, so its clients go on from what they read.
