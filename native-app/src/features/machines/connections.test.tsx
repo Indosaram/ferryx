@@ -2,7 +2,7 @@ import { act, fireEvent, screen } from "@testing-library/react-native";
 import { Alert, Platform } from "react-native";
 
 import { strings } from "../../strings";
-import { answer, computer, DRAFT, layOut, openComputer, openPhone, PAIRED, refused, SIGNED_IN } from "../testing/phone";
+import { answer, computer, DRAFT, layOut, openComputer, openPhone, openRow, PAIRED, refused, SIGNED_IN } from "../testing/phone";
 import { statusOf } from "./describe";
 import { createMachineTools } from "./tools";
 
@@ -50,7 +50,7 @@ test("after an update the same screen checks again and goes on", async () => {
   let old = true;
   const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => (old ? Promise.reject(refused("UPDATE_REQUIRED")) : online()) });
   await layOut("machines");
-  await press("machine-account:studio");
+  await openRow("machine-account:studio");
   await phone.settled();
   old = false;
   await fireEvent.press(screen.getByText(say.update.check));
@@ -64,7 +64,7 @@ test("a pairing that the computer refuses is replaced through the sign-in, and d
   await press("paired-computers");
   await layOut("machines");
   expect(screen.getByText(say.status.unpaired)).toBeTruthy();
-  await press("machine-paired:https://relay.ferryx.dev/host/attic");
+  await openRow("machine-paired:https://relay.ferryx.dev/host/attic");
   await phone.settled();
   await fireEvent.press(screen.getByText(strings.connection.signInAgain));
   const asked = jest.mocked(Alert.alert).mock.lastCall?.[2];

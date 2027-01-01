@@ -147,6 +147,9 @@ export async function layOut(testID: string) {
   await fireEvent(screen.getByTestId(testID), "layout", { nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 700 } } });
 }
 
+/** Presses a row that has a context menu: the library's own `press` does not get past the menu's native view. */
+export const openRow = (testID: string) => fireEvent(screen.getByTestId(testID), "click", {});
+
 type World = { data: PhoneData; clock: ReturnType<typeof manualClock>; network: ReturnType<typeof fakeNetwork>; app: ReturnType<typeof fakeApp> };
 
 function testEngine({ data, clock, network, app }: World, open: (target: Target) => Promise<LiveConnection>) {

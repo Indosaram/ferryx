@@ -3,7 +3,7 @@ import * as Camera from "expo-camera";
 import { Alert } from "react-native";
 
 import { strings } from "../../strings";
-import { answer, computer, layOut, openComputer, openPhone, PAIRED, refused, RELAY, SIGNED_IN } from "../testing/phone";
+import { answer, computer, layOut, openComputer, openPhone, openRow, PAIRED, refused, RELAY, SIGNED_IN } from "../testing/phone";
 
 jest.mock("expo-camera", () => ({ CameraView: jest.requireActual("react-native").View, useCameraPermissions: jest.fn() }));
 
@@ -76,10 +76,10 @@ test("a computer that is added by its code is approved only after the question",
   await phone.settled();
   expect(phone.service.approve).toHaveBeenCalledWith(expect.anything(), request, "ABCD-EFGH");
   await layOut("machines");
-  expect(screen.getByText(say.joining("Box"))).toBeTruthy();
+  expect(screen.getByLabelText(say.joining("Box"))).toBeTruthy();
   jest.mocked(phone.service.computers).mockResolvedValue([computer("studio"), computer("box", { name: "Box" })]);
   await phone.pass(30_000);
-  expect(screen.queryByText(say.joining("Box"))).toBeNull();
+  expect(screen.queryByLabelText(say.joining("Box"))).toBeNull();
   expect(screen.getByText("Box")).toBeTruthy();
 });
 
@@ -133,7 +133,7 @@ test("an open computer leads to its resources and agent accounts", async () => {
   });
   const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => studio.connection });
   await layOut("machines");
-  await press("machine-account:studio");
+  await openRow("machine-account:studio");
   await phone.settled();
   await press("open-tools");
   await phone.settled();
@@ -153,7 +153,7 @@ test("an open computer leads to its resources and agent accounts", async () => {
 test("a computer that reports nothing says so instead of numbers", async () => {
   const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")] });
   await layOut("machines");
-  await press("machine-account:studio");
+  await openRow("machine-account:studio");
   await phone.settled();
   await press("open-tools");
   await phone.settled();
@@ -163,7 +163,7 @@ test("a computer that reports nothing says so instead of numbers", async () => {
 test("versions that do not fit together ask for an update", async () => {
   const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => Promise.reject(refused("UPDATE_REQUIRED")) });
   await layOut("machines");
-  await press("machine-account:studio");
+  await openRow("machine-account:studio");
   await phone.settled();
   expect(screen.getByText(say.update.title)).toBeTruthy();
 });
@@ -171,7 +171,7 @@ test("versions that do not fit together ask for an update", async () => {
 test("the details name the network, the service and the computer", async () => {
   const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")] });
   await layOut("machines");
-  await press("machine-account:studio");
+  await openRow("machine-account:studio");
   await phone.settled();
   await press("open-details");
   expect(screen.getByText("relay.ferryx.dev")).toBeTruthy();
