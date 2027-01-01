@@ -228,6 +228,10 @@ fn a_store_whose_version_cannot_be_read_is_left_alone() {
     for (path, file) in [(&plain, &plain), (&encrypted, &encrypted), (&backup, &kept)] {
         let before = contents(path);
         readable(file, 0o000);
+        if std::fs::File::open(file).is_ok() {
+            eprintln!("skipped: this user may read every file");
+            return;
+        }
         let result = init_encrypted_database_pool(path, KEY);
         assert!(result.is_err(), "{} was opened", file.display());
         assert!(file.exists(), "{} was moved", file.display());
@@ -257,7 +261,7 @@ fn a_newer_version_only_in_the_write_ahead_log_is_refused_and_unchanged() {
 
 /// The store as a writer leaves it that was killed inside a transaction, in the journal mode of
 /// older builds: changed pages in the file, and the journal that undoes them.
-fn killed_writer(name: &str, newer: bool) -> (std::path::PathBuf, Vec<u8>) {
+fn killed_writer(name: &str, newer: bool) -> std::path::PathBuf {
     let source = temp_db_path(&format!("{name}-source"));
     let pool = init_encrypted_database_pool(&source, KEY).unwrap().pool;
     let conn = pool.get().unwrap();
@@ -285,12 +289,12 @@ fn killed_writer(name: &str, newer: bool) -> (std::path::PathBuf, Vec<u8>) {
         "the test needs a half-written store"
     );
     conn.execute_batch("ROLLBACK").unwrap();
-    (path, committed)
+    path
 }
 
 #[test]
 fn a_store_whose_writer_was_killed_recovers() {
-    let (path, _) = killed_writer("hot-journal", false);
+    let path = killed_writer("hot-journal", false);
     let pool = init_encrypted_database_pool(&path, KEY).unwrap();
     assert!(pool.encrypted);
     let kept: String = pool
@@ -304,10 +308,17 @@ fn a_store_whose_writer_was_killed_recovers() {
 
 #[test]
 fn a_killed_writers_store_of_a_newer_build_is_recovered_and_refused() {
-    let (path, committed) = killed_writer("hot-journal-newer", true);
+    let path = killed_writer("hot-journal-newer", true);
     refused(init_encrypted_database_pool(&path, KEY).err());
-    assert!(
-        std::fs::read(&path).unwrap() == committed,
-        "the store changed"
-    );
+
+    // SQLite put back what was committed, and nothing else happened.
+    let recovered = contents(&path);
+    refused(init_encrypted_database_pool(&path, KEY).err());
+    assert!(contents(&path) == recovered, "the refused store changed");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.pragma_update(None, "key", KEY).unwrap();
+    let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+    assert_eq!(count("SELECT count(*) FROM accounts WHERE id = 'kept'"), 1);
+    let filler = "SELECT count(*) FROM sqlite_master WHERE name = 'filler'";
+    assert_eq!(count(filler), 0);
 }
