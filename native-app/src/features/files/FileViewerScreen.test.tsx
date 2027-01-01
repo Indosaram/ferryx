@@ -44,7 +44,7 @@ test("find steps through the matches and counts them", async () => {
   await fireEvent.changeText(screen.getByTestId("find-input"), "A");
   expect(asked()).toContain('"do":"find"');
   await say({ on: "found", query: "A", count: 3, index: 1, more: false });
-  expect(screen.getByTestId("find-count")).toBeOnTheScreen();
+  expect(await screen.findByTestId("find-count")).toHaveTextContent("1 of 3");
 });
 
 test("back closes a picture that is shown alone before it closes the viewer", async () => {

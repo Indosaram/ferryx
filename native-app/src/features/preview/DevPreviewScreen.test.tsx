@@ -43,7 +43,7 @@ test("only the site itself loads in the frame; a link elsewhere asks first", asy
   const allowed = (url: string, isTopFrame = true) => webViews[0]!.props.onShouldStartLoadWithRequest!({ url, isTopFrame } as never);
   expect(allowed("http://127.0.0.1:4200/page")).toBe(true);
   // The same address in front of another host is another host.
-  expect(allowed("http://127.0.0.1:4200.evil.test/")).toBe(false);
+  expect(allowed("http://127.0.0.1.evil.test:4200/")).toBe(false);
   expect(allowed("http://127.0.0.1:4100/other-proxy")).toBe(false);
   expect(allowed("https://example.com/", false)).toBe(false);
   expect(alert).toHaveBeenCalledTimes(1);

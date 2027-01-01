@@ -1,4 +1,5 @@
 import { createNavigationContainerRef, NavigationContainer, type ParamListBase } from "@react-navigation/native";
+import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-context";
 
 import { ConnectionProvider } from "../../connection/ConnectionProvider";
@@ -62,14 +63,16 @@ export const goTo = createNavigationContainerRef<ParamListBase>();
 /** The app's own navigator, opened on a screen of a feature. */
 export function App({ live, screen, params }: { live: LiveConnection | null; screen: string; params: object }) {
   return (
-    <SafeAreaProvider initialMetrics={initialWindowMetrics}>
-      <ThemeProvider storage={createMemoryThemeStorage()}>
-        <ConnectionProvider access={fakeAccess().port} hosts={memoryHosts()} engine={engineFor(live)}>
-          <NavigationContainer ref={goTo} initialState={{ index: 1, routes: [{ name: "Home" }, { name: screen, params }] }}>
-            <RootStack />
-          </NavigationContainer>
-        </ConnectionProvider>
-      </ThemeProvider>
-    </SafeAreaProvider>
+    <GestureHandlerRootView>
+      <SafeAreaProvider initialMetrics={initialWindowMetrics}>
+        <ThemeProvider storage={createMemoryThemeStorage()}>
+          <ConnectionProvider access={fakeAccess().port} hosts={memoryHosts()} engine={engineFor(live)}>
+            <NavigationContainer ref={goTo} initialState={{ index: 1, routes: [{ name: "Home" }, { name: screen, params }] }}>
+              <RootStack />
+            </NavigationContainer>
+          </ConnectionProvider>
+        </ThemeProvider>
+      </SafeAreaProvider>
+    </GestureHandlerRootView>
   );
 }

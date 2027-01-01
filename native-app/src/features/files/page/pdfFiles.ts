@@ -10,7 +10,7 @@ export class CarriedFiles {
   async fetch({ filename }: { filename: string }): Promise<Uint8Array> {
     const data = carried(filename);
     if (data === undefined) throw new Error(`${filename} is not part of this app`);
-    const unpacked = new Blob([fromBase64(data)]).stream().pipeThrough(new DecompressionStream("gzip"));
+    const unpacked = new Blob([new Uint8Array(fromBase64(data))]).stream().pipeThrough(new DecompressionStream("gzip"));
     return new Uint8Array(await new Response(unpacked).arrayBuffer());
   }
 }

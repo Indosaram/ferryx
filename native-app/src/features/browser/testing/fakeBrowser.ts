@@ -5,6 +5,9 @@ import { encodeFrame } from "./encode";
 const EPOCHS = { browserInstanceId: "i1", browserServiceEpoch: "1", desktopEpoch: "1" };
 const COMMANDS = ["click", "scroll", "insertText", "keypress", "navigate", "back", "forward", "reload", "fill", "show"];
 
+/** The start of a JPEG picture of 400 by 300, as far as anybody reads it here. */
+const JPEG = new Uint8Array([0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 300 >> 8, 300 & 255, 400 >> 8, 400 & 255, 1, 1, 0x11, 0, 0xff, 0xd9]);
+
 type Sent = { type: string; requestId?: string; command?: string; params?: Record<string, unknown> };
 
 /** The computer's side of one browser socket. */
@@ -54,7 +57,7 @@ export class FakeBrowser {
       geometrySource: "wkSnapshot",
       ...change,
     };
-    const frame: Frame = { format: "jpeg", seq, metadata, imageBytes: new Uint8Array([0xff, 0xd8, 0xff]) };
+    const frame: Frame = { format: "jpeg", seq, metadata, imageBytes: JPEG };
     this.socket.onmessage?.({ data: encodeFrame(frame) });
   }
   state(change: object = {}) {
