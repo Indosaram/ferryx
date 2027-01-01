@@ -7,6 +7,7 @@ use super::disk::crash;
 use super::*;
 use crate::attach_bridge::{check_pin, prove_direct_route, test_machine, NativeDirectProbeRequest};
 use crate::car_bridge::credentials::CachedDeviceToken;
+use ferryx_attach_core::generate_attach_identity;
 
 mod measure;
 mod page_server;

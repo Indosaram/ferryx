@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::UNIX_EPOCH;
 
-use ferryx_attach_core::{generate_attach_identity, parse_attach_identity, AttachIdentity};
+use ferryx_attach_core::{parse_attach_identity, AttachIdentity};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -264,21 +264,21 @@ pub struct PhoneKey {
 impl PhoneKey {
     /// A key that is lost anyway gives way to a new one; the phone has to be paired again.
     fn replace_damaged(&self) -> Result<(), StoreError> {
-        if attach_bridge::identity_is_damaged(&self.attach_dir) {
-            self.adopt(&generate_attach_identity())?;
-        }
-        Ok(())
+        attach_bridge::replace_damaged_identity(&self.attach_dir, || self.forget_car_tokens())
+            .map_err(|_| StoreError::KeyUnavailable)
     }
 
     /// Makes the page's key the core's: it is the one paired machines admit. The car's device
     /// tokens go first, because a machine that gave one may admit only the former key.
     fn adopt(&self, key: &AttachIdentity) -> Result<(), StoreError> {
-        attach_bridge::adopt_identity(&self.attach_dir, key, || {
-            self.car
-                .save_device_tokens(&DeviceTokenCache::default())
-                .map_err(|_| BridgeError::StoreFailed)
-        })
-        .map_err(|_| StoreError::KeyUnavailable)
+        attach_bridge::adopt_identity(&self.attach_dir, key, || self.forget_car_tokens())
+            .map_err(|_| StoreError::KeyUnavailable)
+    }
+
+    fn forget_car_tokens(&self) -> Result<(), BridgeError> {
+        self.car
+            .save_device_tokens(&DeviceTokenCache::default())
+            .map_err(|_| BridgeError::StoreFailed)
     }
 }
 

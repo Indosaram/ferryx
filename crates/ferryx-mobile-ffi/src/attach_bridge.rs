@@ -177,10 +177,19 @@ fn stored_identity(dir: &Path) -> Result<Option<AttachIdentity>, Unread> {
         .transpose()
 }
 
-/// Whether this phone's attach identity is lost for good. A store without an answer is not damaged.
-pub fn identity_is_damaged(dir: &Path) -> bool {
-    let _guard = STORE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    matches!(stored_identity(dir), Err(Unread::Damaged))
+/// Gives a new identity to a phone whose own is lost for good; `before_change` as in [`adopt_identity`].
+pub fn replace_damaged_identity(
+    dir: &Path,
+    before_change: impl FnOnce() -> Result<(), BridgeError>,
+) -> Result<(), BridgeError> {
+    let damaged = {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        matches!(stored_identity(dir), Err(Unread::Damaged))
+    };
+    if damaged {
+        adopt_identity(dir, &generate_attach_identity(), before_change)?;
+    }
+    Ok(())
 }
 
 /// Makes `identity` this phone's attach identity, and proves it by reading it back. Before a different
@@ -1086,6 +1095,47 @@ mod tests {
         for bad in ["fxw1|", "fxw1|a|b", "a|b", "fxw1|../x/y"] {
             assert!(validate_session(&params(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_identity_that_reads_well_never_gives_way_to_a_new_one() {
+        let dir = tempfile::tempdir().expect("temp");
+        let (store, aside) = (dir.path().join("attach"), dir.path().join("aside"));
+        let healthy = load_or_generate_identity(&store).expect("generate");
+        let is_healthy = || load_or_generate_identity(&store).expect("load") == healthy;
+        let replace = |meanwhile: &dyn Fn()| {
+            let mut asked = false;
+            replace_damaged_identity(&store, || {
+                asked = true;
+                meanwhile();
+                Ok(())
+            })
+            .expect("replace");
+            asked
+        };
+        assert!(!replace(&|| {}));
+        assert!(is_healthy());
+
+        // A store that gives no answer.
+        std::fs::rename(&store, &aside).expect("aside");
+        std::fs::write(&store, b"").expect("block");
+        assert!(!replace(&|| {}));
+        std::fs::remove_file(&store).expect("unblock");
+        std::fs::rename(&aside, &store).expect("back");
+        assert!(is_healthy());
+
+        // The first read fails and the next one is good.
+        let file = store.join(IDENTITY_FILE);
+        let good = std::fs::read(&file).expect("read");
+        std::fs::write(&file, b"damaged").expect("damage");
+        assert!(replace(&|| std::fs::write(&file, &good).expect("heal")));
+        assert!(is_healthy());
+
+        std::fs::write(&file, b"damaged").expect("damage");
+        assert!(replace(&|| {}));
+        assert!(!is_healthy());
+        let kept = std::fs::read(store.join("attach-identity.json.damaged")).expect("kept");
+        assert_eq!(kept, b"damaged");
     }
 
     #[test]
