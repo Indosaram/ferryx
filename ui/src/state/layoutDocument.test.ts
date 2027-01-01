@@ -300,6 +300,37 @@ describe("the document of the worktree on screen", () => {
     });
   });
 
+  it("does not take a refusal over that ended while it was read", async () => {
+    const failure = { kind: "disconnected", message: "CONTROL_CONFLICT", holder: "Phone", takeover: true };
+    native.pairedTerminalReattach.mockResolvedValue("daemon-session:proxy");
+    const project: RegisteredProject = {
+      workspaceId: "ws", repoRoot: MAIN, target: { kind: "pairedDaemon", hostId: "host" }, remoteWorkspaceId: "remote",
+    };
+    const adapter = {
+      context: { hostId: "host", generation: "1" },
+      layoutGet: async () => ({ layout: stored }),
+      sessions: async () => ({ completeness: "complete", sessions: ["s-m", "s-new"].map((sessionId) => ({
+        target: { sessionId, daemonEpoch: "7", machineId: "machine" }, cwd: MAIN, worktree: null, running: true,
+      })) }),
+    } as unknown as PairedDaemonProjectAdapter;
+    const window = desktop([web("a")], { project, adapter, worktreePath: MAIN, wireKey: "main" });
+    stored = { workspaceId: "ws", worktreeKey: "main", revision: 2, tabs: [terminal("m"), web("w"), terminal("new")] };
+    const answer = (paired: unknown) => ({ type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false, paired });
+    native.getTerminalRemoteStatus.mockImplementation(async (backendSessionId: string) => {
+      const state = window.state();
+      const session = Object.values(state.sessions).find((candidate) => candidate.backendSessionId === backendSessionId)!;
+      if (session.remoteGeneration === 3) return answer({ state: "connected", generation: 3, failure: null });
+      window.restore({ ...state, sessions: { ...state.sessions, [session.id]: { ...session, remoteConnectionState: "connected", remoteGeneration: 3 } } });
+      return answer({ state: "disconnected", generation: 0, failure });
+    });
+
+    await window.pass();
+
+    const shown = window.state().sessions["layout-sync:s-new"];
+    expect(shown).toMatchObject({ remoteConnectionState: "connected", remoteGeneration: 3 });
+    expect(shown.recoveryState ?? null).toBeNull();
+  });
+
   it("says who controls a pane whose owner had not answered yet when it was adopted", async () => {
     const failure = { kind: "disconnected", message: "CONTROL_CONFLICT", holder: "Phone", takeover: true };
     native.pairedTerminalReattach.mockResolvedValue("daemon-session:proxy");

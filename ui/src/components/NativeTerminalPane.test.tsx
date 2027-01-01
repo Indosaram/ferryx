@@ -383,6 +383,15 @@ describe("NativeTerminalPane IPC failure reporting and visible error state", () 
     fits();
     await wheel(-60);
     expect(load).toHaveBeenCalledTimes(2);
+    // A program that takes the wheel scrolls itself.
+    fits();
+    setSessionMouseTracking("daemon-session:a", true);
+    try {
+      await wheel(-60);
+    } finally {
+      setSessionMouseTracking("daemon-session:a", false);
+    }
+    expect(load).toHaveBeenCalledTimes(2);
   });
 
   it("suppresses the attach error banner across fast retries, surfaces it once the failure persists, and clears it on retry", async () => {
