@@ -209,13 +209,8 @@ fn a_plaintext_store_of_a_newer_build_is_refused_before_its_conversion() {
 }
 
 /// Without an answer about the version nothing may be converted, renamed or replaced.
-#[cfg(unix)]
 #[test]
 fn a_store_whose_version_cannot_be_read_is_left_alone() {
-    use std::os::unix::fs::PermissionsExt;
-    let readable = |path: &std::path::Path, mode| {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-    };
     let plain = temp_db_path("unread-plaintext");
     drop(init_database_pool(&plain).unwrap());
     let encrypted = temp_db_path("unread-encrypted");
@@ -226,17 +221,20 @@ fn a_store_whose_version_cannot_be_read_is_left_alone() {
     std::fs::rename(&backup, &kept).unwrap();
 
     for (path, file) in [(&plain, &plain), (&encrypted, &encrypted), (&backup, &kept)] {
-        let before = contents(path);
-        readable(file, 0o000);
-        if std::fs::File::open(file).is_ok() {
-            eprintln!("skipped: this user may read every file");
-            return;
-        }
+        let before = std::fs::read(file).unwrap();
+        // SQLite cannot open a directory as the write-ahead log, whoever runs this. Taking away the
+        // right to read the store would not stop root.
+        let log = std::path::PathBuf::from(format!("{}-wal", file.display()));
+        std::fs::create_dir(&log).unwrap();
         let result = init_encrypted_database_pool(path, KEY);
         assert!(result.is_err(), "{} was opened", file.display());
-        assert!(file.exists(), "{} was moved", file.display());
-        readable(file, 0o600);
-        assert!(contents(path) == before, "{} changed", file.display());
+        assert!(
+            std::fs::read(file).unwrap() == before,
+            "{} changed",
+            file.display()
+        );
+        std::fs::remove_dir(&log).unwrap();
+        init_encrypted_database_pool(path, KEY).expect("nothing else was in the way");
     }
 }
 
@@ -261,9 +259,13 @@ fn a_newer_version_only_in_the_write_ahead_log_is_refused_and_unchanged() {
 
 /// The store as a writer leaves it that was killed inside a transaction, in the journal mode of
 /// older builds: changed pages in the file, and the journal that undoes them.
-fn killed_writer(name: &str, newer: bool) -> std::path::PathBuf {
+fn killed_writer(name: &str, encrypted: bool, newer: bool) -> std::path::PathBuf {
     let source = temp_db_path(&format!("{name}-source"));
-    let pool = init_encrypted_database_pool(&source, KEY).unwrap().pool;
+    let pool = if encrypted {
+        init_encrypted_database_pool(&source, KEY).unwrap().pool
+    } else {
+        init_database_pool(&source).unwrap()
+    };
     let conn = pool.get().unwrap();
     insert_account(&conn, "kept");
     if newer {
@@ -294,31 +296,40 @@ fn killed_writer(name: &str, newer: bool) -> std::path::PathBuf {
 
 #[test]
 fn a_store_whose_writer_was_killed_recovers() {
-    let path = killed_writer("hot-journal", false);
-    let pool = init_encrypted_database_pool(&path, KEY).unwrap();
-    assert!(pool.encrypted);
-    let kept: String = pool
-        .pool
-        .get()
-        .unwrap()
-        .query_row("SELECT id FROM accounts", [], |row| row.get(0))
-        .unwrap();
-    assert_eq!(kept, "kept");
+    for (name, encrypted) in [("hot-journal", true), ("hot-journal-plaintext", false)] {
+        let path = killed_writer(name, encrypted, false);
+        let pool = init_encrypted_database_pool(&path, KEY).unwrap();
+        assert!(pool.encrypted);
+        let kept: String = pool
+            .pool
+            .get()
+            .unwrap()
+            .query_row("SELECT id FROM accounts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, "kept");
+    }
 }
 
 #[test]
 fn a_killed_writers_store_of_a_newer_build_is_recovered_and_refused() {
-    let path = killed_writer("hot-journal-newer", true);
-    refused(init_encrypted_database_pool(&path, KEY).err());
+    for (name, encrypted) in [
+        ("hot-journal-newer", true),
+        ("hot-journal-newer-plaintext", false),
+    ] {
+        let path = killed_writer(name, encrypted, true);
+        refused(init_encrypted_database_pool(&path, KEY).err());
 
-    // SQLite put back what was committed, and nothing else happened.
-    let recovered = contents(&path);
-    refused(init_encrypted_database_pool(&path, KEY).err());
-    assert!(contents(&path) == recovered, "the refused store changed");
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    conn.pragma_update(None, "key", KEY).unwrap();
-    let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
-    assert_eq!(count("SELECT count(*) FROM accounts WHERE id = 'kept'"), 1);
-    let filler = "SELECT count(*) FROM sqlite_master WHERE name = 'filler'";
-    assert_eq!(count(filler), 0);
+        // SQLite put back what was committed, and nothing else happened.
+        let recovered = contents(&path);
+        refused(init_encrypted_database_pool(&path, KEY).err());
+        assert!(contents(&path) == recovered, "the refused store changed");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        if encrypted {
+            conn.pragma_update(None, "key", KEY).unwrap();
+        }
+        let count = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT count(*) FROM accounts WHERE id = 'kept'"), 1);
+        let filler = "SELECT count(*) FROM sqlite_master WHERE name = 'filler'";
+        assert_eq!(count(filler), 0);
+    }
 }
