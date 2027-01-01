@@ -272,7 +272,8 @@ export async function scenario({ cluster, plan, options, report }) {
   };
   /**
    * Blank rows follow the word: bash erases one row above its prompt whenever the terminal gets
-   * wide enough to show a wrapped prompt on one row, as each hand-over from a phone does.
+   * wide enough to show a wrapped prompt on one row, as each hand-over from a phone does; four of
+   * them erased the word behind three rows.
    *
    * Prints a word in every session of a worktree and looks for it in each client that shows the
    * worktree: in the terminal the client itself attached, and for a desktop also in the pixels.
@@ -285,7 +286,7 @@ export async function scenario({ cluster, plan, options, report }) {
       for (const { leafId, backendSessionId } of leavesOf(tab.paneTree).filter((leaf) => leaf.backendSessionId)) {
         const number = ++printed;
         const word = `shown-${number}-everywhere`;
-        const answer = await cluster.machines.get('a').daemonRpc({ type: 'write', sessionId: backendSessionId, data: Buffer.from(`printf 'shown-%s-everywhere\\n\\n\\n\\n' ${number}\r`).toString('base64') });
+        const answer = await cluster.machines.get('a').daemonRpc({ type: 'write', sessionId: backendSessionId, data: Buffer.from(`printf 'shown-%s-everywhere\\n\\n\\n\\n\\n\\n\\n\\n\\n' ${number}\r`).toString('base64') });
         if (answer.type !== 'writeOk') throw new Error(`write to ${backendSessionId}: ${JSON.stringify(answer)}`);
         record('a', backendSessionId);
         const showing = [];
