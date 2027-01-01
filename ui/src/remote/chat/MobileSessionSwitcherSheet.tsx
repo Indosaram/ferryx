@@ -19,10 +19,10 @@ function touchStatusLabel(activity: "working" | "waiting" | "done" | null): { te
  * (`sessionLabel`): a pane titled only "Terminal", its worktree or its agent is named by the agent.
  */
 export function sessionRowLabels(
-  tabs: readonly Pick<RemoteTerminalTabInfo, "label" | "givenName" | "agentType" | "worktreeLabel">[],
+  tabs: readonly Pick<RemoteTerminalTabInfo, "label" | "givenName" | "tabLabel" | "agentType" | "worktreeLabel">[],
   worktreeLabel?: string | null,
 ): string[] {
-  return sessionLabels(tabs.map((tab) => ({ givenName: tab.givenName, title: tab.label, agentType: tab.agentType ?? null, worktreeLabel: tab.worktreeLabel ?? null })), worktreeLabel);
+  return sessionLabels(tabs.map((tab) => ({ givenName: tab.givenName, tabLabel: tab.tabLabel, title: tab.label, agentType: tab.agentType ?? null, worktreeLabel: tab.worktreeLabel ?? null })), worktreeLabel);
 }
 
 /**

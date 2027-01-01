@@ -25,6 +25,8 @@ export type RemoteTerminalTabInfo = {
   unnamed?: true;
   /** The name a person gave the tab: shown as it is, whatever the session calls itself. */
   givenName?: string;
+  /** The automatic name of its tab in the shared layout, where the session has none of its own. */
+  tabLabel?: string;
   activityState?: "working" | "waiting" | "done";
   /** True when the wire tab explicitly reported `activityState: "idle"` (distinct from omitted). */
   explicitIdle?: boolean;

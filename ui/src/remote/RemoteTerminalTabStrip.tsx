@@ -28,6 +28,8 @@ export type RemoteStripTab = {
   readonly unnamed?: true;
   /** The name a person gave the tab (see `RemoteTerminalTabInfo`). */
   readonly givenName?: string;
+  /** The automatic name of its tab (see `RemoteTerminalTabInfo`). */
+  readonly tabLabel?: string;
 };
 
 type StripContext = {
@@ -60,6 +62,7 @@ function paneTab(tab: RemoteTerminalTabInfo, active: boolean, contextLabel: stri
     active,
     option: null,
     pane: tab,
+    ...(tab.tabLabel ? { tabLabel: tab.tabLabel } : {}),
   };
 }
 
@@ -101,7 +104,7 @@ export function stripTabs(inventory: RemoteInventoryModel, activeTabId: string |
   for (const tab of inventory.orphanPanes) tabs.push(paneTab(tab, paneActive(tab), context.worktreeLabel));
   const arranged = arrangeBySharedLayout(tabs, context.sharedPanes ?? []);
   const resolvedLabels = sessionLabels(
-    arranged.map((tab) => ({ givenName: tab.givenName, title: tab.label, agentType: tab.agentType, worktreeLabel: tab.pane?.worktreeLabel ?? null })),
+    arranged.map((tab) => ({ givenName: tab.givenName, tabLabel: tab.tabLabel, title: tab.label, agentType: tab.agentType, worktreeLabel: tab.pane?.worktreeLabel ?? null })),
     context.worktreeLabel,
   );
   return arranged.map((tab, index) => {
