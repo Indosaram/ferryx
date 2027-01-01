@@ -1,5 +1,6 @@
 //! Machine-only output admission. No producer waits for socket progress.
 use super::{AttachmentSnapshot, HistoryRange, OutputChunk, SessionAttachment, TerminalOutputHub};
+use crate::screen_mirror::ScreenMirror;
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 
@@ -9,6 +10,8 @@ pub const MACHINE_FRAME_OVERHEAD: usize = 512;
 /// Reserved for the initial attached JSON and other serialized socket controls.
 pub const MACHINE_CONTROL_BYTES: usize = 16 * 1024;
 const MAX_ENTRIES: usize = 1024;
+/// RIS: what follows replaces the screen.
+const RESET: &[u8] = b"\x1bc";
 /// Room kept in a truncated replay for the terminal state its dropped prefix established.
 const TAIL_PRELUDE_RESERVE: usize = 4 * 1024;
 
@@ -51,6 +54,70 @@ impl MachineAttachment {
         self.deferred = None;
         self
     }
+
+    /// The wire names one size for a replay, but each part was written for the size the terminal
+    /// had then, and a shell's redraw at another size erases rows above it. A replay from the
+    /// start is therefore rendered part by part and sent as the resulting screen. One that
+    /// cannot be rendered stays as it is.
+    pub fn at_session_size(mut self) -> Self {
+        let snapshot = &self.snapshot.value;
+        if snapshot.history_start_sequence.is_none()
+            || self.deferred.is_some()
+            || !spans_sizes(&self.history_ranges)
+        {
+            return self;
+        }
+        let Some(history) = render_parts(&snapshot.history, &self.history_ranges) else {
+            return self;
+        };
+        let grown = history.len().saturating_sub(snapshot.history.len());
+        let Ok(charge) = self.receiver.try_charge(grown) else {
+            return self;
+        };
+        self.snapshot._charge.merge(charge);
+        self.history_ranges = vec![HistoryRange {
+            start: 0,
+            end: history.len(),
+            ..self.history_ranges.pop().expect("a replay of several sizes")
+        }];
+        self.snapshot.value.history = history;
+        self
+    }
+}
+
+/// Whether a part of the replay was written for another size than the terminal has at its end.
+fn spans_sizes(ranges: &[HistoryRange]) -> bool {
+    let size = |range: &HistoryRange| range.cols.zip(range.rows);
+    let Some(end) = ranges.last().and_then(size) else {
+        return false;
+    };
+    ranges
+        .iter()
+        .filter(|range| range.start < range.end)
+        .any(|range| size(range).is_some_and(|size| size != end))
+}
+
+fn render_parts(history: &[u8], ranges: &[HistoryRange]) -> Option<Vec<u8>> {
+    if contains_image(history) {
+        return None;
+    }
+    let (cols, rows) = ranges.iter().find_map(|range| range.cols.zip(range.rows))?;
+    let mut screen = ScreenMirror::new(cols, rows)?;
+    screen.set_grid_history_unlimited().ok()?;
+    for range in ranges {
+        if let Some((cols, rows)) = range.cols.zip(range.rows) {
+            screen.resize(cols, rows);
+        }
+        screen.feed_replay(&history[range.start..range.end]);
+    }
+    screen.repaint()
+}
+
+/// Kitty and Sixel images have no text form, so output that draws one is not rendered to text.
+pub fn contains_image(bytes: &[u8]) -> bool {
+    bytes
+        .windows(3)
+        .any(|three| three == b"\x1b_G" || three == b"\x1bPq")
 }
 
 /// The full cleaned replay of an attach whose replay was over budget. It ends at the same
@@ -263,6 +330,25 @@ impl TerminalOutputHub {
                         .unwrap_or_else(|| hub.buffer.next_sequence()),
                 });
             }
+            // The client holds the screen before this delta but not the sizes its parts were
+            // written for ([`MachineAttachment::at_session_size`]): it gets the screen after them.
+            if after_sequence.is_some() && deferred.is_none() && spans_sizes(&history_ranges) {
+                if let Some(seed) = hub
+                    .screen_seed()
+                    .filter(|seed| seed.bytes.len() < payload)
+                {
+                    // The frame of a gap already starts with the reset.
+                    let mut screen = Vec::from(if snapshot.gap.is_none() { RESET } else { b"" });
+                    screen.extend_from_slice(&seed.bytes);
+                    history_ranges = vec![HistoryRange {
+                        cols: Some(seed.cols),
+                        rows: Some(seed.rows),
+                        start: 0,
+                        end: screen.len(),
+                    }];
+                    snapshot.history = screen;
+                }
+            }
             // Charge the actual outgoing history, including retained prelude bytes,
             // after cleanup has remapped the ranges. Never estimate from raw ring chunks.
             let permit = charge(
@@ -372,6 +458,46 @@ mod tests {
             receiver.try_recv().expect_err("closed"),
             MachineOutputError::Closed
         );
+    }
+
+    /// What bash writes when its terminal goes from 62 to 45 columns and back: at 45 its prompt
+    /// takes two rows, so it starts one row up.
+    #[test]
+    fn a_replay_written_at_several_sizes_keeps_the_rows_above_the_prompt() {
+        const PROMPT: &str = "root@ab8b19fe38c1:~/project/.ferryx-worktrees/project/third# ";
+        let hub = TerminalOutputHub::new(64 * 1024);
+        hub.register_session("sizes");
+        hub.record_initial_size("sizes", 62, 40);
+        let held = hub.publish("sizes", PROMPT.as_bytes().to_vec()).unwrap();
+        for word in ["first", "second", "third"] {
+            let ran = format!("echo {word}\r\n{word}\r\n\r\n{PROMPT}");
+            hub.publish("sizes", ran.into_bytes());
+            hub.record_resize("sizes", 45, 20);
+            hub.publish("sizes", format!("\r\x1b[K\r{PROMPT}").into_bytes());
+            hub.record_resize("sizes", 62, 40);
+            let redrawn = format!("\r\x1b[K\r\x1b[A\x1b[K\r{PROMPT}");
+            hub.publish("sizes", redrawn.into_bytes());
+        }
+        for after in [None, Some(held.sequence)] {
+            let attachment = hub
+                .subscribe_machine("sizes", after)
+                .expect("session exists")
+                .expect("attach admitted")
+                .at_session_size();
+            let mut client = ScreenMirror::new(62, 40).unwrap();
+            client.feed(PROMPT.as_bytes());
+            if after.is_none() {
+                client.feed(RESET);
+            }
+            client.feed(&attachment.snapshot.value.history);
+            let shown = client.visible_rows().unwrap().into_screen().text;
+            for word in ["first", "second", "third"] {
+                assert!(
+                    shown.lines().any(|line| line.trim_end() == word),
+                    "after {after:?}, {word} is missing: {shown}"
+                );
+            }
+        }
     }
 
     #[test]

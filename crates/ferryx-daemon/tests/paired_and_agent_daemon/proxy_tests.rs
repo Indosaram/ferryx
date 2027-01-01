@@ -1141,3 +1141,79 @@ async fn a_live_catch_up_leaves_the_older_history_loadable() {
     drop(service);
     root.close().unwrap();
 }
+
+/// What ran while a narrower device controlled the terminal is replayed at that device's size:
+/// bash starts a redraw one row up where its prompt takes two rows, which at this pane's width is
+/// the output above the prompt.
+#[tokio::test]
+async fn output_written_for_another_size_keeps_its_rows_in_this_pane() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    const PROMPT: &str = "root@ab8b19fe38c1:~/project/.ferryx-worktrees/project/third# ";
+    let attaches = Arc::new(AtomicUsize::new(0));
+    let gateway = terminal_gateway(get(move |ws: WebSocketUpgrade| {
+        let connection = attaches.fetch_add(1, SeqCst);
+        async move {
+            ws.on_upgrade(move |mut socket| async move {
+                let ((cols, rows), end, replay) = if connection == 0 {
+                    ((62, 40), 1, format!("{PROMPT}echo first\r\nfirst\r\n{PROMPT}"))
+                } else {
+                    ((45, 20), 2, format!("\r\x1b[K\r{PROMPT}echo second\r\nsecond\r\n{PROMPT}\r\x1b[K\r\x1b[A\x1b[K\r{PROMPT}"))
+                };
+                let attached = json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":"7","cols":cols,"rows":rows,"startSequence":"1","endSequence":end.to_string(),"replayGap":null});
+                socket.send(Message::Text(attached.to_string().into())).await.unwrap();
+                let metadata = Metadata::Replay { start: Some(end), end: Some(end), gap: None };
+                let frame = encode_frame(metadata, replay.as_bytes(), false).unwrap();
+                socket.send(Message::Binary(frame.into())).await.unwrap();
+                while let Some(Ok(_)) = socket.recv().await {}
+            })
+        }
+    }));
+    let root = tempfile::tempdir().unwrap();
+    let relay = super::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
+    let service = super::service::PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = relay.pair(&service).await;
+    let descriptor = Descriptor {
+        host_id: host.host_id,
+        generation: host.generation,
+        target: m::RemoteTerminalTarget {
+            machine_id: "a".into(),
+            daemon_epoch: Epoch(1),
+            session_id: "s".into(),
+        },
+        after_sequence: None,
+    };
+    let hub = Arc::new(TerminalOutputHub::new(64 * 1024));
+    let mut proxy = Proxy::new(descriptor, hub.clone()).unwrap();
+    let mut output = hub
+        .subscribe_with_sequence(proxy.id(), None)
+        .unwrap()
+        .receiver;
+    proxy.remember_geometry(62, 40);
+    for _ in 0..2 {
+        proxy
+            .reattach(&MachineClient::new(), &service)
+            .await
+            .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(5), proxy.receive());
+        frame.await.unwrap().unwrap();
+    }
+    let mut pane = crate::terminal::screen_mirror::ScreenMirror::new(62, 40).unwrap();
+    while let Ok(chunk) = output.try_recv() {
+        pane.feed(&chunk.bytes);
+    }
+    let pane = pane.visible_rows().unwrap().into_screen().text;
+    // A pane that attaches later reads the same screen.
+    let later = hub.visible_screen_text(proxy.id()).unwrap().text;
+    for shown in [pane, later] {
+        for word in ["first", "second"] {
+            assert!(
+                shown.lines().any(|line| line.trim_end() == word),
+                "{word} is missing: {shown}"
+            );
+        }
+    }
+    drop(proxy);
+    relay.shutdown().await;
+    drop(service);
+    root.close().unwrap();
+}

@@ -749,6 +749,15 @@ impl ScreenMirror {
         seed
     }
 
+    /// The screen and its scrollback as output for a fresh terminal of this size. `None` on the
+    /// alternate screen, whose program redraws itself.
+    pub fn repaint(&self) -> Option<Vec<u8>> {
+        (!self.is_alternate_screen())
+            .then(|| self.serialize())
+            .flatten()
+            .map(|seed| seed.bytes)
+    }
+
     fn serialize(&self) -> Option<ScreenSeed> {
         let (cols, rows) = self.terminal.dimensions().ok()?;
         match self.terminal.reconstruction_bytes() {

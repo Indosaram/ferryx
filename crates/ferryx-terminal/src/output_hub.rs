@@ -2485,6 +2485,14 @@ impl TerminalOutputHub {
         Some(rows.into_screen())
     }
 
+    /// The session's screen as its program left it, or `None` where it cannot be rebuilt from text
+    /// alone (images, the alternate screen).
+    pub fn screen_seed(&self, session_id: &str) -> Option<super::screen_mirror::ScreenSeed> {
+        let session_hub = self.sessions.read().get(session_id).cloned()?;
+        let hub = session_hub.read();
+        hub.screen_seed()
+    }
+
     /// The session mirror's title-changed signal (see [`super::screen_mirror::ScreenMirror::title`]):
     /// the revision of its last title command and that title. `None` without a session or mirror.
     pub fn screen_title(&self, session_id: &str) -> Option<(u64, String)> {

@@ -1,6 +1,7 @@
 //! Daemon relay transport, deliberately independent of the SSH helper runtime.
 //! The owner drives receive and keepalive; no task, process or PTY is spawned here.
-use super::output_hub::{TerminalOutputHub, GAP_SEAM};
+use super::output_hub::{machine_output::contains_image, TerminalOutputHub, GAP_SEAM};
+use super::screen_mirror::ScreenMirror;
 use ferryx_daemon_client::remote::machine_protocol as m;
 use ferryx_foundation::scoped_contracts::Epoch;
 #[cfg(test)]
@@ -133,6 +134,8 @@ pub struct Proxy {
     agent_sink: Option<Arc<dyn crate::remote::AgentStateSink>>,
     remote_pid: Option<ferryx_ssh::bridge::RemotePid>,
     desired_geometry: Option<(u16, u16)>,
+    /// The size the owner's terminal had at the last attach, which its replay was written for.
+    attached_size: (u16, u16),
     reconnect_delay: Duration,
     attached_at: Option<tokio::time::Instant>,
     rapid_drop_streak: bool,
@@ -235,6 +238,7 @@ impl Proxy {
             agent_sink: None,
             remote_pid: None,
             desired_geometry: None,
+            attached_size: (0, 0),
             reconnect_delay: Duration::from_millis(500),
             attached_at: None,
             rapid_drop_streak: false,
@@ -544,6 +548,7 @@ impl Proxy {
             self.descriptor.after_sequence = None;
             self.restart_pending = true;
         }
+        self.attached_size = (cols, rows);
         self.hub.record_initial_size(&self.id, cols, rows);
         self.hub
             .set_remote_host_answers_vt_queries(&self.id, host_answers_vt_queries);
@@ -917,6 +922,31 @@ impl Proxy {
             result => result,
         }
     }
+    /// What this pane shows once `replay` has run in a terminal of the owner's size that is then
+    /// resized to the pane's. Read at the pane's own size, the redraws in it would erase rows
+    /// above them. `None` when both sizes agree or the result has no text form.
+    fn at_pane_size(&self, replay: &[u8]) -> Option<Vec<u8>> {
+        let (cols, rows) = self.desired_geometry?;
+        if self.attached_size == (cols, rows) || replay.is_empty() || contains_image(replay) {
+            return None;
+        }
+        let mut screen = ScreenMirror::from_seed(&self.hub.screen_seed(&self.id)?)?;
+        screen.set_grid_history_unlimited().ok()?;
+        screen.resize(self.attached_size.0, self.attached_size.1);
+        screen.feed_replay(replay);
+        screen.resize(cols, rows);
+        screen.repaint()
+    }
+    /// Puts `screen`, rendered at the pane's size, in place of what the pane shows: a gap seam
+    /// (so a later full replay starts here), then a reset and the screen.
+    fn replace_screen(&self, screen: &[u8]) {
+        let (cols, rows) = self.desired_geometry.unwrap_or(self.attached_size);
+        self.hub.record_resize(&self.id, cols, rows);
+        self.hub.publish_gap(&self.id);
+        for slice in [HARD_RESET, screen].concat().chunks(BACKFILL_PUBLISH_BYTES) {
+            self.hub.publish(&self.id, slice.to_vec());
+        }
+    }
     /// Replaces the tail on screen with the whole history: a gap seam (so a later full replay
     /// starts here), then a reset, the history, and the live output that followed it, all
     /// cleaned like any replay. Sliced so no single hub record outgrows the recovery ring.
@@ -1022,11 +1052,21 @@ impl Proxy {
                     let after = HARD_RESET.len();
                     bytes.splice(after..after, GAP_SEAM.iter().copied());
                 }
+                let repaint = if live { None } else { self.at_pane_size(&bytes) };
                 // Sliced, so one large frame does not empty the recovery ring.
                 for slice in bytes.chunks(BACKFILL_PUBLISH_BYTES) {
                     self.hub.publish(&self.id, slice.to_vec());
                 }
-                if restart {
+                if let Some(repaint) = &repaint {
+                    self.replace_screen(repaint);
+                    // The screen holds less than the pane did before.
+                    if self.descriptor.after_sequence.is_some()
+                        && self.history_owed == HistoryOwed::No
+                    {
+                        self.history_owed = HistoryOwed::Offered;
+                    }
+                }
+                if restart || repaint.is_some() {
                     // The reset moved a scrolled-up reader; the pane puts it back on this marker.
                     self.hub.publish(&self.id, HISTORY_REBUILT.to_vec());
                 }
