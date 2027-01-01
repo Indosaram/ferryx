@@ -2882,6 +2882,14 @@ pub async fn probe_paired_hosts(client: &MachineClient, service: &PairedHostServ
         .await;
 }
 
+async fn absent_hosts(service: &PairedHostService) -> Vec<HostView> {
+    let hosts = service.list().await.unwrap_or_default();
+    hosts
+        .into_iter()
+        .filter(|host| is_probe_target(host) && !host.online)
+        .collect()
+}
+
 /// Probes paired hosts on demand until `alive` reports false. While `watched` holds (a client
 /// subscribed to the inventory, or a paired session is live) a pass runs at start and then every
 /// `cadence.watched`, or `cadence.absent` with a host offline; otherwise every `cadence.idle`.
@@ -2905,10 +2913,10 @@ pub async fn run_probe_loop(
     let mut due = watched();
     loop {
         if !due {
-            let interval = if watched() {
-                cadence.watched
-            } else {
-                cadence.idle
+            let interval = match watched() {
+                true if !absent_hosts(&service).await.is_empty() => cadence.absent,
+                true => cadence.watched,
+                false => cadence.idle,
             };
             let since = last_pass.unwrap_or_else(tokio::time::Instant::now);
             let woken = tokio::select! {
@@ -2930,6 +2938,13 @@ pub async fn run_probe_loop(
             break;
         }
         coalesce_pending_wakes(&wake, &mut routes);
+        if watched() {
+            // Other requests keep lengthening the pause on dialing an absent host, and would hide
+            // from this pass that it is back.
+            for host in absent_hosts(&service).await {
+                super::secure_http::forget_offline_pause(&host.machine_id);
+            }
+        }
         probe_paired_hosts(&client, &service).await;
         last_pass = Some(tokio::time::Instant::now());
     }
