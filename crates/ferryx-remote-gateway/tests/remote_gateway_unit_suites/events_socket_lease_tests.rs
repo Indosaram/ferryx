@@ -1,4 +1,5 @@
-//! The awake lease of a paired phone's `/api/v1/events` socket, through the real router.
+//! A paired phone's `/api/v1/events` socket, through the real router: its awake lease, and the
+//! grant that bounds what it is told.
 //!
 //! The gateway is served over in-memory connections, not kernel sockets, so the paused clock
 //! only moves when every task waits and the lease window is measured exactly.
@@ -188,4 +189,125 @@ async fn a_closed_events_socket_releases_the_awake_lease_after_the_http_lease() 
         held_for >= HTTP_ACTIVITY_LEASE && held_for < HTTP_ACTIVITY_LEASE + SOON,
         "released {held_for:?} after the close"
     );
+}
+
+/// Opens the events socket of the paired device `token`.
+async fn open_events(
+    gateway: &MemoryGateway,
+    token: &str,
+) -> tokio_tungstenite::WebSocketStream<DuplexStream> {
+    let target = serde_json::json!({ "target": "/api/v1/events" });
+    let (status, body) = gateway
+        .request("POST", "/api/v1/socket-ticket", token, Some(target))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    let ticket: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let ticket = ticket["ticket"].as_str().expect("a socket ticket");
+    let url = format!("ws://127.0.0.1/api/v1/events?ticket={ticket}");
+    let (socket, _) = tokio_tungstenite::client_async(url, gateway.connect().await)
+        .await
+        .unwrap();
+    socket
+}
+
+/// Every frame up to the `marker` event published after the ones under test.
+async fn frames_until_marker(
+    socket: &mut tokio_tungstenite::WebSocketStream<DuplexStream>,
+) -> Vec<String> {
+    let mut frames = Vec::new();
+    loop {
+        let message = tokio::time::timeout(SOON, socket.next())
+            .await
+            .expect("the marker arrives")
+            .expect("the socket stays open")
+            .unwrap();
+        if let ClientMessage::Text(text) = message {
+            if text.contains("marker") {
+                return frames;
+            }
+            frames.push(text.to_string());
+        }
+    }
+}
+
+/// The paused clock only runs out once every task waits, so the gateway sent nothing.
+async fn assert_silent(socket: &mut tokio_tungstenite::WebSocketStream<DuplexStream>) {
+    let sent = tokio::time::timeout(SOON, socket.next()).await;
+    assert!(sent.is_err(), "sent to a device with no grant: {sent:?}");
+}
+
+fn desktop_selection() -> crate::remote::protocol::RemoteActiveDesktopSelection {
+    let tab = |id: &str, label: &str| crate::remote::protocol::RemoteTerminalTabInfo {
+        id: id.into(),
+        label: label.into(),
+        session_id: Some(id.into()),
+        ..Default::default()
+    };
+    let attention =
+        |session: &str, workspace: &str| crate::remote::protocol::RemoteSessionAttention {
+            backend_session_id: session.into(),
+            workspace_id: workspace.into(),
+            worktree_slug: None,
+            state: "waiting".into(),
+            agent_type: None,
+        };
+    crate::remote::protocol::RemoteActiveDesktopSelection {
+        workspace_id: Some("secret-ws".into()),
+        session_id: Some("session-hidden".into()),
+        terminal_tabs: vec![
+            tab("session-shared", "shared tab"),
+            tab("session-hidden", "hidden tab"),
+        ],
+        session_attention: vec![
+            attention("session-shared", "secret-ws"),
+            attention("session-hidden", "secret-ws"),
+        ],
+        ..Default::default()
+    }
+}
+
+/// A paired device is told only what its grant covers, in the snapshot and in later frames:
+/// nothing before approval or after revocation, and only the granted session's tab with one.
+#[tokio::test(start_paused = true)]
+async fn the_events_socket_tells_a_device_only_what_its_grant_covers() {
+    let state = Arc::new(RemoteGatewayState::new(
+        Arc::new(crate::terminal::TerminalService::default()),
+        crate::worktree::WorkspaceRegistry::new(),
+    ));
+    let pin = state
+        .auth_manager
+        .issue_mirror_test_grant(DevicePermission::Control);
+    let (token, device) = state
+        .auth_manager
+        .exchange_pairing_code(&pin, "grant-phone")
+        .unwrap();
+    let gateway = MemoryGateway::start(Arc::clone(&state));
+    let marker = r#"{"event":"marker","payload":{}}"#;
+    let publish = || {
+        state.set_active_selection(desktop_selection());
+        state.emit_event(marker.into());
+    };
+    state.set_active_selection(desktop_selection());
+
+    let mut never_approved = open_events(&gateway, &token).await;
+    // Its subscription exists once the upgrade answered, so nothing published now is missed.
+    publish();
+    assert_silent(&mut never_approved).await;
+
+    state
+        .approve_device_grant(&device.id, Vec::new(), vec!["session-shared".into()])
+        .unwrap();
+    let mut granted = open_events(&gateway, &token).await;
+    publish();
+    let frames = frames_until_marker(&mut granted).await;
+    assert_eq!(frames.len(), 2, "snapshot and change: {frames:?}");
+    for frame in &frames {
+        assert!(frame.contains("shared tab"), "{frame}");
+        assert!(!frame.contains("hidden"), "{frame}");
+    }
+
+    assert!(state.revoke_device_grant(&device.id).unwrap());
+    let mut revoked = open_events(&gateway, &token).await;
+    publish();
+    assert_silent(&mut revoked).await;
 }
