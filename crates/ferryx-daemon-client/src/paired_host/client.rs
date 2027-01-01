@@ -1827,7 +1827,8 @@ mod tests {
                 text: "hello".into(),
                 request_id: Some("r-1".into()),
                 expected_conversation_id: None,
-            },
+            receipt: false,
+        },
             fence: None,
         };
         let unguarded_route = unguarded.route().unwrap();
@@ -1843,7 +1844,8 @@ mod tests {
                 text: "hello".into(),
                 request_id: Some("r-2".into()),
                 expected_conversation_id: Some("conv-A".into()),
-            },
+            receipt: false,
+        },
             AgentControlOp::Deliver {
                 session_id: "s-1".into(),
                 text: "hello".into(),

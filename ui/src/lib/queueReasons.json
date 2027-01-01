@@ -48,6 +48,10 @@
       "SCREEN_UNRECOGNIZED": {
         "pill": "screen not recognised: open the pane and look",
         "hold": "Screen not recognised. Open the pane and look"
+      },
+      "RECORD_UNAVAILABLE": {
+        "pill": "cannot record the send",
+        "hold": "The computer cannot save a record of the message. Check its free disk space"
       }
     },
     "ko": {
@@ -98,6 +102,10 @@
       "SCREEN_UNRECOGNIZED": {
         "pill": "화면 인식 안 됨: 터미널을 열어 확인하세요",
         "hold": "화면을 인식하지 못했습니다. 터미널을 열어 확인하세요"
+      },
+      "RECORD_UNAVAILABLE": {
+        "pill": "전송 기록 불가",
+        "hold": "컴퓨터가 전송 기록을 저장하지 못해 기다리는 중. 디스크 여유 공간을 확인하세요"
       }
     }
   },

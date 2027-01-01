@@ -478,6 +478,10 @@ pub enum AgentControlOp {
         request_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_conversation_id: Option<String>,
+        /// The sender will ask with `CloseRequest` whether this id arrived: nothing is typed
+        /// unless its record is written. A daemon that does not know the field ignores it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        receipt: bool,
     },
     Answer {
         session_id: String,
@@ -1308,6 +1312,7 @@ mod tests {
             text: "hi".into(),
             request_id: Some("r-1".into()),
             expected_conversation_id: Some("conv-A".into()),
+            receipt: false,
         };
         let wire = serde_json::to_value(&guarded_send).unwrap();
         assert_eq!(wire["expectedConversationId"], "conv-A");

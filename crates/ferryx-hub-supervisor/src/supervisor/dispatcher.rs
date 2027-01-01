@@ -122,7 +122,7 @@ struct ClaimedSend {
 
 /// Runs `futures` in this task, at most `limit` at a time, and returns their outputs as they
 /// finish.
-async fn join_bounded<F: std::future::Future + Unpin>(
+pub(super) async fn join_bounded<F: std::future::Future + Unpin>(
     futures: Vec<F>,
     limit: usize,
 ) -> Vec<F::Output> {
@@ -574,7 +574,7 @@ impl Dispatcher {
             "SELECT g.goal_id, b.host_id FROM supervisor_goals g
                JOIN supervisor_execution_bindings b ON b.goal_id = g.goal_id
                JOIN work_blocks w ON w.goal_id = g.goal_id
-              WHERE w.kind = 'host_unreachable' AND w.closed_at_ms IS NULL
+              WHERE w.kind = 'host_unreachable' AND w.ref IS NULL AND w.closed_at_ms IS NULL
               ORDER BY g.updated_at, g.goal_id",
         )
         .fetch_all(&self.pool)
@@ -1308,7 +1308,7 @@ impl Dispatcher {
             attempt,
             reason,
             then,
-            None,
+            (detail == work_apply::CLAIM_EXPIRED).then_some(work_apply::CLAIM_EXPIRED),
         )
         .await
         {
@@ -1349,7 +1349,7 @@ impl Dispatcher {
             match claim_moved(&mut tx, request_id).await {
                 Ok(_) if expired => Some((
                     NotSentReason::LeaseLost,
-                    "the claim is too old to send".to_owned(),
+                    work_apply::CLAIM_EXPIRED.to_owned(),
                 )),
                 Ok((_, _, None)) => {
                     let now = crate::storage::now_rfc3339();

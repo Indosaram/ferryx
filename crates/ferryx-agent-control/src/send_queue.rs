@@ -57,6 +57,8 @@ pub const UNAUTHORIZED: &str = "UNAUTHORIZED";
 pub const INVALID_TARGET: &str = "INVALID_TARGET";
 /// The person withdrew a send whose outcome was unknown.
 pub const CANCELLED: &str = "CANCELLED";
+/// The `refusalCode` of a send typed into nothing because its record could not be written.
+pub const RECORD_UNAVAILABLE: &str = "RECORD_UNAVAILABLE";
 
 /// Why a row is waiting. None of these typed anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +83,8 @@ pub enum QueueReason {
     /// The agent's screen has shown nothing Ferryx recognises as ready for input for
     /// [`delivery::UNRECOGNIZED_SCREEN_BOUND`]: the owner is told, and nothing is typed blind.
     ScreenUnrecognized,
+    /// The daemon cannot write the record of what it would type, so it types nothing.
+    RecordUnavailable,
 }
 
 impl QueueReason {
@@ -99,6 +103,7 @@ impl QueueReason {
             Self::AgentBooting => "AGENT_BOOTING",
             Self::Suspended => "PANE_SUSPENDED",
             Self::ScreenUnrecognized => delivery::SCREEN_UNRECOGNIZED,
+            Self::RecordUnavailable => RECORD_UNAVAILABLE,
         }
     }
 
@@ -128,11 +133,12 @@ impl QueueReason {
         }
     }
 
-    /// The hold a draft-gate refusal names (`RefusalCode::wire_code`), if it names one.
+    /// The hold a draft-gate refusal (`RefusalCode::wire_code`) or an unrecordable send names.
     fn of_draft_refusal(code: &str) -> Option<Self> {
         match code {
             "HUMAN_DRAFT_PRESENT" => Some(Self::HumanDraftPresent),
             "HUMAN_DRAFT_UNKNOWN" => Some(Self::HumanDraftUnknown),
+            RECORD_UNAVAILABLE => Some(Self::RecordUnavailable),
             _ => None,
         }
     }

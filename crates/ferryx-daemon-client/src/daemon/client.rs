@@ -8946,6 +8946,7 @@ mod daemon_restart_tolerance_tests {
             text: "hello".into(),
             request_id: Some("req-1".into()),
             expected_conversation_id: None,
+            receipt: false,
         })));
         assert!(!request_is_retry_safe(&wrap(AgentControlOp::Deliver {
             session_id: "s1".into(),
@@ -9219,7 +9220,8 @@ mod daemon_restart_tolerance_tests {
                     text: "rm -rf /tmp/never-replay".into(),
                     request_id: Some("send-once-1".into()),
                     expected_conversation_id: None,
-                },
+            receipt: false,
+        },
                 host_id: None,
                 supervisor_fence: None,
                 supervisor_account: None,

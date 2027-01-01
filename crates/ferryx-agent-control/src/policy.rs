@@ -604,6 +604,7 @@ mod tests {
             text: "run   the\ntests\n".into(),
             request_id: None,
             expected_conversation_id: None,
+            receipt: false,
         };
         let record = AuditRecord::for_op("hub", &send, "OK");
         assert_eq!(record.text.as_deref(), Some("run the tests"));
@@ -615,6 +616,7 @@ mod tests {
             text: "x".repeat(400),
             request_id: None,
             expected_conversation_id: None,
+            receipt: false,
         };
         let excerpt = audit_text(&long).unwrap();
         assert_eq!(excerpt.chars().count(), AUDIT_TEXT_MAX_CHARS);

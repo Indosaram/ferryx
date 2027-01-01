@@ -22,6 +22,7 @@ export const QUEUE_REASONS = [
   "AGENT_BOOTING",
   "PANE_SUSPENDED",
   "SCREEN_UNRECOGNIZED",
+  "RECORD_UNAVAILABLE",
 ] as const;
 
 export type QueueReason = (typeof QUEUE_REASONS)[number];

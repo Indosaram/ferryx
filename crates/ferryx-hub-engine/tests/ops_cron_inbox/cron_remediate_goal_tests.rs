@@ -217,6 +217,10 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
         "a verified fix is not cancelled as a recovery"
     );
 
+    let windows = "SELECT COUNT(*) FROM work_blocks
+                    WHERE kind = 'objection_window' AND closed_at_ms IS NULL";
+    let open: i64 = sqlx::query_scalar(windows).fetch_one(&pool).await.unwrap();
+    assert_eq!(open, 0, "nothing was graded before the tick");
     let judge = Arc::new(Judge::bare().with_pool(pool.clone()));
     let driver = CompletionDriver::new(
         pool.clone(),
@@ -241,6 +245,8 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
     .unwrap();
     assert!(tick.deferred.is_empty(), "{tick:?}");
     // The converged grading is a done claim; its window closes on the job's verified run.
+    let open: i64 = sqlx::query_scalar(windows).fetch_one(&pool).await.unwrap();
+    assert_eq!(open, 1, "the tick graded the goal");
     assert_eq!(the_goal(&pool).await.2, "verifying");
     let after = chrono::Utc::now()
         + chrono::Duration::seconds(ferryx_hub_engine::lanes::settle::OBJECTION_WINDOW_SECS + 1);

@@ -8,6 +8,7 @@
 use super::*;
 
 use crate::agent_control::delivery::pane_ready;
+use crate::agent_control::send_queue::RECORD_UNAVAILABLE;
 use crate::agent_control::events::AgentReplay;
 use crate::agent_control::turn_result::{
     exit_result, judge_turn, later_answers, locate_turn, stamp_of, typed_entry, work_entries,
@@ -1306,15 +1307,22 @@ async fn insert(
         )),
         // A delivery with a receipt is asked about later: unrecorded, it could be closed as
         // never received after it was typed.
-        Err(error) if needs_record => Err(reference_chat_scope(
-            ScopeErrorCode::ControlConflict,
-            format!("nothing was typed: its record could not be written: {error}"),
-        )),
+        Err(error) if needs_record => Err(unrecordable(&error.to_string())),
         Err(error) => {
             tracker.lose(&request_id, &error);
             Ok(None)
         }
     }
+}
+
+/// The refusal of a delivery whose record cannot be written.
+fn unrecordable(why: &str) -> ScopeError {
+    let mut error = reference_chat_scope(
+        ScopeErrorCode::ControlConflict,
+        format!("nothing was typed: its record could not be written: {why}"),
+    );
+    error.details = serde_json::json!({ "refusalCode": RECORD_UNAVAILABLE });
+    error
 }
 
 fn new_record(
@@ -1422,8 +1430,16 @@ pub(super) async fn record_typing(
     text: &str,
     needs_record: bool,
 ) -> Result<Option<Recorded>, ScopeError> {
-    let Some(tracker) = tracker_or_log(state).await else {
-        return Ok(None);
+    let tracker = match tracker(state).await {
+        Ok(Some(tracker)) => tracker,
+        // A daemon that keeps no records answers no `CloseRequest` with "never received".
+        Ok(None) => return Ok(None),
+        // Typed without a record it could later be closed as never received.
+        Err(error) if needs_record => return Err(unrecordable(&error.message)),
+        Err(error) => {
+            tracing::error!(message = %error.message, "turn results are not recorded");
+            return Ok(None);
+        }
     };
     let bus = &state.agent_events;
     let cursor = bus.head();
@@ -1756,7 +1772,8 @@ mod tests {
                 text: "go".to_string(),
                 request_id: Some(request_id.to_string()),
                 expected_conversation_id: None,
-            })
+            receipt: false,
+        })
             .await;
         }
 
@@ -1951,6 +1968,54 @@ mod tests {
         assert!(transcript.is_empty(), "{transcript}");
     }
 
+    async fn send_with_receipt(host: &Host, request_id: &str) -> Result<Value, ScopeError> {
+        let op = AgentControlOp::Send {
+            session_id: PANE.to_string(),
+            text: "go".to_string(),
+            request_id: Some(request_id.to_string()),
+            expected_conversation_id: None,
+            receipt: true,
+        };
+        dispatch(&host.state, op, "owner", None).await
+    }
+
+    /// A hub's correction is typed into a busy pane and asked about like any other send.
+    #[tokio::test]
+    async fn a_send_with_a_receipt_that_cannot_be_recorded_types_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir(dir.path().join(format!("{TURN_RESULT_STATE_FILE}.tmp")))
+            .expect("blocker");
+        let host = Host::in_dir(dir, vec![user("go")]);
+
+        let refused = send_with_receipt(&host, "r-steer")
+            .await
+            .expect_err("refused");
+
+        assert_eq!(refused.details["refusalCode"], "RECORD_UNAVAILABLE");
+        let transcript = std::fs::read_to_string(Host::transcript(host.dir.path())).expect("read");
+        assert!(transcript.is_empty(), "{transcript}");
+    }
+
+    /// A later open of the intact file would answer that the message was never received.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_send_with_a_receipt_is_refused_while_the_store_cannot_be_opened() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let host = Host::new(vec![user("go")]);
+        let dir = host.dir.path();
+        std::fs::create_dir(dir.join(TURN_RESULT_STATE_FILE)).expect("blocker");
+        let writable = std::fs::metadata(dir).expect("dir").permissions();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).expect("seal");
+
+        let refused = send_with_receipt(&host, "r-unopened").await;
+
+        std::fs::set_permissions(dir, writable).expect("unseal");
+        let refused = refused.expect_err("refused");
+        assert_eq!(refused.details["refusalCode"], "RECORD_UNAVAILABLE");
+        let transcript = std::fs::read_to_string(Host::transcript(dir)).expect("read");
+        assert!(transcript.is_empty(), "{transcript}");
+    }
+
     #[tokio::test]
     async fn a_delivery_after_its_id_was_closed_types_nothing() {
         let host = Host::new(vec![user("go")]);
@@ -2091,7 +2156,8 @@ mod tests {
                 text: "go".to_string(),
                 request_id: Some("r-undone".to_string()),
                 expected_conversation_id: None,
-            },
+            receipt: false,
+        },
             "owner",
             Some(authorize),
         )
@@ -2140,6 +2206,7 @@ mod tests {
             text: "/compact".to_string(),
             request_id: Some("r-slash".to_string()),
             expected_conversation_id: None,
+            receipt: false,
         })
         .await;
 

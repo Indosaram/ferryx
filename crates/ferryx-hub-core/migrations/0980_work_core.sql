@@ -67,6 +67,8 @@ ALTER TABLE supervisor_goals ADD COLUMN evidence_revision INTEGER;
 ALTER TABLE supervisor_goal_runs ADD COLUMN handed_at TEXT;
 ALTER TABLE supervisor_goal_runs ADD COLUMN target_run TEXT;
 ALTER TABLE supervisor_goal_runs ADD COLUMN stop_asked_at TEXT;
+-- When asking the daemon about this run's send first failed, cleared by any answer.
+ALTER TABLE supervisor_goal_runs ADD COLUMN ask_failed_at TEXT;
 -- When the stop first reached the pane: idle before it means the worker finished by itself.
 ALTER TABLE supervisor_goal_runs ADD COLUMN stop_sent_at TEXT;
 

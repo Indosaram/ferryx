@@ -921,6 +921,48 @@ async fn stopping_everything_asks_the_owners_own_pane_to_stop_and_never_closes_i
     );
 }
 
+#[tokio::test]
+async fn stopping_everything_while_a_send_is_typed_never_counts_it_as_unsent() {
+    let w = World::new(&[]).await;
+    claimed_and_gone(&w, true).await;
+
+    ferryx_hub::supervisor::owner_commands::stop_all(&w.pool)
+        .await
+        .unwrap();
+
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM supervisor_dispatches WHERE goal_id = ? ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&w.goal)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(state, "uncertain");
+}
+
+#[tokio::test]
+async fn stopping_everything_asks_a_paired_pane_to_stop_on_its_own_host() {
+    let w = World::new(&[]).await;
+    w.dispatcher.drain().await;
+    sqlx::query("UPDATE supervisor_execution_bindings SET host_id = 'peer1' WHERE goal_id = ?")
+        .bind(&w.goal)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    ferryx_hub::supervisor::owner_commands::install_agent_control(w.control.clone());
+
+    let stopped = ferryx_hub::supervisor::owner_commands::stop_all(&w.pool)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *w.control.stops.lock().unwrap(),
+        [(Some("peer1".to_owned()), PANE.to_owned())],
+        "{:?}",
+        stopped.failed
+    );
+}
+
 /// The hub stopped after its instruction left: the next one asks the daemon.
 async fn restarted_after_typing(receipt: serde_json::Value) -> World {
     let w = typed_and_gone(receipt).await;
@@ -996,8 +1038,101 @@ async fn a_daemon_that_cannot_tell_leaves_an_unknown_send_told_once() {
     }
 }
 
+/// The send of the world's claim was typed ten minutes ago, and its daemon stops answering.
+async fn silent_daemon(w: &World) {
+    sqlx::query("UPDATE supervisor_goal_runs SET handed_at = ? WHERE run_id LIKE 'left%'")
+        .bind((chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339())
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    *w.control.receipt.lock().unwrap() = None;
+    w.control
+        .refusing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[tokio::test]
+async fn one_failed_ask_about_a_run_the_daemon_holds_does_not_end_it() {
+    let running = serde_json::json!({"result": {"status": "running"}});
+    let w = restarted_after_typing(running.clone()).await;
+    silent_daemon(&w).await;
+
+    w.dispatcher.sweep().await;
+
+    let work = w.work().await;
+    assert_eq!(work.phase, Phase::Running, "{:?}", work.blocks);
+    assert!(work.has_block(BlockKind::HostUnreachable));
+    *w.control.receipt.lock().unwrap() = Some(running);
+    w.dispatcher.sweep().await;
+    let work = w.work().await;
+    assert_eq!(work.phase, Phase::Running, "{:?}", work.blocks);
+    assert!(!work.has_block(BlockKind::HostUnreachable));
+}
+
+#[tokio::test]
+async fn the_limit_for_asking_starts_at_the_first_failure_not_at_the_send() {
+    let w = typed_and_gone(serde_json::Value::Null).await;
+    silent_daemon(&w).await;
+
+    w.dispatcher.sweep().await;
+
+    let work = w.work().await;
+    assert_eq!(work.phase, Phase::Sending, "{:?}", work.blocks);
+    assert!(
+        work.has_block(BlockKind::HostUnreachable),
+        "the owner sees why it waits"
+    );
+    sqlx::query("UPDATE supervisor_goal_runs SET ask_failed_at = ? WHERE run_id LIKE 'left%'")
+        .bind((chrono::Utc::now() - chrono::Duration::minutes(3)).to_rfc3339())
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.dispatcher.sweep().await;
+    let work = w.work().await;
+    assert!(work.has_block(BlockKind::UnknownSend), "{:?}", work.blocks);
+    assert!(!work.has_block(BlockKind::HostUnreachable));
+    assert!(w.typed().is_empty(), "never typed again");
+}
+
+/// A claim older than ten minutes by the time it would be typed is given back uncounted, so a
+/// launch that is always that slow would repeat unseen.
+#[tokio::test]
+async fn claims_that_keep_expiring_end_in_a_question_to_the_owner() {
+    let w = World::new(&[]).await;
+    sqlx::raw_sql(
+        "CREATE TRIGGER old_claim AFTER UPDATE OF claimed_at ON supervisor_dispatches
+         WHEN NEW.claimed_at IS NOT NULL AND NEW.claimed_at NOT LIKE '2000-%'
+         BEGIN
+           UPDATE supervisor_dispatches SET claimed_at = '2000-01-01T00:00:00+00:00'
+            WHERE id = NEW.id;
+         END",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+
+    for _ in 0..2 {
+        w.dispatcher.drain().await;
+        assert!(w.work().await.blocks.is_empty());
+    }
+    w.dispatcher.drain().await;
+    w.dispatcher.drain().await;
+
+    let work = w.work().await;
+    assert!(work.has_block(BlockKind::OwnerDecision), "{:?}", work.blocks);
+    assert!(w.typed().is_empty());
+    assert_eq!(w.notices().await, 1);
+}
+
 /// A correction claimed into a live run, and the hub gone before it recorded the outcome.
 async fn steering_when_the_hub_stopped(receipt: serde_json::Value) -> World {
+    let w = steer_claimed(receipt).await;
+    w.dispatcher.sweep().await;
+    w
+}
+
+/// The same, before the next hub looked.
+async fn steer_claimed(receipt: serde_json::Value) -> World {
     let w = World::new(&[]).await;
     w.dispatcher.drain().await;
     let revocations = Revocations::default();
@@ -1021,8 +1156,63 @@ async fn steering_when_the_hub_stopped(receipt: serde_json::Value) -> World {
             .unwrap();
     }
     *w.control.receipt.lock().unwrap() = Some(receipt);
-    w.dispatcher.sweep().await;
     w
+}
+
+#[tokio::test]
+async fn a_correction_the_daemon_does_not_answer_about_is_waited_for_then_asked_of_the_owner() {
+    let w = steer_claimed(serde_json::Value::Null).await;
+    *w.control.receipt.lock().unwrap() = None;
+    w.control
+        .refusing
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+
+    w.dispatcher.sweep().await;
+
+    assert_eq!(open_claims(&w).await, 1);
+    assert!(w.work().await.has_block(BlockKind::HostUnreachable));
+    sqlx::query("UPDATE supervisor_goal_runs SET ask_failed_at = ? WHERE goal_id = ?")
+        .bind((chrono::Utc::now() - chrono::Duration::minutes(3)).to_rfc3339())
+        .bind(&w.goal)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.dispatcher.sweep().await;
+    let work = w.work().await;
+    assert!(work.has_block(BlockKind::UnknownSend), "{:?}", work.blocks);
+    assert!(!work.has_block(BlockKind::HostUnreachable));
+    assert_eq!(w.typed(), [PANE], "the correction is never typed again");
+}
+
+/// A hub that dies at any write while it records a daemon's "I hold it" records it the next time.
+#[tokio::test]
+async fn a_held_answer_cut_at_any_write_is_recorded_by_the_next_sweep() {
+    let running = || serde_json::json!({"result": {"status": "running"}});
+    for steer in [false, true] {
+        for writes in 0.. {
+            let w = if steer {
+                steer_claimed(running()).await
+            } else {
+                typed_and_gone(running()).await
+            };
+            cut_after(&w.pool, writes).await;
+            w.dispatcher.sweep().await;
+            let reached = mend(&w.pool).await;
+
+            w.dispatcher.sweep().await;
+            w.dispatcher.drain().await;
+
+            let work = w.work().await;
+            let at = format!("steer {steer}, cut after {writes} writes: {:?}", work.blocks);
+            assert_eq!(work.phase, Phase::Running, "{at}");
+            assert!(work.blocks.is_empty(), "{at}");
+            assert_eq!(open_claims(&w).await, 0, "{at}");
+            assert_eq!(w.typed().len(), usize::from(steer), "{at}");
+            if !reached {
+                break;
+            }
+        }
+    }
 }
 
 async fn open_claims(w: &World) -> i64 {

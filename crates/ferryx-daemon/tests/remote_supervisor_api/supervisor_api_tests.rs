@@ -525,6 +525,7 @@ async fn supervisor_input_is_published_as_a_machine_event() {
             session_id: "missing-pane".into(),
             text: "go".into(),
             request_id: None,
+            receipt: false,
         },
         "owner",
         None,

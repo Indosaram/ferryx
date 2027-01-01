@@ -1001,6 +1001,10 @@ pub enum Closing {
 
 /// The durable request records of one daemon. Blocking: every change is written before it returns,
 /// and a failed write leaves the records as they were.
+///
+/// Two daemons hold the same file while one hands over to the next, and both write it. Every change
+/// therefore takes the file's lock, reads what the file holds now and edits that, so neither erases
+/// what the other recorded or settled.
 pub struct TurnResultStore {
     path: PathBuf,
     records: HashMap<String, TurnRecord>,
@@ -1041,7 +1045,7 @@ impl TurnResultStore {
         };
         if known_since.is_none() {
             // Kept, so a later restart does not start over.
-            if let Err(error) = store.change(|_| {}) {
+            if let Err(error) = store.refresh().and_then(|_lock| store.change(|_| {})) {
                 tracing::warn!(%error, "the turn result store could not be written");
             }
         }
@@ -1056,6 +1060,7 @@ impl TurnResultStore {
         age_ms: u64,
         now_ms: u64,
     ) -> Result<Closing, TurnStoreError> {
+        let _lock = self.refresh()?;
         if self.closed.contains_key(request_id) {
             return Ok(Closing::Closed);
         }
@@ -1117,6 +1122,7 @@ impl TurnResultStore {
     }
 
     pub fn mark_published(&mut self, request_id: &str) -> Result<(), TurnStoreError> {
+        let _lock = self.refresh()?;
         if !self.records.contains_key(request_id) {
             return Ok(());
         }
@@ -1143,6 +1149,7 @@ impl TurnResultStore {
     /// alone; a message that was never typed may move to the pane that replaced its own. Returns
     /// what was held before, for [`Self::restore`].
     pub fn record(&mut self, mut record: TurnRecord) -> Result<Option<TurnRecord>, TurnStoreError> {
+        let _lock = self.refresh()?;
         if self.is_closed(&record.request_id)
             || record.alias.as_deref().is_some_and(|id| self.is_closed(id))
         {
@@ -1180,6 +1187,7 @@ impl TurnResultStore {
     /// Names the pane of a record written before its pane existed. A message that was never typed
     /// starts over on the pane named now; one that was (or may have been) typed keeps its pane.
     pub fn attach(&mut self, request_id: &str, session_id: &str) -> Result<(), TurnStoreError> {
+        let _lock = self.refresh()?;
         let Some(held) = self.records.get(request_id) else {
             return Ok(());
         };
@@ -1202,6 +1210,7 @@ impl TurnResultStore {
         request_id: &str,
         previous: Option<TurnRecord>,
     ) -> Result<(), TurnStoreError> {
+        let _lock = self.refresh()?;
         self.change(|records| match previous {
             Some(record) => {
                 records.insert(request_id.to_string(), record);
@@ -1219,6 +1228,7 @@ impl TurnResultStore {
         request_id: &str,
         apply: impl FnOnce(&mut TypedTurn),
     ) -> Result<(), TurnStoreError> {
+        let _lock = self.refresh()?;
         let Some(held) = self
             .records
             .get(request_id)
@@ -1244,6 +1254,7 @@ impl TurnResultStore {
         request_id: &str,
         result: TurnResult,
     ) -> Result<Option<TurnRecord>, TurnStoreError> {
+        let _lock = self.refresh()?;
         let Some(mut record) = self
             .records
             .get(request_id)
@@ -1257,6 +1268,45 @@ impl TurnResultStore {
             records.insert(record.request_id.clone(), record.clone());
         })?;
         Ok(Some(record))
+    }
+
+    /// Takes the file's lock, held until the returned file is dropped, and reads what the file
+    /// holds now. A file written without the drop time is from a daemon that keeps none: what it
+    /// left out is not known, so nothing held here is forgotten and the drop time moves to now.
+    fn refresh(&mut self) -> Result<std::fs::File, TurnStoreError> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut name = self.path.as_os_str().to_os_string();
+        name.push(".lock");
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(name)?;
+        lock.lock()?;
+        let raw = match std::fs::read(&self.path) {
+            Ok(raw) => raw,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(lock),
+            Err(error) => return Err(error.into()),
+        };
+        let persisted: Persisted = serde_json::from_slice(&raw)?;
+        let read = persisted
+            .records
+            .into_iter()
+            .map(|record| (record.request_id.clone(), record));
+        match persisted.dropped_at_ms {
+            Some(dropped_at_ms) => {
+                self.records = read.collect();
+                self.dropped_at_ms = self.dropped_at_ms.max(dropped_at_ms);
+                self.closed = persisted.closed;
+            }
+            None => {
+                self.records.extend(read);
+                self.dropped_at_ms = now_ms();
+            }
+        }
+        Ok(lock)
     }
 
     fn change(
@@ -1330,6 +1380,38 @@ fn write_records(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn turn(request_id: &str) -> TurnRecord {
+        serde_json::from_value(serde_json::json!({
+            "requestId": request_id, "sessionId": "s", "agent": "a", "text": "go",
+            "recordedBy": "d", "createdAtMs": now_ms()
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn two_daemons_writing_one_store_erase_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turns.json");
+        let mut draining = TurnResultStore::open(path.clone()).unwrap();
+        draining.record(turn("old")).unwrap();
+        let mut next = TurnResultStore::open(path.clone()).unwrap();
+        next.record(turn("new")).unwrap();
+        assert_eq!(
+            next.close("never", 0, now_ms() + 120_000).unwrap(),
+            Closing::Closed
+        );
+
+        draining.mark_published("old").unwrap();
+
+        let mut reopened = TurnResultStore::open(path).unwrap();
+        assert!(reopened.get("new").is_some(), "the new daemon's record");
+        assert!(reopened.get("old").unwrap().published, "the draining one's");
+        assert!(matches!(
+            reopened.record(turn("never")),
+            Err(TurnStoreError::Closed)
+        ));
+    }
     use ferryx_remote_chat::history_parse::dispatch_reference_history;
     use ferryx_remote_chat::types::ReferenceNativeHistoryKind as Kind;
     use serde_json::{json, Value};

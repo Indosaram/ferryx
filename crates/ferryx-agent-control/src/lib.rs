@@ -406,7 +406,8 @@ pub fn parse_agents_command(args: &[String]) -> Result<ParsedAgentsCommand, Usag
                 text,
                 request_id: request_id.clone(),
                 expected_conversation_id,
-            }
+            receipt: false,
+        }
         }
         "deliver" => {
             let observe_ms = match take_flag(&mut rest, "--observe-ms")? {
@@ -1078,7 +1079,8 @@ mod tests {
                 text: "hi".into(),
                 request_id: Some("r".into()),
                 expected_conversation_id: None,
-            },
+            receipt: false,
+        },
             host_id: None,
             supervisor_fence: None,
             supervisor_account: None,
@@ -1092,7 +1094,7 @@ mod tests {
         let back: ferryx_daemon_client::daemon::protocol::DaemonRequest =
             serde_json::from_str(&json).unwrap();
         assert!(
-            matches!(back, ferryx_daemon_client::daemon::protocol::DaemonRequest::AgentControl { request, host_id: None, .. } if request == AgentControlOp::Send { session_id: "s-1".into(), text: "hi".into(), request_id: Some("r".into()), expected_conversation_id: None })
+            matches!(back, ferryx_daemon_client::daemon::protocol::DaemonRequest::AgentControl { request, host_id: None, .. } if request == AgentControlOp::Send { session_id: "s-1".into(), text: "hi".into(), request_id: Some("r".into()), expected_conversation_id: None, receipt: false, })
         );
         let remote: ferryx_daemon_client::daemon::protocol::DaemonRequest = serde_json::from_str(
             r#"{"type":"agentControl","request":{"op":"list"},"hostId":"host-a"}"#,
@@ -1196,7 +1198,8 @@ mod tests {
                 text: "echo hi".into(),
                 request_id: Some("r1".into()),
                 expected_conversation_id: None,
-            }
+            receipt: false,
+        }
         );
         assert_eq!(
             parse_agents_cli(&argv(&[

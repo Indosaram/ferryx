@@ -34,7 +34,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 use tokio::sync::{broadcast, Mutex};
 
 use super::changes::Change;
-use super::dispatcher::HUB_RESTARTED;
+use super::dispatcher::{join_bounded, HUB_RESTARTED};
 use super::orchestration::HarnessInfo;
 use super::pane_host::{AgentMemory, Handover, PaneLauncher, PaneRole, TurnOutcome};
 use super::receipts::PAIRED_SETTLE_UNOBSERVED;
@@ -103,8 +103,7 @@ pub(crate) async fn failed_for_good(
         return run_failed_for_good(pool, &goal.goal_id).await;
     }
     let paired = has_open_block(pool, &goal.goal_id, BlockKind::HostUnreachable).await?;
-    let detail = goal.state_detail.as_deref();
-    Ok(!paired && !super::launch_retry_pending(pool, &goal.goal_id, detail).await?)
+    Ok(!paired && !super::launch_retry_pending(pool, &goal.goal_id).await?)
 }
 
 /// Names the harness (and account, `''` for none) a goal asks to run on, inside the caller's
@@ -184,6 +183,21 @@ fn code_only(code: String) -> RunFailure {
 /// Marks the target run of a send found by asking its daemon: no start reading names it.
 const ASKED_RUN: &str = "asked:";
 const STEER_UNANSWERED: &str = "STEER_UNANSWERED";
+const SEND_UNANSWERED: &str = "SEND_UNANSWERED";
+const RUN_UNANSWERED: &str = "RUN_UNANSWERED";
+/// Daemons asked side by side, so one that is silent delays no other goal by more than its own ask.
+const ASKS_AT_ONCE: usize = 16;
+
+type Steer = (String, String, String, Option<String>, bool);
+type Claimed = (
+    String,
+    String,
+    Option<String>,
+    bool,
+    String,
+    Option<String>,
+    bool,
+);
 const RESULT_UNREAD: &str = "RUN_RESULT_UNREAD";
 const RESULT_UNREAD_LIMIT_MS: i64 = 10 * 60 * 1000;
 
@@ -1422,7 +1436,7 @@ impl RunQueue {
         let mut tx = self.pool.begin_write().await?;
         if work_apply::claim_expired(&mut tx, request_id).await? {
             return Err(SupervisorError::Invalid(
-                "the claim is too old to send".to_owned(),
+                work_apply::CLAIM_EXPIRED.to_owned(),
             ));
         }
         if let Some(why) = super::claim_moved(&mut tx, request_id).await?.2 {
@@ -1785,15 +1799,6 @@ impl RunQueue {
     async fn recover_claims(&self) -> Result<(), SupervisorError> {
         self.recover_steers().await?;
         self.follow_asked().await?;
-        type Claimed = (
-            String,
-            String,
-            Option<String>,
-            bool,
-            String,
-            Option<String>,
-            bool,
-        );
         let left: Vec<Claimed> = sqlx::query_as(
             "SELECT d.goal_id, d.run_id, r.handed_at,
                     r.pane_launch IS NOT NULL AND r.fap_thread IS NULL,
@@ -1808,13 +1813,23 @@ impl RunQueue {
         )
         .fetch_all(&self.pool)
         .await?;
-        for (goal_id, run_id, handed_at, unanswered, request_id, session, launched) in left {
+        let asks = left
+            .into_iter()
+            .map(|row| Box::pin(self.recover_claim(row)))
+            .collect();
+        join_bounded(asks, ASKS_AT_ONCE).await.into_iter().collect()
+    }
+
+    async fn recover_claim(
+        &self,
+        (goal_id, run_id, handed_at, unanswered, request_id, session, launched): Claimed,
+    ) -> Result<(), SupervisorError> {
             if self.live.holds(&run_id) {
-                continue;
+                return Ok(());
             }
             let work = work_apply::load(&self.pool, &goal_id).await?;
             let Some(claimed) = work.attempt() else {
-                continue;
+                return Ok(());
             };
             let attempt = Attempt {
                 request: claimed.request,
@@ -1829,7 +1844,15 @@ impl RunQueue {
                     host_id: None,
                     handed_at,
                 };
-                match self.ask_daemon(&goal_id, launched, sent).await? {
+                let answer = self
+                    .ask_daemon((&goal_id, &attempt.run_id), launched, false, sent)
+                    .await?;
+                let why = match &answer {
+                    Receipt::Waiting(why) => Some(why.as_str()),
+                    _ => None,
+                };
+                self.show_unanswered(&goal_id, SEND_UNANSWERED, why).await?;
+                match answer {
                     Receipt::Closed => {
                         handed = false;
                         unanswered = false;
@@ -1842,12 +1865,12 @@ impl RunQueue {
                             if !launched {
                                 self.end_held(&goal_id, &attempt.run_id, outcome).await?;
                             }
-                            continue;
+                            return Ok(());
                         }
                     }
                     Receipt::Waiting(why) => {
                         tracing::info!(%why, %request_id, "the daemon has not said whether a send arrived");
-                        continue;
+                        return Ok(());
                     }
                     Receipt::Unknown => {}
                 }
@@ -1921,12 +1944,15 @@ impl RunQueue {
         Ok(())
     }
 
-    /// Asks the daemon that took a send what it knows of it. Without a way to ask, the send
-    /// stays unknown.
+    /// Asks the daemon that took the send of `run_id` what it knows of it. Without a way to ask,
+    /// the send stays unknown. Failing asks are timed from the first of them, on the run row: a
+    /// send not yet known to have arrived counts as unknown after the limit, while one the daemon
+    /// already held keeps waiting.
     async fn ask_daemon(
         &self,
-        goal_id: &str,
+        (goal_id, run_id): (&str, &str),
         launched: bool,
+        held: bool,
         mut sent: receipt::Sent<'_>,
     ) -> Result<Receipt, SupervisorError> {
         let Some((control, local_host)) = &self.control else {
@@ -1939,7 +1965,62 @@ impl RunQueue {
             receipt::bound_host(&self.pool, goal_id).await?
         };
         sent.host_id = host.as_deref();
-        Ok(receipt::ask(control.as_ref(), local_host, sent).await)
+        let answer = receipt::ask(control.as_ref(), local_host, sent).await;
+        if !matches!(answer, Receipt::Waiting(_)) {
+            sqlx::query("UPDATE supervisor_goal_runs SET ask_failed_at = NULL WHERE run_id = ?")
+                .bind(run_id)
+                .execute(&self.pool)
+                .await?;
+            return Ok(answer);
+        }
+        let now = chrono::Utc::now();
+        let first: String = sqlx::query_scalar(
+            "UPDATE supervisor_goal_runs SET ask_failed_at = COALESCE(ask_failed_at, ?)
+              WHERE run_id = ? RETURNING ask_failed_at",
+        )
+        .bind(now.to_rfc3339())
+        .bind(run_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let failing = chrono::DateTime::parse_from_rfc3339(&first)
+            .ok()
+            .and_then(|first| now.signed_duration_since(first).to_std().ok());
+        Ok(match failing {
+            Some(failing) if !held && failing >= receipt::UNANSWERED_LIMIT => Receipt::Unknown,
+            _ => answer,
+        })
+    }
+
+    /// Shows the owner why a send is waited for: opens the `host_unreachable` block named `code`
+    /// while its daemon does not answer (`why`), and closes it on an answer.
+    async fn show_unanswered(
+        &self,
+        goal_id: &str,
+        code: &str,
+        why: Option<&str>,
+    ) -> Result<(), SupervisorError> {
+        let reference = Some(BlockRef::Code(code.to_owned()));
+        let open = work_apply::load(&self.pool, goal_id)
+            .await?
+            .blocks
+            .iter()
+            .any(|block| block.reference == reference);
+        let command = match why {
+            Some(why) if !open => Command::OpenBlock {
+                kind: BlockKind::HostUnreachable,
+                reference,
+                detail: Some(format!("{code}: the daemon has not answered ({why})")),
+            },
+            None if open => Command::CloseBlock {
+                kind: BlockKind::HostUnreachable,
+                reference,
+            },
+            _ => return Ok(()),
+        };
+        work_apply::apply(&self.pool, &self.runtime, goal_id, vec![command])
+            .await
+            .map(drop)
+            .map_err(work_apply::store_error)
     }
 
     /// A send the daemon holds was received: the run started. Its settle is read by asking.
@@ -1990,26 +2071,41 @@ impl RunQueue {
         .bind(ASKED_RUN)
         .fetch_all(&self.pool)
         .await?;
-        for (goal_id, run_id, target, handed_at) in rows {
-            let sent = receipt::Sent {
-                request_id: target.trim_start_matches(ASKED_RUN),
-                host_id: None,
-                handed_at: &handed_at,
-            };
-            let outcome = match self.ask_daemon(&goal_id, false, sent).await? {
-                Receipt::Held(outcome) => outcome,
-                Receipt::Waiting(_) => continue,
-                // The record was there and is gone: what the run did is not known.
-                Receipt::Closed | Receipt::Unknown => TurnOutcome::Unknown { reason: None },
-            };
-            self.end_held(&goal_id, &run_id, outcome).await?;
-        }
-        Ok(())
+        let asks = rows
+            .iter()
+            .map(|row| Box::pin(self.follow_one(row)))
+            .collect();
+        join_bounded(asks, ASKS_AT_ONCE).await.into_iter().collect()
+    }
+
+    async fn follow_one(
+        &self,
+        (goal_id, run_id, target, handed_at): &(String, String, String, String),
+    ) -> Result<(), SupervisorError> {
+        let sent = receipt::Sent {
+            request_id: target.trim_start_matches(ASKED_RUN),
+            host_id: None,
+            handed_at,
+        };
+        let answer = self
+            .ask_daemon((goal_id, run_id), false, true, sent)
+            .await?;
+        let why = match &answer {
+            Receipt::Waiting(why) => Some(why.as_str()),
+            _ => None,
+        };
+        self.show_unanswered(goal_id, RUN_UNANSWERED, why).await?;
+        let outcome = match answer {
+            Receipt::Held(outcome) => outcome,
+            Receipt::Waiting(_) => return Ok(()),
+            // The record was there and is gone: what the run did is not known.
+            Receipt::Closed | Receipt::Unknown => TurnOutcome::Unknown { reason: None },
+        };
+        self.end_held(goal_id, run_id, outcome).await
     }
 
     /// A correction claimed into a run nothing follows: the daemon says whether it arrived.
     async fn recover_steers(&self) -> Result<(), SupervisorError> {
-        type Steer = (String, String, String, Option<String>, bool);
         let rows: Vec<Steer> = sqlx::query_as(
             "SELECT d.goal_id, d.run_id, d.request_id, r.handed_at, r.pane_request IS NOT NULL
                FROM supervisor_dispatches d
@@ -2019,87 +2115,77 @@ impl RunQueue {
         )
         .fetch_all(&self.pool)
         .await?;
-        for (goal_id, run_id, request_id, handed_at, launched) in rows {
-            if self.live.holds(&run_id) {
-                continue;
-            }
-            let work = work_apply::load(&self.pool, &goal_id).await?;
-            let (Some(claimed), Some(handed_at)) = (work.attempt(), handed_at) else {
-                continue;
-            };
-            let attempt = Attempt {
-                request: claimed.request,
-                generation: claimed.generation,
-                run_id,
-            };
-            let sent = receipt::Sent {
-                request_id: &request_id,
-                host_id: None,
-                handed_at: &handed_at,
-            };
-            let reference = Some(BlockRef::Code(STEER_UNANSWERED.to_owned()));
-            let open = work.blocks.iter().any(|block| block.reference == reference);
-            let answer = self.ask_daemon(&goal_id, launched, sent).await?;
-            if let Receipt::Waiting(why) = &answer {
-                if !open {
-                    let block = Command::OpenBlock {
-                        kind: BlockKind::HostUnreachable,
-                        reference,
-                        detail: Some(format!(
-                            "the daemon has not said whether a correction arrived ({why})"
-                        )),
-                    };
-                    work_apply::apply(&self.pool, &self.runtime, &goal_id, vec![block])
-                        .await
-                        .map_err(work_apply::store_error)?;
-                }
-                continue;
-            }
-            if open {
-                let close = Command::CloseBlock {
-                    kind: BlockKind::HostUnreachable,
-                    reference,
-                };
-                work_apply::apply(&self.pool, &self.runtime, &goal_id, vec![close])
-                    .await
-                    .map_err(work_apply::store_error)?;
-            }
-            let applied = match answer {
-                Receipt::Closed => {
-                    work_apply::steer_refused(&self.pool, &self.runtime, &goal_id, attempt)
-                        .await
-                        .map(drop)
-                }
-                Receipt::Held(_) => {
-                    work_apply::steered(
-                        &self.pool,
-                        &self.runtime,
-                        &goal_id,
-                        Command::Steered { attempt },
-                        &request_id,
-                    )
-                    .await
-                }
-                _ => {
-                    work_apply::steered(
-                        &self.pool,
-                        &self.runtime,
-                        &goal_id,
-                        Command::SteerUnknown {
-                            attempt,
-                            code: HUB_RESTARTED.to_owned(),
-                        },
-                        &request_id,
-                    )
-                    .await
-                }
-            };
-            match applied {
-                Ok(()) | Err(store::StoreError::Refused(_)) => {}
-                Err(error) => return Err(work_apply::store_error(error)),
-            }
+        let asks = rows
+            .iter()
+            .map(|row| Box::pin(self.recover_steer(row)))
+            .collect();
+        join_bounded(asks, ASKS_AT_ONCE).await.into_iter().collect()
+    }
+
+    async fn recover_steer(
+        &self,
+        (goal_id, run_id, request_id, handed_at, launched): &Steer,
+    ) -> Result<(), SupervisorError> {
+        if self.live.holds(run_id) {
+            return Ok(());
         }
-        Ok(())
+        let work = work_apply::load(&self.pool, goal_id).await?;
+        let (Some(claimed), Some(handed_at)) = (work.attempt(), handed_at) else {
+            return Ok(());
+        };
+        let attempt = Attempt {
+            request: claimed.request,
+            generation: claimed.generation,
+            run_id: run_id.clone(),
+        };
+        let sent = receipt::Sent {
+            request_id,
+            host_id: None,
+            handed_at,
+        };
+        let answer = self
+            .ask_daemon((goal_id, run_id), *launched, false, sent)
+            .await?;
+        let why = match &answer {
+            Receipt::Waiting(why) => Some(why.as_str()),
+            _ => None,
+        };
+        self.show_unanswered(goal_id, STEER_UNANSWERED, why).await?;
+        let applied = match answer {
+            Receipt::Waiting(_) => return Ok(()),
+            Receipt::Closed => {
+                work_apply::steer_refused(&self.pool, &self.runtime, goal_id, attempt)
+                    .await
+                    .map(drop)
+            }
+            Receipt::Held(_) => {
+                work_apply::steered(
+                    &self.pool,
+                    &self.runtime,
+                    goal_id,
+                    Command::Steered { attempt },
+                    request_id,
+                )
+                .await
+            }
+            Receipt::Unknown => {
+                work_apply::steered(
+                    &self.pool,
+                    &self.runtime,
+                    goal_id,
+                    Command::SteerUnknown {
+                        attempt,
+                        code: HUB_RESTARTED.to_owned(),
+                    },
+                    request_id,
+                )
+                .await
+            }
+        };
+        match applied {
+            Ok(()) | Err(store::StoreError::Refused(_)) => Ok(()),
+            Err(error) => Err(work_apply::store_error(error)),
+        }
     }
 
     /// A run row that ended while its goal still runs that run.

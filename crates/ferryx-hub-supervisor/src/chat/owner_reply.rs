@@ -187,7 +187,14 @@ pub async fn stalled_goal(
         .state_detail
         .clone()
         .unwrap_or_else(|| RunState::Degraded.as_str().to_owned());
-    let retry = if !crate::supervisor::is_config_launch_failure(&detail) {
+    // An unreadable block reads as held by something only the owner releases.
+    let on_setup = crate::supervisor::held_on_setup(pool, &goal.goal_id)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, goal_id = %goal.goal_id, "the goal's blocks were not read");
+            false
+        });
+    let retry = if !on_setup {
         RetryStatus::OwnerOnly
     } else {
         // An unreadable retry record lets no retry run, so it reads as used up.

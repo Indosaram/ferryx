@@ -706,7 +706,8 @@ fn a_supervisor_resume_during_a_restore_starts_nothing() {
                     text: "continue".into(),
                     request_id: Some(uuid()),
                     expected_conversation_id: None,
-                },
+            receipt: false,
+        },
                 None,
             )
             .await;

@@ -8,8 +8,10 @@ use sqlx::SqlitePool;
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
 use crate::supervisor::pane_host::TurnOutcome;
 
-/// How long a daemon may take to answer before the send counts as unknown.
-const ANSWER_LIMIT: Duration = Duration::from_secs(120);
+/// How long one ask waits for its daemon.
+const ASK_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long asks may keep failing, from the first failure, before a send counts as unknown.
+pub(super) const UNANSWERED_LIMIT: Duration = Duration::from_secs(120);
 
 #[derive(Debug)]
 pub(super) enum Receipt {
@@ -19,7 +21,7 @@ pub(super) enum Receipt {
     Held(TurnOutcome),
     /// It may or may not have arrived.
     Unknown,
-    /// No answer yet; asked again by the next sweep.
+    /// This ask got no answer; asked again by the next sweep.
     Waiting(String),
 }
 
@@ -47,27 +49,22 @@ pub(super) async fn ask(control: &dyn AgentControl, local_host: &str, sent: Sent
         request_id: sent.request_id.to_owned(),
         age_ms,
     };
-    let why = match tokio::time::timeout(ANSWER_LIMIT, control.execute(host, op)).await {
+    match tokio::time::timeout(ASK_TIMEOUT, control.execute(host, op)).await {
         Ok(Ok(reply)) => {
             if reply["closed"] == true {
                 return Receipt::Closed;
             }
-            return match serde_json::from_value(reply["result"].clone()) {
+            match serde_json::from_value(reply["result"].clone()) {
                 Ok(TurnOutcome::Unknown { .. } | TurnOutcome::PaneGone) | Err(_) => {
                     Receipt::Unknown
                 }
                 Ok(outcome) => Receipt::Held(outcome),
-            };
+            }
         }
         // An older daemon or paired host does not know the request.
-        Ok(Err(error)) if error.to_string().contains("UNSUPPORTED") => return Receipt::Unknown,
-        Ok(Err(error)) => error.to_string(),
-        Err(_) => return Receipt::Unknown,
-    };
-    if u128::from(age_ms) < ANSWER_LIMIT.as_millis() {
-        Receipt::Waiting(why)
-    } else {
-        Receipt::Unknown
+        Ok(Err(error)) if error.to_string().contains("UNSUPPORTED") => Receipt::Unknown,
+        Ok(Err(error)) => Receipt::Waiting(error.to_string()),
+        Err(_) => Receipt::Waiting("the daemon did not answer".to_owned()),
     }
 }
 

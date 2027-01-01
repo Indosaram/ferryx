@@ -1055,6 +1055,40 @@ async fn a_settle_held_by_a_pause_is_checked_after_the_resume() {
     assert_eq!(run_state(pool, &goal).await, RunState::Verifying);
 }
 
+/// A run a pause interrupted is no finished work: after the resume it runs again, ungraded.
+#[tokio::test]
+async fn a_run_a_pause_interrupted_is_run_again_after_the_resume_not_checked() {
+    let fixture = fixture().await;
+    let pool = &fixture.pool;
+    let goal = admit(&fixture, "paused-interrupted").await;
+    start_run(pool, &goal, "run-1").await;
+    let handler = Recorder::applying(pool);
+    let scheduler = WakeScheduler::new(
+        pool.clone(),
+        ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        handler.clone(),
+    );
+    pause(pool, &goal).await;
+    let ended = ferryx_hub_work::Command::RunEnded {
+        attempt: work::attempt(pool, &goal).await,
+        outcome: ferryx_hub_work::RunOutcome::Interrupted {
+            failure: ferryx_hub_work::RunFailure {
+                code: "STOPPED".to_owned(),
+                text: "the pause stopped the worker".to_owned(),
+            },
+        },
+        usage: None,
+    };
+    work::command(pool, &goal, ended).await;
+    let revision = work::load(pool, &goal).await.revision;
+    work::command(pool, &goal, ferryx_hub_work::Command::Resume { revision }).await;
+
+    scheduler.tick(epoch()).await.unwrap();
+
+    assert!(handler.checked().is_empty(), "nothing finished to grade");
+    assert_eq!(run_state(pool, &goal).await, RunState::Ready);
+}
+
 /// R2: an owner correction enqueued while the run still goes must not be lost or held busy:
 /// the run answered the old request, so its end queues the corrected intent.
 #[tokio::test]

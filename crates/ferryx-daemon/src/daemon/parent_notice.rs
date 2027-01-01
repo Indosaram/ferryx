@@ -108,20 +108,18 @@ pub async fn tick(state: &Arc<RemoteGatewayState>, driver: &mut ParentWatchDrive
 /// Type one notice into its parent pane. Never answers, never resolves: it is a line of text the
 /// parent agent reads like anything the person typed.
 async fn deliver(state: &Arc<RemoteGatewayState>, notice: &ParentNotice) -> Result<(), String> {
-    crate::remote::server::agent_control_service::send_text(
+    // A notice is an automatic delivery: it waits for the parent to be idle.
+    crate::remote::server::agent_control_service::send_notice(
         state,
         notice.parent_session_id.clone(),
         notice.text.clone(),
         // Episodes restart with the daemon, so the run is part of the id.
-        Some(format!(
+        format!(
             "parent-watch:{}:{}:{}",
             state.agent_events.instance(),
             notice.child_session_id,
             notice.episode
-        )),
-        None,
-        // A notice is an automatic delivery: it waits for the parent to be idle.
-        ferryx_agent_control::delivery::TypingMode::WhenIdle,
+        ),
     )
     .await
     .map(|_| ())

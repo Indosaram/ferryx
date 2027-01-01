@@ -311,30 +311,40 @@ async fn a_config_hold_is_shown_waiting_on_setup_and_is_still_retried() {
     );
 }
 
+// Every setup block is retried by the clock, whatever its words say, so none has failed while a
+// retry is to come.
 #[tokio::test]
-async fn a_terminal_launch_failure_is_shown_failed() {
+async fn a_setup_block_with_retries_left_is_not_failed_whatever_its_words_say() {
     let pool = owner_pool().await;
+    let dispatcher = dispatcher(&pool, Arc::new(RecordingControl::observing()));
     let goal_id = admit(&pool, "m-1").await;
-    hold_launch(
-        &pool,
-        &goal_id,
-        "LAUNCH_FAILED: the agent pane crashed while starting",
-    )
-    .await;
-    let (report, detail) = degraded_report(&pool, &goal_id, false).await;
-    let report = report.expect("the failure is reported");
-    assert!(report.starts_with("실패: Write result.txt\n"), "{report}");
+    let words = "LAUNCH_FAILED: the agent pane crashed while starting";
+    hold_launch(&pool, &goal_id, words).await;
     assert_eq!(
-        degraded_report(&pool, &goal_id, true).await.0,
+        degraded_report(&pool, &goal_id, false).await.0,
         None,
-        "never as waiting on setup"
+        "not reported as failed while the clock will retry it"
     );
+    let (report, detail) = degraded_report(&pool, &goal_id, true).await;
+    assert!(report.is_some(), "reported as waiting on setup");
     assert_eq!(
-        launch_hold(&detail),
-        Some(LaunchHold::Failed(
-            "the agent pane crashed while starting".into()
-        ))
+        holding_of(&pool, &goal_id, &detail).await,
+        "'Write result.txt' 작업: ⏸ 설정 대기: the agent pane crashed while starting"
     );
+    for attempt in 1..=AUTO_RETRY_LIMIT {
+        backdate_last_retry(&pool, &goal_id).await;
+        assert_eq!(
+            dispatcher.retry_config_failures().await.len(),
+            1,
+            "attempt {attempt}"
+        );
+        hold_launch(&pool, &goal_id, words).await;
+    }
+    backdate_last_retry(&pool, &goal_id).await;
+    assert!(dispatcher.retry_config_failures().await.is_empty());
+    let (report, detail) = degraded_report(&pool, &goal_id, false).await;
+    let report = report.expect("the failure is reported once no retry is left");
+    assert!(report.starts_with("실패: Write result.txt\n"), "{report}");
     assert_eq!(
         holding_of(&pool, &goal_id, &detail).await,
         "'Write result.txt' 작업: ⛔ 실행 실패: the agent pane crashed while starting"

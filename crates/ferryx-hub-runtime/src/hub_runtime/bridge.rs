@@ -19,6 +19,7 @@ pub fn to_agent_control_op(op: &AgentOp) -> Result<AgentControlOp, String> {
             text: text.clone(),
             request_id: Some(request_id.clone()),
             expected_conversation_id: None,
+            receipt: true,
         },
         AgentOp::Answer {
             session_id,

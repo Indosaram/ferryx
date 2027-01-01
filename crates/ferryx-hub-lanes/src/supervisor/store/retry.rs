@@ -40,21 +40,21 @@ pub fn launch_hold(detail: &str) -> Option<LaunchHold> {
     reason(LAUNCH_FAILED).map(LaunchHold::Failed)
 }
 
-/// [`launch_hold`] as it stands for `goal_id` now: a configuration hold whose automatic retries
-/// are used up has failed, as its goal report says.
+/// [`launch_hold`] as it stands for `goal_id` now: waiting on setup while the clock still has a
+/// retry to run, failed otherwise, as its goal report says.
 pub async fn current_launch_hold(
     pool: &SqlitePool,
     goal_id: &str,
     detail: &str,
 ) -> Result<Option<LaunchHold>, SupervisorError> {
-    Ok(match launch_hold(detail) {
-        Some(LaunchHold::Setup(reason))
-            if auto_retry_count(pool, goal_id).await? >= AUTO_RETRY_LIMIT =>
-        {
-            Some(LaunchHold::Failed(reason))
-        }
-        hold => hold,
-    })
+    let Some(LaunchHold::Setup(reason) | LaunchHold::Failed(reason)) = launch_hold(detail) else {
+        return Ok(None);
+    };
+    Ok(Some(if launch_retry_pending(pool, goal_id).await? {
+        LaunchHold::Setup(reason)
+    } else {
+        LaunchHold::Failed(reason)
+    }))
 }
 
 impl LaunchHold {
@@ -87,15 +87,25 @@ impl LaunchHold {
     }
 }
 
-/// Whether an automatic retry of a configuration launch failure is still to come for a goal held
-/// `degraded` with `detail`.
+/// Whether the clock still has a retry to run for `goal_id`: it is held by a `setup_missing` block
+/// and has retries left.
 pub async fn launch_retry_pending(
     pool: &SqlitePool,
     goal_id: &str,
-    detail: Option<&str>,
 ) -> Result<bool, SupervisorError> {
-    Ok(detail.is_some_and(is_config_launch_failure)
+    Ok(held_on_setup(pool, goal_id).await?
         && auto_retry_count(pool, goal_id).await? < AUTO_RETRY_LIMIT)
+}
+
+/// Whether `goal_id` has an open `setup_missing` block.
+pub async fn held_on_setup(pool: &SqlitePool, goal_id: &str) -> Result<bool, SupervisorError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM work_blocks
+          WHERE goal_id = ? AND kind = 'setup_missing' AND closed_at_ms IS NULL)",
+    )
+    .bind(goal_id)
+    .fetch_one(pool)
+    .await?)
 }
 
 /// How many automatic retries `goal_id` has used (0 when it has none or its record was removed

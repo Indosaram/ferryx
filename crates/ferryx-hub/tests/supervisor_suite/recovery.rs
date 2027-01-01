@@ -741,51 +741,42 @@ async fn a_degraded_goal_gets_no_model_call_over_an_hour_of_reports() {
     );
 }
 
-/// The stranded-goal repair: a crash between `record_start`'s commit and anything after it
-/// cannot leave `dispatching` (start and move are one transaction), so a goal still
-/// `dispatching` with a started run is written as the crash would leave a raw store. It is
-/// repaired to `running`, not resent.
+/// A hub that died after the run ended and before the goal followed: the ended run row moves the
+/// goal to its check, and nothing is sent again.
 #[tokio::test]
-async fn a_goal_stranded_dispatching_with_a_started_run_is_repaired_to_running() {
+async fn a_goal_left_running_behind_its_ended_run_goes_to_its_check() {
     let pool = owner_pool().await;
     let (goal_id, request_id) = admit(&pool).await;
     let control = Arc::new(RecordingControl::observing());
     assert_eq!(restart(&pool, control.clone()).await, 1);
     assert_eq!(goal_state(&pool, &goal_id).await.0, RunState::Running);
-    assert_eq!(dispatch_state(&pool, &request_id).await.0, "started");
+    sqlx::query("UPDATE supervisor_goal_runs SET state = 'succeeded' WHERE goal_id = ?")
+        .bind(&goal_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    restart(&pool, control.clone()).await;
+
+    assert_eq!(goal_state(&pool, &goal_id).await.0, RunState::Verifying);
+    assert_ne!(dispatch_state(&pool, &request_id).await.0, "started");
     assert_eq!(sends(&control), 1, "never resent");
 }
 
-/// A goal `dispatching` with nothing in flight (its claim was released before transmission
-/// and the crash fell before the goal moved back) provably sent nothing: it returns to
-/// `ready` and its proven-unsent intent runs once.
+/// A hub that died between the claim and the hand-over left the goal sending with nothing typed:
+/// the next hub gives the claim back and the instruction goes out once.
 #[tokio::test]
-async fn a_goal_stranded_dispatching_with_nothing_in_flight_is_repaired_to_ready() {
+async fn a_goal_stranded_sending_with_nothing_handed_over_is_sent_once() {
     let pool = owner_pool().await;
     let (goal_id, request_id) = admit(&pool).await;
     claim(&pool, &goal_id).await;
-    let dispatch = work::load(&pool, &goal_id)
-        .await
-        .attempt()
-        .cloned()
-        .unwrap();
-    let not_sent = Command::NotSent {
-        attempt: Attempt {
-            request: dispatch.request,
-            generation: dispatch.generation,
-            run_id: dispatch.run_id.unwrap(),
-        },
-        reason: NotSentReason::LeaseLost,
-    };
-    work::command(&pool, &goal_id, not_sent).await;
-    assert_eq!(goal_state(&pool, &goal_id).await.0, RunState::Ready);
+    assert_eq!(goal_state(&pool, &goal_id).await.0, RunState::Dispatching);
     let control = Arc::new(RecordingControl::observing());
+
     assert_eq!(restart(&pool, control.clone()).await, 1);
-    assert_eq!(
-        dispatch_state(&pool, &request_id).await.0,
-        "released",
-        "never transmitted"
-    );
+
+    assert_eq!(goal_state(&pool, &goal_id).await.0, RunState::Running);
+    assert_eq!(dispatch_state(&pool, &request_id).await.0, "released");
     assert_eq!(sends(&control), 1);
 }
 

@@ -1750,6 +1750,7 @@ pub async fn dispatch_with_runtime(
             text,
             request_id,
             expected_conversation_id,
+            receipt,
         } => {
             enforce_conversation_guard(state, &session_id, expected_conversation_id.as_deref())?;
             let authorize = with_conversation_guard_authorize(
@@ -1764,7 +1765,7 @@ pub async fn dispatch_with_runtime(
                 text,
                 request_id,
                 authorize,
-                crate::agent_control::delivery::TypingMode::Explicit,
+                (crate::agent_control::delivery::TypingMode::Explicit, receipt),
             )
             .await
         }
@@ -3725,7 +3726,38 @@ pub async fn send_text(
         Some(authorize) => Some(authorize),
         None => DELIVER_ASYNC_AUTHORIZE.try_with(Arc::clone).ok(),
     };
-    send_text_async(state, session_id, text, request_id, authorize, mode).await
+    // An idle-gated delivery is one whose sender may ask what became of it.
+    let receipt = mode == crate::agent_control::delivery::TypingMode::WhenIdle;
+    send_text_async(
+        state,
+        session_id,
+        text,
+        request_id,
+        authorize,
+        (mode, receipt),
+    )
+    .await
+}
+
+/// [`send_text`] for a daemon's own notice: typed into an idle pane, and nobody asks whether it
+/// arrived, so a record that cannot be written does not hold it back.
+pub async fn send_notice(
+    state: &Arc<RemoteGatewayState>,
+    session_id: String,
+    text: String,
+    request_id: String,
+) -> Result<serde_json::Value, ScopeError> {
+    let mode = crate::agent_control::delivery::TypingMode::WhenIdle;
+    let authorize = DELIVER_ASYNC_AUTHORIZE.try_with(Arc::clone).ok();
+    send_text_async(
+        state,
+        session_id,
+        text,
+        Some(request_id),
+        authorize,
+        (mode, false),
+    )
+    .await
 }
 
 async fn send_text_async(
@@ -3734,7 +3766,7 @@ async fn send_text_async(
     text: String,
     request_id: Option<String>,
     authorize: Option<AsyncAuthorizer>,
-    mode: crate::agent_control::delivery::TypingMode,
+    (mode, receipt): (crate::agent_control::delivery::TypingMode, bool),
 ) -> Result<serde_json::Value, ScopeError> {
     if text.trim().is_empty() || text.contains('\0') {
         return Err(reference_chat_scope(
@@ -3796,7 +3828,7 @@ async fn send_text_async(
                     agent.as_deref(),
                     &request_id,
                     &payload.text,
-                    mode == crate::agent_control::delivery::TypingMode::WhenIdle,
+                    receipt,
                 );
                 match clock.exclude(write).await {
                     Ok(record) => *recorded.lock() = record,
@@ -5497,6 +5529,18 @@ pub async fn http_close_request(
             "the close body is not readable",
         );
     };
+    // A recorded message names its pane: a device that may not see it learns and closes nothing.
+    for id in [body.request_id.clone(), format!("{}:prompt", body.request_id)] {
+        match turns::recorded_message(&state, &id).await {
+            Ok(Some((session_id, _))) if !session_id.is_empty() => {
+                if let Err(response) = http_sees(&state, &device, [session_id.as_str()]).await {
+                    return response;
+                }
+            }
+            Ok(_) => {}
+            Err(error) => return reference_chat_refusal(&error),
+        }
+    }
     let result = handle(
         &state,
         AgentControlOp::CloseRequest {
@@ -5505,13 +5549,6 @@ pub async fn http_close_request(
         },
     )
     .await;
-    if let Ok(value) = &result {
-        if let Some(session_id) = value.get("sessionId").and_then(serde_json::Value::as_str) {
-            if let Err(response) = http_sees(&state, &device, [session_id]).await {
-                return response;
-            }
-        }
-    }
     control_finish(result)
 }
 
@@ -5711,6 +5748,7 @@ pub async fn http_send(
             text: body.text,
             request_id,
             expected_conversation_id: body.expected_conversation_id,
+            receipt: false,
         },
     };
     control_fenced(
@@ -6409,7 +6447,8 @@ mod conversation_guard_tests {
                 text: "must-not-be-typed".into(),
                 request_id: Some("req-send-1".into()),
                 expected_conversation_id: Some("conv-A".into()),
-            },
+            receipt: false,
+        },
             AgentControlOp::Deliver {
                 session_id: session_id.into(),
                 text: "must-not-be-typed".into(),

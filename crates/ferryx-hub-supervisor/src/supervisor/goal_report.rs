@@ -186,7 +186,7 @@ struct Facts<'a> {
     change: Option<String>,
     run: Vec<String>,
     not_run: Vec<String>,
-    /// A degraded goal held for a configuration launch failure with automatic retries left: it
+    /// A degraded goal held on setup with automatic retries left: it
     /// waits on setup and is not reported as failed.
     setup_wait: bool,
     /// What finished and what did not, for a split goal.
@@ -583,7 +583,7 @@ pub async fn report_settled(
             .await?;
     let (run, mut not_run) = checks_of(pool, &goal.lane_key).await?;
     let setup_wait = goal.run_state == RunState::Degraded
-        && super::launch_retry_pending(pool, goal_id, goal.state_detail.as_deref()).await?;
+        && super::launch_retry_pending(pool, goal_id).await?;
     let files = super::parts_finish::committed_files(pool, goal_id).await?;
     let change: Vec<String> = pr
         .map(|(url, state)| format!("pull request {url} ({state})"))

@@ -442,7 +442,8 @@ async fn another_bots_fence_to_a_host_without_bots_is_refused_peer_too_old() {
                         text: "hi".into(),
                         request_id: Some("work-send".into()),
                         expected_conversation_id: None,
-                    },
+            receipt: false,
+        },
                     fence: Some(work()),
                 },
             ),
@@ -2384,6 +2385,7 @@ fn agent_control_routes_require_the_remote_capability_and_skip_the_journal() {
             text: "hi".into(),
             request_id: Some("same-id".into()),
             expected_conversation_id: None,
+            receipt: false,
         },
         fence: None,
     };
@@ -2414,6 +2416,7 @@ fn agent_control_routes_require_the_remote_capability_and_skip_the_journal() {
             text: "hi".into(),
             request_id: Some("fenced-id".into()),
             expected_conversation_id: None,
+            receipt: false,
         },
         fence: Some(ferryx_agent_control_proto::fence::SupervisorFence::new(
             "user-1", 7,
@@ -2435,6 +2438,7 @@ fn agent_control_routes_require_the_remote_capability_and_skip_the_journal() {
             text: "hi".into(),
             request_id: Some("work-id".into()),
             expected_conversation_id: None,
+            receipt: false,
         },
         fence: Some(
             ferryx_agent_control_proto::fence::SupervisorFence::new("user-1", 2).for_bot("work"),
@@ -2673,7 +2677,8 @@ async fn conversation_guard_older_paired_host_fails_closed_with_capability_unsup
                         text: "must-not-reach-older-host".into(),
                         request_id: Some("cg-req-1".into()),
                         expected_conversation_id: Some("conv-A".into()),
-                    },
+            receipt: false,
+        },
                     fence: None,
                 },
             ),

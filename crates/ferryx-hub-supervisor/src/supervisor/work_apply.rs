@@ -126,6 +126,28 @@ pub(super) async fn not_sent(
     if let Some(failure) = failure {
         pane::record_failure(&mut tx, &attempt.run_id, Some(failure)).await?;
     }
+    // An expired claim counts no try, so a launch that is always too slow would repeat unseen:
+    // every few of them the owner is asked.
+    if failure.is_some_and(|failure| failure.contains(CLAIM_EXPIRED)) {
+        let expired: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM supervisor_goal_runs WHERE goal_id = ? AND instr(failure, ?) > 0",
+        )
+        .bind(goal_id)
+        .bind(CLAIM_EXPIRED)
+        .fetch_one(&mut *tx)
+        .await?;
+        if expired % CLAIM_EXPIRIES_BEFORE_ASKING == 0 {
+            let block = Command::OpenBlock {
+                kind: BlockKind::OwnerDecision,
+                reference: None,
+                detail: Some(format!(
+                    "{CLAIM_EXPIRED}: {expired} sends took longer than ten minutes to be typed"
+                )),
+            };
+            let next = apply_in(&mut tx, rt, goal_id, block).await?;
+            applied.goals = next.goals;
+        }
+    }
     tx.commit().await?;
     announce(pool, rt, &applied).await;
     Ok(applied)
@@ -153,6 +175,10 @@ pub(super) async fn started(
 
 /// How old a claim may be when it is typed. A daemon keeps a closed id far longer than this.
 const CLAIM_SENDABLE_MS: i64 = 10 * 60 * 1000;
+
+/// The failure code of a claim given back for being too old.
+pub(super) const CLAIM_EXPIRED: &str = "CLAIM_EXPIRED";
+const CLAIM_EXPIRIES_BEFORE_ASKING: i64 = 3;
 
 /// Whether the claim of `request_id` is too old to be typed.
 pub(super) async fn claim_expired(
