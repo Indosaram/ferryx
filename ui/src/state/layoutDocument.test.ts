@@ -7,6 +7,7 @@ const native = vi.hoisted(() => ({
   listTerminalSessions: vi.fn(),
   describeTerminal: vi.fn(),
   pairedTerminalReattach: vi.fn(),
+  getTerminalRemoteStatus: vi.fn(),
 }));
 
 vi.mock("../lib/tauri", async (importOriginal) => ({
@@ -259,5 +260,42 @@ describe("the document of the worktree on screen", () => {
     await window.pass(main);
     expect(window.state()).toBe(after);
     expect(native.layoutPut).not.toHaveBeenCalled();
+  });
+
+  it("gives a pane opened on another device what its daemon says about it", async () => {
+    native.describeTerminal.mockResolvedValue({ running: true, daemonEpoch: "7", incarnation: "first" });
+    const window = desktop([web("a")]);
+    stored = { workspaceId: "ws", worktreeKey: "main", revision: 2, tabs: [terminal("m"), web("w"), terminal("new")] };
+
+    await window.pass({ worktreePath: MAIN, wireKey: "main" });
+
+    expect(window.state().sessions["layout-sync:s-new"]).toMatchObject({ daemonEpoch: "7", incarnation: "first" });
+  });
+
+  it("says who controls a pane that was refused while it was adopted", async () => {
+    const failure = { kind: "disconnected", message: "CONTROL_CONFLICT", holder: "Phone", takeover: true };
+    native.pairedTerminalReattach.mockResolvedValue("daemon-session:proxy");
+    native.getTerminalRemoteStatus.mockResolvedValue({
+      type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false, paired: { state: "disconnected", generation: 0, failure },
+    });
+    const project: RegisteredProject = {
+      workspaceId: "ws", repoRoot: MAIN, target: { kind: "pairedDaemon", hostId: "host" }, remoteWorkspaceId: "remote",
+    };
+    const adapter = {
+      context: { hostId: "host", generation: "1" },
+      layoutGet: async () => ({ layout: stored }),
+      sessions: async () => ({ completeness: "complete", sessions: ["s-m", "s-new"].map((sessionId) => ({
+        target: { sessionId, daemonEpoch: "7", machineId: "machine" }, cwd: MAIN, worktree: null, running: true,
+      })) }),
+    } as unknown as PairedDaemonProjectAdapter;
+    const window = desktop([web("a")], { project, adapter, worktreePath: MAIN, wireKey: "main" });
+    stored = { workspaceId: "ws", worktreeKey: "main", revision: 2, tabs: [terminal("m"), web("w"), terminal("new")] };
+
+    await window.pass();
+
+    expect(window.state().sessions["layout-sync:s-new"]).toMatchObject({
+      backendSessionId: "daemon-session:proxy", remoteConnectionState: "disconnected",
+      recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" }, remoteFailure: failure,
+    });
   });
 });

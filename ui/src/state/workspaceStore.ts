@@ -5606,7 +5606,8 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
             const incoming = action.state.sessions[id];
             return incoming && current.backendSessionId && (
               incoming.backendSessionId !== current.backendSessionId ||
-              incoming.incarnation !== current.incarnation ||
+              // A session shown before its daemon described it has no incarnation yet: that is filled in.
+              (current.incarnation != null && incoming.incarnation !== current.incarnation) ||
               (localSplitIntent(incoming)?.generation ?? 0) < (localSplitIntent(current)?.generation ?? 0)
             );
           }),
