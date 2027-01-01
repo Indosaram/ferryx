@@ -1091,7 +1091,8 @@ impl Proxy {
                 if !live && (bytes.starts_with(HARD_RESET) || self.held_from.is_none()) {
                     self.starts_over_from(start, &bytes);
                 }
-                if (seen.is_some() || replaced || restart)
+                // The rest of a restart that is on its way may hold what was missed.
+                if (seen.is_some() || replaced || restart && self.backfill.is_none())
                     && self.missed_after.is_some()
                     && bytes.starts_with(HARD_RESET)
                 {

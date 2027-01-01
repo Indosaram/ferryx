@@ -593,7 +593,7 @@ mod tests {
             .unwrap();
         let prompt = format!("{}# ", "p".repeat(58));
         let redraw = format!("\r\x1b[K\r\x1b[A\x1b[K\r{prompt}");
-        hub.publish("huge", format!("after\r\n{prompt}").into_bytes());
+        hub.publish("huge", format!("after\r\n\r\n{prompt}").into_bytes());
         for (cols, rows) in [(45, 20), (62, 40)] {
             hub.record_resize("huge", cols, rows);
             hub.publish("huge", redraw.clone().into_bytes());
