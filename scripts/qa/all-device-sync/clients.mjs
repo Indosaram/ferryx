@@ -177,6 +177,7 @@ export class Desktop extends Session {
    */
   recordPanes() {
     return this.run(`
+      if (window.qaPanes) return null;
       const told = window.qaPanes = [];
       const note = (entry) => told.push({ at: Date.now(), ...entry });
       const { invoke, transformCallback } = window.__TAURI_INTERNALS__;
@@ -210,6 +211,7 @@ export class Desktop extends Session {
   /** Keeps the errors of the page, which a release build shows nowhere. */
   recordErrors() {
     return this.run(`
+      if (window.qaErrors) return;
       const errors = window.qaErrors = [];
       const text = (value) => value?.stack ? \`\${value.message}\\n\${value.stack}\` : typeof value === "object" ? JSON.stringify(value) : String(value);
       addEventListener("error", (event) => errors.push(text(event.error ?? event.message)));
@@ -242,6 +244,8 @@ export class Desktop extends Session {
 
   /** Leaves the first-run wizard and a tip over the workspace, and unfolds every project. */
   async settle({ firstRun = false } = {}) {
+    await this.recordErrors();
+    await this.recordPanes();
     let wizard = !firstRun;
     await this.until('workspace', async () => {
       for (const [selector, text] of [['button', 'Maybe Later'], ['[data-testid="onboarding-skip"]', null], ['[data-testid="worktree-region"] [aria-label^="Expand "]', null], [FOLDED_WORKTREES, null]]) {
@@ -488,7 +492,11 @@ export class Phone extends Session {
   async showTerminal() {
     await this.closeSheet();
     await this.until('terminal view', async () => {
-      if (await this.count('[data-testid="remote-terminal-input-sink"]')) return true;
+      if (await this.count('[data-testid="remote-terminal-input-sink"]')) {
+        // The view can open between the look for it and the press on the menu, which then covers it.
+        const menu = await this.find('[data-testid="mobile-overflow-sheet"] [aria-label="Close Actions"]');
+        return menu ? this.call('POST', `/element/${menu}/click`, {}).then(() => false) : true;
+      }
       // The phone opens a session as a chat: an empty one offers the terminal itself, any other in its menu.
       for (const button of ['[data-testid="chat-start-terminal"]', '[data-testid="overflow-action-open-terminal"]', '[data-testid="phone-session-screen"] [aria-label="More actions"]']) {
         const element = await this.find(button);

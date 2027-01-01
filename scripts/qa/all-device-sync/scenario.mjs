@@ -146,10 +146,7 @@ export async function scenario({ cluster, plan, options, report }) {
     const desktop = await Desktop.launch(name, port, path.join(path.dirname(cluster.binaries.ferryx), 'ferryx'), evidence);
     Object.assign(desktop, { machine, driver, generation, firstRun, profile, env, sessionDir: env.FERRYX_SESSION_DIR, old: options['old-machine'] === machine.role });
     clients.push(desktop);
-    await desktop.recordErrors();
     await desktop.settle({ firstRun });
-    // After the reload that signs in.
-    await desktop.recordPanes();
     return desktop;
   };
 
