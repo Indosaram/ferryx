@@ -28,6 +28,14 @@ it("shows a change at once and writes changes in order, also after a failure", a
   expect(written).toEqual([[{ key: "a", value: undefined }, { key: "b", value: "2" }]]);
 });
 
+it("does not show a change that could not be stored", async () => {
+  const { storage, store } = open();
+  await storage.set({ a: "1" });
+  store.upgradeStoreRecord.mockRejectedValueOnce(new Error("full"));
+  await expect(storage.set({ a: "2", b: "2" })).rejects.toThrow("full");
+  expect([storage.get("a"), storage.get("b")]).toEqual(["1", null]);
+});
+
 it("reads the theme the previous app stored", () => {
   expect(open().themes.read()).toBeNull();
   expect(open([]).themes.read()).toBeNull();

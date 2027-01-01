@@ -19,18 +19,28 @@ export class UpgradeStorage {
   }
 
   /**
-   * Records changes together, all or none; `null` removes a key. Signing out is removing the account
+   * Records changes together, all or none; `null` removes a key. When that fails, the values are as
+   * they were: a change that is not stored must not look as if it were. Signing out is removing the account
    * token: the store then removes the rest of the account itself, so read the entries again.
    */
   set(changes: Readonly<Record<string, string | null>>): Promise<void> {
     const entries = Object.entries(changes).map(([key, value]) => ({ key, value: value ?? undefined }));
+    const before = entries.map(({ key }) => ({ key, value: this.values.get(key) }));
+    this.show(entries);
+    // In the order they were made, also after one that failed.
+    const written = this.last.catch(() => undefined).then(() => this.store.upgradeStoreRecord(entries));
+    this.last = written;
+    return written.catch((error: unknown) => {
+      // A later change to the same key stays.
+      this.show(before.filter((_, index) => this.values.get(entries[index]!.key) === entries[index]!.value));
+      throw error;
+    });
+  }
+
+  private show(entries: StoreEntry[]): void {
     for (const { key, value } of entries) {
       if (value === undefined) this.values.delete(key);
       else this.values.set(key, value);
     }
-    // In the order they were made, also after one that failed.
-    const written = this.last.catch(() => undefined).then(() => this.store.upgradeStoreRecord(entries));
-    this.last = written;
-    return written;
   }
 }

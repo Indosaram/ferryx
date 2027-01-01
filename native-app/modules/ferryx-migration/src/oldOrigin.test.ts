@@ -80,12 +80,10 @@ it("reads listed values, the attach key and descriptions of backgrounds as the e
     "ferryx.chatDraft.t": "text",
     "ferryx.chatDraft.": "no thread",
     "ferryx.projects": "desktop",
-    "ferryx.upgrade.cursor": "s:4",
-    "ferryx.upgrade.session": "signedOut",
+    "ferryx.upgrade.mark": "id:4",
   };
   expect(await runPage({ rules: RULES }, storage, databases)).toEqual({
-    cursor: "s:4",
-    session: "signedOut",
+    mark: "id:4",
     unread: [],
     entries: [
       { key: "ferryx_remote_token_account", value: "token" },
@@ -104,7 +102,7 @@ it("reads one background, and creates no database on a new phone", async () => {
   const request = { background: "idb:ferryx.themeBackgrounds/dusk" };
   expect((await runPage(request, {}, databases)).data).toBe("cG5n");
   expect((await runPage(request, {}, {})).data).toBeNull();
-  expect(await runPage({ rules: RULES }, {}, {})).toEqual({ cursor: null, session: null, entries: [], unread: [], data: null });
+  expect(await runPage({ rules: RULES }, {}, {})).toEqual({ mark: null, entries: [], unread: [], data: null });
   const emptyStores = { "ferryx.account": {}, "ferryx.themeBackgrounds": {} };
   expect((await runPage({ rules: RULES }, {}, emptyStores)).entries).toEqual([]);
 });
@@ -122,7 +120,7 @@ it("keeps what it could read when a database fails, and names the database", asy
 });
 
 it("puts the request into the page safely and hides why a page failed", async () => {
-  mockRun.mockResolvedValueOnce(JSON.stringify({ cursor: null, entries: [], data: null }));
+  mockRun.mockResolvedValueOnce(JSON.stringify({ mark: null, entries: [], data: null }));
   await readOldOrigin({ background: "idb:ferryx.themeBackgrounds/</script><b>" });
   const html = mockRun.mock.calls[0]![0];
   expect(html.match(/<\/script>/g)).toHaveLength(1);

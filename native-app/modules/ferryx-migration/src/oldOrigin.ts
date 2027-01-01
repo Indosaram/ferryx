@@ -4,9 +4,8 @@ import type { KeyRule, StoreEntry } from "./store";
 /** What the page of the old origin reads: every listed value, or one theme background. */
 export type OldOriginRequest = { rules: KeyRule[] } | { background: string };
 export type OldOriginAnswer = {
-  cursor: string | null;
-  /** The page's last sign-in or sign-out, when the store never got it. */
-  session: string | null;
+  /** The page's mark: `<handover id>:<edit number>`. */
+  mark: string | null;
   entries: StoreEntry[];
   /** Databases that could not be read, by the start of their keys: unknown, not empty. */
   unread: string[];
@@ -42,7 +41,7 @@ async function readOldStorage(request) {
     };
   });
   const backgrounds = "idb:ferryx.themeBackgrounds/";
-  const nothing = { cursor: null, session: null, entries: [], unread: [], data: null };
+  const nothing = { mark: null, entries: [], unread: [], data: null };
   if (request.background) {
     const id = request.background.slice(backgrounds.length);
     const record = await records("ferryx.themeBackgrounds", "backgrounds", (store) => store.get(id));
@@ -82,8 +81,7 @@ async function readOldStorage(request) {
   }
   return {
     ...nothing, entries, unread,
-    cursor: localStorage.getItem("ferryx.upgrade.cursor"),
-    session: localStorage.getItem("ferryx.upgrade.session"),
+    mark: localStorage.getItem("ferryx.upgrade.mark"),
   };
 }`;
 

@@ -1,80 +1,102 @@
-import { migrate, MIGRATION_NOTICES } from "./migrate";
+import { AppState } from "react-native";
+import { describeChoice, migrate, MIGRATION_NOTICES, type Migration, type MigrationChoice } from "./migrate";
 import type { OldOriginAnswer, OldOriginRequest } from "./oldOrigin";
 import type { StoreEntry, UpgradeStore, WebSnapshot } from "./store";
 
 const TOKEN = "ferryx_remote_token_account";
-const BACKGROUND = "idb:ferryx.themeBackgrounds/dusk";
+const ACCOUNT = "idb:ferryx.account/";
+const PICTURE = "idb:ferryx.themeBackgrounds/dusk";
 const SECRET = "s3cr3t-token";
+const ID = "0b5c8a52-1111-4222-8333-444455556666";
+const SAVED = new Date(1_800_000_000_000);
 const RULES = [{ key: TOKEN, prefix: undefined }];
+const error = (tag: string) => Object.assign(new Error(SECRET), { tag });
 
-/** Behaves like the Rust store as far as this module can see: durable values and the marks. */
+/** Decides as the Rust store does, as far as this module can see. The rules themselves are tested there. */
 class FakeStore implements UpgradeStore {
-  values = new Map<string, string>();
-  backgrounds = new Map<string, string>();
-  needsWebExport = true;
-  unreadable = false;
-  imported = false;
-  failures = 0;
+  readonly TakeOverChoice = { Nothing: 0, Copy: 1, WithoutMissing: 2, Fresh: 3 };
+  values: Map<string, string> | null = null;
+  /** The copy the previous app left. */
+  copy: Map<string, string> | null = null;
+  pending = false;
+  oldStorage = true;
+  damaged = false;
+  pictures = new Set<string>();
   pinsPending = false;
-  wanted: string[] = [];
-  failing: Partial<Record<keyof UpgradeStore, unknown>> = {};
+  failing: Partial<Record<keyof UpgradeStore, Error>> = {};
   calls: string[] = [];
 
   private call(name: keyof UpgradeStore): void {
     this.calls.push(name);
-    if (name in this.failing) throw this.failing[name];
+    if (this.failing[name]) throw this.failing[name];
   }
   upgradeStoreRules() {
-    this.call("upgradeStoreRules");
     return RULES;
   }
   async upgradeStoreOpen() {
     this.call("upgradeStoreOpen");
-    return { needsWebExport: this.needsWebExport, unreadable: this.unreadable };
-  }
-  async upgradeStoreImportWeb({ entries }: WebSnapshot) {
-    this.call("upgradeStoreImportWeb");
-    for (const { key, value } of entries) if (value !== undefined) this.values.set(key, value);
-    return this.wanted;
-  }
-  async upgradeStoreImportWebBlob(key: string, _value: string, data: string) {
-    this.call("upgradeStoreImportWebBlob");
-    this.backgrounds.set(key, data);
-  }
-  async upgradeStoreFinishImport(webUnread: boolean) {
-    this.call("upgradeStoreFinishImport");
-    this.failures = webUnread ? this.failures + 1 : 0;
-    const waiting = webUnread && this.failures < 5;
-    this.imported ||= !waiting;
-    this.needsWebExport = waiting;
     return {
-      signedIn: this.values.has(TOKEN), pinsPending: this.pinsPending,
-      webWaiting: waiting, webGivenUp: webUnread && !waiting,
+      ready: this.values !== null, unreadable: this.damaged, oldStorage: this.oldStorage,
+      copySavedAt: this.copy ? BigInt(SAVED.getTime()) : undefined,
     };
+  }
+  private plan(snapshot: WebSnapshot | undefined) {
+    if (!snapshot && !this.copy) throw error("Incomplete");
+    const keys = snapshot?.entries.map(({ key }) => key) ?? [];
+    return {
+      wantedBlobs: keys.filter((key) => key === PICTURE && !this.pictures.has(key)),
+      missing: this.copy ? [] : (snapshot?.unread ?? []),
+      mayBeOld: this.damaged || (!snapshot && this.pending),
+    };
+  }
+  async upgradeStorePlanTakeOver(snapshot: WebSnapshot | undefined) {
+    this.call("upgradeStorePlanTakeOver");
+    return this.plan(snapshot);
+  }
+  async upgradeStoreStageBlob(key: string) {
+    this.call("upgradeStoreStageBlob");
+    this.pictures.add(key);
+  }
+  async upgradeStoreTakeOver(snapshot: WebSnapshot | undefined, choice: number) {
+    this.call("upgradeStoreTakeOver");
+    if (choice === 3) {
+      this.values = new Map();
+      return;
+    }
+    const plan = this.plan(snapshot);
+    if (plan.wantedBlobs.length > 0 || (choice === 0 && (plan.mayBeOld || plan.missing.length > 0))) throw error("Incomplete");
+    this.values = snapshot ? new Map(snapshot.entries.map(({ key, value }) => [key, value!])) : this.copy;
+  }
+  async upgradeStoreAddPins() {
+    this.call("upgradeStoreAddPins");
+    return { pending: this.pinsPending };
   }
   async upgradeStoreEntries(): Promise<StoreEntry[]> {
     this.call("upgradeStoreEntries");
-    return [...this.values].map(([key, value]) => ({ key, value }));
+    return [...this.values!].map(([key, value]) => ({ key, value }));
   }
   async upgradeStoreRecord() {
     this.call("upgradeStoreRecord");
   }
 }
 
-const EMPTY: OldOriginAnswer = { cursor: null, session: null, entries: [], unread: [], data: null };
+const EMPTY: OldOriginAnswer = { mark: null, entries: [], unread: [], data: null };
 const old: OldOriginAnswer = {
-  ...EMPTY,
-  entries: [{ key: TOKEN, value: SECRET }, { key: BACKGROUND, value: "{}" }],
+  ...EMPTY, mark: `${ID}:7`, entries: [{ key: TOKEN, value: SECRET }, { key: PICTURE, value: "{}" }],
 };
 const page = async (request: OldOriginRequest): Promise<OldOriginAnswer> =>
   "background" in request ? { ...EMPTY, data: "cG5n" } : old;
 const unreadable = async (): Promise<OldOriginAnswer> => {
   throw new Error(`page failed at ${SECRET}`);
 };
+const partly = async () => ({ ...old, entries: [{ key: TOKEN, value: SECRET }], unread: [ACCOUNT] });
+const token = (result: Migration) => (result.state === "ready" ? result.storage.get(TOKEN) : undefined);
+const choicesOf = (result: Migration) => (result.state === "blocked" ? result.choices : []);
 
 describe("taking over the previous app's data", () => {
   let warnings: jest.SpyInstance;
   beforeEach(() => {
+    AppState.currentState = "active";
     warnings = jest.spyOn(console, "warn").mockImplementation(() => undefined);
   });
   afterEach(() => {
@@ -82,105 +104,133 @@ describe("taking over the previous app's data", () => {
     warnings.mockRestore();
   });
 
-  it("uses the bridge's copy without opening the old origin", async () => {
+  it("reads the old storage once, also when there is a copy, and never again", async () => {
     const store = new FakeStore();
-    store.needsWebExport = false;
-    store.values.set(TOKEN, SECRET);
+    store.copy = new Map([[TOKEN, "older"]]);
+    const planned = jest.spyOn(store, "upgradeStorePlanTakeOver");
     const read = jest.fn(page);
     const result = await migrate(store, read);
-    expect(result).toMatchObject({ state: "ready", session: "confirmed", notice: null });
-    expect(result.state === "ready" && result.storage.get(TOKEN)).toBe(SECRET);
-    expect(read).not.toHaveBeenCalled();
-  });
-
-  it("reads the old origin once for a user who skipped the bridge", async () => {
-    const store = new FakeStore();
-    store.wanted = [BACKGROUND];
-    const read = jest.fn(page);
-    expect(await migrate(store, read)).toMatchObject({ state: "ready", session: "confirmed", notice: null });
-    expect(read.mock.calls).toEqual([[{ rules: RULES }], [{ background: BACKGROUND }]]);
-    expect(store.backgrounds.get(BACKGROUND)).toBe("cG5n");
+    expect(result).toMatchObject({ state: "ready", machineKeysPending: false, notice: null });
+    expect(token(result)).toBe(SECRET);
+    expect(planned.mock.calls[0]![0]).toMatchObject({ id: ID, edit: 7n, unread: [] });
+    expect(read.mock.calls).toEqual([[{ rules: RULES }], [{ background: PICTURE }]]);
     await migrate(store, read);
     expect(read).toHaveBeenCalledTimes(2);
   });
 
-  it("asks to sign in again while the old origin cannot be read, and takes it once it can", async () => {
+  it("uses the copy when the old storage cannot be read and nothing is newer", async () => {
     const store = new FakeStore();
-    for (let start = 0; start < 2; start += 1) {
-      expect(await migrate(store, unreadable)).toMatchObject({ state: "ready", session: "none", notice: "signInAgain" });
-    }
+    store.copy = new Map([[TOKEN, SECRET]]);
+    expect(token(await migrate(store, unreadable))).toBe(SECRET);
+  });
+
+  it("asks before it uses a copy that may be older, and a new try reads the page", async () => {
+    const store = new FakeStore();
+    store.copy = new Map([[TOKEN, "older"]]);
+    store.pending = true;
+    const asked = await migrate(store, unreadable);
+    expect(asked).toEqual({
+      state: "blocked", notice: "oldDataUnread", choices: [{ kind: "copy", savedAt: SAVED }, { kind: "fresh" }],
+    });
+    expect(store.values).toBeNull();
+    expect(token(await migrate(store, unreadable, choicesOf(asked)[0]))).toBe("older");
+
+    const again = new FakeStore();
+    again.copy = store.copy;
+    again.pending = true;
+    await migrate(again, unreadable);
+    expect(token(await migrate(again, page))).toBe(SECRET);
+  });
+
+  it("offers only a new sign-in when there is neither page nor copy", async () => {
+    const store = new FakeStore();
+    expect(await migrate(store, unreadable)).toEqual({ state: "blocked", notice: "oldDataUnread", choices: [{ kind: "fresh" }] });
+    expect(store.values).toBeNull();
+    expect(token(await migrate(store, unreadable, { kind: "fresh" }))).toBeNull();
     expect(MIGRATION_NOTICES.signInAgain).toContain("Mail on this phone is still here");
-    expect(await migrate(store, page)).toMatchObject({ state: "ready", session: "confirmed", notice: null });
   });
 
-  it("does not trust the stored session, and says so, while the old origin is unread", async () => {
+  it("asks before it goes on without a database, and only without the one it named", async () => {
     const store = new FakeStore();
-    store.values.set(TOKEN, SECRET);
-    expect(await migrate(store, unreadable)).toMatchObject({ session: "unconfirmed", notice: "olderChangesWait" });
+    const without: MigrationChoice = { kind: "without", missing: [ACCOUNT] };
+    expect(choicesOf(await migrate(store, partly))).toEqual([without, { kind: "fresh" }]);
+    const more = async () => ({ ...(await partly()), unread: [ACCOUNT, "idb:ferryx.themeBackgrounds/"] });
+    expect(await migrate(store, more, without)).toMatchObject({ state: "blocked" });
+    expect(await migrate(store, unreadable, without)).toMatchObject({ state: "blocked" });
+    expect(token(await migrate(store, partly, without))).toBe(SECRET);
+    expect(describeChoice(without).explain).toContain("pair your computers again");
   });
 
-  it("stops asking after the last attempt, says it once and goes on", async () => {
+  it("asks before it uses the page when the store cannot say whose the data is", async () => {
     const store = new FakeStore();
-    store.values.set(TOKEN, SECRET);
-    for (let start = 1; start < 5; start += 1) await migrate(store, unreadable);
-    expect(await migrate(store, unreadable)).toMatchObject({ session: "unconfirmed", notice: "olderChangesLost" });
+    store.damaged = true;
+    expect(choicesOf(await migrate(store, page))).toEqual([{ kind: "older" }, { kind: "fresh" }]);
+    expect(token(await migrate(store, page, { kind: "older" }))).toBe(SECRET);
+  });
+
+  it("says nothing on a new phone and reads no old storage", async () => {
+    const store = new FakeStore();
+    store.oldStorage = false;
     const read = jest.fn(unreadable);
-    expect(await migrate(store, read)).toMatchObject({ session: "confirmed", notice: null });
+    expect(await migrate(store, read)).toMatchObject({ state: "ready", notice: null });
     expect(read).not.toHaveBeenCalled();
   });
 
-  it("takes what could be read and asks again for the rest", async () => {
+  it("asks to sign in again when this app's own store was damaged", async () => {
     const store = new FakeStore();
-    const partly = async () => ({ ...old, unread: ["idb:ferryx.account/"] });
-    expect(await migrate(store, partly)).toMatchObject({ session: "unconfirmed", notice: "olderChangesWait" });
-    expect(store.values.get(TOKEN)).toBe(SECRET);
-    expect(store.needsWebExport).toBe(true);
+    store.values = new Map();
+    store.damaged = true;
+    expect(await migrate(store, unreadable)).toMatchObject({ state: "ready", notice: "signInAgain" });
   });
 
   it("starts without the machine keys it could not save, and reports them", async () => {
     const store = new FakeStore();
     store.pinsPending = true;
-    expect(await migrate(store, page)).toMatchObject({ state: "ready", session: "confirmed", machineKeysPending: true });
+    expect(await migrate(store, page)).toMatchObject({ state: "ready", machineKeysPending: true });
+    store.failing.upgradeStoreAddPins = error("Storage");
+    expect(await migrate(store, page)).toMatchObject({ state: "ready", machineKeysPending: true });
   });
 
-  it("says nothing on a new phone", async () => {
-    const empty = async () => ({ ...EMPTY });
-    expect(await migrate(new FakeStore(), empty)).toMatchObject({ state: "ready", session: "none", notice: null });
-  });
-
-  it("asks to sign in again when the copy was damaged", async () => {
-    const store = new FakeStore();
-    store.needsWebExport = false;
-    store.unreadable = true;
-    expect(await migrate(store, unreadable)).toMatchObject({ state: "ready", notice: "signInAgain" });
-  });
-
-  it("goes on without a background it cannot read", async () => {
-    const store = new FakeStore();
-    store.wanted = [BACKGROUND];
+  it("goes on without a picture it cannot read", async () => {
     const read = (request: OldOriginRequest) => ("background" in request ? unreadable() : page(request));
-    expect(await migrate(store, read)).toMatchObject({ state: "ready", session: "confirmed", notice: null });
+    expect(token(await migrate(new FakeStore(), read))).toBe(SECRET);
+  });
+
+  it("takes nothing over while the app is in the background", async () => {
+    const store = new FakeStore();
+    AppState.currentState = "background";
+    const read = jest.fn(page);
+    expect(await migrate(store, read)).toEqual({ state: "blocked", notice: "background", choices: [] });
+    expect(read).not.toHaveBeenCalled();
+    store.values = new Map([[TOKEN, SECRET]]);
+    expect(token(await migrate(store, read))).toBe(SECRET);
   });
 
   it.each([
-    ["NewerFormat", "newerVersion"],
-    ["KeyUnavailable", "locked"],
-    ["Storage", "storageFailed"],
-  ])("changes nothing when the store answers %s", async (tag, notice) => {
+    ["NewerFormat", "newerVersion", [{ kind: "fresh" }]],
+    ["KeyUnavailable", "locked", []],
+    ["Storage", "storageFailed", []],
+  ])("changes nothing when the store answers %s", async (tag, notice, choices) => {
     const store = new FakeStore();
-    store.failing.upgradeStoreOpen = Object.assign(new Error(SECRET), { tag });
-    expect(await migrate(store, page)).toEqual({ state: "blocked", notice });
+    store.failing.upgradeStoreOpen = error(tag);
+    expect(await migrate(store, page)).toEqual({ state: "blocked", notice, choices });
     expect(store.calls).toEqual(["upgradeStoreOpen"]);
   });
 
-  it.each(["upgradeStoreImportWeb", "upgradeStoreFinishImport", "upgradeStoreEntries"] as const)(
-    "completes the import once at the next start after it stopped at %s",
+  it("can start fresh next to the data of a newer version", async () => {
+    const store = new FakeStore();
+    store.failing.upgradeStoreOpen = error("NewerFormat");
+    expect(await migrate(store, page, { kind: "fresh" })).toMatchObject({ state: "ready" });
+  });
+
+  it.each(["upgradeStorePlanTakeOver", "upgradeStoreStageBlob", "upgradeStoreTakeOver", "upgradeStoreEntries"] as const)(
+    "completes the take-over once at the next start after it stopped at %s",
     async (step) => {
       const store = new FakeStore();
-      store.failing[step] = Object.assign(new Error(SECRET), { tag: "Storage" });
+      store.failing[step] = error("Storage");
       expect(await migrate(store, page)).toMatchObject({ state: "blocked" });
       store.failing = {};
-      expect(await migrate(store, page)).toMatchObject({ state: "ready", session: "confirmed", notice: null });
+      expect(token(await migrate(store, page))).toBe(SECRET);
       const read = jest.fn(page);
       await migrate(store, read);
       expect(read).not.toHaveBeenCalled();

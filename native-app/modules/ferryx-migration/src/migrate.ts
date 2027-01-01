@@ -1,102 +1,178 @@
-import type { ReadOldOrigin } from "./oldOrigin";
+import { AppState } from "react-native";
+import type { OldOriginAnswer, ReadOldOrigin } from "./oldOrigin";
 import { UpgradeStorage } from "./storage";
-import { storeErrorName, type ImportReport, type StoreEntry, type UpgradeStore } from "./store";
+import { storeErrorName, type StoreEntry, type TakeOverPlan, type UpgradeStore, type WebSnapshot } from "./store";
 
-export type MigrationNotice =
-  | "signInAgain" | "olderChangesWait" | "olderChangesLost" | "newerVersion" | "locked" | "storageFailed";
+export type MigrationNotice = "signInAgain" | "oldDataUnread" | "newerVersion" | "locked" | "storageFailed" | "background";
 
 /** What the user reads. The mail of the phone is in its own database and is not touched here. */
 export const MIGRATION_NOTICES: Readonly<Record<MigrationNotice, string>> = {
   signInAgain:
     "Ferryx was rebuilt, and your sign-in could not be carried over. Sign in again to get your computers back. Mail on this phone is still here.",
-  olderChangesWait:
-    "The last changes you made before this update could not be read yet. Ferryx tries again the next time you open it.",
-  olderChangesLost:
-    "The last changes you made before this update could not be read. Check your drafts and settings.",
-  newerVersion:
-    "A newer version of Ferryx was used on this phone. Update Ferryx to go on. Nothing was changed.",
+  oldDataUnread: "Your data from the previous version of Ferryx could not be read in full.",
+  newerVersion: "A newer version of Ferryx was used on this phone. Update Ferryx to go on. Nothing was changed.",
   locked: "Your saved sign-in is locked. Unlock the phone, then open Ferryx again.",
-  storageFailed: "Ferryx could not read its saved data. Free up some space, then open Ferryx again.",
+  storageFailed: "Ferryx could not read its saved data. Free up some space, then try again.",
+  background: "Open Ferryx to finish the update.",
 };
+
+/** A way on without some of the data. Nothing is merged later, whatever the user picks. */
+export type MigrationChoice =
+  | { kind: "copy"; savedAt: Date }
+  /** Databases that could not be read and have no copy, by the start of their keys. */
+  | { kind: "without"; missing: string[] }
+  | { kind: "older" }
+  | { kind: "fresh" };
+
+const PARTS: Readonly<Record<string, string>> = {
+  "idb:ferryx.account/": "the key your computers know this phone by",
+  "idb:ferryx.themeBackgrounds/": "theme pictures",
+};
+
+/** The button and what is lost by pressing it. */
+export function describeChoice(choice: MigrationChoice): { label: string; explain: string } {
+  switch (choice.kind) {
+    case "copy":
+      return {
+        label: `Continue with the copy from ${choice.savedAt.toLocaleString()}`,
+        explain: "Later changes are lost. Messages that were waiting come back as drafts.",
+      };
+    case "without": {
+      const parts = choice.missing.map((part) => PARTS[part] ?? "some data").join(" and ");
+      const pairing = choice.missing.includes("idb:ferryx.account/") ? " You have to pair your computers again." : "";
+      return { label: `Continue without ${parts}`, explain: `Everything else is kept.${pairing}` };
+    }
+    case "older":
+      return {
+        label: "Continue with the older data on this phone",
+        explain: "Later changes are lost, and you may have to sign in again. Messages that were waiting come back as drafts.",
+      };
+    case "fresh":
+      return { label: "Sign in fresh", explain: "Drafts, settings and paired computers of this phone are lost. Mail stays." };
+  }
+}
 
 export type Migration =
   | {
       state: "ready";
       storage: UpgradeStorage;
-      /**
-       * "unconfirmed": the previous app may have ended this session, and its storage could not be
-       * read. Ask the server whether the token is valid before showing or using the account, and
-       * sign out when it is not.
-       */
-      session: "none" | "confirmed" | "unconfirmed";
       /** Machine keys of the previous app that could not be saved yet; connecting can be refused. */
       machineKeysPending: boolean;
-      notice: MigrationNotice | null;
+      notice: "signInAgain" | null;
     }
-  /** Nothing was changed; the app must not write its own values, and can try again. */
-  | { state: "blocked"; notice: MigrationNotice };
+  /**
+   * The previous app still owns the data, and nothing was changed. Write nothing. Offer a new try,
+   * which is this call again, and the choices, which go into that call.
+   */
+  | { state: "blocked"; notice: MigrationNotice; choices: MigrationChoice[] };
 
 /**
- * Runs at every start, before anything reads a stored value. The first start takes over the previous
- * app's data: from the copy it kept, or, when it never made one, from its web storage. When that
- * cannot be read, the app starts all the same and the next starts try again; the store counts them
- * and ends the attempts. What the user changes meanwhile is newer than what a later attempt finds.
+ * Runs at every start, before anything reads a stored value. The first start takes over all of the
+ * previous app's data, once and whole; from then on it is this app's, until the user goes back.
  */
-export async function migrate(store: UpgradeStore, readOldOrigin: ReadOldOrigin): Promise<Migration> {
+export async function migrate(
+  store: UpgradeStore,
+  readOldOrigin: ReadOldOrigin,
+  choice?: MigrationChoice,
+): Promise<Migration> {
   try {
     const opened = await store.upgradeStoreOpen();
-    const webUnread = opened.needsWebExport && !(await importWeb(store, readOldOrigin));
-    const report = await store.upgradeStoreFinishImport(webUnread);
+    if (!opened.ready) {
+      // A push can start the app. Nobody could answer a question then.
+      if (AppState.currentState === "background") return blocked("background");
+      const savedAt = opened.copySavedAt === undefined ? null : new Date(Number(opened.copySavedAt));
+      const choices = await takeOver(store, readOldOrigin, { ...opened, savedAt }, choice);
+      if (choices) return blocked("oldDataUnread", choices);
+    }
+    const machineKeysPending = await store.upgradeStoreAddPins().then(({ pending }) => pending, (error: unknown) => {
+      console.warn("The machine keys were not added", storeErrorName(error));
+      return true;
+    });
     const entries: StoreEntry[] = await store.upgradeStoreEntries();
     return {
       state: "ready",
       storage: new UpgradeStorage(store, entries),
-      session: !report.signedIn ? "none" : webUnread ? "unconfirmed" : "confirmed",
-      machineKeysPending: report.pinsPending,
-      notice: noticeOf(report, opened.unreadable),
+      machineKeysPending,
+      notice: opened.ready && opened.unreadable ? "signInAgain" : null,
     };
   } catch (error) {
     const name = storeErrorName(error);
     console.warn("The previous app's data was not taken over", name);
-    return { state: "blocked", notice: BLOCKED[name] ?? "storageFailed" };
+    if (name === "NewerFormat") {
+      if (choice?.kind === "fresh") return startFresh(store);
+      return blocked("newerVersion", [{ kind: "fresh" }]);
+    }
+    return blocked(name === "KeyUnavailable" ? "locked" : "storageFailed");
   }
 }
 
-function noticeOf({ signedIn, webWaiting, webGivenUp }: ImportReport, unreadable: boolean): MigrationNotice | null {
-  if (!webWaiting && !webGivenUp && !unreadable) return null;
-  if (!signedIn) return "signInAgain";
-  if (webWaiting) return "olderChangesWait";
-  return webGivenUp ? "olderChangesLost" : null;
+function blocked(notice: MigrationNotice, choices: MigrationChoice[] = []): Migration {
+  return { state: "blocked", notice, choices };
 }
 
-const BLOCKED: Readonly<Record<string, MigrationNotice>> = {
-  NewerFormat: "newerVersion",
-  KeyUnavailable: "locked",
-};
-
-/** False when the old storage could not be read in full. An error of our own store is thrown instead. */
-async function importWeb(store: UpgradeStore, readOldOrigin: ReadOldOrigin): Promise<boolean> {
-  let old;
+async function startFresh(store: UpgradeStore): Promise<Migration> {
   try {
-    old = await readOldOrigin({ rules: store.upgradeStoreRules() });
-  } catch {
-    // The error can name a page or a value.
-    console.warn("The previous app's web storage could not be read");
-    return false;
+    await store.upgradeStoreTakeOver(undefined, store.TakeOverChoice.Fresh);
+    return { state: "ready", storage: new UpgradeStorage(store, []), machineKeysPending: false, notice: null };
+  } catch (error) {
+    console.warn("The saved data could not be set aside", storeErrorName(error));
+    return blocked("newerVersion", [{ kind: "fresh" }]);
   }
-  const values = new Map(old.entries.map(({ key, value }) => [key, value]));
-  const wanted = await store.upgradeStoreImportWeb({
-    cursor: old.cursor ?? undefined, session: old.session ?? undefined, held: undefined, entries: old.entries,
-  });
-  for (const key of wanted) {
-    const value = values.get(key);
-    try {
-      const { data } = await readOldOrigin({ background: key });
-      if (data !== null && value !== undefined) await store.upgradeStoreImportWebBlob(key, value, data);
-    } catch {
+}
+
+/** Returns what the user can choose from when it did not take the data over. */
+async function takeOver(
+  store: UpgradeStore,
+  readOldOrigin: ReadOldOrigin,
+  opened: { oldStorage: boolean; unreadable: boolean; savedAt: Date | null },
+  choice: MigrationChoice | undefined,
+): Promise<MigrationChoice[] | null> {
+  const { Nothing, Copy, WithoutMissing, Fresh } = store.TakeOverChoice;
+  if (choice?.kind === "fresh" || choice?.kind === "copy") {
+    await store.upgradeStoreTakeOver(undefined, choice.kind === "fresh" ? Fresh : Copy);
+    return null;
+  }
+  const choices: MigrationChoice[] = opened.savedAt ? [{ kind: "copy", savedAt: opened.savedAt }] : [];
+  let snapshot: WebSnapshot | undefined = { id: undefined, edit: 0n, entries: [], unread: [] };
+  // Without old storage, a store and a doubt, this is a new phone.
+  if (opened.oldStorage || opened.savedAt || opened.unreadable) {
+    snapshot = await readOldOrigin({ rules: store.upgradeStoreRules() }).then(snapshotOf, () => undefined);
+    // The error can name a page or a value.
+    if (!snapshot) console.warn("The previous app's web storage could not be read");
+  }
+  if (!snapshot && !opened.savedAt) return [{ kind: "fresh" }];
+
+  let plan = await store.upgradeStorePlanTakeOver(snapshot);
+  for (const key of plan.wantedBlobs) {
+    const value = snapshot?.entries.find((entry) => entry.key === key)?.value;
+    const data = await readOldOrigin({ background: key }).then((answer) => answer.data, () => null);
+    if (value !== undefined && data !== null) await store.upgradeStoreStageBlob(key, value, data);
+    else if (snapshot) {
       // A theme then shows without its picture, which is no reason to stop.
-      console.warn("A theme background of the previous app could not be read");
+      console.warn("A theme picture of the previous app could not be read");
+      snapshot = { ...snapshot, entries: snapshot.entries.filter((entry) => entry.key !== key) };
     }
   }
-  return old.unread.length === 0;
+  if (plan.wantedBlobs.length > 0) plan = await store.upgradeStorePlanTakeOver(snapshot);
+  const known = accepts(choice, plan, snapshot !== undefined);
+  if (known || (!plan.mayBeOld && plan.missing.length === 0)) {
+    await store.upgradeStoreTakeOver(snapshot, known ? WithoutMissing : Nothing);
+    return null;
+  }
+  if (snapshot && plan.mayBeOld) choices.push({ kind: "older" });
+  else if (snapshot) choices.push({ kind: "without", missing: plan.missing });
+  return [...choices, { kind: "fresh" }];
+}
+
+/** Whether the user agreed to just this, and not to something that was found only now. */
+function accepts(choice: MigrationChoice | undefined, plan: TakeOverPlan, readable: boolean): boolean {
+  if (!readable) return false;
+  if (choice?.kind === "older") return plan.mayBeOld;
+  if (choice?.kind !== "without" || plan.mayBeOld) return false;
+  return plan.missing.every((part) => choice.missing.includes(part));
+}
+
+function snapshotOf({ mark, entries, unread }: OldOriginAnswer): WebSnapshot {
+  const [, id, edit] = /^([^:]+):(\d+)$/.exec(mark ?? "") ?? [];
+  return { id, edit: BigInt(edit ?? 0), entries, unread };
 }
