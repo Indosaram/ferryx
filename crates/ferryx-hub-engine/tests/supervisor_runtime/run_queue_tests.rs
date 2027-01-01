@@ -1874,3 +1874,29 @@ async fn stopping_everything_ends_the_run_and_queues_its_goal_in_one_record() {
         .unwrap();
     assert_eq!(phase, "queued");
 }
+
+#[tokio::test]
+async fn a_stop_that_cannot_record_one_run_still_stops_the_rest() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    let _run = start(&mut f, "thread-1").await;
+    sqlx::query(
+        "CREATE TRIGGER cut BEFORE UPDATE OF state ON supervisor_goal_runs
+         BEGIN SELECT RAISE(ABORT, 'cut'); END",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let stopped = ferryx_hub_engine::supervisor::owner_commands::stop_all(&f.pool)
+        .await
+        .unwrap();
+    assert!(
+        stopped
+            .failed
+            .iter()
+            .any(|why| why.contains("not recorded")),
+        "{:?}",
+        stopped.failed
+    );
+    assert_ne!(run_states(&f.pool, &goal).await[0].1, "stopped");
+}

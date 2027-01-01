@@ -348,8 +348,13 @@ async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
     .await?;
     let runtime = SupervisorRuntime::current();
     let mut runs = Vec::with_capacity(live.len());
+    let mut unrecorded = Vec::new();
     for (run_id, goal_id, thread, in_pane, handed) in live {
-        super::work_apply::end_stopped(pool, &runtime, &goal_id, &run_id, handed).await?;
+        // One run that cannot be recorded must not leave the rest of the work running.
+        let ended = super::work_apply::end_stopped(pool, &runtime, &goal_id, &run_id, handed).await;
+        if let Err(error) = ended {
+            unrecorded.push(format!("run {run_id}: its stop was not recorded: {error}"));
+        }
         runs.push((run_id, thread, in_pane));
     }
     let workers: Vec<(String, String, String)> = sqlx::query_as(
@@ -366,7 +371,7 @@ async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
     .await?;
     let mut outcome = Stopped {
         stopped: jobs,
-        ..Stopped::default()
+        failed: unrecorded,
     };
     // A bot turn already under way is work too.
     let turns = crate::chat::turns::stop_all(crate::chat::turns::current_key().as_deref());
