@@ -23,18 +23,10 @@ pub struct HostWatchRequest {
     pub capability: String,
 }
 
-impl std::fmt::Debug for HostWatchRequest {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("HostWatchRequest")
-            .field("account_email", &"<redacted>")
-            .field("phone_account_id", &self.phone_account_id)
-            .field("mailbox_handle", &"<redacted>")
-            .field("relay_url", &self.relay_url)
-            .field("capability", &"<redacted>")
-            .finish()
-    }
-}
+redacted_debug!(HostWatchRequest {
+    show: [phone_account_id, relay_url],
+    hide: [account_email, mailbox_handle, capability]
+});
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

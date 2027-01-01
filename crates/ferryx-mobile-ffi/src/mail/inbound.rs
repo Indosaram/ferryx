@@ -23,11 +23,16 @@ const MAX_TEXT_BYTES: u64 = 256 * 1024;
 const MAILTO_MARKER: &str = ".mailto";
 const MANIFEST: &str = "manifest.json";
 
-#[derive(Debug, Default, Serialize, PartialEq, uniffi::Record)]
+#[derive(Default, Serialize, PartialEq, uniffi::Record)]
 pub struct InboundFile {
     pub filename: String,
     pub data: String,
 }
+
+redacted_debug!(InboundFile {
+    show: [],
+    hide: [filename, data]
+});
 
 #[derive(Default, Serialize, PartialEq, uniffi::Record)]
 pub struct InboundCompose {
@@ -38,15 +43,10 @@ pub struct InboundCompose {
     pub refused: Vec<String>,
 }
 
-impl std::fmt::Debug for InboundCompose {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("InboundCompose")
-            .field("files", &self.files.len())
-            .field("refused", &self.refused.len())
-            .finish_non_exhaustive()
-    }
-}
+redacted_debug!(InboundCompose {
+    show: [],
+    hide: [mailto, text, files, refused]
+});
 
 pub struct Inbox {
     pub root: PathBuf,

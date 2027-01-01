@@ -93,9 +93,10 @@ impl MailShell for Shell {
 
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     async fn hand_off(&self, _: String, _: String, _: Handoff) -> Result<bool, ShellError> {
-        Err(refused(
-            "attachments are handed over only on iOS and Android",
-        ))
+        Err(ShellError::Refused {
+            code: Some("ATTACHMENT_UNSUPPORTED".to_string()),
+            message: "attachments are handed over only on iOS and Android".to_string(),
+        })
     }
 
     /// The permission prompt; the token reaches the core through the APNs delegate.

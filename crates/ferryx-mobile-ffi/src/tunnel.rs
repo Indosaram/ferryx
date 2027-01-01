@@ -197,7 +197,7 @@ async fn receive(
     mut reader: SecureReader<ReadHalf<BoxedTransport>>,
     chunks: mpsc::Sender<Result<Vec<u8>, BridgeError>>,
     mut closed: watch::Receiver<bool>,
-    carrier_failed: Arc<AtomicBool>,
+    cut: Arc<AtomicBool>,
     ends: Weak<Ends>,
 ) {
     let pump = async move {
@@ -209,8 +209,8 @@ async fn receive(
                     }
                     continue;
                 }
-                // A carrier that failed between two frames looks like an end of the stream.
-                Ok(None) if !carrier_failed.load(Ordering::SeqCst) => break,
+                // A failed carrier or an abnormal close between two frames looks like an end.
+                Ok(None) if !cut.load(Ordering::SeqCst) => break,
                 Ok(None) => BridgeError::Unreachable,
                 // The key was proven by the handshake: this is a damaged stream, not a new key.
                 Err(BridgeError::MachineKeyChanged) => BridgeError::Unreachable,
@@ -231,7 +231,12 @@ async fn receive(
 }
 
 impl Tunnel {
-    fn over<S>(secure: SecureStream<S>, carrier: Option<CarrierLink>) -> Arc<Self>
+    /// `cut` says whether the transport ended for another reason than the peer finishing.
+    fn over<S>(
+        secure: SecureStream<S>,
+        carrier: Option<CarrierLink>,
+        cut: Arc<AtomicBool>,
+    ) -> Arc<Self>
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
@@ -239,10 +244,6 @@ impl Tunnel {
             inner: Box::new(secure.inner) as BoxedTransport,
             transport: secure.transport,
         });
-        let carrier_failed = carrier
-            .as_ref()
-            .map(|link| Arc::clone(&link.failed))
-            .unwrap_or_default();
         let (writes, queued) = mpsc::unbounded_channel();
         let closed = watch::Sender::new(false);
         let transmitting = runtime::spawn(transmit(writer, queued, closed.subscribe()));
@@ -257,7 +258,7 @@ impl Tunnel {
             reader,
             sender,
             ends.closed.subscribe(),
-            carrier_failed,
+            cut,
             Arc::downgrade(&ends),
         ));
         Arc::new(Self {
@@ -280,7 +281,8 @@ impl Tunnel {
         let identity = attach_bridge::device_identity(dir).await?;
         let secure: TunnelStream =
             attach_bridge::open_pinned_stream(dir, &identity, params, timeout).await?;
-        Ok(Self::over(secure, None))
+        let cut = secure.inner.cut_flag();
+        Ok(Self::over(secure, None, cut))
     }
 
     /// Completes the handshake of `params` over `carrier`, as its pin allows. `params` binds the
@@ -300,7 +302,8 @@ impl Tunnel {
             .await
             .map_err(|_| BridgeError::Timeout)??;
         attach_bridge::pin_store(dir, params, attach_bridge::record_pin).await?;
-        Ok(Self::over(secure, Some(link)))
+        let cut = Arc::clone(&link.failed);
+        Ok(Self::over(secure, Some(link), cut))
     }
 
     /// Closes a carrier no tunnel is going to be opened over.
@@ -329,7 +332,8 @@ impl Tunnel {
     }
 
     /// Queues `bytes` at once, so writes go out in the order of these calls, and resolves when the
-    /// transport has taken them. Abandoning the result does not take the bytes back.
+    /// transport has taken them. Abandoning the result does not take the bytes back. The queue has
+    /// no limit: on a stalled link, writes nobody awaits are bounded only by the caller.
     pub fn write_all(
         &self,
         bytes: Vec<u8>,
@@ -483,9 +487,12 @@ mod tests {
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use ferryx_attach_core::WebSocketByteStream;
     use ferryx_attach_core::{generate_attach_identity, AttachResponder};
     use futures_util::{SinkExt, StreamExt};
     use tokio::sync::{mpsc, oneshot};
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
     use tokio_tungstenite::tungstenite::Message;
 
     use super::*;
@@ -1163,5 +1170,55 @@ mod tests {
         .await;
         gate.open();
         assert_eq!(opened.err(), None);
+    }
+
+    /// A machine that echoes once and then closes its socket with `code`, as the relay does.
+    async fn closing_machine(machine: AttachIdentity, code: Option<CloseCode>) -> SocketAddr {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.expect("accept");
+            let socket = tokio_tungstenite::accept_async(tcp).await.expect("upgrade");
+            let responder =
+                AttachResponder::new(&machine, "m1", DIRECT_ATTACH_SESSION_ID, "1").expect("key");
+            let (secure, _) = responder
+                .accept(WebSocketByteStream::new(socket), |_| true)
+                .await
+                .expect("handshake");
+            let mut socket = secure.inner.into_inner();
+            let frame = code.map(|code| CloseFrame {
+                code,
+                reason: "".into(),
+            });
+            let _ = socket.close(frame).await;
+            while let Some(Ok(_)) = socket.next().await {}
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn only_a_normal_or_code_less_close_ends_the_stream() {
+        let _threads = CARRIER_THREADS_IN_USE.read().await;
+        for (code, expected) in [
+            (Some(CloseCode::Normal), Ok(None)),
+            (None, Ok(None)),
+            (Some(CloseCode::Away), Err(BridgeError::Unreachable)),
+            (Some(CloseCode::Policy), Err(BridgeError::Unreachable)),
+        ] {
+            let machine = generate_attach_identity();
+            let addr = closing_machine(machine.clone(), code).await;
+            let dir = tempfile::tempdir().expect("temp");
+            let tunnel = Tunnel::open(dir.path(), &direct(addr, machine.public_key), WAIT)
+                .await
+                .expect("open");
+            for _ in 0..2 {
+                let next = tokio::time::timeout(WAIT, tunnel.read_next())
+                    .await
+                    .expect("the close ends the read");
+                assert_eq!(next, expected, "{code:?}");
+            }
+        }
     }
 }

@@ -101,14 +101,19 @@ pub fn fallback_id(account_id: &str) -> String {
 
 /// The one iPhone notification of a fast-alert account. `id` is also the collapse ID of the
 /// watched-mailbox push, so each alert replaces the one before.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Slot {
     pub id: String,
     /// The relay mailbox the push names, while there is one.
     pub handle: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+redacted_debug!(Slot {
+    show: [id],
+    hide: [handle]
+});
+
+#[derive(Clone, PartialEq, Eq)]
 pub struct SlotAlert {
     pub title: String,
     pub body: String,
@@ -116,6 +121,11 @@ pub struct SlotAlert {
     pub count: usize,
     pub silent: bool,
 }
+
+redacted_debug!(SlotAlert {
+    show: [count, silent],
+    hide: [title, body]
+});
 
 #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
 pub trait SlotSink {

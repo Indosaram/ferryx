@@ -167,7 +167,7 @@ impl Sources<'static> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Watch {
     pub provider: Provider,
     /// The relay mailbox the Graph subscription calls back.
@@ -189,6 +189,19 @@ pub struct Watch {
     #[serde(default)]
     pub sole: bool,
 }
+
+redacted_debug!(Watch {
+    show: [
+        provider,
+        expires_at,
+        watched_at,
+        needs_app,
+        held_elsewhere,
+        removing,
+        sole
+    ],
+    hide: [handle]
+});
 
 fn watch_gate() -> MutexGuard<'static, ()> {
     WATCH_GATE.lock().unwrap_or_else(PoisonError::into_inner)
