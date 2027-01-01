@@ -7,12 +7,12 @@ import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-c
 
 import { ConnectionProvider } from "../../connection/ConnectionProvider";
 import type { PairedComputer, PhoneAccess, Target } from "../../connection/types";
-import { memoryHosts } from "../../connection/waiting";
 import { RootStack } from "../../navigation/RootStack";
 import { createMemoryThemeStorage, navigationTheme, type ThemeMode, ThemeProvider, useTheme } from "../../ui";
 import { textOf, useComputer } from "../preview/computer";
+import { memoryHosts } from "./memoryHosts";
 
-// The app for checks on a simulator, in builds made with FERRYX_STAGE: one computer, given at build
+// The app for checks on a simulator, in builds made with EXPO_PUBLIC_FERRYX_STAGE: one computer, given at build
 // time, whose stand-in gateway (gateway.mjs) names the screens to open.
 
 type Order = { screen: string; params?: object; mode?: ThemeMode; /** Stays on the screens below it. */ push?: boolean };

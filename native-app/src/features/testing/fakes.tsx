@@ -5,9 +5,9 @@ import type { Engine } from "../../connection/engine";
 import { initialState } from "../../connection/machine";
 import { fakeAccess, FakeSocket, SESSION } from "../../connection/testing/fakes";
 import type { LiveConnection, RequestOptions, ResponseLike, Target } from "../../connection/types";
-import { memoryHosts } from "../../connection/waiting";
 import { RootStack } from "../../navigation/RootStack";
 import { createMemoryThemeStorage, ThemeProvider } from "../../ui";
+import { memoryHosts } from "./memoryHosts";
 
 export const MAC: Target = { kind: "account", machineId: "m", name: "Mac" };
 

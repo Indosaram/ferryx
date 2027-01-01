@@ -5,7 +5,7 @@
 //   FERRYX_PEER_UPSTREAM=127.0.0.1:<port> ferryx-core-test-peer serve ...
 //
 // `curl 127.0.0.1:<port>/stage -d '{"screen":"FileViewer","params":{...}}'` opens a screen in an app
-// built with FERRYX_STAGE. Every range that the app reads is logged.
+// built with EXPO_PUBLIC_FERRYX_STAGE. Every range that the app reads is logged.
 import { statSync } from "node:fs";
 import path from "node:path";
 
