@@ -1,5 +1,5 @@
-import { isTailscaleProvisioned } from "./tailscaleDiscovery";
 import type { PairedHostReachabilityView } from "./pairedHostReachability";
+import type { PairedHostRouteView } from "./pairedHostRoute";
 import type { HostEndpoint } from "../state/remoteHostStore";
 import type { SshHostSource, SshTargetSummary } from "./sshHosts";
 import { userFacingError } from "./userFacingError";
@@ -203,4 +203,17 @@ function openable(code: "READY" | "REACHABLE", input: SshMachineStatusInput): Ma
   return input.canOpenProject === false
     ? status("connected", code, "openProject", false, noOpenReason())
     : status("connected", code, "openProject", true, null);
+}
+
+export function isTailscaleProvisioned(target: SshTargetSummary | undefined): boolean {
+  return Boolean(target?.reachable && target.helper === "installed" && !target.diagnostic);
+}
+
+/** Chip text for a paired row: the live route when the daemon reports it, else the transport. */
+export function pairedPathLabel(transport: string, route: PairedHostRouteView): string {
+  if (route.supported && route.entry) {
+    const labels = { direct: "Direct", relay: "Relay", ssh: "SSH", attempting: "Connecting", disconnected: "Offline" } as const;
+    return labels[route.entry.state];
+  }
+  return transport === "relay" ? "Relay" : transport;
 }

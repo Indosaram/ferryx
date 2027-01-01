@@ -18,7 +18,7 @@ import {
   type Worktree,
   type WorkspaceTab,
 } from "../lib/types";
-import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
+import { canonicalWirePath, comparableWindowsPath, WORKTREE_SLUG_PATTERN } from "../lib/worktreeWireKey";
 import { mapLimit } from "../lib/mapLimit";
 import { canonicalSessionId } from "../lib/pairedSessionOwners";
 import { isPairedProxySessionId, isPairedWorkspaceId, isPendingSshSessionId, isRemoteWorkspaceId } from "../lib/remoteProject";
@@ -27,6 +27,8 @@ import type { MachineSession } from "../lib/pairedDaemonContracts";
 import { isOwnerUnreached } from "../lib/workspaceView";
 import { defaultContentForTab, withTabOrder } from "./layout";
 import { clampRatio, collectLeafIds, type PaneDirection } from "./paneTree";
+
+export { wireWorktreeKey, worktreePathDigest } from "../lib/worktreeWireKey";
 
 /** Leaf kinds the shared document may name; mirrors the Rust `SHARED_PANE_KINDS` contract. */
 export const SHARED_PANE_KINDS = ["terminal", "browser", "file", "dag", "remoteDesktop"] as const;
@@ -168,7 +170,6 @@ const MAX_SHARED_PROVIDER_SESSION_ID_BYTES = 512;
 const MAX_SHARED_URL_BYTES = 8 * 1024;
 const MAX_SHARED_CONTENT_ID_BYTES = 512;
 const SHARED_PROVIDER_SESSION_KEYS: readonly AgentProviderSessionKey[] = ["session_id", "conversation_id"];
-const WORKTREE_SLUG_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 
 function utf8Length(value: string): number {
   return typeof TextEncoder === "function" ? new TextEncoder().encode(value).length : value.length;
@@ -198,26 +199,6 @@ export function isValidSharedFileRelPath(path: string): boolean {
   return !/^[A-Za-z]:/.test(path);
 }
 
-/**
- * Path canonicalisation used only to derive a wire key. Mirrors `workspaceStore.canonicalWorktreeKey`
- * but stays local: this module is imported by the transport layer, which the store itself imports.
- */
-function canonicalWirePath(path: string): string {
-  if (!path) return "";
-  if (/^\\\\\?\\/.test(path) || /^[a-zA-Z]:[\\/]/.test(path)) return comparableWindowsPath(path);
-  return path.replace(/\/+$/, "");
-}
-
-/** One spelling of a Windows path: no `\\?\` prefix, forward slashes, lower case. */
-function comparableWindowsPath(path: string): string {
-  return path
-    .replace(/\\/g, "/")
-    .replace(/^\/\/\?\/UNC\//i, "//")
-    .replace(/^\/\/\?\//, "")
-    .replace(/\/+$/, "")
-    .toLowerCase();
-}
-
 /** Canonical form used to key local `worktreeLayouts` entries; never published. */
 export function canonicalWorktreeLayoutKey(path: string): string {
   return canonicalWirePath(path);
@@ -233,42 +214,6 @@ export function worktreeLayoutKey(
     if (canonicalWorktreeLayoutKey(stored) === canonical) return stored;
   }
   return path;
-}
-
-/** 32-bit FNV-1a; two seeded passes give a 64-bit digest without BigInt. */
-function fnv1a32(text: string, seed: number): number {
-  let hash = seed >>> 0;
-  for (let index = 0; index < text.length; index += 1) {
-    hash = (hash ^ text.charCodeAt(index)) >>> 0;
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return hash >>> 0;
-}
-
-/** Deterministic 16 lowercase hex characters for a worktree path: `[0-9a-f]{16}`. */
-export function worktreePathDigest(path: string): string {
-  const canonical = canonicalWirePath(path);
-  const high = fnv1a32(canonical, 0x811c9dc5).toString(16).padStart(8, "0");
-  const low = fnv1a32(canonical, 0x9e3779b9).toString(16).padStart(8, "0");
-  return high + low;
-}
-
-/** The `worktreeKey` a document is bucketed under, or `undefined` for the workspace-level
- * document. Managed worktrees travel as their identity slug, the main checkout as `main`, and an
- * unmanaged external worktree as a digest - a raw path (or any part of one) never leaves the
- * machine.
- */
-export function wireWorktreeKey(
-  worktree: Pick<Worktree, "identity" | "path"> | undefined,
-  repoRoot?: string | null,
-): string | undefined {
-  const slug = worktree?.identity?.slug;
-  if (typeof slug === "string" && WORKTREE_SLUG_PATTERN.test(slug) && !slug.includes("..")) return `wt:${slug}`;
-  const path = worktree?.path;
-  if (typeof path !== "string" || !path) return undefined;
-  if (path === "." || (typeof repoRoot === "string" && repoRoot !== ""
-    && (isSameWorktreePath(path, repoRoot) || canonicalWirePath(path) === canonicalWirePath(repoRoot)))) return "main";
-  return `ext:${worktreePathDigest(path)}`;
 }
 
 /**

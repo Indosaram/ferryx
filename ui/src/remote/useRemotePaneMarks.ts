@@ -5,7 +5,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createWorkspaceViewStore, type WorkspaceViewTransport } from "../state/workspaceViewSync";
 import type { RemoteSidebarSelection } from "./remoteSidebarLive";
 import { readRemoteView, sessionLeafIds, writeRemoteViewReads, type SidebarFetch } from "./remoteSidebarSource";
-import { assignSessionsToWorktrees } from "./RemoteSidebar";
+import { assignSessionsToWorktrees } from "./worktreeSessions";
 import { isAbsoluteRemotePath, isPathWithinWorktree, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import { frameOf, SIDEBAR_CHANGED_FRAME, type RemoteSidebarMachine, type RemoteSidebarSection } from "./useRemoteSidebarModel";
 

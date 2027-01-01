@@ -2,7 +2,7 @@ import { act, cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { Sidebar } from "./Sidebar";
-import { ACCOUNT_PLACEHOLDER_REASONS } from "../lib/useAccountProjects";
+import { ACCOUNT_PLACEHOLDER_REASONS } from "../lib/effectiveProjects";
 import { updateListingFailures, worktreeListingFailureStore } from "../state/worktreeListingFailures";
 
 const failureStore = {

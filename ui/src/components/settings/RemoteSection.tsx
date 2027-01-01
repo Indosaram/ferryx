@@ -8,7 +8,8 @@ import { bootstrapPairedHostReachability } from "../../lib/pairedHostReachabilit
 import { bootstrapPairedHostRoute } from "../../lib/pairedHostRoute";
 import { useSshHosts, type SshHost } from "../../lib/sshHosts";
 import { hasSshTunnelCapability } from "../../lib/sshTunnels";
-import { isTailscaleProvisioned, syncTailscaleMachines, useTailscaleDiscovery, useTailscaleTargetsByHost } from "../../lib/tailscaleDiscovery";
+import { isTailscaleProvisioned } from "../../lib/machineStatus";
+import { syncTailscaleMachines, useTailscaleDiscovery, useTailscaleTargetsByHost } from "../../lib/tailscaleDiscovery";
 import { remoteHostStore, type HostEndpoint, type RemoteHostStore } from "../../state/remoteHostStore";
 import {
   ACCOUNT_SESSION_CHANGED_EVENT,
