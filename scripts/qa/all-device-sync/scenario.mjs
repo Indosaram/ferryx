@@ -152,13 +152,14 @@ export async function scenario({ cluster, plan, options, report }) {
   /** Closes the window as its close button does, and waits until the app is gone. */
   const quit = async (desktop) => {
     const { env } = desktop;
-    const windows = (await x11(env, 'search', '--onlyvisible', '--name', '.')).trim().split('\n');
-    const running = () => processesOf(`FERRYX_SESSION_DIR=${desktop.sessionDir}`).some((pid) => {
+    const running = () => processesOf(`FERRYX_SESSION_DIR=${desktop.sessionDir}`).find((pid) => {
       try {
         const [program, ...args] = readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
         return program === plan.machines[desktop.machine.role].ferryx && !args.includes('--daemon');
       } catch { return false; }
     });
+    // Another desktop may share the X server.
+    const windows = (await x11(env, 'search', '--all', '--onlyvisible', '--pid', String(running()), '--name', '.')).trim().split('\n');
     for (const window of windows) await x11(env, 'windowactivate', '--sync', window, 'key', '--clearmodifiers', 'alt+F4');
     await waitUntil(() => !running(), { timeoutMs: 20_000, label: `${desktop.name} gone after its window closed` });
     clients.splice(clients.indexOf(desktop), 1);
@@ -252,6 +253,9 @@ export async function scenario({ cluster, plan, options, report }) {
     log(`${step}: document ${row.documentMs} ms; ${Object.entries(row.clients).map(([name, { delayMs }]) => `${name} ${delayMs} ms`).join(', ')}`);
   };
   /**
+   * Blank rows follow the word: bash erases one row above its prompt whenever the terminal gets
+   * wide enough to show a wrapped prompt on one row, as each hand-over from a phone does.
+   *
    * Prints a word in every session of a worktree and looks for it in each client that shows the
    * worktree: in the terminal the client itself attached, and for a desktop also in the pixels.
    */
@@ -262,7 +266,7 @@ export async function scenario({ cluster, plan, options, report }) {
       for (const { leafId, backendSessionId } of leavesOf(tab.paneTree).filter((leaf) => leaf.backendSessionId)) {
         const number = ++printed;
         const word = `shown-${number}-everywhere`;
-        const answer = await cluster.machines.get('a').daemonRpc({ type: 'write', sessionId: backendSessionId, data: Buffer.from(`echo shown-$((${number}))-everywhere\r`).toString('base64') });
+        const answer = await cluster.machines.get('a').daemonRpc({ type: 'write', sessionId: backendSessionId, data: Buffer.from(`printf 'shown-%s-everywhere\\n\\n\\n\\n' ${number}\r`).toString('base64') });
         if (answer.type !== 'writeOk') throw new Error(`write to ${backendSessionId}: ${JSON.stringify(answer)}`);
         // One after the other: a machine gives a terminal to one other device at a time, and the
         // next one has to take it over, as the client tells its person.
@@ -484,15 +488,16 @@ export async function scenario({ cluster, plan, options, report }) {
 
     await open(phone1, 'wt:fourth');
     await waitUntil(async () => session(await documents(), 'wt:fourth').length === 1, { timeoutMs: PAIRED_LIMIT_MS, label: 'the session of the phone in worktree 4' });
-    await phone1.openSession(session(await documents(), 'wt:fourth')[0]);
+    const [openedByPhone] = session(await documents(), 'wt:fourth');
+    await phone1.openSession(openedByPhone);
     await phone1.until('prompt', async () => (await phone1.screenText()).includes('#'));
-    since = Date.now();
-    await phone1.typeLine('exit');
-    await compare('step 5: phone 1 ends its session in worktree 4', since, (docs) => docs['wt:fourth'].tabs.length === 0 && docs['wt:fourth'].revision > 0);
+    // Not by typing `exit`: a shell that ends by itself keeps its tab on every device, and a phone
+    // has no control that closes one.
+    since = await desktopA.killSession(openedByPhone);
+    await compare('step 5: the session phone 1 opened in worktree 4 is closed', since, (docs) => docs['wt:fourth'].tabs.length === 0 && docs['wt:fourth'].revision > 0);
     const profile = profileWithSavedTab(a, worktrees);
     since = Date.now();
     const desktopC = await desktopOf(a, 'desktop-c', { profile: profile.env });
-    await desktopC.signIn(cluster.accountOrigin, EMAIL, approve);
     since = Date.now();
     await open(desktopC, 'main');
     await compare('step 5: a second desktop profile brings its saved tab', since, has('wt:fourth', profile.tabId));
