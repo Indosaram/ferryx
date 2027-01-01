@@ -8,6 +8,11 @@ platform=${1:?usage: build.sh <android|ios-simulator> <peer key> [arguments...]}
 key=${2:?the public key that \`test-peer keygen\` printed}
 shift 2
 cd "$(dirname "$0")/../../.."
+# It rewrites tracked files, so only a throwaway checkout will do: detached and unchanged.
+if git symbolic-ref -q HEAD >/dev/null || [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+  echo "qa/build.sh: run this in a detached, clean worktree made for it (git worktree add --detach)" >&2
+  exit 1
+fi
 wrong=$(head -c 32 /dev/urandom | base64)
 printf '{ "peerKey": "%s", "wrongKey": "%s", "directPort": 18970, "impostorPort": 18971 }\n' "$key" "$wrong" \
   >modules/ferryx-core/qa/config.json

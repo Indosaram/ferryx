@@ -13,7 +13,6 @@
     "check:versions": "bun --bun expo install --check"
   },
   "dependencies": {
-    "@config-plugins/react-native-webrtc": "15.0.2",
     "@expo/ui": "58.2.1",
     "@legendapp/list": "3.10.0",
     "@react-navigation/native": "7.5.5",
@@ -68,5 +67,8 @@
     "modulePaths": [
       "<rootDir>/node_modules"
     ]
+  },
+  "patchedDependencies": {
+    "react-native-webrtc@155.0.2": "patches/react-native-webrtc@155.0.2.patch"
   }
 }

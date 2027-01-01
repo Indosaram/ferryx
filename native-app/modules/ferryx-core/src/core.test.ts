@@ -1,4 +1,4 @@
-import { createFerryxCore, FerryxCoreError, MAX_WRITE_QUEUE_BYTES, type NativeCore, type NativeTunnel } from "./core";
+import { closeBeforeReload, createFerryxCore, FerryxCoreError, MAX_WRITE_QUEUE_BYTES, type NativeCore, type NativeTunnel } from "./core";
 
 const PARAMS = {
   machineId: "m1",
@@ -110,6 +110,28 @@ test("closing everything ends open tunnels and rejects those still opening", asy
   await Promise.all([core.closeAll(), pending.closeAll()]);
   await expect(opening).rejects.toMatchObject({ code: "ABORTED" });
   expect([handle.closes, carrierCloses]).toEqual([1, 1]);
+});
+
+test("an empty frame is not the end of the stream", async () => {
+  const { tunnel, reads } = await opened();
+  const read = tunnel.read();
+  reads[0]!.resolve(new ArrayBuffer(0));
+  for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+  reads[1]!.resolve(new Uint8Array([7]).buffer);
+  expect(await read).toEqual(new Uint8Array([7]));
+  expect(tunnel.isClosed).toBe(false);
+});
+
+test("a reload waits for every tunnel to close, and happens even if one fails", async () => {
+  const order: string[] = [];
+  const settings = { reload: (reason?: string) => void order.push(`reload ${reason}`) };
+  closeBeforeReload(settings, async () => {
+    order.push("closed");
+    throw new Error("one tunnel failed to close");
+  });
+  settings.reload("hmr");
+  for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+  expect(order).toEqual(["closed", "reload hmr"]);
 });
 
 test("a write of part of a buffer sends that part alone", async () => {

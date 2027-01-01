@@ -76,6 +76,18 @@ export interface NativeCore {
 /** Unfinished writes a tunnel holds before it gives up; a stalled link would grow them without end. */
 export const MAX_WRITE_QUEUE_BYTES = 32 * 1024 * 1024;
 
+/**
+ * Makes `settings.reload` end the tunnels first: the native side outlives the JavaScript. A reload
+ * the native dev menu starts does not come through here.
+ */
+export function closeBeforeReload(settings: { reload(reason?: string): void }, closeAll: () => Promise<void>) {
+  const reload = settings.reload.bind(settings);
+  settings.reload = (reason) => {
+    const go = () => reload(reason);
+    closeAll().then(go, go);
+  };
+}
+
 /** The bytes of `view` alone; copies only when it is a part of a larger buffer. */
 function exactBuffer(view: Uint8Array): ArrayBuffer {
   const { buffer, byteOffset, byteLength } = view;
@@ -141,7 +153,9 @@ export function createFerryxCore(native: NativeCore) {
         if (closing || ended) return new Uint8Array(0);
         let bytes: ArrayBuffer | undefined;
         try {
-          bytes = await handle.read();
+          // A frame may carry no bytes; only the missing value ends the stream.
+          do bytes = await handle.read();
+          while (bytes?.byteLength === 0 && !closing && !failure);
         } catch (error) {
           if (failure) throw failure;
           if (closing) return new Uint8Array(0);

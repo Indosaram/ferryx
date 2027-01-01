@@ -9,15 +9,26 @@ import android.util.Log
  * Rust ready.
  */
 object RustContext {
-  init {
-    System.loadLibrary("ferryx_mobile_ffi")
-  }
+  /** Why the last initialization failed, or null. */
+  @Volatile
+  @JvmStatic
+  var failure: Throwable? = null
+    private set
 
   private external fun nativeInitialize(context: Context)
 
   @JvmStatic
   fun initialize(context: Context) {
-    nativeInitialize(context)
-    Log.i("ferryx-core", "Rust context ready")
+    // Runs in Application.onCreate, where a throw would end every start of the app. The calls
+    // that need Rust fail in JavaScript instead.
+    try {
+      System.loadLibrary("ferryx_mobile_ffi")
+      nativeInitialize(context)
+      failure = null
+      Log.i("ferryx-core", "Rust context ready")
+    } catch (error: Throwable) {
+      failure = error
+      Log.e("ferryx-core", "Rust context failed to initialize", error)
+    }
   }
 }

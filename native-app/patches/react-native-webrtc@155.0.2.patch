@@ -1,0 +1,85 @@
+diff --git a/src/RTCDataChannel.ts b/src/RTCDataChannel.ts
+--- a/src/RTCDataChannel.ts
++++ b/src/RTCDataChannel.ts
+@@ -143,6 +143,7 @@
+     send(data: ArrayBufferView): void;
+     send(data: string | ArrayBuffer | ArrayBufferView): void {
+         if (typeof data === 'string') {
++            this._bufferedAmount += encodeURIComponent(data).replace(/%../g, '_').length;
+             WebRTCModule.dataChannelSend(this._peerConnectionId, this._reactTag, data, 'text');
+ 
+             return;
+@@ -158,6 +159,7 @@
+         }
+ 
+         const base64data = base64.fromByteArray(data as Uint8Array);
++        this._bufferedAmount += (data as Uint8Array).byteLength;
+ 
+         WebRTCModule.dataChannelSend(this._peerConnectionId, this._reactTag, base64data, 'binary');
+     }
+@@ -215,9 +217,12 @@
+                 return;
+             }
+ 
+-            this._bufferedAmount = ev.bufferedAmount;
++            // libwebrtc reports the bytes it sent since the last report.
++            const before = this._bufferedAmount;
++            this._bufferedAmount = Math.max(0, before - ev.bufferedAmount);
+ 
+-            if (this._bufferedAmount < this.bufferedAmountLowThreshold) {
++            const low = this.bufferedAmountLowThreshold;
++            if (before > low && this._bufferedAmount <= low) {
+                 this.dispatchEvent(new RTCDataChannelEvent('bufferedamountlow', { channel: this }));
+             }
+         });
+diff --git a/android/src/main/java/com/oney/WebRTCModule/PeerConnectionObserver.java b/android/src/main/java/com/oney/WebRTCModule/PeerConnectionObserver.java
+--- a/android/src/main/java/com/oney/WebRTCModule/PeerConnectionObserver.java
++++ b/android/src/main/java/com/oney/WebRTCModule/PeerConnectionObserver.java
+@@ -228,7 +228,10 @@
+         }
+         ByteBuffer byteBuffer = ByteBuffer.wrap(byteArray);
+         DataChannel.Buffer buffer = new DataChannel.Buffer(byteBuffer, type.equals("binary"));
+-        dcw.getDataChannel().send(buffer);
++        // A refused message would be a hole in the stream.
++        if (!dcw.getDataChannel().send(buffer)) {
++            dcw.getDataChannel().close();
++        }
+     }
+ 
+     void getStats(Promise promise) {
+diff --git a/ios/RCTWebRTC/WebRTCModule+RTCDataChannel.m b/ios/RCTWebRTC/WebRTCModule+RTCDataChannel.m
+--- a/ios/RCTWebRTC/WebRTCModule+RTCDataChannel.m
++++ b/ios/RCTWebRTC/WebRTCModule+RTCDataChannel.m
+@@ -83,7 +83,10 @@
+                               NSData *bytes = isBinary ? [[NSData alloc] initWithBase64EncodedString:data options:0]
+                                                        : [data dataUsingEncoding:NSUTF8StringEncoding];
+                               RTCDataBuffer *buffer = [[RTCDataBuffer alloc] initWithData:bytes isBinary:isBinary];
+-                              [dcw.channel sendData:buffer];
++                              // A refused message would be a hole in the stream.
++                              if (![dcw.channel sendData:buffer]) {
++                                  [dcw.channel close];
++                              }
+                           }
+                       })
+ 
+diff --git a/android/build.gradle b/android/build.gradle
+--- a/android/build.gradle
++++ b/android/build.gradle
+@@ -31,6 +31,6 @@
+ 
+ dependencies {
+     implementation "com.facebook.react:react-android:+"
+-    api 'org.jitsi:webrtc:155.+'
++    api 'org.jitsi:webrtc:155.0.1'
+     implementation "androidx.core:core:1.7.0"
+ }
+diff --git a/react-native-webrtc.podspec b/react-native-webrtc.podspec
+--- a/react-native-webrtc.podspec
++++ b/react-native-webrtc.podspec
+@@ -19,5 +19,5 @@
+   s.libraries           = 'c', 'sqlite3', 'stdc++'
+   s.framework           = 'AudioToolbox','AVFoundation', 'CoreAudio', 'CoreGraphics', 'CoreVideo', 'GLKit', 'VideoToolbox'
+   s.dependency          'React-Core'
+-  s.dependency          'JitsiWebRTC', '~> 155.0.0'
++  s.dependency          'JitsiWebRTC', '155.0.1'
+ end

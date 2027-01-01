@@ -1,4 +1,6 @@
 import type { ExpoConfig } from "expo/config";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 
 import { version } from "./package.json";
 
@@ -28,6 +30,10 @@ export default function config(): ExpoConfig {
   if (variant !== "development" && variant !== "core" && variant !== "release") {
     throw new Error(`FERRYX_APP_VARIANT must be development, core or release, not ${variant}`);
   }
+  // qa/build.sh makes the checks the app's entry; no other variant may ship them.
+  if (variant !== "core" && readFileSync(join(__dirname, "index.ts"), "utf8").includes("ferryx-core/qa")) {
+    throw new Error(`the device checks are the app's entry; only the core variant may build them, not ${variant}`);
+  }
   const { id, name } = VARIANTS[variant];
   return {
     name,
@@ -35,12 +41,33 @@ export default function config(): ExpoConfig {
     version,
     icon: "./assets/icon.png",
     userInterfaceStyle: "automatic",
-    ios: { bundleIdentifier: id, supportsTablet: true },
+    ios: {
+      bundleIdentifier: id,
+      supportsTablet: true,
+      // WebRTC links the camera and microphone APIs, so Apple requires both texts. Only its data
+      // channel is used; nothing records.
+      infoPlist: {
+        NSCameraUsageDescription: "Ferryx does not use the camera. Its connection library includes camera support that stays off.",
+        NSMicrophoneUsageDescription: "Ferryx does not record audio. Its connection library includes microphone support that stays off.",
+      },
+    },
     android: {
       package: id,
       versionCode: versionCode(),
+      // The data channel needs the network only. A feature that records adds its own.
+      blockedPermissions: [
+        "CAMERA",
+        "RECORD_AUDIO",
+        "MODIFY_AUDIO_SETTINGS",
+        "SYSTEM_ALERT_WINDOW",
+        "BLUETOOTH",
+        "BLUETOOTH_ADMIN",
+        "BLUETOOTH_CONNECT",
+        "WAKE_LOCK",
+        "FOREGROUND_SERVICE_MEDIA_PROJECTION",
+      ].map((permission) => `android.permission.${permission}`),
       adaptiveIcon: { foregroundImage: "./assets/icon-foreground.png", backgroundColor: BACKGROUND },
     },
-    plugins: [["expo-splash-screen", { image: "./assets/icon-foreground.png", backgroundColor: BACKGROUND }], "./plugins/entitlements", "./modules/ferryx-core/plugin.js", "@config-plugins/react-native-webrtc"],
+    plugins: [["expo-splash-screen", { image: "./assets/icon-foreground.png", backgroundColor: BACKGROUND }], "./plugins/entitlements", "./modules/ferryx-core/plugin.js"],
   };
 }

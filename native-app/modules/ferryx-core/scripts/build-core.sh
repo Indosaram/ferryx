@@ -8,7 +8,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 platform=${1:?usage: build-core.sh <android|ios>}
-ubrn() { bun --bun ../../node_modules/uniffi-bindgen-react-native/bin/cli.cjs "$@"; }
+# The generator is a Rust program that ships without a lockfile; ours is committed beside this script.
+generator="$PWD/../../node_modules/uniffi-bindgen-react-native"
+cp scripts/ubrn.Cargo.lock "$generator/Cargo.lock"
+ubrn() { cargo run --locked --quiet --manifest-path "$generator/crates/ubrn_cli/Cargo.toml" -- "$@"; }
+NDK_VERSION=27.1.12297006
 # The generator reads the interface from the library's symbols; the app build strips them later.
 export CARGO_PROFILE_RELEASE_STRIP=false
 # A phone target cannot link the build machine's OpenSSL, which scripts/build-remote.sh asks for.
@@ -16,10 +20,8 @@ unset OPENSSL_NO_VENDOR
 
 case "$platform" in
   android)
-    if [ -z "${ANDROID_NDK_HOME:-}" ]; then
-      ANDROID_NDK_HOME=$(ls -d "${ANDROID_HOME:?set ANDROID_HOME or ANDROID_NDK_HOME}"/ndk/* | sort -V | tail -1)
-      export ANDROID_NDK_HOME
-    fi
+    export ANDROID_NDK_HOME="${ANDROID_HOME:?set ANDROID_HOME}/ndk/$NDK_VERSION"
+    [ -d "$ANDROID_NDK_HOME" ] || { echo "build-core: install the NDK $NDK_VERSION" >&2; exit 1; }
     args=(--config ubrn.config.yaml --and-generate --release)
     [ -z "${FERRYX_CORE_ABIS:-}" ] || args+=(--targets "${FERRYX_CORE_ABIS// /,}")
     ubrn build android "${args[@]}"
@@ -38,3 +40,6 @@ case "$platform" in
     ;;
   *) echo "build-core: unknown platform $platform" >&2; exit 2 ;;
 esac
+
+# What is committed is what gets built.
+git diff --exit-code --stat -- src/generated || { echo "build-core: the generated bindings differ from the committed ones" >&2; exit 1; }

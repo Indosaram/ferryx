@@ -1,4 +1,4 @@
-const { withGradleProperties, withMainApplication } = require("expo/config-plugins");
+const { withAndroidManifest, withGradleProperties, withMainApplication } = require("expo/config-plugins");
 
 const CALL = "com.ferryx.core.RustContext.initialize(this)";
 
@@ -20,7 +20,16 @@ module.exports = function withFerryxCore(config) {
     mod.modResults.push({ type: "property", key, value: ABIS });
     return mod;
   });
-  return withMainApplication(narrowed, (mod) => {
+  // react-native-webrtc declares a screen capture service that a data channel has no use for.
+  const trimmed = withAndroidManifest(narrowed, (mod) => {
+    mod.modResults.manifest.$["xmlns:tools"] = "http://schemas.android.com/tools";
+    const application = mod.modResults.manifest.application[0];
+    const name = "com.oney.WebRTCModule.MediaProjectionService";
+    application.service = (application.service ?? []).filter((item) => item.$["android:name"] !== name);
+    application.service.push({ $: { "android:name": name, "tools:node": "remove" } });
+    return mod;
+  });
+  return withMainApplication(trimmed, (mod) => {
     mod.modResults.contents = addRustContext(mod.modResults.contents);
     return mod;
   });

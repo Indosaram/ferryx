@@ -89,8 +89,9 @@ export function byteCarrier(carrier: TunnelCarrier, maxQueuedBytes = MAX_CARRIER
       queue.push(data);
     },
     error: (detail) => end(detail),
-    // A closed channel is an end; ICE giving up cuts the stream short.
-    close: (event) => end(event.reason.startsWith("ice_") ? event.reason : undefined),
+    // Any close this side did not start cuts the stream short: SCTP and DTLS failures, and the
+    // machine shutting down, all look like a plain channel close. Ours has ended it already.
+    close: (event) => end(event.reason || "the carrier closed"),
   });
 
   return {

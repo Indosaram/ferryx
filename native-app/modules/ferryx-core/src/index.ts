@@ -1,7 +1,9 @@
 // Loads the Rust library and gives it its typed API. Everything else the bindings offer (mail, car,
 // previews, secrets) is in `bindings`, for the features that own it.
+import { DevSettings } from "react-native";
+
 import * as bindings from "./generated";
-import { createFerryxCore, type CoreErrorCode, type NativeCore } from "./core";
+import { closeBeforeReload, createFerryxCore, type CoreErrorCode, type NativeCore } from "./core";
 
 export * from "./core";
 export { bindings };
@@ -36,3 +38,6 @@ const native: NativeCore = {
 };
 
 export const core = createFerryxCore(native);
+
+// Fast Refresh's full reload, and any reload the app asks for.
+closeBeforeReload(DevSettings, () => core.closeAll());
