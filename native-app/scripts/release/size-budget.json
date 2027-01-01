@@ -1,6 +1,11 @@
 {
-  "android-apk": 208000000,
-  "android-aab": 161000000,
+  "android-arm64-v8a-download": 200000000,
+  "android-arm64-v8a-installed": 200000000,
+  "android-armeabi-v7a-download": 200000000,
+  "android-armeabi-v7a-installed": 200000000,
+  "android-x86_64-download": 200000000,
+  "android-x86_64-installed": 200000000,
+  "android-aab": 200000000,
   "ios-app": 41000000,
   "ios-simulator-app": 47000000
 }

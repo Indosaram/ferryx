@@ -76,7 +76,11 @@ async fn main() {
             });
             let machine = TcpListener::bind(direct).await.expect("bind direct");
             let forger = TcpListener::bind(impostor).await.expect("bind impostor");
-            peer.log(format_args!("READY direct={direct} impostor={impostor}"));
+            peer.log(format_args!(
+                "READY direct={} impostor={}",
+                machine.local_addr().expect("address"),
+                forger.local_addr().expect("address")
+            ));
             loop {
                 tokio::select! {
                     accepted = machine.accept() => {

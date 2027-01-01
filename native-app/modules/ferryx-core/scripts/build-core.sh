@@ -13,8 +13,10 @@ generator="$PWD/../../node_modules/uniffi-bindgen-react-native"
 cp scripts/ubrn.Cargo.lock "$generator/Cargo.lock"
 ubrn() { cargo run --locked --quiet --manifest-path "$generator/crates/ubrn_cli/Cargo.toml" -- "$@"; }
 NDK_VERSION=27.1.12297006
+# The root workspace's size profile: this library is most of what a phone downloads for the module.
+PROFILE=release-headless
 # The generator reads the interface from the library's symbols; the app build strips them later.
-export CARGO_PROFILE_RELEASE_STRIP=false
+export CARGO_PROFILE_RELEASE_HEADLESS_STRIP=false
 # A phone target cannot link the build machine's OpenSSL, which scripts/build-remote.sh asks for.
 unset OPENSSL_NO_VENDOR
 
@@ -22,7 +24,7 @@ case "$platform" in
   android)
     export ANDROID_NDK_HOME="${ANDROID_HOME:?set ANDROID_HOME}/ndk/$NDK_VERSION"
     [ -d "$ANDROID_NDK_HOME" ] || { echo "build-core: install the NDK $NDK_VERSION" >&2; exit 1; }
-    args=(--config ubrn.config.yaml --and-generate --release)
+    args=(--config ubrn.config.yaml --and-generate --profile "$PROFILE")
     [ -z "${FERRYX_CORE_ABIS:-}" ] || args+=(--targets "${FERRYX_CORE_ABIS// /,}")
     ubrn build android "${args[@]}"
     # The Keystore side of the attach key, compiled from the file the current app ships.
@@ -37,9 +39,9 @@ case "$platform" in
     export IPHONEOS_DEPLOYMENT_TARGET=16.4
     for target in aarch64-apple-ios aarch64-apple-ios-sim; do
       # Only the static library: the dynamic one of the same crate does not link for iOS.
-      cargo rustc --locked --release --target "$target" --manifest-path ../../../crates/ferryx-mobile-ffi/Cargo.toml --lib --crate-type staticlib
+      cargo rustc --locked --profile "$PROFILE" --target "$target" --manifest-path ../../../crates/ferryx-mobile-ffi/Cargo.toml --lib --crate-type staticlib
     done
-    ubrn build ios --config ubrn.config.yaml --and-generate --release --no-cargo
+    ubrn build ios --config ubrn.config.yaml --and-generate --profile "$PROFILE" --no-cargo
     ;;
   *) echo "build-core: unknown platform $platform" >&2; exit 2 ;;
 esac

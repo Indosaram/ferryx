@@ -21,6 +21,10 @@ case "$platform" in
   ios | ios-simulator) native=ios ;;
   *) echo "build-release: unknown platform $platform" >&2; exit 2 ;;
 esac
+if [ "${FERRYX_CRASH_QA:-}" = 1 ] && [ "${FERRYX_APP_VARIANT:-}" = release ]; then
+  echo "build-release: crash QA is not for the release variant" >&2
+  exit 2
+fi
 
 # React Native and Expo start "node" by that name from Gradle, CocoaPods and Xcode phases. Give them
 # Bun under that name, at a fixed path because Xcode and Gradle record it. A script and not a link to
@@ -95,12 +99,13 @@ case "$platform" in
     "$aapt2" dump permissions "$apk" | bun modules/ferryx-core/buildChecks.js permissions
     bun modules/ferryx-core/buildChecks.js aab "$aab"
     unzip -p "$apk" assets/index.android.bundle | require_hermes "$apk"
+    unzip -p "$aab" base/assets/index.android.bundle | require_hermes "$aab"
     cp "$map" "$mapping" "$symbols/"
     # Unstripped, as the linker left them; the packaged copies are stripped.
     libraries=$(echo "$build"/intermediates/merged_native_libs/release/*/out/lib)
     [ -d "$libraries" ] || { echo "build-release: no native libraries under $build" >&2; exit 1; }
     tar -czf "$symbols/native-libraries.tar.gz" -C "$libraries" .
-    keep "$apk" ferryx-unsigned.apk android-apk
+    keep "$apk" ferryx-unsigned.apk
     keep "$aab" ferryx-unsigned.aab android-aab
     ;;
   ios | ios-simulator)

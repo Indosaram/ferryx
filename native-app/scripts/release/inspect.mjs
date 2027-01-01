@@ -38,7 +38,7 @@ export function findSecrets(name, content) {
 }
 
 /**
- * The entries of a zip, read in memory. Unpacking to disk would lose entries whose names differ only
+ * The entries of a zip as [name, content, bytes in the zip], read in memory. Unpacking to disk would lose entries whose names differ only
  * in case (R8 names resources res/2f.xml and res/2F.xml) on the owner's Mac.
  */
 export function* zipEntries(archive) {
@@ -55,7 +55,7 @@ export function* zipEntries(archive) {
     const start = local + 30 + archive.readUInt16LE(local + 26) + archive.readUInt16LE(local + 28);
     const data = archive.subarray(start, start + size);
     if (method !== 0 && method !== 8) throw new Error(`${name}: unknown zip compression ${method}`);
-    yield [name, method === 8 ? inflateRawSync(data) : data];
+    yield [name, method === 8 ? inflateRawSync(data) : data, size];
     at += 46 + nameLength + archive.readUInt16LE(at + 30) + archive.readUInt16LE(at + 32);
   }
 }
@@ -84,6 +84,33 @@ export function overBudget(bytes, budgets, name) {
   return bytes > limit ? `${name} is ${bytes} bytes, ${bytes - limit} over its budget of ${limit}` : undefined;
 }
 
+/** A crash QA build carries this receiver (modules/ferryx-crash); no store may get it. */
+export function hasCrashQa(artifact) {
+  const marks = ["CrashQaReceiver", Buffer.from("CrashQaReceiver", "utf16le").toString("latin1")].map(mark => Buffer.from(mark, "latin1"));
+  for (const [, content] of contents(artifact)) if (marks.some(mark => content.includes(mark))) return true;
+  return false;
+}
+
+/**
+ * What one phone of each ABI gets from an app bundle: everything but the other ABIs' libraries and
+ * what stays in the store. Download is the compressed size, installed the unpacked one. It is an
+ * upper estimate: a store may also drop the resources of other screens and languages.
+ */
+export function deviceSizes(bundle) {
+  const shared = { download: 0, installed: 0 };
+  const abis = {};
+  for (const [name, content, compressed] of zipEntries(bundle)) {
+    if (/^(?:BUNDLE-METADATA|META-INF)\/|^BundleConfig\.pb$/.test(name)) continue;
+    const abi = /^[^/]+\/lib\/([^/]+)\//.exec(name)?.[1];
+    const sum = abi ? (abis[abi] ??= { download: 0, installed: 0 }) : shared;
+    sum.download += compressed;
+    sum.installed += content.length;
+  }
+  return Object.fromEntries(
+    Object.entries(abis).map(([abi, own]) => [abi, { download: own.download + shared.download, installed: own.installed + shared.installed }]),
+  );
+}
+
 export function inspect(artifact, budget) {
   const findings = scan(artifact);
   const bytes = sizeOf(artifact);
@@ -92,7 +119,20 @@ export function inspect(artifact, budget) {
     const problem = overBudget(bytes, budgets, budget);
     if (problem) findings.push(problem);
   }
-  return { bytes, findings };
+  // An app bundle's total says little: each phone gets one ABI of it.
+  let devices;
+  if (budget === "android-aab") {
+    const budgets = JSON.parse(readFileSync(path.join(import.meta.dir, "size-budget.json"), "utf8"));
+    devices = deviceSizes(readFileSync(artifact));
+    if (!devices["arm64-v8a"]) findings.push("the bundle has no arm64-v8a libraries");
+    for (const [abi, sizes] of Object.entries(devices)) {
+      for (const [kind, size] of Object.entries(sizes)) {
+        const problem = overBudget(size, budgets, `android-${abi}-${kind}`);
+        if (problem) findings.push(problem);
+      }
+    }
+  }
+  return { bytes, devices, findings };
 }
 
 if (import.meta.main) {
@@ -101,7 +141,8 @@ if (import.meta.main) {
     console.error("usage: inspect.mjs <artifact> [--budget <name>]");
     process.exit(2);
   }
-  const { bytes, findings } = inspect(positionals[0], values.budget);
+  const { bytes, devices, findings } = inspect(positionals[0], values.budget);
+  for (const [abi, { download, installed }] of Object.entries(devices ?? {})) console.log(`inspect: ${abi} phone downloads ${download} bytes, installs ${installed} bytes`);
   for (const finding of findings) console.error(`FAIL ${finding}`);
   if (findings.length) process.exit(1);
   console.log(`inspect: ${positionals[0]} ${bytes} bytes, no secret${values.budget ? `, within "${values.budget}"` : ""}`);

@@ -100,6 +100,10 @@ function release() {
     console.error("usage: release.mjs <android | ios | ios-simulator> [options]");
     return 2;
   }
+  if (values["crash-qa"] && values.variant === "release") {
+    console.error("release: --crash-qa is not for the release variant");
+    return 2;
+  }
   if (git("status", "--porcelain", "--untracked-files=no")) {
     console.error("release: commit first; the build host only sees commits");
     return 2;
