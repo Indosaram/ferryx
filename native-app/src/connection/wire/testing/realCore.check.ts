@@ -68,6 +68,7 @@ function coreHost() {
       const bytes = await carrier.receive();
       answer({ data: bytes ? Buffer.from(bytes).toString("base64") : null });
     } catch (error) {
+      say(`${what} on the channel: ${error}`);
       answer({ error: String(error) });
     }
   }
@@ -141,6 +142,7 @@ function startWatched(program: string, args: string[], env: Record<string, strin
   for (const input of [child.stdout!, child.stderr!]) {
     createInterface({ input }).on("line", (line) => {
       log.push(line);
+      say(line.slice(0, 200));
       for (const [pattern, tell] of waiting) if (pattern.test(line)) tell(line);
     });
   }
@@ -204,6 +206,7 @@ const createPeerConnection = ((configuration) => {
     const listen = channel.addEventListener.bind(channel);
     const send = channel.send.bind(channel);
     channel.send = (data: Uint8Array) => send(Buffer.from(data));
+    for (const name of ["open", "close", "error"]) listen(name, () => say(`channel ${name}, ${channel.bufferedAmount} bytes waiting`));
     channel.addEventListener = (name: string, listener: (event: object) => void) =>
       listen(name, name !== "message" ? listener : ({ data }: { data: Buffer | string }) => listener({ data: typeof data === "string" ? data : new Uint8Array(data).buffer }));
     return channel;
@@ -416,6 +419,7 @@ describe("over a real relay", () => {
     await relay.machine.line(/REPORT/);
     expect(relay.machine.log.filter((line) => line.startsWith("REPORT"))).toEqual([`REPORT webrtc ${body}`]);
 
+    say("the large request came over the channel");
     // The computer's end of the channel goes away; the relay is still there.
     connection.fetch("/lose-channels", { timeoutMs: 1_000 }).catch(() => {});
     await new Promise<void>((resolve) => {
