@@ -1048,6 +1048,16 @@ async fn rapid_consecutive_stream_drops_back_off_exponentially_until_stream_stab
 /// older history can be asked for again.
 #[tokio::test]
 async fn a_live_catch_up_leaves_the_older_history_loadable() {
+    older_history_after_a_catch_up(1).await;
+}
+
+/// The pane had the output up to 10 when it fell behind, so what the owner no longer has is missing.
+#[tokio::test]
+async fn older_history_that_does_not_reach_back_far_enough_keeps_the_notice() {
+    older_history_after_a_catch_up(20).await;
+}
+
+async fn older_history_after_a_catch_up(oldest: u64) {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     let attaches = Arc::new(AtomicUsize::new(0));
     let served = Arc::clone(&attaches);
@@ -1074,7 +1084,7 @@ async fn a_live_catch_up_leaves_the_older_history_loadable() {
                 }
                 while let Some(Ok(message)) = socket.recv().await {
                     if matches!(&message, Message::Text(text) if text.contains("historyBackfill")) {
-                        let history = Metadata::History { start: Some(1), end: Some(50), last: true };
+                        let history = Metadata::History { start: Some(oldest), end: Some(50), last: true };
                         socket.send(output(history, b"FIRST-IMAGES-NEWEST")).await.unwrap();
                     }
                 }
@@ -1134,7 +1144,12 @@ async fn a_live_catch_up_leaves_the_older_history_loadable() {
     // Attaching from the start replays everything there is: no notice after its reset.
     assert!(text.contains("\x1bcNEWEST"));
     let marker = crate::terminal::paired_daemon::HISTORY_REBUILT;
-    let rebuilt = [b"\x1bcFIRST-IMAGES-NEWEST".as_slice(), marker].concat();
+    let notice: &[u8] = if oldest > 11 {
+        crate::terminal::output_hub::GAP_SEAM
+    } else {
+        b""
+    };
+    let rebuilt = [b"\x1bc", notice, b"FIRST-IMAGES-NEWEST", marker].concat();
     assert!(published.ends_with(&rebuilt));
     drop(proxy);
     relay.shutdown().await;
@@ -1155,6 +1170,15 @@ struct Replayed {
 }
 
 async fn replayed(replays: Vec<((u16, u16), u64, String)>, size: (u16, u16)) -> Replayed {
+    replayed_from(replays, size, None).await
+}
+
+/// With `oldest` the last replay starts there and does not continue what the pane holds.
+async fn replayed_from(
+    replays: Vec<((u16, u16), u64, String)>,
+    size: (u16, u16),
+    oldest: Option<u64>,
+) -> Replayed {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     let attaches = Arc::new(AtomicUsize::new(0));
     let served = Arc::clone(&attaches);
@@ -1168,7 +1192,9 @@ async fn replayed(replays: Vec<((u16, u16), u64, String)>, size: (u16, u16)) -> 
                 let ((cols, rows), end, replay) = &replays[connection];
                 let attached = json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":"7","cols":cols,"rows":rows,"startSequence":"1","endSequence":end.to_string(),"replayGap":null});
                 socket.send(Message::Text(attached.to_string().into())).await.unwrap();
-                let metadata = Metadata::Replay { start: Some(*end), end: Some(*end), gap: None };
+                let oldest = oldest.filter(|_| connection == count - 1);
+                let gap = oldest.map(|_| crate::remote::terminal_wire::ReplayGap { requested_after_sequence: 1, available_from_sequence: *end });
+                let metadata = Metadata::Replay { start: oldest.or(Some(*end)), end: Some(*end), gap };
                 let frame = encode_frame(metadata, replay.as_bytes(), false).unwrap();
                 socket.send(Message::Binary(frame.into())).await.unwrap();
                 while let Some(Ok(_)) = socket.recv().await {}
@@ -1287,4 +1313,20 @@ async fn a_replay_that_replaces_the_pane_puts_the_reader_back() {
     let marker = crate::terminal::paired_daemon::HISTORY_REBUILT;
     assert!(pane.published.ends_with(marker));
     assert!(!pane.asks_for_history);
+}
+
+/// The ring no longer continues the pane, but what the owner retains does when it starts early enough.
+#[tokio::test]
+async fn a_pane_is_told_of_missing_output_only_when_some_is_missing() {
+    for (oldest, is_missing) in [(1, false), (2, false), (3, true)] {
+        let replays = vec![
+            ((62, 40), 1, "first\r\n".into()),
+            ((62, 40), 9, "first\r\nsecond\r\n".into()),
+        ];
+        let pane = replayed_from(replays, (62, 40), Some(oldest)).await;
+        let shown = shown_at(62, 40, &pane.published);
+        assert!(shown.trim_end().ends_with("first\nsecond"), "{shown}");
+        let notice = crate::terminal::screen_mirror::GAP_SEAM_TEXT;
+        assert_eq!(shown.contains(notice), is_missing, "{oldest}: {shown}");
+    }
 }
