@@ -50,6 +50,10 @@ test("a suffix gives a development build its own id, and only a development buil
   expect(config).toThrow("FERRYX_APP_ID_SUFFIX");
 });
 
+test("computers on the local network are the only exception to TLS on iOS", () => {
+  expect(config().ios?.infoPlist?.NSAppTransportSecurity).toEqual({ NSAllowsLocalNetworking: true });
+});
+
 test("the iOS build number can be set", () => {
   process.env.FERRYX_IOS_BUILD_NUMBER = "2000007";
   expect(config().ios?.buildNumber).toBe("2000007");
