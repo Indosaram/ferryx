@@ -1032,7 +1032,8 @@ mod tests {
     use tokio::io::{AsyncReadExt, DuplexStream};
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
     use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
-    use tokio_tungstenite::tungstenite::protocol::Role;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
     use tokio_tungstenite::tungstenite::Message;
 
     #[test]
@@ -1221,6 +1222,111 @@ mod tests {
             .nth(1)
             .and_then(|code| code.parse().ok())
             .unwrap_or(0)
+    }
+
+    /// How the machine's end of the tunnel goes away after half a body.
+    #[derive(Clone, Copy)]
+    enum TunnelEnd {
+        Finished,
+        ClosedWithCode,
+        Dropped,
+    }
+
+    /// Answers one request with a body that states no length, then ends the tunnel as told.
+    async fn lengthless_gateway(pipe: DuplexStream, end: TunnelEnd) {
+        let Ok(mut socket) = tokio_tungstenite::accept_async(pipe).await else {
+            return;
+        };
+        if socket.next().await.is_none() {
+            return;
+        }
+        let answer = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\npart one";
+        socket
+            .send(Message::Binary(answer.as_bytes().to_vec().into()))
+            .await
+            .expect("answer");
+        match end {
+            TunnelEnd::Finished => socket.close(None).await.expect("close"),
+            TunnelEnd::ClosedWithCode => socket
+                .close(Some(CloseFrame {
+                    code: CloseCode::Away,
+                    reason: "relay restarting".into(),
+                }))
+                .await
+                .expect("close"),
+            TunnelEnd::Dropped => return,
+        }
+        while socket.next().await.is_some_and(|message| message.is_ok()) {}
+    }
+
+    /// The raw answer a browser with the cookie gets for a body without a length.
+    async fn lengthless_answer(end: TunnelEnd) -> String {
+        let machine = generate_attach_identity();
+        let addr = test_machine::spawn(machine.clone(), "m1", "1", move |pipe| {
+            lengthless_gateway(pipe, end)
+        })
+        .await;
+        let pins = tempfile::tempdir().expect("pins");
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, 5173));
+        let tickets = Arc::new(TicketPool::new(Some("ticket".into()), || {}));
+        let dialer = Arc::new(TunnelDialer {
+            params: StreamParams {
+                machine_id: "m1".into(),
+                session_id: DIRECT_ATTACH_SESSION_ID.into(),
+                enrollment_epoch: "1".into(),
+                pinned_machine_attach_public_key: machine.public_key.clone(),
+                relay_origin: None,
+                direct_ws_url: Some(format!("ws://{addr}")),
+            },
+            identity: generate_attach_identity(),
+            target,
+            tickets: Arc::clone(&tickets),
+            pin_dir: pins.path().to_path_buf(),
+        });
+        let registry = Arc::new(PreviewRegistry::default());
+        let started = registry
+            .start(
+                "site-cut".into(),
+                target,
+                dialer,
+                Some(tickets),
+                PreviewConfig::default(),
+            )
+            .await
+            .expect("start");
+        let (port, host) = (started.port, started.host);
+        let token = started.url.split_once("#t=").expect("token").1;
+        let entered = raw(
+            port,
+            format!(
+                "POST {ENTER_PATH} HTTP/1.1\r\nHost: {host}\r\nOrigin: http://{host}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{token}",
+                token.len()
+            ),
+        )
+        .await;
+        let cookie = header_value(&entered, "set-cookie")
+            .and_then(|value| value.split(';').next())
+            .expect("cookie");
+        raw(
+            port,
+            format!(
+                "GET /stream HTTP/1.1\r\nHost: {host}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_body_without_a_length_is_complete_only_when_the_machine_finished_it() {
+        const LAST_CHUNK: &str = "\r\n0\r\n\r\n";
+        let finished = lengthless_answer(TunnelEnd::Finished).await;
+        assert!(finished.contains("part one"), "{finished}");
+        assert!(finished.ends_with(LAST_CHUNK), "{finished}");
+        for end in [TunnelEnd::ClosedWithCode, TunnelEnd::Dropped] {
+            let cut = lengthless_answer(end).await;
+            assert!(cut.contains("part one"), "{cut}");
+            assert!(!cut.ends_with(LAST_CHUNK), "{cut}");
+        }
     }
 
     #[tokio::test]
