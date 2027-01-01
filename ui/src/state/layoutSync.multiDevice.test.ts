@@ -190,7 +190,7 @@ type Device = {
   order: string[];
   snapshot: string;
   seen: Set<number>;
-  /** Which document it last had: the number of losses before that one began, and the write it had of it. */
+  /** The newest document it had: the number of losses before that one began, and the last write it had of any. */
   heard: number;
   saw: number;
   /** In which document the owner answered each revision last, for an owner that names no start. */
@@ -295,7 +295,6 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
   const historyOf = (revision: number) => history.get(`${generation}/${revision}`) ?? new Set<number>();
 
   function write(tabs: SharedTab[], known: ReadonlySet<number>, by?: Device) {
-    const wasLost = generation > 0 && doc.revision === 0;
     const said = wordsOf(doc.tabs);
     for (const tab of doc.tabs) if (tab.paneTree && !tabs.some((other) => other.id === tab.id)) goneTabs.add(tab.id);
     // An owner of an earlier version does not know the field.
@@ -311,7 +310,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
     writes += 1;
     writeOf.set(`${generation}/${doc.revision}`, writes);
     for (const word of wordsOf(doc.tabs)) {
-      if (!said.has(word)) broughtBy.set(word, { at: writes, isCarried: by !== undefined && (wasLost || by.carried.has(word)) });
+      if (!said.has(word)) broughtBy.set(word, { at: writes, isCarried: by !== undefined && (by.heard < generation || by.carried.has(word)) });
       by?.carried.delete(word);
     }
     for (const tab of doc.tabs) {
@@ -585,7 +584,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       const said = wordsOf(documents.get(document) ?? []);
       device.carried = new Set([...wordsOf(before), ...now].filter((word) => !said.has(word)));
     }
-    device.heard = from;
+    device.heard = Math.max(device.heard, from);
     device.saw = writeOf.get(document) ?? 0;
     for (const word of device.carried) if (!now.has(word)) device.carried.delete(word);
   }
