@@ -209,18 +209,18 @@ describe("RemoteApp account tunnel resume", () => {
     // A desktop that shows the new tab may have attached to it first: the person who opened it gets it, once.
     const answered: string[] = [];
     let isBroken = false;
-    let openedBefore = 0;
+    let brokenTerminal: HTMLElement | null = null;
     let now = 0;
     tunnel.openWebSocket.mockImplementation(async (path: string) => {
       if (path.startsWith("/api/v1/terminal/first")) {
         if (takenMeanwhile !== null && !isBroken) {
           isBroken = true;
-          openedBefore = opened.length;
+          brokenTerminal = screen.getByTestId("remote-terminal-grid");
           if (silentMs > 0) throw new TunnelError("TIMEOUT", "no answer");
           for (const transport of opened) transport.isClosed = true;
         }
-        // Nothing gets through before the page has another connection.
-        if (isBroken && silentMs === 0 && opened.length === openedBefore) throw new TunnelError("STREAM_CLOSED", "transport has been closed");
+        // Nothing gets through before the page has another connection, which draws the terminal anew.
+        if (silentMs === 0 && brokenTerminal?.isConnected) throw new TunnelError("STREAM_CLOSED", "transport has been closed");
         answered.push(path);
         if (takenMeanwhile !== null && !path.includes("takeover=1")) {
           throw new TunnelError("CONTROL_CONFLICT", "refused", 409, "Studio", true, takenMeanwhile);
@@ -239,6 +239,7 @@ describe("RemoteApp account tunnel resume", () => {
     // The minute ends while nothing draws the page again.
     if (silentMs > 0) {
       await waitFor(() => expect(isBroken).toBe(true));
+      await act(async () => {});
       now += silentMs;
     }
     await waitFor(() => expect(answered).not.toHaveLength(0));

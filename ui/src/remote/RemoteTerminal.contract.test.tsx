@@ -1158,7 +1158,7 @@ describe("remote terminal grid contract", () => {
 
     await act(async () => { await vi.advanceTimersByTimeAsync(1500); });
     expect(paths[1]).not.toContain("takeover=1");
-    expect(paths.slice(2).map((path) => path.includes("takeover=1&takenGeneration=3"))).toEqual(repeats ? [true] : []);
+    expect(paths.slice(2).map((path) => path.includes("takeover=1&takenGeneration=3&takenHolder=Studio"))).toEqual(repeats ? [true] : []);
     expect(onTakeoverConsumed).toHaveBeenCalledTimes(1);
     expect(screen.queryAllByTestId("remote-terminal-takeover")).toHaveLength(repeats ? 0 : 1);
   });

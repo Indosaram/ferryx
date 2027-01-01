@@ -52,7 +52,11 @@ async fn unattached_paired_machine_upgrade_refuses_before_takeover() {
             )
             .unwrap();
         // A repeated takeover names the holder it was meant for; this one is another.
-        for intent in ["&takeover=1&takenGeneration=7", ""] {
+        for intent in [
+            "&takeover=1&takenGeneration=7",
+            "&takeover=1&takenGeneration=0&takenHolder=Studio",
+            "",
+        ] {
             let mut request = format!(
                 "{}/api/v1/terminal/{id}?daemonEpoch={}{intent}",
                 fixture.base.replace("http:", "ws:"),
@@ -64,10 +68,9 @@ async fn unattached_paired_machine_upgrade_refuses_before_takeover() {
                 "authorization",
                 format!("Bearer {}", fixture.token).parse().unwrap(),
             );
-            let result =
-                tokio::time::timeout(DEADLINE, tokio_tungstenite::connect_async(request))
-                    .await
-                    .unwrap();
+            let result = tokio::time::timeout(DEADLINE, tokio_tungstenite::connect_async(request))
+                .await
+                .unwrap();
             let Err(Error::Http(response)) = result else {
                 panic!("output admission must not displace a foreign holder: {intent:?}")
             };
@@ -85,7 +88,7 @@ async fn unattached_paired_machine_upgrade_refuses_before_takeover() {
         assert!(!*lease.cancelled.borrow());
 
         let mut request = format!(
-            "{}/api/v1/terminal/{id}?daemonEpoch={}&takeover=1&takenGeneration=0",
+            "{}/api/v1/terminal/{id}?daemonEpoch={}&takeover=1&takenGeneration=0&takenHolder=another%20device",
             fixture.base.replace("http:", "ws:"),
             source["target"]["daemonEpoch"].as_str().unwrap()
         )
