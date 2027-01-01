@@ -3253,8 +3253,7 @@ impl MediaSource for WindowsMediaSource {
                 // Shares the immutable NV12 allocation with the encoder.
                 // Repeats retain the real original capture instant.
                 let mut pump = idle_gate::FramePump::<WindowsRawFrame>::new(keepalive);
-                // The first picture of a (re)opened duplication counts as changed whatever
-                // its dirty rects say.
+                // The first picture of a (re)opened duplication always counts as changed.
                 let mut resync = true;
                 let mut persistent_nv12: Option<(u32, u32, Arc<Vec<u8>>)> = None;
                 let mut dirty_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
@@ -3272,12 +3271,7 @@ impl MediaSource for WindowsMediaSource {
                         });
                     }
                     match capture.acquire_next_frame(Duration::from_millis(33)) {
-                        // DXGI also reports pointer-only updates; they dirty nothing.
-                        Ok(frame)
-                            if !resync
-                                && frame.dirty_regions.is_empty()
-                                && frame.move_regions.is_empty() =>
-                        {
+                        Ok(frame) if dxgi_unchanged(resync, frame.presentation_counter) => {
                             consecutive_failures = 0;
                             if !pump.unchanged(&handoff, Instant::now(), |last| {
                                 last.repeated(Instant::now())
@@ -4138,7 +4132,16 @@ fn bgra_to_nv12_dirty_rects(
     Ok(false)
 }
 
+/// Whether an acquired DXGI update shows the same picture as before. `last_present_time` is 0
+/// when nothing was presented, e.g. only the pointer moved. Empty dirty and move lists prove
+/// nothing: dxgi-capture-rs also returns them when it could not read the lists.
+#[cfg(any(target_os = "windows", test))]
+fn dxgi_unchanged(resync: bool, last_present_time: i64) -> bool {
+    !resync && last_present_time == 0
+}
+
 /// Persistent `Arc<Vec<u8>>` BGRA8 -> NV12 conversion with dirty-rect reuse.
+/// Without dirty rects the whole frame is converted.
 /// Mutates the backing buffer in place via `Arc::make_mut` with zero copy or
 /// allocation whenever the encoder has released the previous frame, or
 /// copy-on-writes cleanly when an older `Arc` is still held.
@@ -15672,6 +15675,24 @@ mod tests {
         )
         .expect("resize reallocates");
         assert_eq!(resized.len(), 8 * 8 * 3 / 2);
+    }
+
+    #[test]
+    fn a_dxgi_update_without_rects_is_changed_exactly_when_something_was_presented() {
+        // Pointer-only update, and the first one after the duplication (re)opened.
+        assert!(dxgi_unchanged(false, 0));
+        assert!(!dxgi_unchanged(true, 0));
+
+        // A presented picture is changed, and without rects all of it reaches the encoder.
+        assert!(!dxgi_unchanged(false, 1));
+        let (w, h) = (16_u32, 16_u32);
+        let stride = (w * 4) as usize;
+        let mut persistent = None;
+        let black = vec![0_u8; stride * h as usize];
+        bgra_to_nv12_persistent(w, h, &black, stride, &[], &mut persistent).unwrap();
+        let white = vec![255_u8; stride * h as usize];
+        let frame = bgra_to_nv12_persistent(w, h, &white, stride, &[], &mut persistent).unwrap();
+        assert!(frame[..(w * h) as usize].iter().all(|&y| y == 255));
     }
 
     #[test]

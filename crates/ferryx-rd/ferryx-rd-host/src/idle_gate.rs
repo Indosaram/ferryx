@@ -7,8 +7,8 @@
 //!    lost the tail of the previous burst recovers with the first new picture. The wake
 //!    keyframe covers the whole picture: it overrides the dirty-rect skip and is never
 //!    narrowed to the damaged area.
-//! 2. A picture that did not change (no dirty rects, no damage, or equal pixels) is skipped
-//!    before the encoder sees it. This is the only use of dirty rects here: no encoder this
+//! 2. A picture that did not change (nothing presented, no damage, or equal pixels) is skipped
+//!    before the encoder sees it. Dirty rects do not narrow the encode: no encoder this
 //!    crate drives exposes a per-block QP map or ROI control (see the capability notes in
 //!    `encode_vt.rs`, `encode_windows.rs`, `encode_windows_hw.rs` and `encode_linux.rs`).
 //! 3. Once the screen has been still for [`IDLE_AFTER`], the same picture is encoded
