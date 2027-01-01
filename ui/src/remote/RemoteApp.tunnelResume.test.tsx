@@ -42,7 +42,7 @@ type FetchLike = (path: string, init?: { method?: string; body?: string; signal?
 type FakeTunnel = {
   isClosed: boolean;
   fetchLike: Mock<FetchLike>;
-  openWebSocket: ReturnType<typeof vi.fn>;
+  openWebSocket: Mock<(path: string) => Promise<unknown>>;
   close: Mock<() => void>;
 };
 
@@ -50,7 +50,7 @@ function makeTunnel(): FakeTunnel {
   const tunnel: FakeTunnel = {
     isClosed: false,
     fetchLike: vi.fn<FetchLike>(),
-    openWebSocket: vi.fn(),
+    openWebSocket: vi.fn<(path: string) => Promise<unknown>>(),
     close: vi.fn<() => void>(() => {
       tunnel.isClosed = true;
     }),

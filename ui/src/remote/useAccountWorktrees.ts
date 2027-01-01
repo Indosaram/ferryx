@@ -19,6 +19,7 @@ import { HOST_UNKNOWN, isHostUnknownError, userFacingCode, userFacingError } fro
 import { getOrCreateInstallationId } from "../lib/storageKeys";
 import { accountHomeRelayRoute, dialRelay } from "../lib/homeRelay";
 import { isOpaqueMachineId, machineDisplayLabel } from "../lib/machineLabel";
+import { withTimeout } from "../lib/withTimeout";
 import { revokeDrafts } from "./chat/composer/draftStorage";
 import { type RemoteContextOption } from "./RemoteSessionList";
 import { hasOwnName } from "./sessionLabel";
@@ -238,6 +239,8 @@ const LINK_RETRY_MS = 5_000;
 /** The first wait after the computers could not be loaded; each next one is twice as long, up to the last. */
 const LOAD_RETRY_MS = 1_000;
 const LOAD_RETRY_MAX_MS = 30_000;
+/** A machine list whose answer breaks off may never end; it is given up and asked again. */
+const LOAD_LIMIT_MS = 30_000;
 const LINK_CHECK_TIMEOUT_MS = 5_000;
 
 /** A computer the relay no longer knows (removed, or a stale name) is offline, never an error. */
@@ -910,7 +913,7 @@ export function useAccountWorktrees(
       !cancelled && activeGenerationRef.current === currentGeneration;
 
     let retryTimer: number | undefined;
-    const load = (retryMs: number) => void listMachines(relayUrl, accountSessionToken)
+    const load = (retryMs: number) => void withTimeout(listMachines(relayUrl, accountSessionToken), LOAD_LIMIT_MS, "machine list")
       .then(async (data) => {
         if (!isGenerationAlive()) return;
         setMachines(data);

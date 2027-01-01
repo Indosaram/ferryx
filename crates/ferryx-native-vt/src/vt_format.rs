@@ -169,9 +169,12 @@ pub fn reconstruction_bytes(
         out.extend_from_slice(line);
         if row + 1 == history {
             // DECSC and DECRC keep the style the next row starts with, which would fill the rows
-            // scrolled in. One SU for more rows would stop at the height of the screen.
+            // scrolled in. One SU stops at the height of the screen, as it must: more blank rows
+            // than that scrolled into the history when they were written.
             out.extend_from_slice(b"\x1b7\x1b[0m\x1b[22J");
-            out.extend_from_slice(&b"\x1b[S".repeat(blank_end));
+            if blank_end > 0 {
+                out.extend_from_slice(format!("\x1b[{blank_end}S").as_bytes());
+            }
             out.extend_from_slice(b"\x1b8\x1b[H");
         } else if row + 1 < lines.len() && !continues(row)? {
             out.extend_from_slice(b"\r\n");
@@ -199,7 +202,8 @@ fn content_differs() -> NativeTerminalError {
     NativeTerminalError::InvalidValue("formatter content differs between passes".to_string())
 }
 
-/// Whether a formatted line only changes the style.
+/// Whether a formatted line only changes the style. One that erases cells with a background color
+/// (ECH) shows that color, and ED 22 moves it into the history like text.
 fn shows_nothing(line: &[u8]) -> bool {
     let mut rest = line;
     while let Some(sequence) = rest.strip_prefix(b"\x1b[") {
@@ -209,6 +213,9 @@ fn shows_nothing(line: &[u8]) -> bool {
         else {
             return false;
         };
+        if sequence[end] != b'm' {
+            return false;
+        }
         rest = &sequence[end + 1..];
     }
     rest.is_empty()

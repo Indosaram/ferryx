@@ -1343,7 +1343,12 @@ async fn a_replay_that_fills_the_later_gap_does_not_hide_the_earlier_one() {
         ((62, 40), 21, "third\r\n".into()),
         ((62, 40), 30, "last\r\n".into()),
     ];
-    let sent = [(None, false), (Some(15), true), (Some(20), true), (Some(12), true)];
+    let sent = [
+        (None, false),
+        (Some(15), true),
+        (Some(20), true),
+        (Some(12), true),
+    ];
     let pane = replayed_from(replays, (62, 40), &sent).await;
     let published = String::from_utf8(pane.published).unwrap();
     let kept = published.rsplit("\x1bc").next().unwrap();

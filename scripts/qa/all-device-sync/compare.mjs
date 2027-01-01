@@ -51,10 +51,18 @@ export function desktopDifferences(expected, shown) {
   return differences;
 }
 
-/** A phone shows one row per terminal pane, in document order; it lists no browser tabs. */
+/**
+ * A phone shows one row per terminal pane, in document order, and numbers the rows of one name from
+ * the second on; it lists no browser tabs.
+ */
 export function phoneDifferences(expected, shown) {
   const differences = [];
-  const wanted = expected.flatMap((tab) => tab.sessions.map((sessionId) => ({ sessionId, givenName: tab.givenName })));
+  const named = new Map();
+  const wanted = expected.flatMap((tab) => tab.sessions.map((sessionId) => {
+    const count = (named.get(tab.givenName) ?? 0) + 1;
+    named.set(tab.givenName, count);
+    return { sessionId, givenName: tab.givenName && count > 1 ? `${tab.givenName} (${count})` : tab.givenName };
+  }));
   const wantedIds = wanted.map((row) => row.sessionId);
   const seen = shown.map((row) => row.sessionId);
   if (JSON.stringify(wantedIds) !== JSON.stringify(seen)) {

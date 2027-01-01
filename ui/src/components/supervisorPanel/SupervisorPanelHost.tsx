@@ -3,6 +3,7 @@ import { Ellipsis, PanelRight, Pause, Play } from 'lucide-react';
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { SidebarSupervisorVisibilityContext } from '../sidebar/SidebarView';
 import { cn } from '../../lib/cn';
+import { withTimeout } from '../../lib/withTimeout';
 import { DEFAULT_BOT_ID } from '../../lib/supervisorBots';
 import { setSupervisorDecisions } from '../../lib/supervisorMoodStore';
 
@@ -107,6 +108,8 @@ export type SupervisorPanelHostProps = {
 
 /** The pause between two reads of the panel that only events of single sessions asked for. */
 const SESSION_READ_PAUSE_MS = 2_000;
+/** A read that takes longer holds up the next one no more. */
+const SESSION_READ_LIMIT_MS = 30_000;
 
 /** `actions` with every write that could not reach the supervisor reported to `onLost`. */
 function watchLostWrites(actions: PanelActions, onLost: () => void): PanelActions {
@@ -375,7 +378,11 @@ export function SupervisorPanelHost({
     pending.isDue = pending.isWaiting;
     if (pending.isWaiting) return;
     pending.isWaiting = true;
-    void reload().then(() => setTimeout(() => {
+    const read = withTimeout(reload(), SESSION_READ_LIMIT_MS, "supervisor panel read").catch((error) => {
+      console.warn("The supervisor panel was not read:", error);
+      pending.isDue = true;
+    });
+    void read.then(() => setTimeout(() => {
       pending.isWaiting = false;
       if (pending.isDue && isMountedRef.current) readForSession();
     }, SESSION_READ_PAUSE_MS));
