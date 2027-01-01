@@ -1,7 +1,10 @@
+import { AppState, type AppStateStatus } from "react-native";
+
 import { PAGE_SCRIPT, readOldOrigin, type OldOriginAnswer, type OldOriginRequest } from "./oldOrigin";
 
-const mockRun = jest.fn<Promise<string>, [string, number]>();
-jest.mock("expo", () => ({ requireNativeModule: () => ({ runInOldOrigin: mockRun }) }));
+const mockRun = jest.fn<Promise<string>, [string]>();
+const mockStop = jest.fn<void, []>();
+jest.mock("expo", () => ({ requireNativeModule: () => ({ runInOldOrigin: mockRun, stopOldOrigin: mockStop }) }));
 
 const RULES = [{ key: "ferryx_remote_token_account", prefix: undefined }, { key: undefined, prefix: "ferryx.chatDraft." }];
 
@@ -130,4 +133,84 @@ it("puts the request into the page safely and hides why a page failed", async ()
 
   mockRun.mockResolvedValueOnce(JSON.stringify({ failed: "token at /private" }));
   await expect(readOldOrigin({ rules: RULES })).rejects.toThrow("The old app's storage could not be read");
+});
+
+describe("the time limit of a page", () => {
+  const answer = JSON.stringify({ mark: null, entries: [], unread: [], data: null });
+  let change: (state: AppStateStatus) => void;
+  /** Pages that wait for an answer, in the order they were loaded. */
+  let pages: { resolve(text: string): void; reject(error: Error): void }[];
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    pages = [];
+    mockRun.mockReset().mockImplementation(() => new Promise((resolve, reject) => pages.push({ resolve, reject })));
+    mockStop.mockReset().mockImplementation(() => pages.at(-1)!.reject(new Error("stopped")));
+    const listeners = new Set<(state: AppStateStatus) => void>();
+    jest.spyOn(AppState, "addEventListener").mockImplementation((_, listener) => {
+      listeners.add(listener as (state: AppStateStatus) => void);
+      return { remove: () => listeners.delete(listener as (state: AppStateStatus) => void) };
+    });
+    change = (state) => {
+      AppState.currentState = state;
+      for (const listener of [...listeners]) listener(state);
+    };
+    change("active");
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
+  const settled = async (work: Promise<unknown>) => {
+    let state = "pending";
+    void work.then(() => (state = "read"), () => (state = "failed"));
+    await jest.advanceTimersByTimeAsync(0);
+    return state;
+  };
+
+  it("stops a page that gives no answer in 15 s on screen", async () => {
+    const reading = readOldOrigin({ rules: RULES });
+    reading.catch(() => undefined);
+    await jest.advanceTimersByTimeAsync(14_999);
+    expect(mockStop).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+    expect(await settled(reading)).toBe("failed");
+    expect(mockRun).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not count the time in the background", async () => {
+    const reading = readOldOrigin({ rules: RULES });
+    await jest.advanceTimersByTimeAsync(10_000);
+    change("background");
+    await jest.advanceTimersByTimeAsync(600_000);
+    change("active");
+    await jest.advanceTimersByTimeAsync(4_999);
+    expect(mockStop).not.toHaveBeenCalled();
+    pages[0]!.resolve(answer);
+    expect(await settled(reading)).toBe("read");
+  });
+
+  it("reads again after the app returns when it failed while the app was away", async () => {
+    const reading = readOldOrigin({ rules: RULES });
+    change("background");
+    pages[0]!.reject(new Error("the web view was ended"));
+    expect(await settled(reading)).toBe("pending");
+    expect(mockRun).toHaveBeenCalledTimes(1);
+    change("active");
+    await jest.advanceTimersByTimeAsync(0);
+    expect(mockRun).toHaveBeenCalledTimes(2);
+    pages[1]!.reject(new Error("broken"));
+    expect(await settled(reading)).toBe("failed");
+  });
+
+  it("reads again when a database could not be read while the app was away", async () => {
+    const reading = readOldOrigin({ rules: RULES });
+    change("background");
+    change("active");
+    pages[0]!.resolve(JSON.stringify({ mark: null, entries: [], unread: ["idb:ferryx.account/"], data: null }));
+    await jest.advanceTimersByTimeAsync(0);
+    expect(mockRun).toHaveBeenCalledTimes(2);
+    pages[1]!.resolve(answer);
+    expect(await settled(reading)).toBe("read");
+  });
 });

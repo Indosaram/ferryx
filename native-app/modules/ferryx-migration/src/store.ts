@@ -1,13 +1,13 @@
 /** One stored value; a change without a value removes the key. */
-export type StoreEntry = { key: string; value: string | undefined };
-export type KeyRule = { key: string | undefined; prefix: string | undefined };
-export type WebSnapshot = { id: string | undefined; edit: bigint; entries: StoreEntry[]; unread: string[] };
+export type StoreEntry = { key: string; value?: string };
+export type KeyRule = { key?: string; prefix?: string };
+export type WebSnapshot = { id?: string; edit: bigint; entries: StoreEntry[]; unread: string[] };
 export type Opened = {
   ready: boolean;
   unreadable: boolean;
   oldStorage: boolean;
   /** Milliseconds since 1970. */
-  copySavedAt: bigint | undefined;
+  copySavedAt?: bigint;
 };
 export type TakeOverPlan = { wantedBlobs: string[]; missing: string[]; mayBeOld: boolean };
 

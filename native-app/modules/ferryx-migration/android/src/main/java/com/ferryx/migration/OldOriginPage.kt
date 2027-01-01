@@ -25,7 +25,7 @@ internal class OldOriginPage(html: String, promise: Promise) : WebViewClient() {
   private var webView: WebView? = null
 
   @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
-  fun load(context: Context, timeoutMs: Long) {
+  fun load(context: Context) {
     val webView = try {
       WebView(context.applicationContext)
     } catch (_: RuntimeException) {
@@ -38,8 +38,10 @@ internal class OldOriginPage(html: String, promise: Promise) : WebViewClient() {
     webView.webViewClient = this
     webView.addJavascriptInterface(this, "ferryxMigration")
     webView.loadUrl(ADDRESS)
-    main.postDelayed({ finish(null) }, timeoutMs)
   }
+
+  /** Gives up; the caller counts the time, because only time on screen counts. */
+  fun stop() = finish(null)
 
   /** Called by the page, on a thread of the web view. */
   @JavascriptInterface

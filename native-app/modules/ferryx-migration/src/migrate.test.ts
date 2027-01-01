@@ -22,6 +22,8 @@ class FakeStore implements UpgradeStore {
   pending = false;
   oldStorage = true;
   damaged = false;
+  /** A newer version of the new app wrote the values. */
+  newer = false;
   pictures = new Set<string>();
   pinsPending = false;
   failing: Partial<Record<keyof UpgradeStore, Error>> = {};
@@ -36,6 +38,7 @@ class FakeStore implements UpgradeStore {
   }
   async upgradeStoreOpen() {
     this.call("upgradeStoreOpen");
+    if (this.newer) throw error("NewerFormat");
     return {
       ready: this.values !== null, unreadable: this.damaged, oldStorage: this.oldStorage,
       copySavedAt: this.copy ? BigInt(SAVED.getTime()) : undefined,
@@ -61,9 +64,12 @@ class FakeStore implements UpgradeStore {
   async upgradeStoreTakeOver(snapshot: WebSnapshot | undefined, choice: number) {
     this.call("upgradeStoreTakeOver");
     if (choice === 3) {
+      if (this.values && !this.newer) throw error("NotOwner");
+      this.newer = false;
       this.values = new Map();
       return;
     }
+    if (this.values) throw error("NotOwner");
     const plan = this.plan(snapshot);
     if (plan.wantedBlobs.length > 0 || (choice === 0 && (plan.mayBeOld || plan.missing.length > 0))) throw error("Incomplete");
     this.values = snapshot ? new Map(snapshot.entries.map(({ key, value }) => [key, value!])) : this.copy;
@@ -83,7 +89,7 @@ class FakeStore implements UpgradeStore {
 
 const EMPTY: OldOriginAnswer = { mark: null, entries: [], unread: [], data: null };
 const old: OldOriginAnswer = {
-  ...EMPTY, mark: `${ID}:7`, entries: [{ key: TOKEN, value: SECRET }, { key: PICTURE, value: "{}" }],
+  ...EMPTY, mark: `${ID}:7`, entries: [{ key: TOKEN, value: SECRET }, { key: PICTURE, value: '{"fileName":"dusk.png"}' }],
 };
 const page = async (request: OldOriginRequest): Promise<OldOriginAnswer> =>
   "background" in request ? { ...EMPTY, data: "cG5n" } : old;
@@ -152,7 +158,7 @@ describe("taking over the previous app's data", () => {
 
   it("asks before it goes on without a database, and only without the one it named", async () => {
     const store = new FakeStore();
-    const without: MigrationChoice = { kind: "without", missing: [ACCOUNT] };
+    const without: MigrationChoice = { kind: "without", missing: [ACCOUNT], pictures: [] };
     expect(choicesOf(await migrate(store, partly))).toEqual([without, { kind: "fresh" }]);
     const more = async () => ({ ...(await partly()), unread: [ACCOUNT, "idb:ferryx.themeBackgrounds/"] });
     expect(await migrate(store, more, without)).toMatchObject({ state: "blocked" });
@@ -164,8 +170,11 @@ describe("taking over the previous app's data", () => {
   it("asks before it uses the page when the store cannot say whose the data is", async () => {
     const store = new FakeStore();
     store.damaged = true;
-    expect(choicesOf(await migrate(store, page))).toEqual([{ kind: "older" }, { kind: "fresh" }]);
-    expect(token(await migrate(store, page, { kind: "older" }))).toBe(SECRET);
+    const older: MigrationChoice = { kind: "older", missing: [], pictures: [] };
+    expect(choicesOf(await migrate(store, page))).toEqual([older, { kind: "fresh" }]);
+    expect(choicesOf(await migrate(store, partly, older))).toEqual([{ ...older, missing: [ACCOUNT] }, { kind: "fresh" }]);
+    expect(token(await migrate(store, page, older))).toBe(SECRET);
+    expect(strings.migration.choice({ ...older, missing: [ACCOUNT] }).loses).toContain("the key your computers know this phone by");
   });
 
   it("says nothing on a new phone and reads no old storage", async () => {
@@ -191,9 +200,22 @@ describe("taking over the previous app's data", () => {
     expect(await migrate(store, page)).toMatchObject({ state: "ready", machineKeysPending: true });
   });
 
-  it("goes on without a picture it cannot read", async () => {
+  it("names a picture it cannot read, and leaves it out only when the user says so", async () => {
+    const store = new FakeStore();
     const read = (request: OldOriginRequest) => ("background" in request ? unreadable() : page(request));
-    expect(token(await migrate(new FakeStore(), read))).toBe(SECRET);
+    const without: MigrationChoice = { kind: "without", missing: [], pictures: ["dusk.png"] };
+    expect(await migrate(store, read)).toEqual({
+      state: "blocked", notice: "oldDataUnread", choices: [without, { kind: "fresh" }],
+    });
+    expect(store.values).toBeNull();
+    expect(strings.migration.choice(without).label).toBe("Continue without the theme picture dusk.png");
+    expect(token(await migrate(store, read, { ...without, pictures: ["dawn.png"] }))).toBeUndefined();
+    expect(token(await migrate(store, read, without))).toBe(SECRET);
+
+    const again = new FakeStore();
+    await migrate(again, read);
+    await migrate(again, page);
+    expect(again.values?.has(PICTURE)).toBe(true);
   });
 
   it("takes nothing over while the app is in the background", async () => {
@@ -219,8 +241,12 @@ describe("taking over the previous app's data", () => {
 
   it("can start fresh next to the data of a newer version", async () => {
     const store = new FakeStore();
-    store.failing.upgradeStoreOpen = error("NewerFormat");
-    expect(await migrate(store, page, { kind: "fresh" })).toMatchObject({ state: "ready" });
+    store.values = new Map([[TOKEN, SECRET]]);
+    store.newer = true;
+    expect(await migrate(store, page)).toEqual({ state: "blocked", notice: "newerVersion", choices: [{ kind: "fresh" }] });
+    expect(store.values.size).toBe(1);
+    expect(token(await migrate(store, page, { kind: "fresh" }))).toBeNull();
+    expect(token(await migrate(store, page))).toBeNull();
   });
 
   it.each(["upgradeStorePlanTakeOver", "upgradeStoreStageBlob", "upgradeStoreTakeOver", "upgradeStoreEntries"] as const)(

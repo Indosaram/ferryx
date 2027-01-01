@@ -1,10 +1,17 @@
 import type { MigrationChoice, MigrationNotice } from "../modules/ferryx-migration/src/migrate";
 
+const ATTACH_KEY_DATABASE = "idb:ferryx.account/";
 /** The databases of the previous app, as its user knows them. */
 const PARTS: Readonly<Record<string, string>> = {
-  "idb:ferryx.account/": "the key your computers know this phone by",
+  [ATTACH_KEY_DATABASE]: "the key your computers know this phone by",
   "idb:ferryx.themeBackgrounds/": "theme pictures",
 };
+
+function lostParts({ missing, pictures }: { missing: string[]; pictures: string[] }): string {
+  const named = missing.map((part) => PARTS[part] ?? "some data");
+  if (pictures.length > 0) named.push(`the theme picture${pictures.length > 1 ? "s" : ""} ${pictures.join(", ")}`);
+  return named.join(" and ");
+}
 
 const notices: Readonly<Record<MigrationNotice, string>> = {
   signInAgain:
@@ -18,21 +25,22 @@ const notices: Readonly<Record<MigrationNotice, string>> = {
 
 /** The button for a choice and what is lost by pressing it. */
 function choice(way: MigrationChoice): { label: string; loses: string } {
+  const lost = "missing" in way ? lostParts(way) : "";
+  const pairing = "missing" in way && way.missing.includes(ATTACH_KEY_DATABASE) ? " You have to pair your computers again." : "";
   switch (way.kind) {
     case "copy":
       return {
         label: `Continue with the copy from ${way.savedAt.toLocaleString()}`,
         loses: "Later changes are lost. Messages that were waiting come back as drafts.",
       };
-    case "without": {
-      const parts = way.missing.map((part) => PARTS[part] ?? "some data").join(" and ");
-      const pairing = way.missing.includes("idb:ferryx.account/") ? " You have to pair your computers again." : "";
-      return { label: `Continue without ${parts}`, loses: `Everything else is kept.${pairing}` };
-    }
+    case "without":
+      return { label: `Continue without ${lost}`, loses: `Everything else is kept.${pairing}` };
     case "older":
       return {
         label: "Continue with the older data on this phone",
-        loses: "Later changes are lost, and you may have to sign in again. Messages that were waiting come back as drafts.",
+        loses:
+          "Later changes are lost, and you may have to sign in again. Messages that were waiting come back as drafts." +
+          (lost ? ` Also missing: ${lost}.${pairing}` : ""),
       };
     case "fresh":
       return { label: "Sign in fresh", loses: "Drafts, settings and paired computers of this phone are lost. Mail stays." };
@@ -43,5 +51,13 @@ function choice(way: MigrationChoice): { label: string; loses: string } {
 export const strings = {
   connectionsUnavailable: (reason: string) => `Connections are unavailable in this app. (${reason})`,
   /** Taking over the previous app's data, see modules/ferryx-migration. */
-  migration: { notices, retry: "Try again", choice },
+  migration: {
+    notices,
+    retry: "Try again",
+    cancel: "Cancel",
+    choice,
+    loading: "Getting your Ferryx data ready",
+    machineKeysPending: "Some security keys of your computers could not be saved yet. Ferryx tries again the next time it opens.",
+    keyMissing: "The key your computers know this phone by could not be read, so Ferryx does not connect yet. Close Ferryx and open it again.",
+  },
 };

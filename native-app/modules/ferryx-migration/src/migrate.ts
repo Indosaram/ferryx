@@ -6,12 +6,14 @@ import { storeErrorName, type StoreEntry, type TakeOverPlan, type UpgradeStore, 
 /** `strings.migration` has a sentence for each. */
 export type MigrationNotice = "signInAgain" | "oldDataUnread" | "newerVersion" | "locked" | "storageFailed" | "background";
 
+/** What could not be read and has no copy: databases by the start of their keys, pictures by file name. */
+type Lost = { missing: string[]; pictures: string[] };
+
 /** A way on without some of the data. Nothing is merged later, whatever the user picks. */
 export type MigrationChoice =
   | { kind: "copy"; savedAt: Date }
-  /** Databases that could not be read and have no copy, by the start of their keys. */
-  | { kind: "without"; missing: string[] }
-  | { kind: "older" }
+  | ({ kind: "without" } & Lost)
+  | ({ kind: "older" } & Lost)
   | { kind: "fresh" };
 
 export type Migration =
@@ -105,33 +107,44 @@ async function takeOver(
   if (!snapshot && !opened.savedAt) return [{ kind: "fresh" }];
 
   let plan = await store.upgradeStorePlanTakeOver(snapshot);
+  const pictures: string[] = [];
   for (const key of plan.wantedBlobs) {
     const value = snapshot?.entries.find((entry) => entry.key === key)?.value;
     const data = await readOldOrigin({ background: key }).then((answer) => answer.data, () => null);
     if (value !== undefined && data !== null) await store.upgradeStoreStageBlob(key, value, data);
     else if (snapshot) {
-      // A theme then shows without its picture, which is no reason to stop.
       console.warn("A theme picture of the previous app could not be read");
+      pictures.push(pictureName(key, value));
       snapshot = { ...snapshot, entries: snapshot.entries.filter((entry) => entry.key !== key) };
     }
   }
   if (plan.wantedBlobs.length > 0) plan = await store.upgradeStorePlanTakeOver(snapshot);
-  const known = accepts(choice, plan, snapshot !== undefined);
-  if (known || (!plan.mayBeOld && plan.missing.length === 0)) {
+  const lost: Lost = { missing: plan.missing, pictures };
+  const known = snapshot !== undefined && accepts(choice, plan, lost);
+  if (known || (!plan.mayBeOld && plan.missing.length + pictures.length === 0)) {
     await store.upgradeStoreTakeOver(snapshot, known ? WithoutMissing : Nothing);
     return null;
   }
-  if (snapshot && plan.mayBeOld) choices.push({ kind: "older" });
-  else if (snapshot) choices.push({ kind: "without", missing: plan.missing });
+  if (snapshot) choices.push({ kind: plan.mayBeOld ? "older" : "without", ...lost });
   return [...choices, { kind: "fresh" }];
 }
 
 /** Whether the user agreed to just this, and not to something that was found only now. */
-function accepts(choice: MigrationChoice | undefined, plan: TakeOverPlan, readable: boolean): boolean {
-  if (!readable) return false;
-  if (choice?.kind === "older") return plan.mayBeOld;
-  if (choice?.kind !== "without" || plan.mayBeOld) return false;
-  return plan.missing.every((part) => choice.missing.includes(part));
+function accepts(choice: MigrationChoice | undefined, plan: TakeOverPlan, lost: Lost): boolean {
+  if (choice?.kind !== (plan.mayBeOld ? "older" : "without")) return false;
+  const named = choice as Lost;
+  return lost.missing.every((part) => named.missing.includes(part)) && lost.pictures.every((name) => named.pictures.includes(name));
+}
+
+/** The name of the file the user chose. */
+function pictureName(key: string, value: string | undefined): string {
+  try {
+    const { fileName } = JSON.parse(value ?? "{}") as { fileName?: unknown };
+    if (typeof fileName === "string" && fileName) return fileName;
+  } catch {
+    // A description that is no JSON.
+  }
+  return key.slice(key.indexOf("/") + 1);
 }
 
 function snapshotOf({ mark, entries, unread }: OldOriginAnswer): WebSnapshot {

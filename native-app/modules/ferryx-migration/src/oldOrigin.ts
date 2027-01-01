@@ -1,4 +1,5 @@
 import { requireNativeModule } from "expo";
+import { AppState } from "react-native";
 import type { KeyRule, StoreEntry } from "./store";
 
 /** What the page of the old origin reads: every listed value, or one theme background. */
@@ -16,9 +17,12 @@ export type ReadOldOrigin = (request: OldOriginRequest) => Promise<OldOriginAnsw
 type FerryxMigration = {
   /** Loads `html` as the start page of the old app's origin in a hidden web view, fetches nothing
    * else, and resolves with the one message the page posts. */
-  runInOldOrigin(html: string, timeoutMs: number): Promise<string>;
+  runInOldOrigin(html: string): Promise<string>;
+  /** Gives up on that page; its promise rejects. */
+  stopOldOrigin(): void;
 };
 
+/** How long a page may take while the app is on screen. */
 const TIMEOUT_MS = 15_000;
 
 /**
@@ -98,10 +102,60 @@ readOldStorage(${input}).then(post, (error) => post({ failed: error.message }));
 </script>`;
 }
 
+const onScreen = () => AppState.currentState !== "background";
+
+/** Resolves once the app is on screen. */
+function returned(): Promise<void> {
+  if (onScreen()) return Promise.resolve();
+  return new Promise((resolve) => {
+    const subscription = AppState.addEventListener("change", () => {
+      if (!onScreen()) return;
+      subscription.remove();
+      resolve();
+    });
+  });
+}
+
+/** Loads the page once, and says whether the app left the screen meanwhile. */
+async function load(native: FerryxMigration, html: string): Promise<{ answer: OldOriginAnswer | null; left: boolean }> {
+  let left = false;
+  let remaining = TIMEOUT_MS;
+  let started = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const count = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+      remaining -= Date.now() - started;
+    }
+    if (!onScreen()) {
+      left = true;
+      return;
+    }
+    started = Date.now();
+    timer = setTimeout(() => native.stopOldOrigin(), Math.max(remaining, 0));
+  };
+  const subscription = AppState.addEventListener("change", count);
+  count();
+  try {
+    const answer = JSON.parse(await native.runInOldOrigin(html)) as OldOriginAnswer | { failed: string };
+    return { answer: "failed" in answer ? null : answer, left };
+  } catch {
+    // The error can name a page or a value.
+    return { answer: null, left };
+  } finally {
+    clearTimeout(timer);
+    subscription.remove();
+  }
+}
+
 export const readOldOrigin: ReadOldOrigin = async (request) => {
   const native = requireNativeModule<FerryxMigration>("FerryxMigration");
-  const answer = JSON.parse(await native.runInOldOrigin(page(request), TIMEOUT_MS)) as
-    OldOriginAnswer | { failed: string };
-  if ("failed" in answer) throw new Error("The old app's storage could not be read");
-  return answer;
+  for (;;) {
+    const { answer, left } = await load(native, page(request));
+    if (answer && (!left || (answer.unread ?? []).length === 0)) return answer;
+    // The system stops pages and closes databases of an app that is not on screen.
+    if (!left) throw new Error("The old app's storage could not be read");
+    await returned();
+  }
 };

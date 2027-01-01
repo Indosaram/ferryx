@@ -2,13 +2,30 @@ import ExpoModulesCore
 import WebKit
 
 public class FerryxMigrationModule: Module {
+  /// Used on the main queue. It answers a second stop with nothing.
+  private weak var page: OldOriginPage?
+
   public func definition() -> ModuleDefinition {
     Name("FerryxMigration")
 
-    AsyncFunction("runInOldOrigin") { (html: String, timeoutMs: Int, promise: Promise) in
-      OldOriginPage(html: html, promise: promise).load(timeoutMs: timeoutMs)
+    AsyncFunction("runInOldOrigin") { (html: String, promise: Promise) in
+      let page = OldOriginPage(html: html, promise: promise)
+      self.page = page
+      page.load()
     }
     .runOnQueue(.main)
+
+    Function("stopOldOrigin") {
+      self.stop()
+    }
+
+    OnDestroy {
+      self.stop()
+    }
+  }
+
+  private func stop() {
+    DispatchQueue.main.async { self.page?.stop() }
   }
 }
 
@@ -27,7 +44,7 @@ final class OldOriginPage: NSObject, WKURLSchemeHandler, WKScriptMessageHandler,
     self.promise = promise
   }
 
-  func load(timeoutMs: Int) {
+  func load() {
     let configuration = WKWebViewConfiguration()
     configuration.websiteDataStore = .default()
     configuration.setURLSchemeHandler(self, forURLScheme: Self.scheme)
@@ -37,9 +54,11 @@ final class OldOriginPage: NSObject, WKURLSchemeHandler, WKScriptMessageHandler,
     webView.navigationDelegate = self
     self.webView = webView
     webView.load(URLRequest(url: Self.address))
-    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(timeoutMs)) { [weak self] in
-      self?.finish(nil)
-    }
+  }
+
+  /// Gives up; the caller counts the time, because only time on screen counts.
+  func stop() {
+    finish(nil)
   }
 
   private func finish(_ answer: String?) {
