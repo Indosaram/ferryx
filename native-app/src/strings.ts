@@ -66,6 +66,8 @@ export const strings = {
     signedOut: "Your session expired. Sign in again to reach your computers. Unsent messages are still here.",
     phoneKeyUnread: "The security keys on this phone could not be read, so Ferryx can't connect. It keeps trying; unlocking the phone or restarting it can help.",
     unreachable: (name: string) => `${name} can't be reached right now. Ferryx keeps trying.`,
+    computerOffline: (name: string) => `${name} is offline. Ferryx connects again by itself when it is back.`,
+    phoneOffline: (name: string) => `This phone is offline. Ferryx connects to ${name} again by itself when the network is back.`,
     reconnecting: (name: string) => `Reconnecting to ${name}`,
     slow: "Still connecting... your computer may be asleep.",
     sessionExpired: (name: string) => `Your session expired. Sign in again to reconnect to ${name}.`,

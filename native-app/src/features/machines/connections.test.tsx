@@ -9,6 +9,7 @@ import { createMachineTools } from "./tools";
 const say = strings.machines;
 const press = (testID: string) => fireEvent.press(screen.getByTestId(testID));
 const online = () => openComputer().connection;
+type Phone = Awaited<ReturnType<typeof openPhone>>;
 beforeEach(() => void jest.spyOn(Alert, "alert").mockImplementation(() => undefined));
 afterEach(() => jest.restoreAllMocks());
 
@@ -37,6 +38,38 @@ test("when every computer is offline the list says so and keeps them", async () 
   expect(screen.getByText("studio")).toBeTruthy();
   expect(screen.queryByText(say.none)).toBeNull();
   expect(phone.opened).toEqual([]);
+});
+
+test.each([
+  ["the computer", (phone: Phone) => phone.settled()],
+  ["its resources", async (phone: Phone) => {
+    await press("open-tools");
+    await phone.settled();
+  }],
+])("%s on an offline computer say so without a spinner, and recover by themselves", async (_screen, go) => {
+  let there = false;
+  const phone = await openPhone({
+    stored: SIGNED_IN,
+    computers: [computer("studio")],
+    open: async () => (there ? online() : Promise.reject(refused("MACHINE_OFFLINE"))),
+  });
+  await layOut("machines");
+  await openRow("machine-account:studio");
+  await go(phone);
+  const offline = strings.connection.computerOffline("studio");
+  for (const ms of [0, 2_500, 60_000]) {
+    await phone.pass(ms);
+    expect(screen.getByText(offline)).toBeTruthy();
+    expect(screen.queryByLabelText(strings.connection.reconnecting("studio"))).toBeNull();
+  }
+  const before = phone.opened.length;
+  await fireEvent.press(screen.getByText(strings.connection.tryAgain));
+  await phone.settled();
+  expect(phone.opened.length).toBe(before + 1);
+  expect(screen.getByText(offline)).toBeTruthy();
+  there = true;
+  await phone.pass(30_000);
+  expect(screen.queryByText(offline)).toBeNull();
 });
 
 test("a row names the route and how long its computer takes to answer", async () => {

@@ -68,15 +68,17 @@ async function show(phase: Phase, target: Target = TARGET) {
 beforeEach(() => jest.useFakeTimers());
 afterEach(() => jest.useRealTimers());
 
-test("a short break is silent; a longer one is a spinner that can be retried", async () => {
+test("a short break is silent, a longer one is a spinner, a lasting one a sentence; each can be retried", async () => {
   const t = await show({ name: "connecting" });
   expect(screen.queryByLabelText("Reconnecting to Mac")).toBeNull();
   await act(async () => jest.advanceTimersByTime(2_500));
   expect(screen.getByLabelText("Reconnecting to Mac")).toBeOnTheScreen();
   expect(screen.queryByText("Try again")).toBeNull();
   // The next attempt is the same trouble, so the time goes on.
-  await act(async () => t.enter({ name: "retrying", fault: { code: "MACHINE_OFFLINE" } }));
+  await act(async () => t.enter({ name: "retrying", fault: { code: "TRANSPORT_ERROR" } }));
   await act(async () => jest.advanceTimersByTime(7_500));
+  expect(screen.queryByLabelText("Reconnecting to Mac")).toBeNull();
+  expect(screen.getByText(/keeps trying/)).toBeOnTheScreen();
   await fireEvent.press(screen.getByText("Try again"));
   expect(t.restart).toHaveBeenCalledTimes(1);
   await act(async () => t.enter({ name: "connected" }));
