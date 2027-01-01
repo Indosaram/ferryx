@@ -181,7 +181,10 @@ async fn guards_held_while_serving(path: &str) -> String {
 #[tokio::test]
 async fn a_parked_document_poll_holds_no_guard() {
     for (path, guards) in [
-        ("/api/v1/workspace/layout?workspaceId=ws&afterRevision=3", "0"),
+        (
+            "/api/v1/workspace/layout?workspaceId=ws&afterRevision=3",
+            "0",
+        ),
         ("/api/v1/workspace/view?afterRevision=3&workspaceId=ws", "0"),
         ("/api/v1/workspace/layout?workspaceId=ws", "1"),
         ("/api/v1/workspace/view?workspaceId=ws", "1"),
