@@ -1,6 +1,6 @@
 // Entry of the page that shows PDF files.
 import { getDocument, GlobalWorkerOptions, type PDFDocumentProxy } from "pdfjs-dist/legacy/build/pdf.mjs";
-import worker from "pdfjs-dist/legacy/build/pdf.worker.min.mjs" with { type: "text" };
+import worker from "pdf-worker";
 
 import { fromBase64 } from "../../../../../ui/src/lib/previewAssets";
 

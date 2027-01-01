@@ -10,8 +10,9 @@ const app = path.resolve(here, "../../../..");
 const MAPS = /^(Adobe-(Korea1|Japan1|GB1|CNS1)-UCS2|Uni(KS|JIS|GB|CNS)-(UCS2|UTF16|UTF8)-[HV]|KSC(ms-UHC|-EUC)(-HW)?-[HV]|(90ms-RKSJ|EUC|GBK-EUC|GBK2K|ETen-B5)-[HV]|H|V)\.bcmap$/;
 const DECODERS = ["openjpeg.wasm", "jbig2.wasm", "qcms_bg.wasm"];
 
+const root = path.join(app, "node_modules/pdfjs-dist");
+
 function pdfFiles(): string {
-  const root = path.join(app, "node_modules/pdfjs-dist");
   const files = [
     ...readdirSync(path.join(root, "cmaps")).filter((name) => MAPS.test(name)).map((name) => path.join("cmaps", name)),
     ...DECODERS.map((name) => path.join("wasm", name)),
@@ -23,8 +24,10 @@ function pdfFiles(): string {
 const fromThisApp: Bun.BunPlugin = {
   name: "packages-of-this-app",
   setup(build) {
-    build.onResolve({ filter: /^pdf-files$/ }, () => ({ path: "pdf-files", namespace: "made" }));
-    build.onLoad({ filter: /.*/, namespace: "made" }, () => ({ contents: pdfFiles(), loader: "json" }));
+    build.onResolve({ filter: /^pdf-(files|worker)$/ }, ({ path: name }) => ({ path: name, namespace: "made" }));
+    build.onLoad({ filter: /^pdf-files$/, namespace: "made" }, () => ({ contents: pdfFiles(), loader: "json" }));
+    // The source of the worker, which the page starts from a blob.
+    build.onLoad({ filter: /^pdf-worker$/, namespace: "made" }, () => ({ contents: readFileSync(path.join(root, "legacy/build/pdf.worker.min.mjs"), "utf8"), loader: "text" }));
     build.onResolve({ filter: /^[a-z@]/ }, ({ path: name, importer }) => (importer.includes("node_modules") ? undefined : { path: Bun.resolveSync(name, app) }));
     // ui styles its code through CSS imports; page.css styles the pages.
     build.onLoad({ filter: /\.css$/ }, () => ({ contents: "", loader: "js" }));
