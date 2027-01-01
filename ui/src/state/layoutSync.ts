@@ -2212,9 +2212,9 @@ export function mergeLayouts({
       if (tab) insertTab(tabs, tab);
     } else if (own.paneTree) {
       const paneTree = placeTrees(own.id, [own.paneTree]);
-      // Others may still know a name that was cleared here.
+      // Others may still know a name that was cleared here, also long ago.
       const named = seenTabs.get(own.id) ?? parted.find(({ now }) => now.id === own.id)?.before;
-      const isCleared = !own.customLabel && Boolean(named?.customLabel);
+      const isCleared = !own.customLabel && (Boolean(named?.customLabel) || replaced.some(([id, field]) => id === own.id && field === "customLabel"));
       if (paneTree) insertTab(tabs, { ...withName(own, isCleared ? "" : own.customLabel), paneTree });
     } else if (((base && !isStart) || own.kind !== "terminal") && !baseTabs.has(own.id) && !isWindowOnly(own)) {
       insertTab(tabs, own);
@@ -2724,7 +2724,10 @@ export function createLayoutSyncLoop({
   function measureFrom(tabs: SharedTab[], shown: SharedTab[] = tabs) {
     seen = tabs;
     const [ids, all, now] = [tabIdsOf(tabs), tabIdsOf(shown), tabIdsOf(lastMine)];
-    seenOrder = withIds(ids, withIds(all, order, order.filter((id) => !all.includes(id))), all.filter((id) => !ids.includes(id)));
+    // A tab the document has no place for yet keeps the one it had: a move of it is still to be sent.
+    const placed = order.filter((id) => !all.includes(id) && seenOrder.includes(id));
+    const shownOrder = withIds(all, seenOrder, placed);
+    seenOrder = withIds(ids, withIds(shownOrder, order, order.filter((id) => !shownOrder.includes(id))), all.filter((id) => !ids.includes(id)).concat(placed));
     // A closed tab lies where the document has it now, unless that says no other place.
     if (movedIds(seenOrder, order).size > movedIds(seenOrder, now).size) order = withIds(now, seenOrder, ids.filter((id) => !now.includes(id)));
     movedHere = movedHere.filter((id) => movedIds(seenOrder, now, (other) => (other === id ? 0 : 1)).has(id));

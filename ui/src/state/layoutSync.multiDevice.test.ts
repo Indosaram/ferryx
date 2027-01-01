@@ -690,8 +690,11 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       // Of two neighbours that changed places either one can be the moved one.
       const from = idsOf(before).indexOf(action.tabId);
       const passed = Math.abs(from - action.targetIndex) === 1 ? [before[action.targetIndex].id] : [];
-      const moves = [action.tabId, ...passed].map((id) => note("order", id, idsOf(after), true, idsOf(before)));
-      takeBack(device, moves.at(-1)!);
+      // One dropped where it was did not move: closing it later must not take back the move before it.
+      if (!deepEqualJson(idsOf(before), idsOf(after))) {
+        const moves = [action.tabId, ...passed].map((id) => note("order", id, idsOf(after), true, idsOf(before)));
+        takeBack(device, moves.at(-1)!);
+      }
     }
     if (action.type === "MOVE_TAB_TO_PANE_SPLIT") note("order", action.sourceTabId, idsOf(after), true, idsOf(before));
     dispatch(device, action);
