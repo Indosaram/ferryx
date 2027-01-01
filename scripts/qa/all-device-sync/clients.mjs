@@ -341,6 +341,9 @@ export class Desktop extends Session {
       path: row.dataset.shortcutWorktreePath, workspaceId: row.dataset.shortcutWorkspaceId, open: row.getAttribute("aria-current") === "true" }));`);
   }
 
+  /** Whether the sidebar calls a machine of a project offline. */
+  callsOffline() { return this.run('return document.querySelector(\'[data-testid="worktree-region"]\').textContent.includes("Offline");'); }
+
   async openWorktree(worktree) {
     await this.unfold();
     await this.click(`[data-shortcut-worktree-path="${worktree.path}"]`);
@@ -604,7 +607,11 @@ export class Phone extends Session {
       // The phone opens a session as a chat: an empty one offers the terminal itself, any other in its menu.
       for (const button of ['[data-testid="chat-start-terminal"]', '[data-testid="overflow-action-open-terminal"]', '[data-testid="phone-session-screen"] [aria-label="More actions"]']) {
         const element = await this.find(button);
-        if (element) return this.call('POST', `/element/${element}/click`, {}).then(() => false);
+        if (!element) continue;
+        await this.call('POST', `/element/${element}/click`, {});
+        // The chosen menu slides away: a second press would hit the row that moves under it.
+        if (button.includes('overflow-action')) await this.until('menu gone', async () => (await this.count('[data-testid="mobile-overflow-sheet"]')) === 0);
+        return false;
       }
       return false;
     });

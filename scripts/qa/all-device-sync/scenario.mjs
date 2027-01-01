@@ -11,7 +11,7 @@ import net from 'node:net';
 import { reserveFreePort, waitUntil } from '../browser-vault-everywhere/cluster.mjs';
 import { serveFront } from '../supervisor-f3/web-front.mjs';
 import { Desktop, NATIVE_STAND_INS, PAGE_RECORD, Phone } from './clients.mjs';
-import { desktopDifferences, documentTabs, leavesOf, phoneDifferences, sessionsWithSeveralLeaves } from './compare.mjs';
+import { desktopDifferences, documentTabs, leavesOf, lostWork, phoneDifferences, sessionsWithSeveralLeaves } from './compare.mjs';
 import { outsideConnections, processesOf, serveGate } from './processes.mjs';
 
 const EMAIL = 'all-device-sync@qa.invalid';
@@ -24,8 +24,15 @@ const CONTENT_LIMIT_MS = 15_000;
 const MISSED_OUTPUT = '[Ferryx: output stream gap';
 /** An empty pane is its background and a cursor; text has the shades of its letters as well. */
 const CURSOR_COLORS = 2;
-/** IS-7: with a machine of an older build, a full pass after the window regains focus. */
+/**
+ * IS-7: with a machine of an older build the others agree once their window regains focus and 60 s
+ * passed since their last full pass; the rest is for the pass itself.
+ */
 const MIXED_LIMIT_MS = 90_000;
+/** How often a window that still differs gets the focus anew while that time runs. */
+const REFOCUS_MS = 5_000;
+/** How long after its return a machine may still be called offline by the other. */
+const RETURN_LIMIT_MS = 25_000;
 /** Sends whatever asks for the internet to a closed port; the run itself lives on 127.0.0.1. */
 const OFFLINE_ENV = Object.fromEntries(['http_proxy', 'https_proxy', 'all_proxy'].flatMap((name) => [[name, 'http://127.0.0.1:9'], [name.toUpperCase(), 'http://127.0.0.1:9']])
   .concat([['no_proxy', '127.0.0.1,localhost'], ['NO_PROXY', '127.0.0.1,localhost']]));
@@ -45,6 +52,20 @@ export async function scenario({ cluster, plan, options, report }) {
   ];
   const clients = [];
   const mixed = Boolean(options['old-machine']);
+  const changeLimitMs = mixed ? MIXED_LIMIT_MS : PAIRED_LIMIT_MS;
+  /**
+   * Whether the plan promises anything about what a client shows: nothing for a desktop of the older
+   * build, nor for a phone whose owner is one, as that owner tells it of no change.
+   */
+  const judged = (client) => !client.old && !(client instanceof Phone && options['old-machine'] === 'a');
+  /** What those clients show or cannot do; it fails nothing. */
+  const inform = (client, step, what) => {
+    log(`old machine, ${step}: ${client.name}: ${what}`);
+    (report.information ??= []).push({ client: client.name, step, what });
+  };
+  /** The tabs and sessions the documents ever held, and those the run closed itself. */
+  const seen = { tab: new Set(), session: new Set() };
+  const closed = new Set();
   let stopping = false;
 
   /** Starts a helper that must outlive every step. */
@@ -236,10 +257,20 @@ export async function scenario({ cluster, plan, options, report }) {
     const row = { step, clients: {}, documents: null, screenshots: [] };
     report.steps.push(row);
     const failure = (text) => { log(`FAIL ${step}: ${text}`); report.failures.push(`${step}: ${text}`); };
+    let refocusing = mixed;
+    let refocused = Promise.resolve();
+    if (mixed) {
+      refocused = (async () => {
+        while (refocusing) {
+          await refocus().catch((error) => log(`focus: ${error.message}`));
+          for (const end = Date.now() + REFOCUS_MS; refocusing && Date.now() < end;) await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      })();
+    }
     try {
-      await waitUntil(async () => reached(await documents()), { timeoutMs: PAIRED_LIMIT_MS, label: 'the change in the owner documents' });
+      await waitUntil(async () => reached(await documents()), { timeoutMs: changeLimitMs, label: 'the change in the owner documents' });
       row.documentMs = Date.now() - since;
-      if (fromDocument) since = Date.now();
+      if (fromDocument || mixed) since = Date.now();
     } catch (error) {
       failure(error.message);
       since = Date.now(); // The step failed; whether the clients agree with the document as it is still counts.
@@ -249,7 +280,7 @@ export async function scenario({ cluster, plan, options, report }) {
       // A phone lists only the worktree it shows; a machine of the old build updates on opening.
       return client instanceof Desktop && !client.old ? [{ client, key, name: `${client.name} ${key} (not on screen)`, read: () => hiddenDifferences(client, key) }] : [];
     }));
-    await Promise.all(lists.map(async ({ client, name, read }) => {
+    await Promise.all(lists.filter(({ client }) => judged(client)).map(async ({ client, name, read }) => {
       const limitMs = mixed ? MIXED_LIMIT_MS : client.machine?.role === 'a' ? LOCAL_LIMIT_MS : PAIRED_LIMIT_MS;
       const result = { limitMs, delayMs: null, differences: [] };
       row.clients[name] = result;
@@ -264,9 +295,15 @@ export async function scenario({ cluster, plan, options, report }) {
       }
       for (const difference of result.differences) failure(`${name} after ${limitMs} ms: ${difference}`);
     }));
+    refocusing = false;
+    await refocused;
+    for (const { client, name, read } of lists.filter((list) => !judged(list.client))) {
+      for (const difference of await read().catch((error) => [error.message])) inform(client, step, `${name}: ${difference}`);
+    }
     row.documents = await documents();
     const outside = outsideConnections(plan.runDir);
     row.sessions = await cluster.machines.get('a').daemonRpc({ type: 'listSessions' });
+    for (const text of lostWork(seen, closed, Object.values(row.documents), row.sessions.sessions)) failure(`lost: ${text}`);
     if (outside.length > 0) failure(`connections that leave this machine: ${outside.join(', ')}`);
     const twice = sessionsWithSeveralLeaves(Object.values(row.documents));
     if (twice.length > 0) failure(`sessions in several leaves: ${twice.join(', ')}`);
@@ -275,7 +312,7 @@ export async function scenario({ cluster, plan, options, report }) {
         const blank = (row.blankPanes ??= {})[client.name] = {};
         const started = Date.now();
         await client.until('a picture in every pane', async () => (blank.panes = await client.blankPanes()).length === 0, CONTENT_LIMIT_MS)
-          .catch(() => failure(`${client.name} shows nothing in ${blank.panes.join(', ')}`));
+          .catch(() => { const text = `shows nothing in ${blank.panes.join(', ')}`; if (judged(client)) failure(`${client.name} ${text}`); else inform(client, step, text); });
         blank.ms = Date.now() - started;
       }
       row.screenshots.push(await client.screenshot(step.replace(/[^a-z0-9]+/gi, '-').toLowerCase()));
@@ -318,7 +355,7 @@ export async function scenario({ cluster, plan, options, report }) {
               return last.text.includes(word) && (last.colors === undefined || last.colors > CURSOR_COLORS);
             }, CONTENT_LIMIT_MS);
             rows.push({ client: client.name, session: backendSessionId, ms: Date.now() - since, tookOver, colors: last.colors });
-            showing.push(client);
+            if (!client.old) showing.push(client);
             // Taking a terminal over empties it on no other client either.
             for (const other of tookOver ? showing : []) {
               let seen = {};
@@ -336,9 +373,12 @@ export async function scenario({ cluster, plan, options, report }) {
               });
             }
           } catch (error) {
-            const text = `${step}: ${client.name} does not show what session ${backendSessionId} of ${key} printed: ${error.message}; it shows ${JSON.stringify(last)}`;
-            log(`FAIL ${text}`);
-            report.failures.push(text);
+            const what = `does not show what session ${backendSessionId} of ${key} printed: ${error.message}; it shows ${JSON.stringify(last)}`;
+            // What a phone lists it has to show, whatever build the owner is of.
+            if (judged(client) || (client instanceof Phone && (await client.sessions()).some((row) => row.sessionId === backendSessionId))) {
+              log(`FAIL ${step}: ${client.name} ${what}`);
+              report.failures.push(`${step}: ${client.name} ${what}`);
+            } else inform(client, step, what);
             const row = { client: client.name, session: backendSessionId, ms: null, tookOver, ...last };
             rows.push(row);
             row.owner = await cluster.machines.get('a').daemonRpc({ type: 'attach', sessionId: backendSessionId });
@@ -443,6 +483,14 @@ export async function scenario({ cluster, plan, options, report }) {
 
   let worktrees = {};
   let printed = 0;
+  /** Names the tabs or sessions `ids` belong to as closed by the run, with all that is in those tabs. */
+  const closing = async (...ids) => {
+    for (const tab of Object.values(await documents()).flatMap(documentTabs)) {
+      if ([tab.id, ...tab.sessions].some((id) => ids.includes(id))) for (const id of [tab.id, ...tab.sessions]) closed.add(id);
+    }
+  };
+  /** An older build keeps a given name to itself. */
+  const isNamed = (by, key, id, name) => (docs) => by.old || documentTabs(docs[key]).some((tab) => tab.id === id && tab.givenName === name);
   /** Notes every revision of every document as it appears: evidence for whatever a step finds. */
   const watchDocuments = async () => {
     const last = {};
@@ -528,7 +576,7 @@ export async function scenario({ cluster, plan, options, report }) {
     await compare('gate: desktop A opens a tab', since, (docs) => docs.main.tabs.some((tab) => tab.id === first));
     await desktopA.renameTab(first, 'alpha');
     since = desktopA.tappedAt;
-    await compare('gate: desktop A names a tab', Date.now(), (docs) => docs.main.tabs.some((tab) => tab.customLabel === 'alpha'));
+    await compare('gate: desktop A names a tab', Date.now(), isNamed(desktopA, 'main', first, 'alpha'));
     await compareContent('gate', 'main');
     report.nativeCalls = await phone1.nativeCalls();
     if (options.until === 'gate') return;
@@ -549,6 +597,16 @@ export async function scenario({ cluster, plan, options, report }) {
     since = desktopB.tappedAt;
     await compare('paired: desktop B opens a tab', since, (docs) => docs.main.tabs.some((tab) => tab.id === second));
     await compareContent('paired', 'main');
+    if (options.lose) {
+      // Behind everyone's back: the comparison has to call it lost.
+      const layout = await document('main');
+      const [session] = documentTabs(layout).find((tab) => tab.id === second).sessions;
+      const answer = await a.daemonRpc(options.lose === 'session' ? { type: 'close', sessionId: session }
+        : { type: 'layoutPut', workspaceId, worktreeKey: 'main', baseRevision: layout.revision, baseStartId: layout.startId, tabs: layout.tabs.filter((tab) => tab.id !== second) });
+      if (!['closeOk', 'layoutOk'].includes(answer.type)) throw new Error(`lose ${options.lose}: ${JSON.stringify(answer)}`);
+      await compare(`fault: ${options.lose} lost`, Date.now(), () => true);
+      return;
+    }
     if (options.until === 'paired') return;
     if (options.until === 'outages' || options.until === 'handover') {
       await Promise.all([desktopA, desktopB, phone1, phone2].map((client) => open(client, 'main')));
@@ -624,7 +682,7 @@ export async function scenario({ cluster, plan, options, report }) {
 
     await open(desktopB, 'wt:third');
     const [{ id: kept }] = await desktopB.tabs();
-    await waitUntil(async () => has('wt:third', kept)(await documents()), { timeoutMs: PAIRED_LIMIT_MS, label: 'the tab of desktop B in worktree 3' });
+    await waitUntil(async () => has('wt:third', kept)(await documents()), { timeoutMs: changeLimitMs, label: 'the tab of desktop B in worktree 3' });
     await open(phone2, 'wt:third');
     await desktopB.splitTab(kept);
     since = desktopB.tappedAt;
@@ -632,6 +690,7 @@ export async function scenario({ cluster, plan, options, report }) {
 
     await compareContent('step 2', 'wt:third');
 
+    await closing(opened);
     since = await desktopA.killSession(opened);
     await compare('step 3: desktop A closes the session of step 1 through System Resources', since, (docs) => docs['wt:second'].tabs.length === 0);
 
@@ -650,29 +709,38 @@ export async function scenario({ cluster, plan, options, report }) {
     gate.cut(b.layout.root);
     await waitUntil(async () => (await b.daemonRpc({ type: 'pairedHostList' })).hosts.every((host) => host.online !== true), { timeoutMs: 60_000, label: 'machine b offline' });
     desktopB.offline = true;
+    await closing(browser, doomed);
     await desktopB.closeTab(browser);
     await desktopB.closeTab(doomed);
     await desktopB.until('two tabs closed', async () => (await desktopB.tabs()).length === 2);
     // The window closes right after the rename: that edit has to survive as well.
     await desktopB.renameTab(kept, 'named by B');
     await quit(desktopB);
-    await desktopA.renameTab(renamedByA, 'named by A');
-    since = desktopA.tappedAt;
-    await compare('step 4: desktop A renames a tab while desktop B is away', since, (docs) => docs['wt:third'].tabs.some((tab) => tab.customLabel === 'named by A'));
+    if (desktopA.old && !(await desktopA.tabs()).some((tab) => tab.id === renamedByA)) inform(desktopA, 'step 4', `does not list the tab ${renamedByA} it was to name`);
+    else {
+      await desktopA.renameTab(renamedByA, 'named by A');
+      since = desktopA.tappedAt;
+    }
+    await compare('step 4: desktop A renames a tab while desktop B is away', since, isNamed(desktopA, 'wt:third', renamedByA, 'named by A'));
     let desktopB2 = await restart(desktopB);
     await desktopB2.dump('step-4-restarted-offline');
     // The limit is for a connected desktop: it counts once the project's worktrees are back.
     const restored = Date.now();
     gate.restore();
+    const online = desktopA.until('machine B no longer called offline', async () => !(await desktopA.callsOffline()), 2 * RETURN_LIMIT_MS)
+      .then(() => { report.returnMs = Date.now() - restored; }, (error) => { report.returnMs = null; log(error.message); });
     const projectBack = () => waitUntil(async () => {
       const row = (await desktopB2.worktrees()).find((candidate) => candidate.path === worktrees['wt:third'].path);
       if (row) desktopB2.shows = keys.find((key) => row.open && key === 'wt:third') ?? null;
       return Boolean(row);
     }, { timeoutMs: 60_000, label: 'the project on desktop B after the connection returned' });
     await projectBack().catch(async (error) => {
-      // A failure of the run; the later steps still need the desktop, so it starts once more.
-      log(`FAIL step 4: ${error.message}`);
-      report.failures.push(`step 4: ${error.message}`);
+      // The later steps still need the desktop, so it starts once more.
+      if (desktopB2.old) inform(desktopB2, 'step 4', error.message);
+      else {
+        log(`FAIL step 4: ${error.message}`);
+        report.failures.push(`step 4: ${error.message}`);
+      }
       await desktopB2.dump('step-4-project-stays-away');
       await quit(desktopB2);
       desktopB2 = await restart(desktopB2);
@@ -683,25 +751,37 @@ export async function scenario({ cluster, plan, options, report }) {
     log(`desktop B lists the project again after ${report.reconnectMs} ms`);
     await compare('step 4: desktop B returns', since, (docs) => {
       const tabs = documentTabs(docs['wt:third']);
-      return tabs.length === 2 && tabs.some((tab) => tab.id === kept) && tabs.some((tab) => tab.id === renamedByA && tab.givenName === 'named by A');
+      return tabs.length === 2 && tabs.some((tab) => tab.id === kept) && tabs.some((tab) => tab.id === renamedByA) && isNamed(desktopA, 'wt:third', renamedByA, 'named by A')(docs);
       // What B did offline arrives over its link first: each other client has its own limit after that.
     }, { fromDocument: true });
     // Checked apart from the rest, so that losing it hides no other difference.
     if (documentTabs(await document('wt:third')).find((tab) => tab.id === kept)?.givenName !== 'named by B') {
-      const text = 'step 4: the name desktop B gave right before its window closed is lost';
-      log(`FAIL ${text}`);
-      report.failures.push(text);
+      const text = 'the name desktop B gave right before its window closed is lost';
+      if (desktopB2.old) inform(desktopB2, 'step 4', text);
+      else {
+        log(`FAIL step 4: ${text}`);
+        report.failures.push(`step 4: ${text}`);
+      }
+    }
+    await online;
+    log(`desktop A calls machine B online again after ${report.returnMs} ms`);
+    if (!desktopA.old && !(report.returnMs <= RETURN_LIMIT_MS && report.returnMs !== null)) report.failures.push(`step 4: desktop A calls machine B offline ${report.returnMs ?? `more than ${2 * RETURN_LIMIT_MS}`} ms after it returned`);
+    if (desktopA.old) {
+      // The name the old desktop could not give; the new one gives it to everyone.
+      await desktopB2.renameTab(renamedByA, 'named by A');
+      await compare('step 4: desktop B names the tab desktop A was to name', desktopB2.tappedAt, isNamed(desktopB2, 'wt:third', renamedByA, 'named by A'));
     }
     await compareContent('step 4', 'wt:third');
 
     await open(phone1, 'wt:fourth');
-    await waitUntil(async () => session(await documents(), 'wt:fourth').length === 1, { timeoutMs: PAIRED_LIMIT_MS, label: 'the session of the phone in worktree 4' });
+    await waitUntil(async () => session(await documents(), 'wt:fourth').length === 1, { timeoutMs: changeLimitMs, label: 'the session of the phone in worktree 4' });
     const [openedByPhone] = session(await documents(), 'wt:fourth');
     await phone1.openSession(openedByPhone);
     await phone1.until('prompt', async () => (await phone1.screenText()).includes('#'));
     await compareContent('step 5', 'wt:fourth');
     // Not by typing `exit`: a shell that ends by itself keeps its tab on every device, and a phone
     // has no control that closes one.
+    await closing(openedByPhone);
     since = await desktopA.killSession(openedByPhone);
     await compare('step 5: the session phone 1 opened in worktree 4 is closed', since, (docs) => docs['wt:fourth'].tabs.length === 0 && docs['wt:fourth'].revision > 0);
     const profile = profileWithSavedTab(a, worktrees);
@@ -709,19 +789,28 @@ export async function scenario({ cluster, plan, options, report }) {
     const desktopC = await desktopOf(a, 'desktop-c', { profile: profile.env });
     since = Date.now();
     await open(desktopC, 'main');
-    await compare('step 5: a second desktop profile brings its saved tab', since, has('wt:fourth', profile.tabId));
+    await compare('step 5: a second desktop profile brings its saved tab', since, (docs) => desktopC.old || has('wt:fourth', profile.tabId)(docs));
     await quit(desktopC);
 
     await open(phone2, 'main');
     await open(desktopB2, 'main');
     const [typedTab] = documentTabs(await document('main')).filter((tab) => tab.id === second);
-    await desktopB2.selectTab(second);
-    await desktopB2.until('desktop B controls the terminal', async () => !(await desktopB2.takeOver()) && (await desktopB2.paneContent(leavesOf((await document('main')).tabs.find((tab) => tab.id === second).paneTree)[0].leafId)).text.trim() !== '');
-    await desktopB2.click(`[data-leaf-id][data-tab-id="${second}"]`);
+    const control = async (desktop) => {
+      await desktop.selectTab(second);
+      await desktop.until('control of the terminal', async () => !(await desktop.takeOver()) && (await desktop.paneContent(leavesOf((await document('main')).tabs.find((tab) => tab.id === second).paneTree)[0].leafId)).text.trim() !== '');
+      await desktop.click(`[data-leaf-id][data-tab-id="${second}"]`);
+      return desktop;
+    };
+    const typist = await control(desktopB2).catch(async (error) => {
+      if (!desktopB2.old) throw error;
+      inform(desktopB2, 'step 6', error.message);
+      await open(desktopA, 'main');
+      return control(desktopA);
+    });
     // Short enough for one row of the phone.
     const words = 'typed-on-b';
     since = Date.now();
-    await x11(b.env, 'type', '--delay', '20', `echo ${words}\n`);
+    await x11(typist.env, 'type', '--delay', '20', `echo ${words}\n`);
     // The phone takes the terminal from desktop B and reads what was typed there.
     await phone2.openSession(typedTab.sessions[0]);
     const { elapsedMs } = await phone2.until(`the text ${words}`, async () => !(await phone2.takeOver()) && (await phone2.screenText()).split(words).length > 2, 15_000);
@@ -736,10 +825,10 @@ export async function scenario({ cluster, plan, options, report }) {
 
     for (const key of keys) {
       await Promise.all([desktopA, desktopB2, phone1, phone2].map((client) => open(client, key)));
-      if (mixed) await refocus();
       await compare(`step 7: every client opens ${key}`, since = Date.now(), (docs) => session(docs, key).length > 0);
       await compareContent('step 7', key);
     }
+    if (!desktopA.old && await desktopA.callsOffline()) report.failures.push(`step 7: desktop A calls machine B offline ${Date.now() - restored} ms after it returned`);
   } catch (error) {
     for (const client of clients) await client.dump('error');
     // What each desktop had saved and which machines its daemon saw, to tell the app from the network.
