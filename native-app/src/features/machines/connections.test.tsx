@@ -1,6 +1,7 @@
 import { act, fireEvent, screen } from "@testing-library/react-native";
 import { Alert, Platform } from "react-native";
 
+import { RETRY_BASE_MS } from "../../connection/machine";
 import { strings } from "../../strings";
 import { answer, computer, DRAFT, layOut, openComputer, openPhone, openRow, PAIRED, pressInList, refused, SIGNED_IN } from "../testing/phone";
 import { statusOf } from "./describe";
@@ -18,7 +19,7 @@ async function confirm() {
 beforeEach(() => void jest.spyOn(Alert, "alert").mockImplementation(() => undefined));
 afterEach(() => jest.restoreAllMocks());
 
-test("a computer that could not be reached is tried again by itself, the others stay", async () => {
+test("a computer that stopped for a reason is retried on its own when asked, the others stay", async () => {
   let broken = true;
   const phone = await openPhone({
     stored: SIGNED_IN,
@@ -34,6 +35,23 @@ test("a computer that could not be reached is tried again by itself, the others 
   await phone.settled();
   expect(phone.opened.slice(before).map(({ name }) => name)).toEqual(["studio"]);
   expect(screen.queryByText(say.status.failed)).toBeNull();
+});
+
+test("a computer that could not be reached is tried again without being asked", async () => {
+  let broken = true;
+  const phone = await openPhone({
+    stored: SIGNED_IN,
+    computers: [computer("studio"), computer("laptop")],
+    open: async (target) => (broken && target.name === "studio" ? Promise.reject(refused("TRANSPORT_ERROR")) : online()),
+  });
+  await layOut("machines");
+  expect(screen.getByText(say.status.failed)).toBeTruthy();
+  const before = phone.opened.length;
+  broken = false;
+  await phone.pass(RETRY_BASE_MS);
+  expect(phone.opened.slice(before).map(({ name }) => name)).toEqual(["studio"]);
+  expect(screen.queryByText(say.status.failed)).toBeNull();
+  expect(screen.getAllByText(say.status.online)).toHaveLength(2);
 });
 
 test("when every computer is offline the list says so and keeps them", async () => {

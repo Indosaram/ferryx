@@ -131,6 +131,7 @@ describe("deleting the account", () => {
   test.each([
     [refused("CONFIRMATION_MISMATCH", 400), say.remove.errors.mismatch],
     [refused("SUBSCRIPTION_ACTIVE", 409), say.remove.errors.subscription],
+    [refused("UNAUTHORIZED", 401), say.remove.errors.expired],
     [new TypeError("Network request failed"), say.remove.errors.unreachable],
   ])("%s keeps the account and says why", async (failure, words) => {
     const phone = await open({ deleteAccount: jest.fn(async () => Promise.reject(failure)) });
