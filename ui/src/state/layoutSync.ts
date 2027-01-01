@@ -562,11 +562,14 @@ function maybeMovedIds(
   return new Set(to.filter((id) => from.includes(id) && isMoved(id, -0.001) && !isMoved(id, 0.001)));
 }
 
-/** `movedHere` (see `LayoutSyncMemory`) after the order `from` became `to`. */
-function withMoves(movedHere: readonly string[], from: readonly string[], to: readonly string[]): readonly string[] {
-  const moved = movedIds(from, to);
+/**
+ * `movedHere` (see `LayoutSyncMemory`) after the order `from` became `to`. Of two that changed places, each
+ * that the document has no place for yet counts as moved: it goes where it is here.
+ */
+function withMoves(movedHere: readonly string[], from: readonly string[], to: readonly string[], hasPlace: (id: string) => boolean = () => true): readonly string[] {
+  const moved = movedIds(from, to, (id) => (hasPlace(id) ? 1 : 0));
   const unsure = maybeMovedIds(from, to, moved);
-  const sure = [...moved].filter((id) => !unsure.has(id) && !movedHere.includes(id));
+  const sure = to.filter((id) => (unsure.has(id) ? !hasPlace(id) : moved.has(id)) && !movedHere.includes(id));
   return sure.length > 0 ? [...movedHere, ...sure] : movedHere;
 }
 
@@ -2717,7 +2720,7 @@ export function createLayoutSyncLoop({
   function readAs(tabs: SharedTab[]) {
     // The last pane of a tab can end here before the document says who else has one in it.
     parted = withParted(parted, partedOf(lastMine, tabs).filter(({ isEdited }) => isEdited));
-    movedHere = withMoves(movedHere, tabIdsOf(lastMine), tabIdsOf(tabs));
+    movedHere = withMoves(movedHere, tabIdsOf(lastMine), tabIdsOf(tabs), (id) => !seen || seen.some((tab) => tab.id === id));
     lastMine = tabs;
     order = withClosed(tabs, order, seen);
   }

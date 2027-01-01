@@ -1574,6 +1574,18 @@ describe("several desktops and a phone on one layout", () => {
       [34, "merge tabs", 3, 6000, 374, 826], [36, "split", 3, 310, 172, 367], [37, "close pane", 2, 50, 816, 89],
       [38, "open browser", 0, 700, 956, 71],
     ]],
+    ["keep a swap of two tabs that no document named yet", 42, 3, [
+      [0, "go offline", 1, 0, 852, 669], [1, "ratio", 0, 310, 624, 865], [2, "close without the layouts", 2, 0, 745, 307],
+      [3, "ratio", 2, 310, 610, 3], [4, "mount or park", 0, 0, 592, 31], [6, "close terminal", 2, 50, 487, 809],
+      [8, "close without the layouts", 1, 700, 209, 303], [9, "owner restarts", 1, 50, 204, 284], [10, "open terminal", 1, 2000, 680, 693],
+      [11, "open terminal", 2, 0, 431, 942], [12, "close browser", 0, 310, 360, 481], [13, "phone launch", 0, 0, 719, 934],
+      [15, "kill", 1, 310, 916, 433], [17, "split", 2, 2000, 695, 994], [18, "pin", 1, 310, 295, 100],
+      [19, "rename", 2, 310, 904, 93], [20, "mount or park", 0, 310, 972, 178], [24, "open browser", 2, 2000, 635, 875],
+      [27, "open browser", 0, 2000, 993, 572], [28, "close terminal", 0, 50, 560, 292], [30, "phone launch", 0, 310, 495, 610],
+      [33, "close browser", 0, 0, 42, 577], [34, "split", 1, 700, 712, 912], [35, "split", 0, 700, 867, 525],
+      [36, "phone launch", 1, 700, 146, 618], [38, "owner restarts", 2, 0, 743, 53], [39, "close terminal", 1, 2000, 676, 760],
+      [45, "reorder", 0, 310, 47, 290],
+    ]],
     ["keep the move of a tab that no document named yet", 41013491, 4, [
       [0, "split", 1, 310, 466, 904], [2, "rename", 2, 50, 268, 381], [3, "open terminal", 2, 2000, 767, 887],
       [4, "ratio", 1, 50, 624, 183], [5, "phone launch", 3, 50, 431, 324], [6, "open terminal", 0, 310, 63, 340],

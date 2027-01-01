@@ -1030,6 +1030,8 @@ async function simulation(seed: number, count: number, { isQuick = false } = {})
     }
     if (action.type === "MOVE_TAB_TO_PANE_SPLIT") note("order", action.sourceTabId, idsOf(after), true);
     act(() => device.view!.result.current.accessTo(workspaceId).dispatch(action));
+    // App saves once the divider is let go.
+    if (action.type === "SET_PANE_RATIO") device.modules.saveLayoutNow(workspaceId);
     const shown = readShared(device, place);
     if (!deepEqualJson(shown, after)) crashes.push(new Error(`${action.type} shows ${canonicalJson(shown)}, not ${canonicalJson(after)}`));
     return true;
