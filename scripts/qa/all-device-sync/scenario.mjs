@@ -636,10 +636,19 @@ export async function scenario({ cluster, plan, options, report }) {
       // The daemon hands over while the session prints, each time to another successor.
       const sessionsOf = async () => (await a.daemonRpc({ type: 'listSessions' })).sessions.toSorted();
       const before = await sessionsOf();
+      // A daemon refuses to hand over to the generation it runs, which is the hash of its program:
+      // the rounds take turns between two programs that differ in one byte no one reads.
+      const programs = ['first', 'second'].map((name, index) => {
+        const directory = path.join(plan.runDir, `successor-${name}`);
+        cpSync(path.dirname(plan.machines.a.cli), directory, { recursive: true, filter: (source) => !source.endsWith('/phone') });
+        const program = path.join(directory, path.basename(plan.machines.a.cli));
+        appendFileSync(program, '\n'.repeat(index));
+        return program;
+      });
       for (let round = 1; round <= Number(options.rounds); round += 1) {
         await print(`seq -f 'start${round}-%g-line' 50; for i in $(seq 600); do echo handover${round}-$i-line; sleep 0.02; done`);
         const since = Date.now();
-        const restart = Bun.spawn([cluster.binaries.cli, 'service', 'restart'], { env: a.env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
+        const restart = Bun.spawn([programs[(round - 1) % 2], 'service', 'restart'], { env: a.env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
         const [out, error, code] = await Promise.all([new Response(restart.stdout).text(), new Response(restart.stderr).text(), restart.exited]);
         const row = { round, code, ms: Date.now() - since, out: out.trim(), error: error.trim() };
         (report.handovers ??= []).push(row);
