@@ -46,17 +46,21 @@ export function NewWorktreeSheet({ navigation, route: { params } }: NativeStackS
   const [busy, setBusy] = useState(false);
   const requestId = useRef(randomUUID());
   const slug = slugFrom(typed);
+  /** Known at once, where `busy` is known after the next drawing. */
+  const running = useRef(false);
   useEffect(() => navigation.setOptions({ gestureEnabled: !busy }), [navigation, busy]);
 
   async function create(): Promise<void> {
-    if (busy || !host) return;
+    if (running.current || !host) return;
     if (slug === "") return setError(say.help);
     const { section, project } = host;
     const computer = fleet.computer(section.key);
     if (!computer) return setError(say.unreachable(section.name));
+    running.current = true;
     setBusy(true);
     setError(null);
     const result = await createWorktree({ computer, name: section.name, workspaceId: project.primaryWorkspaceId, slug, requestId: requestId.current });
+    running.current = false;
     setBusy(false);
     if (!result.ok) {
       haptic("error");

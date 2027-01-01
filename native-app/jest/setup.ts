@@ -35,3 +35,9 @@ jest.mock("@expo/ui/community/menu", () => {
 
 // Its native side answers nothing here.
 jest.mock("expo-crypto", () => ({ ...jest.requireActual("expo-crypto"), randomUUID: jest.requireActual("node:crypto").randomUUID }));
+
+// The stand-in of React Native is as wide as a tablet. Tests are about a phone unless they say otherwise.
+jest.mock("react-native/Libraries/Utilities/useWindowDimensions", () => ({
+  __esModule: true,
+  default: () => ({ width: 390, height: 844, scale: 3, fontScale: 1 }),
+}));

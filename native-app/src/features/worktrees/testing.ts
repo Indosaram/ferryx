@@ -71,7 +71,7 @@ export function worktreeComputer({ projects = [], sessions = [], routes = {} }: 
   const has = { projects, sessions, attention: [] as object[], capabilities: CAPABILITIES, routes };
   const own: Record<string, Route> = {
     "GET /api/v1/workspace/sidebar": () => answer(sidebar(has.projects)),
-    "GET /api/v1/sessions": () => answer({ sessions: has.sessions }),
+    "GET /api/v1/sessions": () => answer({ completeness: "complete", sessions: has.sessions }),
     "GET /api/v1/workspace/state": () => answer({ activeContext: {}, sessionAttention: has.attention }),
     "GET /api/v1/capabilities": () => answer({ capabilities: has.capabilities }),
   };

@@ -52,7 +52,7 @@ export function placeMenu(place: Place, actions: WorktreeActions): MenuAction[] 
   const { section, node, sessions, locked } = place;
   const say = strings.worktrees;
   const entries = buildWorktreeRowActions({
-    isRemote: true, isPaired: true, isDisabled: locked, hasBranch: Boolean(node.branch), includeReveal: false, omitDeleteWhenDisabled: true,
+    isRemote: true, isPaired: false, isDisabled: locked, hasBranch: Boolean(node.branch), includeReveal: false, omitDeleteWhenDisabled: true,
     canResetAgentState: !locked && sessions.length > 0 && section.capabilities.includes("agentStateResetV1"),
     canLaneAction: canMove(place), laneState: node.lifecycle, canDelete: canDelete(place), deleteLabel: say.menu.remove,
   });
