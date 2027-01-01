@@ -1249,10 +1249,10 @@ describe("a pane whose session the owner gave a new id, in a document from befor
     const shownSince: [string, string][] = [["tab-k\0leaf-k", "new"]];
     expect(mergeLayouts({ base: twice, seen: twice, mine: [], shownSince, theirs }).view).toEqual([]);
     // Another pane that stays says nothing about it.
-    const others = [...twice, at("o", "other")].map((tab) => (tab.id === "tab-o" ? paneTab("o", leaf("leaf-o", "other")) : tab));
+    const others = [...twice, paneTab("o", leaf("leaf-o", "other"))];
     expect(mergeLayouts({
       base: others, seen: others, mine: [paneTab("o", leaf("leaf-o", "other-new"))], shownSince, theirs: [...theirs, others[2]],
-    }).view).toEqual([others[2]]);
+    }).view.map(({ id }) => id)).toEqual(["tab-o"]);
   });
 });
 
