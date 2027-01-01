@@ -74,6 +74,8 @@ export default function config(): ExpoConfig {
       infoPlist: {
         NSCameraUsageDescription: "Ferryx uses the camera to scan the QR code of a computer you add. No picture is kept or sent.",
         NSMicrophoneUsageDescription: "Ferryx does not record audio. Its connection library includes microphone support that stays off.",
+        // Web views and players load the proxies of the app on 127.0.0.1, which have no certificate.
+        NSAppTransportSecurity: { NSAllowsLocalNetworking: true },
       },
     },
     android: {
@@ -98,6 +100,7 @@ export default function config(): ExpoConfig {
       ["expo-splash-screen", { image: "./assets/icon-foreground.png", backgroundColor: BACKGROUND }],
       "./plugins/entitlements",
       "./plugins/predictive-back",
+      "./plugins/network-security",
       "./modules/ferryx-core/plugin.js",
       // Lets the button navigation bar take the app's theme instead of the system's.
       ["expo-navigation-bar", { enforceContrast: false }],

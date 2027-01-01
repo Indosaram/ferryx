@@ -160,9 +160,14 @@ test("the computers of 1.4.0 are reached with its key, straight and through the 
   // Only the allocation of the relay session was asked for: no account call, and no pairing.
   expect(asked.map((url) => new URL(url).pathname.startsWith("/api/v1/attach/session"))).toEqual([true]);
 
+  const exchanges = () => [...t.direct.log, ...t.relay.machine.log].filter((line) => line.startsWith("PAIR EXCHANGE"));
+  expect(exchanges()).toEqual([]);
+
   expect(data.session()).toMatchObject({ token: "session", origin: t.relay.origin, installationId: "phone-1" });
   expect(await report(engine, { kind: "account", machineId: "test-peer", name: "Attic" }, "for the account")).toBe("relay");
   await t.relay.machine.line(/REPORT relay for the account/);
+  // The account is the one that redeems a grant, so the computer does tell of an exchange.
+  expect(exchanges()).toEqual(["PAIR EXCHANGE relay"]);
   expect([...t.direct.log, ...t.relay.machine.log].filter((line) => line.includes("REFUSED"))).toEqual([]);
 }, 60_000);
 
@@ -213,4 +218,5 @@ test("going back to the previous app and returning keeps the key, the pairing an
   expect(await report(again.engine, again.target("Den"), "after")).toBe("lan");
   expect(await report(again.engine, again.target("Attic"), "after")).toBe("relay");
   expect(t.direct.log.filter((line) => line.startsWith("REPORT"))).toEqual(["REPORT direct before", "REPORT direct after"]);
+  expect([...t.direct.log, ...t.relay.machine.log].filter((line) => line.startsWith("PAIR EXCHANGE"))).toEqual([]);
 }, 60_000);

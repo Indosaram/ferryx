@@ -11,6 +11,7 @@
     "typecheck": "bun --bun tsc --noEmit && bun --bun tsc --noEmit -p modules/ferryx-core",
     "test": "bun test ./scripts ./plugins && bun --preload ./jest/bun-preload.cjs node_modules/jest/bin/jest.js && bun run test:core",
     "test:core": "bun --preload ./jest/bun-preload.cjs node_modules/jest/bin/jest.js -c jest.core.config.js",
+    "test:real-core": "bash scripts/test-real-core.sh",
     "check:versions": "bun --bun expo install --check"
   },
   "dependencies": {

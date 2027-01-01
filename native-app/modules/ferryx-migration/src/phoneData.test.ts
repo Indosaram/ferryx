@@ -86,6 +86,22 @@ describe("the account", () => {
     expect([...kept.keys()].sort()).toEqual([...Object.keys({ ...TEXTS, ...INSTALLATION }), "ferryx_remote_hosts"].sort());
   });
 
+  it("does not use an ended session again in this run although its removal could not be stored, and says so", async () => {
+    const warnings = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    const { data, kept, record, settle } = await open({ ...SIGNED_IN, ...TEXTS, ...INSTALLATION });
+    const heard = jest.fn();
+    data.subscribe(heard);
+    record.mockRejectedValueOnce(new Error("the disk is full"));
+    data.sessionEnded(data.session()!);
+    await settle();
+    expect(kept.get(TOKEN)).toBe("account-1");
+    expect([data.session(), await data.accountId(), data.sessionExpired()]).toEqual([null, null, true]);
+    expect(heard).toHaveBeenCalledTimes(1);
+    await data.signIn({ origin: RELAY, token: "account-2", accountId: "me" });
+    expect([data.session()?.token, data.sessionExpired()]).toEqual(["account-2", false]);
+    warnings.mockRestore();
+  });
+
   it("loses the unsent texts too when the user signs out", async () => {
     const { data, kept } = await open({ ...SIGNED_IN, ...TEXTS, ...INSTALLATION });
     await data.signOut();

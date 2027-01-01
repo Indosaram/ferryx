@@ -1,8 +1,6 @@
 // The connection layer over the real Rust core, against the test peer of modules/ferryx-core: the
 // real Noise handshake, pins and probe over a local WebSocket. It is not part of the unit tests:
-//
-//   CORE_HOST=<ferryx-core-host> TEST_PEER=<ferryx-core-test-peer> RELAY=<ferryx-relay> \
-//     WERIFT=<node_modules/werift of a throwaway directory> jest --testMatch '**/*.check.ts'
+// `bun run test:real-core` builds what it needs and runs it (scripts/test-real-core.sh).
 //
 // The relay is the real one, without TLS. WebRTC is the daemon's driver on one side and werift, a
 // WebRTC in TypeScript, in place of react-native-webrtc on the other.

@@ -157,7 +157,10 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         let admitted = admitted || path == "/api/v1/pair/exchange";
         let answer = match path {
             _ if !admitted => None,
-            "/api/v1/pair/exchange" => Some(json!({ "token": "device" }).to_string().into_bytes()),
+            "/api/v1/pair/exchange" => {
+                println!("PAIR EXCHANGE {route}");
+                Some(json!({ "token": "device" }).to_string().into_bytes())
+            }
             "/api/v1/capabilities" => Some(
                 json!({ "directWebRtcV1": true, "stunServers": [] })
                     .to_string()
