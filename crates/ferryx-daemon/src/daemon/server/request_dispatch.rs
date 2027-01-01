@@ -277,9 +277,8 @@ impl DaemonServer {
     {
         let is_local = is_local_transport(transport);
         // A local client's input right lasts only as long as its process stays connected.
-        let _input_connection = crate::daemon::input_fencing::hold_while_connected(
-            Self::input_device_for(origin),
-        );
+        let _input_connection =
+            crate::daemon::input_fencing::hold_while_connected(Self::input_device_for(origin));
         // QaFixtureKind::DaemonListenerStall (QA builds only): accepted, handshake not answered until released.
         #[cfg(feature = "local-split-qa")]
         ferryx_foundation::qa_barrier::daemon_listener_stall_gate().await;
