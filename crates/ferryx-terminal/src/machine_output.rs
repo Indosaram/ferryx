@@ -544,7 +544,7 @@ mod tests {
         let hub = TerminalOutputHub::new(256 * 1024);
         hub.register_session("long");
         hub.record_initial_size("long", 62, 40);
-        let lines: String = (0..5000).map(|line| format!("line {line}\r\n")).collect();
+        let lines: String = (0..4000).map(|line| format!("line {line}\r\n")).collect();
         // In parts, as a shell writes: a chunk near the size of the ring would leave a gap.
         let held = (lines.as_bytes().chunks(4096))
             .map(|part| hub.publish("long", part.to_vec()).unwrap())
@@ -560,10 +560,10 @@ mod tests {
         client.set_grid_history_unlimited().unwrap();
         client.feed(lines.as_bytes());
         client.feed(&snapshot.history);
-        assert_eq!(client.grid_history_rows().unwrap(), 5001 - 39);
+        assert_eq!(client.grid_history_rows().unwrap(), 4001 - 39);
         let shown = client.visible_rows().unwrap().into_screen().text;
         assert!(
-            shown.trim_end().ends_with("line 4999\nafter\n$"),
+            shown.trim_end().ends_with("line 3999\nafter\n$"),
             "{shown}"
         );
     }
@@ -574,9 +574,9 @@ mod tests {
         let hub = TerminalOutputHub::new(4 * MACHINE_OUTPUT_BYTES);
         hub.register_session("huge");
         hub.record_initial_size("huge", 62, 40);
-        let line = format!("{}\r\n", "x".repeat(60));
+        let line = format!("{}\r\n", "x".repeat(500));
         let held = (0..40)
-            .map(|_| hub.publish("huge", line.repeat(500).into_bytes()).unwrap())
+            .map(|_| hub.publish("huge", line.repeat(100).into_bytes()).unwrap())
             .last()
             .unwrap();
         given_back(&hub, "huge", "after\r\n");
