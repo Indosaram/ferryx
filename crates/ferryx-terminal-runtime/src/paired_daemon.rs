@@ -156,6 +156,8 @@ pub struct Proxy {
     restart_pending: bool,
     /// The last output this pane got before some was missed, until a replay that reaches back to it.
     missed_after: Option<u64>,
+    /// Where the output this pane was first given starts, when the owner said so.
+    held_from: Option<u64>,
     /// True only on the first attach right after `CreateSession` so the proxy dials
     /// `WS /api/v1/terminal/{id}` directly without a redundant `GET /api/v1/sessions/{id}`.
     fresh_spawn: bool,
@@ -255,6 +257,7 @@ impl Proxy {
             history_owed: HistoryOwed::No,
             restart_pending: false,
             missed_after: None,
+            held_from: None,
             fresh_spawn: false,
         })
     }
@@ -952,15 +955,27 @@ impl Proxy {
             self.hub.publish(&self.id, slice.to_vec());
         }
     }
+    /// What the owner retains from `start` on takes the place of all this pane holds. The pane
+    /// keeps more than the owner does, so what it held before `start` is missing from now on.
+    fn starts_over_from(&mut self, start: Option<u64>, history: &[u8]) {
+        let Some(start) = start else { return };
+        self.missed_after = self
+            .missed_after
+            .filter(|seen| misses_output(*seen, Some(start), history));
+        let held = self.held_from.map_or(start, |held| held.min(start));
+        self.held_from = Some(held);
+        if start > held {
+            let before = held.saturating_sub(1);
+            self.missed_after = Some(self.missed_after.map_or(before, |seen| seen.min(before)));
+        }
+    }
     /// Replaces the tail on screen with the whole history: a gap seam (so a later full replay
     /// starts here), then a reset, the history, and the live output that followed it, all
     /// cleaned like any replay. Sliced so no single hub record outgrows the recovery ring.
     /// The reset erases the notice of missing output, so it is said again above the history when
     /// that does not reach back to what the pane had.
     fn rebuild_from_backfill(&mut self, start: Option<u64>, backfill: Backfill) {
-        self.missed_after = self
-            .missed_after
-            .filter(|seen| misses_output(*seen, start, &backfill.history));
+        self.starts_over_from(start, &backfill.history);
         self.hub.publish_gap(&self.id);
         let mut bytes = Vec::with_capacity(backfill.history.len() + backfill.live.len());
         bytes.extend_from_slice(HARD_RESET);
@@ -1068,7 +1083,18 @@ impl Proxy {
                         !bytes.starts_with(HARD_RESET) || misses_output(*seen, start, &bytes)
                     });
                 }
-                if seen.is_some() && self.missed_after.is_some() && bytes.starts_with(HARD_RESET) {
+                // Without a gap, the owner sent all it has in place of what the pane lacks.
+                let replaced = !live
+                    && gap.is_none()
+                    && self.descriptor.after_sequence.is_some()
+                    && bytes.starts_with(HARD_RESET);
+                if !live && (bytes.starts_with(HARD_RESET) || self.held_from.is_none()) {
+                    self.starts_over_from(start, &bytes);
+                }
+                if (seen.is_some() || replaced || restart)
+                    && self.missed_after.is_some()
+                    && bytes.starts_with(HARD_RESET)
+                {
                     let after = HARD_RESET.len();
                     bytes.splice(after..after, notice_above());
                 }
@@ -1077,11 +1103,6 @@ impl Proxy {
                 } else {
                     self.at_pane_size(&bytes)
                 };
-                // The owner sent all it has in place of what the pane lacks.
-                let replaced = !live
-                    && gap.is_none()
-                    && self.descriptor.after_sequence.is_some()
-                    && bytes.starts_with(HARD_RESET);
                 // Sliced, so one large frame does not empty the recovery ring.
                 for slice in bytes.chunks(BACKFILL_PUBLISH_BYTES) {
                     self.hub.publish(&self.id, slice.to_vec());

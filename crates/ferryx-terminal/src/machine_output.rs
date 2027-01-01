@@ -42,7 +42,14 @@ pub struct MachineAttachment {
     pub deferred: Option<DeferredHistory>,
     /// For a client that lacks output written at several sizes: the replay from the start, which
     /// takes the place of that output once it is rendered. Uncharged, like `deferred`.
-    whole: Option<(Vec<u8>, Vec<HistoryRange>)>,
+    whole: Option<WholeReplay>,
+}
+
+#[derive(Debug)]
+struct WholeReplay {
+    history: Vec<u8>,
+    ranges: Vec<HistoryRange>,
+    start_sequence: Option<u64>,
 }
 
 impl MachineAttachment {
@@ -75,7 +82,7 @@ impl MachineAttachment {
         }
         let rendered = match &whole {
             // The frame of a gap already starts with the reset.
-            Some((history, ranges)) => render_parts(history, ranges).map(|screen| {
+            Some(whole) => render_parts(&whole.history, &whole.ranges).map(|screen| {
                 let reset = if snapshot.gap.is_none() { RESET } else { b"" };
                 [reset, &screen].concat()
             }),
@@ -89,6 +96,9 @@ impl MachineAttachment {
             return self;
         };
         self.snapshot._charge.merge(charge);
+        if let Some(whole) = whole {
+            self.snapshot.value.history_start_sequence = whole.start_sequence;
+        }
         self.history_ranges = vec![HistoryRange {
             start: 0,
             end: history.len(),
@@ -331,9 +341,13 @@ impl TerminalOutputHub {
             // written for ([`MachineAttachment::at_session_size`]).
             let whole = (after_sequence.is_some() && spans_sizes(&history_ranges))
                 .then(|| replay(None))
-                .map(|(whole, ranges)| (whole.history, ranges));
+                .map(|(whole, ranges)| WholeReplay {
+                    history: whole.history,
+                    ranges,
+                    start_sequence: whole.history_start_sequence,
+                });
             if snapshot.history.len() > payload
-                || whole.as_ref().is_some_and(|(all, _)| all.len() > payload)
+                || whole.as_ref().is_some_and(|whole| whole.history.len() > payload)
             {
                 // A delta this large is no cheaper than a rebuild: hold back the full replay.
                 if after_sequence.is_some() {
