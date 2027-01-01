@@ -1195,7 +1195,7 @@ async fn replayed_from(
                 let oldest = oldest.filter(|_| connection == count - 1);
                 let gap = oldest.map(|_| crate::remote::terminal_wire::ReplayGap { requested_after_sequence: 1, available_from_sequence: *end });
                 let metadata = Metadata::Replay { start: oldest.or(Some(*end)), end: Some(*end), gap };
-                let frame = encode_frame(metadata, replay.as_bytes(), oldest.is_some()).unwrap();
+                let frame = encode_frame(metadata, replay.as_bytes(), false).unwrap();
                 socket.send(Message::Binary(frame.into())).await.unwrap();
                 while let Some(Ok(_)) = socket.recv().await {}
             })
@@ -1326,7 +1326,10 @@ async fn a_pane_is_told_of_missing_output_only_when_some_is_missing() {
         let pane = replayed_from(replays, (62, 40), Some(oldest)).await;
         let shown = shown_at(62, 40, &pane.published);
         assert!(shown.trim_end().ends_with("first\nsecond"), "{shown}");
+        // The pane starts over at the last reset, which erases any notice written before it.
+        let published = String::from_utf8(pane.published).unwrap();
+        let kept = published.rsplit("\x1bc").next().unwrap();
         let notice = crate::terminal::screen_mirror::GAP_SEAM_TEXT;
-        assert_eq!(shown.contains(notice), is_missing, "{oldest}: {shown}");
+        assert_eq!(kept.contains(notice), is_missing, "{oldest}: {kept:?}");
     }
 }
