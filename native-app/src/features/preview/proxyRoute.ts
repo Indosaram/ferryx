@@ -93,14 +93,20 @@ async function toAccountComputer(ports: ProxyPorts, machineId: string, signal: A
   return { machineId, sessionId: opened.sessionId, enrollmentEpoch: epoch, pinnedMachineAttachPublicKey: key, relayOrigin, directWsUrl: undefined };
 }
 
+/** The address that worked last is stored only after the first direct connection, so a screen can hold a computer without one. */
+function addressOn({ lastRoute, hints }: PairedComputer, route: "lan" | "tailscale"): string | undefined {
+  if (lastRoute?.kind === route) return lastRoute.url;
+  const [best] = hints.filter((hint) => hint.type === route).sort((a, b) => b.priority - a.priority);
+  return best?.url;
+}
+
 async function toPairedComputer(ports: ProxyPorts, computer: PairedComputer, route: Route, signal: AbortSignal): Promise<ProxyRoute> {
-  const { machineId, attachPublicKey, enrollmentEpoch, lastRoute } = computer;
+  const { machineId, attachPublicKey, enrollmentEpoch } = computer;
   if (!attachPublicKey || !enrollmentEpoch) throw new ConnectionError("REPAIR_REQUIRED", "the stored pairing has no key for this computer");
   const pinned = { machineId, enrollmentEpoch, pinnedMachineAttachPublicKey: attachPublicKey };
   const relayOrigin = normalizeAccountOrigin(computer.relayOrigin) ?? undefined;
-  if ((route === "lan" || route === "tailscale") && lastRoute) {
-    return { ...pinned, sessionId: "direct", relayOrigin, directWsUrl: lastRoute.url };
-  }
+  const direct = route === "lan" || route === "tailscale" ? addressOn(computer, route) : undefined;
+  if (direct) return { ...pinned, sessionId: "direct", relayOrigin, directWsUrl: direct.replace(/^http/, "ws") };
   if (!relayOrigin) throw unavailable("the computer has neither a direct address nor a relay");
   let home: HomeRelay | null = homeRelayOf(computer, relayOrigin);
   const opened = await dial(ports, {

@@ -41,6 +41,18 @@ test("a direct connection gives the proxy the same direct address and asks no re
   expect(calls).toEqual([]);
 });
 
+test("before any address is stored, the best published one of the same kind is used", async () => {
+  const { calls, ports } = service([]);
+  const hints: PairedComputer["hints"] = [
+    { type: "lan", url: "http://192.168.0.7:4000", priority: 10 },
+    { type: "lan", url: "http://192.168.0.8:4000", priority: 30 },
+    { type: "tailscale", url: "http://100.64.0.1:4000", priority: 90 },
+  ];
+  const fresh: PairedComputer = { ...PAIRED, lastRoute: undefined, hints };
+  expect(await proxyRouteTo(ports, { kind: "paired", computer: fresh, name: "Mac" }, "lan", signal)).toMatchObject({ sessionId: "direct", directWsUrl: "ws://192.168.0.8:4000" });
+  expect(calls).toEqual([]);
+});
+
 test("a paired computer over the relay is dialed with its own token", async () => {
   const { calls, ports } = service([]);
   expect(await proxyRouteTo(ports, { kind: "paired", computer: PAIRED, name: "Mac" }, "relay", signal)).toMatchObject({ sessionId: "session-9", relayOrigin: "https://relay.test", directWsUrl: undefined });

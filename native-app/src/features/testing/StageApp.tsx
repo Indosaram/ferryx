@@ -9,7 +9,7 @@ import { ConnectionProvider } from "../../connection/ConnectionProvider";
 import type { PairedComputer, PhoneAccess, Target } from "../../connection/types";
 import { RootStack } from "../../navigation/RootStack";
 import { createMemoryThemeStorage, navigationTheme, type ThemeMode, ThemeProvider, useTheme } from "../../ui";
-import { textOf, useComputer } from "../preview/computer";
+import { useComputer } from "../preview/computer";
 import { memoryHosts } from "./memoryHosts";
 
 // The app for checks on a simulator, in builds made with EXPO_PUBLIC_FERRYX_STAGE: one computer, given at build
@@ -51,14 +51,15 @@ function Screens() {
 }
 
 function Orders({ target }: { target: Target }) {
-  const { send, live } = useComputer(target);
+  const { live } = useComputer(target);
   const { setMode } = useTheme();
   useEffect(() => {
     if (!live) return;
     const abort = new AbortController();
     const follow = async () => {
+      // Not over the connection: a request that waits there holds up every other one.
       while (!abort.signal.aborted) {
-        const order = JSON.parse(textOf((await send("/stage/next", { signal: abort.signal })).body)) as Order | null;
+        const order = (await (await fetch("http://127.0.0.1:18990/stage/next", { signal: abort.signal })).json()) as Order | null;
         if (!order) continue;
         if (order.mode) setMode(order.mode);
         if (!order.push) navigation.resetRoot({ index: 0, routes: [{ name: "Home" }] });
@@ -67,7 +68,7 @@ function Orders({ target }: { target: Target }) {
     };
     follow().catch((error: unknown) => !abort.signal.aborted && console.warn("the stage has no orders", error));
     return () => abort.abort();
-  }, [live, send, target, setMode]);
+  }, [live, target, setMode]);
   return null;
 }
 
