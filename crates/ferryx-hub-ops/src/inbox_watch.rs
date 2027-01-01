@@ -829,7 +829,7 @@ pub async fn fetch_kakao_at(
             let floor = cursor_map.get(&id).cloned().unwrap_or_default();
             let base = base.to_owned();
             let sem = std::sync::Arc::clone(&sem);
-            join_set.spawn(async move {
+            join_set.spawn(crate::running_bot::carry(async move {
                 let _permit = sem.acquire_owned().await.map_err(|_| {
                     HubError::message("PirateTalk room fetch semaphore closed unexpectedly")
                 })?;
@@ -880,7 +880,7 @@ pub async fn fetch_kakao_at(
                     before = oldest;
                 }
                 Ok::<_, HubError>((idx, id, room_items, newest))
-            });
+            }));
         }
         let mut collected = Vec::new();
         while let Some(joined) = join_set.join_next().await {
