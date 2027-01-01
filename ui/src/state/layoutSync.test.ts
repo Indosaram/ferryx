@@ -827,6 +827,12 @@ describe("non-terminal pane leaves", () => {
     expect(firstTerminalTab(layout).sessionId).toBe("s1");
   });
 
+  it("reads that a pin was taken off, and only from a tab without one", () => {
+    const tabs = [true, false].map((pinned) => ({ id: `pinned-${pinned}`, kind: "browser", label: "t", pinned, unpinned: true, paneTree: null, content: { paneKind: "browser", url: "https://a.test/" } }));
+    const decoded = decodeSharedLayout({ workspaceId: "ws", revision: 1, tabs });
+    expect(decoded.tabs.map((tab) => tab.unpinned)).toEqual([undefined, true]);
+  });
+
   it("restores dag and remoteDesktop leaves and drops retired changes leaves and tabs", () => {
     // A document an older window published may still name the retired Changes pane.
     const doc = decodeSharedLayout({

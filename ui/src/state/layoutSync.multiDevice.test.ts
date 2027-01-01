@@ -221,6 +221,9 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
   const unrestored = new Set<string>();
   /** Who closed a tab or a session. */
   const closers = new Map<string, string>();
+  /** What was closed since the documents were lost last, and how many edits there were then. */
+  const closedSinceLoss = new Set<string>();
+  let editsAtLoss = Infinity;
   /** Tabs that left the document with their last pane, so that whoever puts one back starts it anew. */
   const goneTabs = new Set<string>();
   /** Edits that whoever made them took back, or closed the tab of, before the owner had them. */
@@ -758,10 +761,14 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
     return { before, after };
   }
 
+  const noteClose = (id: string, who: string) => {
+    closers.set(id, who);
+    closedSinceLoss.add(id);
+  };
   const closeSessions = (device: Device, ids: string[]) => {
     for (const id of ids) {
       closedSessions.add(nameOf(id));
-      closers.set(nameOf(id), device.id);
+      noteClose(nameOf(id), device.id);
       device.closing.add(nameOf(id));
     }
     run(sendCloses(device));
@@ -805,6 +812,8 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       const shownIds = new Set(devices.flatMap((each) => idsOf(readShared(each))));
       for (const { id } of doc.tabs) if (leftOut.has(id) && !shownIds.has(id)) unrestored.add(id);
       held.clear();
+      closedSinceLoss.clear();
+      editsAtLoss = edits.length;
       shownAtLoss = new Set(devices.flatMap((each) => [...placesOf(readShared(each))].map(([name, tab]) => `${name} ${tab}`)));
       if (doc.revision > 0) droppedPanes = [...placesOf(doc.tabs).keys()];
       doc = { workspaceId: doc.workspaceId, worktreeKey: doc.worktreeKey, revision: 0, tabs: [] };
@@ -842,7 +851,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
         const tab = pick(browsers.filter((each) => !each.pinned), a);
         if (!tab) return null;
         closedTabs.add(tab.id);
-        closers.set(tab.id, who);
+        noteClose(tab.id, who);
         edit(device, { type: "CLOSE_TAB", tabId: tab.id });
         return `${who} closes ${tab.id}`;
       }
@@ -868,7 +877,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
         if (!isBare) closeSessions(device, [leaf.backendSessionId]);
         else {
           closedSessions.add(nameOf(leaf.backendSessionId));
-          closers.set(nameOf(leaf.backendSessionId), who);
+          noteClose(nameOf(leaf.backendSessionId), who);
           endSession(nameOf(leaf.backendSessionId), false);
         }
         const moved = mover ? `${mover.id} moves pane ${leaf.backendSessionId} to its own tab term-${at}, while ` : "";
@@ -1025,11 +1034,13 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       const tab = tabs.find((other) => other.id === id);
       return tab ? read(tab) : null;
     };
-    const judge = (problem: string, tabs: string[], isExcused: boolean) => {
+    /** With the documents went which names and closes there were, but not those given since. */
+    const judge = (problem: string, tabs: string[], isExcused: boolean, isSinceLoss = false) => {
       if (isExcused) excused.push(problem);
       else if (tabs.some((id) => unrestored.has(id))) excused.push(`not restored, ${problem}`);
-      else wrong.push(problem);
+      else wrong.push(isSinceLoss ? `since the documents were lost, ${problem}` : problem);
     };
+    const isClosedSince = (id: string) => editsAtLoss !== Infinity && closedSinceLoss.has(id);
 
     for (const device of devices) {
       const shown = readShared(device);
@@ -1046,14 +1057,14 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       if (session.isLive && shown.some((leaf) => leaf.id !== session.id)) wrong.push(`session: ${session.name} is shown under an old id`);
       if (session.isLive === closedSessions.has(session.name)) wrong.push(`session: ${session.name} was ${session.isLive ? "" : "not "}closed`);
       if (!session.isLive && shown.length > 0) judge(`returned: closed ${session.name}`, [], arrived.some((flight) => flight.by !== closers.get(session.name)
-        && placesOf(flight.sent).has(session.name) && !placesOf(flight.onto).has(session.name)));
+        && placesOf(flight.sent).has(session.name) && !placesOf(flight.onto).has(session.name)), isClosedSince(session.name));
     }
     const ids = idsOf(doc.tabs);
     if (new Set(ids).size !== ids.length) wrong.push(`tabs: one is there twice in ${ids}`);
     for (const id of openedTabs) {
       // One that is there although it was closed is as its sender had it: what others did to it went with the close.
       if (closedTabs.has(id)) goneTabs.add(id);
-      if (closedTabs.has(id) && ids.includes(id)) judge(`returned: ${id}`, [id], arrived.some((flight) => flight.by !== closers.get(id) && isNewIn(flight, id)));
+      if (closedTabs.has(id) && ids.includes(id)) judge(`returned: ${id}`, [id], arrived.some((flight) => flight.by !== closers.get(id) && isNewIn(flight, id)), isClosedSince(id));
       if (!closedTabs.has(id) && !ids.includes(id)) {
         if (unrestored.has(id)) excused.push(`not restored, lost: ${id}`);
         else wrong.push(`lost: ${id}`);
@@ -1086,7 +1097,8 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
         const value = read(tab);
         if (last.length > 0 && !last.some((each) => each.value === value)) {
           judge(`${field}: ${tab.id} has ${String(value)}, not ${last.map((each) => String(each.value)).join(" or ")}`,
-            [tab.id], isSentAgain([tab.id], last, inTab(tab.id, read), (each) => each.value));
+            [tab.id], isSentAgain([tab.id], last, inTab(tab.id, read), (each) => each.value),
+            field === "label" && last.every((each) => each.id >= editsAtLoss));
         }
       }
       const shape = shapeOf(tab);

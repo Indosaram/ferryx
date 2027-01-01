@@ -155,11 +155,11 @@ pub fn reconstruction_bytes(
     };
 
     // ED 22 moves the rows with text into the history, whatever they wrapped to, and leaves blank
-    // ones behind, which take one row at any width.
+    // ones behind, which take one row at any width. A row with a background color is not blank.
     let blank_end = lines[..history]
         .iter()
         .rev()
-        .take_while(|line| shows_nothing(line))
+        .take_while(|line| line.is_empty())
         .count();
 
     let mut out = Vec::with_capacity(leading.len() + content.len() + 256);
@@ -200,25 +200,6 @@ const DECAWM: u16 = 7;
 
 fn content_differs() -> NativeTerminalError {
     NativeTerminalError::InvalidValue("formatter content differs between passes".to_string())
-}
-
-/// Whether a formatted line only changes the style. One that erases cells with a background color
-/// (ECH) shows that color, and ED 22 moves it into the history like text.
-fn shows_nothing(line: &[u8]) -> bool {
-    let mut rest = line;
-    while let Some(sequence) = rest.strip_prefix(b"\x1b[") {
-        let Some(end) = sequence
-            .iter()
-            .position(|byte| (0x40..=0x7e).contains(byte))
-        else {
-            return false;
-        };
-        if sequence[end] != b'm' {
-            return false;
-        }
-        rest = &sequence[end + 1..];
-    }
-    rest.is_empty()
 }
 
 /// Whether the state after the content starts with DECSTBM or DECSLRM.

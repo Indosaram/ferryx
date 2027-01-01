@@ -2412,11 +2412,11 @@ const GIVEN_FIELDS: readonly GivenField[] = ["label", "customLabel", "pinned"];
 const MAX_REPLACED = 4;
 const MAX_LEFT_PLACES = 64;
 
-/** `replaced` for the tabs of `now`, with what each had in `before` and has no more. */
 /** Whether the tab had a name or the pin before: no name and no pin are replaced values too. */
 const wasGiven = (replaced: readonly ReplacedValue[], tabId: string, field: GivenField): boolean => replaced
   .some(([id, name, value]) => id === tabId && name === field && Boolean(value));
 
+/** `replaced` for the tabs of `now`, with what each had in `before` and has no more. */
 function withReplaced(replaced: readonly ReplacedValue[], before: SharedTab[], now: SharedTab[]): ReplacedValue[] {
   const beforeTabs = new Map(before.map((tab) => [tab.id, tab]));
   const valuesOf = (tab: SharedTab, field: ReplacedValue[1], last: string | boolean | undefined, isNow: (old: string | boolean) => boolean) => {

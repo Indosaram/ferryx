@@ -863,9 +863,18 @@ async fn a_pane_leaves_the_evicted_ones_when_it_has_a_tab_again_or_ended() {
         .await;
     assert_eq!(noted(), Some(vec![serde_json::json!(["newest"])]));
     let recorder = &daemon.service.pane_records;
-    recorder.close_absent("newest").await.unwrap();
+    // A start can still offer a pane whose process failed.
+    recorder.process_ended("newest", Some(1), false).await;
     daemon
         .put(Some("wt:new"), vec![tab("older", "older")])
+        .await;
+    assert_eq!(noted(), Some(vec![serde_json::json!(["newest"])]));
+    recorder.close_absent("newest").await.unwrap();
+    daemon
+        .put(
+            Some("wt:new"),
+            vec![tab("t", "shown"), tab("older", "older")],
+        )
         .await;
     assert_eq!(noted(), None);
 }
