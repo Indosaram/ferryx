@@ -1,6 +1,8 @@
 //! Daemon relay transport, deliberately independent of the SSH helper runtime.
 //! The owner drives receive and keepalive; no task, process or PTY is spawned here.
-use super::output_hub::{machine_output::contains_image, TerminalOutputHub, GAP_SEAM};
+use super::output_hub::{
+    machine_output::contains_image, misses_output, TerminalOutputHub, GAP_SEAM,
+};
 use super::screen_mirror::ScreenMirror;
 use ferryx_daemon_client::remote::machine_protocol as m;
 use ferryx_foundation::scoped_contracts::Epoch;
@@ -152,6 +154,8 @@ pub struct Proxy {
     history_owed: HistoryOwed,
     /// The current socket replays from the start, so its first frame replaces the pane.
     restart_pending: bool,
+    /// The last output this pane got before some was missed, until a replay that reaches back to it.
+    missed_after: Option<u64>,
     /// True only on the first attach right after `CreateSession` so the proxy dials
     /// `WS /api/v1/terminal/{id}` directly without a redundant `GET /api/v1/sessions/{id}`.
     fresh_spawn: bool,
@@ -250,6 +254,7 @@ impl Proxy {
             backfill: None,
             history_owed: HistoryOwed::No,
             restart_pending: false,
+            missed_after: None,
             fresh_spawn: false,
         })
     }
@@ -950,11 +955,19 @@ impl Proxy {
     /// Replaces the tail on screen with the whole history: a gap seam (so a later full replay
     /// starts here), then a reset, the history, and the live output that followed it, all
     /// cleaned like any replay. Sliced so no single hub record outgrows the recovery ring.
-    fn rebuild_from_backfill(&self, backfill: Backfill) {
+    /// The reset erases the notice of missing output, so it is said again above the history when
+    /// that does not reach back to what the pane had.
+    fn rebuild_from_backfill(&mut self, start: Option<u64>, backfill: Backfill) {
+        self.missed_after = self
+            .missed_after
+            .filter(|seen| misses_output(*seen, start, &backfill.history));
         self.hub.publish_gap(&self.id);
         let mut bytes =
-            Vec::with_capacity(HARD_RESET.len() + backfill.history.len() + backfill.live.len());
+            Vec::with_capacity(backfill.history.len() + backfill.live.len() + 2 * GAP_SEAM.len());
         bytes.extend_from_slice(HARD_RESET);
+        if self.missed_after.is_some() {
+            bytes.extend_from_slice(GAP_SEAM);
+        }
         bytes.extend_from_slice(&backfill.history);
         bytes.extend_from_slice(&backfill.live);
         // The live part was answered and rendered once already: clean it like any replay.
@@ -991,7 +1004,7 @@ impl Proxy {
             Message::Binary(bytes) => {
                 let frame = decode_frame(&bytes)
                     .map_err(|_| invalid_response(&self.id, "binary_frame_decode", "<binary>"))?;
-                if let Metadata::History { last, .. } = frame.metadata {
+                if let Metadata::History { start, last, .. } = frame.metadata {
                     let Some(backfill) = self.backfill.as_mut() else {
                         return Err(invalid_response(
                             &self.id,
@@ -1007,14 +1020,17 @@ impl Proxy {
                             HistoryOwed::No
                         };
                         if let Some(backfill) = self.backfill.take().filter(|b| !b.abandoned) {
-                            self.rebuild_from_backfill(backfill);
+                            self.rebuild_from_backfill(start, backfill);
                         }
                     }
                     return Ok(None);
                 }
-                let (end, gap) = match frame.metadata {
-                    Metadata::Replay { end, gap, .. } if self.replay_pending => (end, gap),
-                    Metadata::Output { sequence, gap } => (Some(sequence), gap),
+                // Where a replay that is the owner's whole history starts.
+                let (start, end, gap) = match frame.metadata {
+                    Metadata::Replay { start, end, gap } if self.replay_pending => {
+                        (start.filter(|_| self.backfill.is_none()), end, gap)
+                    }
+                    Metadata::Output { sequence, gap } => (None, Some(sequence), gap),
                     _ => {
                         return Err(invalid_response(
                             &self.id,
@@ -1045,10 +1061,15 @@ impl Proxy {
                 }
                 // That reset also erases the notice of the gap, so a pane that held output says
                 // it again. A restart holds no cursor: it replays all the owner still has.
-                if gap.is_some()
-                    && self.descriptor.after_sequence.is_some()
-                    && bytes.starts_with(HARD_RESET)
-                {
+                let seen = self.descriptor.after_sequence.filter(|_| gap.is_some());
+                if let Some(seen) = seen {
+                    let seen = self.missed_after.unwrap_or(seen.0);
+                    self.missed_after = Some(seen).filter(|seen| {
+                        // A bare marker replaces nothing, so it fills nothing either.
+                        !bytes.starts_with(HARD_RESET) || misses_output(*seen, start, &bytes)
+                    });
+                }
+                if seen.is_some() && self.missed_after.is_some() && bytes.starts_with(HARD_RESET) {
                     let after = HARD_RESET.len();
                     bytes.splice(after..after, GAP_SEAM.iter().copied());
                 }

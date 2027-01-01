@@ -44,6 +44,14 @@ pub type TerminalAlertPublisher =
 pub const GAP_SEAM: &[u8] =
     b"\r\n\x1b[0m\x1b[33m[Ferryx: output stream gap - some terminal output was missed]\x1b[0m\r\n";
 
+/// Whether a viewer that had everything up to `seen` lacks output when it is started over with
+/// `history`, which the owner retains from `start` on. Images are retained for longer than the
+/// text between them, so the start proves nothing for a history that holds one.
+pub fn misses_output(seen: u64, start: Option<u64>, history: &[u8]) -> bool {
+    start.is_none_or(|start| start > seen.saturating_add(1))
+        || machine_output::contains_image(history)
+}
+
 /// Output after which the screen holds nothing drawn earlier: a full reset (RIS), an erase of
 /// the whole display (ED 2), or entering the alternate screen, which starts blank.
 fn resets_whole_screen(bytes: &[u8]) -> bool {
