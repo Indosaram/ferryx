@@ -859,6 +859,11 @@ export async function scenario({ cluster, plan, options, report }) {
     await compareContent('at once', 'wt:fifth');
 
     for (const key of keys) {
+      if (mixed) {
+        // What an old desktop opens in an empty worktree is in no document; a tab of the new one is.
+        await open(desktopA.old ? desktopB2 : desktopA, key);
+        await waitUntil(async () => documentTabs(await document(key)).length > 0, { timeoutMs: 30_000, label: `a tab of the new desktop in ${key}` });
+      }
       await Promise.all([desktopA, desktopB2, phone1, phone2].map((client) => open(client, key)));
       await compare(`step 7: every client opens ${key}`, since = Date.now(), (docs) => session(docs, key).length > 0);
       await compareContent('step 7', key);
