@@ -10664,7 +10664,8 @@ export const RemoteHostConnection: React.FC<{
       <RemoteWorkspaceMirror
         inline
         model={effectiveModel}
-        pending={pending}
+        // The page reopening the last session by itself does not lock the list: a tap goes first.
+        pending={initialAccountTarget?.continuitySource === "restore" ? null : pending}
         selectorOpen
         onSelectorOpenChange={() => {}}
         activeMachineId={activeMachineId}
@@ -10703,7 +10704,7 @@ export const RemoteHostConnection: React.FC<{
         }}
         onCreateTerminal={() => {
           if (!phoneWorktreeTarget) return;
-          if (isAccountMode && phoneWorktreeTarget.machineId && (!token || activeMachineId !== phoneWorktreeTarget.machineId)) {
+          if (isAccountMode && phoneWorktreeTarget.machineId && (!token || pending || activeMachineId !== phoneWorktreeTarget.machineId)) {
             const machineMeta = accountDiscovery.machines.find((m) => m.machineId === phoneWorktreeTarget.machineId);
             openPhoneSession({
               machineId: phoneWorktreeTarget.machineId,
