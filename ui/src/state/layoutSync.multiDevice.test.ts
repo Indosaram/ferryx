@@ -140,6 +140,8 @@ type Edit = {
   field: "label" | "pinned" | "tree" | "order" | "place";
   target: string;
   value: unknown;
+  /** What it was there before. */
+  from?: unknown;
   before: ReadonlySet<number>;
   isMove: boolean;
 };
@@ -197,8 +199,14 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
   const closers = new Map<string, string>();
   /** Tabs that left the document with their last pane, so that whoever puts one back starts it anew. */
   const goneTabs = new Set<string>();
-  /** Edits of a tab that whoever made them closed before the owner had them. */
+  /** Edits that whoever made them took back, or closed the tab of, before the owner had them. */
   const givenUp = new Set<number>();
+  /** The document write that first had an edit: of two made at once the earlier one wins. */
+  const accepted = new Map<number, number>();
+  let writes = 0;
+  /** What the check has no answer for, by reason. */
+  const skipped: Record<string, number> = {};
+  const skip = (what: string) => { skipped[what] = (skipped[what] ?? 0) + 1; };
   const story: string[] = [];
 
   // The owner: `put_layout_for`, `remove_panes_of`, the placement and the long poll of the daemon.
@@ -213,6 +221,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
   const polls = new Set<() => void>();
   const wake = () => { for (const poll of [...polls]) poll(); };
   const sessionOf = (id: string) => sessions.get(nameOf(id));
+  const documents = new Map<string, SharedTab[]>();
   const historyOf = (revision: number) => history.get(`${generation}/${revision}`) ?? new Set<number>();
 
   function write(tabs: SharedTab[], known: ReadonlySet<number>) {
@@ -221,6 +230,9 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
     const kept = dropsNames ? tabs.map(({ customLabel: _dropped, ...tab }) => tab) : tabs;
     doc = { ...doc, revision: doc.revision + 1, tabs: wire(kept) };
     for (const tab of doc.tabs) held.add(tab.id);
+    writes += 1;
+    for (const id of known) if (!accepted.has(id)) accepted.set(id, writes);
+    documents.set(`${generation}/${doc.revision}`, doc.tabs);
     history.set(`${generation}/${doc.revision}`, new Set([...historyOf(doc.revision - 1), ...known]));
     for (const leaf of doc.tabs.flatMap((tab) => leavesOf(tab.paneTree))) {
       const session = sessionOf(leaf.backendSessionId);
@@ -230,10 +242,21 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
     for (const device of devices) if (device.isOnline) device.run?.announced();
   }
 
-  function record(by: string, known: ReadonlySet<number>, field: Edit["field"], target: string, value: unknown, isMove = false): number {
+  function record(by: string, known: ReadonlySet<number>, field: Edit["field"], target: string, value: unknown, isMove = false, from?: unknown): number {
     const id = edits.length;
-    edits.push({ id, by, field, target, value, before: new Set(known), isMove });
+    edits.push({ id, by, field, target, value, from, before: new Set(known), isMove });
     return id;
+  }
+
+  /** An edit that leads back to what the device had from the owner is none, and neither are those before it. */
+  function takeBack(device: Device, last: Edit) {
+    const isSame = (each: Edit) => each.field === last.field && each.isMove === last.isMove && (last.field === "order" || each.target === last.target);
+    const unsent = edits.filter((each) => each.by === device.id && isSame(each) && !givenUp.has(each.id) && !accepted.has(each.id)
+      && ![...device.flights].some((flight) => flight.known.has(each.id)));
+    const [first] = unsent;
+    if (!first || !unsent.includes(last) || !deepEqualJson(first.from, last.value)) return;
+    const isChangedElsewhere = edits.some((each) => each.by !== device.id && isSame(each) && last.before.has(each.id) && !first.before.has(each.id));
+    if (!isChangedElsewhere) for (const each of unsent) givenUp.add(each.id);
   }
 
   /** Only the panes of a paired machine are hidden by the daemon here from the moment they are closed. */
@@ -454,6 +477,12 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       const { layout } = applySharedLayout(state.layout, shared, resolve, { workspaceRoot: ROOT, workspaceId: device.id });
       device.order = idsOf(shared.tabs);
       device.state = workspaceReducer(state, { type: "RESTORE_WORKSPACE", state: { ...state, layout, sessions: { ...state.sessions, ...minted } } });
+      // An edit that the document has already, as another device made it too, is not sent any more.
+      const latest = Math.max(0, ...[...historyOf(shared.revision)].map((id) => accepted.get(id) ?? 0));
+      for (const tab of documents.get(`${generation}/${shared.revision}`) ?? []) for (const field of ["label", "pinned"] as const) {
+        const own = edits.filter((each) => each.by === device.id && each.field === field && each.target === tab.id && !givenUp.has(each.id) && !accepted.has(each.id));
+        if (own.length > 0 && own.at(-1)!.value === (field === "label" ? givenNameOf(tab) : tab.pinned)) for (const each of own) accepted.set(each.id, latest + 0.5);
+      }
       device.seen = new Set([...device.seen, ...historyOf(shared.revision)]);
       const shown = readShared(device);
       device.snapshot = JSON.stringify(shown);
@@ -614,17 +643,19 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
     device.state = next;
     const after = readShared(device);
     device.state = was;
-    const note = (field: Edit["field"], target: string, value: unknown, isMove = false) => {
-      device.seen.add(record(device.id, device.seen, field, target, value, isMove));
+    const note = (field: Edit["field"], target: string, value: unknown, isMove = false, from?: unknown) => {
+      const id = record(device.id, device.seen, field, target, value, isMove, from);
+      device.seen.add(id);
+      return edits[id];
     };
     const placedBefore = placesOf(before);
     for (const [name, tab] of placesOf(after)) if (placedBefore.get(name) !== tab) note("place", name, tab);
     for (const tab of after) {
       const old = before.find((other) => other.id === tab.id);
-      if (!old) note("order", tab.id, idsOf(after), action.type === "DETACH_PANE_TO_TAB");
-      if (old && givenNameOf(old) !== givenNameOf(tab)) note("label", tab.id, givenNameOf(tab));
-      if (old && old.pinned !== tab.pinned) note("pinned", tab.id, tab.pinned);
-      if (tab.paneTree && !deepEqualJson(old?.paneTree, tab.paneTree)) note("tree", tab.id, shapeOf(tab));
+      if (!old) note("order", tab.id, idsOf(after), action.type === "DETACH_PANE_TO_TAB", idsOf(before));
+      if (old && givenNameOf(old) !== givenNameOf(tab)) takeBack(device, note("label", tab.id, givenNameOf(tab), false, givenNameOf(old)));
+      if (old && old.pinned !== tab.pinned) takeBack(device, note("pinned", tab.id, tab.pinned, false, old.pinned));
+      if (tab.paneTree && !deepEqualJson(old?.paneTree, tab.paneTree)) takeBack(device, note("tree", tab.id, shapeOf(tab), false, old && shapeOf(old)));
     }
     for (const tab of before) {
       if (!tab.paneTree || after.some((other) => other.id === tab.id)) continue;
@@ -638,9 +669,10 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       // Of two neighbours that changed places either one can be the moved one.
       const from = idsOf(before).indexOf(action.tabId);
       const passed = Math.abs(from - action.targetIndex) === 1 ? [before[action.targetIndex].id] : [];
-      for (const id of [action.tabId, ...passed]) note("order", id, idsOf(after), true);
+      const moves = [action.tabId, ...passed].map((id) => note("order", id, idsOf(after), true, idsOf(before)));
+      takeBack(device, moves.at(-1)!);
     }
-    if (action.type === "MOVE_TAB_TO_PANE_SPLIT") note("order", action.sourceTabId, idsOf(after), true);
+    if (action.type === "MOVE_TAB_TO_PANE_SPLIT") note("order", action.sourceTabId, idsOf(after), true, idsOf(before));
     dispatch(device, action);
     return { before, after };
   }
@@ -764,13 +796,15 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       case "rename": {
         const tab = pick(browsers, a);
         if (!tab) return null;
-        edit(device, { type: "RENAME_TAB", tabId: tab.id, label: `name-${at}` });
-        return `${who} renames ${tab.id} to name-${at}`;
+        // Two people now and then give the same name.
+        const label = b % 4 === 0 ? "same" : `name-${at}`;
+        edit(device, { type: "RENAME_TAB", tabId: tab.id, label });
+        return `${who} renames ${tab.id} to ${label}`;
       }
       case "name terminal": {
         const tab = pick(terminals, a);
         if (!tab) return null;
-        const label = tab.customLabel && b % 3 === 0 ? "" : `name-${at}`;
+        const label = tab.customLabel && b % 3 === 0 ? "" : b % 4 === 0 ? "same" : `name-${at}`;
         edit(device, { type: "RENAME_TAB", tabId: tab.id, label });
         return label ? `${who} names ${tab.id} ${label}` : `${who} takes the name of ${tab.id} back`;
       }
@@ -869,7 +903,20 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
   }
 
   /** What is wrong with the end, and what is only the known limit of a put without an answer. */
-  async function verdict(): Promise<{ wrong: string[]; excused: string[] }> {
+  /** What is left of `all` (edits of one value) as the owner got them one after another. */
+  function winnerOf(all: Edit[], tried: Edit[]): Edit[] {
+    const order = (each: Edit) => accepted.get(each.id) ?? Infinity;
+    let winner: Edit | undefined;
+    const sorted = [...tried].sort((left, right) => order(left) - order(right) || left.id - right.id);
+    for (const each of sorted) {
+      // What a device changed several times before the owner had it is one edit, from what was there first.
+      const batch = sorted.find((other) => order(other) === order(each) && other.by === each.by)!;
+      if (!winner || each.before.has(winner.id) || deepEqualJson(batch.from, winner.value)) winner = each;
+    }
+    return winner ? [winner] : all;
+  }
+
+  async function verdict(): Promise<{ wrong: string[]; excused: string[]; skipped: Record<string, number> }> {
     const wrong = crashes.map((error) => `crash: ${error instanceof Error ? error.stack : String(error)}`);
     const excused: string[] = [];
     /**
@@ -928,7 +975,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
     }
     for (const id of ids) if (!openedTabs.has(id) && !doc.tabs.find((tab) => tab.id === id)?.paneTree) wrong.push(`tabs: nobody opened ${id}`);
 
-    /** The edits nobody replaced knowingly. One alone has to be there; of several the first accepted one wins. */
+    /** The edits nobody replaced knowingly. */
     const standing = (field: Edit["field"], targets: string[], by = (_edit: Edit) => true) => {
       const own = edits.filter((each) => each.field === field && targets.includes(each.target) && !givenUp.has(each.id) && by(each));
       return own.filter((each) => !own.some((other) => other.before.has(each.id)));
@@ -936,9 +983,15 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
     for (const tab of doc.tabs) {
       const tree = standing("tree", [tab.id]);
       // Whoever closed the tab gave up its name with it, also when another's pane keeps it there.
-      const isGivenUp = goneTabs.has(tab.id) || tree.some((each) => each.value === GONE);
-      for (const field of isGivenUp ? [] : ["label", "pinned"] as const) {
-        const last = standing(field, [tab.id]);
+      const isGivenUp = closedTabs.has(tab.id) || tree.some((each) => each.value === GONE);
+      for (const field of ["label", "pinned"] as const) {
+        const all = standing(field, [tab.id]);
+        if (isGivenUp) {
+          if (all.length > 0) skip(`${field} of a closed tab`);
+          continue;
+        }
+        // Of several the one the owner had first wins, until someone changes what it says.
+        const last = all.length < 2 ? all : winnerOf(all, edits.filter((each) => each.field === field && !each.isMove && each.target === tab.id && !givenUp.has(each.id)));
         const read = field === "label" ? givenNameOf : (each: SharedTab) => each.pinned;
         const value = read(tab);
         if (last.length > 0 && !last.some((each) => each.value === value)) {
@@ -947,6 +1000,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
         }
       }
       const shape = shapeOf(tab);
+      if (tree.length > 1 && !isGivenUp && rootRatio(tab) !== null) skip("ratio of a tab two arranged");
       if (tree.length === 1 && !isGivenUp && panesOf(tree[0].value) === panesOf(shape) && tree[0].value !== shape) {
         judge(`ratio: ${tab.id} is ${shape}, not ${String(tree[0].value)}`, [tab.id],
           isSentAgain([tab.id], tree, inTab(tab.id, shapeOf), (each) => each.value));
@@ -957,6 +1011,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       const place = people.length > 0 ? people : standing("place", [name]);
       const isThere = place[0]?.by === "owner" ? tab.startsWith(String(place[0].value)) : place[0]?.value === tab;
       const placeIn = (tabs: SharedTab[]) => placesOf(tabs).get(name);
+      if (place.length > 1) skip("place of a pane two moved");
       if (place.length === 1 && !isThere) judge(`place: ${name} is in ${tab}, not in ${String(place[0].value)}`, [tab],
         isSentAgain([name], place, placeIn, (each) => each.value));
     }
@@ -964,11 +1019,19 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
     settledIds.forEach((first, index) => {
       for (const second of settledIds.slice(index + 1)) {
         const [last, ...others] = standing("order", [first, second]);
+        if (others.length > 0) skip("order of tabs two placed");
         if (!last || others.length > 0) continue;
         const order = last.value as string[];
         const isBefore = (tabs: SharedTab[]) => idsOf(tabs).indexOf(first) < idsOf(tabs).indexOf(second);
-        // A move elsewhere at the same time may have taken a neighbour away.
-        const isContested = edits.some((each) => each.field === "order" && each.isMove && each.by !== last.by && !each.before.has(last.id) && !last.before.has(each.id));
+        // A move of one of them at the same time.
+        const isContested = devices.some((device) => {
+          const moves = device.id === last.by ? [] : edits.filter((each) => each.field === "order" && each.isMove && !givenUp.has(each.id)
+            && each.by === device.id && !each.before.has(last.id) && !last.before.has(each.id));
+          const moved = new Set(moves.map((each) => each.target));
+          if (moved.size > 0) for (const id of maybeMoved(moves[0].from as string[], moves.at(-1)!.value as string[], settledIds)) moved.add(id);
+          return moved.has(first) || moved.has(second);
+        });
+        if (isContested) skip("order of tabs another moved");
         if (isContested || !order.includes(first) || !order.includes(second)) continue;
         if (order.indexOf(first) > order.indexOf(second)) judge(`order: ${second} is not before ${first} as ${last.by} left it`,
           [first, second], isSentAgain([first, second], [last], (tabs) => (idsOf(tabs).includes(first) && idsOf(tabs).includes(second) ? isBefore(tabs) : null), () => false));
@@ -987,7 +1050,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       }));
     });
     if (!deepEqualJson(phone, expected)) wrong.push(`phone: lists ${JSON.stringify(phone)} for ${asked.join()}, not ${JSON.stringify(expected)}`);
-    return { wrong, excused };
+    return { wrong, excused, skipped };
   }
 
   return {
@@ -1030,7 +1093,7 @@ const terminal = (id: string, ...sessions: string[]): SharedTab => ({
 });
 const FIRST = [web("web-a"), terminal("term-a", "s-a", "s-b"), web("web-b")];
 
-type Outcome = { wrong: string[]; excused: string[]; story: string[] };
+type Outcome = { wrong: string[]; excused: string[]; skipped: Record<string, number>; story: string[] };
 
 async function playSteps(seed: number, devices: number, steps: Step[]): Promise<Outcome> {
   vi.setSystemTime(1_000_000);
@@ -1059,16 +1122,34 @@ async function shortest(seed: number, devices: number, steps: Step[], fails: (ou
   return playSteps(seed, devices, kept);
 }
 
+/**
+ * The tabs of `among` that may have moved between two orders. The document tells no more than both: of
+ * two that changed places either one did.
+ */
+function maybeMoved(from: readonly string[], to: readonly string[], among: readonly string[]): string[] {
+  const places = to.filter((id) => from.includes(id) && among.includes(id)).map((id) => ({ id, at: from.indexOf(id) }));
+  /** How many can have stayed in place. */
+  const stayed = (list: typeof places) => {
+    const runs: number[] = [];
+    list.forEach(({ at }, index) => runs.push(1 + Math.max(0, ...runs.filter((_, before) => before < index && list[before].at < at))));
+    return Math.max(0, ...runs);
+  };
+  const most = stayed(places);
+  return places.filter((place) => stayed(places.filter((other) => other !== place)) === most).map(({ id }) => id);
+}
+
 /** Which tabs were closed or changed is gone with the documents of an owner that lost them, so only these are counted apart. */
 const LOST_WITH_DOCUMENTS = ["returned", "lost", "label", "pinned", "ratio", "place", "order"];
 
 /** Plays `count` seeds from FROM on; throws with the shortest form of the first seed for each kind of failure. */
 async function sweep(count: number, extraOf: (seed: number) => readonly Op[], counted: readonly string[] = []) {
   const excused = new Map<string, number>();
+  const skipped = new Map<string, number>();
   const failed = new Map<string, number[]>();
   for (let seed = FROM; seed < FROM + count; seed += 1) {
     const { devices, steps } = stepsOf(seed, extraOf(seed));
     const outcome = await playSteps(seed, devices, steps);
+    for (const [what, times] of Object.entries(outcome.skipped)) skipped.set(what, (skipped.get(what) ?? 0) + times);
     const isCounted = (problem: string) => counted.includes(kindOf(problem));
     for (const problem of [...outcome.excused, ...outcome.wrong.filter(isCounted)]) {
       excused.set(kindOf(problem), (excused.get(kindOf(problem)) ?? 0) + 1);
@@ -1088,7 +1169,7 @@ async function sweep(count: number, extraOf: (seed: number) => readonly Op[], co
     );
   }
   if (report.length > 0) throw new Error(report.join("\n"));
-  return Object.fromEntries(excused);
+  return { excused: Object.fromEntries(excused), skipped: Object.fromEntries(skipped) };
 }
 
 describe("several desktops and a phone on one layout", () => {
@@ -1103,8 +1184,8 @@ describe("several desktops and a phone on one layout", () => {
 
   it("agree on every tab once all are back, whatever each did meanwhile", async () => {
     // Odd seeds lose an answer only when a device or the owner goes away before it arrives.
-    const excused = await sweep(SEEDS, (seed) => (seed % 2 ? [] : LOSSES));
-    console.info(`multi-device simulation: ${SEEDS} seeds from ${FROM}; excused after puts without an answer or restarts without browser tabs: ${JSON.stringify(excused)}`);
+    const { excused, skipped } = await sweep(SEEDS, (seed) => (seed % 2 ? [] : LOSSES));
+    console.info(`multi-device simulation: ${SEEDS} seeds from ${FROM}; excused after puts without an answer or restarts without browser tabs: ${JSON.stringify(excused)}; not judged: ${JSON.stringify(skipped)}`);
   }, 60_000 * Math.max(1, SEEDS / 200));
 
   type Listed = [at: number, op: Op, device: number, gap: number, a: number, b: number];
@@ -1352,6 +1433,38 @@ describe("several desktops and a phone on one layout", () => {
       [22, "close browser", 1, 6000, 264, 951], [23, "open browser", 1, 50, 263, 444], [25, "open browser", 1, 6000, 570, 297],
       [34, "close browser", 1, 2000, 819, 798], [35, "restart", 0, 50, 751, 51],
     ]],
+    ["keep a move past a tab whose only pane is not confirmed yet", 22000374, 3, [
+      [2, "pin", 1, 50, 198, 371], [4, "rename", 2, 310, 514, 103], [5, "close browser", 1, 310, 404, 247], [6, "rename", 1, 20000, 777, 483],
+      [8, "come back", 1, 6000, 93, 534], [9, "rename", 0, 2000, 81, 457], [10, "close pane", 1, 20000, 514, 502], [14, "reorder", 0, 50, 966, 361],
+      [15, "split", 0, 0, 964, 365], [16, "open terminal", 2, 700, 152, 724], [17, "detach pane", 0, 0, 190, 449], [18, "slow apply", 0, 700, 436, 383],
+      [19, "close browser", 2, 700, 956, 295], [24, "owner restarts", 0, 310, 339, 395],
+    ]],
+    ["keep a new tab behind a moved one although another brought back the tab between", 20005982, 4, [
+      [0, "reorder", 0, 0, 797, 445], [1, "pin", 1, 0, 231, 928], [2, "split", 0, 50, 174, 344], [3, "name terminal", 0, 700, 105, 951],
+      [4, "close terminal", 1, 2000, 378, 987], [5, "open browser", 3, 0, 429, 665], [6, "detach pane", 0, 700, 409, 143], [7, "open browser", 0, 0, 341, 399], [8, "split", 3, 0, 292, 98],
+    ]],
+    ["keep the name of a tab that was without a pane for a while", 20024437, 3, [
+      [0, "open browser", 1, 2000, 439, 459], [2, "restart without browser tabs", 1, 50, 512, 476], [3, "slow apply", 1, 310, 996, 340], [5, "go offline", 1, 0, 559, 882],
+      [10, "open browser", 0, 310, 120, 252], [15, "detach pane", 0, 50, 547, 216], [20, "detach pane", 1, 2000, 883, 677], [21, "mount or park", 2, 0, 409, 137],
+      [22, "name terminal", 1, 700, 794, 153], [24, "go offline", 0, 20000, 806, 702], [27, "merge tabs", 0, 50, 93, 79], [30, "rename", 2, 6000, 533, 553],
+    ]],
+    ["keep the name of a tab that was without a pane while two puts were lost", 20006180, 2, [
+      [2, "restart", 0, 20000, 254, 606], [3, "rename", 1, 20000, 474, 893], [14, "open browser", 0, 700, 925, 216], [15, "kill", 1, 6000, 42, 161],
+      [17, "open terminal", 1, 700, 139, 635], [19, "reorder", 1, 2000, 546, 474], [20, "restart", 1, 0, 531, 150], [22, "close browser", 0, 310, 690, 935],
+      [23, "split", 0, 310, 910, 923], [24, "kill", 0, 20000, 656, 752], [25, "go offline", 1, 700, 547, 457], [30, "detach pane", 1, 0, 562, 104],
+      [31, "restart without browser tabs", 0, 0, 57, 677], [33, "ratio", 0, 0, 575, 723], [34, "lose a put", 1, 2000, 443, 714], [35, "name terminal", 1, 700, 298, 281],
+      [36, "detach pane", 0, 310, 509, 505], [39, "merge tabs", 0, 700, 831, 80],
+    ]],
+    ["show no tab that ended before the owner lost its documents", 21000100, 4, [
+      [2, "ratio", 1, 2000, 929, 189], [6, "open terminal", 3, 2000, 580, 717], [8, "close without the layouts", 1, 2000, 814, 193], [11, "go offline", 2, 2000, 426, 243],
+      [14, "close terminal", 1, 20000, 595, 19], [18, "mount or park", 0, 50, 236, 646], [20, "owner loses its documents", 0, 20000, 78, 243],
+    ]],
+    ["show no phone pane that ended after the owner lost its documents", 20030940, 3, [
+      [2, "come back", 0, 2000, 738, 488], [3, "split", 1, 2000, 936, 732], [4, "name terminal", 1, 700, 436, 376], [9, "owner loses its documents", 1, 700, 162, 284],
+      [15, "mount or park", 0, 310, 689, 248], [20, "come back", 0, 6000, 152, 763], [21, "close terminal", 1, 310, 611, 50], [29, "restart", 1, 20000, 587, 248],
+      [30, "rename", 0, 20000, 251, 401], [31, "name terminal", 0, 20000, 184, 951], [32, "phone launch", 1, 6000, 915, 583], [34, "owner loses its documents", 1, 50, 506, 834],
+      [35, "close without the layouts", 0, 6000, 696, 396], [38, "close browser", 2, 0, 320, 600],
+    ]],
   ];
   it.each(found)("%s (seed %i)", async (_what, seed, devices, listed) => {
     const { wrong, story } = await playSteps(seed, devices, asSteps(listed));
@@ -1546,8 +1659,60 @@ describe("several desktops and a phone on one layout", () => {
     }
   });
 
+  const pin = (pinned: boolean): WorkspaceAction => ({ type: "SET_TAB_PINNED", tabId: "web-a", pinned });
+  const rename = (tabId: string, label: string): WorkspaceAction => ({ type: "RENAME_TAB", tabId, label });
+  const move = (tabId: string, targetIndex: number): WorkspaceAction => ({ type: "REORDER_TAB", tabId, targetIndex });
+  const resize = (ratio: number): WorkspaceAction => ({ type: "SET_PANE_RATIO", tabId: "term-a", path: "", ratio, isolated: true });
+  const equalEdits: [what: string, away: WorkspaceAction[], other: WorkspaceAction][] = [
+    ["a pin", [pin(true), pin(false)], pin(true)],
+    ["a terminal's name", [rename("term-a", "X"), rename("term-a", "")], rename("term-a", "X")],
+    ["a terminal's first name", [rename("term-a", "X"), rename("term-a", "Y")], rename("term-a", "X")],
+    ["a browser tab's name", [rename("web-a", "X"), rename("web-a", "web-a")], rename("web-a", "X")],
+    ["a ratio", [resize(0.3), resize(0.5)], resize(0.3)],
+    ["a move", [move("web-a", 2), move("web-a", 0)], move("web-a", 2)],
+  ];
+  it.each(equalEdits)("keep %s although a desktop that was away made the same edit and changed it again", async (_what, away, other) => {
+    for (const who of [0, 1]) for (const between of [null, "restart", "mount or park"] as const) {
+      const sim = simulation(1, 3, { isQuick: true });
+      await sim.start(FIRST);
+      await sim.step({ at: 1, op: "go offline", device: who, a: 0, b: 0, gap: 1_000 });
+      for (const action of away) {
+        sim.edit(sim.devices[who], action);
+        await vi.advanceTimersByTimeAsync(5_000);
+      }
+      if (between) await sim.step({ at: 2, op: between, device: who, a: 0, b: 0, gap: 3_000 });
+      sim.edit(sim.devices[1 - who], other);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const { tabs } = sim.document();
+      await sim.settle();
+      expect(sim.document().tabs).toEqual(tabs);
+      expect((await sim.verdict()).wrong).toEqual([]);
+      await sim.end();
+    }
+  });
+
+  it("keep a move that a split and a new tab for the old pane follow at once while another desktop writes", async () => {
+    for (const gap of [50, 200, 400]) for (const when of ["before", "between", "after"]) {
+      const sim = simulation(1, 2, { isQuick: true });
+      await sim.start([web("web-a"), terminal("term-a", "s-b")]);
+      const write = (now: string) => { if (now === when) sim.edit(sim.devices[1], rename("web-a", "other")); };
+      write("before");
+      if (when === "before") await vi.advanceTimersByTimeAsync(100);
+      sim.edit(sim.devices[0], move("web-a", 1));
+      write("between");
+      await vi.advanceTimersByTimeAsync(gap);
+      await sim.step({ at: 2, op: "split", device: 0, a: 0, b: 0, gap });
+      await sim.step({ at: 3, op: "detach pane", device: 0, a: 0, b: 0, gap: 0 });
+      write("after");
+      await sim.settle();
+      expect(idsOf(sim.document().tabs), `${gap} ms, ${when}`).toEqual(["term-a", "term-3", "web-a"]);
+      expect((await sim.verdict()).wrong).toEqual([]);
+      await sim.end();
+    }
+  });
+
   it("still agree when the owner lost its documents", async () => {
-    const counts = await sweep(Math.ceil(SEEDS / 5), () => ["owner loses its documents"], LOST_WITH_DOCUMENTS);
+    const { excused: counts } = await sweep(Math.ceil(SEEDS / 5), () => ["owner loses its documents"], LOST_WITH_DOCUMENTS);
     console.info(`multi-device simulation: after an owner lost its documents: ${JSON.stringify(counts)}`);
   }, 60_000 * Math.max(1, SEEDS / 200));
 });

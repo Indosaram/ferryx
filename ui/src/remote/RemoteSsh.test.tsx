@@ -30,6 +30,12 @@ it("lists each SSH session separately without treating background sessions as fo
     .toEqual(["ssh-one", "ssh-two"]);
 });
 
+it("names an SSH session by the name a person gave its tab", () => {
+  const sessions = [{ ...inventory.sessions[0], title: "zsh", tabName: "Deploy" }, { ...inventory.sessions[1], title: "zsh" }];
+  expect(normalizeRemoteWorkspaceState({ ...inventory, sessions }).options.flatMap((option) => (option.sessionId ? [[option.sessionLabel, option.givenName]] : [])))
+    .toEqual([["Deploy", "Deploy"], ["zsh", undefined]]);
+});
+
 function ticketed(inner: typeof fetch): typeof fetch {
   return vi.fn<typeof fetch>(async (input, init) => {
     const url = String(input instanceof Request ? input.url : input);

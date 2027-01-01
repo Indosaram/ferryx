@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { directSidebarInventory } from "./directSidebarInventory";
 import type { RemoteWorkspaceModel } from "./RemoteSessionList";
 import { assignSessionsToWorktrees } from "./RemoteSidebar";
+import { sessionLabel } from "./sessionLabel";
 import { mergeSessionInventory, parseSessionsPayload } from "./remoteSessionInventory";
 
 const node = { key: "node", workspaceId: "ws", worktreeSlug: null, path: "/repo" } as Parameters<typeof assignSessionsToWorktrees>[1][number];
@@ -61,6 +62,15 @@ describe("sidebar panes on both connection kinds", () => {
       model([{ id: "a", sessionId: "first", label: "a", activityState: "working" }]), third);
 
     expect(merged.entries.map((entry) => [entry.sessionId, entry.activityState])).toEqual([["third", "working"]]);
+  });
+
+  it("shows the names people gave where the host serves no session rows", () => {
+    const declared = directSidebarInventory({
+      ...model([{ id: "a", sessionId: "one", label: "claude", givenName: "Review", activityState: "working" }]),
+      options: [{ workspaceId: "ws", worktreeSlug: null, worktreeLabel: null, sessionId: "two", sessionLabel: "claude", givenName: "claude", activityState: "waiting" }],
+    }, null);
+
+    expect(declared.entries.map((entry) => sessionLabel(entry))).toEqual(["claude", "Review"]);
   });
 
   it("keeps the declared list when the host serves no session rows", () => {

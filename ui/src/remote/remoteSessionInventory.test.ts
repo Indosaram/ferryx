@@ -3,6 +3,7 @@ import {
   acknowledgeSessionOutcome,
   applySessionActivity,
   applyWorktreeLabels,
+  changesSessionList,
   emptyInventory,
   inventoryActivityLabel,
   inventorySessionsFor,
@@ -258,6 +259,11 @@ describe("mergeSessionInventory", () => {
 });
 
 describe("parseInventoryEvent", () => {
+  it("has the list read again when a session or a tab's name changed", () => {
+    expect(["sessionStarted", "sessionExited", "workspaceLayoutChanged", "agentState", null].filter(changesSessionList))
+      .toEqual(["sessionStarted", "sessionExited", "workspaceLayoutChanged"]);
+  });
+
   it("decodes a full inventoryInvalidated boundary and labels worktrees from projects", () => {
     const event = parseInventoryEvent(
       MACHINE,

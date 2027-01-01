@@ -63,7 +63,7 @@ import {
 import { BUILD_STAMP } from "../lib/buildStamp";
 import { stripTabs } from "./RemoteTerminalTabStrip";
 import type { SharedTabPane } from "./remoteSidebarSource";
-import { arrangeBySharedLayout, orderBySharedLayout, useSharedTabPanes } from "./useSharedTabPanes";
+import { arrangeBySharedLayout, nameBySharedLayout, orderBySharedLayout, useSharedTabPanes } from "./useSharedTabPanes";
 import { sidebarAttentionByMachine } from "./remoteSidebarLive";
 import { isIosCompanion, isMobileCompanion } from "../lib/clientRuntime";
 import { MobileTopBar, type MobileTopBarActivityState } from "./chat/MobileTopBar";
@@ -2881,8 +2881,12 @@ export const RemoteHostConnection: React.FC<{
   const [sharedTabPanes, setSharedTabPanes] = useState<readonly SharedTabPane[]>([]);
   const model = useMemo<RemoteWorkspaceModel>(() => {
     const { terminalTabs } = shownModel.context;
-    if (!terminalTabs || sharedTabPanes.length === 0) return shownModel;
-    return { ...shownModel, context: { ...shownModel.context, terminalTabs: arrangeBySharedLayout(terminalTabs, sharedTabPanes) } };
+    if (sharedTabPanes.length === 0) return shownModel;
+    return {
+      ...shownModel,
+      options: nameBySharedLayout(shownModel.options, sharedTabPanes),
+      ...(terminalTabs ? { context: { ...shownModel.context, terminalTabs: arrangeBySharedLayout(terminalTabs, sharedTabPanes) } } : {}),
+    };
   }, [sharedTabPanes, shownModel]);
   const [paneRetry, setPaneRetry] = useState<{ sessionId: string; pending: boolean; error: string | null } | null>(null);
   /** The pane being retried, under its current id. */

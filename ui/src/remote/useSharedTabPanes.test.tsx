@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { SharedTabPane } from "./remoteSidebarSource";
 import type { RemoteSidebarMachine } from "./useRemoteSidebarModel";
-import { arrangeBySharedLayout, useSharedTabPanes } from "./useSharedTabPanes";
+import { arrangeBySharedLayout, nameBySharedLayout, useSharedTabPanes } from "./useSharedTabPanes";
 
 const leaf = (id: string) => ({ type: "leaf", leafId: `leaf-${id}`, backendSessionId: id });
 const tab = (label: string, paneTree: object) => ({ id: label, kind: "terminal", label, pinned: false, paneTree });
@@ -27,6 +27,12 @@ describe("shared tab panes on a phone", () => {
     const logs = { label: "zsh", givenName: "~/logs" };
     expect(arrangeBySharedLayout(tabs, [{ sessionId: "one", ...logs, split: true }, { sessionId: "two", ...logs, split: true }, { sessionId: "three", label: "zsh", givenName: "Tests" }]))
       .toEqual([{ sessionId: "one", label: "~/logs", givenName: "~/logs" }, { sessionId: "two", label: "~/logs", givenName: "~/logs" }, { sessionId: "three", label: "Tests", givenName: "Tests" }]);
+  });
+
+  it("name the rows of sessions that have no tab on screen", () => {
+    const options = [{ sessionId: "one", sessionLabel: "zsh" }, { sessionId: "two", sessionLabel: "zsh" }, { sessionId: null }];
+    expect(nameBySharedLayout(options, [{ sessionId: "one", label: "zsh", givenName: "Tests" }, { sessionId: "two", label: "Build" }]))
+      .toEqual([{ sessionId: "one", sessionLabel: "Tests", givenName: "Tests" }, options[1], options[2]]);
   });
 
   it("are read again when another device changes the layout of this project", async () => {

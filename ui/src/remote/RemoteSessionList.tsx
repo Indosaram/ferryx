@@ -53,6 +53,8 @@ export type RemoteTerminalItem = {
   running?: boolean;
   daemonEpoch?: string | number | null;
   title?: string | null;
+  /** The name a person gave the session's tab. */
+  givenName?: string;
   workspaceId?: string | null;
   worktreeLabel?: string | null;
 };
@@ -79,6 +81,8 @@ export type RemoteContextOption = {
   tabId?: string | null;
   sessionId?: string | null;
   sessionLabel?: string;
+  /** The name a person gave the session's tab. */
+  givenName?: string;
   /** Set where `sessionLabel` is only a fallback, as on a pane. */
   unnamed?: true;
   attention?: "working" | "waiting" | "done";
@@ -196,11 +200,13 @@ function terminal(value: unknown): RemoteTerminalItem | null {
   const item = record(value);
   const sessionId = safeContextText(item?.sessionId);
   if (!item || !sessionId) return null;
+  const givenName = safeContextText(item.tabName);
   return {
     sessionId,
     running: item.running !== false,
     daemonEpoch: safeEpoch(item.daemonEpoch ?? item.daemon_epoch),
     title: safeContextText(item.title ?? item.label),
+    ...(givenName ? { givenName } : {}),
     workspaceId: safeContextText(item.workspaceId),
     worktreeLabel: safeContextText(item.worktreeLabel),
   };
@@ -457,7 +463,8 @@ export function normalizeRemoteWorkspaceState(value: unknown): RemoteWorkspaceMo
         worktreeSlug: null,
         worktreeLabel: session.worktreeLabel ?? null,
         sessionId: session.sessionId,
-        sessionLabel: session.title ?? `Terminal ${index + 1}`,
+        sessionLabel: session.givenName ?? session.title ?? `Terminal ${index + 1}`,
+        ...(session.givenName ? { givenName: session.givenName } : {}),
         ...(hasOwnName(session, session.worktreeLabel) ? {} : { unnamed: true as const }),
       });
     });

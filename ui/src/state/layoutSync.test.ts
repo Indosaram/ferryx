@@ -1202,6 +1202,8 @@ describe("edits of two windows in one document", () => {
     const waiting = { ...paneTab("a"), paneTree: { type: "leaf", leafId: "leaf-new", backendSessionId: "local-1" } as const };
     expect(mergeLayouts({ base: tabs("a"), seen: tabs("a"), mine: [waiting], theirs: tabs("a", "x"), isLocalId: (id) => id.startsWith("local-") })
       .view.map((tab) => tab.label).join("")).toBe("ax");
+    // n was opened here, a put without an answer brought it there, and c was moved before it since.
+    expect(order({ base: abc, seen: abc, mine: tabs("c", "n", "a", "b"), theirs: tabs("a", "b", "c", "n") })).toBe("cnab");
     // n was there before b was moved behind it, and the owner has it by now too.
     expect(order({ base: abc, seen: abc, seenOrder: ["tab-a", "tab-b", "tab-c", "tab-n"], mine: tabs("a", "c", "n", "b"), theirs: tabs("a", "b", "c", "n") })).toBe("acnb");
   });

@@ -464,7 +464,7 @@ describe("useAccountWorktrees machine projects discovery", () => {
         ],
       });
       if (path === "/api/v1/sessions") return sshJson({ revision: "1", completeness: "complete", sessions: [
-        { workspaceId: SSH_ID, sessionId: "ssh-sess-1", running: true, title: "zsh",
+        { workspaceId: SSH_ID, sessionId: "ssh-sess-1", running: true, title: "zsh", tabName: "Deploy",
           target: { machineId: machine.machineId, sessionId: "ssh-sess-1", daemonEpoch: 7 } },
       ] });
       throw new Error(`Unexpected request ${path}`);
@@ -477,7 +477,9 @@ describe("useAccountWorktrees machine projects discovery", () => {
     expect(root).toMatchObject({ worktreeSlug: null, worktreeLabel: "mhc", projectLabel: "mhc (omarchy)" });
     expect(root?.unavailable).toBeFalsy();
     const session = result.current.accountOptions.find((option) => option.sessionId === "ssh-sess-1");
-    expect(session).toMatchObject({ workspaceId: SSH_ID, worktreeLabel: "mhc", projectLabel: "mhc (omarchy)", running: true });
+    expect(session).toMatchObject({
+      workspaceId: SSH_ID, worktreeLabel: "mhc", projectLabel: "mhc (omarchy)", running: true, givenName: "Deploy", sessionLabel: "Deploy (ssh-sess)",
+    });
     expect(result.current.accountOptions.some((option) => option.workspaceId === "member" && option.worktreeLabel === "main")).toBe(true);
     expect(fetchLike).not.toHaveBeenCalledWith(expect.stringContaining(`/api/v1/workspace/worktrees?workspaceId=${encodeURIComponent(SSH_ID)}`), expect.anything());
     expect(fetchLike).not.toHaveBeenCalledWith(expect.stringContaining("workspaceId=ssh"), expect.anything());

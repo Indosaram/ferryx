@@ -17,6 +17,7 @@ import {
   type SentLayout,
   type SharedLayout,
   type SharedTab,
+  type PartedTab,
   type ShownPane,
   type UnshownSharedTab,
 } from "./layoutSync";
@@ -351,6 +352,11 @@ function decodeLayoutMemory(value: unknown): Pick<SavedRecord, "memory" | "workt
     }, "shownSince") }),
     ...(saved.order === undefined ? {} : { order: decodeList(saved.order, decodeText, "order") }),
     ...(saved.seenOrder === undefined ? {} : { seenOrder: decodeList(saved.seenOrder, decodeText, "seenOrder") }),
+    ...(saved.parted === undefined ? {} : { parted: decodeList(saved.parted, (raw): PartedTab => {
+      const { before, now } = raw as Record<keyof PartedTab, unknown>;
+      const [from, to] = decodeTabs([before, now]);
+      return from && to ? { before: from, now: to } : invalid("parted");
+    }, "parted") }),
     unshown: decodeList(saved.unshown, (raw): UnshownSharedTab => {
       const { index, tab } = raw as Record<keyof UnshownSharedTab, unknown>;
       return { index: decodeCount(index), tab: decodeTabs([tab])[0] ?? invalid("unshown") };

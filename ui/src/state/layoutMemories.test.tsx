@@ -357,6 +357,30 @@ describe("an edit that could not be sent before a restart", () => {
     third.quit();
   });
 
+  it("keeps where tabs lay beside closed ones over a restart", async () => {
+    const memoryOf = (saved: PersistedWorkspaceSession) => Object.values(saved.workspaces.x.layoutMemory as Record<string, { order?: string[]; seenOrder?: string[] }>)[0];
+    const tabs = [web("a"), web("b"), web("c"), terminal("t")];
+    owner.write(tabs);
+    const first = await start(null);
+    // Another device's document comes before the new tab was sent, and then the connection goes.
+    first.act({ type: "ADD_TAB_WITH_SESSION", tab: { kind: "browser", id: "n", label: "n", browserId: "n", url: "https://n.test/" } });
+    owner.write(tabs.map((tab) => (tab.id === "c" ? { ...tab, label: "other" } : tab)));
+    await advance(100);
+    owner.online = false;
+    first.act({ type: "REORDER_TAB", tabId: "b", targetIndex: 0 });
+    await advance(400);
+    first.act({ type: "CLOSE_TAB", tabId: "a" });
+    await advance(400);
+    const saved = first.save();
+    first.quit();
+    const { order, seenOrder } = memoryOf(saved);
+    expect([order, seenOrder]).toEqual([["b", "a", "c", "t", "n"], ["a", "b", "c", "t", "n"]]);
+
+    const second = await start(saved);
+    expect(memoryOf(second.save())).toMatchObject({ order, seenOrder });
+    second.quit();
+  });
+
   it("is still sent when the machine stayed out of reach over a second restart", async () => {
     const first = await offlineWith([web("a"), web("b"), web("c"), terminal("t")]);
     first.act({ type: "RENAME_TAB", tabId: "b", label: "first run" });

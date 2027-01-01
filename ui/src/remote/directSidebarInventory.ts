@@ -44,6 +44,7 @@ export function directSidebarInventory(
       worktreeSlug: option.worktreeSlug,
       sessionId: option.sessionId ?? `option-${index}`,
       title: option.sessionLabel ?? null,
+      ...(option.givenName ? { givenName: option.givenName } : {}),
       agentType: option.agentType ?? null,
       activityState,
     }));
@@ -56,6 +57,7 @@ export function directSidebarInventory(
       worktreeSlug: tab.worktreeSlug !== undefined ? tab.worktreeSlug : model.context.worktreeSlug,
       sessionId: tab.sessionId ?? `tab-${tab.id}`,
       title: tab.label,
+      ...(tab.givenName ? { givenName: tab.givenName } : {}),
       agentType: tab.agentType ?? null,
       activityState: tab.activityState,
     }));

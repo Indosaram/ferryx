@@ -91,6 +91,7 @@ export function stripTabs(inventory: RemoteInventoryModel, activeTabId: string |
             active: entry.active,
             option: selectionOption(entry.selection),
             pane: null,
+            ...(entry.option.givenName ? { givenName: entry.option.givenName } : {}),
             ...(entry.option.unnamed || !entry.option.sessionLabel?.trim() ? { unnamed: true as const } : {}),
           });
         }

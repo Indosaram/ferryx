@@ -1276,8 +1276,9 @@ export function useAccountWorktrees(
       if (status.status !== "ready" || (status.desktopLocalSnapshotExists &&
           !status.memberWorkspaceIds?.includes(entry.workspaceId))) continue;
       if (status.options.some((option) => option.workspaceId === entry.workspaceId && option.unavailable)) continue;
-      const label = entry.title
-        ? `${entry.title} (${entry.sessionId.slice(0, 8)})`
+      const name = entry.givenName ?? entry.title;
+      const label = name
+        ? `${name} (${entry.sessionId.slice(0, 8)})`
         : `Session ${entry.sessionId.slice(0, 8)}`;
       const workspaceLabel = projectLabels[entry.workspaceId] ?? null;
       const matchedExternal = entry.worktreeSlug === null && entry.cwd
@@ -1296,6 +1297,7 @@ export function useAccountWorktrees(
         ...(matchedExternal?.worktreePath ? { worktreePath: matchedExternal.worktreePath } : {}),
         sessionId: entry.sessionId,
         sessionLabel: label,
+        ...(entry.givenName ? { givenName: entry.givenName } : {}),
         ...(hasOwnName(entry, worktreeLabel) ? {} : { unnamed: true as const }),
         ...(entry.activityState ? { attention: entry.activityState } : {}),
         machineId: machine.machineId,

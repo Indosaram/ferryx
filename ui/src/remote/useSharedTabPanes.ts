@@ -51,6 +51,19 @@ export function arrangeBySharedLayout<Tab extends {
   return orderBySharedLayout(labelled, panes);
 }
 
+/** `options` with the names people gave the tabs of their sessions. */
+export function nameBySharedLayout<Option extends { sessionId?: string | null; sessionLabel?: string; givenName?: string }>(
+  options: Option[],
+  panes: readonly SharedTabPane[],
+): Option[] {
+  const names = new Map(panes.flatMap(({ sessionId, givenName }) => (givenName ? [[sessionId, givenName] as const] : [])));
+  if (names.size === 0) return options;
+  return options.map((option) => {
+    const givenName = names.get(option.sessionId ?? "");
+    return givenName ? { ...option, sessionLabel: givenName, givenName } : option;
+  });
+}
+
 /** Tells `onPanes` the panes of the worktree on screen as every device orders them; none until they were read. */
 export function useSharedTabPanes(
   machine: RemoteSidebarMachine | null,
