@@ -140,6 +140,11 @@ impl DaemonServer {
         kind: crate::daemon::input_fencing::InputKind,
     ) -> Option<DaemonResponse> {
         use crate::daemon::input_fencing::{input_fence, InputFenceVerdict};
+        // After a committed handover the only writer here is the successor, forwarding input it
+        // has already fenced for the real device; its own pid must not count as a second device.
+        if self.handover_manager.is_draining() {
+            return None;
+        }
         let device = Self::input_device_for(origin);
         match input_fence()
             .lock()
