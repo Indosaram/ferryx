@@ -4,7 +4,7 @@
 
 use super::document_key::is_checkout;
 use super::records::{current_id_in, is_background, named_sessions, TAB_GRACE_MS};
-use super::recovery::remove_leaves;
+use super::recovery::{remove_leaves, remove_leaves_where};
 use super::store::{rest_of, LayoutChange, PaneLayouts, PaneRecord, PaneState, PaneTab};
 use crate::daemon::session_service::{
     bump_layout_generation, eviction_for, is_layout_of, new_layout_start, store_bucket,
@@ -92,6 +92,7 @@ fn owner_tab(record: &PaneRecord) -> SharedTab {
         label: "Terminal".into(),
         pinned: false,
         custom_label: None,
+        unpinned: false,
         pane_tree: Some(leaf),
         content: None,
     }
@@ -137,6 +138,51 @@ impl PanesOf {
     }
 }
 
+/// Takes out of `tabs` every new leaf of a pane that still has the one `stored` shows it in. A window that
+/// was away names a pane by an id from before a restart, beside the tab it was moved to since.
+fn keep_one_leaf(
+    stored: &[SharedTab],
+    tabs: &mut Vec<SharedTab>,
+    records: &BTreeMap<String, PaneRecord>,
+) {
+    let leaves_of = |tabs: &[SharedTab]| {
+        let mut leaves = Vec::new();
+        for tab in tabs {
+            let mut left: Vec<_> = tab.pane_tree.iter().collect();
+            while let Some(pane) = left.pop() {
+                match pane {
+                    SharedPane::Split { first, second, .. } => left.extend([&**first, &**second]),
+                    SharedPane::Leaf {
+                        leaf_id,
+                        backend_session_id,
+                        ..
+                    } if !backend_session_id.is_empty() => {
+                        let pane = current_id_in(records, backend_session_id);
+                        leaves.push((pane, (tab.id.clone(), leaf_id.clone())));
+                    }
+                    SharedPane::Leaf { .. } => {}
+                }
+            }
+        }
+        leaves
+    };
+    let before: HashSet<_> = leaves_of(stored).into_iter().collect();
+    let (old, new): (Vec<_>, Vec<_>) = leaves_of(tabs)
+        .into_iter()
+        .partition(|leaf| before.contains(leaf));
+    let shown: HashSet<_> = old.into_iter().map(|(pane, _)| pane).collect();
+    let spare: HashSet<_> = new
+        .into_iter()
+        .filter_map(|(pane, leaf)| shown.contains(&pane).then_some(leaf))
+        .collect();
+    if spare.is_empty() {
+        return;
+    }
+    remove_leaves_where(tabs, &|tab_id, leaf_id, _| {
+        spare.contains(&(tab_id.to_owned(), leaf_id.to_owned()))
+    });
+}
+
 /// Leaves each pane of `tabs`, which are about to replace `stored` in the document `key`, in one
 /// worktree of its project. The daemon places a pane where its shell runs, before a desktop that
 /// saved a tab for it in another worktree can publish that. The leaf of a window stays, with the
@@ -148,6 +194,7 @@ pub(crate) fn keep_one_place(
     tabs: &mut Vec<SharedTab>,
     records: &BTreeMap<String, PaneRecord>,
 ) {
+    keep_one_leaf(stored, tabs, records);
     if key.1.is_none() || file.unlisted.contains(key) {
         return;
     }

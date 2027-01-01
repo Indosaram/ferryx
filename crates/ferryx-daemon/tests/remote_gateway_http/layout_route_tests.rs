@@ -96,6 +96,7 @@ fn tab(id: &str, session: &str) -> crate::remote::machine_protocol::SharedTab {
         label: id.into(),
         pinned: false,
         custom_label: None,
+        unpinned: false,
         pane_tree: Some(crate::remote::machine_protocol::SharedPane::leaf(
             format!("leaf-{id}"),
             session,

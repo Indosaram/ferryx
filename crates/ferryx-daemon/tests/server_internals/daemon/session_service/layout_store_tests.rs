@@ -25,6 +25,7 @@ fn tab(id: &str, session: &str) -> SharedTab {
         label: id.into(),
         pinned: false,
         custom_label: None,
+        unpinned: false,
         pane_tree: Some(SharedPane::leaf(format!("leaf-{id}"), session)),
     }
 }
@@ -37,6 +38,7 @@ fn split_tab(id: &str) -> SharedTab {
         label: id.into(),
         pinned: true,
         custom_label: None,
+        unpinned: false,
         pane_tree: Some(SharedPane::Split {
             direction: SharedPaneDirection::Horizontal,
             ratio: 0.5,
@@ -125,6 +127,7 @@ async fn layout_store_keeps_a_given_tab_name_that_an_older_client_leaves_out() {
     let service = service().session_service;
     let named = |name: Option<&str>| SharedTab {
         custom_label: name.map(str::to_owned),
+        unpinned: false,
         ..tab("t1", "s1")
     };
     let mut revision = 0;
@@ -943,6 +946,7 @@ fn standalone_tab(id: &str, kind: &str, url: Option<&str>, file: Option<&str>) -
         label: id.into(),
         pinned: false,
         custom_label: None,
+        unpinned: false,
         pane_tree: None,
     }
 }
@@ -1095,6 +1099,7 @@ fn layout_store_wire_shape_matches_the_contract() {
         label: "shell".into(),
         pinned: false,
         custom_label: None,
+        unpinned: false,
         pane_tree: Some(SharedPane::Split {
             direction: SharedPaneDirection::Vertical,
             ratio: 0.25,

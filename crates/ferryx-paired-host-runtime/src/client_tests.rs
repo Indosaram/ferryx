@@ -2832,6 +2832,7 @@ fn layout_tab(id: &str, session: &str) -> m::SharedTab {
         label: id.into(),
         pinned: false,
         custom_label: None,
+        unpinned: false,
         pane_tree: Some(m::SharedPane::leaf(format!("leaf-{id}"), session)),
     }
 }

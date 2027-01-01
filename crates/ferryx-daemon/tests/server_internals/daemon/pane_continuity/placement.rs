@@ -103,6 +103,7 @@ fn tab(id: &str, session_id: &str) -> SharedTab {
         label: id.into(),
         pinned: false,
         custom_label: None,
+        unpinned: false,
         pane_tree: Some(SharedPane::leaf(id, session_id)),
     }
 }
@@ -839,6 +840,102 @@ async fn a_restarted_daemon_begins_an_evicted_document_again_only_for_a_worktree
             [placed(document, "newest"), placed(document, "older")]
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pane_leaves_the_evicted_ones_when_it_has_a_tab_again_or_ended() {
+    let host = Host::new();
+    let daemon = evict_first(&host).await;
+    let noted = || {
+        let file = std::fs::read(host.root.path().join(PANE_LAYOUTS_FILE_NAME)).unwrap();
+        let file: serde_json::Value = serde_json::from_slice(&file).unwrap();
+        let panes = |it: &serde_json::Value| it["panes"].clone();
+        file["evicted"]
+            .as_array()
+            .map(|all| all.iter().map(panes).collect::<Vec<_>>())
+    };
+    assert_eq!(noted(), Some(vec![serde_json::json!(["newest", "older"])]));
+    daemon
+        .put(
+            Some("wt:new"),
+            vec![tab("t", "shown"), tab("older", "older")],
+        )
+        .await;
+    assert_eq!(noted(), Some(vec![serde_json::json!(["newest"])]));
+    let recorder = &daemon.service.pane_records;
+    recorder.close_absent("newest").await.unwrap();
+    daemon
+        .put(Some("wt:new"), vec![tab("older", "older")])
+        .await;
+    assert_eq!(noted(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn evicted_documents_of_removed_worktrees_get_no_pane() {
+    let host = Host::new();
+    let daemon = evict_first(&host).await;
+    let panes = ["newest", "older", "shown", "second"].map(|id| host.pane(id));
+    daemon.service.pane_records.adopt(panes[3..].to_vec()).await;
+    daemon.put(Some("wt:1"), vec![tab("t", "second")]).await;
+    let Ok(()) = daemon
+        .service
+        .pane_continuity
+        .update_layouts_blocking(|file| {
+            // The one that is there longest goes first.
+            file.layouts
+                .retain(|it| it.worktree_key.as_deref() == Some("wt:1"));
+            file.layouts.extend(
+                (2..=MAX_LAYOUT_BUCKETS)
+                    .map(|index| stored(&format!("wt:{index}"), 1, vec![tab("t", "shown")])),
+            );
+            Ok::<_, Infallible>(())
+        })
+        .unwrap();
+    drop(daemon);
+    let daemon = host.start();
+    host.folders(["late".to_owned()]);
+    daemon.put(Some("wt:late"), vec![tab("t", "shown")]).await;
+    assert_eq!(daemon.service.layout_for("ws", Some("wt:1")).revision, 0);
+    let Ok(()) = daemon
+        .service
+        .pane_continuity
+        .update_layouts_blocking(|file| {
+            file.layouts.truncate(1);
+            Ok::<_, Infallible>(())
+        })
+        .unwrap();
+    drop(daemon);
+    for gone in ["0", "1"] {
+        let folders = host.repo.path().join(".ferryx-worktrees/ws");
+        std::fs::remove_dir_all(folders.join(gone)).unwrap();
+    }
+    let daemon = host.restart_with(&panes).await;
+    let mut leaves = daemon.leaves();
+    leaves.retain(|leaf| leaf.2 != "shown");
+    leaves.sort();
+    let placed = ["newest", "older", "second"].map(|id| placed("main", id));
+    assert_eq!(leaves, placed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pane_that_a_window_names_twice_stays_where_the_document_has_it() {
+    let host = Host::new();
+    let daemon = host.start();
+    let panes = ["moved", "other"].map(|id| host.pane(id));
+    daemon.service.pane_records.adopt(panes.into()).await;
+    daemon
+        .put(MAIN, vec![tab("a", "other"), tab("b", "moved")])
+        .await;
+    daemon
+        .put(
+            MAIN,
+            vec![tab("old", "moved"), tab("a", "other"), tab("b", "moved")],
+        )
+        .await;
+    assert_eq!(
+        daemon.leaves(),
+        [leaf("main", "a", "other"), leaf("main", "b", "moved")]
+    );
 }
 
 #[tokio::test(start_paused = true)]

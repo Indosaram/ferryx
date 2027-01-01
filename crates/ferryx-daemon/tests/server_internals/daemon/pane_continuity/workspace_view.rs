@@ -28,6 +28,7 @@ fn tab(leaf: &str, session: &str) -> SharedTab {
         label: leaf.into(),
         pinned: false,
         custom_label: None,
+        unpinned: false,
         pane_tree: Some(SharedPane::leaf(leaf, session)),
     }
 }

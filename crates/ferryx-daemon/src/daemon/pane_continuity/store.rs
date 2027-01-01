@@ -16,6 +16,7 @@
 
 use super::generation::{stamp_generation, PendingGeneration};
 use super::records::current_id_in;
+use super::recovery::exit_may_return;
 use crate::daemon::protocol::PaneContinuityState;
 use crate::daemon::session_service::LayoutKey;
 use crate::remote::machine_protocol::{SharedLayout, SharedPane, SharedTab, WorkspaceView};
@@ -358,7 +359,7 @@ impl PaneLayouts {
             .map(|it| &it.document)
     }
 
-    /// Lets go of the evicted panes that a document names again.
+    /// Lets go of the evicted panes that a document names again, and of those that ended for good.
     fn settle_evicted(&mut self, records: &BTreeMap<String, PaneRecord>) {
         if self.evicted.is_empty() {
             return;
@@ -369,10 +370,21 @@ impl PaneLayouts {
             .map(|id| current_id_in(records, id))
             .collect();
         for it in &mut self.evicted {
-            it.panes
-                .retain(|id| !named.contains(&current_id_in(records, id)));
+            it.panes.retain(|id| {
+                let id = current_id_in(records, id);
+                !named.contains(&id) && !records.get(&id).is_some_and(has_ended)
+            });
         }
         self.evicted.retain(|it| !it.panes.is_empty());
+    }
+}
+
+/// Whether nothing brings the pane of `record` back.
+fn has_ended(record: &PaneRecord) -> bool {
+    match record.state {
+        PaneState::Closed => true,
+        PaneState::Exited => !exit_may_return(record.exit_code),
+        _ => false,
     }
 }
 

@@ -95,6 +95,7 @@ impl Daemon {
             label: "tab".into(),
             pinned: false,
             custom_label: None,
+            unpinned: false,
             pane_tree: Some(SharedPane::leaf("leaf", session_id)),
         };
         self.service.put_layout("ws", 0, vec![tab]).await.unwrap();

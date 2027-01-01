@@ -977,6 +977,9 @@ pub struct SharedTab {
     /// Absent where none was given, and from a writer that does not know the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_label: Option<String>,
+    /// A person took the pin off, which the writer knew. Absent from one that does not know the field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unpinned: bool,
     pub pane_tree: Option<SharedPane>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<SharedTabContent>,

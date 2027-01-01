@@ -594,6 +594,7 @@ async fn a_listed_session_carries_the_name_a_person_gave_its_layout_tab() {
             label: "zsh".into(),
             pinned: false,
             custom_label: name.map(str::to_owned),
+            unpinned: false,
             content: None,
             pane_tree: Some(SharedPane::leaf("leaf", id.as_str())),
         };

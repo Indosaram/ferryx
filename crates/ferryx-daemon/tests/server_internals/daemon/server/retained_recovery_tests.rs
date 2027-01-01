@@ -132,6 +132,7 @@ async fn a_project_is_not_added_again_before_its_removal_is_finished() {
             label: "tab".into(),
             pinned: false,
             custom_label: None,
+            unpinned: false,
             pane_tree: Some(crate::remote::machine_protocol::SharedPane::leaf(
                 "leaf", "a",
             )),

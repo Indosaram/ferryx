@@ -1805,6 +1805,7 @@ fn leaf_tab(id: &str, session: &str) -> m::SharedTab {
         label: id.into(),
         pinned: false,
         custom_label: None,
+        unpinned: false,
         content: None,
         pane_tree: Some(m::SharedPane::Leaf {
             leaf_id: format!("leaf-{id}"),
@@ -2742,6 +2743,42 @@ async fn a_tab_whose_panes_are_all_hidden_keeps_its_pin() {
             .await
             .map_err(|_| anyhow::anyhow!("unpin"))?;
         anyhow::ensure!(!sessions.layout_for("ws", None).tabs[0].pinned);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+/// One that took the pin off before its panes were hidden says so.
+#[tokio::test]
+async fn a_tab_whose_panes_are_all_hidden_loses_a_pin_that_was_taken_off() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, _) = pane_on_host(&fixture, root.path()).await?;
+        let sessions = desktop.session_service();
+        let mut pinned = leaf_tab("shared", &local);
+        pinned.pinned = true;
+        let stored = sessions
+            .put_layout_for("ws", None, 0, vec![pinned])
+            .await
+            .map_err(|_| anyhow::anyhow!("seed"))?;
+        set_host_online(&fixture, false).await?;
+        sessions
+            .close_with(&local, true)
+            .await
+            .map_err(|error| anyhow::anyhow!("offline close: {error}"))?;
+
+        let mut unpinned = leaf_tab("shared", &uuid::Uuid::new_v4().to_string());
+        unpinned.unpinned = true;
+        let saved = sessions
+            .put_layout_for("ws", None, stored.revision, vec![unpinned])
+            .await
+            .map_err(|_| anyhow::anyhow!("edit"))?;
+        anyhow::ensure!(saved.tabs.len() == 1 && !saved.tabs[0].pinned);
+        anyhow::ensure!(saved.tabs[0].unpinned);
         Ok::<_, anyhow::Error>(())
     }
     .await;

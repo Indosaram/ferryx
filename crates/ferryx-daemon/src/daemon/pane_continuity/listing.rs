@@ -2,7 +2,7 @@
 //! rows of panes being restored, interrupted or failed, including layout leaves without a record.
 
 use super::generation::OLDER_VERSION_RAN;
-use super::records::{awaits_exit, client_view, endable};
+use super::records::{awaits_exit, client_view, current_id_in, endable};
 use super::recovery::{
     exit_may_return, living_agent, process_alive, Unlisted, REASON_PROCESS_SURVIVED,
 };
@@ -23,7 +23,8 @@ use crate::worktree::WorktreeIdentity;
 use ferryx_foundation::util::process_exit::{ExitObservation, ExitWatch};
 use ferryx_remote_gateway::machine_backend::EndedPane;
 use futures_util::StreamExt as _;
-use std::{collections::BTreeSet, path::Path, time::Duration};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::{path::Path, time::Duration};
 use tokio::time::Instant;
 
 /// How long a start waits for the agent of a pane closed just before to exit.
@@ -136,7 +137,27 @@ impl DaemonSessionService {
     /// The end the pane records hold for the pane that now stands for `session_id`, restored
     /// from it or pointed at; `None` for a pane they do not know.
     pub fn ended_pane(&self, session_id: &str) -> Option<EndedPane> {
-        let mut current = self.pane_records.current_id(session_id);
+        self.ended_pane_in(&self.pane_records.view(), session_id)
+    }
+
+    /// Those of `ids`, and the panes that stand for them now, that ended for good. Reads the records
+    /// once for all. Blocking.
+    pub(crate) fn finally_ended<'a>(&self, ids: impl Iterator<Item = &'a str>) -> HashSet<String> {
+        let records = self.pane_records.view();
+        ids.flat_map(|id| [id.to_owned(), current_id_in(&records, id)])
+            .filter(|id| {
+                self.ended_pane_in(&records, id)
+                    .is_some_and(|end| !end.may_return)
+            })
+            .collect()
+    }
+
+    fn ended_pane_in(
+        &self,
+        records: &BTreeMap<String, PaneRecord>,
+        session_id: &str,
+    ) -> Option<EndedPane> {
+        let mut current = current_id_in(records, session_id);
         // A closed pane stays closed, whatever it had been pointed at.
         if self.pane_is_closed(session_id) {
             current = session_id.to_owned();

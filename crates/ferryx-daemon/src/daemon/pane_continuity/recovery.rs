@@ -857,12 +857,13 @@ pub(crate) fn name_current_ids(tabs: &mut [SharedTab], records: &BTreeMap<String
 }
 
 /// `pane` without the leaves `gone` names; the sibling takes a removed leaf's place.
-fn without(pane: SharedPane, gone: &dyn Fn(&str) -> bool) -> Option<SharedPane> {
+fn without(pane: SharedPane, gone: &dyn Fn(&str, &str) -> bool) -> Option<SharedPane> {
     match pane {
         SharedPane::Leaf {
+            ref leaf_id,
             ref backend_session_id,
             ..
-        } => (!gone(backend_session_id)).then_some(pane),
+        } => (!gone(leaf_id, backend_session_id)).then_some(pane),
         SharedPane::Split {
             direction,
             ratio,
@@ -900,12 +901,22 @@ fn plan_tabs(tabs: &[SharedTab], records: &BTreeMap<String, PaneRecord>) -> Vec<
 
 /// Drops the leaves `gone` names, and every tab that this leaves without a pane.
 pub(crate) fn remove_leaves(tabs: &mut Vec<SharedTab>, gone: &dyn Fn(&str) -> bool) {
+    remove_leaves_where(tabs, &|_, _, session_id| gone(session_id));
+}
+
+/// The same for leaves told apart by their tab, their own id and their session.
+pub(super) fn remove_leaves_where(
+    tabs: &mut Vec<SharedTab>,
+    gone: &dyn Fn(&str, &str, &str) -> bool,
+) {
     *tabs = std::mem::take(tabs)
         .into_iter()
         .filter_map(|mut tab| match tab.pane_tree.take() {
             None => Some(tab),
             Some(tree) => {
-                tab.pane_tree = Some(without(tree, gone)?);
+                let gone = |leaf: &str, session: &str| gone(&tab.id, leaf, session);
+                let tree = without(tree, &gone)?;
+                tab.pane_tree = Some(tree);
                 Some(tab)
             }
         })

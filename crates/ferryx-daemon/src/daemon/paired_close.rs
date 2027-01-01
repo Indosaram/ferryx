@@ -207,8 +207,8 @@ pub(super) fn restore_hidden(
             sent.insert(position.min(sent.len()), own);
             continue;
         };
-        // A view that saw no pane of the tab knows nothing of its pin.
-        sent[index].pinned |= tab.pinned && visible.is_none();
+        // A view that saw no pane of the tab knows nothing of its pin, unless it says that it took it off.
+        sent[index].pinned |= tab.pinned && visible.is_none() && !sent[index].unpinned;
         if sent[index].pane_tree == visible {
             sent[index].pane_tree = Some(tree.clone());
             continue;

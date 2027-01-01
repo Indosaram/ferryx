@@ -648,6 +648,7 @@ mod spawned {
             label: "tab".into(),
             pinned: false,
             custom_label: None,
+            unpinned: false,
             pane_tree: Some(SharedPane::leaf("leaf", session_id)),
         }
     }

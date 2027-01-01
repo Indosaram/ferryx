@@ -136,6 +136,7 @@ fn tabs(sessions: &[&str]) -> Vec<SharedTab> {
         label: "tab".into(),
         pinned: false,
         custom_label: None,
+        unpinned: false,
         pane_tree: Some(split(
             sessions
                 .iter()
@@ -285,6 +286,7 @@ async fn a_standalone_tab_survives_the_recovery_layout_rewrite() {
         label: "main.rs".into(),
         pinned: false,
         custom_label: None,
+        unpinned: false,
         pane_tree: None,
     };
     let mut published = tabs(&["a"]);

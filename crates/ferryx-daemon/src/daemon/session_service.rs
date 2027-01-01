@@ -2507,15 +2507,13 @@ impl DaemonSessionService {
         let terminals = Arc::clone(&self.terminal_service);
         let generation = self.layout_generation.clone();
         let mut tabs = drop_retired_shared_panes(tabs);
-        // A window that was away can still show a pane whose end is on record.
-        let ended: HashSet<String> = pane_sessions(&tabs)
-            .into_iter()
-            .flat_map(|id| [id.to_owned(), self.pane_records.current_id(id)])
-            .filter(|id| self.ended_pane(id).is_some_and(|end| !end.may_return))
-            .collect();
+        let service = self.owned();
         // The waiters are woken from the writing task, so a caller that goes away cannot leave a
         // saved revision unannounced.
         let written = ferryx_foundation::task::spawn_blocking(move || {
+            // A window that was away can still show a pane whose end is on record.
+            let ended = service.finally_ended(pane_sessions(&tabs).into_iter());
+            drop(service);
             let written = store.update_layouts_evicting(|file| {
                 let position = file
                     .layouts
