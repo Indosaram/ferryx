@@ -5014,6 +5014,7 @@ dependencies = [
  "ferryx-foundation",
  "ferryx-hub-proto",
  "ferryx-paired-host",
+ "ferryx-rd-proto",
  "ferryx-remote-core",
  "ferryx-ssh",
  "ferryx-terminal-types",

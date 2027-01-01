@@ -29,6 +29,7 @@ use ferryx_rd_app::agent_server::{
 };
 use ferryx_rd_app::agent_session::ManagedRdAgentSession;
 use ferryx_rd_app::PairingRecord;
+use ferryx_rd_proto::ferryx_rd_step;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -131,9 +132,7 @@ fn now_unix_ms() -> u64 {
 fn input_error(code: &'static str, failure: AgentFailure) -> RdError {
     let mut body = failure.body(AgentSurface::Mcp);
     for step in &mut body.next {
-        if let Some(tool) = step.strip_prefix("remote_") {
-            *step = format!("rd_{tool}");
-        }
+        *step = ferryx_rd_step(step);
     }
     let details = match json!(body) {
         Value::Object(details) => Some(details),

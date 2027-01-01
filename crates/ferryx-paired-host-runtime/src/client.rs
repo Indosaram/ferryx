@@ -15,6 +15,7 @@ pub use ferryx_daemon_client::paired_host::client::{
 use ferryx_daemon_client::paired_host::client::{Result, Route};
 use ferryx_daemon_client::remote::machine_protocol as m;
 use ferryx_foundation::scoped_contracts::Epoch;
+use ferryx_rd_proto::{ferryx_rd_step, AgentErrorReason, AgentSurface};
 use reqwest::{Method, Url};
 use serde::{de::DeserializeOwned, Deserialize};
 use std::time::Duration;
@@ -56,6 +57,57 @@ fn is_wire_code(code: &str) -> bool {
         && code
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// The most input events a failed remote desktop request can report as already applied. Far above
+/// any real request; a larger count is dropped, because a clamped one would misplace the resume.
+const RD_MAX_APPLIED_EVENTS: u64 = 1 << 20;
+
+/// What a failed remote desktop input request may tell the agent: a known `reason`, the `next`
+/// steps this build suggests for it, and how many input events were applied before the failure.
+fn rd_input_failure_details(
+    code: &str,
+    remote: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    use AgentErrorReason as Reason;
+    let mut details = serde_json::Map::new();
+    let reason = remote
+        .get("reason")
+        .and_then(|reason| Reason::deserialize(reason).ok());
+    // `INVALID_REQUEST` is every route's code; only these reasons mark a refused input action.
+    if code == "INVALID_REQUEST"
+        && !matches!(
+            reason,
+            Some(
+                Reason::ActionTooLarge
+                    | Reason::UnknownKey
+                    | Reason::UnmappableKey
+                    | Reason::EmptyHotkey
+                    | Reason::InvalidCoordinates
+            )
+        )
+    {
+        return details;
+    }
+    if let Some(reason) = reason {
+        details.insert("reason".into(), serde_json::json!(reason));
+        let next: Vec<String> = reason
+            .next(AgentSurface::Mcp)
+            .iter()
+            .map(|step| ferryx_rd_step(step))
+            .collect();
+        if !next.is_empty() {
+            details.insert("next".into(), next.into());
+        }
+    }
+    if let Some(applied) = remote
+        .get("applied")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|applied| *applied <= RD_MAX_APPLIED_EVENTS)
+    {
+        details.insert("applied".into(), applied.into());
+    }
+    details
 }
 
 /// Remote prose and arbitrary detail keys never cross the native boundary.
@@ -284,6 +336,9 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
     }
     if code == "CONTROL_CONFLICT" {
         details.extend(control_conflict_details(&error.details));
+    }
+    if matches!(code, "RD_INPUT_FAILED" | "INVALID_REQUEST") {
+        details.extend(rd_input_failure_details(code, &error.details));
     }
     if matches!(
         code,

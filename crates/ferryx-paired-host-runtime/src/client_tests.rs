@@ -1036,6 +1036,64 @@ fn the_agent_control_refusal_marker_survives_the_projection() {
 }
 
 #[test]
+fn a_remote_desktop_input_failure_keeps_its_known_reason_and_applied_count_only() {
+    let project = |code: &str, details: serde_json::Value| {
+        let error = project_remote_error(m::MachineError {
+            code: code.into(),
+            message: "Bearer fixture-secret".into(),
+            retryable: false,
+            request_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
+            details: details.as_object().cloned().unwrap_or_default(),
+        });
+        serde_json::to_value(error.details).unwrap()
+    };
+    // The remote's own steps never pass; this build writes them from the reason.
+    let remote = json!({
+        "reason": "backend_error",
+        "next": ["run fixture-secret"],
+        "applied": 4,
+        "secret": "fixture-secret",
+    });
+    assert_eq!(
+        project("RD_INPUT_FAILED", remote.clone()),
+        json!({
+            "reason": "backend_error",
+            "next": ["rd_release_all", "rd_get_screen_info"],
+            "applied": 4,
+        })
+    );
+    assert_eq!(project("RD_NO_FRAME", remote.clone()), json!({}));
+    assert_eq!(project("INVALID_REQUEST", remote), json!({}));
+    assert_eq!(
+        project(
+            "INVALID_REQUEST",
+            json!({"reason": "empty_hotkey", "next": ["run fixture-secret"], "applied": 2})
+        ),
+        json!({
+            "reason": "empty_hotkey",
+            "next": [r#"rd_hotkey {"keys":["Ctrl","A"]}"#],
+            "applied": 2,
+        })
+    );
+    // An unknown reason is dropped with its steps; the count stands on its own.
+    for reason in [json!("fixture-secret"), json!("Timeout"), json!(7)] {
+        assert_eq!(
+            project(
+                "RD_INPUT_FAILED",
+                json!({"reason": reason, "next": ["run fixture-secret"], "applied": 4})
+            ),
+            json!({"applied": 4})
+        );
+    }
+    for applied in [json!(-1), json!(1.5), json!("4"), json!((1u64 << 20) + 1)] {
+        assert_eq!(
+            project("RD_INPUT_FAILED", json!({"applied": applied})),
+            json!({})
+        );
+    }
+}
+
+#[test]
 fn a_replacement_session_id_survives_the_projection_only_on_not_found() {
     let project = |code: &str, replacement: serde_json::Value| {
         project_remote_error(m::MachineError {
