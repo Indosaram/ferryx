@@ -665,8 +665,7 @@ impl FrameAssembler {
     /// The host has stopped sending video, or sends only the refinement frames of a still
     /// screen. `false` before the first frame, when nothing is known yet.
     pub fn video_idle(&self, now: Instant) -> bool {
-        self.last_header_at.is_some()
-            && (self.header_streak < ACTIVE_STREAK || self.silent(now))
+        self.last_header_at.is_some() && (self.header_streak < ACTIVE_STREAK || self.silent(now))
     }
 
     pub fn completed_frames(&self) -> u64 {

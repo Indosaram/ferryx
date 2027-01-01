@@ -27,6 +27,9 @@ struct State<T> {
     stopped: bool,
     frame: Option<T>,
     controls: Controls,
+    /// A forced keyframe is waiting for a picture and none is queued.
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
+    refresh: bool,
 }
 
 pub(crate) struct Handoff<T> {
@@ -36,6 +39,8 @@ pub(crate) struct Handoff<T> {
     wake: Condvar,
     // Read-only outside stop(): native readiness loops need an atomic reference.
     cancelled: AtomicBool,
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
+    keyframe_emitted: AtomicBool,
     #[cfg(target_os = "linux")]
     readiness_wake: (
         std::os::unix::net::UnixStream,
@@ -55,9 +60,13 @@ impl<T> Handoff<T> {
                 stopped: false,
                 frame: None,
                 controls: Controls::default(),
+                #[cfg(any(target_os = "windows", target_os = "linux", test))]
+                refresh: false,
             }),
             wake: Condvar::new(),
             cancelled: AtomicBool::new(false),
+            #[cfg(any(target_os = "windows", target_os = "linux", test))]
+            keyframe_emitted: AtomicBool::new(false),
             #[cfg(target_os = "linux")]
             readiness_wake: std::os::unix::net::UnixStream::pair()
                 .expect("native readiness wake socket"),
@@ -109,15 +118,43 @@ impl<T> Handoff<T> {
         !state.stopped
     }
 
-    #[cfg(any(target_os = "windows", target_os = "linux", test))]
+    #[cfg(test)]
     pub fn publish(&self, frame: T) -> bool {
+        self.publish_frame(frame, false)
+    }
+
+    /// Queues `frame`, replacing an unencoded one. `keyframe` is set under the same lock, so
+    /// the encoder can never take the request without the picture.
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
+    pub fn publish_frame(&self, frame: T, keyframe: bool) -> bool {
         let mut state = self.state.lock().expect("native handoff poisoned");
         if state.stopped {
             return false;
         }
         state.frame = Some(frame);
+        state.controls.force_keyframe |= keyframe;
+        state.refresh = false;
         self.wake.notify_all();
         true
+    }
+
+    /// True once when a forced keyframe found no picture to encode: the capture loop then
+    /// submits the current picture again, because a still screen produces no other.
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
+    pub fn take_refresh(&self) -> bool {
+        let mut state = self.state.lock().expect("native handoff poisoned");
+        std::mem::take(&mut state.refresh)
+    }
+
+    /// The encoder side reports that a keyframe left the pipeline.
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
+    pub fn mark_keyframe_emitted(&self) {
+        self.keyframe_emitted.store(true, Ordering::Relaxed);
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
+    pub fn keyframe_emitted(&self) -> bool {
+        self.keyframe_emitted.load(Ordering::Relaxed)
     }
 
     #[cfg(any(target_os = "windows", target_os = "linux", test))]
@@ -141,11 +178,8 @@ impl<T> Handoff<T> {
             if state.stopped {
                 return None;
             }
-            if state.frame.is_some() || state.controls != Controls::default() {
-                return Some(Work {
-                    frame: state.frame.take(),
-                    controls: std::mem::take(&mut state.controls),
-                });
+            if let Some(work) = Self::take_work(&mut state) {
+                return Some(work);
             }
             #[cfg(test)]
             if let Some(waiting) = self.waiting.lock().unwrap().take() {
@@ -153,6 +187,25 @@ impl<T> Handoff<T> {
             }
             state = self.wake.wait(state).expect("native handoff poisoned");
         }
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
+    fn take_work(state: &mut State<T>) -> Option<Work<T>> {
+        if state.frame.is_none() && state.controls == Controls::default() {
+            return None;
+        }
+        let work = Work {
+            frame: state.frame.take(),
+            controls: std::mem::take(&mut state.controls),
+        };
+        state.refresh = work.frame.is_none() && (state.refresh || work.controls.force_keyframe);
+        Some(work)
+    }
+
+    /// `next` for single-threaded tests: `None` instead of waiting.
+    #[cfg(test)]
+    pub fn try_next(&self) -> Option<Work<T>> {
+        Self::take_work(&mut self.state.lock().expect("native handoff poisoned"))
     }
 
     /// Linearization point before submission: replace raw work only, and merge
@@ -171,6 +224,7 @@ impl<T> Handoff<T> {
         if state.controls.bitrate.is_some() {
             work.controls.bitrate = state.controls.bitrate.take();
         }
+        state.refresh = work.frame.is_none() && (state.refresh || work.controls.force_keyframe);
         true
     }
 

@@ -31,12 +31,14 @@ pub(super) fn run(
         |error| {
             warn!(%error, "screencopy unavailable; requesting portal capture");
             let mut cursor = CursorEmitter::default();
+            let mut publisher = Publisher::new(scale_permille);
             crate::capture_linux_portal::PortalCapture::run(
                 fps,
                 metadata_cursor,
                 handoff.cancellation(),
-                |frame| {
-                    publish(handoff, frame, scale_permille);
+                |frame| match frame {
+                    Some(frame) => publisher.captured(handoff, frame, Instant::now()),
+                    None => publisher.still(handoff, Instant::now()),
                 },
                 |position, shape| cursor.emit(sender, handoff, position, shape),
             )
@@ -120,21 +122,26 @@ fn run_wlr(
     capture.set_use_damage(true);
     let mut cursor = CursorEmitter::default();
     let interval = Duration::from_micros(1_000_000 / u64::from(fps));
-    // Match Windows DXGI's 2 Hz (500 ms) idle keepalive on static desktops.
-    const STATIC_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(500);
-    let mut last_emit = Instant::now();
+    let mut publisher = Publisher::new(scale_permille);
+    // Without damage for this long, look at the screen anyway: a compositor that lost a
+    // damage event must not freeze the viewer. An unchanged picture still sends nothing.
+    const DAMAGE_RECHECK_INTERVAL: Duration = Duration::from_millis(500);
+    let mut last_capture = Instant::now();
     while !handoff.is_stopped() {
         let started = Instant::now();
         if let Some(frame) = capture
             .capture_frame_cancellable(handoff.cancellation(), Duration::from_millis(50))
             .map_err(WlrError::Stream)?
         {
-            publish(handoff, frame, scale_permille);
-            last_emit = Instant::now();
+            last_capture = Instant::now();
+            publisher.captured(handoff, frame, last_capture);
             handoff.pace_until(started + interval);
-        } else if last_emit.elapsed() >= STATIC_KEEPALIVE_INTERVAL {
-            capture.request_immediate_frame();
-            last_emit = Instant::now();
+        } else {
+            publisher.still(handoff, Instant::now());
+            if last_capture.elapsed() >= DAMAGE_RECHECK_INTERVAL {
+                capture.request_immediate_frame();
+                last_capture = Instant::now();
+            }
         }
         if let Some((position, shape)) = capture.take_cursor() {
             cursor.emit(sender, handoff, position, shape);
@@ -143,20 +150,63 @@ fn run_wlr(
     Ok(())
 }
 
-pub(crate) fn publish_captured(
-    handoff: &native_pipeline::Handoff<LinuxRawFrame>,
-    frame: crate::capture_linux::CapturedFrame,
+/// Puts the CPU backends' captures through the idle gate.
+///
+/// Only wlr screencopy reports damage, and only for frames it waited for. Immediate wlr
+/// copies, the portal and X11 always report an empty list, which there means "unknown" and
+/// not "nothing changed". An empty list is therefore confirmed by comparing pixels; the
+/// comparison stops at the first differing byte.
+pub(crate) struct Publisher {
+    pump: idle_gate::FramePump<LinuxRawFrame>,
     scale_permille: u16,
-) {
-    publish(handoff, frame, scale_permille);
 }
 
-fn publish(
-    handoff: &native_pipeline::Handoff<LinuxRawFrame>,
+impl Publisher {
+    pub(crate) fn new(scale_permille: u16) -> Self {
+        Self {
+            pump: idle_gate::FramePump::new(None),
+            scale_permille,
+        }
+    }
+
+    pub(crate) fn captured(
+        &mut self,
+        handoff: &native_pipeline::Handoff<LinuxRawFrame>,
+        frame: crate::capture_linux::CapturedFrame,
+        now: Instant,
+    ) {
+        let damaged = !frame.damage.is_empty();
+        let frame = raw_frame(frame, self.scale_permille, now);
+        if damaged
+            || !self
+                .pump
+                .last()
+                .is_some_and(|last| last.same_picture(&frame))
+        {
+            self.pump.changed(handoff, frame, now);
+        } else {
+            self.still(handoff, now);
+        }
+    }
+
+    /// No new picture: the screen still shows the last one.
+    pub(crate) fn still(
+        &mut self,
+        handoff: &native_pipeline::Handoff<LinuxRawFrame>,
+        now: Instant,
+    ) {
+        self.pump.unchanged(handoff, now, |last| LinuxRawFrame {
+            captured_at: now,
+            ..last.clone()
+        });
+    }
+}
+
+fn raw_frame(
     mut frame: crate::capture_linux::CapturedFrame,
     scale_permille: u16,
-) {
-    let captured_at = Instant::now();
+    captured_at: Instant,
+) -> LinuxRawFrame {
     let (bgra, stride, width, height) = if scale_permille < 1000 {
         let width =
             (((u64::from(frame.width) * u64::from(scale_permille)) / 1000) & !1).max(2) as u32;
@@ -179,13 +229,13 @@ fn publish(
             frame.height,
         )
     };
-    handoff.publish(LinuxRawFrame {
-        bgra,
+    LinuxRawFrame {
+        bgra: Arc::new(PooledBgra(bgra)),
         stride,
         width,
         height,
         captured_at,
-    });
+    }
 }
 
 #[cfg(test)]
@@ -234,6 +284,51 @@ mod tests {
         };
         assert_eq!(id, next_id);
         assert!(changed.is_none());
+    }
+
+    fn screen(
+        pixel: u8,
+        damage: Vec<crate::capture_linux::DamageRect>,
+    ) -> crate::capture_linux::CapturedFrame {
+        crate::capture_linux::CapturedFrame {
+            bgra: vec![pixel; 4 * 4 * 2],
+            width: 4,
+            height: 2,
+            stride: 16,
+            damage,
+            presentation_time_ns: 0,
+        }
+    }
+
+    #[test]
+    fn captures_without_damage_are_skipped_only_when_the_pixels_are_equal() {
+        let handoff = native_pipeline::Handoff::new();
+        let mut publisher = Publisher::new(1000);
+        let start = Instant::now();
+        let mut published = 0;
+        let mut capture = |tick: u32, frame| {
+            publisher.captured(&handoff, frame, start + tick * Duration::from_millis(16));
+            if let Some(work) = handoff.try_next() {
+                published += u32::from(work.frame.is_some());
+                handoff.mark_keyframe_emitted();
+            }
+            published
+        };
+        // X11 and the portal: 60 captures of a still screen encode one picture.
+        for tick in 0..60 {
+            capture(tick, screen(1, Vec::new()));
+        }
+        assert_eq!(capture(60, screen(1, Vec::new())), 1);
+        // Changed pixels are sent although the backend reports no damage.
+        assert_eq!(capture(61, screen(2, Vec::new())), 2);
+        // Reported damage is trusted without comparing.
+        let damage = crate::capture_linux::DamageRect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        assert_eq!(capture(62, screen(2, vec![damage])), 3);
     }
 
     #[test]

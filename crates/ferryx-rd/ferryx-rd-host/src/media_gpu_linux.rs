@@ -365,13 +365,19 @@ fn try_start_gpu(
                 capture.set_use_damage(true);
                 let _ = capture_ready_tx.send(Ok(()));
 
+                // Waiting for damage is the skip here: no damage, no copy and no encode. The
+                // repeats of a still screen are fresh copies instead of a kept picture, so they
+                // hold no ring slot and also repair a picture whose damage event was lost.
+                let mut gate = idle_gate::IdleGate::new(None);
+                let mut repeat = false;
+                let mut reserved = None;
                 while !handoff.is_stopped() {
                     let started = Instant::now();
                     let slot = loop {
                         if handoff.is_stopped() {
                             return;
                         }
-                        if let Some(slot) = capture.next_free_slot() {
+                        if let Some(slot) = reserved.take().or_else(|| capture.next_free_slot()) {
                             break slot;
                         }
                         handoff.pace_until(Instant::now() + Duration::from_millis(2));
@@ -383,11 +389,20 @@ fn try_start_gpu(
                         Duration::from_millis(50),
                         handoff.readiness_fd(),
                     ) {
-                        Ok(frame) => {
-                            if !handoff.publish(frame) {
+                        Ok(Some(frame)) => {
+                            let wake = !std::mem::take(&mut repeat) && gate.changed(Instant::now());
+                            if !handoff.publish_frame(frame, wake) {
                                 break;
                             }
                             handoff.pace_until(started + interval);
+                        }
+                        Ok(None) => {
+                            reserved = Some(slot);
+                            let refresh = handoff.take_refresh();
+                            if gate.unchanged(Instant::now(), handoff.keyframe_emitted(), refresh) {
+                                capture.request_immediate_frame();
+                                repeat = true;
+                            }
                         }
                         Err(e) => {
                             capture.release_slot(slot);
@@ -434,9 +449,9 @@ fn try_start_gpu(
                             .map_err(|e| e.to_string())?;
                         drop(first);
                         for output in cuda_output(&mut times, packets)? {
-                            sender
-                                .send(MediaEvent::Video(output))
-                                .map_err(|e| e.to_string())?;
+                            if !emit_linux_video(&handoff, &sender, output) {
+                                return Err("media receiver closed".into());
+                            }
                         }
                         return Ok(SessionGpuEncoder::Cuda {
                             encoder,
@@ -484,7 +499,7 @@ fn try_start_gpu(
                 let result = native_pipeline::run_encoder(
                     &handoff,
                     || Ok(session_encoder),
-                    |frame| sender.send(MediaEvent::Video(frame)).is_ok(),
+                    |frame| emit_linux_video(&handoff, &sender, frame),
                 );
                 if let Err(error) = result {
                     native_media_error(&handoff, &sender, error);

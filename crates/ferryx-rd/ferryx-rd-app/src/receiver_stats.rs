@@ -474,9 +474,7 @@ impl ReceiverStats {
             capture_to_present_us: self.capture_to_present.stats_at(now, RECEIVER_STATS_WINDOW),
             audio_capture_to_receive_us: self.audio_network.stats_at(now, RECEIVER_STATS_WINDOW),
             network_us: self.network.stats_at(now, RECEIVER_STATS_WINDOW),
-            viewer_decode_wait_us: self
-                .viewer_decode_wait
-                .stats_at(now, RECEIVER_STATS_WINDOW),
+            viewer_decode_wait_us: self.viewer_decode_wait.stats_at(now, RECEIVER_STATS_WINDOW),
             viewer_presentation_hold_us: self
                 .viewer_presentation_hold
                 .stats_at(now, RECEIVER_STATS_WINDOW),
@@ -1041,10 +1039,7 @@ mod tests {
         // Each frame waits 30 ms longer than the one before: a decoder falling behind.
         let (bitrate, snapshot) = bitrate_after_growing_delay(30_000, 0);
         assert_eq!(bitrate, 8_000_000);
-        assert_eq!(
-            snapshot.viewer_decode_wait_us.unwrap().max_us,
-            119 * 30_000
-        );
+        assert_eq!(snapshot.viewer_decode_wait_us.unwrap().max_us, 119 * 30_000);
         assert_eq!(
             snapshot.viewer_presentation_hold_us.unwrap().max_us,
             119 * 15_000
