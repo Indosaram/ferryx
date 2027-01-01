@@ -10,6 +10,9 @@
 //! `/api/v1/direct/webrtc/offer`, `/report` (the body is printed), `/sample` (runs the sample command
 //! with the body as its argument and returns the output), or `/api/v1/victim/start` and `.../kill`
 //! (a second peer on ports 18972 and 18973, which is then killed with SIGKILL).
+//!
+//! With FERRYX_PEER_UPSTREAM=<addr>, every stream is joined to a TCP connection there instead, so a
+//! stand-in gateway such as src/features/testing/gateway.mjs answers.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -45,6 +48,7 @@ struct Peer {
     started: Instant,
     identity_file: String,
     victim: Mutex<Option<Child>>,
+    upstream: Option<String>,
 }
 
 impl Peer {
@@ -73,6 +77,7 @@ async fn main() {
                 started: Instant::now(),
                 identity_file: file.to_string(),
                 victim: Mutex::new(None),
+                upstream: std::env::var("FERRYX_PEER_UPSTREAM").ok(),
             });
             let machine = TcpListener::bind(direct).await.expect("bind direct");
             let forger = TcpListener::bind(impostor).await.expect("bind impostor");
@@ -145,6 +150,16 @@ where
 }
 
 async fn serve<S: AsyncRead + AsyncWrite + Unpin>(peer: Arc<Peer>, mut stream: S) {
+    if let Some(upstream) = &peer.upstream {
+        let mut gateway = match TcpStream::connect(upstream).await {
+            Ok(gateway) => gateway,
+            Err(error) => return peer.log(format_args!("UPSTREAM {error}")),
+        };
+        if let Err(error) = tokio::io::copy_bidirectional(&mut stream, &mut gateway).await {
+            peer.log(format_args!("UPSTREAM stream ended: {error}"));
+        }
+        return;
+    }
     let mut pending = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
     while !((pending.starts_with(b"ECHO") || pending.starts_with(b"SINK")) && pending.contains(&b'\n')) {

@@ -52,7 +52,8 @@ export default function config(): ExpoConfig {
     icon: "./assets/icon.png",
     userInterfaceStyle: "automatic",
     // Screens for people working on the app (the component gallery). Never in a store build.
-    extra: { internal: variant === "development" },
+    // FERRYX_STAGE makes a build for checks, see src/features/testing/StageApp.tsx. Never a store build.
+    extra: { internal: variant === "development", ...(variant === "development" && process.env.FERRYX_STAGE ? { stage: process.env.FERRYX_STAGE } : {}) },
     ios: {
       bundleIdentifier: id,
       supportsTablet: true,
