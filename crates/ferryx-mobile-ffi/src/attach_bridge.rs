@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use base64::Engine;
-use ferryx_attach_core::crypto::{read_frame_or_end, write_frame};
+use ferryx_attach_core::crypto::{read_frame_or_end, write_frame, MAX_ATTACH_PLAINTEXT};
 use ferryx_attach_core::{
     attach_opaque_session, generate_attach_identity, parse_attach_identity,
     serialize_attach_identity, AttachError, AttachIdentity, SecureStream, WebSocketByteStream,
@@ -43,7 +43,7 @@ const DIRECT_ATTACH_PATH: &str = "/api/v1/attach";
 const IDENTITY_FILE: &str = "attach-identity.json";
 const PINS_FILE: &str = "machine-attach-pins.json";
 const MAX_PROBE_TIMEOUT_MS: u64 = 30_000;
-/// Plaintext per encrypted frame: the Noise tag must still fit under `MAX_ATTACH_FRAME`.
+/// How much the byte pipe of [`secure_byte_stream`] reads at once.
 const SEGMENT: usize = 32 * 1024;
 
 /// A typed refusal. The code is what the page matches on; nothing else crosses the bridge.
@@ -697,9 +697,10 @@ pub struct SecureWriter<W> {
 }
 
 impl<W: AsyncWrite + Unpin> SecureWriter<W> {
-    /// Sends `bytes` as encrypted frames.
+    /// Sends `bytes` as encrypted frames. What fits one frame is never cut: the mux of
+    /// `relay_mux` reads exactly one of its own frames from each.
     pub async fn write(&mut self, bytes: &[u8]) -> Result<(), BridgeError> {
-        for segment in bytes.chunks(SEGMENT) {
+        for segment in bytes.chunks(MAX_ATTACH_PLAINTEXT) {
             let mut ciphertext = vec![0u8; segment.len() + 16];
             let written = self
                 .transport
