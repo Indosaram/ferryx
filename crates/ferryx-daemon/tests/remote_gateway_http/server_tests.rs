@@ -2058,6 +2058,40 @@ async fn test_headless_auto_spawns_default_shell() {
     let _ = terminal_service.close_session(&session_id).await;
 }
 
+/// A phone of machine scope lists the sessions and starts its own; reading the state starts none.
+#[tokio::test]
+async fn a_machine_device_that_reads_an_empty_project_starts_no_shell() {
+    let root = tempfile::tempdir().unwrap();
+    let server = crate::daemon::server::DaemonServer::new_with_paths(
+        Some(root.path().join("data/config")),
+        Some(root.path().join("data/auth")),
+    );
+    let state = server.remote_state().clone();
+    let pin = state
+        .auth_manager
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
+        .unwrap();
+    let (token, _) = state
+        .auth_manager
+        .exchange_pairing_code(&pin, "first-read")
+        .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::AUTHORIZATION,
+        format!("Bearer {token}").parse().unwrap(),
+    );
+
+    let read = get_workspace_state(State(Arc::clone(&state)), headers)
+        .await
+        .expect("get_workspace_state succeeds")
+        .0;
+
+    assert_eq!(state.terminal_service.list_sessions(), Vec::<String>::new());
+    assert!(read.sessions.is_empty());
+    assert_eq!(read.active_context.session_id, None);
+    assert!(read.active_context.terminal_tabs.is_empty());
+}
+
 #[tokio::test]
 async fn workspace_state_names_an_unnamed_pane_by_the_daemon_sighted_agent() {
     // Given the desktop published panes without an agent name, when the daemon has sighted
