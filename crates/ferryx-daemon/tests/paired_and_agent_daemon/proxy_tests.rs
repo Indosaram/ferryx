@@ -1170,32 +1170,33 @@ struct Replayed {
 }
 
 async fn replayed(replays: Vec<((u16, u16), u64, String)>, size: (u16, u16)) -> Replayed {
-    replayed_from(replays, size, None, false).await
+    replayed_from(replays, size, &[]).await
 }
 
-/// With `oldest` the last replay starts there; with `is_cut` it does not continue what the pane holds.
+/// `sent` says per replay where it starts, if the owner says so, and whether it does not continue
+/// what the pane holds; one without an entry starts at its end and continues it.
 async fn replayed_from(
     replays: Vec<((u16, u16), u64, String)>,
     size: (u16, u16),
-    oldest: Option<u64>,
-    is_cut: bool,
+    sent: &[(Option<u64>, bool)],
 ) -> Replayed {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     let attaches = Arc::new(AtomicUsize::new(0));
     let served = Arc::clone(&attaches);
     let count = replays.len();
     let replays = Arc::new(replays);
+    let sent = Arc::new(sent.to_vec());
     let gateway = terminal_gateway(get(move |ws: WebSocketUpgrade| {
         let connection = served.fetch_add(1, SeqCst).min(count - 1);
-        let replays = Arc::clone(&replays);
+        let (replays, sent) = (Arc::clone(&replays), Arc::clone(&sent));
         async move {
             ws.on_upgrade(move |mut socket| async move {
                 let ((cols, rows), end, replay) = &replays[connection];
                 let attached = json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":"7","cols":cols,"rows":rows,"startSequence":"1","endSequence":end.to_string(),"replayGap":null});
                 socket.send(Message::Text(attached.to_string().into())).await.unwrap();
-                let oldest = oldest.filter(|_| connection == count - 1);
-                let gap = oldest.filter(|_| is_cut).map(|_| crate::remote::terminal_wire::ReplayGap { requested_after_sequence: 1, available_from_sequence: *end });
-                let metadata = Metadata::Replay { start: oldest.or(Some(*end)), end: Some(*end), gap };
+                let (start, is_cut) = sent.get(connection).copied().unwrap_or((Some(*end), false));
+                let gap = is_cut.then(|| crate::remote::terminal_wire::ReplayGap { requested_after_sequence: replays[connection - 1].1, available_from_sequence: *end });
+                let metadata = Metadata::Replay { start, end: Some(*end), gap };
                 let frame = encode_frame(metadata, replay.as_bytes(), false).unwrap();
                 socket.send(Message::Binary(frame.into())).await.unwrap();
                 while let Some(Ok(_)) = socket.recv().await {}
@@ -1315,6 +1316,24 @@ async fn a_replay_that_replaces_the_pane_puts_the_reader_back() {
     }
 }
 
+/// Output that went missing in one cut stays missing after the next one, though what the owner
+/// retains continues what the pane showed by then.
+#[tokio::test]
+async fn a_second_cut_does_not_forget_what_the_first_one_lost() {
+    let replays = vec![
+        ((62, 40), 1, "first\r\n".into()),
+        ((62, 40), 9, "fifth\r\n".into()),
+        ((62, 40), 20, "fifth\r\nlast\r\n".into()),
+    ];
+    let sent = [(None, false), (Some(5), true), (Some(5), true)];
+    let pane = replayed_from(replays, (62, 40), &sent).await;
+    let published = String::from_utf8(pane.published).unwrap();
+    let kept = published.rsplit("\x1bc").next().unwrap();
+    assert!(kept.contains("fifth\r\nlast"), "{kept:?}");
+    let notice = crate::terminal::screen_mirror::GAP_SEAM_TEXT;
+    assert!(kept.contains(notice), "{kept:?}");
+}
+
 /// What the owner retains takes the place of all the pane holds, which may reach back further:
 /// because the ring no longer continues the pane, or because it ran at several sizes meanwhile.
 #[tokio::test]
@@ -1328,7 +1347,8 @@ async fn a_pane_is_told_of_missing_output_only_when_some_is_missing() {
             ((62, 40), 1, "first\r\n".into()),
             ((62, 40), 9, format!("{reset}first\r\nsecond\r\n")),
         ];
-        let pane = replayed_from(replays, (62, 40), Some(*oldest), is_cut).await;
+        let sent = [(Some(1), false), (Some(*oldest), is_cut)];
+        let pane = replayed_from(replays, (62, 40), &sent).await;
         let shown = shown_at(62, 40, &pane.published);
         assert!(shown.trim_end().ends_with("first\nsecond"), "{shown}");
         // The pane starts over at the last reset, which erases any notice written before it.

@@ -1083,6 +1083,7 @@ mod tests {
         let history = "\x1b[41mred\r\n\x1b[0mplain\r\n".repeat(20);
         for shown in [
             "\x1b[41m\r\n\r\nlast".to_string(),
+            format!("\x1b[41mred\x1b[0m{}last", "\r\n".repeat(14)),
             format!("{}\x1b[42m", "\r\n".repeat(12)),
             "\x1b[3;7rtop\r\n\r\nin\x1b[5;2H".to_string(),
             "x".repeat(40),
