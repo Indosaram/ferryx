@@ -1,4 +1,5 @@
-import type { MigrationChoice, MigrationNotice } from "../modules/ferryx-migration/src/migrate";
+import type { MigrationChoice } from "../modules/ferryx-migration/src/migrate";
+import type { StartNotice } from "./start/startPhone";
 
 const ATTACH_KEY_DATABASE = "idb:ferryx.account/";
 /** The databases of the previous app, as its user knows them. */
@@ -13,7 +14,7 @@ function lostParts({ missing, pictures }: { missing: string[]; pictures: string[
   return named.join(" and ");
 }
 
-const notices: Readonly<Record<MigrationNotice, string>> = {
+const notices: Readonly<Record<StartNotice, string>> = {
   signInAgain:
     "Ferryx was rebuilt, and your sign-in could not be carried over. Sign in again to get your computers back. Mail on this phone is still here.",
   oldDataUnread: "Your data from the previous version of Ferryx could not be read in full.",
@@ -21,6 +22,7 @@ const notices: Readonly<Record<MigrationNotice, string>> = {
   locked: "Your saved sign-in is locked. Unlock the phone, then open Ferryx again.",
   storageFailed: "Ferryx could not read its saved data. Free up some space, then try again.",
   background: "Open Ferryx to finish the update.",
+  noAnswer: "Getting your Ferryx data ready takes longer than it should. Wait a little longer with Try again, or close Ferryx and open it again.",
 };
 
 /** The button for a choice and what is lost by pressing it. */
@@ -58,6 +60,6 @@ export const strings = {
     choice,
     loading: "Getting your Ferryx data ready",
     machineKeysPending: "Some security keys of your computers could not be saved yet. Ferryx tries again the next time it opens.",
-    keyMissing: "The key your computers know this phone by could not be read, so Ferryx does not connect yet. Close Ferryx and open it again.",
+    keyMissing: "The key your computers know this phone by could not be read or saved, so Ferryx does not connect yet. It tries again the next time it opens.",
   },
 };

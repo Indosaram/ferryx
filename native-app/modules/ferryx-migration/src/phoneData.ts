@@ -107,6 +107,8 @@ export type PhoneDataOptions = {
   sha256Hex(text: string): Promise<string>;
   /** The key the Rust core opens tunnels with. */
   attachPublicKey(): Promise<string>;
+  /** Forgets what CarPlay, Android Auto and Live Voice sign in with while the app is not running. */
+  clearCar(): Promise<void>;
 };
 
 /** Reads and writes over the one store; nothing else in the app writes these records. */
@@ -149,6 +151,8 @@ export class PhoneData {
   async signIn({ origin, token, accountId }: { origin: string; token: string; accountId: string }): Promise<void> {
     const [tokenHash, owner] = await Promise.all([this.options.sha256Hex(token), this.options.sha256Hex(accountId)]);
     const known = this.storage.get(DRAFT_OWNER_KEY);
+    // Before the new session is there: what the car gets for that one must stay.
+    await this.signOutCar();
     await this.change({
       ...(known !== null && known !== owner ? this.withoutDrafts() : {}),
       ...this.withoutSession(),
@@ -161,14 +165,16 @@ export class PhoneData {
   }
 
   /** The user signs out: unsent texts go too. */
-  signOut(): Promise<void> {
-    return this.change({ ...this.withoutSession(), ...this.withoutDrafts() });
+  async signOut(): Promise<void> {
+    await Promise.all([this.change({ ...this.withoutSession(), ...this.withoutDrafts() }), this.signOutCar()]);
   }
 
   /** The service ended the session. Unsent texts stay, which the user did not ask to lose. */
   sessionEnded(session: Pick<AccountSession, "token">): void {
     // The answer can be about a token that was replaced meanwhile.
-    if (this.storage.get(TOKEN_KEY) === session.token) this.keep("The ended session", this.withoutSession());
+    if (this.storage.get(TOKEN_KEY) !== session.token) return;
+    this.keep("The ended session", this.withoutSession());
+    void this.signOutCar();
   }
 
   subscribe(listener: () => void): () => void {
@@ -311,6 +317,11 @@ export class PhoneData {
       console.warn("The key of this phone could not be read", storeErrorName(error));
     }
     return false;
+  }
+
+  /** A failure is no reason to stay signed in. */
+  private async signOutCar(): Promise<void> {
+    await this.options.clearCar().catch(warn("The car's sign-out"));
   }
 
   private withoutSession(): Record<string, null> {

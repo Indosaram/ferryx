@@ -15,7 +15,8 @@ export function StartScreen({ started, loading, tryAgain }: PhoneStart) {
   const blocked = started?.state === "blocked" && started.notice !== "background" ? started : null;
 
   const choose = (way: MigrationChoice) => {
-    if (way.kind !== "fresh") return tryAgain(way);
+    // Newer changes are lost for good.
+    if (way.kind !== "fresh" && way.kind !== "older") return tryAgain(way);
     const { label, loses } = wordsOf(way);
     Alert.alert(label, loses, [
       { text: cancel, style: "cancel" },

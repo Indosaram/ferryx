@@ -7,6 +7,8 @@ import { type Phone, type Started, startPhone } from "./startPhone";
 
 /** A start that ends sooner shows no sign of loading. */
 const LOADING_AFTER_MS = 1_000;
+/** Then the user hears of it. The page of the previous app alone has 15 s on screen. */
+const NO_ANSWER_AFTER_MS = 30_000;
 
 const PhoneContext = createContext<Phone | null>(null);
 export const PhoneProvider = PhoneContext.Provider;
@@ -15,27 +17,41 @@ export const usePhone = (): Phone | null => useContext(PhoneContext);
 
 export type PhoneStart = { started: Started | null; loading: boolean; tryAgain(choice?: MigrationChoice): void };
 
-/** Starts the phone's stored state, once at a time. */
+/**
+ * Starts the phone's stored state, once at a time. A start cannot be stopped, so trying again while
+ * one has no answer waits for that one.
+ */
 export function usePhoneStart(): PhoneStart {
   const [started, setStarted] = useState<Started | null>(null);
   const [loading, setLoading] = useState(false);
   const running = useRef(false);
+  const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const stopTimers = useCallback(() => timers.current.splice(0).forEach(clearTimeout), []);
 
   const run = useCallback((choice?: MigrationChoice) => {
-    if (running.current || coreFailure) return;
+    if (coreFailure) return;
+    stopTimers();
+    timers.current = [
+      setTimeout(() => {
+        setStarted(null);
+        setLoading(true);
+      }, LOADING_AFTER_MS),
+      setTimeout(() => setStarted({ state: "blocked", notice: "noAnswer", choices: [] }), NO_ANSWER_AFTER_MS),
+    ];
+    if (running.current) return;
     running.current = true;
     void startPhone(choice).then((next) => {
       running.current = false;
+      stopTimers();
       setLoading(false);
       setStarted(next);
     });
-  }, []);
+  }, [stopTimers]);
 
   useEffect(() => {
     run();
-    const timer = setTimeout(() => setLoading(running.current), LOADING_AFTER_MS);
-    return () => clearTimeout(timer);
-  }, [run]);
+    return stopTimers;
+  }, [run, stopTimers]);
 
   // These two end without the user's doing anything in the app.
   const waits = started?.state === "blocked" && (started.notice === "locked" || started.notice === "background");
