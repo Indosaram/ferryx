@@ -11630,7 +11630,7 @@ export const RemoteHostConnection: React.FC<{
               // Opened from the chat much later, the terminal may be in use on a desktop by then.
               takeover={terminalRetry.takeoverSessionId === effectiveSessionId &&
                 Date.now() - terminalRetry.grantedAt < TAKEOVER_PRESS_LIFETIME_MS}
-              onTakeoverConsumed={() => setTerminalRetry((current) => current.generation === terminalRetry.generation
+              onTakeoverConsumed={() => setTerminalRetry((current) => current.grantedAt === terminalRetry.grantedAt
                 ? { ...current, takeoverSessionId: null } : current)}
               onTakeOver={() => handleTakeOverTerminal(effectiveSessionId)}
               connectionNoticeShown={Boolean(connectionStripModel && token)}
