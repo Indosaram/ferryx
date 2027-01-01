@@ -57,6 +57,9 @@ pub struct InputStreamState {
     pub write_in_flight_seq: Option<u64>,
     /// A write outcome in this epoch is unknown; nothing more is admitted or written in it.
     pub ambiguous: bool,
+    /// A frame of this epoch was refused by the input fence. Nothing past `accepted_seq` is
+    /// admitted in it again, so a replay cannot run a refused keystroke later.
+    pub refused: bool,
     /// Byte length of every admitted, uncommitted sequence in admission order, so a completion
     /// that wrote fewer bytes is recognised as partial.
     queued: VecDeque<(u64, usize)>,
@@ -103,6 +106,8 @@ pub enum InputResetReason {
     SequenceOutsideDedupWindow,
     /// The client is still on an epoch this host already moved past.
     StaleEpoch,
+    /// The input fence refused a frame of this epoch; its bytes were never written.
+    InputRefused,
 }
 
 impl InputResetReason {
@@ -112,6 +117,7 @@ impl InputResetReason {
             Self::WriteOutcomeUnknown => "writeOutcomeUnknown",
             Self::SequenceOutsideDedupWindow => "sequenceOutsideDedupWindow",
             Self::StaleEpoch => "staleEpoch",
+            Self::InputRefused => "inputRefused",
         }
     }
 }
@@ -287,6 +293,13 @@ impl InputAckAuthority {
                 }
             };
         }
+        if state.refused {
+            return InputDecision::Reset(InputReset {
+                pty_incarnation: key.pty_incarnation.clone(),
+                next_epoch: key.input_epoch + 1,
+                reason: InputResetReason::InputRefused,
+            });
+        }
         if seq != accepted_seq + 1 {
             return InputDecision::Reject(InputRejectReason::OutOfOrderGap {
                 expected: accepted_seq + 1,
@@ -314,6 +327,27 @@ impl InputAckAuthority {
         state.pending_bytes += payload.len();
         state.pending_frames += 1;
         InputDecision::Admit { ack: state.ack() }
+    }
+
+    /// Whether `seq` was already admitted, so a replay of it writes nothing.
+    pub fn has_accepted(&self, key: &InputStreamKey, seq: u64) -> bool {
+        self.streams
+            .get(key)
+            .is_some_and(|state| seq <= state.accepted_seq)
+    }
+
+    /// Records that the input fence refused a frame of `key`'s epoch.
+    pub fn refuse(&mut self, key: &InputStreamKey) {
+        let floor = self.epoch_floor.get(&key.client_session()).copied();
+        if floor.is_some_and(|floor| key.input_epoch < floor) {
+            return;
+        }
+        if !self.streams.contains_key(key) {
+            self.open_stream(key);
+        }
+        if let Some(state) = self.streams.get_mut(key) {
+            state.refused = true;
+        }
     }
 
     /// The writer is about to hand `seq` to the PTY. Refused for an ambiguous epoch, where the
@@ -710,6 +744,7 @@ fn decode_snapshot(row: &InputDedupSnapshot) -> Option<InputStreamState> {
         digest_ring,
         write_in_flight_seq: None,
         ambiguous,
+        refused: false,
         queued: VecDeque::new(),
     })
 }

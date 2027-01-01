@@ -107,7 +107,11 @@ pub fn admit_sequenced_write(
     };
     match decision {
         InputDecision::Admit { .. } => Ok(()),
-        InputDecision::Reject(reason) => Err(Some(input_error_message(reason.as_str()))),
+        InputDecision::Reject(reason) => Err(Some(name_sequenced_frame(
+            input_error_message(reason.as_str()),
+            key,
+            seq,
+        ))),
         other => Err(other
             .to_server_control(key)
             .map(|control| server_control_message(&control))),
@@ -159,6 +163,43 @@ fn input_fence_refusal_message(
             .to_string()
             .into(),
         )),
+    }
+}
+
+/// The input fence for one sequenced frame. A replay of an admitted sequence writes nothing, so
+/// it passes to admission for its ACK. A refusal names the frame, so the client can tell it from a
+/// stale one, and retires the frame's epoch: the refused bytes are never admitted later.
+fn sequenced_fence_refusal_message(
+    device: &crate::remote::input_fence::InputDevice,
+    session_id: &str,
+    data: &[u8],
+    key: &crate::remote::input_ack::InputStreamKey,
+    seq: u64,
+) -> Option<Message> {
+    if input_ack_authority().lock().has_accepted(key, seq) {
+        return None;
+    }
+    let refusal = input_fence_refusal_message(device, session_id, data)?;
+    input_ack_authority().lock().refuse(key);
+    Some(name_sequenced_frame(refusal, key, seq))
+}
+
+/// Adds the `inputEpoch` / `inputSeq` of the frame that `answer` refuses.
+fn name_sequenced_frame(
+    answer: Message,
+    key: &crate::remote::input_ack::InputStreamKey,
+    seq: u64,
+) -> Message {
+    let Message::Text(text) = &answer else {
+        return answer;
+    };
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Object(mut fields)) => {
+            fields.insert("inputEpoch".into(), key.input_epoch.into());
+            fields.insert("inputSeq".into(), seq.into());
+            Message::Text(serde_json::Value::Object(fields).to_string().into())
+        }
+        _ => answer,
     }
 }
 
@@ -239,7 +280,9 @@ pub async fn ssh_remote_write(
         return Some(input_error_message("STALE_GENERATION"));
     }
     // Input fence before sequence admission (todo 12): a refused frame does not consume its seq.
-    if let Some(refusal) = input_fence_refusal_message(device, session_id, data.as_bytes()) {
+    if let Some(refusal) =
+        sequenced_fence_refusal_message(device, session_id, data.as_bytes(), &key, seq)
+    {
         return Some(refusal);
     }
     if let Err(answer) = admit_sequenced_write(&key, seq, data, payload_sha256, &live_incarnation) {
@@ -295,7 +338,8 @@ pub async fn local_remote_write(
             let Some(live_incarnation) = live_pty_incarnation(state, session_id) else {
                 return Some(input_error_message("SESSION_NOT_FOUND"));
             };
-            if let Some(refusal) = input_fence_refusal_message(device, session_id, data.as_bytes())
+            if let Some(refusal) =
+                sequenced_fence_refusal_message(device, session_id, data.as_bytes(), &key, seq)
             {
                 return Some(refusal);
             }
@@ -481,6 +525,62 @@ mod tests {
             fence.admit_and_note("ssh-session", &desktop(), InputKind::Typing),
             crate::remote::input_fence::InputFenceVerdict::Admitted { acquired: false }
         ));
+    }
+
+    /// A refused numbered frame is named in the refusal, is never admitted afterwards (not even
+    /// once the right is free), and typing goes on at the next epoch.
+    #[test]
+    fn refused_sequenced_frame_retires_its_epoch_without_wedging_typing() {
+        use crate::remote::input_ack::InputStreamKey;
+        use crate::remote::input_fence::input_fence;
+        use sha2::{Digest, Sha256};
+
+        let session = "refused-epoch-session";
+        let key = |epoch| InputStreamKey {
+            client_instance_id: "refused-epoch-client".into(),
+            backend_session_id: session.into(),
+            pty_incarnation: "inc-1".into(),
+            input_epoch: epoch,
+        };
+        let admit = |epoch, seq, data: &str| {
+            let digest: String = Sha256::digest(data.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            admit_sequenced_write(&key(epoch), seq, data, &digest, "inc-1")
+        };
+        let fence = |device: &InputDevice, epoch, seq| {
+            sequenced_fence_refusal_message(device, session, b"x", &key(epoch), seq)
+        };
+        let json = |message: Option<Message>| -> serde_json::Value {
+            match message {
+                Some(Message::Text(text)) => serde_json::from_str(&text).expect("json frame"),
+                other => panic!("expected a text frame, got {other:?}"),
+            }
+        };
+        let typist = InputDevice::PairedDevice("refused-epoch-phone".into());
+        let other = InputDevice::LocalClient(7777);
+
+        assert!(fence(&typist, 1, 1).is_none());
+        assert!(admit(1, 1, "a").is_ok());
+        input_fence().lock().takeover(session, &other);
+
+        // A replay of the admitted frame is still answered by admission, not refused.
+        assert!(fence(&typist, 1, 1).is_none());
+        let refusal = json(fence(&typist, 1, 2));
+        assert_eq!(refusal["code"], crate::remote::input_fence::INPUT_HELD_CODE);
+        assert_eq!(
+            (&refusal["inputEpoch"], &refusal["inputSeq"]),
+            (&1.into(), &2.into())
+        );
+
+        input_fence().lock().takeover(session, &typist);
+        let replay = json(admit(1, 2, "\r").expect_err("a refused frame is never written"));
+        assert_eq!(replay["type"], "inputReset");
+        assert_eq!(replay["reason"], "inputRefused");
+        assert_eq!(replay["nextEpoch"], 2);
+        assert!(admit(2, 1, "b").is_ok());
+        input_fence().lock().release(session, &typist);
     }
 
     /// The `inputHeld` refusal frame carries the stable code and the takeover action.

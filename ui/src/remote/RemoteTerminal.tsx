@@ -1343,6 +1343,21 @@ export function RemoteTerminal({
     sendPayload(payload);
   }, [holdDroppedInput, sendPayload, sendSequencedInput]);
 
+  /**
+   * The host refused frame `inputSeq` and admitted nothing from it on. Those bytes leave the replay
+   * queue for the explicit Send bar, and typing continues on a new epoch from sequence 1. A refusal
+   * naming an epoch already left behind is stale.
+   */
+  const resyncRefusedInput = useCallback((inputEpoch: unknown, inputSeq: unknown) => {
+    const stream = inputStreamRef.current;
+    if (stream === null || inputEpoch !== stream.inputEpoch || typeof inputSeq !== "number") return;
+    holdUnknownInput(stream.unacked.filter((frame) => frame.inputSeq < inputSeq));
+    const refused = stream.unacked.filter((frame) => frame.inputSeq >= inputSeq).map((frame) => frame.data).join("");
+    if (refused.length > 0) holdDroppedInput(refused, utf8ByteLength(refused));
+    inputStreamRef.current = newInputStream(stream.ptyIncarnation, stream.inputEpoch + 1);
+    setInputAckBackpressure(false);
+  }, [holdDroppedInput, holdUnknownInput]);
+
   /** Applies an `inputAck` / `inputReset` from the host to the sequenced-input stream. */
   const applyInputControl = useCallback((control: InputAckMessage | InputResetMessage) => {
     const stream = inputStreamRef.current;
@@ -1363,6 +1378,8 @@ export function RemoteTerminal({
       }
       return;
     }
+    // A reset for an epoch this stream already left answers an old frame.
+    if (stream !== null && control.ptyIncarnation === stream.ptyIncarnation && control.nextEpoch <= stream.inputEpoch) return;
     const pending = stream?.unacked ?? [];
     if (normalizeInputResetReason(control.reason) === "writeOutcomeUnknown") {
       holdUnknownInput(pending);
@@ -2371,8 +2388,13 @@ export function RemoteTerminal({
               // Input fencing (todo 12): the host refused our write because another device holds
               // the input right. Show the indicator with a takeover action.
               if (parsed?.type === "inputHeld") {
+                resyncRefusedInput(parsed.inputEpoch, parsed.inputSeq);
                 const holder = parsed.holder as { holder?: unknown } | undefined;
                 setInputHeldBy(typeof holder?.holder === "string" ? holder.holder : "another device");
+                return;
+              }
+              if (parsed?.type === "error" && parsed.message === "outOfOrderGap") {
+                resyncRefusedInput(parsed.inputEpoch, parsed.inputSeq);
                 return;
               }
               if (parsed?.type === "inputOwnership") {
