@@ -170,3 +170,46 @@ test("an agent's request for help is shown, also one from before, and is answere
   await act(async () => host.socket("/api/v1/events")!.say({ type: "browserHandoffChanged", payload: { ...pending, requestId: "r2", reason: "Once more" } }));
   expect(screen.getByText("Once more")).toBeOnTheScreen();
 });
+
+test("back, forward and reload are done on the computer, under this phone's control", async () => {
+  const { browser } = await live();
+  for (const [label, command] of [["Back", "back"], ["Forward", "forward"], ["Reload", "reload"]] as const) {
+    await fireEvent.press(screen.getAllByLabelText(label).at(-1)!);
+    await waitFor(() => expect(browser.commandsSent().at(-1)?.command).toBe(command));
+  }
+  expect(browser.sent("browserDriverClaim")).toHaveLength(1);
+});
+
+test("control is given back with Release, and the next touch takes it again", async () => {
+  const { browser } = await live();
+  await tap(100, 325);
+  await fireEvent.press(await screen.findByTestId("release"));
+  await waitFor(() => expect(browser.sent("browserDriverRelease")).toHaveLength(1));
+  await waitFor(() => expect(screen.queryByTestId("release")).toBeNull());
+  await tap(100, 325);
+  await waitFor(() => expect(browser.sent("browserDriverClaim")).toHaveLength(2));
+});
+
+test.each([["Tab"], ["Escape"], ["ArrowDown"], ["Backspace"]])("the key %s goes to the page", async (key) => {
+  const { browser } = await live();
+  await fireEvent.press(screen.getByTestId("tools-toggle"));
+  await fireEvent.press(screen.getByTestId(`key-${key}`));
+  await waitFor(() => expect(browser.commandsSent()).toMatchObject([{ command: "keypress", key }]));
+});
+
+test("a request for help is turned down with Cancel", async () => {
+  const pending = { requestId: "r", browserId: "headless-1", status: "pending", reason: "Sign in, please" };
+  const host = await open(new FakeBrowser(), [TAB], {
+    "GET /api/v1/browser/headless-1/handoff-status": () => ({ json: pending }),
+    "POST /api/v1/browser/headless-1/done-handoff": () => ({ json: { ...pending, status: "cancelled" } }),
+  });
+  await fireEvent.press(await screen.findByTestId("handoff-cancel"));
+  await waitFor(() => expect(screen.queryByText("Sign in, please")).toBeNull());
+  expect(host.asked.at(-1)?.body).toMatchObject({ outcome: "cancel" });
+});
+
+test("a computer that can open no tab says so instead of offering a form", async () => {
+  await open(null, [], { [CAPABILITIES]: () => ({ json: { capabilities: [] } }) });
+  expect(await screen.findByText("This computer can't open tabs from a phone")).toBeOnTheScreen();
+  expect(screen.queryByTestId("new-tab-address")).toBeNull();
+});
