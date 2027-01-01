@@ -14,6 +14,9 @@ export type ListProps<Item> = {
   estimatedItemSize: number;
   header?: ReactElement;
   empty?: ReactElement;
+  footer?: ReactElement;
+  /** Rows of one type take over each other's views while scrolling. Name the types where rows differ a lot. */
+  typeOf?: (item: Item) => string;
   /** Pulling down calls this; `refreshing` keeps the platform's spinner in place. */
   onRefresh?: () => void;
   refreshing?: boolean;
@@ -21,7 +24,7 @@ export type ListProps<Item> = {
 };
 
 /** A long list that scrolls under the header and the home indicator. */
-export function List<Item>({ data, keyOf, renderItem, estimatedItemSize, header, empty, onRefresh, refreshing = false, testID }: ListProps<Item>) {
+export function List<Item>({ data, keyOf, renderItem, estimatedItemSize, header, empty, footer, typeOf, onRefresh, refreshing = false, testID }: ListProps<Item>) {
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   return (
@@ -34,6 +37,8 @@ export function List<Item>({ data, keyOf, renderItem, estimatedItemSize, header,
       renderItem={({ item }) => <View style={styles.item}>{renderItem(item)}</View>}
       ListHeaderComponent={header}
       ListEmptyComponent={empty}
+      ListFooterComponent={footer}
+      getItemType={typeOf}
       contentInsetAdjustmentBehavior="automatic"
       // Android draws under its navigation bar: end above it, so that no row shows through the buttons.
       style={Platform.OS === "android" && { marginBottom: insets.bottom }}

@@ -130,6 +130,7 @@ export const LANE_LIFECYCLE_UNDO_MS: number;
 
 export type AgentLaunch = { readonly kind: "agentLaunch"; readonly agentType: string };
 export function buildSessionAgentLaunchStartup(input: { readonly agentType: string }): AgentLaunch | null;
+export const LAUNCHABLE_CHAT_AGENTS: ReadonlySet<string>;
 export function agentDisplayNameForType(agentType: string | undefined): string | undefined;
 export function buildRemoteSessionCreateRequest(args: {
   readonly requestId: string;

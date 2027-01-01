@@ -104,17 +104,18 @@ describe("one state for the whole screen", () => {
 });
 
 test("a computer that drops out keeps its list and leaves the others alone", async () => {
-  const [studio, laptop] = [worktreeComputer({ projects: [project("app", ["login"])] }), worktreeComputer({ projects: [project("site", [])] })];
-  const phone = await ready({ studio, laptop });
+  const computers = { studio: worktreeComputer({ projects: [project("app", ["login"])] }), laptop: worktreeComputer({ projects: [project("site", [])] }) };
+  const phone = await ready(computers);
   const before = phone.section("laptop");
   phone.see({ machines: [machine("studio", { listed: false, phase: null, route: null }), ...phone.fleet.state().sections.filter(({ name }) => name === "laptop").map((one) => one.machine)] });
   expect(phone.section("studio")?.state).toBe("away");
   expect(phone.rows("studio").map(({ label }) => label)).toEqual(["main", "login"]);
   expect(phone.section("laptop")).toBe(before);
-  studio.has.projects = [project("app", ["login", "search"])];
+  // It comes back over a new connection.
+  computers.studio = worktreeComputer({ projects: [project("app", ["login", "search"])] });
   phone.see({ machines: [machine("studio"), machine("laptop")] });
   await settle();
-  studio.subscribed();
+  computers.studio.subscribed();
   await settle();
   expect(phone.section("studio")?.state).toBe("ok");
   expect(phone.rows("studio").map(({ label }) => label)).toEqual(["main", "login", "search"]);

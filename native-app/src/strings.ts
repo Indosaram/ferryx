@@ -297,6 +297,8 @@ export const strings = {
     newWorktreeIn: (project: string) => `New worktree in ${project}`,
     computers: "Computers",
     allComputers: "All computers",
+    showTitle: "Show",
+    orderTitle: "Sort",
     show: { current: "Current", waiting: "Needs you", putAway: "Put away" },
     order: { saved: "Order of the computer", waiting: "Needs you first", name: "By name" },
     clear: "Clear filters",
@@ -336,7 +338,7 @@ export const strings = {
     collapse: "Collapse",
     expand: "Expand",
     menu: {
-      pin: "Pin", unpin: "Unpin", settle: "Settle", snooze: "Snooze", archive: "Archive", unsettle: "Unsettle", wake: "Wake", unarchive: "Unarchive",
+      pin: "Pin", unpin: "Unpin", settle: "Settle", snooze: "Snooze for 24 hours", archive: "Archive", unsettle: "Unsettle", wake: "Wake", unarchive: "Unarchive",
       copyPath: "Copy path", copyBranch: "Copy branch", reset: "Reset agent state", remove: "Delete worktree",
     },
     create: {
@@ -428,6 +430,7 @@ export const strings = {
     minutes: (count: number) => `${count}m`,
     hours: (count: number) => `${count}h`,
     days: (count: number) => `${count}d`,
+    rename: "Rename",
     newChat: "New chat",
     newTerminal: "New terminal",
     chooseAgent: "New chat with",
@@ -445,6 +448,7 @@ export const strings = {
     retry: "Try again",
     back: "Back to worktrees",
     close: "Close session",
+    closeShort: "Close",
     closeQuestion: (title: string) => `Close ${title}?`,
     closeDetail: "What runs in it ends, on every device.",
     cancel: "Cancel",

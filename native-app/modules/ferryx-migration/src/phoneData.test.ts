@@ -173,6 +173,35 @@ describe("the account", () => {
   });
 });
 
+describe("the session that was open last", () => {
+  const key = (scope: string, origin = RELAY) => `ferryx.account.last_target.v2.${encodeURIComponent(origin)}.${scope}`;
+  const old = { machineId: "attic", workspaceId: "w1", worktreeSlug: "fix", worktreeLabel: "Fix", worktreePath: "/w/fix", sessionId: "s1" };
+  const expected = { machineId: "attic", workspaceId: "w1", worktreeSlug: "fix", worktreeLabel: "Fix", sessionId: "s1" };
+
+  it.each([
+    ["plain", JSON.stringify(old)],
+    ["with the mark of its cache", JSON.stringify({ accountCacheIntent: 1, id: "a", value: JSON.stringify(old) })],
+  ])("is the one the previous app stored %s", async (_name, stored) => {
+    const { data } = await open({ ...SIGNED_IN, [key("s-hash")]: stored, [key("empty")]: "" });
+    expect(data.lastTarget()).toEqual(expected);
+  });
+
+  it("is not taken from another account service or from a damaged record", async () => {
+    const { data } = await open({ ...SIGNED_IN, [key("s", "https://other.example")]: JSON.stringify(old), [key("b")]: '{"machineId":"attic"}', [key("c")]: "{" });
+    expect(data.lastTarget()).toBeNull();
+  });
+
+  it("replaces the older one and goes with the account", async () => {
+    const { data, kept, settle } = await open({ ...SIGNED_IN, ...INSTALLATION, [key("s-hash")]: JSON.stringify(old) });
+    data.setLastTarget({ ...expected, sessionId: "s2" });
+    await settle();
+    expect(data.lastTarget()?.sessionId).toBe("s2");
+    expect(kept.has(key("s-hash"))).toBe(false);
+    await data.signOut();
+    expect(data.lastTarget()).toBeNull();
+  });
+});
+
 describe("the key of this phone", () => {
   let warnings: jest.SpyInstance;
   beforeEach(() => void (warnings = jest.spyOn(console, "warn").mockImplementation(() => undefined)));

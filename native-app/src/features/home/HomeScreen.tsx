@@ -1,0 +1,120 @@
+import type { NativeStackScreenProps } from "@react-navigation/native-stack";
+import { useDeferredValue, useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
+import { StyleSheet, View } from "react-native";
+
+import { strings } from "../../strings";
+import { EmptyState, ErrorNote, headerActions, headerStart, Loading, Row, Screen, space, Text, useSearchField } from "../../ui";
+import { useAccount, usePhoneData, useSignedIn } from "../account/AccountProvider";
+import { PlanLimitNotice } from "../account/PlanLimitNotice";
+import { useRoster, useRosterState } from "../machines/MachinesProvider";
+import { resumeOf } from "../worktrees/lastSession";
+import { useFleetState, useWorktrees } from "../worktrees/WorktreesProvider";
+import type { HomeParams } from "./screens";
+import { useHomeView } from "./useHomeView";
+import { isFiltered } from "./view";
+import { WorktreeList } from "./WorktreeList";
+
+type Props = NativeStackScreenProps<HomeParams, "Home"> & {
+  /** What the person should know about this phone's stored state. */
+  readonly notices: readonly string[];
+};
+
+/** The first screen: the worktrees of every computer, and the agents that work in them. */
+export function HomeScreen({ navigation, notices }: Props) {
+  const roster = useRoster();
+  const { machines, plan, failed, refreshing } = useRosterState();
+  const { signOut } = useAccount();
+  const signedIn = useSignedIn();
+  const fleet = useFleetState();
+  const { fleet: store } = useWorktrees();
+  const [view, setView] = useHomeView();
+  const [query, setQuery] = useState("");
+  const searchField = useSearchField();
+  const say = strings.home;
+  const filtered = isFiltered(view);
+
+  useLayoutEffect(() => {
+    navigation.setOptions({
+      ...searchField(say.search, setQuery),
+      // Signed out, the sign-in is the first screen and the way back leads there.
+      ...(signedIn ? headerStart({ icon: "person", label: strings.account.open, onPress: () => navigation.navigate("Account") }) : {}),
+      ...headerActions([
+        { icon: "computer", label: say.computers, onPress: () => navigation.navigate("Machines") },
+        { icon: filtered ? "filterOn" : "filter", label: filtered ? say.filtered : say.filter, onPress: () => navigation.navigate("HomeFilter") },
+        { icon: "add", label: say.newWorktree, onPress: () => navigation.navigate("NewWorktree") },
+      ]),
+    });
+  }, [navigation, signedIn, filtered, say, searchField]);
+
+  // A filter on a computer that was removed would hide everything for good.
+  const { computer } = view;
+  const known = machines.some(({ key }) => key === computer);
+  const settled = fleet.reading === "done";
+  useEffect(() => {
+    if (settled && computer !== null && !known) setView({ computer: null });
+  }, [settled, computer, known, setView]);
+  const shown = useDeferredValue(query);
+
+  if (plan) return <PlanLimitNotice limit={plan} busy={refreshing} onRetry={() => void roster.refresh()} onSignOut={() => void signOut()} />;
+  if (fleet.reading === "first") return <Loading label={say.loading} />;
+  if (fleet.reading === "slow") {
+    return (
+      <Screen>
+        <View style={styles.slow}>
+          <Loading label={say.loading} inline />
+          <ErrorNote message={say.slow} action={{ label: say.retry, onPress: () => void store.refresh() }} />
+          <Row icon="link" title={say.details} opens onPress={() => navigation.navigate("ConnectionDetails", {})} />
+        </View>
+      </Screen>
+    );
+  }
+  if (machines.length === 0 && !failed) {
+    const { none, noneDetail, nonePaired, nonePairedDetail, add } = strings.machines;
+    return signedIn ? <EmptyState title={none} message={noneDetail} action={{ label: add, onPress: () => navigation.navigate("AddComputer") }} /> : <EmptyState title={nonePaired} message={nonePairedDetail} />;
+  }
+  return (
+    <WorktreeList
+      testID="home"
+      fleet={fleet}
+      view={view}
+      query={shown}
+      header={
+        <View style={styles.notes}>
+          {notices.map((notice) => <ErrorNote key={notice} message={notice} />)}
+          <KeyNotice />
+          {failed ? <ErrorNote message={strings.machines.failed} action={{ label: say.retry, onPress: () => void store.refresh() }} /> : null}
+          {query === "" && !filtered ? <ResumeRow navigation={navigation} /> : null}
+        </View>
+      }
+    />
+  );
+}
+
+function KeyNotice() {
+  const missing = usePhoneData((data) => data.attachIdentity() === "importing");
+  return missing ? <ErrorNote message={strings.migration.keyMissing} /> : null;
+}
+
+/** Goes on with the session that was open last, here or on another device. */
+function ResumeRow({ navigation }: Pick<Props, "navigation">) {
+  const { last } = useWorktrees();
+  const fleet = useFleetState();
+  const resume = resumeOf(useSyncExternalStore(last.subscribe, last.target), fleet);
+  if (!resume) return null;
+  const { target, obstacle, title } = resume;
+  if (!target) {
+    return (
+      <View testID="resume" style={styles.obstacle}>
+        <Text variant="secondary">{title}</Text>
+        <Text variant="caption" color="textSecondary">{obstacle}</Text>
+      </View>
+    );
+  }
+  return <Row testID="resume" icon="undo" overline={strings.home.resume} title={title} opens onPress={() => navigation.navigate("Session", { ...target, title })} />;
+}
+
+const styles = StyleSheet.create({
+  slow: { padding: space.l, gap: space.l },
+  notes: { gap: space.s },
+  obstacle: { paddingHorizontal: space.l, paddingVertical: space.m, gap: 2 },
+});

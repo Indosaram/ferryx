@@ -1,19 +1,9 @@
 // The worktrees of all computers as the lines of one list.
 import type { Section } from "../worktrees/fleet";
-import { assignSessionsToWorktrees, filterSidebarModel, isAgentSession, isListedPane, phoneProjectLabel, phoneWorktreeLabel, type ProjectNode, remoteSidebarSignals, type RowLive, type SessionEntry, sessionLabels, sidebarLiveState, type WorktreeModel, type WorktreeNode } from "../worktrees/shared";
+import { filterSidebarModel, isAgentSession, phoneProjectLabel, type ProjectNode, type RowLive, type SessionEntry, sessionLabels, type WorktreeModel, type WorktreeNode } from "../worktrees/shared";
+import { placesOf } from "../worktrees/places";
+import { type Place, placeKey } from "../worktrees/target";
 import { collapsedKey, type HomeView, type Order, type Shown } from "./view";
-
-/** One worktree, or a plain folder, of a computer. */
-export type Place = {
-  readonly section: Section;
-  readonly project: ProjectNode;
-  readonly node: WorktreeNode;
-  readonly label: string;
-  readonly live: RowLive;
-  readonly sessions: readonly SessionEntry[];
-  /** It can be read but not used: its computer is away, or the worktree is out of date. */
-  readonly locked: boolean;
-};
 
 export type HomeRow =
   | { readonly kind: "computer"; readonly key: string; readonly section: Section }
@@ -24,19 +14,15 @@ export type HomeRow =
   | { readonly kind: "session"; readonly key: string; readonly place: Place; readonly session: SessionEntry; readonly title: string; readonly first: boolean }
   /** A worktree without agents; a press opens its terminal. */
   | { readonly kind: "worktree"; readonly key: string; readonly place: Place }
-  /** Below the agents of a worktree: its other sessions. */
+  /** Below a worktree: its terminals and its pull request. */
+  | { readonly kind: "unsynced"; readonly key: string }
   | { readonly kind: "more"; readonly key: string; readonly place: Place; readonly terminals: number }
   | { readonly kind: "away"; readonly key: string; readonly count: number; readonly open: boolean };
 
-const IDLE: RowLive = { active: false, slot: null, supervisorTyping: false };
 const AWAY = ["settled", "snoozed", "archived"];
 const isPutAway = ({ lifecycle }: WorktreeNode) => lifecycle !== null && AWAY.includes(lifecycle);
-const RANK: Readonly<Record<string, number>> = { waiting: 0, working: 1 };
-const rankOf = (session: SessionEntry) => RANK[session.activityState ?? ""] ?? 2;
 const NEEDS_YOU: readonly RowLive["slot"][] = ["waiting", "failed", "unread"];
 
-/** Agents that wait come first, then those that work. */
-export const byNeed = (sessions: readonly SessionEntry[]): SessionEntry[] => [...sessions].sort((a, b) => rankOf(a) - rankOf(b));
 const needsYou = ({ live, sessions }: Place) => NEEDS_YOU.includes(live.slot) || sessions.some(({ activityState }) => activityState === "waiting");
 
 const ORDER: Readonly<Record<Order, (a: Place, b: Place) => number>> = {
@@ -55,38 +41,15 @@ function shownProjects(model: WorktreeModel, show: Shown, query: string) {
 
 function rowsOfPlace(place: Place): HomeRow[] {
   const agents = place.sessions.filter(isAgentSession);
-  const key = `${place.section.key}/${place.node.key}`;
-  if (agents.length === 0) return [{ kind: "worktree", key, place }];
-  const titles = sessionLabels(agents, place.label);
+  const key = placeKey(place);
   const terminals = place.sessions.length - agents.length;
+  const more: HomeRow[] = (agents.length > 0 && terminals > 0) || place.node.pullRequest ? [{ kind: "more", key: `${key}#more`, place, terminals }] : [];
+  if (agents.length === 0) return [{ kind: "worktree", key, place }, ...more];
+  const titles = sessionLabels(agents, place.label);
   return [
     ...agents.map((session, index): HomeRow => ({ kind: "session", key: `${key}#${session.sessionId}`, place, session, title: titles[index] ?? place.label, first: index === 0 })),
-    ...(terminals > 0 || place.node.worktreeSlug !== null ? [{ kind: "more", key: `${key}#more`, place, terminals } as const] : []),
+    ...more,
   ];
-}
-
-const placesOfSection = new WeakMap<Section, ReadonlyMap<string, Place>>();
-
-/** Every worktree of a computer by its key, with its sessions. */
-export function placesOf(section: Section): ReadonlyMap<string, Place> {
-  const known = placesOfSection.get(section);
-  if (known) return known;
-  const places = new Map<string, Place>();
-  const { model } = section;
-  if (model) {
-    const live = sidebarLiveState(model, remoteSidebarSignals(model, section.sessions, null), "");
-    const owned = assignSessionsToWorktrees(section.sessions?.entries.filter(isListedPane), model.projects.flatMap(({ worktrees }) => worktrees));
-    for (const project of model.projects) {
-      for (const node of project.worktrees) {
-        places.set(node.key, {
-          section, project, node, label: phoneWorktreeLabel(node), live: live.rows[node.key] ?? IDLE,
-          sessions: byNeed(owned.get(node.key) ?? []), locked: section.state === "away" || node.stale,
-        });
-      }
-    }
-  }
-  placesOfSection.set(section, places);
-  return places;
 }
 
 /** The projects of a computer as the filters leave them. */
@@ -133,6 +96,7 @@ export function homeRows(sections: readonly Section[], view: HomeView, { query =
       ...(named ? [{ kind: "computer", key: `computer:${section.key}`, section } as const] : []),
       ...(section.state === "failed" || section.state === "away" ? [{ kind: "stale", key: `stale:${section.key}`, section } as const] : []),
       ...rows,
+      ...(section.model?.source === "inventory" && rows.length > 0 ? [{ kind: "unsynced", key: `unsynced:${section.key}` } as const] : []),
     ]),
     ...(found.length > 0 ? [{ kind: "away", key: "away", count: found.length, open } as const] : []),
     ...(open ? found.flatMap((section): HomeRow[] => [{ kind: "stale", key: `stale:${section.key}`, section }, ...rowsOfSection(section, view, query)]) : []),

@@ -14,6 +14,7 @@ import { dropMembersShownElsewhere, type SessionInventory, type WorktreeModel } 
 /** After the first computer answered, the others have this long before the list shows without them. */
 export const TOGETHER_MS = 1_500;
 export const SLOW_MS = 10_000;
+export const REFRESH_MS = 400;
 
 export type Section = {
   /** The computer's key in routes, as in the list of computers. */
@@ -164,7 +165,9 @@ export function createFleet(ports: FleetPorts) {
       if (refreshing) return;
       refreshing = true;
       update();
-      await Promise.allSettled([roster.refresh(), ...[...entries.values()].map(({ computer }) => computer.refresh())]);
+      // Shorter than this the spinner of a pull would only flash.
+      const shown = new Promise<void>((done) => void clock.after(REFRESH_MS, done));
+      await Promise.allSettled([shown, roster.refresh(), ...[...entries.values()].map(({ computer }) => computer.refresh())]);
       refreshing = false;
       update();
     },

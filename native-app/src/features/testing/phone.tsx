@@ -20,6 +20,7 @@ import { createMemoryThemeStorage, ThemeProvider } from "../../ui";
 import { AccountProvider } from "../account/AccountProvider";
 import type { AccountComputer, AccountService } from "../account/service";
 import { MachinesProvider } from "../machines/MachinesProvider";
+import { WorktreesProvider } from "../worktrees/WorktreesProvider";
 
 export const RELAY = "https://relay.ferryx.dev";
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -117,9 +118,11 @@ export async function openPhone({ stored = {}, computers = [], service: given, o
         <ConnectionProvider access={data} hosts={data} engine={engine}>
           <AccountProvider data={data} service={service} clock={clock}>
             <MachinesProvider clock={clock}>
-              <NavigationContainer ref={navigation}>
-                <RootStack notices={notices} />
-              </NavigationContainer>
+              <WorktreesProvider clock={clock}>
+                <NavigationContainer ref={navigation}>
+                  <RootStack notices={notices} />
+                </NavigationContainer>
+              </WorktreesProvider>
             </MachinesProvider>
           </AccountProvider>
         </ConnectionProvider>
