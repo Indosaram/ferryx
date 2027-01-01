@@ -101,8 +101,7 @@ fn format(
 /// another height shows the same rows from the top of the screen, or the last ones that fit, and one
 /// of another width wraps them again.
 ///
-/// The formatter writes one grid row per line, drops trailing blank rows and cannot tell history
-/// from screen. Filling the screen with newlines up to this terminal's height would push its rows
+/// The formatter writes one grid row per line and cannot tell history from screen. Filling the screen with newlines up to this terminal's height would push its rows
 /// out of a shorter one, so the history is scrolled off by itself and the cursor is placed from the
 /// last row written.
 pub fn reconstruction_bytes(
@@ -141,8 +140,10 @@ pub fn reconstruction_bytes(
         .split(|byte| *byte == b'\n')
         .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
         .collect();
-    // The formatter drops blank rows at the end; the history is complete and the cursor has a row.
-    lines.resize(lines.len().max(history + usize::from(cursor.y) + 1), b"");
+    // Blank rows below the cursor say nothing; the history is complete and the cursor has a row.
+    let needed = history + usize::from(cursor.y) + 1;
+    let written = lines.iter().rposition(|line| !line.is_empty());
+    lines.resize(needed.max(written.map_or(0, |row| row + 1)), b"");
     // A wrapped row fills its line, so the next one continues it without a line break.
     let continues = |row: usize| -> Result<bool, NativeTerminalError> {
         // Shorter than its columns, less the one a wide character did not fit in.
