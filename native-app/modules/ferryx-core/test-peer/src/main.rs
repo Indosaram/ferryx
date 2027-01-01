@@ -64,8 +64,11 @@ async fn main() {
     match args.as_slice() {
         ["keygen", file] => {
             let identity = generate_attach_identity();
-            std::fs::write(file, serialize_attach_identity(&identity).expect("serialize"))
-                .expect("write identity");
+            std::fs::write(
+                file,
+                serialize_attach_identity(&identity).expect("serialize"),
+            )
+            .expect("write identity");
             println!("{}", identity.public_key);
         }
         ["serve", file, direct, impostor, ice_ip, sample_command] => {
@@ -131,20 +134,28 @@ async fn serve_impostor(peer: Arc<Peer>, tcp: TcpStream) {
             let _ = socket.send(Message::Binary(forged.clone().into())).await;
         }
     }
-    peer.log(format_args!("IMPOSTOR closed, messages from the phone: {lengths:?} bytes"));
+    peer.log(format_args!(
+        "IMPOSTOR closed, messages from the phone: {lengths:?} bytes"
+    ));
 }
 
 /// Boxed, so that `offer` -> `attach` -> `serve` -> `answer` -> `offer` has a nameable Send future.
-fn attach<S>(peer: Arc<Peer>, carrier: S, session: String) -> Pin<Box<dyn Future<Output = ()> + Send>>
+fn attach<S>(
+    peer: Arc<Peer>,
+    carrier: S,
+    session: String,
+) -> Pin<Box<dyn Future<Output = ()> + Send>>
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     Box::pin(async move {
-        let responder = AttachResponder::new(&peer.identity, MACHINE_ID, &session, EPOCH)
-            .expect("responder");
+        let responder =
+            AttachResponder::new(&peer.identity, MACHINE_ID, &session, EPOCH).expect("responder");
         match responder.accept(carrier, |_| true).await {
             Ok((secure, _)) => serve(peer, secure_byte_stream(secure)).await,
-            Err(error) => peer.log(format_args!("REFUSED handshake, application bytes 0: {error}")),
+            Err(error) => peer.log(format_args!(
+                "REFUSED handshake, application bytes 0: {error}"
+            )),
         }
     })
 }
@@ -162,7 +173,9 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(peer: Arc<Peer>, mut stream: S
     }
     let mut pending = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
-    while !((pending.starts_with(b"ECHO") || pending.starts_with(b"SINK")) && pending.contains(&b'\n')) {
+    while !((pending.starts_with(b"ECHO") || pending.starts_with(b"SINK"))
+        && pending.contains(&b'\n'))
+    {
         if let Some((request, body)) = take_request(&mut pending) {
             let answer = answer(&peer, &request, body).await;
             let head = format!(
@@ -183,11 +196,16 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(peer: Arc<Peer>, mut stream: S
     }
     let mut hash = Sha256::new();
     let mut echoed = 0usize;
-    let line = pending.iter().position(|byte| *byte == b'\n').unwrap_or_default();
+    let line = pending
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .unwrap_or_default();
     let mut first = pending.split_off(line + 1);
     if pending.starts_with(b"SINK") {
         let words = String::from_utf8_lossy(&pending[4..line]).into_owned();
-        let mut words = words.split_whitespace().filter_map(|word| word.parse::<usize>().ok());
+        let mut words = words
+            .split_whitespace()
+            .filter_map(|word| word.parse::<usize>().ok());
         if let (Some(rate), Some(length)) = (words.next(), words.next()) {
             sink(&peer, &mut stream, first, rate, length).await;
         }
@@ -207,7 +225,9 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(peer: Arc<Peer>, mut stream: S
         if echoed >= 5 * 1024 * 1024 {
             if let Some(seconds) = pause.take() {
                 // The stall itself is what is under test.
-                peer.log(format_args!("PAUSE not reading for {seconds} s at {echoed} bytes"));
+                peer.log(format_args!(
+                    "PAUSE not reading for {seconds} s at {echoed} bytes"
+                ));
                 tokio::time::sleep(Duration::from_secs(seconds)).await;
                 peer.log("PAUSE reading again");
             }
@@ -217,7 +237,11 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(peer: Arc<Peer>, mut stream: S
             Ok(count) => first = chunk[..count].to_vec(),
         }
     }
-    let digest: String = hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+    let digest: String = hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     peer.log(format_args!("ECHO closed, {echoed} bytes, sha256 {digest}"));
 }
 
@@ -235,7 +259,8 @@ async fn sink<S: AsyncRead + AsyncWrite + Unpin>(
     let mut taken = first.len();
     let mut chunk = vec![0u8; 64 * 1024];
     while taken < length {
-        tokio::time::sleep_until(started + Duration::from_secs_f64(taken as f64 / rate as f64)).await;
+        tokio::time::sleep_until(started + Duration::from_secs_f64(taken as f64 / rate as f64))
+            .await;
         match stream.read(&mut chunk).await {
             Ok(0) | Err(_) => break,
             Ok(count) => {
@@ -244,10 +269,20 @@ async fn sink<S: AsyncRead + AsyncWrite + Unpin>(
             }
         }
     }
-    let digest: String = hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+    let digest: String = hash
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
     let seconds = started.elapsed().as_secs_f64();
-    peer.log(format_args!("SINK {taken} of {length} bytes in {seconds:.1} s, sha256 {digest}"));
-    if stream.write_all(format!("{digest}\n").as_bytes()).await.is_ok() {
+    peer.log(format_args!(
+        "SINK {taken} of {length} bytes in {seconds:.1} s, sha256 {digest}"
+    ));
+    if stream
+        .write_all(format!("{digest}\n").as_bytes())
+        .await
+        .is_ok()
+    {
         // Until the phone closes, so that the answer is not lost to a reset.
         while matches!(stream.read(&mut chunk).await, Ok(count) if count > 0) {}
     }
@@ -256,7 +291,12 @@ async fn sink<S: AsyncRead + AsyncWrite + Unpin>(
 /// Starts a second peer and returns once it listens.
 async fn start_victim(peer: &Peer) {
     let mut child = Command::new(std::env::current_exe().expect("own path"))
-        .args(["serve", &peer.identity_file, "127.0.0.1:18972", "127.0.0.1:18973"])
+        .args([
+            "serve",
+            &peer.identity_file,
+            "127.0.0.1:18972",
+            "127.0.0.1:18973",
+        ])
         .args([&peer.ice_ip.to_string(), "true"])
         .stdout(std::process::Stdio::piped())
         .kill_on_drop(true)
@@ -275,7 +315,9 @@ async fn start_victim(peer: &Peer) {
 
 /// The request line and body of the first complete HTTP request in `pending`, removed from it.
 fn take_request(pending: &mut Vec<u8>) -> Option<(String, Vec<u8>)> {
-    let end = pending.windows(4).position(|window| window == b"\r\n\r\n")?;
+    let end = pending
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")?;
     let head = String::from_utf8_lossy(&pending[..end]).into_owned();
     let length = head
         .lines()
@@ -320,7 +362,9 @@ async fn answer(peer: &Arc<Peer>, request: &str, body: Vec<u8>) -> Vec<u8> {
                 .expect("sample command");
             let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
             peer.log(format_args!("SAMPLE {tag}: {}", text.replace('\n', " | ")));
-            serde_json::json!({ "sample": text }).to_string().into_bytes()
+            serde_json::json!({ "sample": text })
+                .to_string()
+                .into_bytes()
         }
         _ => b"{}".to_vec(),
     }
