@@ -38,6 +38,7 @@ pub struct Machine {
 
 /// Serves until the relay ends the control channel.
 pub async fn run(identity: &str, relay: &str, token: &str, ice_ip: &str) {
+    tracing_subscriber::fmt::init();
     let machine = Arc::new(Machine {
         identity: parse_attach_identity(&std::fs::read(identity).expect("identity"))
             .expect("identity"),
@@ -232,6 +233,7 @@ where
             tokio::spawn(serve(Arc::clone(&machine), far, "webrtc"));
             async move { Ok::<_, std::io::Error>(near) }
         };
-        let _ = serve_secure_gateway(secure, gateway).await;
+        let ended = serve_secure_gateway(secure, gateway).await;
+        println!("the channel ended: {ended:?}");
     })
 }

@@ -188,7 +188,7 @@ async function startRelay(port: number) {
     NO_COLOR: "1",
   });
   await relay.line(/listening on/);
-  const machine = startWatched(need("CORE_HOST"), ["machine", identity, origin, "machine-secret", hostAddress()]);
+  const machine = startWatched(need("CORE_HOST"), ["machine", identity, origin, "machine-secret", hostAddress()], { RUST_LOG: "info,ferryx_remote_direct=debug,ferryx_remote_core=debug", NO_COLOR: "1" });
   await machine.line(/JOINED/);
   return { origin, machine, async kill() { await relay.kill(); await machine.line(/LEFT/); } };
 }
@@ -206,7 +206,7 @@ const createPeerConnection = ((configuration) => {
     const listen = channel.addEventListener.bind(channel);
     const send = channel.send.bind(channel);
     channel.send = (data: Uint8Array) => send(Buffer.from(data));
-    for (const name of ["open", "close", "error"]) listen(name, () => say(`channel ${name}, ${channel.bufferedAmount} bytes waiting`));
+    for (const name of ["open", "close", "error"]) listen(name, ({ error }: { error?: { errorDetail?: string; sctpCauseCode?: number } }) => say(`channel ${name}, ${channel.bufferedAmount} bytes waiting ${error?.errorDetail ?? ""} ${error?.sctpCauseCode ?? ""}`));
     channel.addEventListener = (name: string, listener: (event: object) => void) =>
       listen(name, name !== "message" ? listener : ({ data }: { data: Buffer | string }) => listener({ data: typeof data === "string" ? data : new Uint8Array(data).buffer }));
     return channel;
