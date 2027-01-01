@@ -4,6 +4,7 @@ use crate::harness::{
     bounded, pane_records, step, Pair, Stub, PROPAGATION, STUB_IGNORE_HUP_ENV, WAIT, WORKSPACE,
 };
 use ferryx_daemon::daemon::protocol::{DaemonRemoteEvent, DaemonResponse, DaemonStreamMessage};
+use ferryx_daemon_client::remote::machine_protocol::LayoutBase;
 use ferryx_paired_host_runtime::fleet_watcher::PAIRED_WORKSPACE_LAYOUT_CHANGED_EVENT;
 use rand::{rngs::StdRng, Rng as _, SeedableRng as _};
 use serde_json::{json, Value};
@@ -1234,8 +1235,15 @@ async fn scenario_h_layout_and_marks_through_a_forwarded_route() {
     let seen = serde_json::to_value(seen).unwrap();
     assert_eq!(seen["worktreeOrder"], view["worktreeOrder"]);
     assert_eq!(seen["marks"], view["marks"]);
-    let reversed: Vec<_> = layout.tabs.into_iter().rev().collect();
-    let put = client.layout_put(WORKSPACE, None, layout.revision, reversed);
+    let reversed: Vec<_> = layout.tabs.iter().cloned().rev().collect();
+    let another = LayoutBase {
+        revision: layout.revision,
+        start_id: Some("another".into()),
+    };
+    let put = client.layout_put(WORKSPACE, None, another, reversed.clone());
+    let refused = bounded("the put of another start", put).await.unwrap();
+    assert!(refused.conflict);
+    let put = client.layout_put(WORKSPACE, None, &layout, reversed);
     bounded("the forwarded layout put", put)
         .await
         .expect("layout put");

@@ -20,6 +20,7 @@ import {
   type ShownPane,
   type UnshownSharedTab,
 } from "./layoutSync";
+import { createLayoutState } from "./layout";
 import { forgetWithSnapshot } from "./workspaceSnapshotCache";
 import type { WorkspaceAction, WorkspaceState } from "./workspaceStore";
 
@@ -224,8 +225,9 @@ export function noteLayoutRemoval(action: WorkspaceAction, workspaceId: string, 
   const isSavedNow = !REPEATED_EDITS.has(action.type);
   const edited: string[] = [];
   for (const [worktreeKey, entry] of entries.get(workspaceId) ?? []) {
-    const from = layoutAt(before, entry);
     const to = layoutAt(after, entry);
+    // The first tab of a worktree makes its layout.
+    const from = layoutAt(before, entry) ?? (to && createLayoutState());
     const memory = currentOf(entry);
     if (!from || !to || from === to || !memory) continue;
     const order = memory.mine.map((tab) => tab.id);

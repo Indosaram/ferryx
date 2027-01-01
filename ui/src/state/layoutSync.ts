@@ -2385,11 +2385,12 @@ export function createLayoutSyncLoop({
    * - `doc` continues the known one if it has the same start and no lower revision. An older daemon names
    *   no start: then a higher revision continues it, and an equal one does if it says the same.
    * - Otherwise the owner dropped or lost the known document, or went back to an older copy, and somebody
-   *   began it again. If the same daemon still runs and `doc` has a tab of the known one that a window made,
-   *   its writer knew that document, and what it left out was closed. An owner makes its own tabs
-   *   again by itself, so those say nothing.
-   * - In every other case nobody can tell a closed tab from a lost one, so nothing counts as closed: a
-   *   closed tab that returns can be closed again, a lost one is gone.
+   *   began it again. Nobody can tell a tab closed there from one its writer never saw, so nothing counts as
+   *   closed: a closed tab that returns can be closed again, a lost one is gone. A tab both have does not
+   *   help: the writer may have been away since an older revision.
+   * - Without the start of both, a guess: if the same daemon still runs and `doc` has a tab of the known
+   *   one that a window made, its writer knew that document, and what it left out was closed. An owner makes
+   *   its own tabs again by itself, so those say nothing.
    */
   async function baseOf(doc: SharedLayout): Promise<SharedTab[] | null> {
     const last = known;
@@ -2398,6 +2399,7 @@ export function createLayoutSyncLoop({
       ? doc.startId === last.startId && doc.revision >= last.revision
       : doc.revision > last.revision || (doc.revision === last.revision && isSameRevision(doc.tabs, last.tabs));
     if (isContinued) return last.tabs;
+    if (doc.startId && last.startId) return heldBefore(doc.tabs, last.tabs);
     const made = new Set(last.tabs.flatMap(({ id }) => (id.startsWith(OWNER_TAB_PREFIX) ? [] : [id])));
     const isKnownToWriter = doc.tabs.some(({ id }) => made.has(id)) && await isSameOwner?.() === true;
     return isKnownToWriter ? last.tabs : heldBefore(doc.tabs, last.tabs);

@@ -4721,6 +4721,17 @@ async fn ssh_documents_of_an_unlinked_machine_are_unknown_and_never_overwrite_it
         assert_eq!(leaf_session(&target.layout_for(&remote_id, None)), "theirs");
         let mut tabs = current.tabs;
         tabs[0].label = "renamed".into();
+        // The machine's document can be another one at the same revision.
+        let another = m::LayoutBase {
+            revision: current.revision,
+            start_id: Some("another".into()),
+        };
+        assert!(matches!(
+            writer
+                .write_layout(&ssh_id, None, another, tabs.clone())
+                .await,
+            Err(LayoutPutError::Conflict(_))
+        ));
         writer
             .write_layout(&ssh_id, None, current.revision, tabs)
             .await

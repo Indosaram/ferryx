@@ -67,11 +67,12 @@ describe("paired desktop operation boundary", () => {
 
     await adapter.layoutGet("project-a", 4, "main");
     await adapter.layoutPut("project-a", 4, layoutWrite.tabs, "main");
+    await adapter.layoutPut("project-a", 4, layoutWrite.tabs, "main", "start-1");
     await adapter.viewGet("project-a", 2);
     await adapter.viewPut("project-a", 2, { worktreeOrder: viewWrite.worktreeOrder, read: viewWrite.read! });
 
     expect(invoke.mock.calls.slice(1).map(([, args]) => args.request)).toStrictEqual(
-      [layoutRead, layoutWrite, viewRead, viewWrite].map(operation => ({ hostId: host.hostId, generation: "7", operation })),
+      [layoutRead, layoutWrite, { ...layoutWrite, baseStartId: "start-1" }, viewRead, viewWrite].map(operation => ({ hostId: host.hostId, generation: "7", operation })),
     );
   });
 

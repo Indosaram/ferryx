@@ -2193,10 +2193,7 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         'a,
         Result<crate::remote::machine_protocol::SharedLayout, LayoutPutError>,
     > {
-        Box::pin(
-            self.0
-                .write_layout(workspace_id, worktree_key, base, tabs),
-        )
+        Box::pin(self.0.write_layout(workspace_id, worktree_key, base, tabs))
     }
 
     fn wait_layout_for<'a>(
@@ -2603,12 +2600,13 @@ impl DaemonSessionService {
         after_revision: u64,
         timeout: Duration,
     ) -> SharedLayout {
-        crate::daemon::pane_continuity::store::wait_for_other_revision(
+        // A document that is dropped and begun again can be back at the same revision by the next read.
+        let start_id = self.layout_for(workspace_id, worktree_key).start_id;
+        crate::daemon::pane_continuity::store::wait_while_held(
             self.layout_generation.subscribe(),
-            after_revision,
             timeout,
             || self.layout_for(workspace_id, worktree_key),
-            |layout| layout.revision,
+            |layout| layout.revision == after_revision && layout.start_id == start_id,
         )
         .await
     }

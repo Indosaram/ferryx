@@ -8,7 +8,8 @@ use crate::paired_host::client::{
     ClientError, MachineClient, Operation, OperationRequest, OperationResponse, OperationResult,
 };
 use crate::remote::machine_protocol::{
-    Completeness, LayoutBase, RemoteTerminalTarget, Session, SharedPane, SharedPaneDirection, SharedTab,
+    Completeness, LayoutBase, RemoteTerminalTarget, Session, SharedPane, SharedPaneDirection,
+    SharedTab,
 };
 use ferryx_foundation::ipc_error::IpcError;
 use ferryx_foundation::scoped_contracts::Epoch;

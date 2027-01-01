@@ -187,7 +187,8 @@ function machine(hostId: string | null) {
         reading -= 1;
       }
     }
-    while (after !== undefined && read().revision === after) await new Promise<void>((resolve) => { polls.add(resolve); });
+    const { startId } = read();
+    while (after !== undefined && read().revision === after && read().startId === startId) await new Promise<void>((resolve) => { polls.add(resolve); });
     reached();
     return wire(read());
   };
@@ -710,6 +711,21 @@ describe("an edit made here", () => {
   });
 
   const gone: WorkspaceAction = { type: "BROWSER_SESSION_GONE", browserId: "browser-shared-a" };
+
+  it.each([["the open project", X], ["another project", Y], ["a paired project", P]] as const)("sends the first tab of a worktree without a layout: %s", async (_name, project) => {
+    const owner = project === P ? hosts[HOST_A] : local;
+    const id = project === P ? "p" : project.workspaceId;
+    owner.sessions = ["s-any"];
+    owner.write([web("m")], id, "main");
+    const app = await openWindow({ projects: project === P ? [X, P] : [X, Y] });
+    await advance(90_000);
+    const path = featureOf(project.repoRoot);
+    expect(app.layoutAt(project.workspaceId, path)).toBeUndefined();
+    app.dispatch(project.workspaceId, added(path));
+    await advance(2_000);
+    expect(owner.ids(id, "wt:feat")).toEqual(["added"]);
+    expect(app.tabs(project.workspaceId, path)).toEqual(["added"]);
+  });
 
   it("closes a browser tab of a parked worktree from Browser mode", async () => {
     local.write([web("a"), web("b")], "y", "wt:feat");
@@ -1612,10 +1628,15 @@ describe("an owner that keeps 256 documents", () => {
     expect(local.puts).toHaveLength(258);
   });
 
+  // With a start of its own the document says nothing about the tab it lacks: the other window cannot tell
+  // the one who closed it from one who never saw it, so the tab comes back once.
   it.each([
-    ["close", { type: "BROWSER_SESSION_GONE", browserId: "browser-shared-a" }, [["b", "b"]]],
-    ["rename", { type: "RENAME_TAB", tabId: "a", label: "new" }, [["a", "new"], ["b", "b"]]],
-  ] as [string, WorkspaceAction, string[][]][])("keeps a %s made in one window after it dropped the document, also in the other", async (_name, action, tabs) => {
+    ["rename", true, { type: "RENAME_TAB", tabId: "a", label: "new" }, [["a", "new"], ["b", "b"]]],
+    ["rename", false, { type: "RENAME_TAB", tabId: "a", label: "new" }, [["a", "new"], ["b", "b"]]],
+    ["close", false, { type: "BROWSER_SESSION_GONE", browserId: "browser-shared-a" }, [["b", "b"]]],
+    ["close of a tab that comes back once", true, { type: "BROWSER_SESSION_GONE", browserId: "browser-shared-a" }, [["a", "a"], ["b", "b"]]],
+  ] as [string, boolean, WorkspaceAction, string[][]][])("agrees on a %s made in one window after it dropped the document, also in the other (starts are marked: %s)", async (_name, marks, action, tabs) => {
+    local.marksStarts = marks;
     for (let revision = 0; revision < 4; revision += 1) local.write([web("a"), web("b")], "y", "main");
     local.sessions = ["s-any"];
     const first = await openWindow();
@@ -1631,6 +1652,71 @@ describe("an owner that keeps 256 documents", () => {
       expect(app.tabs("y", Y.repoRoot)).toEqual(tabs.map(([id]) => id));
       expect(app.labels("y", Y.repoRoot)).toEqual(tabs.map(([, label]) => label));
     }
+  });
+
+  it.each(["y", "x"])("loses no tab when a desktop that was away begins a dropped document from an older one: %s on screen here", async (open) => {
+    local.sessions = ["s-any"];
+    local.write([web("a")], "y", "main");
+    const before = await openWindow();
+    const saved = before.save();
+    before.quit();
+    for (let count = 0; count < 3; count += 1) local.write([web("a"), web("b")], "y", "main");
+    const here = await openWindow({ open: open === "y" ? Y : X });
+    await advance(10_000);
+    expect(here.tabs("y", Y.repoRoot)).toEqual(["a", "b"]);
+    local.documents.delete("y/main");
+    const back = await openWindow({ modules: await anotherWindow(), saved, open: Y });
+    await advance(60_000);
+    for (const app of [here, back]) expect(app.tabs("y", Y.repoRoot)).toEqual(["a", "b"]);
+    expect(local.ids("y", "main")).toEqual(["a", "b"]);
+  });
+
+  it("is seen at once on screen when it is begun again at the known revision", async () => {
+    local.documents.delete("x/main");
+    local.sessions = ["s-any"];
+    local.write([web("m")], "x", "main");
+    const app = await openWindow();
+    await advance(5_000);
+    saves = [];
+    local.documents.delete("x/main");
+    act(() => local.write([web("m")], "x", "main"));
+    await advance();
+    // The next start needs to know which document this layout equals.
+    expect(saves).toContain("x");
+    expect(JSON.stringify(app.save().workspaces.x)).toContain(JSON.stringify({ startId: local.doc("x", "main")?.startId }).slice(1, -1));
+    local.documents.delete("x/main");
+    act(() => local.write([web("p")], "x", "main"));
+    await advance();
+    expect(app.tabs("x", X.repoRoot).sort()).toEqual(["m", "p"]);
+  });
+
+  it.each([["with", true], ["without", false]])("keeps the tabs of the new document when one on screen is edited at the same moment, known %s its start", async (_name, marks) => {
+    local.documents.delete("x/main");
+    local.sessions = ["s-any"];
+    local.marksStarts = marks;
+    local.write([web("m")], "x", "main");
+    const app = await openWindow();
+    await advance(5_000);
+    local.marksStarts = true;
+    local.documents.delete("x/main");
+    act(() => local.write([web("phone")], "x", "main"));
+    app.dispatch("x", { type: "RENAME_TAB", tabId: "m", label: "mine" });
+    await advance(10_000);
+    expect(local.doc("x", "main")?.tabs.map(({ label }) => label).sort()).toEqual(["mine", "phone"]);
+    expect(app.labels("x", X.repoRoot)?.sort()).toEqual(["mine", "phone"]);
+  });
+
+  it("stays without the tab closed elsewhere when this window's record is of a version that named no start", async () => {
+    local.sessions = ["s-any"];
+    for (let count = 0; count < 3; count += 1) local.write([web("a"), web("b")], "y", "main");
+    const before = await openWindow();
+    const saved = JSON.parse(JSON.stringify(before.save()).replace(/"startId":"[^"]+",?/g, "")) as PersistedWorkspaceSession;
+    before.quit();
+    local.write([web("b")], "y", "main");
+    const app = await openWindow({ saved });
+    await advance(60_000);
+    expect(app.tabs("y", Y.repoRoot)).toEqual(["b"]);
+    expect(local.ids("y", "main")).toEqual(["b"]);
   });
 
   it("takes no tab with it when a new daemon already holds a newer, smaller document", async () => {
@@ -1816,6 +1902,26 @@ describe("what is saved", () => {
     edits = [];
     app.dispatch("x", added(X_FEATURE));
     expect(edits).toEqual(["x"]);
+  });
+
+  it("holds the name given to a tab right before the window closes, and sends it after a restart", async () => {
+    for (const workspaceId of ["x", "y"]) local.write([web("a"), terminal("t")], workspaceId, "main");
+    const before = await openWindow();
+    let written: PersistedWorkspaceSession | null = null;
+    setLayoutSaver((_workspaceId, isEdit) => { if (isEdit) written = before.save(); });
+    for (const workspaceId of ["x", "y"]) {
+      before.dispatch(workspaceId, { type: "RENAME_TAB", tabId: "t", label: "mine" });
+      before.dispatch(workspaceId, { type: "RENAME_TAB", tabId: "a", label: "docs" });
+    }
+    before.quit();
+    expect(local.puts).toEqual([]);
+
+    const app = await openWindow({ saved: written });
+    await advance(10_000);
+    for (const workspaceId of ["x", "y"]) {
+      expect(local.doc(workspaceId, "main")?.tabs).toMatchObject([{ id: "a", label: "docs" }, { id: "t", customLabel: "mine" }]);
+      expect(app.stateOf(workspaceId)?.layout.tabs).toMatchObject([{ id: "a", label: "docs" }, { id: "t", customLabel: "mine" }]);
+    }
   });
 
   it("is not written at once for a title, a remote document or each step of a drag", async () => {

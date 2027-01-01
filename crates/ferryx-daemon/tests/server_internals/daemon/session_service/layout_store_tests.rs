@@ -335,6 +335,20 @@ async fn layout_start_id_is_not_given_to_a_document_an_older_daemon_started() {
 }
 
 #[tokio::test]
+async fn layout_long_poll_answers_when_its_document_begins_again_at_the_same_revision() {
+    use futures_util::FutureExt;
+    let service = service().session_service;
+    service.put_layout("ws", 0, vec![]).await.unwrap();
+    let mut waiter = Box::pin(service.wait_layout("ws", 1, Duration::from_secs(600)));
+    assert!(waiter.as_mut().now_or_never().is_none());
+    // Nothing polls the waiter between the two writes, so it never sees revision 0.
+    service.forget_layout("ws").await.unwrap();
+    let again = service.put_layout("ws", 0, vec![]).await.unwrap();
+    let heard = tokio::time::timeout(Duration::from_secs(30), waiter).await;
+    assert_eq!(heard.expect("answered"), again);
+}
+
+#[tokio::test]
 async fn layout_store_long_poll_answers_at_once_after_a_revision_regression() {
     // A forgotten or evicted document reads as revision 0 while the client still remembers
     // revision 5: the poll must answer instead of parking until the timeout.
