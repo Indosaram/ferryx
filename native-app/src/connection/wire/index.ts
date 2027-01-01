@@ -8,7 +8,7 @@ import { readContinuity, writeContinuity } from "./accountApi";
 import { createAccountOpener } from "./account";
 import { loadNative } from "./native";
 import { createPairedOpener } from "./paired";
-import type { WirePorts } from "./ports";
+import { standardErrors, type WirePorts } from "./ports";
 import type { TunnelCore } from "./tunnels";
 
 const keyOf = (target: Target) => (target.kind === "account" ? `account:${target.machineId}` : `paired:${target.computer.hostId}`);
@@ -42,12 +42,7 @@ export const createEngine: typeof CreateEngine = ({ access, routes, network, app
       randomBytes: (length) => loadNative().crypto.randomBytes(length),
       sha1: (data) => loadNative().crypto.sha1(data),
     },
-    // Expo's fetch has an error class of its own for a host that does not answer, and the relay
-    // code passes over such a host by the TypeError that the standard asks for.
-    fetch: (url, init) =>
-      fetch(url, init).catch((error: unknown) => {
-        throw error instanceof TypeError ? error : new TypeError("the request got no answer");
-      }),
+    fetch: standardErrors((url, init) => fetch(url, init)),
     app,
     access,
     routes,

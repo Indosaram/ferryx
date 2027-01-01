@@ -21,6 +21,21 @@ export interface WirePorts {
   warn(message: string): void;
 }
 
+/**
+ * Expo's fetch has an error class of its own for a host that does not answer, and the relay code
+ * passes over such a host by the TypeError that the standard asks for.
+ */
+export function standardErrors(fetch: FetchPort): FetchPort {
+  return async (url, init) => {
+    try {
+      return await fetch(url, init);
+    } catch (error) {
+      if (error instanceof TypeError || init?.signal?.aborted) throw error;
+      throw new TypeError("the request got no answer");
+    }
+  };
+}
+
 /** Rust holds the phone's private key, so nothing here has one to give. */
 const KEY_IN_RUST = { publicKey: "", privateKey: "" };
 

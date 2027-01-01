@@ -7,7 +7,7 @@ import type { LiveConnection, PairedComputer, RouteHint, RoutePreferences } from
 import { createAccountOpener } from "./account";
 import { createEngine, networkOf } from "./index";
 import { createPairedOpener } from "./paired";
-import type { WirePorts } from "./ports";
+import { standardErrors, type WirePorts } from "./ports";
 
 type Reply = { status: number; body?: unknown; headers?: Record<string, string>; text?: string } | Error;
 
@@ -39,14 +39,14 @@ function setup({ clock = manualClock(), access = fakeAccess(), webrtc = false }:
     core: machine.core,
     clock,
     crypto: { randomBytes: (length) => new Uint8Array(length).fill(7), sha1: async (data) => new Uint8Array(createHash("sha1").update(data).digest()) },
-    async fetch(url, init) {
+    fetch: standardErrors(async (url, init) => {
       const { origin, pathname, search } = new URL(url);
       const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
       calls.push({ method: init?.method ?? "GET", url, auth: (init?.headers as Record<string, string> | undefined)?.Authorization, body });
       const reply = service.reply(`${origin === SESSION.origin ? "" : origin}${pathname}`) ?? relay(pathname + search);
       if (reply instanceof Error) throw reply;
       return new Response(reply.text ?? JSON.stringify(reply.body ?? {}), { status: reply.status, headers: reply.headers });
-    },
+    }),
     app: app.port,
     access: access.port,
     routes: { replaceHints: (_host, hints) => void routes.hints.push(hints), rememberRoute: (_host, origin) => void routes.remembered.push(origin) },
@@ -216,7 +216,8 @@ describe("an account computer over the relay", () => {
     const t = setup();
     const home = "https://home.test";
     t.service.reply = (path) => {
-      if (path.startsWith(home)) return new TypeError("no answer");
+      // As Expo's fetch fails: not with the TypeError of the standard.
+      if (path.startsWith(home)) return Object.assign(new Error("no answer"), { name: "FetchError" });
       if (path.endsWith("/grants")) return { status: 200, body: { pairingToken: "grant", machineAttachPublicKey: "key-A", relayOrigin: SESSION.origin, homeOrigin: home, routeEpoch: 1 } };
       return undefined;
     };
