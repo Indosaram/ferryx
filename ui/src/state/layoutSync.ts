@@ -3541,8 +3541,10 @@ export function createLayoutSyncLoop({
     clearWaits();
     rebases = 0;
     unread = true;
-    const outcome = await pollOnce();
-    return stopped || outcome === "unjudged" || outcome === "late" || pending || questionWait !== null ? "unsettled" : "settled";
+    let outcome = await pollOnce();
+    // Only the answer to a put of this pass makes one late.
+    while (outcome === "late" && !stopped) outcome = await pollOnce();
+    return stopped || outcome === "unjudged" || pending || questionWait !== null ? "unsettled" : "settled";
   }
 
   function syncOnce(): Promise<"settled" | "unsettled"> {
