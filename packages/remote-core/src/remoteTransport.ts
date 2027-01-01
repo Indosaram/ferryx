@@ -1,4 +1,5 @@
-import type { TerminalAttachment, TerminalTransport, Unsubscribe } from "./types";
+import type { FetchPort } from "./ports";
+import type { TerminalAttachment, TerminalTransport, Unsubscribe } from "./terminalTransport";
 
 export const MAX_OUTBOUND_BUFFER_BYTES = 4096;
 
@@ -23,31 +24,51 @@ interface RemoteSessionRow {
   running?: boolean;
 }
 
+/** The part of a browser or React Native `WebSocket` this transport uses. */
+export interface TerminalSocket {
+  binaryType: string;
+  readonly readyState: number;
+  onopen: (() => void) | null;
+  onmessage: ((event: { data: unknown }) => void) | null;
+  send(data: string | Uint8Array): void;
+  close(): void;
+}
+
+export interface TerminalTransportPorts {
+  fetch: FetchPort;
+  createSocket(url: string): TerminalSocket;
+}
+
+/** `WebSocket.OPEN`. */
+const SOCKET_OPEN = 1;
+
 export class WebSocketTerminalTransport implements TerminalTransport {
+  private ports: TerminalTransportPorts;
   private baseUrl: string;
   private token: string;
-  private sockets: Map<string, WebSocket> = new Map();
+  private sockets: Map<string, TerminalSocket> = new Map();
   private outputListeners: Map<string, Set<(data: Uint8Array) => void>> = new Map();
   private outboundBuffers: Map<string, PendingPayload[]> = new Map();
   private outboundBufferBytes: Map<string, number> = new Map();
   private outboundDropCounts: Map<string, number> = new Map();
   private onOutboundDropCallback?: (sessionId: string, droppedBytes: number) => void;
 
-  constructor(baseUrl: string, token: string) {
+  constructor(baseUrl: string, token: string, ports: TerminalTransportPorts) {
+    this.ports = ports;
     this.baseUrl = baseUrl.replace(/\/$/, "");
     this.token = token;
   }
 
   async listSessions() {
     // Credentials belong in the Authorization header, never the query string.
-    const res = await fetch(`${this.baseUrl}/api/v1/sessions`, {
+    const res = await this.ports.fetch(`${this.baseUrl}/api/v1/sessions`, {
       headers: { Authorization: `Bearer ${this.token}` },
     });
     if (!res.ok) throw new Error(`Failed to list sessions: ${res.statusText}`);
-    const data = await res.json();
+    const data = (await res.json()) as RemoteSessionRow[] | { sessions?: RemoteSessionRow[] } | null;
     const rows: RemoteSessionRow[] = Array.isArray(data)
       ? data
-      : Array.isArray(data?.sessions)
+      : data && Array.isArray(data.sessions)
         ? data.sessions
         : [];
     return rows.map((s: RemoteSessionRow) => ({
@@ -71,7 +92,7 @@ export class WebSocketTerminalTransport implements TerminalTransport {
   /// over HTTP keeps the permanent token in a header, so the URL that reaches
   /// browser history and gateway access logs is only redeemable once.
   private async mintSocketTicket(target: string): Promise<string> {
-    const res = await fetch(`${this.baseUrl}/api/v1/socket-ticket`, {
+    const res = await this.ports.fetch(`${this.baseUrl}/api/v1/socket-ticket`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${this.token}`,
@@ -80,9 +101,9 @@ export class WebSocketTerminalTransport implements TerminalTransport {
       body: JSON.stringify({ target }),
     });
     if (!res.ok) throw new Error(`Failed to mint socket ticket: ${res.statusText}`);
-    const { ticket } = await res.json();
+    const { ticket } = (await res.json()) as { ticket?: string };
     if (!ticket) throw new Error("Socket ticket response did not contain a ticket");
-    return ticket as string;
+    return ticket;
   }
 
   async attach(sessionId: string, _afterSequence?: string | null): Promise<TerminalAttachment> {
@@ -91,7 +112,7 @@ export class WebSocketTerminalTransport implements TerminalTransport {
     const ticket = await this.mintSocketTicket(`/api/v1/terminal/${sessionId}`);
     const wsUrl = `${wsProto}://${host}/api/v1/terminal/${sessionId}?ticket=${encodeURIComponent(ticket)}`;
 
-    const ws = new WebSocket(wsUrl);
+    const ws = this.ports.createSocket(wsUrl);
     ws.binaryType = "arraybuffer";
 
     const listeners = this.outputListeners.get(sessionId) ?? new Set();
@@ -102,7 +123,7 @@ export class WebSocketTerminalTransport implements TerminalTransport {
     };
     // A single open handler: flushing from both addEventListener and onopen ran it twice per open.
     ws.onopen = () => flush();
-    if (ws.readyState === WebSocket.OPEN) {
+    if (ws.readyState === SOCKET_OPEN) {
       flush();
     }
 
@@ -111,7 +132,7 @@ export class WebSocketTerminalTransport implements TerminalTransport {
       if (typeof event.data === "string") {
         data = new TextEncoder().encode(event.data);
       } else {
-        data = new Uint8Array(event.data);
+        data = new Uint8Array(event.data as ArrayBuffer);
       }
       for (const listener of listeners) {
         listener(data);
@@ -136,7 +157,7 @@ export class WebSocketTerminalTransport implements TerminalTransport {
     this.outboundBufferBytes.set(sessionId, currentBytes + byteLength);
   }
 
-  private flushOutboundBuffer(sessionId: string, ws: WebSocket): void {
+  private flushOutboundBuffer(sessionId: string, ws: TerminalSocket): void {
     const queue = this.outboundBuffers.get(sessionId);
     if (!queue || queue.length === 0) return;
     this.outboundBuffers.delete(sessionId);
@@ -166,7 +187,7 @@ export class WebSocketTerminalTransport implements TerminalTransport {
   write(sessionId: string, data: string | Uint8Array) {
     const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
     const ws = this.sockets.get(sessionId);
-    if (ws && ws.readyState === WebSocket.OPEN && (this.outboundBufferBytes.get(sessionId) ?? 0) === 0) {
+    if (ws && ws.readyState === SOCKET_OPEN && (this.outboundBufferBytes.get(sessionId) ?? 0) === 0) {
       ws.send(bytes);
       return;
     }
@@ -176,7 +197,7 @@ export class WebSocketTerminalTransport implements TerminalTransport {
   resize(sessionId: string, cols: number, rows: number) {
     const payload = JSON.stringify({ type: "resize", cols, rows });
     const ws = this.sockets.get(sessionId);
-    if (ws && ws.readyState === WebSocket.OPEN && (this.outboundBufferBytes.get(sessionId) ?? 0) === 0) {
+    if (ws && ws.readyState === SOCKET_OPEN && (this.outboundBufferBytes.get(sessionId) ?? 0) === 0) {
       ws.send(payload);
       return;
     }
@@ -187,7 +208,7 @@ export class WebSocketTerminalTransport implements TerminalTransport {
   signal(sessionId: string, signal: "interrupt" | "terminate" | "kill") {
     const payload = JSON.stringify({ type: "signal", signal });
     const ws = this.sockets.get(sessionId);
-    if (ws && ws.readyState === WebSocket.OPEN && (this.outboundBufferBytes.get(sessionId) ?? 0) === 0) {
+    if (ws && ws.readyState === SOCKET_OPEN && (this.outboundBufferBytes.get(sessionId) ?? 0) === 0) {
       ws.send(payload);
       return;
     }

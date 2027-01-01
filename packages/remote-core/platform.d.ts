@@ -70,11 +70,16 @@ interface RequestInit {
   headers?: HeadersInit;
   body?: BodyInit | null;
   signal?: AbortSignal | null;
+  cache?: "no-store";
+  credentials?: "omit";
+  redirect?: "error";
+  mode?: "cors";
 }
 declare class Response {
   constructor(body?: BodyInit | null, init?: { status?: number; headers?: HeadersInit });
   readonly status: number;
   readonly ok: boolean;
+  readonly statusText: string;
   readonly headers: Headers;
   clone(): Response;
   json(): Promise<unknown>;
