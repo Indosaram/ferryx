@@ -2994,11 +2994,11 @@ describe("a read answered before a put and delivered after it", () => {
 
 describe("a read sent before the owner lost its documents and delivered after the one begun instead was shown", () => {
   const before = [paneTab("a"), paneTab("b")];
-  it.each<[what: string, late: SharedLayout, startId: string | undefined]>([
-    ["the lost document", { ...emptyDoc(8), startId: "lost", tabs: before }, "begun"],
-    ["no document", emptyDoc(0), "begun"],
-    ["the lost document of an owner that names no start", { ...emptyDoc(8), tabs: before }, undefined],
-  ])("undoes nothing with %s", async (_what, late, startId) => {
+  it.each<[what: string, late: SharedLayout, startId: string | undefined, next: number | null]>([
+    ["the lost document", { ...emptyDoc(8), startId: "lost", tabs: before }, "begun", null],
+    ["no document", emptyDoc(0), "begun", 3],
+    ["the lost document of an owner that names no start", { ...emptyDoc(8), tabs: before }, undefined, null],
+  ])("undoes nothing with %s", async (_what, late, startId, next) => {
     vi.useFakeTimers();
     try {
       const begun = (revision: number, tabs: SharedTab[]): SharedLayout => ({ ...emptyDoc(revision), ...(startId ? { startId } : {}), tabs });
@@ -3035,7 +3035,7 @@ describe("a read sent before the owner lost its documents and delivered after th
       await vi.advanceTimersByTimeAsync(5_000);
       expect(stored).toEqual(begun(4, [paneTab("mine")]));
       expect(one.shown.tabs).toEqual([paneTab("mine")]);
-      expect(asked).toEqual([null, 7, null, 4]);
+      expect(asked).toEqual([null, 7, next, 4]);
       one.loop.stop();
     } finally {
       vi.useRealTimers();

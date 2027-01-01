@@ -3396,13 +3396,13 @@ export function createLayoutSyncLoop({
     // lost its documents can be back at the revision held here with another one.
     if (known && doc.revision === known.revision && leafSessions(doc.tabs) === leafSessions(known.tabs)
       && doc.startId === known.startId && isSameRevision(doc.tabs, known.tabs)) return "same";
-    // The answer to a put was recorded while this read was out, and either can be the older one. The
-    // revisions of one start tell which; a document of another start, or none, can be the one that the owner
-    // had before it lost it, and would undo what was done in the one begun since.
+    // The answer to a put was recorded while this read was out, and either can be the older one. Of a lower
+    // revision nothing is taken: should the owner have begun again, it answers the next read, which asks past
+    // what is held. A higher one of another start can be the document that the owner had before it lost it,
+    // and would undo what was done in the one begun since.
     if (known && known !== held) {
-      const isSameStart = doc.startId === known.startId;
-      if (isSameStart && doc.revision < known.revision) return "news";
-      if (!isSameStart || doc.startId === undefined) return "late";
+      if (doc.revision < known.revision) return "news";
+      if (doc.startId === undefined || doc.startId !== known.startId) return "late";
     }
     if (doc.revision === 0) {
       if (known && known.revision > 0 && isEvicted && !hasUnsent(known)) {
