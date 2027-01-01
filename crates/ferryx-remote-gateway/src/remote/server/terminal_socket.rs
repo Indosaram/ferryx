@@ -120,10 +120,7 @@ pub async fn ws_terminal_handler(
                         | crate::terminal::PtySessionState::Starting
                 )
             } else if let Some(details) = state.terminal_service.remote().details(&session_id) {
-                matches!(
-                    details.state,
-                    crate::terminal::remote::RemoteConnectionState::Connected
-                )
+                ssh_runtime_is_live(details.state)
             } else {
                 state.terminal_service.list_sessions().contains(&session_id)
                     || state
@@ -135,34 +132,21 @@ pub async fn ws_terminal_handler(
         }
     };
 
-    let active_selection = state.active_selection.read().clone();
-    // Admission gate (todo 9): the device's selection must be a subset of its
-    // grant. A refusal here means the device is asking for a pane outside what
-    // it was granted, independent of the desktop mirror filter below. The
-    // refusal is typed (todo 10): the client reads the code, not the message.
-    if let Err(refusal) = state.admit_device_selection(&device.id, active_selection.as_ref()) {
-        return Err(grant_refusal_response(refusal));
-    }
-    let declared_active_id = active_selection
-        .as_ref()
-        .and_then(|active| active.session_id.as_deref());
-    let is_declared_active = declared_active_id == Some(session_id.as_str());
     // Validity is not exposure: a connected SSH session may still be private.
-    // Preserve admission of a declared session while its backend is starting.
-    // The session is outside what the device may attach (it is not the granted
-    // active selection), so the client RE-SELECTS rather than asks for approval.
-    if !is_session_valid && !is_declared_active {
+    if !is_session_valid {
         return Err(grant_refusal_response(
             crate::remote::device_grants::GrantRefusal::SessionNotGranted,
         ));
     }
-    // Listing does not grant input; attach also checks selection for local panes.
-    if !mirror_lists_session(&state, &session_id, declared_active_id)
-        || declared_active_id.is_some_and(|id| id != session_id.as_str())
-    {
-        return Err(grant_refusal_response(
-            crate::remote::device_grants::GrantRefusal::SessionNotGranted,
-        ));
+    // Admission (todo 9/10): the device's grant and scope alone. What the desktop has
+    // selected neither admits nor refuses. The refusal is typed: the client reads the code.
+    let requested = RemoteActiveDesktopSelection {
+        workspace_id: Some(session_workspace(&state, &session_id).await),
+        session_id: Some(session_id.clone()),
+        ..Default::default()
+    };
+    if let Err(refusal) = state.admit_device_selection(&device.id, Some(&requested)) {
+        return Err(grant_refusal_response(refusal));
     }
 
     let mut initial_resized = false;

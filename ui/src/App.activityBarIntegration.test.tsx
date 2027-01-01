@@ -167,7 +167,6 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
       if (native.selectActivityModeMenuHandler === handler) native.selectActivityModeMenuHandler = null;
     };
   },
-  onRemoteSelectionRequested: async () => () => undefined,
   listenDagRunUpdated: async () => () => undefined,
   publishFocusedTerminal: async () => undefined,
   observeAttention: async () => undefined,

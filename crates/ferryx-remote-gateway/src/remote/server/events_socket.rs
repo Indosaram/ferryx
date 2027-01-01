@@ -49,7 +49,7 @@ pub async fn ws_events_handler(
     let rx = state.event_tx.subscribe();
     let agent_rx = state.agent_events.subscribe();
     let history_rx = state.agent_events.subscribe_history();
-    let active_selection = state.active_selection();
+    let selection_rx = state.device_selection_watch_rx(&device.id);
     let pending_handoffs = state.pending_browser_handoffs();
     Ok(ws.on_upgrade(move |socket| async move {
         let _awake = state.activity_lease.attach();
@@ -60,8 +60,11 @@ pub async fn ws_events_handler(
                 rx,
                 agent_rx,
                 history_rx,
-                state.machine_services.clone(),
-                active_selection,
+                DeviceView {
+                    state: Arc::clone(&state),
+                    device_id: device.id,
+                    selection_rx,
+                },
                 pending_handoffs,
             ),
         )
@@ -125,21 +128,45 @@ pub async fn mirror_session_exposed(
     }
 }
 
+/// The one device an events socket serves.
+pub struct DeviceView {
+    pub state: Arc<RemoteGatewayState>,
+    pub device_id: String,
+    pub selection_rx:
+        tokio::sync::watch::Receiver<Option<crate::remote::device_selection::DeviceSelection>>,
+}
+
+impl DeviceView {
+    fn selection_frame(&self) -> Option<String> {
+        let selection = self.state.selection_for_device(&self.device_id)?;
+        serde_json::to_string(&RemoteEventMessage {
+            event: REMOTE_ACTIVE_SELECTION_CHANGED_EVENT.to_string(),
+            payload: serde_json::to_value(selection).unwrap_or(serde_json::Value::Null),
+        })
+        .ok()
+    }
+
+    /// A desktop focus change must not move a device that selected for itself.
+    fn own_selection_instead_of(&self, frame: String) -> String {
+        let desktop_selection = serde_json::from_str::<serde_json::Value>(&frame)
+            .is_ok_and(|message| message["event"] == REMOTE_ACTIVE_SELECTION_CHANGED_EVENT);
+        if desktop_selection && self.state.device_selection(&self.device_id).is_some() {
+            return self.selection_frame().unwrap_or(frame);
+        }
+        frame
+    }
+}
+
 pub async fn handle_events_socket(
     mut socket: WebSocket,
     mut rx: broadcast::Receiver<String>,
     mut agent_rx: broadcast::Receiver<crate::agent_control::events::AgentObservation>,
     mut history_rx: broadcast::Receiver<String>,
-    machine_services: Option<Arc<crate::daemon::MachineServices>>,
-    active_selection: Option<RemoteActiveDesktopSelection>,
+    mut view: DeviceView,
     pending_handoffs: Vec<BrowserHandoffRecord>,
 ) {
-    if let Some(selection) = active_selection {
-        let snapshot = serde_json::to_string(&RemoteEventMessage {
-            event: REMOTE_ACTIVE_SELECTION_CHANGED_EVENT.to_string(),
-            payload: serde_json::to_value(selection).unwrap_or(serde_json::Value::Null),
-        })
-        .unwrap_or_default();
+    let machine_services = view.state.machine_services.clone();
+    if let Some(snapshot) = view.selection_frame() {
         if socket.send(Message::Text(snapshot.into())).await.is_err() {
             return;
         }
@@ -157,6 +184,7 @@ pub async fn handle_events_socket(
     let mut prompts = crate::agent_control::events::PromptChangeFilter::default();
     let mut agent_open = true;
     let mut history_open = true;
+    let mut selection_open = true;
     loop {
         let msg = tokio::select! {
             // The socket is read as well as written: a client that leaves (a close frame, or the
@@ -169,8 +197,18 @@ pub async fn handle_events_socket(
                 Some(Ok(_)) => continue,
             },
             event = rx.recv() => match event {
-                Ok(msg) => msg,
+                Ok(msg) => view.own_selection_instead_of(msg),
                 Err(_) => break,
+            },
+            changed = view.selection_rx.changed(), if selection_open => match changed {
+                Ok(()) => match view.selection_frame() {
+                    Some(frame) => frame,
+                    None => continue,
+                },
+                Err(_) => {
+                    selection_open = false;
+                    continue;
+                }
             },
             history = history_rx.recv(), if history_open => match history {
                 Ok(frame) => match reference_history_mirror_frame(&mut prompts, &machine_services, &frame).await {

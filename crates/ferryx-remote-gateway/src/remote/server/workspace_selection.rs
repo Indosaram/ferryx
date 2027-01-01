@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub const REMOTE_SELECTION_REQUEST_EVENT: &str = "remote_selection_requested";
+use crate::remote::agent_control_service::AGENT_SPAWNED_EVENT;
 
 pub async fn select_workspace(
     State(state): State<Arc<RemoteGatewayState>>,
@@ -71,6 +71,7 @@ pub async fn select_workspace(
         }
     }
 
+    let mut managed_worktree_path = None;
     let (worktree_identity, worktree_slug, worktree_label, worktree_path) =
         if let Some(ref wt) = payload.worktree {
             if payload.worktree_path.is_some() {
@@ -87,6 +88,7 @@ pub async fn select_workspace(
                 .branch_short_name()
                 .map(str::to_string)
                 .or_else(|| payload.worktree_label.clone());
+            managed_worktree_path = Some(resolved_wt.path.to_string_lossy().into_owned());
             (Some(wt.clone()), Some(wt.slug.clone()), label, None)
         } else if let Some(ref slug) = payload.worktree_slug {
             if payload.worktree_path.is_some() {
@@ -107,6 +109,7 @@ pub async fn select_workspace(
                 .branch_short_name()
                 .map(str::to_string)
                 .or_else(|| payload.worktree_label.clone());
+            managed_worktree_path = Some(resolved_wt.path.to_string_lossy().into_owned());
             (Some(ident), Some(slug.clone()), label, None)
         } else if let Some(ref raw_wt_path) = payload.worktree_path {
             if raw_wt_path.len() > 4096
@@ -138,8 +141,13 @@ pub async fn select_workspace(
         };
 
     if let Some(tab_id) = payload.tab_id.as_deref() {
-        let selection = state.active_selection();
-        let tab_is_available = selection.as_ref().is_some_and(|selection| {
+        // The desktop's inventory, plus the device's view of it, which also carries a pane
+        // the device opened that has no desktop tab yet.
+        let views = [
+            state.active_selection(),
+            state.selection_for_device(&device.id),
+        ];
+        let tab_is_available = views.iter().flatten().any(|selection| {
             selection.workspace_id.as_deref() == Some(payload.workspace_id.as_str())
                 && selection.terminal_tabs.iter().any(|tab| {
                     tab.id == tab_id
@@ -162,7 +170,7 @@ pub async fn select_workspace(
         }
     }
 
-    let event_payload = RemoteSelectionRequestPayload {
+    let mut selected = RemoteSelectionRequestPayload {
         workspace_id: payload.workspace_id,
         create_terminal: payload.create_terminal,
         worktree: worktree_identity,
@@ -173,25 +181,93 @@ pub async fn select_workspace(
         tab_id: payload.tab_id,
     };
 
-    // Per-device selection (todo 11): the requesting device's own focus decides which
-    // session its sockets follow; the gateway's desktop selection is not written here.
-    // The desktop still gets the request, because only it can open or create the pane.
-    // Its UI currently moves its own focus when it does so.
-    let device_selection = RemoteActiveDesktopSelection {
-        workspace_id: Some(event_payload.workspace_id.clone()),
-        worktree_slug: event_payload.worktree_slug.clone(),
-        worktree_label: event_payload.worktree_label.clone(),
-        session_id: event_payload.session_id.clone(),
-        tab_id: event_payload.tab_id.clone(),
-        ..RemoteActiveDesktopSelection::default()
-    };
-    state.set_device_selection(&device.id, &device_selection);
-    state.emit_desktop_event(
-        REMOTE_SELECTION_REQUEST_EVENT,
-        serde_json::to_value(&event_payload).unwrap_or(serde_json::Value::Null),
+    // A selection is the requesting device's own focus (todo 11): the desktop is neither
+    // told nor moved. A new terminal is opened by this host itself, and the desktop only
+    // learns that a pane exists so it can add a background tab for it.
+    if selected.create_terminal {
+        let cwd = if is_ssh {
+            None
+        } else {
+            match managed_worktree_path.or_else(|| selected.worktree_path.clone()) {
+                Some(path) => Some(path),
+                None => Some(
+                    state
+                        .workspace_registry
+                        .manager(&selected.workspace_id)
+                        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?
+                        .repo_root()
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            }
+        };
+        selected.session_id = Some(open_terminal(&state, &device.id, &selected, cwd).await?);
+    }
+
+    state.set_device_selection(
+        &device.id,
+        &RemoteActiveDesktopSelection {
+            workspace_id: Some(selected.workspace_id.clone()),
+            worktree_slug: selected.worktree_slug.clone(),
+            worktree_label: selected.worktree_label.clone(),
+            session_id: selected.session_id.clone(),
+            tab_id: selected.tab_id.clone(),
+            ..RemoteActiveDesktopSelection::default()
+        },
     );
 
-    Ok(Json(event_payload))
+    Ok(Json(selected))
+}
+
+async fn open_terminal(
+    state: &Arc<RemoteGatewayState>,
+    device_id: &str,
+    selected: &RemoteSelectionRequestPayload,
+    cwd: Option<String>,
+) -> Result<String, (StatusCode, String)> {
+    let services = state.machine_services.as_ref().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "MACHINE_SERVICE_UNAVAILABLE".into(),
+    ))?;
+    let session_id = services
+        .sessions
+        .spawn_shell_pane(
+            &uuid::Uuid::new_v4().to_string(),
+            &selected.workspace_id,
+            selected.worktree.clone(),
+            cwd.clone(),
+        )
+        .await
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    // A device may attach what it created without a separate approval.
+    let grants = state.device_grants.clone();
+    let (owner, workspace, created) = (
+        device_id.to_string(),
+        selected.workspace_id.clone(),
+        session_id.clone(),
+    );
+    ferryx_foundation::blocking::run_blocking(move || {
+        grants
+            .grant_created_session(&owner, &workspace, &created)
+            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+    })
+    .await
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    state.emit_to_desktop(
+        AGENT_SPAWNED_EVENT,
+        serde_json::json!({
+            "sessionId": session_id,
+            "parentSessionId": null,
+            "depth": 0,
+            "workspaceId": selected.workspace_id,
+            "cwd": cwd,
+            "agent": null,
+            "name": null,
+            "remoteTerminal": true,
+            "daemonEpoch": state.daemon_epoch.load(std::sync::atomic::Ordering::Acquire).to_string(),
+        }),
+    );
+    Ok(session_id)
 }
 
 pub fn create_worktree_blocking(

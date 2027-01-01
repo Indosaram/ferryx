@@ -122,10 +122,20 @@ async fn registered_ssh_project_can_be_selected_without_local_registration() {
     let (_dir, state, id) = fixture();
     let mut events = state.event_tx.subscribe();
     let body = serde_json::json!({ "workspaceId": id }).to_string();
-    let (status, _) = request(state, "POST", "/api/v1/workspace/select", Some(&body)).await;
+    let (status, answer) = request(
+        Arc::clone(&state),
+        "POST",
+        "/api/v1/workspace/select",
+        Some(&body),
+    )
+    .await;
     assert_eq!(status, 200);
-    let event: RemoteEventMessage = serde_json::from_str(&events.try_recv().unwrap()).unwrap();
-    assert_eq!(event.payload["workspaceId"], id);
+    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!(answer["workspaceId"], id);
+    assert!(
+        events.try_recv().is_err(),
+        "a phone selection must not be sent to the desktop"
+    );
 }
 
 #[tokio::test]

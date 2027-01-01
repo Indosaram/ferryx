@@ -1,6 +1,7 @@
 //! Workspace state snapshot, attention rollup and live session listing.
 
 use super::*;
+use crate::remote::auth::DeviceInfo;
 
 /// Canonicalize a filesystem path for comparison purposes. When the path itself
 /// doesn't exist (e.g. a session whose worktree was deleted after the session was
@@ -571,13 +572,51 @@ pub async fn published_session_is_registry_live(
     false
 }
 
-/// A Mirror credential may discover a remote-backed pane only when the desktop exposes it.
-/// Local pane inventory and the separate Machine projection keep their existing semantics.
-pub fn mirror_lists_session(state: &RemoteGatewayState, id: &str, selected: Option<&str>) -> bool {
+/// Which panes a caller of the legacy routes may discover. A Mirror credential sees what its
+/// grant covers (the rule that admits an attach, whatever the desktop views); Machine callers
+/// see local panes here, and everything else through the Machine projection.
+/// The workspace a session belongs to, named as the session list names it, so that a
+/// workspace grant covers exactly what the list shows under it: an SSH pane belongs to its
+/// project, a local pane to the workspace holding its directory, and any other to "default".
+pub async fn session_workspace(state: &Arc<RemoteGatewayState>, session_id: &str) -> String {
+    if let Some(project) = state
+        .terminal_service
+        .remote()
+        .details(session_id)
+        .map(|details| details.descriptor.config.project_id)
+        .filter(|id| crate::ssh::projects::is_remote(id))
+    {
+        return project;
+    }
+    let details = state
+        .session_backend
+        .describe_session(session_id)
+        .await
+        .ok();
+    let directory = details
+        .as_ref()
+        .and_then(|details| details.worktree_path.as_deref());
+    let derived = match state.workspace_snapshot().await {
+        Ok(cache) => cache.derive_session_metadata(directory).0,
+        Err(_) => None,
+    };
+    derived
+        .or_else(|| details.and_then(|details| details.workspace_id))
+        .unwrap_or_else(|| "default".to_string())
+}
+
+pub fn mirror_lists_session(
+    state: &RemoteGatewayState,
+    device: &DeviceInfo,
+    id: &str,
+    workspace_id: Option<&str>,
+) -> bool {
     let id = parse_host_scoped_session_id(id).map_or(id, |(_, raw)| raw);
-    selected == Some(id)
-        || (state.terminal_service.remote().details(id).is_none()
-            && !state.terminal_service.paired().contains(id))
+    if device.access_scope == DeviceAccessScope::Machine {
+        return state.terminal_service.remote().details(id).is_none()
+            && !state.terminal_service.paired().contains(id);
+    }
+    state.session_exposed_to_device(&device.id, workspace_id.unwrap_or("default"), id)
 }
 
 pub async fn list_legacy_sessions(
@@ -597,16 +636,14 @@ pub async fn list_legacy_sessions(
         )
     })?;
     let mut sessions = get_active_running_sessions(&state, &cache, &ssh_projects).await;
-    let active = state.active_selection();
-    let selected = active.as_ref().and_then(|a| a.session_id.as_deref());
-    sessions.retain(|row| mirror_lists_session(&state, &row.session_id, selected));
-    // Paired-host scope policy (IS-11): a device sees only sessions inside its
-    // grant, even when the desktop mirror would otherwise expose them.
-    let workspace_of = active.as_ref().and_then(|a| a.workspace_id.as_deref());
-    if let Some(workspace) = workspace_of {
-        sessions
-            .retain(|row| state.session_exposed_to_device(&device.id, workspace, &row.session_id));
-    }
+    sessions.retain(|row| {
+        mirror_lists_session(
+            &state,
+            &device,
+            &row.session_id,
+            row.workspace_id.as_deref(),
+        )
+    });
     Ok(Json(sessions))
 }
 
@@ -629,7 +666,7 @@ pub async fn get_workspace_state(
                 "SSH inventory unavailable".into(),
             )
         })?;
-    let active_selection = state.active_selection.read().clone().filter(|selection| {
+    let active_selection = state.selection_for_device(&device.id).filter(|selection| {
         selection.workspace_id.as_deref().is_none_or(|id| {
             !crate::ssh::projects::is_remote(id)
                 || ssh_projects
@@ -671,18 +708,20 @@ pub async fn get_workspace_state(
             terminal_tabs: Vec::new(),
         });
 
-    let declared = active_selection
-        .as_ref()
-        .and_then(|a| a.session_id.as_deref());
     if device.access_scope != DeviceAccessScope::Machine {
-        active_context.terminal_tabs.retain(|tab| {
-            tab.session_id
-                .as_deref()
-                .is_none_or(|id| mirror_lists_session(&state, id, declared))
-        });
+        let context_ws = active_context.workspace_id.clone();
+        let lists = |id: &str| mirror_lists_session(&state, &device, id, context_ws.as_deref());
+        active_context
+            .terminal_tabs
+            .retain(|tab| tab.session_id.as_deref().is_none_or(lists));
         active_context
             .session_attention
-            .retain(|entry| mirror_lists_session(&state, &entry.backend_session_id, declared));
+            .retain(|entry| lists(&entry.backend_session_id));
+        // The focused session becomes an inventory row below, so the grant filters it too.
+        if active_context.session_id.as_deref().is_some_and(|sid| !lists(sid)) {
+            active_context.session_id = None;
+            active_context.tab_id = None;
+        }
         if let Some(services) = state.machine_services.as_ref() {
             if let Some(ref sid) = active_context.session_id {
                 if !matches!(services.sessions.machine_only_async(sid).await, Ok(false)) {
@@ -798,15 +837,21 @@ pub async fn get_workspace_state(
         let raw_terminal_empty = raw_terminal_sessions.is_empty();
 
         let state_ref = &state;
+        let device_ref = &device;
         let backend_sessions: Vec<String> = if device.access_scope == DeviceAccessScope::Machine {
             raw_backend_sessions
         } else {
-            let candidates: Vec<String> = raw_backend_sessions
-                .into_iter()
-                .filter(|sid| mirror_lists_session(state_ref, sid, declared))
-                .collect();
-            futures_util::stream::iter(candidates)
+            futures_util::stream::iter(raw_backend_sessions)
                 .map(|sid| async move {
+                    let workspace = state_ref
+                        .session_backend
+                        .describe_session(&sid)
+                        .await
+                        .ok()
+                        .and_then(|details| details.workspace_id);
+                    if !mirror_lists_session(state_ref, device_ref, &sid, workspace.as_deref()) {
+                        return None;
+                    }
                     if let Some(services) = &state_ref.machine_services {
                         if !matches!(services.sessions.machine_only_async(&sid).await, Ok(false)) {
                             return None;
@@ -826,7 +871,7 @@ pub async fn get_workspace_state(
         } else {
             let candidates: Vec<String> = raw_terminal_sessions
                 .into_iter()
-                .filter(|sid| mirror_lists_session(state_ref, sid, declared))
+                .filter(|sid| mirror_lists_session(state_ref, device_ref, sid, None))
                 .collect();
             futures_util::stream::iter(candidates)
                 .map(|sid| async move {
@@ -945,7 +990,14 @@ pub async fn get_workspace_state(
     }
     let mut sessions = get_active_running_sessions(&state, &cache, &ssh_rows).await;
     if device.access_scope != DeviceAccessScope::Machine {
-        sessions.retain(|row| mirror_lists_session(&state, &row.session_id, declared));
+        sessions.retain(|row| {
+            mirror_lists_session(
+                &state,
+                &device,
+                &row.session_id,
+                row.workspace_id.as_deref(),
+            )
+        });
     }
 
     if let Some(ref session_id) = active_context.session_id {

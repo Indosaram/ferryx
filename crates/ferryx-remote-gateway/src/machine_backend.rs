@@ -539,6 +539,16 @@ pub trait MachineDaemonBackend: RemoteSessionBackend + Send + Sync + 'static {
 
     fn spawn_parent_scope(&self, parent: &str) -> Option<(String, Option<WorktreeIdentity>)>;
 
+    /// Opens a plain shell pane a remote device asked for: daemon-owned and shown to people,
+    /// so the desktop adopts it. Returns the session id.
+    fn spawn_shell_pane<'a>(
+        &'a self,
+        client_request_id: &'a str,
+        workspace_id: &'a str,
+        worktree: Option<WorktreeIdentity>,
+        cwd: Option<String>,
+    ) -> BoxFuture<'a, Result<String, String>>;
+
     fn spawn_agent_pane<'a>(
         &'a self,
         request: AgentPaneRequest<'a>,

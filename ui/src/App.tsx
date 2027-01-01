@@ -248,7 +248,6 @@ import {
   onSelectActivityModeMenu,
   onNewWindowMenu,
   onNewTerminalTabMenu,
-  onRemoteSelectionRequested,
   publishFocusedTerminal,
   onTerminalRemoteStatus,
   registerProject,
@@ -284,7 +283,6 @@ import {
   type AgentDetection,
   type FocusedTerminalPayload,
   type RegisteredProject,
-  type RemoteSelectionRequestedPayload,
   type SpawnTerminalRequest,
   type HotkeyRegistrationStatus,
 } from "./lib/tauri";
@@ -327,7 +325,7 @@ import { owningBackendSessionId, pairedSessionOwnersVersion, resolvePairedSessio
 import { reconnectLocalSession, replaceExitedShellSession, restartPaneSession } from "./lib/shellReplacement";
 import { initialGridFields, measureInitialGeometry } from "./lib/initialPtyGeometry";
 import { enqueueStrictPersistence } from "./lib/persistenceQueue";
-import { canonicalWorktreeKey, PROVIDER_SESSION_PROBE_AGENTS, workspaceReducer, requestLocalRecoveryAdmission, localRecoveryBlockReason, type LocalRecoveryAdmissionResult, type WorkspaceAction } from "./state/workspaceStore";
+import { PROVIDER_SESSION_PROBE_AGENTS, workspaceReducer, requestLocalRecoveryAdmission, localRecoveryBlockReason, type LocalRecoveryAdmissionResult, type WorkspaceAction } from "./state/workspaceStore";
 import {
   createBrowserPaneContent,
   createMailPaneContent,
@@ -1687,49 +1685,9 @@ export function remotePaneId(tabId: string, leafId: string | null): string {
   return leafId ? `${tabId}${REMOTE_PANE_SEPARATOR}${leafId}` : tabId;
 }
 
-export function parseRemotePaneId(entryId: string): { tabId: string; leafId: string | null } {
-  const index = entryId.indexOf(REMOTE_PANE_SEPARATOR);
-  if (index < 0) return { tabId: entryId, leafId: null };
-  return {
-    tabId: entryId.slice(0, index),
-    leafId: entryId.slice(index + REMOTE_PANE_SEPARATOR.length) || null,
-  };
-}
-
 function remoteTabLabel(label: string): string {
   const trimmed = label.trim();
   return /^(?:~[/\\]|[/\\]|[a-zA-Z]:[/\\]|file:)/.test(trimmed) ? "Terminal" : trimmed || "Terminal";
-}
-
-function isTerminalTabInWorktree(
-  state: WorkspaceState,
-  worktree: Worktree,
-  entryId: string | null,
-): boolean {
-  if (!entryId) return true;
-  const { tabId, leafId } = parseRemotePaneId(entryId);
-  const tab = state.layout.tabs.find((candidate) => candidate.id === tabId);
-  if (!tab || !isTerminalTab(tab)) return false;
-  // A leaf-addressed entry names one pane of a split tab, so the worktree check must
-  // follow that pane's own PTY instead of the tab's primary session.
-  const sessionId = leafId
-    ? state.layout.layoutsByTabId?.[tabId]?.sessionIdsByLeafId?.[leafId]
-    : tab.sessionId;
-  if (!sessionId) return false;
-  const session = state.sessions[sessionId];
-  return (session?.worktreePath ?? session?.cwd) === worktree.path;
-}
-
-function matchWorktreeBySlug(worktrees: Worktree[], slug: string): Worktree | undefined {
-  return worktrees.find((wt) => {
-    const ident = worktreeIdentity(wt);
-    if (ident && (ident.slug === slug || ident.slug.endsWith("/" + slug))) return true;
-    const branchName = wt.branch?.replace(/^refs\/heads\//, "");
-    if (branchName === slug || branchName?.endsWith("/" + slug)) return true;
-    const lastComponent = wt.path.split(/[\\/]/).filter(Boolean).pop();
-    if (lastComponent === slug) return true;
-    return false;
-  });
 }
 
 function WorkspaceApp({
@@ -4588,13 +4546,6 @@ function WorkspaceApp({
     async () => undefined,
   );
   const pendingWorktreePath = pendingWorktree?.path ?? null;
-  const [pendingRemoteSlug, setPendingRemoteSlug] = useState<{
-    workspaceId: string;
-    createTerminal?: boolean;
-    slug?: string | null;
-    worktreePath?: string | null;
-    tabId?: string | null;
-  } | null>(null);
   const [pendingNotificationTarget, setPendingNotificationTarget] = useState<NotificationTarget | null>(null);
 
   // Only the focused worktree's slug comes from the payload, so an activity report that leaves the
@@ -4624,7 +4575,6 @@ function WorkspaceApp({
    */
   const dropQueuedSelection = useCallback(() => {
     setPendingWorktreePath(null);
-    setPendingRemoteSlug(null);
   }, [setPendingWorktreePath]);
   /** Tab and pane moves as the user makes them. */
   const userMoves = useMemo(() => {
@@ -4884,7 +4834,6 @@ function WorkspaceApp({
       if (selectionMustWait(
         activeProjectRef.current, registeredProjectIdRef.current, getWorkspaceRestoreStatus(activeProjectRef.current.workspaceId),
       )) {
-        setPendingRemoteSlug(null);
         setPendingWorktree(worktree);
         // Opening a row asks for it now, whatever a failed attempt left to wait out.
         const { target } = activeProjectRef.current;
@@ -4986,136 +4935,6 @@ function WorkspaceApp({
       unlisten?.();
     };
   }, [activateTab]);
-
-  const activateRemoteEntry = useCallback(
-    (entryId: string) => {
-      const { tabId, leafId } = parseRemotePaneId(entryId);
-      activateTab(tabId);
-      if (leafId) focusPane(tabId, leafId);
-    },
-    [activateTab, focusPane],
-  );
-
-  useEffect(() => {
-    if (!pendingRemoteSlug) return;
-    // The slug was queued for one project; after a switch elsewhere it must not
-    // open a same-named worktree in whichever project is now active.
-    if (pendingRemoteSlug.workspaceId !== activeProject.workspaceId) {
-      setPendingRemoteSlug(null);
-      return;
-    }
-    if (state.workspaceId && state.workspaceId !== pendingRemoteSlug.workspaceId) return;
-    if (selectionMustWait(activeProject, registeredProjectId, workspaceRestoreStatus)) return;
-    const target = pendingRemoteSlug.slug
-      ? matchWorktreeBySlug(state.worktrees, pendingRemoteSlug.slug)
-      : pendingRemoteSlug.worktreePath
-        ? state.worktrees.find((wt) => canonicalWorktreeKey(wt.path) === canonicalWorktreeKey(pendingRemoteSlug.worktreePath!))
-        : (state.worktrees.find((wt) => canonicalWorktreeKey(wt.path) === canonicalWorktreeKey(activeProject.repoRoot)) ??
-           state.worktrees.find((wt) => worktreeIdentity(wt) === null) ??
-           state.worktrees[0]);
-    if (!target) return;
-    const requestedEntryId = pendingRemoteSlug.tabId ?? null;
-    setPendingRemoteSlug(null);
-    if (pendingRemoteSlug.createTerminal) {
-      runTabOperation(() => openTab(target));
-      return;
-    }
-    if (!isTerminalTabInWorktree(state, target, requestedEntryId)) return;
-    runTabOperation(() => Promise.resolve(ensureTabForWorktree(target))
-      .then(() => {
-        if (requestedEntryId) {
-          activateRemoteEntry(requestedEntryId);
-        }
-      }));
-  }, [activeProject.repoRoot, activeProject.target, activeProject.workspaceId, activateRemoteEntry, ensureTabForWorktree, openTab, pendingRemoteSlug, registeredProjectId, runTabOperation, state.worktrees, state.workspaceId, workspaceRestoreStatus]);
-
-  const handleRemoteSelectionRequested = useCallback(
-    (payload: RemoteSelectionRequestedPayload) => {
-      if (!payload || !payload.workspaceId) return;
-      // Every window receives the request; only the window holding the remote selection acts.
-      if (!isAppStateLeader()) return;
-      const targetProject = projectsRef.current.find((p) => p.workspaceId === payload.workspaceId);
-      const isCurrentProject = activeProjectRef.current.workspaceId === payload.workspaceId;
-      const requestedEntryId = payload.tabId ?? payload.activeTabId ?? null;
-      if (payload.createTerminal && (requestedEntryId || payload.sessionId)) return;
-
-      if (payload.sessionId && !requestedEntryId) {
-        if (!targetProject) return;
-        const snapshot = isCurrentProject ? stateRef.current
-          : getHmrWorkspaceState(payload.workspaceId) ?? getWorkspaceSnapshot(payload.workspaceId);
-        const session = snapshot && Object.values(snapshot.sessions)
-          // An ended pane kept for Retry has no backend id left, only the one it last had.
-          .find((candidate) => (candidate.backendSessionId ?? candidate.lastBackendSessionId) === payload.sessionId);
-        if (!snapshot || !session || !hasNavigableSession(snapshot, session.id)) return;
-        if (isCurrentProject) {
-          dispatchWorkspaceAction({ type: "FOCUS_EXISTING_SESSION", sessionId: session.id });
-        } else {
-          handleSelectProject(targetProject);
-          setPendingNotificationTarget({ workspaceId: payload.workspaceId, sessionId: session.id });
-        }
-        return;
-      }
-
-      if (isCurrentProject) {
-        if (!requestedEntryId) {
-          setPendingRemoteSlug({
-            workspaceId: payload.workspaceId,
-            slug: payload.worktreeSlug ?? null,
-            worktreePath: payload.worktreePath ?? null,
-            createTerminal: payload.createTerminal,
-          });
-          return;
-        }
-        const targetWorktree = payload.worktreeSlug
-          ? matchWorktreeBySlug(stateRef.current.worktrees, payload.worktreeSlug)
-          : payload.worktreePath
-            ? stateRef.current.worktrees.find((wt) => canonicalWorktreeKey(wt.path) === canonicalWorktreeKey(payload.worktreePath!))
-            : (stateRef.current.worktrees.find((wt) => canonicalWorktreeKey(wt.path) === canonicalWorktreeKey(activeProjectRef.current.repoRoot)) ??
-               stateRef.current.worktrees.find((wt) => worktreeIdentity(wt) === null) ??
-               stateRef.current.worktrees[0]);
-
-        if (targetWorktree) {
-          if (!isTerminalTabInWorktree(stateRef.current, targetWorktree, requestedEntryId)) return;
-          if (targetWorktree.path === stateRef.current.activeWorktreePath) {
-            if (requestedEntryId) {
-              activateRemoteEntry(requestedEntryId);
-            }
-          } else {
-            void Promise.resolve(ensureTabForWorktree(targetWorktree))
-              .then(() => {
-                if (requestedEntryId) {
-                  activateRemoteEntry(requestedEntryId);
-                }
-              })
-              .catch(reportRuntimeError);
-          }
-        }
-      } else if (targetProject) {
-        handleSelectProject(targetProject);
-        setPendingRemoteSlug({
-          workspaceId: targetProject.workspaceId,
-          slug: payload.worktreeSlug ?? null,
-          worktreePath: payload.worktreePath ?? null,
-          tabId: requestedEntryId,
-          createTerminal: payload.createTerminal,
-        });
-      }
-    },
-    [activateRemoteEntry, dispatchWorkspaceAction, ensureTabForWorktree, handleSelectProject, isAppStateLeader, reportRuntimeError],
-  );
-
-  useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    let cancelled = false;
-    void onRemoteSelectionRequested(handleRemoteSelectionRequested).then((dispose: () => void) => {
-      if (cancelled) dispose();
-      else unlisten = dispose;
-    });
-    return () => {
-      cancelled = true;
-      unlisten?.();
-    };
-  }, [handleRemoteSelectionRequested]);
 
   // A click that names a session with no pane here is not a dead end: the tab can be closed while
   // its PTY keeps running in the daemon. The queue lives further down (next to the adoption drain),
@@ -8825,7 +8644,7 @@ function WorkspaceApp({
   const activeSshTabOperation = sshTabOperation?.workspaceId === activeProject.workspaceId ? sshTabOperation : null;
   const sshInitializing = registeredProjectId !== activeProject.workspaceId ||
     workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading" ||
-    pendingWorktreePath !== null || pendingRemoteSlug?.workspaceId === activeProject.workspaceId ||
+    pendingWorktreePath !== null ||
     activeSshTabOperation !== null;
   const showSshStatus = activeProject.target?.kind === "ssh" &&
     (state.workspaceId !== activeProject.workspaceId || state.layout.tabs.length === 0) &&

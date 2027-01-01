@@ -1935,6 +1935,28 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         self.0.spawn_parent_scope(parent)
     }
 
+    fn spawn_shell_pane<'a>(
+        &'a self,
+        client_request_id: &'a str,
+        workspace_id: &'a str,
+        worktree: Option<WorktreeIdentity>,
+        cwd: Option<String>,
+    ) -> futures_util::future::BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move {
+            let options = SpawnOptions {
+                worktree,
+                cwd,
+                cols: 120,
+                rows: 32,
+                shell: None,
+            };
+            self.0
+                .handle_spawn_requested(client_request_id, workspace_id, options, None, None)
+                .await
+                .map_err(|error| error.to_string())
+        })
+    }
+
     fn spawn_agent_pane<'a>(
         &'a self,
         request: AgentPaneRequest<'a>,

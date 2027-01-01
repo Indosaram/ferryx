@@ -21,7 +21,6 @@ const native = vi.hoisted(() => ({
   openNewShell: null as null | ((sessionId: string) => Promise<void>),
   sessions: {} as Record<string, import("./lib/types").TerminalSession>,
   refresh: null as null | ((sessionId: string, onResult: (result: import("./state/workspaceStore").LocalRecoveryAdmissionResult) => void) => () => void),
-  remoteSelection: null as null | ((payload: import("./lib/tauri").RemoteSelectionRequestedPayload) => void),
   closeGuard: null as null | (() => Promise<void>),
 }));
 vi.mock("./lib/tauri", async (importOriginal) => ({
@@ -40,10 +39,6 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   onNewWindowMenu: async () => () => undefined,
   onCloseTabMenu: async () => () => undefined,
   onSelectWorktreeMenu: async () => () => undefined,
-  onRemoteSelectionRequested: async (handler: (payload: import("./lib/tauri").RemoteSelectionRequestedPayload) => void) => {
-    native.remoteSelection = handler;
-    return () => { native.remoteSelection = null; };
-  },
   listenDagRunUpdated: async () => () => undefined,
   publishFocusedTerminal: async () => undefined,
   observeAttention: async () => undefined,
@@ -224,6 +219,17 @@ async function selectProjectRoot(header: string, groupId: string, row: string) {
   if (toggle.getAttribute("aria-expanded") !== "true") await act(async () => { fireEvent.click(toggle); });
   const rows = screen.getByRole("list", { name: `${groupId} worktrees` });
   await act(async () => { fireEvent.click(within(rows).getByRole("button", { name: new RegExp(`^${row}\\b`) })); });
+}
+// The same switch for any project: unfold it and click its root worktree row.
+async function selectProject(workspaceId: string) {
+  const stored = JSON.parse(localStorage.getItem(PROJECTS_STORAGE_KEY)!) as RegisteredProject[];
+  const { repoRoot } = stored.find((project) => project.workspaceId === workspaceId)!;
+  const name = repoRoot.split("/").filter(Boolean).pop()!;
+  const toggle = screen.getByRole("button", { name: new RegExp(`^(Expand|Collapse) ${name}( \\(.*\\))?$`) });
+  if (toggle.getAttribute("aria-expanded") !== "true") await act(async () => { fireEvent.click(toggle); });
+  await act(async () => {
+    fireEvent.click(document.querySelector(`button[data-shortcut-worktree-path="${repoRoot}"]`)!);
+  });
 }
 // 7e8fdfb7 uses detailed spawn for new tabs so their durable identity is available immediately.
 beforeEach(() => {
@@ -873,9 +879,9 @@ describe("App SSH project lifecycle", () => {
     await mount();
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "New Terminal" })); });
     const savedTab = screen.getByTestId("active-tab").textContent;
-    await act(async () => { native.remoteSelection?.({ workspaceId: "local" }); });
+    await selectProject("local");
     native.registerRemoteProject.mockRejectedValueOnce({ code: "SSH_CONNECT_FAILED", message: "Connection refused" });
-    await act(async () => { native.remoteSelection?.({ workspaceId: remote.workspaceId }); });
+    await selectProject(remote.workspaceId);
     const banner = await screen.findByTestId("remote-registration-error");
     expect(banner).toHaveAttribute("role", "alert");
     expect(banner).toHaveTextContent("Ferryx couldn't open this project on build.");
@@ -984,8 +990,8 @@ describe("App SSH project lifecycle", () => {
     expect(screen.queryByRole("button", { name: "Copy" })).not.toBeInTheDocument();
 
     // Switching away and back resets dismissed state so the error can surface again.
-    await act(async () => { native.remoteSelection?.({ workspaceId: "local" }); });
-    await act(async () => { native.remoteSelection?.({ workspaceId: paired.workspaceId }); });
+    await selectProject("local");
+    await selectProject(paired.workspaceId);
     expect(await screen.findByTestId("remote-registration-error")).toHaveTextContent("https://relay.example/host/paired isn't answering");
   });
 
@@ -1223,10 +1229,10 @@ describe("App SSH project lifecycle", () => {
       await waitFor(() => expect(screen.getByTestId("active-tab")).toHaveTextContent("tab-root"));
 
       vi.useFakeTimers();
-      const select = (workspaceId: string) => act(async () => {
-        native.remoteSelection!({ workspaceId });
-        await vi.advanceTimersByTimeAsync(0);
-      });
+      const select = async (workspaceId: string) => {
+        await selectProject(workspaceId);
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      };
       const listAgain = () => act(async () => { fireEvent.focus(window); await vi.advanceTimersByTimeAsync(0); });
       const older = deferred<Worktree[] | null>();
       native.listPairedProjectWorktrees.mockReturnValue(older.promise);
@@ -1290,7 +1296,7 @@ describe("App SSH project lifecycle", () => {
     native.loadSession.mockReturnValueOnce(saved.promise);
     await mount();
     await waitFor(() => expect(native.loadSession).toHaveBeenCalled());
-    await act(async () => { native.remoteSelection!({ workspaceId: "local" }); });
+    await selectProject("local");
     expect(native.spawnTerminalDetailed).not.toHaveBeenCalled();
 
     await act(async () => { saved.resolve(null); await saved.promise; });
@@ -1470,8 +1476,8 @@ describe("App SSH project lifecycle", () => {
     native.registerRemoteProject.mockReturnValueOnce(registration.promise);
     await mount();
     expect(screen.getByTestId("ssh-workspace-status")).toHaveAttribute("aria-busy", "true");
-    // Switch through a remote selection; the local project opens its own first terminal.
-    await act(async () => { native.remoteSelection!({ workspaceId: "local" }); });
+    // Switch from the sidebar; the local project opens its own first terminal.
+    await selectProject("local");
     // That terminal is opened by effects that may still be running when the selection returns.
     const localTab = (await screen.findByTestId("active-tab")).textContent;
     await waitFor(() => expect(native.spawnTerminalDetailed).toHaveBeenCalled());
@@ -1487,22 +1493,6 @@ describe("App SSH project lifecycle", () => {
     expect(native.spawnTerminalDetailed.mock.calls.map(([request]) => request.workspaceId)).toEqual(["local"]);
   });
 
-  it("focuses the existing SSH terminal addressed by its backend identity", async () => {
-    native.spawnTerminalDetailed.mockResolvedValueOnce({ sessionId: "backend-first", daemonEpoch: "epoch", session: { sessionId: "backend-first", incarnation: "life:backend-first", cwd: remote.repoRoot, cols: 80, rows: 24, running: true } }).mockResolvedValueOnce({ sessionId: "backend-second", daemonEpoch: "epoch", session: { sessionId: "backend-second", incarnation: "life:backend-second", cwd: remote.repoRoot, cols: 80, rows: 24, running: true } });
-    seed([remote]);
-    await mount();
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /New Terminal/ })); });
-    const first = screen.getByTestId("active-tab").textContent;
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "New remote tab" })); });
-    if (!native.remoteSelection) throw new Error("Missing remote session bridge");
-    expect(native.spawnTerminalDetailed).toHaveBeenCalledTimes(2);
-    expect(screen.getByTestId("active-tab").textContent).not.toBe(first);
-    await act(async () => {
-      native.remoteSelection?.({ workspaceId: remote.workspaceId, sessionId: "backend-first" });
-    });
-    expect(screen.getByTestId("active-tab").textContent).toBe(first);
-  });
-
   it("loads a stored remote target without registering its path locally", async () => {
     seed([remote]);
     const registration = deferred<RegisteredRemoteProject>();
@@ -1516,33 +1506,6 @@ describe("App SSH project lifecycle", () => {
     expect(native.watchDagProject).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: /New Terminal/ })).toBeInTheDocument();
     expect(JSON.parse(localStorage.getItem(PROJECTS_STORAGE_KEY)!)[0].target).toEqual(remote.target);
-  });
-
-  it("returns from a local project to the requested existing SSH session", async () => {
-    native.spawnTerminalDetailed.mockResolvedValueOnce({ sessionId: "backend-ssh", daemonEpoch: "epoch", session: { sessionId: "backend-ssh", incarnation: "life:backend-ssh", cwd: remote.repoRoot, cols: 80, rows: 24, running: true } });
-    seed([remote, { workspaceId: "local", repoRoot: "/local", gitRoot: null }]);
-    await mount();
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /New Terminal/ })); });
-    const first = screen.getByTestId("active-tab").textContent;
-    await act(async () => { native.remoteSelection?.({ workspaceId: "local" }); });
-    expect(localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY)).toBe("local");
-    await act(async () => {
-      native.remoteSelection?.({ workspaceId: remote.workspaceId, sessionId: "backend-ssh" });
-    });
-    expect(localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY)).toBe(remote.workspaceId);
-    expect(screen.getByTestId("active-tab").textContent).toBe(first);
-    // Selecting the empty local project opened its own first terminal; the SSH one was not opened again.
-    expect(native.spawnTerminalDetailed.mock.calls.map(([request]) => request.workspaceId)).toEqual([remote.workspaceId, "local"]);
-  });
-
-  it("opens the registered SSH project from remote without a preexisting terminal", async () => {
-    seed([{ workspaceId: "local", repoRoot: "/local", gitRoot: null }, remote], "local");
-    await mount();
-    await act(async () => { native.remoteSelection?.({ workspaceId: remote.workspaceId }); });
-    expect(localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY)).toBe(remote.workspaceId);
-    expect(native.spawnTerminalDetailed).toHaveBeenCalledWith(expect.objectContaining({
-      workspaceId: remote.workspaceId, cwd: remote.repoRoot,
-    }));
   });
 
   it("opens an SSH folder inside a parent Git repository without selecting the local project", async () => {
@@ -1746,9 +1709,9 @@ describe("App SSH project lifecycle", () => {
     seed([remote, { workspaceId: "local", repoRoot: "/local", gitRoot: null }]);
     await mount();
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "New Terminal" })); });
-    await act(async () => { native.remoteSelection?.({ workspaceId: "local" }); });
+    await selectProject("local");
     native.registerRemoteProject.mockRejectedValue({ code: "IO_ERROR", message: "SSH operation timed out" });
-    await act(async () => { native.remoteSelection?.({ workspaceId: remote.workspaceId }); });
+    await selectProject(remote.workspaceId);
     const banner = await screen.findByTestId("remote-registration-error");
     const attemptsAfterFail = native.registerRemoteProject.mock.calls.length;
 
@@ -1761,8 +1724,8 @@ describe("App SSH project lifecycle", () => {
     expect(native.registerRemoteProject).toHaveBeenCalledTimes(attemptsAfterFail);
 
     native.registerRemoteProject.mockResolvedValue(registered);
-    await act(async () => { native.remoteSelection?.({ workspaceId: "local" }); });
-    await act(async () => { native.remoteSelection?.({ workspaceId: remote.workspaceId }); });
+    await selectProject("local");
+    await selectProject(remote.workspaceId);
     expect(native.registerRemoteProject).toHaveBeenCalledTimes(attemptsAfterFail + 1);
   });
 
@@ -1899,7 +1862,7 @@ describe("App SSH project lifecycle", () => {
     native.registerRemoteProject.mockReturnValue(registration.promise);
     await mount();
     // Switch the project alone, without opening a worktree that would spawn a local terminal.
-    await act(async () => { native.remoteSelection!({ workspaceId: "local" }); });
+    await selectProject("local");
     await act(async () => { registration.resolve({ ...registered, workspaceId: "ssh:changed", repoRoot: "/remote/changed" }); await registration.promise; });
     expect(localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY)).toBe("local");
     expect(JSON.parse(localStorage.getItem(PROJECTS_STORAGE_KEY)!).some((project: RegisteredProject) => project.workspaceId === "ssh:changed")).toBe(false);

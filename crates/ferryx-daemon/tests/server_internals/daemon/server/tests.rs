@@ -1747,6 +1747,7 @@ async fn test_remote_select_request_reaches_a_subscribed_desktop_client() {
     let (handle, addr) = start_remote_server(Arc::clone(&server.remote_state))
         .await
         .expect("start remote gateway");
+    use tokio::io::AsyncReadExt;
 
     // The GUI subscribes over the daemon socket, exactly like lib.rs does.
     let (client_stream, server_stream) = UnixStream::pair().expect("unix pair");
@@ -1795,23 +1796,46 @@ async fn test_remote_select_request_reaches_a_subscribed_desktop_client() {
         .exchange_pairing_code(&code, "Phone")
         .expect("pair control device")
         .0;
-    // No tabId: tab availability is validated against the desktop's last
-    // published selection, which is empty in a fresh daemon.
-    let body = serde_json::json!({ "workspaceId": "ws" }).to_string();
-    // The bearer travels in the Authorization header. A device token in the URL
-    // is refused, because it would persist in access logs and browser history.
-    let request = format!(
-        "POST /api/v1/workspace/select HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let mut http = tokio::net::TcpStream::connect(addr).await.expect("connect");
-    http.write_all(request.as_bytes()).await.expect("send");
+    // A plain selection belongs to the phone alone; opening a new terminal is done by this
+    // host, which only tells the GUI that the pane exists. The bearer travels in the
+    // Authorization header: a token in the URL would persist in access logs.
+    let select = |body: serde_json::Value| {
+        let body = body.to_string();
+        let request = format!(
+            "POST /api/v1/workspace/select HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        async move {
+            let mut http = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            http.write_all(request.as_bytes()).await.expect("send");
+            let mut response = String::new();
+            http.read_to_string(&mut response)
+                .await
+                .expect("response");
+            response
+        }
+    };
+    let selected = select(serde_json::json!({ "workspaceId": "ws" })).await;
+    assert!(selected.starts_with("HTTP/1.1 200"), "{selected}");
+    let created =
+        select(serde_json::json!({ "workspaceId": "ws", "createTerminal": true })).await;
+    assert!(created.starts_with("HTTP/1.1 200"), "{created}");
 
-    // The GUI must observe the request that arrived over HTTP. Bounded so a
-    // regression fails the test instead of hanging the suite.
-    let event = next_desktop_event(&mut reader).await;
-    assert_eq!(event.event, "remote_selection_requested");
+    // The first desktop-directed event after both requests is the new pane: the plain
+    // selection sent none. Bounded so a regression fails instead of hanging the suite.
+    let event = loop {
+        let event = next_desktop_event(&mut reader).await;
+        // The new shell also reports the pane list changing; a selection event never may.
+        assert_ne!(event.event, "remote_selection_requested");
+        if event.event == "agent_spawned" {
+            break event;
+        }
+    };
     assert_eq!(event.payload["workspaceId"], "ws");
+    assert_eq!(event.payload["remoteTerminal"], true);
+    let session_id = event.payload["sessionId"].as_str().expect("session id");
+    assert!(created.contains(session_id), "{created}");
+    assert!(server.remote_state.active_selection().is_none());
 
     handle.stop();
 }
@@ -1856,12 +1880,12 @@ async fn test_subscribe_remote_events_streams_desktop_directed_events() {
     assert_eq!(event.payload, serde_json::Value::Null);
 
     server.remote_state.emit_desktop_event(
-        "remote_selection_requested",
+        "agent_spawned",
         serde_json::json!({ "workspaceId": "ws", "tabId": "tab:a::leaf:b" }),
     );
 
     let event = next_desktop_event(&mut reader).await;
-    assert_eq!(event.event, "remote_selection_requested");
+    assert_eq!(event.event, "agent_spawned");
     assert_eq!(event.payload["tabId"], "tab:a::leaf:b");
 }
 

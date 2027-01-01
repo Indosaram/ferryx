@@ -1868,6 +1868,66 @@ impl RemoteGatewayState {
         Ok(removed)
     }
 
+    /// What `device_id` views: its own selection once it has made one, otherwise the
+    /// desktop's as the initial view. The desktop's tab inventory is reused only for the
+    /// workspace and worktree it was published for.
+    pub fn selection_for_device(&self, device_id: &str) -> Option<RemoteActiveDesktopSelection> {
+        let desktop = self.active_selection.read().clone();
+        let Some(own) = self
+            .device_focus
+            .selection(device_id)
+            .filter(|own| own.workspace_id.is_some())
+        else {
+            return desktop;
+        };
+        let same_workspace = desktop
+            .as_ref()
+            .is_some_and(|desktop| desktop.workspace_id == own.workspace_id);
+        let mut view = desktop.unwrap_or_default();
+        if same_workspace {
+            let desktop_slug = view.worktree_slug.take();
+            view.terminal_tabs.retain(|tab| {
+                tab.worktree_slug.as_ref().or(desktop_slug.as_ref()) == own.worktree_slug.as_ref()
+            });
+        } else {
+            view.terminal_tabs.clear();
+        }
+        let tab = view.terminal_tabs.iter().find(|tab| {
+            match (own.session_id.as_deref(), own.tab_id.as_deref()) {
+                (Some(session), _) => tab.session_id.as_deref() == Some(session),
+                (None, Some(id)) => tab.id == id,
+                (None, None) => true,
+            }
+        });
+        let found = tab.is_some();
+        let tab_session = tab.and_then(|tab| tab.session_id.clone());
+        let mut tab_id = tab.map(|tab| tab.id.clone()).or(own.tab_id);
+        let session_id = own.session_id.or(tab_session);
+        if let (false, Some(session)) = (found, session_id.as_ref()) {
+            let id = tab_id.get_or_insert_with(|| session.clone()).clone();
+            view.terminal_tabs
+                .push(crate::remote::protocol::RemoteTerminalTabInfo {
+                    id,
+                    label: "Terminal".to_string(),
+                    session_id: Some(session.clone()),
+                    ..Default::default()
+                });
+        }
+        view.workspace_id = own.workspace_id;
+        view.worktree_slug = own.worktree_slug;
+        view.worktree_label = own.worktree_label;
+        view.session_id = session_id;
+        view.tab_id = tab_id;
+        Some(view)
+    }
+
+    /// The desktop shell only: remote clients never see this payload.
+    pub fn emit_to_desktop(&self, event: &str, payload: serde_json::Value) {
+        if let Some(sink) = self.desktop_event_sink.read().as_ref() {
+            sink(event, payload);
+        }
+    }
+
     /// Machine-scoped clients never see the legacy mirror's `event_tx`. A bare focus
     /// pointer is published on their own event domain so they re-read the authoritative
     /// desktop context; no tabs, titles or paths ride on it.

@@ -2174,10 +2174,13 @@ async fn workspace_state_carries_exited_publication_and_live_registry_wins() {
     let code = state
         .auth_manager
         .issue_mirror_test_grant(crate::remote::auth::DevicePermission::Control);
-    let (token, _) = state
+    let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&code, "ExitedPublication")
         .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant fixture device");
     let mut headers = HeaderMap::new();
     headers.insert(
         axum::http::header::AUTHORIZATION,
@@ -2282,6 +2285,7 @@ async fn test_device_session_focus_watcher_ignores_transient_none() {
         worktree_slug: None,
         session_id: Some(session.to_string()),
         tab_id: None,
+        worktree_label: None,
     };
     let (tx, rx) = tokio::sync::watch::channel(Some(selection("target-session")));
     let (close_tx, mut close_rx) = tokio::sync::mpsc::unbounded_channel();

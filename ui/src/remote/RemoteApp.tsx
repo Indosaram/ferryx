@@ -5119,17 +5119,17 @@ export const RemoteHostConnection: React.FC<{
     // A start may never be confirmed: the header, and so the next start, keep the held pane's place.
     if (!createTerminal) setHeldPick(null);
     let picked = requestedOption.sessionId;
-    // No desktop will answer for a tapped worktree row: open one of its panes here, a running one first.
+    // The desktop never follows a tap, so a worktree row opens one of its panes here, a running one first.
     if (!picked && source === "explicit" && !createTerminal && !activeTunnelConnection &&
-        !model.context.activeTabId) {
+        (!model.context.activeTabId || !sameRemoteWorktree(model.context, requestedOption))) {
       const panes = listedWorktreeSessions(sidebarSectionsRef.current[0], requestedOption)?.sessions ?? [];
       picked = (panes.find((pane) => pane.running) ?? panes[0])?.sessionId;
     }
     const held = activeTunnelConnection || createTerminal || !picked ? undefined
       : directHostRowsRef.current?.inventory.entries.find((entry) => entry.sessionId === picked);
-    // With no desktop window nothing confirms a selection, so a running pane is held here too.
+    // Nothing is published for this pane, so a running one is held here too.
     if (held && isListedPane(held) && (!held.running || !model.context.activeTabId)) {
-      // Shown here whether or not a desktop window takes the selection; one that does focuses its tab.
+      // Shown here at once; the host only records it as this device's selection.
       setCreationError(null);
       // A published tab may leave out its external worktree's folder; the worktree list knows it.
       const listed = held.worktreeSlug || requestedOption.worktreePath ? undefined
@@ -5156,7 +5156,7 @@ export const RemoteHostConnection: React.FC<{
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
         body: JSON.stringify({ workspaceId: held.workspaceId, sessionId: held.sessionId,
           ...(held.worktreeSlug ? { worktreeSlug: held.worktreeSlug } : {}) }),
-      }).catch((error: unknown) => console.warn("The desktop was not asked to focus this terminal:", error));
+      }).catch((error: unknown) => console.warn("The host did not record this terminal selection:", error));
       return true;
     }
     const current = model.context;
@@ -5171,7 +5171,8 @@ export const RemoteHostConnection: React.FC<{
     // Opening a worktree (its row, a desktop follow, an unpaned session) is what lands in Chat.
     const paneNavigation = Boolean(requestedOption.tabId)
       && (current.terminalTabs ?? []).some((tab) => tab.id === requestedOption.tabId);
-    const ok = await selectContextOnce(requestedOption, createTerminal, source, capturedPublication, launchOptions);
+    const opened = picked && !requestedOption.sessionId ? { ...requestedOption, sessionId: picked } : requestedOption;
+    const ok = await selectContextOnce(opened, createTerminal, source, capturedPublication, launchOptions);
     if (launchOptions?.startup?.kind === "agentLaunch") {
       if (viewModeRef.current !== "chat") setViewMode("chat");
       return ok;
