@@ -98,7 +98,7 @@ export function worktreeComputer({ projects = [], sessions = [], routes = {} }: 
     },
     /** What the daemon sends first on every event stream. */
     subscribed(reason = "subscribe") {
-      this.say({ type: "inventoryInvalidated", reason, sequence: "1", payload: { completeness: "complete", sessions: { sessions: has.sessions } } });
+      this.say({ type: "inventoryInvalidated", reason, sequence: "1", payload: { completeness: "complete", sessions: { completeness: "complete", sessions: has.sessions } } });
     },
   };
 }

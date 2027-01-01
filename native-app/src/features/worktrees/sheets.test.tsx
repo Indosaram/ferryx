@@ -127,7 +127,10 @@ describe("the sessions of a worktree", () => {
   });
 
   it("start a chat with the agent that was chosen last", async () => {
-    const { phone, studio } = await studioPhone({ sessions, routes: { "POST /api/v1/sessions": () => answer(agent("three"), 201) } });
+    const { phone, studio } = await studioPhone({ sessions, routes: { "POST /api/v1/sessions": () => {
+      studio.has.sessions = [...sessions, agent("three")];
+      return answer(agent("three"), 201);
+    } } });
     await openRow("terminals:login");
     await screen.findByTestId("new-chat");
     await phone.choose("choose-agent", "Codex");

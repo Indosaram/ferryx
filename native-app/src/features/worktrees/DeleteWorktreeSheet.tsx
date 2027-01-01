@@ -1,4 +1,3 @@
-import { usePreventRemove } from "@react-navigation/native";
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { useCallback, useEffect, useState } from "react";
 import { StyleSheet, View } from "react-native";
@@ -21,7 +20,6 @@ export function DeleteWorktreeSheet({ navigation, route: { params } }: Props) {
   // The row can leave the list while the sheet is open; what the person decides about stays.
   const [place] = useState(() => placeOf(sections.find(({ key }) => key === params.machine), params.worktree));
   const [busy, setBusy] = useState(false);
-  usePreventRemove(busy, () => {});
   useEffect(() => navigation.setOptions({ gestureEnabled: !busy }), [navigation, busy]);
   const say = strings.worktrees.remove;
   return (
@@ -44,7 +42,6 @@ function Deletion({ place, slug, busy, onBusy, onDone }: DeletionProps) {
   const [deleteBranch, setDeleteBranch] = useState(retires);
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [finished, setFinished] = useState(false);
   const say = strings.worktrees.remove;
 
   const read = useCallback(async () => {
@@ -53,10 +50,6 @@ function Deletion({ place, slug, busy, onBusy, onDone }: DeletionProps) {
     setPreview(computer ? await readPreview(computer, target) : null);
   }, [fleet, section.key, target]);
   useEffect(() => void read(), [read]);
-  // Closing waits until the sheet may be closed again.
-  useEffect(() => {
-    if (finished && !busy) onDone();
-  }, [finished, busy, onDone]);
 
   if (preview === "reading") return <Loading label={say.checking} inline />;
   const choice = { deleteBranch: !ssh && deleteBranch && (retires || (preview?.branchMerged ?? true)), confirmed: confirming, retires, sshPanes: section.capabilities.includes("sshWorktreeDeletePanesV1") };
@@ -81,7 +74,7 @@ function Deletion({ place, slug, busy, onBusy, onDone }: DeletionProps) {
     const { receipt } = result;
     const restore = async () => messages.say((await restoreWorktree(computer, workspaceId, receipt ?? "")) ? say.restored(label) : say.restoreFailed(label));
     messages.say(result.note ?? say.deleted(label), receipt === null ? undefined : { label: say.restore, onPress: () => void restore() });
-    setFinished(true);
+    onDone();
   }
 
   const submit = confirming ? (ssh ? say.discard : say.confirmArchive) : asksTwice(target, preview, choice) && !ssh ? say.archive : say.submit;
