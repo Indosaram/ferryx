@@ -186,8 +186,6 @@ describe("an account computer over the relay", () => {
     const again = await t.account(signal());
     await again.fetch("/api/v1/thing");
     expect(t.machine.requests.at(-1)!.headers.authorization).toBe("Bearer device-2");
-    await settle();
-    console.log("OPEN", JSON.stringify([t.machine.open(), t.machine.requests]));
     expect(t.machine.open()).toHaveLength(1);
   });
 
@@ -243,9 +241,11 @@ describe("WebRTC", () => {
     await connection.fetch("/api/v1/thing");
     expect(t.machine.requests.at(-1)!.via).toBe("fxw1|1");
     expect(t.machine.open()).toContain("relay-1");
-    t.clock.advance(60_000);
-    await settle();
-    console.log("OPEN2", JSON.stringify(t.machine.open()));
+    // In steps, so that the computer's answers to the keepalive pings arrive between them.
+    for (let second = 0; second < 60; second += 5) {
+      t.clock.advance(5_000);
+      await settle();
+    }
     expect(t.machine.open()).toEqual(["fxw1|1"]);
   });
 

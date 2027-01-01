@@ -28,7 +28,7 @@ export function loadNative(): Native {
       sha1: (data) => Crypto.digest(Crypto.CryptoDigestAlgorithm.SHA1, data.slice()),
     }),
     // Its channel has the methods the package uses, under types of its own.
-    createPeerConnection: ((configuration) => new RTCPeerConnection(configuration)) as unknown as CreatePeerConnection,
+    createPeerConnection: ((configuration: ConstructorParameters<typeof RTCPeerConnection>[0]) => new RTCPeerConnection(configuration)) as unknown as CreatePeerConnection,
     randomUUID: () => Crypto.randomUUID(),
     sha256Hex: (text) => Crypto.digestStringAsync(Crypto.CryptoDigestAlgorithm.SHA256, text),
   };

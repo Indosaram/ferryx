@@ -1,0 +1,97 @@
+//! Runs the tunnels of `ferryx-mobile-ffi` for a TypeScript process that has no native module.
+//!
+//!   ferryx-core-host <key directory>
+//!
+//! A line of JSON in is one call `{ id, op, ... }`; a line out is its answer `{ id, ok }` or
+//! `{ id, code }`. Calls overlap, as they do on the phone, and writes keep their order.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use base64::{engine::general_purpose::STANDARD, Engine};
+use ferryx_mobile_ffi::attach_bridge::{
+    client_public_key, device_identity, forget_pin, prove_direct_route, BridgeError,
+};
+use ferryx_mobile_ffi::tunnel::Tunnel;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+type Tunnels = Arc<Mutex<HashMap<u64, Arc<Tunnel>>>>;
+
+fn reply(id: u64, result: Result<Value, BridgeError>) {
+    match result {
+        Ok(value) => println!("{}", json!({ "id": id, "ok": value })),
+        Err(error) => println!("{}", json!({ "id": id, "code": error.code() })),
+    }
+}
+
+async fn run(dir: PathBuf, tunnels: Tunnels, call: &Value, id: u64) -> Result<Value, BridgeError> {
+    let parameters = |name: &str| call[name].clone();
+    let tunnel = || {
+        let key = call["tunnel"].as_u64().unwrap_or_default();
+        tunnels.lock().unwrap().get(&key).cloned().ok_or(BridgeError::Unreachable)
+    };
+    match call["op"].as_str() {
+        Some("key") => client_public_key(&dir).await.map(Value::from),
+        Some("forget") => forget_pin(&dir, call["machineId"].as_str().unwrap_or_default().into())
+            .await
+            .map(|()| Value::Null),
+        Some("probe") => {
+            let request = serde_json::from_value(parameters("request"))
+                .map_err(|_| BridgeError::InvalidRequest)?;
+            let identity = device_identity(&dir).await?;
+            let route = prove_direct_route(&dir, &identity, &request).await?;
+            Ok(json!({ "rttMs": route.rtt_ms, "machineAttachPublicKey": route.machine_attach_public_key }))
+        }
+        Some("open") => {
+            let params = serde_json::from_value(parameters("params"))
+                .map_err(|_| BridgeError::InvalidRequest)?;
+            let timeout = Duration::from_millis(call["timeoutMs"].as_u64().unwrap_or(10_000));
+            let opened = Tunnel::open(&dir, &params, timeout).await?;
+            tunnels.lock().unwrap().insert(id, opened);
+            Ok(json!(id))
+        }
+        Some("read") => {
+            let bytes = tunnel()?.read_next().await?;
+            Ok(bytes.map_or(Value::Null, |bytes| STANDARD.encode(bytes).into()))
+        }
+        Some("close") => {
+            let key = call["tunnel"].as_u64().unwrap_or_default();
+            let closing = tunnels.lock().unwrap().remove(&key);
+            if let Some(tunnel) = closing {
+                tunnel.shut_down().await;
+            }
+            Ok(Value::Null)
+        }
+        _ => Err(BridgeError::InvalidRequest),
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let dir = PathBuf::from(std::env::args().nth(1).expect("key directory"));
+    let tunnels = Tunnels::default();
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Some(line) = lines.next_line().await.expect("stdin") {
+        let call: Value = serde_json::from_str(&line).expect("a call");
+        let id = call["id"].as_u64().expect("an id");
+        if call["op"] == "write" {
+            // Queued here and not in the task, so that the writes go out in the order of the lines.
+            let tunnel = tunnels.lock().unwrap().get(&call["tunnel"].as_u64().unwrap_or_default()).cloned();
+            let bytes = STANDARD.decode(call["data"].as_str().unwrap_or_default()).expect("base64");
+            let written = tunnel.map(|tunnel| tunnel.write_all(bytes));
+            tokio::spawn(async move {
+                let result = match written {
+                    Some(written) => written.await,
+                    None => Err(BridgeError::Unreachable),
+                };
+                reply(id, result.map(|()| Value::Null));
+            });
+            continue;
+        }
+        let (dir, tunnels) = (dir.clone(), Arc::clone(&tunnels));
+        tokio::spawn(async move { reply(id, run(dir, tunnels, &call, id).await) });
+    }
+}

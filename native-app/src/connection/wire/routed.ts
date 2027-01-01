@@ -26,6 +26,8 @@ export interface RoutedParams {
   deviceToken: string;
   /** Opens the encrypted relay path; null when this computer must not use a relay. */
   openRelay: (() => RelayE2EConnection) | null;
+  /** A relay path that is open already. */
+  relay?: RelayE2EConnection;
   direct?: {
     enabled(): boolean;
     readCapabilities(relay: RelayE2EConnection): Promise<DirectWebRtcCapabilities>;
@@ -43,7 +45,7 @@ export function createRoutedConnection(params: RoutedParams): LiveConnection {
   const sockets = new Map<TunnelWebSocket, { path: string; direct: boolean }>();
   const listeners = new Set<(route: Route) => void>();
   const authorization = { Authorization: `Bearer ${params.deviceToken}` };
-  let relay: RelayE2EConnection | null = null;
+  let relay: RelayE2EConnection | null = params.relay ?? null;
   let link: DirectRoute | null = params.initial ?? null;
   let cancelStandby: () => void = () => {};
   let inFlight = 0;

@@ -154,17 +154,13 @@ export function createAccountOpener(machineId: string, ports: WirePorts) {
   function connect(known: Pairing, relay: RelayE2EConnection, stillOurs: () => void): LiveConnection {
     stillOurs();
     const session = ports.access.session() as AccountSession;
-    let first: RelayE2EConnection | null = relay;
     return createRoutedConnection({
       machineId,
       deviceToken: known.deviceToken,
       clock: ports.clock,
       warn: ports.warn,
-      openRelay() {
-        const open = first ?? relayOf(session, known);
-        first = null;
-        return open;
-      },
+      relay,
+      openRelay: () => relayOf(session, known),
       direct: ports.createPeerConnection && {
         enabled: () => ports.preferences().directPath && ports.preferences().transport !== "relay",
         async readCapabilities(through) {
