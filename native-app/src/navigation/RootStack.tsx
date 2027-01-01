@@ -5,7 +5,7 @@ import { usePhoneData, useSignedIn } from "../features/account/AccountProvider";
 import { type AccountParams, useAccountScreens, useSignInScreens } from "../features/account/screens";
 import { type MachineParams, useMachineScreens } from "../features/machines/screens";
 import { type HomeParams, MachineWorktrees, useHomeScreens } from "../features/home/screens";
-import { useWorktreeScreens } from "../features/worktrees/screens";
+import { useWorktreeScreens, type WorktreeScreensOptions } from "../features/worktrees/screens";
 import { internalBuild } from "../internalBuild";
 import { BuildInfoScreen } from "../screens/BuildInfoScreen";
 import { strings } from "../strings";
@@ -16,12 +16,15 @@ export type RootStackParamList = GalleryParams & AccountParams & MachineParams &
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
+/** What shows an open session: plan todo 14 adds `terminal`, todo 15 adds `chat`. */
+const SESSION: WorktreeScreensOptions = {};
+
 /** Signed out, the app starts with the sign-in; signed in, with the worktrees of all computers. `notices`: what the start could not carry over. */
 export function RootStack({ notices }: { notices: readonly string[] }) {
   const signedIn = useSignedIn();
   const signIn = useSignInScreens(notices, <WithoutAccount />);
-  const home = useHomeScreens(signedIn ? notices : []);
-  const worktrees = useWorktreeScreens();
+  const home = useHomeScreens(signedIn ? notices : [], SESSION);
+  const worktrees = useWorktreeScreens(SESSION);
   const machines = useMachineScreens({ notices: [], Content: MachineWorktrees });
   const account = useAccountScreens();
   const internal = useInternalScreens();

@@ -4,7 +4,7 @@ import { useMemo } from "react";
 import { Alert, Linking } from "react-native";
 
 import { strings } from "../../strings";
-import { haptic } from "../../ui";
+import { haptic, useWide } from "../../ui";
 import { useAccount } from "../account/AccountProvider";
 import type { WorktreeNavigation } from "./screens";
 import { closeSession, resetAgents } from "./sessionActions";
@@ -21,9 +21,15 @@ export function useWorktreeActions() {
   const { fleet, messages, opener } = useWorktrees();
   const navigation = useNavigation<WorktreeNavigation>();
   const { data } = useAccount();
+  const wide = useWide();
   return useMemo(() => {
     const say = strings.worktrees;
-    const show = (target: SessionTarget | null) => target && navigation.navigate("Session", target);
+    const show = (target: SessionTarget | null) => {
+      if (!target) return;
+      // Goes back to the home that is open. Not `popTo`: the sheet that asked may be closed by now.
+      if (wide) navigation.navigate("Home", { session: target }, { pop: true });
+      else navigation.navigate("Session", target);
+    };
     const copy = async (text: string) => {
       await Clipboard.setStringAsync(text);
       haptic("success");
@@ -34,6 +40,7 @@ export function useWorktreeActions() {
         const chosen = data.preference("preferredHarness");
         return chosen !== null && LAUNCHABLE_CHAT_AGENTS.has(chosen) ? chosen : FIRST_AGENT;
       },
+      show,
       async open(place: Place) {
         show(await opener.open(place));
       },
@@ -84,5 +91,5 @@ export function useWorktreeActions() {
         ]);
       },
     };
-  }, [fleet, messages, opener, navigation, data]);
+  }, [fleet, messages, opener, navigation, data, wide]);
 }

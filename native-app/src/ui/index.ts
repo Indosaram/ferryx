@@ -24,5 +24,6 @@ export { TextField } from "./TextField";
 export type { ThemeDocument } from "./theme/engine";
 export { createMemoryThemeStorage, type ThemeMode, type ThemePreference, type ThemeStorage } from "./theme/storage";
 export { type Theme, ThemeProvider, useTheme } from "./theme/ThemeProvider";
-export { CONTENT_WIDTH, LARGE_TEXT, radius, space, TOUCH, type } from "./tokens";
+export { CONTENT_WIDTH, LARGE_TEXT, radius, SIDEBAR_WIDTH, space, TOUCH, type } from "./tokens";
 export { Touch } from "./Touch";
+export { useWide } from "./useWide";

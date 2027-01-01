@@ -307,6 +307,7 @@ export const strings = {
     show: { current: "Current", waiting: "Needs you", putAway: "Put away" },
     order: { saved: "Order of the computer", waiting: "Needs you first", name: "By name" },
     clear: "Clear filters",
+    needYou: (count: number) => (count === 1 ? "1 session needs you" : `${count} sessions need you`),
     none: "No projects yet",
     noneDetail: "Add a project in Ferryx on your computer. It appears here at once.",
     noComputer: "No computer to show",

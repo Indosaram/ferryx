@@ -6,7 +6,7 @@ import { largeTitle, Loading, useSheetOptions } from "../../ui";
 import type { AccountParams } from "../account/screens";
 import type { MachineContent } from "../machines/MachineScreen";
 import { useFleetState } from "../worktrees/WorktreesProvider";
-import type { WorktreeParams } from "../worktrees/screens";
+import type { WorktreeParams, WorktreeScreensOptions } from "../worktrees/screens";
 import { HomeFilterSheet } from "./HomeFilterSheet";
 import { HomeScreen } from "./HomeScreen";
 import { useHomeView } from "./useHomeView";
@@ -16,12 +16,12 @@ export type HomeParams = WorktreeParams & Pick<AccountParams, "Account"> & { Hom
 
 const Stack = createNativeStackNavigator<HomeParams>();
 
-export function useHomeScreens(notices: readonly string[]) {
+export function useHomeScreens(notices: readonly string[], { contents, layout }: WorktreeScreensOptions = {}) {
   const sheet = useSheetOptions();
   return (
     <>
       <Stack.Screen name="Home" options={{ title: strings.home.title, ...largeTitle }}>
-        {(props) => <HomeScreen {...props} notices={notices} />}
+        {(props) => <HomeScreen {...props} notices={notices} contents={contents} layout={layout} />}
       </Stack.Screen>
       <Stack.Screen name="HomeFilter" component={HomeFilterSheet} options={sheet({ detents: [0.6, 1] })} />
     </>

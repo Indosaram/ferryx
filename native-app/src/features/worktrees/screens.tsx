@@ -1,5 +1,4 @@
-import type { NavigationProp } from "@react-navigation/native";
-import { createNativeStackNavigator } from "@react-navigation/native-stack";
+import { createNativeStackNavigator, type NativeStackNavigationProp } from "@react-navigation/native-stack";
 
 import { strings } from "../../strings";
 import { useSheetOptions } from "../../ui";
@@ -14,14 +13,15 @@ import type { SessionTarget } from "./target";
 
 /** `machine` is `Machine.key` of the roster, `worktree` is `WorktreeNode.key` and `project` is `ProjectNode.groupId`. */
 export type WorktreeParams = Pick<MachineParams, "Machine" | "Machines" | "AddComputer" | "ConnectionDetails"> & {
-  Home: undefined;
+  /** In a wide window home shows `session` beside the list. */
+  Home: { session?: SessionTarget } | undefined;
   NewWorktree: { machine?: string; project?: string } | undefined;
   DeleteWorktree: { machine: string; worktree: string };
   Sessions: { machine: string; worktree: string };
   /** `navigate("Session", targetOf(place, session))` opens a session from anywhere. */
   Session: SessionTarget;
 };
-export type WorktreeNavigation = NavigationProp<WorktreeParams>;
+export type WorktreeNavigation = NativeStackNavigationProp<WorktreeParams>;
 
 const Stack = createNativeStackNavigator<WorktreeParams>();
 
