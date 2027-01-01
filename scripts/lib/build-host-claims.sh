@@ -45,7 +45,7 @@ fx_pid_alive() {
 # OS is the line's `os=<linux|darwin|windows>` field (win32 names windows), empty when absent or invalid.
 fx_roster_fields() {
   local tok
-  MD=${MIN_DISK_GB:-15}; MR=${MIN_FREE_GB:-8}; PRIO=0; SLOTS=1; FLOORS=0; OS=
+  MD=${MIN_DISK_GB:-15}; MR=${MIN_FREE_GB:-8}; PRIO=0; SLOTS=1; FLOORS=0; OS=; RAM_GB=
   for tok in "$@"; do
     case "$tok" in
       '')
@@ -55,6 +55,12 @@ fx_roster_fields() {
         ;;
       os=win32)
         OS=windows
+        ;;
+      ram=*)
+        # A cloud line's box RAM is not probed; the roster states it so a RAM floor
+        # can admit a big-enough provider line instead of skipping every cloud line.
+        RAM_GB=${tok#ram=}
+        case "$RAM_GB" in ''|*[!0-9]*) RAM_GB= ;; esac
         ;;
       priority=*)
         PRIO=${tok#priority=}

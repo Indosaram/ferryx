@@ -1238,6 +1238,18 @@ test("--os is the flag form of FERRYX_BUILD_OS and win32 names windows", async t
   }
 });
 
+test("a cloud line's stated ram= passes a RAM floor it meets, not one it misses", async t => {
+  const { pick } = cloudPicker(t,
+    "busy ssh-unix busy\nbig cloud daytona ram=16\nsmall cloud daytona ram=8\nbare cloud daytona\n",
+    { busy: "32 64.00 60 180 3" }, ["daytona"]);
+  const env = { FERRYX_BUILD_RAM_FLOOR_GB: "16" };
+  const r = await pick([], env);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(r.out, "big\n", "the first line whose stated RAM meets the floor is taken");
+  assert.match(r.err, /small: cloud line skipped \(ram=8G < floor 16G\)/);
+  assert.match(r.err, /bare: cloud line skipped \(box RAM is not probed; add ram=<n> to the line/);
+});
+
 test("an unknown or missing --os value is a usage error", async t => {
   const { dir, pick } = pickerSandbox(t, "lin ssh-unix lin\n", { lin: IDLE });
   for (const [args, env] of [[["--os", "macos"], {}], [["--os"], {}], [["--os", ""], {}], [["--os", "linux", "extra"], {}], [[], { FERRYX_BUILD_OS: "solaris" }]]) {
