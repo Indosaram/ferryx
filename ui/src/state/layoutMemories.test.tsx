@@ -971,6 +971,28 @@ describe("saving what tells the unsent edits", () => {
     expect(known()).toEqual(before);
   });
 
+  it("reads every record of tabs that moved, left or were not restored back from the file", () => {
+    const document = { workspaceId: "x", worktreeKey: "main" };
+    const state: WorkspaceState = {
+      workspaceId: "x", worktrees: [row(X.repoRoot)], activeWorktreePath: X.repoRoot, sessions: {}, layout: createLayoutState(),
+    };
+    const memory: LayoutMemory = {
+      ...memoryOf([web("a"), web("b"), web("c")]), movedHere: ["b"], absent: ["c"], absentAmong: ["c", "a", "b"],
+      parted: [{ before: web("gone"), now: web("gone", "renamed"), isEdited: true }],
+    };
+    runDocumentLoop(document, X.repoRoot, { memory: () => memory, localChanged: () => {} })();
+    const saved = JSON.parse(JSON.stringify(
+      withLayoutRecords(serializeWorkspaceState("x", X.repoRoot, state, null, X), "x", captureLayoutRecords("x", state)),
+    )) as PersistedWorkspaceSession;
+
+    clearWorkspaceSnapshot();
+    recallLayoutRecords(saved);
+    const { movedHere, absent, absentAmong, parted } = getLayoutMemory(document)!.memory;
+    expect({ movedHere, absent, absentAmong, parted }).toEqual({
+      movedHere: memory.movedHere, absent: memory.absent, absentAmong: memory.absentAmong, parted: memory.parted,
+    });
+  });
+
   it("asks for a save when a put is sent and when it is answered", async () => {
     owner.write([web("a")]);
     const app = await start(null);

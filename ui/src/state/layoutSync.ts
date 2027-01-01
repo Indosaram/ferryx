@@ -2186,7 +2186,8 @@ export function mergeLayouts({
   const staysThere = new Set(tabIdsOf(fromTheirs));
   const isStaying = (id: string) => staysThere.has(id) || (theirTabs.has(id) && mineTabs.has(id));
   const moved = new Set([...movedIds(orderBefore.filter(isStaying), mineOrder, (id) => (movedHere.includes(id) ? 0 : !mineTabs.has(id) ? 2 : ownMoves.has(id) ? 0 : 1))].filter((id) => !theirMoves.has(id) && mineTabs.has(id)));
-  // A tab opened since has no place to compare with: beside one moved here it goes along.
+  // A tab opened since has no place to compare with: one moved here goes where it is here, and one beside a moved one goes along.
+  for (const id of movedHere) if (mineTabs.has(id) && theirTabs.has(id) && !orderBefore.includes(id) && !baseTabs.has(id)) moved.add(id);
   const [forth, back] = [tabIdsOf(mine), tabIdsOf(mine).reverse()];
   for (const ids of [forth, back]) {
     ids.forEach((id, index) => {
@@ -2724,13 +2725,11 @@ export function createLayoutSyncLoop({
   function measureFrom(tabs: SharedTab[], shown: SharedTab[] = tabs) {
     seen = tabs;
     const [ids, all, now] = [tabIdsOf(tabs), tabIdsOf(shown), tabIdsOf(lastMine)];
-    // A tab the document has no place for yet keeps the one it had: a move of it is still to be sent.
-    const placed = order.filter((id) => !all.includes(id) && seenOrder.includes(id));
-    const shownOrder = withIds(all, seenOrder, placed);
-    seenOrder = withIds(ids, withIds(shownOrder, order, order.filter((id) => !shownOrder.includes(id))), all.filter((id) => !ids.includes(id)).concat(placed));
+    seenOrder = withIds(ids, withIds(all, order, order.filter((id) => !all.includes(id))), all.filter((id) => !ids.includes(id)));
     // A closed tab lies where the document has it now, unless that says no other place.
     if (movedIds(seenOrder, order).size > movedIds(seenOrder, now).size) order = withIds(now, seenOrder, ids.filter((id) => !now.includes(id)));
-    movedHere = movedHere.filter((id) => movedIds(seenOrder, now, (other) => (other === id ? 0 : 1)).has(id));
+    // Where the document has no place for a tab yet, a move of it is still to be sent.
+    movedHere = movedHere.filter((id) => (now.includes(id) && !ids.includes(id)) || movedIds(seenOrder, now, (other) => (other === id ? 0 : 1)).has(id));
     valuesFrom = withOthers(tabs, lastMine);
     noteShown(lastMine);
   }

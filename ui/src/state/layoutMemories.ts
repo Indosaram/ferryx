@@ -368,6 +368,8 @@ function decodeLayoutMemory(value: unknown): Pick<SavedRecord, "memory" | "workt
       return [decodeText(key), decodeText(backendSessionId)];
     }, "shownSince") }),
     ...(saved.order === undefined ? {} : { order: decodeList(saved.order, decodeText, "order") }),
+    ...(saved.absent === undefined ? {} : { absent: decodeList(saved.absent, decodeText, "absent") }),
+    ...(saved.absentAmong === undefined ? {} : { absentAmong: decodeList(saved.absentAmong, decodeText, "absentAmong") }),
     ...(saved.movedHere === undefined ? {} : { movedHere: decodeList(saved.movedHere, decodeText, "movedHere") }),
     ...(saved.seenOrder === undefined ? {} : { seenOrder: decodeList(saved.seenOrder, decodeText, "seenOrder") }),
     ...(saved.parted === undefined ? {} : { parted: decodeList(saved.parted, (raw): PartedTab => {

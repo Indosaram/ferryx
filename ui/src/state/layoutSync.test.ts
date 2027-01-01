@@ -1260,6 +1260,15 @@ describe("edits of two windows in one document", () => {
     expect(order({ base: abc, seen: abc, mine: tabs("c", "n", "a", "b"), theirs: tabs("a", "b", "c", "n") })).toBe("cnab");
     // n was there before b was moved behind it, and the owner has it by now too.
     expect(order({ base: abc, seen: abc, seenOrder: ["tab-a", "tab-b", "tab-c", "tab-n"], mine: tabs("a", "c", "n", "b"), theirs: tabs("a", "b", "c", "n") })).toBe("acnb");
+    // n came from the owner's list and was moved here before any document named it.
+    expect(order({ base: abc, seen: abc, movedHere: ["tab-n"], mine: tabs("n", "a", "b", "c"), theirs: tabs("a", "b", "c", "n") })).toBe("nabc");
+  });
+
+  it("leaves a pane where another window put it back, also in the tab the owner gives it", () => {
+    const back: SharedTab = { ...paneTab("s"), id: "tab:owner-s", paneTree: { type: "leaf", leafId: "pane:owner-s", backendSessionId: "s" } };
+    const base = [paneTab("a", split(pane("x"), pane("s")))];
+    const theirs = [paneTab("a", pane("x")), back];
+    expect(mergeLayouts({ base, seen: base, mine: [paneTab("a", pane("x")), paneTab("b", pane("s"))], theirs }).tabs).toEqual(theirs);
   });
 
   it("asks the owner whether an unknown id is an earlier one of the pane or a new session", () => {
@@ -1271,6 +1280,101 @@ describe("edits of two windows in one document", () => {
     }).tabs;
     expect(merge(true)).toEqual(moved("s1-twice"));
     expect(merge(false)).toEqual(moved("s1-once"));
+  });
+});
+
+describe("a tab that changed here before the owner had the change", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  /** What the owner holds once each of `edits` was made here without reaching it, and `theirs` was written there. */
+  async function afterwards(old: SharedTab[], edits: SharedTab[][], theirs: SharedTab[]) {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: old });
+    let isAway = false;
+    const one = windowOn(owner, old, () => (isAway ? "TIMEOUT" : null));
+    await pass(one.loop);
+    isAway = true;
+    for (const edit of edits) {
+      one.edit(edit);
+      await pass(one.loop);
+    }
+    owner.running.delete("gone");
+    await owner.transport().put(1, theirs);
+    isAway = false;
+    await pass(one.loop);
+    await pass(one.loop);
+    expect(one.shown.tabs).toEqual(owner.stored().tabs);
+    return owner.stored().tabs;
+  }
+
+  it("keeps its new name when its last pane ended here and another window has one in it", async () => {
+    const named = (customLabel: string, tree: SharedPane) => ({ ...paneTab("a", tree), customLabel });
+    // Both changes come before the window publishes.
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [named("old", pane("a")), web("w")] });
+    const one = windowOn(owner, owner.stored().tabs);
+    await pass(one.loop);
+    one.edit([named("new", pane("a")), web("w")]);
+    one.edit([web("w")]);
+    await owner.transport().put(1, [named("old", split(pane("a"), pane("b"))), web("w")]);
+    await pass(one.loop);
+    expect(owner.stored().tabs).toEqual([named("new", pane("b")), web("w")]);
+  });
+
+  it("keeps a pane that runs another session now, although the owner gave the former one a new id", async () => {
+    const moved = (id: string) => [paneTab("a", pane("b")), paneTab("c", { type: "leaf", leafId: "leaf-moved", backendSessionId: id })];
+    const renamed: SharedPane = { type: "leaf", leafId: "leaf-gone", backendSessionId: "other" };
+    const tabs = await afterwards([paneTab("a", split(pane("gone"), pane("b")))], [moved("gone"), moved("mine")], [paneTab("a", split(renamed, pane("b")))]);
+    expect(idsOf(tabs)).toContain("mine");
+  });
+});
+
+describe("a document begun again by a window that was away", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  /** What the owner holds once a window that sent `edited` over `old` met `begun`, and `next` in the way of its put. */
+  async function afterwards(old: SharedTab[], edited: SharedTab[], begun: SharedTab[], next?: SharedTab[]) {
+    let stored: SharedLayout = { ...emptyDoc(1), startId: "one", tabs: old };
+    let between = next;
+    const one = windowOn(ownerMock(), old, undefined, { transport: {
+      get: async () => stored,
+      put: async (base, tabs) => {
+        if (stored.startId === "two" && between) {
+          stored = { ...stored, revision: stored.revision + 1, tabs: between };
+          between = undefined;
+        }
+        if (base !== stored.revision) return { layout: stored, conflict: true };
+        stored = { ...stored, revision: base + 1, tabs };
+        return { layout: stored, conflict: false };
+      },
+    } });
+    await pass(one.loop);
+    one.edit(edited);
+    await pass(one.loop);
+    expect(stored.tabs).toEqual(edited);
+    stored = { ...emptyDoc(1), startId: "two", tabs: begun };
+    await pass(one.loop);
+    await pass(one.loop);
+    expect(one.shown.tabs).toEqual(stored.tabs);
+    return stored.tabs;
+  }
+  const at = (ratio: number) => [paneTab("a", { type: "split", direction: "vertical", ratio, first: pane("a"), second: pane("b") })];
+
+  it("gets the ratio of a split back", async () => {
+    expect(await afterwards(at(0.5), at(0.3), at(0.5))).toEqual(at(0.3));
+    // One this window never had is not older.
+    expect(await afterwards(at(0.5), at(0.3), at(0.6))).toEqual(at(0.6));
+  });
+
+  it("gets the tab of a pane back", async () => {
+    const moved = [paneTab("a"), paneTab("b")];
+    expect(await afterwards(at(0.5), moved, at(0.5))).toEqual(moved);
+  });
+
+  it("gets the name of a tab back that only a later revision brings", async () => {
+    const named = (customLabel: string) => ({ ...paneTab("a"), customLabel });
+    expect(await afterwards([named("old"), web("w")], [named("new"), web("w")], [web("w")], [web("w"), named("old")]))
+      .toEqual(expect.arrayContaining([named("new")]));
   });
 });
 
