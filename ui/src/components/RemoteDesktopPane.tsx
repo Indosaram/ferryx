@@ -111,6 +111,7 @@ import {
   useRemoteDesktopSession,
   type RemoteDesktopStatus,
 } from "../state/remoteDesktopStore";
+import { useStreamState } from "../state/useStreamState";
 import { cn } from "../lib/cn";
 import {
   computeToolbarMenuPlacement,
@@ -525,6 +526,7 @@ export function RemoteDesktopPane({
   autoFocus = false,
 }: RemoteDesktopPaneProps) {
   const session = useRemoteDesktopSession(hostId);
+  const streamState = useStreamState(hostId);
   const inputCaptureOwnerIdRef = useRef<symbol | null>(null);
   if (!inputCaptureOwnerIdRef.current) inputCaptureOwnerIdRef.current = Symbol("rd-pane");
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -4150,6 +4152,7 @@ export function RemoteDesktopPane({
           rdSessionId={rdSessionId}
           open={statsOpen}
           visible={surfaceVisible}
+          streamState={streamState}
           className={detailsOpen ? "hidden md:block" : undefined}
         />
         {renderError ? (

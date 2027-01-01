@@ -104,6 +104,8 @@ export type RdDisplayModes = {
 
 export type RdSessionMeta = {
   route: string;
+  /** Named reason for `route` (a fallback or an upgrade); absent from a backend that gives none. */
+  routeReason?: string | null;
   hostName: string;
   hostOs?: "macos" | "windows" | "linux" | null;
   displays: RdDisplayInfo[];
@@ -593,6 +595,7 @@ export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]):
       kind: "meta",
       meta: {
         route: typeof r.route === "string" ? r.route : "relay",
+        routeReason: typeof r.routeReason === "string" ? r.routeReason : null,
         hostName: typeof r.hostName === "string" ? r.hostName : "",
         hostOs,
         displays,

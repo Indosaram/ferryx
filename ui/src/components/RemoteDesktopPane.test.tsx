@@ -1526,6 +1526,8 @@ describe("RemoteDesktopPane toolbar and stats HUD wiring", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Toggle stats overlay" }));
     expect(await screen.findByTestId("remote-desktop-stats-overlay")).toBeInTheDocument();
+    act(() => channels[0].onmessage(metaFrame({ route: "relay", routeReason: "direct probe failed" })));
+    expect(screen.getByTestId("remote-desktop-stream-path")).toHaveTextContent("Relay (direct probe failed)");
 
     fireEvent.click(screen.getByRole("tab", { name: "Competitive" }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_set_options", {
