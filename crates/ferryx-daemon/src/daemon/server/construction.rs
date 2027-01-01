@@ -239,7 +239,9 @@ impl DaemonServer {
             desktop_geometries: Arc::new(Mutex::new(HashMap::new())),
             size_drivers: Arc::new(Mutex::new(HashMap::new())),
             layout_recency: Arc::new(Mutex::new(HashMap::new())),
-            digest_aliases: Default::default(),
+            digests: Default::default(),
+            #[cfg(feature = "test-support")]
+            worktree_listings: Default::default(),
             removed_panes: Default::default(),
             close_pending: Default::default(),
             close_gates: Default::default(),

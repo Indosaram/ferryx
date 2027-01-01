@@ -1,9 +1,16 @@
 //! Which stored document a worktree key names. A client of another version can name a managed worktree
-//! by another key than `worktree_layout_key` gives it: installed desktops use the digest of its path
-//! where they know no identity, and earlier daemons the slug of any folder. Both reach the one
-//! document of that worktree here, and what was stored under such a key moves into it.
+//! by the digest of its path, where it knows no identity; that reaches the one document of the
+//! worktree here, and what was stored under it moves there. A digest names one folder, so this can
+//! never mix two worktrees.
+//!
+//! An earlier daemon kept the document of any folder with a slug under `wt:<slug>`. Those are looked
+//! at once, when their file is first read by a version that knows (`PaneLayouts::unsettled_slugs`).
+//! After that the key is only that of the project's own folder. When this worktree is removed, its
+//! document stays under the key, counts for no pane, and is there again for a worktree in the same
+//! folder.
 
-use super::placement::{join_documents, project_root, resolved};
+use super::placement::{join_documents, keep_each_in_one_place, project_root, resolved};
+use super::store::PaneLayouts;
 use crate::daemon::plain_ssh_targets::plain_layout_key;
 use crate::daemon::session_service::{
     bump_layout_generation, is_layout_of, layout_key, DaemonSessionService, LayoutKey,
@@ -14,69 +21,89 @@ use crate::ssh::worktree::{remote_worktree_path, remote_ws_segment};
 use ferryx_foundation::worktree_naming::{
     slug_from_worktree_path, worktree_digest_key, worktree_layout_key,
 };
-use std::collections::BTreeSet;
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// What the worktrees of a project say about a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Named {
-    /// The key of a worktree, or nothing better is known.
-    Itself,
+    /// The key of this worktree.
+    Itself(PathBuf),
     /// Another key of the worktree that has this one.
     Worktree(String),
-    /// A digest of no worktree the project has: no client can open that document.
+    /// No worktree the project has: no client can open that document.
     Nothing,
+    /// Git or the folder of the project could not be read.
+    Unknown,
+}
+
+/// The worktrees Git records for a project, as it spells their paths and resolved, without the main
+/// checkout.
+type Recorded = Arc<Vec<(PathBuf, PathBuf)>>;
+
+/// What is known of the key an older client gives a worktree.
+#[derive(Debug, Clone)]
+pub(crate) enum KnownDigest {
+    /// It is a key of the worktree with this one. That holds for good.
+    Alias(String),
+    /// It is the key of the worktree here, as long as there is one.
+    Checkout(PathBuf),
+}
+
+/// Blocking. Whether a worktree, or the project itself, is at `path`. One that cannot be read is.
+pub(super) fn is_checkout(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path.join(".git")) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Blocking.
-fn look_up(workspaces: &DaemonWorkspaceService, workspace_id: &str, key: &str) -> Named {
-    let slug = key.strip_prefix("wt:");
-    if slug.is_none() && !key.starts_with("ext:") {
-        return Named::Itself;
-    }
-    let catalog = workspaces.catalog().ok();
-    let Some(root) = catalog.and_then(|catalog| project_root(&catalog, workspace_id)) else {
-        return Named::Itself;
-    };
-    let Ok(manager) = workspaces.worktree_manager(workspace_id, false) else {
-        return Named::Itself;
-    };
-    if let Some(slug) = slug {
-        let own = manager.worktree_path_for(workspace_id, slug);
-        if own.is_ok_and(|path| path.exists()) {
-            return Named::Itself;
-        }
-    }
-    let Ok(Some(mut recorded)) = manager.recorded_paths() else {
-        return Named::Itself;
-    };
-    let root = resolved(&root);
+fn recorded(workspaces: &DaemonWorkspaceService, workspace_id: &str) -> Option<Recorded> {
+    let root = resolved(&project_root(&workspaces.catalog().ok()?, workspace_id)?);
+    let manager = workspaces.worktree_manager(workspace_id, false).ok()?;
+    let mut recorded = manager.recorded_paths().ok()??;
     recorded.retain(|(_, path)| *path != root);
     // Of several folders an earlier daemon mixed, the same one takes the document each time.
     recorded.sort();
-    let is_named = |path: &Path| {
-        let path = path.to_string_lossy();
-        match slug {
-            Some(slug) => slug_from_worktree_path(&path).as_deref() == Some(slug),
-            None => worktree_digest_key(&path) == key,
-        }
+    Some(Arc::new(recorded))
+}
+
+/// What the first of these worktrees that `is_named` says about `key`.
+fn named_in(
+    recorded: &Recorded,
+    workspace_id: &str,
+    key: &str,
+    is_named: impl Fn(&str) -> bool,
+) -> Named {
+    let has_name = |path: &Path| is_named(&path.to_string_lossy());
+    let mut paths = recorded.iter();
+    let Some((_, path)) = paths.find(|(spelled, path)| has_name(path) || has_name(spelled)) else {
+        return Named::Nothing;
     };
-    let found = recorded
-        .iter()
-        .find(|(spelled, path)| is_named(path) || is_named(spelled));
-    match found.map(|(_, path)| path.to_string_lossy()) {
-        Some(path) => {
-            let named = worktree_layout_key(&path, workspace_id);
-            if named == key {
-                Named::Itself
-            } else {
-                Named::Worktree(named)
-            }
-        }
-        None if slug.is_some() => Named::Itself,
-        None => Named::Nothing,
+    let named = worktree_layout_key(&path.to_string_lossy(), workspace_id);
+    if named == key {
+        Named::Itself(path.clone())
+    } else {
+        Named::Worktree(named)
     }
+}
+
+/// Blocking. Whether the project's own folder has a worktree with this slug; `None` when the project
+/// cannot be read.
+fn has_own_worktree(
+    workspaces: &DaemonWorkspaceService,
+    workspace_id: &str,
+    slug: &str,
+) -> Option<bool> {
+    let root = project_root(&workspaces.catalog().ok()?, workspace_id)?;
+    if !root.join(".git").exists() {
+        return None;
+    }
+    let manager = workspaces.worktree_manager(workspace_id, false).ok()?;
+    let own = manager.worktree_path_for(workspace_id, slug).ok()?;
+    Some(is_checkout(&own))
 }
 
 /// Blocking. The digest of a managed worktree of an SSH project by its key, for each of `slugs`: such
@@ -165,6 +192,21 @@ impl DaemonSessionService {
         own
     }
 
+    /// The worktrees of a project, listed by Git.
+    async fn recorded_worktrees(&self, workspace_id: &str) -> Option<Recorded> {
+        #[cfg(feature = "test-support")]
+        self.worktree_listings
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let workspaces = Arc::clone(&self.workspace_service);
+        let workspace = workspace_id.to_owned();
+        ferryx_foundation::task::spawn_blocking(move || recorded(&workspaces, &workspace))
+            .await
+            .unwrap_or_else(|error| {
+                tracing::error!(%error, "Looking for the worktree of a document failed");
+                None
+            })
+    }
+
     /// The key of the stored document that `worktree_key` names.
     pub(crate) async fn document_of(
         &self,
@@ -172,52 +214,119 @@ impl DaemonSessionService {
         worktree_key: Option<&str>,
     ) -> LayoutKey {
         let asked = layout_key(workspace_id, worktree_key);
-        let Some(key) = asked.1.clone() else {
+        let Some(key) = asked.1.clone().filter(|key| key != "main") else {
             return asked;
         };
-        if key == "main" {
-            return asked;
-        }
         if crate::ssh::projects::is_remote(workspace_id) {
             return self.ssh_document_of(asked, &key).await;
         }
-        // A digest names the same folder for good; a slug may get a folder of its own.
-        if let Some(known) = self.digest_aliases.lock().get(&asked) {
-            return (asked.0, Some(known.clone()));
+        if let Some(slug) = key.strip_prefix("wt:") {
+            let layouts = self.pane_continuity.layouts();
+            let is_unsettled = layouts
+                .unsettled_slugs
+                .as_ref()
+                .is_some_and(|slugs| slugs.contains(&asked));
+            if is_unsettled || layouts.unlisted.contains(&asked) {
+                self.settle_slug(&asked, slug, None).await;
+            }
+            return asked;
         }
-        let (workspaces, workspace) = (Arc::clone(&self.workspace_service), asked.0.clone());
-        let looked_up = key.clone();
-        let named = ferryx_foundation::task::spawn_blocking(move || {
-            look_up(&workspaces, &workspace, &looked_up)
+        self.digest_document_of(asked, &key, None).await
+    }
+
+    /// Finds out whether people can open the document of a slug, and moves one that an earlier
+    /// version kept there for another folder, once. `listed` is what Git records, where that is known.
+    async fn settle_slug(&self, document: &LayoutKey, slug: &str, listed: Option<Recorded>) {
+        let (workspaces, workspace) = (Arc::clone(&self.workspace_service), document.0.clone());
+        let own_slug = slug.to_owned();
+        let has_own = ferryx_foundation::task::spawn_blocking(move || {
+            has_own_worktree(&workspaces, &workspace, &own_slug)
         })
         .await
         .unwrap_or_else(|error| {
-            tracing::error!(%error, "Looking for the worktree of a document failed");
-            Named::Itself
+            tracing::error!(%error, "Looking for the worktree of a slug failed");
+            None
         });
-        let stored = self.pane_continuity.layouts();
-        let is_marked = stored.unlisted.contains(&asked);
-        match named {
-            Named::Worktree(own) => {
-                let own: LayoutKey = (asked.0.clone(), Some(own));
-                let is_stored = stored.layouts.iter().any(|it| is_layout_of(it, &asked));
-                if is_stored && !self.join_stored(asked.clone(), own.clone()).await {
+        let is_unsettled = |file: &PaneLayouts| {
+            let slugs = file.unsettled_slugs.as_ref();
+            slugs.is_some_and(|slugs| slugs.contains(document))
+        };
+        let is_listed = match has_own {
+            None => return,
+            Some(true) => true,
+            Some(false) if !is_unsettled(&self.pane_continuity.layouts()) => false,
+            Some(false) => {
+                let listed = match listed {
+                    Some(listed) => Some(listed),
+                    None => self.recorded_worktrees(&document.0).await,
+                };
+                let Some(listed) = listed else {
+                    return;
+                };
+                let key = format!("wt:{slug}");
+                let found = named_in(&listed, &document.0, &key, |path| {
+                    slug_from_worktree_path(path).as_deref() == Some(slug)
+                });
+                if let Named::Worktree(other) = &found {
+                    let other = (document.0.clone(), Some(other.clone()));
+                    if !self.join_stored(document.clone(), other).await {
+                        return;
+                    }
+                }
+                matches!(found, Named::Itself(_))
+            }
+        };
+        self.mark_listed(document.clone(), is_listed).await;
+    }
+
+    /// The document of the worktree whose path has this digest, or else of the digest itself.
+    async fn digest_document_of(
+        &self,
+        asked: LayoutKey,
+        key: &str,
+        listed: Option<Recorded>,
+    ) -> LayoutKey {
+        let known = self.digests.lock().get(&asked).cloned();
+        match known {
+            Some(KnownDigest::Alias(own)) => return (asked.0, Some(own)),
+            Some(KnownDigest::Checkout(path)) => {
+                let is_there = ferryx_foundation::task::spawn_blocking(move || is_checkout(&path));
+                if is_there.await.unwrap_or(false) {
                     return asked;
                 }
-                if key.starts_with("ext:") {
-                    let known = own.1.clone().unwrap_or_default();
-                    self.digest_aliases.lock().insert(asked, known);
-                }
-                own
+                self.digests.lock().remove(&asked);
             }
-            found => {
-                let is_unlisted = found == Named::Nothing;
-                if is_unlisted != is_marked {
-                    self.mark_unlisted(asked.clone(), is_unlisted).await;
-                }
-                asked
-            }
+            None => {}
         }
+        let listed = match listed {
+            Some(listed) => Some(listed),
+            None => self.recorded_worktrees(&asked.0).await,
+        };
+        let found = listed.map_or(Named::Unknown, |listed| {
+            named_in(&listed, &asked.0, key, |path| {
+                worktree_digest_key(path) == key
+            })
+        });
+        match found {
+            Named::Worktree(own) => {
+                let document: LayoutKey = (asked.0.clone(), Some(own.clone()));
+                let stored = self.pane_continuity.layouts();
+                let is_stored = stored.layouts.iter().any(|it| is_layout_of(it, &asked));
+                if is_stored && !self.join_stored(asked.clone(), document.clone()).await {
+                    return asked;
+                }
+                self.digests.lock().insert(asked, KnownDigest::Alias(own));
+                return document;
+            }
+            Named::Itself(path) => {
+                self.mark_listed(asked.clone(), true).await;
+                let known = KnownDigest::Checkout(path);
+                self.digests.lock().insert(asked.clone(), known);
+            }
+            Named::Nothing => self.mark_listed(asked.clone(), false).await,
+            Named::Unknown => {}
+        }
+        asked
     }
 
     /// `false` when the write failed; the next request tries again.
@@ -238,6 +347,13 @@ impl DaemonSessionService {
         let written = ferryx_foundation::task::spawn_blocking(move || {
             let records = store.records();
             let written = store.update_layouts_evicting(|file| {
+                if from.1.as_deref().is_some_and(|key| key.starts_with("wt:")) {
+                    let slugs = file.unsettled_slugs.as_mut();
+                    // Another request moved it, and the key is that of the project's own folder now.
+                    if !slugs.is_some_and(|slugs| slugs.remove(&from)) {
+                        return Ok((None, None));
+                    }
+                }
                 let joined = join_documents(file, &from, &to, &records.records);
                 file.unlisted.remove(&from);
                 if file.layouts.iter().any(|it| is_layout_of(it, &from)) {
@@ -272,28 +388,94 @@ impl DaemonSessionService {
         }
     }
 
-    async fn mark_unlisted(&self, document: LayoutKey, is_unlisted: bool) {
+    /// Notes whether a document is one of a worktree that people can open.
+    async fn mark_listed(&self, document: LayoutKey, is_listed: bool) {
+        let layouts = self.pane_continuity.layouts();
+        let unsettled = layouts.unsettled_slugs.as_ref();
+        if layouts.unlisted.contains(&document) != is_listed
+            && !unsettled.is_some_and(|slugs| slugs.contains(&document))
+        {
+            return;
+        }
+        let store = Arc::clone(&self.pane_continuity);
         let marked = self
             .pane_continuity
             .update_layouts(move |file| {
-                if is_unlisted {
-                    file.unlisted.insert(document);
-                } else {
-                    file.unlisted.remove(&document);
+                if let Some(slugs) = &mut file.unsettled_slugs {
+                    slugs.remove(&document);
                 }
-                Ok::<_, std::convert::Infallible>(())
+                let has_changed = if is_listed {
+                    file.unlisted.remove(&document);
+                    // Its panes may have got a tab of the daemon elsewhere meanwhile.
+                    keep_each_in_one_place(file, &store.records().records)
+                } else {
+                    // A mark matters only for a document that is there, or about to be written.
+                    let layouts = &file.layouts;
+                    file.unlisted
+                        .retain(|key| layouts.iter().any(|layout| is_layout_of(layout, key)));
+                    file.unlisted.insert(document);
+                    false
+                };
+                Ok::<_, std::convert::Infallible>(has_changed)
             })
             .await;
-        if let Err(error) = marked {
-            tracing::warn!(%error, "Could not note a layout of no worktree");
+        match marked {
+            Ok(Ok(true)) => bump_layout_generation(&self.layout_generation),
+            Ok(Ok(false)) => {}
+            Err(error) => {
+                tracing::warn!(%error, "Could not note whether a layout is of a worktree");
+            }
         }
     }
 
     /// Brings every stored document under the key of its worktree.
     pub(super) async fn settle_document_keys(&self) {
+        let mut listed: HashMap<String, Option<Recorded>> = HashMap::new();
         for layout in &self.pane_continuity.layouts().layouts {
-            self.document_of(&layout.workspace_id, layout.worktree_key.as_deref())
-                .await;
+            let document = layout_key(&layout.workspace_id, layout.worktree_key.as_deref());
+            let Some(key) = document.1.clone().filter(|key| key != "main") else {
+                continue;
+            };
+            if crate::ssh::projects::is_remote(&document.0) {
+                self.ssh_document_of(document, &key).await;
+                continue;
+            }
+            if !listed.contains_key(&document.0) {
+                let recorded = self.recorded_worktrees(&document.0).await;
+                listed.insert(document.0.clone(), recorded);
+            }
+            // Git answers no better a moment later.
+            let Some(recorded) = listed[&document.0].clone() else {
+                continue;
+            };
+            match key.strip_prefix("wt:") {
+                Some(slug) => self.settle_slug(&document, slug, Some(recorded)).await,
+                None => {
+                    self.digest_document_of(document, &key, Some(recorded))
+                        .await;
+                }
+            }
         }
+        // A worktree that an earlier daemon missed may be there again.
+        let store = Arc::clone(&self.pane_continuity);
+        let kept = self
+            .pane_continuity
+            .update_layouts(move |file| {
+                let has_changed = keep_each_in_one_place(file, &store.records().records);
+                Ok::<_, std::convert::Infallible>(has_changed)
+            })
+            .await;
+        match kept {
+            Ok(Ok(true)) => bump_layout_generation(&self.layout_generation),
+            Ok(Ok(false)) => {}
+            Err(error) => tracing::warn!(%error, "Could not look for panes in two layouts"),
+        }
+    }
+
+    /// How often Git was asked for the worktrees of a project to name a document.
+    #[cfg(feature = "test-support")]
+    pub fn worktree_listings(&self) -> usize {
+        self.worktree_listings
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 }

@@ -53,6 +53,14 @@ pub struct PaneLayouts {
     /// pane. Found out again by each daemon.
     #[serde(skip)]
     pub(crate) unlisted: BTreeSet<LayoutKey>,
+    /// Documents an earlier version kept under `wt:<slug>`, a key it gave to any folder with that
+    /// slug, until each is known to be of the project's own folder or moved to that of another.
+    /// Only the first version that writes this field looks for them: a file without it is older.
+    #[serde(default)]
+    pub(crate) unsettled_slugs: Option<BTreeSet<LayoutKey>>,
+    /// Removed projects. A window that still lists one must not write its layouts again.
+    #[serde(default)]
+    pub(crate) removed: BTreeSet<String>,
 }
 
 impl Default for PaneLayouts {
@@ -62,6 +70,8 @@ impl Default for PaneLayouts {
             layouts: Vec::new(),
             removals: BTreeSet::new(),
             unlisted: BTreeSet::new(),
+            unsettled_slugs: Some(BTreeSet::new()),
+            removed: BTreeSet::new(),
         }
     }
 }
@@ -291,6 +301,11 @@ trait ContinuityFile:
     fn salvage(_bytes: &[u8]) -> Option<Self> {
         None
     }
+
+    /// Fills in what a file of an earlier version does not say.
+    fn upgrade(self) -> Self {
+        self
+    }
 }
 
 impl PaneLayouts {
@@ -306,6 +321,21 @@ impl PaneLayouts {
 impl ContinuityFile for PaneLayouts {
     fn schema_version(&self) -> u32 {
         self.schema_version
+    }
+
+    fn upgrade(mut self) -> Self {
+        let layouts = &self.layouts;
+        self.unsettled_slugs.get_or_insert_with(|| {
+            let slugs = layouts.iter().filter(|layout| {
+                let key = layout.worktree_key.as_deref();
+                key.is_some_and(|key| key.starts_with("wt:"))
+                    && !crate::ssh::projects::is_remote(&layout.workspace_id)
+            });
+            slugs
+                .map(|layout| (layout.workspace_id.clone(), layout.worktree_key.clone()))
+                .collect()
+        });
+        self
     }
 }
 
@@ -497,7 +527,9 @@ fn read_or_quarantine<T: ContinuityFile>(path: &Path) -> T {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return T::default(),
         Err(error) => error.to_string(),
         Ok(bytes) => match serde_json::from_slice::<T>(&bytes) {
-            Ok(value) if value.schema_version() == PANE_CONTINUITY_SCHEMA_VERSION => return value,
+            Ok(value) if value.schema_version() == PANE_CONTINUITY_SCHEMA_VERSION => {
+                return value.upgrade()
+            }
             Ok(value) => format!("unsupported schema version {}", value.schema_version()),
             Err(error) => {
                 kept = T::salvage(&bytes)

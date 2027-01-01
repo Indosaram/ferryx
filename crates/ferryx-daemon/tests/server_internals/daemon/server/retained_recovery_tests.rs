@@ -187,11 +187,13 @@ async fn a_project_is_not_added_again_before_its_removal_is_finished() {
         std::fs::remove_dir(&path).unwrap();
         let synced = request(&daemon, sync()).await;
         assert!(matches!(synced, DaemonResponse::RegisterWorkspaceOk));
-        let event = tokio::time::timeout(std::time::Duration::from_secs(30), events.recv())
+        // The layouts that went are announced on the same channel.
+        let resync = async {
+            while events.recv().await.unwrap().event != "desktop_local_projects_resync" {}
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), resync)
             .await
-            .expect("the desktop is asked for its list again")
-            .unwrap();
-        assert_eq!(event.event, "desktop_local_projects_resync");
+            .expect("the desktop is asked for its list again");
         let synced = request(&daemon, sync()).await;
         assert!(matches!(synced, DaemonResponse::RegisterWorkspaceOk));
         assert_eq!(members(), 1, "{file}");

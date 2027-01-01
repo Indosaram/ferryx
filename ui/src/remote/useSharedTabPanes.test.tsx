@@ -51,6 +51,31 @@ describe("shared tab panes on a phone", () => {
   });
 });
 
+describe("a project removed while a phone shows it", () => {
+  it("is only read again, and shows no tab", async () => {
+    let tabs = [tab("one", leaf("one"))];
+    const fetchLike = vi.fn(async (_path: string, _init?: { method?: string }) => ({
+      status: 200, body: new TextEncoder().encode(JSON.stringify({ layout: { revision: tabs.length, tabs } })),
+    }));
+    let emit: (frame: unknown) => void = () => {};
+    const machine = {
+      machineId: "mac", connectionId: "1", fetchLike,
+      subscribe: (handler: (frame: unknown) => void) => { emit = handler; return () => {}; },
+    } as unknown as RemoteSidebarMachine;
+    const selection = { workspaceId: "ws", worktreeSlug: null };
+    const { result } = renderHook(() => {
+      const [panes, setPanes] = useState<readonly SharedTabPane[]>([]);
+      useSharedTabPanes(machine, selection, setPanes);
+      return panes;
+    });
+    await waitFor(() => expect(result.current).toEqual([{ sessionId: "one", label: "one" }]));
+    tabs = [];
+    act(() => emit(JSON.stringify({ type: "workspaceLayoutChanged", workspaceId: "ws", worktreeKey: "main", revision: "0" })));
+    await waitFor(() => expect(result.current).toEqual([]));
+    expect(fetchLike.mock.calls.filter(([, init]) => (init?.method ?? "GET") !== "GET")).toEqual([]);
+  });
+});
+
 describe("a failed shared layout read on a phone", () => {
   afterEach(() => {
     vi.useRealTimers();

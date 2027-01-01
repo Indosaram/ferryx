@@ -128,6 +128,8 @@ function machine(hostId: string | null) {
     /** Those no document names; it lists the others too. */
     sessions: [] as string[],
     isListComplete: true,
+    /** The projects that were removed here; no window can write a document of one. */
+    removed: new Set<string>(),
     /** Reads and answers to puts wait for these. */
     holdReads: null as Promise<void> | null,
     holdAnswers: null as Promise<void> | null,
@@ -188,6 +190,7 @@ function machine(hostId: string | null) {
   };
   const put = async (workspaceId: string, worktreeKey: string, baseRevision: number, tabs: SharedTab[]) => {
     reached();
+    if (owner.removed.has(workspaceId)) throw Object.assign(new Error("removed"), { code: "MACHINE_SERVICE_UNAVAILABLE" });
     const current = documents.get(keyOf(workspaceId, worktreeKey));
     if ((current?.revision ?? 0) !== baseRevision) {
       return { conflict: true, layout: wire(current ?? { workspaceId, worktreeKey, revision: 0, tabs: [] }) };
@@ -1093,6 +1096,30 @@ describe("saved tabs", () => {
     expect(app.tabs("y", Y_FEATURE)).toEqual(isKept ? ["f"] : []);
     expect(local.ids("y", "main")).toEqual(isKept ? ["t"] : []);
     expect(local.puts).toEqual([]);
+  });
+
+  it.each([["parked", X], ["on screen", Y]])("of a project another device removed do not bring it back while it is %s", async (_name, open) => {
+    const saved = await savedWith({ "y/main": [web("a")], "y/wt:feat": [web("f")] });
+    const app = await openWindow({ saved, open, restores: true });
+    await advance(10_000);
+    expect(local.ids("y", "wt:feat")).toEqual(["f"]);
+    commands = [];
+    local.puts = [];
+    local.removed.add("y");
+    for (const key of ["main", "wt:feat"]) local.documents.delete(`y/${key}`);
+    for (const worktreeKey of ["main", "wt:feat"]) act(() => local.announce({ workspaceId: "y", worktreeKey, revision: 0 }));
+    await advance(30_000);
+    expect(local.puts).toEqual([]);
+    expect([...local.documents.keys()].filter((key) => key.startsWith("y/"))).toEqual([]);
+    expect(new Set(commands.filter((command) => !command.startsWith("cmd_layout_") && !command.startsWith("cmd_terminal_")))).toEqual(new Set());
+
+    app.show({ open: X, projects: [X] });
+    await advance(10_000);
+    commands = [];
+    act(() => local.announce({ workspaceId: "y", worktreeKey: "main", revision: 0 }));
+    await advance(70_000);
+    expect(commands.filter((command) => command === "cmd_layout_put")).toEqual([]);
+    expect([...local.documents.keys()].filter((key) => key.startsWith("y/"))).toEqual([]);
   });
 
   it("are not published while their file cannot be read, and are once it can", async () => {

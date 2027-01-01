@@ -2,6 +2,7 @@
 //! window shows that worktree. A desktop does the same for the worktree on its screen; the tab id
 //! is derived from the session, so both write the same tab.
 
+use super::document_key::is_checkout;
 use super::records::{current_id_in, is_background, named_sessions, TAB_GRACE_MS};
 use super::recovery::remove_leaves;
 use super::store::{LayoutChange, PaneLayouts, PaneRecord, PaneState, PaneTab};
@@ -30,7 +31,7 @@ pub(super) fn resolved(path: &Path) -> PathBuf {
 }
 
 /// `None` for a project that is not, or no longer, one of this machine.
-pub(super) fn project_root(catalog: &Catalog, workspace_id: &str) -> Option<PathBuf> {
+pub(in crate::daemon) fn project_root(catalog: &Catalog, workspace_id: &str) -> Option<PathBuf> {
     let registered = catalog.workspaces.get(workspace_id);
     let desktop_only = || {
         let mut members = catalog.desktop_local_projects.iter().flatten();
@@ -176,6 +177,42 @@ pub(crate) fn keep_one_place(
     });
 }
 
+/// Takes the daemon's tab of a pane away wherever a leaf of a window shows it in another document.
+/// Whether there was one.
+pub(super) fn keep_each_in_one_place(
+    file: &mut PaneLayouts,
+    records: &BTreeMap<String, PaneRecord>,
+) -> bool {
+    let mut by_windows: HashSet<(String, String)> = HashSet::new();
+    let mut by_daemon: Vec<(String, String)> = Vec::new();
+    for layout in file.seen_documents() {
+        let panes = PanesOf::new(&layout.tabs, records);
+        let named = |id| (layout.workspace_id.clone(), id);
+        by_windows.extend(panes.window.into_iter().map(named));
+        by_daemon.extend(panes.daemon.into_iter().map(named));
+    }
+    if !by_daemon.iter().any(|pane| by_windows.contains(pane)) {
+        return false;
+    }
+    let unlisted = &file.unlisted;
+    for layout in &mut file.layouts {
+        let key = (layout.workspace_id.clone(), layout.worktree_key.clone());
+        if key.1.is_none() || unlisted.contains(&key) {
+            continue;
+        }
+        let there = PanesOf::new(&layout.tabs, records);
+        let gone = |id: &str| {
+            let id = current_id_in(records, id);
+            there.daemon.contains(&id) && by_windows.contains(&(key.0.clone(), id))
+        };
+        if there.daemon.iter().any(|id| gone(id)) {
+            remove_leaves(&mut layout.tabs, &gone);
+            layout.revision = layout.revision.saturating_add(1);
+        }
+    }
+    true
+}
+
 /// Moves the tabs of the document `from` into `to`, which is the one of the same worktree. A tab both
 /// have stays as it is in `to`, and a pane that a window placed in either keeps that tab. `None` when
 /// one document cannot hold them all.
@@ -205,7 +242,11 @@ pub(super) fn join_documents(
     let mut moved = old.tabs;
     remove_leaves(&mut moved, &|id| {
         let id = current_id_in(records, id);
-        here.window.contains(&id) || (here.daemon.contains(&id) && !there.window.contains(&id))
+        // It was closed for good while nothing wrote this document.
+        let is_closed = records.get(&id).is_some_and(|record| record.remove_panes);
+        is_closed
+            || here.window.contains(&id)
+            || (here.daemon.contains(&id) && !there.window.contains(&id))
     });
     for mut tab in moved {
         let own = tab.id.clone();
@@ -502,7 +543,8 @@ impl DaemonSessionService {
             match self.keeps_layouts_of(&workspace_id).await {
                 Some(true) => {
                     for (key, ids) in self.placement_keys(&workspace_id, panes).await {
-                        self.add_tabs((workspace_id.clone(), Some(key)), ids).await;
+                        let document = self.document_of(&workspace_id, Some(&key)).await;
+                        self.add_tabs(document, ids).await;
                     }
                 }
                 // The daemon that keeps them places its own panes.
@@ -631,7 +673,8 @@ impl DaemonSessionService {
     }
 
     /// Which document of the project each pane belongs to: the one that showed it last, else that of
-    /// the worktree it runs in. A pane no worktree is known for is left out.
+    /// the worktree it runs in; the main checkout's when that worktree is gone. A pane no worktree is
+    /// known for is left out.
     async fn placement_keys(
         &self,
         workspace_id: &str,
@@ -639,8 +682,14 @@ impl DaemonSessionService {
     ) -> BTreeMap<String, Vec<String>> {
         let mut documents: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut elsewhere = Vec::new();
+        let layouts = self.pane_continuity.layouts();
+        let is_seen = |key: &String| {
+            let document = (workspace_id.to_owned(), Some(key.clone()));
+            !layouts.unlisted.contains(&document)
+        };
         for pane in panes {
-            match self.pane_records.last_shown(&pane.session_id) {
+            let last_shown = self.pane_records.last_shown(&pane.session_id);
+            match last_shown.filter(is_seen) {
                 Some(key) => documents.entry(key).or_default().push(pane.session_id),
                 None => elsewhere.push(pane),
             }
@@ -689,6 +738,7 @@ impl DaemonSessionService {
                     .as_ref()?
                     .worktree_path_for(&worktree.ws_id, &worktree.slug)
                     .ok()
+                    .filter(|path| is_checkout(path) || !root.join(".git").exists())
             };
             let key = |pane: &PaneRecord| match opened_in(pane) {
                 Some(path) => worktree_layout_key(&path.to_string_lossy(), &workspace_id),

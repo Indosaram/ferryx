@@ -57,13 +57,19 @@ impl Host {
     }
 
     fn start(&self) -> Daemon {
+        let daemon = self.start_as_it_was_left();
+        daemon
+            ._server
+            .handle_register_workspace("ws", self.repo.path().to_str().unwrap())
+            .unwrap();
+        daemon
+    }
+
+    fn start_as_it_was_left(&self) -> Daemon {
         let server = DaemonServer::new_with_paths(
             Some(self.root.path().join("config")),
             Some(self.root.path().join("auth")),
         );
-        server
-            .handle_register_workspace("ws", self.repo.path().to_str().unwrap())
-            .unwrap();
         Daemon {
             service: server.session_service.clone(),
             _server: server,
@@ -97,6 +103,21 @@ fn tab(id: &str, session_id: &str) -> SharedTab {
         label: id.into(),
         pinned: false,
         pane_tree: Some(SharedPane::leaf(id, session_id)),
+    }
+}
+
+impl Host {
+    /// Puts something Git would take for a worktree where the project `workspace_id` keeps `slug`.
+    fn folder_of(repo: &Path, workspace_id: &str, slug: &str) {
+        let folder = repo.join(".ferryx-worktrees").join(workspace_id).join(slug);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(".git"), "").unwrap();
+    }
+
+    fn folders(&self, slugs: impl IntoIterator<Item = String>) {
+        for slug in slugs {
+            Self::folder_of(self.repo.path(), "ws", &slug);
+        }
     }
 }
 
@@ -687,6 +708,8 @@ async fn a_tab_of_the_daemon_that_is_moved_to_another_worktree_is_only_there() {
 async fn an_evicted_document_places_nothing_and_a_full_store_evicts_none_for_a_tab() {
     let host = Host::new();
     let daemon = host.start();
+    let slugs = (0..MAX_LAYOUT_BUCKETS).map(|index| index.to_string());
+    host.folders(slugs.chain(["new".to_owned()]));
     let panes = ["evicted", "shown"].map(|id| host.pane(id));
     daemon.service.pane_records.adopt(panes.into()).await;
     let Ok(()) = daemon
@@ -833,6 +856,7 @@ async fn a_pane_of_an_unknown_project_is_placed_when_a_worktree_change_names_it(
 
     let project = tempfile::tempdir().unwrap();
     git(project.path(), &["init"]);
+    Host::folder_of(project.path(), "later", "feat");
     daemon
         ._server
         .handle_register_workspace("later", project.path().to_str().unwrap())
@@ -1019,6 +1043,7 @@ mod running {
         assert!(service.pane_records.get(&live).is_none());
         let panes = ["shown", "tabless"].map(|id| host.pane(id));
         service.pane_records.adopt(panes.into()).await;
+        host.folders((0..MAX_LAYOUT_BUCKETS).map(|index| index.to_string()));
         let Ok(()) = service
             .pane_continuity
             .update_layouts_blocking(|file| {
@@ -1092,6 +1117,7 @@ impl Host {
 /// The tab the daemon gives a pane.
 fn owners_tab(session_id: &str) -> SharedTab {
     let mut given = tab(&format!("tab:owner-{session_id}"), session_id);
+    given.label = "Terminal".into();
     given.pane_tree = Some(SharedPane::leaf(
         format!("pane:owner-{session_id}"),
         session_id,
@@ -1176,12 +1202,6 @@ async fn a_document_an_installed_version_kept_for_a_managed_worktree_joins_its_o
     let first = host.start();
     let panes = ["p", "q", "x"].map(|id| host.pane_at(id, &folder));
     first.service.pane_records.adopt(panes.clone().into()).await;
-    let stored = |key: &str, revision, tabs| SharedLayout {
-        workspace_id: "ws".into(),
-        worktree_key: Some(key.into()),
-        revision,
-        tabs,
-    };
     let split = named_split("split", "p", "q");
     let documents = vec![
         stored(&old, 9, vec![split.clone(), web("w"), tab("x", "x")]),
@@ -1302,17 +1322,7 @@ async fn a_document_of_no_listed_worktree_takes_no_tab_from_one_people_see() {
 async fn a_folder_under_another_id_takes_the_document_an_older_daemon_kept_under_its_slug() {
     let host = Host::new();
     let folder = host.worktree(".ferryx-worktrees/old/feat");
-    let first = host.start();
-    first.write_documents(1, 4, &["p"]);
-    let Ok(()) = first
-        .service
-        .pane_continuity
-        .update_layouts_blocking(|file| {
-            file.layouts[0].worktree_key = Some("wt:feat".into());
-            Ok::<_, Infallible>(())
-        })
-        .unwrap();
-    drop(first);
+    host.store_as_older_version(vec![stored("wt:feat", 4, vec![tab("p", "p")])]);
     let daemon = host.start();
     daemon
         .service
@@ -1322,4 +1332,368 @@ async fn a_folder_under_another_id_takes_the_document_an_older_daemon_kept_under
     daemon.service.settle_pending_restores().await;
     pass(GRACE * 2).await;
     assert_eq!(daemon.leaves(), [leaf(&digest_key(&folder), "p", "p")]);
+}
+
+impl Host {
+    fn remove_worktree(&self, folder: &Path) {
+        let folder = folder.to_str().unwrap();
+        git(self.repo.path(), &["worktree", "remove", "--force", folder]);
+    }
+
+    /// Stores `documents` as a version does that gave `wt:<slug>` to any folder with that slug.
+    fn store_as_older_version(&self, documents: Vec<SharedLayout>) {
+        let first = self.start();
+        let Ok(()) = first
+            .service
+            .pane_continuity
+            .update_layouts_blocking(|file| {
+                file.layouts = documents;
+                Ok::<_, Infallible>(())
+            })
+            .unwrap();
+        let mut found = walkdir(self.root.path());
+        found.retain(|path| path.ends_with(PANE_LAYOUTS_FILE_NAME));
+        let [file] = &found[..] else {
+            panic!("{found:?}");
+        };
+        drop(first);
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        stored.as_object_mut().unwrap().remove("unsettledSlugs");
+        std::fs::write(file, serde_json::to_vec(&stored).unwrap()).unwrap();
+    }
+
+    /// The next daemon, once it settled what an earlier one left, with these panes still running.
+    async fn restart_with(&self, panes: &[PaneRecord]) -> Daemon {
+        let daemon = self.start();
+        daemon.service.pane_records.adopt(panes.to_vec()).await;
+        daemon.service.settle_pending_restores().await;
+        pass(GRACE * 2).await;
+        daemon
+    }
+}
+
+fn walkdir(root: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(root)
+        .unwrap()
+        .map(|it| it.unwrap().path());
+    entries
+        .flat_map(|path| {
+            if path.is_dir() {
+                walkdir(&path)
+            } else {
+                vec![path]
+            }
+        })
+        .collect()
+}
+
+fn stored(key: &str, revision: u64, tabs: Vec<SharedTab>) -> SharedLayout {
+    SharedLayout {
+        workspace_id: "ws".into(),
+        worktree_key: Some(key.into()),
+        revision,
+        tabs,
+    }
+}
+
+/// The document of a removed worktree stays under its key, where nobody opens it, and is there again
+/// for a worktree in the same folder. A pane that still runs gets a tab people see until then.
+#[tokio::test(start_paused = true)]
+async fn a_removed_worktree_leaves_its_tabs_to_no_other_folder() {
+    for closes_first in [true, false] {
+        let host = Host::new();
+        let own = host.worktree(".ferryx-worktrees/ws/feat");
+        let other = host.worktree(".ferryx-worktrees/old/feat");
+        let other_key = digest_key(&other);
+        let panes = [host.pane_at("own", &own), host.pane_at("other", &other)];
+        let first = host.restart_with(&panes).await;
+        first
+            .put(Some("wt:feat"), vec![tab("a", "own"), web("mine")])
+            .await;
+        first.put(Some(&other_key), vec![tab("b", "other")]).await;
+        let others = first.service.layout_for("ws", Some(&other_key));
+        let panes = if closes_first {
+            assert!(first.service.remove_panes_of(vec!["own".into()]).await);
+            panes[1..].to_vec()
+        } else {
+            panes.to_vec()
+        };
+        let kept = first.service.layout_for("ws", Some("wt:feat")).tabs;
+        host.remove_worktree(&own);
+        drop(first);
+
+        for _ in 0..2 {
+            let daemon = host.restart_with(&panes).await;
+            let layout = |key: &str| daemon.service.layout_for("ws", Some(key));
+            assert_eq!(layout(&other_key), others, "{closes_first}");
+            assert_eq!(layout("wt:feat").tabs, kept, "{closes_first}");
+            let shown = if closes_first {
+                vec![]
+            } else {
+                vec![owners_tab("own")]
+            };
+            assert_eq!(layout("main").tabs, shown, "{closes_first}");
+        }
+
+        host.worktree_again(&own);
+        let daemon = host.restart_with(&panes).await;
+        let layout = |key: &str| daemon.service.layout_for("ws", Some(key));
+        assert_eq!(layout(&other_key), others, "{closes_first}");
+        assert_eq!(layout("wt:feat").tabs, kept, "{closes_first}");
+        assert_eq!(layout("main").tabs, [], "{closes_first}");
+    }
+}
+
+impl Host {
+    /// Adds a worktree at a folder that had one before.
+    fn worktree_again(&self, folder: &Path) {
+        let folder = folder.to_str().unwrap();
+        git(self.repo.path(), &["worktree", "add", "--detach", folder]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_older_document_moves_to_another_folder_only_once() {
+    let host = Host::new();
+    let other = host.worktree(".ferryx-worktrees/old/feat");
+    let other_key = digest_key(&other);
+    let panes = [host.pane_at("p", &other)];
+    host.store_as_older_version(vec![stored("wt:feat", 4, vec![tab("t", "p"), web("w")])]);
+    let first = host.restart_with(&panes).await;
+    let moved = stored(&other_key, 5, vec![tab("t", "p"), web("w")]);
+    assert_eq!(
+        first.service.pane_continuity.layouts().layouts,
+        [moved.clone()]
+    );
+
+    // From now on the slug is only that of the project's own folder, which may come and go.
+    let own = host.worktree(".ferryx-worktrees/ws/feat");
+    first.put(Some("wt:feat"), vec![web("mine")]).await;
+    host.remove_worktree(&own);
+    drop(first);
+    for _ in 0..2 {
+        let daemon = host.restart_with(&panes).await;
+        let layout = |key: &str| daemon.service.layout_for("ws", Some(key));
+        assert_eq!(layout(&other_key), moved);
+        assert_eq!(layout("wt:feat").tabs, [web("mine")]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failing_listing_moves_nothing_and_no_later_worktree_loses_its_tabs() {
+    for is_used in [false, true] {
+        let host = Host::new();
+        let other = host.worktree(".ferryx-worktrees/old/feat");
+        let other_key = digest_key(&other);
+        let old = stored("wt:feat", 4, vec![web("w")]);
+        host.store_as_older_version(vec![old.clone()]);
+        let first = host.start();
+        // Git takes a folder without this file for no repository.
+        let head = host.repo.path().join(".git/HEAD");
+        let aside = host.repo.path().join(".git/HEAD.aside");
+        std::fs::rename(&head, &aside).unwrap();
+        first.service.settle_pending_restores().await;
+        pass(GRACE * 2).await;
+        assert_eq!(first.service.pane_continuity.layouts().layouts, [old]);
+        std::fs::rename(&aside, &head).unwrap();
+        if is_used {
+            let own = host.worktree(".ferryx-worktrees/ws/feat");
+            first.put(Some("wt:feat"), vec![web("mine")]).await;
+            host.remove_worktree(&own);
+        }
+        drop(first);
+        let daemon = host.restart_with(&[]).await;
+        let ids = |key: &str| -> Vec<String> {
+            let layout = daemon.service.layout_for("ws", Some(key));
+            layout.tabs.into_iter().map(|tab| tab.id).collect()
+        };
+        let (own, others) = (ids("wt:feat"), ids(&other_key));
+        if is_used {
+            assert_eq!((own, others), (vec!["mine".to_owned()], vec![]));
+        } else {
+            assert_eq!((own, others), (vec![], vec!["w".to_owned()]));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn joining_brings_back_no_closed_pane_and_keeps_every_document_of_a_full_store() {
+    let host = Host::new();
+    let folder = host.worktree(".ferryx-worktrees/ws/feat");
+    let old = digest_key(&folder);
+    let first = host.start();
+    let panes = ["p", "closed"].map(|id| host.pane_at(id, &folder));
+    first.service.pane_records.adopt(panes.into()).await;
+    assert!(first.service.remove_panes_of(vec!["closed".into()]).await);
+    let mut documents: Vec<_> = (2..MAX_LAYOUT_BUCKETS)
+        .map(|index| stored(&format!("wt:{index}"), 1, vec![web("other")]))
+        .collect();
+    documents.push(stored(
+        &old,
+        3,
+        vec![named_split("split", "closed", "p"), tab("gone", "closed")],
+    ));
+    documents.push(stored("wt:feat", 1, vec![web("here")]));
+    let Ok(()) = first
+        .service
+        .pane_continuity
+        .update_layouts_blocking(|file| {
+            file.layouts = documents;
+            Ok::<_, Infallible>(())
+        })
+        .unwrap();
+    drop(first);
+
+    let daemon = host.start();
+    daemon.service.settle_pending_restores().await;
+    let joined = daemon.service.layout_for("ws", Some("wt:feat"));
+    assert_eq!(joined.revision, 4);
+    let mut left = named_split("split", "closed", "p");
+    left.pane_tree = Some(SharedPane::leaf("split-2", "p"));
+    assert_eq!(joined.tabs, [web("here"), left]);
+    let stored = daemon.service.pane_continuity.layouts();
+    assert_eq!(stored.layouts.len(), MAX_LAYOUT_BUCKETS - 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_desktop_that_keeps_writing_the_older_key_announces_one_change_for_each_write() {
+    let host = Host::new();
+    let folder = host.worktree(".ferryx-worktrees/ws/feat");
+    let old = digest_key(&folder);
+    let daemon = host.restart_with(&[host.pane_at("p", &folder)]).await;
+    let mut changes = daemon.service.pane_continuity.subscribe_layout_changes();
+    let before = daemon.service.layout_for("ws", Some("wt:feat")).revision;
+    for write in 0..5 {
+        let base = before + write;
+        let tabs = vec![tab("mine", "p"), web(&format!("w{write}"))];
+        let written = daemon
+            .service
+            .put_layout_for("ws", Some(&old), base, tabs)
+            .await
+            .unwrap();
+        assert_eq!(written.revision, base + 1);
+        let read = daemon.service.read_layout("ws", Some(&old)).await.unwrap();
+        assert_eq!(read, written);
+        // It asks again past what it has, and hears nothing until something changes.
+        let waited = daemon
+            .service
+            .await_layout("ws", Some(&old), base + 1, &[], GRACE * 4)
+            .await
+            .unwrap();
+        assert_eq!(waited, written);
+    }
+    let announced: Vec<_> = std::iter::from_fn(|| changes.try_recv().ok())
+        .map(|change| (change.worktree_key.unwrap(), change.revision))
+        .collect();
+    let expected: Vec<_> = (1..=5)
+        .map(|at| ("wt:feat".to_owned(), before + at))
+        .collect();
+    assert_eq!(announced, expected);
+}
+
+/// A pane a write under an older key dropped goes back to the worktree that showed it.
+#[tokio::test(start_paused = true)]
+async fn a_pane_dropped_under_the_older_key_is_back_in_the_document_of_its_worktree() {
+    let host = Host::new();
+    let folder = host.worktree(".ferryx-worktrees/ws/feat");
+    let old = digest_key(&folder);
+    let daemon = host.restart_with(&[host.pane("p")]).await;
+    let base = daemon.service.layout_for("ws", Some("wt:feat")).revision;
+    let put = |base, tabs| daemon.service.put_layout_for("ws", Some(&old), base, tabs);
+    put(base, vec![tab("t", "p")]).await.unwrap();
+    put(base + 1, vec![web("w")]).await.unwrap();
+    pass(GRACE * 2).await;
+    let tabs = daemon.service.layout_for("ws", Some("wt:feat")).tabs;
+    assert_eq!(tabs, [web("w"), owners_tab("p")]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_window_that_still_lists_a_removed_project_brings_no_document_back() {
+    let host = Host::new();
+    let folder = host.repo.path().to_str().unwrap();
+    let daemon = host.start();
+    daemon.put(MAIN, vec![web("w")]).await;
+    daemon
+        .service
+        .handle_unregister_workspace("ws")
+        .await
+        .unwrap();
+    // The window reads that the document is gone and sends what it has.
+    async fn write(daemon: &Daemon) -> Result<SharedLayout, LayoutPutError> {
+        let service = &daemon.service;
+        service.write_layout("ws", MAIN, 0, vec![web("w")]).await
+    }
+    let refused = write(&daemon).await;
+    assert!(matches!(refused, Err(LayoutPutError::Unavailable)));
+    drop(daemon);
+    let daemon = host.start_as_it_was_left();
+    let refused = write(&daemon).await;
+    assert!(matches!(refused, Err(LayoutPutError::Unavailable)));
+    assert_eq!(daemon.service.pane_continuity.layouts().layouts, []);
+
+    daemon
+        ._server
+        .handle_register_workspace("ws", folder)
+        .unwrap();
+    assert_eq!(daemon.service.layout_for("ws", MAIN).revision, 0);
+    assert_eq!(write(&daemon).await.unwrap().revision, 1);
+}
+
+/// Reads under the digest of an external worktree, or of one that is known by its slug as well, ask
+/// Git once; one that is removed or added is still found out.
+#[tokio::test(start_paused = true)]
+async fn a_known_worktree_is_not_looked_for_in_git_with_each_request() {
+    let host = Host::new();
+    let own = digest_key(&host.worktree(".ferryx-worktrees/ws/feat"));
+    let folder = host.worktree("side");
+    let side = digest_key(&folder);
+    let daemon = host.restart_with(&[host.pane("p")]).await;
+    daemon.put(MAIN, vec![web("m")]).await;
+    async fn read(daemon: &Daemon, key: &str) {
+        let read = daemon.service.read_layout("ws", Some(key)).await;
+        assert_eq!(read.unwrap().worktree_key.as_deref(), Some(key));
+    }
+    for key in [&own, &side] {
+        read(&daemon, key).await;
+    }
+    daemon.put(Some(&side), vec![tab("t", "p")]).await;
+    let asked = daemon.service.worktree_listings();
+    for _ in 0..20 {
+        for key in [&*own, &*side, "wt:feat", "main"] {
+            read(&daemon, key).await;
+        }
+    }
+    pass(GRACE * 2).await;
+    assert_eq!(daemon.service.worktree_listings(), asked);
+
+    host.remove_worktree(&folder);
+    read(&daemon, &side).await;
+    assert!(daemon.service.worktree_listings() > asked);
+    // Nobody can open the document now, so another one may take the pane.
+    daemon.put(MAIN, vec![web("m"), owners_tab("p")]).await;
+    let main = || daemon.service.layout_for("ws", MAIN).tabs;
+    assert_eq!(main(), [web("m"), owners_tab("p")]);
+    host.worktree_again(&folder);
+    read(&daemon, &side).await;
+    assert_eq!(main(), [web("m")]);
+    let shown = daemon.service.layout_for("ws", Some(&side)).tabs;
+    assert_eq!(shown, [tab("t", "p")]);
+}
+
+/// A client that waits for a change reads its document again at each one. Two that name folders no
+/// worktree is at must not wake each other for good.
+#[tokio::test(start_paused = true)]
+async fn asking_for_folders_without_a_worktree_wakes_nobody() {
+    let host = Host::new();
+    let daemon = host.start();
+    let woken = || *daemon.service.layout_generation.borrow();
+    let before = woken();
+    for _ in 0..3 {
+        for key in ["ext:0000000000000001", "ext:0000000000000002"] {
+            let read = daemon.service.read_layout("ws", Some(key)).await;
+            assert_eq!(read.unwrap().revision, 0);
+        }
+    }
+    assert_eq!(woken(), before);
 }

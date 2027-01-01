@@ -1571,3 +1571,52 @@ mod retired_rows_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod named_rows_tests {
+    use super::*;
+    use crate::worktree::run_git;
+    use ferryx_foundation::worktree_naming::worktree_layout_key;
+
+    /// Clients take an identity for the name of the layout document, so only the worktree that has
+    /// `wt:<slug>` may get one.
+    #[test]
+    fn only_the_folder_that_owns_a_slug_is_listed_under_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        run_git(&repo, &["init", "--quiet"]).unwrap();
+        let (name, email) = ("user.name=T", "user.email=t@example.invalid");
+        let commit = ["commit", "--allow-empty", "-m", "base"];
+        run_git(&repo, &[&["-c", name, "-c", email], &commit[..]].concat()).unwrap();
+        let manager = WorktreeManager::new(&repo)
+            .with_settings_path(Some(temp.path().join("worktree-settings.json")));
+        for (folder, slug) in [
+            (".ferryx-worktrees/old/feat", "feat"),
+            (".orca-worktrees/wt-feat", "feat"),
+            ("side/feat", "feat"),
+            (".ferryx-worktrees/ws/feat", "feat"),
+            (".ferryx-worktrees/ws/fix/login", "fix/login"),
+        ] {
+            let path = manager.repo_root().join(folder);
+            let git_path = crate::worktree::git::strip_verbatim_prefix(path.to_str().unwrap());
+            // On the branch of the project's own worktree with that slug, wherever it is.
+            let branch = format!("ferryx/ws/{slug}");
+            let add = ["worktree", "add", "--quiet", "-B", &branch, &git_path];
+            run_git(manager.repo_root(), &add).unwrap();
+            let rows = rows("ws", &manager).unwrap();
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            let named = rows.iter().find_map(|row| row.identity.as_ref());
+            let is_own = folder.starts_with(".ferryx-worktrees/ws/");
+            let expected = is_own.then(|| slug.to_owned());
+            assert_eq!(named.map(|named| named.slug.clone()), expected, "{folder}");
+            // A slug that no key can hold is not taken for a name by any side.
+            if is_own && !slug.contains('/') {
+                let key = worktree_layout_key(&rows[1].path, "ws");
+                assert_eq!(key, format!("wt:{slug}"));
+            }
+            let remove = ["worktree", "remove", "--force", &git_path];
+            run_git(manager.repo_root(), &remove).unwrap();
+        }
+    }
+}
