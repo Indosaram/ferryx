@@ -2704,6 +2704,47 @@ async fn a_retryable_refusal_keeps_the_close_pending() {
     outcome.unwrap();
 }
 
+/// A view that put another pane into a tab of which it saw nothing did not take its pin away.
+#[tokio::test]
+async fn a_tab_whose_panes_are_all_hidden_keeps_its_pin() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, local, _) = pane_on_host(&fixture, root.path()).await?;
+        let sessions = desktop.session_service();
+        let other = uuid::Uuid::new_v4().to_string();
+        let mut pinned = leaf_tab("shared", &local);
+        pinned.pinned = true;
+        let stored = sessions
+            .put_layout_for("ws", None, 0, vec![pinned])
+            .await
+            .map_err(|_| anyhow::anyhow!("seed"))?;
+        set_host_online(&fixture, false).await?;
+        sessions
+            .close_with(&local, true)
+            .await
+            .map_err(|error| anyhow::anyhow!("offline close: {error}"))?;
+
+        let saved = sessions
+            .put_layout_for("ws", None, stored.revision, vec![leaf_tab("shared", &other)])
+            .await
+            .map_err(|_| anyhow::anyhow!("edit"))?;
+        anyhow::ensure!(saved.tabs.len() == 1 && saved.tabs[0].pinned);
+
+        // A view that sees the tab can take the pin away.
+        sessions
+            .put_layout_for("ws", None, saved.revision, vec![leaf_tab("shared", &other)])
+            .await
+            .map_err(|_| anyhow::anyhow!("unpin"))?;
+        anyhow::ensure!(!sessions.layout_for("ws", None).tabs[0].pinned);
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
 #[tokio::test]
 async fn a_dropped_tab_keeps_its_hidden_leaf_as_its_own_tab() {
     let root = tempfile::tempdir().unwrap();

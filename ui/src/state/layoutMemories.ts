@@ -10,6 +10,7 @@ import {
   toSharedLayout,
   withAnswer,
   withEdit,
+  withMine,
   withShown,
   type LayoutSyncMemory,
   type ListWait,
@@ -93,7 +94,7 @@ export function layoutDocumentAt(workspaceId: string, worktreePath: string | nul
 
 function currentOf(entry: Entry): LayoutMemory | null {
   const memory = entry.loop ? entry.loop.memory() : entry.memory;
-  return memory && entry.edited?.read === memory.mine ? { ...memory, mine: entry.edited.mine } : memory;
+  return memory && entry.edited?.read === memory.mine ? withMine(memory, entry.edited.mine) : memory;
 }
 
 /** What is known about the unsent edits of a document now, from its loop while one runs. */
@@ -153,7 +154,7 @@ export function takeLateAnswer(document: LayoutDocumentId, loop: DocumentLoop): 
   if (!entry?.memory) return;
   const answered = loop.memory();
   // An edit of the parked layout since is only in the stored `mine`.
-  if (entry.leftBy === loop) entry.memory = { ...answered, mine: entry.memory.mine };
+  if (entry.leftBy === loop) entry.memory = withMine(answered, entry.memory.mine);
   else if (answered.known) entry.memory = withAnswer(entry.memory, answered.known) ?? entry.memory;
 }
 
@@ -238,7 +239,7 @@ export function noteLayoutRemoval(action: WorkspaceAction, workspaceId: string, 
       entry.loop.localChanged();
     } else {
       // The owner may have restarted a session since a loop read the layout.
-      entry.memory = { ...memory, mine, shownSince: withShown(memory.shownSince ?? [], memory.seen, last, now) };
+      entry.memory = { ...withMine(memory, mine), shownSince: withShown(memory.shownSince ?? [], memory.seen, last, now) };
       requestLayoutSave(workspaceId);
     }
     for (const listener of editListeners) listener({ workspaceId, worktreeKey });
@@ -340,8 +341,8 @@ function decodeLayoutMemory(value: unknown): Pick<SavedRecord, "memory" | "workt
     known,
     seen: saved.seen === null ? null : decodeTabs(saved.seen),
     unanswered: decodeList(saved.unanswered, (raw): SentLayout => {
-      const { revision, tabs, mine } = raw as Record<keyof SentLayout, unknown>;
-      return { revision: decodeCount(revision), tabs: decodeText(tabs), mine: decodeTabs(mine) };
+      const { revision, tabs, mine, isUnreached } = raw as Record<keyof SentLayout, unknown>;
+      return { revision: decodeCount(revision), tabs: decodeText(tabs), mine: decodeTabs(mine), ...(isUnreached === true ? { isUnreached } : {}) };
     }, "unanswered"),
     mine: decodeTabs(saved.mine),
     doubted: new Set(decodeList(saved.doubted, decodeText, "doubted")),
@@ -353,9 +354,9 @@ function decodeLayoutMemory(value: unknown): Pick<SavedRecord, "memory" | "workt
     ...(saved.order === undefined ? {} : { order: decodeList(saved.order, decodeText, "order") }),
     ...(saved.seenOrder === undefined ? {} : { seenOrder: decodeList(saved.seenOrder, decodeText, "seenOrder") }),
     ...(saved.parted === undefined ? {} : { parted: decodeList(saved.parted, (raw): PartedTab => {
-      const { before, now } = raw as Record<keyof PartedTab, unknown>;
+      const { before, now, isEdited } = raw as Record<keyof PartedTab, unknown>;
       const [from, to] = decodeTabs([before, now]);
-      return from && to ? { before: from, now: to } : invalid("parted");
+      return from && to ? { before: from, now: to, isEdited: isEdited === true } : invalid("parted");
     }, "parted") }),
     unshown: decodeList(saved.unshown, (raw): UnshownSharedTab => {
       const { index, tab } = raw as Record<keyof UnshownSharedTab, unknown>;

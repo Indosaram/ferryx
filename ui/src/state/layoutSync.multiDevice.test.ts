@@ -277,6 +277,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       const shown = tabs[index].paneTree;
       tabs[index] = {
         ...tabs[index],
+        pinned: tabs[index].pinned || (tab.pinned && visible === null),
         paneTree: deepEqualJson(shown, visible) ? tab.paneTree : lost.reduce<SharedPane | null>((tree, leaf) => (tree ? beside(tree, leaf) : leaf), shown),
       };
     });
@@ -286,7 +287,16 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
   function put(device: Device, baseRevision: number, tabs: SharedTab[], known: ReadonlySet<number>) {
     const hides = (id: string) => isHidden(device, id);
     const serve = () => wire({ ...doc, tabs: withoutSessions(doc.tabs, hides) });
-    if (doc.revision !== baseRevision) return { layout: serve(), conflict: true };
+    if (doc.revision !== baseRevision) {
+      // What the document says already when an edit gets here is settled, whatever is done to it next.
+      const latest = Math.max(0, ...[...historyOf(doc.revision)].map((id) => accepted.get(id) ?? 0));
+      for (const tab of doc.tabs) for (const field of ["label", "pinned"] as const) {
+        const sent = [...known].filter((id) => edits[id].by === device.id && edits[id].field === field && edits[id].target === tab.id);
+        const value = sent.length > 0 && edits[sent.at(-1)!].value;
+        if (sent.length > 0 && value === (field === "label" ? givenNameOf(tab) : tab.pinned)) for (const id of sent) if (!accepted.has(id)) accepted.set(id, latest + 0.5);
+      }
+      return { layout: serve(), conflict: true };
+    }
     // `keep_names`: a writer that does not say a name does not take it away.
     const storedName = (id: string) => doc.tabs.find((other) => other.id === id)?.customLabel;
     const current = tabs.map((tab) => ({
@@ -477,11 +487,15 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       const { layout } = applySharedLayout(state.layout, shared, resolve, { workspaceRoot: ROOT, workspaceId: device.id });
       device.order = idsOf(shared.tabs);
       device.state = workspaceReducer(state, { type: "RESTORE_WORKSPACE", state: { ...state, layout, sessions: { ...state.sessions, ...minted } } });
-      // An edit that the document has already, as another device made it too, is not sent any more.
+      // An edit that the document has already, or that another device's came before, is settled now.
       const latest = Math.max(0, ...[...historyOf(shared.revision)].map((id) => accepted.get(id) ?? 0));
       for (const tab of documents.get(`${generation}/${shared.revision}`) ?? []) for (const field of ["label", "pinned"] as const) {
         const own = edits.filter((each) => each.by === device.id && each.field === field && each.target === tab.id && !givenUp.has(each.id) && !accepted.has(each.id));
-        if (own.length > 0 && own.at(-1)!.value === (field === "label" ? givenNameOf(tab) : tab.pinned)) for (const each of own) accepted.set(each.id, latest + 0.5);
+        const valueOf = (each: SharedTab | undefined) => each && (field === "label" ? givenNameOf(each) : each.pinned);
+        const value = own.at(-1)?.value;
+        // One whose tab is not shown any more waits for its return.
+        const shownTab = shared.tabs.find((each) => each.id === tab.id);
+        if (own.length > 0 && shownTab && (value === valueOf(tab) || value !== valueOf(shownTab))) for (const each of own) accepted.set(each.id, latest + 0.5);
       }
       device.seen = new Set([...device.seen, ...historyOf(shared.revision)]);
       const shown = readShared(device);
@@ -655,7 +669,11 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       if (!old) note("order", tab.id, idsOf(after), action.type === "DETACH_PANE_TO_TAB", idsOf(before));
       if (old && givenNameOf(old) !== givenNameOf(tab)) takeBack(device, note("label", tab.id, givenNameOf(tab), false, givenNameOf(old)));
       if (old && old.pinned !== tab.pinned) takeBack(device, note("pinned", tab.id, tab.pinned, false, old.pinned));
-      if (tab.paneTree && !deepEqualJson(old?.paneTree, tab.paneTree)) takeBack(device, note("tree", tab.id, shapeOf(tab), false, old && shapeOf(old)));
+      if (tab.paneTree && !deepEqualJson(old?.paneTree, tab.paneTree)) {
+        const change = note("tree", tab.id, shapeOf(tab), false, old && shapeOf(old));
+        // A pane taken out and put back is a new one.
+        if (action.type === "SET_PANE_RATIO") takeBack(device, change);
+      }
     }
     for (const tab of before) {
       if (!tab.paneTree || after.some((other) => other.id === tab.id)) continue;
@@ -1028,7 +1046,9 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
           const moves = device.id === last.by ? [] : edits.filter((each) => each.field === "order" && each.isMove && !givenUp.has(each.id)
             && each.by === device.id && !each.before.has(last.id) && !last.before.has(each.id));
           const moved = new Set(moves.map((each) => each.target));
-          if (moved.size > 0) for (const id of maybeMoved(moves[0].from as string[], moves.at(-1)!.value as string[], settledIds)) moved.add(id);
+          const among = [...settledIds, ...moved];
+          const spans = [...moves.map((each) => [each.from, each.value]), ...(moves.length > 1 ? [[moves[0].from, moves.at(-1)!.value]] : [])];
+          for (const [from, to] of spans) for (const id of maybeMoved(from as string[], to as string[], among)) moved.add(id);
           return moved.has(first) || moved.has(second);
         });
         if (isContested) skip("order of tabs another moved");
