@@ -1806,6 +1806,23 @@ impl RemoteGatewayState {
     pub async fn seed_pre_grant_devices(&self) {
         use crate::remote::device_grants::classify_pane;
         use std::collections::HashMap;
+        // Mirror-scope devices get the desktop workspaces and their local
+        // panes; machine-scope devices are not seeded here (they use the
+        // machine transport, which is gated separately).
+        let pending: Vec<_> = self
+            .auth_manager
+            .list_devices()
+            .into_iter()
+            .filter(|device| {
+                device.access_scope == crate::remote::auth::DeviceAccessScope::Mirror
+                    && self.device_grants.grant_for(&device.id).is_none()
+            })
+            .collect();
+        // Listing asks every predecessor over its socket and prunes routes from
+        // the answer, so a start with nothing to seed must not ask.
+        if pending.is_empty() {
+            return;
+        }
         let sessions = self.session_backend.list_sessions().await;
         let mut local_by_workspace: HashMap<String, Vec<String>> = HashMap::new();
         for session_id in &sessions {
@@ -1827,16 +1844,7 @@ impl RemoteGatewayState {
                 }
             }
         }
-        for device in self.auth_manager.list_devices() {
-            if self.device_grants.grant_for(&device.id).is_some() {
-                continue;
-            }
-            // Mirror-scope devices get the desktop workspaces and their local
-            // panes; machine-scope devices are not seeded here (they use the
-            // machine transport, which is gated separately).
-            if device.access_scope != crate::remote::auth::DeviceAccessScope::Mirror {
-                continue;
-            }
+        for device in pending {
             let workspaces: Vec<String> = local_by_workspace.keys().cloned().collect();
             let session_ids: Vec<String> = local_by_workspace
                 .values()

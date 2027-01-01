@@ -2558,8 +2558,6 @@ async fn owner_identity_local_and_draining_route_keep_distinct_epochs() {
         )
         .await
         .unwrap();
-    // Not fenced by the spawned pane's own death announcement, which closes it withdraws.
-    close_spawned(&owner, &session_id).await;
     let local = owner.describe_session_identity(&session_id).await;
     let DaemonResponse::DescribeSessionOk {
         session: local_details,
@@ -2623,6 +2621,8 @@ async fn owner_identity_local_and_draining_route_keep_distinct_epochs() {
         Some("9007199254740993")
     );
     assert_eq!(routed_auth.incarnation, local_details.incarnation);
+    // The route pools its connection; the owner's serving task ends only once the route is gone.
+    drop(gateway);
     tokio::time::timeout(Duration::from_secs(10), serving)
         .await
         .unwrap()

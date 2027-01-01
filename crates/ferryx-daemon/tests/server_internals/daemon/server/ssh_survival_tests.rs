@@ -35,16 +35,6 @@ impl Drop for FenceSeed {
     }
 }
 
-/// Ends a pane the fixture spawned: the daemon that owns it ends it, and no death of it is
-/// announced while a later assertion still runs.
-async fn close_spawned(server: &DaemonServer, session_id: &str) {
-    server
-        .terminal_service()
-        .close_session(session_id)
-        .await
-        .unwrap_or_else(|error| panic!("close spawned pane {session_id}: {error}"));
-}
-
 /// Releases a restored remote session without touching the SSH inventory: the helper connection
 /// stays what the next test's restore can build on, and the pane's adopted watcher ends with it.
 async fn free_restored(server: &DaemonServer, session_id: &str) {
@@ -1738,8 +1728,6 @@ async fn ssh_handover_retry_routes_to_owner_runtime() {
         .remote()
         .restore(descriptor)
         .unwrap();
-    close_spawned(&server, "local-retry-session").await;
-    free_restored(&server, "local-retry-session").await;
     let reply = request_response(
         &server,
         serde_json::json!({"type":"retryRemoteSession","sessionId":"local-retry-session"}),
@@ -2064,7 +2052,7 @@ fn ssh_fixture_output(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ssh_session_stays_with_the_committed_predecessor_and_the_successor_restores_no_controller()
 {
-    let _fence = FenceSeed::held_by_agent("retained-ssh");
+    let _fence = FenceSeed::free();
     let dir = tempfile::tempdir().unwrap();
     // dir stands in for the daemon runtime directory that holds the legacy handover sockets;
     // LegacyPeer only connects to a socket in a 0700 directory (validate_runtime_socket_path).
