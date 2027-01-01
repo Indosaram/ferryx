@@ -4358,6 +4358,35 @@ describe("sequenced input, multi-route attach and redaction", () => {
     expect(writes(ws1)).toMatchObject([{ data: "a", inputEpoch: 4, inputSeq: 1 }]);
   });
 
+  it.each(["inputHeld", "outOfOrderGap"])(
+    "keeps typing after %s and never replays the refused keys on reconnect",
+    (refusal) => {
+      vi.useFakeTimers();
+      vi.stubGlobal("WebSocket", MockWebSocket);
+      render(<RemoteTerminal sessionId={`seq-${refusal}`} token="token-abc" />);
+      const ws1 = socket();
+      attach(ws1, "g1", sequenced());
+      fireEvent.keyDown(surface(), { key: "a" });
+      fireEvent.keyDown(surface(), { key: "b" });
+      const frame = (inputSeq: number) => refusal === "inputHeld"
+        ? { type: "inputHeld", holder: { holder: "desktop" }, inputEpoch: 1, inputSeq }
+        : { type: "error", message: "outOfOrderGap", inputEpoch: 1, inputSeq };
+      deliver(ws1, frame(1));
+
+      fireEvent.keyDown(surface(), { key: "z" });
+      expect(writes(ws1).at(-1)).toMatchObject({ data: "z", inputEpoch: 2, inputSeq: 1 });
+      // The answer to the second old frame arrives late and must not touch the new stream.
+      deliver(ws1, frame(2));
+      deliver(ws1, { type: "inputReset", ptyIncarnation: "inc-1", nextEpoch: 2, reason: "inputRefused" });
+
+      const ws2 = reconnect(ws1);
+      attach(ws2, "g2", { capabilities: ["inputAckV1"], ptyIncarnation: "inc-1" });
+      expect(writes(ws2)).toMatchObject([{ data: "z", inputEpoch: 2, inputSeq: 1 }]);
+      expect(writes(ws2)).toHaveLength(1);
+      expect(screen.getByTestId("remote-terminal-dropped-input-bar")).toHaveTextContent("ab");
+    },
+  );
+
   it("shows backpressure instead of sending past the daemon's in-flight bound", () => {
     vi.useFakeTimers();
     vi.stubGlobal("WebSocket", MockWebSocket);
