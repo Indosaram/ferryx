@@ -65,6 +65,8 @@ fn worktree_key(
 
 /// Starts the id of every leaf that the daemon placed.
 const OWNER_LEAF: &str = "pane:owner-";
+/// The same for the id of a tab.
+const OWNER_TAB: &str = "tab:owner-";
 
 fn owner_tab(record: &PaneRecord) -> SharedTab {
     let mut leaf = SharedPane::leaf(
@@ -87,7 +89,7 @@ fn owner_tab(record: &PaneRecord) -> SharedTab {
             });
     }
     SharedTab {
-        id: format!("tab:owner-{}", record.session_id),
+        id: format!("{OWNER_TAB}{}", record.session_id),
         kind: "terminal".into(),
         label: "Terminal".into(),
         pinned: false,
@@ -139,7 +141,8 @@ impl PanesOf {
 }
 
 /// Takes out of `tabs` every new leaf of a pane that still has the one `stored` shows it in. A window that
-/// was away names a pane by an id from before a restart, beside the tab it was moved to since.
+/// was away names a pane by an id from before a restart, beside the tab it was moved to since. The place
+/// the daemon gave a pane is no such move: it gives way to the tab of the window.
 fn keep_one_leaf(
     stored: &[SharedTab],
     tabs: &mut Vec<SharedTab>,
@@ -167,13 +170,37 @@ fn keep_one_leaf(
         leaves
     };
     let before: HashSet<_> = leaves_of(stored).into_iter().collect();
-    let (old, new): (Vec<_>, Vec<_>) = leaves_of(tabs)
+    let is_placed = |(tab, leaf): &(String, String)| {
+        leaf.strip_prefix(OWNER_LEAF)
+            .is_some_and(|session| tab.strip_prefix(OWNER_TAB) == Some(session))
+    };
+    let leaves = leaves_of(tabs);
+    let (mut kept, mut kept_by_window, mut brought_by_window) =
+        (HashSet::new(), HashSet::new(), HashSet::new());
+    for entry in &leaves {
+        let (pane, leaf) = entry;
+        if before.contains(entry) {
+            kept.insert(pane.clone());
+        }
+        if !is_placed(leaf) {
+            if before.contains(entry) {
+                kept_by_window.insert(pane.clone());
+            } else {
+                brought_by_window.insert(pane.clone());
+            }
+        }
+    }
+    let spare: HashSet<_> = leaves
         .into_iter()
-        .partition(|leaf| before.contains(leaf));
-    let shown: HashSet<_> = old.into_iter().map(|(pane, _)| pane).collect();
-    let spare: HashSet<_> = new
-        .into_iter()
-        .filter_map(|(pane, leaf)| shown.contains(&pane).then_some(leaf))
+        .filter(|entry| {
+            let (pane, leaf) = entry;
+            if brought_by_window.contains(pane) && !kept_by_window.contains(pane) {
+                is_placed(leaf)
+            } else {
+                kept.contains(pane) && !before.contains(entry)
+            }
+        })
+        .map(|(_, leaf)| leaf)
         .collect();
     if spare.is_empty() {
         return;

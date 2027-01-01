@@ -939,6 +939,23 @@ async fn a_pane_that_a_window_names_twice_stays_where_the_document_has_it() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_pane_the_daemon_placed_goes_to_the_tab_a_window_brings_it_in() {
+    let host = Host::new();
+    let daemon = host.start();
+    daemon
+        .service
+        .pane_records
+        .adopt(vec![host.pane("moved")])
+        .await;
+    let mut placed = tab("tab:owner-moved", "moved");
+    placed.pane_tree = Some(SharedPane::leaf("pane:owner-moved", "moved"));
+    daemon.put(MAIN, vec![placed.clone()]).await;
+    // The window knows the pane by an id from before a restart, so it does not see that it names it twice.
+    daemon.put(MAIN, vec![tab("desk", "moved"), placed]).await;
+    assert_eq!(daemon.leaves(), [leaf("main", "desk", "moved")]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_pane_that_ended_for_good_is_not_brought_into_another_document() {
     let host = Host::new();
     let daemon = host.start();
