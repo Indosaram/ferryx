@@ -216,7 +216,6 @@ describe("RemoteApp account tunnel resume", () => {
         if (takenMeanwhile !== null && !isBroken) {
           isBroken = true;
           openedBefore = opened.length;
-          now += silentMs;
           if (silentMs > 0) throw new TunnelError("TIMEOUT", "no answer");
           for (const transport of opened) transport.isClosed = true;
         }
@@ -237,6 +236,11 @@ describe("RemoteApp account tunnel resume", () => {
     await waitFor(() => expect(dials()).not.toHaveLength(0));
     // Becoming visible, the page replaces a broken connection at once.
     if (takenMeanwhile !== null && silentMs === 0) await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    // The minute ends while nothing draws the page again.
+    if (silentMs > 0) {
+      await waitFor(() => expect(isBroken).toBe(true));
+      now += silentMs;
+    }
     await waitFor(() => expect(answered).not.toHaveLength(0));
     if (takes) await waitFor(() => expect(answered.some((path) => path.includes("takeover=1"))).toBe(true));
     else if (takenMeanwhile !== null) await screen.findByTestId("remote-terminal-takeover");
