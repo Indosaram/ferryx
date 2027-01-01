@@ -318,15 +318,18 @@ impl Drop for Process {
 pub struct Machine {
     pub root: PathBuf,
     stubs_address: String,
-    switches: Vec<&'static str>,
+    switches: Vec<(&'static str, &'static str)>,
     boot_ms: u64,
     process: Option<Process>,
+    /// The daemon before `process`, while it still serves the sessions it kept.
+    previous: Option<Process>,
 }
 
 impl Drop for Machine {
     fn drop(&mut self) {
         // Reap first, so the log is complete.
         self.process = None;
+        self.previous = None;
         if !std::thread::panicking() {
             return;
         }
@@ -381,6 +384,7 @@ impl Machine {
             switches: Vec::new(),
             boot_ms: 1_700_000_000_000,
             process: None,
+            previous: None,
         }
     }
 
@@ -437,8 +441,8 @@ impl Machine {
         command.env("SHELL", bin.join("stub-shell"));
         #[cfg(windows)]
         command.env("COMSPEC", bin.join("stub-shell.cmd"));
-        for switch in &self.switches {
-            command.env(switch, "1");
+        for (switch, value) in &self.switches {
+            command.env(switch, value);
         }
         command
     }
@@ -489,12 +493,12 @@ impl Machine {
     }
 
     pub fn switch_off(&mut self, switch: &'static str) {
-        self.switches.retain(|on| *on != switch);
+        self.switches.retain(|(on, _)| *on != switch);
     }
 
     /// Sets a test switch for every daemon started from now on, and the processes it spawns.
     pub fn switch_on(&mut self, switch: &'static str) {
-        self.switches.push(switch);
+        self.switches.push((switch, "1"));
     }
 
     #[cfg(unix)]
@@ -505,9 +509,50 @@ impl Machine {
         process.reap("SIGTERM");
     }
 
+    /// Stops the daemon where it is, its sockets open, until `resume`.
+    #[cfg(unix)]
+    pub fn pause(&self) {
+        self.signal(libc::SIGSTOP);
+    }
+
+    #[cfg(unix)]
+    pub fn resume(&self) {
+        self.signal(libc::SIGCONT);
+    }
+
+    #[cfg(unix)]
+    fn signal(&self, signal: i32) {
+        let process = self.process.as_ref().expect("a running daemon");
+        // SAFETY: signals the child this harness spawned and has not reaped.
+        assert_eq!(unsafe { libc::kill(process.child.id() as i32, signal) }, 0);
+    }
+
     /// Starts a successor that takes the running daemon's sessions over.
     #[cfg(unix)]
     pub async fn handover(&mut self) {
+        let (mut predecessor, _) = self.succeed().await;
+        tokio::time::timeout(WAIT, async {
+            tokio::task::spawn_blocking(move || predecessor.child.wait().map(|_| predecessor))
+                .await
+                .unwrap()
+                .unwrap()
+        })
+        .await
+        .expect("predecessor did not exit");
+    }
+
+    /// Starts a successor to which the running daemon leaves new sessions only, and returns a
+    /// client of the one that goes on with the others.
+    #[cfg(unix)]
+    pub async fn handover_keeping_sessions(&mut self) -> DaemonClient {
+        let (predecessor, socket) = self.succeed().await;
+        self.previous = Some(predecessor);
+        DaemonClient::new_with_socket(socket)
+    }
+
+    /// Starts a successor; returns its predecessor and the socket that one still answers on.
+    #[cfg(unix)]
+    async fn succeed(&mut self) -> (Process, PathBuf) {
         // As an update does: the running daemon prepares first, and refuses while a restore is
         // spawning, which is retried.
         step("prepare the handover");
@@ -526,17 +571,10 @@ impl Machine {
         .await
         .expect("timed out waiting for the daemon to prepare a handover");
         let mut command = self.command();
-        command.env(HANDOVER_ENV, legacy_socket);
-        let mut predecessor = self.process.take().expect("a running daemon");
+        command.env(HANDOVER_ENV, &legacy_socket);
+        let predecessor = self.process.take().expect("a running daemon");
         self.process = Some(Self::launch(command).await);
-        tokio::time::timeout(WAIT, async {
-            tokio::task::spawn_blocking(move || predecessor.child.wait().map(|_| predecessor))
-                .await
-                .unwrap()
-                .unwrap()
-        })
-        .await
-        .expect("predecessor did not exit");
+        (predecessor, PathBuf::from(legacy_socket))
     }
 
     fn ready(&self) -> &Value {
@@ -773,6 +811,11 @@ impl Pair {
     }
 
     pub async fn start() -> Self {
+        Self::start_with(&[]).await
+    }
+
+    /// The owner runs with `switches` in its environment.
+    pub async fn start_with(switches: &[(&'static str, &'static str)]) -> Self {
         // Short, so the daemon socket fits in a Unix socket address.
         let mut builder = tempfile::Builder::new();
         builder.prefix("pc");
@@ -787,6 +830,7 @@ impl Pair {
         let stubs = Stubs::listen();
         let mut owner = Machine::new(root.path().join("a"), &stubs.address);
         let mut viewer = Machine::new(root.path().join("b"), &stubs.address);
+        owner.switches.extend(switches);
         owner.start().await;
         viewer.start().await;
         let route = Arc::new(Route::default());
@@ -872,6 +916,13 @@ impl Pair {
         self.publish_route();
     }
 
+    #[cfg(unix)]
+    pub async fn handover_owner_keeping_sessions(&mut self) -> DaemonClient {
+        let previous = self.owner.handover_keeping_sessions().await;
+        self.publish_route();
+        previous
+    }
+
     /// One paired operation from the second machine, as the UI sends it.
     pub async fn operation(&self, operation: Value) -> Result<Value, String> {
         let request: OperationRequest = serde_json::from_value(json!({
@@ -887,8 +938,35 @@ impl Pair {
 
     /// A request on the owner's gateway, as a client connecting for the first time.
     pub async fn gateway(&self, path: &str) -> (u16, Value) {
+        self.gateway_as("token", path).await
+    }
+
+    /// The same request from a phone paired to mirror the owner's desktop.
+    pub async fn phone(&self, path: &str) -> (u16, Value) {
+        self.gateway_as("phone", path).await
+    }
+
+    /// The address of a phone's WebSocket at `target`, with the ticket the phone asks for first.
+    pub async fn phone_socket(&self, target: &str, query: &str) -> String {
         let port = *self.route.port.lock().unwrap();
-        let token = self.owner.ready()["token"].as_str().unwrap().to_string();
+        let answer: Value = reqwest::Client::new()
+            .post(format!("http://127.0.0.1:{port}/api/v1/socket-ticket"))
+            .bearer_auth(self.owner.ready()["phone"].as_str().unwrap())
+            .json(&json!({ "target": target }))
+            .timeout(WAIT)
+            .send()
+            .await
+            .expect("ticket answer")
+            .json()
+            .await
+            .expect("a ticket");
+        let ticket = answer["ticket"].as_str().unwrap();
+        format!("ws://127.0.0.1:{port}{target}?{query}&ticket={ticket}")
+    }
+
+    async fn gateway_as(&self, device: &str, path: &str) -> (u16, Value) {
+        let port = *self.route.port.lock().unwrap();
+        let token = self.owner.ready()[device].as_str().unwrap().to_string();
         let answer = reqwest::Client::new()
             .get(format!("http://127.0.0.1:{port}{path}"))
             .bearer_auth(token)
