@@ -6,17 +6,19 @@ w="$PWD"; n="$w/native-app"; d="$w/.sim17"; rm -rf "$d"; mkdir -p "$d/files" "$d
 here="$n/src/features/testing"; GW=18990; DIRECT=18991; SITE=18992
 emit(){ echo "@@FILE $1"; gzip -9c "$2" | base64 | tr -d '\n'; echo; echo "@@END"; }
 
-# --- the peer and its key
-(cd "$n/modules/ferryx-core/test-peer" && cargo build --release 2>&1 | tail -3) || exit 1
-peer=$(find "$n/modules/ferryx-core" "$w/target" "$CARGO_TARGET_DIR" -type f -name ferryx-core-test-peer -perm +111 2>/dev/null | xargs ls -t | head -1)
-key=$("$peer" keygen "$d/identity"); echo "peer=$peer keylen=$(printf %s "$key" | wc -c)"
-
-# --- the app, with that computer built in
-export EXPO_PUBLIC_FERRYX_STAGE='{"hostId":"h","machineId":"test-peer","deviceToken":"device","attachPublicKey":"'$key'","enrollmentEpoch":"1","hints":[{"type":"lan","url":"http://127.0.0.1:'$DIRECT'","priority":30}]}'
-
-(cd "$n" && bash scripts/build-release.sh ios-simulator >"$d/build.log" 2>&1); rc=$?; echo "BUILD rc=$rc"; [ $rc = 0 ] || { tail -40 "$d/build.log" | cut -c1-300; exit 1; }
-app="$n/dist/release/ios-simulator/ferryx-simulator.app"; id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")
-unset EXPO_PUBLIC_FERRYX_STAGE
+# --- the peer, its key and the app with that computer built in; kept until their sources change
+made="$HOME/.cache/vtmp/expo17-ios/$(git ls-files -s native-app crates packages ui/src | grep -v testing/simulator | shasum | cut -c1-16)"
+if [ ! -d "$made/ferryx.app" ]; then
+  rm -rf "$(dirname "$made")"/????????????????; mkdir -p "$made"
+  (cd "$n/modules/ferryx-core/test-peer" && cargo build --release 2>&1 | tail -3) || exit 1
+  cp "$(find "$n/modules/ferryx-core" "$w/target" "$CARGO_TARGET_DIR" -type f -name ferryx-core-test-peer -perm +111 2>/dev/null | xargs ls -t | head -1)" "$made/peer"
+  key=$("$made/peer" keygen "$made/identity")
+  export EXPO_PUBLIC_FERRYX_STAGE='{"hostId":"h","machineId":"test-peer","deviceToken":"device","attachPublicKey":"'$key'","enrollmentEpoch":"1","hints":[{"type":"lan","url":"http://127.0.0.1:'$DIRECT'","priority":30}]}'
+  (cd "$n" && bash scripts/build-release.sh ios-simulator >"$d/build.log" 2>&1); rc=$?; echo "BUILD rc=$rc"; [ $rc = 0 ] || { tail -40 "$d/build.log" | cut -c1-300; exit 1; }
+  unset EXPO_PUBLIC_FERRYX_STAGE
+  cp -R "$n/dist/release/ios-simulator/ferryx-simulator.app" "$made/ferryx.app"
+fi
+peer="$made/peer"; app="$made/ferryx.app"; id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")
 
 # --- the files
 cd "$d/files"
@@ -111,7 +113,7 @@ echo '<!doctype html><meta name=viewport content="width=device-width"><body><h1 
 echo 'document.getElementById("t").textContent="Dev site, version 1";document.getElementById("b").textContent=typeof window.ReactNativeWebView;import.meta.hot.accept()' > main.js
 bun --port $SITE ./index.html >"$d/site.log" 2>&1 & echo $! >"$d/pids"
 cd "$w"; bun "$here/gateway.mjs" "$d/files" $GW >"$d/gateway.log" 2>&1 & echo $! >>"$d/pids"
-FERRYX_PEER_UPSTREAM=127.0.0.1:$GW "$peer" serve "$d/identity" 127.0.0.1:$DIRECT 127.0.0.1:0 127.0.0.1 true >"$d/peer.log" 2>&1 & echo $! >>"$d/pids"
+FERRYX_PEER_UPSTREAM=127.0.0.1:$GW "$peer" serve "$made/identity" 127.0.0.1:$DIRECT 127.0.0.1:0 127.0.0.1 true >"$d/peer.log" 2>&1 & echo $! >>"$d/pids"
 
 # --- the driver
 cp "$here/simulator/SimTest.swift" "$d/UI/T.swift"
@@ -129,7 +131,7 @@ ui.build_configurations.each { |c| c.build_settings['TEST_TARGET_NAME'] = 'P' }
 p.save
 s = Xcodeproj::XCScheme.new; s.add_build_target(app); s.add_test_target(ui); s.set_launch_target(app); s.save_as('P.xcodeproj', 'P', true)
 RB
-podruby=$(head -1 "$(readlink -f /opt/homebrew/bin/pod)" | sed 's/^#!//;s/ .*//'); gems=$(dirname "$(dirname "$(readlink -f /opt/homebrew/bin/pod)")")/libexec
+gems=$(ls -d /opt/homebrew/Cellar/cocoapods/*/libexec | tail -1)
 GEM_HOME="$gems" GEM_PATH="$gems" /opt/homebrew/opt/ruby/bin/ruby gen.rb 2>&1 | tail -3 || true
 [ -d P.xcodeproj ] || { echo "no driver project"; exit 1; }
 
