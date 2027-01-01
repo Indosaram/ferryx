@@ -1,5 +1,5 @@
 import { fromBase64 } from "../../../../../ui/src/lib/previewAssets";
-// Made by build.ts out of pdfjs-dist: character maps for Korean and Japanese text and the image decoders.
+// Made by build.ts out of pdfjs-dist: character maps for Korean text and an image decoder.
 import files from "pdf-files";
 
 /** Within the plane that UCS-2 reaches, both maps name the same characters. */

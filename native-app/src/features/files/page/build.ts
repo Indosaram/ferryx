@@ -7,11 +7,11 @@ const here = import.meta.dir;
 const app = path.resolve(here, "../../../..");
 
 /**
- * The character maps of the PDF standard for Korean and Japanese, which a file may name without
- * carrying them. Chinese ones, and the one that finds a phone's font for Japanese text without its
- * font, would take the app over its size budget. Of the two Unicode spellings only UTF-16 comes along.
+ * The character maps of the PDF standard for Korean, which a file may name without carrying them.
+ * Those for Japanese and Chinese would take 45 kB and more of the app's size budget for files that
+ * name a map instead of carrying their font. Of the two Unicode spellings only UTF-16 comes along.
  */
-const MAPS = /^(Adobe-Korea1-UCS2|Uni(KS|JIS)-UTF16-[HV]|UniJIS-UCS2-HW-[HV]|KSC(-EUC|ms-UHC|ms-UHC-HW)-[HV]|KSCpc-EUC-H|(90ms|90msp)-RKSJ-[HV]|EUC-[HV]|H|V)\.bcmap$/;
+const MAPS = /^(Adobe-Korea1-UCS2|UniKS-UTF16-[HV]|KSC(-EUC|ms-UHC|ms-UHC-HW)-[HV]|KSCpc-EUC-H)\.bcmap$/;
 /** For scans in black and white. JPEG 2000 would take another 70 kB of the budget. */
 const DECODERS = ["jbig2.wasm"];
 
