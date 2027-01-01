@@ -101,6 +101,11 @@ describe("the list", () => {
     expect(screen.queryByTestId("project:app")).toBeNull();
   });
 
+  it("says that a computer has no projects yet", async () => {
+    await home({ studio: studioWith() });
+    screen.getByText(say.none);
+  });
+
   it("offers the way to a computer when there is none", async () => {
     await openPhone({ stored: SIGNED_IN });
     screen.getByText(strings.machines.none);
@@ -145,7 +150,34 @@ describe("what can be done with a worktree", () => {
   });
 });
 
+describe("a project", () => {
+  const menu = strings.worktrees.project;
+
+  it("offers a chat in its folder, its path and a new worktree", async () => {
+    const studio = studioWith({ projects: [project("app", [])], routes: { "POST /api/v1/sessions": () => answer(session("new", "app", null, { agentType: "omo" }), 201) } });
+    const phone = await home({ studio });
+    await phone.choose("project-menu:app", menu.copyPath);
+    expect(clipboard.setStringAsync).toHaveBeenLastCalledWith("/code/app");
+    await phone.choose("project-menu:app", menu.add);
+    await screen.findByTestId("worktree-name");
+    await act(async () => phone.navigation.goBack());
+    await phone.choose("project-menu:app", menu.chat);
+    await phone.settled();
+    expect(studio.asked.find(({ method }) => method === "POST")?.body).toMatchObject({ startup: { agentType: "omo" }, worktreeSlug: null });
+  });
+});
+
 describe("when something fails", () => {
+  it("marks a worktree that its computer no longer lists, and does not open it", async () => {
+    const studio = studioWith({ projects: [project("app", [worktree("app", "login", { stale: true })])] });
+    const phone = await home({ studio });
+    screen.getByText(new RegExp(`^${strings.worktrees.outOfDate}`));
+    await openRow("worktree:login");
+    await phone.settled();
+    screen.getByText(strings.worktrees.outOfDateDetail);
+    expect(studio.count("/api/v1/sessions", "POST")).toBe(0);
+  });
+
   it("keeps the last list of a computer that drops out, locked, while the others stay usable", async () => {
     const [studio, laptop] = [studioWith({ projects: [project("app", ["login"])] }), studioWith({ projects: [project("site", ["blog"])], sessions: [session("b", "site", "blog")] })];
     const phone = await home({ studio, laptop });

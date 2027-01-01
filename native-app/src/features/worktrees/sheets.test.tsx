@@ -3,8 +3,9 @@ import { act, fireEvent, screen } from "@testing-library/react-native";
 import { Alert } from "react-native";
 
 import { strings } from "../../strings";
-import { computer, layOut, openPhone, openRow, SIGNED_IN } from "../testing/phone";
+import { computer, openPhone, openRow, SIGNED_IN } from "../testing/phone";
 import { SLOW_MS } from "./fleet";
+import { agent, studioPhone } from "./screenTesting";
 import type { SessionTarget } from "./target";
 import { answer, project, refusal, session, worktreeComputer } from "./testing";
 
@@ -12,16 +13,6 @@ beforeEach(() => void jest.spyOn(console, "warn").mockImplementation(() => undef
 afterEach(() => jest.restoreAllMocks());
 
 const WORKTREES = "/api/v1/workspace/worktrees";
-const agent = (id: string, more: object = {}) => session(id, "app", "login", { agentType: "claude", title: id, ...more });
-
-async function studioPhone(options: Parameters<typeof worktreeComputer>[0] = {}) {
-  const studio = worktreeComputer({ projects: [project("app", ["login"])], ...options });
-  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => studio.connection });
-  await act(async () => studio.subscribed());
-  await phone.settled();
-  await layOut("home");
-  return { phone, studio };
-}
 
 describe("a new worktree", () => {
   const say = strings.worktrees.create;
@@ -63,6 +54,14 @@ describe("a new worktree", () => {
     expect(screen.getByTestId("worktree-name").props.value).toBe("login");
   });
 
+  it("is not made through a computer that only reaches the project over SSH", async () => {
+    const remote = project("ssh:1", [], { label: "far", primaryWorkspaceId: "ssh:1" });
+    const { phone } = await studioPhone({ projects: [remote] });
+    await phone.choose("project-menu:far", strings.worktrees.project.add);
+    await screen.findByText(say.sshElsewhere("studio"));
+    expect(screen.queryByTestId("create-worktree")).toBeNull();
+  });
+
   it("says which names cannot be used", async () => {
     await openSheet({});
     await fireEvent.changeText(screen.getByTestId("worktree-name"), "한글");
@@ -98,6 +97,45 @@ describe("deleting a worktree", () => {
     screen.getByText(say.deleted("login"));
     expect(screen.queryByTestId("delete-worktree")).toBeNull();
     expect(screen.queryByTestId("worktree:login")).toBeNull();
+  });
+
+  it("archives uncommitted work after a second question, and brings it back", async () => {
+    const RESTORE = `${WORKTREES}/restore`;
+    const { phone, studio } = await studioPhone({ capabilities: ["worktreeRetireV1"], routes: {
+      [STATUS]: () => answer({ dirtyCount: 2, liveSessionIds: [], revision: 2, branchDeletion: { merged: false } }),
+      [`DELETE ${WORKTREES}`]: () => {
+        studio.has.projects = [project("app", [])];
+        return answer({ receipt: { id: "k1" } });
+      },
+      [`POST ${RESTORE}`]: () => {
+        studio.has.projects = [project("app", ["login"])];
+        return answer({});
+      },
+    } });
+    await phone.choose("worktree:login", strings.worktrees.menu.remove);
+    await screen.findByText(`${say.dirty(2)} ${say.dirtyKept}`);
+    await fireEvent.press(screen.getByTestId("confirm-delete"));
+    expect(studio.count(WORKTREES, "DELETE")).toBe(0);
+    screen.getByText(say.confirmDetail);
+    await fireEvent.press(screen.getByTestId("confirm-delete"));
+    await phone.settled();
+    expect(screen.queryByTestId("worktree:login")).toBeNull();
+    await fireEvent.press(screen.getByTestId("notice-action"));
+    await phone.settled();
+    screen.getByText(say.restored("login"));
+    screen.getByTestId("worktree:login");
+  });
+
+  it("says that the computer could not look, and what the supervisor still does", async () => {
+    let status = () => refusal("INTERNAL", 500);
+    const { phone } = await studioPhone({ routes: { [STATUS]: () => status() } });
+    await phone.choose("worktree:login", strings.worktrees.menu.remove);
+    await screen.findByText(say.unchecked);
+    await act(async () => phone.navigation.goBack());
+    status = () => answer({ dirtyCount: 0, liveSessionIds: [], supervisorWork: true });
+    await phone.choose("worktree:login", strings.worktrees.menu.remove);
+    await screen.findByText(say.supervisor);
+    expect(screen.getByTestId("confirm-delete")).toBeDisabled();
   });
 
   it("is not offered for the project folder itself", async () => {

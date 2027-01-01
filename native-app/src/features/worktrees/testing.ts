@@ -65,10 +65,10 @@ export const CAPABILITIES = ["worktreeLaneActionsV1", "agentStateResetV1", "sess
 
 type Route = (body: unknown) => ResponseLike | Promise<ResponseLike>;
 
-export function worktreeComputer({ projects = [], sessions = [], routes = {} }: { projects?: ProjectNode[]; sessions?: SessionRow[]; routes?: Record<string, Route> } = {}) {
+export function worktreeComputer({ projects = [], sessions = [], routes = {}, capabilities = [] }: { projects?: ProjectNode[]; sessions?: SessionRow[]; routes?: Record<string, Route>; capabilities?: string[] } = {}) {
   const fake = fakeConnection();
   const asked: { method: string; path: string; body: unknown }[] = [];
-  const has = { projects, sessions, attention: [] as object[], capabilities: CAPABILITIES, routes };
+  const has = { projects, sessions, attention: [] as object[], capabilities: [...CAPABILITIES, ...capabilities], routes };
   const own: Record<string, Route> = {
     "GET /api/v1/workspace/sidebar": () => answer(sidebar(has.projects)),
     "GET /api/v1/sessions": () => answer({ completeness: "complete", sessions: has.sessions }),

@@ -34,6 +34,12 @@ describe("the rows of home", () => {
     expect(shown([studio, section("laptop", [project("site", [])])], EVERYTHING)).toEqual(["computer studio", "project app", "main", "login", "computer laptop", "project site", "main"]);
   });
 
+  it("says when the order is not the desktop app's", () => {
+    const own = section("studio", [project("app", ["login"])], [], { model: { source: "inventory", projects: [project("app", ["login"])], emptyState: null } });
+    expect(shown([own], EVERYTHING)).toContain("unsynced");
+    expect(shown([section("studio", [project("app", ["login"])])], EVERYTHING)).not.toContain("unsynced");
+  });
+
   it("lists the agents of a worktree by need, and its terminals below them", () => {
     const sessions = [agent("idle", "login"), agent("busy", "login"), agent("asks", "login"), session("shell", "app", "login")];
     expect(shown([section("studio", [project("app", ["login"])], sessions)], EVERYTHING)).toEqual(["project app", "main", "login: asks", "login: busy", "login: idle", "1 terminals"]);

@@ -20,6 +20,16 @@ jest.mock("react-native/Libraries/Utilities/useWindowDimensions", () => {
 const WIDE = { width: 1024, height: 768, scale: 2, fontScale: 1 };
 const { resize } = jest.requireMock<{ resize(size: object): void }>("react-native/Libraries/Utilities/useWindowDimensions");
 
+it("says in the header how many sessions wait, and leads to them", async () => {
+  const studio = worktreeComputer({ projects: [project("app", ["login"])], sessions: [session("one", "app", "login", { agentType: "claude", title: "one" })] });
+  studio.has.attention = [{ backendSessionId: "one", state: "waiting" }];
+  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => studio.connection });
+  await act(async () => studio.subscribed());
+  await phone.settled();
+  await phone.headerMenu(strings.home.needYou(1), "login: one");
+  await screen.findByTestId("session");
+});
+
 it("keeps the list beside the session in a wide window, and gives the session its own screen in a narrow one", async () => {
   const studio = worktreeComputer({ projects: [project("app", ["login"])], sessions: [session("one", "app", "login", { agentType: "claude", title: "one" })] });
   const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => studio.connection });

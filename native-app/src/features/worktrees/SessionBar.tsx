@@ -22,7 +22,7 @@ export function SessionBar({ place, session, title, onSelect, onAll }: SessionBa
     haptic("select");
     onSelect(to);
   };
-  const fling = (direction: Directions, to: SessionEntry | undefined) => Gesture.Fling().runOnJS(true).direction(direction).onEnd((_event, done) => void (done && go(to)));
+  const fling = (direction: Directions, to: SessionEntry | undefined) => Gesture.Fling().runOnJS(true).withTestId(direction === Directions.LEFT ? "swipe-left" : "swipe-right").direction(direction).onEnd((_event, done) => void (done && go(to)));
   const status = statusOfSession(session);
   return (
     <GestureDetector gesture={Gesture.Race(fling(Directions.LEFT, after), fling(Directions.RIGHT, before))}>

@@ -147,6 +147,15 @@ export async function openPhone({ stored = {}, computers = [], service: given, o
       if (button?.type !== "button") throw new Error(`The header has no button "${label}"`);
       await act(async () => button.onPress());
     },
+    /** Chooses an entry of a menu button in that header. */
+    async headerMenu(label: string, entry: string) {
+      const { unstable_headerRightItems: right } = navigation.getCurrentOptions() as NativeStackNavigationOptions;
+      const button = right?.({ canGoBack: false }).find((item) => "label" in item && item.label === label);
+      const chosen = button?.type === "menu" ? button.menu.items.find((item) => item.type === "action" && item.label === entry) : undefined;
+      if (chosen?.type !== "action") throw new Error(`The header has no "${entry}" under "${label}"`);
+      await act(async () => chosen.onPress());
+      await act(settle);
+    },
     /** Types in the search field that the screen in front has in its system header. */
     async search(query: string) {
       const { headerSearchBarOptions: field } = navigation.getCurrentOptions() as NativeStackNavigationOptions;
