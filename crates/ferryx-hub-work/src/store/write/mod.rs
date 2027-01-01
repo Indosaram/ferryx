@@ -175,7 +175,7 @@ pub async fn stop_owed(conn: &mut SqliteConnection, goal_id: &str) -> Result<boo
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs r
            JOIN supervisor_goals g ON g.goal_id = r.goal_id
-          WHERE r.goal_id = ? AND r.stop_asked_at IS NOT NULL AND r.pane_state = 'open'
+          WHERE r.goal_id = ? AND r.stop_asked_at IS NOT NULL AND r.pane_state IN ('open','kept')
             AND r.fap_thread IS NOT NULL AND g.observed = 0
             AND NOT EXISTS(SELECT 1 FROM supervisor_goal_runs n
                  WHERE n.fap_thread = r.fap_thread AND n.run_id <> r.run_id

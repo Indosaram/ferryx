@@ -6,6 +6,7 @@ mod admit;
 mod cascade;
 mod codec;
 mod load;
+pub mod pane;
 mod read;
 mod side_run;
 mod write;

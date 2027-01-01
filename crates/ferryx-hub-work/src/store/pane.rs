@@ -1,0 +1,210 @@
+//! What a run's row records of its worker: the pane, whether typing began, and whether it was
+//! asked to stop. Claims and resends are gated on these, so only the store writes them.
+
+use sqlx::SqliteConnection;
+
+use super::StoreError;
+
+/// Where a run's pane stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneState {
+    Open,
+    /// Left for the owner; its worker may still be there.
+    Kept,
+    Closed,
+}
+
+impl PaneState {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Kept => "kept",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+/// How a pane is about to be opened, recorded before it is.
+#[derive(Clone, Copy, Debug)]
+pub struct Launch<'a> {
+    pub launch: &'a str,
+    /// Set for a pane the run queue opens and reads the result of.
+    pub request: Option<&'a str>,
+    pub cwd: Option<&'a str>,
+}
+
+/// The pane a run is given.
+#[derive(Clone, Copy, Debug)]
+pub struct Pane<'a> {
+    pub session: &'a str,
+    pub guard: Option<&'a str>,
+    pub conversation: Option<&'a str>,
+}
+
+pub async fn record_launch(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    launch: Launch<'_>,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE supervisor_goal_runs SET pane_launch = ?, pane_request = COALESCE(?, pane_request),
+                pane_cwd = COALESCE(?, pane_cwd)
+          WHERE run_id = ?",
+    )
+    .bind(launch.launch)
+    .bind(launch.request)
+    .bind(launch.cwd)
+    .bind(run_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Makes `pane` the open pane of `run_id`: a kept pane handed this run's work belongs to it now.
+pub async fn record_pane(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    pane: Pane<'_>,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE supervisor_goal_runs SET pane_state = 'closed'
+          WHERE fap_thread = ? AND run_id <> ? AND pane_state = 'kept'",
+    )
+    .bind(pane.session)
+    .bind(run_id)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE supervisor_goal_runs SET fap_thread = ?, pane_guard = COALESCE(?, pane_guard),
+                pane_state = 'open', pane_conversation = COALESCE(?, pane_conversation)
+          WHERE run_id = ?",
+    )
+    .bind(pane.session)
+    .bind(pane.guard)
+    .bind(pane.conversation)
+    .bind(run_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub async fn set_pane_state(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    state: PaneState,
+    conversation: Option<&str>,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE supervisor_goal_runs SET pane_state = ?,
+                pane_conversation = COALESCE(?, pane_conversation)
+          WHERE run_id = ?",
+    )
+    .bind(state.as_str())
+    .bind(conversation)
+    .bind(run_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Records every pane of `session` closed.
+pub async fn close_session(conn: &mut SqliteConnection, session: &str) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE supervisor_goal_runs SET pane_state = 'closed'
+          WHERE fap_thread = ? AND pane_state IN ('open','kept')",
+    )
+    .bind(session)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Records the request a steered correction gave the run's pane.
+pub async fn record_request(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    request: &str,
+) -> Result<(), StoreError> {
+    sqlx::query("UPDATE supervisor_goal_runs SET pane_request = ? WHERE run_id = ?")
+        .bind(request)
+        .bind(run_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Typing begins: after this a restart cannot know that nothing was typed.
+pub async fn record_handed(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    at: &str,
+) -> Result<(), StoreError> {
+    sqlx::query("UPDATE supervisor_goal_runs SET handed_at = ? WHERE run_id = ?")
+        .bind(at)
+        .bind(run_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Asks for the worker of `run_id` to be stopped; the sweep repeats it until the pane is closed.
+pub async fn ask_stop(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    at: &str,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE supervisor_goal_runs SET stop_asked_at = ?
+          WHERE run_id = ? AND stop_asked_at IS NULL",
+    )
+    .bind(at)
+    .bind(run_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Makes an ended row live again, so that its end can be recorded through a command: only while
+/// its dispatch still awaits that end. A run that already ended as unknown is the owner's.
+pub async fn reopen_ended_run(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+) -> Result<bool, StoreError> {
+    Ok(sqlx::query(
+        "UPDATE supervisor_goal_runs SET state = 'running'
+          WHERE run_id = ?1 AND state IN ('succeeded','failed','stopped')
+            AND EXISTS(SELECT 1 FROM supervisor_dispatches d
+                 WHERE d.run_id = ?1 AND d.state IN ('claimed','accepted','started'))",
+    )
+    .bind(run_id)
+    .execute(conn)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Keeps why a run's send was given back; the next choice of harness reads it.
+pub async fn record_failure(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    failure: Option<&str>,
+) -> Result<(), StoreError> {
+    sqlx::query("UPDATE supervisor_goal_runs SET failure = ? WHERE run_id = ?")
+        .bind(failure)
+        .bind(run_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Records a pane that was opened and handed nothing as holding no worker.
+pub async fn release_open(conn: &mut SqliteConnection, run_id: &str) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE supervisor_goal_runs SET pane_state = 'kept'
+          WHERE run_id = ? AND pane_state = 'open'",
+    )
+    .bind(run_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
