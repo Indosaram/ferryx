@@ -5857,7 +5857,8 @@ export const RemoteHostConnection: React.FC<{
       }
       setActiveTunnelConnection(replacement);
       setToken(conn.deviceToken);
-      setTerminalRetry((current) => ({ ...current, generation: current.generation + 1, takeoverSessionId: null }));
+      // A takeover the lost connection never got an answer to is still the person's.
+      setTerminalRetry((current) => ({ ...current, generation: current.generation + 1 }));
       setTunnelResumeFailure(null);
       setTunnelResume("idle");
     } finally {

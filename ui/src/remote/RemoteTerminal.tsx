@@ -1035,15 +1035,16 @@ export function RemoteTerminal({
   onEpochUnknownRef.current = onEpochUnknown;
   const ownerContinuityRef = useRef({ ownerRestoresPanes, restoring, onOwnerLost });
   ownerContinuityRef.current = { ownerRestoresPanes, restoring, onOwnerLost };
-  // Displacement is one dial's worth of authority, never a standing preference. Armed by the
-  // prop reaching true and spent by the one attempt it arms: a later automatic reconnect goes
-  // through ordinary admission and is refused again while the other device still holds the pane.
-  // The parent clears its request only after the dial consumes it.
+  // Displacement is one admission's worth of authority, never a standing preference. Armed by the
+  // prop reaching true and spent by the first dial the machine answers: a later automatic
+  // reconnect goes through ordinary admission and is refused again while the other device still
+  // holds the pane. A dial whose connection broke before any answer spends nothing.
+  // The parent clears its request only after it is spent.
   const takeoverBudgetRef = useRef(takeover);
   const takeoverArmedRef = useRef(takeover);
   if (takeover !== takeoverArmedRef.current) {
     takeoverArmedRef.current = takeover;
-    if (takeover) takeoverBudgetRef.current = true;
+    takeoverBudgetRef.current = takeover;
   }
   // The account tunnel dials the machine terminal protocol: PTY input is raw binary and
   // resize/signal/scroll are MachineTerminalControl frames fenced by the Epoch generation
@@ -2598,20 +2599,31 @@ export function RemoteTerminal({
         // The machine tunnel renders the grid server-side (Ghostty mirror); geometry stays
         // server-owned, so cols/rows are never sent on this route.
         const displace = takeoverBudgetRef.current;
-        takeoverBudgetRef.current = false;
-        if (displace) onTakeoverConsumed?.();
+        const spendTakeover = () => {
+          if (!displace || !takeoverBudgetRef.current) return;
+          takeoverBudgetRef.current = false;
+          onTakeoverConsumed?.();
+        };
+        const answerDial = (answered: WebSocketLike) => {
+          spendTakeover();
+          initSocket(answered);
+        };
+        const failDial = (error: unknown) => {
+          if (error && typeof error === "object" && "status" in error && error.status !== undefined) spendTakeover();
+          reportDialFailure(error);
+        };
         const pathAndQuery = `/api/v1/terminal/${encodeURIComponent(socketRequest.sessionId)}?daemonEpoch=${encodeURIComponent(epoch)}&render=grid${displace ? "&takeover=1" : ""}${attachedEndSequence ? `&afterSequence=${attachedEndSequence}` : ""}`;
         try {
           const socketOrPromise = createWebSocket(pathAndQuery);
           if (socketOrPromise instanceof Promise) {
             socketOrPromise
-              .then(initSocket)
-              .catch(reportDialFailure);
+              .then(answerDial)
+              .catch(failDial);
           } else {
-            initSocket(socketOrPromise);
+            answerDial(socketOrPromise);
           }
         } catch (error) {
-          reportDialFailure(error);
+          failDial(error);
         }
         return;
       }
