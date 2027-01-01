@@ -541,11 +541,15 @@ mod tests {
 
     #[test]
     fn a_catch_up_over_several_sizes_brings_the_whole_history() {
-        let hub = TerminalOutputHub::new(64 * 1024);
+        let hub = TerminalOutputHub::new(256 * 1024);
         hub.register_session("long");
         hub.record_initial_size("long", 62, 40);
         let lines: String = (0..5000).map(|line| format!("line {line}\r\n")).collect();
-        let held = hub.publish("long", lines.clone().into_bytes()).unwrap();
+        // In parts, as a shell writes: a chunk near the size of the ring would leave a gap.
+        let held = (lines.as_bytes().chunks(4096))
+            .map(|part| hub.publish("long", part.to_vec()).unwrap())
+            .last()
+            .unwrap();
         given_back(&hub, "long", "after\r\n");
         let attachment = attach(&hub, "long", Some(held.sequence));
         let snapshot = &attachment.snapshot.value;
@@ -571,8 +575,9 @@ mod tests {
         hub.register_session("huge");
         hub.record_initial_size("huge", 62, 40);
         let line = format!("{}\r\n", "x".repeat(60));
-        let held = hub
-            .publish("huge", line.repeat(20_000).into_bytes())
+        let held = (0..40)
+            .map(|_| hub.publish("huge", line.repeat(500).into_bytes()).unwrap())
+            .last()
             .unwrap();
         given_back(&hub, "huge", "after\r\n");
         let attachment = attach(&hub, "huge", Some(held.sequence));

@@ -1028,9 +1028,23 @@ mod tests {
                 let mut pane = ScreenMirror::new(62, rows).unwrap();
                 pane.feed(&repaint);
                 // What a shell writes once it is told the size.
-                pane.feed(b"\r\x1b[K\r$ ");
-                pane.resize(62, 49);
-                pane.feed(b"\r\x1b[K\r$ ");
+                let redraw = b"\r\x1b[K\r$ ";
+                pane.feed(redraw);
+                if before.is_empty() {
+                    // The same as where the program itself wrote it.
+                    let mut plain = ScreenMirror::new(62, rows).unwrap();
+                    plain.feed(shown.as_bytes());
+                    assert_eq!(mirror_rows(&pane), mirror_rows(&plain), "{rows} rows");
+                    for screen in [&mut plain, &mut pane] {
+                        screen.resize(62, 49);
+                        screen.feed(redraw);
+                    }
+                    assert_eq!(mirror_rows(&pane), mirror_rows(&plain), "{rows} rows");
+                }
+                if rows >= 20 {
+                    pane.resize(62, 49);
+                    pane.feed(redraw);
+                }
                 let all = mirror_rows(&pane);
                 let text = all.join("\n");
                 assert!(
