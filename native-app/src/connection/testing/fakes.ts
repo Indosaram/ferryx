@@ -1,7 +1,7 @@
 import { setImmediate } from "node:timers";
 
 import { manualClock } from "../../../../packages/remote-core/test/manualClock";
-import type { AccountSession, AppStatePort, LiveConnection, MachinePin, NetworkPort, PhoneAccess, ResponseLike, Route, SocketLike } from "../types";
+import type { AccountSession, AppStatePort, HostMemory, LiveConnection, NetworkPort, PhoneAccess, ResponseLike, Route, SocketLike, TransportPreference } from "../types";
 
 export { manualClock };
 
@@ -49,11 +49,10 @@ export function fakeApp() {
 export const SESSION: AccountSession = { origin: "https://relay.test", token: "account-1", deviceName: "Phone", installationId: "install-1" };
 
 /** The seam of plan todo 5, in memory. */
-export function fakeAccess(start: { session?: AccountSession | null; identity?: "importing" | "ready"; pins?: Record<string, MachinePin> } = {}) {
+export function fakeAccess(start: { session?: AccountSession | null; identity?: "importing" | "ready" } = {}) {
   const listeners = new Set<() => void>();
   let session = start.session === undefined ? SESSION : start.session;
   let identity = start.identity ?? "ready";
-  const pins = new Map(Object.entries(start.pins ?? {}));
   const ended: AccountSession[] = [];
   const tell = () => {
     for (const listener of [...listeners]) listener();
@@ -61,11 +60,6 @@ export function fakeAccess(start: { session?: AccountSession | null; identity?: 
   const port: PhoneAccess = {
     session: () => session,
     attachIdentity: () => identity,
-    pins: {
-      get: (machineId) => pins.get(machineId) ?? null,
-      record: (machineId, pin) => void pins.set(machineId, pin),
-      forget: (machineId) => void pins.delete(machineId),
-    },
     sessionEnded(over) {
       ended.push(over);
       if (session?.token !== over.token) return;
@@ -79,7 +73,6 @@ export function fakeAccess(start: { session?: AccountSession | null; identity?: 
   };
   return {
     port,
-    pins,
     ended,
     signIn(next: AccountSession | null) {
       session = next;
@@ -90,6 +83,29 @@ export function fakeAccess(start: { session?: AccountSession | null; identity?: 
       tell();
     },
   };
+}
+
+/** What the phone keeps about its computers, in memory, with every call it got. */
+export function fakeHosts() {
+  const transports = new Map<string, TransportPreference>();
+  const calls: unknown[][] = [];
+  let directPath = true;
+  let storing: Promise<void> = Promise.resolve();
+  const note = (...call: unknown[]) => void calls.push(call);
+  const port: HostMemory = {
+    replaceHints: (...call) => note("hints", ...call),
+    rememberRoute: (...call) => note("route", ...call),
+    rememberHome: (...call) => note("home", ...call),
+    replaceToken(...call) {
+      note("token", ...call);
+      return storing;
+    },
+    transport: (hostId) => transports.get(hostId) ?? "auto",
+    setTransport: (hostId, next) => void transports.set(hostId, next),
+    directPath: () => directPath,
+    setDirectPath: (next) => void (directPath = next),
+  };
+  return { port, of: (kind: string) => calls.filter(([name]) => name === kind).map((call) => call.slice(1)), storeTokens: (next: Promise<void>) => void (storing = next) };
 }
 
 export class FakeSocket implements SocketLike {

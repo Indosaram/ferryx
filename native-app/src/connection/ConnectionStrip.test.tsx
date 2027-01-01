@@ -9,7 +9,7 @@ import type { Link } from "./link";
 import { initialState, type Phase } from "./machine";
 import { fakeAccess } from "./testing/fakes";
 import type { RoutePreferences, Target } from "./types";
-import { waitingRoutes } from "./waiting";
+import { memoryHosts } from "./waiting";
 
 const TARGET: Target = { kind: "account", machineId: "m", name: "Mac" };
 
@@ -23,11 +23,12 @@ function fakeEngine(phase: Phase) {
   };
   const restart = jest.fn();
   const release = jest.fn();
+  const update = jest.fn();
   const link = { state: () => state, connection: () => null, subscribe, restart } as unknown as Link;
   const engine = {
-    take: () => ({ link, release }),
+    take: () => ({ link, update, release }),
     preferences: () => preferences,
-    setPreferences: (next: RoutePreferences) => void (preferences = next),
+    setPreferences: (_target: Target, next: RoutePreferences) => void (preferences = next),
     subscribe,
     dispose: () => {},
   } as unknown as Engine;
@@ -35,6 +36,7 @@ function fakeEngine(phase: Phase) {
     engine,
     restart,
     release,
+    update,
     preferences: () => preferences,
     enter(next: Phase) {
       state = { ...state, phase: next };
@@ -50,14 +52,18 @@ function Computer({ target, onSignIn }: { target: Target; onSignIn: () => void }
 async function show(phase: Phase, target: Target = TARGET) {
   const fake = fakeEngine(phase);
   const onSignIn = jest.fn();
-  const view = await render(
-    <ThemeProvider storage={createMemoryThemeStorage()}>
-      <ConnectionProvider access={fakeAccess().port} routes={waitingRoutes} engine={fake.engine}>
+  const access = fakeAccess().port;
+  const hosts = memoryHosts();
+  const themes = createMemoryThemeStorage();
+  const screenOf = (target: Target) => (
+    <ThemeProvider storage={themes}>
+      <ConnectionProvider access={access} hosts={hosts} engine={fake.engine}>
         <Computer target={target} onSignIn={onSignIn} />
       </ConnectionProvider>
-    </ThemeProvider>,
+    </ThemeProvider>
   );
-  return { ...fake, onSignIn, view };
+  const view = await render(screenOf(target));
+  return { ...fake, onSignIn, view, screenOf };
 }
 
 beforeEach(() => jest.useFakeTimers());
@@ -108,4 +114,13 @@ test("leaving the screen releases the computer", async () => {
   const t = await show({ name: "connected" });
   await t.view.unmount();
   expect(t.release).toHaveBeenCalledTimes(1);
+});
+
+test("a record that changed while the screen is open reaches the connection", async () => {
+  const computer = { hostId: "h", machineId: "m", deviceToken: "old", hints: [] };
+  const t = await show({ name: "connected" }, { kind: "paired", computer, name: "Mac" });
+  const next: Target = { kind: "paired", computer: { ...computer, deviceToken: "new" }, name: "Mac" };
+  await t.view.rerender(t.screenOf(next));
+  expect(t.update).toHaveBeenLastCalledWith(next);
+  expect(t.release).not.toHaveBeenCalled();
 });

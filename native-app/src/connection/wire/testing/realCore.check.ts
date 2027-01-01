@@ -14,7 +14,7 @@ import { systemClock } from "../../../../../packages/remote-core/src/ports";
 import { createFerryxCore, type CoreErrorCode, FerryxCoreError, type NativeCore } from "../../../../modules/ferryx-core/src/core";
 import { createLink, type Link } from "../../link";
 import type { Phase } from "../../machine";
-import { fakeAccess, fakeApp, fakeNetwork } from "../../testing/fakes";
+import { fakeAccess, fakeApp, fakeHosts, fakeNetwork } from "../../testing/fakes";
 import type { RouteHint } from "../../types";
 import { createPairedOpener } from "../paired";
 import type { WirePorts } from "../ports";
@@ -104,7 +104,8 @@ function phone(addresses: string[], key = machineKey) {
     },
     app: app.port,
     access: access.port,
-    routes: { replaceHints() {}, rememberRoute() {} },
+    hosts: fakeHosts().port,
+    computers: async () => [],
     preferences: () => ({ transport: "auto", directPath: true }),
     createPeerConnection: undefined,
     clientBuild: "check",
@@ -112,7 +113,7 @@ function phone(addresses: string[], key = machineKey) {
   };
   const hints = addresses.map((address): RouteHint => ({ type: "lan", url: `http://${address}`, priority: 30 }));
   const open = createPairedOpener({ hostId: "h", machineId: "test-peer", deviceToken: "device", attachPublicKey: key, enrollmentEpoch: "1", hints }, ports);
-  const link = createLink(open, false, { clock: systemClock, network: network.port, app: app.port, access: access.port, warn: (message) => warnings.push(message) });
+  const link = createLink(open, false, { clock: systemClock, network: network.port, app: app.port, access: access.port, random: Math.random, warn: (message) => warnings.push(message) });
   return { link, app, network, opened, warnings, core };
 }
 

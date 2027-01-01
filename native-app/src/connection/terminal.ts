@@ -3,6 +3,7 @@
 import { createInput, type InputHandlers, type InputPorts } from "./input";
 import type { Link } from "./link";
 import { createResumingSocket, type SocketEnd, type SocketPorts, type SocketState } from "./sockets";
+import type { SocketLike } from "./types";
 
 export type TerminalTarget =
   | { kind: "account"; sessionId: string; daemonEpoch: string }
@@ -69,7 +70,10 @@ export function createTerminalSocket(link: Link, target: TerminalTarget, handler
     return sessionId === target.sessionId && daemonEpoch === target.daemonEpoch;
   }
 
-  const sendText = (text: string) => socket.raw()?.send(text);
+  const sendText = (text: string) => {
+    if (open?.readyState !== 1) throw new Error("the terminal's socket is not open");
+    open.send(text);
+  };
 
   function onMessage(data: Uint8Array | string, ready: () => void): void {
     const message = parse(data);
@@ -99,36 +103,38 @@ export function createTerminalSocket(link: Link, target: TerminalTarget, handler
     return status === 409 && !(code && ADMITTED_AGAIN.has(code)) ? "CONTROL_CONFLICT" : null;
   }
 
-  let open: { send(data: string): void } | null = null;
-  const socket = {
-    raw: () => open,
-    ...createResumingSocket(
-      link,
-      {
-        path,
-        readyOnOpen: false,
-        onOpen: (opened) => void (open = opened),
-        onMessage,
-        onEnd() {
-          open = null;
-          generation = null;
-          input.unbind();
-        },
-        onState: (state) => handlers.onState(state),
-        stopsWith,
-        // Quick at first, then steady for as long as it takes.
-        delayMs: (attempt) => (attempt >= QUICK_ATTEMPTS ? 10_000 : Math.min(30_000, 1_000 * 2 ** attempt) * (1 - 0.5 * ports.random())),
+  let open: SocketLike | null = null;
+  const socket = createResumingSocket(
+    link,
+    {
+      path,
+      readyOnOpen: false,
+      onOpen: (opened) => void (open = opened),
+      onMessage,
+      onEnd() {
+        open = null;
+        generation = null;
+        input.unbind();
       },
-      ports,
-    ),
-  };
+      onState(state) {
+        // No later socket will settle what the computer never confirmed.
+        if (state.name === "stopped") input.giveUp();
+        handlers.onState(state);
+      },
+      stopsWith,
+      // Quick at first, then steady for as long as it takes.
+      delayMs: (attempt) => (attempt >= QUICK_ATTEMPTS ? 10_000 : Math.min(30_000, 1_000 * 2 ** attempt) * (1 - 0.5 * ports.random())),
+    },
+    ports,
+  );
 
   return {
     state: socket.state,
-    send: (text) => input.send(text, socket.state().name === "ready"),
+    send: (text) => input.send(text, socket.socket() !== null),
     control(message) {
-      if (socket.state().name !== "ready" || !open) return false;
-      open.send(JSON.stringify(generation === null ? message : { ...message, generation }));
+      const ready = socket.socket();
+      if (!ready) return false;
+      ready.send(JSON.stringify(generation === null ? message : { ...message, generation }));
       return true;
     },
     takeOver() {

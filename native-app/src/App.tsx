@@ -5,11 +5,12 @@ import { KeyboardProvider } from "react-native-keyboard-controller";
 import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-context";
 
 import { ConnectionProvider } from "./connection/ConnectionProvider";
-import { waitingAccess, waitingRoutes } from "./connection/waiting";
+import { memoryHosts, waitingAccess } from "./connection/waiting";
 import { RootStack } from "./navigation/RootStack";
 import { createMemoryThemeStorage, navigationTheme, ThemeProvider, useTheme } from "./ui";
 
 const themeStorage = createMemoryThemeStorage();
+const hosts = memoryHosts();
 
 export function App() {
   return (
@@ -18,7 +19,7 @@ export function App() {
       <SafeAreaProvider initialMetrics={initialWindowMetrics}>
         <KeyboardProvider>
           <ThemeProvider storage={themeStorage}>
-            <ConnectionProvider access={waitingAccess} routes={waitingRoutes}>
+            <ConnectionProvider access={waitingAccess} hosts={hosts}>
               <Navigation />
             </ConnectionProvider>
           </ThemeProvider>

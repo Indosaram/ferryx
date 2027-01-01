@@ -27,15 +27,20 @@ export interface OpenedTransport {
  * A tunnel whose end is known while nobody reads it. An idle HTTP tunnel is not read between two
  * requests, and a relay drops it after two minutes: without the read ahead the next request
  * would be written into it and fail instead of opening a new one. One read is outstanding at most.
+ * `onBroken` is for a stream that failed; one the relay finished is no sign of trouble.
  */
-export function watchedStream(tunnel: FerryxTunnel): TunnelByteStream {
+export function watchedStream(tunnel: FerryxTunnel, onBroken: () => void = () => {}): TunnelByteStream {
   const stream = tunnelByteStream(tunnel);
   let over = false;
   const pull = (): Promise<Uint8Array> => {
     const next = stream.read();
     next.then(
       (bytes) => void (over ||= bytes.length === 0),
-      () => void (over = true),
+      () => {
+        if (over) return;
+        over = true;
+        onBroken();
+      },
     );
     return next;
   };
@@ -61,8 +66,8 @@ export function watchedStream(tunnel: FerryxTunnel): TunnelByteStream {
  * The transport of a tunnel. Its sockets are always watched for silence: a phone that changed
  * networks or slept holds sockets that are dead and never say so.
  */
-export function transportOf(tunnel: FerryxTunnel, ports: TunnelPorts, onSilent: () => void = () => {}): OpenedTransport {
-  const transport = createTunnelTransport(watchedStream(tunnel), { crypto: ports.crypto, clock: ports.clock, onSilent });
+export function transportOf(tunnel: FerryxTunnel, ports: TunnelPorts, onSilent: () => void = () => {}, onBroken?: () => void): OpenedTransport {
+  const transport = createTunnelTransport(watchedStream(tunnel, onBroken), { crypto: ports.crypto, clock: ports.clock, onSilent });
   return { transport, close: () => transport.close() };
 }
 

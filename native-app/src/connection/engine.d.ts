@@ -1,14 +1,13 @@
 import type { ContinuityPorts } from "./continuity";
 import type { Link } from "./link";
-import type { AppStatePort, NetworkPort, PhoneAccess, RouteMemory, RoutePreferences, Target } from "./types";
+import type { AppStatePort, NetworkPort, HostMemory, PhoneAccess, RoutePreferences, Target } from "./types";
 
 export interface EngineOptions {
   access: PhoneAccess;
-  routes: RouteMemory;
+  hosts: HostMemory;
   network: NetworkPort;
   app: AppStatePort;
   clientBuild: string;
-  preferences: RoutePreferences;
 }
 
 export interface Engine {
@@ -16,10 +15,15 @@ export interface Engine {
   readonly app: AppStatePort;
   readonly access: PhoneAccess;
   /** The one connection to a computer. It stays open until everyone who took it has released it. */
-  take(target: Target): { link: Link; release(): void };
-  preferences(): RoutePreferences;
+  take(target: Target): {
+    link: Link;
+    /** Takes the newest record of the same computer; one that was paired anew is connected anew. */
+    update(target: Target): void;
+    release(): void;
+  };
+  preferences(target: Target): RoutePreferences;
   /** Applies to open connections at once. */
-  setPreferences(next: RoutePreferences): void;
+  setPreferences(target: Target, next: RoutePreferences): void;
   subscribe(listener: () => void): () => void;
   /** Removes what proves the identity of a computer, when it is removed or paired anew. */
   forget(machineId: string): Promise<void>;

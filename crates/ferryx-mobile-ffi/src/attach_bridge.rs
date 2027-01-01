@@ -21,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+use base64::Engine;
 use ferryx_attach_core::crypto::{read_frame_or_end, write_frame};
 use ferryx_attach_core::{
     attach_opaque_session, generate_attach_identity, parse_attach_identity,
@@ -428,12 +430,25 @@ fn is_newer_epoch(next: &str, pinned: &str) -> bool {
     next != pinned
 }
 
+/// Whether two encoded keys are the same bytes: the web app stored some without padding or in the
+/// URL alphabet. Text that is no base64 equals only itself.
+fn same_key(a: &str, b: &str) -> bool {
+    fn bytes(key: &str) -> Option<Vec<u8>> {
+        let plain = key.trim().trim_end_matches('=');
+        STANDARD_NO_PAD
+            .decode(plain)
+            .or_else(|_| URL_SAFE_NO_PAD.decode(plain))
+            .ok()
+    }
+    a == b || matches!((bytes(a), bytes(b)), (Some(a), Some(b)) if !a.is_empty() && a == b)
+}
+
 /// Whether `key` proven at `epoch` may stand in for what is pinned: the same key always may, a
 /// different one only with a strictly newer epoch than the pin's.
 fn pin_allows(pinned: Option<&StoredPin>, epoch: &str, key: &str) -> bool {
     match pinned {
         None => true,
-        Some(pin) if pin.key() == key => true,
+        Some(pin) if same_key(pin.key(), key) => true,
         Some(pin) => pin
             .epoch()
             .is_some_and(|pinned_epoch| is_newer_epoch(epoch, pinned_epoch)),
@@ -467,7 +482,7 @@ pub fn record_pin(dir: &Path, machine_id: &str, epoch: &str, key: &str) -> Resul
     let unchanged = matches!(
         pinned,
         Some(StoredPin::Current(pin))
-            if pin.attach_public_key == key && !is_newer_epoch(epoch, &pin.enrollment_epoch)
+            if same_key(&pin.attach_public_key, key) && !is_newer_epoch(epoch, &pin.enrollment_epoch)
     );
     if unchanged {
         return Ok(());
@@ -1018,6 +1033,22 @@ mod tests {
         assert_eq!(
             map_attach_error(AttachError::HandshakeFailed("static".into())),
             BridgeError::MachineKeyChanged
+        );
+    }
+
+    #[test]
+    fn a_pin_is_compared_by_its_bytes() {
+        let dir = tempfile::tempdir().expect("dir");
+        let key = base64::engine::general_purpose::STANDARD.encode([0xfbu8; 32]);
+        let other_spelling = URL_SAFE_NO_PAD.encode([0xfbu8; 32]);
+        assert_ne!(key, other_spelling);
+        record_pin(dir.path(), "m", "3", &key).expect("first use");
+        check_pin(dir.path(), "m", "3", &other_spelling).expect("the same bytes");
+        record_pin(dir.path(), "m", "3", &other_spelling).expect("the same bytes");
+        let other = URL_SAFE_NO_PAD.encode([0xfau8; 32]);
+        assert_eq!(
+            check_pin(dir.path(), "m", "3", &other),
+            Err(BridgeError::MachineKeyChanged)
         );
     }
 

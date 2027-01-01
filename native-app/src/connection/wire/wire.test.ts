@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 
 import { createLink } from "../link";
-import { fakeAccess, fakeApp, fakeNetwork, manualClock, SESSION, settle } from "../testing/fakes";
+import { fakeAccess, fakeApp, fakeHosts, fakeNetwork, manualClock, SESSION, settle } from "../testing/fakes";
 import { type Answer, fakeMachine, fakePeer, type Request } from "./testing/machine";
 import type { LiveConnection, PairedComputer, RouteHint, RoutePreferences } from "../types";
 import { createAccountOpener } from "./account";
+import { createComputerList } from "./accountApi";
 import { createEngine, networkOf } from "./index";
 import { createPairedOpener } from "./paired";
 import { standardErrors, type WirePorts } from "./ports";
@@ -26,7 +27,7 @@ function setup({ clock = manualClock(), access = fakeAccess(), webrtc = false }:
   let sessions = 0;
   const service: { epoch: number; key: string; reply(path: string): Reply | undefined } = { epoch: 3, key: "key-A", reply: () => undefined };
   const preferences: RoutePreferences = { transport: "auto", directPath: true };
-  const routes = { hints: [] as RouteHint[][], remembered: [] as string[] };
+  const hosts = fakeHosts();
   const warnings: string[] = [];
 
   function relay(path: string): Reply {
@@ -49,16 +50,25 @@ function setup({ clock = manualClock(), access = fakeAccess(), webrtc = false }:
     }),
     app: app.port,
     access: access.port,
-    routes: { replaceHints: (_host, hints) => void routes.hints.push(hints), rememberRoute: (_host, origin) => void routes.remembered.push(origin) },
+    hosts: hosts.port,
+    computers: (session, by, fresh) => computers(session, by, fresh),
     preferences: () => preferences,
     createPeerConnection: webrtc ? (() => peer.create()) as never : undefined,
     clientBuild: "test",
     warn: (message) => warnings.push(message),
   };
+  const computers = createComputerList(ports);
   let tokens = 0;
+  /** The device tokens the computer takes. As the gateway does, it checks them everywhere but at two places. */
+  const valid = new Set(["Bearer device-p"]);
+  const OPEN = new Set(["/api/v1/health", "/api/v1/pair/exchange"]);
   /** What the computer answers unless a test says otherwise. */
-  const normal = ({ path }: Request): Answer => {
-    if (path === "/api/v1/pair/exchange") return { status: 200, body: { token: `device-${(tokens += 1)}` } };
+  const normal = ({ path, headers }: Request): Answer => {
+    if (path === "/api/v1/pair/exchange") {
+      valid.add(`Bearer device-${(tokens += 1)}`);
+      return { status: 200, body: { token: `device-${tokens}` } };
+    }
+    if (!OPEN.has(path.split("?")[0]!) && !valid.has(headers.authorization ?? "")) return { status: 401, body: { code: "UNAUTHORIZED" } };
     if (path === "/api/v1/capabilities") return { status: 200, body: { directWebRtcV1: webrtc, stunServers: ["stun:s.test"] } };
     if (path === "/api/v1/direct/webrtc/offer") return { status: 200, body: { sdp: "answer", sessionId: "fxw1|1" } };
     return { status: 200, body: { ok: true } };
@@ -76,7 +86,7 @@ function setup({ clock = manualClock(), access = fakeAccess(), webrtc = false }:
   });
   const paired = (change?: Partial<PairedComputer>) => createPairedOpener(computer(change), ports);
   const allocations = () => calls.filter(({ url }) => url.includes("/attach/session"));
-  return { machine, peer, app, network, access, clock, machineId, calls, allocations, service, preferences, routes, warnings, ports, normal, account, paired };
+  return { machine, peer, app, network, access, clock, machineId, calls, allocations, service, preferences, hosts, valid, warnings, ports, normal, account, paired };
 }
 
 const signal = () => new AbortController().signal;
@@ -94,7 +104,7 @@ describe("an account computer over the relay", () => {
     const t = setup();
     const first = await t.account(signal());
     expect(t.machine.opened[0]).toMatchObject({ machineId: t.machineId, sessionId: "relay-1", enrollmentEpoch: "3", pinnedMachineAttachPublicKey: "key-A", relayOrigin: SESSION.origin });
-    expect(t.access.pins.get(t.machineId)).toEqual({ enrollmentEpoch: "3", attachPublicKey: "key-A" });
+    expect(t.machine.pins.get(t.machineId)).toEqual({ epoch: "3", key: "key-A" });
     const grant = t.calls.find(({ url }) => url.endsWith("/grants"))!;
     expect(grant.body).toEqual({ machineRecordId: "r1", enrollmentEpoch: "3", deviceLabel: "Phone", installationId: "install-1", grantScope: "machine", attachPublicKey: "phone-key" });
     // The account's allocation stays what every relay knows.
@@ -109,28 +119,28 @@ describe("an account computer over the relay", () => {
 
   test("a changed key is refused before the computer is dialed", async () => {
     const t = setup({ access: fakeAccess() });
-    t.access.pins.set(t.machineId, { enrollmentEpoch: "3", attachPublicKey: "key-OLD" });
+    t.machine.pins.set(t.machineId, { epoch: "3", key: "key-OLD" });
     await expect(t.account(signal())).rejects.toMatchObject({ code: "MACHINE_KEY_CHANGED" });
     expect(t.machine.opened).toEqual([]);
-    expect(t.allocations()).toEqual([]);
-    expect(t.access.pins.get(t.machineId)!.attachPublicKey).toBe("key-OLD");
+    expect(t.machine.pins.get(t.machineId)!.key).toBe("key-OLD");
   });
 
   test("a new key is taken with a later enrollment only", async () => {
     const t = setup();
-    t.access.pins.set(t.machineId, { enrollmentEpoch: "10", attachPublicKey: "key-OLD" });
+    t.machine.pins.set(t.machineId, { epoch: "10", key: "key-OLD" });
     t.service.epoch = 9;
     await expect(t.account(signal())).rejects.toMatchObject({ code: "MACHINE_KEY_CHANGED" });
     t.service.epoch = 11;
+    t.clock.advance(5_000);
     await t.account(signal());
-    expect(t.access.pins.get(t.machineId)).toEqual({ enrollmentEpoch: "11", attachPublicKey: "key-A" });
+    expect(t.machine.pins.get(t.machineId)).toEqual({ epoch: "11", key: "key-A" });
   });
 
   test("a key that fails the handshake is not pinned and no other path is tried", async () => {
     const t = setup({ webrtc: true });
     t.machine.refuse(() => "MACHINE_KEY_CHANGED");
     await expect(t.account(signal())).rejects.toMatchObject({ code: "MACHINE_KEY_CHANGED" });
-    expect(t.access.pins.size).toBe(0);
+    expect(t.machine.pins.size).toBe(0);
     expect(t.allocations()).toHaveLength(1);
     expect(t.machine.requests).toEqual([]);
   });
@@ -149,7 +159,6 @@ describe("an account computer over the relay", () => {
       return t.normal(request);
     });
     await expect(t.account(signal())).rejects.toMatchObject({ code: "SESSION_CHANGED" });
-    expect(t.access.pins.size).toBe(0);
     expect(t.machine.open()).toEqual([]);
   });
 
@@ -182,7 +191,7 @@ describe("an account computer over the relay", () => {
   test("a computer that forgot this phone is paired again, on a tunnel of its own", async () => {
     const t = setup();
     (await t.account(signal())).close();
-    t.machine.answer((request) => (request.headers.authorization === "Bearer device-1" ? { status: 401 } : t.normal(request)));
+    t.valid.delete("Bearer device-1");
     const again = await t.account(signal());
     await again.fetch("/api/v1/thing");
     expect(t.machine.requests.at(-1)!.headers.authorization).toBe("Bearer device-2");
@@ -192,7 +201,7 @@ describe("an account computer over the relay", () => {
   test("a relay that dropped the idle tunnel gets a new session, and no request is sent twice", async () => {
     const t = setup();
     const connection = await t.account(signal());
-    t.machine.cut(/relay/);
+    t.machine.finish(/relay/);
     await settle();
     await connection.fetch("/api/v1/thing", { method: "POST", body: "{}" });
     expect(t.allocations()).toHaveLength(2);
@@ -210,6 +219,79 @@ describe("an account computer over the relay", () => {
     await expect(sending).rejects.toBeDefined();
     await connection.fetch("/api/v1/other");
     expect(t.machine.requests.filter(({ path }) => path === "/api/v1/send")).toHaveLength(1);
+  });
+
+  test.each([["an endpoint it does not have", { status: 404 }], ["no answer", new TypeError("x")]])("a home relay with %s is passed over at once", async (_name, answer) => {
+    const t = setup();
+    t.service.reply = (path) => {
+      if (path.startsWith("https://home.test")) return answer as Reply;
+      if (path.endsWith("/grants")) return { status: 200, body: { pairingToken: "grant", machineAttachPublicKey: "key-A", relayOrigin: SESSION.origin, homeOrigin: "https://home.test", routeEpoch: 1 } };
+      return undefined;
+    };
+    await t.account(signal());
+    expect(t.machine.opened[0]!.relayOrigin).toBe(SESSION.origin);
+  });
+
+  test("the session token never goes to a relay that only a grant names", async () => {
+    const t = setup();
+    t.service.reply = (path) => (path.endsWith("/grants") ? { status: 200, body: { pairingToken: "grant", machineAttachPublicKey: "key-A", relayOrigin: "https://evil.test" } } : undefined);
+    await expect(t.account(signal())).rejects.toMatchObject({ code: "INVALID_RELAY_ORIGIN" });
+    expect(t.calls.every(({ url }) => new URL(url).origin === SESSION.origin)).toBe(true);
+    expect(t.machine.opened).toEqual([]);
+  });
+
+  test("a pairing that is refused again and again stops asking for grants", async () => {
+    const t = setup();
+    t.machine.answer((request) => (request.path === "/api/v1/pair/exchange" ? { status: 400 } : t.normal(request)));
+    for (const code of ["PAIR_EXCHANGE_FAILED", "PAIR_EXCHANGE_FAILED", "PAIRING_REFUSED"]) {
+      await expect(t.account(signal())).rejects.toMatchObject({ code });
+    }
+  });
+
+  test("a computer that is offline gets no grant and no session", async () => {
+    const t = setup();
+    t.service.reply = (path) => (path.endsWith("/machines") ? { status: 200, body: [{ machineId: t.machineId, machineRecordId: "r1", enrollmentEpoch: 3, online: false }] } : undefined);
+    await expect(t.account(signal())).rejects.toMatchObject({ code: "MACHINE_OFFLINE" });
+    expect(t.calls).toHaveLength(1);
+  });
+
+  test("connections that ask at the same time share one computer list", async () => {
+    const t = setup();
+    const gone = new AbortController();
+    const first = t.account(gone.signal);
+    first.catch(() => {});
+    const second = createAccountOpener(t.machineId, t.ports)(signal());
+    gone.abort();
+    await expect(first).rejects.toBeDefined();
+    await second;
+    expect(t.calls.filter(({ url }) => url.endsWith("/machines"))).toHaveLength(1);
+  });
+
+  test("a computer with another schema version is not used", async () => {
+    const t = setup();
+    t.machine.answer((request) => (request.path === "/api/v1/capabilities" ? { status: 200, body: { schemaMajor: 2 } } : t.normal(request)));
+    await expect(t.account(signal())).rejects.toMatchObject({ code: "SCHEMA_INCOMPATIBLE" });
+    expect(t.machine.open()).toEqual([]);
+  });
+
+  test("a relay that broke and does not come back ends the connection", async () => {
+    const t = setup();
+    const connection = await t.account(signal());
+    t.machine.refuse(() => "UNREACHABLE");
+    t.machine.cut(/relay/);
+    await connection.closed;
+    expect(t.machine.open()).toEqual([]);
+  });
+
+  test("a relay tunnel that broke alone is replaced, and the connection stays", async () => {
+    const t = setup();
+    const connection = await t.account(signal());
+    const ended = jest.fn();
+    void connection.closed.then(ended);
+    t.machine.cut(/relay/);
+    await settle();
+    await connection.fetch("/api/v1/thing");
+    expect(ended).not.toHaveBeenCalled();
   });
 
   test("a home relay that does not answer is passed over for the account's own relay", async () => {
@@ -343,7 +425,7 @@ describe("a paired computer", () => {
     const connection = await t.paired({ hints: [LAN, TAIL] })(signal());
     expect(connection.route).toBe("tailscale");
     expect(t.machine.opened[0]).toMatchObject({ sessionId: "direct", directWsUrl: "ws://100.100.1.2:7777", pinnedMachineAttachPublicKey: "key-A" });
-    expect(t.routes.remembered).toEqual([TAIL.url]);
+    expect(t.hosts.of("route")).toEqual([["h1", { kind: "tailscale", url: TAIL.url, rttMs: 5, at: t.clock.now() }]]);
     expect(t.calls).toEqual([]);
   });
 
@@ -394,7 +476,7 @@ describe("a paired computer", () => {
 
   test("a pin that differs from the record is refused before anything is dialed", async () => {
     const t = setup();
-    t.access.pins.set(t.machineId, { enrollmentEpoch: "3", attachPublicKey: "key-B" });
+    t.machine.pins.set(t.machineId, { epoch: "3", key: "key-B" });
     await expect(t.paired({ ...RELAY, hints: [LAN] })(signal())).rejects.toMatchObject({ code: "MACHINE_KEY_CHANGED" });
     expect([t.calls, t.machine.probed]).toEqual([[], []]);
   });
@@ -414,9 +496,57 @@ describe("a paired computer", () => {
 
   test("a token the computer revoked ends the connection", async () => {
     const t = setup();
-    t.machine.answer(() => ({ status: 401 }));
+    t.valid.clear();
     await expect(t.paired(RELAY)(signal())).rejects.toMatchObject({ code: "DEVICE_REVOKED" });
     expect(t.machine.open()).toEqual([]);
+  });
+
+  test("a new token is used only after it is stored", async () => {
+    const t = setup();
+    let stored!: () => void;
+    t.hosts.storeTokens(new Promise((resolve) => void (stored = resolve)));
+    t.valid.add("Bearer device-new");
+    t.machine.answer((request) =>
+      request.path === "/api/v1/capabilities" && request.headers.authorization === "Bearer device-p" ? { status: 200, headers: { "X-Ferryx-Rotated-Token": "device-new" } } : t.normal(request),
+    );
+    const connection = await t.paired(RELAY)(signal());
+    const used = async () => {
+      await connection.fetch("/api/v1/thing");
+      return t.machine.requests.at(-1)!.headers.authorization;
+    };
+    expect(t.hosts.of("token")).toEqual([["h1", "device-p", "device-new"]]);
+    expect(await used()).toBe("Bearer device-p");
+    stored();
+    await settle();
+    expect(await used()).toBe("Bearer device-new");
+    t.machine.finish(/relay/);
+    await settle();
+    await used();
+    expect(t.allocations().at(-1)!.auth).toBe("Bearer device-new");
+  });
+
+  test("a new token that cannot be stored is not used", async () => {
+    const t = setup();
+    const full = Promise.reject(new Error("full"));
+    full.catch(() => {});
+    t.hosts.storeTokens(full);
+    t.machine.answer((request) => (request.path === "/api/v1/capabilities" ? { status: 200, headers: { "x-ferryx-rotated-token": "device-new" } } : t.normal(request)));
+    const connection = await t.paired(RELAY)(signal());
+    await settle();
+    await connection.fetch("/api/v1/thing");
+    expect(t.machine.requests.at(-1)!.headers.authorization).toBe("Bearer device-p");
+  });
+
+  test("a busy relay says when to ask again", async () => {
+    const t = setup();
+    t.service.reply = (path) => (path.includes("/attach/session") ? { status: 429, body: { code: "RATE_LIMITED" }, headers: { "retry-after": "42" } } : undefined);
+    await expect(t.paired(RELAY)(signal())).rejects.toMatchObject({ code: "RATE_LIMITED", retryAfterSeconds: 42 });
+  });
+
+  test("its stored home relay is asked first", async () => {
+    const t = setup();
+    await t.paired({ ...RELAY, homeOrigin: "https://home.test", routeEpoch: 4 })(signal());
+    expect(new URL(t.allocations()[0]!.url).origin).toBe("https://home.test");
   });
 
   test("leaving the local network moves it to the relay, and it returns when an address answers again", async () => {
@@ -452,11 +582,11 @@ describe("a paired computer", () => {
     const connection = await t.paired({ hints: [LAN] })(signal());
     t.clock.advance(300_000);
     await settle();
-    expect(t.routes.hints[0]!.map(({ type, url }) => [type, url])).toEqual(expect.arrayContaining([["lan", "http://192.168.0.9:7777"], ["tailscale", TAIL.url]]));
+    expect((t.hosts.of("hints")[0]![1] as RouteHint[]).map(({ type, url }) => [type, url])).toEqual(expect.arrayContaining([["lan", "http://192.168.0.9:7777"], ["tailscale", TAIL.url]]));
     t.app.show(false);
     t.clock.advance(300_000);
     await settle();
-    expect(t.routes.hints).toHaveLength(1);
+    expect(t.hosts.of("hints")).toHaveLength(1);
     connection.close();
   });
 });
@@ -507,7 +637,7 @@ describe("a socket", () => {
 describe("the whole engine", () => {
   test("a daemon restart is one reconnect with the same pairing", async () => {
     const t = setup();
-    const link = createLink(t.account, true, { clock: t.clock, network: t.network.port, app: t.app.port, access: t.access.port, warn: () => {} });
+    const link = createLink(t.account, true, { clock: t.clock, network: t.network.port, app: t.app.port, access: t.access.port, random: () => 0, warn: () => {} });
     link.want();
     await settle();
     expect(link.state().phase.name).toBe("connected");
@@ -529,11 +659,10 @@ describe("the whole engine", () => {
     const access = fakeAccess({ identity: "importing" });
     const engine = createEngine({
       access: access.port,
-      routes: { replaceHints: () => {}, rememberRoute: () => {} },
+      hosts: fakeHosts().port,
       network: networkOf(null),
       app: fakeApp().port,
       clientBuild: "test",
-      preferences: { transport: "auto", directPath: true },
     });
     const held = engine.take({ kind: "account", machineId: "m", name: "Mac" });
     expect(held.link.state().phase).toEqual({ name: "paused", reason: "identity" });

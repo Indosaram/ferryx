@@ -17,7 +17,7 @@ function setup({ usesAccount = true, identity = "ready" as "ready" | "importing"
       return attempt.promise;
     },
     usesAccount,
-    { clock, network: network.port, app: app.port, access: access.port, warn: () => {} },
+    { clock, network: network.port, app: app.port, access: access.port, random: () => 0, warn: () => {} },
   );
   const phase = () => link.state().phase;
   /** Answers the newest attempt with a connection. */
@@ -138,6 +138,35 @@ describe("failing and recovering", () => {
     t.network.change(true);
     expect(t.attempts).toHaveLength(2);
   });
+});
+
+test("a route chosen during an attempt ends that attempt and starts another", async () => {
+  const t = setup();
+  t.link.want();
+  t.link.reroute();
+  expect(t.attempts[0]!.signal.aborted).toBe(true);
+  expect(t.attempts).toHaveLength(2);
+  const late = fakeConnection();
+  t.attempts[0]!.resolve(late.connection);
+  await settle();
+  expect(late.connection.closes).toBe(1);
+  expect(t.phase().name).toBe("connecting");
+});
+
+test("coming back to the app does not shorten a Retry-After; the person may", async () => {
+  const t = setup();
+  t.link.want();
+  await t.fail("RATE_LIMITED", 429, 60);
+  t.app.show(false);
+  t.clock.advance(20_000);
+  t.app.show(true);
+  t.network.change(true);
+  expect(t.attempts).toHaveLength(1);
+  t.clock.advance(40_000);
+  expect(t.attempts).toHaveLength(2);
+  await t.fail("RATE_LIMITED", 429, 60);
+  t.link.restart();
+  expect(t.attempts).toHaveLength(3);
 });
 
 describe("the background", () => {

@@ -1,9 +1,10 @@
 import { createContext, type ReactNode, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import * as Network from "expo-network";
 import { AppState } from "react-native";
 
 import { createEngine, type Engine, networkOf } from "./engine";
 import type { Link } from "./link";
-import type { AppStatePort, PhoneAccess, RouteMemory, RoutePreferences, Target } from "./types";
+import type { AppStatePort, HostMemory, PhoneAccess, RoutePreferences, Target } from "./types";
 
 const EngineContext = createContext<Engine | null>(null);
 
@@ -16,21 +17,19 @@ const appState: AppStatePort = {
   },
 };
 
-const DEFAULTS: RoutePreferences = { transport: "auto", directPath: true };
-
 export type ConnectionProviderProps = {
   access: PhoneAccess;
-  routes: RouteMemory;
+  hosts: HostMemory;
   children: ReactNode;
   /** Only tests give one. */
   engine?: Engine;
 };
 
 /** Owns every connection of the app. */
-export function ConnectionProvider({ access, routes, children, engine: given }: ConnectionProviderProps) {
+export function ConnectionProvider({ access, hosts, children, engine: given }: ConnectionProviderProps) {
   const engine = useMemo(
-    () => given ?? createEngine({ access, routes, network: networkOf(null), app: appState, clientBuild: "native", preferences: DEFAULTS }),
-    [given, access, routes],
+    () => given ?? createEngine({ access, hosts, network: networkOf(Network), app: appState, clientBuild: "native" }),
+    [given, access, hosts],
   );
   useEffect(() => () => engine.dispose(), [engine]);
   return <EngineContext.Provider value={engine}>{children}</EngineContext.Provider>;
@@ -48,14 +47,20 @@ export function useConnection(target: Target | null): Link | null {
   const [link, setLink] = useState<Link | null>(null);
   const key = target && (target.kind === "account" ? target.machineId : target.computer.hostId);
   const latest = useRef(target);
-  latest.current = target;
+  const held = useRef<ReturnType<Engine["take"]> | null>(null);
+  useEffect(() => {
+    latest.current = target;
+    if (target) held.current?.update(target);
+  }, [target]);
   useEffect(() => {
     if (!latest.current || key === null) return;
-    const held = engine.take(latest.current);
-    setLink(held.link);
+    const mine = engine.take(latest.current);
+    held.current = mine;
+    setLink(mine.link);
     return () => {
+      held.current = null;
       setLink(null);
-      held.release();
+      mine.release();
     };
   }, [engine, key]);
   return link;
@@ -67,7 +72,7 @@ export function useLinkState(link: Link | null) {
   return useSyncExternalStore(link?.subscribe ?? nothing, () => link?.state() ?? null);
 }
 
-export function usePreferences(): [RoutePreferences, (next: RoutePreferences) => void] {
+export function usePreferences(target: Target): [RoutePreferences, (next: RoutePreferences) => void] {
   const engine = useEngine();
-  return [useSyncExternalStore(engine.subscribe, engine.preferences), engine.setPreferences];
+  return [useSyncExternalStore(engine.subscribe, () => engine.preferences(target)), (next) => engine.setPreferences(target, next)];
 }

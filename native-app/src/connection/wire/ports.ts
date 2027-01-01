@@ -3,7 +3,8 @@ import { createRelayE2E, type OpenRelayE2ETransportParams, type RelayE2EConnecti
 import type { CreatePeerConnection } from "../../../../packages/remote-core/src/webrtcCarrier";
 
 import { ConnectionError } from "../faults";
-import type { AppStatePort, PhoneAccess, RouteMemory, RoutePreferences } from "../types";
+import type { AccountSession, AppStatePort, PhoneAccess, HostMemory, RoutePreferences } from "../types";
+import type { AccountComputer } from "./accountApi";
 import { dialError, HANDSHAKE_TIMEOUT_MS, transportOf, type TunnelCore } from "./tunnels";
 
 export interface WirePorts {
@@ -13,8 +14,10 @@ export interface WirePorts {
   fetch: FetchPort;
   app: AppStatePort;
   access: PhoneAccess;
-  routes: RouteMemory;
-  preferences(): RoutePreferences;
+  hosts: HostMemory;
+  /** The account's computers, shared by every connection; `fresh` takes no answer of before. */
+  computers(session: AccountSession, signal: AbortSignal, fresh?: boolean): Promise<AccountComputer[]>;
+  preferences(hostId: string): RoutePreferences;
   /** Absent on a phone without WebRTC; the relay then carries everything. */
   createPeerConnection?: CreatePeerConnection;
   clientBuild: string;
@@ -43,8 +46,13 @@ const noPlainPath = (): never => {
   throw new ConnectionError("E2E_REQUIRED", "a computer is reached through its encrypted tunnel only");
 };
 
+/** A relay path that tells its owner when one of its tunnels failed. */
+export interface RelayPath extends RelayE2EConnection {
+  onBroken?: () => void;
+}
+
 /** An encrypted relay path. It is dialed by its first request. */
-export function openRelay(ports: WirePorts, params: Omit<OpenRelayE2ETransportParams, "attachKey">): RelayE2EConnection {
+export function openRelay(ports: WirePorts, params: Omit<OpenRelayE2ETransportParams, "attachKey">): RelayPath {
   const client = createRelayE2E<never>({
     clock: ports.clock,
     fetch: (url, init) => ports.fetch(url, init),
@@ -58,7 +66,7 @@ export function openRelay(ports: WirePorts, params: Omit<OpenRelayE2ETransportPa
         .catch((error: unknown) => {
           throw dialError(error);
         });
-      return transportOf(tunnel, ports, onSilent);
+      return transportOf(tunnel, ports, onSilent, () => path.onBroken?.());
     },
     // The package can also talk to a host without a tunnel. This app never does.
     fetchWithDeadline: async () => noPlainPath(),
@@ -68,5 +76,6 @@ export function openRelay(ports: WirePorts, params: Omit<OpenRelayE2ETransportPa
     ticketRefusalStatus: () => null,
     openSocket: noPlainPath,
   });
-  return client.openRelayE2ETransport({ ...params, attachKey: KEY_IN_RUST });
+  const path: RelayPath = client.openRelayE2ETransport({ ...params, attachKey: KEY_IN_RUST });
+  return path;
 }

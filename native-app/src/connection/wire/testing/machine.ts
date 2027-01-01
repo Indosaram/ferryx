@@ -18,7 +18,7 @@ export interface Request {
   via: string;
 }
 
-export type Answer = { status: number; body?: unknown } | "hang";
+export type Answer = { status: number; body?: unknown; headers?: Record<string, string> } | "hang";
 
 /** The computer's end of one WebSocket. */
 export interface ServerSocket {
@@ -69,7 +69,9 @@ export function fakeMachine() {
   const sockets: ServerSocket[] = [];
   const opened: TunnelParams[] = [];
   const probed: ProbeRequest[] = [];
-  const streams = new Set<{ via: string; break(): void }>();
+  /** What the pin file of the core holds. */
+  const pins = new Map<string, { epoch: string; key: string }>();
+  const streams = new Set<{ via: string; break(): void; finish(): void }>();
   let handler: (request: Request) => Answer | Promise<Answer> = () => ({ status: 200, body: {} });
   let refuseTunnel: (params: TunnelParams) => CoreErrorCode | null = () => null;
   let probe: (request: ProbeRequest) => number | CoreErrorCode = () => "UNREACHABLE";
@@ -121,7 +123,7 @@ export function fakeMachine() {
         void Promise.resolve(handler(request)).then((answer) => {
           if (answer === "hang") return;
           const body = encode(JSON.stringify(answer.body ?? {}));
-          reply(Buffer.concat([encode(`HTTP/1.1 ${answer.status} X\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n`), body]));
+          reply(Buffer.concat([encode(`HTTP/1.1 ${answer.status} X\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n${Object.entries(answer.headers ?? {}).map(([name, value]) => `${name}: ${value}\r\n`).join("")}\r\n`), body]));
         });
       }
     };
@@ -147,13 +149,24 @@ export function fakeMachine() {
     };
   }
 
+  /** The rule of the Rust pin file: another key only with a later enrollment. */
+  function checkPin(machineId: string, epoch: string, key: string): void {
+    const pin = pins.get(machineId);
+    if (pin && pin.key !== key && Number(epoch) <= Number(pin.epoch)) throw new FerryxCoreError("MACHINE_KEY_CHANGED", "pin");
+  }
+
   function tunnel(params: TunnelParams): FerryxTunnel {
-    const refused = refuseTunnel(params);
-    if (refused) throw new FerryxCoreError(refused, refused);
+    checkPin(params.machineId, params.enrollmentEpoch, params.pinnedMachineAttachPublicKey);
     opened.push(params);
+    const refused = refuseTunnel(params);
+    if (refused) {
+      opened.pop();
+      throw new FerryxCoreError(refused, refused);
+    }
+    pins.set(params.machineId, { epoch: params.enrollmentEpoch, key: params.pinnedMachineAttachPublicKey });
     const down = pipe();
     const write = serveTunnel(params.sessionId, (bytes) => down.push(new Uint8Array(bytes)));
-    const stream = { via: params.sessionId, break: () => down.end(new FerryxCoreError("UNREACHABLE", "cut")) };
+    const stream = { via: params.sessionId, break: () => down.end(new FerryxCoreError("UNREACHABLE", "cut")), finish: () => down.end(null) };
     streams.add(stream);
     return {
       read: () => down.read(),
@@ -180,13 +193,14 @@ export function fakeMachine() {
       return open;
     },
     async probeDirectRoute(request) {
+      checkPin(request.machineId, request.enrollmentEpoch, request.machineAttachPublicKey);
       probed.push(request);
       const answer = probe(request);
       if (typeof answer === "string") throw new FerryxCoreError(answer, answer);
       return { rttMs: answer, machineAttachPublicKey: request.machineAttachPublicKey };
     },
     attachPublicKey: async () => "phone-key",
-    forgetMachineKey: async () => {},
+    forgetMachineKey: async (machineId) => void pins.delete(machineId),
   };
 
   return {
@@ -195,10 +209,14 @@ export function fakeMachine() {
     sockets,
     opened,
     probed,
+    pins,
     answer: (next: typeof handler) => void (handler = next),
     refuse: (next: typeof refuseTunnel) => void (refuseTunnel = next),
     probes: (next: typeof probe) => void (probe = next),
-    /** Cuts every open tunnel that matches. */
+    /** `finish` ends every open tunnel that matches as a relay does with an idle one; `cut` breaks it. */
+    finish(via: RegExp) {
+      for (const stream of [...streams]) if (via.test(stream.via)) stream.finish();
+    },
     cut(via: RegExp) {
       for (const stream of [...streams]) if (via.test(stream.via)) stream.break();
     },

@@ -30,7 +30,7 @@ export type ConnectionStripProps = {
 /** Says that a computer is being reached again, or the one thing that stops it. */
 export function ConnectionStrip({ link, target, onSignIn }: ConnectionStripProps) {
   const state = useLinkState(link);
-  const [preferences, setPreferences] = usePreferences();
+  const [preferences, setPreferences] = usePreferences(target);
   const troubledFor = useTroubledFor(state !== null && isTroubled(state));
   if (!link || !state) return null;
   const notice = noticeFor(state, troubledFor, target);
@@ -65,7 +65,7 @@ const ROUTES = ["auto", "relay", "direct"] as const satisfies readonly Transport
 /** The path in use, and the choice of another one. */
 export function RouteBadge({ link, target }: { link: Link | null; target: Target }) {
   const state = useLinkState(link);
-  const [preferences, setPreferences] = usePreferences();
+  const [preferences, setPreferences] = usePreferences(target);
   const route = useRoute(link);
   const say = strings.connection;
   if (!state) return null;

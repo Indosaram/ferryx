@@ -1,5 +1,6 @@
 // A WebSocket to one computer that is opened again after every end, whichever path carries it.
 import type { Link } from "./link";
+import { RETRY_AFTER_MAX_MS } from "./machine";
 import type { AppStatePort, Clock, NetworkPort, SocketLike } from "./types";
 
 export const HANDSHAKE_MS = 10_000;
@@ -26,6 +27,7 @@ export type SocketState =
 export interface SocketEnd {
   code?: string;
   status?: number;
+  retryAfterSeconds?: number;
 }
 
 export interface SocketOptions {
@@ -60,6 +62,8 @@ export function createResumingSocket(link: Link, options: SocketOptions, ports: 
   let state: SocketState = { name: "waiting" };
   let generation = 0;
   let attempt = 0;
+  /** The computer or a relay asked for no attempt before this time. */
+  let notBefore = 0;
   let current: SocketLike | null = null;
   let carrier = link.connection();
   let cancelTimer: () => void = () => {};
@@ -91,6 +95,12 @@ export function createResumingSocket(link: Link, options: SocketOptions, ports: 
     carrier = link.connection();
     const connection = carrier;
     if (!connection || !app.visible()) return enter({ name: "waiting" });
+    const early = notBefore - clock.now();
+    if (early > 0) {
+      enter({ name: "retrying", attempt });
+      cancelTimer = clock.after(early, dial);
+      return;
+    }
     const mine = generation;
     enter({ name: "opening" });
     cancelTimer = clock.after(HANDSHAKE_MS, () => ended({ code: "HANDSHAKE_TIMEOUT" }));
@@ -117,8 +127,12 @@ export function createResumingSocket(link: Link, options: SocketOptions, ports: 
       },
       (error: unknown) => {
         if (mine !== generation) return;
-        const { code, status } = (error ?? {}) as { code?: unknown; status?: unknown };
-        ended({ code: typeof code === "string" ? code : undefined, status: typeof status === "number" ? status : undefined });
+        const { code, status, retryAfterSeconds } = (error ?? {}) as Record<string, unknown>;
+        ended({
+          code: typeof code === "string" ? code : undefined,
+          status: typeof status === "number" ? status : undefined,
+          retryAfterSeconds: typeof retryAfterSeconds === "number" && retryAfterSeconds > 0 ? Math.min(retryAfterSeconds, RETRY_AFTER_MAX_MS / 1000) : undefined,
+        });
       },
     );
   }
@@ -131,7 +145,9 @@ export function createResumingSocket(link: Link, options: SocketOptions, ports: 
     if (stop) {
       enter({ name: "stopped", code: stop });
     } else {
-      const wait = options.delayMs(attempt);
+      const asked = (end.retryAfterSeconds ?? 0) * 1000;
+      if (asked > 0) notBefore = clock.now() + asked;
+      const wait = Math.max(options.delayMs(attempt), asked);
       attempt += 1;
       enter({ name: "retrying", attempt });
       cancelTimer = clock.after(wait, dial);
@@ -148,7 +164,11 @@ export function createResumingSocket(link: Link, options: SocketOptions, ports: 
   const stops = [
     link.subscribe(() => {
       const next = link.connection();
-      if (next !== carrier || (next && state.name === "waiting")) again();
+      if (next && next !== carrier) {
+        // A new connection may follow a new pairing, so an earlier refusal says nothing about it.
+        attempt = 0;
+        dial();
+      } else if (next !== carrier || (next && state.name === "waiting")) again();
     }),
     app.subscribe((visible) => {
       if (!visible) {
@@ -176,9 +196,10 @@ export function createResumingSocket(link: Link, options: SocketOptions, ports: 
   dial();
   return {
     state: () => state,
-    socket: () => (state.name === "ready" ? current : null),
+    socket: () => (state.name === "ready" && current?.readyState === 1 ? current : null),
     restart() {
       attempt = 0;
+      notBefore = 0;
       dial();
     },
     close() {

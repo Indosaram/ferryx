@@ -29,11 +29,6 @@ export interface AccountSession {
   installationId: string;
 }
 
-export interface MachinePin {
-  enrollmentEpoch: string;
-  attachPublicKey: string;
-}
-
 /**
  * Everything this layer takes from the stored state of the phone (plan todo 5). It reads and writes
  * no storage itself.
@@ -41,16 +36,13 @@ export interface MachinePin {
  * `attachIdentity` guards every call into the Rust core: a core without an imported identity
  * makes a new one, and then every computer that is already paired refuses this phone. So no call
  * is made before it says "ready".
+ *
+ * Machine pins are not here: the pin file of the Rust core is the only place that decides. Before
+ * "ready" the import also adds the pins of the old app to that file.
  */
 export interface PhoneAccess {
   session(): AccountSession | null;
   attachIdentity(): "importing" | "ready";
-  pins: {
-    get(machineId: string): MachinePin | null;
-    /** Called after the computer proved the key. */
-    record(machineId: string, pin: MachinePin): void;
-    forget(machineId: string): void;
-  };
   /** The account service no longer accepts this session: sign out and say so. */
   sessionEnded(session: AccountSession): void;
   /** Called after any of the answers above changed. */
@@ -71,23 +63,45 @@ export interface RouteHint {
   priority: number;
 }
 
-/** A computer paired without the account. A copy of its stored record, never written here. */
+/** The stored record of a computer paired without the account. A copy, never written here. */
 export interface PairedComputer {
   hostId: string;
   machineId: string;
   deviceToken: string;
   relayOrigin?: string;
+  /** The home relay and its epoch, as the canonical relay named them last. */
+  homeOrigin?: string;
+  routeEpoch?: number;
   attachPublicKey?: string;
   enrollmentEpoch?: string;
   hints: readonly RouteHint[];
   /** The address that worked last. */
-  lastRoute?: string;
+  lastRoute?: ProvenAddress;
 }
 
-/** Where a paired computer's routes are kept between runs. */
-export interface RouteMemory {
+export interface ProvenAddress {
+  kind: "lan" | "tailscale";
+  url: string;
+  rttMs: number;
+  /** When it proved the key, in milliseconds since 1970. */
+  at: number;
+}
+
+/**
+ * What is kept about single computers between runs (plan todo 5). `hostId` is the record of a
+ * paired computer; an account computer is named by its machine id.
+ */
+export interface HostMemory {
   replaceHints(hostId: string, hints: RouteHint[]): void;
-  rememberRoute(hostId: string, origin: string): void;
+  rememberRoute(hostId: string, route: ProvenAddress): void;
+  /** Null clears it: the canonical relay no longer names a home. */
+  rememberHome(hostId: string, home: { homeOrigin: string; routeEpoch: number } | null): void;
+  /** Resolves once `fresh` is stored in place of `previous`; it rejects when it is not. */
+  replaceToken(hostId: string, previous: string, fresh: string): Promise<void>;
+  transport(hostId: string): TransportPreference;
+  setTransport(hostId: string, next: TransportPreference): void;
+  directPath(): boolean;
+  setDirectPath(next: boolean): void;
 }
 
 /** The last session of the account. All names are null after it was cleared. */

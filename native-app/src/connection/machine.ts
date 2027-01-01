@@ -33,6 +33,8 @@ export interface LinkState {
   online: boolean;
   visible: boolean;
   connectedAt: number;
+  /** The server asked for no attempt before this time. */
+  notBefore: number;
 }
 
 export type LinkEvent =
@@ -48,8 +50,10 @@ export type LinkEvent =
   | { type: "suspect"; generation: number }
   | { type: "probed"; generation: number; alive: boolean }
   | { type: "retryDue"; generation: number }
-  /** The person asked, or what decides the route changed. */
-  | { type: "restart" };
+  /** The person asked. */
+  | { type: "restart" }
+  /** What decides the route changed, so an attempt that runs is for the wrong one. */
+  | { type: "reroute" };
 
 export type Effect =
   | { type: "open"; generation: number }
@@ -71,7 +75,7 @@ export function retryDelayMs(attempt: number, { retryAfterSeconds }: Pick<Fault,
 }
 
 export function initialState(now: { identity: boolean; online: boolean; visible: boolean }): LinkState {
-  return { ...now, phase: { name: "idle" }, generation: 0, attempt: 0, wanted: false, connectedAt: 0 };
+  return { ...now, phase: { name: "idle" }, generation: 0, attempt: 0, wanted: false, connectedAt: 0, notBefore: 0 };
 }
 
 type Step = { state: LinkState; effects: Effect[] };
@@ -93,13 +97,19 @@ function release(state: LinkState): Effect[] {
 }
 
 /** Starts a new attempt, or says what it waits for. */
-function begin(state: LinkState): Step {
+function begin(state: LinkState, now: number): Step {
   const before = release(state);
   const rest = (phase: Phase): Step => ({ state: { ...state, phase }, effects: before });
   if (!state.wanted) return rest({ name: "idle" });
   if (!state.identity) return rest({ name: "paused", reason: "identity" });
   if (!state.online) return rest({ name: "paused", reason: "network" });
   if (!state.visible) return rest({ name: "paused", reason: "hidden" });
+  if (now < state.notBefore) {
+    return {
+      state: { ...state, phase: { name: "retrying", fault: { code: "RATE_LIMITED" } } },
+      effects: [...before, { type: "wait", generation: state.generation, ms: state.notBefore - now }],
+    };
+  }
   const generation = state.generation + 1;
   return {
     state: { ...state, generation, phase: { name: "connecting" } },
@@ -107,22 +117,24 @@ function begin(state: LinkState): Step {
   };
 }
 
-function fail(state: LinkState, fault: Fault): Step {
-  const effects = release(state);
+function fail(was: LinkState, fault: Fault, now: number): Step {
+  const effects = release(was);
+  const ms = retryDelayMs(was.attempt, fault);
+  const state = fault.retryAfterSeconds === undefined ? was : { ...was, notBefore: now + ms };
   if (!isTransient(fault)) return { state: { ...state, phase: { name: "stopped", fault } }, effects };
   // Nothing to wait for while the phone cannot try: what it waits for starts the next attempt.
-  if (!state.online || !state.visible) return begin({ ...state, attempt: state.attempt + 1 });
+  if (!state.online || !state.visible) return begin({ ...state, attempt: state.attempt + 1 }, now);
   return {
     state: { ...state, attempt: state.attempt + 1, phase: { name: "retrying", fault } },
-    effects: [...effects, { type: "wait", generation: state.generation, ms: retryDelayMs(state.attempt, fault) }],
+    effects: [...effects, { type: "wait", generation: state.generation, ms }],
   };
 }
 
 /** The open connection is gone. The first loss of a good one reconnects at once. */
 function lost(state: LinkState, now: number, fault: Fault | undefined): Step {
-  if (fault && !isTransient(fault)) return fail(state, fault);
-  if (now - state.connectedAt < SETTLED_MS) return fail(state, fault ?? { code: "TRANSPORT_ERROR" });
-  return begin({ ...state, attempt: 0 });
+  if (fault && !isTransient(fault)) return fail(state, fault, now);
+  if (now - state.connectedAt < SETTLED_MS) return fail(state, fault ?? { code: "TRANSPORT_ERROR" }, now);
+  return begin({ ...state, attempt: 0 }, now);
 }
 
 function check(state: LinkState): Step {
@@ -140,37 +152,39 @@ export function step(state: LinkState, event: LinkEvent, now: number): Step {
   const open = phase.name === "connected" || phase.name === "checking";
   switch (event.type) {
     case "want":
-      return state.wanted ? stay(state) : begin({ ...state, wanted: true, attempt: 0 });
+      return state.wanted ? stay(state) : begin({ ...state, wanted: true, attempt: 0 }, now);
     case "release":
-      return begin({ ...state, wanted: false });
+      return begin({ ...state, wanted: false, notBefore: 0 }, now);
     case "restart":
       // Two requests to reconnect at once are one: the attempt that already runs is the answer.
       if (phase.name === "connecting") return stay(state);
-      return begin({ ...state, attempt: 0 });
+      return begin({ ...state, attempt: 0, notBefore: 0 }, now);
+    case "reroute":
+      return begin({ ...state, attempt: 0 }, now);
     case "identity": {
       const next = { ...state, identity: event.ready };
-      if (!event.ready) return begin(next);
-      return phase.name === "paused" ? begin(next) : stay(next);
+      if (!event.ready) return begin(next, now);
+      return phase.name === "paused" ? begin(next, now) : stay(next);
     }
     case "network": {
       const next = { ...state, online: event.online };
-      if (!event.online) return open || phase.name === "stopped" ? stay(next) : begin(next);
+      if (!event.online) return open || phase.name === "stopped" ? stay(next) : begin(next, now);
       // Sockets of the network the phone left never answer again, and a check would only wait for that.
-      if (open) return event.moved ? begin({ ...next, attempt: 0 }) : phase.name === "connected" && state.visible ? check(next) : stay(next);
-      if (phase.name === "connecting") return event.moved ? begin(next) : stay(next);
-      return phase.name === "stopped" || phase.name === "idle" ? stay(next) : begin(next);
+      if (open) return event.moved ? begin({ ...next, attempt: 0 }, now) : phase.name === "connected" && state.visible ? check(next) : stay(next);
+      if (phase.name === "connecting") return event.moved ? begin(next, now) : stay(next);
+      return phase.name === "stopped" || phase.name === "idle" ? stay(next) : begin(next, now);
     }
     case "visible": {
       const next = { ...state, visible: event.visible };
-      if (!event.visible) return phase.name === "retrying" ? begin(next) : stay(next);
+      if (!event.visible) return phase.name === "retrying" ? begin(next, now) : stay(next);
       if (phase.name === "connected") return check(next);
-      return phase.name === "paused" || phase.name === "retrying" ? begin(next) : stay(next);
+      return phase.name === "paused" || phase.name === "retrying" ? begin(next, now) : stay(next);
     }
     case "opened":
       if (phase.name !== "connecting") return { state, effects: [{ type: "close", generation: event.generation }] };
       return stay({ ...state, phase: { name: "connected" }, connectedAt: now });
     case "failed":
-      return phase.name === "connecting" ? fail(state, event.fault) : stay(state);
+      return phase.name === "connecting" ? fail(state, event.fault, now) : stay(state);
     case "closed":
       return open ? lost(state, now, event.fault) : stay(state);
     case "suspect":
@@ -179,6 +193,6 @@ export function step(state: LinkState, event: LinkEvent, now: number): Step {
       if (phase.name !== "checking") return stay(state);
       return event.alive ? stay({ ...state, phase: { name: "connected" } }) : lost(state, now, undefined);
     case "retryDue":
-      return phase.name === "retrying" ? begin(state) : stay(state);
+      return phase.name === "retrying" ? begin(state, now) : stay(state);
   }
 }

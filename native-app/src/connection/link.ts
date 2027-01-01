@@ -7,6 +7,8 @@ export interface LinkPorts {
   network: NetworkPort;
   app: AppStatePort;
   access: PhoneAccess;
+  /** From 0 up to but not including 1, so that many links do not retry in step. */
+  random(): number;
   warn(message: string): void;
 }
 
@@ -20,14 +22,18 @@ export interface Link {
   subscribe(listener: () => void): () => void;
   want(): void;
   release(): void;
-  /** Starts again at once: the person asked, or the route settings changed. */
+  /** Starts again at once: the person asked. */
   restart(): void;
+  /** Starts again even while an attempt runs: the route settings or the pairing changed. */
+  reroute(): void;
   /** Something that uses the connection met an end it did not expect. */
   suspect(connection: LiveConnection): void;
   /** The computer refused in a way that ends this connection. */
   refuse(connection: LiveConnection, fault: Fault): void;
   dispose(): void;
 }
+
+const RETRY_JITTER = 0.2;
 
 const sameSession = (a: AccountSession | null, b: AccountSession | null) => a?.token === b?.token && a?.origin === b?.origin;
 
@@ -77,7 +83,7 @@ export function createLink(open: Opener, usesAccount: boolean, ports: LinkPorts)
         return;
       }
       case "wait":
-        stopWaiting = clock.after(effect.ms, () => dispatch({ type: "retryDue", generation: effect.generation }));
+        stopWaiting = clock.after(effect.ms * (1 + RETRY_JITTER * ports.random()), () => dispatch({ type: "retryDue", generation: effect.generation }));
         return;
       case "stopWaiting":
         stopWaiting();
@@ -141,6 +147,7 @@ export function createLink(open: Opener, usesAccount: boolean, ports: LinkPorts)
     want: () => dispatch({ type: "want" }),
     release: () => dispatch({ type: "release" }),
     restart: () => dispatch({ type: "restart" }),
+    reroute: () => dispatch({ type: "reroute" }),
     suspect: (connection) => dispatch({ type: "suspect", generation: currentGeneration(connection) }),
     refuse: (connection, fault) => dispatch({ type: "closed", generation: currentGeneration(connection), fault }),
     dispose() {

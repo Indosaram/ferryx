@@ -19,6 +19,7 @@ export interface AccountComputer {
   machineRecordId: string;
   enrollmentEpoch: string;
   relayOrigin?: string;
+  online: boolean;
 }
 
 export interface Grant {
@@ -49,7 +50,9 @@ export async function refusal(response: Response, fallback: string): Promise<Con
     if (response.status === 404 && /unknown host/i.test(body)) data = { code: "HOST_UNKNOWN" };
   }
   const details = isObject(data.details) ? data.details : {};
-  let code = text(data.code) ?? fallback;
+  // A home relay without this endpoint is passed over for the canonical one by this code.
+  const untyped = fallback === "ALLOCATE_SESSION_FAILED" && response.status === 404 ? "ALLOCATE_SESSION_NOT_FOUND" : fallback;
+  let code = text(data.code) ?? untyped;
   // Only the service ends a session, and it does so with 401.
   if (code === "UNAUTHORIZED" && response.status !== 401) code = fallback;
   const retryAfter = seconds(response.headers?.get("retry-after")) ?? seconds(details.retryAfterSeconds) ?? seconds(details.retryAfter);
@@ -120,8 +123,39 @@ export async function listComputers(ports: ApiPorts, session: AccountSession, si
     if (!machineId || !machineRecordId || row.enrollmentEpoch === undefined || row.enrollmentEpoch === null) throw malformed("LIST_MACHINES_FAILED");
     const relayOrigin = relayOriginOf(row, "LIST_MACHINES_FAILED");
     noteHome(session, machineId, row, relayOrigin);
-    return { machineId, machineRecordId, enrollmentEpoch: String(row.enrollmentEpoch), relayOrigin };
+    return { machineId, machineRecordId, enrollmentEpoch: String(row.enrollmentEpoch), relayOrigin, online: row.online !== false };
   });
+}
+
+/** Answers this young serve every connection that asks. */
+const LIST_FRESH_MS = 5_000;
+
+/**
+ * The computer list of the account in use, read once for all connections that want it at about the
+ * same time. One that gives up does not take the answer from the others.
+ */
+export function createComputerList(ports: ApiPorts) {
+  let last: { session: AccountSession; at: number; rows: Promise<AccountComputer[]> } | null = null;
+  return async (session: AccountSession, signal: AbortSignal, fresh = false): Promise<AccountComputer[]> => {
+    const now = ports.clock.now();
+    if (fresh || !last || last.session.token !== session.token || last.session.origin !== session.origin || now - last.at >= LIST_FRESH_MS) {
+      const mine = { session, at: now, rows: listComputers(ports, session) };
+      last = mine;
+      mine.rows.then(
+        () => void (mine.at = ports.clock.now()),
+        () => {
+          if (last === mine) last = null;
+        },
+      );
+    }
+    const { rows } = last;
+    signal.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      const stop = () => reject(signal.reason);
+      signal.addEventListener("abort", stop, { once: true });
+      rows.then(resolve, reject).finally(() => signal.removeEventListener("abort", stop));
+    });
+  };
 }
 
 /** Asks for one pairing of this phone with a computer of the account. */

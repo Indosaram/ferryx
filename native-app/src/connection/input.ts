@@ -47,13 +47,26 @@ export function createInput(ports: InputPorts, handlers: InputHandlers) {
   /** Hashing is asynchronous; one at a time keeps the order of the frames. */
   let hashing: Promise<void> = Promise.resolve();
 
+  function attempt(message: string): boolean {
+    if (!bound) return false;
+    try {
+      bound.send(message);
+      return true;
+    } catch {
+      // Nothing behind a failed send may overtake it.
+      bound = null;
+      return false;
+    }
+  }
+
   const text = (frames: readonly Frame[]) => frames.map((frame) => frame.data).join("");
   const begin = (ptyIncarnation: string, inputEpoch: number) => {
     stream = { ptyIncarnation, inputEpoch, nextSeq: 1, unacked: [], bytes: 0 };
   };
 
+  /** Sends one frame. A socket that fails keeps it in `unacked` for the next one. */
   function write(of: Stream, frame: Frame): void {
-    bound?.send(
+    attempt(
       JSON.stringify({
         type: "remoteWrite",
         generation: bound.generation,
@@ -75,10 +88,38 @@ export function createInput(ports: InputPorts, handlers: InputHandlers) {
     of.unacked.push(frame);
     of.bytes += bytes;
     hashing = hashing.then(async () => {
-      frame.hash = await ports.sha256Hex(data);
+      if (stream !== of || !of.unacked.includes(frame)) return;
+      let hash: string;
+      try {
+        hash = await ports.sha256Hex(data);
+      } catch {
+        if (stream === of) takeBackFrom(of, frame);
+        return;
+      }
+      frame.hash = hash;
       // Without a socket the frame waits in `unacked`, and the next status sends it.
       if (stream === of && of.unacked.includes(frame) && bound?.sequenced) write(of, frame);
     });
+  }
+
+  /**
+   * A frame that cannot be sent would leave a hole in the numbers, and the computer takes nothing
+   * behind a hole. None of these has left the phone, so the person gets them back in order.
+   */
+  function takeBackFrom(of: Stream, frame: Frame): void {
+    const at = of.unacked.indexOf(frame);
+    if (at < 0) return;
+    const back = of.unacked.splice(at);
+    of.bytes -= back.reduce((total, { bytes }) => total + bytes, 0);
+    of.nextSeq = frame.seq;
+    handlers.onHeld(text(back));
+  }
+
+  /** Reports what has no known fate: nothing will ask the computer about it any more. */
+  function giveUp(): void {
+    const pending = text(stream?.unacked ?? []);
+    stream = null;
+    if (pending) handlers.onUnknown(pending);
   }
 
   return {
@@ -90,11 +131,13 @@ export function createInput(ports: InputPorts, handlers: InputHandlers) {
     unbind(): void {
       bound = null;
     },
+    giveUp,
     send(data: string, ready: boolean): void {
       if (!data) return;
       if (!ready || !bound) return handlers.onHeld(data);
       if (bound.sequenced && stream) return sendSequenced(stream, data);
-      bound.send(bound.generation === null ? data : JSON.stringify({ type: "remoteWrite", generation: bound.generation, data }));
+      const { generation } = bound;
+      if (!attempt(generation === null ? data : JSON.stringify({ type: "remoteWrite", generation, data }))) handlers.onHeld(data);
     },
     /** Takes a control message about input; false for every other message. */
     receive(message: Json, send: Send): boolean {
@@ -106,8 +149,7 @@ export function createInput(ports: InputPorts, handlers: InputHandlers) {
           const repeated = bound?.sequenced === true && bound.generation === generation;
           bound = { send, generation, sequenced };
           if (!sequenced) {
-            if (stream?.unacked.length) handlers.onUnknown(text(stream.unacked));
-            stream = null;
+            giveUp();
             return true;
           }
           const epoch = isCount(inputEpoch) && inputEpoch >= 1 ? inputEpoch : null;

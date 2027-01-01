@@ -125,6 +125,34 @@ describe("events", () => {
   });
 });
 
+test("a Retry-After is kept over the background and a change of network", async () => {
+  const t = setup();
+  t.live.refuseSockets(new ConnectionError("RATE_LIMITED", "x", 429, 60));
+  const { socket } = await events(t);
+  t.live.refuseSockets(null);
+  const open = jest.spyOn(t.live.connection, "openSocket");
+  t.app.show(false);
+  t.clock.advance(20_000);
+  t.app.show(true);
+  t.network.change(true);
+  await settle();
+  t.clock.advance(39_999);
+  await settle();
+  expect(open).not.toHaveBeenCalled();
+  t.clock.advance(1);
+  await settle();
+  expect(socket.state().name).toBe("ready");
+});
+
+test("a refused socket is opened again on the connection of a new pairing", async () => {
+  const t = setup();
+  t.live.refuseSockets(new ConnectionError("WEBSOCKET_UPGRADE_FAILED", "x", 401));
+  const { socket } = await events(t);
+  expect(socket.state().name).toBe("stopped");
+  await t.reconnect();
+  expect(socket.state().name).toBe("ready");
+});
+
 const ACCOUNT: TerminalTarget = { kind: "account", sessionId: "s/1", daemonEpoch: "7" };
 const attached = (endSequence: string, generation = 1, over = {}) => ({
   type: "attached",
@@ -134,7 +162,7 @@ const attached = (endSequence: string, generation = 1, over = {}) => ({
   ...over,
 });
 
-async function terminal(t: ReturnType<typeof setup>, target: TerminalTarget = ACCOUNT) {
+async function terminal(t: ReturnType<typeof setup>, target: TerminalTarget = ACCOUNT, sha256Hex = async (text: string) => `hash(${text})`) {
   const frames: unknown[] = [];
   const held: string[] = [];
   const unknown: string[] = [];
@@ -149,7 +177,7 @@ async function terminal(t: ReturnType<typeof setup>, target: TerminalTarget = AC
       onUnknown: (text) => unknown.push(text),
       onState: () => {},
     },
-    { ...t.ports, clientInstanceId: "client", sha256Hex: async (text) => `hash(${text})` },
+    { ...t.ports, clientInstanceId: "client", sha256Hex },
   );
   await settle();
   return { socket, frames, held, unknown, gaps };
@@ -323,6 +351,60 @@ describe("typing", () => {
     await t.reconnect();
     await ready(t, { capabilities: [], generation: "g2" });
     expect(t.last().sent).toEqual([]);
+  });
+
+  test("a hash that fails gives back that text and all behind it, and typing goes on with the same number", async () => {
+    const t = setup();
+    let broken = true;
+    const { socket, held, unknown } = await terminal(t, PAIRED, async (text) => {
+      if (text === "b" && broken) throw new Error("no digest");
+      return `hash(${text})`;
+    });
+    await ready(t);
+    for (const key of ["a", "b", "c"]) socket.send(key);
+    await settle();
+    expect(held).toEqual(["bc"]);
+    broken = false;
+    socket.send("d");
+    await settle();
+    expect(sent(t.last()).map(({ inputSeq, data }) => [inputSeq, data])).toEqual([[1, "a"], [2, "d"]]);
+    expect(unknown).toEqual([]);
+  });
+
+  test("a send that fails keeps the text and its order for the next socket", async () => {
+    const t = setup();
+    const { socket, held, unknown } = await terminal(t, PAIRED);
+    await ready(t);
+    t.last().send = () => {
+      throw new Error("the socket is closing");
+    };
+    socket.send("a");
+    socket.send("b");
+    await settle();
+    await t.reconnect();
+    await ready(t, { generation: "g2" });
+    expect(sent(t.last()).map(({ inputSeq, data }) => [inputSeq, data])).toEqual([[1, "a"], [2, "b"]]);
+    expect([held, unknown]).toEqual([[], []]);
+  });
+
+  test("a socket that is closing takes no text", async () => {
+    const t = setup();
+    const { socket, held } = await terminal(t, PAIRED);
+    await ready(t, { capabilities: [] });
+    t.last().readyState = 2;
+    socket.send("a");
+    expect([held, t.last().sent]).toEqual([["a"], []]);
+    expect(socket.control({ type: "resize" })).toBe(false);
+  });
+
+  test("text without an answer is reported when the terminal stops for good", async () => {
+    const t = setup();
+    const { socket, unknown } = await terminal(t, PAIRED);
+    await ready(t);
+    socket.send("rm x");
+    await settle();
+    t.last().end(1008, "SESSION_EXPIRED");
+    expect(unknown).toEqual(["rm x"]);
   });
 
   test("more than the computer may leave unanswered is held", async () => {

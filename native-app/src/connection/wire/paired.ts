@@ -2,16 +2,17 @@
 // pinned key, then its relay.
 import { createEndpointRefreshController, fetchCapabilitiesPublishedOrigins, type PublishedOriginRecord } from "../../../../packages/remote-core/src/directPathUpgrade";
 import type { CandidateEndpoint, DirectRouteDecision } from "../../../../packages/remote-core/src/directRoute";
-import { normalizeAccountOrigin } from "../../../../packages/remote-core/src/homeRelay";
+import { type HomeRelay, type HomeRelayRoute, homeRelayOf, nextHomeRelay, normalizeAccountOrigin } from "../../../../packages/remote-core/src/homeRelay";
 import { raceNativeDirectRoute } from "../../../../packages/remote-core/src/nativeDirectRoute";
 import { directCandidateKeepsTrafficPrivate } from "../../../../packages/remote-core/src/relayE2E";
 
 import { nativeDirectProbe } from "../../../modules/ferryx-core/src/remoteCore";
 import { ConnectionError } from "../faults";
 import type { LiveConnection, PairedComputer, RouteHint } from "../types";
-import { checkPin } from "./pins";
-import { openRelay, type WirePorts } from "./ports";
-import { createRoutedConnection, PROBE_TIMEOUT_MS, type DirectRoute } from "./routed";
+import { refusal } from "./accountApi";
+import { admits } from "./admission";
+import { openRelay, type RelayPath, type WirePorts } from "./ports";
+import { createRoutedConnection, PROBE_PATH, PROBE_TIMEOUT_MS, type DirectRoute } from "./routed";
 import { directRouteOver } from "./streams";
 import { HANDSHAKE_TIMEOUT_MS, transportOf } from "./tunnels";
 
@@ -27,19 +28,46 @@ function hintsOf(origins: readonly PublishedOriginRecord[]): RouteHint[] {
 type Direct = Extract<DirectRouteDecision, { transport: "direct" }>;
 
 export function createPairedOpener(computer: PairedComputer, ports: WirePorts) {
-  const { machineId, deviceToken } = computer;
+  const { machineId, hostId } = computer;
+  let { deviceToken } = computer;
   /** The record is a copy, so what was learned since is kept here. */
   let hints: readonly RouteHint[] = computer.hints;
+  const relayOrigin = computer.relayOrigin ? normalizeAccountOrigin(computer.relayOrigin) : null;
+  let home: HomeRelay | null = relayOrigin ? homeRelayOf(computer, relayOrigin) : null;
+  const route: HomeRelayRoute = {
+    current: () => home,
+    answered(answer) {
+      const next = nextHomeRelay(home, answer);
+      if (next?.homeOrigin !== home?.homeOrigin || next?.routeEpoch !== home?.routeEpoch) ports.hosts.rememberHome(hostId, next);
+      home = next;
+    },
+  };
 
   return async function open(signal: AbortSignal): Promise<LiveConnection> {
     const { attachPublicKey, enrollmentEpoch } = computer;
     if (!attachPublicKey || enrollmentEpoch === undefined) {
       throw new ConnectionError("REPAIR_REQUIRED", "the stored pairing has no key for this computer");
     }
-    const pin = { attachPublicKey, enrollmentEpoch };
-    checkPin(ports.access.pins.get(machineId), pin);
-    const relayOrigin = computer.relayOrigin ? normalizeAccountOrigin(computer.relayOrigin) : null;
-    const { transport } = ports.preferences();
+    const { transport } = ports.preferences(hostId);
+    const openRelayPath = (): RelayPath =>
+      openRelay(ports, {
+        relayOrigin: relayOrigin as string,
+        route,
+        machineId,
+        enrollmentEpoch,
+        machineAttachPublicKey: attachPublicKey,
+        bearer: deviceToken,
+        deps: {
+          async fetch(url, init) {
+            // The token may have been replaced since this path was made.
+            const headers = { ...(init?.headers as Record<string, string>), Authorization: `Bearer ${deviceToken}` };
+            const response = await ports.fetch(url, { ...init, headers });
+            // The package keeps no Retry-After, and the relay means it.
+            if (response.status === 429 || response.status === 503) throw await refusal(response, "ALLOCATE_SESSION_FAILED");
+            return response;
+          },
+        },
+      });
 
     const race = (preference: "auto" | "direct") =>
       raceNativeDirectRoute({
@@ -53,24 +81,25 @@ export function createPairedOpener(computer: PairedComputer, ports: WirePorts) {
         clock: ports.clock,
       });
 
-    async function openDirect({ candidate }: Direct, until?: AbortSignal): Promise<DirectRoute> {
+    async function openDirect({ candidate, route: proven }: Direct, until?: AbortSignal): Promise<DirectRoute> {
       const openStream = async () =>
         transportOf(
           await ports.core.openTunnel(
             {
               machineId,
               sessionId: "direct",
-              enrollmentEpoch: pin.enrollmentEpoch,
-              pinnedMachineAttachPublicKey: pin.attachPublicKey,
+              enrollmentEpoch,
+              pinnedMachineAttachPublicKey: attachPublicKey,
               directWsUrl: candidate.url.replace(/^http/, "ws"),
             },
             { timeoutMs: HANDSHAKE_TIMEOUT_MS, signal: until },
           ),
           ports,
         );
-      const route = directRouteOver(candidate.type === "tailscale" ? "tailscale" : "lan", await openStream(), openStream);
-      ports.routes.rememberRoute(computer.hostId, candidate.url);
-      return route;
+      const kind = candidate.type === "tailscale" ? "tailscale" : "lan";
+      const opened = directRouteOver(kind, await openStream(), openStream);
+      ports.hosts.rememberRoute(hostId, { kind, url: candidate.url, rttMs: proven.rttMs, at: proven.observedAtMs });
+      return opened;
     }
 
     let direct: DirectRoute | undefined;
@@ -99,13 +128,15 @@ export function createPairedOpener(computer: PairedComputer, ports: WirePorts) {
       clock: ports.clock,
       warn: ports.warn,
       initial: direct,
-      openRelay:
-        relayOrigin && transport !== "direct"
-          ? () => openRelay(ports, { relayOrigin, machineId, enrollmentEpoch, machineAttachPublicKey: attachPublicKey, bearer: deviceToken })
-          : null,
+      openRelay: relayOrigin && transport !== "direct" ? openRelayPath : null,
+      visible: () => ports.app.visible(),
+      async replaceToken(previous, fresh) {
+        await ports.hosts.replaceToken(hostId, previous, fresh);
+        deviceToken = fresh;
+      },
       // Back to a direct address when one answers again, for example at home.
       direct: {
-        enabled: () => transport === "auto" && ports.preferences().transport !== "relay" && candidates(relayOrigin !== null).length > 0,
+        enabled: () => transport === "auto" && ports.preferences(hostId).transport !== "relay" && candidates(relayOrigin !== null).length > 0,
         readCapabilities: async () => ({ webRtc: true, stunServers: [] }),
         async open() {
           const decision = await race("direct");
@@ -135,23 +166,23 @@ export function createPairedOpener(computer: PairedComputer, ports: WirePorts) {
   function candidates(relayPaired: boolean): CandidateEndpoint[] {
     const known: RouteHint[] = [...hints];
     const { lastRoute } = computer;
-    if (hints === computer.hints && lastRoute && !known.some((hint) => hint.url === lastRoute)) {
-      known.unshift({ type: "lan", url: lastRoute, priority: PRIORITY.lan });
+    if (hints === computer.hints && lastRoute && !known.some((hint) => hint.url === lastRoute.url)) {
+      known.unshift({ type: lastRoute.kind, url: lastRoute.url, priority: PRIORITY[lastRoute.kind] });
     }
     return known.filter((hint) => hint.type !== "relay" && directCandidateKeepsTrafficPrivate(relayPaired, hint));
   }
 
   /** Dials, and makes sure that the computer still takes this phone's token. */
   async function admit(connection: LiveConnection, signal: AbortSignal): Promise<void> {
-    let status: number;
+    let answer: { status: number; body: Uint8Array };
     try {
-      ({ status } = await connection.fetch("/api/v1/health", { timeoutMs: PROBE_TIMEOUT_MS + HANDSHAKE_TIMEOUT_MS, signal }));
+      answer = await connection.fetch(PROBE_PATH, { timeoutMs: PROBE_TIMEOUT_MS + HANDSHAKE_TIMEOUT_MS, signal });
     } catch (error) {
       // The relay refused the token of a pairing, which says nothing about an account session.
       if ((error as { code?: unknown }).code === "UNAUTHORIZED") throw new ConnectionError("DEVICE_REVOKED", "the relay no longer accepts this pairing");
       throw error;
     }
-    if (status === 401 || status === 403) throw new ConnectionError("DEVICE_REVOKED", "the computer no longer accepts this phone");
+    if (!admits(answer)) throw new ConnectionError("DEVICE_REVOKED", "the computer no longer accepts this phone");
   }
 
   function keepHintsFresh(connection: LiveConnection): void {
@@ -159,7 +190,7 @@ export function createPairedOpener(computer: PairedComputer, ports: WirePorts) {
       fetchPublishedOrigins: (signal) => fetchCapabilitiesPublishedOrigins((path, init) => connection.fetch(path, init), signal),
       replaceHints(origins) {
         hints = hintsOf(origins);
-        ports.routes.replaceHints(computer.hostId, [...hints]);
+        ports.hosts.replaceHints(hostId, [...hints]);
       },
       timers: {
         setInterval: (callback, ms) => ports.clock.every(ms, callback),
