@@ -86,7 +86,9 @@ fn feed_snapshot(
         return history.is_empty() || replacement.feed(history).is_ok();
     }
     if !missing {
-        return replacement.feed_segments(&snapshot.history_segments).is_ok();
+        return replacement
+            .feed_segments(&snapshot.history_segments)
+            .is_ok();
     }
     let mut segments = snapshot.history_segments.clone();
     let top = segments

@@ -1855,7 +1855,9 @@ impl RemoteSessionBackend for GapChunkTestBackend {
         _session_id: &'a str,
         _after_sequence: Option<u64>,
     ) -> futures_util::future::BoxFuture<'a, Result<SessionAttachment, String>> {
-        let start = self.snapshot_start.load(std::sync::atomic::Ordering::SeqCst);
+        let start = self
+            .snapshot_start
+            .load(std::sync::atomic::Ordering::SeqCst);
         let end = self
             .snapshot_sequence
             .load(std::sync::atomic::Ordering::SeqCst);
@@ -1986,7 +1988,13 @@ async fn recovery_consistency_grid_socket_non_empty_gap_chunk_covered_by_snapsho
 async fn a_grid_started_over_says_when_output_is_missing() {
     use std::sync::atomic::Ordering::SeqCst;
     let notice = crate::terminal::screen_mirror::GAP_SEAM_TEXT;
-    for (start, lagged) in [(30, false), (45, false), (30, true), (11, false), (11, true)] {
+    for (start, lagged) in [
+        (30, false),
+        (45, false),
+        (30, true),
+        (11, false),
+        (11, true),
+    ] {
         // One subscriber slower than this falls behind: nothing else runs while the test sends.
         let (tx, _) = tokio::sync::broadcast::channel(16);
         let session_id = "test-gap-notice".to_string();
