@@ -213,7 +213,7 @@ test("the keyboard leaves no room for a request for help, which shows once it is
   const keyboard = jest.mocked(useKeyboardState);
   const hidden = keyboard.getMockImplementation();
   const event = { height: 300, duration: 0, timestamp: 0, target: 0, type: "default", appearance: "light", isVisible: true } as const;
-  keyboard.mockImplementation((select) => select(event));
+  keyboard.mockImplementation((select) => (select ? select(event) : event));
   const pending = { requestId: "r", browserId: "headless-1", status: "pending", reason: "Sign in, please" };
   const host = await open(new FakeBrowser(), [TAB], { "GET /api/v1/browser/headless-1/handoff-status": () => ({ json: pending }) });
   await screen.findByTestId("page-address");
