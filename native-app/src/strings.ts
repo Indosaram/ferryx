@@ -230,7 +230,7 @@ export const strings = {
     },
     addComputer: {
       title: "Add a computer",
-      intro: "On the computer, run ferryx-cli up. It shows a link and a code like ABCD-EFGH.",
+      intro: "On the computer, run ferryx-cli up. It shows a link, a code like ABCD-EFGH and, in newer versions, a QR code.",
       scan: "Scan a QR code",
       code: "Code",
       placeholder: "ABCD-EFGH",
@@ -258,7 +258,7 @@ export const strings = {
     },
     scanner: {
       title: "Scan a QR code",
-      hint: "Point the camera at the QR code of the link the computer shows.",
+      hint: "Point the camera at the QR code that ferryx-cli up shows. An older version shows only the code to enter.",
       typeInstead: "Enter the code instead",
       unavailable: "The scanner did not open. Enter the code instead.",
       blocked: "Ferryx can't use the camera. Allow it in the phone's settings, or enter the code instead.",
