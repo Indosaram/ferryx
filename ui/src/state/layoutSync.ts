@@ -2251,9 +2251,10 @@ function withReplaced(replaced: readonly ReplacedValue[], before: SharedTab[], n
   return now.flatMap((tab) => GIVEN_FIELDS.flatMap((field): ReplacedValue[] => {
     if (field === "label" && tab.kind === "terminal") return [];
     const value = tab[field] ?? "";
-    const last = beforeTabs.get(tab.id);
+    // No name at all is no older one: an empty name is what a person cleared.
+    const last = beforeTabs.get(tab.id)?.[field];
     const values = replaced.flatMap(([id, name, old]) => (id === tab.id && name === field ? [old] : []));
-    return [...new Set([...values, ...(last ? [last[field] ?? ""] : [])])].filter((old) => old !== value)
+    return [...new Set([...values, ...(last === undefined ? [] : [last])])].filter((old) => old !== value)
       .slice(-MAX_REPLACED).map((old) => [tab.id, field, old]);
   }));
 }
