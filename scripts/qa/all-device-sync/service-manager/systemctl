@@ -1,0 +1,53 @@
+#!/usr/bin/env bun
+// Stands in for `systemctl --user` on a host without a user manager: it starts the unit files the
+// daemon writes, in the machine's own directories, and says whether they run. Used by
+// scenario.mjs --until handover.
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+
+const { HOME, PATH, XDG_CONFIG_HOME, XDG_RUNTIME_DIR, XDG_CACHE_HOME, XDG_DATA_HOME, LANG, SHELL } = process.env;
+const args = process.argv.slice(2).filter((arg) => arg !== '--user' && arg !== '--no-block');
+const unit = args.at(-1);
+const file = path.join(XDG_CONFIG_HOME, 'systemd/user', unit);
+const state = path.join(XDG_RUNTIME_DIR, 'systemd/units');
+const pidFile = path.join(state, `${unit}.pid`);
+const isRunning = () => {
+  if (!existsSync(pidFile)) return false;
+  try {
+    process.kill(Number(readFileSync(pidFile, 'utf8')), 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+/** One quoted word of a unit file. */
+const word = (text) => text.match(/^"((?:[^"\\]|\\.)*)"/)[1].replaceAll(/\\(.)/g, '$1').replaceAll('%%', '%');
+
+if (args[0] === 'show') {
+  const property = args[args.indexOf('-p') + 1];
+  if (property === 'ActiveState') console.log(isRunning() ? 'active' : 'inactive');
+  else if (property === 'LoadState') console.log(existsSync(file) ? 'loaded' : 'not-found');
+  else console.log('');
+} else if (args[0] === 'start') {
+  const lines = readFileSync(file, 'utf8').split('\n');
+  const values = (key) => lines.filter((line) => line.startsWith(`${key}=`)).map((line) => line.slice(key.length + 1));
+  const [exec] = values('ExecStart');
+  const program = word(exec).replaceAll('$$', '$');
+  const environment = Object.fromEntries(values('Environment').map(word).map((entry) => [entry.slice(0, entry.indexOf('=')), entry.slice(entry.indexOf('=') + 1)]));
+  for (const named of values('EnvironmentFile')) {
+    const source = named.replace(/^-/, '').replaceAll('%t', XDG_RUNTIME_DIR).replaceAll('%N', unit.replace(/\.service$/, ''));
+    if (!existsSync(source)) continue;
+    for (const line of readFileSync(source, 'utf8').split('\n').filter((entry) => entry && !entry.startsWith('#'))) {
+      environment[line.slice(0, line.indexOf('='))] = word(line.slice(line.indexOf('=') + 1));
+    }
+  }
+  mkdirSync(state, { recursive: true });
+  const log = openSync(path.join(state, `${unit}.log`), 'a');
+  const child = Bun.spawn([program, ...exec.slice(exec.lastIndexOf('"') + 1).trim().split(' ')], {
+    env: { HOME, PATH, XDG_CONFIG_HOME, XDG_RUNTIME_DIR, XDG_CACHE_HOME, XDG_DATA_HOME, LANG, SHELL, ...environment },
+    stdin: 'ignore', stdout: log, stderr: log, detached: true,
+  });
+  child.unref();
+  closeSync(log);
+  writeFileSync(pidFile, String(child.pid));
+}

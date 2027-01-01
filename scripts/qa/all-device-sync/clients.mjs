@@ -162,6 +162,34 @@ export class Desktop extends Session {
     return pane ? { text: pane.text, colors: this.screen().colorsIn(pane.at) } : { text: '', colors: 0 };
   }
 
+  /** Every row the pane of a leaf can scroll to, its last one last; the pane ends where it was. */
+  async paneHistory(leafId) {
+    const sessionId = this.savedSession(leafId);
+    const rows = [];
+    for (let isDone = !sessionId; !isDone;) {
+      const part = await this.run(`
+        const [sessionId, from] = arguments;
+        const invoke = window.__TAURI_INTERNALS__.invoke;
+        const scroll = (behavior) => invoke("cmd_native_terminal_scroll", { sessionId, behavior });
+        return (async () => {
+          const rows = [];
+          const { total, len } = await invoke("cmd_native_terminal_scrollbar", { sessionId });
+          for (let next = from; next < total && rows.length < 2000; next += len) {
+            await scroll({ type: "row", offset: next });
+            // The last page starts where it is full.
+            const { offset } = await invoke("cmd_native_terminal_scrollbar", { sessionId });
+            const page = await Promise.all(Array.from({ length: len }, (_, row) => invoke("cmd_native_terminal_line_at", { sessionId, col: 0, row })));
+            rows.push(...page.slice(next - offset).map((line) => line.text));
+          }
+          await scroll({ type: "bottom" });
+          return { rows, total };
+        })();`, sessionId, rows.length);
+      rows.push(...part.rows);
+      isDone = part.rows.length === 0 || rows.length >= part.total;
+    }
+    return rows.join('\n');
+  }
+
   /** What this desktop saved and what its daemon says about the session of a leaf. */
   async paneState(leafId) {
     const sessionId = this.savedSession(leafId);

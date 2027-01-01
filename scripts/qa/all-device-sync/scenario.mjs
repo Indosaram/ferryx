@@ -130,6 +130,13 @@ export async function scenario({ cluster, plan, options, report }) {
     Object.assign(machine.env, { GDK_BACKEND: 'x11', LIBGL_ALWAYS_SOFTWARE: '1', NO_AT_BRIDGE: '1' });
     machine.project = path.join(home, role === 'a' ? 'project' : 'notes');
     await repository(machine.project);
+    if (options.until === 'handover' && role === 'a') {
+      // The successor is started by the service manager: this one starts the unit it is given.
+      machine.env.FERRYX_DAEMON_SUPERVISOR_NAME = `ferryx-qa-${plan.runId}`.toLowerCase();
+      machine.env.PATH = `${path.join(import.meta.dirname, 'service-manager')}:${machine.env.PATH}`;
+      mkdirSync(path.join(machine.env.XDG_RUNTIME_DIR, 'systemd'), { recursive: true });
+      writeFileSync(path.join(machine.env.XDG_RUNTIME_DIR, 'systemd/private'), '');
+    }
     await display(role, machine.env);
     await cluster.startDaemon(role);
     await cluster.signInMachine(role, { email: EMAIL });
@@ -142,6 +149,8 @@ export async function scenario({ cluster, plan, options, report }) {
     const env = { ...machine.env, ...profile };
     // It is the daemon's; an app that sees it wants the barriers of another harness as well.
     delete env.FERRYX_QA_RUN_ID;
+    // The machine's daemon runs already, and the app is not to hand it over by itself.
+    delete env.FERRYX_DAEMON_SUPERVISOR_NAME;
     const port = reserveFreePort();
     const driver = start(`driver-${name}-${generation}`, [plan.tools.tauriDriver,
       '--port', String(port), '--native-port', String(reserveFreePort()), '--native-driver', plan.tools.webKitWebDriver], { env, cwd: machine.project });
@@ -354,11 +363,11 @@ export async function scenario({ cluster, plan, options, report }) {
   /**
    * Every client that shows a worktree reaches the last of the numbered lines a session printed, and
    * says that output is missing exactly when lines are: a desktop is read with its whole scrollback,
-   * a phone on its screen.
+   * from the last line of `since` on, a phone on its screen.
    */
-  const compareLines = async (step, key, { tab, leafId, sessionId, label, count }) => {
+  const compareLines = async (step, key, { tab, leafId, sessionId, label, count, since = null }) => {
     for (const client of clients.filter((candidate) => candidate.shows === key && !candidate.offline)) {
-      const since = Date.now();
+      const started = Date.now();
       let text = '';
       let tookOver = false;
       const row = { step, client: client.name };
@@ -372,20 +381,26 @@ export async function scenario({ cluster, plan, options, report }) {
           text = client instanceof Phone ? await client.screenText() : (await client.paneContent(leafId)).text;
           return numbers().at(-1) === count;
         }, 60_000);
+        row.ms = Date.now() - started;
+        if (client instanceof Desktop) text = await client.paneHistory(leafId);
       } catch (error) {
         report.failures.push(`${step}: ${client.name}: ${error.message}; it ends with ${JSON.stringify(text.trimEnd().slice(-300))}`);
         log(`FAIL ${report.failures.at(-1)}`);
       }
       writeFileSync(path.join(evidence, `lines-${label}-${client.name}.txt`), text);
       await client.screenshot(`lines-${label}`);
+      if (since) text = text.slice(Math.max(0, text.lastIndexOf(since)));
       const shown = numbers();
-      const holes = shown.flatMap((value, index) => (index > 0 && value !== shown[index - 1] + 1 ? [[shown[index - 1], value]] : []));
+      // A shell draws its last lines again when it is told another size.
+      const printed = [...new Set(shown)];
+      const holes = printed.flatMap((value, index) => (index > 0 && value !== printed[index - 1] + 1 ? [[printed[index - 1], value]] : []));
+      if (client instanceof Desktop && printed[0] !== 1) holes.unshift([0, printed[0] ?? null]);
       const notices = text.split(MISSED_OUTPUT).length - 1;
-      Object.assign(row, { ms: Date.now() - since, tookOver, first: shown[0] ?? null, last: shown.at(-1) ?? null, shown: shown.length, holes: holes.slice(0, 5), notices });
+      Object.assign(row, { tookOver, first: printed[0] ?? null, last: printed.at(-1) ?? null, shown: printed.length, twice: shown.length - printed.length, holes: holes.slice(0, 5), notices });
       log(`${step}: ${JSON.stringify(row)}`);
-      // A scrollback that is full drops its oldest lines, which is no gap; lines lost between two others are.
       if (holes.length > 0 && notices === 0) report.failures.push(`${step}: ${client.name} lacks lines ${JSON.stringify(holes.slice(0, 5))} and does not say so`);
-      if (holes.length === 0 && shown[0] === 1 && notices > 0) report.failures.push(`${step}: ${client.name} has every line and says that some are missing`);
+      if (client instanceof Desktop && holes.length === 0 && notices > 0) report.failures.push(`${step}: ${client.name} has every line and says that some are missing`);
+      if (row.twice > 0) report.failures.push(`${step}: ${client.name} shows ${row.twice} lines twice`);
     }
   };
   /** Notes, with its time, what a machine's daemon sends whoever shows a session; changes nothing. */
@@ -535,7 +550,7 @@ export async function scenario({ cluster, plan, options, report }) {
     await compare('paired: desktop B opens a tab', since, (docs) => docs.main.tabs.some((tab) => tab.id === second));
     await compareContent('paired', 'main');
     if (options.until === 'paired') return;
-    if (options.until === 'outages') {
+    if (options.until === 'outages' || options.until === 'handover') {
       await Promise.all([desktopA, desktopB, phone1, phone2].map((client) => open(client, 'main')));
       const [tab] = (await document('main')).tabs;
       const [{ leafId, backendSessionId: sessionId }] = leavesOf(tab.paneTree);
@@ -548,22 +563,24 @@ export async function scenario({ cluster, plan, options, report }) {
         const { data, history } = await a.daemonRpc({ type: 'attach', sessionId });
         return Buffer.from(history ?? data ?? '', 'base64').includes(word);
       }, { timeoutMs: 120_000, label: `${word} at the owner` });
-      for (const [label, count] of [['small', 400], ['large', 30_000]]) {
+      for (const [label, count] of options.until === 'outages' ? [['small', 400], ['large', 30_000]] : []) {
         await compareLines(`before the ${label} cut`, 'main', { ...lines, label: `start${label}`, count: (await print(`seq -f 'start${label}-%g-line' 50`), 50) });
         await desktopB.selectTab(tab.id);
         await desktopB.takeOver();
         gate.cut(b.layout.root);
         await waitUntil(async () => (await b.daemonRpc({ type: 'pairedHostList' })).hosts.every((host) => host.online !== true), { timeoutMs: 60_000, label: 'machine b offline' });
-        await print(`seq -f '${label}-%g-a-line-that-is-long-enough-to-fill-the-kept-output' ${count}`);
+        await print(`seq -f '${label}-%g-line' ${count}`);
         await ownerHas(`${label}-${count}-`);
         gate.restore();
-        await compareLines(`after the ${label} cut`, 'main', { ...lines, label, count });
+        await compareLines(`after the ${label} cut`, 'main', { ...lines, label, count, since: `start${label}-50-line` });
       }
+      if (options.until === 'outages') return;
       // The daemon hands over while the session prints.
-      const pid = (await command([cluster.binaries.cli, 'service', 'status', '--json'], a.env).catch(String));
-      await print("for i in $(seq 600); do echo handover-$i-line; sleep 0.02; done");
-      log(`handover: ${pid} -> ${await command([cluster.binaries.cli, 'service', 'restart'], a.env)}`);
-      await compareLines('after the handover', 'main', { ...lines, label: 'handover', count: 600 });
+      await print(`seq -f 'start-%g-line' 50; for i in $(seq 600); do echo handover-$i-line; sleep 0.02; done`);
+      const { proc } = a;
+      log(`handover: ${await command([cluster.binaries.cli, 'service', 'restart'], a.env)}`);
+      await proc.exited;
+      await compareLines('after the handover', 'main', { ...lines, label: 'handover', count: 600, since: 'start-50-line' });
       await compareContent('after the handover', 'main');
       return;
     }

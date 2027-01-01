@@ -35,7 +35,7 @@ const { values: options } = parseArgs({ options: {
 const fail = (message) => { console.error(`all-device-sync: ${message}`); process.exit(2); };
 if (process.platform !== 'linux') fail('Linux only');
 if (!options.evidence) fail('--evidence DIR is required');
-if (!['phones', 'gate', 'paired', 'takeovers', 'outages', 'steps'].includes(options.until)) fail('--until takes phones, gate, paired, takeovers, outages or steps');
+if (!['phones', 'gate', 'paired', 'takeovers', 'outages', 'handover', 'steps'].includes(options.until)) fail('--until takes phones, gate, paired, takeovers, outages, handover or steps');
 if (!(Number(options.rounds) > 0)) fail('--rounds takes a number');
 if (![undefined, 'a', 'b'].includes(options['old-machine'])) fail('--old-machine takes a or b');
 if (![undefined, 'b'].includes(options.cut)) fail('--cut takes b');
