@@ -201,8 +201,19 @@ export async function scenario({ cluster, plan, options, report }) {
     const saved = client.savedTabs(worktrees[key].path, key === 'main') ?? [];
     return desktopDifferences(expected, saved);
   };
-  const differencesOf = async (client, key) => (client instanceof Phone ? phoneDifferences : desktopDifferences)(
-    documentTabs(await document(key)), client instanceof Phone ? await client.sessions() : await client.tabs());
+  const differencesOf = async (client, key) => {
+    if (client instanceof Desktop) return desktopDifferences(documentTabs(await document(key)), await client.tabs());
+    const shown = await client.sessions();
+    const differences = phoneDifferences(documentTabs(await document(key)), shown);
+    // A phone follows the worktree its machine's desktop moves to; then that one's list counts.
+    const followed = clients.find((candidate) => candidate instanceof Desktop && candidate.machine?.role === 'a' && !candidate.offline)?.shows;
+    if (differences.length > 0 && shown.length > 0 && followed && followed !== key && phoneDifferences(documentTabs(await document(followed)), shown).length === 0) {
+      (report.followed ??= []).push({ client: client.name, from: key, to: followed, at: new Date().toISOString() });
+      client.shows = followed;
+      return [];
+    }
+    return differences;
+  };
 
   /**
    * Every client's list of the worktree it shows against the owner's document, once `reached` says
