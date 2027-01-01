@@ -1171,6 +1171,89 @@ async fn ssh_reconnect_safety_proxy_preserves_gap_marker() {
     server.await.unwrap();
 }
 
+/// A predecessor whose reader fell behind answers with one "lagged" message instead of the chunks
+/// it dropped: its bytes continue the stream, or replace it and say that output is missing.
+#[tokio::test]
+async fn a_proxied_session_keeps_or_reports_the_output_its_predecessor_lagged_behind() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::Builder::new()
+        .prefix("fx")
+        .tempdir_in("/tmp")
+        .unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.path().join("daemon.sock");
+    let listener = UnixListener::bind(&path).unwrap();
+    let lagged = |after: u64, start: u64, end: u64, history: &'static [u8], delta: bool| {
+        let message = DaemonStreamMessage::Lagged {
+            session_id: "s".into(),
+            requested_after_sequence: after,
+            available_from_sequence: start,
+            start_sequence: Some(start),
+            end_sequence: Some(end),
+            history: history.into(),
+            segments: Vec::new(),
+            replay_is_delta: Some(delta),
+        };
+        serde_json::to_string(&message).unwrap() + "\n"
+    };
+    let messages = [
+        "{\"type\":\"output\",\"sessionId\":\"s\",\"sequence\":4,\"data\":\"eA==\"}\n".to_string(),
+        lagged(4, 5, 7, b"continued", true),
+        lagged(7, 20, 30, b"newest", false),
+        "{\"type\":\"output\",\"sessionId\":\"s\",\"sequence\":31,\"data\":\"eA==\"}\n".to_string(),
+    ]
+    .concat();
+    let (ready, release) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let mut lines = BufReader::new(read).lines();
+        lines.next_line().await.unwrap().unwrap();
+        write
+            .write_all(b"{\"type\":\"handshakeOk\",\"version\":3,\"pid\":1,\"epoch\":1}\n")
+            .await
+            .unwrap();
+        lines.next_line().await.unwrap().unwrap();
+        write.write_all(b"{\"type\":\"attachOk\",\"epoch\":1,\"sessionId\":\"s\",\"startSequence\":null,\"endSequence\":null,\"gap\":null,\"history\":\"\"}\n").await.unwrap();
+        release.await.unwrap();
+        write.write_all(messages.as_bytes()).await.unwrap();
+    });
+    let peer = crate::daemon::proxy::LegacyPeer::new(path, vec!["s".into()]);
+    let mut attachment = peer.attach_session("s", None).await.unwrap();
+    ready.send(()).unwrap();
+    let mut chunks: Vec<(u64, String, Option<crate::terminal::output_hub::ReplayGap>)> = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while chunks.last().is_none_or(|(sequence, ..)| *sequence != 31) {
+            let chunk = attachment.receiver.recv().await.unwrap();
+            let text = String::from_utf8(chunk.bytes.to_vec()).unwrap();
+            chunks.push((chunk.sequence, text, chunk.replay_gap));
+        }
+    })
+    .await
+    .unwrap();
+    server.await.unwrap();
+
+    let sequences: Vec<_> = chunks.iter().map(|(sequence, ..)| *sequence).collect();
+    assert_eq!(sequences, [4, 7, 30, 31]);
+    assert_eq!((chunks[1].1.as_str(), &chunks[1].2), ("continued", &None));
+    let (_, text, gap) = &chunks[2];
+    let gap = gap
+        .as_ref()
+        .expect("the viewer is told that output is missing");
+    assert_eq!(
+        (gap.requested_after_sequence, gap.available_from_sequence),
+        (7, 20)
+    );
+    assert!(
+        text.starts_with("\x1bc") && text.ends_with("newest"),
+        "{text:?}"
+    );
+    assert!(
+        text.contains(crate::terminal::screen_mirror::GAP_SEAM_TEXT),
+        "{text:?}"
+    );
+}
+
 #[test]
 fn ssh_reconnect_safety_retry_is_additive_protocol() {
     let request: DaemonRequest = serde_json::from_value(
