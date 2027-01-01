@@ -40,12 +40,13 @@ require_sha256() {
 
 case "$platform" in
   android)
+    # Gradle takes its home from the account, which need not be $HOME.
     bash modules/ferryx-core/scripts/build-core.sh android
     bun --bun expo prebuild --platform android --clean --no-install
     (cd android && ./gradlew --no-daemon :app:assembleRelease "$@")
     app=android/app/build/outputs/apk/release/app-release.apk
     require_sha256 b686b7674fd7285ddda369e155ca9663b9787f2b2f470b76691980782e13cd26 \
-      "$(find "${GRADLE_USER_HOME:-$HOME/.gradle}/caches/modules-2" -name webrtc-155.0.1.aar | head -1)"
+      "$(find "${GRADLE_USER_HOME:-$(eval echo "~$(id -un)")/.gradle}/caches/modules-2" -name webrtc-155.0.1.aar | head -1)"
     unzip -p "$app" assets/index.android.bundle | require_hermes "$app"
     ;;
   ios-simulator)
