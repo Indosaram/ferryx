@@ -6,7 +6,7 @@
       "DOM",
       "DOM.Iterable"
     ],
-    "types": [],
+    "types": ["jest"],
     "module": "preserve",
     "moduleResolution": "bundler",
     "paths": {

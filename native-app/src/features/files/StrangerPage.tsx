@@ -25,7 +25,7 @@ export function StrangerPage({ html }: { html: string }) {
     ], { onDismiss: end });
   };
   return (
-    <WebView
+    <WebView<object>
       testID="stranger-page"
       source={{ html: strangerHtml(html), baseUrl: "about:blank" }}
       style={styles.page}

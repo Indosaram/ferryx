@@ -70,6 +70,7 @@ export function openStream(live: Pick<LiveConnection, "openSocket">, browserId: 
     client.onClose(() => fail("the socket closed"));
     client.onState((page) => set({ page, ...(streamId === null ? {} : { status: page.paused ? "paused" : "streaming" }) }));
     client.onFrame(onFrame);
+    client.onError((error) => console.warn("the browser sent something unreadable", error));
     const hello = await client.waitForHello();
     if (ended) return;
     set({ hello });

@@ -6,7 +6,6 @@ import { webViews } from "../testing/webview";
 
 const SITE = { siteId: "site-1", port: 4200, url: "http://127.0.0.1:4200/__ferryx_preview/enter#t=abcdefghijklmnop" };
 const mockCore = { startPreview: jest.fn(async () => SITE), stopPreview: jest.fn(async () => true), supplyPreviewTicket: jest.fn(async () => undefined) };
-jest.mock("react-native-webview", () => jest.requireActual("../testing/webview"));
 jest.mock("../../../modules/ferryx-core/src", () => ({ bindings: mockCore }));
 const MACHINE = { machineId: "m", attachPublicKey: "k", enrollmentEpoch: 1 };
 
@@ -37,7 +36,7 @@ test("the dev server shows in a frame that has no way to the app, and stops when
 
 test("only the site itself loads in the frame; a link elsewhere asks first", async () => {
   const alert = jest.spyOn(Alert, "alert").mockImplementation(() => {});
-  const openUrl = jest.spyOn(Linking, "openURL").mockResolvedValue(true);
+  const openUrl = jest.spyOn(Linking, "openURL").mockResolvedValue(undefined);
   await open();
   await fireEvent.press(screen.getByTestId("preview-start"));
   await screen.findByTestId("preview-frame");

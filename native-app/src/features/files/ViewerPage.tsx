@@ -33,7 +33,7 @@ export function useLook(): PageLook {
 
 /** One of the app's own pages. Only these have a connection to the app; see StrangerPage for other HTML. */
 export function ViewerPage({ document, origin, onEvent, ref }: ViewerPageProps) {
-  const web = useRef<WebView>(null);
+  const web = useRef<WebView<object>>(null);
   const look = useLook();
   const first = useRef(look);
   const ready = useRef(false);
@@ -56,7 +56,7 @@ export function ViewerPage({ document, origin, onEvent, ref }: ViewerPageProps) 
   };
   const base = origin ?? NO_ORIGIN;
   return (
-    <WebView
+    <WebView<object>
       key={restarts}
       ref={web}
       testID="viewer-page"

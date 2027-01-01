@@ -4,7 +4,6 @@ import { BackHandler } from "react-native";
 import { App, fakeHost, goTo, MAC } from "../testing/fakes";
 import { webViews } from "../testing/webview";
 
-jest.mock("react-native-webview", () => jest.requireActual("../testing/webview"));
 const mockCopied = jest.fn(async (_text: string) => true);
 jest.mock("expo-clipboard", () => ({ setStringAsync: (text: string) => mockCopied(text), setImageAsync: async () => undefined }));
 
@@ -51,7 +50,7 @@ test("find steps through the matches and counts them", async () => {
 test("back closes a picture that is shown alone before it closes the viewer", async () => {
   let back: (() => boolean | null | undefined) | undefined;
   jest.spyOn(BackHandler, "addEventListener").mockImplementation((_name, handler) => {
-    back = handler;
+    back = () => handler({ type: "hardwareBackPress" } as Parameters<typeof handler>[0]);
     return { remove: () => void (back = undefined) };
   });
   await open("docs/a.md");

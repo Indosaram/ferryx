@@ -61,5 +61,5 @@ export class FakeBrowser {
     this.socket.say({ type: "browserState", browserId: "headless-1", documentGeneration: "1", viewportRevision: "1", loading: false, paused: false, ...change });
   }
   sent = (type: string) => this.got.filter((message) => message.type === type);
-  commandsSent = () => this.sent("browserCommand").map(({ command, params }) => ({ command, ...params }));
+  commandsSent = (): Record<string, unknown>[] => this.sent("browserCommand").map(({ command, params }) => ({ command, ...params }));
 }

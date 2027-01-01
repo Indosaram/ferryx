@@ -111,7 +111,7 @@ type RunningSiteProps = { site: StartedSite; port: number; onStop: () => void; o
 
 function RunningSite({ site, port, onStop, onRestart }: RunningSiteProps) {
   const { colors } = useTheme();
-  const web = useRef<WebView>(null);
+  const web = useRef<WebView<object>>(null);
   const asking = useRef(false);
   const [lost, setLost] = useState(false);
 
@@ -141,7 +141,7 @@ function RunningSite({ site, port, onStop, onRestart }: RunningSiteProps) {
           <ErrorNote message={say.lost} action={{ label: say.startAgain, onPress: onRestart }} />
         </View>
       ) : (
-        <WebView
+        <WebView<object>
           ref={web}
           testID="preview-frame"
           // No `onMessage`: the site gets no way to speak to the app.

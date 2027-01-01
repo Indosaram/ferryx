@@ -1,4 +1,4 @@
-import { createNavigationContainerRef, NavigationContainer, type ParamListBase } from "@react-navigation/native";
+import { createNavigationContainerRef, NavigationContainer, type ParamListBase, StackActions } from "@react-navigation/native";
 import { useEffect } from "react";
 import { StyleSheet } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
@@ -61,9 +61,8 @@ function Orders({ target }: { target: Target }) {
         const order = JSON.parse(textOf((await send("/stage/next", { signal: abort.signal })).body)) as Order | null;
         if (!order) continue;
         if (order.mode) setMode(order.mode);
-        const route = { name: order.screen, params: { computer: target, ...order.params } };
-        const below = order.push ? (navigation.getRootState()?.routes ?? []) : [{ name: "Home" }];
-        navigation.reset({ index: below.length, routes: [...below, route] });
+        if (!order.push) navigation.resetRoot({ index: 0, routes: [{ name: "Home" }] });
+        navigation.dispatch(StackActions.push(order.screen, { computer: target, ...order.params }));
       }
     };
     follow().catch((error: unknown) => !abort.signal.aborted && console.warn("the stage has no orders", error));

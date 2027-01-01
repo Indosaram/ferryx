@@ -1,4 +1,3 @@
-/** @jest-environment jsdom */
 import { strings } from "../../../strings";
 import type { PageEvent } from "../protocol";
 import { applyLook, openLinksInApp, type View } from "./bridge";

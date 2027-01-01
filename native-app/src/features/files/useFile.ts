@@ -49,7 +49,12 @@ export function useFile({ computer: target, place, path, line }: FileTarget, cor
     return () => {
       abort.abort();
       // An opened file is closed by the same promise that opened it, so it cannot be missed.
-      void opening.then((outcome) => outcome.kind === "opened" && outcome.file.close(), () => {});
+      opening.then(
+        (outcome) => {
+          if (outcome.kind === "opened") void outcome.file.close();
+        },
+        () => {},
+      );
     };
   }, [send, proxyRoute, request, path, line, attempt]);
 

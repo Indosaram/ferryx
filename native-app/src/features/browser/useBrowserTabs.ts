@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
 
-import { PROBE_PATH } from "../../connection/wire/routed";
 import type { Computer } from "../preview/computer";
 import { useHostRequest } from "./host";
 import { canOpenBrowserView, type HostRequest, type Tab } from "./reference";
@@ -34,7 +33,7 @@ async function listTabs(request: HostRequest, { workspaceId, worktreeSlug }: Bro
 }
 
 async function readCapabilities(request: HostRequest): Promise<string[]> {
-  const answer = await request(PROBE_PATH);
+  const answer = await request("/api/v1/capabilities");
   const body = answer.ok ? await answer.json() : null;
   if (typeof body !== "object" || body === null || !("capabilities" in body) || !Array.isArray(body.capabilities)) return [];
   return body.capabilities.filter((name): name is string => typeof name === "string");
