@@ -253,6 +253,96 @@ describe("account project identity", () => {
     expect(hostProjects).toHaveBeenCalledTimes(3);
   });
 
+  describe("while machines do not answer", () => {
+    /** Resolves every entry, and again on every announcement, as the window does. */
+    function resolving(peers: readonly HostEndpoint[], failing: ReadonlySet<string>) {
+      vi.useFakeTimers();
+      const reads: string[] = [];
+      const hostProjects = vi.fn(async (peer: HostEndpoint): Promise<readonly AccountInventoryRow[]> => {
+        reads.push(peer.machineId!);
+        if (failing.has(peer.machineId!)) throw new Error("offline");
+        return [inventoryRow(peer.hostId, "ferryx", "/home/b/ferryx")];
+      });
+      const { identity } = setup({ hostProjects });
+      const pass = () => Promise.all(peers.map((peer) =>
+        identity.projectFromAccountEntry(entry(peer.machineId!, "ferryx"), SELF, remote(...peers), 3)));
+      identity.subscribe(() => { void pass(); });
+      const count = (machineId: string) => reads.filter((read) => read === machineId).length;
+      return { identity, pass, count };
+    }
+
+    it("reads a machine once per wait, however often its entries are resolved", async () => {
+      const { pass, count } = resolving([host(PEER)], new Set([PEER]));
+      await pass();
+      for (let extra = 0; extra < 10; extra++) await pass();
+      expect(count(PEER)).toBe(1);
+      expect(vi.getTimerCount()).toBe(1);
+      // The waits are 1, 2, 5, 15 and 30 s.
+      await vi.advanceTimersByTimeAsync(8_000);
+      for (let extra = 0; extra < 10; extra++) await pass();
+      expect(count(PEER)).toBe(4);
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(45_000);
+      expect(count(PEER)).toBe(6);
+      expect(vi.getTimerCount()).toBe(1);
+    });
+
+    it("keeps each machine on its own schedule and leaves an answered one alone", async () => {
+      const { pass, count } = resolving([host("m-1"), host("m-2"), host("m-3")], new Set(["m-1", "m-2"]));
+      await pass();
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect([count("m-1"), count("m-2"), count("m-3")]).toEqual([4, 4, 1]);
+      expect(vi.getTimerCount()).toBe(2);
+    });
+
+    it("drops the wait of a machine that answers, is unpaired or offline, or after signing out", async () => {
+      const peer = host(PEER);
+      const failing = new Set([PEER]);
+      const { identity, pass, count } = resolving([peer], failing);
+      for (const state of [remote(), remote(host(PEER, { online: false })), null]) {
+        await pass();
+        expect(vi.getTimerCount()).toBe(1);
+        identity.dropInventoryReads(remote(peer));
+        expect(vi.getTimerCount()).toBe(1);
+        identity.dropInventoryReads(state);
+        expect(vi.getTimerCount()).toBe(0);
+      }
+      // Nothing of the earlier waits is left: it is read at once.
+      expect(count(PEER)).toBe(3);
+      failing.clear();
+      await pass();
+      expect(count(PEER)).toBe(4);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("reads a machine that was paired again at once", async () => {
+      const { identity, pass, count } = resolving([host(PEER)], new Set([PEER]));
+      await pass();
+      await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(host(PEER, { generation: "8" })), 3);
+      expect(count(PEER)).toBe(2);
+    });
+  });
+
+  it("ignores a read that fails after the one that replaced it", async () => {
+    vi.useFakeTimers();
+    const peer = host(PEER);
+    let failLate!: (error: Error) => void;
+    const hostProjects = vi.fn(async (): Promise<readonly AccountInventoryRow[]> => [inventoryRow(peer.hostId, "ferryx", "/home/b/ferryx")]);
+    hostProjects.mockReturnValueOnce(new Promise((_, reject) => { failLate = reject; }));
+    const { identity } = setup({ hostProjects });
+    const resolve = () => identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 3);
+    await resolve();
+    identity.dropInventoryReads(remote());
+    const answered = nextChange(identity);
+    await resolve();
+    await answered;
+    failLate(new Error("offline"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(await resolve()).toMatchObject({ workspaceId: MINTED });
+    expect(hostProjects).toHaveBeenCalledTimes(2);
+  });
+
   it("marks a peer entry notOnHost after the fourth miss and retries again on a new revision", async () => {
     vi.useFakeTimers();
     const peer = host(PEER);
