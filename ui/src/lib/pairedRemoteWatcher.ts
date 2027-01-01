@@ -6,6 +6,7 @@ import {
   refusedPane,
   settleExitedPairedPane,
   settleLostPairedPane,
+  showRefusal,
   type PairedPaneContext,
 } from "./pairedPaneRebind";
 import {
@@ -14,7 +15,7 @@ import {
   type ReachabilityState,
 } from "./pairedHostReachability";
 import { noteMachineAnswered } from "./machineContact";
-import { isPairedWorkspaceId } from "./remoteProject";
+import { isPairedProxySessionId, isPairedWorkspaceId } from "./remoteProject";
 import { LAUNCH_PROFILE_HUB_ONLY } from "./rolePanes";
 import { isStandbyBackendSessionId } from "./sessionLifecycle";
 import { onPairedHostPanesChanged, onTerminalRemoteStatus, toIpcError } from "./tauri";
@@ -296,6 +297,27 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     }
   };
 
+  // Panes that are being asked who controls them.
+  const asked = new Set<string>();
+  /**
+   * Asks about each pane that has a proxy no report reached: the daemon announces a refusal once,
+   * which a window that did not listen yet, or did not list the project yet, has missed.
+   */
+  const askUnreportedPanes = () => {
+    if (stopped) return;
+    for (const { workspaceId } of options.listProjects().filter(isPairedProject)) {
+      for (const session of Object.values(options.getState(workspaceId)?.sessions ?? {})) {
+        const proxy = session.backendSessionId;
+        if (!proxy || !isPairedProxySessionId(proxy) || asked.has(proxy)) continue;
+        if (session.remoteConnectionState !== "connected" || session.remoteGeneration != null || session.recoveryState) continue;
+        asked.add(proxy);
+        void showRefusal(
+          { ...options, getState: (id) => (stopped ? null : options.getState(id)) }, workspaceId, session.id,
+        ).finally(() => asked.delete(proxy));
+      }
+    }
+  };
+
   const ensureStatusSubscription = () => {
     if (stopped || statusSubscriptionRequested || typeof subscribeStatus !== "function") return;
     if (!options.listProjects().some(isPairedProject)) return;
@@ -307,6 +329,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
           return;
         }
         unlistenStatus = typeof unlisten === "function" ? unlisten : null;
+        askUnreportedPanes();
       })
       .catch(() => {
         statusSubscriptionRequested = false;
@@ -568,6 +591,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
       }
     }
     unattachedHosts.forEach(followChangedPanes);
+    askUnreportedPanes();
   };
 
   seedReachability();
