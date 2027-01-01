@@ -290,7 +290,7 @@ async fn signal_through_attach(
 
 /// An in-process str0m client: one loopback host candidate and one DataChannel.
 struct ClientOffer {
-    rtc: Rtc,
+    rtc: DirectRtc,
     socket: IceSocket,
     pending: SdpPendingOffer,
     sdp: String,
@@ -299,7 +299,7 @@ struct ClientOffer {
 async fn client_offer() -> ClientOffer {
     let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let local = socket.local_addr().unwrap();
-    let mut rtc = Rtc::builder().build(Instant::now());
+    let mut rtc = DirectRtc::build(Rtc::builder(), Instant::now());
     rtc.add_local_candidate(Candidate::host(local, "udp").unwrap());
     let mut changes = rtc.sdp_api();
     let _channel = changes.add_channel("ferryx".into());
@@ -595,6 +595,80 @@ async fn webrtc_lifetime_cap_closes_session() {
         closed.expect("the client sees the close in time").is_err(),
         "the capped session is closed for the client too"
     );
+}
+
+/// A gateway that takes no connection at all: its queue has one place, and `_queued` holds it.
+/// Linux then drops every further SYN, so a connect neither succeeds nor fails and no kernel buffer
+/// takes a byte. Windows refuses such a connect, and macOS counts the queue differently.
+#[cfg(target_os = "linux")]
+struct FullGateway {
+    listener: TcpListener,
+    _queued: std::net::TcpStream,
+}
+
+#[cfg(target_os = "linux")]
+impl FullGateway {
+    async fn bind() -> Self {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let listener = socket.listen(0).unwrap().into_std().unwrap();
+        let queued = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        // Readable means the connection is in the queue, not only established on its own side.
+        let ready = tokio::io::unix::AsyncFd::new(listener).unwrap();
+        let _ = tokio::time::timeout(LIMIT, ready.readable())
+            .await
+            .expect("the queue fills")
+            .unwrap();
+        Self {
+            listener: ready.into_inner(),
+            _queued: queued,
+        }
+    }
+}
+
+/// A peer that closes behind a session stuck on its gateway does not keep the session's place.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn webrtc_stuck_session_ends_after_its_peer_closed() {
+    let (mut host, _) = host_watching(loopback_config()).await;
+    let gateway = FullGateway::bind().await;
+    host.gateway = gateway.listener.local_addr().unwrap();
+    *host.state.bound_address.write() = Some(host.gateway.to_string());
+    let device = device(&host.state, "phone");
+    let client = client_offer().await;
+    let (status, reply) = offer_as(&host, &device.token, device.public, &client.sdp).await;
+    assert_eq!(status, 200, "{reply}");
+    let (session_id, answer) = answer_parts(&reply);
+    let (stream, mut client) = open_channel(client, &answer).await;
+    let mut secure = attach_over(stream, &host, &device, &session_id)
+        .await
+        .expect("attached");
+
+    // The session reads the first frame, then waits for a gateway connection to write it to, so
+    // it never gets to the second frame or to the end of the stream.
+    secure.send_frame(b"first").await.expect("sent");
+    secure.send_frame(b"second").await.expect("sent");
+    drop(secure);
+    tokio::time::timeout(LIMIT, client.join_next())
+        .await
+        .expect("the client closes");
+    let mut live = host.state.webrtc_direct.subscribe_live();
+    assert_eq!(*live.borrow(), 1, "the session waits for its gateway");
+
+    // The paused clock moves only while nothing can run. A session that ended by itself would do
+    // so before the budget, and one the budget missed would last until the one-hour cap.
+    tokio::time::pause();
+    let closed_at = tokio::time::Instant::now();
+    live.wait_for(|live| *live == 0)
+        .await
+        .expect("manager alive");
+    let waited = closed_at.elapsed();
+    assert!(
+        (CLOSED_READ_BUDGET..DIRECT_SESSION_LIFETIME / 2).contains(&waited),
+        "the read budget ends the session, not something after {waited:?}"
+    );
+    gateway.listener.accept().expect("the queued connection");
+    assert_no_gateway_connection(&gateway.listener);
 }
 
 /// `webrtc_suspension_closes_direct_sessions`: a lease revoke (a `402 REMOTE_SUSPENDED` from the

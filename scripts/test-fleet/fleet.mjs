@@ -110,7 +110,7 @@ export const PURE_RUST_CRATES = new Set([
   "ferryx-hub-chat", "ferryx-hub-lanes", "ferryx-hub-ops", "ferryx-hub-policy", "ferryx-hub-supervisor",
   "ferryx-hub-checkpoint", "ferryx-hub-core", "ferryx-hub-engine", "ferryx-hub-http",
   "ferryx-hub-proto", "ferryx-hub-sync", "ferryx-hub-voice", "ferryx-mail", "ferryx-mail-core",
-  "ferryx-mail-proto", "ferryx-notify", "ferryx-paired-host", "ferryx-power",
+  "ferryx-mail-proto", "ferryx-mobile-ffi", "ferryx-notify", "ferryx-paired-host", "ferryx-power",
   "ferryx-ptykeeper", "ferryx-relay", "ferryx-remote-chat", "ferryx-remote-core",
   "ferryx-remote-push", "ferryx-terminal-types", "ferryx-theme", "fxsh", "keyferryx", "keyferryx-core", "session-core",
 ]);
@@ -211,7 +211,7 @@ export const SECONDS = {
   "ferryx-paired-host-runtime": 120, "ferryx-terminal-runtime": 180, "ferryx-browser-host": 135,
   "ferryx-browser-desktop": 160, "ferryx-notify": 85, "ferryx-native-terminal-host": 150,
   "ferryx-desktop-notify": 95, "ferryx-reference-chat": 95, "ferryx-remote-push": 75,
-  "ferryx-push": 45, "ferryx-mail-seal": 11, "ferryx-mail-watch": 63,
+  "ferryx-push": 45, "ferryx-mail-seal": 11, "ferryx-mail-watch": 63, "ferryx-mobile-ffi": 240,
   "ferryx-remote-rd-gateway": 110, "ferryx-remote-relay-client": 95, "ferryx-remote-direct": 110,
   "ferryx-remote-ssh-server": 120, "ferryx-remote-gateway": 245, "ferryx-hub-runtime": 355,
   "ferryx-push": 35, "ferryx-mail-seal": 8, "ferryx-mail-watch": 30, "ferryx-daemon": 900, "ferryx-daemon-0": 350, "ferryx-daemon-1": 350, "ferryx-daemon-2": 530, "ferryx-daemon-3": 640, "ferryx-file-preview": 60, "ferryx-rd-viewer": 210, "ferryx-cli": 430,

@@ -18,6 +18,8 @@
     "node_modules",
     "ios",
     "android",
-    "dist"
+    "dist",
+    "modules/ferryx-core/qa",
+    "modules/ferryx-core/src/remoteCore*.ts"
   ]
 }

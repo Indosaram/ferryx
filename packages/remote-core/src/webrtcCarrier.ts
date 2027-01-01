@@ -98,6 +98,7 @@ export function dataChannelCarrier(
   channel.bufferedAmountLowThreshold = DATA_CHANNEL_LOW_WATER_BYTES;
   let events: TunnelCarrierEvents | null = null;
   let closed = false;
+  let closeEvent: TunnelCloseEvent | null = null;
   const drainWaiters = new Set<() => void>();
 
   const finish = (reason: DirectPathFailureReason) => {
@@ -106,6 +107,7 @@ export function dataChannelCarrier(
     for (const wake of drainWaiters) wake();
     drainWaiters.clear();
     const event: TunnelCloseEvent = { code: CARRIER_CLOSE_CODE, reason, wasClean: false };
+    closeEvent = event;
     try {
       channel.close();
     } catch {
@@ -139,6 +141,9 @@ export function dataChannelCarrier(
   return {
     listen(next) {
       events = next;
+      // The channel may have died before anyone listened.
+      const missed = closeEvent;
+      if (missed) queueMicrotask(() => next.close(missed));
       if (channel.readyState === "open") queueMicrotask(() => events?.open());
     },
     send(frame: Uint8Array) {

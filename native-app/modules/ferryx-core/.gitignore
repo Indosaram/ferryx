@@ -1,0 +1,14 @@
+# Written by scripts/build-core.sh.
+/android/*
+!/android/src/
+/android/src/main/*
+!/android/src/main/java/
+/android/src/main/java/com/ferryx/mobile/
+/android/src/main/java/com/ferryx/core/*
+!/android/src/main/java/com/ferryx/core/RustContext.kt
+!/android/src/main/java/com/ferryx/core/FerryxStatusPackage.kt
+/cpp/
+/ios/
+/build/
+/*.xcframework/
+/*.podspec

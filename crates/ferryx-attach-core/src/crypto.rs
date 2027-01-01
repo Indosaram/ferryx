@@ -2,8 +2,11 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures_util::{Sink, Stream};
 use snow::{params::NoiseParams, Builder};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tokio_tungstenite::WebSocketStream;
 
@@ -249,6 +252,7 @@ pub struct WebSocketByteStream<S> {
     inner: WebSocketStream<S>,
     pending: Vec<u8>,
     offset: usize,
+    cut: Arc<AtomicBool>,
 }
 
 impl<S> WebSocketByteStream<S> {
@@ -257,7 +261,15 @@ impl<S> WebSocketByteStream<S> {
             inner,
             pending: Vec::new(),
             offset: 0,
+            cut: Arc::default(),
         }
+    }
+
+    /// Set once the peer closed with a code other than normal, before the read that ends the
+    /// stream returns. Reading ends the same way either way; a caller that must tell a finished
+    /// stream from a cut one asks this.
+    pub fn cut_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cut)
     }
 
     pub fn into_inner(self) -> WebSocketStream<S> {
@@ -299,9 +311,13 @@ where
                 Poll::Ready(Some(Ok(Message::Ping(_))))
                 | Poll::Ready(Some(Ok(Message::Pong(_))))
                 | Poll::Ready(Some(Ok(Message::Frame(_)))) => continue,
-                Poll::Ready(Some(Ok(Message::Close(_)))) | Poll::Ready(None) => {
+                Poll::Ready(Some(Ok(Message::Close(frame)))) => {
+                    if frame.is_some_and(|frame| frame.code != CloseCode::Normal) {
+                        this.cut.store(true, Ordering::SeqCst);
+                    }
                     return Poll::Ready(Ok(()));
                 }
+                Poll::Ready(None) => return Poll::Ready(Ok(())),
                 Poll::Ready(Some(Err(error))) => {
                     return Poll::Ready(Err(std::io::Error::other(error.to_string())));
                 }
