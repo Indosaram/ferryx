@@ -23,7 +23,7 @@ FERRYX_BUILD_RAM_FLOOR_GB=16 scripts/build-remote.sh --os linux --ref <branch> a
 | Option | Effect |
 |--------|--------|
 | `--evidence DIR` | Required. Emptied first, then holds the report, logs, documents and pictures |
-| `--build DIR` | Keeps the built programs there and uses what an earlier run left. Without it each run builds this checkout |
+| `--build DIR` | Keeps the built programs there and uses what an earlier run left, if it was built from the same commit's sources. Without it each run builds this checkout |
 | `--old-machine a\|b` | That machine runs the build from before the change (`OLD_COMMIT` in `run.mjs`) |
 | `--until STAGE` | `phones`, `gate`, `paired`, `takeovers`, `outages`, `handover`; without it all seven steps |
 | `--rounds N` | Repetitions of `phones`, `takeovers` and `handover` (10) |

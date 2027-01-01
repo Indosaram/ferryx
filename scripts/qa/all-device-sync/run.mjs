@@ -126,7 +126,12 @@ process.exit(report.passed ? 0 : 1);
 /** Builds one checkout (the old commit without one) and copies what the run starts, so the shared target may change meanwhile. */
 async function build(checkout, into, name, withServers) {
   const kept = path.join(into, 'build.json');
-  if (existsSync(kept)) return JSON.parse(readFileSync(kept, 'utf8'));
+  // A kept build of other sources would judge a program nobody asked about.
+  const sources = (await spawn(['git', '-C', repoRoot, 'rev-parse', ...['Cargo.lock', 'src-tauri', 'crates', 'ui'].map((entry) => `${checkout ? 'HEAD' : OLD_COMMIT}:${entry}`)], { stdout: 'pipe' })).trim().split('\n').join(' ');
+  if (existsSync(kept)) {
+    const built = JSON.parse(readFileSync(kept, 'utf8'));
+    if (built.sources === sources) return built;
+  }
   if (!checkout) {
     checkout = oldCheckout = path.join(path.dirname(repoRoot), `ads-old-${runId}`);
     await spawn(['git', '-C', repoRoot, 'worktree', 'add', '--detach', checkout, OLD_COMMIT], { log: 'old-checkout.log' });
@@ -147,7 +152,7 @@ async function build(checkout, into, name, withServers) {
   if (withServers) await step('servers', ['cargo', 'build', '--locked', '-p', 'ferryx-account', '--bin', 'ferryx-account', '-p', 'ferryx-relay', '--bin', 'ferryx-relay']);
   const built = resolveBinaries(checkout);
   mkdirSync(into, { recursive: true });
-  const result = {};
+  const result = { sources };
   for (const role of withServers ? ['ferryx', 'cli', 'account', 'relay'] : ['ferryx', 'cli']) {
     if (!built[role]) throw new Error(`the ${name} build left no ${role} binary`);
     result[role] = path.join(into, path.basename(built[role]));
