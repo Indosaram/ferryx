@@ -179,7 +179,7 @@ Every file in mobile/ (NF), every Android and iOS manifest, entitlement, permiss
 | NF-173 | Native file | Common Rust E2EE Car Bridge for iOS CarPlay, Android Auto, and Live Voice V2 | mobile/src-tauri/src/car_bridge/mod.rs:1 | iOS+Android | reachable |
 | NF-174 | Native file | Rust test of the car core end to end | mobile/src-tauri/src/car_bridge/tests.rs:1 | iOS+Android | build-only |
 | NF-175 | Native file | Dual-mode transport for CarPlay, Android Auto, and Live Voice V2 | mobile/src-tauri/src/car_bridge/transport.rs:1 | iOS+Android | reachable |
-| NF-176 | Native file | Older CarPlay credential file writer whose two commands nothing calls | mobile/src-tauri/src/carplay_credentials.rs:1 | iOS CarPlay | unmounted (gate mobile/src-tauri/src/lib.rs:111) |
+| NF-176 | Native file | Older CarPlay credential file writer whose two commands nothing calls | mobile/src-tauri/src/carplay_credentials.rs:1 | iOS CarPlay | unmounted (gate mobile/src-tauri/src/lib.rs:108) |
 | NF-177 | Native file | Native mobile haptics bridge (`trigger_haptic`) | mobile/src-tauri/src/haptics.rs:1 | iOS+Android | reachable |
 | NF-178 | Native file | App shell: registers plugins, native commands and the ferryx-mail scheme, pauses and resumes mail with the app, and registers for push at launch | mobile/src-tauri/src/lib.rs:1 | iOS+Android | reachable |
 | NF-179 | Native file | Signed requests to the relay's mail alert registry (`docs/account-service.md`) | mobile/src-tauri/src/mail/alerts/client.rs:1 | iOS+Android | reachable |

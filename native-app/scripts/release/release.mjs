@@ -62,7 +62,8 @@ export function remoteScript({ platform, commit, ref, worktree, environment }) {
   const exports = Object.entries(environment).map(([name, value]) => `export ${name}=${quote(value)}`);
   return [
     "set -euo pipefail",
-    'export PATH="$HOME/.bun/bin:$PATH"',
+    // cargo, cargo-ndk and zig for modules/ferryx-core; Homebrew for CocoaPods' helpers on a Mac.
+    'export PATH="$HOME/.bun/bin:$HOME/.cargo/bin:$HOME/.local/bin:$PATH"',
     // A real Node on PATH would hide a step that does not run on Bun.
     `PATH="$(printf %s "$PATH" | tr : '\\n' | while read -r d; do [ -e "$d/node" ] || printf '%s:' "$d"; done)"`,
     'export PATH="${PATH%:}"',
@@ -71,6 +72,7 @@ export function remoteScript({ platform, commit, ref, worktree, environment }) {
     `w="$HOME/code/ferryx-wt/${worktree}"`,
     `git -C "$c" fetch -q origin ${quote(ref)}`,
     `if [ -d "$w" ]; then git -C "$w" checkout -q --force --detach ${commit}; else mkdir -p "$(dirname "$w")"; git -C "$c" worktree add -q --detach "$w" ${commit}; fi`,
+    'git -C "$w" submodule update --init -q',
     'cd "$w/native-app"',
     `echo "host=$(hostname) rev=$(git rev-parse HEAD) bun=$(bun --version)"`,
     "bun install --frozen-lockfile | tail -3",
@@ -96,6 +98,10 @@ function release() {
   const [platform] = positionals;
   if (positionals.length !== 1 || !Object.hasOwn(PLATFORMS, platform)) {
     console.error("usage: release.mjs <android | ios | ios-simulator> [options]");
+    return 2;
+  }
+  if (values["crash-qa"] && values.variant === "release") {
+    console.error("release: --crash-qa is not for the release variant");
     return 2;
   }
   if (git("status", "--porcelain", "--untracked-files=no")) {

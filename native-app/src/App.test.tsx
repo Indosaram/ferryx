@@ -3,6 +3,8 @@ import { fireEvent, render, screen } from "@testing-library/react-native";
 import { App } from "./App";
 
 const mockExtra = { internal: false };
+let mockCoreFailure: string | null = null;
+jest.mock("./coreStart", () => ({ get coreFailure() { return mockCoreFailure; } }));
 jest.mock("expo-constants", () => ({ __esModule: true, default: { expoConfig: { get extra() { return mockExtra; } } } }));
 
 // The list renders rows once the native side has reported its size.
@@ -27,4 +29,16 @@ test("an internal build opens the component gallery from the home screen", async
 test("a store build has no way to the component gallery", async () => {
   await open(false);
   expect(screen.queryByTestId("open-gallery")).toBeNull();
+});
+
+test("the home screen says when connections cannot work, and why", async () => {
+  mockCoreFailure = "TypeError: Rust could not start";
+  await open(false);
+  expect(screen.getByRole("alert")).toHaveTextContent("Connections are unavailable in this app. (TypeError: Rust could not start)");
+  mockCoreFailure = null;
+});
+
+test("the home screen shows no notice when Rust started", async () => {
+  await open(false);
+  expect(screen.queryByRole("alert")).toBeNull();
 });

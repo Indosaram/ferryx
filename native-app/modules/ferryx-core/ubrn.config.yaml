@@ -1,0 +1,21 @@
+# uniffi-bindgen-react-native 0.31.0-8, run by scripts/build-core.sh. Only src/generated is committed;
+# everything else it writes is rebuilt before each prebuild.
+rust:
+  directory: ../../../crates/ferryx-mobile-ffi
+  manifestPath: Cargo.toml
+bindings:
+  cpp: cpp/bindings
+  ts: src/generated/bindings
+turboModule:
+  cpp: cpp
+  ts: src/generated
+  entrypoint: src/generated/index.ts
+  spec: FerryxCore
+android:
+  directory: android
+  apiLevel: 24
+  targets: [arm64-v8a, armeabi-v7a, x86_64]
+  useSharedLibrary: true
+ios:
+  directory: ios
+  targets: [aarch64-apple-ios, aarch64-apple-ios-sim]

@@ -1,12 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { crc32, deflateRawSync } from "node:zlib";
 import { differences, fingerprint } from "./config-check.mjs";
-import { findSecrets, inspect, overBudget, scan, sizeOf } from "./inspect.mjs";
+import { deviceSizes, findSecrets, hasCrashQa, inspect, overBudget, scan, sizeOf } from "./inspect.mjs";
 import { fetchFile, relayHostId, remoteScript } from "./release.mjs";
 import { keyFor, signingCommand } from "./sign-android.mjs";
 import { buildNumber, fromVersion } from "./version-code.mjs";
@@ -17,29 +17,39 @@ const temporary = () => mkdtempSync(path.join(tmpdir(), "ferryx-release-test-"))
 // Assembled at run time, so that this file does not itself hold anything a scanner reports.
 const fakeSecret = ["GOCSPX", "plantedfakevalue123456"].join("-");
 
-/** One compressed entry, as an APK holds it; build hosts have no zip tool. */
-function zipOf(name, content) {
-  const data = deflateRawSync(content);
-  const entry = Buffer.from(name);
-  const sizes = Buffer.alloc(12);
-  sizes.writeUInt32LE(crc32(content), 0);
-  sizes.writeUInt32LE(data.length, 4);
-  sizes.writeUInt32LE(content.length, 8);
-  const lengths = Buffer.alloc(4);
-  lengths.writeUInt16LE(entry.length, 0);
-  const header = Buffer.from([0x50, 0x4b, 3, 4, 20, 0, 0, 0, 8, 0, 0, 0, 0x21, 0]);
-  const local = Buffer.concat([header, sizes, lengths, entry, data]);
-  const central = Buffer.concat([
-    Buffer.from([0x50, 0x4b, 1, 2, 20, 0, 20, 0, 0, 0, 8, 0, 0, 0, 0x21, 0]), sizes, lengths, Buffer.alloc(14), entry,
-  ]);
+/** Compressed entries, as an APK or AAB holds them; build hosts have no zip tool. */
+function zipWith(files) {
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const [name, content] of files) {
+    const data = deflateRawSync(content);
+    const entry = Buffer.from(name);
+    const sizes = Buffer.alloc(12);
+    sizes.writeUInt32LE(crc32(content), 0);
+    sizes.writeUInt32LE(data.length, 4);
+    sizes.writeUInt32LE(content.length, 8);
+    const lengths = Buffer.alloc(4);
+    lengths.writeUInt16LE(entry.length, 0);
+    const header = Buffer.from([0x50, 0x4b, 3, 4, 20, 0, 0, 0, 8, 0, 0, 0, 0x21, 0]);
+    locals.push(Buffer.concat([header, sizes, lengths, entry, data]));
+    const position = Buffer.alloc(4);
+    position.writeUInt32LE(offset, 0);
+    centrals.push(Buffer.concat([
+      Buffer.from([0x50, 0x4b, 1, 2, 20, 0, 20, 0, 0, 0, 8, 0, 0, 0, 0x21, 0]), sizes, lengths, Buffer.alloc(10), position, entry,
+    ]));
+    offset += locals.at(-1).length;
+  }
+  const central = Buffer.concat(centrals);
   const end = Buffer.alloc(22);
   end.writeUInt32LE(0x06054b50, 0);
-  end.writeUInt16LE(1, 8);
-  end.writeUInt16LE(1, 10);
+  end.writeUInt16LE(files.length, 8);
+  end.writeUInt16LE(files.length, 10);
   end.writeUInt32LE(central.length, 12);
-  end.writeUInt32LE(local.length, 16);
-  return Buffer.concat([local, central, end]);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, central, end]);
 }
+const zipOf = (name, content) => zipWith([[name, content]]);
 
 describe("build number", () => {
   const rows = [{ buildNumber: 1004046 }, { buildNumber: 2000003 }];
@@ -90,11 +100,79 @@ describe("inspection of an artifact", () => {
       expect(overBudget(6, { small: 5 }, "small")).toContain("1 over its budget");
       expect(() => overBudget(1, {}, "missing")).toThrow("no budget");
       const big = path.join(root, "big");
-      writeFileSync(big, Buffer.alloc(budgets["android-apk"] + 1));
-      expect(inspect(big, "android-apk").findings).toHaveLength(1);
-      expect(() => execFileSync("bun", [path.join(import.meta.dir, "inspect.mjs"), big, "--budget", "android-apk"], { stdio: "ignore" })).toThrow();
+      writeFileSync(big, Buffer.alloc(budgets["android-aab"] + 1));
+      expect(inspect(big, "android-aab").findings).toHaveLength(1);
+      expect(() => execFileSync("bun", [path.join(import.meta.dir, "inspect.mjs"), big, "--budget", "android-aab"], { stdio: "ignore" })).toThrow();
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("what one phone gets from an app bundle", () => {
+  const arm = Buffer.from("a".repeat(5000));
+  const intel = Buffer.from("b".repeat(9000));
+  const code = Buffer.from("c".repeat(3000));
+  const bundle = zipWith([
+    ["base/lib/arm64-v8a/libx.so", arm],
+    ["base/lib/x86_64/libx.so", intel],
+    ["base/dex/classes.dex", code],
+    ["BUNDLE-METADATA/com.android.tools/mapping.txt", Buffer.alloc(100000)],
+    ["BundleConfig.pb", Buffer.from("config")],
+  ]);
+
+  test("is the shared files and the libraries of its own ABI", () => {
+    const shared = deflateRawSync(code).length;
+    expect(deviceSizes(bundle)).toEqual({
+      "arm64-v8a": { download: shared + deflateRawSync(arm).length, installed: 8000 },
+      x86_64: { download: shared + deflateRawSync(intel).length, installed: 12000 },
+    });
+  });
+
+  test("is budgeted for every ABI the bundle has", () => {
+    for (const abi of Object.keys(deviceSizes(bundle))) {
+      expect(budgets[`android-${abi}-download`]).toBeGreaterThan(0);
+      expect(budgets[`android-${abi}-installed`]).toBeGreaterThan(0);
+    }
+  });
+});
+
+describe("a crash QA build", () => {
+  test("is known by its receiver, in either string encoding", () => {
+    const root = temporary();
+    try {
+      for (const [file, mark] of [["a.aab", Buffer.from("com.ferryx.crash.qa.CrashQaReceiver")], ["b.apk", Buffer.from("CrashQaReceiver", "utf16le")]]) {
+        writeFileSync(path.join(root, file), zipOf("base/manifest/AndroidManifest.xml", mark));
+        expect(hasCrashQa(path.join(root, file))).toBe(true);
+      }
+      writeFileSync(path.join(root, "c.apk"), zipOf("classes.dex", Buffer.from("com.ferryx.crash.CrashReporter")));
+      expect(hasCrashQa(path.join(root, "c.apk"))).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("is not signed with the upload key", () => {
+    const root = temporary();
+    try {
+      const artifact = path.join(root, "a.apk");
+      writeFileSync(artifact, zipOf("AndroidManifest.xml", Buffer.from("CrashQaReceiver")));
+      const signed = spawnSync("bun", [path.join(import.meta.dir, "sign-android.mjs"), "--key", "upload", "--out", path.join(root, "s.apk"), artifact], { encoding: "utf8" });
+      expect([signed.status, signed.stderr]).toEqual([1, expect.stringContaining("crash QA build")]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("is refused for the release variant before anything is built", () => {
+    const release = spawnSync("bun", [path.join(import.meta.dir, "release.mjs"), "android", "--variant", "release", "--crash-qa"], { encoding: "utf8" });
+    expect([release.status, release.stderr]).toEqual([2, expect.stringContaining("--crash-qa is not for the release variant")]);
+    for (const platform of ["android", "ios"]) {
+      const build = spawnSync("bash", [path.join(import.meta.dir, "../build-release.sh"), platform], {
+        encoding: "utf8",
+        env: { ...process.env, FERRYX_CRASH_QA: "1", FERRYX_APP_VARIANT: "release" },
+      });
+      expect([build.status, build.stderr]).toEqual([2, expect.stringContaining("crash QA is not for the release variant")]);
     }
   });
 });

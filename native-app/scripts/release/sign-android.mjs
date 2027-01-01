@@ -15,7 +15,8 @@ import { randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
-import { scan } from "./inspect.mjs";
+import { checkAab } from "../../modules/ferryx-core/buildChecks.js";
+import { hasCrashQa, scan } from "./inspect.mjs";
 
 export const KEY_NAMES = ["local", "debug", "upload"];
 const REPOSITORY = path.join(import.meta.dir, "../../..");
@@ -99,6 +100,13 @@ if (import.meta.main) {
     process.exit(2);
   }
   const [artifact] = positionals;
+  // An AAB's manifest is checked here too: it is what the store gets.
+  if (artifact.endsWith(".aab")) await checkAab(artifact);
+  // A build that can crash and hang on request must not be signed for a store.
+  if (values.key === "upload" && hasCrashQa(artifact)) {
+    console.error(`FAIL ${artifact} is a crash QA build (CrashQaReceiver): not signed with the upload key`);
+    process.exit(1);
+  }
   const key = keyFor(values.key, { propertiesFile: values.properties });
   const tools = { apksigner: artifact.endsWith(".apk") ? buildTool("apksigner") : undefined };
   const { program, args, env } = signingCommand({ artifact, out: values.out, key, tools });

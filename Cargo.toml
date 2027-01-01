@@ -114,7 +114,8 @@ strip = "symbols"
 [profile.release.build-override]
 strip = "none"
 
-# Thin static-musl headless Linux CLI (`ferryx-cli-linux-amd64-headless`, `ferryx-cli-linux-arm64`).
+# Size profile of the thin static-musl headless Linux CLI (`ferryx-cli-linux-amd64-headless`,
+# `ferryx-cli-linux-arm64`) and of the phone app's Rust core (native-app/modules/ferryx-core).
 # Keeps `panic = "unwind"` because `crates/ferryx-native-vt` relies on `std::panic::catch_unwind`
 # across `libghostty-vt` C callbacks so malformed Kitty PNG input cannot crash the daemon.
 [profile.release-headless]
