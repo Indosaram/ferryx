@@ -552,6 +552,33 @@ async fn f_probe_loop_flips_offline_to_online_when_the_relay_answers() {
     f.finish().await;
 }
 
+/// A machine cannot be asked while the pause on dialing it runs; its end starts a pass for
+/// whoever watches, far ahead of the next tick.
+#[tokio::test]
+async fn probe_loop_asks_again_when_an_offline_pause_ends() {
+    let mut f = fixture().await;
+    f.mode.store(BAD_GATEWAY, Ordering::SeqCst);
+    let cadence = ProbeCadence {
+        watched: NEVER,
+        idle: NEVER,
+    };
+    let (wake, _routes, alive, probe_loop) = spawn_loop(&f, cadence, true);
+    let offline = tokio::time::timeout(Duration::from_secs(5), f.events.recv())
+        .await
+        .expect("first probe must publish Offline")
+        .unwrap();
+    assert_eq!(offline.state, ReachabilityState::Offline);
+    f.mode.store(OK, Ordering::SeqCst);
+    OFFLINE_PAUSE_ENDED.notify_one();
+    let online = tokio::time::timeout(Duration::from_secs(5), f.events.recv())
+        .await
+        .expect("the end of a pause must start a pass")
+        .unwrap();
+    assert_eq!(online.state, ReachabilityState::Online);
+    stop_loop(&wake, &alive, probe_loop).await;
+    f.finish().await;
+}
+
 /// Nobody watches the inventory and no paired session is live: the loop neither probes at
 /// start nor at the watched cadence. Four virtual minutes pass with zero relay requests.
 #[tokio::test]

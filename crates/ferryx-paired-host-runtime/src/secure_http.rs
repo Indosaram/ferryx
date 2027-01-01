@@ -2859,6 +2859,56 @@ mod tests {
         assert!(!offline_gate_active(&origin, "awake-machine", now));
     }
 
+    /// A replacement dial passes the pause, and several do while a machine is away. Their refusals
+    /// say nothing new: if each doubled the pause, it would outlast a short outage by a minute, in
+    /// which no request and no probe reaches the machine that is back.
+    #[tokio::test]
+    async fn a_refusal_during_a_pause_leaves_the_pause_and_its_end_asks_for_a_probe() {
+        let app = axum::Router::new().route(
+            "/api/v1/attach/session",
+            axum::routing::post(|| async {
+                (
+                    axum::http::StatusCode::CONFLICT,
+                    axum::Json(serde_json::json!({ "code": "MACHINE_OFFLINE" })),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        for _ in 0..4 {
+            allocate_past_offline_pause(
+                &http,
+                &DialOrigin::canonical(&origin),
+                None,
+                "token",
+                "flapping-machine",
+                SessionKind::Http,
+                establish_deadline(),
+            )
+            .await
+            .unwrap_err();
+        }
+        let now = std::time::Instant::now();
+        assert!(offline_gate_active(&origin, "flapping-machine", now));
+        assert!(!offline_gate_active(
+            &origin,
+            "flapping-machine",
+            now + MACHINE_OFFLINE_INITIAL_PAUSE
+        ));
+
+        tokio::time::pause();
+        tokio::time::timeout(
+            MACHINE_OFFLINE_INITIAL_PAUSE * 2,
+            super::super::client::OFFLINE_PAUSE_ENDED.notified(),
+        )
+        .await
+        .expect("the end of the pause asks for a probe");
+        clear_machine_offline(&origin, "flapping-machine");
+    }
+
     #[test]
     fn offline_gate_doubles_up_to_the_ceiling() {
         let mut prev = None;

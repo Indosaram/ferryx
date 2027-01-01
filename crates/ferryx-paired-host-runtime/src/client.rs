@@ -2847,6 +2847,10 @@ pub const WAKE_PROBE_GAP: Duration = Duration::from_secs(1);
 pub static PROBE_WAKE: std::sync::LazyLock<std::sync::Arc<tokio::sync::Notify>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Notify::new()));
 
+/// A pause on dialing a machine the relay called offline is over (see `secure_http`): while
+/// somebody watches, the loop asks about it at once, since nothing could see it come back before.
+pub static OFFLINE_PAUSE_ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// Asks the daemon probe loop for a pass now instead of at its next tick.
 pub fn request_probe() {
     PROBE_WAKE.notify_one();
