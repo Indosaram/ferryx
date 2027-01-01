@@ -3068,7 +3068,7 @@ describe("a first read delivered after a put was answered", () => {
       first.resolve({ ...emptyDoc(4), tabs: [paneTab("a"), paneTab("b")] });
       await vi.advanceTimersByTimeAsync(0);
       expect(one.shown.tabs).toEqual([paneTab("a"), paneTab("mine")]);
-      expect(asked).toEqual([null, 6]);
+      expect(asked).toEqual([null, null]);
       one.loop.stop();
     } finally {
       vi.useRealTimers();

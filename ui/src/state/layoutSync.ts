@@ -3382,10 +3382,10 @@ export function createLayoutSyncLoop({
   }
 
   /**
-   * Judges a document read while the loop held `held` and asked past `after`. One that could not be
-   * judged or shown is "unjudged" and has to be read again.
+   * Judges a document that was asked for while the loop held `held`. One that could not be judged or
+   * shown is "unjudged", and one that may be older than what is held now is "late": both are read again.
    */
-  async function adopt(doc: SharedLayout, after: number | null, held: SharedLayout | null): Promise<"news" | "same" | "unjudged"> {
+  async function adopt(doc: SharedLayout, held: SharedLayout | null): Promise<"news" | "same" | "unjudged" | "late"> {
     // This window's own write whose answer was lost; an edit made since goes on top of it.
     const sent = sentAs(unanswered, doc);
     if (sent) {
@@ -3396,12 +3396,11 @@ export function createLayoutSyncLoop({
     // lost its documents can be back at the revision held here with another one.
     if (known && doc.revision === known.revision && leafSessions(doc.tabs) === leafSessions(known.tabs)
       && doc.startId === known.startId && isSameRevision(doc.tabs, known.tabs)) return "same";
-    // A put answered while this read was out: the read is no older than what was asked for but
-    // older than what is held now, not a restarted owner. One that did restart answers the next
-    // read, which asks past what it holds.
-    // A read that asked for whatever there is, is late once another document was recorded since.
-    const isLate = after === null ? known !== held : doc.revision >= after;
-    if (known && isLate && doc.revision < known.revision) return "news";
+    // The answer to a put was recorded while this read was out, and either can be the older one. Only a
+    // later revision of the same start is surely newer: a document of another start, or none, can be the one
+    // that the owner had before it lost it, and would undo what was done in the one begun since.
+    const isNewer = doc.startId !== undefined && doc.startId === known?.startId && doc.revision > known.revision;
+    if (known && known !== held && !isNewer) return "late";
     if (doc.revision === 0) {
       if (known && known.revision > 0 && isEvicted && !hasUnsent(known)) {
         let evicted: boolean;
@@ -3446,7 +3445,7 @@ export function createLayoutSyncLoop({
   }
 
   /** One long poll: resolves once a document arrived, the poll ended, or the loop stopped. */
-  async function pollOnce(): Promise<"news" | "same" | "unjudged"> {
+  async function pollOnce(): Promise<"news" | "same" | "unjudged" | "late"> {
     const held = known;
     // An edit waits for this answer while the owner is out of reach, so that is no long poll.
     const after = unread || !isReached ? null : held?.revision ?? null;
@@ -3489,12 +3488,12 @@ export function createLayoutSyncLoop({
       if (!(await settledWithin(publishing, ANSWER_WAIT_MS))) return "unjudged";
     }
     if (stopped) return "unjudged";
-    const adoption = adopt(doc, after, held).finally(() => {
+    const adoption = adopt(doc, held).finally(() => {
       adopting = null;
     });
     adopting = adoption.catch(() => {});
     const outcome = await adoption;
-    unread = outcome === "unjudged";
+    unread = outcome === "unjudged" || outcome === "late";
     if (unread) return outcome;
     if (pending && publishWait === null && !stopped) await flush().catch(() => {});
     return outcome;
@@ -3522,7 +3521,8 @@ export function createLayoutSyncLoop({
     while (!stopped) {
       // A poll that brought nothing either failed or timed out host-side; either way a
       // bounded pause keeps a broken transport from spinning.
-      let isWaiting = (await pollOnce()) !== "news";
+      const outcome = await pollOnce();
+      let isWaiting = outcome !== "news" && outcome !== "late";
       while (isWaiting && !stopped) {
         await pause();
         // While an apply waits for its next try, so does the read that brings its document.
