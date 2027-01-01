@@ -122,6 +122,7 @@ async fn main() -> Result<()> {
                                     extra_sessions: Vec::new(),
                                     seeded: true,
                                     epoch: 0,
+                                    ..Default::default()
                                 },
                             );
                         }

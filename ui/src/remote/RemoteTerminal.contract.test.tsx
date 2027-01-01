@@ -277,7 +277,7 @@ describe("remote terminal grid contract", () => {
 
     expect(screen.getByText("Remote Shell")).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent("Connecting");
-    expect(socket().url).toMatch(/\/api\/v1\/terminal\/session-123\?token=token-abc&render=grid&cols=80&rows=20&inputAck=1$/);
+    expect(socket().url).toMatch(/\/api\/v1\/terminal\/session-123\?token=token-abc&render=grid&cols=80&rows=20&inputAck=1&refusal=frame$/);
 
     act(() => {
       socket().onopen?.();
@@ -849,7 +849,7 @@ describe("remote terminal grid contract", () => {
 
     expect(screen.getByText("Remote Shell")).toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent("Connecting");
-    expect(socket().url).toMatch(/\/api\/v1\/terminal\/session-123\?token=token-abc&render=grid&inputAck=1$/);
+    expect(socket().url).toMatch(/\/api\/v1\/terminal\/session-123\?token=token-abc&render=grid&inputAck=1&refusal=frame$/);
     expect(socket().url).not.toContain("cols=");
     expect(socket().url).not.toContain("rows=");
 
@@ -899,7 +899,7 @@ describe("remote terminal grid contract", () => {
     expect(capturedPath).not.toContain("cols=");
     expect(capturedPath).not.toContain("rows=");
     expect(capturedPath).toBe(
-      "/api/v1/terminal/session-account-123?daemonEpoch=1790310731270&render=grid",
+      "/api/v1/terminal/session-account-123?daemonEpoch=1790310731270&render=grid&refusal=frame",
     );
   });
 
@@ -1585,7 +1585,7 @@ describe("remote terminal grid contract", () => {
     view.rerender(<RemoteTerminal sessionId="session-b" token="token-abc" />);
     const secondSocket = socket();
     expect(firstSocket.close).toHaveBeenCalledOnce();
-    expect(secondSocket.url).toMatch(/\/api\/v1\/terminal\/session-b\?token=token-abc&render=grid&cols=80&rows=20&inputAck=1$/);
+    expect(secondSocket.url).toMatch(/\/api\/v1\/terminal\/session-b\?token=token-abc&render=grid&cols=80&rows=20&inputAck=1&refusal=frame$/);
 
     act(() => {
       secondSocket.onopen?.();
@@ -2018,7 +2018,7 @@ describe("remote terminal grid contract", () => {
 
     render(<RemoteTerminal sessionId="session-123" token="token-abc" />);
 
-    expect(socket().url).toMatch(/&cols=80&rows=20&inputAck=1$/);
+    expect(socket().url).toMatch(/&cols=80&rows=20&inputAck=1&refusal=frame$/);
     act(() => socket().onopen?.());
     expect(socket().send).not.toHaveBeenCalled();
 
@@ -2894,7 +2894,7 @@ describe("remote terminal grid contract", () => {
   it("holds machine controls until attached, fences them with its generation, and keeps PTY input binary", async () => {
     const { createWebSocket, paths, sockets } = renderMachineTerminal("epoch-1");
     await waitFor(() => expect(createWebSocket).toHaveBeenCalledTimes(1));
-    expect(paths[0]).toBe("/api/v1/terminal/session-machine-1?daemonEpoch=epoch-1&render=grid");
+    expect(paths[0]).toBe("/api/v1/terminal/session-machine-1?daemonEpoch=epoch-1&render=grid&refusal=frame");
 
     const ws = sockets[0];
     act(() => ws.onopen?.());
@@ -3043,7 +3043,7 @@ describe("remote terminal grid contract", () => {
       />,
     );
     await waitFor(() => expect(paths).toHaveLength(2));
-    expect(paths[1]).toBe("/api/v1/terminal/session-machine-1?daemonEpoch=epoch-2&render=grid");
+    expect(paths[1]).toBe("/api/v1/terminal/session-machine-1?daemonEpoch=epoch-2&render=grid&refusal=frame");
 
     const ws2 = sockets[1];
     act(() => {
@@ -3935,7 +3935,7 @@ describe("remote terminal grid contract", () => {
         const view = render(<RemoteTerminal sessionId="session-e2e" token="relay-device-token" transportUrl={base} />);
         await tunnelSocket.waitForHandlers();
         expect(openWebSocket).toHaveBeenCalledWith(
-          "/api/v1/terminal/session-e2e?render=grid&cols=80&rows=20&inputAck=1",
+          "/api/v1/terminal/session-e2e?render=grid&cols=80&rows=20&inputAck=1&refusal=frame",
           { Authorization: "Bearer relay-device-token" },
         );
         expect(fetchLike).toHaveBeenCalledWith(

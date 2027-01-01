@@ -1012,6 +1012,7 @@ async fn real_gateway_fixture() {
                 extra_sessions: Vec::new(),
                 seeded: true,
                 epoch: 0,
+                ..Default::default()
             })
             .expect("grant relay device workspace");
         registry_handle

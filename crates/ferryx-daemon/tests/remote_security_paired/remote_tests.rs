@@ -36,6 +36,7 @@ fn grant_device(
             extra_sessions: Vec::new(),
             seeded: true,
             epoch: 0,
+            ..Default::default()
         })
         .expect("grant device sessions");
 }
@@ -2516,6 +2517,7 @@ async fn test_daemon_owned_remote_chain_end_to_end() {
             extra_sessions: Vec::new(),
             seeded: true,
             epoch: 0,
+            ..Default::default()
         })
         .expect("grant control device workspace");
 
@@ -2976,6 +2978,7 @@ async fn test_daemon_remote_worktree_selection_then_grid_terminal_control() {
             extra_sessions: Vec::new(),
             seeded: true,
             epoch: 0,
+            ..Default::default()
         })
         .expect("grant mirror device workspace");
 
