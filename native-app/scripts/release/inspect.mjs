@@ -121,7 +121,7 @@ export function inspect(artifact, budget) {
   }
   // An app bundle's total says little: each phone gets one ABI of it.
   let devices;
-  if (budget === "android-aab") {
+  if (budget === "android-aab" && artifact.endsWith(".aab")) {
     const budgets = JSON.parse(readFileSync(path.join(import.meta.dir, "size-budget.json"), "utf8"));
     devices = deviceSizes(readFileSync(artifact));
     if (!devices["arm64-v8a"]) findings.push("the bundle has no arm64-v8a libraries");
