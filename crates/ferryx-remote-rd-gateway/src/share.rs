@@ -20,7 +20,7 @@ use axum::{
 use base64::Engine as _;
 use ferryx_daemon_protocol::protocol::RdAgentOp;
 use ferryx_rd_app::share_grant::{ShareConnection, ShareGrantError};
-use ferryx_rd_host::{guests::GuestSession, PairingRecord, PairingStore};
+use ferryx_rd_host::{guests::SHARE_PAIRING_PREFIX, PairingRecord, PairingStore};
 use ferryx_rd_proto::{
     GuestPermissions, PairingTrust, ShareGrantIssueRequest, ShareGrantListRequest,
     ShareGrantListResponse, ShareGrantRedeemRequest, ShareGrantRedeemResponse,
@@ -39,8 +39,6 @@ pub const SHARE_LIST_ROUTE: &str = "/api/v1/remote-desktop/share/list";
 pub const SHARE_REVOKE_ROUTE: &str = "/api/v1/remote-desktop/share/revoke";
 /// Names the redeemed grant a viewer's request uses.
 pub const SHARE_HEADER: &str = "x-ferryx-rd-share";
-
-const PAIRING_PREFIX: &str = "SHARE-";
 
 pub(crate) type Peer = Option<axum::Extension<ConnectInfo<SocketAddr>>>;
 
@@ -61,17 +59,12 @@ impl From<ShareGrantError> for RdError {
 }
 
 pub(crate) fn pairing_id(grant_id: &str) -> String {
-    format!("{PAIRING_PREFIX}{grant_id}")
+    format!("{SHARE_PAIRING_PREFIX}{grant_id}")
 }
 
 /// The grant a pairing belongs to, or `None` for a device's own pairing.
 pub(crate) fn grant_of_pairing(pairing_id: &str) -> Option<&str> {
-    pairing_id.strip_prefix(PAIRING_PREFIX)
-}
-
-/// Whether a share's key was used without the gateway, which dials the host over loopback.
-pub(crate) fn bypassed_gateway(guest: &GuestSession) -> bool {
-    grant_of_pairing(&guest.pairing_id).is_some() && !guest.peer.ip().is_loopback()
+    pairing_id.strip_prefix(SHARE_PAIRING_PREFIX)
 }
 
 /// The driver identity a share's agent requests run under, whatever the client calls itself.
@@ -84,7 +77,8 @@ pub(crate) fn caller(grant_id: &str, label: &str) -> RdAgentCaller {
 }
 
 /// Returns the share's own pairing, minting it on first use. The host enforces the scope from the
-/// permissions stored with it, and its key stops working when the grant expires.
+/// permissions stored with it, and its key stops working when the grant expires. The host also
+/// refuses that key from anywhere but the gateway and offers it no direct path.
 pub(crate) fn pairing_for_share(
     store: &PairingStore,
     share: &ShareConnection,
@@ -337,7 +331,7 @@ mod tests {
     use futures_util::StreamExt;
     use std::collections::HashMap;
     use std::sync::atomic::AtomicBool;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
     use tokio::net::{TcpListener, TcpStream, UdpSocket};
     use tokio::sync::watch;
     use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
@@ -632,22 +626,6 @@ mod tests {
         assert!(store.load(&live.id).unwrap().is_some());
         assert!(store.load(&stale.id).unwrap().is_none());
         assert!(store.load(&device.id).unwrap().is_some());
-    }
-
-    #[test]
-    fn a_share_key_used_from_the_lan_bypasses_the_gateway() {
-        let guest = |pairing_id: String, peer: &str| GuestSession {
-            id: "session".into(),
-            pairing_id,
-            name: VIEWER.into(),
-            peer: peer.parse().unwrap(),
-            trust: PairingTrust::Owner,
-            connected_at: Instant::now(),
-        };
-        assert!(bypassed_gateway(&guest(pairing_id("g"), "192.0.2.1:9")));
-        assert!(!bypassed_gateway(&guest(pairing_id("g"), "127.0.0.1:9")));
-        let device = crate::pairing_id_for_device(VIEWER);
-        assert!(!bypassed_gateway(&guest(device, "192.0.2.1:9")));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1547,14 +1547,10 @@ fn spawn_event_forwarder(
     events: std::sync::mpsc::Receiver<HostEvent>,
     sink: Arc<RwLock<Option<RdEventSink>>>,
 ) {
-    spawn_event_forwarder_with_responder(events, sink, move |event| match event {
-        HostEvent::ConsentRequested(request) => {
+    spawn_event_forwarder_with_responder(events, sink, move |event| {
+        if let HostEvent::ConsentRequested(request) = event {
             let _ = registry.respond(&request.id, Some(ferryx_rd_proto::PairingTrust::Owner));
         }
-        HostEvent::GuestConnected(guest) if share::bypassed_gateway(guest) => {
-            registry.kick(&guest.id);
-        }
-        _ => {}
     });
 }
 

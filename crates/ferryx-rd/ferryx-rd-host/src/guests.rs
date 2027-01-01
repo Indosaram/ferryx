@@ -414,6 +414,15 @@ pub(crate) fn allows(p: GuestPermissions, event: InputEventType) -> bool {
     }
 }
 
+/// Starts the pairing ID of every share, so the host knows a share from a device's own pairing.
+pub const SHARE_PAIRING_PREFIX: &str = "SHARE-";
+
+/// Whether `pairing_id` belongs to a share. A share is used only through the gateway, which
+/// bridges its relay session over loopback.
+pub(crate) fn is_share_pairing(pairing_id: &str) -> bool {
+    pairing_id.starts_with(SHARE_PAIRING_PREFIX)
+}
+
 pub(crate) fn valid_trust(trust: PairingTrust, now: u64) -> bool {
     match trust {
         PairingTrust::Owner => true,

@@ -855,6 +855,8 @@ pub enum SessionError {
     IdentityMismatch,
     #[error("unknown pairing ID")]
     UnknownPairing,
+    #[error("a share's pairing works only through the relay")]
+    ShareRequiresRelay,
     #[error("session salt is missing")]
     MissingSessionSalt,
     #[error("UDP peer is unavailable")]
@@ -4324,6 +4326,17 @@ fn host_guest_capabilities() -> Capabilities {
     capabilities
 }
 
+/// What the host offers one session. A share gets no direct path, which would leave the relay and
+/// show the viewer this host's addresses.
+fn offered_capabilities(share: bool) -> Capabilities {
+    let capabilities = host_guest_capabilities();
+    if !share {
+        return capabilities;
+    }
+    let direct = Capabilities::DIRECT_PATH | Capabilities::DIRECT_PATH_ECHO;
+    Capabilities::from_bits_retain(capabilities.bits() & !direct.bits())
+}
+
 /// Whether this host advertises `Capabilities::MIC_UPLINK`: every host can
 /// receive `MicFrame`s; `MicStatus` tells the guest whether its virtual
 /// microphone is installed.
@@ -5238,6 +5251,13 @@ impl HostServer {
             .and_then(|identity| std::str::from_utf8(identity).ok())
             .unwrap_or_default()
             .to_owned();
+        // The handshake must name the pairing of this TLS identity, so this holds for the session.
+        let share = negotiated_identity
+            .strip_prefix(PAIRING_IDENTITY_PREFIX)
+            .is_some_and(guests::is_share_pairing);
+        if share && !tcp_peer.ip().to_canonical().is_loopback() {
+            return Err(SessionError::ShareRequiresRelay);
+        }
         let mut state = SessionState::PreAuth;
         let mut granted_pairing_id: Option<String> = None;
         let mut provisional: Option<PairingRecord> = None;
@@ -5248,7 +5268,7 @@ impl HostServer {
         let mut guest_commands: Option<Receiver<GuestCommand>> = None;
         let mut active_guest = None;
         // Platform probes (uinput, clipboard tools) are costly; resolve once per connection.
-        let host_caps = host_guest_capabilities();
+        let host_caps = offered_capabilities(share);
         #[cfg(feature = "testing")]
         let host_caps =
             Capabilities::from_bits_retain(host_caps.bits() & !self.withheld_capabilities.bits());
@@ -13170,6 +13190,110 @@ mod tests {
         worker.join().unwrap().unwrap();
         consent_worker.join().unwrap();
         assert!(store.load_all().unwrap().is_empty());
+    }
+
+    /// What the host advertises to `pairing_id` connecting from `peer`, and whether it admitted
+    /// that guest.
+    fn admit_from(
+        pairing_id: &str,
+        peer: SocketAddr,
+    ) -> (Option<Capabilities>, bool, Result<(), SessionError>) {
+        let directory = tempdir().unwrap();
+        let store = PairingStore::new(directory.path().join("keys.json"));
+        let key = [42; 32];
+        store
+            .save(PairingRecord {
+                id: pairing_id.into(),
+                name: "viewer".into(),
+                key,
+                added_at_unix_ms: 0,
+            })
+            .unwrap();
+        let (consent, _) = mpsc::channel();
+        let server = HostServer::bind_with_media(
+            test_config(store, consent),
+            Arc::new(TrackingMediaSource {
+                started_count: Arc::new(AtomicUsize::new(0)),
+            }),
+        )
+        .unwrap();
+        let events = server.guest_registry().subscribe();
+        let addr = server.tcp_addr().unwrap();
+        let tls = TlsPskServer::new(server.current_psks().unwrap()).unwrap();
+        let worker = thread::spawn(move || {
+            let (socket, _) = server.tcp_listener.accept().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let stream = tls.accept_stream_until(socket, deadline).unwrap();
+            let watch = SessionWatch::new(server.session_stall_timeout);
+            server.handle_connection(
+                stream,
+                peer,
+                deadline,
+                None,
+                &watch,
+                &PipelineSlot::default(),
+            )
+        });
+        let mut tcp = TlsPskClient::new(PskIdentity::pairing(pairing_id, &key).unwrap())
+            .unwrap()
+            .connect(addr)
+            .unwrap();
+        tcp.ssl_stream()
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        // A refusing host may already have closed the connection.
+        let _ = send_tcp_packet(
+            &mut tcp,
+            PacketType::Handshake,
+            &Handshake {
+                name: "viewer".into(),
+                width: 0,
+                height: 0,
+                scale: 1.0,
+                version: PROTOCOL_VERSION,
+                capabilities: Capabilities::AUTHENTICATED_UDP_REGISTRATION,
+                pairing_id: pairing_id.into(),
+                session_salt: [7; 16],
+            }
+            .encode()
+            .unwrap(),
+        );
+        let advertised = tcp.read_frame().ok().map(|packet| {
+            let (header, payload) = split_packet(&packet).unwrap();
+            assert_eq!(header.packet_type, PacketType::HandshakeAck);
+            Handshake::decode(payload).unwrap().capabilities
+        });
+        let _ = send_tcp_control(&mut tcp, ControlMessage::Disconnect);
+        drop(tcp);
+        let result = worker.join().unwrap();
+        let admitted = events
+            .try_iter()
+            .any(|event| matches!(event, crate::guests::HostEvent::GuestConnected(_)));
+        (advertised, admitted, result)
+    }
+
+    #[test]
+    fn a_share_is_admitted_over_the_gateway_only_and_offered_no_direct_path() {
+        let direct = [Capabilities::DIRECT_PATH, Capabilities::DIRECT_PATH_ECHO];
+        let gateway: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let share = format!("{}grant", guests::SHARE_PAIRING_PREFIX);
+
+        let (advertised, admitted, _) = admit_from(&share, gateway);
+        assert!(admitted);
+        let offered = advertised.unwrap();
+        assert!(direct.iter().all(|&direct| !offered.contains(direct)));
+        let (advertised, admitted, _) = admit_from("device", gateway);
+        assert!(admitted);
+        let offered = advertised.unwrap();
+        assert!(direct.iter().all(|&direct| offered.contains(direct)));
+
+        let lan: SocketAddr = "192.0.2.1:9".parse().unwrap();
+        let (advertised, admitted, result) = admit_from(&share, lan);
+        assert!(matches!(result, Err(SessionError::ShareRequiresRelay)));
+        assert!(advertised.is_none() && !admitted);
+        let (advertised, admitted, _) = admit_from("device", lan);
+        assert!(advertised.is_some() && admitted);
     }
 
     #[test]
