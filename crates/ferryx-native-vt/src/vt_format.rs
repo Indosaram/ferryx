@@ -3,7 +3,11 @@
 use std::ptr::NonNull;
 
 use super::error::NativeTerminalError;
-use super::queries::{query_rows, query_scrollback_rows};
+use super::queries::{
+    query_cols, query_cursor_state, query_dec_mode_enabled, query_default_palette, query_palette,
+    query_scrollback_rows,
+};
+use super::selection::screen_row_fills_and_wraps;
 use super::sys::constants::GHOSTTY_FORMATTER_FORMAT_VT;
 use super::sys::ffi::{
     ghostty_formatter_format_alloc, ghostty_formatter_free, ghostty_formatter_terminal_new,
@@ -18,6 +22,8 @@ use super::sys::types::{
 struct Extras {
     leading: bool,
     trailing: bool,
+    /// Where the cursor is, as part of `trailing`.
+    cursor: bool,
 }
 
 fn format(
@@ -32,7 +38,7 @@ fn format(
         trim: false,
         extra: GhosttyFormatterTerminalExtra {
             size: std::mem::size_of::<GhosttyFormatterTerminalExtra>(),
-            palette: extras.leading,
+            palette: false,
             modes: extras.leading,
             scrolling_region: extras.trailing,
             tabstops: extras.leading,
@@ -40,7 +46,7 @@ fn format(
             keyboard: extras.trailing,
             screen: GhosttyFormatterScreenExtra {
                 size: std::mem::size_of::<GhosttyFormatterScreenExtra>(),
-                cursor: extras.trailing,
+                cursor: extras.cursor,
                 style: extras.trailing,
                 hyperlink: extras.trailing,
                 protection: extras.trailing,
@@ -90,49 +96,120 @@ fn format(
     Ok(bytes)
 }
 
-/// VT bytes that rebuild this terminal's active screen, modes, and cursor in a fresh parser of
-/// the same size, with the replayed grid aligned to the original row for row.
+/// VT bytes that rebuild this terminal's scrollback, active screen, modes, and cursor in a fresh
+/// parser. In one of the same size the replayed grid is aligned to the original row for row. One of
+/// another height shows the same rows from the top of the screen, or the last ones that fit, and one
+/// of another width wraps them again.
 ///
-/// The formatter drops trailing blank rows, so its content alone would end up bottom-aligned
-/// and every later cursor movement would land on the wrong row. The gap is restored with
-/// newlines between the content and the trailing state (scroll region, cursor, style), which is
-/// why the output is assembled from three passes over the same state.
+/// The formatter writes one grid row per line, drops trailing blank rows and cannot tell history
+/// from screen. Filling the screen with newlines up to this terminal's height would push its rows
+/// out of a shorter one, so the history is scrolled off by itself and the cursor is placed from the
+/// last row written.
 pub fn reconstruction_bytes(
     handle: NonNull<GhosttyTerminalImpl>,
 ) -> Result<Vec<u8>, NativeTerminalError> {
+    let content = format(handle, Extras::default())?;
     let leading_and_content = format(
         handle,
         Extras {
             leading: true,
-            trailing: false,
+            ..Extras::default()
         },
     )?;
-    let content = format(handle, Extras::default())?;
-    let content_and_trailing = format(
-        handle,
-        Extras {
-            leading: false,
-            trailing: true,
-        },
-    )?;
-    let trailing = content_and_trailing
+    let trailing = |cursor: bool| {
+        format(
+            handle,
+            Extras {
+                trailing: true,
+                cursor,
+                ..Extras::default()
+            },
+        )?
         .strip_prefix(content.as_slice())
-        .ok_or_else(|| {
-            NativeTerminalError::InvalidValue(
-                "formatter content differs between passes".to_string(),
-            )
-        })?;
+        .map(<[u8]>::to_vec)
+        .ok_or_else(content_differs)
+    };
+    let leading = leading_and_content
+        .strip_suffix(content.as_slice())
+        .ok_or_else(content_differs)?;
 
-    // Each emitted CRLF ends one grid row; the last non-blank row has none.
-    let emitted_rows = content.windows(2).filter(|pair| pair == b"\r\n").count() + 1;
-    let grid_rows = query_scrollback_rows(handle)? + usize::from(query_rows(handle)?);
-    let padding = grid_rows.saturating_sub(emitted_rows);
+    let history = query_scrollback_rows(handle)?;
+    let cursor = query_cursor_state(handle)?;
+    let cols = usize::from(query_cols(handle)?);
+    let autowrap = query_dec_mode_enabled(handle, DECAWM)?;
+    let mut lines: Vec<&[u8]> = content
+        .split(|byte| *byte == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .collect();
+    // The formatter drops blank rows at the end; the history is complete and the cursor has a row.
+    lines.resize(lines.len().max(history + usize::from(cursor.y) + 1), b"");
+    // A wrapped row fills its line, so the next one continues it without a line break.
+    let continues = |row: usize| -> Result<bool, NativeTerminalError> {
+        // Shorter than its columns, less the one a wide character did not fit in.
+        if !autowrap || lines[row].len() + 1 < cols {
+            return Ok(false);
+        }
+        screen_row_fills_and_wraps(handle, row as u32, (cols - 1) as u16)
+    };
 
-    let mut out = Vec::with_capacity(leading_and_content.len() + padding * 2 + trailing.len());
-    out.extend_from_slice(&leading_and_content);
-    for _ in 0..padding {
-        out.extend_from_slice(b"\r\n");
+    let mut out = Vec::with_capacity(leading.len() + content.len() + 256);
+    push_changed_palette(&mut out, handle)?;
+    out.extend_from_slice(leading);
+    for (row, line) in lines.iter().enumerate() {
+        out.extend_from_slice(line);
+        if row + 1 == history {
+            // SU moves what it scrolls out into the history and stops at the height of the screen,
+            // so this leaves none of these rows on a screen of any height. DECSC and DECRC keep the
+            // style the next row starts with, which would fill the rows scrolled in.
+            out.extend_from_slice(format!("\x1b7\x1b[0m\x1b[{history}S\x1b8\x1b[H").as_bytes());
+        } else if row + 1 < lines.len() && !continues(row)? {
+            out.extend_from_slice(b"\r\n");
+        }
     }
-    out.extend_from_slice(trailing);
+    let rest = trailing(false)?;
+    // A scroll region counts in rows of this screen, and a pending wrap needs its cell again.
+    if cursor.pending_wrap || sets_margins(&rest) {
+        out.extend_from_slice(&trailing(true)?);
+        return Ok(out);
+    }
+    let below = lines.len() - 1 - history - usize::from(cursor.y);
+    if below > 0 {
+        out.extend_from_slice(format!("\x1b[{below}A").as_bytes());
+    }
+    out.extend_from_slice(format!("\x1b[{}G", cursor.x + 1).as_bytes());
+    out.extend_from_slice(&rest);
     Ok(out)
+}
+
+/// The mode that moves output past the last column to the next row.
+const DECAWM: u16 = 7;
+
+fn content_differs() -> NativeTerminalError {
+    NativeTerminalError::InvalidValue("formatter content differs between passes".to_string())
+}
+
+/// Whether the state after the content starts with DECSTBM or DECSLRM.
+fn sets_margins(trailing: &[u8]) -> bool {
+    trailing
+        .strip_prefix(b"\x1b[")
+        .and_then(|rest| rest.iter().find(|byte| !matches!(byte, b'0'..=b'9' | b';')))
+        .is_some_and(|end| matches!(end, b'r' | b's'))
+}
+
+/// Only what a program changed: the other colors are the theme of whoever shows the screen.
+fn push_changed_palette(
+    out: &mut Vec<u8>,
+    handle: NonNull<GhosttyTerminalImpl>,
+) -> Result<(), NativeTerminalError> {
+    let shown = query_palette(handle)?;
+    let default = query_default_palette(handle)?;
+    for (index, (color, default)) in shown.iter().zip(&default).enumerate() {
+        if color != default {
+            let (r, g, b) = (color.r, color.g, color.b);
+            out.extend_from_slice(
+                format!("\x1b]4;{index};rgb:{r:02x}/{g:02x}/{b:02x}\x1b\\").as_bytes(),
+            );
+        }
+    }
+    Ok(())
 }

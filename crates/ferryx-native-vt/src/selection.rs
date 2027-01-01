@@ -730,6 +730,16 @@ pub(super) fn screen_row_wraps(
     row_flag(raw_row, GHOSTTY_ROW_DATA_WRAP, "ghostty_row_get(Wrap)")
 }
 
+/// Whether a screen row continues on the next one and its last column holds a glyph or the gap a
+/// wide one left, so that writing its text again wraps it again.
+pub(super) fn screen_row_fills_and_wraps(
+    handle: NonNull<GhosttyTerminalImpl>,
+    row: u32,
+    last_col: u16,
+) -> Result<bool, NativeTerminalError> {
+    Ok(screen_row_wraps(handle, row)? && screen_cell_text(handle, last_col, row)? != " ")
+}
+
 fn grid_row(grid_ref: &GhosttyGridRef) -> Result<GhosttyRow, NativeTerminalError> {
     let mut raw_row: GhosttyRow = 0;
     // SAFETY: Category: Foreign Row Extraction.
