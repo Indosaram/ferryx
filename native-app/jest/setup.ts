@@ -10,3 +10,18 @@ jest.mock("react-native-safe-area-context", () => ({
   ...jest.requireActual("react-native-safe-area-context"),
   initialWindowMetrics: { frame: { x: 0, y: 0, width: 390, height: 844 }, insets: { top: 47, bottom: 34, left: 0, right: 0 } },
 }));
+
+// The system menu is native. Here it is a view that hears the name of an entry; an entry that is not
+// there or cannot be chosen fails the test.
+jest.mock("@expo/ui/community/menu", () => {
+  const { createElement } = jest.requireActual("react");
+  const { View } = jest.requireActual("react-native");
+  return {
+    MenuView: ({ actions, onPressAction, children }: { actions: { title: string; attributes?: { disabled?: boolean } }[]; onPressAction(event: object): void; children: unknown }) =>
+      createElement(View, { onAccessibilityAction({ nativeEvent: { actionName } }: { nativeEvent: { actionName: string } }) {
+        const entry = actions.find(({ title }) => title === actionName);
+        if (!entry || entry.attributes?.disabled) throw new Error(`The menu does not offer "${actionName}", only ${actions.map(({ title }) => title).join(", ")}`);
+        onPressAction({ nativeEvent: { event: actionName } });
+      } }, children),
+  };
+});

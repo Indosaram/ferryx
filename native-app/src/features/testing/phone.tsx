@@ -10,11 +10,12 @@ import { SafeAreaProvider, initialWindowMetrics } from "react-native-safe-area-c
 import { PhoneData } from "../../../modules/ferryx-migration";
 import { UpgradeStorage } from "../../../modules/ferryx-migration/src/storage";
 import { ConnectionProvider } from "../../connection/ConnectionProvider";
+import type { ContinuityPorts } from "../../connection/continuity";
 import type { Engine } from "../../connection/engine";
 import { ConnectionError } from "../../connection/faults";
 import { createLink, type Link } from "../../connection/link";
 import { fakeApp, fakeConnection, fakeNetwork, manualClock, settle } from "../../connection/testing/fakes";
-import type { LiveConnection, ResponseLike, Route, RoutePreferences, Target } from "../../connection/types";
+import type { AccountSession, ContinuityPointer, LiveConnection, ResponseLike, Route, RoutePreferences, SessionTarget, Target } from "../../connection/types";
 import { RootStack } from "../../navigation/RootStack";
 import { createMemoryThemeStorage, ThemeProvider } from "../../ui";
 import { AccountProvider } from "../account/AccountProvider";
@@ -76,10 +77,12 @@ export type PhoneOptions = {
   /** Opens a connection to a computer; the default opens one that answers nothing. */
   open?: (target: Target) => Promise<LiveConnection>;
   notices?: string[];
+  /** The session that the account opened last, on any device. */
+  lastSession?: ContinuityPointer | null;
 };
 
 /** The app behind its start, as it is once the stored state was read. */
-export async function openPhone({ stored = {}, computers = [], service: given, open = async () => openComputer().connection, notices = [] }: PhoneOptions = {}) {
+export async function openPhone({ stored = {}, computers = [], service: given, open = async () => openComputer().connection, notices = [], lastSession = null }: PhoneOptions = {}) {
   const kept = new Map(Object.entries({ "ferryx.remote.installation-id": "phone-1", ...stored }));
   const storage = new UpgradeStorage(
     {
@@ -107,7 +110,8 @@ export async function openPhone({ stored = {}, computers = [], service: given, o
     ...given,
   } as AccountService;
   const opened: Target[] = [];
-  const engine = testEngine({ data, clock, network, app }, (target) => {
+  const pointer = { now: lastSession };
+  const engine = testEngine({ data, clock, network, app, pointer }, (target) => {
     opened.push(target);
     return open(target);
   });
@@ -131,13 +135,25 @@ export async function openPhone({ stored = {}, computers = [], service: given, o
   );
   await act(settle);
   return {
-    data, kept, service, engine, network, app, opened,
+    data, kept, service, engine, network, app, opened, navigation, pointer,
     /** Presses the button that the screen in front has in its system header. */
     async header(label: string) {
-      const { unstable_headerRightItems: items } = navigation.getCurrentOptions() as NativeStackNavigationOptions;
-      const button = items?.({ canGoBack: false }).find((item) => "label" in item && item.label === label);
+      const { unstable_headerRightItems: right, unstable_headerLeftItems: left } = navigation.getCurrentOptions() as NativeStackNavigationOptions;
+      const button = [left, right].flatMap((items) => items?.({ canGoBack: false }) ?? []).find((item) => "label" in item && item.label === label);
       if (button?.type !== "button") throw new Error(`The header has no button "${label}"`);
       await act(async () => button.onPress());
+    },
+    /** Types in the search field that the screen in front has in its system header. */
+    async search(query: string) {
+      const { headerSearchBarOptions: field } = navigation.getCurrentOptions() as NativeStackNavigationOptions;
+      if (!field?.onChangeText) throw new Error("The header has no search field");
+      const { onChangeText } = field;
+      await act(async () => onChangeText({ nativeEvent: { text: query } } as Parameters<typeof onChangeText>[0]));
+    },
+    /** Chooses an entry of the menu that a long press on a row, or a press on a menu button, opens. */
+    async choose(testID: string, entry: string) {
+      await fireEvent(screen.getByTestId(testID), "accessibilityAction", { nativeEvent: { actionName: entry } });
+      await act(settle);
     },
     /** Lets time pass, then everything that waited for it. */
     async pass(ms: number) {
@@ -159,9 +175,9 @@ export async function layOut(testID: string) {
 export const pressInList = (element: ReturnType<typeof screen.getByTestId>) => fireEvent(element, "click", {});
 export const openRow = (testID: string) => pressInList(screen.getByTestId(testID));
 
-type World = { data: PhoneData; clock: ReturnType<typeof manualClock>; network: ReturnType<typeof fakeNetwork>; app: ReturnType<typeof fakeApp> };
+type World = { data: PhoneData; clock: ReturnType<typeof manualClock>; network: ReturnType<typeof fakeNetwork>; app: ReturnType<typeof fakeApp>; pointer: { now: ContinuityPointer | null } };
 
-function testEngine({ data, clock, network, app }: World, open: (target: Target) => Promise<LiveConnection>) {
+function testEngine({ data, clock, network, app, pointer }: World, open: (target: Target) => Promise<LiveConnection>) {
   const links = new Map<string, { link: Link; users: number }>();
   const choices = new Map<string, RoutePreferences>();
   const listeners = new Set<() => void>();
@@ -171,6 +187,14 @@ function testEngine({ data, clock, network, app }: World, open: (target: Target)
     network: network.port,
     app: app.port,
     access: data,
+    continuity: {
+      session: () => data.session(),
+      read: async () => pointer.now,
+      async write(_session: AccountSession, revision: number, target: SessionTarget) {
+        pointer.now = { ...target, revision: revision + 1 };
+        return pointer.now;
+      },
+    } satisfies ContinuityPorts,
     take(target: Target) {
       const key = `${target.kind}:${idOf(target)}`;
       const entry = links.get(key) ?? {
