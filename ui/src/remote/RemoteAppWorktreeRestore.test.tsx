@@ -129,6 +129,8 @@ describe("RemoteApp Account Worktree Follow-ups: Sign-out and Worktree Reload Re
     storeAccountSessionToken("test-account-session-token-xyz", window.location.origin);
     const draftTarget: ChatDraftTarget = { hostId: "mach-phone-1", supervisorId: "bot", threadId: "thr" };
     saveDraft(localStorage, draftTarget, { text: "private", attachments: [] });
+    localStorage.setItem("ferryx.chat.composerStash:v1", "[]");
+    localStorage.setItem("ferryx.referenceChat.queue:h|s", "{}");
 
     const logoutSpy = vi.spyOn(accountSessionModule, "logoutAccountSession");
 
@@ -164,12 +166,15 @@ describe("RemoteApp Account Worktree Follow-ups: Sign-out and Worktree Reload Re
       expect(getStoredAccountSessionToken(window.location.origin)).toBeNull();
     });
     expect(loadDraft(localStorage, draftTarget).text).toBe("");
+    expect(Object.keys(localStorage).filter((key) => key.includes("hat"))).toEqual([]);
 
     unmount();
   });
 
   it("Item A: onUnauthorized callback does NOT call logoutAccountSession and only clears locally", async () => {
-    storeAccountSessionToken("expired-session-token", window.location.origin);
+    storeAccountSessionToken("expired-session-token", window.location.origin, "account-a");
+    const draftTarget: ChatDraftTarget = { hostId: "mach-phone-1", supervisorId: "bot", threadId: "thr" };
+    saveDraft(localStorage, draftTarget, { text: "unsent", attachments: [] });
 
     const logoutSpy = vi.spyOn(accountSessionModule, "logoutAccountSession");
 
@@ -193,6 +198,14 @@ describe("RemoteApp Account Worktree Follow-ups: Sign-out and Worktree Reload Re
     });
 
     expect(logoutSpy).not.toHaveBeenCalled();
+
+    // The unsent text waits for the same account and goes when another one signs in.
+    const text = () => loadDraft(localStorage, draftTarget).text;
+    expect(text()).toBe("unsent");
+    act(() => storeAccountSessionToken("new-session-a", window.location.origin, "account-a"));
+    expect(text()).toBe("unsent");
+    act(() => storeAccountSessionToken("session-b", window.location.origin, "account-b"));
+    expect(text()).toBe("");
   });
 
   it("Item C: reload with stored target triggers automatic worktree selection once machine is online", async () => {

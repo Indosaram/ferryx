@@ -27,6 +27,7 @@
     { "key": "rorca:settings:notifications:v1" },
     { "key": "orca:settings:notifications:v1" },
     { "prefix": "ferryx.chatDraft." },
+    { "key": "ferryx.chatDrafts.account" },
     { "prefix": "ferryx.referenceChat.draft:" },
     { "prefix": "ferryx.referenceChat.queue:" },
     { "prefix": "ferryx.referenceChat.followUp:" },
