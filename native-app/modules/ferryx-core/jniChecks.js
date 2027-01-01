@@ -18,9 +18,11 @@ const NOT_SHIPPED = {
   "com.ferryx.mobile.MailAuthBridge": "mail sign-in",
   "com.ferryx.mobile.MailNoticeBridge": "mail notices",
   "com.ferryx.mobile.MailPeriodicWork": "mail in the background",
-  "com.ferryx.mobile.auto.CarCredentialsStore": "Android Auto",
   "com.ferryx.mobile.auto.LiveVoiceForegroundService": "Android Auto",
 };
+
+/** Stands for a call whose name or signature is not written out, so nothing can check it. */
+const COMPOSED = "a composed name";
 
 /** Our classes named in Rust sources, each with the static methods called on it, as "name(signature)". */
 function namesIn(sources) {
@@ -28,10 +30,9 @@ function namesIn(sources) {
   for (const source of sources) {
     const code = source.replace(/^\s*\/\/.*$/gm, "");
     let methods = null;
-    let calls = 0;
     // A call belongs to the class named last before it.
     for (const [, name, method, signature] of code.matchAll(
-      /"((?:[a-z]\w*[./])+[A-Z]\w*)"|call_static_method\(\s*&?\w+,\s*"(\w+)",\s*"([^"]+)"/g,
+      /"((?:[a-z]\w*[./])+[A-Z]\w*)"|call_static_method\((?:\s*&?\w+,\s*"(\w+)",\s*"([^"]+)")?/g,
     )) {
       if (name) {
         const className = name.replaceAll("/", ".");
@@ -40,11 +41,9 @@ function namesIn(sources) {
         methods = found.get(className) ?? new Set();
         found.set(className, methods);
       } else {
-        calls++;
-        methods?.add(method + signature);
+        methods?.add(method ? method + signature : COMPOSED);
       }
     }
-    if (calls !== code.split("call_static_method(").length - 1) throw new Error("ferryx-core: a static call in Rust without a literal name");
   }
   return found;
 }
@@ -108,7 +107,10 @@ function problems(names, classes, notShipped = NOT_SHIPPED) {
     if (notShipped[name]) {
       if (held) wrong.push(`${name} is in the app but still listed as not shipped`);
     } else if (!held) wrong.push(`no class ${name}`);
-    else for (const method of methods) if (!held.includes(method)) wrong.push(`no static method ${name}.${method}`);
+    else for (const method of methods) {
+      if (method === COMPOSED) wrong.push(`Rust calls ${name} by a composed name; write the name and the signature out`);
+      else if (!held.includes(method)) wrong.push(`no static method ${name}.${method}`);
+    }
   }
   for (const name of Object.keys(notShipped)) if (!names.has(name)) wrong.push(`${name} is listed as not shipped, but Rust does not look for it`);
   return wrong;
