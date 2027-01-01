@@ -707,6 +707,8 @@ const REMOTE_ACTIVE_SELECTION_CHANGED_EVENT = "remote_active_selection_changed";
 /// How long a selection may stay unconfirmed before the picker is released for
 /// a retry. The desktop normally republishes within one refresh round-trip.
 const CONFIRMATION_TIMEOUT_MS = 6000;
+/** How long an opening may wait to hear what the computer supports: well before the phone gives up on it. */
+const OPENING_CAPABILITIES_TIMEOUT_MS = 2000;
 /** How long the foreground probe of the account tunnel may take before it counts as dead. */
 const TUNNEL_PROBE_TIMEOUT_MS = 5000;
 /** A reconnect that failed keeps its structured reason so the strip can word it and offer one action. */
@@ -4665,14 +4667,20 @@ export const RemoteHostConnection: React.FC<{
             throw new SelectionFailure("SSH_NO_TERMINAL");
           }
           // A host that knows this phone opens the session gives it a tab at once; one that is not
-          // told waits for a desktop to do so. A host that cannot answer is asked without it.
+          // told waits for a desktop to do so. A host that does not answer in time is asked without it.
           let gateway = chatGatewayRef.current;
+          let isHeldUp = false;
           if (gateway === null) {
+            const limit = new AbortController();
+            const timer = setTimeout(() => limit.abort(), OPENING_CAPABILITIES_TIMEOUT_MS);
             gateway = await readChatGatewayIdentity({
               baseUrl: chatBaseUrlRef.current,
               token,
+              signal: limit.signal,
               transport: activeTunnelConnection.transport,
             });
+            clearTimeout(timer);
+            isHeldUp = limit.signal.aborted;
             if (!attemptIsCurrent()) return false;
             if (gateway !== null) {
               chatGatewayRef.current = gateway;
@@ -4700,16 +4708,20 @@ export const RemoteHostConnection: React.FC<{
             startup,
             capabilities: chatGatewayRef.current?.capabilities,
           });
+          const create = (link: MachineLink) => link.transport.fetchLike("/api/v1/sessions", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${link.deviceToken}`,
+            },
+            body: JSON.stringify(createPayload),
+          });
+          const current: MachineLink = { transport: activeTunnelConnection.transport, deviceToken: token };
           let createRes: { status: number; headers?: Record<string, string>; body: Uint8Array };
           try {
-            createRes = await activeTunnelConnection.transport.fetchLike("/api/v1/sessions", {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                Authorization: `Bearer ${token}`,
-              },
-              body: JSON.stringify(createPayload),
-            });
+            // A tunnel answers in order, so the unanswered read holds up whatever follows it there.
+            createRes = (isHeldUp ? await overMachineLink(accountDiscoveryRef.current, machineId, create) : null)
+              ?? await create(current);
           } catch (postError) {
             if (startup.kind === "agentLaunch") {
               throw new SelectionFailure("OUTCOME_UNKNOWN");

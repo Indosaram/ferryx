@@ -188,6 +188,71 @@ describe("RemoteApp account tunnel resume", () => {
     expect(created[0]).toMatchObject({ startup: { kind: "shell" }, opener: "viewer" });
   });
 
+  it("opens a first shell before the phone gives up on it when the host never says what it supports", async () => {
+    const created: Record<string, unknown>[] = [];
+    let isPicked = false;
+    const openTunnel = () => {
+      const tunnel = makeTunnel();
+      const answer = tunnel.fetchLike.getMockImplementation()!;
+      let isHeldUp = false;
+      tunnel.fetchLike.mockImplementation((path: string, init?: { method?: string; body?: string; signal?: AbortSignal }) => {
+        if (path === "/api/v1/capabilities" && !isPicked) return Promise.resolve({ status: 503, headers: {}, body: new Uint8Array(0) });
+        // A tunnel answers in order: an aborted request ends for its caller, and still holds up the next.
+        if (path === "/api/v1/capabilities") isHeldUp = true;
+        if (isHeldUp) {
+          return new Promise((_, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new Error("HTTP_ABORTED")), { once: true });
+          });
+        }
+        if (path === "/api/v1/sessions") {
+          if (init?.method !== "POST") return Promise.resolve(body({ revision: "1", completeness: "complete", sessions: [] }));
+          created.push(JSON.parse(init.body!));
+          return Promise.resolve({ ...body({ workspaceId: WS, worktree: null, target: { machineId: MACHINE, sessionId: "first", daemonEpoch: "1" }, running: true, title: "main" }), status: 201 });
+        }
+        return answer(path, init);
+      });
+      return tunnel;
+    };
+    storeAccountSessionToken("test-account-session-token-xyz", window.location.origin);
+    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/account/v1/machines")) {
+        return Promise.resolve(new Response(JSON.stringify([{ machineId: MACHINE, machineRecordId: "rec-1", publicKey: "pub-1", attachPublicKey: "attach-pub", relayOrigin: "https://relay.example.com", displayName: "omarchy", platform: "linux", online: true, enrollmentEpoch: "1", lastSeenAt: Date.now() }]), { status: 200 }));
+      }
+      if (url.includes("/grants")) {
+        return Promise.resolve(new Response(JSON.stringify({ grantId: "grant-1", pairingToken: "grant-pairing-token", relayOrigin: "https://relay.example.com", machineAttachPublicKey: "attach-pub" }), { status: 200 }));
+      }
+      if (url.endsWith("/api/v1/attach/session")) {
+        return Promise.resolve(new Response(JSON.stringify({ sessionId: "sess-alloc" }), { status: 200 }));
+      }
+      return Promise.resolve(new Response("Not Found", { status: 404 }));
+    });
+    vi.spyOn(attachTunnelModule, "openAccountTunnel").mockImplementation(async () => {
+      const tunnel = openTunnel();
+      return { transport: tunnel as never, close: () => tunnel.close() };
+    });
+    vi.spyOn(accountAttachModule, "getOrCreateAttachKey").mockResolvedValue({
+      publicKey: "phone-initiator-pub-key-base64",
+      privateKey: "phone-initiator-priv-key-base64",
+    });
+
+    render(<RemoteApp />);
+    const picker = await openWorkspacePicker();
+    const row = await waitFor(() => requireSidebarRow(WS, null, picker));
+    isPicked = true;
+    vi.useFakeTimers();
+    await act(async () => { fireEvent.click(row); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+
+    // As an older host is asked, and once.
+    expect(created).toHaveLength(1);
+    expect(created[0]).toMatchObject({ startup: { kind: "shell" } });
+    expect(created[0]).not.toHaveProperty("opener");
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(screen.queryByText(/didn't confirm/)).toBeNull();
+    expect(created).toHaveLength(1);
+  });
+
   it("reopens the events socket after a long sleep even when the old one never reported a close", async () => {
     // Given a worktree open on a live tunnel with its events socket open
     const { tunnels } = await openLiveAccountWorktree();
