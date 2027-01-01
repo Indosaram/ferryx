@@ -146,6 +146,7 @@ test("proves the pinned key, then carries requests of every size", async () => {
   expect(connection.route).toBe("lan");
   const body = JSON.stringify({ text: "x".repeat(3 * 1024 * 1024) });
   expect((await connection.fetch("/report", { method: "POST", body, timeoutMs: 60_000 })).status).toBe(200);
+  await peer.line(/REPORT/);
   const reports = peer.log.filter((line) => line.includes("REPORT"));
   expect(reports).toHaveLength(1);
   expect(reports[0]!.endsWith(body)).toBe(true);
@@ -165,6 +166,7 @@ test("a daemon that is killed and started again is found again without anyone as
   app.show(true);
   await reach(link, "connected");
   await link.connection()!.fetch("/report", { method: "POST", body: "once" });
+  await second.line(/REPORT once/);
   expect(second.log.filter((line) => line.endsWith("REPORT once"))).toHaveLength(1);
   expect(opened.length).toBeGreaterThan(1);
   link.dispose();
@@ -192,7 +194,8 @@ test("a computer that cannot prove the pinned key gets no request", async () => 
   const peer = await startPeer();
   const { link, warnings } = phone([peer.impostor]);
   link.want();
-  await reach(link, "retrying");
+  await reach(link, "stopped");
+  expect(link.state().phase).toEqual({ name: "stopped", fault: { code: "MACHINE_KEY_CHANGED" } });
   expect(link.connection()).toBeNull();
   const seen = await peer.line(/IMPOSTOR/);
   // Only the first message of the handshake ever left the phone.
