@@ -20,6 +20,8 @@ const LOCAL_LIMIT_MS = 2_000;
 const PAIRED_LIMIT_MS = 5_000;
 /** How long a client may take to bring a session on screen and show what it printed. */
 const CONTENT_LIMIT_MS = 15_000;
+/** What a pane writes where output is missing (GAP_SEAM_TEXT). */
+const MISSED_OUTPUT = '[Ferryx: output stream gap';
 /** An empty pane is its background and a cursor; text has the shades of its letters as well. */
 const CURSOR_COLORS = 2;
 /** IS-7: with a machine of an older build, a full pass after the window regains focus. */
@@ -347,6 +349,43 @@ export async function scenario({ cluster, plan, options, report }) {
     for (const client of clients.filter((candidate) => candidate.shows === key && !candidate.offline)) await client.screenshot(`content-${step.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}-${key.replace(':', '-')}`);
     log(`${step}: content of ${key}: ${rows.filter((row) => !row.after || row.ms === null).map((row) => `${row.client} ${row.ms} ms${row.tookOver ? ' taken over' : ''}${row.colors === undefined ? '' : ` ${row.colors} colors`}`).join(', ')}`);
   };
+  /**
+   * Every client that shows a worktree reaches the last of the numbered lines a session printed, and
+   * says that output is missing exactly when lines are: a desktop is read with its whole scrollback,
+   * a phone on its screen.
+   */
+  const compareLines = async (step, key, { tab, leafId, sessionId, label, count }) => {
+    for (const client of clients.filter((candidate) => candidate.shows === key && !candidate.offline)) {
+      const since = Date.now();
+      let text = '';
+      let tookOver = false;
+      const row = { step, client: client.name };
+      (report.lines ??= []).push(row);
+      const numbers = () => [...text.matchAll(new RegExp(`^${label}-(\\d+)-`, 'gm'))].map((match) => Number(match[1]));
+      try {
+        if (client instanceof Phone) await client.openSession(sessionId);
+        else await client.selectTab(tab);
+        await client.until(`line ${count} of ${label}`, async () => {
+          if (!tookOver) tookOver = await client.takeOver();
+          text = client instanceof Phone ? await client.screenText() : (await client.paneContent(leafId)).text;
+          return numbers().at(-1) === count;
+        }, 60_000);
+      } catch (error) {
+        report.failures.push(`${step}: ${client.name}: ${error.message}; it ends with ${JSON.stringify(text.trimEnd().slice(-300))}`);
+        log(`FAIL ${report.failures.at(-1)}`);
+      }
+      writeFileSync(path.join(evidence, `lines-${label}-${client.name}.txt`), text);
+      await client.screenshot(`lines-${label}`);
+      const shown = numbers();
+      const holes = shown.flatMap((value, index) => (index > 0 && value !== shown[index - 1] + 1 ? [[shown[index - 1], value]] : []));
+      const notices = text.split(MISSED_OUTPUT).length - 1;
+      Object.assign(row, { ms: Date.now() - since, tookOver, first: shown[0] ?? null, last: shown.at(-1) ?? null, shown: shown.length, holes: holes.slice(0, 5), notices });
+      log(`${step}: ${JSON.stringify(row)}`);
+      // A scrollback that is full drops its oldest lines, which is no gap; lines lost between two others are.
+      if (holes.length > 0 && notices === 0) report.failures.push(`${step}: ${client.name} lacks lines ${JSON.stringify(holes.slice(0, 5))} and does not say so`);
+      if (holes.length === 0 && shown[0] === 1 && notices > 0) report.failures.push(`${step}: ${client.name} has every line and says that some are missing`);
+    }
+  };
   /** Notes, with its time, what a machine's daemon sends whoever shows a session; changes nothing. */
   const recorded = new Set();
   const record = (role, sessionId) => {
@@ -439,6 +478,19 @@ export async function scenario({ cluster, plan, options, report }) {
     mkdirSync(phones.env.HOME, { recursive: true });
     mkdirSync(phones.env.XDG_RUNTIME_DIR, { recursive: true, mode: 0o700 });
     await display('phones', phones.env);
+    if (options.until === 'phones') {
+      for (let round = 1; round <= Number(options.rounds); round += 1) {
+        const since = Date.now();
+        const phone = await phoneOf(`phone-start-${round}`);
+        await phone.home();
+        const row = { client: phone.name, ms: Date.now() - since };
+        (report.starts ??= []).push(row);
+        log(`${row.client} lists the worktrees after ${row.ms} ms`);
+        await phone.call('DELETE', '');
+        clients.splice(clients.indexOf(phone), 1);
+      }
+      return;
+    }
     const phone1 = await phoneOf('phone-1');
     const listed = async (client) => { const rows = await client.worktrees(); return Object.values(worktrees).every(({ path: wanted }) => rows.some((row) => row.path === wanted)); };
     await phone1.until('the worktrees', () => listed(phone1));
@@ -475,6 +527,38 @@ export async function scenario({ cluster, plan, options, report }) {
     await compare('paired: desktop B opens a tab', since, (docs) => docs.main.tabs.some((tab) => tab.id === second));
     await compareContent('paired', 'main');
     if (options.until === 'paired') return;
+    if (options.until === 'outages') {
+      await Promise.all([desktopA, desktopB, phone1, phone2].map((client) => open(client, 'main')));
+      const [tab] = (await document('main')).tabs;
+      const [{ leafId, backendSessionId: sessionId }] = leavesOf(tab.paneTree);
+      const print = async (script) => {
+        const answer = await a.daemonRpc({ type: 'write', sessionId, data: Buffer.from(`${script}\r`).toString('base64') });
+        if (answer.type !== 'writeOk') throw new Error(`write to ${sessionId}: ${JSON.stringify(answer)}`);
+      };
+      const lines = { tab: tab.id, leafId, sessionId };
+      const ownerHas = async (word) => waitUntil(async () => {
+        const { data, history } = await a.daemonRpc({ type: 'attach', sessionId });
+        return Buffer.from(history ?? data ?? '', 'base64').includes(word);
+      }, { timeoutMs: 120_000, label: `${word} at the owner` });
+      for (const [label, count] of [['small', 400], ['large', 30_000]]) {
+        await compareLines(`before the ${label} cut`, 'main', { ...lines, label: `start${label}`, count: (await print(`seq -f 'start${label}-%g-line' 50`), 50) });
+        await desktopB.selectTab(tab.id);
+        await desktopB.takeOver();
+        gate.cut(b.layout.root);
+        await waitUntil(async () => (await b.daemonRpc({ type: 'pairedHostList' })).hosts.every((host) => host.online !== true), { timeoutMs: 60_000, label: 'machine b offline' });
+        await print(`seq -f '${label}-%g-a-line-that-is-long-enough-to-fill-the-kept-output' ${count}`);
+        await ownerHas(`${label}-${count}-`);
+        gate.restore();
+        await compareLines(`after the ${label} cut`, 'main', { ...lines, label, count });
+      }
+      // The daemon hands over while the session prints.
+      const pid = (await command([cluster.binaries.cli, 'service', 'status', '--json'], a.env).catch(String));
+      await print("for i in $(seq 600); do echo handover-$i-line; sleep 0.02; done");
+      log(`handover: ${pid} -> ${await command([cluster.binaries.cli, 'service', 'restart'], a.env)}`);
+      await compareLines('after the handover', 'main', { ...lines, label: 'handover', count: 600 });
+      await compareContent('after the handover', 'main');
+      return;
+    }
     if (options.until === 'takeovers') {
       await open(desktopB, 'wt:third');
       const [{ id: split }] = await desktopB.tabs();
