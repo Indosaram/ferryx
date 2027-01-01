@@ -525,6 +525,7 @@ async fn draining_predecessor_stops_its_paired_host_probe_loop() {
     let probe = daemon.spawn_paired_host_probe(crate::paired_host::client::ProbeCadence {
         watched: Duration::from_millis(20),
         idle: Duration::from_millis(20),
+        absent: Duration::from_millis(20),
     });
     // The loop exits only once its predicate reads false, so while it reads true the
     // loop is still running and the bounded wait below measures the commit alone.

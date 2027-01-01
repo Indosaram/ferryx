@@ -382,6 +382,17 @@ fn jittered(backoff: Duration, rng: &mut impl Rng) -> Duration {
     half + Duration::from_nanos(rng.gen_range(0..=(backoff - half).as_nanos() as u64))
 }
 
+/// Waits before the next connect, and tells whether it ended early.
+async fn wait_to_reconnect(
+    delay: Duration,
+    answered: &mut watch::Receiver<u64>,
+    may_hurry: bool,
+) -> bool {
+    let _ = (answered, may_hurry);
+    tokio::time::sleep(delay).await;
+    false
+}
+
 /// Notification pushed down the control channel when a client asks to open
 /// a new session against this daemon. Mirrors
 /// [`ferryx_remote_core::relay_protocol::IncomingSessionNotice`] - kept as a
@@ -3415,6 +3426,31 @@ mod tests {
         // Spread across the window, not pinned to the full backoff.
         assert!(delays.iter().any(|d| *d < backoff * 3 / 4));
         assert!(delays.iter().any(|d| *d > backoff * 3 / 4));
+    }
+
+    /// A machine whose network is back reaches the relay with its own requests at once; nobody
+    /// reaches the machine until this channel is back too.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_that_answers_again_ends_the_wait_to_reconnect_once() {
+        let started = tokio::time::Instant::now();
+        let (answers, mut answered) = watch::channel(0_u64);
+        answers.send_modify(|count| *count += 1);
+        answered.mark_unchanged();
+        let answer_in = |delay| {
+            let answers = answers.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                answers.send_modify(|count| *count += 1);
+            });
+        };
+        answer_in(Duration::from_secs(3));
+        assert!(wait_to_reconnect(Duration::from_secs(20), &mut answered, true).await);
+        assert_eq!(started.elapsed().as_secs(), 3);
+
+        // The relay answered and yet dropped the channel: the next wait is a whole one.
+        answer_in(Duration::from_secs(3));
+        assert!(!wait_to_reconnect(Duration::from_secs(20), &mut answered, false).await);
+        assert_eq!(started.elapsed().as_secs(), 23);
     }
 
     #[test]

@@ -570,6 +570,7 @@ async fn allocate_past_offline_pause(
             })
         })?;
     let status = response.status();
+    super::client::RELAY_ANSWERED.send_modify(|answers| *answers += 1);
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         let retry_after = response
             .headers()
@@ -615,10 +616,6 @@ async fn allocate_past_offline_pause(
             // One WARN per offline streak: an asleep machine would otherwise warn on every
             // retry for as long as it stays asleep.
             let (pause, first) = record_machine_offline(origin, machine_id, now);
-            ferryx_foundation::task::spawn(async move {
-                tokio::time::sleep(pause).await;
-                super::client::OFFLINE_PAUSE_ENDED.send_modify(|ended| *ended += 1);
-            });
             if first {
                 tracing::warn!(
                     machine_id = %machine_id,
@@ -2869,7 +2866,7 @@ mod tests {
     /// say nothing new: if each doubled the pause, it would outlast a short outage by a minute, in
     /// which no request and no probe reaches the machine that is back.
     #[tokio::test]
-    async fn a_refusal_during_a_pause_leaves_the_pause_and_its_end_asks_for_a_probe() {
+    async fn a_refusal_during_a_pause_does_not_lengthen_it() {
         let app = axum::Router::new().route(
             "/api/v1/attach/session",
             axum::routing::post(|| async {
@@ -2884,7 +2881,6 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
-        let mut ended = super::super::client::OFFLINE_PAUSE_ENDED.subscribe();
         for _ in 0..4 {
             allocate_past_offline_pause(
                 &http,
@@ -2906,11 +2902,6 @@ mod tests {
             now + MACHINE_OFFLINE_INITIAL_PAUSE
         ));
 
-        tokio::time::pause();
-        tokio::time::timeout(MACHINE_OFFLINE_INITIAL_PAUSE * 2, ended.changed())
-            .await
-            .expect("the end of the pause asks for a probe")
-            .unwrap();
         clear_machine_offline(&origin, "flapping-machine");
     }
 
