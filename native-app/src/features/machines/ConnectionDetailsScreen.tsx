@@ -10,7 +10,7 @@ import { Button, ErrorNote, Row, RowGroup, Screen, space, SwitchRow } from "../.
 import { usePhoneData, useSignedIn } from "../account/AccountProvider";
 import { lastSeen, problemOf, statusOf, systemOf } from "./describe";
 import { useMachine, useRoster, useRosterState } from "./MachinesProvider";
-import type { Machine } from "./roster";
+import type { Machine } from "./machine";
 import type { MachineParams } from "./screens";
 
 /** How this phone reaches the account service and, when one is named, a computer. */

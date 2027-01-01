@@ -8,7 +8,7 @@ import { useAccount, usePhoneData, useSignedIn } from "../account/AccountProvide
 import { PlanLimitNotice } from "../account/PlanLimitNotice";
 import { canRetry, detailOf, problemOf, statusOf } from "./describe";
 import { useRoster, useRosterState } from "./MachinesProvider";
-import type { Machine } from "./roster";
+import type { Machine } from "./machine";
 import type { MachineParams, Navigate } from "./screens";
 
 type Props = Pick<NativeStackScreenProps<MachineParams, "Machines">, "navigation"> & {

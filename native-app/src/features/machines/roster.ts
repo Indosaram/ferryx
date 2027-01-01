@@ -4,34 +4,15 @@
 import type { PhoneData } from "../../../modules/ferryx-migration";
 import type { Engine } from "../../connection/engine";
 import { faultOf, isTransient } from "../../connection/faults";
-import type { Phase } from "../../connection/machine";
-import type { AccountSession, Clock, Fault, LiveConnection, PlanLimit, Route, Target } from "../../connection/types";
+import type { AccountSession, Clock, Fault, LiveConnection, PlanLimit, Target } from "../../connection/types";
 import type { AccountComputer, AccountService } from "../account/service";
-import { type AgentCounts, readAgentCounts } from "./agents";
+import { readAgentCounts } from "./agents";
+import { computerRows, type Machine } from "./machine";
 
 export const SLOW_MS = 10_000;
 export const REFRESH_MS = 30_000;
 const JOIN_POLL_MS = 2_000;
 const JOIN_POLLS = 45;
-
-export type Machine = {
-  /** Names the computer in routes: it does not change while the computer is known. */
-  key: string;
-  name: string;
-  /** Null when the phone holds no token for it: it has to be paired again. */
-  target: Target | null;
-  platform?: string;
-  /** Seconds since 1970. */
-  lastSeenAt?: number;
-  /** What the account service says; null for a computer it does not know. */
-  listed: boolean | null;
-  /** The paired computer that was open last. */
-  lastUsed: boolean;
-  phase: Phase | null;
-  route: Route | null;
-  latencyMs: number | null;
-  agents: AgentCounts | null;
-};
 
 export type RosterState = {
   /** The first read of the account's list. `slow` after ten seconds. */
@@ -53,13 +34,10 @@ export type RosterPorts = {
   clock: Clock;
 };
 
-type Listed = Omit<Machine, "phase" | "route" | "latencyMs" | "agents">;
 type Live = { hold: ReturnType<Engine["take"]>; stop: () => void; measured: LiveConnection | null; stopRoute: () => void; remeasure: () => void } & Pick<Machine, "route" | "latencyMs" | "agents">;
 
 export type Roster = ReturnType<typeof createRoster>;
 
-const keyOf = (target: Target) => (target.kind === "account" ? `account:${target.machineId}` : `paired:${target.computer.hostId}`);
-const byName = (a: Listed, b: Listed) => a.name.localeCompare(b.name);
 const sameSession = (a: AccountSession | null, b: AccountSession | null) => a?.token === b?.token && a?.origin === b?.origin;
 
 export function createRoster({ engine, data, service, refused, clock }: RosterPorts) {
@@ -77,26 +55,10 @@ export function createRoster({ engine, data, service, refused, clock }: RosterPo
     for (const listener of [...listeners]) listener();
   };
 
-  function listed(): Listed[] {
-    const ofAccount = computers.map(({ machineId, name, platform, lastSeenAt, online }): Listed => {
-      const target: Target = { kind: "account", machineId, name: name ?? machineId };
-      return { key: keyOf(target), name: target.name, target, platform, lastSeenAt, listed: online, lastUsed: false };
-    });
-    const known = new Set(computers.map(({ machineId }) => machineId));
-    // A computer that joined the account since is one computer, reached through the account.
-    const paired = data.hosts().filter(({ computer }) => !computer || !known.has(computer.machineId));
-    return [
-      ...ofAccount.sort(byName),
-      ...paired.map(({ hostId, name, active, computer }): Listed => ({
-        key: `paired:${hostId}`, name, target: computer && { kind: "paired", computer, name }, listed: null, lastUsed: active,
-      })).sort(byName),
-    ];
-  }
-
   /** Holds a connection to every computer that is there, and shows all of them. */
   function update(change: Partial<RosterState> = {}): void {
     const plan = change.plan === undefined ? state.plan : change.plan;
-    const rows = listed();
+    const rows = computerRows(computers, data.hosts());
     const wanted = new Map<string, Target>();
     for (const { key, target, listed: online } of rows) {
       if (!target || (target.kind === "account" && (plan || (!online && live.get(key)?.hold.link.connection() == null)))) continue;

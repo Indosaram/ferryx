@@ -13,7 +13,7 @@ import { useAccount } from "../account/AccountProvider";
 import { lastSeen, statusOf, systemOf } from "./describe";
 import { useMachine, useRoster } from "./MachinesProvider";
 import { askRemove } from "./MachinesScreen";
-import type { Machine } from "./roster";
+import type { Machine } from "./machine";
 import type { MachineParams } from "./screens";
 
 /** What the screen of an open computer shows: its worktrees and sessions come with plan todo 13. */

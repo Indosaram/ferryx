@@ -1,7 +1,7 @@
 // What a row says about a computer, in words.
 import type { FaultCode } from "../../connection/types";
 import { strings } from "../../strings";
-import type { Machine } from "./roster";
+import type { Machine } from "./machine";
 
 type Status = { kind: "working" | "waiting" | "done" | "failed" | "offline"; label: string };
 

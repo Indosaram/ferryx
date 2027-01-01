@@ -3,7 +3,8 @@ import { createContext, type ReactNode, useContext, useEffect, useState, useSync
 import { useEngine } from "../../connection/ConnectionProvider";
 import type { Clock } from "../../connection/types";
 import { phoneClock, useAccount } from "../account/AccountProvider";
-import { createRoster, type Machine, type Roster, type RosterState } from "./roster";
+import type { Machine } from "./machine";
+import { createRoster, type Roster, type RosterState } from "./roster";
 
 const RosterContext = createContext<Roster | null>(null);
 
