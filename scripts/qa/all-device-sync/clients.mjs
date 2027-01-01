@@ -172,7 +172,7 @@ export class Desktop extends Session {
   recordErrors() {
     return this.run(`
       const errors = window.qaErrors = [];
-      const text = (value) => value?.stack ? \`\${value.message}\\n\${value.stack}\` : String(value);
+      const text = (value) => value?.stack ? \`\${value.message}\\n\${value.stack}\` : typeof value === "object" ? JSON.stringify(value) : String(value);
       addEventListener("error", (event) => errors.push(text(event.error ?? event.message)));
       addEventListener("unhandledrejection", (event) => errors.push(text(event.reason)));
       const report = console.error;
