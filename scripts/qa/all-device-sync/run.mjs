@@ -56,9 +56,9 @@ let cluster = null;
 let oldCheckout = null;
 let cleaning = null;
 const clean = () => (cleaning ??= (async () => {
-  await cluster?.cleanup();
+  // The run directory goes below, once the server logs are out of it.
+  await cluster?.cleanup({ keepRunDir: true });
   await endProcesses(runDir);
-  // What the account and relay servers said goes with the run directory otherwise.
   const serverLogs = path.join(runDir, 'cluster', 'logs');
   if (existsSync(serverLogs)) cpSync(serverLogs, path.join(evidence, 'logs', 'servers'), { recursive: true });
   if (oldCheckout) {

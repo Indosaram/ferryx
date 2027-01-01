@@ -234,8 +234,9 @@ describe("RemoteApp account tunnel resume", () => {
     if (takes) await waitFor(() => expect(answered.some((path) => path.includes("takeover=1"))).toBe(true));
     else if (takenMeanwhile !== null) await screen.findByTestId("remote-terminal-takeover");
     // Whether the lost takeover was carried out is not known, so the phone asks before it repeats it.
-    const asksFirst = takenMeanwhile === null ? [] : [false];
-    expect(answered.map((path) => path.includes("takeover=1"))).toEqual(takes ? [...asksFirst, true] : [false]);
+    // A plain request displaces nobody, so the page may send more of them as it replaces the connection.
+    expect(answered[0].includes("takeover=1")).toBe(takes && takenMeanwhile === null);
+    expect(answered.filter((path) => path.includes("takeover=1"))).toHaveLength(takes ? 1 : 0);
   });
 
   it("opens a first shell before the phone gives up on it when the host never says what it supports", async () => {
