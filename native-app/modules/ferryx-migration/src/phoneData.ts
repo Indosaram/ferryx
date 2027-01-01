@@ -41,10 +41,11 @@ export type Draft = { text: string; attachments: readonly unknown[] };
 const TOKEN_KEY = "ferryx_remote_token_account";
 const TOKEN_ORIGIN_KEY = "ferryx.account.tokenOrigin";
 const IDENTITY_KEY = "ferryx.account.identity";
+const EMAIL_KEY = "ferryx.account.email";
 const ORIGIN_KEY = "ferryx.account.origin";
 const DEFAULT_ORIGIN = "https://relay.ferryx.dev";
 /** What goes with the account when its session ends. The store has the same rule; a test compares them. */
-export const SESSION_KEYS = [TOKEN_KEY, TOKEN_ORIGIN_KEY, IDENTITY_KEY, "ferryx.account.email"] as const;
+export const SESSION_KEYS = [TOKEN_KEY, TOKEN_ORIGIN_KEY, IDENTITY_KEY, EMAIL_KEY] as const;
 export const ACCOUNT_PREFIXES = ["ferryx.account.preferred_session.", "ferryx.account.last_target.", "ferryx.account.cache_migration."] as const;
 /** Unsent texts. They outlive a session the server ended, and wait for the same account. */
 const DRAFT_PREFIXES = [
@@ -150,8 +151,18 @@ export class PhoneData {
     return stored.tokenHash === (await this.options.sha256Hex(session.token)) ? stored.accountId : null;
   }
 
+  /** The address of the signed-in account, as the service named it. */
+  accountEmail(): string | null {
+    return this.session() && this.storage.get(EMAIL_KEY);
+  }
+
+  /** The account service to sign in to. */
+  accountOrigin(): string {
+    return this.storage.get(ORIGIN_KEY) ?? DEFAULT_ORIGIN;
+  }
+
   /** Unsent texts of another account are removed; those without an owner become this account's. */
-  async signIn({ origin, token, accountId }: { origin: string; token: string; accountId: string }): Promise<void> {
+  async signIn({ origin, token, accountId, email = null }: { origin: string; token: string; accountId: string; email?: string | null }): Promise<void> {
     const [tokenHash, owner] = await Promise.all([this.options.sha256Hex(token), this.options.sha256Hex(accountId)]);
     const known = this.storage.get(DRAFT_OWNER_KEY);
     // Before the new session is there: what the car gets for that one must stay.
@@ -163,6 +174,7 @@ export class PhoneData {
       [TOKEN_ORIGIN_KEY]: origin,
       [IDENTITY_KEY]: JSON.stringify({ tokenHash, origin, accountId }),
       [ORIGIN_KEY]: origin === DEFAULT_ORIGIN ? null : origin,
+      [EMAIL_KEY]: email,
       [DRAFT_OWNER_KEY]: owner,
     }, () => (this.expired = false));
   }

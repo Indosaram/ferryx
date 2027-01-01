@@ -132,6 +132,23 @@ describe("the account", () => {
     expect(first.kept.has("ferryx.chatDraft.a")).toBe(true);
   });
 
+  it("keeps the address of the account as long as its session", async () => {
+    const { data, kept } = await open({ ...SIGNED_IN, ...INSTALLATION });
+    expect(data.accountEmail()).toBe("me@example.com");
+    await data.signIn({ origin: RELAY, token: "other-1", accountId: "other", email: "other@example.com" });
+    expect(kept.get("ferryx.account.email")).toBe("other@example.com");
+    data.sessionEnded({ token: "other-1" });
+    expect(data.accountEmail()).toBeNull();
+    await settle();
+    expect(kept.has("ferryx.account.email")).toBe(false);
+  });
+
+  it("signs in to the service that was chosen before", async () => {
+    const { data } = await open({ ...INSTALLATION, "ferryx.account.origin": "https://account.example" });
+    expect(data.accountOrigin()).toBe("https://account.example");
+    expect((await open(INSTALLATION)).data.accountOrigin()).toBe(RELAY);
+  });
+
   it("names the same keys as the store does", () => {
     const list = JSON.parse(readFileSync(join(__dirname, "../../../../crates/ferryx-mobile-ffi/src/upgrade_store/keys.json"), "utf8")) as
       { exported: { key?: string; prefix?: string; scope?: string }[] };

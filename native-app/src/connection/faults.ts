@@ -1,4 +1,4 @@
-import type { Fault, FaultCode } from "./types";
+import type { Fault, FaultCode, PlanLimit } from "./types";
 
 /** A typed failure of this layer. The message is for logs only. */
 export class ConnectionError extends Error {
@@ -8,6 +8,8 @@ export class ConnectionError extends Error {
     message: string,
     readonly status?: number,
     readonly retryAfterSeconds?: number,
+    /** What the service added to its refusal. */
+    readonly details?: Readonly<Record<string, unknown>>,
   ) {
     super(message);
   }
@@ -45,16 +47,23 @@ const CODES: Readonly<Record<string, FaultCode>> = {
   DAEMON_UPGRADE_REQUIRED: "UPDATE_REQUIRED",
 };
 
+function planOf(code: unknown, details: unknown): PlanLimit {
+  const { plan, limit, used, graceEndsAt, stoppedAt } = (details ?? {}) as Record<string, unknown>;
+  const numbers = Object.entries({ limit, used, graceEndsAt, stoppedAt }).filter(([, value]) => Number.isSafeInteger(value) && Number(value) >= 0);
+  return { suspended: code === "REMOTE_SUSPENDED", ...(typeof plan === "string" && plan ? { plan } : {}), ...Object.fromEntries(numbers) };
+}
+
 /** The one reason an error stands for. Anything unknown is a transport error, which is retried. */
 export function faultOf(error: unknown): Fault {
-  const { code, status, retryAfterSeconds } = (error ?? {}) as { code?: unknown; status?: unknown; retryAfterSeconds?: unknown };
+  const { code, status, retryAfterSeconds, details } = (error ?? {}) as Partial<Record<"code" | "status" | "retryAfterSeconds" | "details", unknown>>;
   const known = typeof code === "string" ? CODES[code] : undefined;
   const wait = typeof retryAfterSeconds === "number" && retryAfterSeconds > 0 ? { retryAfterSeconds } : {};
   if (known === "RATE_LIMITED" || (known === undefined && status === 429)) return { code: "RATE_LIMITED", ...wait };
+  if (known === "PLAN_LIMIT") return { code: known, plan: planOf(code, details) };
   if (known) return { code: known };
   // A proxy in between also answers 401 and uses the word; only the service says both.
   if (code === "UNAUTHORIZED" && status === 401) return { code: "UNAUTHORIZED" };
-  if (status === 402) return { code: "PLAN_LIMIT" };
+  if (status === 402) return { code: "PLAN_LIMIT", plan: planOf(code, details) };
   if (status === 403) return { code: "ACCOUNT_MISMATCH" };
   return { code: "TRANSPORT_ERROR", ...wait };
 }

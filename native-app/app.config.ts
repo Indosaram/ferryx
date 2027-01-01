@@ -70,9 +70,9 @@ export default function config(): ExpoConfig {
       supportsTablet: true,
       buildNumber: process.env.FERRYX_IOS_BUILD_NUMBER,
       // WebRTC links the camera and microphone APIs, so Apple requires both texts. Only its data
-      // channel is used; nothing records.
+      // channel is used; nothing records. The camera reads the code of a computer that is added.
       infoPlist: {
-        NSCameraUsageDescription: "Ferryx does not use the camera. Its connection library includes camera support that stays off.",
+        NSCameraUsageDescription: "Ferryx uses the camera to scan the QR code of a computer you add. No picture is kept or sent.",
         NSMicrophoneUsageDescription: "Ferryx does not record audio. Its connection library includes microphone support that stays off.",
       },
     },
@@ -81,10 +81,9 @@ export default function config(): ExpoConfig {
       versionCode: versionCode(),
       predictiveBackGestureEnabled: true,
       // libwebrtc watches the network, and without this the first connection kills the app.
-      permissions: ["android.permission.ACCESS_NETWORK_STATE"],
+      permissions: ["android.permission.ACCESS_NETWORK_STATE", "android.permission.CAMERA"],
       // A data channel records and captures nothing. A feature that records adds its own.
       blockedPermissions: [
-        "CAMERA",
         "RECORD_AUDIO",
         "MODIFY_AUDIO_SETTINGS",
         "SYSTEM_ALERT_WINDOW",
@@ -102,6 +101,8 @@ export default function config(): ExpoConfig {
       "./modules/ferryx-core/plugin.js",
       // Lets the button navigation bar take the app's theme instead of the system's.
       ["expo-navigation-bar", { enforceContrast: false }],
+      // Only scans codes: no sound, and the texts are the ones above.
+      ["expo-camera", { cameraPermission: false, microphonePermission: false, recordAudioAndroid: false, barcodeScannerEnabled: true }],
     ],
   };
 }

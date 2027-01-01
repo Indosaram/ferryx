@@ -147,6 +147,19 @@ export interface Fault {
   code: FaultCode;
   /** The server's `Retry-After`. */
   retryAfterSeconds?: number;
+  /** With PLAN_LIMIT, as far as the service said it. */
+  plan?: PlanLimit;
+}
+
+/** Why the plan of an account stops its connections. Times are seconds since 1970. */
+export interface PlanLimit {
+  /** The service stopped the account, which is more than having too many computers. */
+  suspended: boolean;
+  plan?: string;
+  limit?: number;
+  used?: number;
+  graceEndsAt?: number;
+  stoppedAt?: number;
 }
 
 export interface ResponseLike {

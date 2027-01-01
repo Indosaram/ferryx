@@ -20,6 +20,10 @@ export interface AccountComputer {
   enrollmentEpoch: string;
   relayOrigin?: string;
   online: boolean;
+  /** For the machine list: what people call it, its system and when it was there last, in seconds since 1970. */
+  name?: string;
+  platform?: string;
+  lastSeenAt?: number;
 }
 
 export interface Grant {
@@ -56,7 +60,7 @@ export async function refusal(response: Response, fallback: string): Promise<Con
   // Only the service ends a session, and it does so with 401.
   if (code === "UNAUTHORIZED" && response.status !== 401) code = fallback;
   const retryAfter = seconds(response.headers?.get("retry-after")) ?? seconds(details.retryAfterSeconds) ?? seconds(details.retryAfter);
-  return new ConnectionError(code, `${fallback} (${response.status})`, response.status, retryAfter);
+  return new ConnectionError(code, `${fallback} (${response.status})`, response.status, retryAfter, details);
 }
 
 /** An origin a session token may go to. */
@@ -123,7 +127,8 @@ export async function listComputers(ports: ApiPorts, session: AccountSession, si
     if (!machineId || !machineRecordId || row.enrollmentEpoch === undefined || row.enrollmentEpoch === null) throw malformed("LIST_MACHINES_FAILED");
     const relayOrigin = relayOriginOf(row, "LIST_MACHINES_FAILED");
     noteHome(session, machineId, row, relayOrigin);
-    return { machineId, machineRecordId, enrollmentEpoch: String(row.enrollmentEpoch), relayOrigin, online: row.online !== false };
+    const shown = { name: text(row.displayName), platform: text(row.platform), lastSeenAt: seconds(row.lastSeenAt) };
+    return { machineId, machineRecordId, enrollmentEpoch: String(row.enrollmentEpoch), relayOrigin, online: row.online !== false, ...shown };
   });
 }
 

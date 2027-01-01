@@ -23,6 +23,14 @@ test("the release variant keeps the id of the published app", () => {
   expect(config().android?.package).toBe("com.ferryx.mobile");
 });
 
+test("the camera is for scanning codes, and nothing records sound", () => {
+  const { ios, android } = config();
+  expect(android?.permissions).toContain("android.permission.CAMERA");
+  expect(android?.blockedPermissions).not.toContain("android.permission.CAMERA");
+  expect(android?.blockedPermissions).toContain("android.permission.RECORD_AUDIO");
+  expect(ios?.infoPlist?.NSCameraUsageDescription).toMatch(/scan/);
+});
+
 test("only the internal build has the screens for its developers", () => {
   expect(config().extra?.internal).toBe(true);
   process.env.FERRYX_APP_VARIANT = "release";
