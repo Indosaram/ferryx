@@ -9,6 +9,8 @@ import { join, resolve } from "node:path";
 const REACHABILITY = ["reachable", "UNVERIFIED", "phone-hidden", "desktop-only", "unmounted", "build-only"];
 const DROP_KINDS = ["phone-hidden", "desktop-only", "unmounted"];
 const PLATFORMS = ["ios", "ipad", "android", "android-tablet", "carplay", "android-auto"];
+/** `path:line`, with more lines or ranges after it: `a/b.ts:3-9,14`. */
+const CITATION = /([^\s:;(]+\.\w+):(\d+(?:[,-]\d+)*)/;
 const LAST_TODO = 32;
 const OLD_APP = ["ui/src/remote", "ui/src/mail", "mobile"];
 const PRODUCT_PATHS = [":/", ":(top,exclude)native-app/parity"];
@@ -134,7 +136,13 @@ function checkRow(row: Row, byId: Map<string, Row>, source: SourceRow | undefine
       fail(source.unverified ? "source says UNVERIFIED but the ledger does not" : "UNVERIFIED without the source saying so");
     }
   }
-  if (!/[^\s:]+\.\w+:\d+/.test(row.source)) fail("source has no path:line");
+  if (!CITATION.test(row.source)) fail("source has no path:line");
+  for (const [, path = "", lines = ""] of row.source.matchAll(new RegExp(CITATION, "g"))) {
+    const length = repo.linesOf(path)?.length;
+    const last = Math.max(...lines.split(/[,-]/).map(Number));
+    if (length === undefined) fail(`source file ${path} does not exist`);
+    else if (last > length) fail(`source ${path}:${lines} is past the end of the file, which has ${length} lines`);
+  }
   if (!REACHABILITY.includes(row.reachability)) fail(`unknown reachability ${row.reachability}`);
 
   if (row.disposition === "drop") {

@@ -23,7 +23,21 @@ import {
 import { MobileSheet } from "./chat/MobileSheet";
 import { EDGE_SWIPE_START_MAX_X } from "./home/useEdgeSwipeBack";
 import { sha256 } from "@noble/hashes/sha2.js";
-import { parseInputControlMessage, type InputAckMessage, type InputResetMessage } from "../lib/terminalProtocol";
+import {
+  appendInput,
+  commitInput,
+  inputText,
+  isWriteOutcomeUnknown,
+  newInputStream,
+  parseInputAckHandshake,
+  parseInputControlMessage,
+  rebindInput,
+  sequencedWriteFrame,
+  type InputAckMessage,
+  type InputResetMessage,
+  type SequencedInputStream,
+  type UnackedInputFrame,
+} from "@ferryx/remote-core/terminalInput";
 import type { TransportPreference } from "../lib/directPathUpgrade";
 import type { HostEndpoint } from "../state/remoteHostStore";
 import { redactError, redactErrorText } from "./redactUrl";
@@ -247,9 +261,6 @@ const MAX_AUTO_RECONNECT_ATTEMPTS = 6;
 const SLOW_REDIAL_DELAY_MS = 10_000;
 const MAX_HELD_DROPPED_CHARS = 1024;
 /** The daemon's in-flight input bounds (`MAX_INFLIGHT_INPUT_BYTES` / `_FRAMES` in `input_ack.rs`). */
-const MAX_UNACKED_INPUT_BYTES = 256 * 1024;
-const MAX_UNACKED_INPUT_FRAMES = 1_024;
-const INPUT_ACK_CAPABILITY = "inputAckV1";
 /** `inputAck=1` asks a gateway terminal socket for sequenced input; a host without it ignores it. */
 const INPUT_ACK_QUERY_VALUE = "1";
 
@@ -309,28 +320,6 @@ function markRouteFailed(hostKey: string, origin: string, now: number): void {
   routeFailures.set(hostKey, failures);
 }
 
-/** One sequenced input frame the host has not committed yet; replayed byte-for-byte. */
-type UnackedInputFrame = {
-  readonly inputSeq: number;
-  readonly data: string;
-  readonly payloadSha256: string;
-  readonly byteLength: number;
-};
-
-type SequencedInputStream = {
-  readonly ptyIncarnation: string;
-  readonly inputEpoch: number;
-  nextSeq: number;
-  acceptedSeq: number;
-  committedSeq: number;
-  unacked: UnackedInputFrame[];
-  unackedBytes: number;
-};
-
-function newInputStream(ptyIncarnation: string, inputEpoch: number): SequencedInputStream {
-  return { ptyIncarnation, inputEpoch, nextSeq: 1, acceptedSeq: 0, committedSeq: 0, unacked: [], unackedBytes: 0 };
-}
-
 function utf8ByteLength(text: string): number {
   return new TextEncoder().encode(text).byteLength;
 }
@@ -346,41 +335,6 @@ function newClientInstanceId(): string {
   const bytes = new Uint8Array(16);
   cryptoApi.getRandomValues(bytes);
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
-}
-
-/** The sequenced-input binding a `remoteStatus` frame advertises, or null on an older host. */
-function parseInputAckHandshake(frame: Record<string, unknown>): { ptyIncarnation: string; inputEpoch: number | null } | null {
-  const capabilities = frame.capabilities;
-  if (!Array.isArray(capabilities) || !capabilities.includes(INPUT_ACK_CAPABILITY)) return null;
-  const ptyIncarnation = frame.ptyIncarnation;
-  if (typeof ptyIncarnation !== "string" || ptyIncarnation.length === 0) return null;
-  const epoch = frame.inputEpoch;
-  const inputEpoch = typeof epoch === "number" && Number.isSafeInteger(epoch) && epoch >= 1 ? epoch : null;
-  return { ptyIncarnation, inputEpoch };
-}
-
-/** `writeOutcomeUnknown`, `write_outcome_unknown` and `WriteOutcomeUnknown` all name one reason. */
-function normalizeInputResetReason(reason: string): string {
-  const camel = reason.replace(/[_-]([a-z])/gi, (_match, letter: string) => letter.toUpperCase());
-  return camel.charAt(0).toLowerCase() + camel.slice(1);
-}
-
-function sequencedWriteFrame(
-  generation: string,
-  clientInstanceId: string,
-  stream: SequencedInputStream,
-  frame: UnackedInputFrame,
-): string {
-  return JSON.stringify({
-    type: "remoteWrite",
-    generation,
-    data: frame.data,
-    clientInstanceId,
-    ptyIncarnation: stream.ptyIncarnation,
-    inputEpoch: stream.inputEpoch,
-    inputSeq: frame.inputSeq,
-    payloadSha256: frame.payloadSha256,
-  });
 }
 
 const KEY_SEQUENCES = {
@@ -1304,21 +1258,16 @@ export function RemoteTerminal({
   /** Frames whose write outcome is unknown: shown for Copy or Discard, never resent automatically. */
   const holdUnknownInput = useCallback((frames: readonly UnackedInputFrame[]) => {
     if (frames.length === 0) return;
-    const text = frames.map((frame) => frame.data).join("");
-    setHeldUnknownInput((prev) => (prev ?? "") + text);
+    setHeldUnknownInput((prev) => (prev ?? "") + inputText(frames));
   }, []);
 
   const sendSequencedInput = useCallback((generation: string, stream: SequencedInputStream, data: string) => {
-    const byteLength = utf8ByteLength(data);
-    if (stream.unacked.length >= MAX_UNACKED_INPUT_FRAMES || stream.unackedBytes + byteLength > MAX_UNACKED_INPUT_BYTES) {
+    const frame = appendInput(stream, data, payloadSha256Hex(data));
+    if (frame === null) {
       setInputAckBackpressure(true);
-      holdDroppedInput(data, byteLength);
+      holdDroppedInput(data, utf8ByteLength(data));
       return;
     }
-    const frame: UnackedInputFrame = { inputSeq: stream.nextSeq, data, payloadSha256: payloadSha256Hex(data), byteLength };
-    stream.nextSeq += 1;
-    stream.unacked.push(frame);
-    stream.unackedBytes += byteLength;
     sendPayload(sequencedWriteFrame(generation, clientInstanceIdRef.current, stream, frame));
   }, [holdDroppedInput, sendPayload]);
 
@@ -1354,28 +1303,15 @@ export function RemoteTerminal({
   const applyInputControl = useCallback((control: InputAckMessage | InputResetMessage) => {
     const stream = inputStreamRef.current;
     if (control.type === "inputAck") {
-      if (
-        stream === null ||
-        control.clientInstanceId !== clientInstanceIdRef.current ||
-        control.ptyIncarnation !== stream.ptyIncarnation ||
-        control.inputEpoch !== stream.inputEpoch
-      ) return;
-      stream.acceptedSeq = Math.max(stream.acceptedSeq, control.acceptedSeq);
-      // Accepted bytes may still be lost before the PTY write; only a commit releases a frame.
-      if (control.committedSeq > stream.committedSeq) {
-        stream.committedSeq = control.committedSeq;
-        stream.unacked = stream.unacked.filter((frame) => frame.inputSeq > stream.committedSeq);
-        stream.unackedBytes = stream.unacked.reduce((total, frame) => total + frame.byteLength, 0);
-        setInputAckBackpressure(false);
-      }
+      if (commitInput(stream, clientInstanceIdRef.current, control)) setInputAckBackpressure(false);
       return;
     }
     const pending = stream?.unacked ?? [];
-    if (normalizeInputResetReason(control.reason) === "writeOutcomeUnknown") {
+    if (isWriteOutcomeUnknown(control)) {
       holdUnknownInput(pending);
     } else if (pending.length > 0) {
       // Every other reset admitted none of these bytes, so the user may send them again explicitly.
-      const text = pending.map((frame) => frame.data).join("");
+      const text = inputText(pending);
       holdDroppedInput(text, utf8ByteLength(text));
     }
     inputStreamRef.current = newInputStream(control.ptyIncarnation, control.nextEpoch);
@@ -1387,20 +1323,16 @@ export function RemoteTerminal({
     const handshake = parseInputAckHandshake(frame);
     inputAckActiveRef.current = handshake !== null;
     if (handshake === null) return;
-    const stream = inputStreamRef.current;
-    if (
-      stream !== null &&
-      stream.ptyIncarnation === handshake.ptyIncarnation &&
-      (handshake.inputEpoch === null || handshake.inputEpoch === stream.inputEpoch)
-    ) {
+    const { stream, intact, unknown } = rebindInput(inputStreamRef.current, handshake);
+    if (intact) {
       for (const pending of stream.unacked) {
         sendPayload(sequencedWriteFrame(generation, clientInstanceIdRef.current, stream, pending));
       }
       return;
     }
     // Another PTY incarnation or epoch: whether the unacknowledged bytes were written is unknown.
-    if (stream !== null) holdUnknownInput(stream.unacked);
-    inputStreamRef.current = newInputStream(handshake.ptyIncarnation, handshake.inputEpoch ?? stream?.inputEpoch ?? 1);
+    holdUnknownInput(unknown);
+    inputStreamRef.current = stream;
     setInputAckBackpressure(false);
   }, [holdUnknownInput, sendPayload]);
 

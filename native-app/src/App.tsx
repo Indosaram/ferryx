@@ -4,6 +4,8 @@ import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-context";
 
+import { ConnectionProvider } from "./connection/ConnectionProvider";
+import { memoryHosts, waitingAccess } from "./connection/waiting";
 import { coreFailure } from "./coreStart";
 import { RootStack } from "./navigation/RootStack";
 import { StartScreen } from "./start/StartScreen";
@@ -12,6 +14,7 @@ import { createMemoryThemeStorage, navigationTheme, ThemeProvider, useTheme } fr
 
 /** Until the phone's own theme can be read. */
 const startThemes = createMemoryThemeStorage();
+const hosts = memoryHosts();
 
 export function App() {
   const start = usePhoneStart();
@@ -24,7 +27,9 @@ export function App() {
           <ThemeProvider key={phone ? "phone" : "start"} storage={phone?.themes ?? startThemes}>
             {phone || coreFailure ? (
               <PhoneProvider value={phone}>
-                <Navigation />
+                <ConnectionProvider access={waitingAccess} hosts={hosts}>
+                  <Navigation />
+                </ConnectionProvider>
               </PhoneProvider>
             ) : (
               <StartScreen {...start} />

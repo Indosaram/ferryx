@@ -16,7 +16,7 @@ RA = ui/src/remote/RemoteApp.tsx. "Phone" = !desktopSidebar (RA:2392). Platform 
 | CH-010 | Chat | Revisiting a thread shows a New messages divider at the last-seen point | ui/src/remote/chat/MobileChatWorkspace.tsx:1489 | local visit watermark | unread | both | ThreadVisitWatermark (none specific) | reachable (RA:11386 chat view mount) |
 | CH-011 | Chat | Unanswered activity since the last prompt is surfaced | ui/src/remote/chat/MobileChatWorkspace.tsx:1569 | transcript | unanswered | both | none found | reachable (RA:11386 chat view mount) |
 | CH-012 | Chat | Older-messages control loads the previous page of 200 and prepends it | ui/src/remote/RemoteApp.tsx:7417 | GET reference-chat history cursor (limit RA:1727) | loading, error, more | both | RemoteApp.referenceChat.test.tsx | reachable (RA:11386 chat view mount) |
-| CH-013 | Chat | When nothing older exists, "Beginning of conversation" is shown | ui/src/remote/chat/MobileChatMessage.tsx:1621 | history cursor | end | both | none found | reachable (RA:11386 chat view mount) |
+| CH-013 | Chat | When nothing older exists, "Beginning of conversation" is shown | ui/src/remote/chat/MobileChatComponents.tsx:1621 | history cursor | end | both | none found | reachable (RA:11386 chat view mount) |
 | CH-014 | Chat | History notice (gap/unavailable history) is shown above the transcript | ui/src/remote/RemoteApp.tsx:8430 | history response | notice | both | none found | reachable (RA:11386 chat view mount) |
 | CH-015 | Chat | Legacy (non-reference) sessions show transcript from agent history | ui/src/lib/agentConversation.ts:593 | GET /api/v1/agent-history/{sid} | loaded, error | both | none found | reachable (RA:11386 chat view mount) |
 | CH-016 | Chat | Empty conversation shows a hero with starter prompts; tapping one fills/sends it | ui/src/remote/chat/MobileChatWorkspace.tsx:1402 | local UI | empty | both | MobileChatWorkspace.test.tsx | reachable (RA:11386 chat view mount) |
@@ -321,7 +321,7 @@ RA = ui/src/remote/RemoteApp.tsx. "Phone" = !desktopSidebar (RA:2392). Platform 
 | SV-079 | Bots | Host a bot on this computer with confirm | ui/src/components/supervisorBots/BotSwitcher.tsx:319 | bots route | busy | both | BotSwitcher.test.tsx | reachable (RA:5665) |
 | SV-080 | Bots | Stop hosting a bot with confirm | ui/src/components/supervisorBots/BotSwitcher.tsx:307 | bots route | busy | both | BotSwitcher.test.tsx | reachable (RA:5665) |
 | SV-081 | Bots | Move a bot to another machine with confirm | ui/src/components/supervisorBots/BotSwitcher.tsx:332 | bots route | error (239) | both | BotSwitcher.test.tsx | reachable (RA:5665) |
-| SV-082 | Bots | Create a new named bot | ui/src/components/supervisorBots/BotSwitcher.tsx:379 | bots route | error | both | BotSwitcher.test.tsx | reachable (RA:5665) |
+| SV-082 | Bots | Create a new named bot | ui/src/components/supervisorBots/BotSwitcher.tsx:357 | bots route | error | both | BotSwitcher.test.tsx | reachable (RA:5665) |
 
 ## Supervisor: subviews (sessions, activity, agents/tasks, rules, memory, routines)
 | ID | screen | behavior | component path:line | data source | states handled | platform | existing test | phone reachability |

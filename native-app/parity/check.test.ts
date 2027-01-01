@@ -6,8 +6,12 @@ import { join, resolve } from "node:path";
 import { checkParity, gitRepo, readParity, type Evidence, type ParityInput, type Repo, type Row } from "./check";
 
 const HEAD = "a".repeat(40);
+const FILES: Record<string, string[]> = {
+  "ui/src/App.tsx": ["", "", "", "", "", "", "  if (desktop) return;"],
+  "ui/src/remote/RemoteApp.tsx": ["", "", ""],
+};
 const repo: Repo = {
-  linesOf: (path) => (path === "ui/src/App.tsx" ? ["", "", "", "", "", "", "  if (desktop) return;"] : null),
+  linesOf: (path) => FILES[path] ?? null,
   isCurrentCommit: (commit) => commit === HEAD,
 };
 
@@ -115,6 +119,16 @@ describe("planning mode", () => {
       [dropped("SH-1", { gate: { kind: "desktop-only", path: "ui/src/Gone.tsx", line: 7, text: "x", reason: "x" } })],
       /SH-1: gate file ui\/src\/Gone.tsx does not exist/,
     ],
+    [
+      "a source whose file is gone",
+      [row("SH-1", { source: "ui/src/remote/RemoteApp.tsx:1; ui/src/Gone.tsx:2" })],
+      /SH-1: source file ui\/src\/Gone.tsx does not exist/,
+    ],
+    [
+      "a source whose last line is past the end of the file",
+      [row("SH-1", { source: "ui/src/remote/RemoteApp.tsx:1-2,4" })],
+      /SH-1: source ui\/src\/remote\/RemoteApp.tsx:1-2,4 is past the end of the file, which has 3 lines/,
+    ],
     ["a missing parent", [row("SH-1", { parent: "SH-9" })], /SH-1: parent SH-9 is not in the ledger/],
   ])("rejects %s", (_name, ledger, message) => {
     expect(problems(ledger)).toEqual(expect.arrayContaining([expect.stringMatching(message)]));
@@ -190,6 +204,7 @@ describe("git checkout", () => {
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
   test("a gate whose line moved in a later commit names the row and the new line", () => {
+    commit("ui/src/remote/RemoteApp.tsx", "\n");
     commit("ui/src/App.tsx", `${"\n".repeat(6)}  if (desktop) return;\n`);
     expect(checkParity(input([dropped("SH-1")]), gitRepo(dir))).toEqual([]);
 

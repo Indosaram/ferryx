@@ -487,6 +487,7 @@ mod tests {
     use std::net::SocketAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use ferryx_attach_core::crypto::MAX_ATTACH_PLAINTEXT;
     use ferryx_attach_core::WebSocketByteStream;
     use ferryx_attach_core::{generate_attach_identity, AttachResponder};
     use futures_util::{SinkExt, StreamExt};
@@ -688,6 +689,47 @@ mod tests {
         assert_eq!(carrier.closes.load(Ordering::SeqCst), 1);
         drop(carrier);
         serving.await.expect("the machine sees the end");
+    }
+
+    /// The mux reads one of its frames from each sealed message. Its largest one is 32 KiB of data
+    /// behind a header of five bytes, and it must not be cut.
+    #[tokio::test]
+    async fn a_write_that_fits_one_sealed_message_is_sent_as_one() {
+        let _threads = CARRIER_THREADS_IN_USE.read().await;
+        let machine = generate_attach_identity();
+        let (sizes, mut received) = mpsc::unbounded_channel();
+        let (carrier, _serving) = carrier_serving(&machine, "rtc-session", |secure| async move {
+            let (mut reader, _writer) = attach_bridge::split_secure(secure);
+            while let Ok(Some(plaintext)) = reader.read().await {
+                let _ = sizes.send(plaintext.len());
+            }
+        });
+        let dir = tempfile::tempdir().expect("temp");
+        let tunnel = open_channel(dir.path(), &machine.public_key, carrier).await;
+        let writes = [
+            5,
+            32 * 1024 + 5,
+            MAX_ATTACH_PLAINTEXT,
+            MAX_ATTACH_PLAINTEXT + 1,
+        ];
+        for size in writes {
+            tunnel.write_all(vec![1; size]).await.expect("write");
+        }
+        tunnel.shut_down().await;
+        let mut seen = Vec::new();
+        while let Some(size) = received.recv().await {
+            seen.push(size);
+        }
+        assert_eq!(
+            seen,
+            [
+                5,
+                32 * 1024 + 5,
+                MAX_ATTACH_PLAINTEXT,
+                MAX_ATTACH_PLAINTEXT,
+                1
+            ]
+        );
     }
 
     /// A machine that does not hold the pinned key. It records every message the phone sends and

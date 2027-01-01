@@ -20,6 +20,7 @@
     "android",
     "dist",
     "modules/ferryx-core/qa",
-    "modules/ferryx-core/src/remoteCore*.ts"
+    "modules/ferryx-core/src/remoteCore*.ts",
+    "src/connection/wire"
   ]
 }
