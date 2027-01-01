@@ -300,6 +300,40 @@ describe("the document of the worktree on screen", () => {
     });
   });
 
+  it("says who controls a pane whose owner had not answered yet when it was adopted", async () => {
+    const failure = { kind: "disconnected", message: "CONTROL_CONFLICT", holder: "Phone", takeover: true };
+    native.pairedTerminalReattach.mockResolvedValue("daemon-session:proxy");
+    const paired = (state: string, refusal: typeof failure | null) =>
+      ({ type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false, paired: { state, generation: 0, failure: refusal } });
+    native.getTerminalRemoteStatus
+      .mockResolvedValueOnce(paired("reconnecting", null))
+      .mockRejectedValueOnce(new Error("the daemon is busy"))
+      .mockResolvedValue(paired("disconnected", failure));
+    const project: RegisteredProject = {
+      workspaceId: "ws", repoRoot: MAIN, target: { kind: "pairedDaemon", hostId: "host" }, remoteWorkspaceId: "remote",
+    };
+    const adapter = {
+      context: { hostId: "host", generation: "1" },
+      layoutGet: async () => ({ layout: stored }),
+      sessions: async () => ({ completeness: "complete", sessions: ["s-m", "s-new"].map((sessionId) => ({
+        target: { sessionId, daemonEpoch: "7", machineId: "machine" }, cwd: MAIN, worktree: null, running: true,
+      })) }),
+    } as unknown as PairedDaemonProjectAdapter;
+    const window = desktop([web("a")], { project, adapter, worktreePath: MAIN, wireKey: "main" });
+    stored = { workspaceId: "ws", worktreeKey: "main", revision: 2, tabs: [terminal("m"), web("w"), terminal("new")] };
+
+    await window.pass();
+    // The app may not listen yet, or know the pane yet, when the daemon announces the refusal.
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(window.state().sessions["layout-sync:s-new"]).toMatchObject({
+      recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" }, remoteFailure: failure,
+    });
+    const asked = native.getTerminalRemoteStatus.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(asked);
+  });
+
   it("says who controls a pane whose first attempt was announced while the refusal was read", async () => {
     const failure = { kind: "disconnected", message: "CONTROL_CONFLICT", holder: "Phone", takeover: true };
     native.pairedTerminalReattach.mockResolvedValue("daemon-session:proxy");

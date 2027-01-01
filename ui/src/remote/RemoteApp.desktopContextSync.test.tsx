@@ -902,7 +902,12 @@ describe("always-follow desktop focus", () => {
   });
 
   it.each(["a focus that still waited", "the focus that was being followed"])("keeps the worktree a person taps against %s", async (owed) => {
-    armState(focusOn(SID_SECOND));
+    const other = { worktree: { wsId: "ws-ferryx", slug: "feat-other" } };
+    sessionsPayload = [session(SID_FIRST, "first shell"), session(SID_SECOND, "second shell", other), session(SID_DESKTOP, "desktop shell", other)];
+    const focusElsewhere = (sessionId: string) => ({
+      activeContext: { ...focusOn(sessionId).activeContext, worktreeSlug: "feat-other", worktreeLabel: "feat-other" }, daemonEpoch: EPOCH,
+    });
+    armState(focusElsewhere(SID_SECOND));
     await mountAccountApp();
     await pickSession(SID_FIRST);
     await waitFor(() => expect(terminalPaths().some((entry) => entry.includes(SID_FIRST))).toBe(true));
@@ -911,16 +916,15 @@ describe("always-follow desktop focus", () => {
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
     sessionsRead = () => { reads += 1; return reads > 1 ? held : undefined; };
-    armState(focusOn(SID_DESKTOP));
+    armState(focusElsewhere(SID_DESKTOP));
     await act(async () => { socket.onmessage?.({ data: focusChanged() }); });
     await waitFor(() => expect(reads).toBe(3));
     if (owed === "a focus that still waited") {
-      armState(focusOn(SID_SECOND));
+      armState(focusElsewhere(SID_SECOND));
       await act(async () => { socket.onmessage?.({ data: focusChanged().replace(/9100/g, "9101") }); });
       await waitFor(() => expect(reads).toBeGreaterThan(3));
     }
 
-    accountSessionModule.setAccountPreferredSessionId(window.location.origin, MACHINE_ID, "ws-ferryx", "main", SID_FIRST);
     await selectWorktreeRow();
     await act(async () => { release(); });
     await waitFor(() => expect(marked(sessionRow(SID_FIRST))).toBe(true));
@@ -930,11 +934,12 @@ describe("always-follow desktop focus", () => {
     await act(async () => {});
 
     expect(marked(sessionRow(SID_FIRST))).toBe(true);
+    const dialled = terminalPaths().length;
     // The next change is newer than the tap.
     const next = owed === "a focus that still waited" ? SID_DESKTOP : SID_SECOND;
-    armState(focusOn(next));
+    armState(focusElsewhere(next));
     await act(async () => { socket.onmessage?.({ data: focusChanged().replace(/9100/g, "9103") }); });
-    await waitFor(() => expect(marked(sessionRow(next))).toBe(true));
+    await waitFor(() => expect(terminalPaths().slice(dialled).some((entry) => entry.includes(next))).toBe(true));
   });
 
   it("opens the worktree a phone taps while it follows the desktop", async () => {
