@@ -100,6 +100,9 @@ where
         move |request: axum::extract::Request, next: axum::middleware::Next| {
             let admit = admit.clone();
             async move {
+                if is_document_poll(&request) {
+                    return next.run(request).await;
+                }
                 let what = format!("{} {}", request.method(), request.uri().path());
                 let _guard = match admit(what) {
                     Ok(guard) => guard,
@@ -112,6 +115,19 @@ where
             }
         },
     ))
+}
+
+/// Whether the request waits, up to 25 s, for a document newer than the one its caller holds: a
+/// handover must not wait for that, as it does not on the daemon socket (`LayoutGet`).
+fn is_document_poll(request: &axum::extract::Request) -> bool {
+    matches!(
+        request.uri().path(),
+        "/api/v1/workspace/layout" | "/api/v1/workspace/view"
+    ) && request.uri().query().is_some_and(|query| {
+        query
+            .split('&')
+            .any(|pair| pair.starts_with("afterRevision="))
+    })
 }
 
 pub(super) async fn serve<S>(stream: S, state: Arc<crate::remote::state::RemoteGatewayState>)

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::daemon::pane_continuity::announce::read_layouts_again_event;
+use crate::paired_host::client::{Operation, OperationRequest};
 
 pub(super) fn daemon_error(message: impl ToString) -> DaemonResponse {
     DaemonResponse::Error {
@@ -68,6 +69,14 @@ pub fn holds_retirement_guard(request: &DaemonRequest) -> bool {
             // long.
             | DaemonRequest::LayoutGet { .. }
             | DaemonRequest::WorkspaceViewGet { .. }
+            // The same poll of a paired machine's documents, forwarded for a desktop here.
+            | DaemonRequest::PairedHostOperation {
+                request: OperationRequest {
+                    operation: Operation::LayoutGet { after_revision: Some(_), .. }
+                        | Operation::ViewGet { after_revision: Some(_), .. },
+                    ..
+                },
+            }
             | DaemonRequest::SubscribeRemoteEvents { .. }
             | DaemonRequest::SubscribeDag { .. }
             | DaemonRequest::PairedExecAttach { .. }

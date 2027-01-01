@@ -4881,15 +4881,16 @@ fn map_control_restart_outcome(
     }
 }
 
+/// Waits before a deferred restart is asked for again. The timer is made inside the runtime: made
+/// outside it, it panics for want of a reactor.
+#[cfg(unix)]
+fn pause_before_retry(runtime: &tokio::runtime::Runtime, delay: std::time::Duration) {
+    runtime.block_on(async move { tokio::time::sleep(delay).await });
+}
+
 /// `service restart`: restarts the daemon via rolling `SCM_RIGHTS` handover when a daemon is
 /// answering (preserving live local PTY sessions), or starts it cleanly via `install_service` when
 /// absent. Never kills a running daemon if handover is unsupported, refused, or aborted.
-/// Waits before a deferred restart is asked for again.
-#[cfg(unix)]
-fn pause_before_retry(runtime: &tokio::runtime::Runtime, delay: std::time::Duration) {
-    runtime.block_on(tokio::time::sleep(delay));
-}
-
 pub fn restart_service(runtime: &tokio::runtime::Runtime) -> Result<ServiceReport, UpCliError> {
     let Some(previous_pid) = answering_daemon_pid(runtime) else {
         let mut report = install_service(runtime);
