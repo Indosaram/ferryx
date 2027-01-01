@@ -1057,6 +1057,11 @@ impl Proxy {
                 } else {
                     self.at_pane_size(&bytes)
                 };
+                // The owner sent all it has in place of what the pane lacks.
+                let replaced = !live
+                    && gap.is_none()
+                    && self.descriptor.after_sequence.is_some()
+                    && bytes.starts_with(HARD_RESET);
                 // Sliced, so one large frame does not empty the recovery ring.
                 for slice in bytes.chunks(BACKFILL_PUBLISH_BYTES) {
                     self.hub.publish(&self.id, slice.to_vec());
@@ -1064,13 +1069,14 @@ impl Proxy {
                 if let Some(repaint) = &repaint {
                     self.replace_screen(repaint);
                     // The screen holds less than the pane did before.
-                    if self.descriptor.after_sequence.is_some()
+                    if !replaced
+                        && self.descriptor.after_sequence.is_some()
                         && self.history_owed == HistoryOwed::No
                     {
                         self.history_owed = HistoryOwed::Offered;
                     }
                 }
-                if restart || repaint.is_some() {
+                if restart || replaced || repaint.is_some() {
                     // The reset moved a scrolled-up reader; the pane puts it back on this marker.
                     self.hub.publish(&self.id, HISTORY_REBUILT.to_vec());
                 }

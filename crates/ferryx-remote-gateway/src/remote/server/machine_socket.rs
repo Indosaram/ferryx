@@ -551,6 +551,7 @@ pub async fn handle_machine_terminal_socket(
         receiver: mut output,
         history_ranges,
         mut deferred,
+        ..
     } = attachment;
     let deferred_offered = deferred.is_some();
     let mut termination = output.termination();

@@ -40,6 +40,9 @@ pub struct MachineAttachment {
     /// only its newest tail behind a gap, and this is delivered later in budgeted chunks to a
     /// client that asks for it. It is never charged: it is not queued output.
     pub deferred: Option<DeferredHistory>,
+    /// For a client that lacks output written at several sizes: the replay from the start, which
+    /// takes the place of that output once it is rendered. Uncharged, like `deferred`.
+    whole: Option<(Vec<u8>, Vec<HistoryRange>)>,
 }
 
 impl MachineAttachment {
@@ -52,22 +55,33 @@ impl MachineAttachment {
         let charged = self.snapshot._charge.num_permits();
         drop(self.snapshot._charge.split(charged));
         self.deferred = None;
+        self.whole = None;
         self
     }
 
     /// The wire names one size for a replay, but each part was written for the size the terminal
     /// had then, and a shell's redraw at another size erases rows above it. A replay from the
-    /// start is therefore rendered part by part and sent as the resulting screen. One that
-    /// cannot be rendered stays as it is.
+    /// start is therefore rendered part by part and sent as the resulting screen and scrollback.
+    /// What a returning client lacks cannot be rendered without the screen it follows, so that
+    /// client gets the whole replay, led by a reset. A replay that cannot be rendered stays as it is.
     pub fn at_session_size(mut self) -> Self {
         let snapshot = &self.snapshot.value;
+        let whole = self.whole.take();
         if snapshot.history_start_sequence.is_none()
             || self.deferred.is_some()
             || !spans_sizes(&self.history_ranges)
         {
             return self;
         }
-        let Some(history) = render_parts(&snapshot.history, &self.history_ranges) else {
+        let rendered = match &whole {
+            // The frame of a gap already starts with the reset.
+            Some((history, ranges)) => render_parts(history, ranges).map(|screen| {
+                let reset = if snapshot.gap.is_none() { RESET } else { b"" };
+                [reset, &screen].concat()
+            }),
+            None => render_parts(&snapshot.history, &self.history_ranges),
+        };
+        let Some(history) = rendered else {
             return self;
         };
         let grown = history.len().saturating_sub(snapshot.history.len());
@@ -313,12 +327,35 @@ impl TerminalOutputHub {
                 .saturating_sub(replay_overhead);
             let (mut snapshot, mut history_ranges) = replay(after_sequence);
             let mut deferred = None;
-            if snapshot.history.len() > payload {
+            // The client holds the screen before this delta but not the sizes its parts were
+            // written for ([`MachineAttachment::at_session_size`]).
+            let whole = (after_sequence.is_some() && spans_sizes(&history_ranges))
+                .then(|| replay(None))
+                .map(|(whole, ranges)| (whole.history, ranges));
+            if snapshot.history.len() > payload
+                || whole.as_ref().is_some_and(|(all, _)| all.len() > payload)
+            {
                 // A delta this large is no cheaper than a rebuild: hold back the full replay.
                 if after_sequence.is_some() {
                     (snapshot, history_ranges) = replay(None);
                 }
-                let (tail, tail_ranges) = newest_tail(&snapshot.history, &history_ranges, payload);
+                // Cut out of output of several sizes, the newest part would erase its own rows.
+                let screen = spans_sizes(&history_ranges)
+                    .then(|| hub.screen_seed())
+                    .flatten()
+                    .filter(|seed| seed.bytes.len() <= payload);
+                let (tail, tail_ranges) = match screen {
+                    Some(seed) => {
+                        let range = HistoryRange {
+                            cols: Some(seed.cols),
+                            rows: Some(seed.rows),
+                            start: 0,
+                            end: seed.bytes.len(),
+                        };
+                        (seed.bytes, vec![range])
+                    }
+                    None => newest_tail(&snapshot.history, &history_ranges, payload),
+                };
                 history_ranges = tail_ranges;
                 deferred = Some(DeferredHistory {
                     history: std::mem::replace(&mut snapshot.history, tail),
@@ -332,22 +369,6 @@ impl TerminalOutputHub {
                         .history_end_sequence
                         .unwrap_or_else(|| hub.buffer.next_sequence()),
                 });
-            }
-            // The client holds the screen before this delta but not the sizes its parts were
-            // written for ([`MachineAttachment::at_session_size`]): it gets the screen after them.
-            if after_sequence.is_some() && deferred.is_none() && spans_sizes(&history_ranges) {
-                if let Some(seed) = hub.screen_seed().filter(|seed| seed.bytes.len() < payload) {
-                    // The frame of a gap already starts with the reset.
-                    let mut screen = Vec::from(if snapshot.gap.is_none() { RESET } else { b"" });
-                    screen.extend_from_slice(&seed.bytes);
-                    history_ranges = vec![HistoryRange {
-                        cols: Some(seed.cols),
-                        rows: Some(seed.rows),
-                        start: 0,
-                        end: screen.len(),
-                    }];
-                    snapshot.history = screen;
-                }
             }
             // Charge the actual outgoing history, including retained prelude bytes,
             // after cleanup has remapped the ranges. Never estimate from raw ring chunks.
@@ -368,6 +389,7 @@ impl TerminalOutputHub {
                 },
                 history_ranges,
                 deferred,
+                whole,
             })
         };
         let result = build();
