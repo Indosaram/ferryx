@@ -203,7 +203,10 @@ fn content_differs() -> NativeTerminalError {
 fn shows_nothing(line: &[u8]) -> bool {
     let mut rest = line;
     while let Some(sequence) = rest.strip_prefix(b"\x1b[") {
-        let Some(end) = sequence.iter().position(|byte| (0x40..=0x7e).contains(byte)) else {
+        let Some(end) = sequence
+            .iter()
+            .position(|byte| (0x40..=0x7e).contains(byte))
+        else {
             return false;
         };
         rest = &sequence[end + 1..];

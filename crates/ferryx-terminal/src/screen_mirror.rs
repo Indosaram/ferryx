@@ -1118,7 +1118,10 @@ mod tests {
             pane.feed(&repaint);
             pane.feed(b"HERE");
             let text = mirror_rows(&pane).join("\n");
-            assert!(text.contains("line 15\nlinHERE\nline 17"), "{rows} rows: {text}");
+            assert!(
+                text.contains("line 15\nlinHERE\nline 17"),
+                "{rows} rows: {text}"
+            );
         }
     }
 

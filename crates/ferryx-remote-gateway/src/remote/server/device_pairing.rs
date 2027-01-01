@@ -53,6 +53,9 @@ pub struct AuthQuery {
     /// The mark (`takenGeneration`) of the holder a repeated takeover is meant for. Somebody who
     /// took the session since has another one and is not displaced.
     pub taken_generation: Option<u64>,
+    /// The name the refusal gave that holder. Two holders that attached by themselves have the
+    /// same mark.
+    pub taken_holder: Option<String>,
     /// `"1"` asks a legacy terminal socket on a local PTY for sequenced input (`inputAckV1`).
     pub input_ack: Option<String>,
 }

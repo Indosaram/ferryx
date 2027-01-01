@@ -1320,7 +1320,9 @@ async fn a_replay_that_replaces_the_pane_puts_the_reader_back() {
 #[tokio::test]
 async fn a_pane_is_told_of_missing_output_only_when_some_is_missing() {
     let cases = [1, 2, 3].map(|oldest| (oldest, oldest > 1));
-    for ((oldest, is_missing), is_cut) in cases.iter().flat_map(|case| [(case, true), (case, false)]) {
+    for ((oldest, is_missing), is_cut) in
+        cases.iter().flat_map(|case| [(case, true), (case, false)])
+    {
         let reset = if is_cut { "" } else { "\x1bc" };
         let replays = vec![
             ((62, 40), 1, "first\r\n".into()),

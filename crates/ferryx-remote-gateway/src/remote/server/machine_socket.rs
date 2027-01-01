@@ -21,9 +21,7 @@ pub fn machine_occupancy_response(
     json: bool,
 ) -> Response {
     const CODE: &str = "CONTROL_CONFLICT";
-    let name = holder
-        .map(sanitize_holder_display_name)
-        .filter(|name| !name.trim().is_empty());
+    let name = holder.filter(|name| !name.trim().is_empty());
     if json {
         let mut details = serde_json::json!({ "takeover": true });
         if let Some(holder) = name {
@@ -42,6 +40,14 @@ pub fn machine_occupancy_response(
     }
     let body = name.map_or_else(|| CODE.to_owned(), |name| format!("{CODE}\n{name}"));
     (StatusCode::CONFLICT, body).into_response()
+}
+
+/// What a refusal calls the device that holds a terminal.
+fn holder_name(state: &RemoteGatewayState, device: &str) -> String {
+    state.auth_manager.live_device(device).map_or_else(
+        || "another device".to_string(),
+        |device| sanitize_holder_display_name(&device.name),
+    )
 }
 
 /// A device picks its own name at pairing time, so it is untrusted display text: drop control
@@ -136,7 +142,6 @@ pub async fn machine_terminal_upgrade(
         Some("1") => true,
         Some(_) => return Err(machine_socket_error("INVALID_REQUEST")),
     };
-    let meant_for = query.taken_generation;
     let epoch = query
         .daemon_epoch
         .ok_or_else(|| machine_socket_error("STALE_EPOCH"))?;
@@ -185,10 +190,14 @@ pub async fn machine_terminal_upgrade(
             return Err("STALE_GENERATION".into());
         }
         let takeover = takeover
-            && meant_for.is_none_or(|seen| {
-                controllers
-                    .get(&target.session_id)
-                    .is_none_or(|holder| holder.taken_generation.unwrap_or(0) == seen)
+            && controllers.get(&target.session_id).is_none_or(|holder| {
+                query
+                    .taken_generation
+                    .is_none_or(|seen| holder.taken_generation.unwrap_or(0) == seen)
+                    && query
+                        .taken_holder
+                        .as_deref()
+                        .is_none_or(|seen| holder_name(&state, &holder.device) == seen)
             });
         let lease = match crate::daemon::session_service::acquire_machine_controller_with(
             &mut controllers,
@@ -224,13 +233,7 @@ pub async fn machine_terminal_upgrade(
     let (session, attachment, lease, input_generation) = match admitted {
         Ok(admission) => admission,
         Err(code) if code == "CONTROL_CONFLICT" => {
-            let holder = displaced_holder.as_deref().map(|id| {
-                state
-                    .auth_manager
-                    .live_device(id)
-                    .map(|device| device.name)
-                    .unwrap_or_else(|| "another device".to_string())
-            });
+            let holder = displaced_holder.as_deref().map(|id| holder_name(&state, id));
             return Ok(machine_occupancy_response(
                 holder.as_deref(),
                 taken_generation,

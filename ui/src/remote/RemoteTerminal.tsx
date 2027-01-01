@@ -1065,7 +1065,7 @@ export function RemoteTerminal({
   takeoverFromRef.current = takeoverFrom;
   const takeoverUntilRef = useRef(takeoverUntil);
   takeoverUntilRef.current = takeoverUntil;
-  const takeoverRepeatRef = useRef(false);
+  const takeoverRepeatRef = useRef<TakeoverFrom | null>(null);
   if (takeover !== takeoverArmedRef.current) {
     takeoverArmedRef.current = takeover;
     takeoverBudgetRef.current = takeover;
@@ -2631,10 +2631,10 @@ export function RemoteTerminal({
           onTakeoverConsumed?.();
         }
         const from = takeoverFromRef.current;
-        const isRepeat = takeoverBudgetRef.current && takeoverRepeatRef.current;
-        takeoverRepeatRef.current = false;
-        const displace = takeoverBudgetRef.current && (!takeoverAskedRef.current || isRepeat);
-        if (displace && !isRepeat) {
+        const repeatFrom = takeoverBudgetRef.current ? takeoverRepeatRef.current : null;
+        takeoverRepeatRef.current = null;
+        const displace = takeoverBudgetRef.current && (!takeoverAskedRef.current || repeatFrom !== null);
+        if (displace && repeatFrom === null) {
           takeoverAskedRef.current = true;
           onTakeoverAsked?.();
         }
@@ -2651,14 +2651,16 @@ export function RemoteTerminal({
           if (!displace && takeoverBudgetRef.current && sequence === dialSequence && !disposed &&
             error instanceof TunnelError && error.code === "CONTROL_CONFLICT" && error.takenGeneration !== undefined &&
             error.takenGeneration === from?.takenGeneration && (from.holder === undefined || from.holder === error.detail)) {
-            takeoverRepeatRef.current = true;
+            takeoverRepeatRef.current = { takenGeneration: error.takenGeneration, holder: error.detail };
             dial();
             return;
           }
           if (error && typeof error === "object" && "status" in error && error.status !== undefined) spendTakeover();
           reportDialFailure(error);
         };
-        const pathAndQuery = `/api/v1/terminal/${encodeURIComponent(socketRequest.sessionId)}?daemonEpoch=${encodeURIComponent(epoch)}&render=grid${displace ? "&takeover=1" : ""}${isRepeat ? `&takenGeneration=${from?.takenGeneration}` : ""}${attachedEndSequence ? `&afterSequence=${attachedEndSequence}` : ""}`;
+        const meantFor = repeatFrom === null ? ""
+          : `&takenGeneration=${repeatFrom.takenGeneration}${repeatFrom.holder ? `&takenHolder=${encodeURIComponent(repeatFrom.holder)}` : ""}`;
+        const pathAndQuery = `/api/v1/terminal/${encodeURIComponent(socketRequest.sessionId)}?daemonEpoch=${encodeURIComponent(epoch)}&render=grid${displace ? "&takeover=1" : ""}${meantFor}${attachedEndSequence ? `&afterSequence=${attachedEndSequence}` : ""}`;
         try {
           const socketOrPromise = createWebSocket(pathAndQuery);
           if (socketOrPromise instanceof Promise) {

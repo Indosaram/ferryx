@@ -347,7 +347,9 @@ impl TerminalOutputHub {
                     start_sequence: whole.history_start_sequence,
                 });
             if snapshot.history.len() > payload
-                || whole.as_ref().is_some_and(|whole| whole.history.len() > payload)
+                || whole
+                    .as_ref()
+                    .is_some_and(|whole| whole.history.len() > payload)
             {
                 // A delta this large is no cheaper than a rebuild: hold back the full replay.
                 if after_sequence.is_some() {
