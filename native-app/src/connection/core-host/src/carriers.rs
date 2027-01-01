@@ -32,7 +32,10 @@ pub struct LoopbackRelay {
 
 impl LoopbackRelay {
     pub async fn dial(origin: &str, session_id: &str) -> Option<Arc<Self>> {
-        let url = format!("{}/tunnel/opaque/{session_id}", origin.replacen("http", "ws", 1));
+        let url = format!(
+            "{}/tunnel/opaque/{session_id}",
+            origin.replacen("http", "ws", 1)
+        );
         let (socket, _) = tokio_tungstenite::connect_async(url).await.ok()?;
         let (writer, reader) = socket.split();
         Some(Arc::new(Self {
@@ -63,7 +66,10 @@ impl ByteCarrier for LoopbackRelay {
 
     async fn send(&self, bytes: Vec<u8>) -> Result<(), CarrierError> {
         let mut writer = self.writer.lock().await;
-        writer.send(Message::Binary(bytes.into())).await.map_err(failed)
+        writer
+            .send(Message::Binary(bytes.into()))
+            .await
+            .map_err(failed)
     }
 
     fn close(&self) {
@@ -98,7 +104,10 @@ impl ForeignChannel {
         let ask = self.asked.last.fetch_add(1, Ordering::Relaxed);
         let (tell, told) = oneshot::channel();
         self.asked.waiting.lock().unwrap().insert(ask, tell);
-        println!("{}", json!({ "ask": ask, "channel": self.channel, "what": what, "data": data }));
+        println!(
+            "{}",
+            json!({ "ask": ask, "channel": self.channel, "what": what, "data": data })
+        );
         let answer = told.await.map_err(failed)?;
         match answer["error"].as_str() {
             Some(error) => Err(failed(error)),
@@ -111,11 +120,15 @@ impl ForeignChannel {
 impl ByteCarrier for ForeignChannel {
     async fn receive(&self) -> Result<Option<Vec<u8>>, CarrierError> {
         let data = self.ask("receive", None).await?;
-        data.as_str().map(|data| STANDARD.decode(data).map_err(failed)).transpose()
+        data.as_str()
+            .map(|data| STANDARD.decode(data).map_err(failed))
+            .transpose()
     }
 
     async fn send(&self, bytes: Vec<u8>) -> Result<(), CarrierError> {
-        self.ask("send", Some(STANDARD.encode(bytes))).await.map(|_| ())
+        self.ask("send", Some(STANDARD.encode(bytes)))
+            .await
+            .map(|_| ())
     }
 
     fn close(&self) {

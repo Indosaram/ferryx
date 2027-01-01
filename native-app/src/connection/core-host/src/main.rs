@@ -34,11 +34,22 @@ fn reply(id: u64, result: Result<Value, BridgeError>) {
     }
 }
 
-async fn run(dir: PathBuf, tunnels: Tunnels, asked: Arc<Asked>, call: &Value, id: u64) -> Result<Value, BridgeError> {
+async fn run(
+    dir: PathBuf,
+    tunnels: Tunnels,
+    asked: Arc<Asked>,
+    call: &Value,
+    id: u64,
+) -> Result<Value, BridgeError> {
     let parameters = |name: &str| call[name].clone();
     let tunnel = || {
         let key = call["tunnel"].as_u64().unwrap_or_default();
-        tunnels.lock().unwrap().get(&key).cloned().ok_or(BridgeError::Unreachable)
+        tunnels
+            .lock()
+            .unwrap()
+            .get(&key)
+            .cloned()
+            .ok_or(BridgeError::Unreachable)
     };
     match call["op"].as_str() {
         Some("key") => client_public_key(&dir).await.map(Value::from),
@@ -50,13 +61,18 @@ async fn run(dir: PathBuf, tunnels: Tunnels, asked: Arc<Asked>, call: &Value, id
                 .map_err(|_| BridgeError::InvalidRequest)?;
             let identity = device_identity(&dir).await?;
             let route = prove_direct_route(&dir, &identity, &request).await?;
-            Ok(json!({ "rttMs": route.rtt_ms, "machineAttachPublicKey": route.machine_attach_public_key }))
+            Ok(
+                json!({ "rttMs": route.rtt_ms, "machineAttachPublicKey": route.machine_attach_public_key }),
+            )
         }
         Some("open") => {
             let params: StreamParams = serde_json::from_value(parameters("params"))
                 .map_err(|_| BridgeError::InvalidRequest)?;
             let timeout = Duration::from_millis(call["timeoutMs"].as_u64().unwrap_or(10_000));
-            let loopback = params.relay_origin.as_deref().filter(|origin| origin.starts_with("http://"));
+            let loopback = params
+                .relay_origin
+                .as_deref()
+                .filter(|origin| origin.starts_with("http://"));
             let carrier: Option<Arc<dyn ByteCarrier>> = match (call["channel"].as_u64(), loopback) {
                 (Some(channel), _) => Some(Arc::new(ForeignChannel { channel, asked })),
                 (None, Some(origin)) => {
@@ -108,8 +124,14 @@ async fn main() {
         let id = call["id"].as_u64().expect("an id");
         if call["op"] == "write" {
             // Queued here and not in the task, so that the writes go out in the order of the lines.
-            let tunnel = tunnels.lock().unwrap().get(&call["tunnel"].as_u64().unwrap_or_default()).cloned();
-            let bytes = STANDARD.decode(call["data"].as_str().unwrap_or_default()).expect("base64");
+            let tunnel = tunnels
+                .lock()
+                .unwrap()
+                .get(&call["tunnel"].as_u64().unwrap_or_default())
+                .cloned();
+            let bytes = STANDARD
+                .decode(call["data"].as_str().unwrap_or_default())
+                .expect("base64");
             let written = tunnel.map(|tunnel| tunnel.write_all(bytes));
             tokio::spawn(async move {
                 let result = match written {

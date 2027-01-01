@@ -628,12 +628,14 @@ export function createTunnelTransport(stream: TunnelByteStream, options: TunnelT
     const { status, headers: resHeaders } = await parseHeaders();
     if (status !== 101) {
       const { code, detail, takeoverSupported } = await readUpgradeRefusal(status, resHeaders);
+      const wait = Number(resHeaders["retry-after"]);
+      const retryAfterSeconds = wait > 0 ? wait : undefined;
       if (code !== null) {
         // The message stays fixed text: `detail` is a server-supplied name, and an Error message
         // reaches consoles and generic error surfaces that never sanitize it.
-        throw new TunnelError(code, `server returned status ${status} (${code})`, status, detail, takeoverSupported);
+        throw new TunnelError(code, `server returned status ${status} (${code})`, status, detail, takeoverSupported, retryAfterSeconds);
       }
-      throw new TunnelError("WEBSOCKET_UPGRADE_FAILED", `server returned status ${status}`, status);
+      throw new TunnelError("WEBSOCKET_UPGRADE_FAILED", `server returned status ${status}`, status, undefined, false, retryAfterSeconds);
     }
 
     const acceptExpectedRaw = new TextEncoder().encode(secWebSocketKey + WS_GUID);

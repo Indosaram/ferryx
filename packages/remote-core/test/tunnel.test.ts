@@ -45,6 +45,14 @@ describe("tunnel transport ports", () => {
     expect(stream.isClosed).toBe(true);
   });
 
+  it("tells how long a refused upgrade asks to wait", async () => {
+    const stream = new ScriptedStream();
+    const opening = createTunnelTransport(stream, { crypto: fakeCrypto().crypto, clock: manualClock() }).openWebSocket("/socket");
+    await stream.nextWrite();
+    stream.push("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 42\r\nContent-Length: 0\r\n\r\n");
+    await expect(opening).rejects.toMatchObject({ status: 429, retryAfterSeconds: 42 });
+  });
+
   it("ends a request on the injected clock and never reuses its stream", async () => {
     const stream = new ScriptedStream();
     const clock = manualClock();

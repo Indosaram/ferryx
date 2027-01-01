@@ -113,7 +113,7 @@ describe("events", () => {
     expect(t.live.sockets).toHaveLength(2);
   });
 
-  test.each(["DEVICE_REVOKED", "PLAN_LIMIT", "E2E_REQUIRED"])("%s is not asked again", async (code) => {
+  test.each(["DEVICE_REVOKED", "PLAN_LIMIT_REACHED", "REMOTE_SUSPENDED", "SCHEMA_INCOMPATIBLE", "E2E_REQUIRED"])("%s is not asked again", async (code) => {
     const t = setup();
     t.live.refuseSockets(new ConnectionError(code, "x", 403));
     const { socket } = await events(t);

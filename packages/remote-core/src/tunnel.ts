@@ -104,7 +104,7 @@ export class TunnelError extends Error {
   readonly status?: number;
   /** Server-supplied display text (e.g. the device holding a terminal). Never identity proof. */
   readonly detail?: string;
-  constructor(code: string, message: string, status?: number, detail?: string, readonly takeoverSupported = false) {
+  constructor(code: string, message: string, status?: number, detail?: string, readonly takeoverSupported = false, readonly retryAfterSeconds?: number) {
     super(`${code}: ${message}`);
     this.name = "TunnelError";
     this.code = code;

@@ -1,4 +1,5 @@
 // A WebSocket to one computer that is opened again after every end, whichever path carries it.
+import { faultOf, isTransient } from "./faults";
 import type { Link } from "./link";
 import { RETRY_AFTER_MAX_MS } from "./machine";
 import type { AppStatePort, Clock, NetworkPort, SocketLike } from "./types";
@@ -211,12 +212,6 @@ export function createResumingSocket(link: Link, options: SocketOptions, ports: 
   };
 }
 
-/** Refusals of the events socket that asking again cannot change. */
-const LASTING = new Set([
-  "UNAUTHORIZED", "FORBIDDEN", "MACHINE_KEY_CHANGED", "REPAIR_REQUIRED", "DEVICE_REVOKED", "E2E_REQUIRED", "E2E_UNSUPPORTED",
-  "DAEMON_UPDATE_REQUIRED", "DAEMON_UPGRADE_REQUIRED", "UPDATE_REQUIRED", "UNSUPPORTED", "HOST_UNKNOWN", "MISSING_MACHINE", "PLAN_LIMIT",
-]);
-
 /** The computer's event stream. `onMissed` runs after each opening: events may have been missed. */
 export function createEventsSocket(
   link: Link,
@@ -234,8 +229,8 @@ export function createEventsSocket(
       },
       onState: (state) => handlers.onState?.(state),
       stopsWith: ({ code, status }) => {
-        if (status === 401 || status === 403) return "UNAUTHORIZED";
-        return code && LASTING.has(code) ? code : null;
+        if (status === 401 || status === 403 || code === "UNAUTHORIZED" || code === "FORBIDDEN") return "UNAUTHORIZED";
+        return code && !isTransient(faultOf({ code })) ? code : null;
       },
       delayMs: (attempt) => Math.min(10_000, 1_000 * 2 ** Math.min(attempt, 4)) * (1 - 0.5 * ports.random()),
     },

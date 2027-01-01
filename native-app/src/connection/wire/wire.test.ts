@@ -169,6 +169,7 @@ describe("an account computer over the relay", () => {
   });
 
   test.each([
+    ["a full plan", { status: 402, body: { code: "PLAN_LIMIT_REACHED" } }, { code: "PLAN_LIMIT_REACHED", status: 402 }],
     ["a suspended plan", { status: 403, body: { code: "REMOTE_SUSPENDED" } }, { code: "REMOTE_SUSPENDED", status: 403 }],
     ["a busy relay", { status: 429, body: { code: "RATE_LIMITED" }, headers: { "retry-after": "42" } }, { code: "RATE_LIMITED", retryAfterSeconds: 42 }],
     ["a sleeping computer", { status: 409, body: { code: "MACHINE_OFFLINE" } }, { code: "MACHINE_OFFLINE" }],
