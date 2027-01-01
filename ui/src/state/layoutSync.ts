@@ -538,10 +538,20 @@ function slotFor(
 }
 
 /** The ids of `moved`, as `movedIds` found them, that may have stayed, and those that may have moved in their place. */
-function maybeMovedIds(from: readonly string[], to: readonly string[], moved: ReadonlySet<string>): Set<string> {
+function maybeMovedIds(
+  from: readonly string[], to: readonly string[], moved: ReadonlySet<string>, rankOf: (id: string) => number = () => 1,
+): Set<string> {
   if (moved.size === 0) return new Set();
-  const isMoved = (id: string, rank: number) => movedIds(from, to, (other) => (other === id ? rank : 1)).has(id);
-  return new Set(to.filter((id) => from.includes(id) && isMoved(id, 0) && !isMoved(id, 2)));
+  const isMoved = (id: string, by: number) => movedIds(from, to, (other) => rankOf(other) + (other === id ? by : 0)).has(id);
+  return new Set(to.filter((id) => from.includes(id) && isMoved(id, -0.001) && !isMoved(id, 0.001)));
+}
+
+/** `movedHere` (see `LayoutSyncMemory`) after the order `from` became `to`. */
+function withMoves(movedHere: readonly string[], from: readonly string[], to: readonly string[]): readonly string[] {
+  const moved = movedIds(from, to);
+  const unsure = maybeMovedIds(from, to, moved);
+  const sure = [...moved].filter((id) => !unsure.has(id) && !movedHere.includes(id));
+  return sure.length > 0 ? [...movedHere, ...sure] : movedHere;
 }
 
 /**
@@ -1391,6 +1401,8 @@ export type LayoutSyncMemory = {
   absentAmong?: readonly string[];
   /** The order of `mine` with the tabs of `seen` that were closed here since, each where it was; left out when that is `mine`. */
   order?: readonly string[];
+  /** The tabs that were surely moved here since `seen`: of two that changed places, the orders alone do not tell. */
+  movedHere?: readonly string[];
   /** The order this window had when `seen` was set, with its tabs `seen` lacks; left out when that is `seen`. */
   seenOrder?: readonly string[];
   /** Names and pins of tabs that are gone here, for when another window gives such a tab a pane again. */
@@ -1751,6 +1763,7 @@ export type LayoutMergeInput = {
   offered?: readonly SharedTab[][];
   /** Those of `offered` that the document can have an edit from. */
   arrivable?: readonly SharedTab[][];
+  movedHere?: readonly string[];
   /** The orders of `mine` and `seen` (see `LayoutSyncMemory`). */
   order?: readonly string[];
   seenOrder?: readonly string[];
@@ -1847,7 +1860,7 @@ const SHARED_LEAF_IDS: ReadonlySet<string> = new Set(["leaf-init", "leaf-replace
  * desktop may have opened that one: it keeps the pane, and a session opened here gets its own tab.
  */
 export function mergeLayouts({
-  base, isStart = false, seen, mine, offered = [], arrivable = offered, order: mineOrder = tabIdsOf(mine), seenOrder = tabIdsOf(seen ?? mine), shownSince = [], parted = [], theirs, keepsNames = true, isLocalId = () => false, confirm = () => "live",
+  base, isStart = false, seen, mine, offered = [], arrivable = offered, order: mineOrder = tabIdsOf(mine), seenOrder = tabIdsOf(seen ?? mine), movedHere = [], shownSince = [], parted = [], theirs, keepsNames = true, isLocalId = () => false, confirm = () => "live",
   currentId = (id) => id, isFormer = () => true, contested = new Map(), isOver = () => false,
 }: LayoutMergeInput): MergedLayout {
   const baseTabs = new Map((base ?? []).map((tab) => [tab.id, tab]));
@@ -2019,8 +2032,18 @@ export function mergeLayouts({
   // sides stays where the document has it.
   const theirOrder = tabIdsOf(theirs);
   // Of two that changed places there, the one moved here as well was not moved.
-  const ownMoves = movedIds(seenOrder, mineOrder);
-  let theirMoves = base ? movedIds(tabIdsOf(base), theirOrder, (id) => (ownMoves.has(id) ? 2 : 1)) : new Set<string>();
+  const ownMoves = movedIds(seenOrder, mineOrder, (id) => (movedHere.includes(id) ? 0 : 1));
+  // Tabs that came since lie behind the rest: the one behind more of them is likely to have moved there.
+  const cameBefore = (id: string) => theirOrder.slice(0, theirOrder.indexOf(id)).filter((other) => !baseTabs.has(other)).length;
+  // One that a put without an answer moved first has surely moved since, if that put arrived.
+  const movedAgain = new Set(arrivable.flatMap((sent) => {
+    const moved = movedIds(tabIdsOf(sent), theirOrder);
+    const unsureIds = maybeMovedIds(tabIdsOf(sent), theirOrder, moved);
+    return [...moved].filter((id) => !unsureIds.has(id));
+  }));
+  const rankThere = (id: string) => (movedAgain.has(id) ? 0
+    : 1 - (cameBefore(id) - (ownMoves.has(id) ? 1.5 : 0)) / (theirOrder.length + 2));
+  let theirMoves = base ? movedIds(tabIdsOf(base), theirOrder, rankThere) : new Set<string>();
   let theirsBefore = tabIdsOf(base ?? []);
   let orderBefore = seen ? seenOrder : [];
   // Nearer to what a put without an answer said than to the last document, or with a tab only that put
@@ -2034,7 +2057,7 @@ export function mergeLayouts({
       theirsBefore = orderBefore = tabIdsOf(sent);
     }
   }
-  const unsure = maybeMovedIds(theirsBefore, theirOrder, theirMoves);
+  const unsure = maybeMovedIds(theirsBefore, theirOrder, theirMoves, rankThere);
   const isNaming = keepsNames || theirs.some((tab) => tab.customLabel !== undefined);
   /** The names that the document cannot hold; they stay in the view. */
   const keptHere = new Map<string, string>();
@@ -2050,7 +2073,9 @@ export function mergeLayouts({
       ...tab, pinned: false, customLabel: undefined,
       paneTree: mapPane(tab.paneTree, (leaf) => (isOwnerPlaced(paneKey(tab.id, leaf.leafId), leaf) ? leaf : null)),
     });
-    const left = own && seenTabs.has(their.id) ? undefined : parted.find(({ now }) => now.id === their.id);
+    const gone = own && seenTabs.has(their.id) ? undefined : parted.find(({ now }) => now.id === their.id);
+    // Who brings it back with its name knew it, so that a missing pin was taken off.
+    const left = gone && !gone.isEdited && gone.now.customLabel && gone.now.customLabel === their.customLabel ? undefined : gone;
     const edited = own ?? left?.now;
     const seenTab = left ? left.before : isPlacedTwice && own ? asPlaced(own) : seenTabs.get(their.id);
     const baseTab = left ? left.before : isPlacedTwice ? asPlaced(their) : baseTabs.get(their.id);
@@ -2095,7 +2120,7 @@ export function mergeLayouts({
   // Of two that changed places, the one closed here, where another window keeps it, was not moved.
   const staysThere = new Set(tabIdsOf(fromTheirs));
   const isStaying = (id: string) => staysThere.has(id) || (theirTabs.has(id) && mineTabs.has(id));
-  const moved = new Set([...movedIds(orderBefore.filter(isStaying), mineOrder, (id) => (!mineTabs.has(id) ? 2 : ownMoves.has(id) ? 0 : 1))].filter((id) => !theirMoves.has(id) && mineTabs.has(id)));
+  const moved = new Set([...movedIds(orderBefore.filter(isStaying), mineOrder, (id) => (movedHere.includes(id) ? 0 : !mineTabs.has(id) ? 2 : ownMoves.has(id) ? 0 : 1))].filter((id) => !theirMoves.has(id) && mineTabs.has(id)));
   // A tab opened since has no place to compare with: beside one moved here it goes along.
   const [forth, back] = [tabIdsOf(mine), tabIdsOf(mine).reverse()];
   for (const ids of [forth, back]) {
@@ -2263,8 +2288,11 @@ function withClosed(tabs: SharedTab[], order: readonly string[], seen: SharedTab
 export function withMine<Memory extends LayoutSyncMemory>(memory: Memory, mine: SharedTab[]): Memory {
   const { order: last = tabIdsOf(memory.mine), ...rest } = memory;
   const order = withClosed(mine, last, memory.seen);
-  return { ...rest, mine, ...(same(order, tabIdsOf(mine)) ? {} : { order }) } as Memory;
+  const movedHere = withMoves(memory.movedHere ?? [], tabIdsOf(memory.mine), tabIdsOf(mine));
+  return { ...rest, mine, ...(movedHere.length > 0 ? { movedHere } : {}), ...(same(order, tabIdsOf(mine)) ? {} : { order }) } as Memory;
 }
+
+const isSamePut = (left: SentLayout, right: SentLayout) => left.revision === right.revision && left.tabs === right.tabs;
 
 /** What this window had sent when `doc` is a put of its own whose answer is still out. */
 function sentAs(unanswered: readonly SentLayout[], doc: SharedLayout): SentLayout | undefined {
@@ -2335,7 +2363,8 @@ export function takenUp<Memory extends LayoutSyncMemory>(memory: Memory, restore
     ? memory.mine.filter((tab) => !tab.paneTree && sent.has(tab.id)).map((tab) => tab.id)
     : memory.absent ?? []).filter((id) => !restored.some((tab) => tab.id === id));
   const absentAmong = isRestored ? tabIdsOf(memory.mine) : memory.absentAmong ?? tabIdsOf(memory.mine);
-  const now = withAbsent(restored, inOrderOf(memory.mine, absentAmong), absent);
+  const movedHere = withMoves(memory.movedHere ?? [], tabIdsOf(memory.mine), tabIdsOf(restored));
+  const now = withAbsent(restored, inOrderOf(memory.mine, absentAmong), absent, movedHere);
   const before = leavesByKey(memory.mine);
   const left = leavesByKey(now);
   const take = (tabs: SharedTab[]) => (isRestored ? asRestored : withoutLost)(tabs, memory.mine, now);
@@ -2347,6 +2376,7 @@ export function takenUp<Memory extends LayoutSyncMemory>(memory: Memory, restore
     mine: now,
     absent,
     ...(absent.length > 0 ? { absentAmong } : {}),
+    ...(movedHere.length > 0 ? { movedHere } : {}),
   };
 }
 
@@ -2356,12 +2386,14 @@ function inOrderOf<Tab extends { id: string }>(tabs: readonly Tab[], order: read
 }
 
 /** `tabs` with the tabs `absent` of `last`, where they were there. */
-function withAbsent<Tab extends { id: string }>(tabs: Tab[], last: readonly Tab[], absent: readonly string[]): Tab[] {
+function withAbsent<Tab extends { id: string }>(
+  tabs: Tab[], last: readonly Tab[], absent: readonly string[], movedHere: readonly string[] = [],
+): Tab[] {
   if (absent.length === 0) return tabs;
   const all = [...tabs];
   const lastIds = tabIdsOf(last);
   // A tab moved here since does not take its old neighbours along.
-  const moved = movedIds(lastIds, tabIdsOf(tabs));
+  const moved = movedIds(lastIds, tabIdsOf(tabs), (id) => (movedHere.includes(id) ? 0 : 1));
   last.forEach((tab, index) => {
     if (!absent.includes(tab.id) || all.some((other) => other.id === tab.id)) return;
     let cost = 0;
@@ -2486,6 +2518,7 @@ export function createLayoutSyncLoop({
   let shownSince: readonly ShownPane[] = [];
   let namesDroppedBy = resume?.namesDroppedBy;
   let absent = resume?.absent ?? [];
+  let movedHere = resume?.movedHere ?? [];
   let absentAmong = resume?.absentAmong ?? tabIdsOf(resume?.mine ?? []);
   let parted = resume?.parted ?? [];
   let lastMine: SharedTab[] = resume?.mine ?? [];
@@ -2556,6 +2589,7 @@ export function createLayoutSyncLoop({
 
   /** The layout as it is now. */
   function readAs(tabs: SharedTab[]) {
+    movedHere = withMoves(movedHere, tabIdsOf(lastMine), tabIdsOf(tabs));
     lastMine = tabs;
     order = withClosed(tabs, order, seen);
   }
@@ -2567,6 +2601,7 @@ export function createLayoutSyncLoop({
     seenOrder = withIds(ids, withIds(all, order, order.filter((id) => !all.includes(id))), all.filter((id) => !ids.includes(id)));
     // A closed tab lies where the document has it now, unless that says no other place.
     if (movedIds(seenOrder, order).size > movedIds(seenOrder, now).size) order = withIds(now, seenOrder, ids.filter((id) => !now.includes(id)));
+    movedHere = movedHere.filter((id) => movedIds(seenOrder, now, (other) => (other === id ? 0 : 1)).has(id));
     noteShown(lastMine);
   }
 
@@ -2588,7 +2623,7 @@ export function createLayoutSyncLoop({
   /** `tabs`, read from the layout, with those it still lacks since a restart. */
   function withUnrestored(tabs: SharedTab[]): SharedTab[] {
     absent = absent.filter((id) => !tabs.some((tab) => tab.id === id));
-    return withAbsent(tabs, inOrderOf(lastMine, absentAmong), absent);
+    return withAbsent(tabs, inOrderOf(lastMine, absentAmong), absent, withMoves(movedHere, tabIdsOf(lastMine), tabIdsOf(tabs)));
   }
 
   /** `null` when the local layout could not be read: publishing then would blank the document. */
@@ -2610,14 +2645,14 @@ export function createLayoutSyncLoop({
   }
 
   function memory(): LayoutSyncMemory {
-    return { known, seen, unanswered, doubted, mine: lastMine, named, ...(shownSince.length > 0 ? { shownSince } : {}), ...(namesDroppedBy ? { namesDroppedBy } : {}), ...(absent.length > 0 ? { absent, absentAmong } : {}), ...(parted.length > 0 ? { parted } : {}),
+    return { known, seen, unanswered, doubted, mine: lastMine, named, ...(shownSince.length > 0 ? { shownSince } : {}), ...(namesDroppedBy ? { namesDroppedBy } : {}), ...(absent.length > 0 ? { absent, absentAmong } : {}), ...(movedHere.length > 0 ? { movedHere } : {}), ...(parted.length > 0 ? { parted } : {}),
       ...(same(order, tabIdsOf(lastMine)) ? {} : { order }), ...(!seen || same(seenOrder, tabIdsOf(seen)) ? {} : { seenOrder }) };
   }
 
   function takeUp(now: SharedTab[], isRestored: boolean) {
     isResuming = false;
     const taken = takenUp(memory(), now, isRestored);
-    ({ seen, unanswered, shownSince = [], absent = [], absentAmong = [] } = taken);
+    ({ seen, unanswered, shownSince = [], absent = [], absentAmong = [], movedHere = [] } = taken);
     const ids = tabIdsOf(seen ?? []);
     seenOrder = withIds(ids, seenOrder, seenOrder.filter((id) => !ids.includes(id) && taken.mine.some((tab) => tab.id === id)));
     readAs(taken.mine);
@@ -2699,7 +2734,7 @@ export function createLayoutSyncLoop({
       return false;
     };
     const presumed = mergeLayouts({
-      ...since, isStart, mine: before, order, seenOrder, offered, arrivable, shownSince, parted: returning, theirs, keepsNames: !namesDroppedBy, isLocalId, confirm: presume, isFormer: presumeFormer, isOver: presumeOver,
+      ...since, isStart, mine: before, order, seenOrder, movedHere, offered, arrivable, shownSince, parted: returning, theirs, keepsNames: !namesDroppedBy, isLocalId, confirm: presume, isFormer: presumeFormer, isOver: presumeOver,
     });
     const due = questionWait === null;
     const asked = new Set([...questioned].filter((session) => due || !askedAbout.has(session)));
@@ -2741,7 +2776,7 @@ export function createLayoutSyncLoop({
     const isOver = (session: string) => !live.has(session) && (hasEnded(session) || over.has(session)
       || [owner?.ended, owner?.crashed, owner?.lost].some((sessions) => sessions?.has(session)));
     const isFormer = (session: string) => !live.has(session) && !hasEnded(session) && !owner?.ended.has(session);
-    const merged = mergeLayouts({ ...since, isStart, mine, order, seenOrder, offered, arrivable, shownSince, parted: returning, theirs, keepsNames: !namesDroppedBy, isLocalId, confirm, currentId, isFormer, isOver });
+    const merged = mergeLayouts({ ...since, isStart, mine, order, seenOrder, movedHere, offered, arrivable, shownSince, parted: returning, theirs, keepsNames: !namesDroppedBy, isLocalId, confirm, currentId, isFormer, isOver });
     const placeable = owner && tabless(owner, merged.tabs, mine);
     // A first document adds every pane, but one that a tab may be about to name, here or on another desktop, waits for it.
     const unplaced = seed && owner?.complete && placesTabless?.() === true
@@ -2799,6 +2834,7 @@ export function createLayoutSyncLoop({
       absentAmong = tabIdsOf(merged.view);
       // One that another window closed is not coming back.
       absent = absent.filter((id) => merged.view.some((tab) => tab.id === id));
+      const ownMoves = movedHere;
       const answered = Array.isArray(answer) ? withUnrestored(answer as SharedTab[]) : null;
       // Read in any case: the answer can leave out edits made meanwhile.
       const now = localDocument();
@@ -2806,6 +2842,7 @@ export function createLayoutSyncLoop({
       else if (now) shown = now;
       else return notShown();
       if (!now) readAs(shown);
+      movedHere = ownMoves;
       failedApplies = 0;
     }
     if (doc !== known) record(doc);
@@ -2867,7 +2904,11 @@ export function createLayoutSyncLoop({
 
   /** Every entry is for the current base, of which the owner saves at most one. */
   function remember(sent: SentLayout): void {
-    if (unanswered.some((other) => other.revision === sent.revision && other.tabs === sent.tabs)) return;
+    const known = unanswered.findIndex((other) => isSamePut(other, sent));
+    if (known >= 0) {
+      unanswered = unanswered.map((other, index) => (index === known ? sent : other));
+      return;
+    }
     // A copy, as a memory handed out or resumed from holds the old list.
     unanswered = [...unanswered, sent];
     // Any may be it, so the bound keeps the first sends (made as the owner went away) and the
@@ -2966,6 +3007,8 @@ export function createLayoutSyncLoop({
     // turn a pane the owner misses into a new one.
     doubt(merged, first, mine);
     const put: SentLayout = { revision: baseRevision + 1, tabs: canonicalJson(tabs), mine };
+    // The same put before may have got there, whatever becomes of this one.
+    const isArrivable = unanswered.some((other) => !other.isUnreached && isSamePut(other, put));
     remember(put);
     const sending = send(baseRevision, tabs, mine);
     putting = sending;
@@ -2980,7 +3023,7 @@ export function createLayoutSyncLoop({
       // A put that got no answer may have been the last to get through; the reads tell.
       if (isOwnerUnreached(error) && (error as { code?: unknown }).code !== "TIMEOUT") {
         isReached = false;
-        unanswered = unanswered.map((sent) => (sent.revision === put.revision && sent.tabs === put.tabs ? { ...sent, isUnreached: true } : sent));
+        if (!isArrivable) unanswered = unanswered.map((sent) => (isSamePut(sent, put) ? { ...sent, isUnreached: true } : sent));
         readAgain?.();
       }
       if (mode === "pass" || isOwnerUnreached(error)) retryPublish();

@@ -681,6 +681,9 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       for (const each of edits) {
         if (each.by === device.id && each.target === tab.id && (each.field === "label" || each.field === "pinned") && !sent.has(each.id)) givenUp.add(each.id);
       }
+      // A move of it that was not sent ends with it, like its name.
+      const moves = edits.filter((each) => each.by === device.id && each.field === "order" && each.isMove && each.target === tab.id && !sent.has(each.id));
+      for (const each of edits) if (moves.some((move) => move.by === each.by && move.isMove === each.isMove && each.field === "order" && deepEqualJson(move.value, each.value))) givenUp.add(each.id);
       note("tree", tab.id, GONE);
     }
     if (action.type === "REORDER_TAB") {
@@ -1009,7 +1012,11 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
           continue;
         }
         // Of several the one the owner had first wins, until someone changes what it says.
-        const last = all.length < 2 ? all : winnerOf(all, edits.filter((each) => each.field === field && !each.isMove && each.target === tab.id && !givenUp.has(each.id)));
+        const won = all.length < 2 ? all : winnerOf(all, edits.filter((each) => each.field === field && !each.isMove && each.target === tab.id && !givenUp.has(each.id)));
+        // Whoever closed the tab knowing what it says ended that too, although another's pane starts the tab anew.
+        const last = won.filter((each) => !edits.some((close) => close.field === "tree" && close.target === tab.id
+          && close.value === GONE && close.before.has(each.id)));
+        if (last.length < won.length) skip(`${field} that a close ended`);
         const read = field === "label" ? givenNameOf : (each: SharedTab) => each.pinned;
         const value = read(tab);
         if (last.length > 0 && !last.some((each) => each.value === value)) {
