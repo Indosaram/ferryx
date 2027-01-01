@@ -1,4 +1,4 @@
-import { createContinuityPublisher, createPointerReader, type Inventory, type PointerState, resolveRestore } from "./continuity";
+import { createPublisher, createPointerReader, type Inventory, type PointerState, resolveRestore } from "./continuity";
 import { ConnectionError } from "./faults";
 import { faultRank, noticeFor } from "./notices";
 import type { Phase } from "./machine";
@@ -49,7 +49,7 @@ describe("publishing the chosen session", () => {
     let session = SESSION;
     const writes: { revision: number; signal: AbortSignal; done: ReturnType<typeof deferred<ContinuityPointer>> }[] = [];
     let server = 4;
-    const publisher = createContinuityPublisher({
+    const publisher = createPublisher({
       session: () => session,
       read: async () => pointer(server),
       write(_session, revision, _target, signal) {
@@ -122,7 +122,7 @@ describe("finding the last session", () => {
 
   test("a running session is opened with its epoch", () => {
     const given = inventory({ sessions: { running: () => ({ daemonEpoch: "7" }), complete: false } });
-    expect(resolveRestore(known, given)).toEqual({ kind: "session-alive", target: TARGET, daemonEpoch: "7" });
+    expect(resolveRestore(known, given)).toEqual({ kind: "session-alive", target: TARGET, running: { daemonEpoch: "7" } });
   });
 
   test("a failed read is repeated when the network returns", async () => {

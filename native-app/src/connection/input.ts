@@ -3,8 +3,20 @@
 // A computer with `inputAckV1` numbers the frames, so a frame whose fate is unknown can be sent
 // again and is written once. Every other computer gets a frame once and never again.
 
-export const MAX_UNACKED_FRAMES = 1_024;
-export const MAX_UNACKED_BYTES = 256 * 1024;
+import {
+  appendInput,
+  commitInput,
+  inputText as text,
+  isWriteOutcomeUnknown,
+  newInputStream,
+  parseInputAckHandshake,
+  parseInputControlMessage,
+  rebindInput,
+  sequencedWriteFrame,
+  takeBackInput,
+  type SequencedInputStream as Stream,
+  type UnackedInputFrame as Frame,
+} from "../../../packages/remote-core/src/terminalInput";
 
 export interface InputPorts {
   clientInstanceId: string;
@@ -18,27 +30,9 @@ export interface InputHandlers {
   onUnknown(text: string): void;
 }
 
-interface Frame {
-  seq: number;
-  data: string;
-  bytes: number;
-  hash?: string;
-}
-
-interface Stream {
-  ptyIncarnation: string;
-  inputEpoch: number;
-  nextSeq: number;
-  unacked: Frame[];
-  bytes: number;
-}
-
 type Json = Record<string, unknown>;
 type Send = (text: string) => void;
 type Generation = string | number;
-
-const isCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
-const isUnknownOutcome = (reason: string) => reason.replace(/[_-]/g, "").toLowerCase() === "writeoutcomeunknown";
 
 export function createInput(ports: InputPorts, handlers: InputHandlers) {
   let stream: Stream | null = null;
@@ -59,34 +53,14 @@ export function createInput(ports: InputPorts, handlers: InputHandlers) {
     }
   }
 
-  const text = (frames: readonly Frame[]) => frames.map((frame) => frame.data).join("");
-  const begin = (ptyIncarnation: string, inputEpoch: number) => {
-    stream = { ptyIncarnation, inputEpoch, nextSeq: 1, unacked: [], bytes: 0 };
-  };
-
   /** Sends one frame. A socket that fails keeps it in `unacked` for the next one. */
   function write(of: Stream, frame: Frame): void {
-    attempt(
-      JSON.stringify({
-        type: "remoteWrite",
-        generation: bound?.generation,
-        data: frame.data,
-        clientInstanceId: ports.clientInstanceId,
-        ptyIncarnation: of.ptyIncarnation,
-        inputEpoch: of.inputEpoch,
-        inputSeq: frame.seq,
-        payloadSha256: frame.hash,
-      }),
-    );
+    attempt(sequencedWriteFrame(bound?.generation ?? null, ports.clientInstanceId, of, frame));
   }
 
   function sendSequenced(of: Stream, data: string): void {
-    const bytes = new TextEncoder().encode(data).byteLength;
-    if (of.unacked.length >= MAX_UNACKED_FRAMES || of.bytes + bytes > MAX_UNACKED_BYTES) return handlers.onHeld(data);
-    const frame: Frame = { seq: of.nextSeq, data, bytes };
-    of.nextSeq += 1;
-    of.unacked.push(frame);
-    of.bytes += bytes;
+    const frame = appendInput(of, data);
+    if (!frame) return handlers.onHeld(data);
     hashing = hashing.then(async () => {
       if (stream !== of || !of.unacked.includes(frame)) return;
       let hash: string;
@@ -96,7 +70,7 @@ export function createInput(ports: InputPorts, handlers: InputHandlers) {
         if (stream === of) takeBackFrom(of, frame);
         return;
       }
-      frame.hash = hash;
+      frame.payloadSha256 = hash;
       // Without a socket the frame waits in `unacked`, and the next status sends it.
       if (stream === of && of.unacked.includes(frame) && bound?.sequenced) write(of, frame);
     });
@@ -107,12 +81,8 @@ export function createInput(ports: InputPorts, handlers: InputHandlers) {
    * behind a hole. None of these has left the phone, so the person gets them back in order.
    */
   function takeBackFrom(of: Stream, frame: Frame): void {
-    const at = of.unacked.indexOf(frame);
-    if (at < 0) return;
-    const back = of.unacked.splice(at);
-    of.bytes -= back.reduce((total, { bytes }) => total + bytes, 0);
-    of.nextSeq = frame.seq;
-    handlers.onHeld(text(back));
+    const back = text(takeBackInput(of, frame));
+    if (back) handlers.onHeld(back);
   }
 
   /** Reports what has no known fate: nothing will ask the computer about it any more. */
@@ -143,39 +113,29 @@ export function createInput(ports: InputPorts, handlers: InputHandlers) {
     receive(message: Json, send: Send): boolean {
       switch (message.type) {
         case "remoteStatus": {
-          const { generation, capabilities, ptyIncarnation, inputEpoch } = message;
+          const { generation } = message;
           if (typeof generation !== "string" && typeof generation !== "number") return true;
-          const sequenced = Array.isArray(capabilities) && capabilities.includes("inputAckV1") && typeof ptyIncarnation === "string" && ptyIncarnation !== "";
+          const handshake = parseInputAckHandshake(message);
           const repeated = bound?.sequenced === true && bound.generation === generation;
-          bound = { send, generation, sequenced };
-          if (!sequenced) {
+          bound = { send, generation, sequenced: handshake !== null };
+          if (!handshake) {
             giveUp();
             return true;
           }
-          const epoch = isCount(inputEpoch) && inputEpoch >= 1 ? inputEpoch : null;
-          if (stream && stream.ptyIncarnation === ptyIncarnation && (epoch === null || epoch === stream.inputEpoch)) {
-            if (!repeated) for (const frame of stream.unacked) if (frame.hash) write(stream, frame);
-            return true;
-          }
-          if (stream?.unacked.length) handlers.onUnknown(text(stream.unacked));
-          begin(ptyIncarnation, epoch ?? stream?.inputEpoch ?? 1);
+          const next = rebindInput(stream, handshake);
+          stream = next.stream;
+          if (next.unknown.length) handlers.onUnknown(text(next.unknown));
+          if (next.intact && !repeated) for (const frame of stream.unacked) if (frame.payloadSha256) write(stream, frame);
           return true;
         }
-        case "inputAck": {
-          if (!stream || message.clientInstanceId !== ports.clientInstanceId || message.ptyIncarnation !== stream.ptyIncarnation || message.inputEpoch !== stream.inputEpoch) return true;
-          const { committedSeq } = message;
-          if (!isCount(committedSeq)) return true;
-          // Accepted is not enough: those bytes can still be lost before they are written.
-          stream.unacked = stream.unacked.filter((frame) => frame.seq > committedSeq);
-          stream.bytes = stream.unacked.reduce((total, frame) => total + frame.bytes, 0);
-          return true;
-        }
+        case "inputAck":
         case "inputReset": {
-          const { ptyIncarnation, nextEpoch, reason } = message;
-          if (typeof ptyIncarnation !== "string" || !isCount(nextEpoch) || typeof reason !== "string") return true;
+          const control = parseInputControlMessage(message);
+          if (control?.type === "inputAck") commitInput(stream, ports.clientInstanceId, control);
+          if (control?.type !== "inputReset") return true;
           const pending = text(stream?.unacked ?? []);
-          if (pending) (isUnknownOutcome(reason) ? handlers.onUnknown : handlers.onHeld)(pending);
-          begin(ptyIncarnation, nextEpoch);
+          if (pending) (isWriteOutcomeUnknown(control) ? handlers.onUnknown : handlers.onHeld)(pending);
+          stream = newInputStream(control.ptyIncarnation, control.nextEpoch);
           return true;
         }
         default:
