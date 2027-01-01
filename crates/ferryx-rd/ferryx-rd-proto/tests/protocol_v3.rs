@@ -502,6 +502,7 @@ fn video_payloads_round_trip_and_enforce_caps() {
         width: 3840,
         height: 2160,
         is_key_frame: true,
+        screen_idle: false,
         // 12 chunks can carry at most 12 * MAX_VIDEO_CHUNK_BYTES; this size
         // needs 362 chunks (362 * 1382 = 500284 >= 500000).
         total_chunks: 362,
@@ -755,6 +756,7 @@ truncation_test!(
         width: 1920,
         height: 1080,
         is_key_frame: true,
+        screen_idle: false,
         total_chunks: 2,
         total_size: 1024
     }

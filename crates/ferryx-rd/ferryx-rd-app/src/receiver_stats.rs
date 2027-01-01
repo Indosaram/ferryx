@@ -1000,6 +1000,7 @@ mod tests {
                 width: 2,
                 height: 2,
                 is_key_frame: id == 0,
+                screen_idle: false,
                 total_chunks: 1,
                 total_size: 1,
             };
@@ -1026,7 +1027,7 @@ mod tests {
                     loss_ratio: frames.congestion_loss_ratio(now),
                     delay_gradient_ms_per_s: frames.delay_gradient_ms_per_s(now),
                     receive_rate_bps: stats.abr_receive_bps(now),
-                    video_idle: frames.video_idle(now),
+                    video_idle: frames.video_idle(),
                 };
                 abr.evaluate_stream(signals, now);
             }

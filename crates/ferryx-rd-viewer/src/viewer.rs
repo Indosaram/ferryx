@@ -15,7 +15,7 @@ use ferryx_rd_decode::{
 };
 use ferryx_rd_proto::{
     ControlMessage, DisplayModeStatus, StreamCodecPreference, StreamOptionsActive,
-    StreamOptionsRequest, StreamPath,
+    StreamOptionsRequest, StreamPath, ViewerTimingReport,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -1714,7 +1714,25 @@ struct JpegEncodeJob {
     picture: DecodedVideoFrame,
     decode_us: u64,
     received: Instant,
+    decode_started: Instant,
     present_started: Instant,
+}
+
+/// Counts the frame as presented and reports how long this viewer held it.
+fn report_presented(
+    session: &ClientSession,
+    frame_id: u32,
+    received: Instant,
+    decode_started: Instant,
+    present_started: Instant,
+    presented: Instant,
+) {
+    let _ = session.frame_presented(frame_id);
+    let _ = session.viewer_timing(ViewerTimingReport {
+        frame_id: u64::from(frame_id),
+        decode_wait_us: micros(decode_started.saturating_duration_since(received)),
+        presentation_hold_us: micros(presented.saturating_duration_since(present_started)),
+    });
 }
 
 fn spawn_jpeg_worker(
@@ -1768,7 +1786,14 @@ fn spawn_jpeg_worker(
                             job.picture.frame.height,
                             now,
                         );
-                        let _ = session.frame_presented(job.frame_id);
+                        report_presented(
+                            &session,
+                            job.frame_id,
+                            job.received,
+                            job.decode_started,
+                            job.present_started,
+                            now,
+                        );
                     }
                     Err(error) => {
                         tracing::debug!(%error, "remote desktop jpeg encode failed");
@@ -1989,7 +2014,14 @@ fn decode_loop(context: DecodeContext) {
                     pic_height,
                     now,
                 );
-                let _ = session.frame_presented(frame_id);
+                report_presented(
+                    &session,
+                    frame_id,
+                    received,
+                    decode_started,
+                    present_started,
+                    now,
+                );
             }
             Some(Presented::ChannelClosed) => {
                 signals.viewer_closed.store(true, Ordering::SeqCst);
@@ -2014,6 +2046,7 @@ fn decode_loop(context: DecodeContext) {
                             picture,
                             decode_us,
                             received,
+                            decode_started,
                             present_started,
                         });
                     }
@@ -2066,6 +2099,7 @@ mod tests {
                     width: 2,
                     height: 2,
                     is_key_frame: key,
+                    screen_idle: false,
                     total_chunks: 1,
                     total_size: 1,
                 },
@@ -2074,6 +2108,19 @@ mod tests {
             },
             Instant::now(),
         )
+    }
+
+    #[test]
+    fn presented_frame_reports_its_decode_wait_and_presentation_hold() {
+        let mut config = ferryx_rd_app::SessionConfig::direct("127.0.0.1", "test");
+        config.pairing_store_path = Some("unused-pairings.json".into());
+        let session = ClientSession::new(config).unwrap();
+        let received = Instant::now();
+        let at = |ms: u64| received + Duration::from_millis(ms);
+        report_presented(&session, 7, received, at(20), at(25), at(33));
+        let snapshot = session.receiver_snapshot().unwrap();
+        assert_eq!(snapshot.viewer_decode_wait_us.unwrap().max_us, 20_000);
+        assert_eq!(snapshot.viewer_presentation_hold_us.unwrap().max_us, 8_000);
     }
 
     fn next_id(slot: &FrameQueueSlot) -> u32 {

@@ -1843,6 +1843,11 @@ trait MediaHandle: Send {
     fn codec(&self) -> StreamCodecPreference {
         StreamCodecPreference::H264
     }
+    /// Frames submitted to the encoder from this instant on show a still screen: see
+    /// `idle_gate`. `None` while the screen is active.
+    fn idle_since(&self) -> Option<Instant> {
+        None
+    }
     fn force_key_frame(&self) -> Result<(), SessionError>;
     fn update_bitrate(&self, bitrate: u32) -> Result<(), SessionError>;
     fn stop(&mut self);
@@ -2043,6 +2048,8 @@ struct MacMediaState {
     controls: Mutex<MacMediaControls>,
     /// A forced keyframe may find no new picture to encode: see `idle_gate`.
     refresh: std::sync::atomic::AtomicBool,
+    /// See [`MediaHandle::idle_since`].
+    idle_since: Mutex<Option<Instant>>,
     encoder: Mutex<Option<Arc<VideoToolboxEncoder>>>,
     wakeup: Mutex<Option<Arc<crate::capture_macos::Wakeup>>>,
     terminal: Mutex<Option<Arc<crate::capture_macos::TerminalSignal>>>,
@@ -2052,6 +2059,10 @@ struct MacMediaState {
 impl MacMediaState {
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn set_idle_since(&self, since: Option<Instant>) {
+        *self.idle_since.lock().expect("media idle state poisoned") = since;
     }
 
     // Keep the pending compressed packet until sent. Only cancellation or an
@@ -2370,10 +2381,12 @@ impl MediaSource for MacMediaSource {
                         if gate.changed(now) {
                             encoder.force_key_frame()?;
                         }
+                        state.set_idle_since(gate.idle_since());
                         last_surface = Some(frame.clone());
                         encoder.submit_surface(frame)?;
                     } else if let Some(frame) = &last_surface {
                         if gate.unchanged(now, !awaiting_keyframe, refresh) {
+                            state.set_idle_since(gate.idle_since());
                             encoder.submit_surface(frame.repeated(now))?;
                         }
                     }
@@ -2488,6 +2501,14 @@ impl MediaHandle for MacMediaHandle {
                 VtCodec::H264 => StreamCodecPreference::H264,
             })
             .unwrap_or(StreamCodecPreference::Auto)
+    }
+
+    fn idle_since(&self) -> Option<Instant> {
+        *self
+            .state
+            .idle_since
+            .lock()
+            .expect("media idle state poisoned")
     }
 
     fn readiness(&self) -> Option<Result<(), String>> {
@@ -3543,6 +3564,9 @@ impl MediaHandle for WindowsMediaHandle {
     fn codec(&self) -> StreamCodecPreference {
         self.codec
     }
+    fn idle_since(&self) -> Option<Instant> {
+        self.workers.handoff.idle_since()
+    }
     fn force_key_frame(&self) -> Result<(), SessionError> {
         self.workers
             .handoff
@@ -3953,6 +3977,9 @@ impl MediaHandle for LinuxMediaHandle {
     }
     fn codec(&self) -> StreamCodecPreference {
         self.codec
+    }
+    fn idle_since(&self) -> Option<Instant> {
+        self.workers.handoff.idle_since()
     }
     fn force_key_frame(&self) -> Result<(), SessionError> {
         self.workers
@@ -6343,6 +6370,11 @@ impl HostServer {
                                             if sender.needs_keyframe && !frame.is_key_frame {
                                                 continue;
                                             }
+                                            sender.idle_since = sender_pipeline
+                                                .lock()
+                                                .expect("pipeline slot poisoned")
+                                                .as_ref()
+                                                .and_then(|media| media.idle_since());
                                             let size = frame.data.len();
                                             let is_key = frame.is_key_frame;
                                             if let Err(err) = sender.send_frame(
@@ -8214,6 +8246,8 @@ struct UdpSender {
     idr_limiter: Arc<crate::idr::ForcedIdrLimiter>,
     pending: Option<PendingVideo>,
     incremental: bool,
+    /// [`MediaHandle::idle_since`] as of the frame being sent.
+    idle_since: Option<Instant>,
     needs_keyframe: bool,
     last_idr_request: Option<Instant>,
     send_capacity: usize,
@@ -8395,6 +8429,11 @@ impl UdpSender {
             width: width.min(u16::MAX as u32) as u16,
             height: height.min(u16::MAX as u32) as u16,
             is_key_frame: frame.is_key_frame,
+            // Judged per frame: one encoded before the screen went still is active video,
+            // however long a slow path held it back.
+            screen_idle: self
+                .idle_since
+                .is_some_and(|since| frame.encode_started_at >= since),
             total_chunks: u16::try_from(chunk_count)
                 .map_err(|_| SessionError::Store("encoded frame has too many chunks".into()))?,
             total_size: u32::try_from(frame.data.len())

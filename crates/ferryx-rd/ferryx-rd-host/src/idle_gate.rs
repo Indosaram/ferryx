@@ -15,6 +15,9 @@
 //!    [`REFINEMENT_FRAMES`] more times, [`REFINEMENT_INTERVAL`] apart, so rate control can
 //!    spend the free bits on sharpness. After that no video is sent until rule 1 applies.
 //!
+//! Every frame header tells the viewer whether rule 3 is in force (`FrameHeader::screen_idle`,
+//! from [`IdleGate::idle_since`]), so its bitrate control never has to guess why video stopped.
+//!
 //! A keyframe the viewer asks for while the screen is still has no new picture to ride on, so
 //! the loops submit the last picture again (`refresh`).
 
@@ -38,6 +41,8 @@ pub(crate) struct IdleGate {
     /// When the picture last changed; `None` before the first picture.
     changed_at: Option<Instant>,
     submitted_at: Option<Instant>,
+    /// When the first picture of the current still screen was submitted.
+    idle_since: Option<Instant>,
     refinements: u8,
     submitted: u64,
     skipped: u64,
@@ -49,6 +54,7 @@ impl IdleGate {
             keepalive,
             changed_at: None,
             submitted_at: None,
+            idle_since: None,
             refinements: 0,
             submitted: 0,
             skipped: 0,
@@ -61,6 +67,7 @@ impl IdleGate {
             .changed_at
             .is_some_and(|at| now.saturating_duration_since(at) >= IDLE_AFTER);
         self.changed_at = Some(now);
+        self.idle_since = None;
         self.refinements = 0;
         self.submit(now);
         wake
@@ -70,9 +77,9 @@ impl IdleGate {
     /// `ready`: the encoder has produced a keyframe. `refresh`: a forced keyframe waits for
     /// a picture.
     pub fn unchanged(&mut self, now: Instant, ready: bool, refresh: bool) -> bool {
-        if self.changed_at.is_none() {
+        let Some(changed_at) = self.changed_at else {
             return false;
-        }
+        };
         let due = self.next_due(ready).is_some_and(|at| now >= at);
         if !due && !refresh {
             self.skipped += 1;
@@ -81,8 +88,16 @@ impl IdleGate {
         if due && ready {
             self.refinements = (self.refinements + 1).min(REFINEMENT_FRAMES);
         }
+        if now.saturating_duration_since(changed_at) >= IDLE_AFTER {
+            self.idle_since.get_or_insert(now);
+        }
         self.submit(now);
         true
+    }
+
+    /// Pictures submitted at or after this show a still screen; `None` while it is active.
+    pub fn idle_since(&self) -> Option<Instant> {
+        self.idle_since
     }
 
     /// When the unchanged picture is due again; `None` while video is stopped.
@@ -148,6 +163,7 @@ impl<T: Clone> FramePump<T> {
         now: Instant,
     ) -> bool {
         let wake = self.gate.changed(now);
+        handoff.set_idle_since(self.gate.idle_since());
         self.last = Some(frame.clone());
         handoff.publish_frame(frame, wake)
     }
@@ -169,6 +185,7 @@ impl<T: Clone> FramePump<T> {
         {
             return !handoff.is_stopped();
         }
+        handoff.set_idle_since(self.gate.idle_since());
         handoff.publish_frame(repeat(last), false)
     }
 }
@@ -268,6 +285,33 @@ mod tests {
         // The stream is active again: following changes are ordinary frames.
         rig.tick(3);
         assert_eq!(rig.packets[1], (changed_at + FRAME, 3, false));
+    }
+
+    #[test]
+    fn idle_is_signaled_from_the_first_refinement_until_the_next_change() {
+        let mut rig = Rig::new(None);
+        let start = rig.now;
+        rig.run(1, IDLE_AFTER + REFINEMENT_INTERVAL);
+        assert_eq!(rig.handoff.idle_since(), None);
+        let idle_at = start + IDLE_AFTER + REFINEMENT_INTERVAL;
+        rig.run(1, Duration::from_secs(60));
+        assert_eq!(rig.handoff.idle_since(), Some(idle_at));
+        // A keyframe the viewer asks for shows the same still screen.
+        assert!(rig.handoff.control(true, None));
+        rig.encode();
+        rig.run(1, FRAME);
+        assert_eq!(rig.handoff.idle_since(), Some(idle_at));
+        rig.tick(2);
+        assert_eq!(rig.handoff.idle_since(), None);
+    }
+
+    #[test]
+    fn slow_video_is_never_signaled_as_idle() {
+        let mut rig = Rig::new(None);
+        for picture in 0..10 {
+            rig.run(picture, Duration::from_secs(1));
+            assert_eq!(rig.handoff.idle_since(), None);
+        }
     }
 
     #[test]

@@ -76,6 +76,9 @@ impl MediaHandle for GpuMediaHandle {
             LinuxVideoCodec::Mjpeg => StreamCodecPreference::Auto,
         }
     }
+    fn idle_since(&self) -> Option<Instant> {
+        self.workers.handoff.idle_since()
+    }
     fn force_key_frame(&self) -> Result<(), SessionError> {
         self.workers
             .handoff
@@ -391,6 +394,7 @@ fn try_start_gpu(
                     ) {
                         Ok(Some(frame)) => {
                             let wake = !std::mem::take(&mut repeat) && gate.changed(Instant::now());
+                            handoff.set_idle_since(gate.idle_since());
                             if !handoff.publish_frame(frame, wake) {
                                 break;
                             }

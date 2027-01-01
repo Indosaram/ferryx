@@ -32,11 +32,6 @@ const DELAY_WINDOW: Duration = Duration::from_secs(1);
 const MAX_DELAY_SAMPLES: usize = 512;
 const MIN_DELAY_SAMPLES: usize = 5;
 const MIN_DELAY_SPAN: Duration = Duration::from_millis(200);
-/// No new frame for this long means the host stopped sending: it skips unchanged pictures.
-const VIDEO_IDLE_AFTER: Duration = Duration::from_millis(250);
-/// A still screen is followed by two refinement frames, so only the third frame after a
-/// silence, or a keyframe (the host wakes with one), shows that the screen moves again.
-const ACTIVE_STREAK: u8 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssembledFrame {
@@ -298,9 +293,8 @@ pub struct FrameAssembler {
     delay_base: Option<(Instant, u32)>,
     completed_frames: u64,
     completed_started_at: Option<Instant>,
-    last_header_at: Option<Instant>,
-    /// Frames since the last silence, up to [`ACTIVE_STREAK`].
-    header_streak: u8,
+    /// Newest frame header's id and its `screen_idle` flag.
+    newest_header: Option<(u32, bool)>,
 }
 
 /// Serial-number ordering on the u32 frame-id ring: is `a` at or after `b`?
@@ -413,7 +407,12 @@ impl FrameAssembler {
             // Nothing the viewer does later (decoder queue, presentation hold) is in it, so a
             // slow viewer cannot look like a congested path.
             self.record_delay(now, timestamp_ms);
-            self.record_activity(now, header.is_key_frame);
+            if self
+                .newest_header
+                .is_none_or(|(newest, _)| serial_not_before(frame_id, newest))
+            {
+                self.newest_header = Some((frame_id, header.screen_idle));
+            }
             let mut payload_bytes = 0;
             let mut admitted = ChunkStorage::Empty;
             admit_chunks(&mut admitted, &mut payload_bytes, chunks, &header);
@@ -645,27 +644,10 @@ impl FrameAssembler {
         }
     }
 
-    fn record_activity(&mut self, now: Instant, is_key_frame: bool) {
-        if self.silent(now) {
-            self.header_streak = 0;
-        }
-        self.header_streak = if is_key_frame {
-            ACTIVE_STREAK
-        } else {
-            (self.header_streak + 1).min(ACTIVE_STREAK)
-        };
-        self.last_header_at = Some(now);
-    }
-
-    fn silent(&self, now: Instant) -> bool {
-        self.last_header_at
-            .is_some_and(|at| now.saturating_duration_since(at) >= VIDEO_IDLE_AFTER)
-    }
-
-    /// The host has stopped sending video, or sends only the refinement frames of a still
-    /// screen. `false` before the first frame, when nothing is known yet.
-    pub fn video_idle(&self, now: Instant) -> bool {
-        self.last_header_at.is_some() && (self.header_streak < ACTIVE_STREAK || self.silent(now))
+    /// The host said in its newest frame that the screen is still, which is why video is sparse
+    /// or has stopped. Silence alone never counts: a stalled path and slow video look the same.
+    pub fn video_idle(&self) -> bool {
+        self.newest_header.is_some_and(|(_, idle)| idle)
     }
 
     pub fn completed_frames(&self) -> u64 {
@@ -687,8 +669,7 @@ impl FrameAssembler {
         self.delay_base = None;
         self.completed_frames = 0;
         self.completed_started_at = None;
-        self.last_header_at = None;
-        self.header_streak = 0;
+        self.newest_header = None;
     }
 
     #[inline]
@@ -979,6 +960,7 @@ mod receiver_timing_tests {
             width: 1,
             height: 1,
             is_key_frame: false,
+            screen_idle: false,
             total_chunks: 2,
             total_size: 2,
         }
@@ -1466,6 +1448,7 @@ mod transport_signal_tests {
             width: 1,
             height: 1,
             is_key_frame: false,
+            screen_idle: false,
             total_chunks,
             total_size: u32::from(total_chunks),
         }
@@ -1564,36 +1547,34 @@ mod transport_signal_tests {
     }
 
     #[test]
-    fn video_is_idle_through_silence_and_refinements_until_the_wake_keyframe() {
+    fn video_is_idle_only_while_the_newest_header_says_so() {
         let start = Instant::now();
-        let at = |ms: u64| start + Duration::from_millis(ms);
         let mut frames = FrameAssembler::default();
-        let push = |frames: &mut FrameAssembler, id: u32, key: bool, ms: u64| {
+        let push = |frames: &mut FrameAssembler, id: u32, idle: bool, ms: u64| {
             let mut header = header(id, 1);
-            header.is_key_frame = key;
-            frames.push_header(header, ms as u32, at(ms)).unwrap();
-            frames.push_chunk(chunk(id, 0), at(ms)).unwrap();
+            header.screen_idle = idle;
+            let at = start + Duration::from_millis(ms);
+            frames.push_header(header, ms as u32, at).unwrap();
+            frames.push_chunk(chunk(id, 0), at).unwrap();
         };
-        assert!(!frames.video_idle(start), "unknown before the first frame");
-        push(&mut frames, 0, true, 0);
-        for id in 1..10 {
-            push(&mut frames, id, false, u64::from(id) * 16);
+        assert!(!frames.video_idle(), "unknown before the first frame");
+        // One frame per second is slow video, not a still screen.
+        for id in 0..5 {
+            push(&mut frames, id, false, u64::from(id) * 1_000);
+            assert!(!frames.video_idle());
         }
-        assert!(!frames.video_idle(at(144 + 249)));
-        assert!(frames.video_idle(at(144 + 250)));
-        // The host's two refinement frames, 150 ms apart.
-        push(&mut frames, 10, false, 1_800);
-        assert!(frames.video_idle(at(1_800)));
-        push(&mut frames, 11, false, 1_950);
-        assert!(frames.video_idle(at(1_950)));
-        assert!(frames.video_idle(at(60_000)));
-        push(&mut frames, 12, true, 60_000);
-        assert!(!frames.video_idle(at(60_000)));
-        // Hosts without wake keyframes: the third frame in a row ends it.
-        for (id, idle) in [(13, true), (14, true), (15, false)] {
-            push(&mut frames, id, false, 100_000 + u64::from(id));
-            assert_eq!(frames.video_idle(at(100_000 + u64::from(id))), idle);
-        }
+        // The first refinement frame is enough, and the silence after it changes nothing.
+        push(&mut frames, 6, true, 5_650);
+        assert!(frames.video_idle());
+        // A reordered older frame does not wake the stream.
+        push(&mut frames, 5, false, 5_651);
+        assert!(frames.video_idle());
+        // The next changed picture does, keyframe or not.
+        push(&mut frames, 7, false, 60_000);
+        assert!(!frames.video_idle());
+        push(&mut frames, 8, true, 62_000);
+        frames.clear();
+        assert!(!frames.video_idle());
     }
 
     #[test]
@@ -1646,6 +1627,7 @@ mod transport_signal_tests {
             width: 3840,
             height: 2160,
             is_key_frame: true,
+            screen_idle: false,
             total_chunks,
             total_size: total_size as u32,
         };
@@ -1720,6 +1702,7 @@ mod transport_signal_tests {
                         width: 3840,
                         height: 2160,
                         is_key_frame: frame_id % 60 == 0,
+                        screen_idle: false,
                         total_chunks,
                         total_size: total_size as u32,
                     },

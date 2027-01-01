@@ -41,6 +41,8 @@ pub(crate) struct Handoff<T> {
     cancelled: AtomicBool,
     #[cfg(any(target_os = "windows", target_os = "linux", test))]
     keyframe_emitted: AtomicBool,
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
+    idle_since: Mutex<Option<Instant>>,
     #[cfg(target_os = "linux")]
     readiness_wake: (
         std::os::unix::net::UnixStream,
@@ -67,6 +69,8 @@ impl<T> Handoff<T> {
             cancelled: AtomicBool::new(false),
             #[cfg(any(target_os = "windows", target_os = "linux", test))]
             keyframe_emitted: AtomicBool::new(false),
+            #[cfg(any(target_os = "windows", target_os = "linux", test))]
+            idle_since: Mutex::new(None),
             #[cfg(target_os = "linux")]
             readiness_wake: std::os::unix::net::UnixStream::pair()
                 .expect("native readiness wake socket"),
@@ -155,6 +159,17 @@ impl<T> Handoff<T> {
     #[cfg(any(target_os = "windows", target_os = "linux", test))]
     pub fn keyframe_emitted(&self) -> bool {
         self.keyframe_emitted.load(Ordering::Relaxed)
+    }
+
+    /// The capture side reports [`super::idle_gate::IdleGate::idle_since`] before it publishes.
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
+    pub fn set_idle_since(&self, since: Option<Instant>) {
+        *self.idle_since.lock().expect("native handoff poisoned") = since;
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux", test))]
+    pub fn idle_since(&self) -> Option<Instant> {
+        *self.idle_since.lock().expect("native handoff poisoned")
     }
 
     #[cfg(any(target_os = "windows", target_os = "linux", test))]

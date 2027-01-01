@@ -436,7 +436,7 @@ impl SessionStateInner {
             loss_ratio: self.frames.congestion_loss_ratio(now),
             delay_gradient_ms_per_s: self.frames.delay_gradient_ms_per_s(now),
             receive_rate_bps: self.receiver.abr_receive_bps(now),
-            video_idle: self.frames.video_idle(now),
+            video_idle: self.frames.video_idle(),
         }
     }
 
@@ -665,7 +665,8 @@ impl ClientSession {
         Ok(())
     }
 
-    /// How long the viewer held a frame. Shown in the receiver snapshot only.
+    /// A renderer calls this with [`Self::frame_presented`] to say how long it held the frame.
+    /// Shown in the receiver snapshot only; bitrate control reads arrival times instead.
     pub fn viewer_timing(
         &self,
         report: ferryx_rd_proto::ViewerTimingReport,
@@ -4344,6 +4345,7 @@ mod owned_abr_tests {
                             width: 2,
                             height: 2,
                             is_key_frame: false,
+                            screen_idle: false,
                             total_chunks: 1,
                             total_size: 1,
                         },
@@ -4385,6 +4387,89 @@ mod owned_abr_tests {
             Some((500_000, 8_000_000))
         );
         assert_eq!(session.tick_abr(std::time::Instant::now()).unwrap(), None);
+    }
+
+    /// A second of 60 fps video whose queueing delay grows by 3 ms per frame; returns the
+    /// arrival of its last frame, which carries the host's `screen_idle` flag.
+    fn feed_growing_delay(
+        state: &mut SessionStateInner,
+        start: std::time::Instant,
+        screen_idle: bool,
+    ) -> std::time::Instant {
+        let mut now = start;
+        for id in 0..60_u32 {
+            let sent_ms = id * 16;
+            now = start + Duration::from_millis(u64::from(sent_ms + id * 3));
+            let header = FrameHeader {
+                frame_id: id,
+                width: 2,
+                height: 2,
+                is_key_frame: id == 0,
+                screen_idle: screen_idle && id == 59,
+                total_chunks: 1,
+                total_size: 1,
+            };
+            state.receiver.observe_datagram(id, 16_000, now);
+            state.frames.push_header(header, sent_ms, now).unwrap();
+            let chunk = ferryx_rd_proto::FrameChunk {
+                frame_id: id,
+                chunk_index: 0,
+                data: vec![0],
+            };
+            assert!(state.frames.push_chunk(chunk, now).unwrap().is_some());
+        }
+        now
+    }
+
+    #[test]
+    fn a_congested_stall_backs_off_and_only_the_host_signal_freezes_the_bitrate() {
+        let start = std::time::Instant::now();
+        for (screen_idle, expect_backoff) in [(false, true), (true, false)] {
+            let mut state = SessionStateInner::default();
+            state.confirm_abr(8_000_000);
+            let last = feed_growing_delay(&mut state, start, screen_idle);
+            // The path then stalls: nothing arrives and nothing counts as lost.
+            let stalled = last + Duration::from_millis(400);
+            let signals = state.abr_signals(stalled);
+            assert_eq!(signals.video_idle, screen_idle);
+            assert_eq!(signals.loss_ratio, 0.0);
+            assert!(signals.delay_gradient_ms_per_s > 15.0, "{signals:?}");
+            let abr = state.abr.as_mut().unwrap();
+            assert_eq!(
+                abr.evaluate_stream(signals, stalled).is_some(),
+                expect_backoff
+            );
+        }
+    }
+
+    #[test]
+    fn viewer_timing_reaches_the_snapshot_and_no_abr_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = SessionConfig::direct("127.0.0.1", "viewer-timing");
+        config.pairing_store_path = Some(dir.path().join("pairing.json"));
+        let session = ClientSession::new(config).unwrap();
+        let start = std::time::Instant::now();
+        let now = {
+            let mut state = session.state.lock().unwrap();
+            state.confirm_abr(8_000_000);
+            feed_growing_delay(&mut state, start, false)
+        };
+        let before = session.state.lock().unwrap().abr_signals(now);
+        session
+            .viewer_timing(ferryx_rd_proto::ViewerTimingReport {
+                frame_id: 59,
+                decode_wait_us: 900_000,
+                presentation_hold_us: 700_000,
+            })
+            .unwrap();
+        assert_eq!(session.state.lock().unwrap().abr_signals(now), before);
+        let snapshot = session.receiver_snapshot().unwrap();
+        assert_eq!(snapshot.viewer_decode_wait_us.unwrap().max_us, 900_000);
+        assert_eq!(
+            snapshot.viewer_presentation_hold_us.unwrap().max_us,
+            700_000
+        );
+        assert_eq!(snapshot.abr_target_bitrate, Some(8_000_000));
     }
 
     #[test]
@@ -5374,6 +5459,7 @@ mod receiver_clock_tests {
                     width: 1,
                     height: 1,
                     is_key_frame: true,
+                    screen_idle: false,
                     total_chunks: 1,
                     total_size: 1,
                 }

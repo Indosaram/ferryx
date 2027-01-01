@@ -113,6 +113,7 @@ fn header() -> FrameHeader {
         width: 2,
         height: 2,
         is_key_frame: true,
+        screen_idle: false,
         total_chunks: 3,
         total_size: 7,
     }

@@ -51,7 +51,8 @@ pub struct AbrSignals {
     pub delay_gradient_ms_per_s: f64,
     /// Measured media receive rate in bits per second.
     pub receive_rate_bps: Option<f64>,
-    /// The host stopped sending because the screen is still.
+    /// The host reported a still screen, so little or no video is expected. Never inferred from
+    /// missing frames, which are also what a congested path looks like.
     pub video_idle: bool,
 }
 

@@ -533,6 +533,9 @@ impl MediaHandle for WindowsGpuMediaHandle {
             VideoCodec::Hevc => StreamCodecPreference::Hevc,
         }
     }
+    fn idle_since(&self) -> Option<Instant> {
+        self.workers.handoff.idle_since()
+    }
     fn force_key_frame(&self) -> Result<(), SessionError> {
         self.workers
             .handoff
