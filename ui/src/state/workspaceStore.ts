@@ -8630,10 +8630,24 @@ export function planSpawnedAgentAdoption(
   event: AgentSpawnedEvent,
   identity: { incarnation: string | null; targetEpoch: string | null; frontendSessionId: string; newLeafId: string },
 ): SpawnedAgentAdoption | null {
-  if (!event.parentSessionId) return null;
+  if (!event.parentSessionId && !event.remoteTerminal) return null;
   if (state.workspaceId !== undefined && state.workspaceId !== event.workspaceId) return null;
   const sessions = Object.values(state.sessions);
   if (sessions.some((session) => session.backendSessionId === event.sessionId)) return null;
+  if (event.remoteTerminal) {
+    // A terminal a remote device opened: a background tab in its worktree. An SSH host names no
+    // directory, so it lands in the project's first worktree.
+    const worktree = event.cwd
+      ? state.worktrees.find((candidate) => canonicalWorktreeKey(candidate.path) === canonicalWorktreeKey(event.cwd!))
+      : state.worktrees[0];
+    return worktree
+      ? {
+          kind: "tab",
+          worktreePath: worktree.path,
+          backend: { sessionId: event.sessionId, daemonEpoch: event.daemonEpoch, incarnation: identity.incarnation },
+        }
+      : null;
+  }
   const parent = sessions.find((session) => session.backendSessionId === event.parentSessionId);
   if (!parent) return null;
   // The event names the serving daemon; a proxy pane is bound to the paired machine's epoch.

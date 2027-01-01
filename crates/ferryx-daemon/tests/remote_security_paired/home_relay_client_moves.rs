@@ -260,20 +260,11 @@ impl World {
             .await;
         let token = answer["token"].as_str().unwrap();
         assert_eq!(auth.validate_token(token).unwrap().name, "phone");
-        // Per-device grant (todo 9): the phone may attach the workspace the
-        // fixture focuses, replacing the retired single-desktop-selection lock.
-        let device_id = answer["device"]["id"].as_str().unwrap().to_string();
+        // Per-device grant (todo 9): the phone may attach the machine's local panes.
+        let device_id = answer["device"]["id"].as_str().unwrap();
         self.gateway
-            .device_grants
-            .grant(ferryx_remote_gateway::remote::device_grants::DeviceGrant {
-                device_id,
-                allowed_workspaces: vec!["ws".to_string()],
-                allowed_sessions: None,
-                extra_sessions: Vec::new(),
-                seeded: true,
-                epoch: 0,
-            })
-            .expect("grant phone workspace");
+            .approve_device_grant(device_id, Vec::new(), Vec::new())
+            .expect("grant phone local panes");
         answer
     }
 

@@ -144,8 +144,6 @@ const native = {
   onNotificationSettingsChanged: vi.fn().mockResolvedValue(() => {}),
   getNotificationSettings: vi.fn().mockResolvedValue({}),
   setNotificationSettings: vi.fn(async (s: unknown) => s),
-  onRemoteSelectionRequested: vi.fn(),
-  remoteSelectionHandler: null as null | ((payload: any) => void),
   getSystemPermissionsStatus: vi.fn(async () => ({
     platform: "web",
     allGranted: true,
@@ -347,7 +345,6 @@ vi.mock("./lib/tauri", () => ({
   onNotificationSettingsChanged: native.onNotificationSettingsChanged,
   getNotificationSettings: native.getNotificationSettings,
   setNotificationSettings: native.setNotificationSettings,
-  onRemoteSelectionRequested: native.onRemoteSelectionRequested,
   onNativeTerminalAgentState: vi.fn(async () => () => {}),
   onNativeTerminalBell: vi.fn(async () => () => {}),
   onNativeTerminalFocus: vi.fn(async () => () => {}),
@@ -789,18 +786,10 @@ describe("App project workspace flow", () => {
     native.onOpenSettingsMenu.mockResolvedValue(() => {});
     native.onSelectActivityModeMenu.mockReset();
     native.onSelectActivityModeMenu.mockResolvedValue(() => {});
-    native.onRemoteSelectionRequested.mockReset();
     updater.check.mockReset();
     updater.check.mockResolvedValue(null);
     updater.startUpdatePolling.mockReset();
     updater.stopUpdatePolling.mockReset();
-    native.remoteSelectionHandler = null;
-    native.onRemoteSelectionRequested.mockImplementation(async (handler: (payload: any) => void) => {
-      native.remoteSelectionHandler = handler;
-      return () => {
-        if (native.remoteSelectionHandler === handler) native.remoteSelectionHandler = null;
-      };
-    });
     native.publishFocusedTerminal.mockReset();
     native.publishFocusedTerminal.mockResolvedValue(undefined);
     workspace.reportRuntimeError.mockReset();
@@ -5675,53 +5664,6 @@ describe("App project workspace flow", () => {
       expect(result?.worktreeLabel).toBe("main");
     });
 
-    it("activates the exact pane when a remote selection names a leaf-addressed entry", async () => {
-      localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([{ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" }]));
-      localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "orca-lite");
-      native.registerProject.mockResolvedValue({ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" });
-
-      render(<App />);
-      await waitFor(() => expect(native.onRemoteSelectionRequested).toHaveBeenCalled());
-      expect(native.remoteSelectionHandler).toBeTypeOf("function");
-
-      workspace.activateTab.mockClear();
-      workspace.focusPane.mockClear();
-
-      // Give tab-1 a second pane in the active worktree so it has a leaf-addressed entry.
-      const previousTabLayout = workspace.storeState.layout.layoutsByTabId["tab-1"];
-      workspace.storeState.layout.layoutsByTabId["tab-1"] = {
-        root: {
-          type: "split" as const,
-          direction: "horizontal" as const,
-          first: { type: "leaf" as const, leafId: "leaf-1" },
-          second: { type: "leaf" as const, leafId: "leaf-1b" },
-          ratio: 0.5,
-        },
-        activeLeafId: "leaf-1",
-        expandedLeafId: null,
-        sessionIdsByLeafId: { "leaf-1": "sess-1", "leaf-1b": "sess-1b" },
-      } as any;
-      const mutableSessions = workspace.storeState.sessions as Record<string, unknown>;
-      mutableSessions["sess-1b"] = { id: "sess-1b", cwd: "/repo/main" };
-
-      try {
-        act(() => {
-          native.remoteSelectionHandler!({
-            workspaceId: "orca-lite",
-            worktreeSlug: "main",
-            tabId: "tab-1::leaf-1b",
-          });
-        });
-
-        // The pane the remote named must be focused, not just its owning tab.
-        await waitFor(() => expect(workspace.focusPane).toHaveBeenCalledWith("tab-1", "leaf-1b"));
-        expect(workspace.activateTab).toHaveBeenCalledWith("tab-1");
-      } finally {
-        workspace.storeState.layout.layoutsByTabId["tab-1"] = previousTabLayout;
-        delete mutableSessions["sess-1b"];
-      }
-    });
-
     it("exposes every split pane of a tab as its own remote entry addressed by leaf", async () => {
       const { deriveFocusedTerminal } = await import("./App");
       const splitState: any = {
@@ -6291,240 +6233,6 @@ describe("App project workspace flow", () => {
       await waitFor(() => expect(workspace.reportRuntimeError).toHaveBeenCalledWith(publishError));
     });
 
-    it("creates a new remote terminal through openTab instead of reusing an existing worktree tab", async () => {
-      localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([{ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" }]));
-      localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "orca-lite");
-      native.registerProject.mockResolvedValue({ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" });
-      await act(async () => { render(<App />); });
-      workspace.openTab.mockClear();
-      workspace.ensureTabForWorktree.mockClear();
-      await act(async () => {
-        native.remoteSelectionHandler?.({ workspaceId: "orca-lite", worktreeSlug: "feature", createTerminal: true });
-      });
-      expect(workspace.openTab).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ path: "/repo/feature" }));
-      expect(workspace.ensureTabForWorktree).not.toHaveBeenCalled();
-    });
-
-    it("handles native remote_selection_requested and activates requested worktree context", async () => {
-      localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([{ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" }]));
-      localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "orca-lite");
-      native.registerProject.mockResolvedValue({ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" });
-
-      render(<App />);
-
-      await waitFor(() => expect(native.onRemoteSelectionRequested).toHaveBeenCalled());
-      expect(native.remoteSelectionHandler).toBeTypeOf("function");
-
-      // Dispatch remote selection for worktree slug 'feature'
-      act(() => {
-        native.remoteSelectionHandler!({
-          workspaceId: "orca-lite",
-          worktreeSlug: "feature",
-        });
-      });
-
-      await waitFor(() => {
-        expect(workspace.ensureTabForWorktree).toHaveBeenCalledWith(
-          expect.objectContaining({ path: "/repo/feature" }),
-        );
-      });
-    });
-
-    it("handles same-worktree tab selection request and activates exact tab", async () => {
-      localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([{ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" }]));
-      localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "orca-lite");
-      native.registerProject.mockResolvedValue({ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" });
-
-      render(<App />);
-
-      await waitFor(() => expect(native.onRemoteSelectionRequested).toHaveBeenCalled());
-      expect(native.remoteSelectionHandler).toBeTypeOf("function");
-
-      workspace.activateTab.mockClear();
-      const previousCwd = workspace.storeState.sessions["sess-2"].cwd;
-      workspace.storeState.sessions["sess-2"].cwd = "/repo/main";
-
-      // Dispatch remote selection for same active worktree with specific tabId
-      act(() => {
-        native.remoteSelectionHandler!({
-          workspaceId: "orca-lite",
-          worktreeSlug: "main",
-          tabId: "tab-2",
-        });
-      });
-
-      await waitFor(() => {
-        expect(workspace.activateTab).toHaveBeenCalledWith("tab-2");
-      });
-      workspace.storeState.sessions["sess-2"].cwd = previousCwd;
-    });
-
-    it("handles primary worktree selection within current project when on secondary worktree", async () => {
-      localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([{ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" }]));
-      localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "orca-lite");
-      native.registerProject.mockResolvedValue({ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" });
-
-      // Simulate currently active on secondary worktree
-      const prevActivePath = workspace.storeState.activeWorktreePath;
-      workspace.storeState.activeWorktreePath = "/repo/feature";
-
-      render(<App />);
-
-      await waitFor(() => expect(native.onRemoteSelectionRequested).toHaveBeenCalled());
-      workspace.ensureTabForWorktree.mockClear();
-      workspace.activateTab.mockClear();
-
-      // Dispatch remote selection for project without worktreeSlug (selecting primary worktree) and with tabId
-      act(() => {
-        native.remoteSelectionHandler!({
-          workspaceId: "orca-lite",
-          tabId: "tab-1",
-        });
-      });
-
-      await waitFor(() => {
-        expect(workspace.ensureTabForWorktree).toHaveBeenCalledWith(
-          expect.objectContaining({ path: "/repo/main" }),
-        );
-      });
-
-      workspace.storeState.activeWorktreePath = prevActivePath;
-    });
-
-    it("handles cross-worktree selection with tabId activating tab after worktree switch", async () => {
-      localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([{ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" }]));
-      localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "orca-lite");
-      native.registerProject.mockResolvedValue({ workspaceId: "orca-lite", repoRoot: "/repo/orca-lite" });
-
-      render(<App />);
-
-      await waitFor(() => expect(native.onRemoteSelectionRequested).toHaveBeenCalled());
-      workspace.ensureTabForWorktree.mockClear();
-      workspace.activateTab.mockClear();
-
-      act(() => {
-        native.remoteSelectionHandler!({
-          workspaceId: "orca-lite",
-          worktreeSlug: "feature",
-          tabId: "tab-2",
-        });
-      });
-
-      await waitFor(() => {
-        expect(workspace.ensureTabForWorktree).toHaveBeenCalledWith(
-          expect.objectContaining({ path: "/repo/feature" }),
-        );
-        expect(workspace.activateTab).toHaveBeenCalledWith("tab-2");
-      });
-    });
-
-    it("handles cross-project remote selection by switching project and then activating worktree", async () => {
-      localStorage.setItem(
-        PROJECTS_STORAGE_KEY,
-        JSON.stringify([
-          { workspaceId: "project-1", repoRoot: "/repo/p1" },
-          { workspaceId: "project-2", repoRoot: "/repo/p2" },
-        ]),
-      );
-      localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "project-1");
-
-      render(<App />);
-
-      await waitFor(() => expect(native.onRemoteSelectionRequested).toHaveBeenCalled());
-
-      act(() => {
-        native.remoteSelectionHandler!({
-          workspaceId: "project-2",
-        });
-      });
-
-      await waitFor(() => {
-        expect(localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY)).toBe("project-2");
-      });
-    });
-
-    it("drops a queued remote slug when the user switches to a third project first", async () => {
-      localStorage.setItem(
-        PROJECTS_STORAGE_KEY,
-        JSON.stringify([
-          { workspaceId: "project-1", repoRoot: "/repo/p1" },
-          { workspaceId: "project-2", repoRoot: "/repo/p2" },
-          { workspaceId: "project-3", repoRoot: "/repo/p3" },
-        ]),
-      );
-      localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "project-1");
-
-      render(<App />);
-      await waitFor(() => expect(native.onRemoteSelectionRequested).toHaveBeenCalled());
-      workspace.ensureTabForWorktree.mockClear();
-
-      // Remote asks for project-2's "feature" worktree, so the slug is queued
-      // while project-2 registers. Before that queue drains the user lands on
-      // project-3, which happens to own a worktree with the same slug. Both
-      // land in one batch, so the queued slug is already stale when the effect
-      // that consumes it first runs.
-      await act(async () => {
-        native.remoteSelectionHandler!({ workspaceId: "project-2", worktreeSlug: "feature" });
-        native.remoteSelectionHandler!({ workspaceId: "project-3" });
-      });
-
-      await waitFor(() => expect(localStorage.getItem(ACTIVE_PROJECT_STORAGE_KEY)).toBe("project-3"));
-
-      expect(workspace.ensureTabForWorktree).not.toHaveBeenCalledWith(
-        expect.objectContaining({ path: "/repo/feature" }),
-      );
-    });
-
-    it("activates the exact pane after a queued cross-project selection names a leaf entry", async () => {
-      localStorage.setItem(
-        PROJECTS_STORAGE_KEY,
-        JSON.stringify([
-          { workspaceId: "project-1", repoRoot: "/repo/p1" },
-          { workspaceId: "project-2", repoRoot: "/repo/p2" },
-        ]),
-      );
-      localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "project-1");
-
-      render(<App />);
-      await waitFor(() => expect(native.onRemoteSelectionRequested).toHaveBeenCalled());
-
-      workspace.activateTab.mockClear();
-      workspace.focusPane.mockClear();
-
-      const previousTabLayout = workspace.storeState.layout.layoutsByTabId["tab-1"];
-      workspace.storeState.layout.layoutsByTabId["tab-1"] = {
-        root: {
-          type: "split" as const,
-          direction: "horizontal" as const,
-          first: { type: "leaf" as const, leafId: "leaf-1" },
-          second: { type: "leaf" as const, leafId: "leaf-1b" },
-          ratio: 0.5,
-        },
-        activeLeafId: "leaf-1",
-        expandedLeafId: null,
-        sessionIdsByLeafId: { "leaf-1": "sess-1", "leaf-1b": "sess-1b" },
-      } as any;
-      const mutableSessions = workspace.storeState.sessions as Record<string, unknown>;
-      mutableSessions["sess-1b"] = { id: "sess-1b", cwd: "/repo/main" };
-
-      try {
-        // The selection targets another project, so it drains through the queued-slug
-        // effect rather than the direct handler path.
-        act(() => {
-          native.remoteSelectionHandler!({
-            workspaceId: "project-2",
-            worktreeSlug: "main",
-            tabId: "tab-1::leaf-1b",
-          });
-        });
-
-        await waitFor(() => expect(workspace.focusPane).toHaveBeenCalledWith("tab-1", "leaf-1b"));
-        expect(workspace.activateTab).toHaveBeenCalledWith("tab-1");
-      } finally {
-        workspace.storeState.layout.layoutsByTabId["tab-1"] = previousTabLayout;
-        delete mutableSessions["sess-1b"];
-      }
-    });
   });
 
   describe("Automatic agent session resume on workspace restore", () => {

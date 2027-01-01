@@ -74,9 +74,9 @@ jobs:
           bash scripts/verify-rejected-traces.sh /tmp/ferryx-traces <<'PAIRS'
           DaemonHandoverTrace invalid_active_to_retired.ndjson ~EventuallyFinished
           SessionReplayGapTrace session_replay_gap.negative.ndjson -
-          DeviceGrantTrace device_grant.negative.attach.ndjson NoUngrantedAttach
-          DeviceGrantTrace device_grant.negative.input.ndjson NoInputAfterRevoke
-          DeviceGrantTrace device_grant.negative.select.ndjson DeviceIsolation
+          RemoteDeviceGrantTrace device_grant.negative.attach.ndjson NoUngrantedAttach
+          RemoteDeviceGrantTrace device_grant.negative.input.ndjson NoInputAfterRevoke
+          RemoteDeviceGrantTrace device_grant.negative.select.ndjson DeviceIsolation
           AgentStateTrace agent_state.negative.ndjson ProtocolNeverOverridesAgent
           AgentStateTrace agent_state.negative_discovery.ndjson NoClobberAuthoritative
           AgentStateTrace agent_state.negative_sanitize.ndjson PresentedWhitelist

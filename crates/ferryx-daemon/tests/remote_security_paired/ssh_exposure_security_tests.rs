@@ -144,7 +144,7 @@ fn state_with_restored_ssh(project_id: &str) -> Arc<RemoteGatewayState> {
 }
 
 #[tokio::test]
-async fn connected_ssh_requires_exact_desktop_exposure_for_view_and_control() {
+async fn connected_ssh_attach_follows_the_grant_not_the_desktop_selection() {
     let state = state();
     connected_ssh(&state);
     // TerminalService describes local PTYs only; SSH validity must use the
@@ -156,17 +156,24 @@ async fn connected_ssh_requires_exact_desktop_exposure_for_view_and_control() {
         .is_err());
     let (view, view_device) = pair(&state, DevicePermission::View);
     let (control, control_device) = pair(&state, DevicePermission::Control);
-    // Per-device grants (todo 9): both devices may attach the workspace's sessions.
+    // A workspace grant never covers an SSH pane; only a grant that names it does.
     grant_workspace(&state, &view_device.id, "ws-local");
     grant_workspace(&state, &control_device.id, "ws-local");
     let server = SecurityServer::start(state.clone()).await;
-    // Attach is admitted only for the granted-and-declared session (todo 9).
-    for (shape, selection, expected) in [
-        ("none", None, 403),
-        ("no-session", Some(None), 403),
-        ("matching", Some(Some("ssh-session")), 101),
-        ("other", Some(Some("other-session")), 403),
+    for (shape, selection, named, expected) in [
+        ("unnamed", Some(Some("ssh-session")), false, 403),
+        ("none", None, true, 101),
+        ("no-session", Some(None), true, 101),
+        ("matching", Some(Some("ssh-session")), true, 101),
+        ("other", Some(Some("other-session")), true, 101),
     ] {
+        if named {
+            for device in [&view_device, &control_device] {
+                state
+                    .approve_device_grant(&device.id, Vec::new(), vec!["ssh-session".into()])
+                    .expect("name the pane in the grant");
+            }
+        }
         state.set_active_selection_opt(selection.map(|session_id| RemoteActiveDesktopSelection {
             workspace_id: Some("ws-local".to_string()),
             session_id: session_id.map(str::to_string),
@@ -205,7 +212,7 @@ async fn connected_ssh_requires_exact_desktop_exposure_for_view_and_control() {
 }
 
 #[tokio::test]
-async fn paired_session_requires_exact_desktop_exposure_for_view_and_control() {
+async fn paired_attach_follows_the_grant_not_the_desktop_selection() {
     use crate::scoped_contracts::Epoch;
     use crate::terminal::paired_daemon::{Descriptor, Proxy};
     let state = state();
@@ -226,17 +233,24 @@ async fn paired_session_requires_exact_desktop_exposure_for_view_and_control() {
     let id = state.terminal_service.paired().install(proxy).unwrap();
     let (view, view_device) = pair(&state, DevicePermission::View);
     let (control, control_device) = pair(&state, DevicePermission::Control);
-    // Per-device grants (todo 9): both devices may attach the workspace's sessions.
+    // A workspace grant never covers a paired pane; only a grant that names it does.
     grant_workspace(&state, &view_device.id, "ws-local");
     grant_workspace(&state, &control_device.id, "ws-local");
     let server = SecurityServer::start(state.clone()).await;
-    // Attach is admitted only for the granted-and-declared session (todo 9).
-    for (selection, expected) in [
-        (None, 403),
-        (Some(None), 403),
-        (Some(Some(id.as_str())), 101),
-        (Some(Some("other-session")), 403),
+    for (selection, named, expected) in [
+        (Some(Some(id.as_str())), false, 403),
+        (None, true, 101),
+        (Some(None), true, 101),
+        (Some(Some(id.as_str())), true, 101),
+        (Some(Some("other-session")), true, 101),
     ] {
+        if named {
+            for device in [&view_device, &control_device] {
+                state
+                    .approve_device_grant(&device.id, Vec::new(), vec![id.clone()])
+                    .expect("name the pane in the grant");
+            }
+        }
         state.set_active_selection_opt(selection.map(|session_id| RemoteActiveDesktopSelection {
             workspace_id: Some("ws-local".to_string()),
             session_id: session_id.map(str::to_string),
@@ -268,20 +282,26 @@ async fn paired_session_requires_exact_desktop_exposure_for_view_and_control() {
 }
 
 async fn assert_mirror_ssh_inventory(state: Arc<RemoteGatewayState>) {
-    let (view, _) = pair(&state, DevicePermission::View);
-    let (control, _) = pair(&state, DevicePermission::Control);
+    let (view, view_device) = pair(&state, DevicePermission::View);
+    let (control, control_device) = pair(&state, DevicePermission::Control);
     let server = SecurityServer::start(state.clone()).await;
-    for (shape, selection) in [
-        ("none", None),
-        ("empty", Some(None)),
-        ("matching", Some(Some("ssh-session"))),
-        ("other", Some(Some("other-session"))),
+    for (shape, selection, exposed) in [
+        ("unnamed", Some(Some("ssh-session")), false),
+        ("none", None, true),
+        ("empty", Some(None), true),
+        ("other", Some(Some("other-session")), true),
     ] {
+        if exposed {
+            for device in [&view_device, &control_device] {
+                state
+                    .approve_device_grant(&device.id, Vec::new(), vec!["ssh-session".into()])
+                    .expect("name the pane in the grant");
+            }
+        }
         state.set_active_selection_opt(selection.map(|sid| RemoteActiveDesktopSelection {
             session_id: sid.map(str::to_string),
             ..Default::default()
         }));
-        let exposed = selection == Some(Some("ssh-session"));
         for token in [&view, &control] {
             let (status, body) = server
                 .request("GET", "/api/v1/sessions", Some(token.as_str()), None)
@@ -321,7 +341,7 @@ async fn assert_mirror_ssh_inventory(state: Arc<RemoteGatewayState>) {
 }
 
 #[tokio::test]
-async fn mirror_lists_only_the_selected_connected_ssh_session() {
+async fn mirror_lists_the_granted_connected_ssh_session() {
     let state = state();
     connected_ssh(&state);
     assert_mirror_ssh_inventory(state).await;
@@ -358,7 +378,7 @@ async fn session_list_hides_connected_ssh_session_of_a_removed_project() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn mirror_lists_only_the_selected_reconnecting_ssh_session() {
+async fn mirror_lists_the_granted_reconnecting_ssh_session() {
     assert_mirror_ssh_inventory(state_with_restored_ssh("project")).await;
 }
 
@@ -497,12 +517,18 @@ async fn session_list_visibility_does_not_widen_terminal_upgrade_authority() {
     // Per-device grant (todo 9): the control device may attach the workspace's sessions.
     grant_workspace(&state, &control_device.id, "ws-local");
     let server = SecurityServer::start(state.clone()).await;
-    for (shape, selection, expected) in [
-        ("none", None, 403),
-        ("no-session", Some(None), 403),
-        ("matching", Some(Some("ssh-session")), 101),
-        ("other", Some(Some("other-session")), 403),
+    for (shape, selection, named, expected) in [
+        ("unnamed", Some(Some("ssh-session")), false, 403),
+        ("none", None, true, 101),
+        ("no-session", Some(None), true, 101),
+        ("matching", Some(Some("ssh-session")), true, 101),
+        ("other", Some(Some("other-session")), true, 101),
     ] {
+        if named {
+            state
+                .approve_device_grant(&control_device.id, Vec::new(), vec!["ssh-session".into()])
+                .expect("name the pane in the grant");
+        }
         state.set_active_selection_opt(selection.map(|session_id| RemoteActiveDesktopSelection {
             workspace_id: Some("ws-local".to_string()),
             session_id: session_id.map(str::to_string),

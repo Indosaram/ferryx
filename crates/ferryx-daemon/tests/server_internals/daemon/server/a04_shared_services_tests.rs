@@ -258,7 +258,10 @@ async fn scenario(root: &Path, injection: Injection) -> anyhow::Result<()> {
             let code = gateway
                 .auth_manager
                 .issue_mirror_test_grant(crate::remote::DevicePermission::Control);
-            let (token, _) = gateway.auth_manager.exchange_pairing_code(&code, "A04")?;
+            let (token, device) = gateway.auth_manager.exchange_pairing_code(&code, "A04")?;
+            gateway
+                .approve_device_grant(&device.id, Vec::new(), Vec::new())
+                .map_err(anyhow::Error::msg)?;
             let client = reqwest::Client::builder()
                 .no_proxy()
                 .timeout(Duration::from_secs(10))

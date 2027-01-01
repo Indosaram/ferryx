@@ -2779,24 +2779,6 @@ export async function publishFocusedTerminal(payload: FocusedTerminalPayload | n
   });
 }
 
-export type RemoteSelectionRequestedPayload = {
-  workspaceId: string;
-  createTerminal?: boolean;
-  worktreeSlug?: string | null;
-  worktreeLabel?: string | null;
-  worktreePath?: string | null;
-  sessionId?: string | null;
-  tabId?: string | null;
-  activeTabId?: string | null;
-};
-
-export async function onRemoteSelectionRequested(
-  handler: (payload: RemoteSelectionRequestedPayload) => void,
-): Promise<UnlistenFn> {
-  if (!isTauri()) return () => undefined;
-  return listen<RemoteSelectionRequestedPayload>("remote_selection_requested", (event) => handler(event.payload));
-}
-
 export async function getCliLauncherStatus(): Promise<CliLauncherStatus> {
   if (!isTauri()) {
     return {

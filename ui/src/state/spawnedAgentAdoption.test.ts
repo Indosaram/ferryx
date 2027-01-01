@@ -45,6 +45,28 @@ function parentLeafId(state: WorkspaceState): string {
   return leaf[0];
 }
 
+describe("a terminal a remote device opened", () => {
+  const event = {
+    sessionId: "pty-phone", parentSessionId: null, depth: 0, workspaceId: "ws", agent: null, name: null,
+    daemonEpoch: "1", remoteTerminal: true,
+  };
+  const identity = { incarnation: null, targetEpoch: null, frontendSessionId: "session-new", newLeafId: "pane-new" };
+  const state = {
+    workspaceId: "ws", sessions: {}, layout: { tabs: [], layoutsByTabId: {} },
+    worktrees: [{ path: "/repo" }, { path: "/repo/feature" }],
+  } as unknown as Parameters<typeof planSpawnedAgentAdoption>[0];
+
+  it("adds a tab in its own worktree, or the first one when the host names no directory", () => {
+    const backend = { sessionId: "pty-phone", daemonEpoch: "1", incarnation: null };
+
+    expect(planSpawnedAgentAdoption(state, { ...event, cwd: "/repo/feature" }, identity))
+      .toEqual({ kind: "tab", worktreePath: "/repo/feature", backend });
+    expect(planSpawnedAgentAdoption(state, { ...event, cwd: null }, identity))
+      .toEqual({ kind: "tab", worktreePath: "/repo", backend });
+    expect(planSpawnedAgentAdoption(state, { ...event, cwd: "/elsewhere" }, identity)).toBeNull();
+  });
+});
+
 describe("spawned agent adoption", () => {
   it("adds the spawned pane as a split beside the parent leaf, attached to the live backend session", () => {
     const state = fixture();

@@ -125,7 +125,6 @@ const native = vi.hoisted(() => ({
   onTerminalOutput: vi.fn(),
   onTerminalRemoteStatus: vi.fn(),
   publishFocusedTerminal: vi.fn(),
-  onRemoteSelectionRequested: vi.fn(),
   onWorktreeChanged: vi.fn(),
   reportDesktopWindowFocus: vi.fn(),
   observeAttention: vi.fn(),
@@ -233,7 +232,6 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   onNativeTerminalFocus: async () => () => {},
   onTerminalOutput: native.onTerminalOutput,
   publishFocusedTerminal: native.publishFocusedTerminal,
-  onRemoteSelectionRequested: native.onRemoteSelectionRequested,
   onWorktreeChanged: vi.fn().mockResolvedValue(() => {}),
   reportDesktopWindowFocus: native.reportDesktopWindowFocus,
   bootTrace: vi.fn(async () => undefined),
@@ -543,7 +541,6 @@ describe("App notification & attention wiring", () => {
     native.onTerminalLifecycle.mockReset().mockResolvedValue(() => {});
     native.onTerminalOutput.mockReset().mockResolvedValue(() => {});
     native.onTerminalRemoteStatus.mockReset().mockResolvedValue(() => {});
-    native.onRemoteSelectionRequested.mockReset().mockResolvedValue(() => {});
     native.onWorktreeChanged.mockReset().mockResolvedValue(() => {});
     native.reportDesktopWindowFocus.mockReset().mockResolvedValue(undefined);
     native.publishFocusedTerminal.mockReset().mockResolvedValue(undefined);

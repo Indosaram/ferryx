@@ -122,7 +122,6 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   onToggleSidebarMenu: async () => () => undefined,
   onOpenSettingsMenu: async () => () => undefined,
   onSelectActivityModeMenu: async () => () => undefined,
-  onRemoteSelectionRequested: async () => () => undefined,
   listenDagRunUpdated: async () => () => undefined,
   publishFocusedTerminal: async () => undefined,
   getSupervisorPrs: async () => ({ prs: [], outage: null, refreshedAtMs: 0 }),

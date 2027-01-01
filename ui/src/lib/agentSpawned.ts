@@ -14,6 +14,8 @@ export type AgentSpawnedEvent = {
   agent: string | null;
   name: string | null;
   daemonEpoch: string | null;
+  /** A plain shell a remote device opened; it has no parent pane. */
+  remoteTerminal?: boolean;
 };
 
 /** Callers check `isTauriRuntime()` first; outside the desktop shell there is nothing to hear. */
@@ -30,6 +32,7 @@ export async function onAgentSpawned(handler: (event: AgentSpawnedEvent) => void
       agent: typeof payload.agent === "string" ? payload.agent : null,
       name: typeof payload.name === "string" ? payload.name : null,
       daemonEpoch: typeof payload.daemonEpoch === "string" ? payload.daemonEpoch : null,
+      ...(payload.remoteTerminal === true ? { remoteTerminal: true } : {}),
     });
   });
 }

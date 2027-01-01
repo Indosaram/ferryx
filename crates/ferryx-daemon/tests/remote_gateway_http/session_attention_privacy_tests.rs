@@ -52,7 +52,11 @@ async fn fixture() -> (tempfile::TempDir, DaemonServer, String, String) {
         let pin = auth
             .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Mirror)
             .unwrap();
-        let (token, _) = auth.exchange_pairing_code(&pin, "phone").unwrap();
+        let (token, device) = auth.exchange_pairing_code(&pin, "phone").unwrap();
+        owner
+            .remote_state()
+            .approve_device_grant(&device.id, Vec::new(), Vec::new())
+            .unwrap();
         let private_ws = owner
             .remote_state()
             .machine_services

@@ -127,7 +127,7 @@ async fn control_conflict_wire_uses_fallback_for_unknown_holder() {
 }
 
 #[tokio::test]
-async fn paired_scoped_and_grid_upgrades_require_exact_desktop_exposure() {
+async fn paired_scoped_and_grid_upgrades_follow_the_grant_not_the_desktop_selection() {
     use crate::scoped_contracts::Epoch;
     use crate::terminal::paired_daemon::{Descriptor, Proxy};
     let state = state();
@@ -148,32 +148,24 @@ async fn paired_scoped_and_grid_upgrades_require_exact_desktop_exposure() {
     let id = state.terminal_service.paired().install(proxy).unwrap();
     let (view, view_device) = pair(&state, DevicePermission::View);
     let (control, control_device) = pair(&state, DevicePermission::Control);
-    // Per-device grants (todo 9): both devices may attach the scoped session in
-    // workspace "ws-local".
-    for device in [&view_device, &control_device] {
-        state
-            .device_grants
-            .grant(ferryx_remote_gateway::remote::device_grants::DeviceGrant {
-                device_id: device.id.clone(),
-                allowed_workspaces: vec!["ws-local".to_string()],
-                allowed_sessions: None,
-                extra_sessions: Vec::new(),
-                seeded: true,
-                epoch: 0,
-            })
-            .expect("grant scoped session");
-    }
     let server = SecurityServer::start(state.clone()).await;
     let outcome = std::panic::AssertUnwindSafe(async {
-        // Attach is admitted only for the granted-and-declared session (todo 9):
-        // a selection naming another session (or none) is refused 403, the
-        // granted one 101.
-        for (shape, selection, expected) in [
-            ("none", None, 403),
-            ("no-session", Some(None), 403),
-            ("matching", Some(Some(id.as_str())), 101),
-            ("other", Some(Some("other-session")), 403),
+        // Only a grant that names the paired pane admits it; the desktop selection is
+        // neither required nor enough.
+        for (shape, selection, named, expected) in [
+            ("unnamed", Some(Some(id.as_str())), false, 403),
+            ("none", None, true, 101),
+            ("no-session", Some(None), true, 101),
+            ("matching", Some(Some(id.as_str())), true, 101),
+            ("other", Some(Some("other-session")), true, 101),
         ] {
+            if named {
+                for device in [&view_device, &control_device] {
+                    state
+                        .approve_device_grant(&device.id, Vec::new(), vec![id.clone()])
+                        .expect("name the pane in the grant");
+                }
+            }
             state.set_active_selection_opt(selection.map(|session_id| {
                 RemoteActiveDesktopSelection {
                     workspace_id: Some("ws-local".to_string()),

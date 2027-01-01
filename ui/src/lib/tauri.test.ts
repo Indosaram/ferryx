@@ -66,7 +66,6 @@ import {
   spawnTerminalSplitOperation,
   saveSession,
   publishFocusedTerminal,
-  onRemoteSelectionRequested,
   toIpcError,
   getTerminalRemoteStatus,
   retryTerminalRemoteSession,
@@ -992,26 +991,6 @@ describe("Tauri IPC wrapper contract", () => {
         backendSessionId: "pty-1",
       }),
     ).rejects.toThrow("IPC invocation failed");
-  });
-
-  it("listens for remote selection requests and triggers callback", async () => {
-    const unlisten = vi.fn();
-    let listener: ((event: { payload: any }) => void) | null = null;
-    events.listen.mockImplementation(async (eventName: string, callback: (event: { payload: any }) => void) => {
-      expect(eventName).toBe("remote_selection_requested");
-      listener = callback;
-      return unlisten;
-    });
-    const handler = vi.fn();
-
-    await expect(onRemoteSelectionRequested(handler)).resolves.toBe(unlisten);
-    expect(listener).toBeTypeOf("function");
-    if (typeof listener === "function") {
-      (listener as (event: { payload: any }) => void)({
-        payload: { workspaceId: "orca-lite", worktreeSlug: "feature-1", tabId: "tab-2" },
-      });
-    }
-    expect(handler).toHaveBeenCalledWith({ workspaceId: "orca-lite", worktreeSlug: "feature-1", tabId: "tab-2" });
   });
 
   it("listens for native terminal scrollbar updates", async () => {

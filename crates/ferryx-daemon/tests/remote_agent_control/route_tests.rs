@@ -3280,10 +3280,13 @@ fn unhubbed_pane(
     let pin = state
         .auth_manager
         .issue_mirror_test_grant(DevicePermission::Control);
-    let (control, _) = state
+    let (control, device) = state
         .auth_manager
         .exchange_pairing_code(&pin, session_id)
         .expect("control token");
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .expect("grant fixture device");
     (backend, state, control)
 }
 

@@ -27,6 +27,7 @@ use tokio::sync::watch;
 pub struct DeviceSelection {
     pub workspace_id: Option<String>,
     pub worktree_slug: Option<String>,
+    pub worktree_label: Option<String>,
     pub session_id: Option<String>,
     pub tab_id: Option<String>,
 }
@@ -36,6 +37,7 @@ impl DeviceSelection {
         Self {
             workspace_id: selection.workspace_id.clone(),
             worktree_slug: selection.worktree_slug.clone(),
+            worktree_label: selection.worktree_label.clone(),
             session_id: selection.session_id.clone(),
             tab_id: selection.tab_id.clone(),
         }
@@ -148,6 +150,7 @@ mod tests {
         DeviceSelection {
             workspace_id: Some("ws".to_string()),
             worktree_slug: None,
+            worktree_label: None,
             session_id: Some(session_id.to_string()),
             tab_id: None,
         }

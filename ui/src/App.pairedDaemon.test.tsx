@@ -32,7 +32,6 @@ const native = vi.hoisted(() => ({
   registerProject: vi.fn(), registerRemoteProject: vi.fn(), listWorktrees: vi.fn(),
   spawnTerminalDetailed: vi.fn(), spawnTerminal: vi.fn(), watchDagProject: vi.fn(),
   loadSession: vi.fn(), saveSession: vi.fn(), isTauriRuntime: vi.fn(),
-  remoteSelection: null as null | ((payload: import("./lib/tauri").RemoteSelectionRequestedPayload) => void),
   closeGuard: null as null | (() => Promise<void>),
   newTab: null as null | (() => void),
   split: null as null | (() => void),
@@ -81,10 +80,6 @@ vi.mock("./lib/tauri", async (importOriginal) => ({
   onCommandPaletteMenu: async (handler: () => void) => { native.palette = handler; return () => { native.palette = null; }; },
   onCloseTabMenu: async () => () => undefined,
   onSelectWorktreeMenu: async () => () => undefined,
-  onRemoteSelectionRequested: async (handler: (payload: import("./lib/tauri").RemoteSelectionRequestedPayload) => void) => {
-    native.remoteSelection = handler;
-    return () => { native.remoteSelection = null; };
-  },
   listenDagRunUpdated: async () => () => undefined,
   publishFocusedTerminal: async () => undefined,
   observeAttention: async () => undefined,
