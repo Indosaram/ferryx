@@ -2146,7 +2146,9 @@ mod tests {
                 .expect("client udp probe");
 
             // Read client TCP/UDP outbound traffic coming out of ssh stdin concurrently.
+            let (udp_seen_tx, udp_seen) = tokio::sync::oneshot::channel();
             let stdin_collector = tokio::spawn(async move {
+                let mut udp_seen_tx = Some(udp_seen_tx);
                 let mut client_tcp_bytes = Vec::new();
                 let mut saw_udp = false;
                 while let Some((ch, payload)) = read_stdio_frame(&mut ssh_stdin_reader)
@@ -2158,6 +2160,9 @@ mod tests {
                         StreamChannel::Udp => {
                             if payload == b"hello-udp" {
                                 saw_udp = true;
+                                if let Some(seen) = udp_seen_tx.take() {
+                                    let _ = seen.send(());
+                                }
                             }
                         }
                     }
@@ -2214,6 +2219,8 @@ mod tests {
                     tokio::task::yield_now().await;
                 }
             }
+            // The pump drops a host datagram until the client's own has named its address.
+            udp_seen.await.expect("client udp reaches ssh stdin");
             write_stdio_frame(&mut ssh_stdout_writer, StreamChannel::Udp, b"frame-1")
                 .await
                 .expect("host udp frame");
