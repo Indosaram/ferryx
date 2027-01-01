@@ -33,7 +33,7 @@ const MATH_ATTRIBUTES = /^(display|mathvariant|stretchy|fence|separator|accent|a
 const parse = (text: string): Hast => {
   const base = unified().use(remarkParse).use(remarkGfm, { singleTilde: false }).use(remarkCjkStrong).use(remarkLiteralHtml);
   const processor = markdownTextHasMath(text)
-    ? base.use(remarkMath).use(remarkStrictDollars).use(remarkRehype).use(rehypeKatex, { output: "mathml", throwOnError: false, strict: false })
+    ? base.use(remarkMath).use(remarkStrictDollars).use(remarkRehype).use(rehypeKatex, { output: "mathml", strict: false })
     : base.use(remarkRehype);
   return processor.runSync(processor.parse(text)) as Hast;
 };

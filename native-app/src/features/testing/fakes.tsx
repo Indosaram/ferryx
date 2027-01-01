@@ -5,7 +5,7 @@ import { ConnectionProvider } from "../../connection/ConnectionProvider";
 import type { Engine } from "../../connection/engine";
 import { initialState } from "../../connection/machine";
 import { fakeAccess, FakeSocket, SESSION } from "../../connection/testing/fakes";
-import type { LiveConnection, RequestOptions, ResponseLike, Target } from "../../connection/types";
+import type { LiveConnection, RequestOptions, ResponseLike, RoutePreferences, Target } from "../../connection/types";
 import { RootStack } from "../../navigation/RootStack";
 import { createMemoryThemeStorage, ThemeProvider } from "../../ui";
 import { memoryHosts } from "./memoryHosts";
@@ -42,13 +42,15 @@ export function fakeHost(routes: Record<string, (asked: Asked) => Reply | Promis
   return { connection, send: connection.fetch.bind(connection), asked, sockets, of: (path: string) => asked.filter((entry) => entry.path.startsWith(path)), socket: (path: string) => sockets.filter((socket) => socket.path === path).at(-1) };
 }
 
+const PREFERENCES: RoutePreferences = { transport: "auto", directPath: true };
+
 export function engineFor(live: LiveConnection | null): Engine {
   const base = initialState({ identity: true, online: true, visible: true });
   const link = { state: () => base, connection: () => live, subscribe: () => () => {}, restart() {} };
   return {
     access: { session: () => SESSION },
     take: () => ({ link, update() {}, release() {} }),
-    preferences: () => ({ transport: "auto", directPath: true }),
+    preferences: () => PREFERENCES,
     setPreferences() {},
     subscribe: () => () => {},
     dispose() {},

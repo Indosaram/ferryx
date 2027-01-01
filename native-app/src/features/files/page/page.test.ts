@@ -1,5 +1,4 @@
-import { strings } from "../../../strings";
-import type { PageEvent } from "../protocol";
+import type { PageEvent, PageWords } from "../protocol";
 import { applyLook, openLinksInApp, type View } from "./bridge";
 import { compareCells, openCsv } from "./csv";
 import { rangesOf } from "./find";
@@ -8,6 +7,20 @@ import { openNotebook } from "./notebook";
 
 const sent: PageEvent[] = [];
 let root: HTMLElement;
+const WORDS: PageWords = {
+  imageFailed: "No picture",
+  input: "In",
+  output: "Out",
+  showOutput: "Show output",
+  hideOutput: "Hide output",
+  copyCode: "Copy code",
+  expandImage: "Expand",
+  closeImage: "Close",
+  copyRow: "Copy row",
+  sortColumn: "Sort by",
+  resizeColumn: "Resize",
+  rowNumber: "Row",
+};
 
 beforeEach(() => {
   sent.length = 0;
@@ -15,7 +28,7 @@ beforeEach(() => {
   // jsdom lays nothing out.
   Element.prototype.scrollIntoView = jest.fn();
   Range.prototype.getBoundingClientRect = () => new DOMRect(0, 0, 1, 1);
-  applyLook({ scheme: "light", colors: {}, fontSize: 16, bottomInset: 0, words: strings.files.words });
+  applyLook({ scheme: "light", colors: {}, fontSize: 16, bottomInset: 0, words: WORDS });
   root = document.createElement("main");
   document.body.replaceChildren(root);
 });

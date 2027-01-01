@@ -54,7 +54,7 @@ export class FakeBrowser {
       geometrySource: "wkSnapshot",
       ...change,
     };
-    const frame: Frame = { format: "jpeg", seq, metadata, imageBytes: new Uint8Array([1, 2, 3]) };
+    const frame: Frame = { format: "jpeg", seq, metadata, imageBytes: new Uint8Array([0xff, 0xd8, 0xff]) };
     this.socket.onmessage?.({ data: encodeFrame(frame) });
   }
   state(change: object = {}) {

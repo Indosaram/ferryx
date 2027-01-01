@@ -31,6 +31,7 @@ export class BrowserClient {
   heartbeat(): Promise<unknown>;
   pause(browserId: string, streamId: number): void;
   resume(browserId: string, streamId: number): void;
+  onError(listener: (error: unknown) => void): Off;
   onFrame(listener: (frame: Frame) => void): Off;
   onState(listener: (state: PageState) => void): Off;
   onClose(listener: () => void): Off;
