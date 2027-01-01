@@ -51,6 +51,14 @@ test("a video plays from the loopback proxy, whatever its size", async () => {
   expect(core.stopMediaStream).toHaveBeenCalledTimes(1);
 });
 
+test("closing a film ends its stream in the proxy", async () => {
+  const { load, core } = setUp({ [OPEN]: () => stream(4) });
+  const outcome = await load("clips/demo.mp4");
+  if (outcome.kind !== "opened") throw new Error(outcome.kind);
+  await outcome.file.close();
+  expect(core.stopMediaStream.mock.calls).toEqual([["1"]]);
+});
+
 test("without a proxy a large video is offered as a download instead of being read", async () => {
   const noProxy = async () => Promise.reject(new Error("no port"));
   const { load, host } = setUp({ [OPEN]: () => stream(INLINE_BYTES + 1) }, noProxy);

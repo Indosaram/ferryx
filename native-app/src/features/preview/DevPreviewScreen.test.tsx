@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
-import { Alert, Linking } from "react-native";
+import { Alert, BackHandler, Linking } from "react-native";
 
 import { App, fakeHost, goTo, MAC } from "../testing/fakes";
 import { webViews } from "../testing/webview";
@@ -73,4 +73,24 @@ test("without a connection there is nothing to start", async () => {
   expect(screen.getByTestId("preview-no-machine")).toBeOnTheScreen();
   await fireEvent.press(screen.getByTestId("preview-start"));
   expect(mockCore.startPreview).not.toHaveBeenCalled();
+});
+
+test("Stop ends the preview and its proxy", async () => {
+  await open();
+  await fireEvent.press(screen.getByTestId("preview-start"));
+  await screen.findByTestId("preview-frame");
+  await fireEvent.press(screen.getByTestId("preview-stop"));
+  await waitFor(() => expect(mockCore.stopPreview).toHaveBeenCalledWith("site-1"));
+  expect(screen.queryByTestId("preview-frame")).toBeNull();
+});
+
+test("the system's back leaves a running preview and ends it", async () => {
+  const back = jest.spyOn(BackHandler, "addEventListener");
+  await open();
+  await fireEvent.press(screen.getByTestId("preview-start"));
+  await screen.findByTestId("preview-frame");
+  // Nothing on this screen holds the gesture back, so the navigator pops it.
+  expect(back.mock.calls.map(([, handler]) => (handler as () => boolean | null | undefined)()).some((handled) => handled === true)).toBe(true);
+  await waitFor(() => expect(goTo.getCurrentRoute()?.name).toBe("Home"));
+  await waitFor(() => expect(mockCore.stopPreview).toHaveBeenCalledWith("site-1"));
 });

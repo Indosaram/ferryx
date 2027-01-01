@@ -78,14 +78,18 @@ function readRange(request, token) {
   return new Response(request.method === "HEAD" ? null : Bun.file(found.file).slice(from, to + 1), { status: wanted ? 206 : 200, headers });
 }
 
-/** The phone's browser view: a still picture of a page that says what it was asked to do. */
+/**
+ * The phone's browser view. The first tab has a caret that blinks, so that pictures come back that were
+ * there before; the second is a still page, which a phone that comes back gets once more as it was.
+ */
 const browser = {
   open(ws) {
     ws.seq = 0;
     ws.sendText(JSON.stringify({ type: "browserHello", browserId: ws.data.id, ...EPOCHS, protocolVersion: 1, supportedCommands: COMMANDS }));
   },
   async frame(ws) {
-    const imageBytes = new Uint8Array(await Bun.file(path.join(folder, "page.jpg")).arrayBuffer());
+    const caret = ws.data.id === TAB.browserId && Math.floor(ws.seq / 2) % 2 === 1;
+    const imageBytes = new Uint8Array(await Bun.file(path.join(folder, caret ? "caret.jpg" : "page.jpg")).arrayBuffer());
     const size = { deviceWidth: 1280, deviceHeight: 800, imageWidth: 1280, imageHeight: 800, captureRect: { x: 0, y: 0, width: 1280, height: 800 } };
     ws.seq += 1;
     const metadata = { offsetTop: 0, pageScaleFactor: 1, ...size, scrollOffsetX: 0, scrollOffsetY: 0, timestamp: Date.now(), streamId: 1, ...EPOCHS, documentGeneration: "1", viewportRevision: "1", geometrySource: "wkSnapshot" };
@@ -96,7 +100,11 @@ const browser = {
     const { type, requestId } = message;
     const reply = (body) => ws.sendText(JSON.stringify({ requestId, ...body }));
     if (type !== "browserHeartbeat" && type !== "browserFrameAck") log("BROWSER", type, message.command ?? "", JSON.stringify(message.params ?? {}));
-    if (type === "browserFrameAck") log("DRAWN", message.seq);
+    if (type === "browserFrameAck") {
+      log("DRAWN", ws.data.id, message.seq);
+      if (ws.data.id === TAB.browserId) setTimeout(() => ws.readyState === 1 && browser.frame(ws), 400);
+    }
+    if (type === "browserResume") return browser.frame(ws);
     if (type === "browserSubscribe") {
       const tab = tabs.find(({ browserId }) => browserId === ws.data.id) ?? TAB;
       reply({ type: "browserSubscribed", subscriptionId: "s1", streamId: 1, browserId: ws.data.id, ...EPOCHS, documentGeneration: "1", options: { format: "jpeg", quality: 70 } });
@@ -113,24 +121,34 @@ const browser = {
   },
 };
 
-/** The bytes of one TCP connection to a dev server, as the real gateway carries them. */
+/**
+ * The bytes of one TCP connection to a dev server. As the real gateway does, it connects first and
+ * answers 502 when nothing listens there.
+ */
+async function openPreview(server, request, url) {
+  const [hostname, to] = [url.searchParams.get("host"), Number(url.searchParams.get("port"))];
+  const data = { kind: "preview", early: [], ws: null };
+  const socket = {
+    data: (_tcp, bytes) => void (data.ws ? data.ws.sendBinary(bytes) : data.early.push(Buffer.from(bytes))),
+    close: () => data.ws?.close(),
+    error: () => data.ws?.close(),
+  };
+  try {
+    data.tcp = await Bun.connect({ hostname, port: to, socket });
+  } catch {
+    log("PREVIEW refused", hostname, to);
+    return new Response(null, { status: 502 });
+  }
+  log("PREVIEW", hostname, to);
+  return upgrade(server, request, data);
+}
 const preview = {
-  async open(ws) {
-    ws.pending = [];
-    log("PREVIEW", ws.data.port);
-    ws.tcp = await Bun.connect({
-      hostname: "127.0.0.1",
-      port: ws.data.port,
-      socket: { data: (_tcp, bytes) => void ws.sendBinary(bytes), close: () => ws.close(), error: () => ws.close() },
-    }).catch(() => ws.close());
-    for (const bytes of ws.pending) ws.tcp?.write(bytes);
-    ws.pending = null;
+  open(ws) {
+    ws.data.ws = ws;
+    for (const bytes of ws.data.early) ws.sendBinary(bytes);
   },
-  message(ws, bytes) {
-    if (ws.pending) ws.pending.push(Buffer.from(bytes));
-    else ws.tcp?.write(bytes);
-  },
-  close: (ws) => void ws.tcp?.end(),
+  message: (ws, bytes) => void ws.data.tcp.write(bytes),
+  close: (ws) => void ws.data.tcp.end(),
 };
 const events = { open() {}, message() {} };
 const kinds = { browser, preview, events };
@@ -160,7 +178,7 @@ const server = Bun.serve({
       case "POST /api/v1/socket-ticket":
         return json({ ticket: crypto.randomUUID() });
       case "GET /api/v1/tunnel/tcp":
-        return upgrade(self, request, { kind: "preview", port: Number(url.searchParams.get("port")) });
+        return openPreview(self, request, url);
       case "GET /api/v1/events":
         return upgrade(self, request, { kind: "events" });
       case "GET /api/v1/browser/sessions":
@@ -188,6 +206,7 @@ const server = Bun.serve({
     if (id && !action) return upgrade(self, request, { kind: "browser", id });
     if (action === "handoff-status") return json(id === handoff.browserId ? handoff : { requestId: "", browserId: id, status: "idle" });
     if (action === "done-handoff") {
+      log("HANDOFF", body.outcome);
       handoff = { ...handoff, status: body.outcome === "cancel" ? "cancelled" : "completed" };
       return json(handoff);
     }

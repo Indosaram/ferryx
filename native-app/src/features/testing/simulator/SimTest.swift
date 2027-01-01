@@ -45,7 +45,7 @@ final class T: XCTestCase {
   func testPreview() { mode = "light"; app.launch(); preview() }
   func testBrowser() { mode = "light"; app.launch(); browser() }
   func testDark() { mode = "dark"; app.launch(); tour() }
-  func testLarge() { mode = "large"; app.launch(); tour() }
+  func testLarge() { mode = "large"; app.launch(); tour(); handoff() }
 
   func tour() {
     file("notes.md", "Release notes", "markdown"); file("main.rs", "Main of the tool", "code"); file("table.csv", "Seoul 1", "csv"); file("paper.pdf", "Chapter 1", "pdf")
@@ -94,6 +94,12 @@ final class T: XCTestCase {
     try! source.replacingOccurrences(of: "version 1", with: "version 2").write(toFile: env["SITE"]!, atomically: false, encoding: .utf8)
     see(label("Dev site, version 2"), "hot reload"); shot("preview-reloaded")
     strangers("while the preview runs")
+    order(["screen": "DevPreview", "params": ["port": Int(env["SITEPORT6"]!)!]])
+    see(id("preview-start"), "second form"); id("preview-start").tap()
+    see(label("Site on the v6 loopback"), "a site on ::1 only"); shot("preview-v6")
+    order(["screen": "DevPreview", "params": ["port": Int(env["SILENTPORT"]!)!]])
+    see(id("preview-start"), "third form"); id("preview-start").tap()
+    see(label("Nothing answers on port"), "a page for a silent port"); sleepUntilDrawn(); shot("preview-silent")
   }
 
   /// Another client of this device, without the secret, asks each port the app listens on.
@@ -120,11 +126,36 @@ final class T: XCTestCase {
   func browser() {
     order(["screen": "Browser", "params": [:]])
     see(label("Page: "), "browser page"); sleepUntilDrawn(); shot("browser")
+    // The caret of this page blinks, so the same two pictures come again and again.
+    _ = XCTWaiter.wait(for: [XCTestExpectation()], timeout: 14)
+    XCTAssertTrue(label("Page: ").exists); say("blinking caret, view still open: \(label("Page: ").exists)")
     let page = label("Page: ")
     page.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap(); _ = label("You have control").waitForExistence(timeout: 8); shot("browser-driving")
     page.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7)).press(forDuration: 0.05, thenDragTo: page.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.2)))
     page.pinch(withScale: 2, velocity: 2); sleepUntilDrawn(); shot("browser-zoomed")
     if id("type-toggle").exists { id("type-toggle").tap(); id("type-text").typeText("hello"); shot("browser-typing") }
     if id("type-send").exists { id("type-send").tap() }
+    // This page does not change: after each return the computer sends the picture that is there already.
+    order(["screen": "Browser", "params": ["browserId": "headless-2"]])
+    see(label("Page: Example Domain"), "still page")
+    for round in 1...2 {
+      XCUIDevice.shared.press(.home); _ = XCTWaiter.wait(for: [XCTestExpectation()], timeout: 3); app.activate()
+      _ = XCTWaiter.wait(for: [XCTestExpectation()], timeout: 14)
+      let open = label("Page: Example Domain").exists; say("still page after return \(round): \(open)"); XCTAssertTrue(open)
+    }
+    shot("browser-still")
+  }
+
+  /// At large text the request for help is one row; its sheet has every action.
+  func handoff() {
+    order(["screen": "Browser", "params": [:]])
+    see(id("handoff-more"), "collapsed request"); sleepUntilDrawn(); shot("handoff-row"); id("handoff-more").tap()
+    for name in ["handoff-open", "handoff-done", "handoff-cancel"] {
+      let button = id(name)
+      for _ in 0..<6 where !(button.exists && button.isHittable) { app.swipeUp() }
+      say("\(name) can be pressed: \(button.isHittable)"); XCTAssertTrue(button.isHittable, name)
+    }
+    shot("handoff-sheet"); id("handoff-done").tap()
+    XCTAssertTrue(id("handoff-more").waitForNonExistence(timeout: 15)); sleepUntilDrawn(); shot("handoff-done")
   }
 }

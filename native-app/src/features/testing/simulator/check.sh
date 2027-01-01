@@ -5,7 +5,7 @@ set -uo pipefail
 w="$PWD"; n="$w/native-app"; d="$w/.sim17"; rm -rf "$d"; dev=""
 trap 'kill $(cat "$d/pids") 2>/dev/null; [ -z "$dev" ] || xcrun simctl delete "$dev" >/dev/null 2>&1; rm -rf "$d"' EXIT
 mkdir -p "$d/files" "$d/shots" "$d/UI" "$d/App"
-here="$n/src/features/testing"; GW=18990; DIRECT=18991; SITE=18992
+here="$n/src/features/testing"; GW=18990; DIRECT=18991; SITE=18992; SITE6=18993; SILENT=18994
 emit(){ echo "@@FILE $1"; gzip -9c "$2" | base64 | tr -d '\n'; echo; echo "@@END"; }
 
 # --- the peer, its key and the app with that computer built in; kept until their sources change
@@ -42,6 +42,10 @@ save(draw(1280, 800) { c in
   text(c, "A page on the computer", 50, 720, 48, .white)
   for i in 0..<5 { text(c, "Line \(i + 1) of the page", 60, CGFloat(580 - i * 90), 40) }
 }, "page.jpg", .jpeg)
+save(draw(1280, 800) { c in
+  let page = NSImage(contentsOfFile: "page.jpg")!.cgImage(forProposedRect: nil, context: nil, hints: nil)!
+  c.draw(page, in: CGRect(x: 0, y: 0, width: 1280, height: 800)); c.setFillColor(NSColor.black.cgColor); c.fill(CGRect(x: 420, y: 580, width: 6, height: 44))
+}, "caret.jpg", .jpeg)
 save(draw(1200, 900) { c in
   c.setFillColor(NSColor(red: 0.9, green: 0.5, blue: 0.2, alpha: 1).cgColor); c.fillEllipse(in: CGRect(x: 200, y: 100, width: 800, height: 700)); text(c, "photo", 480, 420, 90, .white)
 }, "photo.png", .png)
@@ -115,6 +119,8 @@ echo '<!doctype html><meta name=viewport content="width=device-width"><body><h1 
 echo 'document.getElementById("t").textContent="Dev site, version 1";document.getElementById("b").textContent=typeof window.ReactNativeWebView;import.meta.hot.accept()' > main.js
 echo 'import page from "./index.html"; Bun.serve({ hostname: "127.0.0.1", port: '$SITE', routes: { "/": page }, development: true });' > serve.js
 bun serve.js >"$d/site.log" 2>&1 & echo $! >"$d/pids"
+# Another that listens on ::1 only, as some dev servers do for "localhost".
+bun -e 'Bun.serve({ hostname: "::1", port: '$SITE6', fetch: () => new Response("<!doctype html><meta name=viewport content=\"width=device-width\"><h1>Site on the v6 loopback</h1>", { headers: { "content-type": "text/html" } }) })' >"$d/site6.log" 2>&1 & echo $! >>"$d/pids"
 cd "$w"; bun "$here/gateway.mjs" "$d/files" $GW >"$d/gateway.log" 2>&1 & echo $! >>"$d/pids"
 FERRYX_PEER_UPSTREAM=127.0.0.1:$GW "$peer" serve "$made/identity" 127.0.0.1:$DIRECT 127.0.0.1:0 127.0.0.1 true >"$d/peer.log" 2>&1 & echo $! >>"$d/pids"
 
@@ -140,11 +146,12 @@ RB
 rt=$(xcrun simctl list runtimes | grep -o 'com.apple.CoreSimulator.SimRuntime.iOS-[0-9-]*' | tail -1)
 dev=$(xcrun simctl create fx-files17 "iPhone 16" "$rt") || exit 1
 xcrun simctl boot "$dev"; xcrun simctl bootstatus "$dev" >/dev/null; xcrun simctl install "$dev" "$app"
-export TEST_RUNNER_APP="$id" TEST_RUNNER_STAGE="http://127.0.0.1:$GW" TEST_RUNNER_SHOTS="$d/shots" TEST_RUNNER_SITE="$d/site/main.js" TEST_RUNNER_SITEPORT=$SITE
+export TEST_RUNNER_APP="$id" TEST_RUNNER_STAGE="http://127.0.0.1:$GW" TEST_RUNNER_SHOTS="$d/shots" TEST_RUNNER_SITE="$d/site/main.js" TEST_RUNNER_SITEPORT=$SITE TEST_RUNNER_SITEPORT6=$SITE6 TEST_RUNNER_SILENTPORT=$SILENT
 one(){ xcodebuild test -project P.xcodeproj -scheme P -destination "id=$dev" -derivedDataPath DD -only-testing:"U/T/$1" >"$d/test-$1.log" 2>&1; r=$?; [ $r = 0 ] || failed=1; echo "TEST $1 rc=$r"; grep -E 'error:|FX |Executed' "$d/test-$1.log" | cut -c1-300 | head -40; }
 failed=0; for t in testLight testFilm testPreview testBrowser; do one $t; done
 xcrun simctl ui "$dev" appearance dark; one testDark
 xcrun simctl ui "$dev" appearance light; xcrun simctl ui "$dev" content_size accessibility-extra-large; one testLarge
+echo "=== pictures drawn by tab"; grep DRAWN "$d/gateway.log" | awk '{for(i=1;i<NF;i++) if($i=="DRAWN") n[$(i+1)]++} END{for(t in n) print "DRAWN",t,n[t]}'
 echo "=== gateway"; grep -v DRAWN "$d/gateway.log" | tail -90 | cut -c1-200
 echo "=== peer"; tail -5 "$d/peer.log" | cut -c1-200
 cd "$d/shots"; for f in *.png; do sips -Z 1100 -s format jpeg -s formatOptions 60 "$f" --out "$f.jpg" >/dev/null 2>&1; done; tar cf ../shots.tar *.jpg *.txt 2>/dev/null; emit shots ../shots.tar; emit gateway "$d/gateway.log"
