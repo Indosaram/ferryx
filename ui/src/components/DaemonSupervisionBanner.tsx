@@ -63,6 +63,9 @@ export function DaemonSupervisionBanner({ refreshKey }: DaemonSupervisionBannerP
     };
   }, [refreshKey]);
   if (banner !== null) {
+    // The line comes from the restart log, so one written by an earlier build can still name the
+    // retired keeper. The log keeps the original; the UI does not repeat it.
+    const detail = /keeper/i.test(banner) ? "Recorded by an earlier version of Ferryx." : banner;
     return (
       <div
         role="alert"
@@ -80,7 +83,7 @@ export function DaemonSupervisionBanner({ refreshKey }: DaemonSupervisionBannerP
               Details
             </summary>
             <p data-testid="error-detail" className="mt-1 whitespace-pre-wrap break-all font-mono">
-              {banner}
+              {detail}
             </p>
           </details>
         </div>
