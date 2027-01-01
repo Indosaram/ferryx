@@ -2847,9 +2847,11 @@ pub const WAKE_PROBE_GAP: Duration = Duration::from_secs(1);
 pub static PROBE_WAKE: std::sync::LazyLock<std::sync::Arc<tokio::sync::Notify>> =
     std::sync::LazyLock::new(|| std::sync::Arc::new(tokio::sync::Notify::new()));
 
-/// A pause on dialing a machine the relay called offline is over (see `secure_http`): while
-/// somebody watches, the loop asks about it at once, since nothing could see it come back before.
-pub static OFFLINE_PAUSE_ENDED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+/// Counts the pauses on dialing a machine the relay called offline that are over (see
+/// `secure_http`): while somebody watches, the loop asks about it at once, since nothing could see
+/// it come back before.
+pub static OFFLINE_PAUSE_ENDED: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> =
+    std::sync::LazyLock::new(Default::default);
 
 /// Asks the daemon probe loop for a pass now instead of at its next tick.
 pub fn request_probe() {
@@ -2897,6 +2899,7 @@ pub async fn run_probe_loop(
 ) {
     let client = MachineClient::new();
     let mut routes = Some(routes);
+    let mut pauses = OFFLINE_PAUSE_ENDED.subscribe();
     let mut last_pass: Option<tokio::time::Instant> = None;
     let mut due = watched();
     loop {
@@ -2911,7 +2914,7 @@ pub async fn run_probe_loop(
                 _ = tokio::time::sleep_until(since + interval) => false,
                 _ = wake.notified() => true,
                 _ = next_route_change(&mut routes) => true,
-                _ = OFFLINE_PAUSE_ENDED.notified(), if watched() => true,
+                _ = pauses.changed(), if watched() => true,
             };
             if !alive() {
                 break;
@@ -2927,6 +2930,7 @@ pub async fn run_probe_loop(
             break;
         }
         coalesce_pending_wakes(&wake, &mut routes);
+        pauses.mark_unchanged();
         probe_paired_hosts(&client, &service).await;
         last_pass = Some(tokio::time::Instant::now());
     }

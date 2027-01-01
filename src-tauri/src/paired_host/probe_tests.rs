@@ -569,7 +569,7 @@ async fn probe_loop_asks_again_when_an_offline_pause_ends() {
         .unwrap();
     assert_eq!(offline.state, ReachabilityState::Offline);
     f.mode.store(OK, Ordering::SeqCst);
-    OFFLINE_PAUSE_ENDED.notify_one();
+    OFFLINE_PAUSE_ENDED.send_modify(|ended| *ended += 1);
     let online = tokio::time::timeout(Duration::from_secs(5), f.events.recv())
         .await
         .expect("the end of a pause must start a pass")

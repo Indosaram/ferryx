@@ -617,7 +617,7 @@ async fn allocate_past_offline_pause(
             let (pause, first) = record_machine_offline(origin, machine_id, now);
             ferryx_foundation::task::spawn(async move {
                 tokio::time::sleep(pause).await;
-                super::client::OFFLINE_PAUSE_ENDED.notify_one();
+                super::client::OFFLINE_PAUSE_ENDED.send_modify(|ended| *ended += 1);
             });
             if first {
                 tracing::warn!(
@@ -2884,6 +2884,7 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
 
+        let mut ended = super::super::client::OFFLINE_PAUSE_ENDED.subscribe();
         for _ in 0..4 {
             allocate_past_offline_pause(
                 &http,
@@ -2906,12 +2907,10 @@ mod tests {
         ));
 
         tokio::time::pause();
-        tokio::time::timeout(
-            MACHINE_OFFLINE_INITIAL_PAUSE * 2,
-            super::super::client::OFFLINE_PAUSE_ENDED.notified(),
-        )
-        .await
-        .expect("the end of the pause asks for a probe");
+        tokio::time::timeout(MACHINE_OFFLINE_INITIAL_PAUSE * 2, ended.changed())
+            .await
+            .expect("the end of the pause asks for a probe")
+            .unwrap();
         clear_machine_offline(&origin, "flapping-machine");
     }
 
