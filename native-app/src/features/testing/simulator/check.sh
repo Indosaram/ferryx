@@ -113,7 +113,8 @@ bun -e 'const r=8000,n=r*20,b=Buffer.alloc(44+n*2);b.write("RIFF");b.writeUInt32
 mkdir -p "$d/site"; cd "$d/site"
 echo '<!doctype html><meta name=viewport content="width=device-width"><body><h1 id=t></h1><p>bridge: <b id=b></b></p><script type=module src=./main.js></script>' > index.html
 echo 'document.getElementById("t").textContent="Dev site, version 1";document.getElementById("b").textContent=typeof window.ReactNativeWebView;import.meta.hot.accept()' > main.js
-bun --port $SITE ./index.html >"$d/site.log" 2>&1 & echo $! >"$d/pids"
+echo 'import page from "./index.html"; Bun.serve({ hostname: "127.0.0.1", port: '$SITE', routes: { "/": page }, development: true });' > serve.js
+bun serve.js >"$d/site.log" 2>&1 & echo $! >"$d/pids"
 cd "$w"; bun "$here/gateway.mjs" "$d/files" $GW >"$d/gateway.log" 2>&1 & echo $! >>"$d/pids"
 FERRYX_PEER_UPSTREAM=127.0.0.1:$GW "$peer" serve "$made/identity" 127.0.0.1:$DIRECT 127.0.0.1:0 127.0.0.1 true >"$d/peer.log" 2>&1 & echo $! >>"$d/pids"
 

@@ -48,11 +48,14 @@ export async function buildPage(entry: "document" | "pdf"): Promise<{ script: st
     target: "browser",
     format: "iife",
     minify: true,
-    define: { "process.env.NODE_ENV": '"production"' },
+    // pdf.js asks for its own address, which a script in a page does not have.
+    define: { "process.env.NODE_ENV": '"production"', "import.meta.url": '""' },
     plugins: [fromThisApp],
   });
   const script = await result.outputs[0]?.text();
   if (!result.success || !script) throw new AggregateError(result.logs, `the ${entry} page did not build`);
+  // Parses it as the page will; a page whose script does not parse stays blank.
+  new Function(script);
   return { script, packed: packed(Buffer.from(script)) };
 }
 

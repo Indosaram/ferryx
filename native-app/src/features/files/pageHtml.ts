@@ -21,7 +21,8 @@ const inScript = (value: unknown) => JSON.stringify(value).replace(/</g, "\\u003
 
 const UNPACK = `(async()=>{const n=document.currentScript.nonce;const b=Uint8Array.from(atob(PACKED),c=>c.charCodeAt(0));
 const t=await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
-const s=document.createElement("script");s.nonce=n;s.textContent=t;document.body.append(s)})()`;
+const s=document.createElement("script");s.nonce=n;s.textContent=t;document.body.append(s)})()
+.catch(e=>ReactNativeWebView.postMessage(JSON.stringify({on:"failed",what:"file",detail:String(e)})))`;
 
 export type PageParts = Readonly<{ content: PageDocument; look: PageLook; nonce: string; packed: string; style: string }>;
 
