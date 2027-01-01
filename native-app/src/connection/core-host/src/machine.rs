@@ -117,11 +117,9 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(machine: &Machine, mut stream:
             "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
             answer.len()
         );
-        if stream
-            .write_all(&[head.as_bytes(), &answer].concat())
-            .await
-            .is_err()
-        {
+        let answer = [head.as_bytes(), &answer].concat();
+        // A WebSocket keeps what was written until it is flushed.
+        if stream.write_all(&answer).await.is_err() || stream.flush().await.is_err() {
             return;
         }
     }
