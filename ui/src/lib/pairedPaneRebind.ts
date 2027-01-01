@@ -160,6 +160,8 @@ export function refusedPane(session: TerminalSession, reason: string, failure: T
 
 const REFUSAL_RETRY_MIN_MS = 250;
 const REFUSAL_RETRY_MAX_MS = 10_000;
+/** A daemon that answers with an error may have lost the proxy for good. */
+const REFUSAL_ERROR_RETRY_MAX_MS = 5 * 60_000;
 
 /**
  * Marks a pane that was just given its proxy when another device controls it: the refusal may have
@@ -174,10 +176,12 @@ export async function showRefusal(
   const { backendSessionId } = given;
   let paired: PairedSessionStatus | null | undefined;
   let isAnswered = false;
+  let retryMaxMs = REFUSAL_RETRY_MAX_MS;
   try {
     ({ paired } = await getTerminalRemoteStatus(backendSessionId));
     isAnswered = paired?.state !== "reconnecting";
   } catch (error) {
+    retryMaxMs = REFUSAL_ERROR_RETRY_MAX_MS;
     console.warn("Could not read who controls a pane:", error);
   }
   const state = context.getState(workspaceId);
@@ -188,7 +192,7 @@ export async function showRefusal(
     if (isAnnounced) return;
     await new Promise((resolve) => setTimeout(resolve, retryMs));
     if (context.getState(workspaceId)?.sessions[sessionId]?.backendSessionId !== backendSessionId) return;
-    return showRefusal(context, workspaceId, sessionId, Math.min(retryMs * 2, REFUSAL_RETRY_MAX_MS));
+    return showRefusal(context, workspaceId, sessionId, Math.min(retryMs * 2, retryMaxMs));
   }
   const failure = paired?.state === "disconnected" ? paired.failure : null;
   if (failure?.message !== "CONTROL_CONFLICT") return;
