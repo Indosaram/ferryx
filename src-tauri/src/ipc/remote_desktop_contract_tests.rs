@@ -314,6 +314,7 @@ impl Harness {
                             service: PairedHostService::open(dir.path().join("client")),
                             host_id: host_id.clone(),
                             generation: crate::scoped_contracts::Epoch(0),
+                            share: None,
                             on_route: None,
                         },
                         stopped,

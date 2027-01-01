@@ -2627,28 +2627,52 @@ async fn execute_request<R: tauri::Runtime>(
                 col,
             };
 
-            // The file opens in the window the user works in; other windows must not open it too.
-            let target = crate::hooks::focused_window(app);
-            let delivered = match target.as_ref() {
-                Some(window) => app.emit_to(window.label(), CLI_OPEN_FILE_EVENT, payload),
-                None => app.emit(CLI_OPEN_FILE_EVENT, payload),
+            match emit_to_focused_window(app, CLI_OPEN_FILE_EVENT, payload) {
+                Ok(()) => BrowserCliResponse::FileOpened { path },
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::OpenRemoteDesktopShare {
+            host_id,
+            label,
+            grant_id,
+        } => {
+            let payload = CliOpenRdSharePayload {
+                host_id,
+                label,
+                grant_id,
             };
-            if let Err(error) = delivered {
-                return BrowserCliResponse::Error {
-                    code: ipc_error_code_string(IpcErrorCode::BrowserHostUnavailable),
-                    details: None,
-                    message: format!("failed to deliver open file event to the GUI: {error}"),
-                };
+            match emit_to_focused_window(app, CLI_OPEN_RD_SHARE_EVENT, payload) {
+                Ok(()) => BrowserCliResponse::RemoteDesktopShareOpening,
+                Err(error) => error_response(error),
             }
-
-            if let Some(window) = target {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-
-            BrowserCliResponse::FileOpened { path }
         }
     }
+}
+
+/// Hands a CLI event to the window the user works in and brings it to the front; other windows
+/// must not act on it too.
+fn emit_to_focused_window<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    event: &str,
+    payload: impl serde::Serialize + Clone,
+) -> Result<(), IpcError> {
+    let target = crate::hooks::focused_window(app);
+    let delivered = match target.as_ref() {
+        Some(window) => app.emit_to(window.label(), event, payload),
+        None => app.emit(event, payload),
+    };
+    delivered.map_err(|error| {
+        IpcError::new(
+            IpcErrorCode::BrowserHostUnavailable,
+            format!("failed to deliver {event} to the GUI: {error}"),
+        )
+    })?;
+    if let Some(window) = target {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    Ok(())
 }
 
 /// Daemon-broker fill execution in the GUI process. The broker has already performed policy,
@@ -5622,6 +5646,34 @@ mod tests {
         assert!(
             matches!(&resp, BrowserCliResponse::Error { code, .. } if code == "INVALID_ARGUMENT"),
             "{resp:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn open_remote_desktop_share_hands_the_share_to_the_gui() {
+        use tauri::Listener as _;
+        let app = mock_app();
+        let manager = Arc::new(BrowserManager::new());
+        let (seen, payloads) = std::sync::mpsc::channel();
+        app.listen_any(CLI_OPEN_RD_SHARE_EVENT, move |event| {
+            seen.send(event.payload().to_owned()).unwrap();
+        });
+        let response = execute_request(
+            app.handle(),
+            &manager,
+            BrowserCliRequest::OpenRemoteDesktopShare {
+                host_id: "h".into(),
+                label: "Studio".into(),
+                grant_id: "ab12".into(),
+            },
+        )
+        .await;
+        assert_eq!(response, BrowserCliResponse::RemoteDesktopShareOpening);
+        let payload: serde_json::Value =
+            serde_json::from_str(&payloads.try_recv().expect("emitted before the answer")).unwrap();
+        assert_eq!(
+            payload,
+            serde_json::json!({ "hostId": "h", "label": "Studio", "grantId": "ab12" })
         );
     }
 

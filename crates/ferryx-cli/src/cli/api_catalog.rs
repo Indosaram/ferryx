@@ -1430,6 +1430,11 @@ pub const CATALOG: &[Command] = &[
             sub!(
                 "share join",
                 &[arg!("link-or-ticket", "string")],
+                &[switch!("--open"), HOST, JSON],
+            ),
+            sub!(
+                "share open",
+                &[arg!("share-id", "string")],
                 &[HOST, JSON],
             ),
             sub!("disconnect", &[], &[HOST, JSON]),

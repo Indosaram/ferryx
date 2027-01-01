@@ -30,7 +30,7 @@ use ferryx_remote_core::auth::DeviceInfo;
 
 use crate::{
     agent::RdAgentCaller, authenticate, authorize, new_pairing_record, rd_agent_error_response,
-    rd_error_response, store_error, RdError, RdGatewayAuth, RemoteDesktopHost,
+    store_error, RdError, RdGatewayAuth, RemoteDesktopHost,
 };
 
 pub const SHARE_ISSUE_ROUTE: &str = "/api/v1/remote-desktop/share/issue";
@@ -38,7 +38,7 @@ pub const SHARE_REDEEM_ROUTE: &str = "/api/v1/remote-desktop/share/redeem";
 pub const SHARE_LIST_ROUTE: &str = "/api/v1/remote-desktop/share/list";
 pub const SHARE_REVOKE_ROUTE: &str = "/api/v1/remote-desktop/share/revoke";
 /// Names the redeemed grant a viewer's request uses.
-pub const SHARE_HEADER: &str = "x-ferryx-rd-share";
+pub const SHARE_HEADER: &str = ferryx_paired_host_runtime::client::RD_SHARE_HEADER;
 
 pub(crate) type Peer = Option<axum::Extension<ConnectInfo<SocketAddr>>>;
 
@@ -184,7 +184,7 @@ pub(crate) async fn authorize_access(
                 .share_grants()
                 .connect(grant_id, &device.id)
         })
-        .map_err(|error| Box::new(rd_error_response(&error.into())))?;
+        .map_err(|error| Box::new(rd_agent_error_response(error.into())))?;
     Ok((device, Some(share)))
 }
 
@@ -354,6 +354,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpListener, TcpStream, UdpSocket};
     use tokio::sync::watch;
     use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
@@ -660,8 +661,7 @@ mod tests {
         assert!(store.load(&device.id).unwrap().is_some());
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn revoking_a_share_ends_its_stream() {
+    async fn a_share_streams_until_it_is_revoked(scope: ShareScope) {
         tokio::time::timeout(BOUND, async {
             let auth = auth();
             let host_tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -680,7 +680,7 @@ mod tests {
                 )
                 .await
             });
-            let share = redeem(&auth, ShareScope::Control);
+            let share = redeem(&auth, scope);
             let open = || async {
                 let tcp = TcpStream::connect(addr).await.unwrap();
                 let port = tcp.local_addr().unwrap().port();
@@ -694,18 +694,36 @@ mod tests {
                 tokio_tungstenite::client_async(request, tcp).await
             };
             let (mut viewer, _) = open().await.expect("upgrade");
-            let _bridged = host_tcp.accept().await.expect("bridge dials the host");
+            let (mut bridged, _) = host_tcp.accept().await.expect("bridge dials the host");
+            bridged.write_all(b"screen").await.unwrap();
+            let frame = viewer.next().await.unwrap().unwrap().into_data();
+            assert!(frame.ends_with(b"screen"), "{frame:?}");
 
             auth.host.share_grants().revoke(share.grant_id());
             while let Some(Ok(_)) = viewer.next().await {}
             match open().await {
-                Err(tungstenite::Error::Http(response)) => assert_eq!(response.status(), 403),
+                Err(tungstenite::Error::Http(response)) => {
+                    assert_eq!(response.status(), 403);
+                    let body: serde_json::Value =
+                        serde_json::from_slice(response.body().as_deref().unwrap()).unwrap();
+                    assert_eq!(body["error"]["code"], "RD_SHARE_REFUSED");
+                }
                 other => panic!("an ended share opened a stream: {:?}", other.is_ok()),
             }
             server.abort();
         })
         .await
         .expect("the revoked stream stayed open");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_watch_share_streams_until_it_is_revoked() {
+        a_share_streams_until_it_is_revoked(ShareScope::Watch).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_control_share_streams_until_it_is_revoked() {
+        a_share_streams_until_it_is_revoked(ShareScope::Control).await;
     }
 
     /// A real host and client over the pairing a share mints.

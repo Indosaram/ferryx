@@ -478,7 +478,28 @@ mod tests {
             let relay_gateway = Router::new()
                 .route(
                     "/api/v1/remote-desktop/pair",
-                    post(|| async { Json(serde_json::json!({ "transport": "relay" })) }),
+                    post(|headers: axum::http::HeaderMap| async move {
+                        let share = headers.get(crate::client::RD_SHARE_HEADER);
+                        Json(serde_json::json!({
+                            "transport": "relay",
+                            "share": share.map(|share| share.to_str().unwrap()),
+                        }))
+                    }),
+                )
+                .route(
+                    "/api/v1/remote-desktop/stream",
+                    get(
+                        |headers: axum::http::HeaderMap,
+                         ws: axum::extract::ws::WebSocketUpgrade| async move {
+                            let share = headers[crate::client::RD_SHARE_HEADER].as_bytes().to_vec();
+                            ws.on_upgrade(|mut socket| async move {
+                                socket
+                                    .send(axum::extract::ws::Message::Binary(share.into()))
+                                    .await
+                                    .unwrap();
+                            })
+                        },
+                    ),
                 )
                 .route(
                     "/api/v1/direct/offer",
@@ -587,6 +608,10 @@ mod tests {
                 )
                 .unwrap()
             );
+            self.publish_direct();
+        }
+
+        fn publish_direct(&self) {
             let epoch = GLOBAL_DIRECT_ROUTES
                 .begin_attempt(&self.host.host_id, std::time::Instant::now())
                 .unwrap();
@@ -656,6 +681,7 @@ mod tests {
                         &fixture.service,
                         fixture.host.host_id.clone(),
                         fixture.host.generation,
+                        None,
                     );
                     let promote = async {
                         fixture.promote(attempts.recv().await.unwrap().expect("trusted attempt"));
@@ -702,6 +728,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_joined_share_pairs_and_streams_over_the_relay_past_a_live_direct_route() {
+        use crate::client::{MachineClient, RemoteDesktopRoute};
+        use futures_util::StreamExt;
+        let fixture = DesktopFixture::new(None).await;
+        fixture.publish_direct();
+        let (host_id, generation) = (fixture.host.host_id.clone(), fixture.host.generation);
+        let client = MachineClient::new();
+        tokio::time::timeout(LIMIT, async {
+            let share = Some("ab12");
+            let body = client
+                .remote_desktop_pair(&fixture.service, host_id.clone(), generation, share)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                body,
+                serde_json::json!({ "transport": "relay", "share": "ab12" })
+            );
+            let mut stream = client
+                .remote_desktop_stream_with_transport(
+                    &fixture.service,
+                    host_id.clone(),
+                    generation,
+                    share,
+                )
+                .await
+                .unwrap();
+            assert_eq!(stream.transport.route(), RemoteDesktopRoute::Relay);
+            let frame = stream.socket.next().await.unwrap().unwrap();
+            assert_eq!(frame.into_data().as_ref(), b"ab12");
+
+            // The same host without a share takes the direct route.
+            let body = client
+                .remote_desktop_pair(&fixture.service, host_id.clone(), generation, None)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["transport"], "direct");
+            let refused = client
+                .remote_desktop_pair(&fixture.service, host_id, generation, Some("a\r\nb"))
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, "INVALID_REQUEST");
+        })
+        .await
+        .expect("bounded share connect");
+        fixture.close().await;
+    }
+
+    #[tokio::test]
     async fn untrusted_remote_desktop_pair_uses_relay_without_a_promotion_wait() {
         use crate::client::MachineClient;
         let fixture = DesktopFixture::new(None).await;
@@ -732,6 +808,7 @@ mod tests {
                         &fixture.service,
                         host.host_id.clone(),
                         host.generation,
+                        None,
                     ),
                 )
                 .await
@@ -842,6 +919,7 @@ mod tests {
                         &fixture.service,
                         fixture.host.host_id.clone(),
                         fixture.host.generation,
+                        None,
                     ),
                 )
                 .await

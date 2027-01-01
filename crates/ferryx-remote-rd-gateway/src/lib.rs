@@ -2349,12 +2349,15 @@ async fn pair_handler(
         Err(response) => return *response,
     };
     let host = Arc::clone(auth.remote_desktop());
+    let shared = share.is_some();
     let paired = ferryx_foundation::task::spawn_blocking(move || match &share {
         Some(share) => host.pair_share(share, &device.name),
         None => host.pair(&device.id, &device.name),
     });
     match paired.await {
         Ok(Ok(grant)) => Json(grant).into_response(),
+        // A viewer acts on the share codes, which only the envelope keeps.
+        Ok(Err(error)) if shared => rd_agent_error_response(error),
         Ok(Err(error)) => rd_error_response(&error),
         Err(_) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,

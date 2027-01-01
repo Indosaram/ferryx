@@ -3663,6 +3663,7 @@ fn rd_agent_error_envelopes_preserve_typed_rd_codes_through_projection() {
         (reqwest::StatusCode::CONFLICT, "RD_SHARE_LIMIT"),
         (reqwest::StatusCode::FORBIDDEN, "RD_SHARE_REFUSED"),
         (reqwest::StatusCode::FORBIDDEN, "RD_SHARE_RELAY_REQUIRED"),
+        (reqwest::StatusCode::CONFLICT, "RD_SHARE_UNSUPPORTED"),
         (
             reqwest::StatusCode::PAYLOAD_TOO_LARGE,
             "RD_SCREENSHOT_TOO_LARGE",
@@ -3805,4 +3806,19 @@ async fn share_operations_carry_the_binary_wire_bodies_and_read_json() {
         assert_eq!(rd_share::decode(&op, &answer).unwrap(), expected);
         cleanup(root, relay).await;
     }
+}
+
+#[tokio::test]
+async fn only_a_share_opens_a_remote_desktop_without_a_machine_grant() {
+    let (root, _service, mut host, relay) = fixture(Router::new()).await;
+    assert!(check_remote_desktop_access(&host, None).is_ok());
+    host.grant_scope = GrantScope::Mirror;
+    let refused = check_remote_desktop_access(&host, None).unwrap_err();
+    assert_eq!(refused.code, "MACHINE_ACCESS_REQUIRED");
+    assert!(check_remote_desktop_access(&host, Some("ab12")).is_ok());
+    for malformed in ["", "ab 12", "ab\r\n12"] {
+        let refused = check_remote_desktop_access(&host, Some(malformed)).unwrap_err();
+        assert_eq!(refused.code, "INVALID_REQUEST", "{malformed:?}");
+    }
+    cleanup(root, relay).await;
 }

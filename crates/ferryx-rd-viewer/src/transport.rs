@@ -45,6 +45,9 @@ pub const RD_HOST_START_FAILED: &str = "RD_HOST_START_FAILED";
 pub const RD_NO_DISPLAY: &str = "RD_NO_DISPLAY";
 pub const RD_DISPLAY_SESSION_UNAVAILABLE: &str = "RD_DISPLAY_SESSION_UNAVAILABLE";
 pub const RD_PERMISSION_DENIED: &str = "RD_PERMISSION_DENIED";
+pub const RD_SHARE_REFUSED: &str = "RD_SHARE_REFUSED";
+pub const RD_SHARE_RELAY_REQUIRED: &str = "RD_SHARE_RELAY_REQUIRED";
+pub const RD_SHARE_UNSUPPORTED: &str = "RD_SHARE_UNSUPPORTED";
 
 pub fn rd_error(code: &str, message: impl Into<String>) -> IpcError {
     IpcError::new(IpcErrorCode::Custom(code.to_owned()), message)
@@ -78,7 +81,19 @@ pub fn map_client_error(error: &ClientError) -> IpcError {
             RD_HOST_START_FAILED,
             "That machine's remote desktop host could not start",
         ),
-        (_, Some(409)) => (
+        ("RD_SHARE_REFUSED", _) => (
+            RD_SHARE_REFUSED,
+            "That share has ended or belongs to another device",
+        ),
+        ("RD_SHARE_RELAY_REQUIRED", _) => (
+            RD_SHARE_RELAY_REQUIRED,
+            "A share works only through the relay",
+        ),
+        ("RD_SHARE_UNSUPPORTED", _) => (
+            RD_SHARE_UNSUPPORTED,
+            "The remote desktop service on that machine cannot host shares",
+        ),
+        ("RD_HOST_DISABLED", _) | (_, Some(409)) => (
             RD_HOST_DISABLED,
             "Remote desktop hosting is off on that machine",
         ),
@@ -152,6 +167,8 @@ pub struct StreamSource {
     pub service: PairedHostService,
     pub host_id: String,
     pub generation: Epoch,
+    /// The joined share the stream uses instead of a Machine grant.
+    pub share: Option<String>,
     pub on_route: Option<Arc<dyn Fn(RemoteDesktopRoute) + Send + Sync>>,
 }
 
@@ -351,6 +368,7 @@ pub enum BridgeKind {
         service: PairedHostService,
         host_id: String,
         generation: Epoch,
+        share: Option<String>,
     },
     Ssh {
         first: SshRdStream,
@@ -826,6 +844,7 @@ async fn run_bridge_with(
                         &source.service,
                         source.host_id.clone(),
                         source.generation,
+                        source.share.as_deref(),
                     ) => opened,
                 };
                 match opened {
@@ -1959,6 +1978,14 @@ mod tests {
             ))),
             RD_PERMISSION_DENIED
         );
+        for code in [
+            RD_SHARE_REFUSED,
+            RD_SHARE_RELAY_REQUIRED,
+            RD_SHARE_UNSUPPORTED,
+            RD_HOST_DISABLED,
+        ] {
+            assert_eq!(code_of(&map_client_error(&ClientError::local(code))), code);
+        }
     }
 
     #[test]

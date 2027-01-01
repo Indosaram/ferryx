@@ -95,6 +95,13 @@ pub enum BrowserCliRequest {
         #[serde(default)]
         col: Option<u32>,
     },
+    /// Opens the viewer on a remote desktop share this device joined (`rd share open`).
+    #[serde(rename_all = "camelCase")]
+    OpenRemoteDesktopShare {
+        host_id: String,
+        label: String,
+        grant_id: String,
+    },
     /// A URL the OS asked a second Ferryx process to open (Ferryx as the default browser).
     /// The running app opens it in a new browser tab.
     #[serde(rename_all = "camelCase")]
@@ -1233,6 +1240,8 @@ pub enum BrowserCliResponse {
         path: String,
     },
     InboundUrlOpened,
+    /// The app took the share; the viewer itself reports whether the host let it in.
+    RemoteDesktopShareOpening,
     #[serde(rename_all = "camelCase")]
     Uploaded {
         browser_id: String,
@@ -1281,6 +1290,16 @@ pub struct CliOpenFilePayload {
     pub path: String,
     pub line: Option<u32>,
     pub col: Option<u32>,
+}
+
+pub const CLI_OPEN_RD_SHARE_EVENT: &str = "ferryx:cli-open-rd-share";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliOpenRdSharePayload {
+    pub host_id: String,
+    pub label: String,
+    pub grant_id: String,
 }
 
 #[cfg(unix)]
@@ -3161,6 +3180,25 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<BrowserCliResponse>(&resp_json).unwrap(),
             response
+        );
+    }
+
+    #[test]
+    fn open_remote_desktop_share_keeps_its_wire_form() {
+        let json = r#"{"command":"openRemoteDesktopShare","hostId":"h","label":"Studio","grantId":"ab12"}"#;
+        let parsed: BrowserCliRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            parsed,
+            BrowserCliRequest::OpenRemoteDesktopShare {
+                host_id: "h".into(),
+                label: "Studio".into(),
+                grant_id: "ab12".into(),
+            }
+        );
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+        assert_eq!(
+            serde_json::to_string(&BrowserCliResponse::RemoteDesktopShareOpening).unwrap(),
+            r#"{"type":"remoteDesktopShareOpening"}"#
         );
     }
 

@@ -2272,7 +2272,7 @@ pub async fn open_secure_websocket(
     path_and_query: &str,
     config: WebSocketConfig,
 ) -> Result<PairedSocket, ClientError> {
-    open_secure_websocket_with_path(target, path_and_query, config)
+    open_secure_websocket_with_path(target, path_and_query, None, config)
         .await
         .map(|(socket, _)| socket)
 }
@@ -2318,9 +2318,12 @@ async fn upgrade_mux_websocket(
     .await
 }
 
+/// [`open_secure_websocket`] that also reports the path. `rd_share` names the remote desktop
+/// share the socket uses; the host serves a share only to a relay session, so it never goes direct.
 pub async fn open_secure_websocket_with_path(
     target: &SecureTarget<'_>,
     path_and_query: &str,
+    rd_share: Option<&str>,
     config: WebSocketConfig,
 ) -> Result<(PairedSocket, AttachPath), ClientError> {
     let invalid = || ClientError::local("INVALID_REQUEST");
@@ -2339,6 +2342,12 @@ pub async fn open_secure_websocket_with_path(
             CLIENT_BUILD_HEADER,
             CLIENT_BUILD.parse().map_err(|_| invalid())?,
         );
+        if let Some(share) = rd_share {
+            headers.insert(
+                super::client::RD_SHARE_HEADER,
+                share.parse().map_err(|_| invalid())?,
+            );
+        }
         request_typed_refusal(headers, path_and_query);
         Ok(request)
     };
@@ -2499,7 +2508,11 @@ pub async fn open_secure_websocket_with_path(
             display_label: target.display_label,
             ssh_host_id: target.ssh_host_id,
             deadline,
-            scope: CandidateScope::All,
+            scope: if rd_share.is_some() {
+                CandidateScope::RelayOnly
+            } else {
+                CandidateScope::All
+            },
             past_offline_pause: false,
         },
         target.published_origins,
@@ -3918,10 +3931,14 @@ mod tests {
             session_kind: SessionKind::Http,
         };
 
-        let (mut socket, path) =
-            open_secure_websocket_with_path(&target, "/api/v1/ws", WebSocketConfig::default())
-                .await
-                .expect("websocket must fall back to legacy E2E tunnel when mux channel closes");
+        let (mut socket, path) = open_secure_websocket_with_path(
+            &target,
+            "/api/v1/ws",
+            None,
+            WebSocketConfig::default(),
+        )
+        .await
+        .expect("websocket must fall back to legacy E2E tunnel when mux channel closes");
         assert_eq!(path, AttachPath::Relay);
         assert!(
             relay_allocs.load(std::sync::atomic::Ordering::SeqCst) >= 1,

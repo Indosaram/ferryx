@@ -48,6 +48,9 @@ pub struct RdConnectOptions {
     pub viewport_height: Option<u32>,
     pub audio_muted: Option<bool>,
     pub audio_volume: Option<f32>,
+    /// The joined share to open, in place of a Machine grant of this device. The host decides
+    /// what the share allows.
+    pub share_grant_id: Option<String>,
 }
 
 /// `cmd_rd_set_options` changes; omitted fields keep their current value.
@@ -493,7 +496,10 @@ where
         ferryx_rd_app::PairingRecord,
         transport::BridgeKind,
         &'static str,
-    ) = if let Some(ssh_host_id) = host_id.strip_prefix(transport::SSH_HOST_PREFIX) {
+    ) = if let (None, Some(ssh_host_id)) = (
+        &options.share_grant_id,
+        host_id.strip_prefix(transport::SSH_HOST_PREFIX),
+    ) {
         let aliases = service
             .ssh_aliases()
             .await
@@ -505,7 +511,7 @@ where
         }) {
             let client = Arc::new(MachineClient::new());
             let body = client
-                .remote_desktop_pair(&service, paired.host_id.clone(), paired.generation)
+                .remote_desktop_pair(&service, paired.host_id.clone(), paired.generation, None)
                 .await
                 .map_err(|error| transport::map_client_error(&error))?;
             let pairing = transport::pairing_record(&body, now_unix_ms())?;
@@ -514,6 +520,7 @@ where
                     &service,
                     paired.host_id.clone(),
                     paired.generation,
+                    None,
                 )
                 .await
                 .map_err(|error| transport::map_client_error(&error))?;
@@ -526,6 +533,7 @@ where
                     service,
                     host_id: paired.host_id,
                     generation: paired.generation,
+                    share: None,
                 },
                 initial_route,
             )
@@ -550,7 +558,10 @@ where
             .into_iter()
             .find(|host| host.host_id == host_id)
             .ok_or_else(|| rd_error(RD_NOT_FOUND, "That paired host is not known"))?;
-        if host.grant_scope != GrantScope::Machine || host.auth_status != AuthStatus::Paired {
+        let share = options.share_grant_id.clone();
+        let machine =
+            host.grant_scope == GrantScope::Machine && host.auth_status == AuthStatus::Paired;
+        if !machine && share.is_none() {
             return Err(rd_error(
                 RD_PERMISSION_REQUIRED,
                 "Remote desktop needs a current Machine pairing with control access",
@@ -558,12 +569,17 @@ where
         }
         let client = Arc::new(MachineClient::new());
         let body = client
-            .remote_desktop_pair(&service, host_id.clone(), host.generation)
+            .remote_desktop_pair(&service, host_id.clone(), host.generation, share.as_deref())
             .await
             .map_err(|error| transport::map_client_error(&error))?;
         let pairing = transport::pairing_record(&body, now_unix_ms())?;
         let first = client
-            .remote_desktop_stream_with_transport(&service, host_id.clone(), host.generation)
+            .remote_desktop_stream_with_transport(
+                &service,
+                host_id.clone(),
+                host.generation,
+                share.as_deref(),
+            )
             .await
             .map_err(|error| transport::map_client_error(&error))?;
         let initial_route = first.transport.route().as_str();
@@ -575,6 +591,7 @@ where
                 service,
                 host_id,
                 generation: host.generation,
+                share,
             },
             initial_route,
         )
@@ -715,6 +732,7 @@ where
             service,
             host_id,
             generation,
+            share,
         } => {
             ferryx_foundation::task::spawn(transport::start_bridge(
                 listener,
@@ -725,6 +743,7 @@ where
                     service,
                     host_id,
                     generation,
+                    share,
                     on_route: Some(Arc::new(move |route| {
                         let _ = route_session
                             .set_abr_profile(viewer::abr_profile_for_route(route.as_str()));
@@ -2220,6 +2239,7 @@ mod tests {
             "viewportHeight": 1080,
             "audioMuted": true,
             "audioVolume": 0.25,
+            "shareGrantId": "ab12",
         }))
         .unwrap();
         assert_eq!(connect.playout_mode, Some(PlayoutMode::LatestWins));
@@ -2232,8 +2252,9 @@ mod tests {
             (connect.audio_muted, connect.audio_volume),
             (Some(true), Some(0.25))
         );
+        assert_eq!(connect.share_grant_id.as_deref(), Some("ab12"));
         let empty: RdConnectOptions = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert!(empty.scale_mode.is_none());
+        assert!(empty.scale_mode.is_none() && empty.share_grant_id.is_none());
         let update: RdStreamOptionsUpdate =
             serde_json::from_value(serde_json::json!({ "codec": "h264", "scaleMode": "fit" }))
                 .unwrap();

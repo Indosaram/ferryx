@@ -240,6 +240,7 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "RD_SHARE_LIMIT"
         | "RD_SHARE_REFUSED"
         | "RD_SHARE_RELAY_REQUIRED"
+        | "RD_SHARE_UNSUPPORTED"
         | "MACHINE_SERVICES_UNAVAILABLE" => error.code.as_str(),
         // A supervisor wire code (the hub contract maps it to a status other than 500): a
         // standby's forwarded call reports the holder's typed refusal, not a generic one. Only
@@ -1049,6 +1050,8 @@ const REMOTE_DESKTOP_SHARE_MAX_BYTES: usize = 64 * 1024;
 const REMOTE_DESKTOP_DIRECT_BUDGET: Duration = Duration::from_secs(3);
 /// Request header a direct remote desktop stream sends to opt into QUIC datagram media.
 pub const RD_DGRAM_OPT_IN_HEADER: &str = "x-ferryx-rd-dgram";
+/// Request header naming the redeemed share a remote desktop request uses.
+pub const RD_SHARE_HEADER: &str = "x-ferryx-rd-share";
 /// HTTP 101 response header carrying the hex datagram channel id the host minted.
 pub const RD_DGRAM_ID_HEADER: &str = "x-ferryx-rd-dgram-id";
 
@@ -1086,20 +1089,34 @@ fn rd_dgram_channel_id(headers: &tokio_tungstenite::tungstenite::http::HeaderMap
     u64::from_str_radix(value.trim(), 16).ok()
 }
 
+/// A remote desktop needs a Machine grant, or a joined share (an alphanumeric id).
+fn check_remote_desktop_access(host: &HostView, share: Option<&str>) -> Result<()> {
+    match share {
+        Some(id) if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) => {
+            Err(ClientError::local("INVALID_REQUEST"))
+        }
+        None if host.grant_scope != GrantScope::Machine => {
+            Err(ClientError::local("MACHINE_ACCESS_REQUIRED"))
+        }
+        _ => Ok(()),
+    }
+}
+
 impl MachineClient {
     /// `POST /api/v1/remote-desktop/pair` on a Machine-scope paired host and returns the
-    /// raw JSON body. A token the host rotates on this request is not adopted: the
-    /// inventory belongs to the daemon, and the previous token stays valid until expiry.
+    /// raw JSON body. With `share`, a grant this device joined, no Machine scope is needed and
+    /// the request stays on the relay, the only way the host serves a share. A token the host
+    /// rotates on this request is not adopted: the inventory belongs to the daemon, and the
+    /// previous token stays valid until expiry.
     pub async fn remote_desktop_pair(
         &self,
         service: &PairedHostService,
         host_id: String,
         generation: Epoch,
+        share: Option<&str>,
     ) -> Result<Vec<u8>> {
         let (host, lease) = service.capture_operation(host_id, generation).await?;
-        if host.grant_scope != GrantScope::Machine {
-            return Err(ClientError::local("MACHINE_ACCESS_REQUIRED"));
-        }
+        check_remote_desktop_access(&host, share)?;
         let route = Route {
             method: Method::POST,
             segments: vec!["remote-desktop".to_owned(), "pair".to_owned()],
@@ -1118,15 +1135,12 @@ impl MachineClient {
             budget_secs: Some(30),
             conflict_is_answer: false,
             saw_conflict: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            e2e_only: false,
-            relay_only: false,
+            e2e_only: share.is_some(),
+            relay_only: share.is_some(),
+            rd_share: share.map(str::to_owned),
             media_type: "application/json",
         };
-        let http = self.http_client();
-        super::direct_client::ensure_direct(&http, &host, &lease, REMOTE_DESKTOP_DIRECT_BUDGET)
-            .await;
-        let (bytes, _rotated) = self.http_rotating(&host, &lease, &route).await?;
-        Ok(bytes)
+        self.remote_desktop_post(&host, &lease, &route).await
     }
 
     /// `POST /api/v1/remote-desktop/agent` on a Machine-scope Control paired host (`remoteDesktopAgentV1`).
@@ -1162,6 +1176,7 @@ impl MachineClient {
             saw_conflict: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             e2e_only: false,
             relay_only: false,
+            rd_share: None,
             media_type: "application/json",
         };
         self.remote_desktop_post(&host, &lease, &route).await
@@ -1204,6 +1219,7 @@ impl MachineClient {
             saw_conflict: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             e2e_only: redeem,
             relay_only: redeem,
+            rd_share: None,
             media_type: "application/octet-stream",
         };
         self.remote_desktop_post(&host, &lease, &route).await
@@ -1244,23 +1260,27 @@ impl MachineClient {
     /// the direct adapter when one is published and the end-to-end relay tunnel otherwise.
     /// The gateway authorizes this route with the bearer itself (no socket ticket), so the
     /// direct attempt sends only the Authorization header and the datagram opt-in.
+    /// `share` names a joined share, as in [`Self::remote_desktop_pair`].
     pub async fn remote_desktop_stream_with_transport(
         &self,
         service: &PairedHostService,
         host_id: String,
         generation: Epoch,
+        share: Option<&str>,
     ) -> Result<RdStreamConnection> {
         let (host, lease) = service.capture_operation(host_id, generation).await?;
-        if host.grant_scope != GrantScope::Machine {
-            return Err(ClientError::local("MACHINE_ACCESS_REQUIRED"));
-        }
-        let http = self.http_client();
-        super::direct_client::ensure_direct(&http, &host, &lease, REMOTE_DESKTOP_DIRECT_BUDGET)
-            .await;
+        check_remote_desktop_access(&host, share)?;
         let segments = ["api", "v1", "remote-desktop", "stream"].map(str::to_owned);
-        let base = super::direct_client::request_base(&host)?;
-        let direct = match base.direct_epoch {
-            Some(epoch) => match self.remote_desktop_direct_socket(&base.url, &lease).await {
+        let base = if share.is_none() {
+            let http = self.http_client();
+            super::direct_client::ensure_direct(&http, &host, &lease, REMOTE_DESKTOP_DIRECT_BUDGET)
+                .await;
+            Some(super::direct_client::request_base(&host)?)
+        } else {
+            None
+        };
+        let direct = match base.and_then(|base| Some((base.direct_epoch?, base.url))) {
+            Some((epoch, url)) => match self.remote_desktop_direct_socket(&url, &lease).await {
                 Ok((socket, dgram_channel_id)) => Some(RdStreamConnection {
                     socket,
                     transport: RdBridgeTransport::Direct {
@@ -1293,6 +1313,7 @@ impl MachineClient {
                         REMOTE_DESKTOP_STREAM_TARGET,
                         REMOTE_DESKTOP_MAX_FRAME_BYTES,
                         false,
+                        share,
                     )
                     .await?;
                 RdStreamConnection {
@@ -1314,7 +1335,7 @@ impl MachineClient {
         host_id: String,
         generation: Epoch,
     ) -> Result<super::secure_http::PairedSocket> {
-        self.remote_desktop_stream_with_transport(service, host_id, generation)
+        self.remote_desktop_stream_with_transport(service, host_id, generation, None)
             .await
             .map(|connection| connection.socket)
     }
@@ -1329,7 +1350,7 @@ impl MachineClient {
         generation: Epoch,
     ) -> Result<(super::secure_http::PairedSocket, RemoteDesktopRoute)> {
         let connection = self
-            .remote_desktop_stream_with_transport(service, host_id, generation)
+            .remote_desktop_stream_with_transport(service, host_id, generation, None)
             .await?;
         let route = match connection.transport {
             RdBridgeTransport::Direct { .. } => RemoteDesktopRoute::Direct,
@@ -2101,6 +2122,7 @@ impl MachineClient {
                     ticket_target,
                     max_frame,
                     base.direct_epoch.is_some(),
+                    None,
                 )
                 .await?;
             let direct_epoch = if path == super::path_select::AttachPath::Direct {
@@ -2132,6 +2154,7 @@ impl MachineClient {
                     ticket_target,
                     max_frame,
                     false,
+                    None,
                 )
                 .await
                 .map(|(socket, _)| (socket, None))
@@ -2153,6 +2176,7 @@ impl MachineClient {
         ticket_target: &str,
         max_frame: usize,
         prefer_direct_mux: bool,
+        rd_share: Option<&str>,
     ) -> Result<(
         super::secure_http::PairedSocket,
         super::path_select::AttachPath,
@@ -2187,7 +2211,8 @@ impl MachineClient {
                 if prefer_direct_mux {
                     let _ = super::secure_http::promote_mux_to_direct(&target).await;
                 }
-                super::secure_http::open_secure_websocket_with_path(&target, &path, config).await
+                super::secure_http::open_secure_websocket_with_path(&target, &path, rd_share, config)
+                    .await
             } => result,
         }
     }
@@ -2431,6 +2456,9 @@ impl MachineClient {
         ];
         if route.body.is_some() {
             headers.push(("Content-Type", route.media_type.to_owned()));
+        }
+        if let Some(share) = &route.rd_share {
+            headers.push((RD_SHARE_HEADER, share.clone()));
         }
         let limit = if directory {
             m::DIRECTORY_JSON_MAX_BYTES

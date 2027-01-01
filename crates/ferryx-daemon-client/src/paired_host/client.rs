@@ -431,6 +431,9 @@ pub struct Route {
     /// Carried by a relay session of its own, never by a session that took a direct path, for a
     /// route the host serves only to relayed devices.
     pub relay_only: bool,
+    /// The remote desktop share this request uses, sent in the share header. A share is served
+    /// only to relayed devices, so `relay_only` is set with it.
+    pub rd_share: Option<String>,
     /// Content type of the request body and of a successful answer.
     pub media_type: &'static str,
 }
@@ -534,6 +537,7 @@ impl Operation {
             saw_conflict: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             e2e_only: false,
             relay_only: false,
+            rd_share: None,
             media_type: "application/json",
         };
         let close_path;

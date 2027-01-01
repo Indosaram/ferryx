@@ -305,6 +305,8 @@ export type RdConnectOptions = {
   viewportHeight?: number;
   audioMuted?: boolean;
   audioVolume?: number;
+  /** The joined share to open, in place of this device's own Machine grant. */
+  shareGrantId?: string;
 };
 export type RdStreamOptionsUpdate = {
   playoutMode?: RdPlayoutMode;
@@ -1407,6 +1409,9 @@ export const RD_ERROR_MESSAGES: Record<string, string> = {
   RD_NOT_FOUND: "The remote desktop session no longer exists.",
   RD_CONNECT_FAILED: "Could not connect to the remote desktop.",
   RD_HOST_START_FAILED: "That machine's remote desktop host could not start.",
+  RD_SHARE_REFUSED: "That share has ended or belongs to another device.",
+  RD_SHARE_RELAY_REQUIRED: "A shared desktop opens only through the relay.",
+  RD_SHARE_UNSUPPORTED: "The remote desktop service on that machine cannot host shares.",
 };
 
 /** User-facing text for a structured RD error, matched by code only. */
