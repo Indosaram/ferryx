@@ -87,6 +87,28 @@ fn keep_names(tabs: &mut [SharedTab], stored: &[SharedTab]) {
     }
 }
 
+/// The name a person gave the tab that shows each session.
+fn tab_names(layouts: &[SharedLayout]) -> HashMap<&str, &str> {
+    let mut names = HashMap::new();
+    for tab in layouts.iter().flat_map(|layout| &layout.tabs) {
+        let Some(name) = tab.custom_label.as_deref().filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        let mut pending: Vec<_> = tab.pane_tree.iter().collect();
+        while let Some(pane) = pending.pop() {
+            match pane {
+                SharedPane::Leaf {
+                    backend_session_id, ..
+                } => {
+                    names.insert(backend_session_id.as_str(), name);
+                }
+                SharedPane::Split { first, second, .. } => pending.extend([&**first, &**second]),
+            }
+        }
+    }
+    names
+}
+
 pub(super) fn layout_key(workspace_id: &str, worktree_key: Option<&str>) -> LayoutKey {
     (workspace_id.to_owned(), worktree_key.map(str::to_owned))
 }
@@ -4086,16 +4108,22 @@ impl DaemonSessionService {
             .and_then(|meta| meta.created_at_unix_ms)
     }
 
-    /// Fill the labels an inventory listing reads live and never journals: the screen's OSC
-    /// title where the record has none, the agent or program in the pane's foreground, and an
-    /// agent conversation's first prompt, plus the conversation it was started with where the
-    /// record names none. Every source that cannot answer leaves its field empty,
-    /// so a client falls back exactly as it does for an older host. One process listing serves the
-    /// pass.
+    /// Fill the labels an inventory listing reads live and never journals: the name of the
+    /// session's tab, the screen's OSC title where the record has none, the agent or program in the
+    /// pane's foreground, and an agent conversation's first prompt, plus the conversation it was
+    /// started with where the record names none. Every source that cannot answer leaves its field
+    /// empty, so a client falls back exactly as it does for an older host. One process listing
+    /// serves the pass.
     pub(crate) fn label_inventory_sessions(
         &self,
         sessions: &mut [crate::remote::machine_protocol::Session],
     ) {
+        let layouts = self.pane_continuity.layouts();
+        let names = tab_names(&layouts.layouts);
+        for session in sessions.iter_mut() {
+            let name = names.get(session.target.session_id.as_str());
+            session.tab_name = name.map(|name| (*name).to_owned());
+        }
         let mut listing: Option<Option<crate::terminal::foreground::ProcessSnapshot>> = None;
         for session in sessions.iter_mut().filter(|session| session.running) {
             let id = session.target.session_id.clone();
@@ -4554,6 +4582,7 @@ impl DaemonSessionService {
                     .live_state(session_id)
                     .and_then(|live| live.remote_pid),
                 thread_title: None,
+                tab_name: None,
                 foreground: None,
                 launch_provider_session: None,
                 continuity: None,
@@ -4587,6 +4616,7 @@ impl DaemonSessionService {
                 end_sequence,
                 pid: details.pid,
                 thread_title: None,
+                tab_name: None,
                 foreground: None,
                 launch_provider_session: None,
                 continuity: self.pane_continuity_of(session_id),
@@ -4686,6 +4716,7 @@ impl DaemonSessionService {
                     end_sequence,
                     pid: None,
                     thread_title: None,
+                    tab_name: None,
                     foreground: None,
                     launch_provider_session: None,
                     continuity: self.pane_continuity_of(session_id),
@@ -4712,6 +4743,7 @@ impl DaemonSessionService {
             end_sequence,
             pid: pty.pid().map(crate::ssh::bridge::RemotePid),
             thread_title: None,
+            tab_name: None,
             foreground: None,
             launch_provider_session: None,
             continuity: self.pane_continuity_of(session_id),
@@ -8637,6 +8669,7 @@ impl DaemonSessionService {
                             end_sequence: crate::scoped_contracts::Epoch(end_sequence.unwrap_or(0)),
                             pid: None,
                             thread_title: None,
+                            tab_name: None,
                             foreground: None,
                             launch_provider_session: None,
                             continuity: None,

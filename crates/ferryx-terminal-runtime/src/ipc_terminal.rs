@@ -2387,6 +2387,7 @@ mod tests {
             end_sequence: Epoch(0),
             pid: None,
             thread_title: None,
+            tab_name: None,
             foreground: None,
             continuity: None,
         }

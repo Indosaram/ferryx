@@ -65,6 +65,11 @@ describe("terminal tab custom label persistence", () => {
     expect(restored.layout.tabs[0]).toMatchObject({ id: "tab-1", label: "main", customLabel: "release build" });
   });
 
+  it("cuts a long name between two characters", () => {
+    const saved = serializeWorkspaceState("default", "/workspace/main", workspaceState(`${"a".repeat(199)}\u{1F600} tail`));
+    expect(deserializeWorkspaceState("default", saved, ["backend-1"])!.layout.tabs[0]).toMatchObject({ customLabel: "a".repeat(199) });
+  });
+
   it("restores an unrenamed tab without a custom label", () => {
     const saved = serializeWorkspaceState("default", "/workspace/main", workspaceState());
     const restored = deserializeWorkspaceState("default", saved, ["backend-1"])!;

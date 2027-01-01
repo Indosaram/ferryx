@@ -199,6 +199,56 @@ const leafIdsOf = (pane: SharedPane | null | undefined): string[] =>
   !pane ? [] : pane.type === "leaf" ? [pane.leafId] : [...leafIdsOf(pane.first), ...leafIdsOf(pane.second)];
 const treeOf = (tabs: SharedTab[], id: string) => tabs.find((tab) => tab.id === id)?.paneTree;
 
+describe("a pane closed here that the owner would give a tab", () => {
+  const opened: WorkspaceAction = {
+    type: "ADD_TAB_WITH_SESSION", leafId: "leaf-new", tab: { id: "new", label: "new", sessionId: "front-new" },
+    session: { id: "front-new", workspaceId: "x", cwd: X.repoRoot, worktreePath: X.repoRoot, worktree: null, backendSessionId: "s-new", lifecycle: "working", processState: "running" },
+  };
+
+  it.each([
+    ["that no document had", false],
+    ["of a document that the owner lost", true],
+  ])("stays closed after a restart while its process still runs, as a pane %s", async (_pane, wasShared) => {
+    const before = await offlineWith([terminal("t")]);
+    owner.online = wasShared;
+    before.act(opened);
+    await advance(30_000);
+    expect(idsOf(owner.doc().tabs)).toEqual(wasShared ? ["t", "new"] : ["t"]);
+    before.act({ type: "CLOSE_TAB", tabId: "new" });
+    await advance(30_000);
+    expect(idsOf(owner.doc().tabs)).toEqual(["t"]);
+    const saved = before.save();
+    before.quit();
+    const list = native.listTerminalInventory.getMockImplementation()!;
+    native.listTerminalInventory.mockImplementation(async () => Object.assign([...await list(), ...["s-new", "s-other"].map((sessionId) => ({
+      sessionId, running: true, daemonEpoch: owner.epoch, cwd: X.repoRoot, worktreePath: X.repoRoot, workspaceId: "x",
+      continuity: { state: "none", owned: true, awaitsTabIn: "x" },
+    }))], { completeness: "complete" }));
+
+    const after = await restart(saved);
+    await advance(60_000);
+    // One nobody here ever had gets a tab.
+    expect(idsOf(owner.doc().tabs)).toEqual(["t", "tab:owner-s-other"]);
+    expect(after.tabs()).toEqual(["t", "tab:owner-s-other"]);
+    after.quit();
+  });
+
+  it("stays closed after a restart although the owner gave it a tab", async () => {
+    owner.write([terminal("t")]);
+    const before = await start(null);
+    before.act(opened);
+    before.act({ type: "CLOSE_TAB", tabId: "new" });
+    const saved = before.save();
+    before.quit();
+    owner.write([terminal("t"), terminal("tab:owner-s-new", leaf("pane:owner-s-new", "s-new"))]);
+
+    const after = await restart(saved);
+    expect(idsOf(owner.doc().tabs)).toEqual(["t"]);
+    expect(after.tabs()).toEqual(["t"]);
+    after.quit();
+  });
+});
+
 describe("an edit that could not be sent before a restart", () => {
   it("closes a browser tab in the document it was closed in", async () => {
     const before = await offlineWith([web("a"), web("b"), terminal("t")]);

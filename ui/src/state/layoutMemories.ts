@@ -364,6 +364,8 @@ function decodeLayoutMemory(value: unknown): Pick<SavedRecord, "memory" | "workt
       const [key, backendSessionId] = Array.isArray(raw) ? raw : invalid("shownSince");
       return [decodeText(key), decodeText(backendSessionId)];
     }, "shownSince") }),
+    ...(saved.order === undefined ? {} : { order: decodeList(saved.order, decodeText, "order") }),
+    ...(saved.seenOrder === undefined ? {} : { seenOrder: decodeList(saved.seenOrder, decodeText, "seenOrder") }),
     unshown: decodeList(saved.unshown, (raw): UnshownSharedTab => {
       const { index, tab } = raw as Record<keyof UnshownSharedTab, unknown>;
       return { index: decodeCount(index), tab: decodeTabs([tab])[0] ?? invalid("unshown") };

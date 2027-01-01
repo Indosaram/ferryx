@@ -24,6 +24,7 @@ import { canonicalSessionId } from "../lib/pairedSessionOwners";
 import { isPairedProxySessionId, isPairedWorkspaceId, isPendingSshSessionId, isRemoteWorkspaceId } from "../lib/remoteProject";
 import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
 import type { MachineSession } from "../lib/pairedDaemonContracts";
+import { tabName, wellFormed } from "../lib/wellFormedText";
 import { isOwnerUnreached } from "../lib/workspaceView";
 import { defaultContentForTab, withTabOrder } from "./layout";
 import { clampRatio, collectLeafIds, type PaneDirection } from "./paneTree";
@@ -358,14 +359,15 @@ export function toSharedLayout(
     backendSessionId: resolveBackend(frontendSessionId),
     ...sharedAgentIdentity(sessions[frontendSessionId]),
   });
-  return workspaceLayout.tabs.map((tab): SharedTab => {
+  // The owner would refuse the whole document over half a character in any of its texts.
+  return wellFormed(workspaceLayout.tabs.map((tab): SharedTab => {
     const base = {
       id: tab.id,
       kind: tab.kind ?? "terminal",
       label: tab.label,
       pinned: tab.pinned === true,
       // As long as the saved session keeps it.
-      ...((isTerminalTab(tab) || tab.kind === "file") && tab.customLabel ? { customLabel: tab.customLabel.slice(0, 200) } : {}),
+      ...((isTerminalTab(tab) || tab.kind === "file") && tab.customLabel ? { customLabel: tabName(tab.customLabel) } : {}),
     };
     if (!isTerminalTab(tab)) {
       const content = sharedTabContent(tab, workspaceRoot);
@@ -377,7 +379,7 @@ export function toSharedLayout(
       ...base,
       paneTree: toSharedPane(tabLayout.root, tabLayout.sessionIdsByLeafId, tabLayout.contentsByLeafId, resolveLeaf, workspaceRoot),
     };
-  });
+  }));
 }
 
 /**
@@ -509,25 +511,29 @@ function followContent(tab: WorkspaceTab, sharedTab: SharedTab, options: ApplySh
 /** A document tab this window does not show, with the position it had. */
 export type UnshownSharedTab = { index: number; tab: SharedTab };
 
-const tabIdsOf = (tabs: readonly SharedTab[]): string[] => tabs.map((tab) => tab.id);
+const tabIdsOf = (tabs: readonly { id: string }[]): string[] => tabs.map((tab) => tab.id);
 
 /**
  * The fewest ids of `to` whose moves turn the order of `from` into that of `to`; ids in only one are
- * ignored. Where several answers are as short, `likely` is the one that moved.
+ * ignored. Where several answers are as short, `likely` is the one that moved. One that `isFixed`
+ * is the last of them to have moved.
  */
-function movedIds(from: readonly string[], to: readonly string[], likely: string | null = null): Set<string> {
+function movedIds(
+  from: readonly string[], to: readonly string[], likely: string | null = null, isFixed: (id: string) => boolean = () => false,
+): Set<string> {
   const common = to.filter((id) => from.includes(id));
   const places = common.map((id) => from.indexOf(id));
   // The longest run of ids that kept their order, by where it ends: those stayed, the rest moved.
   type Run = { ids: string[]; weight: number };
   const runs: Run[] = [];
+  const weightOf = (id: string) => 4 * common.length + (isFixed(id) ? 2 : id === likely ? 0 : 1);
   let kept: Run = { ids: [], weight: 0 };
   common.forEach((id, index) => {
     let run: Run = { ids: [], weight: 0 };
     for (let before = 0; before < index; before += 1) {
       if (places[before] < places[index] && runs[before].weight > run.weight) run = runs[before];
     }
-    runs.push({ ids: [...run.ids, id], weight: run.weight + (id === likely ? 1 : 2) });
+    runs.push({ ids: [...run.ids, id], weight: run.weight + weightOf(id) });
     if (runs[index].weight > kept.weight) kept = runs[index];
   });
   const stayed = new Set(kept.ids);
@@ -631,7 +637,7 @@ function isValidSharedProviderSessionId(value: string): boolean {
 function hasControlCharacter(value: string): boolean {
   for (const character of value) {
     const code = character.codePointAt(0) ?? 0;
-    if (code <= 0x1f || code === 0x7f) return true;
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
   }
   return false;
 }
@@ -1335,6 +1341,8 @@ export type LayoutSyncLoopOptions = {
    * Whether the owner still runs that gave the last document (see `baseOf`).
    */
   isSameOwner?: () => Promise<boolean>;
+  /** Which run of the owner answers now, `null` while that is not known: a newer one can keep the names an older one drops. */
+  ownerEpoch?: () => string | null;
   /** Since when an incomplete list holds back the first document; shared by the loops of the document. */
   listWait?: ListWait;
 };
@@ -1362,13 +1370,17 @@ export type LayoutSyncMemory = {
    * another window placed it.
    */
   shownSince?: readonly ShownPane[];
-  /** The owner answered a put without the names in it: it is of a version that does not keep them. */
-  dropsNames?: boolean;
+  /** The owner of this epoch answered a put without the names in it: it is of a version that does not keep them. */
+  namesDroppedBy?: { epoch: string | null };
   /**
    * Tabs of `mine` that the layout lacks since a restart did not restore them, though the document
    * can hold them. Nobody closed them, and what was changed in them is still to be sent.
    */
   absent?: readonly string[];
+  /** The order of `mine` with the tabs of `seen` that were closed here since, each where it was; left out when that is `mine`. */
+  order?: readonly string[];
+  /** The order this window had when `seen` was set, with its tabs `seen` lacks; left out when that is `seen`. */
+  seenOrder?: readonly string[];
 };
 
 /** A pane (see `paneKey`) and a session it showed. */
@@ -1717,8 +1729,11 @@ export type LayoutMergeInput = {
   /** What this window read back when it showed `base`: its edits are what differs from this. */
   seen: SharedTab[] | null;
   mine: SharedTab[];
-  /** What this window sent since `base` without an answer: `theirs` may hold any of it. */
-  offered?: SharedTab[];
+  /** What this window sent since `base` without an answer, put by put: `theirs` may hold any of it. */
+  offered?: readonly SharedTab[][];
+  /** The orders of `mine` and `seen` (see `LayoutSyncMemory`). */
+  order?: readonly string[];
+  seenOrder?: readonly string[];
   /** What was shown here since `seen` beside it (see `LayoutSyncMemory`). */
   shownSince?: readonly ShownPane[];
   /** The document the edits go onto. */
@@ -1731,6 +1746,8 @@ export type LayoutMergeInput = {
   confirm?: (key: string, backendSessionId: string) => Existence;
   /** The id a session replaced by the owner has now. */
   currentId?: (backendSessionId: string) => string;
+  /** Asked whether an id that only a pane here shows is one its session had before the owner restarted, not a new session. */
+  isFormer?: (backendSessionId: string) => boolean;
   /** The panes this window started with under another session than `theirs`, or none (see `startBaseline`). */
   contested?: ReadonlyMap<string, SharedLeaf>;
   /** Asked about the session `theirs` has in a contested pane that was replaced or closed here. */
@@ -1773,6 +1790,28 @@ function isRearranged(own: SharedPane, before: SharedPane, known: SharedPane, th
   return !isKept(before, own) || (same(shape(known, known), shape(their, their)) && !same(shape(before, before), shape(own, own)));
 }
 
+/** How a tab is split, without its ratios. */
+function splitsOf(pane: SharedPane): unknown {
+  return pane.type === "leaf" ? pane.leafId : [pane.direction, splitsOf(pane.first), splitsOf(pane.second)];
+}
+
+/** `their` with each ratio that only this window changed, for trees that are split alike. */
+function withOwnRatios(own: SharedPane, before: SharedPane, known: SharedPane, their: SharedPane): SharedPane {
+  if (own.type === "leaf" || before.type === "leaf" || known.type === "leaf" || their.type === "leaf") return their;
+  return {
+    ...their,
+    ratio: own.ratio !== before.ratio && their.ratio === known.ratio ? own.ratio : their.ratio,
+    first: withOwnRatios(own.first, before.first, known.first, their.first),
+    second: withOwnRatios(own.second, before.second, known.second, their.second),
+  };
+}
+
+/** The splits and ratios this window gives the tab, or `null` where `their` say it all. Ratios changed on both sides both count only while no pane came, went or moved. */
+function arranged(own: SharedPane, before: SharedPane, known: SharedPane, their: SharedPane): SharedPane | null {
+  if ([before, known, their].every((pane) => same(splitsOf(pane), splitsOf(own)))) return withOwnRatios(own, before, known, their);
+  return isRearranged(own, before, known, their) ? own : null;
+}
+
 /** Leaf ids that layout.ts gives to panes of several tabs. */
 const SHARED_LEAF_IDS: ReadonlySet<string> = new Set(["leaf-init", "leaf-replacement"]);
 
@@ -1786,8 +1825,8 @@ const SHARED_LEAF_IDS: ReadonlySet<string> = new Set(["leaf-init", "leaf-replace
  * desktop may have opened that one: it keeps the pane, and a session opened here gets its own tab.
  */
 export function mergeLayouts({
-  base, isStart = false, seen, mine, offered = [], shownSince = [], theirs, keepsNames = true, isLocalId = () => false, confirm = () => "live",
-  currentId = (id) => id, contested = new Map(), isOver = () => false,
+  base, isStart = false, seen, mine, offered = [], order: mineOrder = tabIdsOf(mine), seenOrder = tabIdsOf(seen ?? mine), shownSince = [], theirs, keepsNames = true, isLocalId = () => false, confirm = () => "live",
+  currentId = (id) => id, isFormer = () => true, contested = new Map(), isOver = () => false,
 }: LayoutMergeInput): MergedLayout {
   const baseTabs = new Map((base ?? []).map((tab) => [tab.id, tab]));
   const seenTabs = new Map((seen ?? mine).map((tab) => [tab.id, tab]));
@@ -1796,15 +1835,33 @@ export function mergeLayouts({
   const baseLeaves = leavesByKey(base ?? []);
   const seenLeaves = leavesByKey(seen ?? mine);
   const mineLeaves = leavesByKey(mine);
-  const hadLeaves = new Map([...leavesByKey(offered), ...seenLeaves]);
-  const hadTabs = new Set([...offered.map((tab) => tab.id), ...seenTabs.keys()]);
+  const offeredTabs = offered.flat();
+  const hadLeaves = new Map([...leavesByKey(offeredTabs), ...seenLeaves]);
+  const hadTabs = new Set([...tabIdsOf(offeredTabs), ...seenTabs.keys()]);
   const theirLeaves = leavesByKey(theirs);
 
-  // The owner renames a leaf in place when it restarts the pane's session.
+  // The owner renames a leaf in place when it restarts the pane's session: where the last document had
+  // it, or where a put without an answer moved it.
   const renamed = new Map<string, string>();
+  const theirIds = new Set([...theirLeaves.values()].map((leaf) => leaf.backendSessionId));
+  const noteRenamed = (id: string, now: string | undefined) => {
+    if (id && now && !theirIds.has(id) && !renamed.has(id)) renamed.set(id, now);
+  };
+  const offeredLeaves = offeredTabs.flatMap((tab) => [...leavesByKey([tab])]);
+  for (const [key, leaf] of [...baseLeaves, ...offeredLeaves]) noteRenamed(leaf.backendSessionId, theirLeaves.get(key)?.backendSessionId);
+  // Moved elsewhere by another window meanwhile: then only the pane here, which followed, tells the new id.
   for (const [key, leaf] of baseLeaves) {
-    const now = theirLeaves.get(key)?.backendSessionId;
-    if (leaf.backendSessionId && now && now !== leaf.backendSessionId) renamed.set(leaf.backendSessionId, now);
+    const here = mineLeaves.get(key)?.backendSessionId;
+    if (here && theirIds.has(here)) noteRenamed(leaf.backendSessionId, here);
+  }
+  // A pane here can have followed one restart and not yet the next.
+  const earlier: ShownPane[] = [
+    ...[...baseLeaves, ...seenLeaves, ...offeredLeaves].map(([key, leaf]): ShownPane => [key, leaf.backendSessionId]), ...shownSince,
+  ];
+  for (const [key, { backendSessionId: id }] of mineLeaves) {
+    if (!id || theirIds.has(id) || renamed.has(id)) continue;
+    const now = earlier.flatMap(([place, before]) => (place === key ? renamed.get(before) ?? [] : []))[0];
+    if (now && isFormer(id)) renamed.set(id, now);
   }
   const current = (id: string) => currentId(renamed.get(id) ?? id);
   const nameless = (leaf: SharedLeaf) => !leaf.paneKind
@@ -1869,16 +1926,22 @@ export function mergeLayouts({
   const staying = new Map([...theirLeaves]
     .filter(([key, leaf]) => !closedHere(key, leaf))
     .map(([key, leaf]) => [key, pick(key, leaf)] as const));
+  const stayingSessions = sessionsOf(staying.values());
+  /** One that the last document had in another tab was put back by a window, though it is just where the owner puts it. */
+  const isGivingWay = (key: string, leaf: SharedLeaf) => isOwnerPlaced(key, leaf) && !(baseSessions.has(sessionOf(leaf)) && !baseLeaves.has(key));
   /** Sessions that a leaf a window placed shows. */
-  const placedByWindow = sessionsOf([...staying].flatMap(([key, leaf]) => (isOwnerPlaced(key, leaf) ? [] : [leaf])));
+  const placedByWindow = sessionsOf([...staying].flatMap(([key, leaf]) => (isGivingWay(key, leaf) ? [] : [leaf])));
 
   const added = new Set<string>();
   const held = new Set<string>();
   const unconfirmed = new Set<string>();
   for (const [key, leaf] of mineLeaves) {
     const known = baseLeaves.get(key);
-    // Gone from the document while this pane kept its session: another window closed or moved it.
-    if (theirLeaves.has(key) || (known && (nameless(leaf) || sessionOf(leaf) === sessionOf(known)))) continue;
+    if (theirLeaves.has(key)) continue;
+    // Not moved here since the last document, and gone from its place in this one: another window closed
+    // or moved it, unless that is where this window's own put moved it before it came back here.
+    if (known && (nameless(leaf) || stayingSessions.has(sessionOf(leaf))
+      || (sessionOf(leaf) === sessionOf(known) && !theirSessions.has(sessionOf(leaf))))) continue;
     if (nameless(leaf)) held.add(key);
     else if (leaf.paneKind) added.add(key);
     else {
@@ -1912,7 +1975,7 @@ export function mergeLayouts({
     const leaf = staying.get(key) ?? (added.has(key) ? mineLeaves.get(key) : undefined);
     if (!leaf || placed.has(key)) return null;
     const session = sessionOf(leaf);
-    if (session && (taken.has(session) || (isOwnerPlaced(key, leaf) && placedByWindow.has(session)))) return null;
+    if (session && (taken.has(session) || (isGivingWay(key, leaf) && placedByWindow.has(session)))) return null;
     placed.add(key);
     if (session) taken.add(session);
     return session && added.has(key) ? { ...leaf, backendSessionId: session } : leaf;
@@ -1932,13 +1995,22 @@ export function mergeLayouts({
 
   // Order is edited like the rest: a tab moved here goes to its new neighbours, one moved on both
   // sides stays where the document has it.
-  const mineOrder = tabIdsOf(mine);
-  const theirMoves = base ? movedIds(tabIdsOf(base), tabIdsOf(theirs)) : new Set<string>();
+  const theirOrder = tabIdsOf(theirs);
+  let theirMoves = base ? movedIds(tabIdsOf(base), theirOrder) : new Set<string>();
+  let orderBefore = seen ? seenOrder : [];
+  // Nearer to what a put without an answer said than to the last document, or with a tab only that put
+  // had: it arrived, and only what was moved since is still to be sent.
+  for (const sent of offered) {
+    const since = movedIds(tabIdsOf(sent), theirOrder);
+    const isNearer = since.size < theirMoves.size
+      || (since.size === theirMoves.size && sent.some((tab) => theirTabs.has(tab.id) && !baseTabs.has(tab.id)));
+    if (isNearer) [theirMoves, orderBefore] = [since, tabIdsOf(sent)];
+  }
   // Among the tabs that are still there: a place beside a closed one is none.
-  const moved = new Set([...(seen ? movedIds(tabIdsOf(seen).filter((id) => theirTabs.has(id)), mineOrder) : [])]
-    .filter((id) => !theirMoves.has(id)));
-  // A tab the last document lacked has no place to compare with: beside one moved here it goes along.
-  if (seen && moved.size > 0) for (const id of mineOrder) if (theirTabs.has(id) && !seenTabs.has(id) && !baseTabs.has(id)) moved.add(id);
+  // Of two that changed places, the one closed here was not moved.
+  const moved = new Set([...movedIds(orderBefore.filter((id) => theirTabs.has(id)), mineOrder, null, (id) => !mineTabs.has(id))].filter((id) => !theirMoves.has(id) && mineTabs.has(id)));
+  // A tab opened since has no place to compare with: beside one moved here it goes along.
+  if (moved.size > 0) for (const id of tabIdsOf(mine)) if (theirTabs.has(id) && !orderBefore.includes(id) && !baseTabs.has(id)) moved.add(id);
 
   const isNaming = keepsNames || theirs.some((tab) => tab.customLabel !== undefined);
   /** The names that the document cannot hold; they stay in the view. */
@@ -1952,17 +2024,28 @@ export function mergeLayouts({
       ...tab, pinned: false, customLabel: undefined,
       paneTree: mapPane(tab.paneTree, (leaf) => (isOwnerPlaced(paneKey(tab.id, leaf.leafId), leaf) ? leaf : null)),
     });
-    const before = isPlacedTwice && own ? asPlaced(own) : seenTabs.get(their.id);
-    const known = isPlacedTwice ? asPlaced(their) : baseTabs.get(their.id);
+    const seenTab = isPlacedTwice && own ? asPlaced(own) : seenTabs.get(their.id);
+    const baseTab = isPlacedTwice ? asPlaced(their) : baseTabs.get(their.id);
+    /**
+     * What an edit of `read` starts from here and in the document. Where the document has what a put
+     * without an answer changed it to, that is what was sent: only an edit made since is left.
+     */
+    const startOf = (read: (tab: SharedTab) => unknown): [before: SharedTab | undefined, known: SharedTab | undefined] => {
+      const sent = offeredTabs.find((tab) => tab.id === their.id && same(read(tab), read(their)) && !(seenTab && same(read(tab), read(seenTab))));
+      return sent ? [sent, sent] : [seenTab, baseTab];
+    };
     // A field only this window changed applies; one both changed is taken as the document has it.
-    const mineOf = <Key extends keyof SharedTab>(field: Key): SharedTab[Key] =>
-      own && before && known && !same(own[field], before[field]) && same(their[field], known[field]) ? own[field] : their[field];
+    const mineOf = <Key extends keyof SharedTab>(field: Key): SharedTab[Key] => {
+      const [before, known] = startOf((tab) => tab[field]);
+      return own && before && known && !same(own[field], before[field]) && same(their[field], known[field]) ? own[field] : their[field];
+    };
     const customLabel = (): string | undefined => {
+      const [before, known] = startOf((tab) => tab.customLabel ?? "");
       const name = own?.customLabel ?? "";
       const isRenamed = before !== undefined && name !== (before.customLabel ?? "");
       if (own && isRenamed && (their.customLabel ?? "") === (known?.customLabel ?? "")) return name;
-      // A name given here that the document lacks, though nobody is known to have cleared it.
-      if (!name || their.customLabel || (their.customLabel !== undefined && known?.customLabel)) return their.customLabel;
+      // A name given here that the document lacks. An empty one there was cleared by a person.
+      if (!name || their.customLabel !== undefined) return their.customLabel;
       if (isNaming) return name;
       keptHere.set(their.id, name);
       return their.customLabel;
@@ -1973,32 +2056,39 @@ export function mergeLayouts({
       const content = mineOf("content") ?? their.content;
       return [content ? { ...tab, content } : tab];
     }
-    const isMine = own?.paneTree && before?.paneTree && known?.paneTree
-      && isRearranged(own.paneTree, before.paneTree, known.paneTree, their.paneTree);
-    const paneTree = placeTrees(their.id, [isMine ? own.paneTree : null, their.paneTree, own?.paneTree]);
+    const [before, known] = startOf((tab) => mapPane(tab.paneTree, ({ leafId }) => ({ type: "leaf", leafId, backendSessionId: "" })));
+    const shape = own?.paneTree && before?.paneTree && known?.paneTree
+      ? arranged(own.paneTree, before.paneTree, known.paneTree, their.paneTree) : null;
+    const paneTree = placeTrees(their.id, [shape, their.paneTree, own?.paneTree]);
     return paneTree ? [{ ...tab, paneTree }] : [];
   });
+  // With the tabs of `theirs` that are left out: one that is still here, or its neighbours, lie where it was.
+  const slots = theirOrder.filter((id) => !moved.has(id));
+  const inSlots = <Tab extends SharedTab>(list: Tab[]) => list.sort((left, right) => slots.indexOf(left.id) - slots.indexOf(right.id));
   const tabs = fromTheirs.filter((tab) => !moved.has(tab.id));
-  // A tab the other side moved is no sign of where its old neighbours are now, unless it lies here like there.
-  const theirOrder = tabIdsOf(theirs);
-  const strays = new Set([...theirMoves].filter((id) => theirOrder.some((other) => mineTabs.has(id) && mineTabs.has(other)
+  // A tab the other side moved, or one moved here and then closed, is no sign of where its old
+  // neighbours are now, unless it lies here like there.
+  const strays = new Set(slots.filter((id) => (theirMoves.has(id) || !mineTabs.has(id)) && slots.some((other) => mineOrder.includes(id) && mineOrder.includes(other)
     && (theirOrder.indexOf(other) < theirOrder.indexOf(id)) !== (mineOrder.indexOf(other) < mineOrder.indexOf(id)))));
-  const insertTab = (target: SharedTab[], index: number, tab: SharedTab) => {
-    target.splice(slotFor(tabIdsOf(target), mineOrder, index, strays), 0, tab);
+  const insertTab = (target: SharedTab[], tab: SharedTab) => {
+    if (!slots.includes(tab.id)) slots.splice(slotFor(slots, mineOrder, mineOrder.indexOf(tab.id), strays), 0, tab.id);
+    target.push(tab);
   };
-  mine.forEach((own, index) => {
+  const inMineOrder = [...mine].sort((left, right) => mineOrder.indexOf(left.id) - mineOrder.indexOf(right.id));
+  inMineOrder.forEach((own) => {
     if (theirTabs.has(own.id)) {
       const tab = moved.has(own.id) && fromTheirs.find((candidate) => candidate.id === own.id);
-      if (tab) insertTab(tabs, index, tab);
+      if (tab) insertTab(tabs, tab);
     } else if (own.paneTree) {
       const paneTree = placeTrees(own.id, [own.paneTree]);
-      if (paneTree) insertTab(tabs, index, { ...own, paneTree });
+      if (paneTree) insertTab(tabs, { ...own, paneTree });
     } else if (((base && !isStart) || own.kind !== "terminal") && !baseTabs.has(own.id) && !isWindowOnly(own)) {
-      insertTab(tabs, index, own);
+      insertTab(tabs, own);
     }
   });
 
-  tabs.push(...openedHere.flatMap(({ tab, existence }) => (existence === "live" ? [tab] : [])));
+  slots.push(...openedHere.flatMap(({ tab }) => (slots.includes(tab.id) ? [] : [tab.id])));
+  inSlots(tabs).push(...openedHere.flatMap(({ tab, existence }) => (existence === "live" ? [tab] : [])));
 
   const view = tabs.map((tab) => ({
     // A cleared name is news only to a window that still has one.
@@ -2010,22 +2100,23 @@ export function mergeLayouts({
       return own && nameless(own) && same(leaf, baseLeaves.get(key)) ? own : leaf;
     }),
   }));
-  mine.forEach((own, index) => {
+  mine.forEach((own) => {
     const at = view.findIndex((tab) => tab.id === own.id);
     if (!own.paneTree) {
-      if (at < 0 && isWindowOnly(own) && !baseTabs.has(own.id)) insertTab(view, index, own);
+      if (at < 0 && isWindowOnly(own) && !baseTabs.has(own.id)) insertTab(view, own);
       return;
     }
     const kept = mapPane(own.paneTree, (leaf) => (held.has(paneKey(own.id, leaf.leafId)) ? leaf : null));
     if (!kept) return;
     if (at < 0) {
-      insertTab(view, index, { ...own, paneTree: kept });
+      insertTab(view, { ...own, paneTree: kept });
       return;
     }
     let paneTree = view[at].paneTree;
     for (const leaf of paneLeaves(kept)) paneTree = insertLeaf(paneTree, own.paneTree, leaf);
     view[at] = { ...view[at], paneTree };
   });
+  inSlots(view);
   for (const { tab, existence } of openedHere) {
     if (existence === "live") continue;
     view.push(tab);
@@ -2199,7 +2290,7 @@ export function takenUp<Memory extends LayoutSyncMemory>(memory: Memory, restore
 }
 
 /** `tabs` with the tabs `absent` of `last`, where they were there. */
-function withAbsent(tabs: SharedTab[], last: SharedTab[], absent: readonly string[]): SharedTab[] {
+function withAbsent<Tab extends { id: string }>(tabs: Tab[], last: readonly Tab[], absent: readonly string[]): Tab[] {
   if (absent.length === 0) return tabs;
   const all = [...tabs];
   const lastIds = tabIdsOf(last);
@@ -2217,6 +2308,12 @@ function withAbsent(tabs: SharedTab[], last: SharedTab[], absent: readonly strin
     all.splice(best.at, 0, tab);
   });
   return all;
+}
+
+/** `order` with the ids `extra` of `last`, where they were there. */
+function withIds(order: readonly string[], last: readonly string[], extra: readonly string[]): string[] {
+  const named = (ids: readonly string[]) => ids.map((id) => ({ id }));
+  return tabIdsOf(withAbsent(named(order), named(last), extra));
 }
 
 /** The tab for a session that has no place. Its ids come from the session, so two windows writing at once name the same tab. */
@@ -2269,6 +2366,7 @@ export function createLayoutSyncLoop({
   onPut,
   isEvicted,
   isSameOwner,
+  ownerEpoch = () => null,
   listWait = { since: null },
 }: LayoutSyncLoopOptions): LayoutSyncLoop {
   // The document last read from or accepted by the owner; `null` until it answered once.
@@ -2315,16 +2413,17 @@ export function createLayoutSyncLoop({
   let missedPanes = false;
   let placementDue = false;
   // Puts not answered since the last recorded document: the owner may have saved any of them. One that
-  // is still the owner's document is known by its content. A document another device wrote since is
-  // merged as if none had arrived. A tab first sent with such a put then stays when that document lacks
-  // it, so none is lost, but a closed one can come back; and what was changed in such a tab since the
-  // send, as its name, gives way to that document. Another tab of the put in there is no safe proof
-  // that it arrived: an owner that lost documents can have it too.
+  // is still the owner's document is known by its content. In one another device wrote since, a name,
+  // a pin, the splits of a tab or the order that are as such a put said came from it. Nothing tells of
+  // the rest: a tab first sent with such a put stays when that document lacks it, so none is lost, but
+  // a closed one can come back, and what another device set back to what it was is sent again.
   let unanswered: SentLayout[] = [];
   let shownSince: readonly ShownPane[] = [];
-  let dropsNames = resume?.dropsNames === true;
+  let namesDroppedBy = resume?.namesDroppedBy;
   let absent = resume?.absent ?? [];
   let lastMine: SharedTab[] = resume?.mine ?? [];
+  let order: readonly string[] = resume?.order ?? tabIdsOf(lastMine);
+  let seenOrder: readonly string[] = resume?.seenOrder ?? tabIdsOf(resume?.seen ?? []);
   // `resume` was not compared yet with the layout as it is now (see `takenUp`).
   let isResuming = resume !== undefined;
   // A pending back-off after an empty poll. Its timer is separate from the publish debounce so a
@@ -2383,9 +2482,21 @@ export function createLayoutSyncLoop({
     shownSince = withShown(shownSince, seen, tabs);
   }
 
-  /** What the edits from here on are measured against. */
-  function measureFrom(tabs: SharedTab[]) {
+  /** The layout as it is now. */
+  function readAs(tabs: SharedTab[]) {
+    lastMine = tabs;
+    const now = tabIdsOf(tabs);
+    const closed = tabIdsOf(seen ?? []).filter((id) => !now.includes(id));
+    order = withIds(now, order, order.filter((id) => closed.includes(id)));
+  }
+
+  /** What the edits from here on are measured against, and what this window showed then. */
+  function measureFrom(tabs: SharedTab[], shown: SharedTab[] = tabs) {
     seen = tabs;
+    const [ids, all, now] = [tabIdsOf(tabs), tabIdsOf(shown), tabIdsOf(lastMine)];
+    seenOrder = withIds(ids, withIds(all, order, order.filter((id) => !all.includes(id))), all.filter((id) => !ids.includes(id)));
+    // A closed tab lies where the document has it now, unless that says no other place.
+    if (movedIds(seenOrder, order).size > movedIds(seenOrder, now).size) order = withIds(now, seenOrder, ids.filter((id) => !now.includes(id)));
     noteShown(lastMine);
   }
 
@@ -2419,7 +2530,7 @@ export function createLayoutSyncLoop({
   /** This window's own earlier write: what it showed then is what its edits since differ from. */
   function recordOwn(doc: SharedLayout, sent: { mine: SharedTab[] }) {
     record(doc);
-    measureFrom(editBaseline(doc.tabs, doc.tabs, sent.mine));
+    measureFrom(editBaseline(doc.tabs, doc.tabs, sent.mine), sent.mine);
     pending = true;
   }
 
@@ -2436,7 +2547,7 @@ export function createLayoutSyncLoop({
       if (read && isResuming) takeUp(read, false);
       const tabs = read && withUnrestored(read);
       if (tabs) {
-        lastMine = tabs;
+        readAs(tabs);
         noteShown(tabs);
         remembered(tabs);
       }
@@ -2448,12 +2559,17 @@ export function createLayoutSyncLoop({
   }
 
   function memory(): LayoutSyncMemory {
-    return { known, seen, unanswered, doubted, mine: lastMine, named, ...(shownSince.length > 0 ? { shownSince } : {}), ...(dropsNames ? { dropsNames } : {}), ...(absent.length > 0 ? { absent } : {}) };
+    return { known, seen, unanswered, doubted, mine: lastMine, named, ...(shownSince.length > 0 ? { shownSince } : {}), ...(namesDroppedBy ? { namesDroppedBy } : {}), ...(absent.length > 0 ? { absent } : {}),
+      ...(same(order, tabIdsOf(lastMine)) ? {} : { order }), ...(!seen || same(seenOrder, tabIdsOf(seen)) ? {} : { seenOrder }) };
   }
 
   function takeUp(now: SharedTab[], isRestored: boolean) {
     isResuming = false;
-    ({ seen, unanswered, shownSince = [], absent = [], mine: lastMine } = takenUp(memory(), now, isRestored));
+    const taken = takenUp(memory(), now, isRestored);
+    ({ seen, unanswered, shownSince = [], absent = [] } = taken);
+    const ids = tabIdsOf(seen ?? []);
+    seenOrder = withIds(ids, seenOrder, seenOrder.filter((id) => !ids.includes(id) && taken.mine.some((tab) => tab.id === id)));
+    readAs(taken.mine);
   }
 
   if (resume) {
@@ -2463,6 +2579,7 @@ export function createLayoutSyncLoop({
     localDocument();
   } else {
     seen = startedWith ?? localDocument();
+    seenOrder = tabIdsOf(seen ?? []);
   }
   // The document may have changed in any way since, so the first read asks for whatever it is, as
   // does the one after a document that could not be judged.
@@ -2509,7 +2626,15 @@ export function createLayoutSyncLoop({
       if (!lost.has(session)) questioned.add(session);
       return "unknown";
     };
-    const offered = unanswered.flatMap((sent) => sent.mine);
+    const offered = unanswered.map((sent) => sent.mine);
+    // Whether a pane's unknown id is an earlier one of the session in the document, only the owner's list tells.
+    let isNameAsked = false;
+    const presumeFormer = (session: string) => {
+      if (hasEnded(session)) return false;
+      isNameAsked = true;
+      if (ownerSessions) questioned.add(session);
+      return true;
+    };
     // Which side a contested pane belongs to is asked before the document is shown.
     const contenders = new Set<string>();
     const presumeOver = (session: string) => {
@@ -2519,11 +2644,11 @@ export function createLayoutSyncLoop({
       return false;
     };
     const presumed = mergeLayouts({
-      ...since, isStart, mine: before, offered, shownSince, theirs, keepsNames: !dropsNames, isLocalId, confirm: presume, isOver: presumeOver,
+      ...since, isStart, mine: before, order, seenOrder, offered, shownSince, theirs, keepsNames: !namesDroppedBy, isLocalId, confirm: presume, isFormer: presumeFormer, isOver: presumeOver,
     });
     const due = questionWait === null;
     const asked = new Set([...questioned].filter((session) => due || !askedAbout.has(session)));
-    if (!ownerSessions || (later && contenders.size === 0) || (asked.size === 0 && !seed && !place)) return { merged: presumed, mine: before, owner: null, confirm: presume };
+    if (!ownerSessions || (later && contenders.size === 0 && !isNameAsked) || (asked.size === 0 && !seed && !place)) return { merged: presumed, mine: before, owner: null, confirm: presume };
     askedAbout = new Set([...(due ? [] : askedAbout), ...asked]);
 
     const answer: { owner: OwnerSessionList | null } = { owner: null };
@@ -2560,7 +2685,8 @@ export function createLayoutSyncLoop({
     };
     const isOver = (session: string) => !live.has(session) && (hasEnded(session) || over.has(session)
       || [owner?.ended, owner?.crashed, owner?.lost].some((sessions) => sessions?.has(session)));
-    const merged = mergeLayouts({ ...since, isStart, mine, offered, shownSince, theirs, keepsNames: !dropsNames, isLocalId, confirm, currentId, isOver });
+    const isFormer = (session: string) => !live.has(session) && !hasEnded(session) && !owner?.ended.has(session);
+    const merged = mergeLayouts({ ...since, isStart, mine, order, seenOrder, offered, shownSince, theirs, keepsNames: !namesDroppedBy, isLocalId, confirm, currentId, isFormer, isOver });
     const placeable = owner && tabless(owner, merged.tabs, mine);
     // A first document adds every pane, but one that a tab may be about to name, here or on another desktop, waits for it.
     const unplaced = seed && owner?.complete && placesTabless?.() === true
@@ -2623,12 +2749,12 @@ export function createLayoutSyncLoop({
       if (answered) shown = answered;
       else if (now) shown = now;
       else return notShown();
-      if (!now) lastMine = shown;
+      if (!now) readAs(shown);
       failedApplies = 0;
     }
     if (doc !== known) record(doc);
     doubt(merged, check);
-    measureFrom(editBaseline(doc.tabs, merged.tabs, shown));
+    measureFrom(editBaseline(doc.tabs, merged.tabs, shown), shown);
     if (isQuestioned(merged)) askLater();
     else stopAsking();
     return same(merged.tabs, doc.tabs) ? "shown" : "ahead";
@@ -2678,7 +2804,7 @@ export function createLayoutSyncLoop({
     const sent = conflict ? sentAs(unanswered, layout) : undefined;
     if (sent) recordOwn(layout, sent);
     if (!conflict) {
-      if (hasNames(tabs)) dropsNames = !hasNames(layout.tabs);
+      if (hasNames(tabs)) namesDroppedBy = hasNames(layout.tabs) ? undefined : { epoch: ownerEpoch() };
       record({ ...layout, tabs });
       measureFrom(mine);
       unread = true;
@@ -2808,7 +2934,7 @@ export function createLayoutSyncLoop({
       return;
     }
     const answered = mergeLayouts({
-      base: tabs, seen: mine, mine: now, shownSince, theirs: layout.tabs, keepsNames: !dropsNames, isLocalId, confirm: rebased.confirm,
+      base: tabs, seen: mine, mine: now, order, shownSince, theirs: layout.tabs, keepsNames: !namesDroppedBy, isLocalId, confirm: rebased.confirm,
     });
     const outcome = await show(layout, answered, now);
     if (outcome === "unshown") {
@@ -2949,7 +3075,7 @@ export function createLayoutSyncLoop({
       }
       // An owner without a document gets this window's: everything here is an addition to it. What
       // changed here since the start still counts against a first document from another window.
-      if (known) seen = [];
+      if (known) measureFrom([]);
       record(doc);
       if (!isPaired || ownerSessions) pending = true;
       return "news";
@@ -2967,6 +3093,16 @@ export function createLayoutSyncLoop({
     return "news";
   }
 
+  /** The names an owner dropped are sent once more when a newer one can have taken its place: after it was away, or in another run. */
+  function retryNames(wasAway: boolean) {
+    if (!namesDroppedBy || stopped) return;
+    const epoch = ownerEpoch();
+    if (wasAway || (epoch !== null && namesDroppedBy.epoch !== null && epoch !== namesDroppedBy.epoch)) {
+      namesDroppedBy = undefined;
+      schedulePublish(debounceMs);
+    } else if (epoch !== null) namesDroppedBy = { epoch };
+  }
+
   /** One long poll: resolves once a document arrived, the poll ended, or the loop stopped. */
   async function pollOnce(): Promise<"news" | "same" | "unjudged"> {
     const held = known;
@@ -2979,6 +3115,7 @@ export function createLayoutSyncLoop({
       missedPanes = true;
       return "unjudged";
     }
+    retryNames(missedPanes);
     if (missedPanes) {
       missedPanes = false;
       panesChanged();

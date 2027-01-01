@@ -692,6 +692,20 @@ describe("phone home session ownership", () => {
     expect(listed?.sessions.map((session) => session.sessionId)).toEqual(["in-main"]);
   });
 
+  it("lists an agent thread under the name a person gave its tab", () => {
+    const { model } = homeAndApp();
+    const machine: RemoteSidebarSection = {
+      ...section("home-mac", "ok", true), model,
+      sessions: [entry("agent", { cwd: ".", agentType: "claude", title: "Fix the login bug", threadTitle: "add a retry", givenName: "release" })],
+    };
+    render(<RemoteSidebar sections={[machine]} density="touch" groupedTouch pending={null} onSelect={() => undefined}
+      onSelectSession={() => undefined} view="worktrees" />);
+
+    const row = screen.getByTestId("remote-sidebar-session-row");
+    expect(row).toHaveTextContent("release");
+    expect(row).not.toHaveTextContent("Fix the login bug");
+  });
+
   it("lists an agent thread under its worktree by its first prompt and opens that session", () => {
     const { model, app } = homeAndApp();
     const machine: RemoteSidebarSection = {

@@ -131,12 +131,14 @@ fn session_labels_are_optional_and_roundtrip() {
     )
     .expect("a row from an older host still decodes");
     assert_eq!(parsed.thread_title, None);
+    assert_eq!(parsed.tab_name, None);
     assert_eq!(parsed.foreground, None);
     assert_eq!(parsed.launch_provider_session, None);
     assert_eq!(serde_json::to_value(&parsed).unwrap(), legacy);
 
     let mut labelled = legacy.clone();
     labelled["threadTitle"] = json!("fix the login bug");
+    labelled["tabName"] = json!("release");
     labelled["foreground"] = json!({"name": "bun dev", "shell": false});
     labelled["launchProviderSession"] = json!({"key": "session_id", "id": "started-with"});
     let parsed: Session = decode_json(
@@ -145,6 +147,7 @@ fn session_labels_are_optional_and_roundtrip() {
     )
     .unwrap();
     assert_eq!(parsed.thread_title.as_deref(), Some("fix the login bug"));
+    assert_eq!(parsed.tab_name.as_deref(), Some("release"));
     assert_eq!(
         parsed.foreground,
         Some(ForegroundProgram {
