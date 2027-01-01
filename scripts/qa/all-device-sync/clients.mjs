@@ -167,7 +167,32 @@ export class Desktop extends Session {
     const file = path.join(this.sessionDir, 'session_state.json');
     const saved = sessionId && Object.values(JSON.parse(readFileSync(file, 'utf8')).workspaces)
       .flatMap((workspace) => Object.values(workspace.terminalSessions ?? {})).find((session) => session.backendSessionId === sessionId);
-    return { saved, status: sessionId && await this.run('return window.__TAURI_INTERNALS__.invoke("cmd_terminal_remote_status", { sessionId: arguments[0] }).catch((error) => ({ error }))', sessionId) };
+    return { saved, status: sessionId && await this.run('return window.__TAURI_INTERNALS__.invoke("cmd_terminal_remote_status", { sessionId: arguments[0] }).catch((error) => ({ error }))', sessionId), told: await this.run('return window.qaPanes ?? [];') };
+  }
+
+  /**
+   * Keeps what the app was told about its paired panes and each change of what the panes on screen
+   * hold, with the time: React keeps the properties of an element beside it.
+   */
+  recordPanes() {
+    return this.run(`
+      const told = window.qaPanes = [];
+      const note = (entry) => told.push({ at: Date.now(), ...entry });
+      const { invoke, transformCallback } = window.__TAURI_INTERNALS__;
+      const seen = new Map();
+      setInterval(() => {
+        for (const pane of document.querySelectorAll('[data-leaf-id]')) {
+          let fiber = pane[Object.keys(pane).find((key) => key.startsWith("__reactFiber"))];
+          while (fiber && !fiber.memoizedProps?.session) fiber = fiber.return ?? null;
+          const session = fiber?.memoizedProps.session;
+          if (!session) continue;
+          const text = JSON.stringify(Object.fromEntries(["id", "backendSessionId", "daemonEpoch", "incarnation", "lifecycle", "remoteConnectionState", "remoteGeneration", "remoteFailure", "recoveryState", "backendUnavailableReason", "reconnectLifecycle"].map((key) => [key, session[key]])));
+          if (seen.get(pane.dataset.leafId) === text) continue;
+          seen.set(pane.dataset.leafId, text);
+          note({ leaf: pane.dataset.leafId, holds: JSON.parse(text) });
+        }
+      }, 20);
+      return invoke("plugin:event|listen", { event: "terminal_remote_status", target: { kind: "Any" }, handler: transformCallback(({ payload }) => note({ status: payload })) }).then(() => null);`);
   }
 
   /** The name this desktop's own daemon has for the session of a leaf. */

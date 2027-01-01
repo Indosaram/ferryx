@@ -147,6 +147,7 @@ export async function scenario({ cluster, plan, options, report }) {
     Object.assign(desktop, { machine, driver, generation, firstRun, profile, env, sessionDir: env.FERRYX_SESSION_DIR, old: options['old-machine'] === machine.role });
     clients.push(desktop);
     await desktop.recordErrors();
+    await desktop.recordPanes();
     await desktop.settle({ firstRun });
     return desktop;
   };
