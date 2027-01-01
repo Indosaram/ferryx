@@ -382,7 +382,7 @@ export async function scenario({ cluster, plan, options, report }) {
           return numbers().at(-1) === count;
         }, 60_000);
         row.ms = Date.now() - started;
-        if (client instanceof Desktop) text = await client.paneHistory(leafId);
+        if (client instanceof Desktop) ({ text, rereads: row.rereads } = await client.paneHistory(leafId));
       } catch (error) {
         report.failures.push(`${step}: ${client.name}: ${error.message}; it ends with ${JSON.stringify(text.trimEnd().slice(-300))}`);
         log(`FAIL ${report.failures.at(-1)}`);
