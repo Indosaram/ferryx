@@ -40,7 +40,7 @@ test("find steps through the matches and counts them", async () => {
   await open("docs/a.md");
   await screen.findByTestId("viewer-page");
   await say({ on: "ready" });
-  await fireEvent.press(screen.getByLabelText("Find"));
+  await fireEvent.press(screen.getByLabelText("Find in file"));
   await fireEvent.changeText(screen.getByTestId("find-input"), "A");
   expect(asked()).toContain('"do":"find"');
   await say({ on: "found", query: "A", count: 3, index: 1, more: false });
