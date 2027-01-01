@@ -450,6 +450,58 @@ fn the_page_cannot_write_what_it_does_not_own() {
 }
 
 #[test]
+fn a_copy_older_than_the_store_is_refused() {
+    let phone = Phone::new();
+    let mut web = used_app();
+    web.start(&phone.store()).unwrap();
+    let earlier = web.clone();
+    web.edit(&[(DRAFT, Some("newer"))]);
+    web.export(&phone.store()).unwrap();
+    let store = phone.store();
+    assert_eq!(
+        store.export_web(earlier.copy(), false),
+        Err(StoreError::NotOwner)
+    );
+    assert_same(&phone, &web);
+}
+
+#[test]
+fn a_session_that_is_gone_from_the_page_has_ended() {
+    let phone = Phone::new();
+    let mut web = used_app();
+    web.start(&phone.store()).unwrap();
+    // The app was killed before it could say so itself.
+    web.edit(&session("token-2", &identity("token-2")));
+    web.export(&phone.store()).unwrap();
+    assert!(phone.store().web_state(Some("token-1")).unwrap().ended);
+    assert!(!phone.store().web_state(Some("token-2")).unwrap().ended);
+}
+
+#[test]
+fn what_the_page_had_is_kept_until_a_hand_over_ends() {
+    let (phone, mut web) = native_phone();
+    let older = |page: &WebApp| phone.store().older_data(page.exported()).unwrap();
+    let had = older(&web);
+    phone.store().begin_web(web.copy()).unwrap();
+    let kept = std::fs::read(phone.file(BEFORE_FILE)).unwrap();
+    // Killed while it wrote, the page starts again with half of its data.
+    let half = WebApp::default();
+    phone.store().begin_web(half.copy()).unwrap();
+    assert!(older(&half) == had);
+
+    web.start(&phone.store()).unwrap();
+    assert!(!phone.file(BEFORE_FILE).exists());
+
+    // One that an earlier hand over left behind says nothing about this one.
+    web.edit(&[(DRAFT, Some("later"))]);
+    web.export(&phone.store()).unwrap();
+    phone.start_native(&web).unwrap();
+    std::fs::write(phone.file(BEFORE_FILE), kept).unwrap();
+    phone.store().begin_web(web.copy()).unwrap();
+    assert_eq!(older(&half)[DRAFT], "later");
+}
+
+#[test]
 fn an_ended_session_is_in_no_copy() {
     let (phone, mut web) = native_phone();
     phone.native(&[(TOKEN_KEY, None)]);
