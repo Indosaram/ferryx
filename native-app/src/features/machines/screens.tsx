@@ -12,7 +12,6 @@ import { ConnectionDetailsScreen } from "./ConnectionDetailsScreen";
 import { type MachineContent, MachineScreen } from "./MachineScreen";
 import { MachinesScreen } from "./MachinesScreen";
 import { MachineToolsScreen } from "./MachineToolsScreen";
-import { ScanCodeScreen } from "./ScanCodeScreen";
 
 /** A computer is named by `Machine.key` of the roster: `navigation.navigate("Machine", { machine: key })` opens it. */
 export type MachineParams = Pick<AccountParams, "Account"> & {
@@ -53,7 +52,8 @@ export function useMachineScreens({ notices, Content }: MachineScreensOptions) {
       {signedIn ? (
         <>
           <Stack.Screen name="AddComputer" component={AddComputerScreen} options={{ title: say.addComputer.title }} />
-          <Stack.Screen name="ScanCode" component={ScanCodeScreen} options={{ title: say.scanner.title }} />
+          {/* Android has a scanner of its own and no expo-camera, which fails where it is not linked. */}
+          <Stack.Screen name="ScanCode" getComponent={() => (require("./ScanCodeScreen") as typeof import("./ScanCodeScreen")).ScanCodeScreen} options={{ title: say.scanner.title }} />
           <Stack.Screen name="ApproveComputer" component={ApproveComputerSheet} options={sheet()} />
         </>
       ) : null}

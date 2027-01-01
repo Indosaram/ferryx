@@ -1,10 +1,12 @@
 import { act, fireEvent, screen } from "@testing-library/react-native";
 import * as Camera from "expo-camera";
-import { Alert } from "react-native";
+import { Alert, Platform } from "react-native";
 
+import { scanCode } from "../../../modules/ferryx-scanner";
 import { strings } from "../../strings";
 import { answer, computer, layOut, openComputer, openPhone, openRow, PAIRED, refused, RELAY, SIGNED_IN } from "../testing/phone";
 
+jest.mock("../../../modules/ferryx-scanner", () => ({ scanCode: jest.fn() }));
 jest.mock("expo-camera", () => ({ CameraView: jest.requireActual("react-native").View, useCameraPermissions: jest.fn() }));
 
 const say = strings.machines;
@@ -107,6 +109,31 @@ test("the camera reads the code of this service once and ignores another", async
   await act(async () => {
     for (let frame = 0; frame < 3; frame += 1) view.props.onBarcodeScanned({ data: `${RELAY}/approve?code=ABCD-EFGH` });
   });
+  await phone.settled();
+  expect(findRequest).toHaveBeenCalledTimes(1);
+  expect(screen.getByTestId("approve")).toBeTruthy();
+});
+
+test("Android reads the code with the scanner of the system, which asks for no permission", async () => {
+  jest.replaceProperty(Platform, "OS", "android");
+  const findRequest = jest.fn(async () => request);
+  const phone = await openPhone({ stored: SIGNED_IN, service: { findRequest } });
+  await phone.header(say.add);
+  const scan = jest.mocked(scanCode);
+  scan.mockResolvedValueOnce(null);
+  await press("open-scanner");
+  await phone.settled();
+  expect(findRequest).not.toHaveBeenCalled();
+  scan.mockResolvedValueOnce("https://evil.test/approve?code=ABCD-EFGH");
+  await press("open-scanner");
+  await phone.settled();
+  expect(screen.getByText(say.addComputer.errors.otherServer)).toBeTruthy();
+  scan.mockRejectedValueOnce(new Error("no Play services"));
+  await press("open-scanner");
+  await phone.settled();
+  expect(screen.getByText(say.scanner.unavailable)).toBeTruthy();
+  scan.mockResolvedValueOnce(`${RELAY}/approve?code=ABCD-EFGH`);
+  await press("open-scanner");
   await phone.settled();
   expect(findRequest).toHaveBeenCalledTimes(1);
   expect(screen.getByTestId("approve")).toBeTruthy();

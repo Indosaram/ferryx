@@ -260,6 +260,7 @@ export const strings = {
       title: "Scan a QR code",
       hint: "Point the camera at the QR code of the link the computer shows.",
       typeInstead: "Enter the code instead",
+      unavailable: "The scanner did not open. Enter the code instead.",
       blocked: "Ferryx can't use the camera. Allow it in the phone's settings, or enter the code instead.",
       settings: "Open settings",
     },

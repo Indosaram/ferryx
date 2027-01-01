@@ -33,10 +33,9 @@ test("the installed react-native-webrtc passes, and a copy missing one patched l
 test("an APK needs the network permissions and must not ask for the rest", () => {
   const dump = (...names: string[]) =>
     apkPermissions(names.map((name) => `uses-permission: name='android.permission.${name}'`).join("\n"));
-  expect(() => checkPermissions(dump("INTERNET", "ACCESS_NETWORK_STATE", "CAMERA", "WAKE_LOCK"))).not.toThrow();
-  expect(() => checkPermissions(dump("INTERNET", "CAMERA"))).toThrow("missing android.permission.ACCESS_NETWORK_STATE");
-  expect(() => checkPermissions(dump("INTERNET", "ACCESS_NETWORK_STATE"))).toThrow("missing android.permission.CAMERA");
-  expect(() => checkPermissions(dump("INTERNET", "ACCESS_NETWORK_STATE", "CAMERA", "RECORD_AUDIO"))).toThrow("forbidden android.permission.RECORD_AUDIO");
+  expect(() => checkPermissions(dump("INTERNET", "ACCESS_NETWORK_STATE", "WAKE_LOCK"))).not.toThrow();
+  expect(() => checkPermissions(dump("INTERNET"))).toThrow("missing android.permission.ACCESS_NETWORK_STATE");
+  expect(() => checkPermissions(dump("INTERNET", "ACCESS_NETWORK_STATE", "CAMERA"))).toThrow("forbidden android.permission.CAMERA");
 });
 
 test("an AAB's permissions are read from its protobuf manifest", () => {

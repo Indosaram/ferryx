@@ -15,9 +15,9 @@ const PATCHED = {
 
 const permission = (name) => `android.permission.${name}`;
 // libwebrtc's network monitor throws SecurityException without the network state, killing the app.
-// Adding a computer reads its code with the camera.
-const REQUIRED = ["INTERNET", "ACCESS_NETWORK_STATE", "CAMERA"].map(permission);
+const REQUIRED = ["INTERNET", "ACCESS_NETWORK_STATE"].map(permission);
 const FORBIDDEN = [
+  "CAMERA",
   "RECORD_AUDIO",
   "MODIFY_AUDIO_SETTINGS",
   "SYSTEM_ALERT_WINDOW",

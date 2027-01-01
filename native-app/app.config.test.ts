@@ -23,10 +23,10 @@ test("the release variant keeps the id of the published app", () => {
   expect(config().android?.package).toBe("com.ferryx.mobile");
 });
 
-test("the camera is for scanning codes, and nothing records sound", () => {
+test("the iPhone's camera is for scanning codes, Android's stays closed, and nothing records sound", () => {
   const { ios, android } = config();
-  expect(android?.permissions).toContain("android.permission.CAMERA");
-  expect(android?.blockedPermissions).not.toContain("android.permission.CAMERA");
+  expect(android?.permissions).not.toContain("android.permission.CAMERA");
+  expect(android?.blockedPermissions).toContain("android.permission.CAMERA");
   expect(android?.blockedPermissions).toContain("android.permission.RECORD_AUDIO");
   expect(ios?.infoPlist?.NSCameraUsageDescription).toMatch(/scan/);
 });

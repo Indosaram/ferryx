@@ -85,9 +85,11 @@ export default function config(): ExpoConfig {
       versionCode: versionCode(),
       predictiveBackGestureEnabled: true,
       // libwebrtc watches the network, and without this the first connection kills the app.
-      permissions: ["android.permission.ACCESS_NETWORK_STATE", "android.permission.CAMERA"],
-      // A data channel records and captures nothing. A feature that records adds its own.
+      permissions: ["android.permission.ACCESS_NETWORK_STATE"],
+      // A data channel records and captures nothing, and codes are read by the scanner of Play
+      // services (modules/ferryx-scanner). A feature that records adds its own.
       blockedPermissions: [
+        "CAMERA",
         "RECORD_AUDIO",
         "MODIFY_AUDIO_SETTINGS",
         "SYSTEM_ALERT_WINDOW",

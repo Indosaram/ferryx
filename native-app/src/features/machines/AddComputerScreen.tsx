@@ -1,11 +1,12 @@
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { useEffect, useRef, useState } from "react";
-import { StyleSheet, View } from "react-native";
+import { Platform, StyleSheet, View } from "react-native";
 
+import { scanCode } from "../../../modules/ferryx-scanner";
 import { strings } from "../../strings";
 import { Button, haptic, Screen, space, Text, TextField } from "../../ui";
 import { useAccount } from "../account/AccountProvider";
-import { enteredCode, joinError } from "./joinCode";
+import { enteredCode, joinError, scannedCode } from "./joinCode";
 import type { MachineParams } from "./screens";
 
 /** Finds the computer that waits with a code. The scanner comes back here with the one it read. */
@@ -35,6 +36,25 @@ export function AddComputerScreen({ navigation, route }: NativeStackScreenProps<
       setError(joinError(failure));
     } finally {
       setFinding(false);
+    }
+  };
+
+  const scan = async () => {
+    if (Platform.OS !== "android") return navigation.navigate("ScanCode");
+    setError(undefined);
+    try {
+      const text = await scanCode();
+      if (text === null) return;
+      const found = scannedCode(text, session()?.origin ?? "");
+      if ("error" in found) {
+        haptic("error");
+        return setError(say.errors[found.error]);
+      }
+      haptic("success");
+      navigation.setParams({ scanned: found.code });
+    } catch {
+      haptic("error");
+      setError(strings.machines.scanner.unavailable);
     }
   };
 
@@ -72,7 +92,7 @@ export function AddComputerScreen({ navigation, route }: NativeStackScreenProps<
         />
         <View style={styles.actions}>
           <Button testID="find-computer" kind="primary" wide label={say.find} busy={finding} disabled={!typed.trim()} onPress={() => void find(typed)} />
-          <Button testID="open-scanner" wide icon="scan" label={say.scan} disabled={finding} onPress={() => navigation.navigate("ScanCode")} />
+          <Button testID="open-scanner" wide icon="scan" label={say.scan} disabled={finding} onPress={() => void scan()} />
         </View>
         <Text variant="secondary" color="textSecondary" style={styles.text}>
           {say.desktop}
