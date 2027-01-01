@@ -163,7 +163,7 @@ describe("a project", () => {
     await act(async () => phone.navigation.goBack());
     await phone.choose("project-menu:app", menu.chat);
     await phone.settled();
-    expect(studio.asked.find(({ method }) => method === "POST")?.body).toMatchObject({ startup: { agentType: "omo" }, worktreeSlug: null });
+    expect(studio.asked.find(({ method }) => method === "POST")?.body).toMatchObject({ workspaceId: "app", startup: { agentType: "omo" } });
   });
 });
 

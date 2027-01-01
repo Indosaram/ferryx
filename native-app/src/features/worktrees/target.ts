@@ -1,4 +1,3 @@
-import type { Computer } from "./computer";
 import type { Section } from "./fleet";
 import type { SessionRef } from "./sessionActions";
 import type { ProjectNode, RowLive, SessionEntry, WorktreeNode } from "./shared";
@@ -31,6 +30,3 @@ export const placeKey = ({ section, node }: Place): string => `${section.key}/${
 export const targetOf = ({ section, node, label }: Place, { sessionId, daemonEpoch }: SessionRef, title = label): SessionTarget => ({
   machine: section.key, workspaceId: node.workspaceId, worktreeSlug: node.worktreeSlug, worktree: node.key, sessionId, daemonEpoch, title,
 });
-
-/** What the computer itself was asked through, or null while it is not connected. */
-export type ComputerOf = (key: string) => Computer | null;

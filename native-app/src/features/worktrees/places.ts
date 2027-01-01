@@ -8,7 +8,7 @@ const RANK: Readonly<Record<string, number>> = { waiting: 0, working: 1 };
 const rankOf = (session: SessionEntry) => RANK[session.activityState ?? ""] ?? 2;
 
 /** Agents that wait come first, then those that work. */
-export const byNeed = (sessions: readonly SessionEntry[]): SessionEntry[] => [...sessions].sort((a, b) => rankOf(a) - rankOf(b));
+const byNeed = (sessions: readonly SessionEntry[]): SessionEntry[] => [...sessions].sort((a, b) => rankOf(a) - rankOf(b));
 
 const placesOfSection = new WeakMap<Section, ReadonlyMap<string, Place>>();
 

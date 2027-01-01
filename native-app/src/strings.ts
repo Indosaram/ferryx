@@ -299,7 +299,6 @@ export const strings = {
     filtered: "Filter and sort, a filter is on",
     add: "New",
     newWorktree: "New worktree",
-    newWorktreeIn: (project: string) => `New worktree in ${project}`,
     computers: "Computers",
     allComputers: "All computers",
     showTitle: "Show",
@@ -310,7 +309,6 @@ export const strings = {
     needYou: (count: number) => (count === 1 ? "1 session needs you" : `${count} sessions need you`),
     none: "No projects yet",
     noneDetail: "Add a project in Ferryx on your computer. It appears here at once.",
-    noComputer: "No computer to show",
     noneFound: "Nothing found",
     noneFoundDetail: (query: string) => `No worktree is called "${query}".`,
     noneShown: { waiting: "Nothing needs you", putAway: "Nothing was put away" },
@@ -327,7 +325,6 @@ export const strings = {
     laneChanged: (name: string) => `${name} changed elsewhere. Showing its current state.`,
     laneFailed: (name: string) => `${name} could not be changed on its computer.`,
     resume: "Continue",
-    resumeOffline: (computer: string) => `${computer} is offline`,
   },
   worktrees: {
     opening: "Opening...",
@@ -464,7 +461,6 @@ export const strings = {
     restoring: "The computer is bringing this session back.",
     restored: "The computer started this session again after an interruption.",
     restore: "Start it again",
-    runsOn: (computer: string) => `Runs on ${computer}`,
     startFailed: {
       unreachable: (computer: string) => `${computer} did not answer. Check that Ferryx runs on it.`,
       chatUnknown: "Your computer did not confirm whether the chat started. It is not started again on its own.",
