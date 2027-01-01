@@ -12,10 +12,11 @@ use uuid::Uuid;
 use super::document::Change;
 use super::keys::{self, Databases, KeyRule};
 use super::{
-    hex, AttachKeyState, Opened, PageCopy, PinReport, StoreError, TakeOverChoice, TakeOverPlan,
-    UpgradeStore, WebState,
+    hex, AttachKeyState, Opened, PageCopy, PhoneKey, PinReport, StoreError, TakeOverChoice,
+    TakeOverPlan, UpgradeStore, WebState,
 };
 use crate::attach_bridge::{self, BridgeError, NativeDirectProbeRequest, ProvenRoute};
+use crate::car_bridge::credentials::CarStore;
 use crate::mail::keystore::app_platform;
 use crate::platform;
 use crate::runtime::{run, run_blocking};
@@ -71,7 +72,13 @@ fn with_store<T>(
     if let Some(store) = STORE.get() {
         return work(store);
     }
-    let store = UpgradeStore::new(app_platform()?)?;
+    let phone_key = || {
+        Ok(PhoneKey {
+            attach_dir: attach_dir().map_err(|_| StoreError::KeyUnavailable)?,
+            car: CarStore::phone().map_err(|_| StoreError::KeyUnavailable)?,
+        })
+    };
+    let store = UpgradeStore::new(app_platform()?, Box::new(phone_key))?;
     work(STORE.get_or_init(|| store))
 }
 

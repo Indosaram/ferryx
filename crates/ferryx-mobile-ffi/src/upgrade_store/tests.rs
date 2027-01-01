@@ -8,6 +8,7 @@ use ferryx_attach_core::generate_attach_identity;
 use super::disk::crash;
 use super::*;
 use crate::attach_bridge::{check_pin, prove_direct_route, test_machine, NativeDirectProbeRequest};
+use crate::car_bridge::credentials::CachedDeviceToken;
 
 mod measure;
 mod page_server;
@@ -81,7 +82,42 @@ impl Phone {
 
     /// The store as a newly started process sees it.
     fn store(&self) -> UpgradeStore {
-        UpgradeStore::new(Box::new(self.clone())).unwrap()
+        let phone = self.clone();
+        let phone_key = move || {
+            crash::point()?;
+            Ok(PhoneKey {
+                attach_dir: phone.attach_dir(),
+                car: phone.car(),
+            })
+        };
+        UpgradeStore::new(Box::new(self.clone()), Box::new(phone_key)).unwrap()
+    }
+
+    fn car(&self) -> CarStore {
+        CarStore::dir(self.dir.path())
+    }
+
+    /// The car connected, and its token was given to the key the core has now.
+    fn use_car(&self) -> AttachIdentity {
+        let key = attach_bridge::load_or_generate_identity(&self.attach_dir()).unwrap();
+        self.car()
+            .upsert_device_token(CachedDeviceToken {
+                machine_id: "m1".into(),
+                enrollment_epoch: "3".into(),
+                device_token: "car-token".into(),
+                relay_origin: "https://relay".into(),
+                machine_attach_public_key: "machine-key".into(),
+            })
+            .unwrap();
+        key
+    }
+
+    fn core_key(&self) -> AttachIdentity {
+        attach_bridge::load_or_generate_identity(&self.attach_dir()).unwrap()
+    }
+
+    fn car_tokens(&self) -> usize {
+        self.car().load_device_tokens().unwrap().tokens.len()
     }
 
     fn file(&self, name: &str) -> PathBuf {
@@ -792,6 +828,75 @@ fn a_crash_anywhere_in_a_take_over_ends_in_one_take_over() {
 }
 
 #[test]
+fn a_crash_while_the_page_key_is_adopted_never_keeps_a_token_of_the_former_key() {
+    at_every_crash_point(
+        || {
+            let phone = Phone::new();
+            let mut web = used_app();
+            web.start(&phone.store()).unwrap();
+            let former = phone.use_car();
+            (phone, (web, former))
+        },
+        |phone, (web, _)| phone.start_native(web),
+        |phone, (web, former)| {
+            let page = parse_attach_key(&web.storage[ATTACH_KEY]).unwrap();
+            if phone.core_key() == *former {
+                assert_eq!(owner(phone), "web");
+            } else {
+                assert!(phone.core_key() == page && phone.car_tokens() == 0);
+            }
+            phone.start_native(web).unwrap();
+            assert!(phone.core_key() == page);
+            assert_eq!(phone.car_tokens(), 0);
+
+            // A token of the new key stays, also through a rollback and the next take-over.
+            phone.use_car();
+            phone.start_native(web).unwrap();
+            let page_key = web.storage[ATTACH_KEY].clone();
+            web.start(&phone.store()).unwrap();
+            assert_eq!(web.storage[ATTACH_KEY], page_key);
+            phone.start_native(web).unwrap();
+            assert!(phone.core_key() == page);
+            assert_eq!(phone.car_tokens(), 1);
+        },
+    );
+}
+
+#[test]
+fn a_take_over_waits_for_the_store_of_the_attach_key() {
+    let phone = Phone::new();
+    let mut web = used_app();
+    web.start(&phone.store()).unwrap();
+    // No file can be written below a file.
+    std::fs::write(phone.attach_dir(), b"").unwrap();
+    assert_eq!(phone.start_native(&web), Err(StoreError::KeyUnavailable));
+    assert_eq!(owner(&phone), "web");
+    std::fs::remove_file(phone.attach_dir()).unwrap();
+    phone.start_native(&web).unwrap();
+    assert_same(&phone, &web);
+}
+
+#[test]
+fn without_a_usable_page_key_the_core_keeps_its_own() {
+    let (_, one) = attach_key();
+    let broken = one.replace("\"privateKey\":\"", "\"privateKey\":\"AAAA");
+    for key in [None, Some(broken.as_str())] {
+        let phone = Phone::new();
+        let former = phone.use_car();
+        let mut web = used_app();
+        web.change(&[(ATTACH_KEY, key)]);
+        phone.start_native(&web).unwrap();
+        assert!(phone.core_key() == former);
+        assert_eq!(phone.car_tokens(), 1);
+    }
+    let phone = Phone::new();
+    let former = phone.use_car();
+    let store = phone.store();
+    store.take_over(None, TakeOverChoice::Fresh).unwrap();
+    assert!(phone.core_key() == former);
+}
+
+#[test]
 fn a_crash_anywhere_in_an_export_loses_nothing() {
     at_every_crash_point(
         || {
@@ -924,6 +1029,20 @@ fn a_store_of_a_newer_build_is_unchanged_until_the_user_chooses() {
             assert_eq!(std::fs::read(phone.file(STORE_FILE)).unwrap(), newer);
             web.start_older(&phone.store()).unwrap();
             assert_eq!(std::fs::read(phone.file(REPLACED_FILE)).unwrap(), newer);
+
+            // The new app has no older data: it starts empty, beside the newer file.
+            std::fs::write(phone.file(STORE_FILE), &newer).unwrap();
+            std::fs::remove_file(phone.file(REPLACED_FILE)).unwrap();
+            let store = phone.store();
+            store.take_over(None, TakeOverChoice::Fresh).unwrap();
+            assert_eq!(std::fs::read(phone.file(REPLACED_FILE)).unwrap(), newer);
+            assert!(phone.values().is_empty());
+            // What this version can read is never given up for an empty store.
+            assert_eq!(
+                store.take_over(None, TakeOverChoice::Fresh),
+                Err(StoreError::NotOwner)
+            );
+            web.start(&phone.store()).unwrap();
         } else {
             // Emptied, the page is not the owner's data any more, and only the newer build can read it.
             let emptied = phone
@@ -1104,12 +1223,7 @@ fn machine_keys_never_hold_up_a_take_over() {
     let dir = phone.attach_dir();
     std::fs::create_dir_all(&dir).unwrap();
     attach_bridge::record_pin(&dir, "m9", "1", "key").unwrap();
-    let file = std::fs::read_dir(&dir)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
+    let file = dir.join("machine-attach-pins.json");
     let pins = std::fs::read(&file).unwrap();
     std::fs::write(&file, b"{damaged").unwrap();
     assert!(phone.store().add_pins(&dir).unwrap().pending);
@@ -1168,8 +1282,17 @@ fn a_new_install_is_known_by_its_missing_web_storage() {
 async fn the_imported_key_opens_a_paired_machine_and_a_changed_host_key_is_refused() {
     let machine = generate_attach_identity();
     let (phone_key, value) = attach_key();
-    let address = test_machine::spawn(machine.clone(), "m1", "3", |_| async {}).await;
+    let paired = phone_key.public_key.clone();
+    let address = test_machine::spawn_bound(
+        machine.clone(),
+        "m1",
+        "3",
+        move |key| key == paired,
+        |_| async {},
+    )
+    .await;
     let phone = Phone::new();
+    let former = phone.use_car();
     let mut web = used_app();
     web.change(&[
         (ATTACH_KEY, Some(&value)),
@@ -1178,8 +1301,9 @@ async fn the_imported_key_opens_a_paired_machine_and_a_changed_host_key_is_refus
     phone.start_native(&web).unwrap();
     phone.store().add_pins(&phone.attach_dir()).unwrap();
 
-    let identity = phone.store().attach_identity().unwrap().unwrap();
-    assert_eq!(identity, phone_key);
+    let identity = phone.core_key();
+    assert!(identity == phone_key);
+    assert!(phone.store().attach_identity().unwrap() == Some(phone_key));
     let request = |key: &str| NativeDirectProbeRequest {
         origin: format!("ws://{address}"),
         machine_id: "m1".to_string(),
@@ -1192,6 +1316,11 @@ async fn the_imported_key_opens_a_paired_machine_and_a_changed_host_key_is_refus
     assert_eq!(
         proven.unwrap().machine_attach_public_key,
         machine.public_key
+    );
+
+    assert_eq!(
+        prove_direct_route(&dir, &former, &request(&machine.public_key)).await,
+        Err(BridgeError::Unauthenticated)
     );
 
     let changed = generate_attach_identity().public_key;

@@ -24,6 +24,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::attach_bridge::{self, BridgeError};
+use crate::car_bridge::credentials::{CarStore, DeviceTokenCache};
 use crate::mail::keystore::{load_or_create_secret, KeystoreError, MailKeyError, MailPlatform};
 use disk::{Head, Key, Owner, Unsealed};
 use document::{hold_messages, BlobRef, Change, Document, Ended, Entry};
@@ -254,8 +255,30 @@ struct Before {
     entries: BTreeMap<String, String>,
 }
 
+/// Where the Rust core keeps the key this phone opens tunnels with, and what was obtained with it.
+pub struct PhoneKey {
+    pub attach_dir: PathBuf,
+    pub car: CarStore,
+}
+
+impl PhoneKey {
+    /// Makes the page's key the core's: it is the one paired machines admit. The car's device
+    /// tokens go first, because a machine that gave one may admit only the former key.
+    fn adopt(&self, page: &AttachIdentity) -> Result<(), StoreError> {
+        attach_bridge::adopt_identity(&self.attach_dir, page, || {
+            self.car
+                .save_device_tokens(&DeviceTokenCache::default())
+                .map_err(|_| BridgeError::StoreFailed)
+        })
+        .map_err(|_| StoreError::KeyUnavailable)
+    }
+}
+
+type FindPhoneKey = Box<dyn Fn() -> Result<PhoneKey, StoreError> + Send + Sync>;
+
 pub struct UpgradeStore {
     platform: Box<dyn MailPlatform>,
+    phone_key: FindPhoneKey,
     directory: PathBuf,
     /// The keystore key once it was read, and the lock every operation holds.
     key: Mutex<Option<Key>>,
@@ -266,10 +289,14 @@ pub struct UpgradeStore {
 type Locked<'a> = MutexGuard<'a, Option<Key>>;
 
 impl UpgradeStore {
-    pub fn new(platform: Box<dyn MailPlatform>) -> Result<Self, StoreError> {
+    pub fn new(
+        platform: Box<dyn MailPlatform>,
+        phone_key: FindPhoneKey,
+    ) -> Result<Self, StoreError> {
         let directory = platform.data_dir()?.join(DIRECTORY);
         Ok(Self {
             platform,
+            phone_key,
             directory,
             key: Mutex::new(None),
             staged: Mutex::default(),
@@ -860,7 +887,12 @@ impl UpgradeStore {
     ) -> Result<(), StoreError> {
         let mut locked = self.lock()?;
         if choice == TakeOverChoice::Fresh {
-            if matches!(self.file(), Ok(Some((head, _))) if head.owner == Owner::Native) {
+            // Its own data is given up only when a newer version wrote it, which this one cannot read.
+            let readable =
+                |sealed: &[u8]| !matches!(disk::check_format(sealed), Err(Unsealed::Newer));
+            if matches!(self.file(), Ok(Some((head, sealed)))
+                if head.owner == Owner::Native && readable(&sealed))
+            {
                 return Err(StoreError::NotOwner);
             }
             self.start_empty(&mut locked, REPLACED_FILE, 0)?;
@@ -883,6 +915,11 @@ impl UpgradeStore {
                     document.entries.insert(key, Entry::new(value, None));
                 }
             }
+        }
+        // Before anything is committed: a take-over without the key would leave computers that refuse
+        // this phone, and nothing would try again.
+        if let Some(page) = document.value(ATTACH_KEY).and_then(parse_attach_key) {
+            (self.phone_key)()?.adopt(&page)?;
         }
         let replaces_unread = match self.file() {
             Ok(file) => file.is_some_and(|(_, sealed)| disk::check_format(&sealed).is_err()),

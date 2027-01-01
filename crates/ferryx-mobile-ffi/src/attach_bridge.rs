@@ -151,6 +151,37 @@ pub fn load_or_generate_identity(dir: &Path) -> Result<AttachIdentity, BridgeErr
     Ok(identity)
 }
 
+/// Makes `identity` this phone's attach identity, and proves it by reading it back. Before a different
+/// one is replaced, `before_change` has to drop what only works with that; the same one stays as it is.
+/// A store that cannot be read or written changes nothing. Call it only while no tunnel is open.
+pub fn adopt_identity(
+    dir: &Path,
+    identity: &AttachIdentity,
+    before_change: impl FnOnce() -> Result<(), BridgeError>,
+) -> Result<(), BridgeError> {
+    let _guard = STORE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let bytes =
+        Zeroizing::new(serialize_attach_identity(identity).map_err(|_| BridgeError::StoreFailed)?);
+    let wanted = parse_attach_identity(&bytes).map_err(|_| BridgeError::StoreFailed)?;
+    let is_stored = || {
+        Ok::<_, BridgeError>(
+            identity_store::load(dir)?
+                .and_then(|stored| parse_attach_identity(&stored).ok())
+                .is_some_and(|stored| stored == wanted),
+        )
+    };
+    if is_stored()? {
+        return Ok(());
+    }
+    before_change()?;
+    identity_store::save(dir, &bytes)?;
+    if is_stored()? {
+        Ok(())
+    } else {
+        Err(BridgeError::StoreFailed)
+    }
+}
+
 fn read_optional(path: &Path) -> Result<Option<Zeroizing<Vec<u8>>>, BridgeError> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
@@ -937,6 +968,24 @@ pub(crate) mod test_machine {
         F: Fn(DuplexStream) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        spawn_bound(machine, machine_id, epoch, |_| true, serve).await
+    }
+
+    /// A machine that admits only the phone keys `is_bound` knows, as a paired one does.
+    pub(crate) async fn spawn_bound<F, Fut>(
+        machine: AttachIdentity,
+        machine_id: &str,
+        epoch: &str,
+        is_bound: impl Fn(&str) -> bool + Send + Sync + 'static,
+        serve: F,
+    ) -> SocketAddr
+    where
+        F: Fn(DuplexStream) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+        let is_bound = Arc::new(is_bound);
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .expect("bind machine");
@@ -950,12 +999,15 @@ pub(crate) mod test_machine {
             while let Ok((tcp, _)) = listener.accept().await {
                 let responder = Arc::clone(&responder);
                 let serve = Arc::clone(&serve);
+                let is_bound = Arc::clone(&is_bound);
                 tokio::spawn(async move {
                     let Ok(socket) = tokio_tungstenite::accept_async(tcp).await else {
                         return;
                     };
                     let Ok((secure, _)) = responder
-                        .accept(WebSocketByteStream::new(socket), |_| true)
+                        .accept(WebSocketByteStream::new(socket), |key| {
+                            is_bound(&STANDARD.encode(key))
+                        })
                         .await
                     else {
                         return;

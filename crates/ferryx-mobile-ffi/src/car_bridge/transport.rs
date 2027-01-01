@@ -868,6 +868,10 @@ impl CarTransport {
             }
         }
 
+        // A grant with the installation and key of the phone's own pairing would take over its device
+        // record on the machine and end its token.
+        let installation_id = format!("{installation_id}.car");
+
         // 1. Request a short-lived pairing grant from the account server.
         let norm_account_origin = normalize_account_origin(account_origin)?;
         let grant_path = format!(
@@ -879,7 +883,7 @@ impl CarTransport {
             machine_record_id: &machine.machine_record_id,
             enrollment_epoch: &machine.enrollment_epoch,
             device_label: CAR_DEVICE_LABEL,
-            installation_id,
+            installation_id: &installation_id,
             grant_scope: "machine",
             attach_public_key: &identity.public_key,
         })
@@ -947,7 +951,7 @@ impl CarTransport {
         let exchange_body = serde_json::to_vec(&PairExchangeRequestBody {
             code: &grant.pairing_token,
             device_name: CAR_DEVICE_LABEL,
-            installation_id,
+            installation_id: &installation_id,
             attach_public_key: &identity.public_key,
         })
         .map_err(|_| CarError::invalid_request("failed to serialize pair exchange request"))?;
@@ -987,7 +991,8 @@ impl CarTransport {
             ));
         }
 
-        // 3. Persist the cached device token.
+        // 3. Persist the cached device token, unless the phone got another key meanwhile: the
+        //    machine gave it to this one.
         let cached = CachedDeviceToken {
             machine_id: machine.machine_id.clone(),
             enrollment_epoch: machine.enrollment_epoch.clone(),
@@ -996,9 +1001,15 @@ impl CarTransport {
             machine_attach_public_key: grant.machine_attach_public_key.clone(),
         };
         let store_for_save = self.store.clone();
-        tokio::task::spawn_blocking(move || store_for_save.upsert_device_token(cached))
-            .await
-            .map_err(|e| CarError::store_failed(format!("cache save worker failed: {e}")))??;
+        let used_key = identity.public_key.clone();
+        tokio::task::spawn_blocking(move || {
+            if store_for_save.load_or_generate_identity()?.public_key != used_key {
+                return Ok(());
+            }
+            store_for_save.upsert_device_token(cached)
+        })
+        .await
+        .map_err(|e| CarError::store_failed(format!("cache save worker failed: {e}")))??;
 
         Ok((
             exchanged.token,
