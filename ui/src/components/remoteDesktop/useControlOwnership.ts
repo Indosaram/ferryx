@@ -6,9 +6,9 @@ import { rdReleaseControl, rdTakeControl, type RdSessionMeta } from "../../lib/r
 export type RdViewOnlyReason = "unavailable" | "not-allowed" | "not-owner";
 
 export type ControlOwnership = {
-  /** The viewer that owns input, or null while nobody does or the host has no ownership. */
-  ownerId: string | null;
   isOwner: boolean;
+  /** Control can be asked for: nobody owns it, or another viewer does. */
+  canTake: boolean;
   viewOnlyReason: RdViewOnlyReason | null;
   /** A take or release is waiting for the host's answer. */
   pending: boolean;
@@ -20,8 +20,8 @@ function readViewOnlyReason(meta: RdSessionMeta | null): RdViewOnlyReason | null
   if (!meta) return null;
   if (meta.inputUnavailable) return "unavailable";
   if (meta.inputAllowed === false) return "not-allowed";
-  // Hosts without control ownership never name an owner; every viewer may type there.
-  if (meta.controlOwner && !meta.controlOwner.isYou) return "not-owner";
+  // While nobody owns control, or the host has no ownership, every viewer may type.
+  if (meta.controlOwner?.ownerId && !meta.controlOwner.isYou) return "not-owner";
   return null;
 }
 
@@ -66,10 +66,11 @@ export function useControlOwnership(
     });
   }, [request]);
 
+  const viewOnlyReason = readViewOnlyReason(meta);
   return {
-    ownerId: meta?.controlOwner?.ownerId ?? null,
     isOwner: meta?.controlOwner?.isYou === true,
-    viewOnlyReason: readViewOnlyReason(meta),
+    canTake: meta?.controlOwner?.isYou === false && (viewOnlyReason === null || viewOnlyReason === "not-owner"),
+    viewOnlyReason,
     pending: pendingSessionId !== null && pendingSessionId === rdSessionId,
     takeControl,
     releaseControl,

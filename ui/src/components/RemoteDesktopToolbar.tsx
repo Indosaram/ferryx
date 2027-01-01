@@ -295,7 +295,7 @@ export function RemoteDesktopToolbar({
 
   const showMicError = (error: unknown) => setWarning(rdErrorMessage(toIpcError(error)));
 
-  const canTakeControl = control?.viewOnlyReason === "not-owner";
+  const canTakeControl = control?.canTake === true;
   const changeControl = () => {
     blurFocusedControl();
     if (canTakeControl) control?.takeControl();

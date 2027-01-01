@@ -1135,7 +1135,7 @@ async function connectPane() {
 }
 
 describe("RemoteDesktopPane control ownership", () => {
-  const ownerFrame = (ownerId: string, isYou: boolean) => metaFrame({ controlOwner: { ownerId, isYou } });
+  const ownerFrame = (ownerId: string | null, isYou: boolean) => metaFrame({ controlOwner: { ownerId, isYou } });
 
   /** The pane remembers a session's last meta, so each test needs a session id of its own. */
   function controlBackend(sessionId: string, answers: Record<string, () => unknown> = {}) {
@@ -1206,7 +1206,7 @@ describe("RemoteDesktopPane control ownership", () => {
     expect(screen.getByTestId("rd-view-only")).toBeInTheDocument();
   });
 
-  it("lifts held keys before releasing control, then goes view-only", async () => {
+  it("lifts held keys before releasing control, then may still type", async () => {
     controlBackend("rd-control-release", { cmd_rd_release_control: () => ({ released: true }) });
     const { canvas } = await connectPane();
     act(() => channels[0].onmessage(ownerFrame("viewer-1", true)));
@@ -1220,8 +1220,38 @@ describe("RemoteDesktopPane control ownership", () => {
     expect(order.lastIndexOf("cmd_rd_input")).toBeLessThan(order.indexOf("cmd_rd_release_control"));
 
     act(() => channels[0].onmessage(ownerFrame("", false)));
-    expect(screen.getByTestId("rd-view-only")).toHaveTextContent("nobody has control");
+    expect(screen.queryByTestId("rd-view-only")).not.toBeInTheDocument();
     expect(screen.getByTestId("rd-take-control")).toBeInTheDocument();
+  });
+
+  it("sends input and offers control while nobody owns it", async () => {
+    controlBackend("rd-control-free", { cmd_rd_take_control: () => ({ granted: true, ownerId: "viewer-1" }) });
+    const { canvas } = await connectPane();
+    act(() => channels[0].onmessage(ownerFrame(null, false)));
+    expect(screen.queryByTestId("rd-view-only")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("rd-view-only-badge")).not.toBeInTheDocument();
+    fireEvent.keyDown(canvas, { code: "ShiftLeft", key: "Shift", shiftKey: true });
+    await waitFor(() => expect(sentInputEvents()).toMatchObject([{ kind: "key", code: "ShiftLeft", down: true }]));
+
+    expect(screen.getByTestId("rd-take-control")).toBeEnabled();
+    await act(async () => fireEvent.click(screen.getByTestId("rd-take-control")));
+    expect(invoke).toHaveBeenCalledWith("cmd_rd_take_control", { rdSessionId: "rd-control-free" });
+  });
+
+  it("is view-only and offers control while someone else owns it", async () => {
+    controlBackend("rd-control-other");
+    const { canvas } = await connectPane();
+    act(() => channels[0].onmessage(ownerFrame("someone-else", false)));
+    expect(screen.getByTestId("rd-view-only")).toHaveAttribute("data-reason", "not-owner");
+    expect(screen.getByTestId("rd-take-control")).toBeEnabled();
+    expect(screen.getByTestId("rd-view-only-take")).toBeEnabled();
+    fireEvent.keyDown(canvas, { code: "ShiftLeft", key: "Shift", shiftKey: true });
+
+    // Input is sent in order, so a leaked key above would come before this one.
+    act(() => channels[0].onmessage(ownerFrame("viewer-1", true)));
+    fireEvent.keyDown(canvas, { code: "ControlLeft", key: "Control", ctrlKey: true });
+    await waitFor(() => expect(sentInputEvents()).toHaveLength(1));
+    expect(sentInputEvents()).toMatchObject([{ kind: "key", code: "ControlLeft", down: true }]);
   });
 
   it("offers no take button to a viewer the host never lets type", async () => {

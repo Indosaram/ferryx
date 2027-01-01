@@ -127,7 +127,7 @@ import {
 import { RemoteDesktopStatsOverlay } from "./RemoteDesktopStatsOverlay";
 import { readRdPreferences, RemoteDesktopToolbar, writeRdPreference } from "./RemoteDesktopToolbar";
 import { RdMicButton, RdMicDeviceSelect } from "./remoteDesktop/RdMicControls";
-import { useControlOwnership, type ControlOwnership } from "./remoteDesktop/useControlOwnership";
+import { useControlOwnership, type ControlOwnership, type RdViewOnlyReason } from "./remoteDesktop/useControlOwnership";
 import { loadRdHostQuality, saveRdHostQuality } from "../lib/remoteDesktopPrefs";
 import { Button } from "./ui/button";
 import { ErrorNote } from "./ui/ErrorNote";
@@ -497,16 +497,14 @@ function cursorShapeUrl(message: RdCursorFrame): string | null {
   return URL.createObjectURL(new Blob([encodeRgbaPng(width, height, rgba)], { type: "image/png" }));
 }
 
-function viewOnlyText({ viewOnlyReason, ownerId }: ControlOwnership): string {
-  if (viewOnlyReason === "unavailable") {
+function viewOnlyText(reason: RdViewOnlyReason): string {
+  if (reason === "unavailable") {
     return "View only: this machine cannot accept keyboard or mouse input. Check remote desktop hosting on that machine, then reconnect.";
   }
-  if (viewOnlyReason === "not-allowed") {
+  if (reason === "not-allowed") {
     return "View only: keyboard and mouse control is not allowed on this connection.";
   }
-  return ownerId === null
-    ? "View only: nobody has control of this desktop."
-    : "View only: another viewer has control of this desktop.";
+  return "View only: another viewer has control of this desktop.";
 }
 
 function currentWindowLabel(): string | null {
@@ -1778,7 +1776,7 @@ export function RemoteDesktopPane({
   const toolbarControl: ControlOwnership = {
     ...ownership,
     releaseControl: () => {
-      // The host stops listening once control is released, so lift what is held first.
+      // Another viewer may take control at once and block our key-ups, so lift what is held first.
       exitPointerLock();
       releasePressedKeys();
       ownership.releaseControl();
@@ -4343,8 +4341,8 @@ export function RemoteDesktopPane({
           data-reason={ownership.viewOnlyReason}
           className="flex shrink-0 flex-wrap items-center justify-center gap-x-2 gap-y-1 border-t border-border/60 bg-background px-3 py-1.5 text-center text-[12.5px] leading-snug text-foreground"
         >
-          <span>{viewOnlyText(ownership)}</span>
-          {ownership.viewOnlyReason === "not-owner" ? (
+          <span>{viewOnlyText(ownership.viewOnlyReason)}</span>
+          {ownership.canTake ? (
             <Button
               type="button"
               size="sm"
