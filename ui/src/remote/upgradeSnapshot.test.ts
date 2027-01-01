@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { claimAccountDrafts, removeAccountDrafts } from "./chat/composer/accountDrafts";
 
 const invoke = vi.hoisted(() => vi.fn());
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => false, invoke }));
@@ -117,6 +118,10 @@ class RealStore {
     this.seen.push(name);
     if (this.failing.has(name)) return Promise.reject({ code: "UPGRADE_STORAGE" });
     if (this.ended || this.silent.has(name)) return new Promise(() => undefined);
+    return this.send(name, command, args);
+  };
+
+  private send(name: string, command: string, args: Record<string, unknown>): Promise<any> {
     this.id += 1;
     const id = this.id;
     const answer = new Promise((resolve, reject) => {
@@ -126,7 +131,10 @@ class RealStore {
     this.answers = [answer];
     void answer.catch(() => undefined).then(() => this.onAnswer(name));
     return answer;
-  };
+  }
+
+  /** What the shell reads at the start of a process, also when nothing else answers. */
+  shell = () => this.send("shell", "shell", {});
 
   /** Done when the page asks for nothing more. Its own work between two requests is microtasks only. */
   async idle(): Promise<void> {
@@ -166,8 +174,9 @@ describe("the page's side of the upgrade store, with the real store", () => {
   let hidden = false;
   let onWarning: (text: string) => void = () => undefined;
   let stopPage = () => undefined as void;
-  /** The most one value may need with its key. */
+  /** The size of the storage. */
   let room = Infinity;
+  const used = () => Object.keys(localStorage).reduce((sum, key) => sum + key.length + localStorage.getItem(key)!.length, 0);
 
   beforeEach(() => {
     const server = process.env.FERRYX_UPGRADE_STORE_SERVER;
@@ -206,13 +215,16 @@ describe("the page's side of the upgrade store, with the real store", () => {
     }
   }
 
-  /** A new process of the page: fresh module, same storage. */
-  async function open() {
+  /** A new process of the page: fresh module, same storage. `reload`: of the page only. */
+  async function open({ reload = false } = {}) {
+    if (!reload) vi.stubGlobal("__FERRYX_UPGRADE__", await store.shell());
     stopPage();
     stopPage = openPage();
     restoreStorage();
     Storage.prototype.setItem = function setItem(key: string, value: string) {
-      if (key.length + value.length > room) throw new DOMException("full", "QuotaExceededError");
+      const old = this.getItem(key);
+      const grows = value.length - (old === null ? -key.length : old.length);
+      if (this === localStorage && grows > 0 && used() + grows > room) throw new DOMException("full", "QuotaExceededError");
       Reflect.apply(original.setItem!.value!, this, [key, value]);
     };
     vi.resetModules();
@@ -297,9 +309,11 @@ describe("the page's side of the upgrade store, with the real store", () => {
     idb.records("ferryx.themeBackgrounds").set("dusk", background("picture"));
     const before = all();
     await launch();
+    // Nothing but the question whose the data is comes before the app.
+    expect(store.seen.slice(0, 1)).toEqual(["state"]);
     await leave();
     expect(page()).toEqual(before);
-    expect(localStorage.getItem(MARK)).toMatch(/^[0-9a-f-]{36}:\d+$/);
+    expect(localStorage.getItem(MARK)).toMatch(/^[0-9a-f-]{36}:\d{16}$/);
     const copy = await values();
     expect(copy).toEqual({
       [TOKEN]: "token-1", [ORIGIN]: "https://relay", [DRAFT]: "text",
@@ -408,15 +422,116 @@ describe("the page's side of the upgrade store, with the real store", () => {
     expect((await values())[TOKEN]).toBe("token-9");
   });
 
-  it("lets the user in when the store does not answer", async () => {
-    signIn("token-1");
-    store.failing.add("state").add("olderData").add("export");
+  it.each(["fails", "gets no answer"])("offers only a new try when the question for older data %s", async (how) => {
+    await usedByTheNewApp();
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    store.failing.add("begin");
+    (how === "fails" ? store.failing : store.silent).add("olderData");
     hidden = false;
+    const before = page();
     const { started } = await open();
-    const [, older] = await choices();
-    older!.click();
+    await vi.waitFor(() => expect(store.seen).toContain("olderData"));
+    if (how !== "fails") await vi.advanceTimersByTimeAsync(10_000);
+    const shown = await choices();
+    expect(shown.map((button) => button.textContent)).toEqual(["Try again"]);
+    expect(page()).toEqual(before);
+    expect((await store.shell()).owner).toBe("native");
+    store.failing.clear();
+    store.silent.clear();
+    shown[0]!.click();
     await started;
+    expect(localStorage.getItem(HOSTS)).toBe('["one","two"]');
+  });
+
+  it.each(["no store", "its own mark"])("starts a page with %s from its own data when the store does not answer", async (which) => {
+    signIn("token-1");
+    if (which !== "no store") {
+      await launch();
+      localStorage.setItem(DRAFT, "text");
+      await leave();
+    }
+    const before = page();
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    store.silent.add("state").add("export").add("settle");
+    hidden = false;
+    let done = false;
+    const { started } = await open();
+    void started.then(() => (done = true));
+    await vi.advanceTimersByTimeAsync(2_500);
+    await store.idle();
+    expect(done).toBe(false);
+    await vi.advanceTimersByTimeAsync(500);
+    await started;
+    expect(page()).toEqual(before);
+    expect(buttons()).toEqual([]);
+    localStorage.setItem(HOSTS, '["one"]');
+    // The store answers again at the next start, and the page is still the truth.
+    stopPage();
+    store.silent.clear();
+    vi.useRealTimers();
+    await launch();
+    expect(page()).toEqual({ ...before, [HOSTS]: '["one"]' });
+    await leave();
+    expect(await values()).toEqual({ ...before, [HOSTS]: '["one"]' });
+  });
+
+  it("starts at once from its own data when the store only answers with an error", async () => {
+    signIn("token-1");
+    store.failing.add("state");
+    await launch();
     expect(page()).toEqual({ [TOKEN]: "token-1", [ORIGIN]: "https://relay" });
+  });
+
+  it.each(["the new app owns the data", "the page was emptied", "the store is damaged"])("does not start a page without an answer when %s", async (why) => {
+    await usedByTheNewApp();
+    if (why !== "the new app owns the data") {
+      await launch();
+      await leave();
+      if (why === "the page was emptied") replaceStorage({});
+      else await store.handle("damage");
+    }
+    const before = page();
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    store.silent.add("state").add("olderData");
+    hidden = false;
+    await open();
+    for (const call of ["state", "olderData"]) {
+      await vi.waitFor(() => expect(store.seen.slice(store.seen.lastIndexOf("values") + 1)).toContain(call));
+      expect(buttons()).toEqual([]);
+      await vi.advanceTimersByTimeAsync(10_000);
+    }
+    expect((await choices()).map((button) => button.textContent)).toEqual(["Try again"]);
+    expect(page()).toEqual(before);
+  });
+
+  it("waits for the store when what the shell read is out of date after a reload", async () => {
+    await usedByTheNewApp();
+    // This process was told that the new app owns the data. The page took it back since.
+    await launch();
+    localStorage.setItem(DRAFT, "after");
+    await leave();
+    const before = page();
+    store.failing.add("state").add("olderData");
+    hidden = false;
+    const { started } = await open({ reload: true });
+    const [retry] = await choices();
+    expect(page()).toEqual(before);
+    store.failing.clear();
+    retry!.click();
+    await started;
+    expect(page()).toEqual(before);
+  });
+
+  it("starts over the copy of a newer version, and writes it again", async () => {
+    signIn("token-1");
+    await launch();
+    await leave();
+    await store.handle("makeNewer");
+    await launch();
+    expect(buttons()).toEqual([]);
+    localStorage.setItem(DRAFT, "text");
+    await leave();
+    expect(await values()).toEqual({ [TOKEN]: "token-1", [ORIGIN]: "https://relay", [DRAFT]: "text" });
   });
 
   it.each(["blob", "commit"])("fails a hand over that stands still at %s in front for ten seconds, and writes nothing after it", async (step) => {
@@ -477,7 +592,7 @@ describe("the page's side of the upgrade store, with the real store", () => {
     const before = page();
     const huge = "x".repeat(2_000);
     await record(DRAFT, huge);
-    room = 1_000;
+    room = used() + 1_000;
     hidden = false;
     const { started } = await open();
     const [retry] = await choices();
@@ -486,6 +601,23 @@ describe("the page's side of the upgrade store, with the real store", () => {
     retry!.click();
     await started;
     expect(localStorage.getItem(DRAFT)).toBe(huge);
+  });
+
+  it("puts the old data back when only the mark has no room", async () => {
+    await usedByTheNewApp();
+    await record(DRAFT, "x".repeat(500));
+    const before = page();
+    const needed = Object.entries(await values()).filter(([key]) => !key.startsWith("idb:"))
+      .reduce((sum, [key, value]) => sum + key.length + value.length, 0);
+    room = needed + MARK.length;
+    hidden = false;
+    const { started } = await open();
+    const [retry] = await choices();
+    expect(page()).toEqual(before);
+    room = Infinity;
+    retry!.click();
+    await started;
+    expect(localStorage.getItem(DRAFT)).toBe("x".repeat(500));
   });
 
   it("gives an emptied storage and one that went back everything again, but no ended session", async () => {
@@ -574,14 +706,177 @@ describe("the page's side of the upgrade store, with the real store", () => {
     expect(await values()).toEqual({ [ATTACH]: JSON.stringify(FRESH), [DRAFT]: "text" });
   });
 
-  it("fails an edit it has no room to mark, and keeps the old value", async () => {
+  it("lets the user sign out and free space in a full storage, whatever number the mark has", async () => {
+    signIn("token-1");
     localStorage.setItem(DRAFT, "old");
     await launch();
-    // Enough for the change itself.
-    room = 40;
-    expect(() => localStorage.setItem(DRAFT, "")).toThrow("full");
-    expect(() => localStorage.removeItem(DRAFT)).toThrow("full");
-    expect(localStorage.getItem(DRAFT)).toBe("old");
-    room = Infinity;
+    await leave();
+    hidden = false;
+    room = used();
+    // Enough changes for a longer number.
+    for (let change = 0; change < 12; change += 1) localStorage.setItem(DRAFT, change % 2 ? "one" : "two");
+    expect(() => localStorage.setItem(DRAFT, "longer than before")).toThrow("full");
+    expect(localStorage.getItem(DRAFT)).toBe("one");
+    localStorage.removeItem(TOKEN);
+    localStorage.removeItem(ORIGIN);
+    localStorage.removeItem(DRAFT);
+    expect(page()).toEqual({});
+    await leave();
+    expect(await values()).toEqual({});
+    await launch();
+    expect(page()).toEqual({});
   });
+
+  it("removes a value also when the mark cannot be written", async () => {
+    signIn("token-1");
+    await launch();
+    await leave();
+    hidden = false;
+    Reflect.apply(original.removeItem!.value!, localStorage, [MARK]);
+    room = used();
+    localStorage.removeItem(TOKEN);
+    expect(localStorage.getItem(TOKEN)).toBeNull();
+  });
+
+  /**
+   * The real page and the real store through both apps, with fixed seeds. There is one true state, and
+   * the page or the new app must start with exactly that. Only a choice may replace it.
+   */
+  it("loses nothing in random use", async () => {
+    const STASH = "ferryx.chat.composerStash:v1";
+    const LISTED = [TOKEN, ORIGIN, HOSTS, DRAFT, STASH, "ferryx.chatDrafts.account"];
+    for (let seed = 1; seed <= 40; seed += 1) {
+      vi.useRealTimers();
+      store.stop();
+      store = new RealStore(process.env.FERRYX_UPGRADE_STORE_SERVER!);
+      invoke.mockReset().mockImplementation(store.handle);
+      replaceStorage({});
+      room = Infinity;
+      let state = seed;
+      const below = (limit: number) => {
+        state = Math.imul(state ^ (state >>> 15), 0x2c1b3c6d) + 0x9e3779b9 | 0;
+        return ((state ^ (state >>> 13)) >>> 0) % limit;
+      };
+      const log = [`seed ${seed}`];
+      let app: "closed" | "page" | "new" = "closed";
+      let native = false;
+      let truth: Record<string, string> = {};
+      const ended = new Set<string>();
+      const check = (have: Record<string, string | null>) => {
+        expect(have, log.join("\n")).toEqual(truth);
+        expect(ended.has(have[TOKEN] ?? ""), log.join("\n")).toBe(false);
+      };
+      const close = async () => {
+        if (app === "page") {
+          if (below(3) === 0) {
+            log.push("killed before its copy");
+            store.failing.add("export");
+          }
+          await leave();
+          store.failing.clear();
+        }
+        app = "closed";
+      };
+      const startPage = async () => {
+        await close();
+        const silent = below(3) === 0;
+        const noOlder = below(2) === 0;
+        log.push(`page${silent ? ", no answer" : ""}${noOlder ? ", no older data" : ""}`);
+        vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+        if (silent) store.silent.add("state");
+        if (noOlder) store.failing.add("olderData");
+        hidden = false;
+        const { started } = await open();
+        let done = false;
+        void started.then(() => (done = true));
+        while (!done && buttons().length === 0) {
+          await vi.advanceTimersByTimeAsync(500);
+          await store.idle();
+        }
+        if (!done) {
+          expect(native, log.join("\n")).toBe(true);
+          const shown = buttons();
+          expect(shown, log.join("\n")).toHaveLength(noOlder ? 1 : 2);
+          store.silent.clear();
+          store.failing.clear();
+          if (!noOlder && below(2) === 0) {
+            log.push("CHOICE: older data");
+            shown[1]!.click();
+            await started;
+            truth = page() as Record<string, string>;
+          } else {
+            shown[0]!.click();
+            await started;
+          }
+        }
+        store.silent.clear();
+        store.failing.clear();
+        vi.useRealTimers();
+        app = "page";
+        native = false;
+        check(page());
+      };
+      const startNew = async () => {
+        await close();
+        log.push("new app");
+        if (!native) {
+          const [, id, edit] = /^(.{36}):(\d+)$/.exec(localStorage.getItem(MARK) ?? "") ?? [];
+          const entries = Object.entries(page()).map(([key, value]) => ({ key, value }));
+          await store.handle("takeOver", { snapshot: { id, edit: Number(edit ?? 0), entries } });
+        }
+        app = "new";
+        native = true;
+        check(await values());
+      };
+      /** A change as the app makes it, on the true state first. */
+      const change = async (work: (storage: Storage) => void) => {
+        const before = { ...truth };
+        sessionStorage.clear();
+        for (const [key, value] of Object.entries(truth)) sessionStorage.setItem(key, value);
+        work(sessionStorage);
+        truth = Object.fromEntries(Object.keys(sessionStorage).map((key) => [key, sessionStorage.getItem(key)!]));
+        if (before[TOKEN] && before[TOKEN] !== truth[TOKEN]) ended.add(before[TOKEN]);
+        if (app === "page") {
+          work(localStorage);
+          check(page());
+        } else {
+          const changed = LISTED.filter((key) => before[key] !== truth[key]);
+          await store.handle("record", { entries: changed.map((key) => ({ key, value: truth[key] ?? null })) });
+          check(await values());
+        }
+      };
+      for (let step = 0; step < 30; step += 1) {
+        const pick = below(10);
+        if (app === "closed" || pick < 2) await (below(2) ? startPage() : startNew());
+        else if (pick < 6) {
+          const key = [HOSTS, DRAFT, STASH][below(3)]!;
+          const value = below(4) === 0 ? null : `value ${step}`;
+          log.push(`${app}: ${key} = ${value}`);
+          await change((storage) => (value === null ? storage.removeItem(key) : storage.setItem(key, value)));
+        } else if (pick < 8) {
+          const account = ["a", "b"][below(2)]!;
+          log.push(`${app}: signs in to ${account}`);
+          const unowned = truth["ferryx.chatDrafts.account"] === undefined;
+          const texts = [truth[DRAFT], truth[STASH]];
+          await change((storage) => {
+            storage.setItem(TOKEN, `token-${step}`);
+            storage.setItem(ORIGIN, "https://relay");
+            claimAccountDrafts(storage, account);
+          });
+          if (unowned) expect([truth[DRAFT], truth[STASH]], log.join("\n")).toEqual(texts);
+        } else {
+          const deliberate = below(2) === 0;
+          log.push(`${app}: ${deliberate ? "signs out" : "is signed out"}, the storage is full`);
+          if (app === "page") room = used();
+          await change((storage) => {
+            storage.removeItem(TOKEN);
+            storage.removeItem(ORIGIN);
+            if (deliberate) removeAccountDrafts(storage);
+          });
+          room = Infinity;
+        }
+      }
+      await close();
+    }
+  }, 120_000);
 });

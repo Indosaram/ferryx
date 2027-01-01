@@ -11,13 +11,18 @@ import { appLanguage } from "../mail/app/i18n/language";
  * decides to go on without.
  */
 
-/** `<handover id>:<edit number>`. Raised before each change, so that an older storage shows. */
+/** `<handover id>:<edit number>`. Raised with each change, so that an older storage shows. */
 const MARK_KEY = "ferryx.upgrade.mark";
+/** All marks are equally long: one can replace another in a storage that is full. */
+const EDIT_DIGITS = 16;
+const NO_MARK = "-".repeat(36 + 1 + EDIT_DIGITS);
 const TOKEN_KEY = "ferryx_remote_token_account";
 /** Drafts change with every key press; the session is copied at once. */
 const EXPORT_DELAY_MS = 1_000;
-/** How long a hand over may stand still while the app is in front. */
+/** How long a step of a hand over may take while the app is in front. */
 const STALL_MS = 10_000;
+/** How long a page that owns the data waits for the store before it starts without an answer. */
+const ANSWER_MS = 3_000;
 const PROGRESS_AFTER_MS = 1_000;
 const LOCKED_RETRY_MS = 1_000;
 
@@ -33,6 +38,12 @@ type Entry = { key: string; value: string | null };
 type Mark = { id: string; edit: number };
 type Snapshot = { id: string | null; edit: number; entries: Entry[]; unread: string[] };
 type State = { owner: "none" | "web" | "native" | "unknown"; id: string | null; edit: number; restorePending: string[]; ended: boolean };
+/**
+ * What the shell read from the store file before it opened the page, at each start of the process. The
+ * other app cannot run while this process lives, so a page that was the owner then still is. The reverse
+ * may be out of date after a reload, and only makes the page wait for the store.
+ */
+type Shell = Pick<State, "owner" | "id" | "edit"> & { rules: KeyRule[] };
 type StoredBackground = { themeId: string; mimeType: string; fileName: string; updatedAt: number; blob: Blob };
 
 // The app sees no write of this module: it keeps the methods it found.
@@ -133,8 +144,10 @@ function readMark(): Mark | null {
   return id && /^\d+$/.test(edit ?? "") ? { id, edit: Number(edit) } : null;
 }
 
-function writeMark({ id, edit }: Mark): void {
-  const value = `${id}:${edit}`;
+const markText = ({ id, edit }: Mark) => `${id}:${String(edit).padStart(EDIT_DIGITS, "0")}`;
+
+function writeMark(mark: Mark): void {
+  const value = markText(mark);
   store(MARK_KEY, value);
   if (localStorage.getItem(MARK_KEY) !== value) throw new Error("The storage does not keep what is written");
 }
@@ -152,10 +165,10 @@ function inFront(): Promise<void> {
   });
 }
 
-/** Ends a hand over that stands still. Time in the background does not count. */
+/** Ends work that stands still. Time in the background does not count. */
 class Progress {
   private readonly stop = new AbortController();
-  private left = STALL_MS;
+  private left: number;
   private readonly timer = setInterval(() => {
     if (document.hidden) return;
     this.left -= 250;
@@ -163,16 +176,20 @@ class Progress {
   }, 250);
   readonly signal = this.stop.signal;
 
-  /** Awaits one step. Nothing more is written once the hand over was stopped. */
+  constructor(private readonly limit: number) {
+    this.left = limit;
+  }
+
+  /** Awaits one step. Nothing more is written once the work was stopped. */
   async step<T>(work: () => Promise<T> | T): Promise<T> {
-    const stopped = () => new Error("The hand over stood still");
+    const stopped = () => new Error("The store stood still");
     if (this.signal.aborted) throw stopped();
     const result = await new Promise<T>((resolve, reject) => {
       const abort = () => reject(stopped());
       this.signal.addEventListener("abort", abort, { once: true });
       Promise.resolve().then(work).then(resolve, reject).finally(() => this.signal.removeEventListener("abort", abort));
     });
-    this.left = STALL_MS;
+    this.left = this.limit;
     return result;
   }
 
@@ -181,8 +198,19 @@ class Progress {
   }
 }
 
+/** Runs work the start of the app waits for, and says so when it takes long. */
+async function held<T>(limit: number, work: (progress: Progress) => Promise<T>): Promise<T> {
+  const progress = new Progress(limit);
+  const notice = setTimeout(() => void showNotice(text().loading, []), PROGRESS_AFTER_MS);
+  try {
+    return await work(progress);
+  } finally {
+    clearTimeout(notice);
+    progress.end();
+  }
+}
+
 class PhoneStorage {
-  private rules: KeyRule[] = [];
   private mark: Mark | null = readMark();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private running: Promise<void> = Promise.resolve();
@@ -194,9 +222,12 @@ class PhoneStorage {
   private readonly databases = new Map<string, Entry[] | null>();
   private restorePending: string[] = [];
 
+  constructor(private readonly shell: Shell) {}
+
   private rule(key: string): KeyRule | undefined {
-    return this.rules.find((rule) => rule.key === key)
-      ?? this.rules.find((rule) => rule.prefix !== undefined && key.startsWith(rule.prefix) && key !== rule.prefix);
+    const { rules } = this.shell;
+    return rules.find((rule) => rule.key === key)
+      ?? rules.find((rule) => rule.prefix !== undefined && key.startsWith(rule.prefix) && key !== rule.prefix);
   }
 
   private listedKeys(): string[] {
@@ -225,7 +256,8 @@ class PhoneStorage {
   async start(): Promise<void> {
     for (;;) {
       try {
-        if (await this.open()) return;
+        await this.open();
+        return;
       } catch (error) {
         console.warn("Ferryx could not load its data", errorCode(error));
         if (errorCode(error) === "UPGRADE_KEY_UNAVAILABLE") {
@@ -239,30 +271,41 @@ class PhoneStorage {
     }
   }
 
-  private async open(): Promise<boolean> {
-    const { invoke } = await tauri();
-    this.rules = await invoke<KeyRule[]>("upgrade_store_rules");
-    const state = await request<State>("state", { token: localStorage.getItem(TOKEN_KEY) });
+  /** This storage is the truth: no hand over ever happened, or it has all the store has. */
+  private owns({ owner, id, edit }: Pick<State, "owner" | "id" | "edit">): boolean {
+    return owner === "none" || (owner === "web" && this.mark?.id === id && this.mark.edit >= edit);
+  }
+
+  private async whose(): Promise<State> {
+    const owner = this.owns(this.shell);
+    try {
+      return await held(owner ? ANSWER_MS : STALL_MS, (progress) => progress.step(() =>
+        request<State>("state", { token: localStorage.getItem(TOKEN_KEY) })));
+    } catch (error) {
+      if (!owner) throw error;
+      console.warn("Ferryx starts without an answer of the store", errorCode(error));
+      return { ...this.shell, restorePending: [], ended: false };
+    }
+  }
+
+  private async open(): Promise<void> {
+    const state = await this.whose();
     if (state.owner === "unknown") throw new Error("The store is damaged");
-    const current = this.mark !== null && this.mark.id === state.id && this.mark.edit >= state.edit;
-    if (state.owner === "native" || (state.owner === "web" && !current)) {
+    if (!this.owns(state)) {
       await inFront();
       await this.takeBack();
-      return true;
+      return;
     }
     if (state.ended) this.dropSession();
     this.restorePending = state.restorePending;
     try {
       // Also with a mark: 1.4.0 can have changed the values without raising it.
-      const mark = { id: this.mark?.id ?? crypto.randomUUID(), edit: (this.mark?.edit ?? 0) + 1 };
-      writeMark(mark);
-      this.mark = mark;
+      this.setMark({ id: this.mark?.id ?? crypto.randomUUID(), edit: (this.mark?.edit ?? 0) + 1 });
       this.changes = true;
     } catch {
       console.warn("Ferryx has no room to mark its storage");
     }
     await this.restoreDatabases();
-    return true;
   }
 
   /** The session was ended in the other app, or this storage lost the sign-out. */
@@ -272,42 +315,49 @@ class PhoneStorage {
     }
   }
 
+  private setMark({ id, edit }: Mark): void {
+    writeMark({ id, edit });
+    this.mark = { id, edit };
+  }
+
   /** Replaces this storage by all of the store's data. */
-  private async takeBack(): Promise<void> {
-    const progress = new Progress();
-    const notice = setTimeout(() => void showNotice(text().loading, []), PROGRESS_AFTER_MS);
-    try {
+  private takeBack(): Promise<void> {
+    return held(STALL_MS, async (progress) => {
       this.databases.clear();
       const page = await progress.step(() => this.collect());
       const handover = await progress.step(() => request<Mark & { entries: Entry[] }>("begin", { snapshot: page }));
       const notWritten = await this.replaceStorage(handover.entries, handover, progress);
       await progress.step(() => request("commit", { id: handover.id, notWritten }));
       this.restorePending = notWritten;
-    } finally {
-      clearTimeout(notice);
-      progress.end();
-    }
+    });
   }
 
   /**
-   * The mark goes first and comes back last, so an interrupted storage never looks whole. Returns the
-   * databases that could not be written.
+   * Swaps the listed values. The mark goes first and is not back yet at the end, so an interrupted
+   * storage never looks whole; its room is kept. Without room for everything the old values stay.
    */
-  private async replaceStorage(entries: Entry[], mark: Mark, progress: Progress): Promise<string[]> {
-    const before = this.listedKeys().map((key) => [key, localStorage.getItem(key)!] as const);
-    drop(MARK_KEY);
-    this.mark = null;
-    try {
+  private swapValues(entries: Entry[]): void {
+    const before = this.listedKeys().map((key) => ({ key, value: localStorage.getItem(key) }));
+    const replace = (values: Entry[]) => {
+      drop(MARK_KEY);
       for (const key of this.listedKeys()) drop(key);
-      for (const { key, value } of entries) {
+      for (const { key, value } of values) {
         if (value !== null && !key.startsWith("idb:")) store(key, value);
       }
+    };
+    this.mark = null;
+    try {
+      replace(entries);
+      store(MARK_KEY, NO_MARK);
     } catch (error) {
-      // No room. Put back what was here.
-      for (const key of this.listedKeys()) drop(key);
-      for (const [key, value] of before) store(key, value);
+      replace(before);
       throw error;
     }
+  }
+
+  /** Returns the databases that could not be written. */
+  private async replaceStorage(entries: Entry[], mark: Mark, progress: Progress): Promise<string[]> {
+    this.swapValues(entries);
     const notWritten: string[] = [];
     for (const prefix of DATABASES) {
       try {
@@ -319,8 +369,7 @@ class PhoneStorage {
       }
     }
     this.databases.clear();
-    writeMark(mark);
-    this.mark = { id: mark.id, edit: mark.edit };
+    this.setMark(mark);
     return notWritten;
   }
 
@@ -347,7 +396,7 @@ class PhoneStorage {
   /** Tries the databases again that an earlier hand over could not write. */
   private async restoreDatabases(): Promise<void> {
     if (this.restorePending.length === 0) return;
-    const progress = new Progress();
+    const progress = new Progress(STALL_MS);
     try {
       const entries = await progress.step(() => request<Entry[]>("restoreEntries"));
       for (const prefix of [...this.restorePending]) {
@@ -362,14 +411,20 @@ class PhoneStorage {
     }
   }
 
-  /** True when the user chose to go on with this phone's older data. */
+  /** True when the user chose to go on with this phone's older data, and the store has noted it. */
   private async askUser(): Promise<boolean> {
-    const page = await this.collect();
-    const entries = await request<Entry[]>("olderData", { entries: page.entries }).catch(() => null);
     const t = text();
-    if (entries === null) {
-      // The store does not answer at all. Nothing here is changed, and its data is not touched.
-      return (await showNotice(t.failed, [{ label: t.retry }, { label: t.older, explain: t.olderLoses }])) === 1;
+    let entries: Entry[];
+    try {
+      entries = await held(STALL_MS, async (progress) => {
+        const page = await progress.step(() => this.collect());
+        return progress.step(() => request<Entry[]>("olderData", { entries: page.entries }));
+      });
+    } catch (error) {
+      console.warn("Ferryx could not ask for its older data", errorCode(error));
+      // The choice could not be noted either, and a later start would overwrite all work until then.
+      await showNotice(t.failed, [{ label: t.retry }]);
+      return false;
     }
     const signedIn = entries.some(({ key }) => key === TOKEN_KEY);
     const choice = signedIn
@@ -378,27 +433,17 @@ class PhoneStorage {
     const chosen = await showNotice(t.failed, [{ label: t.retry }, choice]);
     if (chosen !== 1) return false;
     void showNotice(t.loading, []);
-    const progress = new Progress();
+    const progress = new Progress(STALL_MS);
     try {
       // The pictures here stay: a theme without one still works.
       const kept = entries.filter(({ key }) => !key.startsWith(BACKGROUND_PREFIX));
-      const before = this.listedKeys().map((key) => [key, localStorage.getItem(key)!] as const);
-      try {
-        drop(MARK_KEY);
-        for (const [key] of before) drop(key);
-        for (const { key, value } of kept) if (value !== null && !key.startsWith("idb:")) store(key, value);
-      } catch (error) {
-        for (const key of this.listedKeys()) drop(key);
-        for (const [key, value] of before) store(key, value);
-        throw error;
-      }
+      this.swapValues(kept);
       await this.writeDatabase(ACCOUNT_DATABASE, kept.filter(({ key }) => key.startsWith(ACCOUNT_DATABASE)), progress)
         .catch((error: unknown) => {
           if (progress.signal.aborted) throw error;
         });
       this.databases.clear();
-      this.mark = { id: crypto.randomUUID(), edit: 0 };
-      writeMark(this.mark);
+      this.setMark({ id: crypto.randomUUID(), edit: 0 });
       await this.copy(true, progress);
       this.restorePending = [];
       return true;
@@ -421,7 +466,7 @@ class PhoneStorage {
       const listed = this === localStorage && page.rule(name) !== undefined;
       const before = listed ? this.getItem(name) : null;
       if (!listed || before === String(value)) return write.call(this, key, value);
-      // First the mark: without room for it the change fails, as it would without room for itself.
+      // First the mark: after a crash in between, an older storage must not pass for this one.
       page.raise();
       write.call(this, key, value);
       page.changed(name, before);
@@ -429,16 +474,18 @@ class PhoneStorage {
     Storage.prototype.removeItem = function removeItem(key: string) {
       const name = String(key);
       const before = this === localStorage && page.rule(name) ? this.getItem(name) : null;
-      if (before === null) return remove.call(this, key);
-      page.raise();
       remove.call(this, key);
+      if (before === null) return;
+      // A removal must work in a full storage, so nothing that could fail comes before it. Killed in
+      // between, the next start raises the mark and copies this storage, without the value.
+      page.raiseIfPossible();
       page.changed(name, before);
     };
     Storage.prototype.clear = function clearStorage() {
       if (this !== localStorage) return clear.call(this);
       const token = this.getItem(TOKEN_KEY);
       clear.call(this);
-      page.raise();
+      page.raiseIfPossible();
       page.changed(TOKEN_KEY, token);
     };
     const settle = () => {
@@ -453,8 +500,16 @@ class PhoneStorage {
   private raise(): void {
     if (!this.mark) return;
     const next = { id: this.mark.id, edit: this.mark.edit + 1 };
-    store(MARK_KEY, `${next.id}:${next.edit}`);
+    store(MARK_KEY, markText(next));
     this.mark = next;
+  }
+
+  private raiseIfPossible(): void {
+    try {
+      this.raise();
+    } catch {
+      console.warn("Ferryx has no room to mark its storage");
+    }
   }
 
   /** A listed value changed. `before` is known for localStorage only. */
@@ -479,11 +534,7 @@ class PhoneStorage {
     const prefix = DATABASES.find((name) => key.startsWith(name));
     if (!prefix) return;
     this.databases.delete(prefix);
-    try {
-      this.raise();
-    } catch {
-      console.warn("Ferryx has no room to mark its storage");
-    }
+    this.raiseIfPossible();
     this.changed(key);
   }
 
@@ -605,7 +656,7 @@ let page: PhoneStorage | null = null;
 /** Before the phone app reads its storage. Only data of the other app can hold up the start. */
 export async function startUpgradeSnapshot(): Promise<void> {
   if (page || !isMobileCompanion() || !("__TAURI_INTERNALS__" in window)) return;
-  page = new PhoneStorage();
+  page = new PhoneStorage((window as unknown as { __FERRYX_UPGRADE__: Shell }).__FERRYX_UPGRADE__);
   await page.start();
   document.getElementById("root")?.replaceChildren();
   page.observe();
