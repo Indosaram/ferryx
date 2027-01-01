@@ -2992,6 +2992,57 @@ describe("a read answered before a put and delivered after it", () => {
   });
 });
 
+describe("a read sent before the owner lost its documents and delivered after the one begun instead was shown", () => {
+  const before = [paneTab("a"), paneTab("b")];
+  it.each<[what: string, late: SharedLayout, startId: string | undefined]>([
+    ["the lost document", { ...emptyDoc(8), startId: "lost", tabs: before }, "begun"],
+    ["no document", emptyDoc(0), "begun"],
+    ["the lost document of an owner that names no start", { ...emptyDoc(8), tabs: before }, undefined],
+  ])("undoes nothing with %s", async (_what, late, startId) => {
+    vi.useFakeTimers();
+    try {
+      const begun = (revision: number, tabs: SharedTab[]): SharedLayout => ({ ...emptyDoc(revision), ...(startId ? { startId } : {}), tabs });
+      let stored: SharedLayout = { ...emptyDoc(7), ...(startId ? { startId: "lost" } : {}), tabs: before };
+      const answer = deferred<SharedLayout>();
+      const asked: (number | null)[] = [];
+      const one = windowOn(ownerMock(), before, undefined, {
+        transport: {
+          get: async (after) => {
+            asked.push(after);
+            if (after === 7) return answer.promise;
+            return after === stored.revision ? new Promise<never>(() => {}) : stored;
+          },
+          put: async (base, tabs, baseStartId) => {
+            if (base !== stored.revision || baseStartId !== stored.startId) return { layout: stored, conflict: true };
+            stored = begun(base + 1, tabs);
+            return { layout: stored, conflict: false };
+          },
+        },
+      });
+      void one.loop.start();
+      await vi.advanceTimersByTimeAsync(0);
+      // The put finds the document that another window began.
+      stored = begun(1, before);
+      one.edit([...before, paneTab("mine")]);
+      await vi.advanceTimersByTimeAsync(1_000);
+      one.edit([paneTab("a"), paneTab("mine")]);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(stored).toEqual(begun(3, [paneTab("a"), paneTab("mine")]));
+      // Another window closes the other tab before the answer is here.
+      stored = begun(4, [paneTab("mine")]);
+
+      answer.resolve(late);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(stored).toEqual(begun(4, [paneTab("mine")]));
+      expect(one.shown.tabs).toEqual([paneTab("mine")]);
+      expect(asked).toEqual([null, 7, null, 4]);
+      one.loop.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("a first read delivered after a put was answered", () => {
   it("does not bring back a tab that another desktop closed in between", async () => {
     vi.useFakeTimers();
