@@ -712,7 +712,7 @@ impl SessionRoots {
 /// Mirror gate of the worktree root of `worktree_file_read_boundary`. A session counts only
 /// through its [`SessionRoots::registered_session_root`], the same jail its own file reads use.
 pub async fn worktree_has_visible_session(
-    state: &RemoteGatewayState,
+    state: &Arc<RemoteGatewayState>,
     device: &DeviceInfo,
     root: &Path,
 ) -> bool {

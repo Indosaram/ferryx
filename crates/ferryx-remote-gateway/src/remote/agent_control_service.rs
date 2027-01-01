@@ -2803,7 +2803,9 @@ impl crate::agent_control::send_queue::SendDispatcher for DaemonSendDispatcher {
                 return DispatchOutcome::NotReady(QueueReason::OfflineOrThrottled);
             };
             let deadline = ferryx_agent_control_proto::delivery::observe_deadline(0);
-            let authorize = queued_send_authorize(&state, &row);
+            let workspace_id =
+                crate::remote::server::session_workspace(&state, &row.session_id).await;
+            let authorize = queued_send_authorize(&state, &row, workspace_id);
             // Inbox mail is asked for by the request id of the answer it carries.
             if let crate::agent_control::send_queue::SendKind::InboxMail { mail_key, .. } =
                 &row.kind
@@ -2967,10 +2969,13 @@ impl crate::agent_control::send_queue::SendDispatcher for DaemonSendDispatcher {
 /// machine scope, and the switch (or, for a same-account machine peer, the owner's exclusion)
 /// must still let it control agents - the same checks its submission passed. A refusal types
 /// nothing and fails the row `UNAUTHORIZED`. The owner's sends and inbox mail are the owner's
-/// own: the socket's uid check authorized them, so they carry no device to re-check.
+/// own: the socket's uid check authorized them, so they carry no device to re-check. A chat
+/// send from a device outside Machine scope must also still be inside its grant
+/// (`workspace_id` is the pane's workspace).
 fn queued_send_authorize(
     state: &Arc<RemoteGatewayState>,
     row: &crate::agent_control::send_queue::QueuedSend,
+    workspace_id: String,
 ) -> Option<Arc<dyn Fn() -> Result<(), ScopeError> + Send + Sync>> {
     use crate::agent_control::send_queue::SendKind;
     let SendKind::UserMessage = row.kind else {
@@ -2990,6 +2995,8 @@ fn queued_send_authorize(
                     mode: row.mode,
                     expected_conversation_id: row.expected_conversation_id.clone(),
                 });
+            let gateway = Arc::clone(state);
+            let session_id = row.session_id.clone();
             Arc::new(move || {
                 let device = auth.live_device(&device_id).ok_or_else(|| {
                     reference_chat_scope(
@@ -2998,14 +3005,21 @@ fn queued_send_authorize(
                     )
                 })?;
                 if chat {
-                    return if device.permission == DevicePermission::Control {
-                        Ok(())
-                    } else {
-                        Err(reference_chat_scope(
+                    if device.permission != DevicePermission::Control {
+                        return Err(reference_chat_scope(
                             ScopeErrorCode::Forbidden,
                             "a view-only device cannot type into a pane",
-                        ))
-                    };
+                        ));
+                    }
+                    if device.access_scope == crate::remote::auth::DeviceAccessScope::Machine {
+                        return Ok(());
+                    }
+                    return crate::remote::server::reference_chat_admit(
+                        &gateway,
+                        &device.id,
+                        workspace_id.clone(),
+                        &session_id,
+                    );
                 }
                 let allowed = if device.account_machine_id.is_some() {
                     !switch.excludes(&device.id)
@@ -5434,7 +5448,7 @@ pub async fn http_session(
 /// The `/api/v1/sessions` visibility rule for one read: a Mirror device never reads a
 /// machine-only pane, and is told no such session exists, as the chat routes tell it.
 async fn http_sees(
-    state: &RemoteGatewayState,
+    state: &Arc<RemoteGatewayState>,
     device: &DeviceInfo,
     session_ids: impl IntoIterator<Item = &str>,
 ) -> Result<(), Response> {

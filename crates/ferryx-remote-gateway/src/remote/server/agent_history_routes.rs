@@ -284,7 +284,7 @@ pub async fn get_agent_history(
     Query(query): Query<AgentHistoryQuery>,
     headers: HeaderMap,
 ) -> Result<Json<AgentHistoryResponse>, (StatusCode, Json<serde_json::Value>)> {
-    authenticate_bearer(&state, &headers).await.map_err(|_| {
+    let device = authenticate_bearer(&state, &headers).await.map_err(|_| {
         (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "error": "UNAUTHORIZED" })),
@@ -297,6 +297,20 @@ pub async fn get_agent_history(
             Json(serde_json::json!({ "error": "INVALID_SESSION_ID" })),
         ));
     }
+    // A transcript is the pane's conversation: the reference-chat visibility and grant rule.
+    reference_chat_ensure_visible(&state, &device, &session_id)
+        .await
+        .map_err(|error| {
+            let code = error
+                .details
+                .get("grantCode")
+                .cloned()
+                .unwrap_or_else(|| reference_chat_wire_code(error.code).into());
+            (
+                reference_chat_status(error.code),
+                Json(serde_json::json!({ "error": code, "action": error.details.get("action") })),
+            )
+        })?;
 
     let limit = query.limit.unwrap_or(200).clamp(1, 1000);
     let before = query.cursor;

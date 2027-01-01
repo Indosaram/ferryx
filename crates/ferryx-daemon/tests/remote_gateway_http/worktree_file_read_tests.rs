@@ -257,6 +257,9 @@ impl Fixture {
             .auth_manager
             .exchange_pairing_code(&pin, "phone")
             .unwrap();
+        self.state
+            .approve_device_grant(&device.id, Vec::new(), Vec::new())
+            .expect("grant the fixture device");
         assert_eq!(device.access_scope, DeviceAccessScope::Mirror);
         (token, device.id)
     }
@@ -272,6 +275,9 @@ impl Fixture {
             .auth_manager
             .exchange_pairing_code(&pin, "control phone")
             .unwrap();
+        self.state
+            .approve_device_grant(&device.id, Vec::new(), Vec::new())
+            .expect("grant the fixture device");
         assert_eq!(device.access_scope, DeviceAccessScope::Mirror);
         token
     }
