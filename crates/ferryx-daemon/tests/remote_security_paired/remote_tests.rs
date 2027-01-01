@@ -1994,7 +1994,7 @@ async fn a_grid_started_over_says_when_output_is_missing() {
             session_id: session_id.clone(),
             tx: tx.clone(),
             // An owner that repaints the screen starts with a reset and at the top.
-            snapshot_history: b"\x1bc\x1b[HRETAINED\r\n".to_vec(),
+            snapshot_history: b"\x1bc\x1b[HOLDEST\r\nOLDER\r\nRETAINED\r\n".to_vec(),
             snapshot_start: 1.into(),
             snapshot_sequence: 10.into(),
         });
