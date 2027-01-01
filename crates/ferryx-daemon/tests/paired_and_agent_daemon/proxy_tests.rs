@@ -1195,7 +1195,7 @@ async fn replayed_from(
                 let oldest = oldest.filter(|_| connection == count - 1);
                 let gap = oldest.map(|_| crate::remote::terminal_wire::ReplayGap { requested_after_sequence: 1, available_from_sequence: *end });
                 let metadata = Metadata::Replay { start: oldest.or(Some(*end)), end: Some(*end), gap };
-                let frame = encode_frame(metadata, replay.as_bytes(), false).unwrap();
+                let frame = encode_frame(metadata, replay.as_bytes(), oldest.is_some()).unwrap();
                 socket.send(Message::Binary(frame.into())).await.unwrap();
                 while let Some(Ok(_)) = socket.recv().await {}
             })
