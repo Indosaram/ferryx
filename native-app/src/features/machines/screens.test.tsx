@@ -140,14 +140,14 @@ test("an open computer leads to its resources and agent accounts", async () => {
   expect(screen.getByText("25%")).toBeTruthy();
   expect(screen.getByText(say.resources.of("8.0 GB", "32 GB"))).toBeTruthy();
   expect(screen.getByText("1 d 1 h")).toBeTruthy();
-  await fireEvent(screen.getByTestId("account-a1"), "valueChange", false);
+  await press("account-a1");
   await phone.settled();
   expect(studio.asked.find(({ path }) => path.endsWith("toggle"))?.body).toEqual({ accountId: "a1", enabled: false });
   accept = false;
-  await fireEvent(screen.getByTestId("account-a1"), "valueChange", true);
+  await press("account-a1");
   await phone.settled();
   expect(screen.getByText(say.resources.toggleFailed("Work"))).toBeTruthy();
-  expect(screen.getByTestId("account-a1").props.value).toBe(false);
+  expect(screen.getByTestId("account-a1")).not.toBeChecked();
 });
 
 test("a computer that reports nothing says so instead of numbers", async () => {
@@ -175,7 +175,7 @@ test("the details name the network, the service and the computer", async () => {
   await phone.settled();
   await press("open-details");
   expect(screen.getByText("relay.ferryx.dev")).toBeTruthy();
-  await fireEvent(screen.getByTestId("direct-path"), "valueChange", false);
+  await press("direct-path");
   const [target] = phone.opened;
   expect(phone.engine.preferences(target!).directPath).toBe(false);
   await act(async () => phone.network.change(false));

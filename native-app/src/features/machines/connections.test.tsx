@@ -2,7 +2,7 @@ import { act, fireEvent, screen } from "@testing-library/react-native";
 import { Alert, Platform } from "react-native";
 
 import { strings } from "../../strings";
-import { answer, computer, DRAFT, layOut, openComputer, openPhone, openRow, PAIRED, refused, SIGNED_IN } from "../testing/phone";
+import { answer, computer, DRAFT, layOut, openComputer, openPhone, openRow, PAIRED, pressInList, refused, SIGNED_IN } from "../testing/phone";
 import { statusOf } from "./describe";
 import { createMachineTools } from "./tools";
 
@@ -24,7 +24,7 @@ test("a computer that could not be reached is tried again by itself, the others 
   expect(screen.getByText(say.status.online)).toBeTruthy();
   const before = phone.opened.length;
   broken = false;
-  await fireEvent.press(screen.getByText(say.retry));
+  await pressInList(screen.getByText(say.retry));
   await phone.settled();
   expect(phone.opened.slice(before).map(({ name }) => name)).toEqual(["studio"]);
   expect(screen.queryByText(say.status.failed)).toBeNull();
@@ -80,7 +80,7 @@ test("the plan limit closes the connections, and says what is used and until whe
   const studio = openComputer();
   const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => studio.connection });
   expect(studio.connection).toMatchObject({ closes: 0 });
-  jest.mocked(phone.service.entitlement).mockResolvedValue({ plan: "free", status: "stopped", machineLimit: 1, machinesUsed: 3, graceEndsAt: 1_798_000_000 });
+  jest.mocked(phone.service.entitlement).mockResolvedValue({ plan: "free", status: "stopped", limit: 1, used: 3, graceEndsAt: 1_798_000_000 });
   jest.mocked(phone.service.computers).mockRejectedValue(refused("REMOTE_SUSPENDED", 402, { plan: "free", status: "stopped", graceEndsAt: 1_798_000_000 }));
   await phone.pass(30_000);
   expect(screen.getByTestId("plan-limit")).toBeTruthy();

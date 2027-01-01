@@ -30,7 +30,7 @@ export function durationOf(seconds: number): string {
 function resourceError(error: unknown): string {
   const say = strings.machines.resources;
   const { code, status } = (error ?? {}) as { code?: string; status?: number };
-  if (code === "UNSUPPORTED") return say.unsupported;
+  if (code === "UNSUPPORTED" || status === 404) return say.unsupported;
   return status === 401 || status === 403 ? say.refused : say.failed;
 }
 

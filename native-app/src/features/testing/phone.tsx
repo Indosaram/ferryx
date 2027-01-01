@@ -147,8 +147,9 @@ export async function layOut(testID: string) {
   await fireEvent(screen.getByTestId(testID), "layout", { nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 700 } } });
 }
 
-/** Presses a row that has a context menu: the library's own `press` does not get past the menu's native view. */
-export const openRow = (testID: string) => fireEvent(screen.getByTestId(testID), "click", {});
+/** Presses something inside a list, whose rows are not laid out here: the library's own `press` ignores those. */
+export const pressInList = (element: ReturnType<typeof screen.getByTestId>) => fireEvent(element, "click", {});
+export const openRow = (testID: string) => pressInList(screen.getByTestId(testID));
 
 type World = { data: PhoneData; clock: ReturnType<typeof manualClock>; network: ReturnType<typeof fakeNetwork>; app: ReturnType<typeof fakeApp> };
 
