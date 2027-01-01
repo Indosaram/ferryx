@@ -144,6 +144,7 @@ export async function scenario({ cluster, plan, options, report }) {
     const desktop = await Desktop.launch(name, port, path.join(path.dirname(cluster.binaries.ferryx), 'ferryx'), evidence);
     Object.assign(desktop, { machine, driver, generation, firstRun, profile, env, sessionDir: env.FERRYX_SESSION_DIR, old: options['old-machine'] === machine.role });
     clients.push(desktop);
+    await desktop.recordErrors();
     await desktop.settle({ firstRun });
     return desktop;
   };
@@ -206,13 +207,14 @@ export async function scenario({ cluster, plan, options, report }) {
    * Every client's list of the worktree it shows against the owner's document, once `reached` says
    * the document holds the step's change. The delay counts from `since`, the moment of the input.
    */
-  const compare = async (step, since, reached) => {
+  const compare = async (step, since, reached, { fromDocument = false } = {}) => {
     const row = { step, clients: {}, documents: null, screenshots: [] };
     report.steps.push(row);
     const failure = (text) => { log(`FAIL ${step}: ${text}`); report.failures.push(`${step}: ${text}`); };
     try {
       await waitUntil(async () => reached(await documents()), { timeoutMs: PAIRED_LIMIT_MS, label: 'the change in the owner documents' });
       row.documentMs = Date.now() - since;
+      if (fromDocument) since = Date.now();
     } catch (error) {
       failure(error.message);
       since = Date.now(); // The step failed; whether the clients agree with the document as it is still counts.
@@ -262,29 +264,33 @@ export async function scenario({ cluster, plan, options, report }) {
         const word = `shown-${number}-everywhere`;
         const answer = await cluster.machines.get('a').daemonRpc({ type: 'write', sessionId: backendSessionId, data: Buffer.from(`echo shown-$((${number}))-everywhere\r`).toString('base64') });
         if (answer.type !== 'writeOk') throw new Error(`write to ${backendSessionId}: ${JSON.stringify(answer)}`);
-        await Promise.all(clients.filter((client) => client.shows === key && !client.offline).map(async (client) => {
+        // One after the other: a machine gives a terminal to one other device at a time, and the
+        // next one has to take it over, as the client tells its person.
+        for (const client of clients.filter((candidate) => candidate.shows === key && !candidate.offline)) {
           const since = Date.now();
           let last = {};
+          let tookOver = false;
           try {
             if (client instanceof Phone) await client.openSession(backendSessionId);
             else await client.selectTab(tab.id);
             await client.until(`the word ${word}`, async () => {
+              if (!tookOver) tookOver = await client.takeOver();
               last = client instanceof Phone ? { text: await client.screenText() } : await client.paneContent(leafId);
               return last.text.includes(word) && (last.colors === undefined || last.colors > CURSOR_COLORS);
             }, CONTENT_LIMIT_MS);
-            rows.push({ client: client.name, session: backendSessionId, ms: Date.now() - since, colors: last.colors });
+            rows.push({ client: client.name, session: backendSessionId, ms: Date.now() - since, tookOver, colors: last.colors });
           } catch (error) {
             const text = `${step}: ${client.name} does not show what session ${backendSessionId} of ${key} printed: ${error.message}; it shows ${JSON.stringify(last)}`;
             log(`FAIL ${text}`);
             report.failures.push(text);
-            rows.push({ client: client.name, session: backendSessionId, ms: null, ...last });
+            rows.push({ client: client.name, session: backendSessionId, ms: null, tookOver, ...last });
             await client.dump(`content-${number}`);
           }
-        }));
+        }
       }
     }
     for (const client of clients.filter((candidate) => candidate.shows === key && !candidate.offline)) await client.screenshot(`content-${step.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}-${key.replace(':', '-')}`);
-    log(`${step}: content of ${key}: ${rows.map((row) => `${row.client} ${row.ms} ms${row.colors === undefined ? '' : ` ${row.colors} colors`}`).join(', ')}`);
+    log(`${step}: content of ${key}: ${rows.map((row) => `${row.client} ${row.ms} ms${row.tookOver ? ' taken over' : ''}${row.colors === undefined ? '' : ` ${row.colors} colors`}`).join(', ')}`);
   };
   /** A mixed pair agrees once the window regains focus after its last full pass. */
   const refocus = async () => {
@@ -466,7 +472,8 @@ export async function scenario({ cluster, plan, options, report }) {
     await compare('step 4: desktop B returns', since, (docs) => {
       const tabs = documentTabs(docs['wt:third']);
       return tabs.length === 2 && tabs.some((tab) => tab.id === kept) && tabs.some((tab) => tab.id === renamedByA && tab.givenName === 'named by A');
-    });
+      // What B did offline arrives over its link first: each other client has its own limit after that.
+    }, { fromDocument: true });
     // Checked apart from the rest, so that losing it hides no other difference.
     if (documentTabs(await document('wt:third')).find((tab) => tab.id === kept)?.givenName !== 'named by B') {
       const text = 'step 4: the name desktop B gave right before its window closed is lost';
@@ -478,7 +485,7 @@ export async function scenario({ cluster, plan, options, report }) {
     await open(phone1, 'wt:fourth');
     await waitUntil(async () => session(await documents(), 'wt:fourth').length === 1, { timeoutMs: PAIRED_LIMIT_MS, label: 'the session of the phone in worktree 4' });
     await phone1.openSession(session(await documents(), 'wt:fourth')[0]);
-    await phone1.until('prompt', async () => (await phone1.screenText()).includes('$'));
+    await phone1.until('prompt', async () => (await phone1.screenText()).includes('#'));
     since = Date.now();
     await phone1.typeLine('exit');
     await compare('step 5: phone 1 ends its session in worktree 4', since, (docs) => docs['wt:fourth'].tabs.length === 0 && docs['wt:fourth'].revision > 0);
@@ -494,13 +501,15 @@ export async function scenario({ cluster, plan, options, report }) {
     await open(phone2, 'main');
     await open(desktopB2, 'main');
     const [typedTab] = documentTabs(await document('main')).filter((tab) => tab.id === second);
-    await phone2.openSession(typedTab.sessions[0]);
     await desktopB2.selectTab(second);
+    await desktopB2.until('desktop B controls the terminal', async () => !(await desktopB2.takeOver()) && (await desktopB2.paneContent(leavesOf((await document('main')).tabs.find((tab) => tab.id === second).paneTree)[0].leafId)).text.trim() !== '');
     await desktopB2.click(`[data-leaf-id][data-tab-id="${second}"]`);
     const words = `from-b-${plan.runId}`;
     since = Date.now();
     await x11(b.env, 'type', '--delay', '20', `echo ${words}\n`);
-    const { elapsedMs } = await phone2.until(`the text ${words}`, async () => (await phone2.screenText()).split(words).length > 2, 15_000);
+    // The phone takes the terminal from desktop B and reads what was typed there.
+    await phone2.openSession(typedTab.sessions[0]);
+    const { elapsedMs } = await phone2.until(`the text ${words}`, async () => !(await phone2.takeOver()) && (await phone2.screenText()).split(words).length > 2, 15_000);
     await compare('step 6: text typed on desktop B shows on phone 2', since, () => true);
     report.steps.at(-1).textMs = elapsedMs;
 

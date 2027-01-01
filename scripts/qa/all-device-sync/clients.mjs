@@ -125,7 +125,8 @@ class Session {
     // Names and sizes only, but for the lists of projects: the rest holds the sign-in of the run.
     const stored = await this.run(`return Object.entries(localStorage).map(([key, value]) => key + " " + (/project|sidebar/i.test(key) ? value.slice(0, 1500) : value.length)).sort().join("\\n");`).catch(String);
     const titles = await this.run(`return [...document.querySelectorAll('[data-testid="project-worktrees-unavailable"]')].map((node) => (node.closest("[title]") ?? node).title).join("\\n");`).catch(String);
-    writeFileSync(path.join(this.evidence, `${label}-${this.name}.txt`), `${page}\n${scripts}\n== storage\n${stored}\n== unavailable\n${titles}\n`);
+    const errors = await this.run('return (window.qaErrors ?? []).join("\\n\\n");').catch(String);
+    writeFileSync(path.join(this.evidence, `${label}-${this.name}.txt`), `${page}\n${scripts}\n== storage\n${stored}\n== unavailable\n${titles}\n== errors\n${errors}\n`);
   }
 }
 
@@ -158,6 +159,24 @@ export class Desktop extends Session {
         .then(({ len }) => Promise.all(Array.from({ length: len }, (_, row) => invoke("cmd_native_terminal_line_at", { sessionId, col: 0, row }))))
         .then((lines) => ({ text: lines.map((line) => line.text).join("\\n"), at: { x: window.screenX + left, y: window.screenY + window.outerHeight - window.innerHeight + top, width, height } }));`, leafId, sessionId);
     return pane ? { text: pane.text, colors: this.screen().colorsIn(pane.at) } : { text: '', colors: 0 };
+  }
+
+  /** Presses "Use here" when the shown pane says another device controls it, and tells whether it did. */
+  async takeOver() {
+    const button = await this.find('[data-testid="terminal-pane-overlay"] button', 'Use here');
+    if (button) await this.call('POST', `/element/${button}/click`, {});
+    return Boolean(button);
+  }
+
+  /** Keeps the errors of the page, which a release build shows nowhere. */
+  recordErrors() {
+    return this.run(`
+      const errors = window.qaErrors = [];
+      const text = (value) => value?.stack ? \`\${value.message}\\n\${value.stack}\` : String(value);
+      addEventListener("error", (event) => errors.push(text(event.error ?? event.message)));
+      addEventListener("unhandledrejection", (event) => errors.push(text(event.reason)));
+      const report = console.error;
+      console.error = (...values) => { errors.push(values.map(text).join(" ")); report.apply(console, values); };`);
   }
 
   /** The id this app's own daemon knows the session of a leaf by; a paired one has an id of its own. */
@@ -438,6 +457,13 @@ export class Phone extends Session {
       }
       return false;
     });
+  }
+
+  /** Takes the shown terminal over when the phone says another device holds it, and tells whether it did. */
+  async takeOver() {
+    const button = await this.find('[data-testid="remote-terminal-takeover"]');
+    if (button) await this.call('POST', `/element/${button}/click`, {});
+    return Boolean(button);
   }
 
   async typeLine(text) {
