@@ -1293,7 +1293,8 @@ mod tests {
         if socket.next().await.is_none() {
             return;
         }
-        let answer = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\npart one";
+        let answer =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\npart one";
         socket
             .send(Message::Binary(answer.as_bytes().to_vec().into()))
             .await
