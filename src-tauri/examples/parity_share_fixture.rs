@@ -317,6 +317,7 @@ mod unix_fixture {
                 extra_sessions: Vec::new(),
                 seeded: true,
                 epoch: 0,
+                ..Default::default()
             })
             .map_err(anyhow::Error::msg)?;
         state.set_active_selection(RemoteActiveDesktopSelection {

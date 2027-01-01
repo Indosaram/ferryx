@@ -41,6 +41,7 @@ vi.mock("../../lib/tauri", () => ({
   enableRemoteGateway: (req: unknown) => enableRemoteGateway(req),
   disableRemoteGateway: () => disableRemoteGateway(),
   revokeRemoteDevice: (id: string) => revokeRemoteDevice(id),
+  listRemoteGrants: () => Promise.resolve([]),
   setRemoteDevicePermission: (id: string, permission: "view" | "control") => setRemoteDevicePermission(id, permission),
   // The agent-control card is covered by RemoteAccessSection.agentControl.test.tsx; null hides it here.
   getAgentControlSettings: () => Promise.resolve(null),

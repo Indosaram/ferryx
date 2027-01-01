@@ -90,6 +90,7 @@ fn grant_workspace(state: &RemoteGatewayState, device_id: &str, workspace_id: &s
             extra_sessions: Vec::new(),
             seeded: true,
             epoch: 0,
+            ..Default::default()
         })
         .expect("grant device workspace");
 }
