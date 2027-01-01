@@ -1875,15 +1875,267 @@ async fn stopping_everything_ends_the_run_and_queues_its_goal_in_one_record() {
     assert_eq!(phase, "queued");
 }
 
+/// Makes every write of the tables the run queue uses count down; the one that reaches zero and
+/// every one after it abort, as when the hub dies there.
+async fn arm(pool: &SqlitePool, writes: u32) {
+    let mut script = String::from(
+        "CREATE TABLE test_fault(left_writes INTEGER NOT NULL); INSERT INTO test_fault VALUES(0);",
+    );
+    for table in [
+        "supervisor_goals",
+        "supervisor_dispatches",
+        "supervisor_goal_runs",
+        "work_blocks",
+        "work_outbox",
+        "hub_meta",
+    ] {
+        for operation in ["INSERT", "UPDATE", "DELETE"] {
+            script.push_str(&format!(
+                "CREATE TRIGGER fault_{table}_{operation} BEFORE {operation} ON {table} BEGIN
+                   UPDATE test_fault SET left_writes = left_writes - 1;
+                   SELECT RAISE(ABORT, 'INJECTED') FROM test_fault WHERE left_writes = 0;
+                 END;"
+            ));
+        }
+    }
+    script.push_str(&format!("UPDATE test_fault SET left_writes = {writes};"));
+    sqlx::raw_sql(&script).execute(pool).await.unwrap();
+}
+
+/// Ends the faults. `true` when the armed work had fewer writes than it was allowed.
+async fn disarm(pool: &SqlitePool) -> bool {
+    let left: i64 = sqlx::query_scalar("SELECT left_writes FROM test_fault")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE test_fault SET left_writes = 1000000")
+        .execute(pool)
+        .await
+        .unwrap();
+    left > 1
+}
+
+async fn question_code(pool: &SqlitePool) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT json_extract(value, '$.code') FROM hub_meta WHERE instr(key, 'run_question:') = 1",
+    )
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+fn ask(f: &Fixture, goal: &str, run: &str) -> tokio::task::JoinHandle<bool> {
+    let (queue, goal, run) = (f.queue.clone(), goal.to_owned(), run.to_owned());
+    tokio::spawn(async move {
+        queue
+            .ask_command(&goal, &run, "git push origin x")
+            .await
+            .unwrap_or(false)
+    })
+}
+
+async fn asked(f: &Fixture, goal: &str, run: &str) -> tokio::task::JoinHandle<bool> {
+    let mut changes = f.runtime.changes().subscribe();
+    let asked = ask(f, goal, run);
+    let waiting = "SELECT EXISTS(SELECT 1 FROM supervisor_goals
+                    WHERE goal_id = ? AND run_state = 'awaiting_owner')";
+    until(&f.pool, &mut changes, waiting, goal).await;
+    asked
+}
+
+async fn assert_next_run_has_the_answer(f: &Fixture, goal: &str, cut: u32) {
+    let (state, instruction) = instructions(&f.pool, goal).await.pop().unwrap();
+    assert_eq!(state, "ready", "cut at write {cut}");
+    assert!(
+        instruction.contains("git push origin x"),
+        "cut at write {cut}: {instruction}"
+    );
+}
+
+#[tokio::test]
+async fn a_question_cut_at_any_write_holds_nothing_and_loses_no_answer() {
+    for cut in 1.. {
+        assert!(cut < 100, "the question never went through");
+        let mut f = fixture().await;
+        let goal = admit(&f.pool, "m-1").await;
+        let (request, events) = start(&mut f, "thread-1").await;
+        let mut changes = f.runtime.changes().subscribe();
+        arm(&f.pool, cut).await;
+        let mut waiting = ask(&f, &goal, &request.run_id);
+        let held = "SELECT EXISTS(SELECT 1 FROM supervisor_goals
+                     WHERE goal_id = ? AND run_state = 'awaiting_owner')";
+        let returned = tokio::select! {
+            biased;
+            allowed = &mut waiting => Some(allowed.unwrap()),
+            () = until(&f.pool, &mut changes, held, &goal) => None,
+        };
+        let through = disarm(&f.pool).await;
+
+        succeed(&mut f, &events).await;
+        if returned.is_none() {
+            assert!(!timeout(DEADLINE, waiting).await.unwrap().unwrap());
+        }
+        assert!(
+            !open_blocks(&f.pool, &goal)
+                .await
+                .contains(&"worker_question".to_owned()),
+            "cut at write {cut}"
+        );
+        if let Some(code) = question_code(&f.pool).await {
+            assert!(f.queue.answer_by_code(&code, "1").await.unwrap().is_some());
+            assert_next_run_has_the_answer(&f, &goal, cut).await;
+        }
+        if through {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_answer_to_a_waiting_command_cut_at_any_write_is_not_lost() {
+    for cut in 1.. {
+        assert!(cut < 100, "the answer never went through");
+        let mut f = fixture().await;
+        let goal = admit(&f.pool, "m-1").await;
+        let (request, events) = start(&mut f, "thread-1").await;
+        let waiting = asked(&f, &goal, &request.run_id).await;
+        let code = question_code(&f.pool).await.unwrap();
+        arm(&f.pool, cut).await;
+        let answered = f.queue.answer_by_code(&code, "1").await;
+        let through = disarm(&f.pool).await;
+
+        succeed(&mut f, &events).await;
+        if !timeout(DEADLINE, waiting).await.unwrap().unwrap() {
+            assert!(answered.is_err(), "cut at write {cut}: {answered:?}");
+            let again = f.queue.answer_by_code(&code, "1").await.unwrap();
+            assert!(again.is_some(), "cut at write {cut}: the answer is gone");
+            assert_next_run_has_the_answer(&f, &goal, cut).await;
+        }
+        if through {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_answer_after_the_run_cut_at_any_write_reaches_the_next_one() {
+    for cut in 1.. {
+        assert!(cut < 100, "the answer never went through");
+        let mut f = fixture().await;
+        let goal = admit(&f.pool, "m-1").await;
+        let (request, events) = start(&mut f, "thread-1").await;
+        let waiting = asked(&f, &goal, &request.run_id).await;
+        let code = question_code(&f.pool).await.unwrap();
+        succeed(&mut f, &events).await;
+        assert!(!timeout(DEADLINE, waiting).await.unwrap().unwrap());
+        arm(&f.pool, cut).await;
+        let answered = f.queue.answer_by_code(&code, "1").await;
+        let through = disarm(&f.pool).await;
+
+        if answered.is_err() {
+            let again = f.queue.answer_by_code(&code, "1").await.unwrap();
+            assert!(again.is_some(), "cut at write {cut}: the answer is gone");
+        }
+        assert_next_run_has_the_answer(&f, &goal, cut).await;
+        if through {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn stopping_everything_cut_at_any_write_is_finished_by_doing_it_again() {
+    use ferryx_hub_engine::supervisor::owner_commands::stop_all;
+    for cut in 1.. {
+        assert!(cut < 100, "the stop never went through");
+        let mut f = fixture().await;
+        let goal = admit(&f.pool, "m-1").await;
+        let _run = start(&mut f, "thread-1").await;
+        arm(&f.pool, cut).await;
+        let first = stop_all(&f.pool).await;
+        let through = disarm(&f.pool).await;
+
+        stop_all(&f.pool).await.unwrap();
+        f.dispatcher.sweep().await;
+        assert_eq!(
+            run_states(&f.pool, &goal).await[0].1,
+            "stopped",
+            "cut at write {cut}: {first:?}"
+        );
+        let phase: String =
+            sqlx::query_scalar("SELECT phase FROM supervisor_goals WHERE goal_id = ?")
+                .bind(&goal)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(phase, "queued", "cut at write {cut}");
+        assert!(f.runs.try_recv().is_err(), "cut at write {cut}");
+        if through {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refused_launch_counted_and_named_in_one_commit() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    f.panes.refuse_launches(Some("LAUNCH_BROKE"));
+    sqlx::query(
+        "CREATE TRIGGER cut BEFORE UPDATE OF failure ON supervisor_goal_runs
+         BEGIN SELECT RAISE(ABORT, 'cut'); END",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    f.dispatcher.drain().await;
+    next(&mut f.ended).await;
+    // The failure that names the agent could not be stored, so the refusal is not counted.
+    let phase: String = sqlx::query_scalar("SELECT phase FROM supervisor_goals WHERE goal_id = ?")
+        .bind(&goal)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(phase, "sending");
+}
+
+#[tokio::test]
+async fn a_pane_that_was_handed_nothing_is_released() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    f.panes.refuse_launches(Some("LAUNCH_BROKE"));
+    f.dispatcher.drain().await;
+    next(&mut f.ended).await;
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM supervisor_goal_runs WHERE goal_id = ? AND pane_state = 'open'",
+    )
+    .bind(&goal)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(open, 0);
+}
+
 #[tokio::test]
 async fn a_stop_that_cannot_record_one_run_still_stops_the_rest() {
     let mut f = fixture().await;
     let goal = admit(&f.pool, "m-1").await;
-    let _run = start(&mut f, "thread-1").await;
+    let (request, _events) = start(&mut f, "thread-1").await;
+    // Listed after the goal's run, which cannot be recorded.
     sqlx::query(
-        "CREATE TRIGGER cut BEFORE UPDATE OF state ON supervisor_goal_runs
-         BEGIN SELECT RAISE(ABORT, 'cut'); END",
+        "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state, created_at)
+         VALUES('review:later', ?, 2, 'alpha', 'running', 'now')",
     )
+    .bind(&goal)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(&format!(
+        "CREATE TRIGGER cut BEFORE UPDATE OF state ON supervisor_goal_runs
+           WHEN OLD.run_id = '{}'
+         BEGIN SELECT RAISE(ABORT, 'cut'); END",
+        request.run_id
+    ))
     .execute(&f.pool)
     .await
     .unwrap();
@@ -1898,5 +2150,11 @@ async fn a_stop_that_cannot_record_one_run_still_stops_the_rest() {
         "{:?}",
         stopped.failed
     );
-    assert_ne!(run_states(&f.pool, &goal).await[0].1, "stopped");
+    let later: String = sqlx::query_scalar(
+        "SELECT state FROM supervisor_goal_runs WHERE run_id = 'review:later'",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(later, "stopped");
 }
