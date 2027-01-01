@@ -6,6 +6,7 @@ import { isDesktopShell, isMobileCompanion } from "./lib/clientRuntime";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { BUILD_STAMP } from "./lib/buildStamp";
+import { APPEARANCE_SETTINGS_EVENT } from "./lib/appearanceSettings";
 import { installSettingsRuntimeBridge } from "./lib/settingsRuntimeBridge";
 import { installContextMenuGuard } from "./lib/contextMenuGuard";
 import { ContextMenuHost } from "./components/ui/ContextMenuHost";
@@ -169,6 +170,9 @@ async function boot() {
   if (isMobileCompanion()) {
     const { startUpgradeSnapshot } = await import("./remote/upgradeSnapshot");
     await startUpgradeSnapshot();
+    // The start can bring another theme than the one applied above.
+    applyCachedTerminalBackground();
+    window.dispatchEvent(new CustomEvent(APPEARANCE_SETTINGS_EVENT));
   }
   const { RemoteApp } = await import("./remote/RemoteApp");
   ReactDOM.createRoot(el).render(
