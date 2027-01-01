@@ -12,7 +12,7 @@ import {
   type CreatePeerConnection,
   type PeerConfiguration,
 } from "../../../../packages/remote-core/src/webrtcCarrier";
-import { core, type FerryxTunnel } from "../src";
+import { core, rustInitFailure, type FerryxTunnel } from "../src";
 import { byteCarrier, nativeDirectProbe, tunnelByteStream, tunnelCryptoPort } from "../src/remoteCore";
 import config from "./config.json";
 
@@ -133,6 +133,7 @@ async function run(line: (value: string) => void) {
     await report(`SAMPLE ${tag}: ${(JSON.parse(answer) as { sample: string }).sample}`);
   };
 
+  await check("Rust started", async () => expect(String(rustInitFailure()), "null"));
   await check("noise handshake and round trip", async () => {
     const tunnel = await open();
     await tunnel.write(text("ECHO\n"));
@@ -190,16 +191,31 @@ async function run(line: (value: string) => void) {
     if (wrong >= 0) throw new Error(`write ${wrong} arrived out of order`);
     return "512 writes in call order";
   };
-  const overDataChannel = async () => {
+  /** The most bytes a data channel had waiting right after a send. */
+  const waiting = { peak: 0 };
+  const watched = (configuration: PeerConfiguration) => {
+    const peer = new RTCPeerConnection(configuration);
+    const create = peer.createDataChannel.bind(peer);
+    peer.createDataChannel = (...args: Parameters<typeof create>) => {
+      const channel = create(...args);
+      const send = channel.send.bind(channel);
+      channel.send = ((data: ArrayBuffer) => {
+        send(data);
+        waiting.peak = Math.max(waiting.peak, channel.bufferedAmount);
+      }) as typeof channel.send;
+      return channel;
+    };
+    return peer;
+  };
+  const overDataChannel = async (signalling = http, port = config.directPort) => {
     const webrtc = await negotiateWebRtcCarrier({
       iceServers: [],
-      signal: tunnelOfferSignal(http, "qa"),
-      createPeerConnection: ((configuration: PeerConfiguration) =>
-        new RTCPeerConnection(configuration)) as unknown as CreatePeerConnection,
+      signal: tunnelOfferSignal(signalling, "qa"),
+      createPeerConnection: watched as unknown as CreatePeerConnection,
       random: crypto,
     });
     void webrtc.closed.then((reason) => report(`CARRIER closed: ${reason}`));
-    const params = { ...direct(), sessionId: webrtc.sessionId, directWsUrl: undefined };
+    const params = { ...direct("test-peer", config.peerKey, port), sessionId: webrtc.sessionId, directWsUrl: undefined };
     return { webrtc, params };
   };
   const overNewChannel = async (options?: Parameters<typeof exchange>[1]) => {
@@ -230,6 +246,69 @@ async function run(line: (value: string) => void) {
     } finally {
       watching.remove();
     }
+  });
+
+  /** 40 MB up to a peer that reads at 2 MiB a second; its hash of what arrived comes back. */
+  const upload = async (tunnel: FerryxTunnel) => {
+    const payload = new Uint8Array(40 * MB);
+    for (let at = 0; at < payload.length; at += 1) payload[at] = (at * 31 + (at >>> 11)) & 0xff;
+    const started = performance.now();
+    await tunnel.write(text(`SINK ${2 * MB} ${payload.length}\n`));
+    for (let at = 0; at < payload.length; at += 256 * 1024) await tunnel.write(payload.subarray(at, at + 256 * 1024));
+    const arrived = new TextDecoder().decode(await readExactly(tunnel, 65)).trim();
+    const millis = Math.round(performance.now() - started);
+    await tunnel.close();
+    expect(arrived, await sha256(payload));
+    return `${payload.length} bytes in ${millis} ms, sha256 ${arrived}`;
+  };
+  await check("40 MB upload to a slow reader, direct", async () => upload(await open()));
+  await check("40 MB upload to a slow reader, data channel", async () => {
+    const { webrtc, params } = await overDataChannel();
+    waiting.peak = 0;
+    const result = await upload(await core.openTunnelOver(params, byteCarrier(webrtc.carrier), { timeoutMs: TIMEOUT }));
+    // Nothing counted means the patch is gone; libwebrtc closes the channel above 16 MiB.
+    if (waiting.peak === 0 || waiting.peak > 16 * MB) throw new Error(`largest waiting amount ${waiting.peak} bytes`);
+    return `${result}, largest waiting amount ${waiting.peak} bytes`;
+  });
+
+  /** The machine is killed in the middle of an upload: the tunnel must fail, and soon. */
+  const killed = async (openVictim: () => Promise<FerryxTunnel>) => {
+    const tunnel = await openVictim();
+    const chunk = new Uint8Array(256 * 1024);
+    await tunnel.write(text(`SINK ${2 * MB} ${40 * MB}\n`));
+    for (let at = 0; at < 8 * MB; at += chunk.length) await tunnel.write(chunk);
+    // Waiting from before the kill, as a screen's read would be.
+    const outcome = tunnel.read().then(
+      (bytes) => `read ${bytes.length} bytes as if nothing failed`,
+      (error: { code?: string }) => `error ${error.code}`,
+    );
+    const writing = (async () => {
+      for (let at = 8 * MB; at < 40 * MB; at += chunk.length) await tunnel.write(chunk);
+    })().catch(() => {});
+    await post("/api/v1/victim/kill", "");
+    const started = performance.now();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<string>((resolve) => {
+      timer = setTimeout(() => resolve("no error within 60 s"), 60_000);
+    });
+    const result = await Promise.race([outcome, limit]);
+    clearTimeout(timer);
+    await tunnel.close();
+    await writing;
+    const millis = Math.round(performance.now() - started);
+    expect(result, "error UNREACHABLE");
+    return `${result} ${millis} ms after the kill`;
+  };
+  await check("the machine killed mid-transfer, direct", async () => {
+    await post("/api/v1/victim/start", "");
+    return killed(() => open(direct("test-peer", config.peerKey, config.directPort + 2)));
+  });
+  await check("the machine killed mid-transfer, data channel", async () => {
+    await post("/api/v1/victim/start", "");
+    const signalling = await open(direct("test-peer", config.peerKey, config.directPort + 2));
+    const victim = createTunnelTransport(tunnelByteStream(signalling), { crypto });
+    const { webrtc, params } = await overDataChannel(victim, config.directPort + 2);
+    return killed(() => core.openTunnelOver(params, byteCarrier(webrtc.carrier), { timeoutMs: TIMEOUT }));
   });
 
   await check("20 tunnels and a data channel opening while JavaScript is blocked 5 s", async () => {

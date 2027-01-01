@@ -15,6 +15,10 @@ object RustContext {
   var failure: Throwable? = null
     private set
 
+  /** [failure] as JavaScript gets it. */
+  @JvmStatic
+  fun failureText(): String? = failure?.let { "${it.javaClass.simpleName}: ${it.message}" }
+
   private external fun nativeInitialize(context: Context)
 
   @JvmStatic

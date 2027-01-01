@@ -29,6 +29,9 @@ case "$platform" in
     mkdir -p android/src/main/java/com/ferryx/mobile
     cp ../../../mobile/android-templates/{NotificationTapBridge,PushPayloadDecoder}.kt android/src/main/java/com/ferryx/mobile/
     printf '%s\n' '-keep class com.ferryx.core.** { *; }' '-keep class com.ferryx.mobile.** { *; }' >android/proguard-rules.pro
+    # The generator writes build.gradle anew; this is what src/test needs.
+    printf '%s\n' '' 'android { testOptions { unitTests.returnDefaultValues = true } }' \
+      "dependencies { testImplementation 'junit:junit:4.13.2' }" >>android/build.gradle
     ;;
   ios)
     export IPHONEOS_DEPLOYMENT_TARGET=16.4

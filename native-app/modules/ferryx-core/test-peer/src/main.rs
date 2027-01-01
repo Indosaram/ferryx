@@ -5,8 +5,11 @@
 //!   ferryx-core-test-peer serve <identity file> <direct addr> <impostor addr> <ICE IP> <sample command>
 //!
 //! Inside a tunnel a stream starts either with `ECHO\n` (every later byte comes back; `ECHO 30\n`
-//! stops reading for 30 s after 5 MiB) or with an HTTP request: `/api/v1/direct/webrtc/offer`, `/report` (the body is printed) or `/sample`
-//! (runs the sample command with the body as its argument and returns the output).
+//! stops reading for 30 s after 5 MiB), with `SINK <bytes per second> <length>\n` (the bytes are read
+//! no faster than that and their SHA-256 in hex comes back as one line), or with an HTTP request:
+//! `/api/v1/direct/webrtc/offer`, `/report` (the body is printed), `/sample` (runs the sample command
+//! with the body as its argument and returns the output), or `/api/v1/victim/start` and `.../kill`
+//! (a second peer on ports 18972 and 18973, which is then killed with SIGKILL).
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -14,6 +17,10 @@ use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::Mutex;
 
 use ferryx_attach_core::{
     generate_attach_identity, parse_attach_identity, serialize_attach_identity, AttachIdentity,
@@ -36,6 +43,8 @@ struct Peer {
     ice_ip: IpAddr,
     sample_command: String,
     started: Instant,
+    identity_file: String,
+    victim: Mutex<Option<Child>>,
 }
 
 impl Peer {
@@ -62,6 +71,8 @@ async fn main() {
                 ice_ip: ice_ip.parse().expect("ICE IP"),
                 sample_command: sample_command.to_string(),
                 started: Instant::now(),
+                identity_file: file.to_string(),
+                victim: Mutex::new(None),
             });
             let machine = TcpListener::bind(direct).await.expect("bind direct");
             let forger = TcpListener::bind(impostor).await.expect("bind impostor");
@@ -132,7 +143,7 @@ where
 async fn serve<S: AsyncRead + AsyncWrite + Unpin>(peer: Arc<Peer>, mut stream: S) {
     let mut pending = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
-    while !(pending.starts_with(b"ECHO") && pending.contains(&b'\n')) {
+    while !((pending.starts_with(b"ECHO") || pending.starts_with(b"SINK")) && pending.contains(&b'\n')) {
         if let Some((request, body)) = take_request(&mut pending) {
             let answer = answer(&peer, &request, body).await;
             let head = format!(
@@ -155,6 +166,14 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(peer: Arc<Peer>, mut stream: S
     let mut echoed = 0usize;
     let line = pending.iter().position(|byte| *byte == b'\n').unwrap_or_default();
     let mut first = pending.split_off(line + 1);
+    if pending.starts_with(b"SINK") {
+        let words = String::from_utf8_lossy(&pending[4..line]).into_owned();
+        let mut words = words.split_whitespace().filter_map(|word| word.parse::<usize>().ok());
+        if let (Some(rate), Some(length)) = (words.next(), words.next()) {
+            sink(&peer, &mut stream, first, rate, length).await;
+        }
+        return;
+    }
     let mut pause: Option<u64> = std::str::from_utf8(&pending[4..line])
         .ok()
         .and_then(|seconds| seconds.trim().parse().ok());
@@ -183,6 +202,58 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(peer: Arc<Peer>, mut stream: S
     peer.log(format_args!("ECHO closed, {echoed} bytes, sha256 {digest}"));
 }
 
+/// A slow reader: the throttle is what is under test, and it is here rather than in the network.
+async fn sink<S: AsyncRead + AsyncWrite + Unpin>(
+    peer: &Peer,
+    stream: &mut S,
+    first: Vec<u8>,
+    rate: usize,
+    length: usize,
+) {
+    let started = tokio::time::Instant::now();
+    let mut hash = Sha256::new();
+    hash.update(&first);
+    let mut taken = first.len();
+    let mut chunk = vec![0u8; 64 * 1024];
+    while taken < length {
+        tokio::time::sleep_until(started + Duration::from_secs_f64(taken as f64 / rate as f64)).await;
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(count) => {
+                hash.update(&chunk[..count]);
+                taken += count;
+            }
+        }
+    }
+    let digest: String = hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+    let seconds = started.elapsed().as_secs_f64();
+    peer.log(format_args!("SINK {taken} of {length} bytes in {seconds:.1} s, sha256 {digest}"));
+    if stream.write_all(format!("{digest}\n").as_bytes()).await.is_ok() {
+        // Until the phone closes, so that the answer is not lost to a reset.
+        while matches!(stream.read(&mut chunk).await, Ok(count) if count > 0) {}
+    }
+}
+
+/// Starts a second peer and returns once it listens.
+async fn start_victim(peer: &Peer) {
+    let mut child = Command::new(std::env::current_exe().expect("own path"))
+        .args(["serve", &peer.identity_file, "127.0.0.1:18972", "127.0.0.1:18973"])
+        .args([&peer.ice_ip.to_string(), "true"])
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("victim");
+    let mut lines = BufReader::new(child.stdout.take().expect("piped")).lines();
+    while let Some(line) = lines.next_line().await.expect("victim output") {
+        if line.contains("READY") {
+            break;
+        }
+    }
+    // Drained, so that the victim never blocks on its own log.
+    tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
+    *peer.victim.lock().await = Some(child);
+}
+
 /// The request line and body of the first complete HTTP request in `pending`, removed from it.
 fn take_request(pending: &mut Vec<u8>) -> Option<(String, Vec<u8>)> {
     let end = pending.windows(4).position(|window| window == b"\r\n\r\n")?;
@@ -207,6 +278,17 @@ async fn answer(peer: &Arc<Peer>, request: &str, body: Vec<u8>) -> Vec<u8> {
         Some("/api/v1/direct/webrtc/offer") => offer(peer, &body).await,
         Some("/report") => {
             peer.log(format_args!("REPORT {}", String::from_utf8_lossy(&body)));
+            b"{}".to_vec()
+        }
+        Some("/api/v1/victim/start") => {
+            start_victim(peer).await;
+            b"{}".to_vec()
+        }
+        Some("/api/v1/victim/kill") => {
+            if let Some(mut child) = peer.victim.lock().await.take() {
+                child.kill().await.expect("kill the victim");
+                peer.log("VICTIM killed");
+            }
             b"{}".to_vec()
         }
         Some("/sample") => {

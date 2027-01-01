@@ -6,6 +6,16 @@ const CALL = "com.ferryx.core.RustContext.initialize(this)";
 const ABIS = "arm64-v8a,armeabi-v7a,x86_64";
 
 /** Adds the one call Rust needs before anything else to `Application.onCreate`. */
+const PACKAGES = "PackageList(this).packages.apply {";
+const STATUS = "add(com.ferryx.core.FerryxStatusPackage())";
+
+/** Registers the module that tells JavaScript why Rust is not ready. */
+function addStatusPackage(source) {
+  if (source.includes(STATUS)) return source;
+  if (!source.includes(PACKAGES)) throw new Error("ferryx-core: MainApplication has no package list to extend");
+  return source.replace(PACKAGES, `${PACKAGES}\n          ${STATUS}`);
+}
+
 function addRustContext(source) {
   if (source.includes(CALL)) return source;
   const anchor = /super\.onCreate\(\)/;
@@ -30,8 +40,9 @@ module.exports = function withFerryxCore(config) {
     return mod;
   });
   return withMainApplication(trimmed, (mod) => {
-    mod.modResults.contents = addRustContext(mod.modResults.contents);
+    mod.modResults.contents = addStatusPackage(addRustContext(mod.modResults.contents));
     return mod;
   });
 };
 module.exports.addRustContext = addRustContext;
+module.exports.addStatusPackage = addStatusPackage;

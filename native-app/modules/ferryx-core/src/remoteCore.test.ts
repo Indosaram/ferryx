@@ -92,24 +92,6 @@ function queueChannel() {
   return channel;
 }
 
-test("a stalled link holds the writer below the queue limit", async () => {
-  const channel = queueChannel();
-  const bytes = byteCarrier(dataChannelCarrier(channel as unknown as Channel));
-  let sent = 0;
-  const writing = (async () => {
-    for (; sent < 32; sent += 1) await bytes.send(new ArrayBuffer(1024 * 1024));
-  })();
-  for (let turn = 0; turn < 100; turn += 1) await Promise.resolve();
-  expect(sent).toBeLessThan(3);
-  while (sent < 32) {
-    channel.flush();
-    await Promise.resolve();
-  }
-  await writing;
-  expect(channel.peak).toBeLessThan(3 * 1024 * 1024);
-  expect(channel.readyState).toBe("open");
-});
-
 test("a send the queue refuses, and a close while waiting to drain, both throw", async () => {
   for (const size of [17 * 1024 * 1024, 2 * 1024 * 1024]) {
     const channel = queueChannel();
