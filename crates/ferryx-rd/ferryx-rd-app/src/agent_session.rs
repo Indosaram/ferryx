@@ -571,7 +571,8 @@ impl AgentServerBackend for ManagedBackend {
             screen: meta.screen.clone(),
             active_display: meta.active_display,
             host_os: meta.host_os.clone(),
-            allow_input: meta.allow_input,
+            allow_input: meta.allow_input
+                && !self.session.other_viewer_in_control().unwrap_or(false),
             allow_clipboard: meta.allow_clipboard,
             cursor,
         }

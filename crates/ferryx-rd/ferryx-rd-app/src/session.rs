@@ -111,7 +111,8 @@ impl SessionConfig {
             | Capabilities::CLIPBOARD_TEXT_CHUNK
             | Capabilities::UNICODE_TEXT
             | Capabilities::WHEEL_UNIT
-            | Capabilities::INPUT_STATUS;
+            | Capabilities::INPUT_STATUS
+            | Capabilities::CONTROL_OWNERSHIP;
         if mic_uplink_advertised() {
             capabilities | Capabilities::MIC_UPLINK
         } else {
@@ -233,6 +234,7 @@ pub fn agent_error_reason(error: &SessionError) -> crate::AgentErrorReason {
         }
         SessionError::NoAddress => Reason::HostUnreachable,
         SessionError::PermissionDenied => Reason::PermissionDenied,
+        SessionError::OtherViewerInControl => Reason::HumanInControl,
         SessionError::Unsupported | SessionError::MissingAuthenticatedRegistration => {
             Reason::Unsupported
         }
@@ -248,6 +250,8 @@ pub fn backend_error_message(error: &SessionError) -> String {
         format!("RD_SESSION_DISCONNECTED: {error}")
     } else if matches!(error, SessionError::PermissionDenied) {
         format!("RD_PERMISSION_DENIED: {error}")
+    } else if matches!(error, SessionError::OtherViewerInControl) {
+        format!("RD_HUMAN_IN_CONTROL: {error}")
     } else {
         error.to_string()
     }
@@ -312,6 +316,8 @@ pub enum SessionError {
     Unsupported,
     #[error("operation denied by effective guest permissions")]
     PermissionDenied,
+    #[error("another viewer took control of this desktop; input is refused until it is released")]
+    OtherViewerInControl,
     #[error("invalid clipboard image transfer")]
     InvalidClipboardImage,
     #[error("clipboard text exceeds negotiated limit ({actual} bytes > {limit} bytes)")]
@@ -838,6 +844,45 @@ impl ClientSession {
             && self
                 .permissions_locked(&state)
                 .is_some_and(|p| !(p.keyboard && p.mouse)))
+    }
+
+    /// Who owns input. `None` when the host does not know control ownership.
+    pub fn control_owner(
+        &self,
+    ) -> Result<Option<ferryx_rd_proto::ControlOwnerChanged>, SessionError> {
+        let state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
+        Ok(state.parity.info.control_owner.clone())
+    }
+
+    /// Whether the host refuses this viewer's input because another viewer owns it.
+    pub fn other_viewer_in_control(&self) -> Result<bool, SessionError> {
+        let state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
+        Ok(Self::owned_by_other(&state))
+    }
+
+    fn owned_by_other(state: &SessionStateInner) -> bool {
+        state
+            .parity
+            .info
+            .control_owner
+            .as_ref()
+            .is_some_and(|control| !control.owner_id.is_empty() && !control.is_you)
+    }
+
+    /// Asks the host to make this viewer the only one that sends input. The answer arrives as a
+    /// `TakeControlResponse`, every change of owner as a `ControlOwnerChanged`. A host that does
+    /// not know control ownership is never asked: that is `Unsupported`.
+    pub fn take_control(&self) -> Result<(), SessionError> {
+        self.send_control(ControlMessage::TakeControlRequest(
+            ferryx_rd_proto::TakeControlRequest {},
+        ))
+    }
+
+    /// Gives input back to every viewer; answered by a `ReleaseControlResponse`.
+    pub fn release_control(&self) -> Result<(), SessionError> {
+        self.send_control(ControlMessage::ReleaseControlRequest(
+            ferryx_rd_proto::ReleaseControlRequest {},
+        ))
     }
 
     /// Single clipboard gate for every client push path. Negotiated
@@ -1463,7 +1508,11 @@ impl ClientSession {
         let (negotiated, input_echo) = {
             let state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
             let permissions = self.permissions_locked(&state);
+            let owned_by_other = Self::owned_by_other(&state);
             for event in events {
+                if owned_by_other && event.event_type != ferryx_rd_proto::InputEventType::Reset {
+                    return Err(SessionError::OtherViewerInControl);
+                }
                 Self::check_input_permission(permissions, event)?;
             }
             (
@@ -1552,6 +1601,9 @@ impl ClientSession {
         }
         if matches!(control, ControlMessage::UnicodeText(_)) {
             let state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
+            if Self::owned_by_other(&state) {
+                return Err(SessionError::OtherViewerInControl);
+            }
             if self.permissions_locked(&state).is_some_and(|p| !p.keyboard) {
                 return Err(SessionError::PermissionDenied);
             }
@@ -1879,11 +1931,18 @@ impl ClientSession {
         let worker = thread::spawn(move || {
             let mut next_probe = std::time::Instant::now();
             loop {
-                if stopped.try_recv().is_ok()
-                    || (session.is_cancelled()
-                        && session
-                            .session_info()
-                            .map_or(true, |info| info.ended.is_none()))
+                if stopped.try_recv().is_ok() {
+                    // What the connection reported before the stop still belongs to the caller.
+                    let _ = generation.stop();
+                    while let Ok(event) = generation.events().try_recv() {
+                        output.push(event);
+                    }
+                    break;
+                }
+                if session.is_cancelled()
+                    && session
+                        .session_info()
+                        .map_or(true, |info| info.ended.is_none())
                 {
                     break;
                 }
@@ -2480,6 +2539,7 @@ impl ClientSession {
             state.parity.info.permissions = None;
             state.parity.info.host_status = None;
             state.parity.info.input_unavailable = false;
+            state.parity.info.control_owner = None;
             state.parity.sas_pending = None;
             state.parity.images = parity::ImageAssembly::default();
             state.clipboard_text_chunks = ClipboardTextAssembly::default();
@@ -3093,6 +3153,16 @@ impl ClientSession {
                         Ok(SessionEvent::StreamConfig(ControlMessage::HostStatus(
                             status,
                         )))
+                    }
+                    ControlMessage::ControlOwnerChanged(change) => {
+                        state.parity.info.control_owner = Some(change.clone());
+                        Ok(SessionEvent::StreamConfig(
+                            ControlMessage::ControlOwnerChanged(change),
+                        ))
+                    }
+                    response @ (ControlMessage::TakeControlResponse(_)
+                    | ControlMessage::ReleaseControlResponse(_)) => {
+                        Ok(SessionEvent::StreamConfig(response))
                     }
                     ControlMessage::GuestPermissions(permissions) => {
                         let removed = state.parity.info.permissions.is_some_and(|old| {
@@ -4411,6 +4481,87 @@ mod cancellation_tests {
         assert!(matches!(
             session.send_input(InputEvent::unicode_char(65, 0.0, 0.0)),
             Err(SessionError::PermissionDenied)
+        ));
+    }
+
+    #[test]
+    fn input_is_refused_while_another_viewer_owns_control() {
+        let session = parity_session();
+        let receive = |message: ControlMessage| {
+            let header = PacketHeader::new(PacketType::Control, 0, 0, 0);
+            session
+                .handle_packet_slice(header, &message.encode().unwrap(), None)
+                .unwrap()
+        };
+        let owner = |owner_id: &str, is_you| {
+            ControlMessage::ControlOwnerChanged(ferryx_rd_proto::ControlOwnerChanged {
+                owner_id: owner_id.into(),
+                is_you,
+            })
+        };
+        let key = InputEvent::unicode_char(65, 0.0, 0.0);
+        receive(ControlMessage::GuestPermissions(
+            ferryx_rd_proto::GuestPermissions {
+                keyboard: true,
+                mouse: true,
+                gamepad: false,
+                clipboard: true,
+                audio: true,
+            },
+        ));
+        assert_eq!(session.control_owner().unwrap(), None);
+
+        assert!(matches!(
+            receive(owner("human", false)),
+            SessionEvent::StreamConfig(ControlMessage::ControlOwnerChanged(_))
+        ));
+        let error = session.send_input(key).unwrap_err();
+        assert!(matches!(error, SessionError::OtherViewerInControl));
+        let failure = crate::AgentFailure::from(backend_error_message(&error));
+        let body = serde_json::to_value(failure.body(crate::AgentSurface::Mcp)).unwrap();
+        assert_eq!(body["reason"], "human_in_control");
+        assert!(!body["next"].as_array().unwrap().is_empty());
+        assert!(matches!(
+            session.send_control(ControlMessage::UnicodeText(ferryx_rd_proto::UnicodeText {
+                text: "a".into()
+            })),
+            Err(SessionError::OtherViewerInControl)
+        ));
+        // Ownership is not a refusal by the host: this viewer may still take control.
+        assert!(!session.input_refused().unwrap());
+
+        for (owner_id, is_you) in [("me", true), ("", false)] {
+            receive(owner(owner_id, is_you));
+            assert!(!session.other_viewer_in_control().unwrap());
+            // Past the gate, only the missing connection stops it.
+            assert!(!matches!(
+                session.send_input(key),
+                Err(SessionError::OtherViewerInControl | SessionError::PermissionDenied)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_host_without_control_ownership_is_never_asked_for_it() {
+        let session = parity_session();
+        session
+            .state
+            .lock()
+            .unwrap()
+            .server
+            .as_mut()
+            .unwrap()
+            .capabilities = Capabilities::from_bits_retain(
+            SessionConfig::implemented_capabilities().bits()
+                & !Capabilities::CONTROL_OWNERSHIP.bits(),
+        );
+        assert!(matches!(
+            session.take_control(),
+            Err(SessionError::Unsupported)
+        ));
+        assert!(matches!(
+            session.release_control(),
+            Err(SessionError::Unsupported)
         ));
     }
 

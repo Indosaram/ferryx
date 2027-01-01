@@ -120,8 +120,8 @@ impl ControlMessageType {
 
     /// Additional capability required on both peers for parity extensions.
     /// Legacy message negotiation remains governed by its existing contract.
-    /// `TakeControl` to `StreamState` have no capability bit yet, so `supported_by` cannot tell
-    /// whether the peer knows them.
+    /// `StreamState` has no capability bit yet, so `supported_by` cannot tell whether the peer
+    /// knows it.
     pub const fn required_capability(self) -> Option<Capabilities> {
         match self {
             Self::SecureAttentionRequest | Self::SecureAttentionResponse => {
@@ -147,6 +147,9 @@ impl ControlMessageType {
             Self::UnicodeText => Some(Capabilities::UNICODE_TEXT),
             Self::MicState | Self::MicStatus | Self::MicStats => Some(Capabilities::MIC_UPLINK),
             Self::InputUnavailable => Some(Capabilities::INPUT_STATUS),
+            Self::TakeControl | Self::ReleaseControl | Self::ControlOwnerChanged => {
+                Some(Capabilities::CONTROL_OWNERSHIP)
+            }
             _ => None,
         }
     }

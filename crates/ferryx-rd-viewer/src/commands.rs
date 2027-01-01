@@ -176,6 +176,10 @@ fn map_input_session_error(error: ferryx_rd_app::SessionError) -> IpcError {
             RD_PERMISSION_REQUIRED,
             "The host does not allow input from this session",
         ),
+        ferryx_rd_app::SessionError::OtherViewerInControl => rd_error(
+            RD_PERMISSION_REQUIRED,
+            "Another viewer controls this desktop",
+        ),
         other => rd_error(RD_CONNECT_FAILED, other.to_string()),
     }
 }
@@ -1186,6 +1190,94 @@ async fn send_clipboard_text_checked(rd_session_id: String, text: String) -> Res
 
 pub async fn clipboard_send(rd_session_id: String, text: String) -> Result<(), IpcError> {
     send_clipboard_text_checked(rd_session_id, text).await
+}
+
+/// The host's answer to a take control request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdTakeControlResult {
+    pub granted: bool,
+    /// The owner now: this viewer when granted, else whoever keeps it; empty for nobody.
+    pub owner_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdReleaseControlResult {
+    /// False when this viewer did not own input.
+    pub released: bool,
+}
+
+/// Makes this viewer the only one whose input the host accepts.
+pub async fn take_control(rd_session_id: String) -> Result<RdTakeControlResult, IpcError> {
+    let entry = session_or_not_found(&rd_session_id)?;
+    match request_control(entry, ClientSession::take_control).await? {
+        ControlMessage::TakeControlResponse(response) => Ok(RdTakeControlResult {
+            granted: response.granted,
+            owner_id: response.owner_id,
+        }),
+        _ => Err(unexpected_control_answer()),
+    }
+}
+
+/// Lets every viewer send input again.
+pub async fn release_control(rd_session_id: String) -> Result<RdReleaseControlResult, IpcError> {
+    let entry = session_or_not_found(&rd_session_id)?;
+    match request_control(entry, ClientSession::release_control).await? {
+        ControlMessage::ReleaseControlResponse(response) => Ok(RdReleaseControlResult {
+            released: response.released,
+        }),
+        _ => Err(unexpected_control_answer()),
+    }
+}
+
+fn unexpected_control_answer() -> IpcError {
+    rd_error(
+        RD_CONNECT_FAILED,
+        "The remote host answered a different control request",
+    )
+}
+
+/// Sends a control ownership request and waits for the host's answer.
+async fn request_control(
+    entry: Arc<RdSession>,
+    send: fn(&ClientSession) -> Result<(), ferryx_rd_app::SessionError>,
+) -> Result<ControlMessage, IpcError> {
+    run_blocking(move || {
+        let answer = entry.shared.begin_control().ok_or_else(|| {
+            rd_error(
+                RD_CONNECT_FAILED,
+                "A control request is already waiting for the host",
+            )
+        })?;
+        if let Err(error) = send(&entry.session) {
+            entry.shared.clear_control();
+            return Err(match error {
+                ferryx_rd_app::SessionError::Unsupported => rd_error(
+                    RD_UNSUPPORTED,
+                    "The remote host does not support taking control",
+                ),
+                other => rd_error(RD_CONNECT_FAILED, other.to_string()),
+            });
+        }
+        answer
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|error| {
+                entry.shared.clear_control();
+                rd_error(
+                    RD_CONNECT_FAILED,
+                    match error {
+                        std::sync::mpsc::RecvTimeoutError::Timeout => {
+                            "Timed out waiting for the host's answer"
+                        }
+                        std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                            "The remote desktop session ended before the host answered"
+                        }
+                    },
+                )
+            })
+    })
+    .await
 }
 
 pub async fn special_key(

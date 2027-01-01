@@ -34,8 +34,8 @@ use ferryx_rd_proto::{
     MAX_CLIPBOARD_TEXT_BYTES, MAX_CLIPBOARD_TEXT_CHUNK_BYTES, MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES,
 };
 use ferryx_rd_proto::{
-    DirectPathSwitch, GuestPermissions, PairingTrust, PairingTrustGrant, SecureAttentionResponse,
-    SessionEndReason, SessionEnded,
+    ControlOwnerChanged, DirectPathSwitch, GuestPermissions, PairingTrust, PairingTrustGrant,
+    SecureAttentionResponse, SessionEndReason, SessionEnded,
 };
 use openssl::base64;
 use rand::RngCore;
@@ -4281,6 +4281,7 @@ fn host_guest_capabilities() -> Capabilities {
         | Capabilities::UNICODE_TEXT
         | Capabilities::WHEEL_UNIT
         | Capabilities::INPUT_STATUS
+        | Capabilities::CONTROL_OWNERSHIP
         | Capabilities::current_host_os();
     #[cfg(target_os = "windows")]
     {
@@ -4343,6 +4344,23 @@ fn send_session_end(
             ControlMessage::Disconnect
         },
     )
+}
+
+/// How long a guest that takes control waits for the others to release what they hold.
+const CONTROL_HANDOVER_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// The permissions a guest is told. One that understands control ownership keeps seeing its own
+/// grant, so that it can offer to take control; an older one just becomes view-only.
+fn announced_permissions(
+    peer: Capabilities,
+    granted: GuestPermissions,
+    effective: GuestPermissions,
+) -> GuestPermissions {
+    if peer.contains(Capabilities::CONTROL_OWNERSHIP) {
+        granted
+    } else {
+        effective
+    }
 }
 
 fn send_permissions(
@@ -5233,6 +5251,9 @@ impl HostServer {
             Capabilities::from_bits_retain(host_caps.bits() & !self.withheld_capabilities.bits());
         let mut grant_permissions = self.permission_ceiling(host_caps, true);
         let mut effective_permissions = self.permission_ceiling(host_caps, false);
+        // Who owns input, and the grant before that takes anything away.
+        let mut control = ControlOwnerChanged::default();
+        let mut granted_permissions = effective_permissions;
         let audio_allowed = Arc::new(AtomicBool::new(false));
         let mut c2h_cipher = None;
         let mut h2c_cipher = None;
@@ -5940,6 +5961,7 @@ impl HostServer {
                     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                     image_assembly.expire(Instant::now());
                     let mut end = None;
+                    let mut handover = None;
                     if let Some(commands) = &guest_commands {
                         while let Ok(command) = commands.try_recv() {
                             match command {
@@ -5958,6 +5980,19 @@ impl HostServer {
                                 GuestCommand::Permissions(permissions) => {
                                     grant_permissions = permissions
                                 }
+                                GuestCommand::Control {
+                                    change,
+                                    handover: released,
+                                } => {
+                                    handover = released;
+                                    if peer_caps.contains(Capabilities::CONTROL_OWNERSHIP) {
+                                        send_tcp_control(
+                                            &mut stream,
+                                            ControlMessage::ControlOwnerChanged(change.clone()),
+                                        )?;
+                                    }
+                                    control = change;
+                                }
                                 _ => {}
                             }
                         }
@@ -5971,10 +6006,22 @@ impl HostServer {
                         send_session_end(&mut stream, peer_caps, reason)?;
                         break;
                     }
-                    let current = input.limit(guests::intersect(
+                    let granted = input.limit(guests::intersect(
                         grant_permissions,
                         self.permission_ceiling(host_caps, clipboard_sync),
                     ));
+                    if control.is_you && !guests::may_control(granted) {
+                        // An owner that may no longer drive would lock everybody out.
+                        self.guests.release_control(&control.owner_id);
+                    }
+                    let current = guests::under_control(granted, &control);
+                    let announce = announced_permissions(peer_caps, granted, current)
+                        != announced_permissions(
+                            peer_caps,
+                            granted_permissions,
+                            effective_permissions,
+                        );
+                    granted_permissions = granted;
                     if current != effective_permissions {
                         if (effective_permissions.keyboard && !current.keyboard)
                             || (effective_permissions.mouse && !current.mouse)
@@ -5991,11 +6038,18 @@ impl HostServer {
                             };
                             input.dispatch(move |input| {
                                 inject_input(&reset, |event| input.inject(event));
+                                drop(handover);
                             })?;
                         }
                         effective_permissions = current;
                         audio_allowed.store(current.audio, Ordering::SeqCst);
-                        send_permissions(&mut stream, peer_caps, current)?;
+                    }
+                    if announce {
+                        send_permissions(
+                            &mut stream,
+                            peer_caps,
+                            announced_permissions(peer_caps, granted, current),
+                        )?;
                     }
                     if let Some(mic) = mic.as_mut() {
                         let granted = self.config.allow_microphone.load(Ordering::SeqCst);
@@ -6749,15 +6803,6 @@ impl HostServer {
                             self.config.pairing_store.save(record.clone())?;
                         }
                         provisional = None;
-                        effective_permissions = input.limit(guests::intersect(
-                            grant_permissions,
-                            self.permission_ceiling(host_caps, clipboard_sync),
-                        ));
-                        send_permissions(&mut stream, peer_caps, effective_permissions)?;
-                        if !input.available && peer_caps.contains(Capabilities::INPUT_STATUS) {
-                            send_tcp_control(&mut stream, ControlMessage::InputUnavailable)?;
-                        }
-                        audio_allowed.store(effective_permissions.audio, Ordering::SeqCst);
                         let guest = GuestSession {
                             id: Uuid::new_v4().to_string(),
                             pairing_id: record.id.clone(),
@@ -6767,9 +6812,35 @@ impl HostServer {
                             connected_at: Instant::now(),
                         };
                         let (guard, commands) = self.guests.join(guest.clone());
+                        control = guard.control.clone();
                         guest_guard = Some(guard);
-                        display_lease = Some(self.display_modes.join());
                         guest_commands = Some(commands);
+                        granted_permissions = input.limit(guests::intersect(
+                            grant_permissions,
+                            self.permission_ceiling(host_caps, clipboard_sync),
+                        ));
+                        effective_permissions =
+                            guests::under_control(granted_permissions, &control);
+                        send_permissions(
+                            &mut stream,
+                            peer_caps,
+                            announced_permissions(
+                                peer_caps,
+                                granted_permissions,
+                                effective_permissions,
+                            ),
+                        )?;
+                        if peer_caps.contains(Capabilities::CONTROL_OWNERSHIP) {
+                            send_tcp_control(
+                                &mut stream,
+                                ControlMessage::ControlOwnerChanged(control.clone()),
+                            )?;
+                        }
+                        if !input.available && peer_caps.contains(Capabilities::INPUT_STATUS) {
+                            send_tcp_control(&mut stream, ControlMessage::InputUnavailable)?;
+                        }
+                        audio_allowed.store(effective_permissions.audio, Ordering::SeqCst);
+                        display_lease = Some(self.display_modes.join());
                         if peer_caps.contains(Capabilities::MIC_UPLINK)
                             && host_caps.contains(Capabilities::MIC_UPLINK)
                         {
@@ -7028,7 +7099,9 @@ impl HostServer {
                             ControlMessage::SecureAttentionRequest(request) => {
                                 let guest = active_guest.as_ref().ok_or(SessionError::PreAuth)?;
                                 // A view-only session must not reach the secure desktop either.
-                                let result = if input.available {
+                                let result = if input.available
+                                    && guests::may_control(effective_permissions)
+                                {
                                     self.guests.secure_attention(guest)
                                 } else {
                                     ferryx_rd_proto::SecureAttentionResult::PermissionDenied
@@ -7057,12 +7130,40 @@ impl HostServer {
                             | ControlMessage::MicStatus(_)
                             | ControlMessage::MicStats(_)
                             | ControlMessage::InputUnavailable
-                            | ControlMessage::TakeControlRequest(_)
                             | ControlMessage::TakeControlResponse(_)
-                            | ControlMessage::ReleaseControlRequest(_)
                             | ControlMessage::ReleaseControlResponse(_)
                             | ControlMessage::ControlOwnerChanged(_)
                             | ControlMessage::StreamState(_) => return Err(SessionError::PreAuth),
+                            ControlMessage::TakeControlRequest(_)
+                            | ControlMessage::ReleaseControlRequest(_)
+                                if !peer_caps.contains(Capabilities::CONTROL_OWNERSHIP) =>
+                            {
+                                return Err(SessionError::PreAuth);
+                            }
+                            ControlMessage::TakeControlRequest(_) => {
+                                let guest = active_guest.as_ref().ok_or(SessionError::PreAuth)?;
+                                let (response, released) = self.guests.take_control(
+                                    &guest.id,
+                                    guests::may_control(granted_permissions),
+                                );
+                                // The previous owner's held keys go up before this guest's input
+                                // is read; a stuck session cannot hold the handover up for long.
+                                if let Some(released) = released {
+                                    let _ = released.recv_timeout(CONTROL_HANDOVER_TIMEOUT);
+                                }
+                                send_tcp_control(
+                                    &mut stream,
+                                    ControlMessage::TakeControlResponse(response),
+                                )?;
+                            }
+                            ControlMessage::ReleaseControlRequest(_) => {
+                                let guest = active_guest.as_ref().ok_or(SessionError::PreAuth)?;
+                                let response = self.guests.release_control(&guest.id);
+                                send_tcp_control(
+                                    &mut stream,
+                                    ControlMessage::ReleaseControlResponse(response),
+                                )?;
+                            }
                             ControlMessage::DisplayModeRequest(request) => {
                                 let displays = self.displays();
                                 let outcome = if !(effective_permissions.keyboard
@@ -13135,6 +13236,9 @@ mod tests {
             read_control(&mut tcp),
             ControlMessage::GuestPermissions(_)
         ));
+        assert!(
+            matches!(read_control(&mut tcp), ControlMessage::ControlOwnerChanged(c) if c == ControlOwnerChanged::default())
+        );
         assert!(
             matches!(read_control(&mut tcp), ControlMessage::HostStatus(s) if s.guest_names == vec!["Owner name"])
         );

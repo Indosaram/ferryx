@@ -203,6 +203,7 @@ impl ViewerRuntime {
             input_unavailable: session
                 .session_info()
                 .is_ok_and(|info| info.input_unavailable),
+            control_owner: session.control_owner().ok().flatten().map(Into::into),
             audio_available: self.shared.audio_available.load(Ordering::Relaxed),
             audio_muted,
             display_modes,
@@ -474,6 +475,8 @@ pub struct ViewerShared {
     pub clipboard_poller: Arc<ClipboardPollerControl>,
     /// At most one in-flight Secure Attention (Ctrl+Alt+Del) request waiter.
     pub sas_waiter: Arc<Mutex<Option<SasWaiter>>>,
+    /// At most one take or release control request waits for the host's answer.
+    control_waiter: Arc<Mutex<Option<mpsc::Sender<ControlMessage>>>>,
     /// The viewing window's refresh rate; changes live with the monitor.
     target_fps: Arc<AtomicU32>,
     /// JPEG quality for the canvas path and the optional presentation cap. A cap of
@@ -517,6 +520,7 @@ impl ViewerShared {
             clipboard_bridge: Arc::new(Mutex::new(None)),
             clipboard_poller: Arc::new(ClipboardPollerControl::default()),
             sas_waiter: Arc::new(Mutex::new(None)),
+            control_waiter: Arc::new(Mutex::new(None)),
             target_fps: Arc::new(AtomicU32::new(target_fps)),
             jpeg_quality: Arc::new(AtomicU32::new(DEFAULT_JPEG_QUALITY)),
             max_present_fps: Arc::new(AtomicU32::new(DEFAULT_MAX_PRESENT_FPS)),
@@ -675,6 +679,34 @@ impl ViewerShared {
     /// Clears any pending Secure Attention waiter so its receiver disconnects immediately.
     pub fn clear_sas(&self) {
         let _ = self.sas_waiter.lock().take();
+    }
+
+    /// Registers the waiter for a take or release control request; `None` while one is pending.
+    pub fn begin_control(&self) -> Option<mpsc::Receiver<ControlMessage>> {
+        let mut slot = self.control_waiter.lock();
+        if slot.is_some() {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel();
+        *slot = Some(tx);
+        Some(rx)
+    }
+
+    /// Hands the host's answer to the waiting request.
+    pub fn resolve_control(&self, response: ControlMessage) {
+        if let Some(waiter) = self.control_waiter.lock().take() {
+            let _ = waiter.send(response);
+        }
+    }
+
+    pub fn clear_control(&self) {
+        let _ = self.control_waiter.lock().take();
+    }
+
+    /// Ends every request still waiting for an answer from a host that is gone.
+    fn clear_waiters(&self) {
+        self.clear_sas();
+        self.clear_control();
     }
 }
 
@@ -1222,7 +1254,7 @@ pub fn run_with(config: ViewerConfig, shared: ViewerShared, options: ViewerOptio
             tracing::warn!("remote desktop remote clipboard writer thread panicked");
         }
     }
-    shared.clear_sas();
+    shared.clear_waiters();
     shared.session_handle.lock().take();
     let _ = session.disconnect();
     shared.audio.lock().stop();
@@ -1433,6 +1465,15 @@ fn run_session(
                 ))) => {
                     shared.resolve_sas(response);
                 }
+                Ok(SessionEvent::StreamConfig(ControlMessage::ControlOwnerChanged(_))) => {
+                    meta_dirty = true;
+                }
+                Ok(SessionEvent::StreamConfig(
+                    response @ (ControlMessage::TakeControlResponse(_)
+                    | ControlMessage::ReleaseControlResponse(_)),
+                )) => {
+                    shared.resolve_control(response);
+                }
                 Ok(SessionEvent::MicStatus(status)) => {
                     shared.mic.with(|mic| mic.on_status(status));
                 }
@@ -1492,7 +1533,7 @@ fn run_session(
                 .mic
                 .with(|mic| mic.reset_link(!reconnecting && session.supports_mic_uplink()));
             if reconnecting {
-                shared.clear_sas();
+                shared.clear_waiters();
                 // A recovered reconnect never reaches the end record, so a loop of them
                 // would otherwise leave no viewer-side trace at all.
                 ferryx_foundation::logging::append_record(&viewer_event_record(
@@ -1598,7 +1639,7 @@ fn run_session(
             }
         }
     }
-    shared.clear_sas();
+    shared.clear_waiters();
     let _ = tcp_runtime.stop();
     ended
 }

@@ -87,6 +87,23 @@ pub struct RdDisplayModes {
     pub modes: Vec<RdDisplayMode>,
 }
 
+/// Who owns input on the host. An empty `owner_id` means nobody does and every viewer may type.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdControlOwner {
+    pub owner_id: String,
+    pub is_you: bool,
+}
+
+impl From<ferryx_rd_proto::ControlOwnerChanged> for RdControlOwner {
+    fn from(change: ferryx_rd_proto::ControlOwnerChanged) -> Self {
+        Self {
+            owner_id: change.owner_id,
+            is_you: change.is_you,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RdSessionMeta {
@@ -114,6 +131,9 @@ pub struct RdSessionMeta {
     pub input_allowed: bool,
     /// The host cannot inject input at all, so allowing it there would change nothing.
     pub input_unavailable: bool,
+    /// `None` from a host without control ownership.
+    #[serde(default)]
+    pub control_owner: Option<RdControlOwner>,
     pub audio_available: bool,
     pub audio_muted: bool,
     pub display_modes: Vec<RdDisplayModes>,
@@ -1215,6 +1235,10 @@ mod tests {
             clipboard_allowed: true,
             input_allowed: true,
             input_unavailable: false,
+            control_owner: Some(RdControlOwner {
+                owner_id: "guest".into(),
+                is_you: true,
+            }),
             audio_available: true,
             audio_muted: false,
             display_modes: vec![RdDisplayModes {

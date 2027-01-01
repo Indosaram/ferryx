@@ -94,8 +94,8 @@ impl WireCodec for ReleaseControlResponse {
     }
 }
 
-/// Tells each viewer who owns input after a change.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Tells each viewer who owns input after a change. An empty `owner_id` means nobody does.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ControlOwnerChanged {
     pub owner_id: String,
     pub is_you: bool,
