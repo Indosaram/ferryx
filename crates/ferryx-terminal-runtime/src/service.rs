@@ -863,6 +863,10 @@ impl TerminalService {
         self.paired.set_agent_sink(sink);
     }
 
+    pub fn set_paired_input_held_sink(&self, sink: super::paired_daemon::InputHeldSink) {
+        self.paired.set_input_held_sink(sink);
+    }
+
     pub fn remote(&self) -> &Arc<super::remote::RemoteRuntime> {
         &self.remote
     }

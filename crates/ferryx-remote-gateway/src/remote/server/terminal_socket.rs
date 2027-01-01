@@ -25,6 +25,36 @@ pub fn grant_refusal_response(
     (StatusCode::FORBIDDEN, format!("{code}|action={action}"))
 }
 
+/// A browser cannot read the body of a refused upgrade, so a client that asks with
+/// `refusal=frame` is upgraded and told in one frame; every other caller keeps the typed 403.
+fn refuse_terminal(
+    ws: WebSocketUpgrade,
+    refusal: crate::remote::device_grants::GrantRefusal,
+    in_frame: bool,
+) -> Result<Response, (StatusCode, String)> {
+    if !in_frame {
+        return Err(grant_refusal_response(refusal));
+    }
+    let frame = serde_json::json!({
+        "type": "accessRefused",
+        "code": refusal.code(),
+        "action": refusal.action().as_str(),
+    })
+    .to_string();
+    Ok(ws
+        .on_upgrade(move |mut socket| async move {
+            if socket
+                .send(axum::extract::ws::Message::Text(frame.into()))
+                .await
+                .is_ok()
+            {
+                // The viewer may already be gone; there is nothing left to tell it.
+                let _ = socket.send(axum::extract::ws::Message::Close(None)).await;
+            }
+        })
+        .into_response())
+}
+
 pub async fn ws_terminal_handler(
     ws: WebSocketUpgrade,
     AxumPath(requested_session_id): AxumPath<String>,
@@ -53,11 +83,16 @@ pub async fn ws_terminal_handler(
         .validate_token_async(&token)
         .await
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
+    let refusal_in_frame = query.refusal.as_deref() == Some("frame");
     let mut revocation = state
         .auth_manager
         .device_revocation(&device.id)
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
     if device.access_scope == DeviceAccessScope::Machine {
+        // Unscoped Machine devices pass; one the owner has scoped needs its grant.
+        if let Err(refusal) = state.admit_session(&device, &requested_session_id).await {
+            return refuse_terminal(ws, refusal, refusal_in_frame);
+        }
         let json_refusal = headers
             .get("x-ferryx-refusal-format")
             .and_then(|value| value.to_str().ok())
@@ -134,9 +169,11 @@ pub async fn ws_terminal_handler(
 
     // Validity is not exposure: a connected SSH session may still be private.
     if !is_session_valid {
-        return Err(grant_refusal_response(
+        return refuse_terminal(
+            ws,
             crate::remote::device_grants::GrantRefusal::SessionNotGranted,
-        ));
+            refusal_in_frame,
+        );
     }
     // Admission (todo 9/10): the device's grant and scope alone. What the desktop has
     // selected neither admits nor refuses. The refusal is typed: the client reads the code.
@@ -146,7 +183,7 @@ pub async fn ws_terminal_handler(
         ..Default::default()
     };
     if let Err(refusal) = state.admit_device_selection(&device.id, Some(&requested)) {
-        return Err(grant_refusal_response(refusal));
+        return refuse_terminal(ws, refusal, refusal_in_frame);
     }
 
     let mut initial_resized = false;

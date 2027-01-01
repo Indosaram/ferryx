@@ -6753,14 +6753,18 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         data: Vec<u8>,
     ) -> Result<(), IpcError> {
         match generation {
-            Some(generation) => crate::ipc::terminal::remote_control_result(
-                self.send_interactive_request(DaemonRequest::RemoteWrite {
-                    session_id: session_id.into(),
-                    generation,
-                    data,
-                })
-                .await?,
-            ),
+            Some(generation) => {
+                let result = crate::ipc::terminal::remote_control_result(
+                    self.send_interactive_request(DaemonRequest::RemoteWrite {
+                        session_id: session_id.into(),
+                        generation,
+                        data,
+                    })
+                    .await?,
+                );
+                crate::ipc::terminal::report_input_held(session_id, &result);
+                result
+            }
             None => self.write_terminal(session_id, data).await,
         }
     }
@@ -6821,7 +6825,7 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             })
             .await?;
 
-        match resp {
+        let result = match resp {
             DaemonResponse::WriteOk => Ok(()),
             DaemonResponse::Error {
                 message,
@@ -6838,7 +6842,9 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                 IpcErrorCode::InternalError,
                 "Unexpected daemon response",
             )),
-        }
+        };
+        crate::ipc::terminal::report_input_held(session_id, &result);
+        result
     }
 
     /// Queries afresh like the other capability helpers; tunnel support is never cached.
@@ -7007,7 +7013,9 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
                 final_chunk,
             })
             .await?;
-        write_response(resp)
+        let result = write_response(resp);
+        crate::ipc::terminal::report_input_held(session_id, &result);
+        result
     }
 
     /// Cancels the paste `paste_id` server-side: (found, bytes_written, settled).

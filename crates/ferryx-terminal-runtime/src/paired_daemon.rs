@@ -119,6 +119,9 @@ impl ControlConflict {
     }
 }
 
+/// Told the paired session and the host's name for who holds its input.
+pub type InputHeldSink = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 pub struct Proxy {
     id: String,
     descriptor: Descriptor,
@@ -131,6 +134,7 @@ pub struct Proxy {
     /// recover from a lost direct route, never to create a session.
     recovery: Option<PairedHostService>,
     agent_sink: Option<Arc<dyn crate::remote::AgentStateSink>>,
+    input_held_sink: Option<InputHeldSink>,
     remote_pid: Option<ferryx_ssh::bridge::RemotePid>,
     desired_geometry: Option<(u16, u16)>,
     reconnect_delay: Duration,
@@ -233,6 +237,7 @@ impl Proxy {
             exited: false,
             recovery: None,
             agent_sink: None,
+            input_held_sink: None,
             remote_pid: None,
             desired_geometry: None,
             reconnect_delay: Duration::from_millis(500),
@@ -254,6 +259,9 @@ impl Proxy {
     }
     pub fn set_agent_sink(&mut self, sink: Arc<dyn crate::remote::AgentStateSink>) {
         self.agent_sink = Some(sink);
+    }
+    pub fn set_input_held_sink(&mut self, sink: InputHeldSink) {
+        self.input_held_sink = Some(sink);
     }
     pub fn id(&self) -> &str {
         &self.id
@@ -853,6 +861,12 @@ impl Proxy {
         self.desired_geometry = Some((cols, rows));
         Ok(())
     }
+    /// Asks the host for the input right, after it answered a write with `inputHeld`.
+    pub async fn take_input(&mut self, generation: Epoch) -> Result<()> {
+        let frame = serde_json::json!({"type":"inputTakeover","generation":generation});
+        self.send(generation, Message::Text(frame.to_string().into()))
+            .await
+    }
     /// Fire-and-forget: Ok means the frame was sent, not that the owner applied it.
     /// The wire carries no request id and the owner answers success with nothing,
     /// so its rejection (tagged `op: acknowledgeAgentOutcome`, or an older owner's
@@ -1216,6 +1230,11 @@ impl Proxy {
                             self.mark_disconnected();
                             self.blocked = Some("SESSION_EXPIRED".into());
                         }
+                    }
+                } else if value["type"].as_str() == Some("inputHeld") {
+                    if let Some(sink) = &self.input_held_sink {
+                        let holder = value["holder"]["holder"].as_str();
+                        sink(&self.id, holder.unwrap_or("another device"));
                     }
                 } else if matches!(value["type"].as_str(), Some("agent_state")) {
                     // Required fields that do not decode are a wire-contract violation,

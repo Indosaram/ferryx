@@ -604,6 +604,24 @@ async fn read(
         .sessions
         .clone();
     let epoch = crate::scoped_contracts::Epoch(state.daemon_epoch.load(Ordering::Acquire));
+    // A device the owner has scoped reads only the sessions its grant covers.
+    let scoped = match &token {
+        Some(token) => state
+            .auth_manager
+            .validate_token_async(token)
+            .await
+            .ok()
+            .filter(|device| state.grant_scoped(device)),
+        None => None,
+    };
+    if let (Some(device), Some(path)) = (&scoped, &path) {
+        if let Err(refusal) = state.admit_session(device, path).await {
+            return Err(super::server::grant_refusal_response(refusal)
+                .into_response()
+                .into());
+        }
+    }
+    let owner = Arc::clone(&state);
     let deadline = admission.deadline;
     let mut revoked = admission.revoked.clone();
     let cancel = workspace_api::CancelWork(
@@ -654,6 +672,15 @@ async fn read(
                 }
                 if let Some(workspace) = &workspace {
                     rows.sessions.retain(|row| &row.workspace_id == workspace);
+                }
+                if let Some(device) = &scoped {
+                    rows.sessions.retain(|row| {
+                        owner.session_exposed_to_device(
+                            &device.id,
+                            &row.workspace_id,
+                            &row.target.session_id,
+                        )
+                    });
                 }
                 json(200, rows)
             }

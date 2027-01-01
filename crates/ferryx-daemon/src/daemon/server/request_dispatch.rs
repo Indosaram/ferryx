@@ -275,6 +275,10 @@ impl DaemonServer {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let is_local = is_local_transport(transport);
+        // A local client's input right lasts only as long as its process stays connected.
+        let _input_connection = crate::daemon::input_fencing::hold_while_connected(
+            Self::input_device_for(origin),
+        );
         // QaFixtureKind::DaemonListenerStall (QA builds only): accepted, handshake not answered until released.
         #[cfg(feature = "local-split-qa")]
         ferryx_foundation::qa_barrier::daemon_listener_stall_gate().await;
@@ -1647,7 +1651,18 @@ impl DaemonServer {
                         "kind": device.kind(),
                         "previous": previous,
                     }));
-                    DaemonResponse::InputOwnershipOk { session_id, holder }
+                    // A paired pane is typed on its host, whose own fence must move too.
+                    let host = match self.serves_paired_here(&session_id) {
+                        true => match self.terminal_service.paired().take_input(&session_id) {
+                            Ok(operation) => operation.await.map_err(|error| error.to_string()),
+                            Err(error) => Err(error.to_string()),
+                        },
+                        false => Ok(()),
+                    };
+                    match host {
+                        Ok(()) => DaemonResponse::InputOwnershipOk { session_id, holder },
+                        Err(error) => daemon_error(error),
+                    }
                 }
                 Ok(DaemonRequest::Write {
                     session_id,

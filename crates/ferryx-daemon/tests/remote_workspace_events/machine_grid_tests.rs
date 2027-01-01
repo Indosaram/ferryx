@@ -1497,3 +1497,120 @@ async fn a_new_events_socket_reports_a_session_that_stopped_while_nobody_listene
     socket.close(None).await.expect("close socket");
     fixture.stop().await;
 }
+
+/// IS-11: a Machine pairing keeps full access until the owner scopes it; then the scope holds on
+/// attach and on host-wide routes, and revoking it drops the live socket.
+#[tokio::test]
+async fn owner_scope_limits_a_machine_device_and_revocation_disconnects_it() {
+    let fixture = MachineTestFixture::new().await;
+    let state = fixture.owner.remote_state();
+    let path = format!(
+        "/api/v1/terminal/{}?daemonEpoch={}&render=grid",
+        fixture.session_id, fixture.epoch
+    );
+    let (status, _) = http_request(
+        fixture.server.addr,
+        "GET",
+        "/api/v1/exec/jobs",
+        Some(&fixture.token),
+        None,
+    )
+    .await;
+    assert_ne!(status, 403, "an unscoped Machine device keeps host access");
+
+    // Scoped to a workspace that is not the session's.
+    state
+        .approve_device_grant(&fixture.device_id, vec!["elsewhere".into()], Vec::new())
+        .expect("scope");
+    assert_eq!(
+        ws_status(fixture.server.addr, &path, Some(&fixture.token)).await,
+        403
+    );
+    let (status, body) = http_request(
+        fixture.server.addr,
+        "GET",
+        "/api/v1/exec/jobs",
+        Some(&fixture.token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+
+    // A browser asks for the refusal in a frame it can read.
+    let framed = format!("{path}&refusal=frame");
+    let mut refused = open_ws(fixture.server.addr, &framed, Some(&fixture.token)).await;
+    let frame = read_json_of_type(&mut refused, "accessRefused").await;
+    assert_eq!(frame["code"], "SESSION_OUT_OF_DEVICE_SCOPE");
+    assert_eq!(frame["action"], "reselect");
+
+    state
+        .approve_device_grant(
+            &fixture.device_id,
+            Vec::new(),
+            vec![fixture.session_id.clone()],
+        )
+        .expect("approve");
+    let mut socket = open_ws(fixture.server.addr, &path, Some(&fixture.token)).await;
+    read_attached_frame(&mut socket).await;
+
+    state
+        .revoke_device_grant(&fixture.device_id)
+        .expect("revoke");
+    tokio::time::timeout(DEADLINE, async {
+        while let Some(message) = socket.next().await {
+            if matches!(message, Ok(Message::Close(_)) | Err(_)) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the revoked device's socket closes");
+    assert_eq!(
+        ws_status(fixture.server.addr, &path, Some(&fixture.token)).await,
+        403
+    );
+
+    fixture.stop().await;
+}
+
+/// IS-4: a paired viewer is told who holds the input and can take it over.
+#[tokio::test]
+async fn machine_socket_reports_a_held_input_and_accepts_a_takeover() {
+    use crate::daemon::input_fencing::{input_fence, InputDevice, InputKind};
+    let fixture = MachineTestFixture::new().await;
+    let path = format!(
+        "/api/v1/terminal/{}?daemonEpoch={}&render=grid",
+        fixture.session_id, fixture.epoch
+    );
+    let mut socket = open_ws(fixture.server.addr, &path, Some(&fixture.token)).await;
+    let Attached::Attached { generation, .. } = read_attached_frame(&mut socket).await;
+    input_fence().lock().admit_and_note(
+        &fixture.session_id,
+        &InputDevice::LocalClient(7),
+        InputKind::Typing,
+    );
+
+    socket
+        .send(Message::Binary(b"x".to_vec().into()))
+        .await
+        .expect("send held input");
+    let held = read_json_of_type(&mut socket, "inputHeld").await;
+    assert_eq!(held["holder"]["code"], "INPUT_HELD");
+
+    let takeover =
+        serde_json::json!({"type": "inputTakeover", "generation": generation.0.to_string()});
+    socket
+        .send(Message::Text(takeover.to_string().into()))
+        .await
+        .expect("send takeover");
+    read_json_of_type(&mut socket, "inputOwnership").await;
+    assert_eq!(
+        input_fence()
+            .lock()
+            .holder(&fixture.session_id)
+            .map(|holder| holder.device),
+        Some(InputDevice::PairedHost(fixture.device_id.clone()).label())
+    );
+
+    fixture.stop().await;
+}

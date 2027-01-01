@@ -18,6 +18,7 @@ import {
 } from "./remote/useRemoteAccessState";
 import { DEFAULT_RELAY_ORIGIN } from "../../lib/pairedHostInventory";
 import { plainError, type PlainError } from "../../lib/userFacingError";
+import { DeviceGrantsCard } from "./remote/DeviceGrantsCard";
 import { PhoneRelayNotice, phoneRelay } from "../PhoneRelayNotice";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
@@ -644,6 +645,7 @@ export function RemoteAccessSection({
         </div>
       </SettingsGroup>
 
+      <DeviceGrantsCard devices={devices} />
       <AgentControlCard devices={devices} />
     </section>
   );

@@ -155,6 +155,8 @@ async function boot() {
     installDesktopLaneLifecycleTransport();
     import.meta.hot?.dispose(startPerfCounters());
     const { default: App } = await appModule;
+    const { initInputHeldToasts } = await import("./lib/inputHeldToast");
+    import.meta.hot?.dispose(initInputHeldToasts());
     void bootTrace("app.imported");
     ReactDOM.createRoot(el).render(
       <React.StrictMode>

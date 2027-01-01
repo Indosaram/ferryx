@@ -16,7 +16,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::remote::auth::write_private_json;
@@ -52,6 +52,13 @@ pub struct DeviceGrant {
     /// True for a grant issued to a device paired before the grant model existed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub seeded: bool,
+    /// Set by the owner's approve or revoke. A Machine-scope device is restricted only by a
+    /// grant carrying it: every other grant leaves that device's host-wide access as it was.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_scoped: bool,
+    /// The owner's revocation, kept so it survives a restart and no later write re-grants.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revoked: bool,
     /// Grant revision: bumped on every `grant` so a holder can fence a stale view
     /// of the grant (same epoch-fencing pattern as the formal kernel
     /// `ferryx_core::protocol_kernels::DeviceGrantKernel`).
@@ -187,6 +194,8 @@ pub struct GrantRequest {
 #[derive(Debug)]
 pub struct DeviceGrantStore {
     grants: RwLock<HashMap<String, DeviceGrant>>,
+    /// Held across one change and its write to disk, so changes never interleave.
+    commit: Mutex<()>,
     requests: RwLock<HashMap<String, GrantRequest>>,
     path: Option<PathBuf>,
 }
@@ -230,6 +239,7 @@ impl DeviceGrantStore {
             .unwrap_or_default();
         Self {
             grants: RwLock::new(grants),
+            commit: Mutex::new(()),
             requests: RwLock::new(HashMap::new()),
             path,
         }
@@ -241,43 +251,101 @@ impl DeviceGrantStore {
 
     /// The grant a device currently holds, if any.
     pub fn grant_for(&self, device_id: &str) -> Option<DeviceGrant> {
-        self.grants.read().get(device_id).cloned()
+        self.grants
+            .read()
+            .get(device_id)
+            .filter(|grant| !grant.revoked)
+            .cloned()
     }
 
-    pub fn list(&self) -> Vec<DeviceGrant> {
-        self.grants.read().values().cloned().collect()
+    /// Whether the owner has set this device's scope, by approving or revoking it.
+    pub fn is_owner_scoped(&self, device_id: &str) -> bool {
+        self.grants
+            .read()
+            .get(device_id)
+            .is_some_and(|grant| grant.owner_scoped)
+    }
+
+    pub fn has_owner_scopes(&self) -> bool {
+        self.grants.read().values().any(|grant| grant.owner_scoped)
+    }
+
+    /// Applies one change, visible only once it is on disk.
+    fn change<T>(
+        &self,
+        apply: impl FnOnce(&mut HashMap<String, DeviceGrant>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _commit = self.commit.lock();
+        let mut next = self.grants.read().clone();
+        let out = apply(&mut next)?;
+        self.persist(&next)?;
+        *self.grants.write() = next;
+        Ok(out)
+    }
+
+    fn insert(
+        grants: &mut HashMap<String, DeviceGrant>,
+        mut grant: DeviceGrant,
+    ) -> Result<DeviceGrant, String> {
+        let next_epoch = grants
+            .get(&grant.device_id)
+            .map(|existing| existing.epoch.saturating_add(1))
+            .unwrap_or(1);
+        if grant.epoch != 0 && grant.epoch < next_epoch.saturating_sub(1) {
+            return Err(format!(
+                "stale grant epoch {} for device {}",
+                grant.epoch, grant.device_id
+            ));
+        }
+        grant.epoch = next_epoch;
+        grants.insert(grant.device_id.clone(), grant.clone());
+        Ok(grant)
     }
 
     /// Issues or replaces a grant, fencing on the grant epoch: a reissue with a
     /// stale epoch is refused so two writers cannot resurrect a revoked scope.
-    pub fn grant(&self, mut grant: DeviceGrant) -> Result<DeviceGrant, String> {
-        {
-            let mut grants = self.grants.write();
-            let next_epoch = grants
-                .get(&grant.device_id)
-                .map(|existing| existing.epoch.saturating_add(1))
-                .unwrap_or(1);
-            if grant.epoch != 0 && grant.epoch < next_epoch.saturating_sub(1) {
-                return Err(format!(
-                    "stale grant epoch {} for device {}",
-                    grant.epoch, grant.device_id
-                ));
-            }
-            grant.epoch = next_epoch;
-            grants.insert(grant.device_id.clone(), grant.clone());
-        }
-        self.persist()?;
-        Ok(grant)
+    pub fn grant(&self, grant: DeviceGrant) -> Result<DeviceGrant, String> {
+        self.change(|grants| Self::insert(grants, grant))
     }
 
-    /// Deletes the device's grant (revocation path). Returns whether one existed.
-    pub fn revoke(&self, device_id: &str) -> Result<bool, String> {
+    /// Withdraws the device's access. `unrestricted` says the device has access without any
+    /// grant (Machine scope), so there is something to withdraw even then. Returns whether
+    /// access was withdrawn. It takes effect in memory even when the write to disk fails.
+    pub fn revoke(&self, device_id: &str, unrestricted: bool) -> Result<bool, String> {
         self.requests.write().remove(device_id);
-        let removed = self.grants.write().remove(device_id).is_some();
-        if removed {
-            self.persist()?;
-        }
-        Ok(removed)
+        let _commit = self.commit.lock();
+        let next = {
+            let mut grants = self.grants.write();
+            let existing = grants.get(device_id);
+            let withdraws = existing.map_or(unrestricted, |grant| !grant.revoked);
+            if !withdraws {
+                return Ok(false);
+            }
+            let epoch = existing.map_or(0, |grant| grant.epoch).saturating_add(1);
+            grants.insert(
+                device_id.to_string(),
+                DeviceGrant {
+                    device_id: device_id.to_string(),
+                    owner_scoped: true,
+                    revoked: true,
+                    epoch,
+                    ..DeviceGrant::default()
+                },
+            );
+            grants.clone()
+        };
+        self.persist(&next)?;
+        Ok(true)
+    }
+
+    /// Removes the owner's scope of a Machine-scope device, restoring its full access.
+    pub fn lift(&self, device_id: &str) -> Result<(), String> {
+        self.change(|grants| {
+            grants.remove(device_id);
+            Ok(())
+        })?;
+        self.requests.write().remove(device_id);
+        Ok(())
     }
 
     /// Replaces the device's grant with the owner's choice and clears its
@@ -295,6 +363,7 @@ impl DeviceGrantStore {
             device_id: device_id.to_string(),
             allowed_workspaces: workspaces,
             extra_sessions: sessions,
+            owner_scoped: true,
             ..DeviceGrant::default()
         })?;
         self.requests.write().remove(device_id);
@@ -308,16 +377,21 @@ impl DeviceGrantStore {
         workspace_id: &str,
         session_id: &str,
     ) -> Result<(), String> {
-        let mut grant = self.grant_for(device_id).unwrap_or_else(|| DeviceGrant {
-            device_id: device_id.to_string(),
-            ..DeviceGrant::default()
-        });
-        if grant.admits(workspace_id, Some(session_id), false) {
-            return Ok(());
-        }
-        grant.extra_sessions.push(session_id.to_string());
-        grant.epoch = 0;
-        self.grant(grant).map(drop)
+        self.change(|grants| {
+            let mut grant = grants
+                .get(device_id)
+                .cloned()
+                .unwrap_or_else(|| DeviceGrant {
+                    device_id: device_id.to_string(),
+                    ..DeviceGrant::default()
+                });
+            if grant.revoked || grant.admits(workspace_id, Some(session_id), false) {
+                return Ok(());
+            }
+            grant.extra_sessions.push(session_id.to_string());
+            grant.epoch = 0;
+            Self::insert(grants, grant).map(drop)
+        })
     }
 
     pub fn record_request(&self, device_id: &str, request: GrantRequest) {
@@ -389,8 +463,7 @@ impl DeviceGrantStore {
         if self.path.as_deref().is_none_or(Path::exists) {
             return Ok(());
         }
-        {
-            let mut grants = self.grants.write();
+        self.change(|grants| {
             for device_id in device_ids {
                 grants.insert(
                     device_id.clone(),
@@ -403,34 +476,33 @@ impl DeviceGrantStore {
                     },
                 );
             }
-        }
-        self.persist()
+            Ok(())
+        })
     }
 
     /// Drops grants whose device is no longer paired (idle expiry, journal
     /// pruning on the auth side). Returns the dropped device ids.
     pub fn retain_devices(&self, live: &dyn Fn(&str) -> bool) -> Result<Vec<String>, String> {
-        let dropped: Vec<String> = {
-            let mut grants = self.grants.write();
-            let before: Vec<String> = grants.keys().cloned().collect();
-            grants.retain(|device_id, _| live(device_id));
-            before
-                .into_iter()
-                .filter(|device_id| !grants.contains_key(device_id))
-                .collect()
-        };
-        if !dropped.is_empty() {
-            self.persist()?;
+        if self.grants.read().keys().all(|device_id| live(device_id)) {
+            return Ok(Vec::new());
         }
-        Ok(dropped)
+        self.change(|grants| {
+            let dropped: Vec<String> = grants
+                .keys()
+                .filter(|device_id| !live(device_id))
+                .cloned()
+                .collect();
+            grants.retain(|device_id, _| live(device_id));
+            Ok(dropped)
+        })
     }
 
-    fn persist(&self) -> Result<(), String> {
+    fn persist(&self, grants: &HashMap<String, DeviceGrant>) -> Result<(), String> {
         let Some(path) = self.path.as_deref() else {
             return Ok(());
         };
         let snapshot = PersistedDeviceGrants {
-            grants: self.grants.read().values().cloned().collect(),
+            grants: grants.values().cloned().collect(),
         };
         write_private_json(path, &snapshot)
             .map_err(|error| format!("persisting device grants to {}: {error}", path.display()))
@@ -483,8 +555,8 @@ mod tests {
                 allowed_workspaces: vec!["ws-a".into()],
                 allowed_sessions: Some(vec!["s-1".into()]),
                 extra_sessions: Vec::new(),
-                seeded: false,
                 epoch: 0,
+                ..DeviceGrant::default()
             })
             .expect("grant");
 
@@ -558,7 +630,7 @@ mod tests {
                 .expect("reissue");
             assert!(reissued.epoch > loaded.epoch);
             // Revoke deletes the grant.
-            assert!(store.revoke("phone").expect("revoke"));
+            assert!(store.revoke("phone", false).expect("revoke"));
             assert!(store.grant_for("phone").is_none());
         }
         // The revoke reached disk too.
@@ -577,7 +649,7 @@ mod tests {
             store.seed_pre_grant(&["old".to_string()]).expect("seed");
             assert!(store.session_exposed_to("old", "any-ws", "later-session", false));
             assert!(!store.session_exposed_to("old", "any-ws", "ssh-pane", true));
-            assert!(store.revoke("old").expect("revoke"));
+            assert!(store.revoke("old", false).expect("revoke"));
         }
         // A restart neither restores a revoked grant nor seeds a new pairing.
         let store = DeviceGrantStore::load(Some(path));
@@ -669,8 +741,8 @@ mod tests {
                 allowed_workspaces: vec!["ws-a".into()],
                 allowed_sessions: Some(vec!["s-1".into()]),
                 extra_sessions: Vec::new(),
-                seeded: false,
                 epoch: 0,
+                ..DeviceGrant::default()
             })
             .expect("grant");
 

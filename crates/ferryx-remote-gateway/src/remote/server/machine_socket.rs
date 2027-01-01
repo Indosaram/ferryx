@@ -85,7 +85,9 @@ pub fn machine_frame_mutates_input(message: &axum::extract::ws::Message) -> bool
         axum::extract::ws::Message::Binary(_) => true,
         axum::extract::ws::Message::Text(text) => matches!(
             serde_json::from_str::<MachineTerminalControl>(text),
-            Ok(MachineTerminalControl::Resize { .. } | MachineTerminalControl::Signal { .. })
+            Ok(MachineTerminalControl::Resize { .. }
+                | MachineTerminalControl::Signal { .. }
+                | MachineTerminalControl::InputTakeover { .. })
         ),
         _ => false,
     }
@@ -107,6 +109,14 @@ pub fn machine_socket_error(code: &str) -> (StatusCode, String) {
         _ => StatusCode::BAD_REQUEST,
     };
     (status, code.into())
+}
+
+/// Queues one control frame for the socket's writer.
+fn queue_control(controls: &mpsc::Sender<Message>, message: Message) -> Result<(), String> {
+    let control = machine_control(message).map_err(|_| "CONTROL_OVERFLOW".to_owned())?;
+    controls
+        .try_send(control)
+        .map_err(|_| "CONTROL_OVERFLOW".to_owned())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -298,6 +308,17 @@ pub async fn machine_terminal_upgrade(
                             successor.generation,
                         );
                     }
+                }
+                let replaced = controllers.get(&session_id).is_some_and(|current| {
+                    current.generation != generation
+                        && current.device == device_id
+                        && current.disconnected.lock().is_none()
+                });
+                if !replaced {
+                    crate::remote::input_fence::input_fence().lock().release(
+                        &session_id,
+                        &crate::remote::input_fence::InputDevice::PairedHost(device_id.clone()),
+                    );
                 }
             }
             #[cfg(any(test, feature = "test-support"))]
@@ -1179,22 +1200,16 @@ pub async fn handle_machine_terminal_socket(
                 match message {
                     Message::Binary(bytes) if bytes.len() <= 64 * 1024 => {
                         // Input fencing (todo 12): the paired host types as a synthetic device;
-                        // a held pane refuses its bytes before any reaches the program.
-                        let input_device =
-                            crate::remote::input_fence::InputDevice::PairedHost(device.id.clone());
-                        use crate::remote::input_fence::{
-                            classify_input, input_fence, InputFenceVerdict,
-                        };
-                        let admitted = matches!(
-                            input_fence().lock().admit_and_note(
-                                &target.session_id,
-                                &input_device,
-                                classify_input(&bytes)
+                        // a held pane refuses its bytes before any reaches the program and tells
+                        // the viewer who holds it.
+                        if let Some(refusal) = input_fence_refusal_message(
+                            &crate::remote::input_fence::InputDevice::PairedHost(
+                                device.id.clone(),
                             ),
-                            InputFenceVerdict::Admitted { .. }
-                        );
-                        if !admitted {
-                            return Err(crate::remote::input_fence::INPUT_HELD_CODE.to_string());
+                            &target.session_id,
+                            &bytes,
+                        ) {
+                            return queue_control(&controls, refusal);
                         }
                         note_remote_input(&state, &bytes);
                         // Typing here makes this viewer the size driver, so its size takes over.
@@ -1329,25 +1344,14 @@ pub async fn handle_machine_terminal_socket(
                             }) if supplied.0 == generation && signal == "interrupt" => {
                                 // An interrupt is typing: the fence refuses a non-holder's
                                 // Ctrl-C so it never reaches the program (todo 12).
-                                let input_device =
-                                    crate::remote::input_fence::InputDevice::PairedHost(
+                                if let Some(refusal) = input_fence_refusal_message(
+                                    &crate::remote::input_fence::InputDevice::PairedHost(
                                         device.id.clone(),
-                                    );
-                                use crate::remote::input_fence::{
-                                    input_fence, InputFenceVerdict, InputKind,
-                                };
-                                let admitted = matches!(
-                                    input_fence().lock().admit_and_note(
-                                        &target.session_id,
-                                        &input_device,
-                                        InputKind::Typing
                                     ),
-                                    InputFenceVerdict::Admitted { .. }
-                                );
-                                if !admitted {
-                                    return Err(
-                                        crate::remote::input_fence::INPUT_HELD_CODE.to_string()
-                                    );
+                                    &target.session_id,
+                                    b"\x03",
+                                ) {
+                                    return queue_control(&controls, refusal);
                                 }
                                 #[cfg(feature = "local-split-qa")]
                                 let obs_seq = machine_delivery_observer::record_ingress(
@@ -1369,6 +1373,17 @@ pub async fn handle_machine_terminal_socket(
                                 );
                                 res
                             }
+                            Ok(MachineTerminalControl::InputTakeover {
+                                generation: supplied,
+                            }) if supplied.0 == generation => queue_control(
+                                &controls,
+                                input_takeover_message(
+                                    &crate::remote::input_fence::InputDevice::PairedHost(
+                                        device.id.clone(),
+                                    ),
+                                    &target.session_id,
+                                ),
+                            ),
                             Ok(MachineTerminalControl::HistoryBackfill {
                                 generation: supplied,
                             }) if supplied.0 == generation && deferred_offered => {

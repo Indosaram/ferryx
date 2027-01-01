@@ -58,6 +58,7 @@ mod events_socket;
 mod file_routes;
 pub mod gateway_listener;
 mod git_routes;
+mod grant_scope;
 mod grid_socket;
 mod input_writes;
 mod machine_http;
@@ -747,6 +748,10 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
         .fallback(remote_fallback)
         .method_not_allowed_fallback(remote_method_not_allowed)
         .layer(axum::middleware::from_fn(bot_admission_middleware))
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&state),
+            grant_scope::scoped_device_middleware,
+        ))
         .layer(axum::middleware::from_fn_with_state(
             Arc::clone(&state),
             token_lifetime_middleware,

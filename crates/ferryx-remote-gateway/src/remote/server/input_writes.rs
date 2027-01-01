@@ -142,7 +142,7 @@ pub async fn run_sequenced_write<E>(
 /// sequence admission, so a refused numbered frame does not consume its
 /// sequence number. Terminal reports are exempt (always admitted, never
 /// acquire). Returns the `inputHeld` refusal frame when another device holds.
-fn input_fence_refusal_message(
+pub fn input_fence_refusal_message(
     device: &crate::remote::input_fence::InputDevice,
     session_id: &str,
     data: &[u8],

@@ -242,6 +242,8 @@ const MAX_UNACKED_INPUT_FRAMES = 1_024;
 const INPUT_ACK_CAPABILITY = "inputAckV1";
 /** `inputAck=1` asks a gateway terminal socket for sequenced input; a host without it ignores it. */
 const INPUT_ACK_QUERY_VALUE = "1";
+/** Asks the host to say why it refuses this device in a frame: a refused upgrade is unreadable here. */
+const REFUSAL_QUERY_VALUE = "frame";
 
 export type AttachRoute = { readonly kind: "direct" | "relay"; readonly origin: string };
 
@@ -613,6 +615,7 @@ function terminalSocketUrl(
       url.searchParams.set("rows", String(geometry.rows));
     }
     url.searchParams.set("inputAck", INPUT_ACK_QUERY_VALUE);
+    url.searchParams.set("refusal", REFUSAL_QUERY_VALUE);
     return url.toString();
   };
 
@@ -633,6 +636,7 @@ function terminalSocketUrl(
     query.set("rows", String(geometry.rows));
   }
   query.set("inputAck", INPUT_ACK_QUERY_VALUE);
+  query.set("refusal", REFUSAL_QUERY_VALUE);
   return remoteSocketTarget(transportUrl, `${target}?${query.toString()}`, token, signal);
 }
 
@@ -697,6 +701,9 @@ function blockedReasonCopy(reason: string): string | undefined {
       return userFacingError({ code: "UNAUTHORIZED" });
     case "permission_denied":
       return "Your computer refused access to this terminal.";
+    case "SESSION_NOT_GRANTED_TO_DEVICE":
+    case "SESSION_OUT_OF_DEVICE_SCOPE":
+      return userFacingError({ code: reason });
     case "DIRECT_ROUTE_UNAVAILABLE":
       return "No direct route to this computer is known. Switch the connection to Auto or Relay to continue.";
     case "STALE_EPOCH":
@@ -1435,8 +1442,11 @@ export function RemoteTerminal({
   /* Input fencing (todo 12): the indicator's takeover action asks the host for the input right.
      The terminal/grid socket answers `inputOwnership` and the next write goes through. */
   const sendInputTakeover = useCallback(() => {
-    sendPayload(JSON.stringify({ type: "inputTakeover" }));
-  }, [sendPayload]);
+    // The machine socket fences every control frame by its generation.
+    sendPayload(JSON.stringify(machineTransport
+      ? { type: "inputTakeover", generation: machineGenerationRef.current }
+      : { type: "inputTakeover" }));
+  }, [machineTransport, sendPayload]);
 
   /* The machine tunnel always requests render=grid, so a fenced scroll is grid-only by
      construction; the legacy gateway keeps its unfenced {type:"scroll"} frame. */
@@ -2385,6 +2395,30 @@ export function RemoteTerminal({
                 applyInputControl(inputControl);
                 return;
               }
+              // The owner's device grant refused this terminal. Redialing cannot change that:
+              // Retry is for after an approval, and an out-of-scope device picks another.
+              if (parsed?.type === "accessRefused" && typeof parsed.code === "string") {
+                latestValidatedOutcome = {
+                  type: "terminalOutcome",
+                  target: {
+                    sessionId: socketRequest.sessionId,
+                    backendSessionId: socketRequest.sessionId,
+                    daemonEpoch: daemonEpoch == null ? "" : String(daemonEpoch).trim(),
+                  },
+                  incarnation: currentIncarnation ?? "",
+                  generation: null,
+                  state: "blocked",
+                  blockedReason: parsed.code,
+                  exitCode: null,
+                };
+                setTerminalOutcome(latestValidatedOutcome);
+                outcomeGatesRetry = true;
+                clearHandshakeTimer();
+                clearReconnectTimer();
+                isTerminalReadyRef.current = false;
+                setConnected(false);
+                return;
+              }
               // Input fencing (todo 12): the host refused our write because another device holds
               // the input right. Show the indicator with a takeover action.
               if (parsed?.type === "inputHeld") {
@@ -2636,7 +2670,7 @@ export function RemoteTerminal({
         const displace = takeoverBudgetRef.current;
         takeoverBudgetRef.current = false;
         if (displace) onTakeoverConsumed?.();
-        const pathAndQuery = `/api/v1/terminal/${encodeURIComponent(socketRequest.sessionId)}?daemonEpoch=${encodeURIComponent(epoch)}&render=grid${displace ? "&takeover=1" : ""}${attachedEndSequence ? `&afterSequence=${attachedEndSequence}` : ""}`;
+        const pathAndQuery = `/api/v1/terminal/${encodeURIComponent(socketRequest.sessionId)}?daemonEpoch=${encodeURIComponent(epoch)}&render=grid&refusal=${REFUSAL_QUERY_VALUE}${displace ? "&takeover=1" : ""}${attachedEndSequence ? `&afterSequence=${attachedEndSequence}` : ""}`;
         try {
           const socketOrPromise = createWebSocket(pathAndQuery);
           if (socketOrPromise instanceof Promise) {
@@ -2671,6 +2705,7 @@ export function RemoteTerminal({
           query.set("rows", String(socketRequest.geometry.rows));
         }
         query.set("inputAck", INPUT_ACK_QUERY_VALUE);
+        query.set("refusal", REFUSAL_QUERY_VALUE);
         try {
           Promise.resolve(createWebSocket(`/api/v1/terminal/${socketRequest.sessionId}?${query.toString()}`))
             .then(initSocket)
@@ -4344,6 +4379,15 @@ export function RemoteTerminal({
                     Back to chat
                   </button>
                 ) : null
+              ) : terminalOutcome?.blockedReason === "SESSION_OUT_OF_DEVICE_SCOPE" && onBack ? (
+                <button
+                  type="button"
+                  data-testid="remote-terminal-reselect"
+                  onClick={onBack}
+                  className="min-h-11 rounded-md bg-chat-primary px-5 text-sm font-medium text-chat-primary-foreground transition-colors hover:bg-chat-primary/90 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  Choose another terminal
+                </button>
               ) : (
                 <button
                   type="button"

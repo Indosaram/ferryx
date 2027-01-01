@@ -68,6 +68,12 @@ pub struct RemoteGrantInfo {
     pub device_id: String,
     pub device_name: String,
     pub granted: bool,
+    /// A Machine-scope pairing, which has full host access until the owner scopes it.
+    #[serde(default)]
+    pub machine: bool,
+    /// Whether the device is limited to what is listed here.
+    #[serde(default)]
+    pub restricted: bool,
     /// Workspace ids, or `*` for every local pane.
     #[serde(default)]
     pub allowed_workspaces: Vec<String>,
