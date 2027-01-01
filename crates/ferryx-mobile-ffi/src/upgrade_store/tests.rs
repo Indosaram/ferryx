@@ -877,6 +877,27 @@ fn a_take_over_waits_for_the_store_of_the_attach_key() {
 }
 
 #[test]
+fn the_former_key_stays_until_the_tokens_of_the_car_are_gone() {
+    let phone = Phone::new();
+    let mut web = used_app();
+    web.start(&phone.store()).unwrap();
+    let former = phone.use_car();
+    let tokens = phone.dir.path().join("device-tokens.json");
+    let aside = phone.dir.path().join("aside");
+    // No file can take the place of a directory.
+    std::fs::rename(&tokens, &aside).unwrap();
+    std::fs::create_dir(&tokens).unwrap();
+    assert_eq!(phone.start_native(&web), Err(StoreError::KeyUnavailable));
+    assert!(phone.core_key() == former);
+    assert_eq!(owner(&phone), "web");
+    std::fs::remove_dir(&tokens).unwrap();
+    std::fs::rename(&aside, &tokens).unwrap();
+    phone.start_native(&web).unwrap();
+    assert!(phone.core_key() != former);
+    assert_eq!(phone.car_tokens(), 0);
+}
+
+#[test]
 fn without_a_usable_page_key_the_core_keeps_its_own() {
     let (_, one) = attach_key();
     let broken = one.replace("\"privateKey\":\"", "\"privateKey\":\"AAAA");
