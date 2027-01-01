@@ -27,6 +27,7 @@ pub use ferryx_remote_gateway::remote::{
     machine_operation_journal, mail_api, push_actor, reference_chat, repo_discovery, resources_api,
     session_api, ssh, ssh_server, state, tcp_forward, theme_api, vault_approval_push,
     vault_sync_api, webrtc_direct, workspace_api, workspace_catalog, worktree_file_read,
+    worktree_file_stream,
 };
 pub use ferryx_remote_push::{apns, push};
 pub use ferryx_remote_relay_client as relay_client;
