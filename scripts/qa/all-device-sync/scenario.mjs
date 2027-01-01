@@ -189,7 +189,7 @@ export async function scenario({ cluster, plan, options, report }) {
     return desktop;
   };
 
-  /** Closes the window as its close button does, and waits until the app is gone. */
+  /** Presses the window's close button, and waits until the app is gone. A pressed alt+F4 can end up in the terminal. */
   const quit = async (desktop) => {
     const { env } = desktop;
     const running = () => processesOf(`FERRYX_SESSION_DIR=${desktop.sessionDir}`).find((pid) => {
@@ -200,7 +200,11 @@ export async function scenario({ cluster, plan, options, report }) {
     });
     // Another desktop may share the X server.
     const windows = (await x11(env, 'search', '--all', '--onlyvisible', '--pid', String(running()), '--name', '.')).trim().split('\n');
-    for (const window of windows) await x11(env, 'windowactivate', '--sync', window, 'key', '--clearmodifiers', 'alt+F4');
+    for (const window of windows) {
+      const at = Object.fromEntries((await x11(env, 'getwindowgeometry', '--shell', window)).trim().split('\n').map((line) => line.split('=')));
+      // The button ends the title bar, above the right corner of the page.
+      await x11(env, 'windowactivate', '--sync', window, 'mousemove', '--sync', String(Number(at.X) + Number(at.WIDTH) - 10), String(Number(at.Y) - 11), 'click', '1');
+    }
     await waitUntil(() => !running(), { timeoutMs: 20_000, label: `${desktop.name} gone after its window closed` }).catch((error) => {
       if (!desktop.old) throw error;
       inform(desktop, 'quit', error.message);
