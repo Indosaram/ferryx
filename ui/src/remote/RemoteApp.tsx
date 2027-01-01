@@ -4445,8 +4445,13 @@ export const RemoteHostConnection: React.FC<{
     }, CONFIRMATION_TIMEOUT_MS);
   }, [clearPendingSelection]);
 
+  /** What this page is doing by itself: following the desktop, reopening the last session. A tap goes before it. */
+  const selectsByItself = (option: RemoteContextOption | null) => option !== null &&
+    (option === followSelectionRef.current || initialAccountTargetRef.current?.continuitySource === "restore");
+
   const selectContextOnce = useCallback(async (requestedOption: RemoteContextOption, createTerminal = false, source: "explicit" | "restore" | "follow" = "explicit", capturedPublication?: PhoneContinuityPublication | null, launchOptions?: SelectContextLaunchOptions): Promise<boolean> => {
     const startup: SessionCreateStartup = launchOptions?.startup ?? { kind: "shell" };
+    if (token && source === "explicit" && selectsByItself(pendingSelectionRef.current)) clearPendingSelection();
     if (!token || pendingSelectionRef.current) {
       launchOptions?.onSettled?.();
       return false;
@@ -9861,11 +9866,8 @@ export const RemoteHostConnection: React.FC<{
     </div>
   ) : null;
 
-  const selectsByItself = (option: RemoteContextOption | null) => option !== null &&
-    (option === followSelectionRef.current || initialAccountTarget?.continuitySource === "restore");
   const selectAccountOption = async (accountOpt: AccountWorktreeOption, source: "explicit" | "restore" = "explicit", createTerminal = false, launchOptions?: SelectContextLaunchOptions): Promise<boolean> => {
     if (planLimitSuspendedRef.current) return false;
-    // A tap goes before what this page is doing by itself: reopening the last session, following the desktop.
     if (accountAcquireInFlightRef.current && !(source === "explicit" && accountAcquireInFlightRef.current.source === "restore")) return false;
     if (pendingSelectionRef.current) {
       if (source !== "explicit" || !selectsByItself(pendingSelectionRef.current)) return false;
