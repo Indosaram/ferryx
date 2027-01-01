@@ -1,5 +1,8 @@
 const path = require("node:path");
 const { getDefaultConfig } = require("expo/metro-config");
+const { writeSymbolFont } = require("./scripts/symbol-font.cjs");
+
+writeSymbolFont();
 
 const config = getDefaultConfig(__dirname);
 // src/ui/theme/engine.js uses the theme code of the desktop app, src/connection/wire the shared
