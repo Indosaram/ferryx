@@ -365,7 +365,7 @@ export async function scenario({ cluster, plan, options, report }) {
             else await client.selectTab(tab.id);
             if (client instanceof Desktop && client.machine.role === 'b') record('b', client.sessionOf(leafId));
             await client.until(`the word ${word}`, async () => {
-              if (!tookOver) tookOver = await client.takeOver();
+              if (!tookOver) tookOver = await client.takeOver(leafId);
               last = await read(client, leafId);
               return last.text.includes(word) && (last.colors === undefined || last.colors > CURSOR_COLORS);
             }, CONTENT_LIMIT_MS);
@@ -432,7 +432,7 @@ export async function scenario({ cluster, plan, options, report }) {
         if (client instanceof Phone) await client.openSession(sessionId);
         else await client.selectTab(tab);
         await client.until(`line ${count} of ${label}`, async () => {
-          if (!tookOver) tookOver = await client.takeOver();
+          if (!tookOver) tookOver = await client.takeOver(leafId);
           text = client instanceof Phone ? await client.screenText() : (await client.paneContent(leafId)).text;
           return numbers().at(-1) === count;
         }, 60_000);

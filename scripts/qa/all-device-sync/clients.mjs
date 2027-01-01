@@ -62,10 +62,19 @@ class Session {
     return element ? element[ELEMENT] : null;
   }
 
+  /** Brings an element into view; false while it or what holds it still slides, when a press would hit its neighbour. */
+  rests(element) {
+    return this.run(`
+      const [node] = arguments;
+      node.scrollIntoView({ block: "nearest", behavior: "instant" });
+      return !document.getAnimations().some(({ playState, effect }) => playState === "running" && effect.getComputedTiming().iterations !== Infinity
+        && effect.target?.contains(node) && effect.getKeyframes().some((frame) => ["transform", "translate", "top", "bottom", "height"].some((name) => name in frame)));`, { [ELEMENT]: element });
+  }
+
   async click(selector, text = null, timeoutMs = 30_000) {
     await this.until(`click ${selector} ${text ?? ''}`, async () => {
       const element = await this.find(selector, text);
-      if (!element) return false;
+      if (!element || !(await this.rests(element))) return false;
       try {
         await this.call('POST', `/element/${element}/click`, {});
       } catch (error) {
@@ -244,8 +253,9 @@ export class Desktop extends Session {
   sessionOf(leafId) { return this.savedSession(leafId); }
 
   /** Presses "Use here" when the shown pane says another device controls it, and tells whether it did. */
-  async takeOver() {
-    const button = await this.find('[data-testid="terminal-pane-overlay"] button', 'Use here');
+  /** The other pane of a split can be held by another device too: only the one that is read counts. */
+  async takeOver(leafId = null) {
+    const button = await this.find(`${leafId ? `[data-leaf-id="${leafId}"] ` : ''}[data-testid="terminal-pane-overlay"] button`, 'Use here');
     if (button) await this.call('POST', `/element/${button}/click`, {});
     return Boolean(button);
   }
