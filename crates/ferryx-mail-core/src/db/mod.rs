@@ -485,16 +485,18 @@ pub fn init_database_pool(db_path: &Path) -> Result<SqlitePool, AppError> {
 /// closes. Content that is no database under this key (plain text, another key, damage) is an
 /// answer, and opening it decides what to do. Any other failure is none, and then the store may not
 /// be opened: that could convert, migrate or replace it.
+///
+/// A store whose writer was killed can need SQLite's own recovery before anything can be read: a
+/// rollback journal put back, or a log without its index. Only a writable connection may do that.
 fn refuse_newer_schema(db_path: &Path, key: Option<&str>) -> Result<(), AppError> {
     if !db_path.exists() {
         return Ok(());
     }
-    let read = || -> rusqlite::Result<Connection> {
+    use rusqlite::{ffi, OpenFlags};
+    let read = |access: OpenFlags| -> rusqlite::Result<Connection> {
         let conn = Connection::open_with_flags(
             vfs_uri(db_path),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                | rusqlite::OpenFlags::SQLITE_OPEN_URI
-                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            access | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         conn.set_db_config(
             rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
@@ -507,7 +509,19 @@ fn refuse_newer_schema(db_path: &Path, key: Option<&str>) -> Result<(), AppError
         probe_readable(&conn)?;
         Ok(conn)
     };
-    match read() {
+    let needs_recovery = |error: &rusqlite::Error| {
+        matches!(error, rusqlite::Error::SqliteFailure(failure, _) if matches!(
+            failure.extended_code,
+            ffi::SQLITE_READONLY_ROLLBACK
+                | ffi::SQLITE_READONLY_RECOVERY
+                | ffi::SQLITE_READONLY_CANTINIT
+        ))
+    };
+    let opened = match read(OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Err(error) if needs_recovery(&error) => read(OpenFlags::SQLITE_OPEN_READ_WRITE),
+        opened => opened,
+    };
+    match opened {
         Ok(conn) => migrations::check_schema_version(&conn),
         Err(error) if is_not_a_database(&error) => Ok(()),
         Err(error) => Err(db_step_error("schema version check", db_path, &error)),

@@ -254,3 +254,60 @@ fn a_newer_version_only_in_the_write_ahead_log_is_refused_and_unchanged() {
     refused(init_encrypted_database_pool(&path, KEY).err());
     assert!(contents(&path) == before, "the refused store changed");
 }
+
+/// The store as a writer leaves it that was killed inside a transaction, in the journal mode of
+/// older builds: changed pages in the file, and the journal that undoes them.
+fn killed_writer(name: &str, newer: bool) -> (std::path::PathBuf, Vec<u8>) {
+    let source = temp_db_path(&format!("{name}-source"));
+    let pool = init_encrypted_database_pool(&source, KEY).unwrap().pool;
+    let conn = pool.get().unwrap();
+    insert_account(&conn, "kept");
+    if newer {
+        raise_schema(&conn);
+    }
+    conn.query_row("PRAGMA journal_mode=DELETE", [], |_| Ok(()))
+        .unwrap();
+    let committed = std::fs::read(&source).unwrap();
+    conn.execute_batch(
+        "PRAGMA cache_size=1; BEGIN IMMEDIATE; DELETE FROM accounts; \
+         CREATE TABLE filler (data BLOB); \
+         INSERT INTO filler SELECT randomblob(4000) FROM \
+         (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) \
+         SELECT i FROM n);",
+    )
+    .unwrap();
+    let path = temp_db_path(name);
+    for file in ["mail.db", "mail.db-journal"] {
+        std::fs::copy(source.with_file_name(file), path.with_file_name(file)).unwrap();
+    }
+    assert!(
+        std::fs::read(&path).unwrap() != committed,
+        "the test needs a half-written store"
+    );
+    conn.execute_batch("ROLLBACK").unwrap();
+    (path, committed)
+}
+
+#[test]
+fn a_store_whose_writer_was_killed_recovers() {
+    let (path, _) = killed_writer("hot-journal", false);
+    let pool = init_encrypted_database_pool(&path, KEY).unwrap();
+    assert!(pool.encrypted);
+    let kept: String = pool
+        .pool
+        .get()
+        .unwrap()
+        .query_row("SELECT id FROM accounts", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(kept, "kept");
+}
+
+#[test]
+fn a_killed_writers_store_of_a_newer_build_is_recovered_and_refused() {
+    let (path, committed) = killed_writer("hot-journal-newer", true);
+    refused(init_encrypted_database_pool(&path, KEY).err());
+    assert!(
+        std::fs::read(&path).unwrap() == committed,
+        "the store changed"
+    );
+}
