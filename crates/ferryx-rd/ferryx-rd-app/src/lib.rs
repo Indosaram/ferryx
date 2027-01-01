@@ -28,6 +28,7 @@ mod receiver_stats;
 #[cfg(feature = "maho-relay")]
 pub mod relay;
 mod session;
+pub mod share_grant;
 
 pub use abr::*;
 pub use agent_error::*;

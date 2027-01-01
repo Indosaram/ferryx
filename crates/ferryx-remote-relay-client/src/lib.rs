@@ -1580,7 +1580,7 @@ impl RelayClient {
             let gateway_addr = gateway_addr.clone();
             let registry = Arc::clone(&registry);
             async move {
-                ferryx_remote_core::session_transport::connect_registered_gateway(
+                ferryx_remote_core::session_transport::connect_relayed_gateway(
                     gateway_addr,
                     device_key,
                     &registry,

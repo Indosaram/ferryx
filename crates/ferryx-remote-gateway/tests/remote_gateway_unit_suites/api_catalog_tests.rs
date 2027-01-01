@@ -106,6 +106,26 @@ fn resolve_path(argument: &str) -> String {
             "HANDOFF_RESOLVE_ROUTE",
             crate::remote::remote_desktop::HANDOFF_RESOLVE_ROUTE,
         ),
+        #[cfg(feature = "remote-desktop")]
+        (
+            "SHARE_ISSUE_ROUTE",
+            crate::remote::remote_desktop::SHARE_ISSUE_ROUTE,
+        ),
+        #[cfg(feature = "remote-desktop")]
+        (
+            "SHARE_REDEEM_ROUTE",
+            crate::remote::remote_desktop::SHARE_REDEEM_ROUTE,
+        ),
+        #[cfg(feature = "remote-desktop")]
+        (
+            "SHARE_LIST_ROUTE",
+            crate::remote::remote_desktop::SHARE_LIST_ROUTE,
+        ),
+        #[cfg(feature = "remote-desktop")]
+        (
+            "SHARE_REVOKE_ROUTE",
+            crate::remote::remote_desktop::SHARE_REVOKE_ROUTE,
+        ),
     ];
     constants
         .iter()
