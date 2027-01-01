@@ -1,5 +1,10 @@
 [
  {
+  "composing": "lsd",
+  "committed": "ls",
+  "corrects": false
+ },
+ {
   "composing": "teh",
   "committed": "the",
   "corrects": true

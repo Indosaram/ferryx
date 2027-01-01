@@ -59,8 +59,8 @@ final class TerminalViewInputTests: XCTestCase {
 
   /// A key that has no command of its own: `typed` is what the layout makes of it with the modifiers
   /// held, `plain` what it makes without.
-  private func press(_ typed: String, _ plain: String, _ flags: UIKeyModifierFlags) {
-    view.pressesBegan([Press(Key(typed, plain, flags))], with: nil)
+  private func press(_ typed: String, _ plain: String, _ flags: UIKeyModifierFlags, _ code: UIKeyboardHIDUsage = .keyboardSlash) {
+    view.pressesBegan([Press(Key(typed, plain, flags, code))], with: nil)
   }
 
   private func mark(_ text: String) {
@@ -131,7 +131,7 @@ final class TerminalViewInputTests: XCTestCase {
   func testOptionAsMeta() {
     view.optionAsMeta = true
     press("b", "b", .alternate)
-    press("B", "b", [.alternate, .shift])
+    press("b", "b", [.alternate, .shift])
     press("7", "7", .alternate)
     assertEvents(["input:\u{1B}b", "input:\u{1B}B", "input:\u{1B}7"])
     // A German layout: Shift+7 is a slash, which the key says itself.
@@ -141,7 +141,7 @@ final class TerminalViewInputTests: XCTestCase {
 
   func testShiftedCharactersComeFromTheLayout() {
     // German: Ctrl+Shift+7 is Ctrl+/, which has no control character; Shift+ß is "?".
-    press("?", "ß", [.control, .shift])
+    press("?", "ß", [.control, .shift], .keyboardHyphen)
     assertEvents(["input:\u{7F}"])
   }
 
@@ -244,6 +244,9 @@ final class TerminalViewInputTests: XCTestCase {
     let ways: [(String, () -> Void)] = [
       ("reset", { self.view.reset() }),
       ("background", { NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil) }),
+      ("resigning active", { NotificationCenter.default.post(name: UIApplication.willResignActiveNotification, object: nil) }),
+      ("scene deactivation", { NotificationCenter.default.post(name: UIScene.willDeactivateNotification, object: nil) }),
+      ("window resigning key", { NotificationCenter.default.post(name: UIWindow.didResignKeyNotification, object: window) }),
       ("removal", { self.view.removeFromSuperview() })
     ]
     for (name, way) in ways {
@@ -276,6 +279,49 @@ final class TerminalViewInputTests: XCTestCase {
       view.insertText("a\nb")
       assertEvents(["paste:a\nb"], name)
     }
+  }
+
+  func testMetaKeepsShiftOnEveryLayout() {
+    view.optionAsMeta = true
+    press("ㅠ", "ㅠ", [.alternate, .shift], .keyboardB)
+    assertEvents(["input:\u{1B}B"])
+  }
+
+  func testAControlCharacterTheKeyGivesIsSentAsItIs() {
+    press("\u{1F}", "-", [.control, .shift], .keyboardHyphen)
+    assertEvents(["input:\u{1F}"])
+    // Tab has a command, which sends it.
+    press("\t", "\t", .control, .keyboardTab)
+    assertEvents([])
+  }
+
+  func testAccentedDigitKeysOfAZERTYAreDigitsAsInTheWebClient() {
+    view.optionAsMeta = true
+    press("é", "é", .control, .keyboard2)
+    press("é", "é", .alternate, .keyboard2)
+    assertEvents(["input:\u{0}", "input:\u{1B}2"])
+  }
+
+  func testTheEndOfAHandledPressStaysInTheView() {
+    final class Parent: UIView {
+      var ended = 0
+      var cancelled = 0
+      override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {}
+      override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) { ended += presses.count }
+      override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) { cancelled += presses.count }
+    }
+    let parent = Parent()
+    parent.addSubview(view)
+    let handled: Set<UIPress> = [Press(Key("\u{3}", "c", .control, .keyboardC))]
+    view.pressesBegan(handled, with: nil)
+    view.pressesEnded(handled, with: nil)
+    view.pressesBegan(handled, with: nil)
+    view.pressesCancelled(handled, with: nil)
+    XCTAssertEqual([parent.ended, parent.cancelled], [0, 0])
+    let other: Set<UIPress> = [Press(Key("x", "x", [], .keyboardX))]
+    view.pressesBegan(other, with: nil)
+    view.pressesEnded(other, with: nil)
+    XCTAssertEqual(parent.ended, 1)
   }
 
   func testAChordComesAfterTheHeldSyllable() {
