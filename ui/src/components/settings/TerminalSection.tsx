@@ -288,9 +288,9 @@ export function TerminalSection({
           {unsupportedGhosttyKeys.length > 0 ? (
             <div
               role="alert"
-              className="mt-2 flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-2"
+              className="mt-2 flex items-start gap-2 rounded-md border border-status-warning/40 bg-status-warning/10 px-2.5 py-2"
             >
-              <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-amber-500" />
+              <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-status-warning" />
               <div className="text-[13px] leading-[18px] text-muted-foreground">
                 <span className="font-medium text-foreground">
                   Ferryx cannot honor {unsupportedGhosttyKeys.length === 1 ? "this Ghostty key" : "these Ghostty keys"}:{" "}
