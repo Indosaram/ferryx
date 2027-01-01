@@ -58,6 +58,9 @@ let cleaning = null;
 const clean = () => (cleaning ??= (async () => {
   await cluster?.cleanup();
   await endProcesses(runDir);
+  // What the account and relay servers said goes with the run directory otherwise.
+  const serverLogs = path.join(runDir, 'cluster', 'logs');
+  if (existsSync(serverLogs)) cpSync(serverLogs, path.join(evidence, 'logs', 'servers'), { recursive: true });
   if (oldCheckout) {
     for (const args of [['worktree', 'remove', '--force', oldCheckout], ['worktree', 'prune']]) {
       await Bun.spawn(['git', '-C', repoRoot, ...args], { stdout: 'ignore', stderr: 'ignore' }).exited;
