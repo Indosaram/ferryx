@@ -4,7 +4,7 @@ import type { ReactElement } from "react";
 import { Platform } from "react-native";
 
 import { Button, createMemoryThemeStorage, ErrorNote, haptic, Loading, QuestionCard, Row, RowGroup, SwitchRow, Text, TextField, ThemeProvider } from ".";
-import { GalleryApp } from "./gallery/GalleryApp";
+import { App } from "../App";
 import { type PageName, pages } from "./gallery/pages";
 import { keepWords } from "./keepWords";
 
@@ -14,6 +14,8 @@ jest.mock("expo-haptics", () => ({
   notificationAsync: jest.fn(),
   selectionAsync: jest.fn(),
 }));
+
+jest.mock("expo-constants", () => ({ __esModule: true, default: { expoConfig: { extra: { internal: true } } } }));
 
 const render = (element: ReactElement) => renderNative(<ThemeProvider storage={createMemoryThemeStorage()}>{element}</ThemeProvider>);
 
@@ -116,7 +118,10 @@ test("a failure is felt as the platform's error", () => {
 });
 
 test.each(Object.keys(pages) as PageName[])("the gallery shows the %s page", async page => {
-  await renderNative(<GalleryApp />);
-  await fireEvent.press(screen.getByTestId(`page-${page}`));
+  await renderNative(<App />);
+  const layout = { x: 0, y: 0, width: 390, height: 700 };
+  await fireEvent(screen.getByTestId("facts"), "layout", { nativeEvent: { layout } });
+  await fireEvent.press(screen.getByTestId("open-gallery"));
+  await fireEvent.press(await screen.findByTestId(`page-${page}`));
   expect(screen.getByTestId(page === "list" ? "list" : `content-${page}`)).toBeOnTheScreen();
 });

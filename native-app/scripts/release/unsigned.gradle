@@ -1,0 +1,14 @@
+// Applied with --init-script: the release build type carries no signing key, so the build host
+// produces unsigned artifacts and signing happens on the owner's machine (sign-android.mjs).
+allprojects { app ->
+  plugins.withId('com.android.application') {
+    // After app/build.gradle has run and before the variants and their bundle tasks exist.
+    androidComponents.finalizeDsl { android ->
+      android.buildTypes.release.signingConfig = null
+      // The crash QA build starts from an entry that can crash and hang on request.
+      if (app.findProperty('ferryxCrashQa') == 'true') {
+        app.extensions.getByName('react').entryFile.set(app.rootProject.file('../modules/ferryx-crash/qa/entry.ts'))
+      }
+    }
+  }
+}

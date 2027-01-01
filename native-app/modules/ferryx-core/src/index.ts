@@ -6,7 +6,6 @@ import * as bindings from "./generated";
 import { closeBeforeReload, createFerryxCore, type CoreErrorCode, type NativeCore } from "./core";
 
 export * from "./core";
-export * from "./initFailure";
 export { bindings };
 
 const BRIDGE_CODES: Record<bindings.BridgeError_Tags, CoreErrorCode> = {

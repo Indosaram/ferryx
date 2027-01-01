@@ -1,0 +1,10 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "modules": ["FerryxCrashModule"],
+    "appDelegateSubscribers": ["FerryxCrashAppDelegate"]
+  },
+  "android": {
+    "modules": ["com.ferryx.crash.FerryxCrashModule"]
+  }
+}

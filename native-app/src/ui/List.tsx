@@ -35,7 +35,8 @@ export function List<Item>({ data, keyOf, renderItem, estimatedItemSize, header,
       ListHeaderComponent={header}
       ListEmptyComponent={empty}
       contentInsetAdjustmentBehavior="automatic"
-      contentContainerStyle={Platform.OS === "android" && { paddingBottom: insets.bottom }}
+      // Android draws under its navigation bar: end above it, so that no row shows through the buttons.
+      style={Platform.OS === "android" && { marginBottom: insets.bottom }}
       keyboardShouldPersistTaps="handled"
       refreshControl={
         onRefresh ? (

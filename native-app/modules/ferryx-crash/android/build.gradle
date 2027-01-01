@@ -1,0 +1,27 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.ferryx.crash'
+version = '1.0.0'
+
+android {
+  namespace "com.ferryx.crash"
+  defaultConfig {
+    versionCode 1
+    versionName '1.0.0'
+    consumerProguardFiles 'consumer-rules.pro'
+  }
+  // Triggers that crash and hang the app, for device checks; never in a published build.
+  if (rootProject.findProperty('ferryxCrashQa') == 'true') {
+    sourceSets {
+      main.java.srcDir 'src/qa/java'
+      release.manifest.srcFile 'src/qa/AndroidManifest.xml'
+    }
+  }
+}
+
+dependencies {
+  testImplementation 'junit:junit:4.13.2'
+}

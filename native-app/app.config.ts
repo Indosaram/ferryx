@@ -15,6 +15,15 @@ const VARIANTS = {
   release: { id: "com.ferryx.mobile", name: "Ferryx" },
 } as const;
 
+/** Lets a build install beside other development builds: com.ferryx.mobile.next.<suffix>. */
+function developmentSuffix(variant: string): string {
+  const suffix = process.env.FERRYX_APP_ID_SUFFIX;
+  if (suffix === undefined) return "";
+  if (variant !== "development") throw new Error("FERRYX_APP_ID_SUFFIX applies to the development variant only");
+  if (!/^[a-z][a-z0-9]*$/.test(suffix)) throw new Error(`FERRYX_APP_ID_SUFFIX is not one app id segment: ${suffix}`);
+  return `.${suffix}`;
+}
+
 /** The version code the current app derives too (1.4.0 -> 1004000), so an update always has a higher one. */
 function versionCode(): number {
   const override = process.env.FERRYX_ANDROID_VERSION_CODE;
@@ -34,16 +43,20 @@ export default function config(): ExpoConfig {
   if (variant !== "core" && readFileSync(join(__dirname, "index.ts"), "utf8").includes("ferryx-core/qa")) {
     throw new Error(`the device checks are the app's entry; only the core variant may build them, not ${variant}`);
   }
-  const { id, name } = VARIANTS[variant];
+  const { id: baseId, name } = VARIANTS[variant];
+  const id = baseId + developmentSuffix(variant);
   return {
     name,
     slug: "ferryx",
     version,
     icon: "./assets/icon.png",
     userInterfaceStyle: "automatic",
+    // Screens for people working on the app (the component gallery). Never in a store build.
+    extra: { internal: variant === "development" },
     ios: {
       bundleIdentifier: id,
       supportsTablet: true,
+      buildNumber: process.env.FERRYX_IOS_BUILD_NUMBER,
       // WebRTC links the camera and microphone APIs, so Apple requires both texts. Only its data
       // channel is used; nothing records.
       infoPlist: {
@@ -54,6 +67,7 @@ export default function config(): ExpoConfig {
     android: {
       package: id,
       versionCode: versionCode(),
+      predictiveBackGestureEnabled: true,
       // libwebrtc watches the network, and without this the first connection kills the app.
       permissions: ["android.permission.ACCESS_NETWORK_STATE"],
       // A data channel records and captures nothing. A feature that records adds its own.
@@ -69,6 +83,13 @@ export default function config(): ExpoConfig {
       ].map((permission) => `android.permission.${permission}`),
       adaptiveIcon: { foregroundImage: "./assets/icon-foreground.png", backgroundColor: BACKGROUND },
     },
-    plugins: [["expo-splash-screen", { image: "./assets/icon-foreground.png", backgroundColor: BACKGROUND }], "./plugins/entitlements", "./modules/ferryx-core/plugin.js"],
+    plugins: [
+      ["expo-splash-screen", { image: "./assets/icon-foreground.png", backgroundColor: BACKGROUND }],
+      "./plugins/entitlements",
+      "./plugins/predictive-back",
+      "./modules/ferryx-core/plugin.js",
+      // Lets the button navigation bar take the app's theme instead of the system's.
+      ["expo-navigation-bar", { enforceContrast: false }],
+    ],
   };
 }

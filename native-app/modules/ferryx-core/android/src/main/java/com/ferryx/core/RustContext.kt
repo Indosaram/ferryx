@@ -17,7 +17,9 @@ object RustContext {
 
   /** [failure] as JavaScript gets it. */
   @JvmStatic
-  fun failureText(): String? = failure?.let { "${it.javaClass.simpleName}: ${it.message}" }
+  fun failureText(): String? =
+    // No message: it can hold paths of the device. logcat has it all.
+    failure?.let { "${it.javaClass.simpleName}: Rust could not start; see logcat" }
 
   private external fun nativeInitialize(context: Context)
 

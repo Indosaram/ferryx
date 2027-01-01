@@ -2,7 +2,7 @@ package com.ferryx.core
 
 import android.content.ContextWrapper
 import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertTrue
+import org.junit.Assert.assertEquals
 import org.junit.Test
 
 // A test JVM has no phone library to load, which is the failure under test.
@@ -12,6 +12,6 @@ class RustContextTest {
     RustContext.initialize(ContextWrapper(null))
 
     assertNotNull(RustContext.failure)
-    assertTrue(RustContext.failureText()!!.startsWith("UnsatisfiedLinkError: "))
+    assertEquals("UnsatisfiedLinkError: Rust could not start; see logcat", RustContext.failureText())
   }
 }

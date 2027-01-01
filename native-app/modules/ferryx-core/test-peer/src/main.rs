@@ -288,6 +288,7 @@ async fn answer(peer: &Arc<Peer>, request: &str, body: Vec<u8>) -> Vec<u8> {
             if let Some(mut child) = peer.victim.lock().await.take() {
                 child.kill().await.expect("kill the victim");
                 peer.log("VICTIM killed");
+                return br#"{"killed":true}"#.to_vec();
             }
             b"{}".to_vec()
         }

@@ -15,7 +15,9 @@ export function Screen({ children, testID }: { children: ReactNode; testID?: str
       keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
       keyboardShouldPersistTaps="handled"
       bottomOffset={space.xl}
-      contentContainerStyle={{ paddingTop: space.l, paddingBottom: space.xl + (Platform.OS === "android" ? insets.bottom : 0) }}
+      // As in List: Android ends above its navigation bar.
+      style={Platform.OS === "android" && { marginBottom: insets.bottom }}
+      contentContainerStyle={{ paddingTop: space.l, paddingBottom: space.xl }}
     >
       <View style={styles.content}>{children}</View>
     </KeyboardAwareScrollView>

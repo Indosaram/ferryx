@@ -12,12 +12,15 @@ import {
   type CreatePeerConnection,
   type PeerConfiguration,
 } from "../../../../packages/remote-core/src/webrtcCarrier";
-import { core, rustInitFailure, type FerryxTunnel } from "../src";
+import type { FerryxCore, FerryxTunnel } from "../src";
+import { rustInitFailure } from "../src/initFailure";
 import { byteCarrier, nativeDirectProbe, tunnelByteStream, tunnelCryptoPort } from "../src/remoteCore";
 import config from "./config.json";
 
 const MB = 1024 * 1024;
 const TIMEOUT = 15_000;
+// Loaded by run(), after it has seen that Rust started: importing the module needs the library.
+let core: FerryxCore;
 const crypto = tunnelCryptoPort({
   getRandomBytes: (length) => Crypto.getRandomBytes(length),
   sha1: (data) => Crypto.digest(Crypto.CryptoDigestAlgorithm.SHA1, data as Uint8Array<ArrayBuffer>),
@@ -111,6 +114,9 @@ function expect(actual: string, wanted: string): string {
 }
 
 async function run(line: (value: string) => void) {
+  const failed = rustInitFailure();
+  if (failed) throw new Error(failed);
+  core = (require("../src") as typeof import("../src")).core;
   const control = await open();
   const http = createTunnelTransport(tunnelByteStream(control), { crypto });
   const post = async (path: string, body: string) =>
@@ -133,7 +139,6 @@ async function run(line: (value: string) => void) {
     await report(`SAMPLE ${tag}: ${(JSON.parse(answer) as { sample: string }).sample}`);
   };
 
-  await check("Rust started", async () => expect(String(rustInitFailure()), "null"));
   await check("noise handshake and round trip", async () => {
     const tunnel = await open();
     await tunnel.write(text("ECHO\n"));
@@ -266,8 +271,8 @@ async function run(line: (value: string) => void) {
     const { webrtc, params } = await overDataChannel();
     waiting.peak = 0;
     const result = await upload(await core.openTunnelOver(params, byteCarrier(webrtc.carrier), { timeoutMs: TIMEOUT }));
-    // Nothing counted means the patch is gone; libwebrtc closes the channel above 16 MiB.
-    if (waiting.peak === 0 || waiting.peak > 16 * MB) throw new Error(`largest waiting amount ${waiting.peak} bytes`);
+    // Nothing counted means the patch is gone; more than 2 MiB means the sender is not held back.
+    if (waiting.peak === 0 || waiting.peak > 2 * MB) throw new Error(`largest waiting amount ${waiting.peak} bytes`);
     return `${result}, largest waiting amount ${waiting.peak} bytes`;
   });
 
@@ -285,7 +290,7 @@ async function run(line: (value: string) => void) {
     const writing = (async () => {
       for (let at = 8 * MB; at < 40 * MB; at += chunk.length) await tunnel.write(chunk);
     })().catch(() => {});
-    await post("/api/v1/victim/kill", "");
+    expect(await post("/api/v1/victim/kill", ""), '{"killed":true}');
     const started = performance.now();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const limit = new Promise<string>((resolve) => {
