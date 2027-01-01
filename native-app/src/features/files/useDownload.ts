@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { strings } from "../../strings";
 import type { Send } from "../preview/computer";
-import { downloadStream, handOver, saveOpened } from "./download";
+import { clearHandedOut, discard, downloadStream, handOver, saveOpened } from "./download";
 import type { Opened } from "./load";
 import type { OpenedStream } from "./reference";
 
@@ -24,7 +24,10 @@ export function useDownload(send: Send, notify: (message: string) => void): Down
     running.current = null;
     setPercent(null);
   }, []);
-  useEffect(() => () => running.current?.abort(), []);
+  useEffect(() => {
+    clearHandedOut();
+    return () => running.current?.abort();
+  }, []);
 
   const start = useCallback(
     (what: Opened | OpenedStream) => {
@@ -36,7 +39,7 @@ export function useDownload(send: Send, notify: (message: string) => void): Down
       const options = { signal: mine.signal, onProgress: (value: number) => !mine.signal.aborted && setPercent(value) };
       const saving = "streamToken" in what ? downloadStream(send, what, options) : saveOpened(send, what, options);
       saving
-        .then((file) => (mine.signal.aborted ? undefined : handOver(file)))
+        .then((file) => (mine.signal.aborted ? discard(file) : handOver(file)))
         .catch((error: unknown) => {
           if (mine.signal.aborted) return;
           console.warn("the file could not be handed over", error);
