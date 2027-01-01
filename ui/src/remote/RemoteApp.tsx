@@ -19,6 +19,7 @@ import {
 } from "../lib/directPathUpgrade";
 import { classifySchemaCompatibility } from "../lib/canonicalOutcome";
 import { cn } from "../lib/cn";
+import { TAKEOVER_PRESS_LIFETIME_MS } from "../lib/takeoverPresses";
 import { usePaneToOpen } from "./usePaneToOpen";
 import { SCHEMA_MAJOR, type SchemaCompatibility, type SchemaGate } from "../lib/scopedContracts";
 import { plainLaneWorkspaceId } from "../lib/sidebarPersistence";
@@ -2546,12 +2547,19 @@ export const RemoteHostConnection: React.FC<{
   const [directRouteFailure, setDirectRouteFailure] = useState<ReconnectFailure | null>(null);
   const [routeRaceAttempt, setRouteRaceAttempt] = useState(0);
   const [optimisticSessionId, setOptimisticSessionId] = useState<string | null>(null);
-  const [terminalRetry, setTerminalRetry] = useState<{ generation: number; takeoverSessionId: string | null }>({
-    generation: 0, takeoverSessionId: null,
+  const [terminalRetry, setTerminalRetry] = useState<{ generation: number; takeoverSessionId: string | null; grantedAt: number }>({
+    generation: 0, takeoverSessionId: null, grantedAt: 0,
   });
   const pendingSelectionRef = useRef<RemoteContextOption | null>(null);
   /** The last selection made by following the desktop, not by the person. */
   const followSelectionRef = useRef<RemoteContextOption | null>(null);
+  /** Counts the person's own picks. A desktop focus noticed before the latest one never replaces it. */
+  const pickCountRef = useRef(0);
+  const pickOverDeferredFollowRef = useRef(false);
+  const noteExplicitPick = useCallback(() => {
+    pickCountRef.current += 1;
+    pickOverDeferredFollowRef.current ||= desktopFollowDeferredRef.current;
+  }, []);
   const optimisticSocketSessionIdRef = useRef<string | null>(null);
   const optimisticSocketClosedRef = useRef(false);
   const selectionRequestAcceptedRef = useRef(false);
@@ -4041,7 +4049,7 @@ export const RemoteHostConnection: React.FC<{
     setPending(null);
     setOptimisticSessionId(null);
     if (retryFailedSocket && optimisticSocketClosedRef.current) {
-      setTerminalRetry((current) => ({ generation: current.generation + 1, takeoverSessionId: null }));
+      setTerminalRetry((current) => ({ ...current, generation: current.generation + 1, takeoverSessionId: null }));
     }
     if (!retryFailedSocket) optimisticSocketSessionIdRef.current = null;
     optimisticSocketClosedRef.current = false;
@@ -4445,6 +4453,7 @@ export const RemoteHostConnection: React.FC<{
     }
     const publication = source === "explicit" ? (capturedPublication === undefined ? beginContinuityPublication() : capturedPublication) : null;
     if (source === "explicit") {
+      noteExplicitPick();
       exactContinuityRestoreRef.current = false;
       restoreAttemptedForTokenRef.current = accountSessionTokenRef.current;
       setContinuityNotice(null);
@@ -4868,7 +4877,7 @@ export const RemoteHostConnection: React.FC<{
           }));
           // A desktop that follows the document can attach to the new session first. It is the person
           // opening it here who controls it.
-          if (sid && isOpenedHere) setTerminalRetry((current) => ({ ...current, takeoverSessionId: sid }));
+          if (sid && isOpenedHere) setTerminalRetry((current) => ({ ...current, takeoverSessionId: sid, grantedAt: Date.now() }));
 
           setInitialAccountTarget(null);
           // A late answer that lands supersedes its own timeout banner.
@@ -5283,7 +5292,10 @@ export const RemoteHostConnection: React.FC<{
     // up is an explicit choice, and only a later desktop focus change may replace it.
     // The focus before this one may still be settling: that is no choice, and this one comes after it.
     const explicitPick = Boolean(initialAccountTargetRef.current ||
-      (pendingSelectionRef.current && pendingSelectionRef.current !== followSelectionRef.current));
+      (pendingSelectionRef.current && pendingSelectionRef.current !== followSelectionRef.current)) ||
+      pickOverDeferredFollowRef.current;
+    pickOverDeferredFollowRef.current = false;
+    const picks = pickCountRef.current;
     const readingBaseline = restoredFocusBaseline.current === connection;
     let cancelled = false;
     void (async () => {
@@ -5332,7 +5344,7 @@ export const RemoteHostConnection: React.FC<{
           return;
         }
         const epoch = entry.daemonEpoch;
-        if (explicitPick) {
+        if (explicitPick || picks !== pickCountRef.current) {
           lastFollowedRef.current = { connection, key };
           return;
         }
@@ -5361,7 +5373,7 @@ export const RemoteHostConnection: React.FC<{
           ...(epoch ? { daemonEpoch: epoch } : {}),
         } as RemoteContextOption, false, "follow");
         // A refused or failed apply is retried on the next focus change or reconnect.
-        if (!applied && !cancelled) lastFollowedRef.current = { connection, key: null };
+        if (!applied && !cancelled && picks === pickCountRef.current) lastFollowedRef.current = { connection, key: null };
       } catch (error) {
         console.warn("[remote] desktop follow skipped", error);
       }
@@ -5401,7 +5413,7 @@ export const RemoteHostConnection: React.FC<{
   const handleTakeOverTerminal = useCallback((sessionId: string) => {
     // Keep the remount and its authority atomic even when React batches retry updates.
     // RemoteTerminal consumes the authority on its first dial, including a lazy mount.
-    setTerminalRetry((current) => ({ generation: current.generation + 1, takeoverSessionId: sessionId }));
+    setTerminalRetry((current) => ({ generation: current.generation + 1, takeoverSessionId: sessionId, grantedAt: Date.now() }));
   }, []);
 
   const handleSwipeNextTab = useCallback(() => {
@@ -5840,7 +5852,7 @@ export const RemoteHostConnection: React.FC<{
       }
       setActiveTunnelConnection(replacement);
       setToken(conn.deviceToken);
-      setTerminalRetry((current) => ({ generation: current.generation + 1, takeoverSessionId: null }));
+      setTerminalRetry((current) => ({ ...current, generation: current.generation + 1, takeoverSessionId: null }));
       setTunnelResumeFailure(null);
       setTunnelResume("idle");
     } finally {
@@ -6039,7 +6051,7 @@ export const RemoteHostConnection: React.FC<{
       endedPaneRef.current = effectiveSessionId;
     } else if (selectedSessionEntry?.running && endedPaneRef.current === effectiveSessionId) {
       endedPaneRef.current = null;
-      setTerminalRetry((current) => ({ generation: current.generation + 1, takeoverSessionId: null }));
+      setTerminalRetry((current) => ({ ...current, generation: current.generation + 1, takeoverSessionId: null }));
     }
   }, [effectiveSessionId, selectedSessionEnded, selectedSessionEntry?.running]);
 
@@ -9861,6 +9873,7 @@ export const RemoteHostConnection: React.FC<{
     }
     const continuityPublication = source === "explicit" ? beginContinuityPublication() : null;
     if (source === "explicit") {
+      noteExplicitPick();
       exactContinuityRestoreRef.current = false;
       restoreAttemptInFlightRef.current = false;
       restoreAttemptedForTokenRef.current = accountSessionToken;
@@ -11611,7 +11624,9 @@ export const RemoteHostConnection: React.FC<{
               onAgentStateFrame={handleMachineAgentStateFrame}
               lineDrafts={terminalLineDrafts}
               createWebSocket={terminalCreateWebSocket}
-              takeover={terminalRetry.takeoverSessionId === effectiveSessionId}
+              // Opened from the chat much later, the terminal may be in use on a desktop by then.
+              takeover={terminalRetry.takeoverSessionId === effectiveSessionId &&
+                Date.now() - terminalRetry.grantedAt < TAKEOVER_PRESS_LIFETIME_MS}
               onTakeoverConsumed={() => setTerminalRetry((current) => current.generation === terminalRetry.generation
                 ? { ...current, takeoverSessionId: null } : current)}
               onTakeOver={() => handleTakeOverTerminal(effectiveSessionId)}
