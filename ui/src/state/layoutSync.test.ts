@@ -1228,7 +1228,7 @@ describe("edits of two windows in one document", () => {
     const mine = tab({ label: "twice", customLabel: "" }, 0.7);
     // Another desktop opened a tab on top of it.
     const merge = (theirs: SharedTab[]) => mergeLayouts({ base, seen: base, offered: [sent], mine, theirs: [...theirs, paneTab("b")] }).tabs[0];
-    expect(merge(sent)).toEqual(mine[0]);
+    expect(merge(sent)).toEqual({ ...mine[0], unpinned: true });
     // What another desktop changed since stays.
     expect(merge(tab({ label: "other", customLabel: "other" }, 0.4))).toEqual(tab({ label: "other", customLabel: "other" }, 0.4)[0]);
   });
@@ -1369,6 +1369,61 @@ describe("a document begun again by a window that was away", () => {
   it("gets the tab of a pane back", async () => {
     const moved = [paneTab("a"), paneTab("b")];
     expect(await afterwards(at(0.5), moved, at(0.5))).toEqual(moved);
+  });
+
+  it("leaves a tab unpinned that came back after its pin was taken off, also where it was known as pinned", async () => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [{ ...paneTab("a"), pinned: true }, web("w")] });
+    const [one, two] = [windowOn(owner, owner.stored().tabs), windowOn(owner, owner.stored().tabs)];
+    await pass(one.loop);
+    await pass(two.loop);
+    // The only pane of the tab is replaced: the owner drops the tab, and the split is sent without the pin.
+    owner.running.delete("a");
+    await owner.transport().put(owner.stored().revision, [web("w")]);
+    await pass(two.loop);
+    one.edit([paneTab("a", pane("b")), web("w")]);
+    await pass(one.loop);
+    await pass(two.loop);
+    await pass(one.loop);
+    for (const tabs of [owner.stored().tabs, one.shown.tabs, two.shown.tabs]) expect(tabs.find(({ id }) => id === "tab-a")?.pinned).toBe(false);
+  });
+
+  it("leaves a tab unpinned that a window which had not heard of it brought back pinned", async () => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [{ ...paneTab("a"), pinned: true }, web("w")] });
+    const [one, two] = [windowOn(owner, owner.stored().tabs), windowOn(owner, owner.stored().tabs)];
+    await pass(one.loop);
+    await pass(two.loop);
+    one.edit([paneTab("a"), web("w")]);
+    await pass(one.loop);
+    owner.running.delete("a");
+    await owner.transport().put(owner.stored().revision, [web("w")]);
+    await pass(one.loop);
+    two.edit([{ ...paneTab("a", pane("b")), pinned: true }, web("w")]);
+    for (const { loop } of [two, one, two]) await pass(loop);
+    for (const tabs of [owner.stored().tabs, one.shown.tabs, two.shown.tabs]) expect(tabs.find(({ id }) => id === "tab-a")?.pinned).toBe(false);
+  });
+
+  it("follows a pane to another tab that the owner restarted twice since, under an id nobody here heard of", () => {
+    const as = (backendSessionId: string): SharedPane => ({ type: "leaf", leafId: "leaf-b", backendSessionId });
+    const base = [paneTab("a", split(pane("a"), as("b")))];
+    const theirs = [paneTab("a"), paneTab("b", as("b-3"))];
+    expect(mergeLayouts({ base, seen: base, mine: [paneTab("a", split(pane("a"), as("b-2")))], theirs }).tabs).toEqual(theirs);
+  });
+
+  it("gets the tab of a pane back that its session left under another id", async () => {
+    const renamed: SharedPane = { type: "leaf", leafId: "leaf-b", backendSessionId: "b-2" };
+    const moved = [paneTab("a"), paneTab("b", renamed)];
+    expect(await afterwards(at(0.5), moved, [paneTab("a", split(pane("a"), renamed))])).toEqual(moved);
+  });
+
+  it("gets the tab of a pane back that only a later revision names", async () => {
+    const moved = [paneTab("a"), paneTab("b")];
+    expect(await afterwards(at(0.5), moved, [web("w")], [web("w"), ...at(0.5)])).toEqual(expect.arrayContaining(moved));
+  });
+
+  it("gets the tab of a pane back that the owner placed before another window did", async () => {
+    const moved = [paneTab("a"), paneTab("b")];
+    const placed: SharedTab = { ...paneTab("b", { type: "leaf", leafId: "pane:owner-b", backendSessionId: "b" }), id: "tab:owner-b" };
+    expect(await afterwards(at(0.5), moved, [placed], at(0.5))).toEqual(moved);
   });
 
   it("leaves a pane where a later revision has it, so that two windows do not take it from each other", async () => {

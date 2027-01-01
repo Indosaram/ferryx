@@ -96,6 +96,11 @@ export type SharedTab = {
    * never means that a name was cleared.
    */
   customLabel?: string;
+  /**
+   * A person took the pin off. Without it a window or owner that still knows the pin cannot tell whether
+   * who wrote a tab with other panes had seen it. Absent from older writers.
+   */
+  unpinned?: true;
   /** `null` for non-terminal tabs: only terminal tabs carry a pane tree. */
   paneTree: SharedPane | null;
   /** What a standalone (non-terminal) tab shows. Never part of `paneTree`, which older clients read as a terminal. */
@@ -1170,6 +1175,7 @@ export function decodeSharedLayout(value: unknown): SharedLayout {
       label: tab.label,
       pinned: tab.pinned,
       ...(typeof customLabel === "string" ? { customLabel } : {}),
+      ...(tab.unpinned === true && !tab.pinned ? { unpinned: true as const } : {}),
       paneTree,
       ...decodeTabContent(tab.content),
     }];
@@ -1852,6 +1858,13 @@ export type MergedLayout = {
 
 const hasNames = (tabs: SharedTab[]) => tabs.some((tab) => tab.customLabel);
 
+/** `tab` with the pin, and with the mark of one that was taken off. */
+function withPin(tab: SharedTab, pinned: boolean, isUnpinned: boolean): SharedTab {
+  if (tab.pinned === pinned && Boolean(tab.unpinned) === (isUnpinned && !pinned)) return tab;
+  const { unpinned: _replaced, ...unmarked } = tab;
+  return { ...unmarked, pinned, ...(isUnpinned && !pinned ? { unpinned: true as const } : {}) };
+}
+
 /** `tab` with `customLabel`, or without the field. */
 function withName(tab: SharedTab, customLabel: string | undefined): SharedTab {
   if (tab.customLabel === customLabel && (customLabel !== undefined || !("customLabel" in tab))) return tab;
@@ -2014,15 +2027,20 @@ export function mergeLayouts({
   const replacedIn = (tabId: string, field: ReplacedValue[1]) => (isBegunAgain || !baseTabs.has(tabId)
     ? replaced.flatMap(([id, name, value]) => (id === tabId && name === field ? [value] : [])) : []);
   const placedHere = sessionsOf([...mineLeaves].flatMap(([key, leaf]) => (isOwnerPlaced(key, leaf) ? [] : [leaf])));
+  const basePlaced = sessionsOf([...baseLeaves].flatMap(([key, leaf]) => (isOwnerPlaced(key, leaf) ? [] : [leaf])));
   const movedOn = new Set(theirs.flatMap((tab) => {
-    // Only at once: two windows that each know of another move would take the pane from each other for good.
-    const left = isBegunAgain ? replacedIn(tab.id, "place") : [];
-    return paneLeaves(tab.paneTree).filter((leaf) => left.includes(leaf.leafId) && placedHere.has(sessionOf(leaf))).map((leaf) => paneKey(tab.id, leaf.leafId));
+    // Only until a window placed the pane in this document: two windows that each know of another move would
+    // take it from each other for good.
+    const left = replaced.flatMap(([id, name, value]) => (id === tab.id && name === "place" ? [value] : []));
+    return paneLeaves(tab.paneTree)
+      .filter((leaf) => left.includes(leaf.leafId) && placedHere.has(sessionOf(leaf)) && (isBegunAgain || !basePlaced.has(sessionOf(leaf)))).map((leaf) => paneKey(tab.id, leaf.leafId));
   }));
   const staying = new Map([...theirLeaves]
     .filter(([key, leaf]) => !closedHere(key, leaf) && !(movedOn.has(key) && !mineLeaves.has(key)))
     .map(([key, leaf]) => [key, pick(key, leaf)] as const));
   const stayingSessions = sessionsOf(staying.values());
+  // The owner gave the pane other ids than this window has heard of: only the pane's own is left.
+  const stayingLeafIds = new Set([...staying.values()].filter((leaf) => sessionOf(leaf) && !SHARED_LEAF_IDS.has(leaf.leafId)).map((leaf) => leaf.leafId));
   /** One that the last document had in another tab was put back by a window, though it is just where the owner puts it. */
   const isGivingWay = (key: string, leaf: SharedLeaf) => isOwnerPlaced(key, leaf) && !(baseSessions.has(sessionOf(leaf)) && !baseLeaves.has(key));
   /** Sessions that a leaf a window placed shows. */
@@ -2036,7 +2054,7 @@ export function mergeLayouts({
     if (theirLeaves.has(key)) continue;
     // Not moved here since the last document, and gone from its place in this one: another window closed
     // or moved it, unless that is where this window's own put moved it before it came back here.
-    if (known && (nameless(leaf) || stayingSessions.has(sessionOf(leaf))
+    if (known && (nameless(leaf) || stayingSessions.has(sessionOf(leaf)) || stayingLeafIds.has(leaf.leafId)
       || (sessionOf(leaf) === sessionOf(known) && !theirSessions.has(sessionOf(leaf))))) continue;
     if (nameless(leaf)) held.add(key);
     else if (leaf.paneKind) added.add(key);
@@ -2163,10 +2181,11 @@ export function mergeLayouts({
       return their.customLabel;
     };
     const isOlder = (field: GivenField) => replacedIn(their.id, field).includes(their[field] ?? "");
+    // Who marks it unpinned had seen the pin that this window still knows.
+    const pinned = left && their.unpinned && !left.before.unpinned ? false : own && isOlder("pinned") ? own.pinned : mineOf("pinned");
     const tab = withName({
-      ...their,
+      ...withPin(their, pinned, Boolean(their.unpinned) || their.pinned),
       label: own && isOlder("label") ? own.label : mineOf("label"),
-      pinned: own && isOlder("pinned") ? own.pinned : mineOf("pinned"),
     }, own && isOlder("customLabel") ? own.customLabel ?? "" : customLabel());
     if (!their.paneTree) {
       if (hadTabs.has(their.id) && !own) return [];
@@ -2217,10 +2236,11 @@ export function mergeLayouts({
       if (tab) insertTab(tabs, tab);
     } else if (own.paneTree) {
       const paneTree = placeTrees(own.id, [own.paneTree]);
-      // Others may still know a name that was cleared here, also long ago.
+      // Others may still know a name or pin that was taken off here, also long ago.
       const named = seenTabs.get(own.id) ?? parted.find(({ now }) => now.id === own.id)?.before;
       const isCleared = !own.customLabel && (Boolean(named?.customLabel) || replaced.some(([id, field]) => id === own.id && field === "customLabel"));
-      if (paneTree) insertTab(tabs, { ...withName(own, isCleared ? "" : own.customLabel), paneTree });
+      const isUnpinned = !own.pinned && (Boolean(named?.pinned) || replaced.some(([id, field]) => id === own.id && field === "pinned"));
+      if (paneTree) insertTab(tabs, { ...withPin(withName(own, isCleared ? "" : own.customLabel), own.pinned, isUnpinned), paneTree });
     } else if (((base && !isStart) || own.kind !== "terminal") && !baseTabs.has(own.id) && !isWindowOnly(own)) {
       insertTab(tabs, own);
     }
@@ -2231,7 +2251,7 @@ export function mergeLayouts({
 
   const view = tabs.map((tab) => ({
     // A cleared name is news only to a window that still has one.
-    ...withName(tab, keptHere.get(tab.id) ?? (mineTabs.get(tab.id)?.customLabel === undefined ? tab.customLabel || undefined : tab.customLabel)),
+    ...withName(withPin(tab, tab.pinned, false), keptHere.get(tab.id) ?? (mineTabs.get(tab.id)?.customLabel === undefined ? tab.customLabel || undefined : tab.customLabel)),
     paneTree: mapPane(tab.paneTree, (leaf) => {
       const key = paneKey(tab.id, leaf.leafId);
       const own = mineLeaves.get(key);
@@ -2412,9 +2432,10 @@ function withReplaced(replaced: readonly ReplacedValue[], before: SharedTab[], n
     ];
   });
   const leaves = leavesByKey(now);
-  const shown = new Set([...leaves.values()].map((leaf) => leaf.backendSessionId).filter(Boolean));
+  // A pane that moved keeps its leaf, also when its session got another id since.
+  const shown = new Set([...leaves.values()].flatMap((leaf) => [leaf.leafId, leaf.backendSessionId]).filter(Boolean));
   const left = before.flatMap((tab) => paneLeaves(tab.paneTree)
-    .filter((leaf) => shown.has(leaf.backendSessionId)).map((leaf): ReplacedValue => [tab.id, "place", leaf.leafId]));
+    .filter((leaf) => shown.has(leaf.leafId) || shown.has(leaf.backendSessionId)).map((leaf): ReplacedValue => [tab.id, "place", leaf.leafId]));
   const places = new Map([...replaced.filter(([, field]) => field === "place"), ...left]
     .map((place): [string, ReplacedValue] => [paneKey(place[0], String(place[2])), place]));
   return [...given, ...[...places].flatMap(([key, place]) => (leaves.has(key) ? [] : [place])).slice(-MAX_LEFT_PLACES)];
@@ -2719,7 +2740,8 @@ export function createLayoutSyncLoop({
   /** The layout as it is now. */
   function readAs(tabs: SharedTab[]) {
     // The last pane of a tab can end here before the document says who else has one in it.
-    parted = withParted(parted, partedOf(lastMine, tabs).filter(({ isEdited }) => isEdited));
+    // By then it is also forgotten that its pin was taken off.
+    parted = withParted(parted, partedOf(lastMine, tabs).filter(({ before, now, isEdited }) => isEdited || (before.pinned && !now.pinned)));
     movedHere = withMoves(movedHere, tabIdsOf(lastMine), tabIdsOf(tabs), (id) => !seen || seen.some((tab) => tab.id === id));
     lastMine = tabs;
     order = withClosed(tabs, order, seen);
@@ -3034,10 +3056,11 @@ export function createLayoutSyncLoop({
     return mine.flatMap((now): PartedTab[] => {
       const before = seen?.find((tab) => tab.id === now.id);
       if (!before || !now.paneTree || ids.has(now.id)) return [];
-      if (!now.pinned && !now.customLabel && !before.pinned && !before.customLabel) return [];
+      const isUnpinned = !before.pinned && (before.unpinned === true || replaced.some(([id, field]) => id === now.id && field === "pinned"));
+      if (!now.pinned && !isUnpinned && !now.customLabel && !before.pinned && !before.customLabel) return [];
       const isEdited = before.pinned !== now.pinned || (before.customLabel ?? "") !== (now.customLabel ?? "");
-      // Who brings it back without having seen them has neither.
-      const from = isEdited ? before : withName({ ...before, pinned: false }, undefined);
+      // Who brings it back without having seen them has neither, and still the pin that was taken off.
+      const from = isEdited ? withPin(before, before.pinned, isUnpinned) : withName(withPin(before, isUnpinned, false), undefined);
       return [{ before: { ...from, paneTree: null }, now: { ...now, paneTree: null }, isEdited }];
     });
   }
