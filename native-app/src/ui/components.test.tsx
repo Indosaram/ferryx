@@ -3,7 +3,7 @@ import { notificationAsync } from "expo-haptics";
 import type { ReactElement } from "react";
 import { Platform } from "react-native";
 
-import { Button, createMemoryThemeStorage, ErrorNote, haptic, Loading, QuestionCard, Row, RowGroup, SwitchRow, Text, TextField, ThemeProvider } from ".";
+import { Button, createMemoryThemeStorage, createMemoryThemeStorage as mockThemes, ErrorNote, haptic, Loading, QuestionCard, Row, RowGroup, SwitchRow, Text, TextField, ThemeProvider } from ".";
 import { App } from "../App";
 import { type PageName, pages } from "./gallery/pages";
 import { keepWords } from "./keepWords";
@@ -15,6 +15,9 @@ jest.mock("expo-haptics", () => ({
   selectionAsync: jest.fn(),
 }));
 
+jest.mock("../start/startPhone", () => ({
+  startPhone: async () => ({ state: "ready", phone: { data: {}, themes: mockThemes(), notices: [] } }),
+}));
 jest.mock("expo-constants", () => ({ __esModule: true, default: { expoConfig: { extra: { internal: true } } } }));
 
 const render = (element: ReactElement) => renderNative(<ThemeProvider storage={createMemoryThemeStorage()}>{element}</ThemeProvider>);

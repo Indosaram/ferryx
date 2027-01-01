@@ -4,19 +4,31 @@ import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-context";
 
+import { coreFailure } from "./coreStart";
 import { RootStack } from "./navigation/RootStack";
+import { StartScreen } from "./start/StartScreen";
+import { PhoneProvider, usePhoneStart } from "./start/usePhoneStart";
 import { createMemoryThemeStorage, navigationTheme, ThemeProvider, useTheme } from "./ui";
 
-const themeStorage = createMemoryThemeStorage();
+/** Until the phone's own theme can be read. */
+const startThemes = createMemoryThemeStorage();
 
 export function App() {
+  const start = usePhoneStart();
+  const phone = start.started?.state === "ready" ? start.started.phone : null;
   return (
     <GestureHandlerRootView style={styles.root}>
       {/* The sheets' options read the insets above the navigator, which brings no provider of its own up there. */}
       <SafeAreaProvider initialMetrics={initialWindowMetrics}>
         <KeyboardProvider>
-          <ThemeProvider storage={themeStorage}>
-            <Navigation />
+          <ThemeProvider key={phone ? "phone" : "start"} storage={phone?.themes ?? startThemes}>
+            {phone || coreFailure ? (
+              <PhoneProvider value={phone}>
+                <Navigation />
+              </PhoneProvider>
+            ) : (
+              <StartScreen {...start} />
+            )}
           </ThemeProvider>
         </KeyboardProvider>
       </SafeAreaProvider>

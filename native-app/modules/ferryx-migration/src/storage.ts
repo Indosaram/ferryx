@@ -18,10 +18,14 @@ export class UpgradeStorage {
     return this.values.get(key) ?? null;
   }
 
+  keys(prefix: string): string[] {
+    return [...this.values.keys()].filter((key) => key.startsWith(prefix));
+  }
+
   /**
    * Records changes together, all or none; `null` removes a key. When that fails, the values are as
-   * they were: a change that is not stored must not look as if it were. Signing out is removing the account
-   * token: the store then removes the rest of the account itself, so read the entries again.
+   * they were: a change that is not stored must not look as if it were. `PhoneData.signOut` is the way to sign
+   * out: removing the account token alone makes the store remove more than this map knows.
    */
   set(changes: Readonly<Record<string, string | null>>): Promise<void> {
     const entries = Object.entries(changes).map(([key, value]) => ({ key, value: value ?? undefined }));

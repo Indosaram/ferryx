@@ -6,6 +6,7 @@ import { coreFailure } from "../coreStart";
 import { internalBuild } from "../internalBuild";
 import type { RootStackParamList } from "../navigation/RootStack";
 import { runtimeFacts } from "../runtimeFacts";
+import { usePhone } from "../start/usePhoneStart";
 import { strings } from "../strings";
 import { ErrorNote, List, Row } from "../ui";
 
@@ -14,6 +15,7 @@ const facts = runtimeFacts();
 /** Placeholder until the machine list replaces it: shows what the build runs on. */
 export function HomeScreen() {
   const navigation = useNavigation<NavigationProp<RootStackParamList>>();
+  const phone = usePhone();
   return (
     <Animated.View entering={FadeIn} style={styles.screen}>
       <List
@@ -25,6 +27,7 @@ export function HomeScreen() {
         header={
           <>
             {coreFailure ? <ErrorNote message={strings.connectionsUnavailable(coreFailure)} /> : null}
+            {phone?.notices.map((notice) => <ErrorNote key={notice} message={notice} />)}
             {internalBuild() ? (
               <Row testID="open-gallery" icon="palette" title="Component gallery" opens onPress={() => navigation.navigate("Gallery")} />
             ) : null}
