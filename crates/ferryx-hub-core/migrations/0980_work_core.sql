@@ -67,6 +67,8 @@ ALTER TABLE supervisor_goals ADD COLUMN evidence_revision INTEGER;
 ALTER TABLE supervisor_goal_runs ADD COLUMN handed_at TEXT;
 ALTER TABLE supervisor_goal_runs ADD COLUMN target_run TEXT;
 ALTER TABLE supervisor_goal_runs ADD COLUMN stop_asked_at TEXT;
+-- When the stop first reached the pane: idle before it means the worker finished by itself.
+ALTER TABLE supervisor_goal_runs ADD COLUMN stop_sent_at TEXT;
 
 -- Admission writes a goal's binding with it; a goal that lost it could not be sent, checked or ended.
 INSERT INTO supervisor_execution_bindings(goal_id, kind, host_id, provider_session_id, generation, updated_at)

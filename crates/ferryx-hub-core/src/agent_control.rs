@@ -189,11 +189,21 @@ impl AgentControl for RecordingControl {
         let resources = matches!(op, AgentOp::HostResources)
             .then(|| self.host_resources.lock().expect("host resources").clone())
             .flatten();
-        self.ops
-            .lock()
-            .expect("ops")
-            .push((host_id.map(str::to_owned), op));
-        Ok(resources.unwrap_or_else(|| self.result.lock().expect("result").clone()))
+        let scripted = self.result.lock().expect("result").clone();
+        let mut ops = self.ops.lock().expect("ops");
+        // With no answer scripted, a pane reads working until it was told to stop.
+        let read = match &op {
+            AgentOp::Read { session_id } if scripted == json!({"ok": true}) => {
+                let stopped = ops.iter().any(|(_, sent)| {
+                    matches!(sent, AgentOp::Stop { session_id: at, .. } if at == session_id)
+                });
+                let state = if stopped { "idle" } else { "working" };
+                Some(json!({"session": {"state": state}}))
+            }
+            _ => None,
+        };
+        ops.push((host_id.map(str::to_owned), op));
+        Ok(resources.or(read).unwrap_or(scripted))
     }
 
     async fn deliver(&self, send: &WorkerSend) -> Delivery {
@@ -686,5 +696,34 @@ mod tests {
         assert_eq!(pty_run_start("sv-goal-r1-d1", "sess:a"), None);
         // A run id without an epoch cannot be ordered against any reading.
         assert_eq!(pty_run_start("pty:sess:42", "sess"), None);
+    }
+}
+
+/// The agent's activity as the pane reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PaneActivity {
+    Working,
+    Blocked,
+    Idle,
+    Unknown,
+}
+
+impl PaneActivity {
+    /// The activity in agent control's `Read` answer (`{"session": {"state": ...}}`), the one
+    /// parse every reader shares. A shape that does not fit is an error, never a quiet pane.
+    pub fn of_read(reply: &serde_json::Value) -> std::result::Result<Self, String> {
+        let state = reply
+            .get("session")
+            .ok_or("the read answer carries no session")?
+            .get("state");
+        match state.and_then(serde_json::Value::as_str) {
+            Some("working") => Ok(Self::Working),
+            Some("blocked") => Ok(Self::Blocked),
+            Some("idle") => Ok(Self::Idle),
+            Some("unknown") => Ok(Self::Unknown),
+            None if state.is_none_or(serde_json::Value::is_null) => Ok(Self::Unknown),
+            _ => Err(format!("the session's state does not fit: {state:?}")),
+        }
     }
 }

@@ -208,3 +208,71 @@ pub async fn release_open(conn: &mut SqliteConnection, run_id: &str) -> Result<(
     .await?;
     Ok(())
 }
+
+/// The stop reached the pane.
+pub async fn record_stop_sent(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    at: &str,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE supervisor_goal_runs SET stop_sent_at = ? WHERE run_id = ? AND stop_sent_at IS NULL",
+    )
+    .bind(at)
+    .bind(run_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The worker had finished before any stop reached it: none is owed and none stopped it.
+pub async fn finished_unstopped(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "UPDATE supervisor_goal_runs SET stop_asked_at = NULL, pane_state = 'closed'
+          WHERE run_id = ?",
+    )
+    .bind(run_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// The target's id of the run, which its settle readings name.
+pub async fn record_target_run(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    target_run: &str,
+) -> Result<(), StoreError> {
+    sqlx::query("UPDATE supervisor_goal_runs SET target_run = ? WHERE run_id = ?")
+        .bind(target_run)
+        .bind(run_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// Keeps the harness and account chosen for a goal until its run is claimed.
+pub async fn queue_choice(
+    conn: &mut SqliteConnection,
+    goal_id: &str,
+    (run_id, harness_id, account_id): (&str, &str, &str),
+    at: &str,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, account_id, state, created_at)
+         SELECT ?, ?, COALESCE(MAX(attempt), 0) + 1, ?, ?, 'queued', ?
+           FROM supervisor_goal_runs WHERE goal_id = ?",
+    )
+    .bind(run_id)
+    .bind(goal_id)
+    .bind(harness_id)
+    .bind(account_id)
+    .bind(at)
+    .bind(goal_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
