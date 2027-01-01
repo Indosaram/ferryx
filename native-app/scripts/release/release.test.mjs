@@ -191,6 +191,22 @@ test("two prebuild trees are compared file by file", () => {
   }
 });
 
+test("an Xcode project may differ in the object ids it drew, not in how they are used", () => {
+  const root = temporary();
+  const [a, b, c] = ["A", "B", "C"].map(digit => digit.repeat(24));
+  const project = text => {
+    writeFileSync(path.join(root, "project.pbxproj"), text);
+    return fingerprint(root);
+  };
+  try {
+    const first = project(`${a} = x; ${b} = { ref = ${a}; };`);
+    expect(differences(first, project(`${c} = x; ${a} = { ref = ${c}; };`))).toEqual([]);
+    expect(differences(first, project(`${a} = x; ${b} = { ref = ${b}; };`))).toEqual(["project.pbxproj"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 describe("signing", () => {
   const key = { keystore: "/k.jks", alias: "upload", storePassword: "store-pass", keyPassword: "key-pass" };
 
