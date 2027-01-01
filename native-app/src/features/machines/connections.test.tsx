@@ -39,6 +39,43 @@ test("when every computer is offline the list says so and keeps them", async () 
   expect(phone.opened).toEqual([]);
 });
 
+test("a row names the route and how long its computer takes to answer", async () => {
+  const studio = openComputer();
+  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => studio.connection });
+  await layOut("machines");
+  expect(screen.getByText(new RegExp(`^${strings.connection.route.relay} · 0 ms`))).toBeTruthy();
+  await act(async () => studio.changeRoute("webrtc"));
+  await phone.settled();
+  expect(screen.getByText(new RegExp(`^${strings.connection.route.webrtc}`))).toBeTruthy();
+});
+
+test("without an account and without pairings the list says how to get computers", async () => {
+  const phone = await openPhone({ stored: PAIRED });
+  await press("paired-computers");
+  await act(async () => phone.data.forgetHost("https://relay.ferryx.dev/host/attic"));
+  await phone.settled();
+  await layOut("machines");
+  expect(screen.getByText(say.nonePaired)).toBeTruthy();
+});
+
+test("opening a paired computer makes it the last used one", async () => {
+  const phone = await openPhone({ stored: PAIRED });
+  await press("paired-computers");
+  await layOut("machines");
+  await openRow("machine-paired:https://relay.ferryx.dev/host/attic");
+  await phone.settled();
+  expect(screen.getByTestId("machine")).toBeTruthy();
+  expect(phone.data.hosts()[0]?.active).toBe(true);
+});
+
+test("a computer of the account is opened without a code", async () => {
+  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")] });
+  expect(phone.opened).toEqual([{ kind: "account", machineId: "studio", name: "studio" }]);
+  await layOut("machines");
+  expect(screen.getByText(say.status.online)).toBeTruthy();
+  expect(Alert.alert).not.toHaveBeenCalled();
+});
+
 test("a slow first list leads to the connection details", async () => {
   const phone = await openPhone({ stored: SIGNED_IN, service: { computers: jest.fn(() => new Promise<never>(() => {})) } });
   await phone.pass(10_000);

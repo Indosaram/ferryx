@@ -14,7 +14,7 @@ import type { Engine } from "../../connection/engine";
 import { ConnectionError } from "../../connection/faults";
 import { createLink, type Link } from "../../connection/link";
 import { fakeApp, fakeConnection, fakeNetwork, manualClock, settle } from "../../connection/testing/fakes";
-import type { LiveConnection, ResponseLike, RoutePreferences, Target } from "../../connection/types";
+import type { LiveConnection, ResponseLike, Route, RoutePreferences, Target } from "../../connection/types";
 import { RootStack } from "../../navigation/RootStack";
 import { createMemoryThemeStorage, ThemeProvider } from "../../ui";
 import { AccountProvider } from "../account/AccountProvider";
@@ -53,14 +53,19 @@ export const answer = (body: unknown, status = 200): ResponseLike => ({ status, 
 export function openComputer(routes: Record<string, () => ResponseLike | Promise<ResponseLike>> = {}) {
   const fake = fakeConnection();
   const asked: { path: string; body: unknown }[] = [];
+  const routeListeners = new Set<(route: Route) => void>();
   const connection: LiveConnection = Object.assign(fake.connection, {
+    onRoute(listener: (route: Route) => void) {
+      routeListeners.add(listener);
+      return () => void routeListeners.delete(listener);
+    },
     probe: async () => "alive" as const,
     async fetch(path: string, init: { body?: unknown } = {}) {
       asked.push({ path, body: typeof init.body === "string" ? JSON.parse(init.body) : undefined });
       return (await routes[path]?.()) ?? answer({ code: "NOT_FOUND" }, 404);
     },
   });
-  return { ...fake, connection, asked };
+  return { ...fake, connection, asked, changeRoute: (route: Route) => routeListeners.forEach((listener) => listener(route)) };
 }
 
 export type PhoneOptions = {
