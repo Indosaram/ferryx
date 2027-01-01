@@ -2,7 +2,8 @@
 // state machine over an account service and computers that the test decides.
 import { createHash } from "node:crypto";
 
-import { NavigationContainer } from "@react-navigation/native";
+import { createNavigationContainerRef, NavigationContainer } from "@react-navigation/native";
+import type { NativeStackNavigationOptions } from "@react-navigation/native-stack";
 import { act, fireEvent, render, screen } from "@testing-library/react-native";
 import { SafeAreaProvider, initialWindowMetrics } from "react-native-safe-area-context";
 
@@ -104,13 +105,14 @@ export async function openPhone({ stored = {}, computers = [], service: given, o
     opened.push(target);
     return open(target);
   });
+  const navigation = createNavigationContainerRef();
   await render(
     <SafeAreaProvider initialMetrics={initialWindowMetrics}>
       <ThemeProvider storage={createMemoryThemeStorage()}>
         <ConnectionProvider access={data} hosts={data} engine={engine}>
           <AccountProvider data={data} service={service} clock={clock}>
             <MachinesProvider clock={clock}>
-              <NavigationContainer>
+              <NavigationContainer ref={navigation}>
                 <RootStack notices={notices} />
               </NavigationContainer>
             </MachinesProvider>
@@ -122,6 +124,13 @@ export async function openPhone({ stored = {}, computers = [], service: given, o
   await act(settle);
   return {
     data, kept, service, engine, network, app, opened,
+    /** Presses the button that the screen in front has in its system header. */
+    async header(label: string) {
+      const { unstable_headerRightItems: items } = navigation.getCurrentOptions() as NativeStackNavigationOptions;
+      const button = items?.({ canGoBack: false }).find((item) => "label" in item && item.label === label);
+      if (button?.type !== "button") throw new Error(`The header has no button "${label}"`);
+      await act(async () => button.onPress());
+    },
     /** Lets time pass, then everything that waited for it. */
     async pass(ms: number) {
       await act(async () => {

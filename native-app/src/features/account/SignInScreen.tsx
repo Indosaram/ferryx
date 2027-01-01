@@ -46,7 +46,7 @@ export function SignInScreen({ navigation, notices, children }: SignInScreenProp
           placeholder={say.placeholder}
           value={email}
           onChangeText={setEmail}
-          error={error ?? undefined}
+          error={email.trim() === known ? (error ?? undefined) : undefined}
           disabled={sending}
           inputMode="email"
           autoCapitalize="none"

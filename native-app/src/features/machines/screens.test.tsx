@@ -26,7 +26,7 @@ test("the list shows each computer with its state and what its agents do", async
       openComputer(
         target.name === "studio"
           ? {
-              "/api/v1/sessions": () => answer([{ running: true, agentType: "claude", target: { sessionId: "s1" } }, { running: true, agentType: "codex", target: { sessionId: "s2" } }]),
+              "/api/v1/sessions": () => answer({ sessions: [{ running: true, agentType: "claude", target: { sessionId: "s1" } }, { running: true, agentType: "codex", target: { sessionId: "s2" } }] }),
               "/api/v1/workspace/state": () => answer({ sessionAttention: [{ backendSessionId: "s2", state: "waiting" }] }),
             }
           : {},
@@ -42,7 +42,7 @@ test("the list shows each computer with its state and what its agents do", async
 test("one spinner for the first load, and its own words when it takes long", async () => {
   const phone = await openPhone({ stored: SIGNED_IN, service: { computers: jest.fn(() => new Promise<never>(() => {})) } });
   expect(screen.getAllByLabelText(say.loading)).toHaveLength(1);
-  await phone.pass(8_000);
+  await phone.pass(10_000);
   expect(screen.getByText(say.slow)).toBeTruthy();
 });
 
@@ -61,7 +61,7 @@ test("an account without computers says how to add one; a list that failed can b
 test("a computer that is added by its code is approved only after the question", async () => {
   const findRequest = jest.fn(async () => request);
   const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], service: { findRequest } });
-  await fireEvent.press(screen.getByLabelText(say.add));
+  await phone.header(say.add);
   await fireEvent.changeText(screen.getByTestId("join-code"), "abc");
   await press("find-computer");
   expect(screen.getByText(say.addComputer.errors.code)).toBeTruthy();
@@ -85,7 +85,7 @@ test("a computer that is added by its code is approved only after the question",
 
 test("a request that is not mine is refused", async () => {
   const phone = await openPhone({ stored: SIGNED_IN, service: { findRequest: jest.fn(async () => request) } });
-  await fireEvent.press(screen.getByLabelText(say.add));
+  await phone.header(say.add);
   await fireEvent.changeText(screen.getByTestId("join-code"), "ABCD-EFGH");
   await press("find-computer");
   await phone.settled();
@@ -99,7 +99,7 @@ test("the camera reads the code of this service once and ignores another", async
   camera({ granted: true, canAskAgain: true });
   const findRequest = jest.fn(async () => request);
   const phone = await openPhone({ stored: SIGNED_IN, service: { findRequest } });
-  await fireEvent.press(screen.getByLabelText(say.add));
+  await phone.header(say.add);
   await press("open-scanner");
   await fireEvent(screen.getByTestId("camera"), "barcodeScanned", { data: "https://evil.test/approve?code=ABCD-EFGH" });
   expect(screen.getByText(say.addComputer.errors.otherServer)).toBeTruthy();
@@ -114,8 +114,8 @@ test("the camera reads the code of this service once and ignores another", async
 
 test("without the camera the code can still be typed", async () => {
   const ask = camera({ granted: false, canAskAgain: false });
-  await openPhone({ stored: SIGNED_IN });
-  await fireEvent.press(screen.getByLabelText(say.add));
+  const phone = await openPhone({ stored: SIGNED_IN });
+  await phone.header(say.add);
   await press("open-scanner");
   expect(ask).not.toHaveBeenCalled();
   expect(screen.getByText(say.scanner.blocked)).toBeTruthy();
@@ -133,7 +133,7 @@ test("an open computer leads to its resources and agent accounts", async () => {
   });
   const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => studio.connection });
   await layOut("machines");
-  await fireEvent.press(screen.getByText("studio"));
+  await press("machine-account:studio");
   await phone.settled();
   await press("open-tools");
   await phone.settled();
@@ -153,7 +153,7 @@ test("an open computer leads to its resources and agent accounts", async () => {
 test("a computer that reports nothing says so instead of numbers", async () => {
   const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")] });
   await layOut("machines");
-  await fireEvent.press(screen.getByText("studio"));
+  await press("machine-account:studio");
   await phone.settled();
   await press("open-tools");
   await phone.settled();
@@ -163,7 +163,7 @@ test("a computer that reports nothing says so instead of numbers", async () => {
 test("versions that do not fit together ask for an update", async () => {
   const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => Promise.reject(refused("UPDATE_REQUIRED")) });
   await layOut("machines");
-  await fireEvent.press(screen.getByText("studio"));
+  await press("machine-account:studio");
   await phone.settled();
   expect(screen.getByText(say.update.title)).toBeTruthy();
 });
@@ -171,7 +171,7 @@ test("versions that do not fit together ask for an update", async () => {
 test("the details name the network, the service and the computer", async () => {
   const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")] });
   await layOut("machines");
-  await fireEvent.press(screen.getByText("studio"));
+  await press("machine-account:studio");
   await phone.settled();
   await press("open-details");
   expect(screen.getByText("relay.ferryx.dev")).toBeTruthy();
@@ -187,8 +187,7 @@ test("a pairing is forgotten after the question, with the key of its computer", 
   await press("paired-computers");
   await layOut("machines");
   expect(screen.getByText("Attic")).toBeTruthy();
-  await fireEvent(screen.getByTestId(/^machine-paired:/), "longPress");
-  await fireEvent.press(screen.getByText(say.remove));
+  await fireEvent(screen.getByTestId(/^machine-paired:/), "pressAction", { nativeEvent: { event: say.remove } });
   expect(phone.data.hosts()).toHaveLength(1);
   const buttons = jest.mocked(Alert.alert).mock.lastCall?.[2] ?? [];
   await act(async () => buttons.find(({ style }) => style === "destructive")?.onPress?.());

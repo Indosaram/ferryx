@@ -85,7 +85,9 @@ test.each([
 test("a link is over after ten minutes without an answer", async () => {
   const t = setup();
   await t.signIn.send("me@example.com");
-  await t.pass(LINK_LIFE_MS);
+  await t.pass(LINK_LIFE_MS - POLL_MS);
+  expect(t.signIn.state().error).toBeNull();
+  await t.pass(POLL_MS);
   expect(t.signIn.state()).toMatchObject({ sentAt: null, error: say.expired });
   const asked = t.pollLogin.mock.calls.length;
   await t.pass(60_000);

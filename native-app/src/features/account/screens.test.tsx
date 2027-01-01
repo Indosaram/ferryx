@@ -84,7 +84,7 @@ test("a session the service revoked asks for one sign-in and keeps drafts and pa
 
 test("signing out is asked first, tells the service and shows the sign-in", async () => {
   const phone = await openPhone({ stored: { ...SIGNED_IN, ...DRAFT } });
-  await fireEvent.press(screen.getByLabelText(say.open));
+  await phone.header(say.open);
   expect(screen.getByText("me@example.com")).toBeTruthy();
   await press("sign-out");
   expect(phone.data.session()).not.toBeNull();
@@ -100,7 +100,7 @@ test("signing out is asked first, tells the service and shows the sign-in", asyn
 describe("deleting the account", () => {
   async function open(service = {}) {
     const phone = await openPhone({ stored: SIGNED_IN, service });
-    await fireEvent.press(screen.getByLabelText(say.open));
+    await phone.header(say.open);
     await press("open-delete");
     return phone;
   }
