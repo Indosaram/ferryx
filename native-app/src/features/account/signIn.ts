@@ -53,7 +53,7 @@ export function sendError(error: unknown): string {
   if (codeOf(error) === "MAIL_FAILED") return say.mailFailed;
   if (faultOf(error).code === "RATE_LIMITED" || statusOf(error) === 429) return say.tooMany;
   if (statusOf(error) === 400) return say.badEmail;
-  return statusOf(error) === undefined ? say.unreachable : say.sendFailed;
+  return statusOf(error) === undefined && codeOf(error) !== "INVALID_RESPONSE" ? say.unreachable : say.sendFailed;
 }
 
 /** Why asking about the link is over, or null while it may still work. */

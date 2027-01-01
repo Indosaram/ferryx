@@ -71,10 +71,11 @@ export function MachinesScreen({ navigation, notices }: Props) {
               {say.allOffline}
             </Text>
           ) : null}
-          {joining ? <Loading inline label={say.joining(joining)} /> : null}
+          {/* Takes the place its row will have, so that nothing moves when it comes. */}
+          {joining ? <Row testID="joining" icon="computer" title={joining} detail={say.joining} status={{ kind: "working", label: say.status.connecting }} /> : null}
         </View>
       }
-      empty={failed ? undefined : <EmptyState {...empty} />}
+      empty={failed || joining ? undefined : <EmptyState {...empty} />}
     />
   );
 }

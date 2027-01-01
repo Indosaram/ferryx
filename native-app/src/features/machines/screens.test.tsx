@@ -76,10 +76,10 @@ test("a computer that is added by its code is approved only after the question",
   await phone.settled();
   expect(phone.service.approve).toHaveBeenCalledWith(expect.anything(), request, "ABCD-EFGH");
   await layOut("machines");
-  expect(screen.getByLabelText(say.joining("Box"))).toBeTruthy();
+  expect(screen.getByTestId("joining")).toBeTruthy();
   jest.mocked(phone.service.computers).mockResolvedValue([computer("studio"), computer("box", { name: "Box" })]);
   await phone.pass(30_000);
-  expect(screen.queryByLabelText(say.joining("Box"))).toBeNull();
+  expect(screen.queryByTestId("joining")).toBeNull();
   expect(screen.getByText("Box")).toBeTruthy();
 });
 

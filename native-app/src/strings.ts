@@ -181,7 +181,7 @@ export const strings = {
     nonePaired: "No paired computers",
     nonePairedDetail: "Sign in to your account to reach the computers that belong to it.",
     allOffline: "All your computers are offline. Open Ferryx on one of them to reach it from here.",
-    joining: (name: string) => `Waiting for ${name} to connect`,
+    joining: "Waiting for it to connect",
     status: {
       online: "Online",
       offline: "Offline",

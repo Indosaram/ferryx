@@ -1,3 +1,4 @@
+import { ConnectionError } from "../../connection/faults";
 import { fakeApp, manualClock, settle } from "../../connection/testing/fakes";
 import { strings } from "../../strings";
 import { refused } from "../testing/phone";
@@ -99,6 +100,7 @@ test.each([
   [refused("BAD_REQUEST", 400), say.badEmail],
   [refused("MAIL_FAILED", 503), say.mailFailed],
   [refused("LOGIN_REQUEST_FAILED", 500), say.sendFailed],
+  [new ConnectionError("INVALID_RESPONSE", "login request: the answer is malformed"), say.sendFailed],
   [new TypeError("Network request failed"), say.unreachable],
 ])("a link that was not sent: %s", async (failure, error) => {
   const t = setup();
