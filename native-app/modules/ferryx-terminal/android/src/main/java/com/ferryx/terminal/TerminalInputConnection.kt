@@ -125,6 +125,9 @@ private fun goesOn(word: String, next: CharSequence): Boolean {
   val last = stem.length - 1
   if (next.length == last) return last > 0 && stem.startsWith(next)
   if (next.length < stem.length || !next.startsWith(stem.substring(0, last))) return false
+  // With an earlier syllable unchanged, the last one may be anything Korean: backspace and cycling keys
+  // take it back to a single consonant.
+  if (last > 0 && stem[last - 1] in '가'..'힣' && isKorean(next.substring(last, last + 1))) return true
   if (next[last] == stem[last]) return next.length > stem.length
   val initial = initialOf(stem[last])
   return initial >= 0 && next[last] in '가'..'힣' && initialOf(next[last]) == initial

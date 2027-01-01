@@ -225,9 +225,8 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
 
   /**
    * Committed text that has line breaks. A bare break is the Enter key. So is one break after the word
-   * the keyboard was composing, which it may have corrected while committing it. Anything else is
-   * pasted, as it may come from the clipboard and must not run by itself, and takes the place of what
-   * was composing.
+   * the keyboard was composing, which it may have corrected while committing it (see [corrects]). Anything else is
+   * pasted, as it may come from the clipboard and must not run by itself, after what was composing.
    */
   internal fun commitLines(text: String) {
     val start = BaseInputConnection.getComposingSpanStart(field)
@@ -239,19 +238,15 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
       else -> null
     }
     if (head != null) {
-      val word = composing.isNotEmpty() && (head == composing || head.isNotEmpty() && head.none(Char::isWhitespace))
+      val word = corrects(composing, head)
       if (word) {
         BaseInputConnection.removeComposingSpans(field)
         field.replace(start, end, head)
       }
       if (word || head.isEmpty()) return press(ENTER)
     }
-    if (start >= 0) {
-      BaseInputConnection.removeComposingSpans(field)
-      field.delete(start, end)
-    }
+    // What was composing is the user's, so it is sent and stays on the line, before the paste.
     paste(text)
-    if (start >= 0) keyboard.restartInput(this)
   }
 
   /** The keyboard changed [field]. */

@@ -22,6 +22,9 @@ internal fun converts(language: String?, deviceLanguages: List<String>): Boolean
   return languages.any { tag -> CONVERTING.any(tag::startsWith) }
 }
 
+/** Accents that a dead key writes before it knows the letter. */
+private const val DEAD_KEYS = "`^~\""
+
 /**
  * Where the part a keyboard may still change starts, given its composing text from `composing` on.
  * Keyboards keep whole Latin words composing, but a program has to get every key as it is typed; a
@@ -29,7 +32,8 @@ internal fun converts(language: String?, deviceLanguages: List<String>): Boolean
  */
 internal fun openWhileComposing(text: CharSequence, composing: Int, language: String?, deviceLanguages: List<String> = emptyList()): Int {
   val latin = (composing until text.length).all { text[it] in ' '..'~' }
-  return if (latin && !converts(language, deviceLanguages)) text.length else composing
+  val dead = text.length - composing == 1 && text[composing] in DEAD_KEYS
+  return if (latin && !dead && !converts(language, deviceLanguages)) text.length else composing
 }
 
 /**

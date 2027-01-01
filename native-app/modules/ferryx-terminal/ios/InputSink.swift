@@ -26,12 +26,17 @@ func controlCharacter(_ character: String) -> String? {
   return (letter ?? others[character]).map { String(UnicodeScalar($0)) }
 }
 
+/// Accents that a dead key writes before it knows the letter.
+private let deadKeys: Set<UInt16> = Set("`^~\"".utf16)
+
 /// Where the part a keyboard may still change starts, in UTF-16, given its marked text from `marked` on.
 /// Keyboards may keep whole Latin words marked, but a program has to get every key as it is typed; a
 /// correction reaches it as backspaces. Not so for keyboards that turn Latin letters into others.
 func openWhileComposing(_ text: String, marked: Int, language: String?, deviceLanguages: [String] = []) -> Int {
   let latin = text.utf16.dropFirst(marked).allSatisfy { (0x20...0x7E).contains($0) }
-  return latin && !converts(language: language, deviceLanguages: deviceLanguages) ? text.utf16.count : marked
+  let held = text.utf16.dropFirst(marked)
+  let dead = held.count == 1 && deadKeys.contains(held.first!)
+  return latin && !dead && !converts(language: language, deviceLanguages: deviceLanguages) ? text.utf16.count : marked
 }
 
 /// How much of `text`, in UTF-16, is settled when a Korean keyboard marks nothing as composing: it still

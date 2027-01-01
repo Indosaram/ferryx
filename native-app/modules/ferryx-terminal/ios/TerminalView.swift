@@ -257,6 +257,7 @@ public final class TerminalView: ExpoView, UITextInput {
   }
 
   public override func resignFirstResponder() -> Bool {
+    stopRepeating()
     // Unconverted text was never meant for the program, so losing focus drops what of it was not sent.
     if holdsUnconverted { clearField() } else { press("") }
     return super.resignFirstResponder()
@@ -333,24 +334,21 @@ public final class TerminalView: ExpoView, UITextInput {
   }
 
   /// Inserted text that has line breaks. A bare break is the Enter key. So is one break after the word
-  /// the keyboard was composing, which it may have corrected while inserting it. Anything else is
-  /// pasted, as it may come from the clipboard and must not run by itself, and takes the place of what
-  /// it was inserted over.
+  /// the keyboard was composing, which it may have corrected while inserting it (see `corrects`). Anything else is
+  /// pasted, as it may come from the clipboard and must not run by itself, after what was composing.
   private func commitLines(_ text: String, over range: NSRange) {
     var head = Substring(text).unicodeScalars
     let last = head.popLast()
     if last == "\n" && head.last == "\r" { head.removeLast() }
     if last == "\n" || last == "\r" {
       if head.isEmpty { return press(enter) }
-      if let marked, marked == range {
-        let word = String(head)
-        if word.unicodeScalars.elementsEqual(field.substring(with: marked).unicodeScalars) || !word.unicodeScalars.contains(where: \.properties.isWhitespace) {
-          replace(range, with: word)
-          return press(enter)
-        }
+      if let marked, marked == range, corrects(field.substring(with: marked), String(head)) {
+        replace(range, with: String(head))
+        return press(enter)
       }
     }
-    if range.length > 0 {
+    // What was composing is the user's: it is sent and stays on the line. A selection is replaced.
+    if range.length > 0 && range != marked {
       replace(range, with: "")
       marked = nil
     }
@@ -556,10 +554,30 @@ public final class TerminalView: ExpoView, UITextInput {
     if !others.isEmpty { super.pressesBegan(others, with: event) }
   }
 
+  public override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    if presses.contains(where: { $0.key?.keyCode == .keyboardDeleteForward }) { stopRepeating() }
+    super.pressesEnded(presses, with: event)
+  }
+
+  public override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    stopRepeating()
+    super.pressesCancelled(presses, with: event)
+  }
+
+  private var stopRepeat: (() -> Void)?
+
+  private func stopRepeating() {
+    stopRepeat?()
+    stopRepeat = nil
+  }
+
   /// Backspace is `inputDelete` to a key command; the key that deletes forwards has no name there.
   private func forwardDelete(_ pressed: UIPress) -> Bool {
     guard !holdsUnconverted, let key = pressed.key, key.keyCode == .keyboardDeleteForward, !key.modifierFlags.contains(.command) else { return false }
     press("\u{1B}[3~")
+    // A press comes once however long the key is held, unlike a key command.
+    stopRepeating()
+    stopRepeat = repeating { [weak self] in self?.press("\u{1B}[3~") }
     return true
   }
 
@@ -570,6 +588,12 @@ public final class TerminalView: ExpoView, UITextInput {
     let control = key.modifierFlags.contains(.control)
     let alternate = key.modifierFlags.contains(.alternate)
     guard control != alternate, control || optionAsMeta else { return false }
+    // Ctrl+Shift+C is left for copying. A key that has a command is sent by the command alone.
+    let plain = key.charactersIgnoringModifiers.lowercased()
+    let flags = key.modifierFlags.intersection([.control, .alternate, .shift])
+    if control && flags.contains(.shift) && plain == "c" { return false }
+    let commands = optionAsMeta ? TerminalView.metaCommands : TerminalView.plainCommands
+    if commands.contains(where: { $0.input == plain && $0.flags == flags }) { return false }
     // Shift shows only in what was typed, which Ctrl or Option may have turned into something else.
     let typed = key.modifierFlags.contains(.shift) && isPrintable(key.characters) ? key.characters : key.charactersIgnoringModifiers
     guard isPrintable(typed) else { return false }
