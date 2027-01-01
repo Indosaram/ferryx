@@ -7,13 +7,15 @@ import { describe, expect, it } from "vitest";
 
 /**
  * packages/remote-core runs in the browser and in React Native, so it may not reach for a page,
- * for page storage, for a framework, or for a network, socket, peer or crypto global: those are
- * ports. The global object itself is off limits too, so no alias, destructuring or `Reflect.get`
+ * for page storage, for a framework, or for a network, socket, peer, crypto, timer or console
+ * global: those are ports. Only ports.ts may use the timers, to define `systemClock`. The global object itself is off limits too, so no alias, destructuring or `Reflect.get`
  * can reach one of them through it.
  * `typecheck:core` compiles it without the DOM library; this rule also catches what a cast hides.
  */
 const CORE_SRC = path.resolve(__dirname, "../../../../packages/remote-core/src");
+const TIMER_GLOBALS = new Set(["setTimeout", "clearTimeout", "setInterval", "clearInterval"]);
 const FORBIDDEN_GLOBALS = new Set([
+  ...TIMER_GLOBALS, "console", "performance",
   "globalThis", "self", "global",
   "window", "document", "localStorage", "sessionStorage", "indexedDB", "navigator", "location",
   "fetch", "WebSocket", "RTCPeerConnection", "XMLHttpRequest", "BroadcastChannel", "crypto",
@@ -60,7 +62,7 @@ function boundaryViolations(fileName: string, source: string): string[] {
   const report = (node: ts.Node, what: string) =>
     found.push(`${fileName}:${file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1}: ${what}`);
   const visit = (node: ts.Node): void => {
-    if (ts.isIdentifier(node) && FORBIDDEN_GLOBALS.has(node.text) && !isMemberName(node) && !isDeclaredHere(checker, node)) {
+    if (ts.isIdentifier(node) && FORBIDDEN_GLOBALS.has(node.text) && !(fileName === "ports.ts" && TIMER_GLOBALS.has(node.text)) && !isMemberName(node) && !isDeclaredHere(checker, node)) {
       report(node, node.text);
     }
     if (ts.isPropertyAccessExpression(node) && node.getText(file) === "Math.random") report(node, "Math.random");
@@ -81,6 +83,8 @@ describe("remote-core boundary", () => {
   it("has no page, storage, network or framework reference", () => {
     const files = readdirSync(CORE_SRC, { recursive: true, encoding: "utf8" }).filter((name) => /\.tsx?$/.test(name));
     expect(files).toContain("tunnelTransport.ts");
+    // A run that finds none of the package's tests must not pass.
+    expect(readdirSync(path.join(CORE_SRC, "../test")).filter((name) => name.endsWith(".test.ts"))).not.toEqual([]);
     expect(files.flatMap((name) => boundaryViolations(name, readFileSync(path.join(CORE_SRC, name), "utf8")))).toEqual([]);
   });
 
@@ -98,6 +102,10 @@ describe("remote-core boundary", () => {
     ["export { fetch };", "fetch"],
     ["void fetch('/x');", "fetch"],
     ["Math.random();", "Math.random"],
+    ["setTimeout(run, 1);", "setTimeout"],
+    ["setInterval(run, 1);", "setInterval"],
+    ["console.warn('x');", "console"],
+    ["performance.now();", "performance"],
     ['import { useState } from "react";', 'import "react"'],
     ['const api = import("@tauri-apps/api/core");', 'import "@tauri-apps/api/core"'],
     ['export * from "./../platform";', 'import "./../platform"'],
