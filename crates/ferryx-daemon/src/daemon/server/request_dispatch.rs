@@ -246,7 +246,8 @@ impl DaemonServer {
             DaemonRequest::AgentMemoryBlock { .. }
             | DaemonRequest::Mail { .. }
             | DaemonRequest::Browser { .. }
-            | DaemonRequest::RemoteDesktopAgent { .. } => false,
+            | DaemonRequest::RemoteDesktopAgent { .. }
+            | DaemonRequest::RemoteDesktopShare { .. } => false,
             _ => request_session_id(request).is_some_and(barred),
         }
     }
@@ -2766,6 +2767,10 @@ impl DaemonServer {
                 }) => {
                     self.handle_remote_desktop_agent(host, controller_id, controller_label, op)
                         .await
+                }
+                // Boxed like the pane gates: this loop's poll frame holds every arm's future.
+                Ok(DaemonRequest::RemoteDesktopShare { host, op }) => {
+                    Box::pin(self.handle_remote_desktop_share(host, op)).await
                 }
                 Ok(DaemonRequest::GetAgentIntegration) => DaemonResponse::AgentIntegrationOk {
                     enabled: self.agent_integration.enabled(),

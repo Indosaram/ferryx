@@ -2228,6 +2228,42 @@ pub async fn shared_request(
     }
 }
 
+/// One request on a relay session of its own. The shared mux and legacy session may have taken a
+/// direct path, and the host tells a relayed device by the session that carried its request.
+pub async fn relay_request(
+    target: &SecureTarget<'_>,
+    method: &str,
+    path_and_query: &str,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+    limit: usize,
+    idempotent: bool,
+) -> Result<HttpResponse, ClientError> {
+    let mut session = establish_stream(
+        target.http,
+        Some(target.host_id),
+        target.relay_origin,
+        target.bearer,
+        target.machine_id,
+        StreamTarget {
+            attach: target.attach,
+            kind: target.session_kind,
+            display_label: "",
+            ssh_host_id: None,
+            deadline: establish_deadline(),
+            scope: CandidateScope::RelayOnly,
+            past_offline_pause: false,
+        },
+        &[],
+    )
+    .await?;
+    session
+        .request(method, path_and_query, headers, body, limit)
+        .await
+        .map(|(response, _)| response)
+        .map_err(|(error, reached)| transport_failure(error, reached, idempotent))
+}
+
 /// Opens a WebSocket to the machine's gateway inside the shared `FXMUX1` mux (or a fresh
 /// encrypted session for RemoteDesktop / legacy daemons). The bearer travels inside the tunnel,
 /// so no socket ticket is minted.

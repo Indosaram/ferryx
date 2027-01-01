@@ -10,6 +10,8 @@ pub const MAX_SHARE_LABEL_BYTES: usize = 128;
 pub const MAX_SHARE_GRANT_ID_BYTES: usize = u8::MAX as usize;
 pub const MAX_SHARE_TICKET_BYTES: usize = u16::MAX as usize;
 pub const MAX_SHARE_TTL_SECS: u32 = 86_400;
+/// The longest a join ticket stays redeemable, however long its grant lasts.
+pub const MAX_TICKET_TTL_SECS: u64 = 600;
 /// Most grants one list response carries.
 pub const MAX_GRANTS: usize = 64;
 

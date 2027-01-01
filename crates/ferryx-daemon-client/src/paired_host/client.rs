@@ -428,6 +428,11 @@ pub struct Route {
     /// attach key is refused (`REPAIR_REQUIRED`) before anything is sent, never downgraded to
     /// plaintext or a direct origin.
     pub e2e_only: bool,
+    /// Carried by a relay session of its own, never by a session that took a direct path, for a
+    /// route the host serves only to relayed devices.
+    pub relay_only: bool,
+    /// Content type of the request body and of a successful answer.
+    pub media_type: &'static str,
 }
 
 impl Route {
@@ -528,6 +533,8 @@ impl Operation {
             conflict_is_answer: false,
             saw_conflict: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             e2e_only: false,
+            relay_only: false,
+            media_type: "application/json",
         };
         let close_path;
         let mut path;

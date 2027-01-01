@@ -3660,6 +3660,9 @@ fn rd_agent_error_envelopes_preserve_typed_rd_codes_through_projection() {
         (reqwest::StatusCode::CONFLICT, "RD_DRIVER_EXPIRED"),
         (reqwest::StatusCode::CONFLICT, "RD_HANDOFF_ACTIVE"),
         (reqwest::StatusCode::FORBIDDEN, "RD_PERMISSION_DENIED"),
+        (reqwest::StatusCode::CONFLICT, "RD_SHARE_LIMIT"),
+        (reqwest::StatusCode::FORBIDDEN, "RD_SHARE_REFUSED"),
+        (reqwest::StatusCode::FORBIDDEN, "RD_SHARE_RELAY_REQUIRED"),
         (
             reqwest::StatusCode::PAYLOAD_TOO_LARGE,
             "RD_SCREENSHOT_TOO_LARGE",
@@ -3686,5 +3689,120 @@ fn rd_agent_error_envelopes_preserve_typed_rd_codes_through_projection() {
             mapped.machine_error.as_ref().map(|m| m.code.as_str()),
             Some(code)
         );
+    }
+}
+
+/// Answers the share route `action` with `answer` and reports the request body it got.
+fn share_route(
+    action: &str,
+    answer: Vec<u8>,
+) -> (Router, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+    let (seen, requests) = tokio::sync::mpsc::unbounded_channel();
+    let route = Router::new().route(
+        &format!("/api/v1/remote-desktop/share/{action}"),
+        post(move |body: axum::body::Bytes| async move {
+            seen.send(body.to_vec()).unwrap();
+            ([("content-type", "application/octet-stream")], answer)
+        }),
+    );
+    (route, requests)
+}
+
+#[tokio::test]
+async fn share_operations_carry_the_binary_wire_bodies_and_read_json() {
+    use crate::rd_share;
+    use ferryx_daemon_client::daemon::protocol::RdShareScope;
+    use ferryx_rd_proto::{
+        ShareGrantIssueRequest, ShareGrantIssueResponse, ShareGrantListRequest,
+        ShareGrantListResponse, ShareGrantRedeemRequest, ShareGrantRedeemResponse,
+        ShareGrantRevokeRequest, ShareGrantRevokeResponse, ShareGrantSummary, ShareScope,
+        WireCodec,
+    };
+    for (op, request, answer, expected) in [
+        (
+            RdShareOp::Issue {
+                label: "Alice".into(),
+                scope: RdShareScope::Control,
+                ttl_secs: 3600,
+            },
+            ShareGrantIssueRequest {
+                label: "Alice".into(),
+                scope: ShareScope::Control,
+                ttl_secs: 3600,
+            }
+            .encode(),
+            ShareGrantIssueResponse {
+                grant_id: "g".into(),
+                scope: ShareScope::Control,
+                ttl_secs: 3600,
+                issued_at_unix: 1000,
+                expires_at_unix: 4600,
+                ticket: "t".into(),
+            }
+            .encode(),
+            json!({"grantId": "g", "scope": "control", "issuedAtUnix": 1000, "expiresAtUnix": 4600,
+                "ticket": "t", "ticketExpiresAtUnix": 1600}),
+        ),
+        (
+            RdShareOp::List,
+            ShareGrantListRequest {}.encode(),
+            ShareGrantListResponse {
+                grants: vec![ShareGrantSummary {
+                    grant_id: "g".into(),
+                    scope: ShareScope::Watch,
+                    label: "Alice".into(),
+                    issued_at_unix: 1000,
+                    expires_at_unix: 4600,
+                    active: true,
+                }],
+            }
+            .encode(),
+            json!({"shares": [{"grantId": "g", "scope": "watch", "label": "Alice",
+                "issuedAtUnix": 1000, "expiresAtUnix": 4600, "joined": true}]}),
+        ),
+        (
+            RdShareOp::Revoke {
+                grant_id: "g".into(),
+            },
+            ShareGrantRevokeRequest {
+                grant_id: "g".into(),
+            }
+            .encode(),
+            ShareGrantRevokeResponse { revoked: true }.encode(),
+            json!({"grantId": "g", "revoked": true}),
+        ),
+        (
+            RdShareOp::Redeem {
+                grant_id: "g".into(),
+                ticket: "t".into(),
+            },
+            ShareGrantRedeemRequest {
+                grant_id: "g".into(),
+                ticket: "t".into(),
+            }
+            .encode(),
+            ShareGrantRedeemResponse {
+                scope: ShareScope::Watch,
+                expires_at_unix: 4600,
+            }
+            .encode(),
+            json!({"grantId": "g", "scope": "watch", "expiresAtUnix": 4600}),
+        ),
+    ] {
+        let (route, mut requests) = share_route(rd_share::action(&op), answer.unwrap());
+        let (root, service, host, relay) = fixture(route).await;
+        let answer = MachineClient::new()
+            .remote_desktop_share(
+                &service,
+                host.host_id.clone(),
+                host.generation,
+                &op,
+                rd_share::encode(&op).unwrap(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{op:?}: {error:?}"));
+        assert_eq!(requests.try_recv().unwrap(), request.unwrap(), "{op:?}");
+        assert_eq!(rd_share::decode(&op, &answer).unwrap(), expected);
+        cleanup(root, relay).await;
     }
 }

@@ -14,7 +14,7 @@ use std::sync::{Arc, Weak};
 use axum::{
     body::Bytes,
     extract::{ConnectInfo, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{header, HeaderMap},
     response::{IntoResponse, Response},
 };
 use base64::Engine as _;
@@ -29,7 +29,7 @@ use ferryx_rd_proto::{
 use ferryx_remote_core::auth::DeviceInfo;
 
 use crate::{
-    agent::RdAgentCaller, authenticate, authorize, error_response, new_pairing_record,
+    agent::RdAgentCaller, authenticate, authorize, new_pairing_record, rd_agent_error_response,
     rd_error_response, store_error, RdError, RdGatewayAuth, RemoteDesktopHost,
 };
 
@@ -140,6 +140,13 @@ pub(crate) fn authorize_op(share: &ShareConnection, op: &RdAgentOp) -> Result<()
     Ok(())
 }
 
+fn relay_required() -> RdError {
+    RdError::new(
+        "RD_SHARE_RELAY_REQUIRED",
+        "a remote desktop share works only through the relay",
+    )
+}
+
 /// The device behind a viewer's request, refused unless the relay session of its own account
 /// grant opened the connection.
 async fn authorize_relayed(
@@ -153,11 +160,7 @@ async fn authorize_relayed(
         .and_then(|axum::Extension(ConnectInfo(peer))| auth.relayed_device_key(peer))
         .map(|key| base64::engine::general_purpose::STANDARD.encode(key));
     if session_key.is_none() || session_key.as_deref() != device.attach_public_key.as_deref() {
-        return Err(Box::new(error_response(
-            StatusCode::FORBIDDEN,
-            "RD_SHARE_RELAY_REQUIRED",
-            "a remote desktop share works only through the relay",
-        )));
+        return Err(Box::new(rd_agent_error_response(relay_required())));
     }
     Ok(device)
 }
@@ -197,13 +200,14 @@ fn decode<T: WireCodec>(body: &[u8]) -> Result<T, RdError> {
     T::decode(body).map_err(|error| RdError::new("INVALID_REQUEST", error.to_string()))
 }
 
-fn respond<T: WireCodec>(result: Result<T, RdError>) -> Response {
-    let encoded = result.and_then(|message| {
-        message
-            .encode()
-            .map_err(|error| RdError::new("INTERNAL_ERROR", error.to_string()))
-    });
-    match encoded {
+fn encode<T: WireCodec>(message: &T) -> Result<Vec<u8>, RdError> {
+    message
+        .encode()
+        .map_err(|error| RdError::new("INTERNAL_ERROR", error.to_string()))
+}
+
+fn respond(result: Result<Vec<u8>, RdError>) -> Response {
+    match result {
         Ok(body) => (
             [
                 (header::CACHE_CONTROL, "no-store"),
@@ -212,8 +216,50 @@ fn respond<T: WireCodec>(result: Result<T, RdError>) -> Response {
             body,
         )
             .into_response(),
-        Err(error) => rd_error_response(&error),
+        Err(error) => rd_agent_error_response(error),
     }
+}
+
+/// Runs the owner's share route `action` on `host`: its wire request in, its wire answer out.
+/// The daemon calls it for shares of its own desktop. Redeeming needs a relayed device, so it is
+/// refused here.
+pub fn owner_share_request(
+    host: &RemoteDesktopHost,
+    action: &str,
+    body: &[u8],
+) -> Result<Vec<u8>, RdError> {
+    let grants = host.share_grants();
+    match action {
+        "issue" => {
+            let request: ShareGrantIssueRequest = decode(body)?;
+            encode(&grants.issue(&request.label, request.scope, request.ttl_secs)?)
+        }
+        "list" => {
+            decode::<ShareGrantListRequest>(body)?;
+            encode(&ShareGrantListResponse {
+                grants: grants.list(),
+            })
+        }
+        "revoke" => {
+            let request: ShareGrantRevokeRequest = decode(body)?;
+            encode(&ShareGrantRevokeResponse {
+                revoked: grants.revoke(&request.grant_id),
+            })
+        }
+        _ => Err(relay_required()),
+    }
+}
+
+async fn owner_response(
+    auth: &Arc<dyn RdGatewayAuth>,
+    headers: &HeaderMap,
+    action: &str,
+    body: &[u8],
+) -> Response {
+    if let Err(response) = authorize(auth, headers).await {
+        return *response;
+    }
+    respond(owner_share_request(auth.remote_desktop(), action, body))
 }
 
 pub(crate) async fn issue_handler(
@@ -221,16 +267,7 @@ pub(crate) async fn issue_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(response) = authorize(&auth, &headers).await {
-        return *response;
-    }
-    respond(decode::<ShareGrantIssueRequest>(&body).and_then(|request| {
-        Ok(auth.remote_desktop().share_grants().issue(
-            &request.label,
-            request.scope,
-            request.ttl_secs,
-        )?)
-    }))
+    owner_response(&auth, &headers, "issue", &body).await
 }
 
 pub(crate) async fn list_handler(
@@ -238,14 +275,7 @@ pub(crate) async fn list_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(response) = authorize(&auth, &headers).await {
-        return *response;
-    }
-    respond(
-        decode::<ShareGrantListRequest>(&body).map(|_| ShareGrantListResponse {
-            grants: auth.remote_desktop().share_grants().list(),
-        }),
-    )
+    owner_response(&auth, &headers, "list", &body).await
 }
 
 pub(crate) async fn revoke_handler(
@@ -253,17 +283,7 @@ pub(crate) async fn revoke_handler(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(response) = authorize(&auth, &headers).await {
-        return *response;
-    }
-    respond(decode::<ShareGrantRevokeRequest>(&body).map(|request| {
-        ShareGrantRevokeResponse {
-            revoked: auth
-                .remote_desktop()
-                .share_grants()
-                .revoke(&request.grant_id),
-        }
-    }))
+    owner_response(&auth, &headers, "revoke", &body).await
 }
 
 /// Takes back what a share reached once it ends: its driver lease, its pairing and its sessions.
@@ -308,8 +328,9 @@ pub(crate) async fn redeem_handler(
                 scope: share.scope(),
                 expires_at_unix: share.expires_at_unix(),
             };
+            let answer = encode(&response)?;
             tokio::spawn(clean_up_when_ended(Arc::downgrade(host), share));
-            Ok(response)
+            Ok(answer)
         }),
     )
 }
@@ -318,6 +339,7 @@ pub(crate) async fn redeem_handler(
 mod tests {
     use super::*;
     use crate::{router_with_auth, STREAM_ROUTE};
+    use axum::http::StatusCode;
     use ferryx_paired_host::direct::datagram::DirectDatagramPeer;
     use ferryx_rd_app::{ClientSession, SessionConfig, SessionEvent};
     use ferryx_rd_host::session::{
@@ -455,6 +477,16 @@ mod tests {
         code.expect("error code").to_owned()
     }
 
+    /// The code of a refusal a paired client can read, which takes the error envelope only.
+    async fn typed_code(response: Response) -> String {
+        let body = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let envelope: ferryx_remote_core::machine_error::ErrorEnvelope =
+            serde_json::from_slice(&body).unwrap();
+        envelope.error.code
+    }
+
     fn issue(auth: &Auth, scope: ShareScope) -> ShareGrantRedeemRequest {
         let issued = auth.host.share_grants().issue("", scope, 60).unwrap();
         ShareGrantRedeemRequest {
@@ -497,7 +529,7 @@ mod tests {
                 ticket.clone(),
             )
             .await;
-            assert_eq!(code(refused).await, "RD_SHARE_RELAY_REQUIRED");
+            assert_eq!(typed_code(refused).await, "RD_SHARE_RELAY_REQUIRED");
         }
         let redeemed: ShareGrantRedeemResponse = read(
             redeem_handler(
@@ -512,7 +544,7 @@ mod tests {
         assert_eq!(redeemed.scope, ShareScope::Control);
         assert_eq!(redeemed.expires_at_unix, issued.expires_at_unix);
         let reused = redeem_handler(state(&auth), from(RELAY), headers(VIEWER, None), ticket).await;
-        assert_eq!(code(reused).await, "RD_SHARE_REFUSED");
+        assert_eq!(typed_code(reused).await, "RD_SHARE_REFUSED");
 
         let listed: ShareGrantListResponse = read(
             list_handler(

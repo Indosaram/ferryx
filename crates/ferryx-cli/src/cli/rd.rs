@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine as _;
 use ferryx_daemon_protocol::protocol::{
     RdAgentCropRect, RdAgentInputAction, RdAgentMouseButton, RdAgentOp, RdAgentScreenshotFormat,
+    RdShareOp, RdShareScope,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -24,7 +25,13 @@ pub const EXIT_NOT_FOUND: i32 = 3;
 pub const EXIT_REFUSED: i32 = 4;
 pub const EXIT_OTHER: i32 = 5;
 
-const USAGE: &str = "usage: ferryx-cli [<host>] rd <status|info|screenshot|wait-change|display switch <index>|click|move|mouse-down|mouse-up|drag|scroll|key|key-down|key-up|hotkey|type|release-all|clipboard <read|write>|driver <claim|heartbeat|release>|handoff <request|status|done>|disconnect|mcp>";
+const USAGE: &str = "usage: ferryx-cli [<host>] rd <status|info|screenshot|wait-change|display switch <index>|click|move|mouse-down|mouse-up|drag|scroll|key|key-down|key-up|hotkey|type|release-all|clipboard <read|write>|driver <claim|heartbeat|release>|handoff <request|status|done>|share <issue|list|revoke|join>|disconnect|mcp>";
+
+const SHARE_USAGE: &str = "usage: ferryx-cli [<host>] rd share <issue --scope <watch|control> --ttl <secs> [--label <text>]|list|revoke <share-id>|join <link-or-ticket>>";
+
+/// Starts the part of a share link that carries the ticket. A link may have any address before
+/// it; `rd share join` reads only what follows.
+const JOIN_FRAGMENT: &str = "#join=";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RdCliCommand {
@@ -33,6 +40,10 @@ pub enum RdCliCommand {
         op: RdAgentOp,
         screenshot_out: Option<PathBuf>,
         screenshot_base64: bool,
+    },
+    Share {
+        host: Option<String>,
+        op: RdShareOp,
     },
     McpServe {
         host: Option<String>,
@@ -191,6 +202,143 @@ fn next_val<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str
     args.get(*i)
         .map(String::as_str)
         .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+/// The one-time ticket a viewer joins with. Redeeming needs the share id and its secret, so the
+/// ticket carries both: `<share id>.<secret>`.
+fn join_ticket(grant_id: &str, secret: &str) -> String {
+    format!("{grant_id}.{secret}")
+}
+
+/// The share id and secret in a `#join=` link or in the bare ticket.
+fn parse_join_ticket(input: &str) -> Result<(String, String), String> {
+    let ticket = input
+        .split_once(JOIN_FRAGMENT)
+        .map_or(input, |(_, ticket)| ticket);
+    let valid = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric());
+    match ticket.split_once('.') {
+        Some((grant_id, secret)) if valid(grant_id) && valid(secret) => {
+            Ok((grant_id.to_owned(), secret.to_owned()))
+        }
+        _ => Err(format!(
+            "not a share link or ticket; expected `{JOIN_FRAGMENT}<ticket>` or the ticket itself (quote the link, a shell drops an unquoted #)"
+        )),
+    }
+}
+
+fn parse_share(tail: &[String], host: Option<&str>) -> Result<RdShareOp, String> {
+    let mut words = Vec::new();
+    let (mut scope, mut ttl_secs, mut label) = (None, None, None);
+    let issuing = tail.first().map(String::as_str) == Some("issue");
+    let mut i = 0;
+    while i < tail.len() {
+        match tail[i].as_str() {
+            "--scope" if issuing => {
+                scope = Some(match next_val(tail, &mut i, "--scope")? {
+                    "watch" => RdShareScope::Watch,
+                    "control" => RdShareScope::Control,
+                    _ => return Err("--scope must be watch or control".into()),
+                });
+            }
+            "--ttl" if issuing => {
+                let value = next_val(tail, &mut i, "--ttl")?;
+                let ttl = value.parse::<u32>().ok().filter(|ttl| *ttl > 0);
+                ttl_secs = Some(ttl.ok_or("--ttl must be a whole number of seconds above 0")?);
+            }
+            "--label" if issuing => label = Some(next_val(tail, &mut i, "--label")?.to_owned()),
+            flag if flag.starts_with("--") => {
+                return Err(format!("unknown argument for `rd share`: `{flag}`"))
+            }
+            word => words.push(word),
+        }
+        i += 1;
+    }
+    match words.as_slice() {
+        ["issue"] => Ok(RdShareOp::Issue {
+            label: label.unwrap_or_default(),
+            scope: scope.ok_or("`rd share issue` requires --scope <watch|control>")?,
+            ttl_secs: ttl_secs.ok_or("`rd share issue` requires --ttl <secs>")?,
+        }),
+        ["list"] => Ok(RdShareOp::List),
+        ["revoke", grant_id] => Ok(RdShareOp::Revoke {
+            grant_id: (*grant_id).to_owned(),
+        }),
+        ["join", link] => {
+            if host.is_none() {
+                return Err(
+                    "`rd share join` needs the machine that issued the share: pass --host <id>"
+                        .into(),
+                );
+            }
+            let (grant_id, ticket) = parse_join_ticket(link)?;
+            Ok(RdShareOp::Redeem { grant_id, ticket })
+        }
+        _ => Err(SHARE_USAGE.into()),
+    }
+}
+
+/// What the CLI prints for a share operation the host answered.
+fn share_output(op: &RdShareOp, mut value: Value) -> Result<Value, (&'static str, String)> {
+    match op {
+        RdShareOp::Issue { .. } => {
+            let (Some(grant_id), Some(secret)) =
+                (value["grantId"].as_str(), value["ticket"].as_str())
+            else {
+                return Err((
+                    "INTERNAL_ERROR",
+                    "the share answer carries no ticket".into(),
+                ));
+            };
+            let ticket = join_ticket(grant_id, secret);
+            value["link"] = json!(format!("{JOIN_FRAGMENT}{ticket}"));
+            value["ticket"] = json!(ticket);
+        }
+        RdShareOp::Revoke { grant_id } if value["revoked"] != json!(true) => {
+            return Err((
+                "RD_NOT_FOUND",
+                format!("share `{grant_id}` has ended or does not exist"),
+            ));
+        }
+        _ => {}
+    }
+    value["ok"] = json!(true);
+    Ok(value)
+}
+
+fn run_share(host: Option<String>, op: RdShareOp) -> i32 {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            print_err(
+                "INTERNAL_ERROR",
+                &format!("runtime init failed: {err}"),
+                None,
+            );
+            return EXIT_OTHER;
+        }
+    };
+    let client =
+        crate::daemon::DaemonClient::existing_only(crate::daemon::daemon_restart_wait_from_env());
+    match rt.block_on(client.remote_desktop_share(host, op.clone())) {
+        Ok(value) => match share_output(&op, value) {
+            Ok(value) => {
+                println!("{value}");
+                EXIT_OK
+            }
+            Err((code, message)) => {
+                print_err(code, &message, None);
+                exit_code_for_error(code)
+            }
+        },
+        Err(error) => {
+            let code = error.code.to_string();
+            print_err(&code, &error.message, error.details);
+            exit_code_for_error(&code)
+        }
+    }
 }
 
 pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
@@ -1095,6 +1243,10 @@ pub fn parse_rd_cli(raw_args: &[String]) -> Result<RdCliCommand, String> {
                     .into(),
             ),
         },
+        "share" => Ok(RdCliCommand::Share {
+            op: parse_share(&tail, resolved_host.as_deref())?,
+            host: resolved_host,
+        }),
         other => Err(format!("unknown `rd` subcommand `{other}`\n{USAGE}")),
     }
 }
@@ -1119,6 +1271,10 @@ fn exit_code_for_error(code: &str) -> i32 {
         | "RD_DRIVER_BUSY"
         | "RD_DRIVER_EXPIRED"
         | "RD_HANDOFF_ACTIVE"
+        | "RD_SHARE_LIMIT"
+        | "RD_SHARE_REFUSED"
+        | "RD_SHARE_RELAY_REQUIRED"
+        | "PERMISSION_DENIED"
         | "AMBIGUOUS_HOST"
         | "MACHINE_ACCESS_REQUIRED"
         | "UNAUTHORIZED"
@@ -1186,6 +1342,7 @@ pub fn run_rd_cli(args: &[String]) -> i32 {
             }
         }
         RdCliCommand::McpServe { host } => crate::rd_mcp::run_rd_mcp_stdio(host),
+        RdCliCommand::Share { host, op } => run_share(host, op),
         RdCliCommand::Op {
             host,
             mut op,
@@ -1615,6 +1772,111 @@ mod tests {
         assert_ne!(
             sanitize_host_key(Some("host.1")),
             sanitize_host_key(Some("host_1"))
+        );
+    }
+
+    fn share(words: &[&str]) -> Result<(Option<String>, RdShareOp), String> {
+        let args = [&["ferryx-cli", "rd"], words].concat();
+        match parse_rd_cli(&argv(&args))? {
+            RdCliCommand::Share { host, op } => Ok((host, op)),
+            other => panic!("not a share command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn share_commands_build_the_request_the_daemon_gets() {
+        use crate::daemon::protocol::DaemonRequest;
+        for (words, expected) in [
+            (
+                &["share", "issue", "--scope", "watch", "--ttl", "3600"][..],
+                json!({"op": {"op": "issue", "label": "", "scope": "watch", "ttlSecs": 3600}}),
+            ),
+            (
+                &[
+                    "--host", "air", "share", "issue", "--label", "Alice", "--ttl", "60",
+                    "--scope", "control",
+                ],
+                json!({"host": "air", "op": {"op": "issue", "label": "Alice", "scope": "control", "ttlSecs": 60}}),
+            ),
+            (&["share", "list", "--json"], json!({"op": {"op": "list"}})),
+            (
+                &["share", "revoke", "ab12", "--host", "air"],
+                json!({"host": "air", "op": {"op": "revoke", "grantId": "ab12"}}),
+            ),
+            (
+                &[
+                    "share",
+                    "join",
+                    "https://view.example/rd#join=ab12.cd34",
+                    "--host",
+                    "air",
+                ],
+                json!({"host": "air", "op": {"op": "redeem", "grantId": "ab12", "ticket": "cd34"}}),
+            ),
+        ] {
+            let (host, op) = share(words).unwrap_or_else(|error| panic!("{words:?}: {error}"));
+            let mut expected = expected;
+            expected["type"] = json!("remoteDesktopShare");
+            let request = DaemonRequest::RemoteDesktopShare { host, op };
+            assert_eq!(
+                serde_json::to_value(request).unwrap(),
+                expected,
+                "{words:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn share_commands_refuse_what_they_cannot_send() {
+        for words in [
+            &["share"][..],
+            &["share", "issue"],
+            &["share", "issue", "--scope", "watch"],
+            &["share", "issue", "--ttl", "60"],
+            &["share", "issue", "--scope", "admin", "--ttl", "60"],
+            &["share", "issue", "--scope", "watch", "--ttl", "0"],
+            &["share", "issue", "--scope", "watch", "--ttl", "1h"],
+            &["share", "list", "--ttl", "60"],
+            &["share", "revoke"],
+            &["share", "rotate", "ab12"],
+            &["share", "join", "#join=ab12.cd34"],
+            &["share", "join", "--host", "air"],
+            &["share", "join", "#join=ab12", "--host", "air"],
+            &["share", "join", "https://view.example/rd", "--host", "air"],
+        ] {
+            assert!(share(words).is_err(), "{words:?}");
+        }
+    }
+
+    #[test]
+    fn an_issued_share_prints_a_link_that_joins_it() {
+        let (_, issue) = share(&["share", "issue", "--scope", "watch", "--ttl", "60"]).unwrap();
+        let answer = json!({"grantId": "ab12", "scope": "watch", "ticket": "cd34"});
+        let printed = share_output(&issue, answer).unwrap();
+        assert_eq!(printed["ok"], true);
+        assert_eq!(printed["ticket"], "ab12.cd34");
+        assert_eq!(printed["link"], "#join=ab12.cd34");
+        for joined_with in ["link", "ticket"] {
+            let input = printed[joined_with].as_str().unwrap();
+            let (_, op) = share(&["share", "join", input, "--host", "air"]).unwrap();
+            assert_eq!(
+                op,
+                RdShareOp::Redeem {
+                    grant_id: "ab12".into(),
+                    ticket: "cd34".into()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn revoking_a_share_that_is_gone_is_not_found() {
+        let (_, revoke) = share(&["share", "revoke", "ab12"]).unwrap();
+        let (code, _) = share_output(&revoke, json!({"revoked": false})).unwrap_err();
+        assert_eq!(exit_code_for_error(code), EXIT_NOT_FOUND);
+        assert_eq!(
+            share_output(&revoke, json!({"revoked": true})).unwrap()["ok"],
+            true
         );
     }
 }

@@ -13,14 +13,12 @@ use std::{
 
 use ferryx_rd_proto::{
     ShareGrantIssueResponse, ShareGrantSummary, ShareScope, MAX_GRANTS, MAX_SHARE_LABEL_BYTES,
-    MAX_SHARE_TTL_SECS,
+    MAX_SHARE_TTL_SECS, MAX_TICKET_TTL_SECS,
 };
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 
-/// The longest a join ticket stays redeemable, however long its grant lasts.
-pub const MAX_TICKET_TTL_SECS: u64 = 600;
 /// How often a waiting connection reads the clock again, since timers stop while a host sleeps.
 const EXPIRY_RECHECK_SECS: u64 = 5;
 

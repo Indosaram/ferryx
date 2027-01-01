@@ -14,7 +14,8 @@ pub mod agent;
 mod share;
 
 pub use share::{
-    SHARE_HEADER, SHARE_ISSUE_ROUTE, SHARE_LIST_ROUTE, SHARE_REDEEM_ROUTE, SHARE_REVOKE_ROUTE,
+    owner_share_request, SHARE_HEADER, SHARE_ISSUE_ROUTE, SHARE_LIST_ROUTE, SHARE_REDEEM_ROUTE,
+    SHARE_REVOKE_ROUTE,
 };
 
 use axum::{
@@ -146,7 +147,9 @@ impl RdError {
             | "RD_HANDOFF_ACTIVE"
             | "RD_SHARE_LIMIT"
             | "RD_SHARE_UNSUPPORTED" => StatusCode::CONFLICT,
-            "RD_PERMISSION_DENIED" | "RD_SHARE_REFUSED" => StatusCode::FORBIDDEN,
+            "RD_PERMISSION_DENIED" | "RD_SHARE_REFUSED" | "RD_SHARE_RELAY_REQUIRED" => {
+                StatusCode::FORBIDDEN
+            }
             "RD_HOST_UNAVAILABLE"
             | "RD_NO_DISPLAY"
             | "RD_NO_FRAME"
@@ -2255,8 +2258,8 @@ fn rd_error_response(error: &RdError) -> Response {
     error_response(error.status(), error.code, &error.message)
 }
 
-/// Wire error response for paired-host `/remote-desktop/agent` and `/handoff/resolve` routes,
-/// formatted as [`ferryx_remote_core::machine_error::ErrorEnvelope`] so `MachineClient` preserves
+/// Wire error response for paired-host `/remote-desktop/agent`, `/handoff/resolve` and `/share/*`
+/// routes, formatted as [`ferryx_remote_core::machine_error::ErrorEnvelope`] so `MachineClient` preserves
 /// every typed `RD_*` error code across direct and relay transports.
 fn rd_agent_error_response(error: RdError) -> Response {
     let status = error.status();
