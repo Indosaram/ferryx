@@ -879,7 +879,8 @@ impl ClientSession {
         ))
     }
 
-    /// Gives input back to every viewer; answered by a `ReleaseControlResponse`.
+    /// Hands input to the other viewer connected longest; answered by a
+    /// `ReleaseControlResponse`. The only viewer that may drive keeps it.
     pub fn release_control(&self) -> Result<(), SessionError> {
         self.send_control(ControlMessage::ReleaseControlRequest(
             ferryx_rd_proto::ReleaseControlRequest {},

@@ -1239,7 +1239,7 @@ pub async fn take_control(rd_session_id: String) -> Result<RdTakeControlResult, 
     }
 }
 
-/// Lets every viewer send input again.
+/// Hands input to another viewer; the only one that may drive keeps it.
 pub async fn release_control(rd_session_id: String) -> Result<RdReleaseControlResult, IpcError> {
     let entry = session_or_not_found(&rd_session_id)?;
     match request_control(entry, ClientSession::release_control).await? {

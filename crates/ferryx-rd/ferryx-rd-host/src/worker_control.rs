@@ -828,15 +828,17 @@ mod tests {
             ferryx_rd_proto::MicSinkState::Ready as u8
         );
 
-        let (guard, commands) = registry.join(crate::guests::GuestSession {
-            id: "guest".into(),
-            pairing_id: "guest".into(),
-            name: "guest".into(),
-            peer: "127.0.0.1:1".parse().unwrap(),
-            trust: PairingTrust::Owner,
-            connected_at: std::time::Instant::now(),
-        });
-        assert!(registry.take_control("guest", true).0.granted);
+        let (guard, commands) = registry.join(
+            crate::guests::GuestSession {
+                id: "guest".into(),
+                pairing_id: "guest".into(),
+                name: "guest".into(),
+                peer: "127.0.0.1:1".parse().unwrap(),
+                trust: PairingTrust::Owner,
+                connected_at: std::time::Instant::now(),
+            },
+            true,
+        );
         let owned = WorkerControlClient::status(&endpoint).expect("status");
         assert!(owned.sessions[0].in_control);
         let revoked = WorkerControlClient::revoke_all_control(&endpoint).expect("revoke all");

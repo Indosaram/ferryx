@@ -129,6 +129,12 @@ impl Host {
     }
 
     fn viewer_with(&self, id: &str, capabilities: Capabilities) -> Viewer {
+        let session = self.session_with(id, capabilities);
+        let runtime = session.spawn_tcp_runtime().unwrap();
+        Viewer { session, runtime }
+    }
+
+    fn session_with(&self, id: &str, capabilities: Capabilities) -> ClientSession {
         let mut config = SessionConfig::direct("127.0.0.1", id);
         config.tcp_port = self.tcp.port();
         config.udp_port = self.udp_port;
@@ -140,8 +146,7 @@ impl Host {
         );
         let session = ClientSession::new(config).unwrap();
         session.connect_with_pairing(Self::pairing(id)).unwrap();
-        let runtime = session.spawn_tcp_runtime().unwrap();
-        Viewer { session, runtime }
+        session
     }
 
     /// The owner named by the next ownership change the local user is told about.
@@ -236,32 +241,21 @@ fn key(key_code: u16) -> InputEvent {
 }
 
 #[test]
-fn control_moves_from_one_viewer_to_the_other_and_back_to_everyone() {
+fn the_first_viewer_owns_input_and_it_only_ever_moves_to_one_other() {
     let host = Host::start();
-    let nobody = ControlOwnerChanged::default();
+    let owned_by = |owner: &GuestSession, is_you| ControlOwnerChanged {
+        owner_id: owner.id.clone(),
+        is_you,
+    };
+    // A owns input from the start, without having asked.
     let a = host.viewer("a");
-    assert_eq!(a.wait_owner(), nobody);
+    let first = host.next_owner().unwrap();
+    assert_eq!(first.name, "a");
+    assert_eq!(a.wait_owner(), owned_by(&first, true));
 
-    assert!(a.take().granted);
-    let owner = host.next_owner().unwrap();
-    assert_eq!(owner.name, "a");
-    assert_eq!(
-        a.wait_owner(),
-        ControlOwnerChanged {
-            owner_id: owner.id.clone(),
-            is_you: true
-        }
-    );
-
-    // B joins view-only, and says so without having asked.
+    // B joins view-only.
     let b = host.viewer("b");
-    assert_eq!(
-        b.wait_owner(),
-        ControlOwnerChanged {
-            owner_id: owner.id,
-            is_you: false
-        }
-    );
+    assert_eq!(b.wait_owner(), owned_by(&first, false));
     assert!(matches!(
         b.session.send_input(key(1)),
         Err(SessionError::OtherViewerInControl)
@@ -272,10 +266,10 @@ fn control_moves_from_one_viewer_to_the_other_and_back_to_everyone() {
     assert!(!b.release());
 
     assert!(b.take().granted);
-    assert_eq!(host.next_owner().unwrap().name, "b");
-    assert!(b.wait_owner().is_you);
-    let change = a.wait_owner();
-    assert!(!change.is_you && !change.owner_id.is_empty());
+    let second = host.next_owner().unwrap();
+    assert_eq!(second.name, "b");
+    assert_eq!(b.wait_owner(), owned_by(&second, true));
+    assert_eq!(a.wait_owner(), owned_by(&second, false));
     assert!(matches!(
         a.session.send_input(key(3)),
         Err(SessionError::OtherViewerInControl)
@@ -283,24 +277,56 @@ fn control_moves_from_one_viewer_to_the_other_and_back_to_everyone() {
     b.session.send_input(key(4)).unwrap();
     host.expect_accepted(key(4));
 
+    // Releasing hands input to A and makes B view-only.
     assert!(b.release());
-    assert!(host.next_owner().is_none());
-    assert_eq!(a.wait_owner(), nobody);
-    a.session.send_input(key(5)).unwrap();
-    host.expect_accepted(key(5));
-
-    // An owner that disconnects frees control as well.
-    assert!(a.take().granted);
-    assert_eq!(host.registry.control_owner().unwrap().name, "a");
     assert_eq!(host.next_owner().unwrap().name, "a");
-    assert_eq!(b.wait_owner(), nobody);
-    assert!(!b.wait_owner().is_you);
-    a.close();
-    assert!(host.next_owner().is_none());
-    assert_eq!(b.wait_owner(), nobody);
-    b.session.send_input(key(6)).unwrap();
+    assert_eq!(a.wait_owner(), owned_by(&first, true));
+    assert_eq!(b.wait_owner(), owned_by(&first, false));
+    assert!(matches!(
+        b.session.send_input(key(5)),
+        Err(SessionError::OtherViewerInControl)
+    ));
+    a.session.send_input(key(6)).unwrap();
     host.expect_accepted(key(6));
+
+    // So does an owner that disconnects. Alone, B stays the owner.
+    a.close();
+    assert_eq!(host.next_owner().unwrap().name, "b");
+    assert_eq!(b.wait_owner(), owned_by(&second, true));
+    assert!(!b.release());
+    b.session.send_input(key(7)).unwrap();
+    host.expect_accepted(key(7));
+    for refused in [1, 3, 5] {
+        assert!(!host.accepted(&key(refused)));
+    }
     b.close();
+}
+
+#[test]
+fn the_host_rejects_a_second_viewers_input_whatever_its_client_does() {
+    let host = Host::start();
+    let owner = host.viewer("a");
+    assert!(owner.wait_owner().is_you);
+    // A client that never hears about ownership or permissions does not hold its input back.
+    let second = host.session_with(
+        "b",
+        without(
+            SessionConfig::implemented_capabilities(),
+            Capabilities::CONTROL_OWNERSHIP
+                | Capabilities::GUEST_PERMISSIONS
+                | Capabilities::STREAM_OPTIONS,
+        ),
+    );
+    second.send_input(key(1)).unwrap();
+    let accepted = loop {
+        if let SessionEvent::InputAck { success, .. } = second.receive_tcp_event().unwrap() {
+            break success;
+        }
+    };
+    assert!(!accepted);
+    assert!(!host.accepted(&key(1)));
+    second.disconnect().unwrap();
+    owner.close();
 }
 
 #[test]
@@ -320,12 +346,15 @@ fn the_host_rejects_a_watchers_input_and_take_control_whatever_its_client_does()
     watcher.session.send_input(key(1)).unwrap();
     assert!(!watcher.take().granted);
     assert!(!host.accepted(&key(1)));
+    // Being first does not make a watcher the owner.
     assert!(host.registry.control_owner().is_none());
 
     let owner = host.viewer("a");
-    assert!(owner.take().granted);
+    assert!(owner.wait_owner().is_you);
     assert!(!watcher.take().granted);
     assert_eq!(host.registry.control_owner().unwrap().name, "a");
+    // A watcher cannot inherit input either.
+    assert!(!owner.release());
     owner.close();
     watcher.close();
 }
@@ -417,7 +446,10 @@ fn a_human_who_takes_control_preempts_the_agent_until_it_is_released() {
     wait_allow_input(true);
     assert_eq!(type_text("a")["result"]["isError"], false);
 
+    // A human who joins only watches the agent until it takes control.
     let human = host.viewer("a");
+    assert!(!human.wait_owner().is_you);
+    assert_eq!(type_text("still the agent")["result"]["isError"], false);
     assert!(human.take().granted);
     wait_allow_input(false);
     let refused = type_text("b");
@@ -442,7 +474,7 @@ fn a_human_who_takes_control_preempts_the_agent_until_it_is_released() {
 fn the_local_user_sees_the_owner_and_ends_every_session() {
     let host = Host::start();
     let viewer = host.viewer("a");
-    assert!(viewer.take().granted);
+    assert!(viewer.wait_owner().is_you);
     assert_eq!(host.registry.control_owner().unwrap().name, "a");
     assert_eq!(host.registry.revoke_all_control(), 1);
     assert!(host.registry.control_owner().is_none());

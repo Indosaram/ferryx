@@ -75,7 +75,8 @@ impl WireCodec for ReleaseControlRequest {
     }
 }
 
-/// Whether the viewer owned control and released it.
+/// Whether control moved on to another viewer: false when the viewer did not own it, or when no
+/// other one may drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReleaseControlResponse {
     pub released: bool,

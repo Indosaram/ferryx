@@ -87,7 +87,7 @@ pub struct RdDisplayModes {
     pub modes: Vec<RdDisplayMode>,
 }
 
-/// Who owns input on the host. An empty `owner_id` means nobody does and every viewer may type.
+/// Who owns input on the host. An empty `owner_id` means nobody does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RdControlOwner {

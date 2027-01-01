@@ -669,11 +669,10 @@ fn a_host_without_input_injection_is_reported_to_the_ui_as_view_only() {
 #[test]
 fn taking_and_releasing_control_answers_the_request_and_reaches_the_meta() {
     let mut h = Harness::new(true);
-    let free = h.meta(|meta| !meta["controlOwner"].is_null());
-    assert_eq!(
-        free["controlOwner"],
-        serde_json::json!({"ownerId": "", "isYou": false})
-    );
+    // The only viewer owns input without asking.
+    let owned = h.meta(|meta| !meta["controlOwner"].is_null());
+    assert_eq!(owned["controlOwner"]["isYou"], true, "{owned}");
+    assert_eq!(owned["inputAllowed"], true, "{owned}");
 
     let answer = h.shared.begin_control().unwrap();
     assert!(h.shared.begin_control().is_none(), "one request at a time");
@@ -682,17 +681,15 @@ fn taking_and_releasing_control_answers_the_request_and_reaches_the_meta() {
         panic!("not a take control answer");
     };
     assert!(taken.granted);
-    let owned = h.meta(|meta| meta["controlOwner"]["isYou"] == true);
     assert_eq!(owned["controlOwner"]["ownerId"], taken.owner_id.as_str());
-    assert_eq!(owned["inputAllowed"], true, "{owned}");
 
     let answer = h.shared.begin_control().unwrap();
     h.session.release_control().unwrap();
     assert!(matches!(
         answer.recv_timeout(BOUND).unwrap(),
-        ControlMessage::ReleaseControlResponse(response) if response.released
+        // There is no other viewer to hand input to.
+        ControlMessage::ReleaseControlResponse(response) if !response.released
     ));
-    h.meta(|meta| meta["controlOwner"] == serde_json::json!({"ownerId": "", "isYou": false}));
     h.shutdown();
 }
 
