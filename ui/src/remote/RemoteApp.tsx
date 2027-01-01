@@ -5199,7 +5199,7 @@ export const RemoteHostConnection: React.FC<{
     window.addEventListener("online", retryAfterFailure);
     return () => window.removeEventListener("online", retryAfterFailure);
   }, [accountDiscovery.sessionInventories, retryInitialSelection]);
-  const accountAcquireInFlightRef = useRef(false);
+  const accountAcquireInFlightRef = useRef<{ source: "explicit" | "restore" } | null>(null);
   useEffect(() => {
     if (!token || !activeTunnelConnection || !initialAccountTarget) return;
     if (activeTunnelConnection.machine.machineId !== initialAccountTarget.machineId) return;
@@ -9845,11 +9845,18 @@ export const RemoteHostConnection: React.FC<{
   ) : null;
 
   const selectAccountOption = async (accountOpt: AccountWorktreeOption, source: "explicit" | "restore" = "explicit", createTerminal = false, launchOptions?: SelectContextLaunchOptions): Promise<boolean> => {
-    if (accountAcquireInFlightRef.current || pendingSelectionRef.current) return false;
     if (planLimitSuspendedRef.current) return false;
+    // A tap goes before the last session this page is still reopening by itself.
+    const supersedes = (earlier: "explicit" | "restore" | "follow" | undefined) => source === "explicit" && earlier === "restore";
+    if (accountAcquireInFlightRef.current && !supersedes(accountAcquireInFlightRef.current.source)) return false;
+    if (pendingSelectionRef.current) {
+      if (!supersedes(initialAccountTargetRef.current?.continuitySource)) return false;
+      clearPendingSelection();
+    }
     const continuityPublication = source === "explicit" ? beginContinuityPublication() : null;
     if (source === "explicit") {
       exactContinuityRestoreRef.current = false;
+      restoreAttemptInFlightRef.current = false;
       restoreAttemptedForTokenRef.current = accountSessionToken;
       setContinuityNotice(null);
     }
@@ -9897,12 +9904,13 @@ export const RemoteHostConnection: React.FC<{
       return true;
     }
 
-    accountAcquireInFlightRef.current = true;
+    const acquisition = { source };
+    accountAcquireInFlightRef.current = acquisition;
     let conn;
     try {
       conn = await accountDiscovery.acquireConnection(accountOpt.machineId);
     } finally {
-      accountAcquireInFlightRef.current = false;
+      if (accountAcquireInFlightRef.current === acquisition) accountAcquireInFlightRef.current = null;
     }
 
     if (

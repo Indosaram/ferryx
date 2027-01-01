@@ -772,6 +772,64 @@ describe("RemoteApp Account Worktree Follow-ups: Sign-out and Worktree Reload Re
     expect(getAccountLastSelectedTarget(window.location.origin)).toBeNull();
   });
 
+  it.each([
+    ["its computer is reached", true],
+    ["its sessions are listed", false],
+  ])("opens a tapped worktree while the last one is reopened: before %s", async (_when, acquiring) => {
+    storeAccountSessionToken("active-session-token", window.location.origin);
+    const target = (slug: string) => ({
+      machineId: "mach-phone-1", workspaceId: "ws-ferryx", worktreeSlug: slug, worktreeLabel: slug,
+    });
+    setAccountLastSelectedTarget(window.location.origin, target("main"));
+    globalThis.fetch = vi.fn().mockImplementation(() => Promise.resolve(new Response("Not Found", { status: 404 })));
+    const machine = sampleMachines[0];
+    const accountOptions: AccountWorktreeOption[] = ["main", "feature"].map((slug) => ({
+      ...target(slug), machineDisplayName: machine.displayName, machinePlatform: machine.platform, machineOnline: true,
+    }));
+    const closed: number[] = [];
+    const answers: ((connection: ActiveMachineConnection) => void)[] = [];
+    const listings = vi.fn(() => new Promise<never>(() => {}));
+    const acquireConnection = vi.fn(() => new Promise<ActiveMachineConnection>((resolve) => { answers.push(resolve); }));
+    const connect = (index: number) => answers[index]!({
+      transport: {
+        fetchLike: (path: string) => path === "/api/v1/sessions"
+          ? listings() : Promise.resolve({ status: 404, headers: {}, body: new Uint8Array() }),
+        openWebSocket: () => new MockTestWebSocket("ws://tunnel"),
+      } as unknown as ActiveMachineConnection["transport"],
+      close: () => { closed.push(index); },
+      machine,
+      deviceToken: "device-bearer",
+    });
+    const original = useAccountWorktreesModule.useAccountWorktrees;
+    vi.spyOn(useAccountWorktreesModule, "useAccountWorktrees").mockImplementation((...args) => ({
+      ...original(...args),
+      loading: false,
+      initialized: true,
+      error: null,
+      machines: sampleMachines,
+      machineStatuses: { [machine.machineId]: { machine, status: "ready", options: accountOptions } },
+      accountOptions,
+      sessionInventories: {},
+      acquireConnection,
+    }));
+
+    render(<RemoteApp />);
+    await waitFor(() => expect(acquireConnection).toHaveBeenCalledTimes(1));
+    if (!acquiring) {
+      await act(async () => connect(0));
+      await waitFor(() => expect(listings).toHaveBeenCalled());
+    }
+    await act(async () => { fireEvent.click(requireSidebarRow("ws-ferryx", "feature")); });
+    if (acquiring) {
+      expect(acquireConnection).toHaveBeenCalledTimes(2);
+      await act(async () => { connect(1); connect(0); });
+      expect(closed).toEqual([0]);
+    }
+
+    expect(screen.getByTestId("phone-session-screen")).toBeTruthy();
+    expect(getAccountLastSelectedTarget(window.location.origin)).toMatchObject({ worktreeSlug: "feature" });
+  });
+
   it("stops looking for the last session once its computer lists that worktree no longer", async () => {
     storeAccountSessionToken("active-session-token", window.location.origin);
     vi.spyOn(accountSessionModule, "getAccountContinuity").mockResolvedValue({
