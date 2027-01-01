@@ -1,5 +1,5 @@
 import { useRef } from "react";
-import { Alert, Linking, StyleSheet } from "react-native";
+import { Alert, Linking, Platform, StyleSheet } from "react-native";
 import { WebView } from "react-native-webview";
 
 import { strings } from "../../strings";
@@ -39,7 +39,9 @@ export function StrangerPage({ html }: { html: string }) {
       cacheEnabled={false}
       domStorageEnabled={false}
       geolocationEnabled={false}
-      incognito
+      // On Android this empties the cookies of the whole app, and with them the sign-ins of a dev preview.
+      // The page has no origin there, no storage and no cookies of its own, so it keeps nothing anyway.
+      incognito={Platform.OS === "ios"}
       javaScriptCanOpenWindowsAutomatically={false}
       setSupportMultipleWindows={false}
       sharedCookiesEnabled={false}
