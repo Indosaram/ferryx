@@ -127,7 +127,14 @@ fn checking() -> Work {
 }
 
 fn open(w: &Work, kind: BlockKind, reference: Option<BlockRef>) -> Work {
-    go(w, Command::OpenBlock { kind, reference })
+    go(
+        w,
+        Command::OpenBlock {
+            kind,
+            reference,
+            detail: None,
+        },
+    )
 }
 
 fn pause(w: &Work) -> Command {
@@ -200,6 +207,7 @@ fn d3_objection_window_cannot_be_opened_to_skip_the_check() {
     let command = Command::OpenBlock {
         kind: BlockKind::ObjectionWindow,
         reference: None,
+        detail: None,
     };
 
     assert!(matches!(
@@ -221,6 +229,7 @@ fn a_question_found_while_checking_holds_the_verdict_until_a_correction() {
     let while_queued = Command::OpenBlock {
         kind: BlockKind::WorkerQuestion,
         reference: None,
+        detail: None,
     };
     assert!(matches!(
         refused(&queued(), while_queued),
@@ -258,6 +267,31 @@ fn d5_late_send_unknown_of_an_earlier_run_is_stale() {
     let late = send_unknown(&first);
 
     assert_eq!(refused(&w, late), Refusal::Stale);
+}
+
+#[test]
+fn a_held_send_is_queued_again_without_counting_a_refusal() {
+    let first = sending();
+    let w = go(
+        &first,
+        Command::NotSent {
+            attempt: attempt(&first),
+            reason: NotSentReason::Held,
+        },
+    );
+
+    let w = go(
+        &w,
+        Command::OpenBlock {
+            kind: BlockKind::SetupMissing,
+            reference: None,
+            detail: Some("no pane".to_owned()),
+        },
+    );
+
+    assert_eq!((w.phase, w.refusals), (Phase::Queued, 0));
+    assert_eq!(w.retry_not_before_ms, None);
+    assert!(w.has_block(BlockKind::SetupMissing));
 }
 
 #[test]
@@ -541,6 +575,7 @@ fn notice_key_is_unique_across_retries() {
         Command::OpenBlock {
             kind: BlockKind::RunFailed,
             reference: None,
+            detail: None,
         },
     );
     let w = go(
@@ -555,6 +590,7 @@ fn notice_key_is_unique_across_retries() {
         Command::OpenBlock {
             kind: BlockKind::RunFailed,
             reference: None,
+            detail: None,
         },
     );
 
@@ -641,6 +677,7 @@ fn run_failed_opens_only_in_queued_and_a_pause_is_not_closed_directly() {
     let failed = Command::OpenBlock {
         kind: BlockKind::RunFailed,
         reference: None,
+        detail: None,
     };
     assert_eq!(refused(&w, failed), Refusal::InvalidPhase(Phase::Running));
 
@@ -670,6 +707,7 @@ fn clock_retry_counts_across_reopens_and_refuses_early_or_a_fourth() {
     let setup = Command::OpenBlock {
         kind: BlockKind::SetupMissing,
         reference: None,
+        detail: None,
     };
     let mut w = queued();
     for count in 1..=3 {
@@ -954,7 +992,8 @@ fn v6_a_passed_check_leaves_the_window_as_the_only_clock() {
             &w,
             Command::OpenBlock {
                 kind: BlockKind::CheckerUnavailable,
-                reference: None
+                reference: None,
+                detail: None,
             },
             NOW
         ),

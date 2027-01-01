@@ -438,3 +438,108 @@ async fn every_converted_goal_loads_and_can_be_brought_to_an_end() {
     );
     storage::close_fully(&db.pool).await;
 }
+
+/// Converts one named old situation after `sql` added run rows to it (`{g}` is its goal).
+async fn converted_with(name: &str, sql: &str) -> (Db, String, tempfile::TempDir) {
+    let dir = tempfile::tempdir().expect("folder");
+    let path = dir.path().join("hub.sqlite");
+    let cases = old_states::named();
+    let index = cases
+        .iter()
+        .position(|case| case.name == name)
+        .expect("a named case");
+    let old = old_database(&path).await;
+    fill(&old, &cases).await;
+    let goal = goal_id(index);
+    sqlx::raw_sql(&sql.replace("{g}", &goal))
+        .execute(&old)
+        .await
+        .expect("rows the old schema takes");
+    storage::close_fully(&old).await;
+    let db = Db::over(storage::connect_for_hub(&path).await.expect("converted"));
+    (db, goal, dir)
+}
+
+async fn run_row(db: &Db, run_id: &str) -> (String, String, String) {
+    sqlx::query_as(
+        "SELECT state, harness_id, account_id FROM supervisor_goal_runs WHERE run_id = ?",
+    )
+    .bind(run_id)
+    .fetch_one(&db.pool)
+    .await
+    .expect("run row")
+}
+
+const CHOSEN: &str =
+    "INSERT INTO supervisor_goal_runs(run_id,goal_id,attempt,harness_id,account_id,state,created_at)
+     VALUES('chosen','{g}',1,'codex','acct','queued','2026-12-01T00:00:00Z');";
+
+async fn run_ids(db: &Db, goal: &str) -> Vec<String> {
+    sqlx::query_scalar("SELECT run_id FROM supervisor_goal_runs WHERE goal_id = ? ORDER BY run_id")
+        .bind(goal)
+        .fetch_all(&db.pool)
+        .await
+        .expect("run rows")
+}
+
+#[tokio::test]
+async fn the_harness_chosen_for_unsent_work_survives_the_conversion() {
+    let (db, _goal, _dir) = converted_with("ready", CHOSEN).await;
+    assert_eq!(
+        run_row(&db, "chosen").await,
+        ("queued".to_owned(), "codex".to_owned(), "acct".to_owned())
+    );
+}
+
+#[tokio::test]
+async fn a_claim_consumes_the_chosen_harness_row() {
+    for run_id in ["chosen", "fresh"] {
+        let (db, goal, _dir) = converted_with("ready", CHOSEN).await;
+        db.apply(
+            &goal,
+            Command::Claim {
+                run_id: run_id.to_owned(),
+                harness_id: "codex".to_owned(),
+                account_id: "acct".to_owned(),
+            },
+        )
+        .await
+        .expect("claim");
+        assert_eq!(run_ids(&db, &goal).await, [run_id]);
+    }
+}
+
+#[tokio::test]
+async fn cancelled_work_keeps_no_chosen_harness_row() {
+    let (db, goal, _dir) = converted_with("ready", CHOSEN).await;
+    let revision = db.load(&goal).await.revision;
+    db.apply(
+        &goal,
+        Command::Cancel {
+            revision,
+            cancelled_with: Vec::new(),
+        },
+    )
+    .await
+    .expect("cancel");
+    assert!(run_ids(&db, &goal).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_review_run_is_not_taken_for_the_claimed_attempt() {
+    let (db, goal, _dir) = converted_with(
+        "dispatching",
+        "INSERT INTO supervisor_goal_runs(run_id,goal_id,attempt,harness_id,state,created_at)
+         VALUES('review:{g}:r2:h:1','{g}',1,'reviewer','running','2026-12-01T00:00:00Z');",
+    )
+    .await;
+    let attempt = db.load(&goal).await;
+    let attempt = attempt.attempt().and_then(|d| d.run_id.clone());
+    let attempt = attempt.expect("the claim is named by a run");
+    assert!(!attempt.starts_with("review:"), "{attempt}");
+    assert_eq!(run_row(&db, &attempt).await.1, "");
+    assert_eq!(
+        run_row(&db, &format!("review:{goal}:r2:h:1")).await.0,
+        "stopped"
+    );
+}

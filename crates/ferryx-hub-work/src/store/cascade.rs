@@ -99,10 +99,12 @@ impl Run<'_, '_> {
                 Effect::GoalEnded { failed, except } => {
                     self.goal_ended(&goal_id, *failed, except).await?;
                 }
-                Effect::StopWorker { attempt } => self
-                    .applied
-                    .stop_workers
-                    .push((goal_id.clone(), attempt.clone())),
+                Effect::StopWorker { attempt } => {
+                    write::effect(self.conn, self.context, &change.next, effect).await?;
+                    self.applied
+                        .stop_workers
+                        .push((goal_id.clone(), attempt.clone()));
+                }
                 Effect::Answer { request, text } => {
                     self.applied
                         .answers

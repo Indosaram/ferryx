@@ -174,6 +174,11 @@ fn settle_dependency(tx: &mut Tx, dependency: &Dependency, failed: bool) {
     }
     if failed {
         tx.open(BlockKind::OwnerDecision, Some(BlockRef::DependencyFailed));
+        let named = match dependency {
+            Dependency::Child(goal_id) => format!("DEPENDENCY_FAILED: child goal {goal_id}"),
+            Dependency::Event(event) => format!("DEPENDENCY_FAILED: event {event}"),
+        };
+        tx.explain(BlockKind::OwnerDecision, &named);
     }
 }
 

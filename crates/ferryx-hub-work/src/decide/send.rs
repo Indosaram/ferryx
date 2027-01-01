@@ -192,6 +192,7 @@ pub(super) fn send_unknown(tx: &mut Tx, attempt: &Attempt, code: &str) -> Result
         },
     });
     tx.open(BlockKind::UnknownSend, None);
+    tx.explain(BlockKind::UnknownSend, code);
     // It may have been typed, so an open pause reaches the worker too.
     if tx.work.has_pause() {
         tx.stop_worker();

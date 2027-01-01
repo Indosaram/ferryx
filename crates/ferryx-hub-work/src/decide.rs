@@ -78,8 +78,15 @@ pub fn decide(work: &Work, command: &Command, now: i64) -> Result<Change, Refusa
         } => check::failed(&mut tx, *request_revision, correction)?,
         Command::Finish { request_revision } => check::finish(&mut tx, *request_revision)?,
         Command::Overdue { block_id } => check::overdue(&mut tx, *block_id)?,
-        Command::OpenBlock { kind, reference } => {
+        Command::OpenBlock {
+            kind,
+            reference,
+            detail,
+        } => {
             owner::open_block(&mut tx, *kind, reference.as_ref())?;
+            if let Some(detail) = detail {
+                tx.explain(*kind, detail);
+            }
         }
         Command::CloseBlock { kind, reference } => {
             owner::close_block(&mut tx, *kind, reference.as_ref())?;
@@ -207,6 +214,21 @@ impl Tx {
             // The key carries the revision the commit leaves behind; `settle` writes it.
             notice_key: None,
         }));
+    }
+
+    /// Keeps the display text of the block of this kind that is open or opening.
+    fn explain(&mut self, kind: BlockKind, detail: &str) {
+        let opening = self.effects.iter().find_map(|effect| match effect {
+            Effect::OpenBlock(block) if block.kind == kind => Some(block.id),
+            _ => None,
+        });
+        let open = self.work.blocks.iter().find(|b| b.kind == kind);
+        if let Some(id) = opening.or_else(|| open.map(|b| b.id)) {
+            self.emit(Effect::Explain {
+                id,
+                detail: detail.to_owned(),
+            });
+        }
     }
 
     /// Closes every open block the predicate picks.

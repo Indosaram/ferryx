@@ -57,6 +57,7 @@ fn wait_on(id: &str) -> Command {
     Command::OpenBlock {
         kind: BlockKind::ChildGoal,
         reference: Some(BlockRef::Dependency(Dependency::Child(id.into()))),
+        detail: None,
     }
 }
 
@@ -347,6 +348,7 @@ async fn the_state_detail_describes_the_present_block_only() {
     let open = Command::OpenBlock {
         kind: BlockKind::ExternalEvent,
         reference: Some(BlockRef::Dependency(event.clone())),
+        detail: None,
     };
     db.apply(&goal, open).await.expect("open");
     assert_eq!(text(&db, detail).await, ["WHY"]);

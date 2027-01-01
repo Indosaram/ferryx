@@ -12,7 +12,9 @@ use self::dispatch::{
 };
 use self::goal::{bind, counters, evidence_of, goal_column, notify, open_block, unbind};
 use self::lane::write_lane;
-use self::run::{end_run, end_wait, open_run, open_wait, record_delivery, record_usage};
+use self::run::{
+    drop_choice, end_run, end_wait, open_run, open_wait, record_delivery, record_usage,
+};
 use super::codec::{self, int, stamp};
 use super::{Context, StoreError};
 use crate::{Effect, Work};
@@ -40,6 +42,9 @@ pub(super) async fn effect(
                 codec::phase_name(*phase).to_owned(),
             )
             .await?;
+            if phase.is_final() {
+                drop_choice(conn, goal, None).await?;
+            }
         }
         Effect::Revision(revision) => {
             goal_column(conn, goal, "revision = ?", int(*revision)).await?;
@@ -113,6 +118,13 @@ pub(super) async fn effect(
         }
         Effect::CancelWait { id } => end_wait(conn, *id, "cancelled", &at).await?,
         Effect::OpenBlock(block) => open_block(conn, next, block).await?,
+        Effect::Explain { id, detail } => {
+            sqlx::query("UPDATE work_blocks SET detail = ? WHERE block_id = ?")
+                .bind(detail)
+                .bind(int(*id))
+                .execute(conn)
+                .await?;
+        }
         Effect::CloseBlock { id } => {
             sqlx::query("UPDATE work_blocks SET closed_at_ms = ? WHERE block_id = ?")
                 .bind(context.now_ms)
@@ -141,8 +153,35 @@ pub(super) async fn effect(
         Effect::CancelPart { .. }
         | Effect::ReleasePartHold { .. }
         | Effect::GoalEnded { .. }
-        | Effect::StopWorker { .. }
         | Effect::Answer { .. } => {}
+        // Durable: the sweep repeats the stop until the pane is closed.
+        Effect::StopWorker { attempt } => {
+            sqlx::query(
+                "UPDATE supervisor_goal_runs SET stop_asked_at = ?
+                  WHERE run_id = ? AND stop_asked_at IS NULL",
+            )
+            .bind(&at)
+            .bind(&attempt.run_id)
+            .execute(conn)
+            .await?;
+        }
     }
     Ok(())
+}
+
+/// Whether a worker of this goal was asked to stop and its pane is still open: a second one
+/// would work beside it. A session a live run still uses, and the owner's own, are never stopped.
+pub async fn stop_owed(conn: &mut SqliteConnection, goal_id: &str) -> Result<bool, StoreError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs r
+           JOIN supervisor_goals g ON g.goal_id = r.goal_id
+          WHERE r.goal_id = ? AND r.stop_asked_at IS NOT NULL AND r.pane_state = 'open'
+            AND r.fap_thread IS NOT NULL AND g.observed = 0
+            AND NOT EXISTS(SELECT 1 FROM supervisor_goal_runs n
+                 WHERE n.fap_thread = r.fap_thread AND n.run_id <> r.run_id
+                   AND n.state IN ('queued','running') AND n.stop_asked_at IS NULL))",
+    )
+    .bind(goal_id)
+    .fetch_one(conn)
+    .await?)
 }

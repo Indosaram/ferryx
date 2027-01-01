@@ -470,6 +470,7 @@ fn candidates(
     found.push(Command::OpenBlock {
         kind: open.0,
         reference: open.1,
+        detail: None,
     });
     if let Some(binding) = work.binding.as_ref().filter(|b| b.observed) {
         found.push(Command::ObservedEnded {
@@ -497,6 +498,7 @@ fn candidates(
             NotSentReason::Refused,
             NotSentReason::LeaseLost,
             NotSentReason::Revoked,
+            NotSentReason::Held,
         ][rng.below(3)];
         found.extend([
             Command::NotSent {

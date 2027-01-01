@@ -173,6 +173,38 @@ pub async fn put(
     Ok(work)
 }
 
+/// [`put`] the goal where the generated `run_state` column reads `shown`. `completed` and
+/// `cancelled` cannot be left again.
+///
+/// # Errors
+/// An unknown goal or state name, or a state the schema refuses.
+pub async fn show(pool: &SqlitePool, goal_id: &str, shown: &str) -> Result<Work, StoreError> {
+    let (phase, block) = match shown {
+        "ready" => (Phase::Queued, None),
+        "dispatching" => (Phase::Sending, None),
+        "running" => (Phase::Running, None),
+        "verifying" => (Phase::Checking, None),
+        "completed" => (Phase::Done, None),
+        "cancelled" => (Phase::Cancelled, None),
+        "checker_unavailable" => (Phase::Checking, Some(BlockKind::CheckerUnavailable)),
+        "waiting_children" => (Phase::Checking, Some(BlockKind::ChildGoal)),
+        "waiting_event" => (Phase::Checking, Some(BlockKind::ExternalEvent)),
+        "awaiting_owner" => (Phase::Running, Some(BlockKind::OwnerDecision)),
+        "paused" => (Phase::Running, Some(BlockKind::OwnerPause)),
+        "degraded" => (Phase::Running, Some(BlockKind::HostUnreachable)),
+        "delivery_uncertain" => (Phase::Running, Some(BlockKind::UnknownSend)),
+        _ => {
+            return Err(StoreError::Supervisor(
+                ferryx_hub_core::supervisor::SupervisorError::Invalid(format!(
+                    "no such run state: {shown}"
+                )),
+            ))
+        }
+    };
+    let blocks: Vec<_> = block.into_iter().map(|kind| (kind, None)).collect();
+    put(pool, goal_id, phase, &blocks).await
+}
+
 struct Put {
     work: Work,
     effects: Vec<Effect>,

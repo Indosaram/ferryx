@@ -192,13 +192,25 @@ pub(in crate::store) async fn describe(
     next: &Work,
 ) -> Result<(), StoreError> {
     let state = next.run_state();
-    let detail = next
+    let named = next
         .blocks
         .iter()
-        .find(|block| project_run_state(next.phase, std::slice::from_ref(*block)) == state)
-        .and_then(|block| block.reference.as_ref())
-        .map_or_else(String::new, |reference| {
-            codec::reference(&next.goal_id, reference)
-        });
+        .find(|block| project_run_state(next.phase, std::slice::from_ref(*block)) == state);
+    let detail = match named {
+        Some(block) => {
+            let words: String =
+                sqlx::query_scalar("SELECT detail FROM work_blocks WHERE block_id = ?")
+                    .bind(int(block.id))
+                    .fetch_optional(&mut *conn)
+                    .await?
+                    .unwrap_or_default();
+            // The words it was opened with; without any, what it is about.
+            match &block.reference {
+                Some(reference) if words.is_empty() => codec::reference(&next.goal_id, reference),
+                _ => words,
+            }
+        }
+        None => String::new(),
+    };
     goal_column(conn, &next.goal_id, "state_detail = ?", detail).await
 }

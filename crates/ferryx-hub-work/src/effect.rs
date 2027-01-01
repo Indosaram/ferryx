@@ -81,6 +81,11 @@ pub enum Effect {
         id: u64,
     },
     OpenBlock(Block),
+    /// The display text of a block.
+    Explain {
+        id: u64,
+        detail: String,
+    },
     CloseBlock {
         id: u64,
     },
@@ -272,7 +277,8 @@ impl Work {
             | Effect::RevokeClaim { .. }
             | Effect::ReleasePartHold { .. }
             | Effect::GoalEnded { .. }
-            | Effect::RecordDelivery => {}
+            | Effect::RecordDelivery
+            | Effect::Explain { .. } => {}
         }
     }
 

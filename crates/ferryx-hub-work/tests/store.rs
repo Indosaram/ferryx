@@ -154,6 +154,7 @@ fn wait_on(child: &str) -> Command {
     Command::OpenBlock {
         kind: BlockKind::ChildGoal,
         reference: Some(BlockRef::Dependency(Dependency::Child(child.to_owned()))),
+        detail: None,
     }
 }
 
@@ -381,6 +382,7 @@ async fn runnable_and_overdue_name_what_is_due() {
     let capacity = Command::OpenBlock {
         kind: BlockKind::Capacity,
         reference: None,
+        detail: None,
     };
     db.apply(&waiting, capacity).await.expect("capacity");
     let mut conn = db.pool.acquire().await.expect("connection");
@@ -677,4 +679,44 @@ async fn a_state_the_testkit_puts_carries_the_detail_of_its_block() {
         .await
         .expect("query");
     assert!(detail.contains("LAUNCH_FAILED"), "{detail}");
+}
+
+#[tokio::test]
+async fn a_pause_of_a_running_goal_records_the_stop_on_its_run_row() {
+    let db = Db::new().await;
+    let goal = db.admit(1, &Admit::default()).await;
+    let work = running(&db, &goal).await;
+    let pause = Command::Pause {
+        revision: work.revision,
+    };
+    db.apply(&goal, pause).await.expect("pause");
+    let asked = "SELECT run_id FROM supervisor_goal_runs WHERE stop_asked_at IS NOT NULL";
+    assert_eq!(text(&db, asked).await, [format!("run-{goal}")]);
+}
+
+#[tokio::test]
+async fn nothing_is_claimed_while_a_worker_asked_to_stop_has_an_open_pane() {
+    let db = Db::new().await;
+    let goal = db.admit(1, &Admit::default()).await;
+    sqlx::query(
+        "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state, created_at,
+                fap_thread, pane_state, stop_asked_at)
+         VALUES('old', ?, 9, 'omo', 'stopped', 'now', 'pane-old', 'open', 'now')",
+    )
+    .bind(&goal)
+    .execute(&db.pool)
+    .await
+    .expect("old run");
+
+    let refused = db.apply(&goal, claim("next")).await.expect_err("claim");
+
+    assert!(
+        matches!(refused, StoreError::Refused(Refusal::Blocked)),
+        "{refused}"
+    );
+    sqlx::query("UPDATE supervisor_goal_runs SET pane_state = 'closed'")
+        .execute(&db.pool)
+        .await
+        .expect("closed");
+    db.apply(&goal, claim("next")).await.expect("claimed");
 }

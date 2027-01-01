@@ -20,6 +20,7 @@ use thiserror::Error;
 pub use admit::{admit_in, admit_part_in, replayed, NewGoal};
 pub use load::load;
 pub use read::{in_flight, open_blocks, overdue, runnable, InFlight, Overdue};
+pub use write::stop_owed;
 
 use self::cascade::Run;
 use crate::{
@@ -112,6 +113,9 @@ pub async fn apply_in(
         cancelling: BTreeSet::new(),
         cancelled: BTreeSet::new(),
     };
+    if matches!(command, Command::Claim { .. }) && write::stop_owed(run.conn, goal_id).await? {
+        return Err(Refusal::Blocked.into());
+    }
     run.command(goal_id.to_owned(), command).await?;
     let applied = run.applied;
     savepoint.commit().await?;
@@ -129,6 +133,7 @@ fn require_holder(goal_id: &str, command: &Command) -> Result<(), SupervisorErro
         } | Command::OpenBlock {
             kind: BlockKind::OwnerDecision,
             reference: Some(BlockRef::RemoteHostUnmapped),
+            ..
         } | Command::CloseBlock {
             kind: BlockKind::OwnerDecision,
             reference: Some(BlockRef::RemoteHostUnmapped),

@@ -537,6 +537,9 @@ pub enum NotSentReason {
     LeaseLost,
     /// The hub took the claim back itself: a pause, a correction or a cancel.
     Revoked,
+    /// The hub found, after the claim, a reason not to send; it opens the block for it in the
+    /// same transaction.
+    Held,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -611,6 +614,8 @@ pub enum Command {
     OpenBlock {
         kind: BlockKind,
         reference: Option<BlockRef>,
+        /// Why, in words for the owner. Shown, never read for a decision.
+        detail: Option<String>,
     },
     CloseBlock {
         kind: BlockKind,

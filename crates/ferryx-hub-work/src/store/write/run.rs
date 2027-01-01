@@ -16,6 +16,7 @@ pub(super) async fn open_run(
     (run_id, harness_id, account_id, attempt): (&str, &str, &str, u32),
     at: &str,
 ) -> Result<(), StoreError> {
+    drop_choice(conn, goal, Some(run_id)).await?;
     sqlx::query(
         "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id,
                 account_id, state, created_at) VALUES(?,?,?,?,?,'queued',?)",
@@ -26,6 +27,28 @@ pub(super) async fn open_run(
     .bind(harness_id)
     .bind(account_id)
     .bind(at)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// Removes a queued row that no attempt names: it only records the harness and account chosen
+/// for the next run. The claim that opens `opening` consumes it, under that id or a new one, and
+/// finished work has no next run.
+pub(super) async fn drop_choice(
+    conn: &mut SqliteConnection,
+    goal: &str,
+    opening: Option<&str>,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "DELETE FROM supervisor_goal_runs
+          WHERE goal_id = ?1 AND state = 'queued' AND instr(run_id, 'review:') <> 1
+            AND (run_id = ?2 OR run_id NOT IN
+                 (SELECT run_id FROM supervisor_dispatches
+                   WHERE goal_id = ?1 AND run_id IS NOT NULL))",
+    )
+    .bind(goal)
+    .bind(opening)
     .execute(conn)
     .await?;
     Ok(())
@@ -48,7 +71,8 @@ pub(super) async fn end_run(
         }
     });
     sqlx::query(
-        "UPDATE supervisor_goal_runs SET state = ?, failure = ?, ended_at = ? WHERE run_id = ?",
+        "UPDATE supervisor_goal_runs SET state = ?, failure = ?, ended_at = ?, target_run = NULL
+          WHERE run_id = ?",
     )
     .bind(state.as_str())
     .bind(failure)

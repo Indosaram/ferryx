@@ -171,6 +171,7 @@ fn converted() -> Sim {
     let command = Command::OpenBlock {
         kind: BlockKind::OwnerDecision,
         reference,
+        detail: None,
     };
     let empty = Sim {
         work,
@@ -1030,7 +1031,7 @@ fn key(sim: &Sim) -> Sim {
 }
 
 /// The send results, for one way of naming a send.
-fn send_results(attempt: &Attempt) -> [Command; 8] {
+fn send_results(attempt: &Attempt) -> [Command; 9] {
     let attempt = || attempt.clone();
     [
         Command::NotSent {
@@ -1044,6 +1045,10 @@ fn send_results(attempt: &Attempt) -> [Command; 8] {
         Command::NotSent {
             attempt: attempt(),
             reason: NotSentReason::Revoked,
+        },
+        Command::NotSent {
+            attempt: attempt(),
+            reason: NotSentReason::Held,
         },
         Command::Started {
             attempt: attempt(),
@@ -1268,6 +1273,7 @@ fn actions(scope: &Scope, sim: &Sim) -> Vec<Action> {
         commands.push(Command::OpenBlock {
             kind,
             reference: None,
+            detail: None,
         });
     }
     for (kind, reference) in &scope.opens {
@@ -1279,6 +1285,7 @@ fn actions(scope: &Scope, sim: &Sim) -> Vec<Action> {
             commands.push(Command::OpenBlock {
                 kind: *kind,
                 reference: reference.clone(),
+                detail: None,
             });
         }
     }
