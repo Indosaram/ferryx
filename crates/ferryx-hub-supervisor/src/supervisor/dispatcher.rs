@@ -239,6 +239,9 @@ impl Dispatcher {
         queue: RunQueue,
         local_host_id: impl Into<String>,
     ) -> Self {
+        let local_host_id = local_host_id.into();
+        let mut queue = queue;
+        queue.control = Some((Arc::clone(&control), local_host_id.clone()));
         Self {
             pool,
             pty: Arc::new(PtyWorker::new(
@@ -248,7 +251,7 @@ impl Dispatcher {
             runtime,
             control,
             settle_watch: SettleWatch::default(),
-            local_host_id: local_host_id.into(),
+            local_host_id,
             rescan: DISPATCH_RESCAN,
             drained: None,
             settled: None,
@@ -1342,7 +1345,12 @@ impl Dispatcher {
         } else {
             // The check and the record that typing begins commit together.
             let mut tx = self.pool.begin_write().await?;
+            let expired = work_apply::claim_expired(&mut tx, request_id).await?;
             match claim_moved(&mut tx, request_id).await {
+                Ok(_) if expired => Some((
+                    NotSentReason::LeaseLost,
+                    "the claim is too old to send".to_owned(),
+                )),
                 Ok((_, _, None)) => {
                     let now = crate::storage::now_rfc3339();
                     pane::record_handed(&mut tx, &attempt.run_id, &now)

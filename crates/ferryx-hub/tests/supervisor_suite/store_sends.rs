@@ -76,6 +76,8 @@ struct Control {
     finished: std::sync::atomic::AtomicBool,
     interrupted: std::sync::atomic::AtomicBool,
     stops: Mutex<Vec<(Option<String>, String)>>,
+    /// What the daemon says to `CloseRequest`; unset, it answers as one that cannot tell.
+    receipt: Mutex<Option<serde_json::Value>>,
 }
 
 #[async_trait::async_trait]
@@ -88,6 +90,11 @@ impl AgentControl for Control {
         use std::sync::atomic::Ordering::SeqCst;
         let offline = || ferryx_hub::error::HubError::Message("offline".to_owned());
         let gone = self.gone.load(SeqCst);
+        if let (AgentOp::CloseRequest { .. }, Some(receipt)) =
+            (&op, self.receipt.lock().unwrap().clone())
+        {
+            return Ok(receipt);
+        }
         if let AgentOp::Stop { session_id, .. } = op {
             self.stops
                 .lock()
@@ -912,4 +919,216 @@ async fn stopping_everything_asks_the_owners_own_pane_to_stop_and_never_closes_i
         "{:?}",
         stopped.failed
     );
+}
+
+/// The hub stopped after its instruction left: the next one asks the daemon.
+async fn restarted_after_typing(receipt: serde_json::Value) -> World {
+    let w = typed_and_gone(receipt).await;
+    w.dispatcher.sweep().await;
+    w
+}
+
+/// The same, before the next hub looked.
+async fn typed_and_gone(receipt: serde_json::Value) -> World {
+    let w = World::new(&[]).await;
+    claimed_and_gone(&w, false).await;
+    sqlx::query("UPDATE supervisor_goal_runs SET handed_at = ? WHERE run_id LIKE 'left%'")
+        .bind(chrono::Utc::now().to_rfc3339())
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    *w.control.receipt.lock().unwrap() = Some(receipt);
+    w
+}
+
+#[tokio::test]
+async fn a_send_the_daemon_closed_goes_out_again_by_itself() {
+    let w = restarted_after_typing(serde_json::json!({"closed": true})).await;
+
+    assert_eq!(w.work().await.phase, Phase::Queued);
+    w.dispatcher.drain().await;
+
+    assert_eq!(w.typed(), [PANE]);
+    assert!(!w.work().await.has_block(BlockKind::UnknownSend));
+}
+
+#[tokio::test]
+async fn a_send_the_daemon_saw_finish_is_checked_and_not_typed_again() {
+    let w = restarted_after_typing(serde_json::json!({
+        "closed": false, "result": {"status": "finished", "text": "done"}
+    }))
+    .await;
+    w.dispatcher.drain().await;
+
+    let work = w.work().await;
+    assert_eq!(work.phase, Phase::Checking, "{:?}", work.blocks);
+    assert!(w.typed().is_empty());
+}
+
+#[tokio::test]
+async fn a_send_still_running_is_followed_by_the_sweep_until_it_ends() {
+    let w = restarted_after_typing(serde_json::json!({"result": {"status": "running"}})).await;
+    assert_eq!(w.work().await.phase, Phase::Running);
+
+    *w.control.receipt.lock().unwrap() =
+        Some(serde_json::json!({"result": {"status": "finished", "text": "done"}}));
+    w.dispatcher.sweep().await;
+
+    assert_eq!(w.work().await.phase, Phase::Checking);
+    assert!(w.typed().is_empty());
+}
+
+#[tokio::test]
+async fn a_daemon_that_cannot_tell_leaves_an_unknown_send_told_once() {
+    // A new daemon whose record was dropped, and an older one's bare answer.
+    for receipt in [
+        serde_json::json!({"closed": false}),
+        serde_json::json!({"result": {"status": "unknown"}}),
+    ] {
+        let w = restarted_after_typing(receipt).await;
+        w.dispatcher.sweep().await;
+        w.dispatcher.drain().await;
+
+        let work = w.work().await;
+        assert!(work.has_block(BlockKind::UnknownSend), "{:?}", work.blocks);
+        assert_eq!(w.notices().await, 1);
+        assert!(w.typed().is_empty());
+    }
+}
+
+/// A correction claimed into a live run, and the hub gone before it recorded the outcome.
+async fn steering_when_the_hub_stopped(receipt: serde_json::Value) -> World {
+    let w = World::new(&[]).await;
+    w.dispatcher.drain().await;
+    let revocations = Revocations::default();
+    let context = Context {
+        revocations: &revocations,
+        now_ms: chrono::Utc::now().timestamp_millis(),
+        delivery: None,
+    };
+    let revision = w.work().await.revision;
+    for command in [
+        Command::Correct {
+            revision,
+            text: "the corrected part".to_owned(),
+        },
+        Command::Steer {
+            harness_can_steer: true,
+        },
+    ] {
+        store::apply(&w.pool, &context, &w.goal, command)
+            .await
+            .unwrap();
+    }
+    *w.control.receipt.lock().unwrap() = Some(receipt);
+    w.dispatcher.sweep().await;
+    w
+}
+
+async fn open_claims(w: &World) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM supervisor_dispatches WHERE goal_id = ? AND state = 'claimed'",
+    )
+    .bind(&w.goal)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_correction_the_daemon_holds_counts_as_steered() {
+    let w =
+        steering_when_the_hub_stopped(serde_json::json!({"result": {"status": "running"}})).await;
+
+    assert_eq!(open_claims(&w).await, 0);
+    assert!(!w.work().await.has_block(BlockKind::UnknownSend));
+    assert_eq!(w.typed(), [PANE]);
+}
+
+#[tokio::test]
+async fn a_correction_the_daemon_closed_stops_the_worker() {
+    let w = steering_when_the_hub_stopped(serde_json::json!({"closed": true})).await;
+    w.dispatcher.sweep().await;
+
+    assert_eq!(open_claims(&w).await, 0);
+    assert!(!w.control.stops.lock().unwrap().is_empty());
+    assert!(!w.work().await.has_block(BlockKind::UnknownSend));
+}
+
+/// Every write of every table fails once `writes` more have gone through, like a hub that died.
+async fn cut_after(pool: &SqlitePool, writes: u32) {
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%'
+           AND name NOT LIKE 'sqlite%' AND name <> 'test_fault'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let mut script = format!(
+        "CREATE TABLE test_fault(left_writes INTEGER NOT NULL); INSERT INTO test_fault VALUES({writes});"
+    );
+    for table in &tables {
+        for operation in ["INSERT", "UPDATE", "DELETE"] {
+            script.push_str(&format!(
+                "CREATE TRIGGER fault_{table}_{operation} BEFORE {operation} ON \"{table}\" BEGIN
+                   UPDATE test_fault SET left_writes = left_writes - 1;
+                   SELECT RAISE(ABORT, 'INJECTED') FROM test_fault WHERE left_writes < 0;
+                 END;"
+            ));
+        }
+    }
+    sqlx::raw_sql(&script).execute(pool).await.unwrap();
+}
+
+/// Removes the cut and says whether it was reached.
+async fn mend(pool: &SqlitePool) -> bool {
+    let triggers: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'fault_%'",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT left_writes FROM test_fault")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    for trigger in &triggers {
+        sqlx::raw_sql(&format!("DROP TRIGGER \"{trigger}\""))
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::raw_sql("DROP TABLE test_fault")
+        .execute(pool)
+        .await
+        .unwrap();
+    // A refused write rolls its own decrement back, so a reached cut leaves none.
+    left == 0
+}
+
+#[tokio::test]
+async fn asking_the_daemon_cut_at_any_write_ends_the_same_way() {
+    let finished = serde_json::json!({"result": {"status": "finished", "text": "done"}});
+    for (receipt, phase, typed) in [
+        (serde_json::json!({"closed": true}), Phase::Running, 1),
+        (finished, Phase::Checking, 0),
+    ] {
+        for cut in 0.. {
+            let w = typed_and_gone(receipt.clone()).await;
+            cut_after(&w.pool, cut).await;
+            w.dispatcher.sweep().await;
+            let reached = mend(&w.pool).await;
+            w.dispatcher.sweep().await;
+            w.dispatcher.drain().await;
+
+            let work = w.work().await;
+            assert_eq!(work.phase, phase, "cut {cut}: {:?}", work.blocks);
+            assert_eq!(w.typed().len(), typed, "cut {cut}");
+            assert!(!work.has_block(BlockKind::UnknownSend), "cut {cut}");
+            if !reached {
+                break;
+            }
+            assert!(cut < 100, "the sweep never gets through");
+        }
+    }
 }

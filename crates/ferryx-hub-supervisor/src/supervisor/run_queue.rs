@@ -43,9 +43,11 @@ use super::{
     goal_of, work_apply, Dispatch, ExecutionBinding, ExecutionKind, RunState, SupervisorError,
     SupervisorGoal, SupervisorRuntime,
 };
+use crate::agent_control::AgentControl;
 use crate::paired_lane::PAIRED_HOST_UNREACHABLE;
 use crate::storage::{now_rfc3339, WriteTx};
 use ferryx_hub_proto::harness::pane_agent;
+use receipt::Receipt;
 
 /// The goal is waiting for a run slot; the reason follows the code.
 pub const RUN_QUEUED: &str = "RUN_QUEUED";
@@ -179,8 +181,29 @@ fn code_only(code: String) -> RunFailure {
 }
 
 /// The block of a run whose result cannot be read yet, and how long that is waited for.
+/// Marks the target run of a send found by asking its daemon: no start reading names it.
+const ASKED_RUN: &str = "asked:";
+const STEER_UNANSWERED: &str = "STEER_UNANSWERED";
 const RESULT_UNREAD: &str = "RUN_RESULT_UNREAD";
 const RESULT_UNREAD_LIMIT_MS: i64 = 10 * 60 * 1000;
+
+/// The end of run `run_id` that `outcome` records; `None` while its turn goes on.
+fn end_of(run_id: &str, outcome: TurnOutcome) -> Option<Outcome> {
+    Some(match outcome {
+        TurnOutcome::Running => return None,
+        TurnOutcome::Finished { text, .. } => Outcome::Succeeded(text),
+        TurnOutcome::Failed { code, message } => Outcome::Failed(format!("{code}: {message}")),
+        TurnOutcome::Stopped => Outcome::Stopped("the run was stopped".into()),
+        TurnOutcome::PaneGone => Outcome::Failed(format!(
+            "{}: the pane of run {run_id} closed before its turn ended",
+            pane::PANE_GONE
+        )),
+        TurnOutcome::Unknown { reason } => Outcome::Uncertain(format!(
+            "the result of run {run_id} is not known: {}",
+            reason.as_deref().unwrap_or("no reason given")
+        )),
+    })
+}
 
 fn left_live(run_id: &str) -> String {
     format!("run {run_id} may still be live and was not stopped")
@@ -441,6 +464,8 @@ pub struct RunQueue {
     runtime: Arc<SupervisorRuntime>,
     workers: Workers,
     default_harness: Option<String>,
+    /// How a daemon is asked about a send nobody answered, and this machine's host id.
+    pub(super) control: Option<(Arc<dyn AgentControl>, String)>,
     /// Held from counting slots until the run row says `running`.
     admission: Arc<Mutex<()>>,
     /// Commands of live runs waiting for the owner, by question request id.
@@ -462,6 +487,7 @@ impl RunQueue {
             commands: question::Commands::default(),
             #[cfg(any(test, feature = "test-support"))]
             ended: None,
+            control: None,
         }
     }
 
@@ -1394,6 +1420,11 @@ impl RunQueue {
             .check_before_typing(request_id)
             .map_err(|why| SupervisorError::Invalid(why.to_owned()))?;
         let mut tx = self.pool.begin_write().await?;
+        if work_apply::claim_expired(&mut tx, request_id).await? {
+            return Err(SupervisorError::Invalid(
+                "the claim is too old to send".to_owned(),
+            ));
+        }
         if let Some(why) = super::claim_moved(&mut tx, request_id).await?.2 {
             return Err(SupervisorError::Invalid(why));
         }
@@ -1752,9 +1783,24 @@ impl RunQueue {
     /// Settles the runs this queue left: every run it launched whose pane is still recorded
     /// open while its goal runs it, and every running run no task of this hub follows.
     async fn recover_claims(&self) -> Result<(), SupervisorError> {
-        let left: Vec<(String, String, bool, bool)> = sqlx::query_as(
-            "SELECT d.goal_id, d.run_id, r.handed_at IS NOT NULL,
-                    r.pane_launch IS NOT NULL AND r.fap_thread IS NULL
+        self.recover_steers().await?;
+        self.follow_asked().await?;
+        type Claimed = (
+            String,
+            String,
+            Option<String>,
+            bool,
+            String,
+            Option<String>,
+            bool,
+        );
+        let left: Vec<Claimed> = sqlx::query_as(
+            "SELECT d.goal_id, d.run_id, r.handed_at,
+                    r.pane_launch IS NOT NULL AND r.fap_thread IS NULL,
+                    COALESCE(r.pane_request, d.request_id),
+                    COALESCE(r.fap_thread, (SELECT b.provider_session_id
+                       FROM supervisor_execution_bindings b WHERE b.goal_id = d.goal_id)),
+                    r.pane_request IS NOT NULL
                FROM supervisor_dispatches d
                JOIN supervisor_goals g ON g.goal_id = d.goal_id AND g.phase = 'sending'
                JOIN supervisor_goal_runs r ON r.run_id = d.run_id
@@ -1762,7 +1808,7 @@ impl RunQueue {
         )
         .fetch_all(&self.pool)
         .await?;
-        for (goal_id, run_id, handed, unanswered) in left {
+        for (goal_id, run_id, handed_at, unanswered, request_id, session, launched) in left {
             if self.live.holds(&run_id) {
                 continue;
             }
@@ -1775,6 +1821,37 @@ impl RunQueue {
                 generation: claimed.generation,
                 run_id,
             };
+            let mut handed = handed_at.is_some();
+            let mut unanswered = unanswered;
+            if let Some(handed_at) = &handed_at {
+                let sent = receipt::Sent {
+                    request_id: &request_id,
+                    host_id: None,
+                    handed_at,
+                };
+                match self.ask_daemon(&goal_id, launched, sent).await? {
+                    Receipt::Closed => {
+                        handed = false;
+                        unanswered = false;
+                    }
+                    Receipt::Held(outcome) => {
+                        if let Some(session) = &session {
+                            self.record_held(&goal_id, &attempt, session, &request_id)
+                                .await?;
+                            // A pane of this queue is ended by the pass over running runs.
+                            if !launched {
+                                self.end_held(&goal_id, &attempt.run_id, outcome).await?;
+                            }
+                            continue;
+                        }
+                    }
+                    Receipt::Waiting(why) => {
+                        tracing::info!(%why, %request_id, "the daemon has not said whether a send arrived");
+                        continue;
+                    }
+                    Receipt::Unknown => {}
+                }
+            }
             if !handed {
                 // A pane this claim opened holds no instruction: it is closed, never typed into.
                 let launched: bool = sqlx::query_scalar(
@@ -1838,6 +1915,187 @@ impl RunQueue {
             };
             match work_apply::apply(&self.pool, &self.runtime, &goal_id, commands).await {
                 Ok(_) | Err(store::StoreError::Refused(_)) => {}
+                Err(error) => return Err(work_apply::store_error(error)),
+            }
+        }
+        Ok(())
+    }
+
+    /// Asks the daemon that took a send what it knows of it. Without a way to ask, the send
+    /// stays unknown.
+    async fn ask_daemon(
+        &self,
+        goal_id: &str,
+        launched: bool,
+        mut sent: receipt::Sent<'_>,
+    ) -> Result<Receipt, SupervisorError> {
+        let Some((control, local_host)) = &self.control else {
+            return Ok(Receipt::Unknown);
+        };
+        // A pane this queue launched is on this machine.
+        let host = if launched {
+            None
+        } else {
+            receipt::bound_host(&self.pool, goal_id).await?
+        };
+        sent.host_id = host.as_deref();
+        Ok(receipt::ask(control.as_ref(), local_host, sent).await)
+    }
+
+    /// A send the daemon holds was received: the run started. Its settle is read by asking.
+    async fn record_held(
+        &self,
+        goal_id: &str,
+        attempt: &Attempt,
+        session: &str,
+        request_id: &str,
+    ) -> Result<(), SupervisorError> {
+        let asked = format!("{ASKED_RUN}{request_id}");
+        match work_apply::started(
+            &self.pool,
+            &self.runtime,
+            goal_id,
+            attempt,
+            (&asked, session),
+        )
+        .await
+        {
+            Ok(_) | Err(store::StoreError::Refused(_)) => Ok(()),
+            Err(error) => Err(work_apply::store_error(error)),
+        }
+    }
+
+    /// Ends a run found by asking, once its turn has. Its pane is not this queue's to close.
+    async fn end_held(
+        &self,
+        goal_id: &str,
+        run_id: &str,
+        outcome: TurnOutcome,
+    ) -> Result<(), SupervisorError> {
+        if let Some(ended) = end_of(run_id, outcome) {
+            self.finish(run_id, goal_id, ended).await?;
+        }
+        Ok(())
+    }
+
+    /// Runs found started after a restart in a pane the queue did not launch: no watch follows
+    /// them, so each sweep asks until their turn ended.
+    async fn follow_asked(&self) -> Result<(), SupervisorError> {
+        let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT r.goal_id, r.run_id, r.target_run, r.handed_at FROM supervisor_goal_runs r
+               JOIN supervisor_goals g ON g.goal_id = r.goal_id AND g.phase = 'running'
+              WHERE r.state = 'running' AND r.pane_request IS NULL AND r.handed_at IS NOT NULL
+                AND instr(r.target_run, ?) = 1",
+        )
+        .bind(ASKED_RUN)
+        .fetch_all(&self.pool)
+        .await?;
+        for (goal_id, run_id, target, handed_at) in rows {
+            let sent = receipt::Sent {
+                request_id: target.trim_start_matches(ASKED_RUN),
+                host_id: None,
+                handed_at: &handed_at,
+            };
+            let outcome = match self.ask_daemon(&goal_id, false, sent).await? {
+                Receipt::Held(outcome) => outcome,
+                Receipt::Waiting(_) => continue,
+                // The record was there and is gone: what the run did is not known.
+                Receipt::Closed | Receipt::Unknown => TurnOutcome::Unknown { reason: None },
+            };
+            self.end_held(&goal_id, &run_id, outcome).await?;
+        }
+        Ok(())
+    }
+
+    /// A correction claimed into a run nothing follows: the daemon says whether it arrived.
+    async fn recover_steers(&self) -> Result<(), SupervisorError> {
+        type Steer = (String, String, String, Option<String>, bool);
+        let rows: Vec<Steer> = sqlx::query_as(
+            "SELECT d.goal_id, d.run_id, d.request_id, r.handed_at, r.pane_request IS NOT NULL
+               FROM supervisor_dispatches d
+               JOIN supervisor_goals g ON g.goal_id = d.goal_id AND g.phase = 'running'
+               JOIN supervisor_goal_runs r ON r.run_id = d.run_id
+              WHERE d.state = 'claimed' AND r.handed_at IS NOT NULL",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for (goal_id, run_id, request_id, handed_at, launched) in rows {
+            if self.live.holds(&run_id) {
+                continue;
+            }
+            let work = work_apply::load(&self.pool, &goal_id).await?;
+            let (Some(claimed), Some(handed_at)) = (work.attempt(), handed_at) else {
+                continue;
+            };
+            let attempt = Attempt {
+                request: claimed.request,
+                generation: claimed.generation,
+                run_id,
+            };
+            let sent = receipt::Sent {
+                request_id: &request_id,
+                host_id: None,
+                handed_at: &handed_at,
+            };
+            let reference = Some(BlockRef::Code(STEER_UNANSWERED.to_owned()));
+            let open = work.blocks.iter().any(|block| block.reference == reference);
+            let answer = self.ask_daemon(&goal_id, launched, sent).await?;
+            if let Receipt::Waiting(why) = &answer {
+                if !open {
+                    let block = Command::OpenBlock {
+                        kind: BlockKind::HostUnreachable,
+                        reference,
+                        detail: Some(format!(
+                            "the daemon has not said whether a correction arrived ({why})"
+                        )),
+                    };
+                    work_apply::apply(&self.pool, &self.runtime, &goal_id, vec![block])
+                        .await
+                        .map_err(work_apply::store_error)?;
+                }
+                continue;
+            }
+            if open {
+                let close = Command::CloseBlock {
+                    kind: BlockKind::HostUnreachable,
+                    reference,
+                };
+                work_apply::apply(&self.pool, &self.runtime, &goal_id, vec![close])
+                    .await
+                    .map_err(work_apply::store_error)?;
+            }
+            let applied = match answer {
+                Receipt::Closed => {
+                    work_apply::steer_refused(&self.pool, &self.runtime, &goal_id, attempt)
+                        .await
+                        .map(drop)
+                }
+                Receipt::Held(_) => {
+                    work_apply::steered(
+                        &self.pool,
+                        &self.runtime,
+                        &goal_id,
+                        Command::Steered { attempt },
+                        &request_id,
+                    )
+                    .await
+                }
+                _ => {
+                    work_apply::steered(
+                        &self.pool,
+                        &self.runtime,
+                        &goal_id,
+                        Command::SteerUnknown {
+                            attempt,
+                            code: HUB_RESTARTED.to_owned(),
+                        },
+                        &request_id,
+                    )
+                    .await
+                }
+            };
+            match applied {
+                Ok(()) | Err(store::StoreError::Refused(_)) => {}
                 Err(error) => return Err(work_apply::store_error(error)),
             }
         }
@@ -1926,46 +2184,33 @@ impl RunQueue {
             TurnOutcome::Finished { usage, .. } => *usage,
             _ => None,
         };
-        let ended = match outcome {
-            TurnOutcome::Running => {
-                // Keys that could not be sent leave the close to end the work.
-                if let Err(error) = launcher
-                    .host()
-                    .interrupt(session, &format!("{request}:stop"))
-                    .await
-                {
-                    tracing::warn!(%error, run_id, "a left run's interrupt failed; its pane is closed anyway");
-                }
-                let stopped = launcher.stop(session).await;
-                if let Err(error) = stopped {
-                    tracing::warn!(%error, run_id, "a run left by an earlier process was not stopped");
-                    self.finish(run_id, goal_id, Outcome::Uncertain(left_live(run_id)))
-                        .await?;
-                    return Ok(());
-                }
-                record_turn(&self.pool, request, Some(goal_id), harness, None)
-                    .await
-                    .map_err(guard_error)?;
-                self.pane_closed(session).await?;
-                self.finish(
-                    run_id,
-                    goal_id,
-                    Outcome::Stopped("the hub restarted during the run".into()),
-                )
-                .await?;
+        let Some(ended) = end_of(run_id, outcome) else {
+            // Keys that could not be sent leave the close to end the work.
+            if let Err(error) = launcher
+                .host()
+                .interrupt(session, &format!("{request}:stop"))
+                .await
+            {
+                tracing::warn!(%error, run_id, "a left run's interrupt failed; its pane is closed anyway");
+            }
+            let stopped = launcher.stop(session).await;
+            if let Err(error) = stopped {
+                tracing::warn!(%error, run_id, "a run left by an earlier process was not stopped");
+                self.finish(run_id, goal_id, Outcome::Uncertain(left_live(run_id)))
+                    .await?;
                 return Ok(());
             }
-            TurnOutcome::Finished { text, .. } => Outcome::Succeeded(text),
-            TurnOutcome::Failed { code, message } => Outcome::Failed(format!("{code}: {message}")),
-            TurnOutcome::Stopped => Outcome::Stopped("the run was stopped".into()),
-            TurnOutcome::PaneGone => Outcome::Failed(format!(
-                "{}: the pane of run {run_id} closed before its turn ended",
-                pane::PANE_GONE
-            )),
-            TurnOutcome::Unknown { reason } => Outcome::Uncertain(format!(
-                "the result of run {run_id} is not known: {}",
-                reason.as_deref().unwrap_or("no reason given")
-            )),
+            record_turn(&self.pool, request, Some(goal_id), harness, None)
+                .await
+                .map_err(guard_error)?;
+            self.pane_closed(session).await?;
+            self.finish(
+                run_id,
+                goal_id,
+                Outcome::Stopped("the hub restarted during the run".into()),
+            )
+            .await?;
+            return Ok(());
         };
         record_turn(&self.pool, request, Some(goal_id), harness, usage)
             .await
@@ -2301,6 +2546,7 @@ fn next_harness(harnesses: &[HarnessInfo], failed: &[(String, bool)]) -> Option<
 
 pub mod pane;
 mod question;
+mod receipt;
 
 #[cfg(test)]
 mod tests {

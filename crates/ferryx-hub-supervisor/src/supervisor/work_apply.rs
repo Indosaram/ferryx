@@ -151,6 +151,27 @@ pub(super) async fn started(
     Ok(applied)
 }
 
+/// How old a claim may be when it is typed. A daemon keeps a closed id far longer than this.
+const CLAIM_SENDABLE_MS: i64 = 10 * 60 * 1000;
+
+/// Whether the claim of `request_id` is too old to be typed.
+pub(super) async fn claim_expired(
+    tx: &mut sqlx::SqliteConnection,
+    request_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let claimed: Option<String> =
+        sqlx::query_scalar("SELECT claimed_at FROM supervisor_dispatches WHERE request_id = ?")
+            .bind(request_id)
+            .fetch_optional(tx)
+            .await?
+            .flatten();
+    Ok(claimed
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
+        .is_some_and(|at| {
+            chrono::Utc::now().timestamp_millis() - at.timestamp_millis() > CLAIM_SENDABLE_MS
+        }))
+}
+
 /// The result of a steer, with the request the run's result is now read by.
 pub(super) async fn steered(
     pool: &SqlitePool,
