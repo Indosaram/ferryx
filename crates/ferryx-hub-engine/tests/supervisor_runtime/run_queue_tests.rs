@@ -590,7 +590,7 @@ async fn fail_for_good(f: &mut Fixture, goal: &str) {
     }
     let held = goal_of(&f.pool, goal).await.unwrap().unwrap();
     assert!(
-        run_failed_for_good(held.run_state, held.state_detail.as_deref()),
+        run_failed_for_good(&f.pool, goal).await.unwrap(),
         "{held:?}"
     );
 }
@@ -2080,9 +2080,12 @@ async fn stopping_everything_cut_at_any_write_is_finished_by_doing_it_again() {
 async fn a_refused_launch_counted_and_named_in_one_commit() {
     let mut f = fixture().await;
     let goal = admit(&f.pool, "m-1").await;
-    f.panes.refuse_launches(Some("LAUNCH_BROKE"));
+    f.panes.refuse_launches(Some(
+        ferryx_hub_engine::supervisor::pane_host::AGENT_UNSUPPORTED,
+    ));
     sqlx::query(
         "CREATE TRIGGER cut BEFORE UPDATE OF failure ON supervisor_goal_runs
+           WHEN NEW.failure LIKE '%launch was refused%'
          BEGIN SELECT RAISE(ABORT, 'cut'); END",
     )
     .execute(&f.pool)
@@ -2091,29 +2094,31 @@ async fn a_refused_launch_counted_and_named_in_one_commit() {
     f.dispatcher.drain().await;
     next(&mut f.ended).await;
     // The failure that names the agent could not be stored, so the refusal is not counted.
-    let phase: String = sqlx::query_scalar("SELECT phase FROM supervisor_goals WHERE goal_id = ?")
-        .bind(&goal)
-        .fetch_one(&f.pool)
-        .await
-        .unwrap();
-    assert_eq!(phase, "sending");
+    assert_eq!(instructions(&f.pool, &goal).await[0].0, "claimed");
 }
 
 #[tokio::test]
 async fn a_pane_that_was_handed_nothing_is_released() {
     let mut f = fixture().await;
     let goal = admit(&f.pool, "m-1").await;
-    f.panes.refuse_launches(Some("LAUNCH_BROKE"));
-    f.dispatcher.drain().await;
-    next(&mut f.ended).await;
-    let open: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM supervisor_goal_runs WHERE goal_id = ? AND pane_state = 'open'",
+    // The pane opens and is recorded, typing cannot be recorded, and the pane does not close.
+    f.panes.refuse_closes(true);
+    sqlx::query(
+        "CREATE TRIGGER cut BEFORE UPDATE OF handed_at ON supervisor_goal_runs
+         BEGIN SELECT RAISE(ABORT, 'cut'); END",
     )
-    .bind(&goal)
-    .fetch_one(&f.pool)
+    .execute(&f.pool)
     .await
     .unwrap();
-    assert_eq!(open, 0);
+    f.dispatcher.drain().await;
+    next(&mut f.ended).await;
+    let panes: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT pane_state FROM supervisor_goal_runs WHERE goal_id = ?")
+            .bind(&goal)
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(panes, [Some("kept".to_owned())]);
 }
 
 #[tokio::test]
@@ -2150,11 +2155,97 @@ async fn a_stop_that_cannot_record_one_run_still_stops_the_rest() {
         "{:?}",
         stopped.failed
     );
-    let later: String = sqlx::query_scalar(
-        "SELECT state FROM supervisor_goal_runs WHERE run_id = 'review:later'",
+    let later: String =
+        sqlx::query_scalar("SELECT state FROM supervisor_goal_runs WHERE run_id = 'review:later'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(later, "stopped");
+}
+
+#[tokio::test]
+async fn a_steer_types_what_it_claimed_not_what_it_saw_before() {
+    let mut f = fixture().await;
+    f.host.steers.store(true, Ordering::SeqCst);
+    let goal = admit(&f.pool, "m-1").await;
+    let _run = start(&mut f, "thread-1").await;
+    // A later correction replaces the instruction between the read and the claim.
+    sqlx::query(
+        "CREATE TRIGGER newer AFTER UPDATE OF state ON supervisor_dispatches
+           WHEN NEW.state = 'claimed' AND NEW.goal_revision = 2
+         BEGIN UPDATE supervisor_dispatches SET instruction = 'Write GO instead.'
+                WHERE id = NEW.id; END",
     )
-    .fetch_one(&f.pool)
+    .execute(&f.pool)
     .await
     .unwrap();
-    assert_eq!(later, "stopped");
+    correct(&f, &goal).await;
+    assert_eq!(next(&mut f.calls).await, "steer Write GO instead.");
+}
+
+#[tokio::test]
+async fn stopping_everything_while_typing_begins_leaves_an_unknown_send() {
+    let f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    let claim = Command::Claim {
+        run_id: "r1".into(),
+        harness_id: "alpha".into(),
+        account_id: String::new(),
+    };
+    command(&f.pool, &goal, claim).await;
+    // Typing begins after the stop listed the run.
+    sqlx::query(
+        "CREATE TRIGGER typing AFTER UPDATE OF stop_asked_at ON supervisor_goal_runs
+         BEGIN UPDATE supervisor_goal_runs SET handed_at = 'now' WHERE run_id = NEW.run_id; END",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    ferryx_hub_engine::supervisor::owner_commands::stop_all(&f.pool)
+        .await
+        .unwrap();
+    assert!(open_blocks(&f.pool, &goal)
+        .await
+        .contains(&"unknown_send".to_owned()));
+}
+
+#[tokio::test]
+async fn a_stop_committed_as_the_claim_commits_takes_the_claim_back() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    sqlx::query(
+        "CREATE TRIGGER stop_now AFTER UPDATE OF phase ON supervisor_goals
+           WHEN NEW.phase = 'sending'
+         BEGIN INSERT INTO supervisor_stop(id, stopped_at) VALUES(1, 'now'); END",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    f.dispatcher.drain().await;
+    let phase: String = sqlx::query_scalar("SELECT phase FROM supervisor_goals WHERE goal_id = ?")
+        .bind(&goal)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(phase, "queued");
+    assert!(f.runs.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_late_answer_does_not_repeat_the_instruction_of_a_run_now_live() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    let (request, events) = start(&mut f, "thread-1").await;
+    let waiting = asked(&f, &goal, &request.run_id).await;
+    let code = question_code(&f.pool).await.unwrap();
+    succeed(&mut f, &events).await;
+    assert!(!timeout(DEADLINE, waiting).await.unwrap().unwrap());
+    correct(&f, &goal).await;
+    let _second = start(&mut f, "thread-2").await;
+
+    assert!(f.queue.answer_by_code(&code, "1").await.unwrap().is_some());
+
+    let (_, instruction) = instructions(&f.pool, &goal).await.pop().unwrap();
+    assert!(instruction.contains("git push origin x"), "{instruction}");
+    assert!(!instruction.contains("Write STEADY"), "{instruction}");
 }

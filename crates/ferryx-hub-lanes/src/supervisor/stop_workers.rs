@@ -5,7 +5,7 @@ use ferryx_hub_work::store::pane::{self, PaneState};
 use sqlx::SqlitePool;
 
 use super::SupervisorError;
-use crate::agent_control::{AgentControl, AgentOp};
+use crate::agent_control::{AgentControl, AgentOp, PaneActivity};
 
 /// One stop that was sent, or why it could not be.
 pub struct Stop {
@@ -50,25 +50,46 @@ pub async fn stop_asked_workers(
             session_id: session.clone(),
             request_id: format!("work-stop:{run_id}"),
         };
+        let sent: bool = sqlx::query_scalar(
+            "SELECT stop_sent_at IS NOT NULL FROM supervisor_goal_runs WHERE run_id = ?",
+        )
+        .bind(&run_id)
+        .fetch_one(pool)
+        .await?;
+        // Idle before any stop reached it: the worker finished by itself.
+        let finished = !sent && activity(control, host, &session).await == Some(PaneActivity::Idle);
         let mut error = control
             .execute(host, stop)
             .await
             .err()
             .map(|error| error.to_string());
-        // A pane its host no longer has cannot be stopped, and holds no worker either.
-        if error.is_some() && gone(control, host, &session).await {
-            error = None;
+        let mut conn = pool.acquire().await?;
+        if error.is_none() && !finished {
+            pane::record_stop_sent(&mut conn, &run_id, &chrono::Utc::now().to_rfc3339())
+                .await
+                .map_err(store_error)?;
         }
-        match &error {
-            None => {
-                let mut conn = pool.acquire().await?;
-                pane::set_pane_state(&mut conn, &run_id, PaneState::Closed, None)
-                    .await
-                    .map_err(|error| SupervisorError::Storage(error.to_string()))?;
-            }
-            Some(error) => {
-                tracing::warn!(%error, %run_id, %session, "a worker was not stopped; it is asked again");
-            }
+        // An accepted interrupt is not a stopped worker: only a pane that reads idle or blocked,
+        // or that its host no longer has, holds none.
+        let stopped = match &error {
+            None => matches!(
+                activity(control, host, &session).await,
+                Some(PaneActivity::Idle | PaneActivity::Blocked)
+            ),
+            Some(_) => false,
+        };
+        if error.is_none() && finished {
+            pane::finished_unstopped(&mut conn, &run_id)
+                .await
+                .map_err(store_error)?;
+        } else if stopped || gone(control, host, &session).await {
+            pane::set_pane_state(&mut conn, &run_id, PaneState::Closed, None)
+                .await
+                .map_err(store_error)?;
+            error = None;
+        } else {
+            let why = error.get_or_insert_with(|| "asked to stop, still working".to_owned());
+            tracing::warn!(%why, %run_id, %session, "a worker was not stopped; it is asked again");
         }
         stops.push(Stop {
             goal_id,
@@ -77,6 +98,23 @@ pub async fn stop_asked_workers(
         });
     }
     Ok(stops)
+}
+
+fn store_error(error: ferryx_hub_work::store::StoreError) -> SupervisorError {
+    SupervisorError::Storage(error.to_string())
+}
+
+/// What the pane reads as; `None` when it cannot be read, which never counts as stopped.
+async fn activity(
+    control: &dyn AgentControl,
+    host: Option<&str>,
+    session: &str,
+) -> Option<PaneActivity> {
+    let read = AgentOp::Read {
+        session_id: session.to_owned(),
+    };
+    let reply = control.execute(host, read).await.ok()?;
+    PaneActivity::of_read(&reply).ok()
 }
 
 /// Whether `host` answers that it has no pane `session`.

@@ -801,15 +801,21 @@ async fn goal_action(
         GoalPayload::Empty => {
             // A plan held as a whole carries one hold; approving the parent releases it for
             // the parts too, in the same transaction.
-            let parts: Vec<Value> = plan_parts::open_parts(pool, goal_id)
-                .await?
-                .into_iter()
-                .filter(|part| {
-                    part.run_state == RunState::AwaitingOwner
-                        && part.state_detail == goal.state_detail
-                })
-                .map(|part| part_result(&part.goal_id, Ok(())))
-                .collect();
+            let held = work_apply::load(pool, goal_id).await?;
+            let mut parts: Vec<Value> = Vec::new();
+            for part in plan_parts::open_parts(pool, goal_id).await? {
+                if part.run_state != RunState::AwaitingOwner {
+                    continue;
+                }
+                let blocks = work_apply::load(pool, &part.goal_id).await?.blocks;
+                if blocks.iter().any(|block| {
+                    held.blocks
+                        .iter()
+                        .any(|of| of.kind == block.kind && of.reference == block.reference)
+                }) {
+                    parts.push(part_result(&part.goal_id, Ok(())));
+                }
+            }
             let mode_changed = approve(pool, &context.runtime, &goal, expected, by).await?;
             let grant = admission::goal_grant(pool, goal_id).await?;
             extra.insert("grant".into(), json!(grant));

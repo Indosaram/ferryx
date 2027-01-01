@@ -1320,7 +1320,7 @@ impl Dispatcher {
     }
 
     /// `Some` when the claim may no longer be typed: the store took it back, the goal moved
-    /// or this hub revoked it.
+    /// or this hub revoked it. `None` has recorded that typing begins.
     async fn claim_gone(
         &self,
         claimed: &Dispatch,
@@ -1340,9 +1340,17 @@ impl Dispatcher {
         } else if !crate::holder::is_holder_now() {
             Some((NotSentReason::LeaseLost, SUPERVISOR_NOT_HOLDER.to_owned()))
         } else {
-            let mut conn = self.pool.acquire().await?;
-            match claim_moved(&mut conn, request_id).await {
-                Ok((_, _, None)) => None,
+            // The check and the record that typing begins commit together.
+            let mut tx = self.pool.begin_write().await?;
+            match claim_moved(&mut tx, request_id).await {
+                Ok((_, _, None)) => {
+                    let now = crate::storage::now_rfc3339();
+                    pane::record_handed(&mut tx, &attempt.run_id, &now)
+                        .await
+                        .map_err(store_error)?;
+                    tx.commit().await?;
+                    None
+                }
                 Ok((_, _, Some(why))) => Some((NotSentReason::LeaseLost, why)),
                 Err(SupervisorError::Sql(error)) => return Err(SupervisorError::Sql(error)),
                 Err(error) => Some((NotSentReason::LeaseLost, error.to_string())),
@@ -1436,12 +1444,6 @@ impl Dispatcher {
         if let Some(released) = self.claim_gone(claimed, attempt).await? {
             return Ok(released);
         }
-        let mut conn = self.pool.acquire().await?;
-        let now = crate::storage::now_rfc3339();
-        pane::record_handed(&mut conn, &attempt.run_id, &now)
-            .await
-            .map_err(store_error)?;
-        drop(conn);
         let delivery = transport.deliver(&send, settle_tx).await;
         // A lane pause that landed while the transport waited for the pane revoked this request
         // in the typing fence, and the transport refused it before the first byte.

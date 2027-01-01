@@ -27,6 +27,8 @@ struct State {
     lose_handovers: usize,
     /// Every launch is refused with this code while set.
     refuse_launches: Option<String>,
+    /// Closing a pane fails while set.
+    refuse_closes: bool,
 }
 
 impl State {
@@ -90,6 +92,11 @@ impl AgentPanes {
     /// called with `None`.
     pub fn refuse_launches(&self, code: Option<&str>) {
         self.state().refuse_launches = code.map(str::to_owned);
+    }
+
+    /// Makes every close fail while `refuse` is set.
+    pub fn refuse_closes(&self, refuse: bool) {
+        self.state().refuse_closes = refuse;
     }
 
     /// Ends the pane as if its process exited.
@@ -402,6 +409,9 @@ impl PaneHost for AgentPanes {
     async fn close(&self, session_id: &str, _how: PaneClose) -> Result<(), PaneError> {
         let thread = {
             let mut state = self.state();
+            if state.refuse_closes {
+                return Err(PaneError::new("CLOSE_FAILED", "the pane did not close"));
+            }
             state.closed.push(session_id.to_owned());
             state.panes.remove(session_id).and_then(|pane| pane.thread)
         };

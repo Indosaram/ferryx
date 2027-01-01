@@ -337,8 +337,24 @@ async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
     };
     announce_stop_change();
     // A run row, and a claim nothing has started yet.
+    // Bound panes no run queue launched (a dispatcher's or the owner's own) are only asked to
+    // stop, on their own host. Read before their runs end.
+    let workers: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT DISTINCT b.goal_id, b.host_id, b.provider_session_id
+           FROM supervisor_execution_bindings b
+           JOIN supervisor_dispatches d
+             ON d.goal_id = b.goal_id AND d.generation = b.generation
+            AND d.provider_session_id = b.provider_session_id
+          WHERE d.state = 'started'
+            AND NOT EXISTS(SELECT 1 FROM supervisor_goal_runs r
+                 WHERE r.fap_thread = b.provider_session_id
+                   AND (r.pane_request IS NOT NULL OR r.pane_guard IS NOT NULL))",
+    )
+    .fetch_all(pool)
+    .await?;
     let live: Vec<(String, String, Option<String>, bool, bool)> = sqlx::query_as(
-        "SELECT run_id, goal_id, fap_thread, pane_state IS NOT NULL, handed_at IS NOT NULL
+        "SELECT run_id, goal_id, fap_thread, pane_state IS NOT NULL,
+                pane_request IS NOT NULL OR pane_guard IS NOT NULL
            FROM supervisor_goal_runs
           WHERE state = 'running' OR (state = 'queued' AND run_id IN
                 (SELECT run_id FROM supervisor_dispatches
@@ -349,26 +365,16 @@ async fn end_live_work(pool: &SqlitePool) -> Result<Stopped> {
     let runtime = SupervisorRuntime::current();
     let mut runs = Vec::with_capacity(live.len());
     let mut unrecorded = Vec::new();
-    for (run_id, goal_id, thread, in_pane, handed) in live {
+    for (run_id, goal_id, thread, in_pane, launched) in live {
         // One run that cannot be recorded must not leave the rest of the work running.
-        let ended = super::work_apply::end_stopped(pool, &runtime, &goal_id, &run_id, handed).await;
+        let ended = super::work_apply::end_stopped(pool, &runtime, &goal_id, &run_id).await;
         if let Err(error) = ended {
             unrecorded.push(format!("run {run_id}: its stop was not recorded: {error}"));
         }
-        runs.push((run_id, thread, in_pane));
+        if !in_pane || launched {
+            runs.push((run_id, thread, in_pane));
+        }
     }
-    let workers: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT DISTINCT b.goal_id, b.host_id, b.provider_session_id
-           FROM supervisor_execution_bindings b
-           JOIN supervisor_dispatches d
-             ON d.goal_id = b.goal_id AND d.generation = b.generation
-            AND d.provider_session_id = b.provider_session_id
-          WHERE d.state = 'started'
-            AND NOT EXISTS(SELECT 1 FROM supervisor_goal_runs r
-                 WHERE r.fap_thread = b.provider_session_id)",
-    )
-    .fetch_all(pool)
-    .await?;
     let mut outcome = Stopped {
         stopped: jobs,
         failed: unrecorded,

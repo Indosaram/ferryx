@@ -5,8 +5,8 @@ use super::stop_workers::{stop_asked_workers, Stop};
 use crate::agent_control::AgentControl;
 use ferryx_hub_work::store::{self, pane, Applied, Context, StoreError};
 use ferryx_hub_work::{
-    Attempt, BlockKind, BlockRef, Command, DispatchState, NotSentReason, Phase, RunFailure,
-    RunOutcome, Work,
+    Attempt, BlockKind, BlockRef, Command, DispatchState, NotSentReason, Phase, Refusal,
+    RunFailure, RunOutcome, Work,
 };
 use sqlx::{SqliteConnection, SqlitePool};
 
@@ -83,7 +83,16 @@ pub(super) async fn apply(
     let mut tx = pool.begin_write().await?;
     let mut all = Applied::default();
     for command in commands {
+        let claims = matches!(command, Command::Claim { .. });
         let applied = apply_in(&mut tx, rt, goal_id, command).await?;
+        // "Stop everything" may have committed since the caller looked.
+        if claims
+            && sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_stop)")
+                .fetch_one(&mut *tx)
+                .await?
+        {
+            return Err(StoreError::Refused(Refusal::Blocked));
+        }
         all.goals = applied.goals;
         all.stop_workers.extend(applied.stop_workers);
     }
@@ -136,14 +145,36 @@ pub(super) async fn started(
         session: session.to_owned(),
     };
     let applied = apply_in(&mut tx, rt, goal_id, command).await?;
-    sqlx::query("UPDATE supervisor_goal_runs SET target_run = ? WHERE run_id = ?")
-        .bind(target_run)
-        .bind(&attempt.run_id)
-        .execute(&mut *tx)
-        .await?;
+    pane::record_target_run(&mut tx, &attempt.run_id, target_run).await?;
     tx.commit().await?;
     announce(pool, rt, &applied).await;
     Ok(applied)
+}
+
+/// The result of a steer, with the request the run's result is now read by.
+pub(super) async fn steered(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal_id: &str,
+    result: Command,
+    request_id: &str,
+) -> Result<(), StoreError> {
+    let mut tx = pool.begin_write().await?;
+    let run_id = match &result {
+        Command::Steered { attempt } | Command::SteerUnknown { attempt, .. } => {
+            attempt.run_id.clone()
+        }
+        _ => {
+            return Err(StoreError::Refused(Refusal::InvalidCommand(
+                "not a steer result",
+            )))
+        }
+    };
+    let applied = apply_in(&mut tx, rt, goal_id, result).await?;
+    pane::record_request(&mut tx, &run_id, request_id).await?;
+    tx.commit().await?;
+    announce(pool, rt, &applied).await;
+    Ok(())
 }
 
 /// The pane refused a steered correction: the run ends once its worker stops, and the next one
@@ -169,7 +200,6 @@ pub(super) async fn end_stopped(
     rt: &SupervisorRuntime,
     goal_id: &str,
     run_id: &str,
-    handed: bool,
 ) -> Result<(), SupervisorError> {
     let now = chrono::Utc::now().to_rfc3339();
     let mut conn = pool.acquire().await?;
@@ -204,6 +234,14 @@ pub(super) async fn end_stopped(
         run_id: run_id.to_owned(),
     };
     // Once typing began it may have reached the worker.
+    // Read where it is applied: typing may have begun since the stop listed the run.
+    let mut tx = pool.begin_write().await?;
+    let handed: bool = sqlx::query_scalar(
+        "SELECT handed_at IS NOT NULL FROM supervisor_goal_runs WHERE run_id = ?",
+    )
+    .bind(run_id)
+    .fetch_one(&mut *tx)
+    .await?;
     let command = if handed {
         Command::SendUnknown {
             attempt,
@@ -215,8 +253,13 @@ pub(super) async fn end_stopped(
             reason: NotSentReason::Held,
         }
     };
-    match apply(pool, rt, goal_id, vec![command]).await {
-        Ok(_) | Err(StoreError::Refused(_)) => Ok(()),
+    match apply_in(&mut tx, rt, goal_id, command).await {
+        Ok(applied) => {
+            tx.commit().await?;
+            announce(pool, rt, &applied).await;
+            Ok(())
+        }
+        Err(StoreError::Refused(_)) => Ok(()),
         Err(error) => Err(store_error(error)),
     }
 }

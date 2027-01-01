@@ -73,8 +73,21 @@ fn run_failed(cause: &str) -> Command {
     }
 }
 
-pub fn run_failed_for_good(state: RunState, detail: Option<&str>) -> bool {
-    state == RunState::AwaitingOwner && detail.is_some_and(|detail| detail.starts_with(RUN_FAILED))
+/// Whether the goal's run failed with no harness left to try.
+pub async fn run_failed_for_good(
+    pool: &SqlitePool,
+    goal_id: &str,
+) -> Result<bool, SupervisorError> {
+    has_open_block(pool, goal_id, BlockKind::RunFailed).await
+}
+
+async fn has_open_block(
+    pool: &SqlitePool,
+    goal_id: &str,
+    kind: BlockKind,
+) -> Result<bool, SupervisorError> {
+    let work = work_apply::load(pool, goal_id).await?;
+    Ok(work.has_block(kind))
 }
 
 /// Whether `goal` failed for good, so nothing but a new goal gets past it: `degraded` with no
@@ -84,13 +97,11 @@ pub(crate) async fn failed_for_good(
     pool: &SqlitePool,
     goal: &SupervisorGoal,
 ) -> Result<bool, SupervisorError> {
-    let detail = goal.state_detail.as_deref();
     if goal.run_state != RunState::Degraded {
-        return Ok(run_failed_for_good(goal.run_state, detail));
+        return run_failed_for_good(pool, &goal.goal_id).await;
     }
-    let paired = detail.is_some_and(|detail| {
-        detail.starts_with(PAIRED_HOST_UNREACHABLE) || detail.starts_with(PAIRED_SETTLE_UNOBSERVED)
-    });
+    let paired = has_open_block(pool, &goal.goal_id, BlockKind::HostUnreachable).await?;
+    let detail = goal.state_detail.as_deref();
     Ok(!paired && !super::launch_retry_pending(pool, &goal.goal_id, detail).await?)
 }
 
@@ -102,19 +113,14 @@ pub async fn request_harness(
     harness_id: &str,
     account_id: &str,
 ) -> Result<(), SupervisorError> {
-    sqlx::query(
-        "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, account_id, state, created_at)
-         SELECT ?, ?, COALESCE(MAX(attempt), 0) + 1, ?, ?, 'queued', ?
-           FROM supervisor_goal_runs WHERE goal_id = ?",
+    pane_record::queue_choice(
+        conn,
+        goal_id,
+        (&new_run_id(), harness_id, account_id),
+        &now_rfc3339(),
     )
-    .bind(new_run_id())
-    .bind(goal_id)
-    .bind(harness_id)
-    .bind(account_id)
-    .bind(now_rfc3339())
-    .bind(goal_id)
-    .execute(&mut *conn)
-    .await?;
+    .await
+    .map_err(work_apply::store_error)?;
     Ok(())
 }
 
@@ -1471,22 +1477,19 @@ impl RunQueue {
         {
             return Ok(false);
         }
-        let waiting: Option<(String, String)> = sqlx::query_as(
-            "SELECT request_id, instruction FROM supervisor_dispatches
-              WHERE goal_id = ? AND state = 'ready'",
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM supervisor_dispatches
+              WHERE goal_id = ? AND state = 'ready')",
         )
         .bind(&goal_id)
-        .fetch_optional(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
-        let Some((request_id, instruction)) = waiting else {
+        if !waiting {
             return Ok(false);
-        };
+        }
         if !run.harness.steer {
             return Ok(stop_worker(pane).await);
         }
-        let instruction =
-            super::admission::for_send(&self.pool, &run.goal.lane_key, &instruction).await?;
-        let text = super::admission::for_hub_run(&instruction);
         let steer = Command::Steer {
             harness_can_steer: true,
         };
@@ -1508,6 +1511,17 @@ impl RunQueue {
             generation: claimed.generation,
             run_id: run.run_id.clone(),
         };
+        // Only what this claimed is typed: a later correction may have replaced the one seen above.
+        let (request_id, instruction): (String, String) = sqlx::query_as(
+            "SELECT request_id, instruction FROM supervisor_dispatches
+              WHERE goal_id = ? AND state = 'claimed' ORDER BY id DESC LIMIT 1",
+        )
+        .bind(&goal_id)
+        .fetch_one(&self.pool)
+        .await?;
+        let instruction =
+            super::admission::for_send(&self.pool, &run.goal.lane_key, &instruction).await?;
+        let text = super::admission::for_hub_run(&instruction);
         // Revoked since the record: nothing is typed, as for a refusal of the pane.
         let revoked = self
             .runtime
@@ -1546,7 +1560,7 @@ impl RunQueue {
             }
         };
         run.earlier.extend(earlier);
-        match work_apply::apply(&self.pool, &self.runtime, &goal_id, vec![result]).await {
+        match work_apply::steered(&self.pool, &self.runtime, &goal_id, result, &request_id).await {
             Ok(_) => {}
             Err(store::StoreError::Refused(refusal)) => {
                 tracing::debug!(%refusal, %goal_id, "the run moved on while it was steered");
@@ -1554,11 +1568,6 @@ impl RunQueue {
             }
             Err(error) => return Err(work_apply::store_error(error)),
         }
-        let mut conn = self.pool.acquire().await?;
-        pane_record::record_request(&mut conn, &run.run_id, &request_id)
-            .await
-            .map_err(work_apply::store_error)?;
-        drop(conn);
         let mut conn = self.pool.acquire().await?;
         let steered = super::require_dispatch(&mut conn, &request_id).await?;
         self.runtime.revocations().forget(&run.dispatch.request_id);
@@ -1852,7 +1861,7 @@ impl RunQueue {
                JOIN supervisor_goals g ON g.goal_id = r.goal_id
               WHERE g.phase = 'running' AND instr(r.run_id, 'review:') <> 1
                 AND r.fap_thread IS NOT NULL
-                AND ((r.pane_state = 'open' AND r.pane_request IS NOT NULL)
+                AND ((r.state = 'running' AND r.pane_state = 'open' AND r.pane_request IS NOT NULL)
                   OR (r.state = 'running' AND r.pane_state IS NULL AND r.handed_at IS NULL))",
         )
         .fetch_all(&self.pool)
@@ -1882,6 +1891,7 @@ impl RunQueue {
     /// What only a starting hub does: kept panes are guarded again and questions of an earlier
     /// process's runs are closed.
     pub async fn adopt(&self) -> Result<(), SupervisorError> {
+        self.show_late_results().await?;
         self.adopt_kept().await?;
         // No run of an earlier process takes an answer any more.
         for goal_id in self.asking_goals().await? {
@@ -2017,9 +2027,23 @@ impl RunQueue {
             why,
             "the result of a run was not read in time"
         );
-        self.result_read(goal_id).await?;
-        self.finish(run_id, goal_id, Outcome::Uncertain(left_live(run_id)))
-            .await?;
+        // The block closes with the end it led to, or neither does.
+        let unknown = RunOutcome::Unknown {
+            code: format!("{RUN_UNCONFIRMED}: {}", left_live(run_id)),
+        };
+        let close = Command::CloseBlock {
+            kind: BlockKind::HostUnreachable,
+            reference: Some(BlockRef::Code(RESULT_UNREAD.to_owned())),
+        };
+        work_apply::end_run(
+            &self.pool,
+            &self.runtime,
+            goal_id,
+            run_id,
+            unknown,
+            Some(close),
+        )
+        .await?;
         Ok(())
     }
 
@@ -2038,6 +2062,46 @@ impl RunQueue {
             .await
             .map(drop)
             .map_err(work_apply::store_error)
+    }
+
+    /// A result that became readable after its run was given up settles nothing by itself: it is
+    /// kept, and shown beside the open question whether the instruction arrived.
+    async fn show_late_results(&self) -> Result<(), SupervisorError> {
+        let Some(launcher) = self.workers.launcher() else {
+            return Ok(());
+        };
+        let rows: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT r.run_id, r.goal_id, r.pane_request FROM supervisor_goal_runs r
+               JOIN work_blocks b ON b.goal_id = r.goal_id
+              WHERE b.kind = 'unknown_send' AND b.closed_at_ms IS NULL
+                AND r.state NOT IN ('queued','running') AND r.pane_request IS NOT NULL
+                AND r.attempt = (SELECT MAX(attempt) FROM supervisor_goal_runs n
+                     WHERE n.goal_id = r.goal_id AND instr(n.run_id, 'review:') <> 1)",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        for (run_id, goal_id, request) in rows {
+            let Ok(TurnOutcome::Finished { text, .. }) =
+                launcher.host().turn_result(&request).await
+            else {
+                continue;
+            };
+            sqlx::query(
+                "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )
+            .bind(response_key(&goal_id))
+            .bind(&text)
+            .execute(&self.pool)
+            .await?;
+            let body = crate::locale::text(
+                &format!("전달 여부를 여쭌 작업이 뒤늦게 결과를 냈습니다. 확인하고 답해 주세요.\n{text}"),
+                &format!("The run in question reported a result late. Read it and answer whether the instruction arrived.\n{text}"),
+            );
+            let key = format!("late-result:{run_id}");
+            super::goal_report::report_line(&self.pool, &goal_id, &key, &body).await?;
+        }
+        Ok(())
     }
 
     /// Settles run `run_id`, which an earlier version started on a harness thread of its own and

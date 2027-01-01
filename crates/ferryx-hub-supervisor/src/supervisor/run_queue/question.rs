@@ -138,9 +138,10 @@ impl RunQueue {
         let waiting = self.take_command(request_id);
         let allowed = answer["optionId"] == "allow";
         if let Some(waiting) = waiting.filter(|waiting| !waiting.is_closed()) {
-            self.forget_question(goal_id, request_id).await?;
-            self.close_block(goal_id).await?;
+            // Handed over first: the question stays stored until the run has the answer.
             if waiting.send(allowed).is_ok() {
+                self.forget_question(goal_id, request_id).await?;
+                self.close_block(goal_id).await?;
                 return Ok(Answered::ThatRun);
             }
         }
@@ -164,6 +165,7 @@ impl RunQueue {
         }
         // A correction carries an unsent instruction along by itself; a sent one is repeated here,
         // so the next run is not handed the answer alone.
+        // A live run already has its instruction; repeating it would type it twice.
         let sent: Option<String> = sqlx::query_scalar(
             "SELECT instruction FROM supervisor_dispatches
               WHERE goal_id = ?1 AND NOT EXISTS(SELECT 1 FROM supervisor_dispatches
@@ -172,7 +174,8 @@ impl RunQueue {
         )
         .bind(goal_id)
         .fetch_optional(&self.pool)
-        .await?;
+        .await?
+        .filter(|_| !matches!(work.phase, Phase::Sending | Phase::Running));
         let said = if allowed {
             crate::locale::text("허용", "allowed")
         } else {

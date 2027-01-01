@@ -70,6 +70,11 @@ struct Control {
     refusing: std::sync::atomic::AtomicBool,
     /// The pane no longer exists: it cannot be stopped and the host does not list it.
     gone: std::sync::atomic::AtomicBool,
+    /// The interrupt is accepted and the worker goes on working.
+    deaf: std::sync::atomic::AtomicBool,
+    /// The worker had finished by itself before anything reached it.
+    finished: std::sync::atomic::AtomicBool,
+    interrupted: std::sync::atomic::AtomicBool,
     stops: Mutex<Vec<(Option<String>, String)>>,
 }
 
@@ -91,10 +96,17 @@ impl AgentControl for Control {
             if gone || self.refusing.load(SeqCst) {
                 return Err(offline());
             }
+            self.interrupted.store(true, SeqCst);
             return Ok(serde_json::json!({}));
         }
         if self.refusing.load(SeqCst) {
             return Err(offline());
+        }
+        if matches!(op, AgentOp::Read { .. }) {
+            let idle = self.finished.load(SeqCst)
+                || (self.interrupted.load(SeqCst) && !self.deaf.load(SeqCst));
+            let state = if idle { "idle" } else { "working" };
+            return Ok(serde_json::json!({"session": {"state": state}}));
         }
         let listed: Vec<_> = (!gone)
             .then(|| serde_json::json!({ "sessionId": PANE }))
@@ -758,15 +770,17 @@ async fn a_run_whose_result_cannot_be_read_yet_is_left_alone_for_a_while() {
         .execute(&w.pool)
         .await
         .unwrap();
-    w.dispatcher.sweep().await;
-
-    let work = w.work().await;
-    assert!(work.has_block(BlockKind::UnknownSend), "{:?}", work.blocks);
-    assert!(
-        !work.has_block(BlockKind::HostUnreachable),
-        "{:?}",
-        work.blocks
-    );
+    // Past the limit it is given up once: no later sweep starts the wait again.
+    for _ in 0..3 {
+        w.dispatcher.sweep().await;
+        let work = w.work().await;
+        assert!(work.has_block(BlockKind::UnknownSend), "{:?}", work.blocks);
+        assert!(
+            !work.has_block(BlockKind::HostUnreachable),
+            "{:?}",
+            work.blocks
+        );
+    }
 }
 
 #[tokio::test]
@@ -827,4 +841,75 @@ async fn a_pane_that_no_longer_exists_does_not_hold_the_goal_for_ever() {
         work.blocks
     );
     assert_eq!(w.typed(), [PANE, PANE]);
+}
+
+async fn pause(w: &World) {
+    let revocations = Revocations::default();
+    let pause = Command::Pause {
+        revision: w.work().await.revision,
+    };
+    store::apply(&w.pool, &context(&revocations), &w.goal, pause)
+        .await
+        .unwrap();
+}
+
+async fn pane_state(w: &World) -> String {
+    sqlx::query_scalar("SELECT pane_state FROM supervisor_goal_runs")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn an_interrupt_the_worker_ignores_is_not_a_stopped_worker() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let w = World::new(&[]).await;
+    w.dispatcher.drain().await;
+    pause(&w).await;
+    w.control.deaf.store(true, SeqCst);
+    w.dispatcher.sweep().await;
+    w.dispatcher.sweep().await;
+    assert_eq!(pane_state(&w).await, "open");
+    let told = w.work().await.blocks.len();
+    assert!(told > 1, "the owner sees why the goal waits");
+
+    w.control.deaf.store(false, SeqCst);
+    w.dispatcher.sweep().await;
+    assert_eq!(pane_state(&w).await, "closed");
+}
+
+#[tokio::test]
+async fn a_worker_that_finished_before_the_pause_is_checked() {
+    let w = World::new(&[]).await;
+    w.dispatcher.drain().await;
+    w.control
+        .finished
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    pause(&w).await;
+    w.dispatcher.sweep().await;
+    let runtime = SupervisorRuntime::of_test_thread();
+    record_pty_settle(&w.pool, &runtime, LOCAL_HOST_ID, PANE, "1", 2)
+        .await
+        .unwrap();
+    assert_eq!(w.work().await.phase, Phase::Checking);
+}
+
+#[tokio::test]
+async fn stopping_everything_asks_the_owners_own_pane_to_stop_and_never_closes_it() {
+    let w = World::new(&[]).await;
+    w.dispatcher.drain().await;
+    let stopped = ferryx_hub::supervisor::owner_commands::stop_all(&w.pool)
+        .await
+        .unwrap();
+    // No queue closes it: it goes by agent control, which this test has none of.
+    assert!(
+        stopped.failed.iter().any(|why| why.contains(PANE)),
+        "{:?}",
+        stopped.failed
+    );
+    assert!(
+        !stopped.failed.iter().any(|why| why.starts_with("run ")),
+        "{:?}",
+        stopped.failed
+    );
 }

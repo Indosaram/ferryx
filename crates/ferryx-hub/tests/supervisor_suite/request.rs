@@ -474,10 +474,7 @@ async fn continue_restarts_the_quiet_clock() {
     )
     .await
     .unwrap();
-    assert!(matches!(
-        control.ops().as_slice(),
-        [(_, AgentOp::Stop { .. })]
-    ));
+    assert!(matches!(stops(&control).as_slice(), [AgentOp::Stop { .. }]));
     let resumed = handle(
         &fixture.pool,
         &ctx,
@@ -522,9 +519,9 @@ async fn cancel_stops_the_live_run_and_fails_the_parents_wait() {
     .unwrap();
     assert_eq!(cancelled["runState"], "cancelled");
     assert_eq!(cancelled["workerStop"]["state"], "sent");
-    let ops = control.ops();
+    let ops = stops(&control);
     assert_eq!(ops.len(), 1);
-    assert!(matches!(&ops[0].1, AgentOp::Stop { session_id, .. } if session_id == "pane-1"));
+    assert!(matches!(&ops[0], AgentOp::Stop { session_id, .. } if session_id == "pane-1"));
 
     // The parent's wait fails through the wake scheduler: failure, never success.
     let scheduler = WakeScheduler::new(
@@ -2137,7 +2134,7 @@ async fn pause_stops_the_worker_and_resume_runs_once_or_checks_a_finished_run() 
         .await
         .unwrap();
         assert_eq!(paused["runState"], "paused");
-        assert_eq!(control.ops().len(), 1);
+        assert_eq!(stops(&control).len(), 1);
         // The worker either obeys the stop, or had finished just before it.
         if finished {
             settle(&fixture.pool, &goal_id).await;
@@ -2415,4 +2412,14 @@ async fn a_late_answer_for_an_answered_send_never_answers_the_next_one() {
         .await
         .unwrap();
     assert_eq!(answered["resolvedRequestId"], second.as_str());
+}
+
+/// The stops among what agent control was asked; the pane is also read around each.
+fn stops(control: &RecordingControl) -> Vec<AgentOp> {
+    control
+        .ops()
+        .into_iter()
+        .map(|(_, op)| op)
+        .filter(|op| matches!(op, AgentOp::Stop { .. }))
+        .collect()
 }

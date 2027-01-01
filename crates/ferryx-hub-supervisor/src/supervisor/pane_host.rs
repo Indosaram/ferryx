@@ -172,34 +172,7 @@ pub struct LaunchedPane {
     pub agent: String,
 }
 
-/// The agent's activity as the pane reports it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum PaneActivity {
-    Working,
-    Blocked,
-    Idle,
-    Unknown,
-}
-
-impl PaneActivity {
-    /// The activity in agent control's `Read` answer (`{"session": {"state": ...}}`), the one
-    /// parse every reader shares. A shape that does not fit is an error, never a quiet pane.
-    pub fn of_read(reply: &serde_json::Value) -> Result<Self, String> {
-        let state = reply
-            .get("session")
-            .ok_or("the read answer carries no session")?
-            .get("state");
-        match state.and_then(serde_json::Value::as_str) {
-            Some("working") => Ok(Self::Working),
-            Some("blocked") => Ok(Self::Blocked),
-            Some("idle") => Ok(Self::Idle),
-            Some("unknown") => Ok(Self::Unknown),
-            None if state.is_none_or(serde_json::Value::is_null) => Ok(Self::Unknown),
-            _ => Err(format!("the session's state does not fit: {state:?}")),
-        }
-    }
-}
+pub use crate::agent_control::PaneActivity;
 
 /// One reading of a live pane.
 #[derive(Debug, Clone, PartialEq, Eq)]

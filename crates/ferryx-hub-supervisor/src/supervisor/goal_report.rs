@@ -177,6 +177,8 @@ pub(crate) fn plain_reason(reason: &str) -> String {
 /// Everything the five-part body is made of.
 struct Facts<'a> {
     state: RunState,
+    /// The run failed with no harness left to try.
+    run_failed: bool,
     title: &'a str,
     detail: Option<&'a str>,
     /// The goal is done and records the evidence it was done on.
@@ -212,7 +214,7 @@ fn setup_wait_words() -> (String, String) {
 /// credential. Empty when the state is not a settle.
 fn body_of(facts: &Facts<'_>) -> String {
     // A run that failed for good asked nothing: it reads as failed, with what he can do.
-    let state = if super::run_queue::run_failed_for_good(facts.state, facts.detail) {
+    let state = if facts.run_failed {
         RunState::Degraded
     } else {
         facts.state
@@ -656,6 +658,7 @@ pub async fn report_settled(
     let body = body_of(&Facts {
         verified,
         state: goal.run_state,
+        run_failed: super::run_queue::run_failed_for_good(pool, goal_id).await?,
         title: &title,
         detail: goal.state_detail.as_deref(),
         change,

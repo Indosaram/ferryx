@@ -790,7 +790,7 @@ async fn fail_repair(split: &Split, repair_id: &str) {
     }
     let held = goal_of(&split.pool, repair_id).await.unwrap().unwrap();
     assert!(
-        run_failed_for_good(held.run_state, held.state_detail.as_deref()),
+        run_failed_for_good(&split.pool, repair_id).await.unwrap(),
         "{held:?}"
     );
 }
