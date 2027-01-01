@@ -2039,6 +2039,8 @@ struct MacMediaState {
     ready: Mutex<Option<Result<(), String>>>,
     cancelled: std::sync::atomic::AtomicBool,
     controls: Mutex<MacMediaControls>,
+    /// A forced keyframe may find no new picture to encode: see `idle_gate`.
+    refresh: std::sync::atomic::AtomicBool,
     encoder: Mutex<Option<Arc<VideoToolboxEncoder>>>,
     wakeup: Mutex<Option<Arc<crate::capture_macos::Wakeup>>>,
     terminal: Mutex<Option<Arc<crate::capture_macos::TerminalSignal>>>,
@@ -2341,6 +2343,11 @@ impl MediaSource for MacMediaSource {
                     );
                 })?;
             let mut awaiting_keyframe = true;
+            // ScreenCaptureKit delivers a pixel buffer only when the picture changed, and the
+            // capture layer reads no dirty rects from it, so every surface counts as a change
+            // and the gate only has to time the still screen.
+            let mut gate = idle_gate::IdleGate::new(None);
+            let mut last_surface: Option<crate::capture_macos::SurfaceFrame> = None;
             let deadline = Instant::now() + Duration::from_secs(15);
             let result = (|| {
                 while !state.is_cancelled() {
@@ -2353,8 +2360,20 @@ impl MediaSource for MacMediaSource {
                     if let Some(error) = capture_rx.terminal.get() {
                         return Err(SessionError::Io(io::Error::other(error)));
                     }
+                    let refresh = state
+                        .refresh
+                        .swap(false, std::sync::atomic::Ordering::AcqRel);
+                    let now = Instant::now();
                     if let Some(frame) = capture_rx.surface.take() {
+                        if gate.changed(now) {
+                            encoder.force_key_frame()?;
+                        }
+                        last_surface = Some(frame.clone());
                         encoder.submit_surface(frame)?;
+                    } else if let Some(frame) = &last_surface {
+                        if gate.unchanged(now, !awaiting_keyframe, refresh) {
+                            encoder.submit_surface(frame.repeated(now))?;
+                        }
                     }
                     state.flush_controls(&encoder.sender)?;
                     let mut progressed = false;
@@ -2416,7 +2435,11 @@ impl MediaSource for MacMediaSource {
                         }
                     }
                     if !progressed {
-                        capture_rx.wakeup.wait(Duration::from_secs(1));
+                        let backstop = Duration::from_secs(1);
+                        let wait = gate.next_due(!awaiting_keyframe).map_or(backstop, |at| {
+                            at.saturating_duration_since(Instant::now()).min(backstop)
+                        });
+                        capture_rx.wakeup.wait(wait);
                     }
                 }
                 Ok(())
@@ -2485,6 +2508,10 @@ impl MediaHandle for MacMediaHandle {
             .as_ref()
         {
             encoder.force_key_frame()?;
+            self.state
+                .refresh
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.wake();
             return Ok(());
         }
         self.state
@@ -2878,6 +2905,9 @@ impl MediaHandle for SyntheticMediaHandle {
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
+#[path = "idle_gate.rs"]
+mod idle_gate;
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
 #[path = "native_pipeline.rs"]
 pub(crate) mod native_pipeline;
 
@@ -3185,19 +3215,18 @@ impl MediaSource for WindowsMediaSource {
     fn start_with_capabilities(
         &self,
         sender: SyncSender<MediaEvent>,
-        _peer: Capabilities,
+        peer: Capabilities,
     ) -> Result<Box<dyn MediaHandle>, SessionError> {
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicU64, Ordering};
 
         let (codec_tx, codec_rx) = mpsc::sync_channel(1);
         let mut workers = native_pipeline::Workers::<WindowsRawFrame>::new();
-        let first_keyframe_emitted = Arc::new(AtomicBool::new(false));
+        let keepalive = windows_idle_keepalive(peer);
         let frame_dims = Arc::new(AtomicU64::new(
             (u64::from(self.width) << 32) | u64::from(self.height),
         ));
         {
             let sender = sender.clone();
-            let first_keyframe_emitted = Arc::clone(&first_keyframe_emitted);
             let frame_dims = Arc::clone(&frame_dims);
             let display_index = self.display_index;
             let fps = self.fps.max(1);
@@ -3221,14 +3250,16 @@ impl MediaSource for WindowsMediaSource {
                             return;
                         }
                     };
-                // Share the immutable NV12 allocation with the keepalive cache.
+                // Shares the immutable NV12 allocation with the encoder.
                 // Repeats retain the real original capture instant.
-                let mut last_frame: Option<WindowsRawFrame> = None;
+                let mut pump = idle_gate::FramePump::<WindowsRawFrame>::new(keepalive);
+                // The first picture of a (re)opened duplication counts as changed whatever
+                // its dirty rects say.
+                let mut resync = true;
                 let mut persistent_nv12: Option<(u32, u32, Arc<Vec<u8>>)> = None;
                 let mut dirty_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
                 let mut capture_id = 0_u64;
                 let mut consecutive_failures = 0_u32;
-                let mut last_emit = Instant::now();
                 let mut jiggle_flip = false;
                 let mut last_jiggle = Instant::now() - Duration::from_millis(700);
                 while !handoff.is_stopped() {
@@ -3241,7 +3272,21 @@ impl MediaSource for WindowsMediaSource {
                         });
                     }
                     match capture.acquire_next_frame(Duration::from_millis(33)) {
+                        // DXGI also reports pointer-only updates; they dirty nothing.
+                        Ok(frame)
+                            if !resync
+                                && frame.dirty_regions.is_empty()
+                                && frame.move_regions.is_empty() =>
+                        {
+                            consecutive_failures = 0;
+                            if !pump.unchanged(&handoff, Instant::now(), |last| {
+                                last.repeated(Instant::now())
+                            }) {
+                                break;
+                            }
+                        }
                         Ok(frame) => {
+                            resync = false;
                             consecutive_failures = 0;
                             frame_dims.store(
                                 (u64::from(frame.width) << 32) | u64::from(frame.height),
@@ -3256,10 +3301,10 @@ impl MediaSource for WindowsMediaSource {
                                 });
                             }
                             let captured_at = Instant::now();
-                            // Drop keepalive Arc before Arc::make_mut so the
+                            // Drop the pump's Arc before Arc::make_mut so the
                             // persistent NV12 buffer is mutated in place with
                             // zero allocation whenever the encoder is caught up.
-                            last_frame = None;
+                            pump.release();
                             dirty_rects.clear();
                             dirty_rects
                                 .reserve(frame.dirty_regions.len() + frame.move_regions.len());
@@ -3302,7 +3347,6 @@ impl MediaSource for WindowsMediaSource {
                                 repeat: false,
                                 conversion: published_at.saturating_duration_since(captured_at),
                             };
-                            last_frame = Some(raw.clone());
                             if let Some(trace) = host_trace::enabled() {
                                 trace.record(host_trace::Record {
                                     event: 11,
@@ -3317,41 +3361,30 @@ impl MediaSource for WindowsMediaSource {
                                     ..Default::default()
                                 });
                             }
-                            last_emit = started;
-                            if !handoff.publish(raw) {
+                            if !pump.changed(&handoff, raw, started) {
                                 break;
                             }
                         }
                         Err(CaptureError::Timeout) => {
-                            if (!first_keyframe_emitted.load(Ordering::Relaxed)
-                                || last_frame.is_none())
+                            if (!handoff.keyframe_emitted() || pump.last().is_none())
                                 && last_jiggle.elapsed() >= Duration::from_millis(300)
                             {
                                 last_jiggle = started;
                                 jiggle_flip = !jiggle_flip;
                                 cursor_jiggle::nudge(jiggle_flip);
                             }
-                            let keepalive_interval =
-                                if first_keyframe_emitted.load(Ordering::Relaxed) {
-                                    Duration::from_millis(500)
-                                } else {
-                                    Duration::from_millis(33)
-                                };
-                            if last_emit.elapsed() >= keepalive_interval {
-                                if let Some(frame) = &last_frame {
-                                    last_emit = started;
-                                    if let Some(trace) = host_trace::enabled() {
-                                        trace.record(host_trace::Record {
-                                            event: 13,
-                                            frame: frame.capture_id,
-                                            value: trace.time(frame.captured_at),
-                                            ..Default::default()
-                                        });
-                                    }
-                                    if !handoff.publish(frame.repeated(Instant::now())) {
-                                        break;
-                                    }
+                            if !pump.unchanged(&handoff, Instant::now(), |last| {
+                                if let Some(trace) = host_trace::enabled() {
+                                    trace.record(host_trace::Record {
+                                        event: 13,
+                                        frame: last.capture_id,
+                                        value: trace.time(last.captured_at),
+                                        ..Default::default()
+                                    });
                                 }
+                                last.repeated(Instant::now())
+                            }) {
+                                break;
                             }
                         }
                         Err(error) => {
@@ -3380,6 +3413,9 @@ impl MediaSource for WindowsMediaSource {
                                         match rebuilt {
                                             Ok(rebuilt) => {
                                                 capture = rebuilt;
+                                                // Changes made meanwhile are in no dirty rect.
+                                                resync = true;
+                                                persistent_nv12 = None;
                                                 break;
                                             }
                                             Err(error) => {
@@ -3476,7 +3512,7 @@ impl MediaSource for WindowsMediaSource {
                         });
                     }
                     if sent && is_key {
-                        first_keyframe_emitted.store(true, Ordering::Relaxed);
+                        handoff.mark_keyframe_emitted();
                     }
                     sent
                 },
@@ -3492,6 +3528,12 @@ impl MediaSource for WindowsMediaSource {
             .map_err(|_| SessionError::MediaStopped)?;
         Ok(Box::new(WindowsMediaHandle { workers, codec }))
     }
+}
+
+/// See [`idle_gate::LEGACY_KEEPALIVE`].
+#[cfg(target_os = "windows")]
+fn windows_idle_keepalive(peer: Capabilities) -> Option<Duration> {
+    (!peer.contains(Capabilities::DIRECT_PATH_ECHO)).then_some(idle_gate::LEGACY_KEEPALIVE)
 }
 
 #[cfg(target_os = "windows")]
@@ -3647,9 +3689,14 @@ fn downscale_bgra_nearest(
     dst
 }
 
+/// Pixels that go back to the buffer pool with their last user.
 #[cfg(target_os = "linux")]
+pub(crate) struct PooledBgra(pub(crate) Vec<u8>);
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
 pub(crate) struct LinuxRawFrame {
-    pub(crate) bgra: Vec<u8>,
+    pub(crate) bgra: Arc<PooledBgra>,
     pub(crate) stride: usize,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -3657,9 +3704,17 @@ pub(crate) struct LinuxRawFrame {
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for LinuxRawFrame {
+impl LinuxRawFrame {
+    pub(crate) fn same_picture(&self, other: &Self) -> bool {
+        (self.width, self.height, self.stride) == (other.width, other.height, other.stride)
+            && self.bgra.0 == other.bgra.0
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PooledBgra {
     fn drop(&mut self) {
-        let buf = std::mem::take(&mut self.bgra);
+        let buf = std::mem::take(&mut self.0);
         crate::buffer_pool::bgra_buffer_pool().recycle(buf);
     }
 }
@@ -3730,7 +3785,7 @@ impl native_pipeline::Encoder<LinuxRawFrame> for LinuxSessionEncoder {
         self.times.submitted(frame.captured_at, Instant::now());
         let encoded = self
             .encoder
-            .encode_bgra(&frame.bgra, frame.stride)
+            .encode_bgra(&frame.bgra.0, frame.stride)
             .map_err(|error| format!("encode: {error}"))?;
         frames.extend(self.output(encoded)?);
         Ok(frames)
@@ -3796,7 +3851,7 @@ impl MediaSource for LinuxMediaSource {
                             })
                             .map_err(|error| format!("encoder init: {error}"))
                     },
-                    |frame| sender.send(MediaEvent::Video(frame)).is_ok(),
+                    |frame| emit_linux_video(&handoff, &sender, frame),
                 );
                 if let Err(error) = result {
                     native_media_error(&handoff, &sender, error);
@@ -3814,6 +3869,20 @@ impl MediaSource for LinuxMediaSource {
             .map_err(|_| SessionError::MediaStopped)?;
         Ok(Box::new(LinuxMediaHandle { workers, codec }))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn emit_linux_video<T>(
+    handoff: &native_pipeline::Handoff<T>,
+    sender: &SyncSender<MediaEvent>,
+    frame: VideoFrame,
+) -> bool {
+    let keyframe = frame.is_key_frame;
+    let sent = sender.send(MediaEvent::Video(frame)).is_ok();
+    if sent && keyframe {
+        handoff.mark_keyframe_emitted();
+    }
+    sent
 }
 
 #[cfg(target_os = "linux")]

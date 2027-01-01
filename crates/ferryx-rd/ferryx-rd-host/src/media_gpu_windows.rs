@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::Arc;
 use std::thread;
@@ -97,7 +97,7 @@ impl MediaSource for WindowsGpuMediaSource {
         let (init_tx, init_rx) = mpsc::sync_channel::<Result<VideoCodec, String>>(1);
 
         let mut workers = native_pipeline::Workers::<GpuFrame>::new();
-        let first_keyframe_emitted = Arc::new(AtomicBool::new(false));
+        let keepalive = windows_idle_keepalive(peer);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let frame_dims = Arc::new(AtomicU64::new(
             (u64::from(actual_w) << 32) | u64::from(actual_h),
@@ -105,7 +105,6 @@ impl MediaSource for WindowsGpuMediaSource {
 
         {
             let sender = sender.clone();
-            let first_keyframe_emitted = Arc::clone(&first_keyframe_emitted);
             let frame_dims = Arc::clone(&frame_dims);
             let display_index = self.cpu.display_index;
             let fps = self.cpu.fps.max(1);
@@ -132,9 +131,10 @@ impl MediaSource for WindowsGpuMediaSource {
                 let interval = Duration::from_micros(1_000_000 / u64::from(fps));
                 let mut capture = gpu_capture;
                 let mut capture_id = 0_u64;
-                // This lease excludes the idle-refresh surface from available_slot().
-                let mut last_frame: Option<GpuFrame> = None;
-                let mut last_emit = Instant::now();
+                // The pump's lease excludes the kept surface from available_slot(). DXGI
+                // reports no new picture (`LastPresentTime == 0`, pointer-only updates
+                // included) as a timeout, so an acquired frame always changed.
+                let mut pump = idle_gate::FramePump::<GpuFrame>::new(keepalive);
                 let mut consecutive_failures = 0_u32;
                 let mut jiggle_flip = false;
                 let mut last_jiggle = Instant::now() - Duration::from_millis(700);
@@ -194,15 +194,12 @@ impl MediaSource for WindowsGpuMediaSource {
                                 });
                             }
 
-                            last_frame = Some(frame.clone());
-                            last_emit = Instant::now();
-                            if !handoff.publish(frame) {
+                            if !pump.changed(&handoff, frame, Instant::now()) {
                                 break;
                             }
                         }
                         Err(CaptureError::Timeout) => {
-                            if (!first_keyframe_emitted.load(Ordering::Relaxed)
-                                || capture_id == 0)
+                            if (!handoff.keyframe_emitted() || capture_id == 0)
                                 && last_jiggle.elapsed() >= Duration::from_millis(300)
                             {
                                 last_jiggle = started;
@@ -210,19 +207,10 @@ impl MediaSource for WindowsGpuMediaSource {
                                 cursor_jiggle::nudge(jiggle_flip);
                             }
 
-                            if crate::windows_logic::idle_refresh_due(
-                                last_emit,
-                                Instant::now(),
-                                first_keyframe_emitted.load(Ordering::Relaxed),
-                            ) {
-                                if let Some(frame) = &last_frame {
-                                    // Cloning preserves the captured surface lease and identity.
-                                    // The unused slot selected above cannot alias this texture.
-                                    if !handoff.publish(frame.clone()) {
-                                        break;
-                                    }
-                                    last_emit = Instant::now();
-                                }
+                            // Cloning preserves the captured surface lease and identity.
+                            // The unused slot selected above cannot alias this texture.
+                            if !pump.unchanged(&handoff, Instant::now(), GpuFrame::clone) {
+                                break;
                             }
                         }
                         Err(error) => {
@@ -254,7 +242,7 @@ impl MediaSource for WindowsGpuMediaSource {
                                             consecutive_failures.saturating_add(1);
                                         match rebuilt {
                                             Ok(rebuilt) => {
-                                                last_frame = None;
+                                                pump.release();
                                                 capture = rebuilt;
                                                 break;
                                             }
@@ -319,7 +307,6 @@ impl MediaSource for WindowsGpuMediaSource {
 
         {
             let sender = sender.clone();
-            let first_keyframe_emitted = Arc::clone(&first_keyframe_emitted);
 
             workers.spawn("maho-win-encode", true, move |handoff| {
                 let _mmcss = crate::windows_logic::MultimediaTask::register(false);
@@ -401,7 +388,7 @@ impl MediaSource for WindowsGpuMediaSource {
                                     }
 
                                     if sent && is_key {
-                                        first_keyframe_emitted.store(true, Ordering::Relaxed);
+                                        handoff.mark_keyframe_emitted();
                                     }
                                     if !sent {
                                         handoff.stop();

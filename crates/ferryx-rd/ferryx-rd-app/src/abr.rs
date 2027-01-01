@@ -441,7 +441,10 @@ mod tests {
             };
             for tick in 0..300 {
                 let rate = (tick % 2 == 0).then_some(0.0);
-                assert_eq!(abr.evaluate_stream(idle(rate), at(2_000 + tick * 200)), None);
+                assert_eq!(
+                    abr.evaluate_stream(idle(rate), at(2_000 + tick * 200)),
+                    None
+                );
             }
             assert_eq!(abr.current_bitrate(), 6 * M);
             // Recovery needs its usual second of clean video after the wake.
@@ -452,7 +455,10 @@ mod tests {
                 video_idle: false,
             };
             assert_eq!(abr.evaluate_stream(active, at(62_000)), None, "{profile:?}");
-            assert!(abr.evaluate_stream(active, at(63_000)).is_some(), "{profile:?}");
+            assert!(
+                abr.evaluate_stream(active, at(63_000)).is_some(),
+                "{profile:?}"
+            );
         }
     }
 
