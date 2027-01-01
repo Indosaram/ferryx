@@ -178,7 +178,14 @@ export async function scenario({ cluster, plan, options, report }) {
     const desktop = await Desktop.launch(name, port, path.join(path.dirname(cluster.binaries.ferryx), 'ferryx'), evidence);
     Object.assign(desktop, { machine, driver, generation, firstRun, profile, env, sessionDir: env.FERRYX_SESSION_DIR, old: options['old-machine'] === machine.role });
     clients.push(desktop);
-    await desktop.settle({ firstRun });
+    await desktop.settle({ firstRun }).catch(async (error) => {
+      if (!desktop.old) throw error;
+      // The old app can crash on an event of its daemon while it starts; a person starts it anew.
+      inform(desktop, 'start', error.message);
+      await desktop.dump(`${name}-start`);
+      await desktop.refresh();
+      await desktop.settle();
+    });
     return desktop;
   };
 
