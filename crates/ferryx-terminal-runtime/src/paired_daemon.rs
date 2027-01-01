@@ -1014,9 +1014,8 @@ impl Proxy {
                     bytes.splice(0..0, HARD_RESET.iter().copied());
                 }
                 // That reset also erases the notice of the gap, so a pane that held output says
-                // it again. A restart replays everything the owner still has.
+                // it again. A restart holds no cursor: it replays all the owner still has.
                 if gap.is_some()
-                    && !restart
                     && self.descriptor.after_sequence.is_some()
                     && bytes.starts_with(HARD_RESET)
                 {

@@ -1067,8 +1067,10 @@ async fn a_live_catch_up_leaves_the_older_history_loadable() {
                     let caught_up = Metadata::Output { sequence: 50, gap: Some(gap) };
                     socket.send(output(caught_up, &[b'N'; 100 * 1024])).await.unwrap();
                 } else {
-                    let tail = Metadata::Replay { start: Some(1), end: Some(50), gap: None };
-                    socket.send(output(tail, b"NEWEST")).await.unwrap();
+                    // The owner no longer holds the start, so its replay carries a gap as well.
+                    let gap = crate::remote::terminal_wire::ReplayGap { requested_after_sequence: 0, available_from_sequence: 40 };
+                    let tail = Metadata::Replay { start: Some(40), end: Some(50), gap: Some(gap) };
+                    socket.send(output(tail, b"\x1bcNEWEST")).await.unwrap();
                 }
                 while let Some(Ok(message)) = socket.recv().await {
                     if matches!(&message, Message::Text(text) if text.contains("historyBackfill")) {
@@ -1129,6 +1131,8 @@ async fn a_live_catch_up_leaves_the_older_history_loadable() {
     let reset = text.find("\x1bc").expect("the catch-up resets the pane");
     assert!(text.find("FIRST").unwrap() < reset && reset < notice);
     assert!(notice < text.find("NNNN").unwrap());
+    // Attaching from the start replays everything there is: no notice after its reset.
+    assert!(text.contains("\x1bcNEWEST"));
     let marker = crate::terminal::paired_daemon::HISTORY_REBUILT;
     let rebuilt = [b"\x1bcFIRST-IMAGES-NEWEST".as_slice(), marker].concat();
     assert!(published.ends_with(&rebuilt));
