@@ -1070,7 +1070,7 @@ async fn a_live_catch_up_leaves_the_older_history_loadable() {
                     // The owner no longer holds the start, so its replay carries a gap as well.
                     let gap = crate::remote::terminal_wire::ReplayGap { requested_after_sequence: 0, available_from_sequence: 40 };
                     let tail = Metadata::Replay { start: Some(40), end: Some(50), gap: Some(gap) };
-                    socket.send(output(tail, b"\x1bcNEWEST")).await.unwrap();
+                    socket.send(output(tail, b"NEWEST")).await.unwrap();
                 }
                 while let Some(Ok(message)) = socket.recv().await {
                     if matches!(&message, Message::Text(text) if text.contains("historyBackfill")) {
