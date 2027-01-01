@@ -313,6 +313,8 @@ export const strings = {
     noneFoundDetail: (query: string) => `No worktree is called "${query}".`,
     noneShown: { waiting: "Nothing needs you", putAway: "Nothing was put away" },
     noneShownDetail: "Clear the filter to see all worktrees.",
+    allOffline: "No computer is online",
+    allOfflineDetail: "Open the line above to see the last known worktrees. They update as soon as a computer is back.",
     emptyProject: "No worktrees",
     lastList: (computer: string) => `${computer} did not answer. This is its last list.`,
     awayList: (computer: string) => `${computer} is offline. This is its last list.`,

@@ -42,6 +42,10 @@ export function WorktreeList({ fleet, view, query = "", header, testID }: Worktr
   // For one computer only that one counts.
   const reading = view.computer === null ? fleet.reading === "some" : fleet.sections.find(({ key }) => key === view.computer)?.state === "loading";
   const empty = query.trim() !== "" ? { title: strings.home.noneFound, message: strings.home.noneFoundDetail(query.trim()) } : emptyOf(view, () => setView({ computer: null, show: "current" }));
+  // The line of the computers that are offline is no answer to where the worktrees are.
+  const onlyAway = rows.length === 1 && rows[0]?.kind === "away";
+  const away = { title: strings.home.allOffline, message: strings.home.allOfflineDetail };
+  const allAway = query.trim() === "" && !isFiltered(view) && fleet.sections.every(({ state }) => state === "away");
   return (
     <List
       testID={testID}
@@ -55,7 +59,7 @@ export function WorktreeList({ fleet, view, query = "", header, testID }: Worktr
       header={header}
       empty={reading ? undefined : <EmptyState {...empty} />}
       // One spinner for all computers that still answer, below what is there already.
-      footer={reading ? <Loading label={strings.home.loading} inline /> : undefined}
+      footer={reading ? <Loading label={strings.home.loading} inline /> : onlyAway ? <EmptyState {...(allAway ? away : empty)} /> : undefined}
     />
   );
 }

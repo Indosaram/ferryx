@@ -106,6 +106,20 @@ describe("the list", () => {
     screen.getByText(say.none);
   });
 
+  it("is never blank below the line of the computers that are offline", async () => {
+    const studio = studioWith();
+    await home({ studio }, { computers: [computer("studio"), computer("laptop", { online: false })] });
+    screen.getByText(say.offline(1));
+    screen.getByText(say.none);
+    screen.getByText(say.noneDetail);
+  });
+
+  it("says so when no computer is online", async () => {
+    await openPhone({ stored: SIGNED_IN, computers: [computer("laptop", { online: false })] });
+    await layOut("home");
+    screen.getByText(say.allOffline);
+  });
+
   it("offers the way to a computer when there is none", async () => {
     await openPhone({ stored: SIGNED_IN });
     screen.getByText(strings.machines.none);
