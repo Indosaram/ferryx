@@ -19,9 +19,10 @@ const EVENTS_PATH = "/api/v1/events";
 const FIRST_WAIT_MS = 1_000;
 const LONGEST_WAIT_MS = 30_000;
 
-/** Listens to the computer's events until stopped, over a socket of its own that is opened again when it ends. */
-export function listenToEvents(live: Pick<LiveConnection, "openSocket">, onEvent: (event: unknown) => void): () => void {
+/** Listens to the computer's events until stopped, over a socket of its own. `onMissed` says that it was opened again and events may be lost. */
+export function listenToEvents(live: Pick<LiveConnection, "openSocket">, onEvent: (event: unknown) => void, onMissed: () => void = () => {}): () => void {
   let stopped = false;
+  let opened = false;
   let wait = FIRST_WAIT_MS;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let close = () => {};
@@ -36,6 +37,8 @@ export function listenToEvents(live: Pick<LiveConnection, "openSocket">, onEvent
         if (stopped) return socket.close();
         close = () => socket.close();
         socket.onclose = again;
+        if (opened) onMissed();
+        opened = true;
         socket.onmessage = ({ data }) => {
           wait = FIRST_WAIT_MS;
           let event: unknown;
@@ -61,8 +64,8 @@ export function listenToEvents(live: Pick<LiveConnection, "openSocket">, onEvent
   };
 }
 
-export function useHostEvents({ live }: Computer, onEvent: (event: unknown) => void): void {
-  const latest = useRef(onEvent);
-  latest.current = onEvent;
-  useEffect(() => (live ? listenToEvents(live, (event) => latest.current(event)) : undefined), [live]);
+export function useHostEvents({ live }: Computer, onEvent: (event: unknown) => void, onMissed?: () => void): void {
+  const latest = useRef({ onEvent, onMissed });
+  latest.current = { onEvent, onMissed };
+  useEffect(() => (live ? listenToEvents(live, (event) => latest.current.onEvent(event), () => latest.current.onMissed?.()) : undefined), [live]);
 }
