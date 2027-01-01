@@ -531,9 +531,9 @@ async fn f_probe_loop_flips_offline_to_online_when_the_relay_answers() {
     let mut f = fixture().await;
     f.mode.store(BAD_GATEWAY, Ordering::SeqCst);
     let cadence = ProbeCadence {
-        watched: Duration::from_millis(50),
+        watched: NEVER,
         idle: NEVER,
-        absent: NEVER,
+        absent: Duration::from_millis(50),
     };
     let (wake, _routes, alive, probe_loop) = spawn_loop(&f, cadence, true);
     // The sink was subscribed in fixture() before the loop started.
