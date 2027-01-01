@@ -1,14 +1,144 @@
-//! Test support: put an admitted goal in a phase with blocks, consistently.
+//! Test support: admit a goal and put it in a phase with blocks, consistently.
 
+use std::borrow::Cow;
+use std::path::Path;
+
+use ferryx_hub_core::goals::contract::RequirementSpec;
+use ferryx_hub_core::goals::types::GoalMode;
 use ferryx_hub_core::storage::WriteTx;
 use ferryx_hub_core::supervisor::delivery::Revocations;
+use ferryx_hub_core::supervisor::{AdmitRequest, ChannelProvider, ExecutionKind, ExecutionTarget};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
+use uuid::Uuid;
 
-use crate::store::{load, write_effects, Context, StoreError};
+use crate::store::{admit_in, load, write_effects, Context, NewGoal, StoreError};
 use crate::{
     project_lane, Binding, Block, BlockKind, BlockRef, DispatchEnd, DispatchMark, Effect, Notice,
     NoticeKind, Phase, Releaser, RequestId, RunEnd, TextSource, Work,
 };
+
+/// The last migration of a build without the work core.
+const BEFORE_WORK_CORE: i64 = 979;
+
+/// Creates the database at `path` as a build without the work core leaves it, on one connection.
+///
+/// # Errors
+/// Storage and migration errors.
+pub async fn old_database(path: &Path) -> Result<SqlitePool, sqlx::Error> {
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .foreign_keys(true);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await?;
+    let migrator = sqlx::migrate::Migrator {
+        migrations: Cow::Owned(
+            ferryx_hub_core::storage::migrator()
+                .iter()
+                .filter(|migration| migration.version <= BEFORE_WORK_CORE)
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    migrator.run(&pool).await?;
+    Ok(pool)
+}
+
+/// Admits one goal through the store, under the hub's supervisor and its first project (both
+/// created when the database has none). `name` is the source message id and the title.
+///
+/// # Errors
+/// What admission refuses, and storage errors.
+pub async fn admit(pool: &SqlitePool, name: &str) -> Result<Work, StoreError> {
+    admit_as(pool, name, |_| {}).await
+}
+
+/// [`admit`] with the request changed by `adjust`.
+///
+/// # Errors
+/// What admission refuses, and storage errors.
+pub async fn admit_as(
+    pool: &SqlitePool,
+    name: &str,
+    adjust: impl FnOnce(&mut AdmitRequest),
+) -> Result<Work, StoreError> {
+    let revocations = Revocations::default();
+    let context = Context {
+        revocations: &revocations,
+        now_ms: chrono::Utc::now().timestamp_millis(),
+        delivery: None,
+    };
+    let mut tx = pool.begin_write().await?;
+    sqlx::query(
+        "INSERT INTO supervisor_identity(supervisor_id, owner_principal, created_at)
+         SELECT ?, 'owner', 'now' WHERE NOT EXISTS(SELECT 1 FROM supervisor_identity)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .execute(&mut *tx)
+    .await?;
+    let (supervisor_id, owner_principal): (String, String) =
+        sqlx::query_as("SELECT supervisor_id, owner_principal FROM supervisor_identity LIMIT 1")
+            .fetch_one(&mut *tx)
+            .await?;
+    sqlx::query(
+        "INSERT INTO supervisor_projects(project_id, supervisor_id, name, repo_identity, created_at)
+         SELECT ?1, ?2, 'testkit', 'testkit', 'now'
+          WHERE NOT EXISTS(SELECT 1 FROM supervisor_projects WHERE supervisor_id = ?2)",
+    )
+    .bind(Uuid::new_v4().to_string())
+    .bind(&supervisor_id)
+    .execute(&mut *tx)
+    .await?;
+    let project_id: String = sqlx::query_scalar(
+        "SELECT project_id FROM supervisor_projects WHERE supervisor_id = ? LIMIT 1",
+    )
+    .bind(&supervisor_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let mut request = AdmitRequest {
+        supervisor_id,
+        owner_principal,
+        source_adapter: ChannelProvider::CLI,
+        source_message_id: name.to_owned(),
+        body: name.to_owned(),
+        project_id,
+        channel_binding_id: None,
+        target: ExecutionTarget {
+            kind: ExecutionKind::Pty,
+            host_id: "local".to_owned(),
+        },
+        title: name.to_owned(),
+        cwd: "/tmp".to_owned(),
+        instruction: name.to_owned(),
+        requirements: vec![RequirementSpec {
+            id: "r1".to_owned(),
+            text: "it works".to_owned(),
+            verifier: "owner".to_owned(),
+        }],
+        mode: GoalMode::Full,
+        turn_limit: 2,
+        operation_grant: Vec::new(),
+    };
+    adjust(&mut request);
+    let goal_id = Uuid::new_v4();
+    let new = NewGoal {
+        request: &request,
+        goal_id,
+        source_message_id: name,
+        done_signals: "[]",
+        session: None,
+        observed: false,
+        blocks: Vec::new(),
+    };
+    admit_in(&mut tx, &context, &new).await?;
+    let work = load(&mut tx, &goal_id.to_string()).await?;
+    tx.commit().await?;
+    Ok(work)
+}
 
 /// Brings the goal to `phase` with exactly `blocks` open, with the dispatch, run, binding, lane
 /// and notice rows that state has after real commands. A goal that is done or cancelled cannot

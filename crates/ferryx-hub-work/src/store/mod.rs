@@ -154,5 +154,6 @@ pub(crate) async fn write_effects(
     for effect in effects {
         write::effect(conn, context, next, effect).await?;
     }
+    write::describe(conn, next).await?;
     Ok(())
 }

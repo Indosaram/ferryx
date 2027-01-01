@@ -640,3 +640,41 @@ async fn a_part_admission_creates_the_goal_without_a_request_row() {
     let requests = text(&db, "SELECT goal_id FROM supervisor_requests").await;
     assert!(requests.is_empty(), "{requests:?}");
 }
+
+#[tokio::test]
+async fn the_testkit_admits_goals_into_an_empty_database_under_one_project() {
+    let pool = storage::memory().await.expect("migrated database");
+
+    let first = testkit::admit(&pool, "first").await.expect("first");
+    let second = testkit::admit(&pool, "second").await.expect("second");
+
+    assert_eq!((first.run_state(), second.run_state()), ("ready", "ready"));
+    let projects: i64 =
+        sqlx::query_scalar("SELECT COUNT(DISTINCT project_id) FROM supervisor_goals")
+            .fetch_one(&pool)
+            .await
+            .expect("query");
+    assert_eq!(projects, 1);
+}
+
+#[tokio::test]
+async fn a_state_the_testkit_puts_carries_the_detail_of_its_block() {
+    let pool = storage::memory().await.expect("migrated database");
+    let goal = testkit::admit(&pool, "held").await.expect("admit").goal_id;
+    let code = Some(BlockRef::Code("LAUNCH_FAILED".to_owned()));
+
+    testkit::put(
+        &pool,
+        &goal,
+        Phase::Queued,
+        &[(BlockKind::SetupMissing, code)],
+    )
+    .await
+    .expect("put");
+
+    let detail: String = sqlx::query_scalar("SELECT state_detail FROM supervisor_goals")
+        .fetch_one(&pool)
+        .await
+        .expect("query");
+    assert!(detail.contains("LAUNCH_FAILED"), "{detail}");
+}
