@@ -24,16 +24,11 @@ pub struct StoreEntry {
     pub value: Option<String>,
 }
 
-/// The value may be a token or a draft.
-impl std::fmt::Debug for StoreEntry {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("StoreEntry")
-            .field("key", &self.key)
-            .field("value", &self.value.as_ref().map(|_| "[REDACTED]"))
-            .finish()
-    }
-}
+// The value may be a token or a draft.
+redacted_debug!(StoreEntry {
+    show: [key],
+    hide: [value]
+});
 
 /// The exported part of the page's storage, and the cursor it kept.
 #[derive(Debug, Clone, Deserialize, uniffi::Record)]
