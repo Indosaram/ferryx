@@ -35,11 +35,14 @@ export type RowProps = {
   dimmed?: boolean;
   /** Opens on a long press. Offer the same actions somewhere visible too. */
   menu?: readonly MenuAction[];
+  /** Opens on a press, in place of `onPress`. */
+  choices?: readonly MenuAction[];
   testID?: string;
 };
 
 /** One line of a list. With large text its trailing part moves below the title instead of squeezing it. */
-export function Row({ menu, ...props }: RowProps) {
+export function Row({ menu, choices, ...props }: RowProps) {
+  if (choices) return <Menu actions={choices}>{open => <RowBody {...props} onPress={open ?? undefined} inMenu={!open} />}</Menu>;
   if (!menu) return <RowBody {...props} />;
   return (
     <Menu actions={menu} onLongPress>
@@ -63,8 +66,9 @@ function RowBody({
   destructive = false,
   disabled = false,
   dimmed = false,
+  inMenu = false,
   testID,
-}: Omit<RowProps, "menu"> & { onLongPress?: () => void }) {
+}: Omit<RowProps, "menu" | "choices"> & { onLongPress?: () => void; inMenu?: boolean }) {
   const ink = destructive ? "danger" : "text";
   const trailing =
     value !== undefined || status ? (
@@ -77,16 +81,8 @@ function RowBody({
         {status ? <Status {...status} /> : null}
       </>
     ) : null;
-  return (
-    <Touch
-      testID={testID}
-      accessibilityRole={onPress ? (selected === undefined ? "button" : "radio") : "none"}
-      accessibilityState={{ disabled, ...(selected === undefined ? {} : { checked: selected }) }}
-      disabled={disabled || (!onPress && !onLongPress)}
-      onPress={onPress}
-      onLongPress={onLongPress}
-      style={[styles.row, (disabled || dimmed) && styles.disabled]}
-    >
+  const content = (
+    <>
       <RowContent icon={icon} leading={leading} ink={ink} trailing={trailing}>
         {overline !== undefined ? (
           <Text variant="caption" color="textSecondary" numberOfLines={1}>
@@ -102,6 +98,22 @@ function RowBody({
       </RowContent>
       {selected ? <Icon name="check" size={20} color="link" /> : null}
       {opens && Platform.OS === "ios" ? <Icon name="chevron" size={14} color="textTertiary" /> : null}
+    </>
+  );
+  const look = [styles.row, (disabled || dimmed) && styles.disabled];
+  // The system opens the menu: the row must leave it the press.
+  if (inMenu) return <View testID={testID} accessible accessibilityRole="button" accessibilityState={{ disabled }} style={look}>{content}</View>;
+  return (
+    <Touch
+      testID={testID}
+      accessibilityRole={onPress ? (selected === undefined ? "button" : "radio") : "none"}
+      accessibilityState={{ disabled, ...(selected === undefined ? {} : { checked: selected }) }}
+      disabled={disabled || (!onPress && !onLongPress)}
+      onPress={onPress}
+      onLongPress={onLongPress}
+      style={look}
+    >
+      {content}
     </Touch>
   );
 }

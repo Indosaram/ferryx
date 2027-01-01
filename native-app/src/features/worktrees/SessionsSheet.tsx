@@ -1,7 +1,7 @@
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 
 import { strings } from "../../strings";
-import { AgentLogo, EmptyState, Menu, Row, RowGroup, Screen, Sheet, SwipeRow } from "../../ui";
+import { AgentLogo, EmptyState, Row, RowGroup, Screen, Sheet, SwipeRow } from "../../ui";
 import { useAccount } from "../account/AccountProvider";
 import { closeSwipe } from "./menus";
 import { placeOf, titlesOf } from "./places";
@@ -60,9 +60,7 @@ export function SessionsSheet({ navigation, route: { params } }: NativeStackScre
             </RowGroup>
             <RowGroup>
               <Row testID="new-chat" icon="chat" title={say.newChat} value={nameOf(agent)} disabled={place.locked} onPress={leave(() => void actions.start(place, agent))} />
-              <Menu actions={[...LAUNCHABLE_CHAT_AGENTS].map((chosen) => ({ label: nameOf(chosen), selected: chosen === agent, disabled: place.locked, onSelect: () => startWith(chosen) }))}>
-                {(open) => <Row testID="choose-agent" icon="expand" title={say.chooseAgent} onPress={open ?? undefined} />}
-              </Menu>
+              <Row testID="choose-agent" icon="expand" title={say.chooseAgent} disabled={place.locked} choices={[...LAUNCHABLE_CHAT_AGENTS].map((chosen) => ({ label: nameOf(chosen), selected: chosen === agent, disabled: place.locked, onSelect: () => startWith(chosen) }))} />
               <Row testID="new-terminal" icon="terminal" title={say.newTerminal} disabled={place.locked} onPress={leave(() => void actions.start(place, null))} />
             </RowGroup>
           </>
