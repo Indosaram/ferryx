@@ -2,6 +2,7 @@ import { act, fireEvent, render as renderNative, screen } from "@testing-library
 import { notificationAsync } from "expo-haptics";
 import type { ReactElement } from "react";
 import { Dimensions, Platform, StyleSheet } from "react-native";
+import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-context";
 
 import { Button, createMemoryThemeStorage, createMemoryThemeStorage as mockThemes, ErrorNote, haptic, Loading, QuestionCard, Row, RowGroup, Sheet, SwitchRow, Text, TextField, ThemeProvider } from ".";
 import { App } from "../App";
@@ -64,9 +65,11 @@ test("a busy button keeps its name and takes no press", async () => {
 
 test("a sheet is never taller than the screen; what has no room scrolls", async () => {
   await render(
-    <Sheet title="Delete?" onClose={() => undefined}>
-      <Button testID="cancel" label="Cancel" onPress={() => undefined} />
-    </Sheet>,
+    <SafeAreaProvider initialMetrics={initialWindowMetrics}>
+      <Sheet title="Delete?" onClose={() => undefined}>
+        <Button testID="cancel" label="Cancel" onPress={() => undefined} />
+      </Sheet>
+    </SafeAreaProvider>,
   );
   const body = screen.getByTestId("sheet-body");
   expect(body).toContainElement(screen.getByTestId("cancel"));

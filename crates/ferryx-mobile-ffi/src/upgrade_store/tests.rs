@@ -671,7 +671,7 @@ fn what_only_the_new_app_knows_is_not_handed_to_the_page() {
     assert!(phone.values().contains_key(pending));
     let entries = store.begin_web(web.copy()).unwrap().entries;
     assert!(!entries.contains_key(pending));
-    assert!(entries.contains_key(TOKEN_KEY));
+    assert!(entries.contains_key(ATTACH_KEY));
 }
 
 #[test]

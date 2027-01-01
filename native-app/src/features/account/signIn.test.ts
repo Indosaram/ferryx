@@ -57,7 +57,7 @@ describe("an app that ended while the person was in the mail", () => {
 
 test.each<[string, (t: ReturnType<typeof setup>) => unknown]>([
   ["another address", (t) => t.signIn.cancel()],
-  ["the end of its time", (t) => t.pass(LINK_LIFE_MS)],
+  ["the end of its time", async (t) => (await t.pass(LINK_LIFE_MS - POLL_MS), t.pass(POLL_MS))],
   ["a refusal", (t) => (t.pollLogin.mockRejectedValue(refused("LOGIN_CODE_USED", 401)), t.pass(POLL_MS))],
   ["a new request", (t) => (t.requestLogin.mockReturnValue(new Promise(() => {})), void t.signIn.send("me@example.com"))],
 ])("%s deletes the kept link", async (_end, happen) => {
