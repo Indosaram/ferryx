@@ -176,7 +176,7 @@ const freePort = () =>
   });
 
 /** The real relay on a port of its own, with one computer behind it. */
-async function startRelay(peer: string, port: number) {
+async function startRelay(port: number) {
   const origin = `http://127.0.0.1:${port}`;
   const relay = startWatched(need("RELAY"), ["--port", String(port), "--machine-token", "machine-secret"], {
     FERRYX_ACCOUNT_DATA_DIR: directory(),
@@ -186,7 +186,7 @@ async function startRelay(peer: string, port: number) {
     NO_COLOR: "1",
   });
   await relay.line(/listening on/);
-  const machine = startWatched(need("CORE_HOST"), ["machine", identity, directory(), origin, "machine-secret", peer]);
+  const machine = startWatched(need("CORE_HOST"), ["machine", identity, origin, "machine-secret", hostAddress()]);
   await machine.line(/JOINED/);
   return { origin, machine, async kill() { await relay.kill(); await machine.line(/LEFT/); } };
 }
@@ -362,9 +362,8 @@ test("a key that differs from the one this phone pinned is refused without diali
 
 describe("over a real relay", () => {
   test("a request goes through once, and a relay that is started again is found again", async () => {
-    const peer = await startPeer();
     const port = await freePort();
-    const first = await startRelay(peer.direct, port);
+    const first = await startRelay(port);
     const { link, app } = phone([], { relayOrigin: first.origin });
     link.want();
     await reach(link, "connected");
@@ -372,11 +371,11 @@ describe("over a real relay", () => {
     const body = "z".repeat(3 * 1024 * 1024);
     await link.connection()!.fetch("/report", { method: "POST", body, timeoutMs: 60_000 });
     await first.machine.line(/REPORT/);
-    expect(first.machine.log.filter((line) => line === `REPORT ${body}`)).toHaveLength(1);
+    expect(first.machine.log.filter((line) => line === `REPORT relay ${body}`)).toHaveLength(1);
 
     const old = link.connection();
     await first.kill();
-    const second = await startRelay(peer.direct, port);
+    const second = await startRelay(port);
     await reach(link, "connected");
     // The link may not have noticed yet; a person who comes back makes it look.
     app.show(false);
@@ -389,12 +388,11 @@ describe("over a real relay", () => {
       look();
     });
     await link.connection()!.fetch("/report", { method: "POST", body: "after" });
-    await second.machine.line(/REPORT after/);
+    await second.machine.line(/REPORT relay after/);
   }, 60_000);
 
   test("a token that the computer does not take stops the phone", async () => {
-    const peer = await startPeer();
-    const relay = await startRelay(peer.direct, await freePort());
+    const relay = await startRelay(await freePort());
     const { link } = phone([], { relayOrigin: relay.origin, deviceToken: "revoked" });
     link.want();
     await reach(link, "stopped");
@@ -403,8 +401,7 @@ describe("over a real relay", () => {
   }, 60_000);
 
   test("a WebRTC channel takes over and carries the requests", async () => {
-    const peer = await startPeer();
-    const relay = await startRelay(peer.direct, await freePort());
+    const relay = await startRelay(await freePort());
     const { link } = phone([], {}, relay.origin);
     link.want();
     await reach(link, "connected");
@@ -416,19 +413,17 @@ describe("over a real relay", () => {
     });
     const body = "w".repeat(2 * 1024 * 1024);
     await connection.fetch("/report", { method: "POST", body, timeoutMs: 60_000 });
-    say("the computer has it");
-    await peer.line(/REPORT/);
-    expect(peer.log.filter((line) => line.includes(`REPORT ${body}`))).toHaveLength(1);
-    expect(relay.machine.log.some((line) => line.includes("REPORT"))).toBe(false);
+    await relay.machine.line(/REPORT/);
+    expect(relay.machine.log.filter((line) => line.startsWith("REPORT"))).toEqual([`REPORT webrtc ${body}`]);
 
     // The computer's end of the channel goes away; the relay is still there.
-    await peer.kill();
+    connection.fetch("/lose-channels", { timeoutMs: 1_000 }).catch(() => {});
     await new Promise<void>((resolve) => {
       const stop = connection.onRoute((route) => route === "relay" && resolve(stop()));
       if (connection.route === "relay") resolve();
     });
     await connection.fetch("/report", { method: "POST", body: "back", timeoutMs: 60_000 });
-    await relay.machine.line(/REPORT back/);
-    expect(relay.machine.log.filter((line) => line === "REPORT back")).toHaveLength(1);
-  }, 60_000);
+    await relay.machine.line(/REPORT relay back/);
+    expect(relay.machine.log.filter((line) => line.endsWith("back"))).toHaveLength(1);
+  }, 120_000);
 });

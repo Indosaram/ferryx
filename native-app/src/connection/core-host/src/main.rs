@@ -1,7 +1,7 @@
 //! Runs the tunnels of `ferryx-mobile-ffi` for a TypeScript process that has no native module.
 //!
 //!   ferryx-core-host <key directory>
-//!   ferryx-core-host machine <identity file> <key directory> <relay> <machine token> <test peer>
+//!   ferryx-core-host machine <identity file> <relay> <machine token> <ICE address>
 //!
 //! A line of JSON in is one call `{ id, op, ... }`; a line out is its answer `{ id, ok }` or
 //! `{ id, code }`. A line `{ channel, what, ... }` asks for a channel that the process owns, and
@@ -107,9 +107,9 @@ async fn run(
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let [mode, identity, dir, relay, token, peer] = args.as_slice() {
+    if let [mode, identity, relay, token, ice_ip] = args.as_slice() {
         assert_eq!(mode, "machine");
-        return machine::run(identity, dir, relay, token, peer).await;
+        return machine::run(identity, relay, token, ice_ip).await;
     }
     let dir = PathBuf::from(args.first().expect("key directory"));
     let tunnels = Tunnels::default();

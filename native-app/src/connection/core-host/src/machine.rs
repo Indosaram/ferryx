@@ -1,19 +1,26 @@
 //! A computer behind a relay: it holds the control channel that a daemon holds, answers the relay's
 //! question about a device token, and ends the phone's sealed sessions with the real responder.
-//! WebRTC offers go to the test peer of `modules/ferryx-core`, which has the daemon's driver.
+//! It takes WebRTC offers with the daemon's own driver and serves the channel as the daemon does.
 
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashSet;
+use std::future::Future;
+use std::net::IpAddr;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use ferryx_attach_core::{
     parse_attach_identity, AttachIdentity, AttachResponder, WebSocketByteStream,
 };
-use ferryx_mobile_ffi::attach_bridge::{secure_byte_stream, StreamParams};
-use ferryx_mobile_ffi::tunnel::Tunnel;
+use ferryx_mobile_ffi::attach_bridge::secure_byte_stream;
+use ferryx_remote_core::session_transport::serve_secure_gateway;
+use ferryx_remote_direct::webrtc_direct::{random_ice_creds, start_driver, DirectRtc, IceSocket};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
+use str0m::{change::SdpOffer, Candidate, Rtc};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::UdpSocket;
+use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
 const MACHINE_ID: &str = "test-peer";
@@ -23,19 +30,20 @@ const DEVICE: &str = "Bearer device";
 
 pub struct Machine {
     identity: AttachIdentity,
-    dir: PathBuf,
     relay: String,
-    peer: String,
+    ice_ip: IpAddr,
+    /// The drivers of the channels; dropping them is a computer that went away without a word.
+    channels: Mutex<JoinSet<()>>,
 }
 
 /// Serves until the relay ends the control channel.
-pub async fn run(identity: &str, dir: &str, relay: &str, token: &str, peer: &str) {
+pub async fn run(identity: &str, relay: &str, token: &str, ice_ip: &str) {
     let machine = Arc::new(Machine {
         identity: parse_attach_identity(&std::fs::read(identity).expect("identity"))
             .expect("identity"),
-        dir: Path::new(dir).to_owned(),
         relay: relay.replacen("http", "ws", 1),
-        peer: peer.to_owned(),
+        ice_ip: ice_ip.parse().expect("ICE address"),
+        channels: Mutex::default(),
     });
     let mut request = format!("{}/tunnel/control", machine.relay)
         .into_client_request()
@@ -74,17 +82,21 @@ async fn session_of(machine: Arc<Machine>, session: String, opaque: bool) {
     };
     let stream = WebSocketByteStream::new(socket);
     if !opaque {
-        return serve(&machine, stream).await;
+        return serve(machine, stream, "relay").await;
     }
     let responder =
         AttachResponder::new(&machine.identity, MACHINE_ID, &session, EPOCH).expect("responder");
     match responder.accept(stream, |_| true).await {
-        Ok((secure, _)) => serve(&machine, secure_byte_stream(secure)).await,
+        Ok((secure, _)) => serve(machine, secure_byte_stream(secure), "relay").await,
         Err(error) => println!("REFUSED {error}"),
     }
 }
 
-async fn serve<S: AsyncRead + AsyncWrite + Unpin>(machine: &Machine, mut stream: S) {
+async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    machine: Arc<Machine>,
+    mut stream: S,
+    route: &str,
+) {
     let mut pending = Vec::new();
     while let Some((head, body)) = next_request(&mut stream, &mut pending).await {
         let path = head.split(' ').nth(1).unwrap_or_default();
@@ -103,9 +115,13 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(machine: &Machine, mut stream:
                     .to_string()
                     .into_bytes(),
             ),
-            "/api/v1/direct/webrtc/offer" => offer(machine, &head, &body).await,
+            "/api/v1/direct/webrtc/offer" => Some(offer(&machine, &body).await),
+            "/lose-channels" => {
+                *machine.channels.lock().unwrap() = JoinSet::new();
+                Some(b"{}".to_vec())
+            }
             "/report" => {
-                println!("REPORT {}", String::from_utf8_lossy(&body));
+                println!("REPORT {route} {}", String::from_utf8_lossy(&body));
                 Some(b"{}".to_vec())
             }
             _ => Some(b"{}".to_vec()),
@@ -161,32 +177,61 @@ async fn next_request<S: AsyncRead + Unpin>(
     }
 }
 
-/// Hands the offer to the test peer and returns its answer.
-async fn offer(machine: &Machine, head: &str, body: &[u8]) -> Option<Vec<u8>> {
-    let params = StreamParams {
-        machine_id: MACHINE_ID.into(),
-        session_id: "direct".into(),
-        enrollment_epoch: EPOCH.into(),
-        pinned_machine_attach_public_key: machine.identity.public_key.clone(),
-        relay_origin: None,
-        direct_ws_url: Some(format!("ws://{}", machine.peer)),
-    };
-    let tunnel = Tunnel::open(&machine.dir, &params, Duration::from_secs(10))
+/// Answers a WebRTC offer with one host candidate, as the gateway does.
+async fn offer(machine: &Arc<Machine>, body: &[u8]) -> Vec<u8> {
+    let request: Value = serde_json::from_slice(body).expect("offer");
+    let offer = SdpOffer::from_sdp_string(request["sdp"].as_str().expect("sdp")).expect("sdp");
+    let socket = UdpSocket::bind((machine.ice_ip, 0))
         .await
-        .ok()?;
-    tunnel
-        .write_all([head.as_bytes(), b"\r\n\r\n", body].concat())
-        .await
-        .ok()?;
-    let mut answer = Vec::new();
-    loop {
-        answer.extend(tunnel.read_next().await.ok()??);
-        let Some(end) = answer.windows(4).position(|window| window == b"\r\n\r\n") else {
-            continue;
+        .expect("ICE socket");
+    let local = socket.local_addr().expect("ICE address");
+    let mut rtc = DirectRtc::build(
+        Rtc::builder().set_local_ice_credentials(random_ice_creds()),
+        Instant::now(),
+    );
+    rtc.add_local_candidate(Candidate::host(local, "udp").expect("candidate"));
+    let answer = rtc.sdp_api().accept_offer(offer).expect("offer");
+    let session = format!("fxw1|{}", uuid::Uuid::new_v4());
+    let sockets = vec![IceSocket {
+        socket: Arc::new(socket),
+        local,
+    }];
+    let opened = start_driver(
+        &mut machine.channels.lock().unwrap(),
+        rtc,
+        sockets,
+        HashSet::new(),
+    );
+    tokio::spawn(channel(Arc::clone(machine), opened, session.clone()));
+    json!({ "sdp": answer.to_sdp_string(), "sessionId": session })
+        .to_string()
+        .into_bytes()
+}
+
+/// Boxed, so that `offer` -> `channel` -> `serve` -> `offer` has a nameable Send future.
+fn channel<S>(
+    machine: Arc<Machine>,
+    opened: tokio::sync::oneshot::Receiver<S>,
+    session: String,
+) -> Pin<Box<dyn Future<Output = ()> + Send>>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+{
+    Box::pin(async move {
+        let Ok(stream) = opened.await else {
+            return println!("the channel never opened");
         };
-        if serde_json::from_slice::<Value>(&answer[end + 4..]).is_ok() {
-            tunnel.shut_down().await;
-            return Some(answer.split_off(end + 4));
-        }
-    }
+        let responder = AttachResponder::new(&machine.identity, MACHINE_ID, &session, EPOCH)
+            .expect("responder");
+        let secure = match responder.accept(stream, |_| true).await {
+            Ok((secure, _)) => secure,
+            Err(error) => return println!("REFUSED {error}"),
+        };
+        let gateway = move || {
+            let (near, far) = tokio::io::duplex(64 * 1024);
+            tokio::spawn(serve(Arc::clone(&machine), far, "webrtc"));
+            async move { Ok::<_, std::io::Error>(near) }
+        };
+        let _ = serve_secure_gateway(secure, gateway).await;
+    })
 }
