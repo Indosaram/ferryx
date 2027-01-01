@@ -1,5 +1,7 @@
 const { withAndroidManifest, withGradleProperties, withMainApplication } = require("expo/config-plugins");
 
+const { checkWebrtcPatch, webrtcRoot } = require("./buildChecks.js");
+
 const CALL = "com.ferryx.core.RustContext.initialize(this)";
 
 // The ABIs the published app ships; the library is built for these and no others.
@@ -24,6 +26,7 @@ function addRustContext(source) {
 }
 
 module.exports = function withFerryxCore(config) {
+  checkWebrtcPatch(webrtcRoot());
   const narrowed = withGradleProperties(config, (mod) => {
     const key = "reactNativeArchitectures";
     mod.modResults = mod.modResults.filter((item) => !(item.type === "property" && item.key === key));

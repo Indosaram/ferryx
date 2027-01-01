@@ -104,6 +104,15 @@ test("a send the queue refuses, and a close while waiting to drain, both throw",
   }
 });
 
+test("our own close while a send waits to drain does not report it as sent", async () => {
+  const channel = queueChannel();
+  const bytes = byteCarrier(dataChannelCarrier(channel as unknown as Channel));
+  const refused = expect(bytes.send(new ArrayBuffer(2 * 1024 * 1024))).rejects.toBeInstanceOf(FerryxCoreError);
+  for (let turn = 0; turn < 10; turn += 1) await Promise.resolve();
+  bytes.close();
+  await refused;
+});
+
 test("a channel that died before the tunnel took it fails at once", async () => {
   const channel = queueChannel();
   const carrier = dataChannelCarrier(channel as unknown as Channel);

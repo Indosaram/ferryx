@@ -112,8 +112,8 @@ export function byteCarrier(carrier: TunnelCarrier, maxQueuedBytes = MAX_CARRIER
       if (closed) throw failure ?? new FerryxCoreError("UNREACHABLE", "the carrier is closed");
       carrier.send(new Uint8Array(bytes));
       await carrier.drain?.();
-      // A close releases the drain; what was waiting there never went out.
-      if (failure) throw failure;
+      // Any close releases the drain, ours included; what was waiting there never went out.
+      if (closed) throw failure ?? new FerryxCoreError("UNREACHABLE", "the carrier is closed");
     },
     close: () => close(),
   };

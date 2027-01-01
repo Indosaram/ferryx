@@ -54,7 +54,9 @@ export default function config(): ExpoConfig {
     android: {
       package: id,
       versionCode: versionCode(),
-      // The data channel needs the network only. A feature that records adds its own.
+      // libwebrtc watches the network, and without this the first connection kills the app.
+      permissions: ["android.permission.ACCESS_NETWORK_STATE"],
+      // A data channel records and captures nothing. A feature that records adds its own.
       blockedPermissions: [
         "CAMERA",
         "RECORD_AUDIO",
@@ -63,7 +65,6 @@ export default function config(): ExpoConfig {
         "BLUETOOTH",
         "BLUETOOTH_ADMIN",
         "BLUETOOTH_CONNECT",
-        "WAKE_LOCK",
         "FOREGROUND_SERVICE_MEDIA_PROJECTION",
       ].map((permission) => `android.permission.${permission}`),
       adaptiveIcon: { foregroundImage: "./assets/icon-foreground.png", backgroundColor: BACKGROUND },
