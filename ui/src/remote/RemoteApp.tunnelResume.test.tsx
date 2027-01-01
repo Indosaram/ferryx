@@ -145,7 +145,8 @@ describe("RemoteApp account tunnel resume", () => {
     ["long after it was opened", TAKEOVER_PRESS_LIFETIME_MS, false, null],
     ["as the connection breaks", 0, true, 0],
     ["as the connection breaks and somebody takes it meanwhile", 0, false, 4],
-  ])("names the phone as the opener of a first shell started before the host's capabilities are known, and its terminal shown %s", async (_when, waitedMs, takes, takenMeanwhile) => {
+    ["as its request gets no answer for two minutes", 0, false, 0, 120_000],
+  ])("names the phone as the opener of a first shell started before the host's capabilities are known, and its terminal shown %s", async (_when, waitedMs, takes, takenMeanwhile, silentMs = 0) => {
     const created: Record<string, unknown>[] = [];
     const tunnel = makeTunnel();
     const answer = tunnel.fetchLike.getMockImplementation()!;
@@ -208,13 +209,19 @@ describe("RemoteApp account tunnel resume", () => {
     // A desktop that shows the new tab may have attached to it first: the person who opened it gets it, once.
     const answered: string[] = [];
     let isBroken = false;
+    let openedBefore = 0;
+    let now = 0;
     tunnel.openWebSocket.mockImplementation(async (path: string) => {
       if (path.startsWith("/api/v1/terminal/first")) {
         if (takenMeanwhile !== null && !isBroken) {
           isBroken = true;
+          openedBefore = opened.length;
+          now += silentMs;
+          if (silentMs > 0) throw new TunnelError("TIMEOUT", "no answer");
           for (const transport of opened) transport.isClosed = true;
-          throw new TunnelError("STREAM_CLOSED", "transport has been closed");
         }
+        // Nothing gets through before the page has another connection.
+        if (isBroken && silentMs === 0 && opened.length === openedBefore) throw new TunnelError("STREAM_CLOSED", "transport has been closed");
         answered.push(path);
         if (takenMeanwhile !== null && !path.includes("takeover=1")) {
           throw new TunnelError("CONTROL_CONFLICT", "refused", 409, "Studio", true, takenMeanwhile);
@@ -223,13 +230,13 @@ describe("RemoteApp account tunnel resume", () => {
       return new MockSocket(path);
     });
     await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
-    const shownAt = Date.now() + waitedMs;
-    vi.spyOn(Date, "now").mockImplementation(() => shownAt);
+    now = Date.now() + waitedMs;
+    vi.spyOn(Date, "now").mockImplementation(() => now);
     await act(async () => { openRemoteTerminalView(); });
     const dials = () => tunnel.openWebSocket.mock.calls.map(([path]) => String(path)).filter((path) => path.startsWith("/api/v1/terminal/first"));
     await waitFor(() => expect(dials()).not.toHaveLength(0));
     // Becoming visible, the page replaces a broken connection at once.
-    if (takenMeanwhile !== null) await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    if (takenMeanwhile !== null && silentMs === 0) await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
     await waitFor(() => expect(answered).not.toHaveLength(0));
     if (takes) await waitFor(() => expect(answered.some((path) => path.includes("takeover=1"))).toBe(true));
     else if (takenMeanwhile !== null) await screen.findByTestId("remote-terminal-takeover");
