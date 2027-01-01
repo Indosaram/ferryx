@@ -4345,7 +4345,9 @@ export const RemoteHostConnection: React.FC<{
         workspaceRefreshVersionRef.current += 1;
         if (eventsOpened) chatHistoryReconnectRef.current?.();
         eventsOpened = true;
-        const pendingSelection = pendingSelectionRef.current;
+        // On an account connection the pick's own request settles it, which may still have to open a
+        // session there: a read that finds the worktree without one is no answer to it.
+        const pendingSelection = activeTunnelConnection ? null : pendingSelectionRef.current;
         if (pendingSelection) void confirmSelection(pendingSelection);
         else void refreshWorkspace();
       };
