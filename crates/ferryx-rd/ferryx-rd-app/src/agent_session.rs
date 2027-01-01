@@ -20,10 +20,11 @@ use ferryx_rd_proto::{
 use tracing::{debug, warn};
 
 use crate::{
+    agent_error::AgentFailure,
     agent_input::{
         CursorOverlay, CursorSnapshot, ExtendedScreenInfo, FrameMetadata, MonitorInfo, ScreenInfo,
     },
-    agent_server::{AgentServerBackend, FrameSnapshot},
+    agent_server::{AgentServerBackend, FrameSnapshot, PartialSendError},
     frame_queue::{FrameQueue, FrameQueueConfig, PlayoutMode},
     ClientSession, CursorState, PairingRecord, SessionConfig, SessionEvent,
 };
@@ -478,26 +479,33 @@ impl Drop for ManagedRdAgentSession {
     }
 }
 
+impl ManagedBackend {
+    fn send_failure(&self, error: &crate::SessionError) -> String {
+        if crate::should_reconnect(error) {
+            // Mark the warm session dead so the supervisor layer re-pairs a fresh
+            // TCP + UDP/decode session (required for Windows worker port rotation).
+            self.alive.store(false, Ordering::SeqCst);
+            self.frame_changed.notify_waiters();
+        }
+        crate::backend_error_message(error)
+    }
+}
+
 impl AgentServerBackend for ManagedBackend {
     fn send_input_event(&self, event: ferryx_rd_proto::InputEvent) -> Result<(), String> {
         let is_reset = event.event_type == ferryx_rd_proto::InputEventType::Reset;
         if !self.is_session_alive() && !is_reset {
             return Err("RD_SESSION_DISCONNECTED: remote desktop session ended".into());
         }
-        match self.session.send_input(event) {
-            Ok(()) => Ok(()),
-            Err(error) if crate::should_reconnect(&error) => {
-                // Mark the warm session dead so the supervisor layer re-pairs a fresh
-                // TCP + UDP/decode session (required for Windows worker port rotation).
-                self.alive.store(false, Ordering::SeqCst);
-                self.frame_changed.notify_waiters();
-                Err(format!("RD_SESSION_DISCONNECTED: {error}"))
-            }
-            Err(error) => Err(error.to_string()),
-        }
+        self.session
+            .send_input(event)
+            .map_err(|error| self.send_failure(&error))
     }
 
-    fn send_input_events(&self, events: &[ferryx_rd_proto::InputEvent]) -> Result<(), String> {
+    fn send_input_events(
+        &self,
+        events: &[ferryx_rd_proto::InputEvent],
+    ) -> Result<(), PartialSendError> {
         if events.is_empty() {
             return Ok(());
         }
@@ -505,29 +513,32 @@ impl AgentServerBackend for ManagedBackend {
             .iter()
             .all(|e| e.event_type == ferryx_rd_proto::InputEventType::Reset);
         if !self.is_session_alive() && !all_reset {
-            return Err("RD_SESSION_DISCONNECTED: remote desktop session ended".into());
+            return Err(AgentFailure::session_closed().message.into());
         }
-        match self.session.send_inputs(events) {
-            Ok(()) => Ok(()),
-            Err(error) if crate::should_reconnect(&error) => {
-                // Mark the warm session dead so the supervisor layer re-pairs a fresh
-                // TCP + UDP/decode session (required for Windows worker port rotation).
-                self.alive.store(false, Ordering::SeqCst);
-                self.frame_changed.notify_waiters();
-                Err(format!("RD_SESSION_DISCONNECTED: {error}"))
-            }
-            Err(error) => Err(error.to_string()),
-        }
+        let mut applied = 0;
+        self.session
+            .send_inputs_counted(events, &mut applied)
+            .map_err(|error| PartialSendError {
+                applied,
+                message: self.send_failure(&error),
+            })
     }
 
-    fn send_unicode_text(&self, text: &str, pos: (f32, f32)) -> Result<usize, String> {
+    fn send_unicode_text(&self, text: &str, pos: (f32, f32)) -> Result<usize, PartialSendError> {
         if !self.is_session_alive() {
-            return Err("RD_SESSION_DISCONNECTED: remote desktop session ended".into());
+            return Err(AgentFailure::session_closed().message.into());
         }
-        self.session
-            .send_unicode_text_at(text, pos.0, pos.1)
-            .map(|()| text.chars().count().max(1))
-            .map_err(|e| e.to_string())
+        let mut applied = 0;
+        match self
+            .session
+            .send_unicode_text_counted(text, pos.0, pos.1, &mut applied)
+        {
+            Ok(()) => Ok(applied),
+            Err(error) => Err(PartialSendError {
+                applied,
+                message: self.send_failure(&error),
+            }),
+        }
     }
 
     fn get_screen_info(&self) -> ScreenInfo {
@@ -656,7 +667,7 @@ impl AgentServerBackend for ManagedBackend {
         }
         self.session
             .send_clipboard_text(text.to_owned())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| crate::backend_error_message(&e))?;
         let seq = {
             let mut guard = self.clipboard_cond.0.lock().unwrap();
             *guard = guard.wrapping_add(1);
@@ -683,7 +694,7 @@ impl AgentServerBackend for ManagedBackend {
                 display_index,
                 bitrate: 0,
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| crate::backend_error_message(&e))?;
         let guard = self.display_cond.0.lock().unwrap();
         let _ = self
             .display_cond

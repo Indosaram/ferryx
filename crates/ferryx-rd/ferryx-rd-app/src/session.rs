@@ -203,6 +203,51 @@ pub fn should_reconnect(error: &SessionError) -> bool {
         || matches!(error, SessionError::Tls(TlsPskError::Io(e)) if e.kind() == io::ErrorKind::Other)
 }
 
+/// What an agent is told about a session failure outside an agent backend (CLI startup and run).
+pub fn agent_error_reason(error: &SessionError) -> crate::AgentErrorReason {
+    use crate::AgentErrorReason as Reason;
+    match error {
+        SessionError::PairingRejected(_)
+        | SessionError::PairingNotFound(_)
+        | SessionError::Tls(TlsPskError::Handshake(_)) => Reason::PairingRequired,
+        SessionError::HandshakeAckTimeout => Reason::Timeout,
+        SessionError::Io(e) | SessionError::Tls(TlsPskError::Io(e))
+            if e.kind() == io::ErrorKind::TimedOut =>
+        {
+            Reason::Timeout
+        }
+        SessionError::Io(e) | SessionError::Tls(TlsPskError::Io(e))
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::HostUnreachable
+                    | io::ErrorKind::NetworkUnreachable
+            ) =>
+        {
+            Reason::HostUnreachable
+        }
+        SessionError::NoAddress => Reason::HostUnreachable,
+        SessionError::PermissionDenied => Reason::PermissionDenied,
+        SessionError::Unsupported | SessionError::MissingAuthenticatedRegistration => {
+            Reason::Unsupported
+        }
+        error if should_reconnect(error) => Reason::SessionClosed,
+        _ => Reason::BackendError,
+    }
+}
+
+/// The message an agent backend returns for a session failure, with the `RD_*` code that
+/// [`crate::AgentFailure`] reads its reason from.
+pub fn backend_error_message(error: &SessionError) -> String {
+    if should_reconnect(error) {
+        format!("RD_SESSION_DISCONNECTED: {error}")
+    } else if matches!(error, SessionError::PermissionDenied) {
+        format!("RD_PERMISSION_DENIED: {error}")
+    } else {
+        error.to_string()
+    }
+}
+
 /// A UDP receive error that rejects one datagram and leaves the session intact:
 /// replays and late duplicates (routine on Wi-Fi), forged or corrupt packets.
 /// Receive loops drop the packet and keep reading instead of ending the stream.
@@ -352,28 +397,6 @@ fn split_utf8_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
     chunks
 }
 
-fn split_utf16_unit_chunks(text: &str, max_units: usize) -> Vec<&str> {
-    if text.is_empty() || max_units == 0 {
-        return Vec::new();
-    }
-    let mut chunks = Vec::new();
-    let mut start = 0;
-    let mut units = 0;
-    for (idx, ch) in text.char_indices() {
-        let ch_units = ch.len_utf16();
-        if units > 0 && units + ch_units > max_units {
-            chunks.push(&text[start..idx]);
-            start = idx;
-            units = 0;
-        }
-        units += ch_units;
-    }
-    if start < text.len() {
-        chunks.push(&text[start..]);
-    }
-    chunks
-}
-
 struct SessionStateInner {
     state: SessionState,
     next_tcp_sequence: u32,
@@ -397,6 +420,15 @@ struct SessionStateInner {
 }
 
 impl SessionStateInner {
+    fn abr_signals(&mut self, now: std::time::Instant) -> crate::AbrSignals {
+        crate::AbrSignals {
+            loss_ratio: self.frames.congestion_loss_ratio(now),
+            delay_gradient_ms_per_s: self.frames.delay_gradient_ms_per_s(now),
+            receive_rate_bps: self.receiver.abr_receive_bps(now),
+            video_idle: self.frames.video_idle(now),
+        }
+    }
+
     fn confirm_abr(&mut self, bitrate: u32) {
         let bitrate = bitrate.min(i32::MAX as u32) as i32;
         if bitrate <= 0 {
@@ -617,6 +649,18 @@ impl ClientSession {
             client_us,
             &*self.clock.lock().map_err(|_| SessionError::Poisoned)?,
         );
+        Ok(())
+    }
+
+    /// How long the viewer held a frame. Shown in the receiver snapshot only.
+    pub fn viewer_timing(
+        &self,
+        report: ferryx_rd_proto::ViewerTimingReport,
+    ) -> Result<(), SessionError> {
+        let mut state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
+        state
+            .receiver
+            .record_viewer_timing(report, std::time::Instant::now());
         Ok(())
     }
 
@@ -1405,6 +1449,16 @@ impl ClientSession {
     }
 
     pub fn send_inputs(&self, events: &[InputEvent]) -> Result<(), SessionError> {
+        self.send_inputs_counted(events, &mut 0)
+    }
+
+    /// Same as [`Self::send_inputs`], adding every event handed to the transport to `sent`,
+    /// so a caller knows after an error which events still have to go.
+    pub fn send_inputs_counted(
+        &self,
+        events: &[InputEvent],
+        sent: &mut usize,
+    ) -> Result<(), SessionError> {
         // One state lock per batch for the permission and capability gates;
         // it is released before the journal lock and any socket I/O.
         let (negotiated, input_echo) = {
@@ -1437,6 +1491,7 @@ impl ClientSession {
                 self.record_input_send(batch.sequence)?;
                 self.send_udp(PacketType::InputBatch, &batch.encode()?)?;
                 offset += count;
+                *sent += count;
             } else {
                 let mut payload = events[offset].encode()?;
                 if negotiated {
@@ -1448,6 +1503,7 @@ impl ClientSession {
                 }
                 self.send_ready_packet(PacketType::InputEvent, &payload)?;
                 offset += 1;
+                *sent += 1;
             }
         }
         Ok(())
@@ -1564,15 +1620,11 @@ impl ClientSession {
         abr: &mut crate::AbrController,
         now: std::time::Instant,
     ) -> Result<Option<i32>, SessionError> {
-        let (loss_ratio, delay_gradient, receive_bps) = {
+        let signals = {
             let mut state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
-            (
-                state.frames.congestion_loss_ratio(now),
-                state.frames.delay_gradient_ms_per_s(now),
-                state.receiver.abr_receive_bps(now),
-            )
+            state.abr_signals(now)
         };
-        let target = abr.evaluate_signals(loss_ratio, delay_gradient, receive_bps, now);
+        let target = abr.evaluate_stream(signals, now);
         if let Some(target) = target {
             self.send_bitrate_adjust(target)?;
         }
@@ -1620,12 +1672,11 @@ impl ClientSession {
                 return Ok(None);
             }
             state.abr_tick = Some(now);
-            let receive_bps = state.receiver.abr_receive_bps(now);
-            let loss = state.frames.congestion_loss_ratio(now);
-            let delay_gradient = state.frames.delay_gradient_ms_per_s(now);
-            if receive_bps.is_none()
-                && loss <= 0.05
-                && delay_gradient <= 10.0
+            let signals = state.abr_signals(now);
+            if !signals.video_idle
+                && signals.receive_rate_bps.is_none()
+                && signals.loss_ratio <= 0.05
+                && signals.delay_gradient_ms_per_s <= 10.0
                 && state.abr_profile == crate::AbrProfile::Direct
             {
                 return Ok(None);
@@ -1633,7 +1684,7 @@ impl ClientSession {
             let Some(controller) = state.abr.as_mut() else {
                 return Ok(None);
             };
-            controller.evaluate_signals(loss, delay_gradient, receive_bps, now)
+            controller.evaluate_stream(signals, now)
         };
         if let Some(target) = target {
             self.send_bitrate_adjust(target)?;
@@ -1716,6 +1767,18 @@ impl ClientSession {
     /// Same as [`Self::send_unicode_text`], preserving pointer coordinates for legacy
     /// `InputEvent::unicode_char` fallback.
     pub fn send_unicode_text_at(&self, text: &str, x: f32, y: f32) -> Result<(), SessionError> {
+        self.send_unicode_text_counted(text, x, y, &mut 0)
+    }
+
+    /// Same as [`Self::send_unicode_text_at`], adding the UTF-16 units handed to the transport
+    /// to `sent`.
+    pub fn send_unicode_text_counted(
+        &self,
+        text: &str,
+        x: f32,
+        y: f32,
+        sent: &mut usize,
+    ) -> Result<(), SessionError> {
         if text.is_empty() {
             return Ok(());
         }
@@ -1724,17 +1787,16 @@ impl ClientSession {
                 self.send_control(ControlMessage::UnicodeText(ferryx_rd_proto::UnicodeText {
                     text: chunk.to_owned(),
                 }))?;
+                *sent += chunk.encode_utf16().count();
             }
             return Ok(());
         }
-        for chunk in split_utf16_unit_chunks(text, 64) {
+        for chunk in crate::agent_input::split_utf16_unit_chunks(text, 64) {
             let events: Vec<InputEvent> = chunk
                 .encode_utf16()
                 .map(|unit| InputEvent::unicode_char(unit, x, y))
                 .collect();
-            if !events.is_empty() {
-                self.send_inputs(&events)?;
-            }
+            self.send_inputs_counted(&events, sent)?;
         }
         Ok(())
     }
@@ -5577,7 +5639,11 @@ mod input_clipboard_overhaul_tests {
 
         // Legacy host without UNICODE_TEXT falls back to InputEvent::UnicodeChar.
         let (legacy, frame_rx, host) = connected_session_with_caps(Capabilities::GUEST_PERMISSIONS);
-        legacy.send_unicode_text("한").unwrap();
+        let mut sent = 0;
+        legacy
+            .send_unicode_text_counted("한", 0.0, 0.0, &mut sent)
+            .unwrap();
+        assert_eq!(sent, 1);
         let frame = frame_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let header = PacketHeader::decode(&frame[..PacketHeader::SIZE]).unwrap();
         assert_eq!(header.packet_type, PacketType::InputEvent);

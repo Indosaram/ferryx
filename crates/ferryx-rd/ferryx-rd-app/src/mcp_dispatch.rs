@@ -1,9 +1,12 @@
 use crate::{
+    agent_error::{AgentErrorReason, AgentFailure, AgentSurface},
     agent_input::{
         convert_agent_action_to_steps, encode_nv12_screenshot_with_options, AgentAction, CropRect,
         InputStateTracker, InputStep, ScreenshotFormat, ScreenshotOptions,
     },
-    agent_server::{execute_agent_actions_async, ActionDispatchError, AgentServerBackend},
+    agent_server::{
+        execute_agent_actions_async, ActionDispatchError, AgentServerBackend, PartialSendError,
+    },
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -19,8 +22,30 @@ fn empty_arguments() -> serde_json::Map<String, Value> {
     serde_json::Map::new()
 }
 
-fn error(id: Value, code: i32, message: impl ToString) -> String {
-    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message.to_string()}}).to_string()
+fn error(id: Value, code: i32, failure: &AgentFailure) -> String {
+    json!({"jsonrpc":"2.0","id":id,"error":{
+        "code":code,"message":failure.message,"data":failure.body(AgentSurface::Mcp),
+    }})
+    .to_string()
+}
+
+fn invalid(id: Value, code: i32, message: impl ToString) -> String {
+    let failure = AgentFailure::new(AgentErrorReason::InvalidRequest, message.to_string());
+    error(id, code, &failure)
+}
+
+/// The result of a tool call that failed while running. The structured part is in `data`, and
+/// again as a second text item because MCP clients show a model only the content.
+fn tool_error(failure: &AgentFailure) -> Value {
+    let body = json!(failure.body(AgentSurface::Mcp));
+    json!({
+        "content":[
+            {"type":"text","text":failure.message},
+            {"type":"text","text":body.to_string()},
+        ],
+        "data":body,
+        "isError":true,
+    })
 }
 
 pub(super) fn release(
@@ -75,13 +100,13 @@ async fn wait_for_screen_change_async(
     backend: &dyn AgentServerBackend,
     last_frame_id: Option<u64>,
     timeout_ms: u64,
-) -> Result<Value, String> {
+) -> Result<Value, AgentFailure> {
     let start = tokio::time::Instant::now();
     let timeout = std::time::Duration::from_millis(timeout_ms);
     let notify = backend.frame_changed_notify();
     loop {
         if !backend.is_session_alive() {
-            return Err("RD_SESSION_DISCONNECTED: remote desktop session ended".into());
+            return Err(AgentFailure::session_closed());
         }
         if let Some(ref notify) = notify {
             let notified = notify.notified();
@@ -246,23 +271,14 @@ pub(super) async fn handle_mcp_message_cancellable(
         let result =
             match wait_for_screen_change_async(backend.as_ref(), last_frame_id, timeout_ms).await {
                 Ok(content) => json!({"content":content,"isError":false}),
-                Err(err) => json!({"content":[{"type":"text","text":err}],"isError":true}),
+                Err(err) => tool_error(&err),
             };
         return Some(json!({"jsonrpc":"2.0","id":id,"result":result}).to_string());
     }
     if let Some((id, name, action)) = parse_async_input_call(msg) {
         if !backend.is_session_alive() {
-            return Some(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [{"type":"text","text":"RD_SESSION_DISCONNECTED: remote desktop session ended"}],
-                        "isError": true
-                    }
-                })
-                .to_string(),
-            );
+            let result = tool_error(&AgentFailure::session_closed());
+            return Some(json!({"jsonrpc":"2.0","id":id,"result":result}).to_string());
         }
         return match execute_agent_actions_async(&backend, &[action], tracker, pos, true).await {
             Ok(count) => Some(
@@ -276,18 +292,10 @@ pub(super) async fn handle_mcp_message_cancellable(
                 })
                 .to_string(),
             ),
-            Err(ActionDispatchError::Invalid(err)) => Some(error(id, -32602, err)),
-            Err(ActionDispatchError::Backend(err)) => Some(
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "content": [{"type":"text","text":err}],
-                        "isError": true
-                    }
-                })
-                .to_string(),
-            ),
+            Err(ActionDispatchError::Invalid(err)) => Some(error(id, -32602, &err)),
+            Err(ActionDispatchError::Backend(err)) => {
+                Some(json!({"jsonrpc":"2.0","id":id,"result":tool_error(&err)}).to_string())
+            }
         };
     }
     handle_mcp_message(msg, backend, tracker, pos)
@@ -301,7 +309,7 @@ pub fn handle_mcp_message(
 ) -> Option<String> {
     let req: Value = match serde_json::from_str(msg) {
         Ok(req) => req,
-        Err(err) => return Some(error(Value::Null, -32700, err)),
+        Err(err) => return Some(invalid(Value::Null, -32700, err)),
     };
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     if !req.is_object()
@@ -309,13 +317,13 @@ pub fn handle_mcp_message(
         || !req["method"].is_string()
         || !(id.is_null() || id.is_string() || id.is_number())
     {
-        return Some(error(Value::Null, -32600, "Invalid request"));
+        return Some(invalid(Value::Null, -32600, "Invalid request"));
     }
     // Notifications are not tool invocations: no response and no input dispatch.
     req.get("id")?;
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
     if !params.is_object() {
-        return Some(error(id, -32602, "Expected object params"));
+        return Some(invalid(id, -32602, "Expected object params"));
     }
     let result = match req["method"].as_str()? {
         "initialize" => {
@@ -326,20 +334,11 @@ pub fn handle_mcp_message(
         "tools/call" => {
             let call: Call = match serde_json::from_value(params) {
                 Ok(call) => call,
-                Err(err) => return Some(error(id, -32602, err)),
+                Err(err) => return Some(invalid(id, -32602, err)),
             };
             if call.name != "remote_release_all" && !backend.is_session_alive() {
-                return Some(
-                    json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": {
-                            "content": [{"type":"text","text":"RD_SESSION_DISCONNECTED: remote desktop session ended"}],
-                            "isError": true
-                        }
-                    })
-                    .to_string(),
-                );
+                let result = tool_error(&AgentFailure::session_closed());
+                return Some(json!({"jsonrpc":"2.0","id":id,"result":result}).to_string());
             }
             let content = match call.name.as_str() {
                 "remote_get_screen_info" => Ok(json!([{
@@ -358,7 +357,7 @@ pub fn handle_mcp_message(
                     let start = std::time::Instant::now();
                     loop {
                         if !backend.is_session_alive() {
-                            break Err("RD_SESSION_DISCONNECTED: remote desktop session ended".into());
+                            break Err(AgentFailure::session_closed());
                         }
                         if let Some(changed) = poll_screen_change(backend.as_ref(), last_frame_id) {
                             break Ok(changed);
@@ -372,7 +371,7 @@ pub fn handle_mcp_message(
                 "remote_take_screenshot" => {
                     let options = match parse_screenshot_options(&call.arguments) {
                         Ok(options) => options,
-                        Err(err) => return Some(error(id, -32602, err)),
+                        Err(err) => return Some(invalid(id, -32602, err)),
                     };
                     match backend.get_latest_frame_snapshot() {
                         Some(snapshot) => {
@@ -420,8 +419,12 @@ pub fn handle_mcp_message(
                                     {"type":"text","text":meta.to_string()}
                                 ])
                             })
+                            .map_err(AgentFailure::from)
                         }
-                        None => Err("no active frame received yet".into()),
+                        None => Err(AgentFailure::new(
+                            AgentErrorReason::NoFrame,
+                            "no active frame received yet",
+                        )),
                     }
                 }
                 "remote_switch_display" => {
@@ -432,36 +435,43 @@ pub fn handle_mcp_message(
                         .and_then(|v| u8::try_from(v).ok())
                     {
                         Some(idx) if idx <= 15 => idx,
-                        _ => return Some(error(id, -32602, "display_index must be an integer in 0..=15")),
+                        _ => return Some(invalid(id, -32602, "display_index must be an integer in 0..=15")),
                     };
                     backend
                         .switch_display(display_index)
                         .map(|info| json!([{"type":"text","text":json!(info).to_string()}]))
+                        .map_err(AgentFailure::from)
                 }
                 "remote_clipboard_read" => backend
                     .read_clipboard()
-                    .map(|text| json!([{"type":"text","text":json!({"text": text}).to_string()}])),
+                    .map(|text| json!([{"type":"text","text":json!({"text": text}).to_string()}]))
+                    .map_err(AgentFailure::from),
                 "remote_clipboard_write" => {
                     let Some(text) = call.arguments.get("text").and_then(Value::as_str) else {
-                        return Some(error(id, -32602, "missing required string argument `text`"));
+                        return Some(invalid(id, -32602, "missing required string argument `text`"));
                     };
                     let bytes = text.len();
                     backend
                         .write_clipboard(text)
                         .map(|()| json!([{"type":"text","text":json!({"ok": true, "bytes": bytes}).to_string()}]))
+                        .map_err(AgentFailure::from)
                 }
-                "remote_release_all" => release(backend.as_ref(), tracker, *pos).map(|count| {
-                    json!([{"type":"text","text":format!("Released all states ({count} events sent)")}])
-                }),
+                "remote_release_all" => release(backend.as_ref(), tracker, *pos)
+                    .map(|count| {
+                        json!([{"type":"text","text":format!("Released all states ({count} events sent)")}])
+                    })
+                    .map_err(AgentFailure::from),
                 name => {
                     let Some(tag) = action_tag(name) else {
-                        return Some(error(id, -32602, "Unknown tool"));
+                        let failure =
+                            AgentFailure::new(AgentErrorReason::UnknownTool, "Unknown tool");
+                        return Some(error(id, -32602, &failure));
                     };
                     let mut args = call.arguments;
                     args.insert("action".into(), json!(tag));
                     let action: AgentAction = match serde_json::from_value(Value::Object(args)) {
                         Ok(action) => action,
-                        Err(err) => return Some(error(id, -32602, err)),
+                        Err(err) => return Some(invalid(id, -32602, err)),
                     };
                     let screen = backend.get_extended_screen_info();
                     let host_is_macos = screen
@@ -477,45 +487,34 @@ pub fn handle_mcp_message(
                         host_is_macos,
                     ) {
                         Ok(steps) => steps,
-                        Err(err) => return Some(error(id, -32602, err)),
+                        Err(err) => return Some(error(id, -32602, &err.into())),
                     };
                     let mut sent_count = 0usize;
                     let mut sent = Ok(());
                     for step in steps {
-                        match step {
-                            InputStep::Sleep(_) => {}
-                            InputStep::UnicodeText(text) => match backend.send_unicode_text(&text, *pos) {
-                                Ok(n) => sent_count += n.max(1),
-                                Err(err) => {
-                                    let cleanup = release(backend.as_ref(), tracker, *pos);
-                                    sent = Err(match cleanup {
-                                        Ok(_) => err,
-                                        Err(cleanup) => format!("{err}; cleanup: {cleanup}"),
-                                    });
-                                    break;
-                                }
-                            },
-                            InputStep::ClipboardPaste(text) => {
-                                if let Err(err) = backend.write_clipboard(&text) {
-                                    let cleanup = release(backend.as_ref(), tracker, *pos);
-                                    sent = Err(match cleanup {
-                                        Ok(_) => err,
-                                        Err(cleanup) => format!("{err}; cleanup: {cleanup}"),
-                                    });
-                                    break;
-                                }
-                                sent_count += 1;
-                            }
-                            InputStep::Event(event) => {
-                                if let Err(err) = backend.send_input_event(event) {
-                                    let cleanup = release(backend.as_ref(), tracker, *pos);
-                                    sent = Err(match cleanup {
-                                        Ok(_) => err,
-                                        Err(cleanup) => format!("{err}; cleanup: {cleanup}"),
-                                    });
-                                    break;
-                                }
-                                sent_count += 1;
+                        let result = match step {
+                            InputStep::Sleep(_) => Ok(0),
+                            InputStep::UnicodeText(text) => backend.send_unicode_text(&text, *pos),
+                            InputStep::ClipboardPaste(text) => backend
+                                .write_clipboard(&text)
+                                .map(|()| 1)
+                                .map_err(PartialSendError::from),
+                            InputStep::Event(event) => backend
+                                .send_input_event(event)
+                                .map(|()| 1)
+                                .map_err(PartialSendError::from),
+                        };
+                        match result {
+                            Ok(n) => sent_count += n,
+                            Err(PartialSendError { applied, message }) => {
+                                sent_count += applied;
+                                let message = match release(backend.as_ref(), tracker, *pos) {
+                                    Ok(_) => message,
+                                    Err(cleanup) => format!("{message}; cleanup: {cleanup}"),
+                                };
+                                sent = Err(AgentFailure::from(message)
+                                    .with_applied(sent_count, std::slice::from_ref(&action)));
+                                break;
                             }
                         }
                     }
@@ -526,10 +525,13 @@ pub fn handle_mcp_message(
             };
             match content {
                 Ok(content) => json!({"content":content,"isError":false}),
-                Err(err) => json!({"content":[{"type":"text","text":err}],"isError":true}),
+                Err(err) => tool_error(&err),
             }
         }
-        _ => return Some(error(id, -32601, "Method not found")),
+        _ => {
+            let failure = AgentFailure::new(AgentErrorReason::UnknownMethod, "Method not found");
+            return Some(error(id, -32601, &failure));
+        }
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}).to_string())
 }
