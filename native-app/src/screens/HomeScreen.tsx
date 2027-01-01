@@ -1,5 +1,5 @@
 import { type NavigationProp, useNavigation } from "@react-navigation/native";
-import { StyleSheet } from "react-native";
+import { StyleSheet, View } from "react-native";
 import Animated, { FadeIn } from "react-native-reanimated";
 
 import { coreFailure } from "../coreStart";
@@ -8,7 +8,7 @@ import type { RootStackParamList } from "../navigation/RootStack";
 import { runtimeFacts } from "../runtimeFacts";
 import { usePhone } from "../start/usePhoneStart";
 import { strings } from "../strings";
-import { ErrorNote, List, Row } from "../ui";
+import { ErrorNote, List, Row, space } from "../ui";
 
 const facts = runtimeFacts();
 
@@ -26,8 +26,10 @@ export function HomeScreen() {
         renderItem={fact => <Row title={fact.label} value={fact.value} />}
         header={
           <>
-            {coreFailure ? <ErrorNote message={strings.connectionsUnavailable(coreFailure)} /> : null}
-            {phone?.notices.map((notice) => <ErrorNote key={notice} message={notice} />)}
+            <View style={styles.notes}>
+              {coreFailure ? <ErrorNote message={strings.connectionsUnavailable(coreFailure)} /> : null}
+              {phone?.notices.map((notice) => <ErrorNote key={notice} message={notice} />)}
+            </View>
             {internalBuild() ? (
               <Row testID="open-gallery" icon="palette" title="Component gallery" opens onPress={() => navigation.navigate("Gallery")} />
             ) : null}
@@ -38,4 +40,4 @@ export function HomeScreen() {
   );
 }
 
-const styles = StyleSheet.create({ screen: { flex: 1 } });
+const styles = StyleSheet.create({ screen: { flex: 1 }, notes: { gap: space.s } });
