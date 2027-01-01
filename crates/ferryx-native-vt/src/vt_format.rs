@@ -104,6 +104,7 @@ fn format(
 /// The formatter writes one grid row per line and cannot tell history from screen. Filling the
 /// screen with newlines up to this terminal's height would push its rows out of a shorter one, so
 /// the history is scrolled off by itself and the cursor is placed from the last row written.
+/// In a narrower terminal, rows below the cursor that wrap put it lower than it was.
 pub fn reconstruction_bytes(
     handle: NonNull<GhosttyTerminalImpl>,
 ) -> Result<Vec<u8>, NativeTerminalError> {
@@ -153,16 +154,25 @@ pub fn reconstruction_bytes(
         screen_row_fills_and_wraps(handle, row as u32, (cols - 1) as u16)
     };
 
+    // ED 22 moves the rows with text into the history, whatever they wrapped to, and leaves blank
+    // ones behind, which take one row at any width.
+    let blank_end = lines[..history]
+        .iter()
+        .rev()
+        .take_while(|line| shows_nothing(line))
+        .count();
+
     let mut out = Vec::with_capacity(leading.len() + content.len() + 256);
     push_changed_palette(&mut out, handle)?;
     out.extend_from_slice(leading);
     for (row, line) in lines.iter().enumerate() {
         out.extend_from_slice(line);
         if row + 1 == history {
-            // SU moves what it scrolls out into the history and stops at the height of the screen,
-            // so this leaves none of these rows on a screen of any height. DECSC and DECRC keep the
-            // style the next row starts with, which would fill the rows scrolled in.
-            out.extend_from_slice(format!("\x1b7\x1b[0m\x1b[{history}S\x1b8\x1b[H").as_bytes());
+            // DECSC and DECRC keep the style the next row starts with, which would fill the rows
+            // scrolled in. One SU for more rows would stop at the height of the screen.
+            out.extend_from_slice(b"\x1b7\x1b[0m\x1b[22J");
+            out.extend_from_slice(&b"\x1b[S".repeat(blank_end));
+            out.extend_from_slice(b"\x1b8\x1b[H");
         } else if row + 1 < lines.len() && !continues(row)? {
             out.extend_from_slice(b"\r\n");
         }
@@ -187,6 +197,18 @@ const DECAWM: u16 = 7;
 
 fn content_differs() -> NativeTerminalError {
     NativeTerminalError::InvalidValue("formatter content differs between passes".to_string())
+}
+
+/// Whether a formatted line only changes the style.
+fn shows_nothing(line: &[u8]) -> bool {
+    let mut rest = line;
+    while let Some(sequence) = rest.strip_prefix(b"\x1b[") {
+        let Some(end) = sequence.iter().position(|byte| (0x40..=0x7e).contains(byte)) else {
+            return false;
+        };
+        rest = &sequence[end + 1..];
+    }
+    rest.is_empty()
 }
 
 /// Whether the state after the content starts with DECSTBM or DECSLRM.
