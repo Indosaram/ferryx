@@ -34,8 +34,8 @@ use super::memory::{ForgetPayload, TeachPayload};
 use super::plan_parts::{self, PlanError};
 use super::wakes::{self, DependencyError};
 use super::{
-    execution_binding_of, goal_of, identity_of, waits_of, ChannelProvider, RunState,
-    SupervisorError, SupervisorGoal, SupervisorRuntime, WaitState, WaitTarget,
+    goal_of, identity_of, waits_of, ChannelProvider, OperationClass, RunState, SupervisorError,
+    SupervisorGoal, SupervisorRuntime, WaitState, WaitTarget,
 };
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
 use crate::goals::contract::{self, RequirementSpec};
@@ -186,9 +186,13 @@ impl DeliveryOutcome {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct ResolveDeliveryPayload {
     outcome: DeliveryOutcome,
+    /// The uncertain send the answer is about, as the goal view names it. Older clients leave
+    /// it out.
+    #[serde(default)]
+    uncertain_request_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -680,7 +684,7 @@ enum GoalPayload {
     Correct(CorrectPayload),
     Reason(Option<String>),
     Empty,
-    Resolve(DeliveryOutcome),
+    Resolve(ResolveDeliveryPayload),
     Depend(WaitTarget),
 }
 
@@ -707,7 +711,7 @@ fn goal_payload(action: Action, value: &Value) -> Result<GoalPayload, RequestFai
         }
         Action::ResolveDelivery => {
             let resolve: ResolveDeliveryPayload = payload(value)?;
-            GoalPayload::Resolve(resolve.outcome)
+            GoalPayload::Resolve(resolve)
         }
         Action::Depend => {
             let depend: DependPayload = payload(value)?;
@@ -811,13 +815,14 @@ async fn goal_action(
             extra.insert("modeChanged".into(), json!(mode_changed));
             insert_parts(&mut extra, parts);
         }
-        GoalPayload::Resolve(outcome) => {
+        GoalPayload::Resolve(answer) => {
+            let outcome = answer.outcome;
             let resolved = resolve_delivery(
                 pool,
                 &context.runtime,
                 &goal,
                 expected,
-                outcome,
+                answer,
                 by,
                 context.control.as_ref(),
             )
@@ -913,7 +918,6 @@ pub async fn cancel_goal(
     control: Option<&Arc<dyn AgentControl>>,
 ) -> Result<Value, RequestFailure> {
     let goal_id = goal.goal_id.as_str();
-    let parts = plan_parts::open_parts(pool, goal_id).await?;
     let mut tx = pool.begin_write().await?;
     let cancel = Command::Cancel {
         revision: revision_of(expected),
@@ -925,14 +929,23 @@ pub async fn cancel_goal(
     for work in applied.goals.iter().filter(|w| w.phase == Phase::Cancelled) {
         note_in(&mut tx, &work.goal_id, detail).await?;
     }
+    // Every worker to stop is read with the cancel, so no later read can lose one.
+    let target = stop_target(&mut tx, &applied, goal_id).await?;
+    let mut parts = Vec::new();
+    for work in applied.goals.iter().filter(|w| w.goal_id != goal_id) {
+        if work.phase == Phase::Cancelled {
+            let target = stop_target(&mut tx, &applied, &work.goal_id).await?;
+            parts.push((work.goal_id.clone(), target));
+        }
+    }
     tx.commit().await?;
     // The run queue stops a hub run when it hears of the cancel.
     announce(rt, &applied);
-    let mut stop = stop_worker(pool, control, &applied, goal_id, "cancel").await?;
+    let mut stop = send_stop(control, target).await;
     let mut stops = Vec::new();
-    for part in parts {
-        let stopped = stop_worker(pool, control, &applied, &part.goal_id, "cancel").await?;
-        stops.push(json!({"goalId": part.goal_id, "workerStop": stopped}));
+    for (part, target) in parts {
+        let stopped = send_stop(control, target).await;
+        stops.push(json!({"goalId": part, "workerStop": stopped}));
     }
     if let (false, Some(fields)) = (stops.is_empty(), stop.as_object_mut()) {
         fields.insert("parts".into(), Value::Array(stops));
@@ -1127,12 +1140,8 @@ async fn resume(
         .map_or(RunState::Paused.as_str(), ferryx_hub_work::Work::run_state))
 }
 
-/// Releases every approvable hold of an `awaiting_owner` goal under the goal's existing grant,
-/// and the same hold of its open parts, in one transaction with the switch of each released
-/// lane to `full` (the dispatcher sends a non-full goal's turns only with the owner, so the
-/// approval is the owner's standing approval for the remaining turns; reported as
-/// `modeChanged`). A spent turn budget, a revoked grant that is still revoked and a hold an
-/// approval cannot release are refused and nothing changes. Returns whether the mode changed.
+/// Closes the failed-step blocks of `goal` under its existing grant, and lets a waiting checker
+/// ask again at once.
 async fn retry(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
@@ -1141,11 +1150,11 @@ async fn retry(
     by: &str,
 ) -> Result<(), RequestFailure> {
     let goal_id = goal.goal_id.as_str();
+    let mut tx = pool.begin_write().await?;
     let command = Command::Retry {
         revision: revision_of(expected),
-        grant_present: grant_present(pool, goal).await?,
+        grant_present: grant_present(&mut tx, goal_id).await?,
     };
-    let mut tx = pool.begin_write().await?;
     let applied = command_in(&mut tx, rt, goal_id, command)
         .await
         .map_err(|error| match error {
@@ -1171,10 +1180,15 @@ async fn retry(
     note_released(&mut tx, &applied, &format!("retried by {by}")).await?;
     tx.commit().await?;
     announce(rt, &applied);
-    rt.poke_dispatcher();
     Ok(())
 }
 
+/// Releases every approvable hold of an `awaiting_owner` goal under the goal's existing grant,
+/// and the same hold of its open parts, in one transaction with the switch of each released
+/// lane to `full` (the dispatcher sends a non-full goal's turns only with the owner, so the
+/// approval is the owner's standing approval for the remaining turns; reported as
+/// `modeChanged`). A spent turn budget, a revoked grant that is still revoked and a hold an
+/// approval cannot release are refused and nothing changes. Returns whether the mode changed.
 async fn approve(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
@@ -1192,8 +1206,8 @@ async fn approve(
     }
     let goal_id = goal.goal_id.as_str();
     let detail = goal.state_detail.as_deref().unwrap_or("");
-    let grant_present = grant_present(pool, goal).await?;
     let mut tx = pool.begin_write().await?;
+    let grant_present = grant_present(&mut tx, goal_id).await?;
     let blocks = open_blocks(&mut tx, goal_id)
         .await
         .map_err(SupervisorError::from)?;
@@ -1259,23 +1273,24 @@ async fn approve(
 
 /// Whether what the dispatcher requires before it sends holds now: the supervisor's owner, a
 /// readable grant and the project's mapping on the target host.
-async fn grant_present(pool: &SqlitePool, goal: &SupervisorGoal) -> Result<bool, RequestFailure> {
-    let owner = identity_of(pool, &goal.owner_principal).await?;
-    if owner.is_none_or(|identity| identity.supervisor_id != goal.supervisor_id) {
-        return Ok(false);
-    }
-    if admission::goal_grant(pool, &goal.goal_id).await.is_err() {
-        return Ok(false);
-    }
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM supervisor_project_hosts h
-           JOIN supervisor_execution_bindings b ON b.host_id = h.host_id
-          WHERE h.project_id = ? AND b.goal_id = ?)",
+async fn grant_present(
+    conn: &mut sqlx::SqliteConnection,
+    goal_id: &str,
+) -> Result<bool, RequestFailure> {
+    // Its owner is still this supervisor's, and its project still has its bound host.
+    let grant: Option<String> = sqlx::query_scalar(
+        "SELECT g.operation_grant FROM supervisor_goals g
+           JOIN supervisor_identity i
+             ON i.owner_principal = g.owner_principal AND i.supervisor_id = g.supervisor_id
+           JOIN supervisor_execution_bindings b ON b.goal_id = g.goal_id
+           JOIN supervisor_project_hosts h
+             ON h.host_id = b.host_id AND h.project_id = g.project_id
+          WHERE g.goal_id = ? LIMIT 1",
     )
-    .bind(&goal.project_id)
-    .bind(&goal.goal_id)
-    .fetch_one(pool)
-    .await?)
+    .bind(goal_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(grant.is_some_and(|grant| serde_json::from_str::<Vec<OperationClass>>(&grant).is_ok()))
 }
 
 /// What an owner resolution of an uncertain delivery wrote.
@@ -1300,7 +1315,10 @@ pub(crate) async fn resend_uncertain(
         rt,
         goal,
         goal.revision,
-        DeliveryOutcome::NotDelivered,
+        ResolveDeliveryPayload {
+            outcome: DeliveryOutcome::NotDelivered,
+            uncertain_request_id: None,
+        },
         by,
         control.as_ref(),
     )
@@ -1316,10 +1334,12 @@ async fn resolve_delivery(
     rt: &SupervisorRuntime,
     goal: &SupervisorGoal,
     expected: i64,
-    outcome: DeliveryOutcome,
+    answer: ResolveDeliveryPayload,
     by: &str,
     control: Option<&Arc<dyn AgentControl>>,
 ) -> Result<Resolved, RequestFailure> {
+    let outcome = answer.outcome;
+    let about = answer.uncertain_request_id.as_deref();
     let goal_id = goal.goal_id.as_str();
     let mut tx = pool.begin_write().await?;
     let current = super::require_goal(&mut tx, goal_id).await?;
@@ -1343,8 +1363,10 @@ async fn resolve_delivery(
         .map_err(SupervisorError::from)?;
     let uncertain = work
         .attempt()
-        .map(|d| request_id(goal_id, d.request))
+        .map(|d| (request_id(goal_id, d.request), d.request.revision))
         .ok_or_else(nothing)?;
+    let (uncertain, sent_revision) = uncertain;
+    check_answered_send(&mut tx, goal_id, &uncertain, sent_revision, about).await?;
     let command = Command::ResolveSend {
         revision: revision_of(expected),
         resolution: match outcome {
@@ -1395,10 +1417,52 @@ async fn resolve_delivery(
         ),
     };
     note_released(&mut tx, &applied, &note).await?;
+    // The session is the one of the send answered for, and it is stopped before the
+    // dispatcher hears that the instruction may go out again.
+    let target = stop_target(&mut tx, &applied, goal_id).await?;
     tx.commit().await?;
+    send_stop(control, target).await;
     announce(rt, &applied);
-    stop_worker(pool, control, &applied, goal_id, "resend").await?;
     Ok(Resolved { uncertain, resend })
+}
+
+/// An answer is about one send, and the revision does not move when it is sent again. An answer
+/// that names its send must name the one still open; one that names none is taken only while no
+/// earlier send of this revision was already answered.
+async fn check_answered_send(
+    conn: &mut sqlx::SqliteConnection,
+    goal_id: &str,
+    open: &str,
+    revision: u64,
+    about: Option<&str>,
+) -> Result<(), RequestFailure> {
+    let stale = |message: String| RequestFailure::new("REVISION_CONFLICT", message);
+    if let Some(about) = about {
+        return if about == open {
+            Ok(())
+        } else {
+            Err(stale(format!(
+                "goal {goal_id} no longer waits on the send {about}; reload and answer again"
+            )))
+        };
+    }
+    // A claimed attempt that was superseded at this revision is one the owner answered for.
+    let answered: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_dispatches
+          WHERE goal_id = ? AND goal_revision = ? AND state = 'superseded' AND run_id IS NOT NULL
+            AND request_id <> ?)",
+    )
+    .bind(goal_id)
+    .bind(i64::try_from(revision).unwrap_or(i64::MAX))
+    .bind(open)
+    .fetch_one(conn)
+    .await?;
+    if answered {
+        return Err(stale(format!(
+            "goal {goal_id} was already answered for an earlier send; reload and answer again"
+        )));
+    }
+    Ok(())
 }
 
 fn request_id(goal_id: &str, request: RequestId) -> String {
@@ -1520,42 +1584,84 @@ fn corrected_instruction(carried: bool, revision: i64, correct: &CorrectPayload)
     text
 }
 
-/// Stops the worker a committed command asked to stop, when it is a pane: the run queue stops
-/// its own runs.
+/// The worker one attempt's stop is for, read with the command that asked for it.
+pub(super) struct StopTarget {
+    session: String,
+    host: Option<String>,
+    run_id: String,
+}
+
+/// The pane `applied` asks to stop for `goal_id`: none when nothing was asked, or when the run
+/// queue stops its own run. Read inside the transaction that asked, never afterwards, when the
+/// goal may already be bound to the next attempt's worker.
+pub(super) async fn stop_target(
+    conn: &mut sqlx::SqliteConnection,
+    applied: &Applied,
+    goal_id: &str,
+) -> Result<Option<StopTarget>, sqlx::Error> {
+    let Some((_, attempt)) = applied.stop_workers.iter().find(|(id, _)| id == goal_id) else {
+        return Ok(None);
+    };
+    let bound: Option<(String, String)> = sqlx::query_as(
+        "SELECT provider_session_id, host_id FROM supervisor_execution_bindings b
+          WHERE goal_id = ? AND provider_session_id IS NOT NULL
+            AND NOT EXISTS(SELECT 1 FROM supervisor_goal_runs r
+                 WHERE r.fap_thread = b.provider_session_id)",
+    )
+    .bind(goal_id)
+    .fetch_optional(conn)
+    .await?;
+    Ok(bound.map(|(session, host)| StopTarget {
+        session,
+        host: (host != LOCAL_HOST_ID).then_some(host),
+        run_id: attempt.run_id.clone(),
+    }))
+}
+
+/// Sends one stop and reports what became of it. The request id is the attempt's, so a repeat of
+/// it is one stop and the next attempt's stop is another.
+pub(super) async fn send_stop(
+    control: Option<&Arc<dyn AgentControl>>,
+    target: Option<StopTarget>,
+) -> Value {
+    let Some(StopTarget {
+        session,
+        host,
+        run_id,
+    }) = target
+    else {
+        return json!({"state": "no_live_run"});
+    };
+    let Some(control) = control else {
+        return json!({"state": "not_available", "sessionId": session,
+            "detail": "this process does not reach agent control; stop the worker explicitly"});
+    };
+    let op = AgentOp::Stop {
+        session_id: session.clone(),
+        request_id: format!("work-stop:{run_id}"),
+    };
+    match control.execute(host.as_deref(), op).await {
+        Ok(_) => json!({"state": "sent", "sessionId": session}),
+        Err(error) => json!({"state": "failed", "sessionId": session, "detail": error.to_string()}),
+    }
+}
+
+/// [`stop_target`] and [`send_stop`] for a command already committed. A target that cannot be
+/// read is reported, so the stops after it are still sent.
 pub(super) async fn stop_worker(
     pool: &SqlitePool,
     control: Option<&Arc<dyn AgentControl>>,
     applied: &Applied,
     goal_id: &str,
-    why: &str,
-) -> Result<Value, RequestFailure> {
-    let none = json!({"state": "no_live_run"});
-    let asked = applied.stop_workers.iter().any(|(id, _)| id == goal_id);
-    let Some(work) = applied.goals.iter().find(|w| w.goal_id == goal_id && asked) else {
-        return Ok(none);
-    };
-    let Some(binding) = execution_binding_of(pool, goal_id).await? else {
-        return Ok(none);
-    };
-    let Some(session) = binding.provider_session_id else {
-        return Ok(none);
-    };
-    if super::run_queue::is_run_thread(pool, &session).await? {
-        return Ok(none);
+) -> Value {
+    let read = async { stop_target(&mut *pool.acquire().await?, applied, goal_id).await };
+    match read.await {
+        Ok(target) => send_stop(control, target).await,
+        Err(error) => {
+            tracing::warn!(%error, %goal_id, "a worker to stop was not read");
+            json!({"state": "failed", "detail": error.to_string()})
+        }
     }
-    let host = (binding.host_id != LOCAL_HOST_ID).then_some(binding.host_id);
-    let Some(control) = control else {
-        return Ok(json!({"state": "not_available", "sessionId": session,
-            "detail": "this process does not reach agent control; stop the worker explicitly"}));
-    };
-    let op = AgentOp::Stop {
-        session_id: session.clone(),
-        request_id: format!("{goal_id}-{why}-r{}", work.revision),
-    };
-    Ok(match control.execute(host.as_deref(), op).await {
-        Ok(_) => json!({"state": "sent", "sessionId": session}),
-        Err(error) => json!({"state": "failed", "sessionId": session, "detail": error.to_string()}),
-    })
 }
 
 /// Clears a legacy lane pause row on a supervisor goal's lane, with its history line, inside
@@ -1696,7 +1802,14 @@ pub async fn goal_receipt(pool: &SqlitePool, goal_id: &str) -> Result<Value, Req
     let grant = admission::goal_grant(pool, goal_id).await.ok();
     let parts = plan_parts::parts_of(pool, goal_id).await?;
     let parent = plan_parts::parent_of(pool, goal_id).await?;
-    Ok(json!({
+    let uncertain: Option<String> = sqlx::query_scalar(
+        "SELECT request_id FROM supervisor_dispatches WHERE goal_id = ? AND state = 'uncertain'
+          ORDER BY id DESC LIMIT 1",
+    )
+    .bind(goal_id)
+    .fetch_optional(pool)
+    .await?;
+    let mut view = json!({
         "parentGoalId": parent,
         "parts": parts,
         "goalId": goal.goal_id,
@@ -1715,7 +1828,12 @@ pub async fn goal_receipt(pool: &SqlitePool, goal_id: &str) -> Result<Value, Req
         // Rework one past the limit only raises `limit_reached`; it was never a turn.
         "turnsUsed": turns_used.map(|used| turn_limit.map_or(used, |limit| used.min(limit))),
         "grant": grant,
-    }))
+    });
+    // What an answer to an uncertain send names.
+    if let (Some(uncertain), Some(fields)) = (uncertain, view.as_object_mut()) {
+        fields.insert("uncertainRequestId".into(), Value::String(uncertain));
+    }
+    Ok(view)
 }
 
 /// Supervisor goals for the snapshot: every open goal and the latest ended ones, and the

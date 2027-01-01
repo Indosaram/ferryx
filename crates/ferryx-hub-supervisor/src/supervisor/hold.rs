@@ -90,7 +90,7 @@ pub async fn slack_thread_command(
     for applied in &held {
         announce(rt, applied);
         for (goal_id, _) in &applied.stop_workers {
-            stop_worker(pool, control.as_ref(), applied, goal_id, "hold").await?;
+            stop_worker(pool, control.as_ref(), applied, goal_id).await;
         }
     }
     Ok(changed)
@@ -141,14 +141,7 @@ pub async fn confirm(
     tx.commit().await?;
     // The run queue stops a hub run when it hears of the pause.
     announce(&context.runtime, &applied);
-    let stop = stop_worker(
-        pool,
-        context.control.as_ref(),
-        &applied,
-        &goal.goal_id,
-        "hold",
-    )
-    .await?;
+    let stop = stop_worker(pool, context.control.as_ref(), &applied, &goal.goal_id).await;
     if stop["state"] == "failed" {
         // The confirmed hold remains set even when interruption fails.
         tracing::warn!(%stop, goal = %goal.goal_id, "held worker interruption failed");

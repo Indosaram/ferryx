@@ -3,6 +3,7 @@ use ferryx_hub_engine::spend_guard::*;
 use ferryx_hub_engine::supervisor::owner_commands::resume;
 use ferryx_hub_engine::supervisor::run_queue::RUN_HELD;
 use ferryx_hub_engine::supervisor::usage_limits::STOPPED;
+use ferryx_hub_work::{testkit, BlockKind, BlockRef, Phase};
 use sqlx::SqlitePool;
 
 fn offer(id: &str, message: &str) -> serde_json::Value {
@@ -526,16 +527,20 @@ async fn unposted(pool: &SqlitePool) -> Vec<String> {
 /// is sent only while the task waits: not once it runs, is paused or is over.
 #[tokio::test]
 async fn a_waiting_task_is_told_only_while_it_waits() {
-    for over in [
-        "UPDATE supervisor_goals SET run_state = 'running'",
-        "UPDATE lanes SET status = 'closed';
-         UPDATE supervisor_goals SET run_state = 'completed'",
-        "UPDATE supervisor_goals SET run_state = 'paused'",
-        "UPDATE lanes SET queued_reason = NULL",
-        "UPDATE lanes SET queued_reason = 'RUN_QUEUED: no slot is free'",
+    // What ends the wait: a lane write, or a state of the goal set through the work store.
+    let paused: &[(BlockKind, Option<BlockRef>)] = &[(BlockKind::OwnerPause, None)];
+    for (over, goal_ends) in [
+        ("running", Some((Phase::Running, &[][..]))),
+        ("done", Some((Phase::Done, &[][..]))),
+        ("paused", Some((Phase::Queued, paused))),
+        ("UPDATE lanes SET queued_reason = NULL", None),
+        (
+            "UPDATE lanes SET queued_reason = 'RUN_QUEUED: no slot is free'",
+            None,
+        ),
     ] {
         let pool = ferryx_hub_core::storage::memory().await.unwrap();
-        pinned_goal(&pool, "provider/large").await;
+        let goal = pinned_goal(&pool, "provider/large").await;
         for why in ["harness omo is not installed", "harness claude is fenced"] {
             goal_waits(&pool, Some(why)).await;
             for _ in 0..2 {
@@ -545,7 +550,14 @@ async fn a_waiting_task_is_told_only_while_it_waits() {
             assert_eq!(posts.len(), 1, "{posts:?}");
             assert!(posts[0].contains(why), "{posts:?}");
         }
-        sqlx::raw_sql(over).execute(&pool).await.unwrap();
+        match goal_ends {
+            Some((phase, blocks)) => {
+                testkit::put(&pool, &goal, phase, blocks).await.unwrap();
+            }
+            None => {
+                sqlx::raw_sql(over).execute(&pool).await.unwrap();
+            }
+        }
         // The outbox asks before it posts, also between two passes that queue.
         drop_ended_waits(&pool).await.unwrap();
         assert!(unposted(&pool).await.is_empty(), "{over}");
@@ -559,13 +571,11 @@ async fn a_held_delivery_review_is_told_while_it_waits() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let goal = pinned_goal(&pool, "provider/large").await;
     goal_waits(&pool, Some("over the limit")).await;
-    sqlx::raw_sql(
-        "UPDATE lanes SET status = 'verified_done';
-         UPDATE supervisor_goals SET run_state = 'completed'",
-    )
-    .execute(&pool)
-    .await
-    .unwrap();
+    testkit::put(&pool, &goal, Phase::Done, &[]).await.unwrap();
+    sqlx::query("UPDATE lanes SET status = 'verified_done'")
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query(
         "INSERT INTO supervisor_deliveries(goal_id, mode, state, head, created_at, updated_at)
          VALUES(?, 'local', 'reviewing', 'abc', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
@@ -1018,8 +1028,8 @@ async fn pinned_goal(pool: &SqlitePool, model: &str) -> String {
     .unwrap();
     let goal = "5b0e4c1e-7a2f-4d0c-9a53-0c1d2e3f4a5b".to_owned();
     sqlx::query(
-            "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key, owner_principal, run_state, created_at, updated_at)
-             SELECT ?, i.supervisor_id, p.project_id, 'ledger', i.owner_principal, 'ready', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+            "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key, owner_principal, created_at, updated_at)
+             SELECT ?, i.supervisor_id, p.project_id, 'ledger', i.owner_principal, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
              FROM supervisor_identity i JOIN supervisor_projects p ON p.supervisor_id = i.supervisor_id",
         )
         .bind(&goal)

@@ -5,9 +5,10 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
-use ferryx_hub::agent_control::{AgentOp, RecordingControl};
+use ferryx_hub::agent_control::{AgentControl, AgentOp, RecordingControl};
 use ferryx_hub::goals::contract::{contract_of, RequirementSpec};
 use ferryx_hub::goals::types::GoalMode;
+use ferryx_hub::supervisor::changes::Change;
 use ferryx_hub::supervisor::orchestration::PlanPart;
 use ferryx_hub::supervisor::plan_parts::submit_plan;
 use ferryx_hub::supervisor::request::{
@@ -22,8 +23,8 @@ use ferryx_hub::supervisor::{
     DEFAULT_TURN_LIMIT,
 };
 use ferryx_hub_work::{
-    store, testkit, Attempt, BlockKind, BlockRef, Command, NotSentReason, Phase, RunFailure,
-    RunOutcome,
+    store, testkit, Attempt, BlockKind, BlockRef, Command, NotSentReason, Phase, Refusal,
+    RunFailure, RunOutcome,
 };
 
 const OWNER: &str = "slack:T1:U-owner";
@@ -138,6 +139,9 @@ async fn fingerprint(pool: &SqlitePool) -> Vec<(String, i64)> {
         "supervisor_state_events",
         "lane_goal",
         "lane_goal_requirements",
+        "lanes",
+        "work_blocks",
+        "work_outbox",
     ] {
         let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
             .fetch_one(pool)
@@ -145,6 +149,20 @@ async fn fingerprint(pool: &SqlitePool) -> Vec<(String, i64)> {
             .unwrap();
         rows.push((table.to_owned(), count));
     }
+    let held: Option<String> = sqlx::query_scalar(
+        "SELECT group_concat(goal_id || ':' || kind || ':' || coalesce(closed_at_ms, 'open'), ',')
+           FROM work_blocks",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    rows.push((held.unwrap_or_default(), 0));
+    let lanes: Option<String> =
+        sqlx::query_scalar("SELECT group_concat(key || ':' || status, ',') FROM lanes")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    rows.push((lanes.unwrap_or_default(), 0));
     let digest: Option<String> = sqlx::query_scalar(
         "SELECT group_concat(goal_id || ':' || run_state || ':' || revision, ',') FROM supervisor_goals",
     )
@@ -247,16 +265,21 @@ async fn open_blocks(pool: &SqlitePool, goal_id: &str) -> Vec<String> {
 async fn assert_gated(pool: &SqlitePool, goal_id: &str) {
     assert!(!open_blocks(pool, goal_id).await.is_empty());
     let claimed = try_apply(pool, goal_id, claim_command(goal_id)).await;
-    assert!(claimed.is_err(), "claimed under a block: {claimed:?}");
+    assert!(
+        matches!(claimed, Err(store::StoreError::Refused(Refusal::Blocked))),
+        "claimed under a block: {claimed:?}"
+    );
 }
 
 /// After the release exactly one instruction is claimed, and it cannot be claimed again.
 async fn assert_one_claim(pool: &SqlitePool, goal_id: &str) {
     assert_eq!(ready_instructions(pool, goal_id).await.len(), 1);
     apply(pool, goal_id, claim_command(goal_id)).await;
-    assert!(try_apply(pool, goal_id, claim_command(goal_id))
-        .await
-        .is_err());
+    let again = try_apply(pool, goal_id, claim_command(goal_id)).await;
+    assert!(
+        matches!(again, Err(store::StoreError::Refused(Refusal::Stale))),
+        "claimed twice: {again:?}"
+    );
     assert!(ready_instructions(pool, goal_id).await.is_empty());
 }
 
@@ -1247,7 +1270,6 @@ fn announced(
     changes: &mut tokio::sync::broadcast::Receiver<ferryx_hub::supervisor::changes::Change>,
     goal_id: &str,
 ) -> bool {
-    use ferryx_hub::supervisor::changes::Change;
     use tokio::sync::broadcast::error::TryRecvError;
     let mut seen = false;
     loop {
@@ -1449,13 +1471,20 @@ async fn approve_with_nothing_to_release_is_refused_and_resume_holds_instead_of_
         &fixture.pool,
         &paused_goal,
         Phase::Queued,
-        &[
-            (BlockKind::OwnerPause, None),
-            (BlockKind::OwnerDecision, Some(BlockRef::NothingToSend)),
-        ],
+        &[(BlockKind::OwnerPause, None)],
     )
     .await
     .unwrap();
+    // A paused goal with no instruction at all: the resume has to ask the owner.
+    sqlx::query("DELETE FROM supervisor_dispatches WHERE goal_id = ?")
+        .bind(&paused_goal)
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        open_blocks(&fixture.pool, &paused_goal).await,
+        ["owner_pause"]
+    );
     let (_, at) = state(&fixture.pool, &paused_goal).await;
     let resumed = handle(
         &fixture.pool,
@@ -1471,6 +1500,23 @@ async fn approve_with_nothing_to_release_is_refused_and_resume_holds_instead_of_
         .starts_with("OWNER_DECISION_NEEDED"));
 }
 
+async fn legacy_pause_row(pool: &SqlitePool, lane: &str) {
+    sqlx::query("INSERT INTO lane_pauses(lane_key, paused_by, paused_at) VALUES(?, 'desktop', ?)")
+        .bind(lane)
+        .bind("2026-01-01T00:00:00Z")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn open_pause_rows(pool: &SqlitePool, lane: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM lane_pauses WHERE lane_key = ? AND resumed_at IS NULL")
+        .bind(lane)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn resume_clears_a_legacy_lane_pause_row_so_the_dispatcher_does_not_hold_it_again() {
     let fixture = fixture().await;
@@ -1482,14 +1528,7 @@ async fn resume_clears_a_legacy_lane_pause_row_so_the_dispatcher_does_not_hold_i
             .await
             .unwrap();
     // A row written by the pre-T13 legacy pause path on a supervisor lane.
-    ferryx_hub::lanes::pause::pause(
-        &fixture.pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &lane,
-        "desktop",
-    )
-    .await
-    .unwrap();
+    legacy_pause_row(&fixture.pool, &lane).await;
     handle(
         &fixture.pool,
         &context(OWNER),
@@ -1506,9 +1545,7 @@ async fn resume_clears_a_legacy_lane_pause_row_so_the_dispatcher_does_not_hold_i
     .unwrap();
     assert_eq!(resumed["runState"], "ready");
     assert!(
-        !ferryx_hub::lanes::pause::is_paused(&fixture.pool, &lane)
-            .await
-            .unwrap(),
+        open_pause_rows(&fixture.pool, &lane).await == 0,
         "the lane pause row is cleared"
     );
     assert_eq!(ready_instructions(&fixture.pool, &goal_id).await.len(), 1);
@@ -1521,14 +1558,7 @@ async fn resume_clears_a_legacy_lane_pause_row_so_the_dispatcher_does_not_hold_i
             .fetch_one(&fixture.pool)
             .await
             .unwrap();
-    ferryx_hub::lanes::pause::pause(
-        &fixture.pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &other_lane,
-        "desktop",
-    )
-    .await
-    .unwrap();
+    legacy_pause_row(&fixture.pool, &other_lane).await;
     let changed = ferryx_hub::supervisor::request::lane_pause(
         &fixture.pool,
         &context(OWNER),
@@ -1538,11 +1568,7 @@ async fn resume_clears_a_legacy_lane_pause_row_so_the_dispatcher_does_not_hold_i
     .await
     .unwrap();
     assert_eq!(changed, Some(true));
-    assert!(
-        !ferryx_hub::lanes::pause::is_paused(&fixture.pool, &other_lane)
-            .await
-            .unwrap()
-    );
+    assert!(open_pause_rows(&fixture.pool, &other_lane).await == 0);
     assert_eq!(
         state(&fixture.pool, &other).await,
         (RunState::Ready, 1),
@@ -2061,6 +2087,13 @@ async fn an_open_part_of_a_cancelled_parent_is_cleared_by_the_owner() {
     .execute(&fixture.pool)
     .await
     .unwrap();
+    // The part is held with its instruction still queued, as the old hub left it.
+    let hold = Command::OpenBlock {
+        kind: BlockKind::OwnerDecision,
+        reference: None,
+    };
+    apply(&fixture.pool, &part, hold).await;
+    assert_eq!(ready_instructions(&fixture.pool, &part).await.len(), 1);
     let (_, revision) = state(&fixture.pool, &part).await;
     let cancelled = handle(
         &fixture.pool,
@@ -2070,6 +2103,11 @@ async fn an_open_part_of_a_cancelled_parent_is_cleared_by_the_owner() {
     .await
     .unwrap();
     assert_eq!(cancelled["runState"], "cancelled");
+    assert!(open_blocks(&fixture.pool, &part).await.is_empty());
+    assert!(
+        ready_instructions(&fixture.pool, &part).await.is_empty(),
+        "nothing left to type"
+    );
 }
 
 /// What the run watcher reports once the asked stop took effect.
@@ -2114,14 +2152,12 @@ async fn run_rows(pool: &SqlitePool, goal_id: &str) -> Vec<String> {
 #[tokio::test]
 async fn pause_stops_the_worker_and_resume_runs_once_or_checks_a_finished_run() {
     let fixture = fixture().await;
-    for (message, phase, after, ready) in [
-        ("run", Phase::Running, "ready", 1),
-        ("finished", Phase::Checking, "verifying", 0),
+    for (message, finished, after, ready) in [
+        ("run", false, "ready", 1),
+        ("finished", true, "verifying", 0),
     ] {
         let goal_id = admit(&fixture, message).await;
-        testkit::put(&fixture.pool, &goal_id, phase, &[])
-            .await
-            .unwrap();
+        start_run(&fixture.pool, &goal_id).await;
         let control = Arc::new(RecordingControl::default());
         let mut ctx = context(OWNER);
         ctx.control = Some(control.clone());
@@ -2134,8 +2170,11 @@ async fn pause_stops_the_worker_and_resume_runs_once_or_checks_a_finished_run() 
         .await
         .unwrap();
         assert_eq!(paused["runState"], "paused");
-        assert_eq!(control.ops().len(), usize::from(phase == Phase::Running));
-        if phase == Phase::Running {
+        assert_eq!(control.ops().len(), 1);
+        // The worker either obeys the stop, or had finished just before it.
+        if finished {
+            settle(&fixture.pool, &goal_id).await;
+        } else {
             report_interrupted(&fixture.pool, &goal_id).await;
         }
         let open = run_rows(&fixture.pool, &goal_id).await;
@@ -2290,4 +2329,122 @@ async fn a_plan_cancel_interrupted_at_every_write_cancels_all_parts_or_none() {
     for goal_id in std::iter::once(&parent).chain(&parts) {
         assert_eq!(state(&fixture.pool, goal_id).await.0, RunState::Cancelled);
     }
+}
+
+/// Finds at the moment of each stop whether the goal change had been announced, which is what
+/// wakes the dispatcher.
+struct StopOrder {
+    changes: std::sync::Mutex<tokio::sync::broadcast::Receiver<Change>>,
+    goal_id: String,
+    stops: std::sync::Mutex<Vec<(String, String, bool)>>,
+}
+
+#[async_trait::async_trait]
+impl AgentControl for StopOrder {
+    async fn execute(
+        &self,
+        _host_id: Option<&str>,
+        op: AgentOp,
+    ) -> ferryx_hub::error::Result<Value> {
+        if let AgentOp::Stop {
+            session_id,
+            request_id,
+        } = op
+        {
+            let heard = announced(&mut self.changes.lock().unwrap(), &self.goal_id);
+            let stop = (session_id, request_id, heard);
+            self.stops.lock().unwrap().push(stop);
+        }
+        Ok(json!({}))
+    }
+}
+
+#[tokio::test]
+async fn not_delivered_stops_the_answered_attempt_before_the_dispatcher_hears() {
+    let fixture = fixture().await;
+    let goal_id = admit(&fixture, "so1").await;
+    make_uncertain(&fixture.pool, &goal_id).await;
+    let run_id = attempt(&fixture.pool, &goal_id).await.run_id;
+    let changes = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread()
+        .changes()
+        .subscribe();
+    let control = Arc::new(StopOrder {
+        changes: changes.into(),
+        goal_id: goal_id.clone(),
+        stops: Default::default(),
+    });
+    let mut ctx = context(OWNER);
+    ctx.control = Some(control.clone());
+    let answer = json!({"outcome": "not_delivered"});
+    handle(
+        &fixture.pool,
+        &ctx,
+        goal_call("resolve_delivery", &goal_id, 1, answer),
+    )
+    .await
+    .unwrap();
+    let stops = control.stops.lock().unwrap().clone();
+    assert_eq!(
+        stops,
+        [("pane-1".to_owned(), format!("work-stop:{run_id}"), false)]
+    );
+}
+
+#[tokio::test]
+async fn a_late_answer_for_an_answered_send_never_answers_the_next_one() {
+    let fixture = fixture().await;
+    let pool = &fixture.pool;
+    let goal_id = admit(&fixture, "la1").await;
+    let first = make_uncertain(pool, &goal_id).await;
+    let answer = |about: Option<&str>| {
+        let mut payload = json!({"outcome": "not_delivered"});
+        if let Some(about) = about {
+            payload["uncertainRequestId"] = json!(about);
+        }
+        goal_call("resolve_delivery", &goal_id, 1, payload)
+    };
+    handle(pool, &context(OWNER), answer(None)).await.unwrap();
+
+    // The resend goes out and is lost too, at the same revision.
+    let second: String = sqlx::query_scalar(
+        "SELECT request_id FROM supervisor_dispatches WHERE goal_id = ? AND state = 'ready'",
+    )
+    .bind(&goal_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let claim = Command::Claim {
+        run_id: format!("run-{second}"),
+        harness_id: "omo".into(),
+        account_id: String::new(),
+    };
+    apply(pool, &goal_id, claim).await;
+    let unknown = Command::SendUnknown {
+        attempt: attempt(pool, &goal_id).await,
+        code: "SEND_TIMEOUT".into(),
+    };
+    apply(pool, &goal_id, unknown).await;
+
+    let before = fingerprint(pool).await;
+    for late in [None, Some(first.as_str())] {
+        let refused = handle(pool, &context(OWNER), answer(late))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (refused.code.as_str(), refused.status),
+            ("REVISION_CONFLICT", 409),
+            "{late:?}: {refused}"
+        );
+        assert!(refused.to_string().contains("reload"), "{refused}");
+        assert_eq!(fingerprint(pool).await, before, "{late:?}");
+    }
+
+    let view = ferryx_hub::supervisor::request::goal_receipt(pool, &goal_id)
+        .await
+        .unwrap();
+    assert_eq!(view["uncertainRequestId"], second.as_str(), "{view}");
+    let answered = handle(pool, &context(OWNER), answer(Some(&second)))
+        .await
+        .unwrap();
+    assert_eq!(answered["resolvedRequestId"], second.as_str());
 }
