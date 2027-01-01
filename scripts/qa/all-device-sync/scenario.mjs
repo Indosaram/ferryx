@@ -194,7 +194,11 @@ export async function scenario({ cluster, plan, options, report }) {
     // Another desktop may share the X server.
     const windows = (await x11(env, 'search', '--all', '--onlyvisible', '--pid', String(running()), '--name', '.')).trim().split('\n');
     for (const window of windows) await x11(env, 'windowactivate', '--sync', window, 'key', '--clearmodifiers', 'alt+F4');
-    await waitUntil(() => !running(), { timeoutMs: 20_000, label: `${desktop.name} gone after its window closed` });
+    await waitUntil(() => !running(), { timeoutMs: 20_000, label: `${desktop.name} gone after its window closed` }).catch((error) => {
+      if (!desktop.old) throw error;
+      inform(desktop, 'quit', error.message);
+      process.kill(running(), 'SIGKILL');
+    });
     clients.splice(clients.indexOf(desktop), 1);
     desktop.driver.child.expected = true;
     desktop.driver.child.kill('SIGKILL');
