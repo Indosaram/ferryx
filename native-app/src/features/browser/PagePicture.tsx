@@ -1,56 +1,49 @@
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { Image, StyleSheet } from "react-native";
 
 import { toBase64 } from "../files/reference";
 import type { Frame } from "./reference";
 
 /**
- * The newest frame. It is decoded in a second picture behind the visible one and comes to the
+ * The newest frame. It is decoded in a picture of its own behind the visible one and comes to the
  * front when it is ready, because a picture that gets a new source is blank for a moment.
  */
 export function PagePicture({ frame, onShown }: { frame: Frame | null; onShown: (frame: Frame) => void }) {
-  const [slots, setSlots] = useState<readonly [Frame | null, Frame | null]>([null, null]);
-  const [front, setFront] = useState<0 | 1>(0);
-  const facing = useRef(front);
-  facing.current = front;
-  useEffect(() => {
-    if (!frame) return;
-    const behind = facing.current === 0 ? 1 : 0;
-    setSlots(([first, second]) => (behind === 0 ? [frame, second] : [first, frame]));
-  }, [frame]);
-
-  const picture = (slot: 0 | 1) => {
-    const shown = slots[slot];
+  const [front, setFront] = useState<Frame | null>(null);
+  const pictures = frame && frame !== front ? [front, frame] : [front];
+  return pictures.map((shown) => {
     if (!shown) return null;
-    const settle = () => onShown(shown);
+    const { key, uri } = pictureOf(shown);
     return (
       <Image
-        key={slot}
-        testID={`page-picture-${slot}`}
+        // A picture of its own for every frame: one that gets the same bytes again never says that it loaded.
+        key={key}
+        testID={`page-picture-${shown.seq}`}
         accessible={false}
-        source={{ uri: `data:image/${shown.format};base64,${encoded(shown)}` }}
+        source={{ uri }}
         resizeMode="contain"
         fadeDuration={0}
-        style={[StyleSheet.absoluteFill, { opacity: front === slot ? 1 : 0 }]}
+        style={[StyleSheet.absoluteFill, { opacity: shown === front ? 1 : 0 }]}
         onLoad={() => {
-          setFront(slot);
-          settle();
+          setFront(shown);
+          onShown(shown);
         }}
-        onError={settle}
+        onError={() => onShown(shown)}
       />
     );
-  };
-  return (
-    <>
-      {picture(0)}
-      {picture(1)}
-    </>
-  );
+  });
 }
 
-const texts = new WeakMap<Frame, string>();
-function encoded(frame: Frame): string {
-  const text = texts.get(frame) ?? toBase64(frame.imageBytes);
-  texts.set(frame, text);
-  return text;
+type Picture = Readonly<{ key: string; uri: string }>;
+const made = new WeakMap<Frame, Picture>();
+let count = 0;
+
+/** A stream opened again may count from the start, so stream and number alone do not tell two frames apart. */
+function pictureOf(frame: Frame): Picture {
+  const known = made.get(frame);
+  if (known) return known;
+  const { metadata, seq, format, imageBytes } = frame;
+  const picture = { key: `${metadata.streamId}-${seq}-${(count += 1)}`, uri: `data:image/${format};base64,${toBase64(imageBytes)}` };
+  made.set(frame, picture);
+  return picture;
 }
