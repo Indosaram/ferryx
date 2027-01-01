@@ -1165,6 +1165,45 @@ mod tests {
         }
     }
 
+    /// A pane is repainted from what an earlier repaint put into it, again and again.
+    #[test]
+    fn a_chain_of_repaints_keeps_every_run_of_blank_rows() {
+        let red = "\x1b[41m\x1b[K\x1b[0m\r\n";
+        for (blank, runs) in [
+            ("\r\n", vec![1, 3, 29, 30, 31, 40, 100]),
+            (red, vec![3, 13, 29, 30, 31, 100]),
+        ] {
+            for run in runs {
+                // The run ends the history, or a row of it below the run does.
+                for below in [30, 31, 35] {
+                    let after: String = (0..below).map(|line| format!("\r\nafter {line}")).collect();
+                    let mut first = ScreenMirror::new(60, 30).unwrap();
+                    let printed = blank.repeat(run) + &after[2..];
+                    // The change of style is written at the start of the first blank row.
+                    first.feed(format!("\x1b[31mbefore\x1b[0m\r\n{printed}").as_bytes());
+                    let text = |mirror: &ScreenMirror| {
+                        mirror_rows(mirror).join("\n").trim_end().to_string()
+                    };
+                    let mut repaint = first.repaint().unwrap();
+                    for round in 1..=3 {
+                        for rows in [12, 30, 50] {
+                            let mut pane = ScreenMirror::new(60, rows).unwrap();
+                            pane.feed(&repaint);
+                            assert_eq!(
+                                text(&pane),
+                                text(&first),
+                                "{run} rows of {blank:?}, {below} below, repaint {round}, {rows} high"
+                            );
+                            if rows == 30 {
+                                repaint = pane.repaint().unwrap();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// The viewer has a theme of its own.
     #[test]
     fn a_repaint_sets_only_the_colors_a_program_changed() {

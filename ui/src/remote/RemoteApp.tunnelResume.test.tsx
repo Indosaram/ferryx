@@ -37,9 +37,11 @@ function body(value: unknown) {
   return { status: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify(value)) };
 }
 
+type FetchLike = (path: string, init?: { method?: string; body?: string; signal?: AbortSignal }) => Promise<unknown>;
+
 type FakeTunnel = {
   isClosed: boolean;
-  fetchLike: ReturnType<typeof vi.fn>;
+  fetchLike: Mock<FetchLike>;
   openWebSocket: ReturnType<typeof vi.fn>;
   close: Mock<() => void>;
 };
@@ -47,7 +49,7 @@ type FakeTunnel = {
 function makeTunnel(): FakeTunnel {
   const tunnel: FakeTunnel = {
     isClosed: false,
-    fetchLike: vi.fn(),
+    fetchLike: vi.fn<FetchLike>(),
     openWebSocket: vi.fn(),
     close: vi.fn<() => void>(() => {
       tunnel.isClosed = true;

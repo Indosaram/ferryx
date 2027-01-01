@@ -17,7 +17,7 @@ const layout = {
 };
 const expected = documentTabs(layout);
 const desktop = [{ id: 't1', label: 'build' }, { id: 't2', label: 'Docs' }];
-const phone = [{ sessionId: 's1', label: 'build' }, { sessionId: 's2', label: 'build' }];
+const phone = [{ sessionId: 's1', label: 'build' }, { sessionId: 's2', label: 'build (2)' }];
 
 describe('comparison with the owner document', () => {
   test('equal lists have no differences', () => {
@@ -38,6 +38,8 @@ describe('comparison with the owner document', () => {
     ['an extra session', [...phone, { sessionId: 's9', label: 'x' }]],
     ['another order', phone.toReversed()],
     ['an old name', [phone[0], { sessionId: 's2', label: 'Terminal' }]],
+    ['a second pane without its number', [phone[0], { sessionId: 's2', label: 'build' }]],
+    ['a wrong number', [phone[0], { sessionId: 's2', label: 'build (3)' }]],
   ])('a phone with %s differs', (_, shown) => {
     expect(phoneDifferences(expected, shown)).toHaveLength(1);
   });

@@ -393,6 +393,32 @@ describe("the document of the worktree on screen", () => {
     expect(native.getTerminalRemoteStatus.mock.calls.length).toBeLessThan(inFirstMinute + 16);
   });
 
+  it("keeps asking every few seconds who controls a pane that reconnects", async () => {
+    native.pairedTerminalReattach.mockResolvedValue("daemon-session:proxy");
+    native.getTerminalRemoteStatus.mockResolvedValue({
+      type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false, paired: { state: "reconnecting", generation: 1, failure: null },
+    });
+    const project: RegisteredProject = {
+      workspaceId: "ws", repoRoot: MAIN, target: { kind: "pairedDaemon", hostId: "host" }, remoteWorkspaceId: "remote",
+    };
+    const adapter = {
+      context: { hostId: "host", generation: "1" },
+      layoutGet: async () => ({ layout: stored }),
+      sessions: async () => ({ completeness: "complete", sessions: ["s-m", "s-new"].map((sessionId) => ({
+        target: { sessionId, daemonEpoch: "7", machineId: "machine" }, cwd: MAIN, worktree: null, running: true,
+      })) }),
+    } as unknown as PairedDaemonProjectAdapter;
+    const window = desktop([web("a")], { project, adapter, worktreePath: MAIN, wireKey: "main" });
+    stored = { workspaceId: "ws", worktreeKey: "main", revision: 2, tabs: [terminal("new"), web("w")] };
+
+    await window.pass();
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    const inFirstHour = native.getTerminalRemoteStatus.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(native.getTerminalRemoteStatus.mock.calls.length).toBeGreaterThanOrEqual(inFirstHour + 5);
+  });
+
   it("leaves a pane alone once an announcement says what its proxy does", async () => {
     native.pairedTerminalReattach.mockResolvedValue("daemon-session:proxy");
     const project: RegisteredProject = {

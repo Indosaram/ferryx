@@ -1334,6 +1334,24 @@ async fn a_second_cut_does_not_forget_what_the_first_one_lost() {
     assert!(kept.contains(notice), "{kept:?}");
 }
 
+/// Output went missing twice, and a later replay reaches back to the second gap only.
+#[tokio::test]
+async fn a_replay_that_fills_the_later_gap_does_not_hide_the_earlier_one() {
+    let replays = vec![
+        ((62, 40), 9, "first\r\n".into()),
+        ((62, 40), 16, "second\r\n".into()),
+        ((62, 40), 21, "third\r\n".into()),
+        ((62, 40), 30, "last\r\n".into()),
+    ];
+    let sent = [(None, false), (Some(15), true), (Some(20), true), (Some(12), true)];
+    let pane = replayed_from(replays, (62, 40), &sent).await;
+    let published = String::from_utf8(pane.published).unwrap();
+    let kept = published.rsplit("\x1bc").next().unwrap();
+    assert!(kept.contains("last"), "{kept:?}");
+    let notice = crate::terminal::screen_mirror::GAP_SEAM_TEXT;
+    assert!(kept.contains(notice), "{kept:?}");
+}
+
 /// What the owner retains takes the place of all the pane holds, which may reach back further:
 /// because the ring no longer continues the pane, or because it ran at several sizes meanwhile.
 #[tokio::test]

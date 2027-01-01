@@ -37,6 +37,8 @@ const { capturedProps, socketOpenCalls, socketErrors, deferredSignal } = vi.hois
       createWebSocket?: (path: string) => Promise<any>;
       takeover?: boolean;
       takeoverUntil?: number;
+      takeoverAsked?: boolean;
+      onTakeoverAsked?: () => void;
       onTakeOver?: () => void;
       onTakeoverConsumed?: () => void;
     }>,
@@ -47,7 +49,7 @@ const { capturedProps, socketOpenCalls, socketErrors, deferredSignal } = vi.hois
 });
 
 vi.mock("./RemoteTerminal", () => ({
-  RemoteTerminal: (props: { sessionId?: string; createWebSocket?: (path: string) => Promise<any>; takeover?: boolean; takeoverUntil?: number; onTakeOver?: () => void; onTakeoverConsumed?: () => void }) => {
+  RemoteTerminal: (props: { sessionId?: string; createWebSocket?: (path: string) => Promise<any>; takeover?: boolean; takeoverUntil?: number; takeoverAsked?: boolean; onTakeoverAsked?: () => void; onTakeOver?: () => void; onTakeoverConsumed?: () => void }) => {
     const { sessionId, createWebSocket } = props;
     capturedProps.push(props);
 
@@ -364,12 +366,16 @@ describe("RemoteApp createWebSocket factory stability regression", () => {
     expect(requested.takeoverUntil).toBeGreaterThanOrEqual(pressedAt + TAKEOVER_PRESS_LIFETIME_MS);
     expect(requested.takeoverUntil).toBeLessThanOrEqual(Date.now() + TAKEOVER_PRESS_LIFETIME_MS);
     expect(socketOpenCalls.length).toBe(opensBefore + 1);
+    act(() => requested.onTakeoverAsked!());
+    expect(capturedProps[capturedProps.length - 1].takeoverAsked).toBe(true);
     act(() => requested.onTakeoverConsumed!());
     expect(capturedProps[capturedProps.length - 1].takeover).toBe(false);
     expect(socketOpenCalls.length).toBe(opensBefore + 1);
 
+    // A new press was not sent yet, whatever became of the last one.
     act(() => capturedProps[capturedProps.length - 1].onTakeOver!());
     expect(capturedProps[capturedProps.length - 1].takeover).toBe(true);
+    expect(capturedProps[capturedProps.length - 1].takeoverAsked).toBe(false);
     act(() => requested.onTakeoverConsumed!());
     expect(capturedProps[capturedProps.length - 1].takeover).toBe(true);
   });

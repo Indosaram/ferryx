@@ -1131,6 +1131,7 @@ describe("remote terminal grid contract", () => {
   it.each([
     ["the same device still holds it", 3, "Studio", true],
     ["somebody took it since", 5, "Laptop", false],
+    ["a device of the same name took it since", 5, "Studio", false],
     ["another device holds it since", 3, "Laptop", false],
     ["an older machine cannot say who took it", undefined, "Studio", false],
   ])("after a takeover whose answer was lost asks first, and when %s", async (_case, takenGeneration, holder, repeats) => {

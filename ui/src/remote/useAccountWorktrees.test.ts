@@ -640,10 +640,41 @@ describe("a first load that fails", () => {
     }
   });
 
-  it("is not tried again once the session is refused", async () => {
+  it("is tried again when the machine list never ends", async () => {
     vi.useFakeTimers();
     try {
-      vi.mocked(listMachines).mockRejectedValue(new AccountSessionError("UNAUTHORIZED", "expired", 401));
+      vi.spyOn(accountAttachModule, "getOrCreateAttachKey").mockResolvedValue({ publicKey: "pub", privateKey: "priv" });
+      vi.mocked(listMachines).mockReturnValueOnce(new Promise(() => {}));
+      const { unmount } = renderHook(() => useAccountWorktrees("https://relay.test", "token", true));
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(listMachines).toHaveBeenCalledTimes(2);
+      expect(requestGrant).toHaveBeenCalledTimes(1);
+      unmount();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("is tried less and less often, and not at all once the page is left", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(listMachines).mockRejectedValue(new TypeError("Load failed"));
+      const { unmount } = renderHook(() => useAccountWorktrees("https://relay.test", "token", true));
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      // At once, then after 1, 2, 4, 8, 16 and 30 seconds.
+      expect(listMachines).toHaveBeenCalledTimes(6);
+      unmount();
+      await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+      expect(listMachines).toHaveBeenCalledTimes(6);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([["the session is refused", "UNAUTHORIZED", 401], ["the plan does not allow it", "REMOTE_SUSPENDED", 402]])("is not tried again once %s", async (_when, code, status) => {
+    vi.useFakeTimers();
+    try {
+      vi.mocked(listMachines).mockRejectedValue(new AccountSessionError(code, "expired", status));
       renderHook(() => useAccountWorktrees("https://relay.test", "token", true));
       await act(async () => { await vi.advanceTimersByTimeAsync(40_000); });
       expect(listMachines).toHaveBeenCalledTimes(1);
