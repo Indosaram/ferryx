@@ -147,6 +147,8 @@ type RemoteTerminalProps = {
   readonly takeoverFrom?: TakeoverFrom;
   /** The takeover was sent already, on a connection that broke before its answer. */
   readonly takeoverAsked?: boolean;
+  /** From then on (`Date.now()`) the person has moved on, and the takeover is not sent. */
+  readonly takeoverUntil?: number;
   readonly onTakeoverAsked?: () => void;
   readonly onTakeoverConsumed?: () => void;
   /** Shows the "Take it over" action when this device is refused by a foreign holder. */
@@ -1012,6 +1014,7 @@ export function RemoteTerminal({
   takeover = false,
   takeoverFrom,
   takeoverAsked = false,
+  takeoverUntil,
   onTakeoverAsked,
   onTakeoverConsumed,
   onTakeOver,

@@ -1163,6 +1163,31 @@ describe("remote terminal grid contract", () => {
     expect(screen.queryAllByTestId("remote-terminal-takeover")).toHaveLength(repeats ? 0 : 1);
   });
 
+  it.each([
+    ["sent once", new TunnelError("STREAM_CLOSED", "transport has been closed"), 1],
+    ["not sent yet", null, 0],
+  ])("does not carry out a press two minutes later that was %s", async (_case, lost, sent) => {
+    vi.useFakeTimers();
+    const onTakeoverConsumed = vi.fn();
+    const paths: string[] = [];
+    const isOffline = () => Date.now() < pressedAt + 120_000;
+    const pressedAt = Date.now();
+    const createWebSocket = vi.fn((path: string) => {
+      paths.push(path);
+      if (isOffline()) return Promise.reject(lost ?? new TunnelError("STREAM_CLOSED", "transport has been closed"));
+      return Promise.reject(new TunnelError("CONTROL_CONFLICT", "refused", 409, "Studio", true, 3));
+    });
+    await act(async () => {
+      render(<RemoteTerminal sessionId="late" token="token" daemonEpoch="1" isAccountSession
+        createWebSocket={createWebSocket} takeover takeoverUntil={lost ? pressedAt + 60_000 : pressedAt}
+        takeoverFrom={takeoverFrom} onTakeoverConsumed={onTakeoverConsumed} onTakeOver={() => {}} />);
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(180_000); });
+    expect(paths.filter((path) => path.includes("takeover=1"))).toHaveLength(sent);
+    expect(onTakeoverConsumed).toHaveBeenCalledTimes(1);
+    expect(screen.queryAllByTestId("remote-terminal-takeover")).toHaveLength(1);
+  });
+
   it("tells who held the terminal when the person takes it over", async () => {
     const onTakeOver = vi.fn();
     const createWebSocket = vi.fn(() => Promise.reject(new TunnelError("CONTROL_CONFLICT", "refused", 409, "Studio", true, 3)));
