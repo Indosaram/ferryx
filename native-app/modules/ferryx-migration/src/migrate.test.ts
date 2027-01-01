@@ -1,5 +1,6 @@
 import { AppState } from "react-native";
-import { describeChoice, migrate, MIGRATION_NOTICES, type Migration, type MigrationChoice } from "./migrate";
+import { strings } from "../../../src/strings";
+import { migrate, type Migration, type MigrationChoice } from "./migrate";
 import type { OldOriginAnswer, OldOriginRequest } from "./oldOrigin";
 import type { StoreEntry, UpgradeStore, WebSnapshot } from "./store";
 
@@ -147,7 +148,6 @@ describe("taking over the previous app's data", () => {
     expect(await migrate(store, unreadable)).toEqual({ state: "blocked", notice: "oldDataUnread", choices: [{ kind: "fresh" }] });
     expect(store.values).toBeNull();
     expect(token(await migrate(store, unreadable, { kind: "fresh" }))).toBeNull();
-    expect(MIGRATION_NOTICES.signInAgain).toContain("Mail on this phone is still here");
   });
 
   it("asks before it goes on without a database, and only without the one it named", async () => {
@@ -158,7 +158,7 @@ describe("taking over the previous app's data", () => {
     expect(await migrate(store, more, without)).toMatchObject({ state: "blocked" });
     expect(await migrate(store, unreadable, without)).toMatchObject({ state: "blocked" });
     expect(token(await migrate(store, partly, without))).toBe(SECRET);
-    expect(describeChoice(without).explain).toContain("pair your computers again");
+    expect(strings.migration.choice(without).loses).toContain("pair your computers again");
   });
 
   it("asks before it uses the page when the store cannot say whose the data is", async () => {

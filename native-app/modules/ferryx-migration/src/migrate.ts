@@ -3,18 +3,8 @@ import type { OldOriginAnswer, ReadOldOrigin } from "./oldOrigin";
 import { UpgradeStorage } from "./storage";
 import { storeErrorName, type StoreEntry, type TakeOverPlan, type UpgradeStore, type WebSnapshot } from "./store";
 
+/** `strings.migration` has a sentence for each. */
 export type MigrationNotice = "signInAgain" | "oldDataUnread" | "newerVersion" | "locked" | "storageFailed" | "background";
-
-/** What the user reads. The mail of the phone is in its own database and is not touched here. */
-export const MIGRATION_NOTICES: Readonly<Record<MigrationNotice, string>> = {
-  signInAgain:
-    "Ferryx was rebuilt, and your sign-in could not be carried over. Sign in again to get your computers back. Mail on this phone is still here.",
-  oldDataUnread: "Your data from the previous version of Ferryx could not be read in full.",
-  newerVersion: "A newer version of Ferryx was used on this phone. Update Ferryx to go on. Nothing was changed.",
-  locked: "Your saved sign-in is locked. Unlock the phone, then open Ferryx again.",
-  storageFailed: "Ferryx could not read its saved data. Free up some space, then try again.",
-  background: "Open Ferryx to finish the update.",
-};
 
 /** A way on without some of the data. Nothing is merged later, whatever the user picks. */
 export type MigrationChoice =
@@ -23,34 +13,6 @@ export type MigrationChoice =
   | { kind: "without"; missing: string[] }
   | { kind: "older" }
   | { kind: "fresh" };
-
-const PARTS: Readonly<Record<string, string>> = {
-  "idb:ferryx.account/": "the key your computers know this phone by",
-  "idb:ferryx.themeBackgrounds/": "theme pictures",
-};
-
-/** The button and what is lost by pressing it. */
-export function describeChoice(choice: MigrationChoice): { label: string; explain: string } {
-  switch (choice.kind) {
-    case "copy":
-      return {
-        label: `Continue with the copy from ${choice.savedAt.toLocaleString()}`,
-        explain: "Later changes are lost. Messages that were waiting come back as drafts.",
-      };
-    case "without": {
-      const parts = choice.missing.map((part) => PARTS[part] ?? "some data").join(" and ");
-      const pairing = choice.missing.includes("idb:ferryx.account/") ? " You have to pair your computers again." : "";
-      return { label: `Continue without ${parts}`, explain: `Everything else is kept.${pairing}` };
-    }
-    case "older":
-      return {
-        label: "Continue with the older data on this phone",
-        explain: "Later changes are lost, and you may have to sign in again. Messages that were waiting come back as drafts.",
-      };
-    case "fresh":
-      return { label: "Sign in fresh", explain: "Drafts, settings and paired computers of this phone are lost. Mail stays." };
-  }
-}
 
 export type Migration =
   | {
