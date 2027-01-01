@@ -1170,14 +1170,15 @@ struct Replayed {
 }
 
 async fn replayed(replays: Vec<((u16, u16), u64, String)>, size: (u16, u16)) -> Replayed {
-    replayed_from(replays, size, None).await
+    replayed_from(replays, size, None, false).await
 }
 
-/// With `oldest` the last replay starts there and does not continue what the pane holds.
+/// With `oldest` the last replay starts there; with `is_cut` it does not continue what the pane holds.
 async fn replayed_from(
     replays: Vec<((u16, u16), u64, String)>,
     size: (u16, u16),
     oldest: Option<u64>,
+    is_cut: bool,
 ) -> Replayed {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     let attaches = Arc::new(AtomicUsize::new(0));
@@ -1193,7 +1194,7 @@ async fn replayed_from(
                 let attached = json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":"7","cols":cols,"rows":rows,"startSequence":"1","endSequence":end.to_string(),"replayGap":null});
                 socket.send(Message::Text(attached.to_string().into())).await.unwrap();
                 let oldest = oldest.filter(|_| connection == count - 1);
-                let gap = oldest.map(|_| crate::remote::terminal_wire::ReplayGap { requested_after_sequence: 1, available_from_sequence: *end });
+                let gap = oldest.filter(|_| is_cut).map(|_| crate::remote::terminal_wire::ReplayGap { requested_after_sequence: 1, available_from_sequence: *end });
                 let metadata = Metadata::Replay { start: oldest.or(Some(*end)), end: Some(*end), gap };
                 let frame = encode_frame(metadata, replay.as_bytes(), false).unwrap();
                 socket.send(Message::Binary(frame.into())).await.unwrap();
@@ -1315,21 +1316,28 @@ async fn a_replay_that_replaces_the_pane_puts_the_reader_back() {
     assert!(!pane.asks_for_history);
 }
 
-/// The ring no longer continues the pane, but what the owner retains does when it starts early enough.
+/// What the owner retains takes the place of all the pane holds, which may reach back further:
+/// because the ring no longer continues the pane, or because it ran at several sizes meanwhile.
 #[tokio::test]
 async fn a_pane_is_told_of_missing_output_only_when_some_is_missing() {
-    for (oldest, is_missing) in [(1, false), (2, false), (3, true)] {
+    let cases = [1, 2, 3].map(|oldest| (oldest, oldest > 1));
+    for ((oldest, is_missing), is_cut) in cases.iter().flat_map(|case| [(case, true), (case, false)]) {
+        let reset = if is_cut { "" } else { "\x1bc" };
         let replays = vec![
             ((62, 40), 1, "first\r\n".into()),
-            ((62, 40), 9, "first\r\nsecond\r\n".into()),
+            ((62, 40), 9, format!("{reset}first\r\nsecond\r\n")),
         ];
-        let pane = replayed_from(replays, (62, 40), Some(oldest)).await;
+        let pane = replayed_from(replays, (62, 40), Some(*oldest), is_cut).await;
         let shown = shown_at(62, 40, &pane.published);
         assert!(shown.trim_end().ends_with("first\nsecond"), "{shown}");
         // The pane starts over at the last reset, which erases any notice written before it.
         let published = String::from_utf8(pane.published).unwrap();
         let kept = published.rsplit("\x1bc").next().unwrap();
         let notice = crate::terminal::screen_mirror::GAP_SEAM_TEXT;
-        assert_eq!(kept.contains(notice), is_missing, "{oldest}: {kept:?}");
+        assert_eq!(
+            kept.contains(notice),
+            *is_missing,
+            "from {oldest}, cut {is_cut}: {kept:?}"
+        );
     }
 }

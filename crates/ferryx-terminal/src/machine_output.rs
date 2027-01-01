@@ -555,6 +555,7 @@ mod tests {
         let snapshot = &attachment.snapshot.value;
         assert!(snapshot.history.starts_with(RESET));
         assert!(snapshot.gap.is_none() && attachment.deferred.is_none());
+        assert_eq!(snapshot.history_start_sequence, Some(1));
         assert!(attachment.receiver.pending_bytes() >= snapshot.history.len());
         let mut client = ScreenMirror::new(62, 40).unwrap();
         client.set_grid_history_unlimited().unwrap();
