@@ -47,6 +47,25 @@
 
 uniffi::setup_scaffolding!();
 
+/// `Debug` for a type that holds secrets or private text: the `show` fields print, the `hide`
+/// fields only by name, and any other field not at all.
+macro_rules! redacted_debug {
+    ($type:ident { show: [$($shown:ident),*], hide: [$($hidden:ident),+] }) => {
+        impl std::fmt::Debug for $type {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter
+                    .debug_struct(stringify!($type))
+                    $(.field(stringify!($shown), &self.$shown))*
+                    $(.field(stringify!($hidden), &{
+                        let _ = &self.$hidden;
+                        "<redacted>"
+                    }))+
+                    .finish_non_exhaustive()
+            }
+        }
+    };
+}
+
 #[cfg(target_os = "android")]
 pub mod android;
 pub mod api;
@@ -112,6 +131,84 @@ mod debug_redaction_tests {
                     due_at_ms: 1,
                     title: secret(),
                     body: secret(),
+                }
+            ),
+            format!(
+                "{:?}",
+                crate::mail::inbound::InboundFile {
+                    filename: secret(),
+                    data: secret(),
+                }
+            ),
+            format!(
+                "{:?}",
+                crate::mail::arrivals::SlotAlert {
+                    title: secret(),
+                    body: secret(),
+                    count: 1,
+                    silent: false,
+                }
+            ),
+            format!(
+                "{:?}",
+                crate::mail::arrivals::Slot {
+                    id: "slot".into(),
+                    handle: Some(secret()),
+                }
+            ),
+            format!(
+                "{:?}",
+                crate::mail::alerts::PhoneMailbox {
+                    handle: Some(secret()),
+                    collapse_id: "collapse".into(),
+                    fast: false,
+                    watch_state: None,
+                    watch_state_num: 0,
+                }
+            ),
+            format!(
+                "{:?}",
+                crate::mail::alerts::watches::Watch {
+                    provider: Provider::Gmail,
+                    handle: Some(secret()),
+                    subscription_id: None,
+                    expires_at: None,
+                    watched_at: 0,
+                    needs_app: false,
+                    held_elsewhere: false,
+                    removing: false,
+                    sole: false,
+                }
+            ),
+            format!(
+                "{:?}",
+                crate::mail::alerts::settings::AlertChange {
+                    problem: None,
+                    revoked_handle: Some(secret()),
+                }
+            ),
+            format!(
+                "{:?}",
+                crate::mail::alerts::settings::ChosenComputer {
+                    key: "key".into(),
+                    label: "label".into(),
+                    handle: Some(secret()),
+                }
+            ),
+            format!(
+                "{:?}",
+                crate::mail::alerts::settings::AccountAlert {
+                    account_id: "account".into(),
+                    email: secret(),
+                    provider: "gmail".into(),
+                    mode: Default::default(),
+                    preview: Default::default(),
+                    state: crate::mail::alerts::settings::AlertState::Off,
+                    reason: None,
+                    last_checked: None,
+                    computer: None,
+                    removal_pending: false,
+                    fast: None,
                 }
             ),
             format!(

@@ -185,7 +185,7 @@ pub fn state_of(facts: &Facts) -> (AlertState, Option<AlertReason>) {
 }
 
 /// What turning an account's alerts on or off left to do.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, uniffi::Record)]
+#[derive(Default, Clone, PartialEq, Eq, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct AlertChange {
     /// The stable code of what stopped the alerts from being set up.
@@ -193,6 +193,11 @@ pub struct AlertChange {
     /// The mailbox a computer watched; it is told to stop.
     pub revoked_handle: Option<String>,
 }
+
+redacted_debug!(AlertChange {
+    show: [problem],
+    hide: [revoked_handle]
+});
 
 impl Alerts<'_> {
     /// Removes the account's provider subscription, relay mailbox and computer. What cannot be
@@ -279,7 +284,7 @@ impl Alerts<'_> {
     }
 }
 
-#[derive(Debug, Clone, Serialize, uniffi::Record)]
+#[derive(Clone, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct ChosenComputer {
     pub key: String,
@@ -288,7 +293,12 @@ pub struct ChosenComputer {
     pub handle: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, uniffi::Record)]
+redacted_debug!(ChosenComputer {
+    show: [key, label],
+    hide: [handle]
+});
+
+#[derive(Clone, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountAlert {
     pub account_id: String,
@@ -306,6 +316,22 @@ pub struct AccountAlert {
     /// Present for a password IMAP or POP3 account.
     pub fast: Option<FastRow>,
 }
+
+redacted_debug!(AccountAlert {
+    show: [
+        account_id,
+        provider,
+        mode,
+        preview,
+        state,
+        reason,
+        last_checked,
+        computer,
+        removal_pending,
+        fast
+    ],
+    hide: [email]
+});
 
 #[derive(Debug, Clone, Serialize, uniffi::Record)]
 #[serde(rename_all = "camelCase")]

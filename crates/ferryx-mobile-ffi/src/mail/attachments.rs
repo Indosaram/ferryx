@@ -106,6 +106,8 @@ fn refused(ShellError::Refused { code, message }: ShellError) -> MailCommandErro
             "MAIL_ATTACHMENT_NO_APP",
             "no app on this phone opens this attachment",
         ),
+        // A build without attachment hand-off, in the shell's own words.
+        Some("ATTACHMENT_UNSUPPORTED") => MailCommandError::new("MAIL_UNSUPPORTED", message),
         Some("ATTACHMENT_SAVE_UNSUPPORTED") => MailCommandError::new(
             "MAIL_UNSUPPORTED",
             "saving to Downloads needs Android 10; share the attachment instead",
@@ -159,6 +161,19 @@ async fn platform_hand_off(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shell_without_a_hand_off_is_unsupported_and_not_a_storage_failure() {
+        let error = refused(ShellError::Refused {
+            code: Some("ATTACHMENT_UNSUPPORTED".to_string()),
+            message: "attachments are handed over only on iOS and Android".to_string(),
+        });
+        assert_eq!(error.code, "MAIL_UNSUPPORTED");
+        assert_eq!(
+            error.message,
+            "attachments are handed over only on iOS and Android"
+        );
+    }
 
     #[test]
     fn only_files_in_the_attachment_cache_are_handed_out() {

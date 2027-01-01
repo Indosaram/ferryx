@@ -87,11 +87,12 @@ impl Tunnel {
         self.read_next().await
     }
 
-    /// Sends `bytes` in order and resolves when the transport has taken them, so awaiting each
-    /// write bounds what is buffered.
+    /// Sends `bytes` and resolves when the transport has taken them. The bindings first poll this
+    /// one microtask after the call, in call order, and writes go out in that order; a write
+    /// cancelled before that poll is never sent. Awaiting each write bounds what is buffered; on a
+    /// stalled link, writes nobody awaits are bounded only by the caller.
     pub async fn write(self: Arc<Self>, bytes: Vec<u8>) -> Result<(), BridgeError> {
-        // Queued on the first poll, which the bindings make within the call, so writes keep the
-        // order of the calls; going through `run` would let the runtime reorder them.
+        // Not through `run`, whose tasks the runtime may start in any order.
         self.write_all(bytes).await
     }
 
