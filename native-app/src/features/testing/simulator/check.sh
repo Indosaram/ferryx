@@ -7,13 +7,13 @@ here="$n/src/features/testing"; GW=18990; DIRECT=18991; SITE=18992
 emit(){ echo "@@FILE $1"; gzip -9c "$2" | base64 | tr -d '\n'; echo; echo "@@END"; }
 
 # --- the peer and its key
-(cd "$n/modules/ferryx-core/test-peer" && cargo build --locked --release 2>&1 | tail -3) || exit 1
+(cd "$n/modules/ferryx-core/test-peer" && cargo build --release 2>&1 | tail -3) || exit 1
 peer=$(find "$n/modules/ferryx-core" "$w/target" "$CARGO_TARGET_DIR" -type f -name ferryx-core-test-peer -perm +111 2>/dev/null | xargs ls -t | head -1)
 key=$("$peer" keygen "$d/identity"); echo "peer=$peer keylen=$(printf %s "$key" | wc -c)"
 
 # --- the app, with that computer built in
 export EXPO_PUBLIC_FERRYX_STAGE='{"hostId":"h","machineId":"test-peer","deviceToken":"device","attachPublicKey":"'$key'","enrollmentEpoch":"1","hints":[{"type":"lan","url":"http://127.0.0.1:'$DIRECT'","priority":30}]}'
-if [ -n "$(strings "$peer" | grep -m1 test-peer)" ]; then :; fi
+
 (cd "$n" && bash scripts/build-release.sh ios-simulator >"$d/build.log" 2>&1); rc=$?; echo "BUILD rc=$rc"; [ $rc = 0 ] || { tail -40 "$d/build.log" | cut -c1-300; exit 1; }
 app="$n/dist/release/ios-simulator/ferryx-simulator.app"; id=$(/usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' "$app/Info.plist")
 unset EXPO_PUBLIC_FERRYX_STAGE
