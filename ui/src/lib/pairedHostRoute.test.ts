@@ -229,8 +229,7 @@ describe("pairedHostRoute store", () => {
     expect(mocks.listen).not.toHaveBeenCalled();
   });
 
-  it("labels the path from the route when supported, else from the transport", async () => {
-    const m = await load();
+  it("labels the path from the route when supported, else from the transport", () => {
     expect(pairedPathLabel("relay", { supported: true, entry: route("a", "direct") })).toBe("Direct");
     expect(pairedPathLabel("relay", { supported: true, entry: route("a", "attempting") })).toBe("Connecting");
     expect(pairedPathLabel("relay", { supported: true, entry: route("a", "disconnected") })).toBe("Offline");

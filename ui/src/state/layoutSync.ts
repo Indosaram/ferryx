@@ -15,7 +15,6 @@ import {
   type TabPaneLayout,
   type TerminalSession,
   type TerminalTab,
-  type Worktree,
   type WorkspaceTab,
 } from "../lib/types";
 import { canonicalWirePath, comparableWindowsPath, WORKTREE_SLUG_PATTERN } from "../lib/worktreeWireKey";
