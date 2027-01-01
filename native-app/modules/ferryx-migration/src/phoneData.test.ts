@@ -108,6 +108,28 @@ describe("the account", () => {
     expect([...kept.keys()]).toEqual(Object.keys(INSTALLATION));
   });
 
+  it("keeps a link that waits to be confirmed until the sign-in, and never names its handle in the log", async () => {
+    const warnings = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    const link = { origin: RELAY, handle: "s3cr3t", email: "me@example.com", sentAt: 5 };
+    const { data, kept, record, settle } = await open(INSTALLATION);
+    data.keepPendingSignIn(link);
+    await settle();
+    expect((await open(Object.fromEntries(kept))).data.pendingSignIn()).toEqual(link);
+    data.keepPendingSignIn(null);
+    await settle();
+    expect([...kept.keys()]).toEqual(Object.keys(INSTALLATION));
+    data.keepPendingSignIn(link);
+    await data.signIn({ origin: RELAY, token: "account-2", accountId: "me" });
+    expect(data.pendingSignIn()).toBeNull();
+    expect([...kept.values()].join()).not.toContain("s3cr3t");
+    record.mockRejectedValueOnce(new Error("s3cr3t"));
+    data.keepPendingSignIn(link);
+    await settle();
+    expect(warnings).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(warnings.mock.calls)).not.toContain("s3cr3t");
+    warnings.mockRestore();
+  });
+
   it("signs the car out with the session, and with the account before", async () => {
     const { data, clearCar, settle } = await open({ ...SIGNED_IN, ...INSTALLATION });
     data.sessionEnded({ token: "account-0" });

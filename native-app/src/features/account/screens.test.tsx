@@ -39,6 +39,19 @@ test("the first screen of a phone without an account is the sign-in; the emailed
   expect(phone.data.accountEmail()).toBe("me@example.com");
 });
 
+test("an app that the system ended opens where the person left it, and the confirmed link signs in", async () => {
+  const before = await openPhone();
+  await ask();
+  await before.settled();
+  await screen.unmount();
+  const phone = await openPhone({ stored: Object.fromEntries(before.kept), service: { pollLogin: jest.fn(async () => ({ status: "pending" }) as const) } });
+  expect(screen.getByTestId("check-email")).toBeTruthy();
+  jest.mocked(phone.service.pollLogin).mockResolvedValue(approved);
+  await phone.pass(POLL_MS);
+  expect(screen.getByTestId("machines")).toBeTruthy();
+  expect([...phone.kept.values()].join()).not.toContain("handle-1");
+});
+
 test("a typing mistake is said at the field, and typing again takes it away", async () => {
   const phone = await openPhone({ service: { requestLogin: jest.fn(async () => Promise.reject(refused("BAD_REQUEST", 400))) } });
   await ask("me@");

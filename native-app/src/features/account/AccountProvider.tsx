@@ -58,7 +58,7 @@ export function AccountProvider({ data, children, service: given, clock = phoneC
   const { app } = useEngine();
   const account = useMemo(() => {
     const service = given ?? createAccountService({ fetch: (url, init) => fetch(url, init), clock });
-    const signIn = createSignIn({ service, clock, app, origin: () => buildOrigin() ?? data.accountOrigin(), signedIn: (session) => data.signIn(session) });
+    const signIn = createSignIn({ service, clock, app, origin: () => buildOrigin() ?? data.accountOrigin(), links: { read: () => (data.session() ? null : data.pendingSignIn()), keep: (link) => data.keepPendingSignIn(link) }, signedIn: (session) => data.signIn(session) });
     /** The token of an account that the service deleted and this phone still holds. */
     let deleted: string | null = null;
     return {
@@ -92,7 +92,10 @@ export function AccountProvider({ data, children, service: given, clock = phoneC
       },
     };
   }, [given, clock, data, app]);
-  useEffect(() => account.signIn.dispose, [account]);
+  useEffect(() => {
+    account.signIn.resume();
+    return account.signIn.dispose;
+  }, [account]);
   return <AccountContext.Provider value={account}>{children}</AccountContext.Provider>;
 }
 
