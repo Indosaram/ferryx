@@ -19,6 +19,8 @@ const EPOCHS = { browserInstanceId: "i1", browserServiceEpoch: "1", desktopEpoch
 const COMMANDS = ["click", "scroll", "insertText", "keypress", "navigate", "back", "forward", "reload", "fill", "show"];
 const TYPES = { ".png": ["image", "image/png"], ".jpg": ["image", "image/jpeg"], ".mp4": ["video", "video/mp4"], ".wav": ["audio", "audio/wav"], ".pdf": ["pdf", "application/pdf"] };
 
+const ASSETS = { ".css": "text/css", ".js": "text/javascript" };
+
 const log = (...words) => console.log(new Date().toISOString(), ...words);
 const json = (body, status = 200) => Response.json(body, { status });
 const refuse = (code, status) => json({ error: { code, message: code } }, status);
@@ -35,11 +37,17 @@ function locate(name) {
   return size === undefined ? null : { file, size, type: TYPES[path.extname(file).toLowerCase()] };
 }
 
-async function readFile({ path: name, line }) {
+async function readFile({ path: document, line, assetRefs }) {
+  // A linked file is named by the chain of references that leads from the document to it.
+  const name = (assetRefs ?? []).reduce((from, reference) => path.posix.join(path.posix.dirname(from), reference), document);
   const found = locate(name);
   if (!found) return refuse("FILE_NOT_FOUND", 404);
   const data = Bun.file(found.file);
   const meta = { relPath: name, size: found.size, eof: true, offset: 0, version: "1" };
+  if (assetRefs && !found.type) {
+    const mediaType = ASSETS[path.extname(name)];
+    return mediaType ? json({ ...meta, text: "", kind: "asset", mediaType, dataBase64: Buffer.from(await data.arrayBuffer()).toString("base64") }) : refuse("FILE_NOT_FOUND", 404);
+  }
   if (!found.type) return json({ ...meta, text: await data.text(), language: path.extname(name).slice(1) || null, line: line ?? null });
   return json({ ...meta, text: "", kind: found.type[0], mediaType: found.type[1], dataBase64: Buffer.from(await data.arrayBuffer()).toString("base64") });
 }

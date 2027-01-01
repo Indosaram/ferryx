@@ -11,8 +11,8 @@
 //! with the body as its argument and returns the output), or `/api/v1/victim/start` and `.../kill`
 //! (a second peer on ports 18972 and 18973, which is then killed with SIGKILL).
 //!
-//! With FERRYX_PEER_UPSTREAM=<addr>, every stream is joined to a TCP connection there instead, so a
-//! stand-in gateway such as src/features/testing/gateway.mjs answers.
+//! With FERRYX_PEER_UPSTREAM=<addr>, the daemon's own code serves every session to the gateway
+//! there, so a stand-in such as src/features/testing/gateway.mjs answers.
 
 use std::collections::HashSet;
 use std::future::Future;
@@ -30,6 +30,7 @@ use ferryx_attach_core::{
     AttachResponder, WebSocketByteStream,
 };
 use ferryx_mobile_ffi::attach_bridge::secure_byte_stream;
+use ferryx_remote_core::session_transport::serve_secure_gateway;
 use ferryx_remote_direct::webrtc_direct::{random_ice_creds, start_driver, DirectRtc, IceSocket};
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
@@ -152,7 +153,15 @@ where
         let responder =
             AttachResponder::new(&peer.identity, MACHINE_ID, &session, EPOCH).expect("responder");
         match responder.accept(carrier, |_| true).await {
-            Ok((secure, _)) => serve(peer, secure_byte_stream(secure)).await,
+            Ok((secure, _)) => match peer.upstream.clone() {
+                Some(upstream) => {
+                    let gateway = move || TcpStream::connect(upstream.clone());
+                    if let Err(error) = serve_secure_gateway(secure, gateway).await {
+                        peer.log(format_args!("GATEWAY session ended: {error}"));
+                    }
+                }
+                None => serve(peer, secure_byte_stream(secure)).await,
+            },
             Err(error) => peer.log(format_args!(
                 "REFUSED handshake, application bytes 0: {error}"
             )),
@@ -161,16 +170,6 @@ where
 }
 
 async fn serve<S: AsyncRead + AsyncWrite + Unpin>(peer: Arc<Peer>, mut stream: S) {
-    if let Some(upstream) = &peer.upstream {
-        let mut gateway = match TcpStream::connect(upstream).await {
-            Ok(gateway) => gateway,
-            Err(error) => return peer.log(format_args!("UPSTREAM {error}")),
-        };
-        if let Err(error) = tokio::io::copy_bidirectional(&mut stream, &mut gateway).await {
-            peer.log(format_args!("UPSTREAM stream ended: {error}"));
-        }
-        return;
-    }
     let mut pending = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
     while !((pending.starts_with(b"ECHO") || pending.starts_with(b"SINK"))

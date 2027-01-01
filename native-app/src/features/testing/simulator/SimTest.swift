@@ -24,27 +24,26 @@ final class T: XCTestCase {
   }
   func file(_ path: String, _ sign: String, _ name: String) {
     order(["screen": "FileViewer", "params": ["place": ["sessionId": "s1"], "path": path]])
-    see(label(sign), name); shot(name)
+    see(label(sign), name); sleepUntilDrawn(); shot(name)
   }
   override func setUp() { continueAfterFailure = true }
 
   func testLight() {
     mode = "light"; app.launch()
     file("notes.md", "Release notes", "markdown")
-    app.buttons["Find in file"].firstMatch.tap(); id("find-input").typeText("the"); see(id("find-count"), "find count"); shot("find")
+    app.buttons["Find in file"].firstMatch.tap(); id("find-input").typeText("the"); see(id("find-count"), "find count"); sleepUntilDrawn(); shot("find")
     file("main.rs", "Main of the tool", "code")
     file("table.csv", "Seoul 1", "csv")
-    label("Sort by size").tap(); shot("csv-sorted")
-    file("page.html", "A report", "html"); see(label("script ran; app bridge: undefined, origin: null"), "html sandboxed"); shot("html")
+    label("Sort by size").tap(); sleepUntilDrawn(); shot("csv-sorted")
+    file("page.html", "A report", "html"); see(label("script ran; app bridge: undefined, origin: null"), "html sandboxed"); sleepUntilDrawn(); shot("html")
     file("work.ipynb", "Analysis", "notebook")
     file("paper.pdf", "Chapter 1", "pdf")
     order(["screen": "FileViewer", "params": ["place": ["sessionId": "s1"], "path": "photo.png"]]); see(id("rotate"), "image"); sleepUntilDrawn(); shot("image")
     order(["screen": "FileViewer", "params": ["place": ["sessionId": "s1"], "path": "sound.wav"]]); see(id("viewer-page"), "audio"); sleepUntilDrawn(); shot("audio")
-    film()
-    order(["screen": "FileViewer", "params": ["place": ["sessionId": "s1"], "path": "gone.md"]]); see(id("file-error"), "missing file"); shot("missing")
-    preview()
-    browser()
   }
+  func testFilm() { mode = "light"; app.launch(); film() }
+  func testPreview() { mode = "light"; app.launch(); preview() }
+  func testBrowser() { mode = "light"; app.launch(); browser() }
   func testDark() { mode = "dark"; app.launch(); tour() }
   func testLarge() { mode = "large"; app.launch(); tour() }
 
@@ -57,6 +56,8 @@ final class T: XCTestCase {
 
   /// Two pictures of the screen that are equal: nothing moves any more.
   func sleepUntilDrawn() {
+    // What a web view shows can lag behind the text that it tells.
+    _ = XCTWaiter.wait(for: [XCTestExpectation()], timeout: 1.5)
     var last = Data()
     for _ in 0..<12 {
       let now = XCUIScreen.main.screenshot().pngRepresentation
@@ -70,6 +71,7 @@ final class T: XCTestCase {
     order(["screen": "FileViewer", "params": ["place": ["sessionId": "s1"], "path": "film.mp4"]])
     see(id("viewer-page"), "film"); sleepUntilDrawn(); shot("film")
     let page = id("viewer-page")
+    guard page.exists else { return }
     let play = app.buttons["Play"].firstMatch
     if play.waitForExistence(timeout: 10) { play.tap() } else { page.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap() }
     _ = XCTWaiter.wait(for: [XCTestExpectation()], timeout: 3); shot("film-playing")

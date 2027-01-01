@@ -140,11 +140,11 @@ rt=$(xcrun simctl list runtimes | grep -o 'com.apple.CoreSimulator.SimRuntime.iO
 dev=$(xcrun simctl create fx-files17 "iPhone 16" "$rt") || exit 1
 xcrun simctl boot "$dev"; xcrun simctl bootstatus "$dev" >/dev/null; xcrun simctl install "$dev" "$app"
 export TEST_RUNNER_APP="$id" TEST_RUNNER_STAGE="http://127.0.0.1:$GW" TEST_RUNNER_SHOTS="$d/shots" TEST_RUNNER_SITE="$d/site/main.js" TEST_RUNNER_SITEPORT=$SITE
-one(){ xcodebuild test -project P.xcodeproj -scheme P -destination "id=$dev" -derivedDataPath DD -only-testing:"U/T/$1" >"$d/test-$1.log" 2>&1; echo "TEST $1 rc=$?"; grep -E 'error:|FX |Executed' "$d/test-$1.log" | cut -c1-300 | head -40; }
-one testLight
+one(){ xcodebuild test -project P.xcodeproj -scheme P -destination "id=$dev" -derivedDataPath DD -only-testing:"U/T/$1" >"$d/test-$1.log" 2>&1; r=$?; [ $r = 0 ] || failed=1; echo "TEST $1 rc=$r"; grep -E 'error:|FX |Executed' "$d/test-$1.log" | cut -c1-300 | head -40; }
+failed=0; for t in testLight testFilm testPreview testBrowser; do one $t; done
 xcrun simctl ui "$dev" appearance dark; one testDark
 xcrun simctl ui "$dev" appearance light; xcrun simctl ui "$dev" content_size accessibility-extra-large; one testLarge
-echo "=== open loopback ports of the app"; lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | grep -i ferryx | awk '{print $1,$9}'
 echo "=== gateway"; grep -v DRAWN "$d/gateway.log" | tail -90 | cut -c1-200
 echo "=== peer"; tail -5 "$d/peer.log" | cut -c1-200
 cd "$d/shots"; for f in *.png; do sips -Z 1100 -s format jpeg -s formatOptions 60 "$f" --out "$f.jpg" >/dev/null 2>&1; done; tar cf ../shots.tar *.jpg *.txt 2>/dev/null; emit shots ../shots.tar; emit gateway "$d/gateway.log"
+exit $failed
