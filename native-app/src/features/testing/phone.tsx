@@ -1,0 +1,194 @@
+// A phone for tests of the account and machine screens: the real stored state, navigation and link
+// state machine over an account service and computers that the test decides.
+import { createHash } from "node:crypto";
+
+import { NavigationContainer } from "@react-navigation/native";
+import { act, fireEvent, render, screen } from "@testing-library/react-native";
+import { SafeAreaProvider, initialWindowMetrics } from "react-native-safe-area-context";
+
+import { PhoneData } from "../../../modules/ferryx-migration";
+import { UpgradeStorage } from "../../../modules/ferryx-migration/src/storage";
+import { ConnectionProvider } from "../../connection/ConnectionProvider";
+import type { Engine } from "../../connection/engine";
+import { ConnectionError } from "../../connection/faults";
+import { createLink, type Link } from "../../connection/link";
+import { fakeApp, fakeConnection, fakeNetwork, manualClock, settle } from "../../connection/testing/fakes";
+import type { LiveConnection, ResponseLike, RoutePreferences, Target } from "../../connection/types";
+import { RootStack } from "../../navigation/RootStack";
+import { createMemoryThemeStorage, ThemeProvider } from "../../ui";
+import { AccountProvider } from "../account/AccountProvider";
+import type { AccountComputer, AccountService } from "../account/service";
+import { MachinesProvider } from "../machines/MachinesProvider";
+
+export const RELAY = "https://relay.ferryx.dev";
+const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+
+export const SIGNED_IN = {
+  ferryx_remote_token_account: "account-1",
+  "ferryx.account.tokenOrigin": RELAY,
+  "ferryx.account.email": "me@example.com",
+  "ferryx.chatDrafts.account": sha256("me"),
+};
+const ATTIC = `${RELAY}/host/attic`;
+/** A computer that was paired without the account. */
+export const PAIRED = {
+  ferryx_remote_hosts: JSON.stringify({
+    activeHostId: null,
+    hosts: { [ATTIC]: {
+      hostId: ATTIC, machineId: "attic", name: "Attic", displayName: "Attic", address: RELAY, relayOrigin: RELAY, transport: "relay",
+      deviceToken: "attic-1", attachPublicKey: "attic-key", enrollmentEpoch: "3", directHints: [{ type: "lan", url: "http://10.0.0.5:43821", priority: 30 }],
+    } },
+  }),
+};
+export const DRAFT = { "ferryx.chatDraft.a": '{"text":"half a thought","attachments":[]}' };
+
+export const refused = (code: string, status?: number, details?: Record<string, unknown>) => new ConnectionError(code, code, status, undefined, details);
+export const computer = (machineId: string, more: Partial<AccountComputer> = {}): AccountComputer => ({
+  machineId, machineRecordId: `record-${machineId}`, enrollmentEpoch: "1", online: true, name: machineId, platform: "macos", lastSeenAt: 1_798_000_000, ...more,
+});
+export const answer = (body: unknown, status = 200): ResponseLike => ({ status, headers: {}, body: new TextEncoder().encode(JSON.stringify(body)) });
+
+/** A connection whose computer answers `routes`; any other path is unknown to it. */
+export function openComputer(routes: Record<string, () => ResponseLike | Promise<ResponseLike>> = {}) {
+  const fake = fakeConnection();
+  const asked: { path: string; body: unknown }[] = [];
+  const connection: LiveConnection = Object.assign(fake.connection, {
+    probe: async () => "alive" as const,
+    async fetch(path: string, init: { body?: unknown } = {}) {
+      asked.push({ path, body: typeof init.body === "string" ? JSON.parse(init.body) : undefined });
+      return (await routes[path]?.()) ?? answer({ code: "NOT_FOUND" }, 404);
+    },
+  });
+  return { ...fake, connection, asked };
+}
+
+export type PhoneOptions = {
+  stored?: Record<string, string>;
+  computers?: AccountComputer[];
+  service?: Partial<AccountService>;
+  /** Opens a connection to a computer; the default opens one that answers nothing. */
+  open?: (target: Target) => Promise<LiveConnection>;
+  notices?: string[];
+};
+
+/** The app behind its start, as it is once the stored state was read. */
+export async function openPhone({ stored = {}, computers = [], service: given, open = async () => openComputer().connection, notices = [] }: PhoneOptions = {}) {
+  const kept = new Map(Object.entries({ "ferryx.remote.installation-id": "phone-1", ...stored }));
+  const storage = new UpgradeStorage(
+    {
+      async upgradeStoreRecord(entries: { key: string; value: string | undefined }[]) {
+        for (const { key, value } of entries) void (value === undefined ? kept.delete(key) : kept.set(key, value));
+      },
+    },
+    [...kept].map(([key, value]) => ({ key, value })),
+  );
+  const data = await PhoneData.open(storage, {
+    deviceName: "My phone", randomUUID: () => "id", sha256Hex: async (text) => sha256(text), attachPublicKey: async () => "key",
+    repairKey: async () => undefined, clearCar: async () => undefined,
+  });
+  const [clock, network, app] = [manualClock(), fakeNetwork(), fakeApp()];
+  const service = {
+    requestLogin: jest.fn(async () => "handle-1"),
+    pollLogin: jest.fn(async () => ({ status: "pending" }) as const),
+    logout: jest.fn(async () => undefined),
+    deleteAccount: jest.fn(async () => undefined),
+    entitlement: jest.fn(async () => { throw refused("NOT_FOUND", 404); }),
+    computers: jest.fn(async () => computers),
+    findRequest: jest.fn(async () => { throw refused("MACHINE_REQUEST_NOT_FOUND", 404); }),
+    approve: jest.fn(async () => undefined),
+    deny: jest.fn(async () => undefined),
+    ...given,
+  } as AccountService;
+  const opened: Target[] = [];
+  const engine = testEngine({ data, clock, network, app }, (target) => {
+    opened.push(target);
+    return open(target);
+  });
+  await render(
+    <SafeAreaProvider initialMetrics={initialWindowMetrics}>
+      <ThemeProvider storage={createMemoryThemeStorage()}>
+        <ConnectionProvider access={data} hosts={data} engine={engine}>
+          <AccountProvider data={data} service={service} clock={clock}>
+            <MachinesProvider clock={clock}>
+              <NavigationContainer>
+                <RootStack notices={notices} />
+              </NavigationContainer>
+            </MachinesProvider>
+          </AccountProvider>
+        </ConnectionProvider>
+      </ThemeProvider>
+    </SafeAreaProvider>,
+  );
+  await act(settle);
+  return {
+    data, kept, service, engine, network, app, opened,
+    /** Lets time pass, then everything that waited for it. */
+    async pass(ms: number) {
+      await act(async () => {
+        clock.advance(ms);
+        await settle();
+      });
+    },
+    settled: () => act(settle),
+  };
+}
+
+/** The list renders rows once the native side has reported its size. */
+export async function layOut(testID: string) {
+  await fireEvent(screen.getByTestId(testID), "layout", { nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 700 } } });
+}
+
+type World = { data: PhoneData; clock: ReturnType<typeof manualClock>; network: ReturnType<typeof fakeNetwork>; app: ReturnType<typeof fakeApp> };
+
+function testEngine({ data, clock, network, app }: World, open: (target: Target) => Promise<LiveConnection>) {
+  const links = new Map<string, { link: Link; users: number }>();
+  const choices = new Map<string, RoutePreferences>();
+  const listeners = new Set<() => void>();
+  const idOf = (target: Target) => (target.kind === "account" ? target.machineId : target.computer.hostId);
+  const forgotten: string[] = [];
+  const engine = {
+    network: network.port,
+    app: app.port,
+    access: data,
+    take(target: Target) {
+      const key = `${target.kind}:${idOf(target)}`;
+      const entry = links.get(key) ?? {
+        link: createLink(() => open(target), target.kind === "account", { clock, network: network.port, app: app.port, access: data, random: () => 0, warn: () => {} }),
+        users: 0,
+      };
+      links.set(key, entry);
+      entry.users += 1;
+      entry.link.want();
+      return {
+        link: entry.link,
+        update() {},
+        release() {
+          entry.users -= 1;
+          if (entry.users > 0) return;
+          entry.link.dispose();
+          links.delete(key);
+        },
+      };
+    },
+    preferences(target: Target) {
+      const known = choices.get(idOf(target)) ?? { transport: "auto", directPath: true };
+      choices.set(idOf(target), known);
+      return known;
+    },
+    setPreferences(target: Target, next: RoutePreferences) {
+      choices.set(idOf(target), next);
+      for (const listener of [...listeners]) listener();
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
+    async forget(machineId: string) {
+      forgotten.push(machineId);
+    },
+    dispose() {
+      for (const { link } of links.values()) link.dispose();
+    },
+  };
+  return Object.assign(engine as unknown as Engine, { forgotten, connections: links });
+}

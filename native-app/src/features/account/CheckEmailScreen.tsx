@@ -16,9 +16,9 @@ export function remaining(ms: number): string {
 
 /** Waits for the link to be confirmed. Going back means another address. */
 export function CheckEmailScreen({ navigation }: NativeStackScreenProps<AccountParams, "CheckEmail">) {
-  const { signIn } = useAccount();
+  const { signIn, clock } = useAccount();
   const { email, sending, sentAt, trouble, error } = useSyncExternalStore(signIn.subscribe, signIn.state);
-  const now = useNow(sentAt !== null);
+  const now = useNow(clock, sentAt !== null);
   const say = strings.account.signIn;
   useEffect(() => navigation.addListener("beforeRemove", signIn.cancel), [navigation, signIn]);
   const since = sentAt === null ? RESEND_MS : Math.max(0, now - sentAt);

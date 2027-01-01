@@ -1,13 +1,14 @@
 import { useEffect, useState } from "react";
 
-/** The time, once a second while `running`. */
-export function useNow(running: boolean): number {
-  const [now, setNow] = useState(() => Date.now());
+import type { Clock } from "../../connection/types";
+
+/** The time of `clock`, once a second while `running`. */
+export function useNow(clock: Clock, running: boolean): number {
+  const [now, setNow] = useState(clock.now);
   useEffect(() => {
     if (!running) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1_000);
-    return () => clearInterval(timer);
-  }, [running]);
+    setNow(clock.now());
+    return clock.every(1_000, () => setNow(clock.now()));
+  }, [clock, running]);
   return now;
 }

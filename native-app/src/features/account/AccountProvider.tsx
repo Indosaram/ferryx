@@ -27,6 +27,7 @@ function buildOrigin(): string | null {
 
 export type Account = {
   service: AccountService;
+  clock: Clock;
   signIn: SignIn;
   session(): AccountSession | null;
   /** Ends the session of this phone when the service says it is over, and says whether it did. */
@@ -58,6 +59,7 @@ export function AccountProvider({ data, children, service: given, clock = phoneC
     return {
       data,
       service,
+      clock,
       signIn,
       session: () => data.session(),
       refused(session: AccountSession, error: unknown) {

@@ -1,0 +1,198 @@
+import { act, fireEvent, screen } from "@testing-library/react-native";
+import * as Camera from "expo-camera";
+import { Alert } from "react-native";
+
+import { strings } from "../../strings";
+import { answer, computer, layOut, openComputer, openPhone, PAIRED, refused, RELAY, SIGNED_IN } from "../testing/phone";
+
+jest.mock("expo-camera", () => ({ CameraView: jest.requireActual("react-native").View, useCameraPermissions: jest.fn() }));
+
+const say = strings.machines;
+const press = (testID: string) => fireEvent.press(screen.getByTestId(testID));
+const request = { requestId: "q1", machineId: "box", expiresAt: 1_798_000_000, name: "Box", platform: "linux", address: "192.0.2.4" };
+const camera = (permission: object, ask = jest.fn()) => {
+  jest.mocked(Camera.useCameraPermissions).mockReturnValue([permission, ask, jest.fn()] as never);
+  return ask;
+};
+
+beforeEach(() => void jest.spyOn(Alert, "alert").mockImplementation(() => undefined));
+afterEach(() => jest.restoreAllMocks());
+
+test("the list shows each computer with its state and what its agents do", async () => {
+  await openPhone({
+    stored: { ...SIGNED_IN, ...PAIRED },
+    computers: [computer("studio"), computer("laptop", { online: false })],
+    open: async (target) =>
+      openComputer(
+        target.name === "studio"
+          ? {
+              "/api/v1/sessions": () => answer([{ running: true, agentType: "claude", target: { sessionId: "s1" } }, { running: true, agentType: "codex", target: { sessionId: "s2" } }]),
+              "/api/v1/workspace/state": () => answer({ sessionAttention: [{ backendSessionId: "s2", state: "waiting" }] }),
+            }
+          : {},
+      ).connection,
+  });
+  await layOut("machines");
+  expect(screen.getByText("studio")).toBeTruthy();
+  expect(screen.getByText("Attic")).toBeTruthy();
+  expect(screen.getByText(say.status.offline)).toBeTruthy();
+  expect(screen.getByText(new RegExp("1 waiting for you"))).toBeTruthy();
+});
+
+test("one spinner for the first load, and its own words when it takes long", async () => {
+  const phone = await openPhone({ stored: SIGNED_IN, service: { computers: jest.fn(() => new Promise<never>(() => {})) } });
+  expect(screen.getAllByLabelText(say.loading)).toHaveLength(1);
+  await phone.pass(8_000);
+  expect(screen.getByText(say.slow)).toBeTruthy();
+});
+
+test("an account without computers says how to add one; a list that failed can be asked for again", async () => {
+  const computers = jest.fn(async () => Promise.reject(new TypeError("Network request failed")));
+  const phone = await openPhone({ stored: SIGNED_IN, service: { computers } });
+  await layOut("machines");
+  expect(screen.getByText(say.failed)).toBeTruthy();
+  expect(screen.queryByText(say.none)).toBeNull();
+  jest.mocked(phone.service.computers).mockResolvedValue([]);
+  await fireEvent.press(screen.getByText(say.retry));
+  await phone.settled();
+  expect(screen.getByText(say.none)).toBeTruthy();
+});
+
+test("a computer that is added by its code is approved only after the question", async () => {
+  const findRequest = jest.fn(async () => request);
+  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], service: { findRequest } });
+  await fireEvent.press(screen.getByLabelText(say.add));
+  await fireEvent.changeText(screen.getByTestId("join-code"), "abc");
+  await press("find-computer");
+  expect(screen.getByText(say.addComputer.errors.code)).toBeTruthy();
+  expect(findRequest).not.toHaveBeenCalled();
+  await fireEvent.changeText(screen.getByTestId("join-code"), "abcd efgh");
+  await press("find-computer");
+  await phone.settled();
+  expect(findRequest).toHaveBeenCalledWith(expect.anything(), "ABCD-EFGH");
+  expect(phone.service.approve).not.toHaveBeenCalled();
+  expect(screen.getByText("192.0.2.4")).toBeTruthy();
+  await press("approve");
+  await phone.settled();
+  expect(phone.service.approve).toHaveBeenCalledWith(expect.anything(), request, "ABCD-EFGH");
+  await layOut("machines");
+  expect(screen.getByText(say.joining("Box"))).toBeTruthy();
+  jest.mocked(phone.service.computers).mockResolvedValue([computer("studio"), computer("box", { name: "Box" })]);
+  await phone.pass(30_000);
+  expect(screen.queryByText(say.joining("Box"))).toBeNull();
+  expect(screen.getByText("Box")).toBeTruthy();
+});
+
+test("a request that is not mine is refused", async () => {
+  const phone = await openPhone({ stored: SIGNED_IN, service: { findRequest: jest.fn(async () => request) } });
+  await fireEvent.press(screen.getByLabelText(say.add));
+  await fireEvent.changeText(screen.getByTestId("join-code"), "ABCD-EFGH");
+  await press("find-computer");
+  await phone.settled();
+  await press("deny");
+  await phone.settled();
+  expect(phone.service.deny).toHaveBeenCalledTimes(1);
+  expect(phone.service.approve).not.toHaveBeenCalled();
+});
+
+test("the camera reads the code of this service once and ignores another", async () => {
+  camera({ granted: true, canAskAgain: true });
+  const findRequest = jest.fn(async () => request);
+  const phone = await openPhone({ stored: SIGNED_IN, service: { findRequest } });
+  await fireEvent.press(screen.getByLabelText(say.add));
+  await press("open-scanner");
+  await fireEvent(screen.getByTestId("camera"), "barcodeScanned", { data: "https://evil.test/approve?code=ABCD-EFGH" });
+  expect(screen.getByText(say.addComputer.errors.otherServer)).toBeTruthy();
+  const view = screen.getByTestId("camera");
+  await act(async () => {
+    for (let frame = 0; frame < 3; frame += 1) view.props.onBarcodeScanned({ data: `${RELAY}/approve?code=ABCD-EFGH` });
+  });
+  await phone.settled();
+  expect(findRequest).toHaveBeenCalledTimes(1);
+  expect(screen.getByTestId("approve")).toBeTruthy();
+});
+
+test("without the camera the code can still be typed", async () => {
+  const ask = camera({ granted: false, canAskAgain: false });
+  await openPhone({ stored: SIGNED_IN });
+  await fireEvent.press(screen.getByLabelText(say.add));
+  await press("open-scanner");
+  expect(ask).not.toHaveBeenCalled();
+  expect(screen.getByText(say.scanner.blocked)).toBeTruthy();
+  await press("type-instead");
+  expect(screen.getByTestId("join-code")).toBeTruthy();
+});
+
+test("an open computer leads to its resources and agent accounts", async () => {
+  let enabled = true;
+  let accept = true;
+  const studio = openComputer({
+    "/api/v1/resources": () => answer({ cpuCount: 8, cpuUtilization: 0.25, memoryTotalBytes: 32 * 1024 ** 3, memoryUsedBytes: 8 * 1024 ** 3, uptimeSeconds: 90_000 }),
+    "/api/v1/agent-accounts": () => answer({ profiles: [{ id: "a1", provider: "claude", label: "Work", enabled }] }),
+    "/api/v1/agent-accounts/toggle": () => (accept ? answer({ ok: (enabled = !enabled) }) : answer({ code: "FAILED" }, 500)),
+  });
+  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => studio.connection });
+  await layOut("machines");
+  await fireEvent.press(screen.getByText("studio"));
+  await phone.settled();
+  await press("open-tools");
+  await phone.settled();
+  expect(screen.getByText("25%")).toBeTruthy();
+  expect(screen.getByText(say.resources.of("8.0 GB", "32 GB"))).toBeTruthy();
+  expect(screen.getByText("1 d 1 h")).toBeTruthy();
+  await fireEvent(screen.getByTestId("account-a1"), "valueChange", false);
+  await phone.settled();
+  expect(studio.asked.find(({ path }) => path.endsWith("toggle"))?.body).toEqual({ accountId: "a1", enabled: false });
+  accept = false;
+  await fireEvent(screen.getByTestId("account-a1"), "valueChange", true);
+  await phone.settled();
+  expect(screen.getByText(say.resources.toggleFailed("Work"))).toBeTruthy();
+  expect(screen.getByTestId("account-a1").props.value).toBe(false);
+});
+
+test("a computer that reports nothing says so instead of numbers", async () => {
+  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")] });
+  await layOut("machines");
+  await fireEvent.press(screen.getByText("studio"));
+  await phone.settled();
+  await press("open-tools");
+  await phone.settled();
+  expect(screen.getByText(say.resources.unsupported)).toBeTruthy();
+});
+
+test("versions that do not fit together ask for an update", async () => {
+  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => Promise.reject(refused("UPDATE_REQUIRED")) });
+  await layOut("machines");
+  await fireEvent.press(screen.getByText("studio"));
+  await phone.settled();
+  expect(screen.getByText(say.update.title)).toBeTruthy();
+});
+
+test("the details name the network, the service and the computer", async () => {
+  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")] });
+  await layOut("machines");
+  await fireEvent.press(screen.getByText("studio"));
+  await phone.settled();
+  await press("open-details");
+  expect(screen.getByText("relay.ferryx.dev")).toBeTruthy();
+  await fireEvent(screen.getByTestId("direct-path"), "valueChange", false);
+  const [target] = phone.opened;
+  expect(phone.engine.preferences(target!).directPath).toBe(false);
+  await act(async () => phone.network.change(false));
+  expect(screen.getByText(say.connection.noNetwork)).toBeTruthy();
+});
+
+test("a pairing is forgotten after the question, with the key of its computer", async () => {
+  const phone = await openPhone({ stored: PAIRED });
+  await press("paired-computers");
+  await layOut("machines");
+  expect(screen.getByText("Attic")).toBeTruthy();
+  await fireEvent(screen.getByTestId(/^machine-paired:/), "longPress");
+  await fireEvent.press(screen.getByText(say.remove));
+  expect(phone.data.hosts()).toHaveLength(1);
+  const buttons = jest.mocked(Alert.alert).mock.lastCall?.[2] ?? [];
+  await act(async () => buttons.find(({ style }) => style === "destructive")?.onPress?.());
+  await phone.settled();
+  expect(phone.data.hosts()).toHaveLength(0);
+  expect(phone.engine).toMatchObject({ forgotten: ["attic"] });
+});
