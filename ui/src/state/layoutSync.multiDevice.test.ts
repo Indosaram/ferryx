@@ -173,7 +173,7 @@ type Device = {
   run: { edited: () => void; announced: () => void; panesChanged: () => void; end: () => Promise<void> } | null;
 };
 
-function simulation(seed: number, count: number, { isQuick = false, dropsNames: isOldOwner = false } = {}) {
+function simulation(seed: number, count: number, { isQuick = false, dropsNames: isOldOwner = false, namesStarts = false } = {}) {
   let dropsNames = isOldOwner;
   const random = randomFrom(seed ^ 0x5bd1e995);
   const latency = () => {
@@ -191,9 +191,9 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
   const closedSessions = new Set<string>();
   /** The puts whose answer never came: the known limit applies to what they changed. */
   const unanswered: Flight[] = [];
-  /** Every tab a document ever held. */
+  /** Every tab a document held, as far as the owner did not lose it since. */
   const held = new Set<string>();
-  /** Browser tabs no document held yet when a restart left all browser tabs out. */
+  /** Browser tabs that no document held and no other window showed when a restart left all browser tabs out. */
   const unrestored = new Set<string>();
   /** Who closed a tab or a session. */
   const closers = new Map<string, string>();
@@ -222,13 +222,20 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
   const wake = () => { for (const poll of [...polls]) poll(); };
   const sessionOf = (id: string) => sessions.get(nameOf(id));
   const documents = new Map<string, SharedTab[]>();
+  /** The panes of the document that was lost, until somebody begins it again. */
+  let droppedPanes: string[] = [];
+  let starts = 0;
   const historyOf = (revision: number) => history.get(`${generation}/${revision}`) ?? new Set<number>();
 
   function write(tabs: SharedTab[], known: ReadonlySet<number>) {
     for (const tab of doc.tabs) if (tab.paneTree && !tabs.some((other) => other.id === tab.id)) goneTabs.add(tab.id);
     // An owner of an earlier version does not know the field.
     const kept = dropsNames ? tabs.map(({ customLabel: _dropped, ...tab }) => tab) : tabs;
-    doc = { ...doc, revision: doc.revision + 1, tabs: wire(kept) };
+    const dropped = doc.revision === 0 ? droppedPanes : [];
+    if (doc.revision === 0) droppedPanes = [];
+    const startId = namesStarts ? doc.startId ?? `start-${starts += 1}` : undefined;
+    doc = { ...doc, ...(startId ? { startId } : {}), revision: doc.revision + 1, tabs: wire(kept) };
+    for (const name of dropped) if (!placesOf(doc.tabs).has(name)) run(placeDropped(name));
     for (const tab of doc.tabs) held.add(tab.id);
     writes += 1;
     for (const id of known) if (!accepted.has(id)) accepted.set(id, writes);
@@ -284,10 +291,10 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
     return tabs;
   }
 
-  function put(device: Device, baseRevision: number, tabs: SharedTab[], known: ReadonlySet<number>) {
+  function put(device: Device, baseRevision: number, tabs: SharedTab[], known: ReadonlySet<number>, baseStartId?: string) {
     const hides = (id: string) => isHidden(device, id);
     const serve = () => wire({ ...doc, tabs: withoutSessions(doc.tabs, hides) });
-    if (doc.revision !== baseRevision) {
+    if (doc.revision !== baseRevision || (baseStartId && doc.startId !== baseStartId)) {
       // What the document says already when an edit gets here is settled, whatever is done to it next.
       const latest = Math.max(0, ...[...historyOf(doc.revision)].map((id) => accepted.get(id) ?? 0));
       for (const tab of doc.tabs) for (const field of ["label", "pinned"] as const) {
@@ -327,7 +334,19 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
   async function placeWithoutDesktop(session: OwnedSession, wait: number) {
     await later(wait);
     while (isDown) await later(1_000);
-    if (session.isNamed || !session.isLive) return;
+    if (!session.isNamed) giveTab(session);
+  }
+
+  /** `place_dropped_panes`: a running pane that only the lost document showed gets a tab in the one begun instead. */
+  async function placeDropped(name: string) {
+    await later(10_000);
+    while (isDown) await later(1_000);
+    const session = sessions.get(name);
+    if (session && !placesOf(doc.tabs).has(name)) giveTab(session);
+  }
+
+  function giveTab(session: OwnedSession) {
+    if (!session.isLive) return;
     write([...doc.tabs, {
       id: `tab:owner-${session.id}`, kind: "terminal", label: "Terminal", pinned: false,
       paneTree: { type: "leaf", leafId: `pane:owner-${session.id}`, backendSessionId: session.id },
@@ -353,7 +372,8 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       await later(latency());
       reach(device);
       const deadline = Date.now() + 25_000;
-      while (after !== null && doc.revision === after && Date.now() < deadline) {
+      const { startId } = doc;
+      while (after !== null && doc.revision === after && doc.startId === startId && Date.now() < deadline) {
         await new Promise<void>((resolve) => {
           const timer = setTimeout(done, deadline - Date.now());
           function done() {
@@ -370,7 +390,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       reach(device);
       return answer;
     },
-    put: async (baseRevision, tabs) => {
+    put: async (baseRevision, tabs, baseStartId) => {
       reach(device);
       const { loss } = device;
       device.loss = null;
@@ -385,7 +405,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       flight.onto = doc.tabs;
       if (!isAccepted(tabs)) crashes.push(new Error(`the owner refuses ${canonicalJson(tabs)}`));
       // Whoever goes offline, or loses the owner, meanwhile gets no answer.
-      const answer = loss === "put" || !device.isOnline ? null : put(device, baseRevision, tabs, known);
+      const answer = loss === "put" || !device.isOnline ? null : put(device, baseRevision, tabs, known, baseStartId);
       flight.hasArrived = answer?.conflict === false;
       await later(Math.max(latency(), device.answerWait));
       device.flights.delete(flight);
@@ -609,7 +629,8 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
     } else await settled;
     device.run = null;
     if (!keepsBrowserTabs) {
-      for (const tab of readShared(device)) if (!tab.paneTree && !held.has(tab.id)) unrestored.add(tab.id);
+      const elsewhere = new Set(devices.filter((other) => other !== device).flatMap((other) => idsOf(readShared(other))));
+      for (const tab of readShared(device)) if (!tab.paneTree && !held.has(tab.id) && !elsewhere.has(tab.id)) unrestored.add(tab.id);
     }
     // What App saves and reads back.
     saveBrowserSettings({ restoreTabsOnLaunch: keepsBrowserTabs });
@@ -745,7 +766,9 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
     }
     if (op === "owner loses its documents") {
       generation += 1;
-      doc = { ...doc, revision: 0, tabs: [] };
+      held.clear();
+      if (doc.revision > 0) droppedPanes = [...placesOf(doc.tabs).keys()];
+      doc = { workspaceId: doc.workspaceId, worktreeKey: doc.worktreeKey, revision: 0, tabs: [] };
       wake();
       for (const each of devices) if (each.isOnline) each.run?.announced();
       return op;
@@ -979,7 +1002,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
     const leaves = doc.tabs.flatMap((tab) => leavesOf(tab.paneTree).map((leaf) => ({ tab: tab.id, name: nameOf(leaf.backendSessionId), id: leaf.backendSessionId })));
     for (const session of sessions.values()) {
       const shown = leaves.filter((leaf) => leaf.name === session.name);
-      if (session.isLive && shown.length === 0) wrong.push(`lost: ${session.name} is live and has no tab`);
+      if (session.isLive && shown.length === 0) wrong.push(`unplaced: ${session.name} is live and has no tab`);
       if (shown.length > 1) wrong.push(`session: ${session.name} is shown ${shown.length} times`);
       if (session.isLive && shown.some((leaf) => leaf.id !== session.id)) wrong.push(`session: ${session.name} is shown under an old id`);
       if (session.isLive === closedSessions.has(session.name)) wrong.push(`session: ${session.name} was ${session.isLive ? "" : "not "}closed`);
@@ -1125,9 +1148,9 @@ const FIRST = [web("web-a"), terminal("term-a", "s-a", "s-b"), web("web-b")];
 
 type Outcome = { wrong: string[]; excused: string[]; skipped: Record<string, number>; story: string[] };
 
-async function playSteps(seed: number, devices: number, steps: Step[]): Promise<Outcome> {
+async function playSteps(seed: number, devices: number, steps: Step[], namesStarts = false): Promise<Outcome> {
   vi.setSystemTime(1_000_000);
-  const sim = simulation(seed, devices);
+  const sim = simulation(seed, devices, { namesStarts });
   // Every fourth world begins without a document.
   await sim.start(seed % 4 === 0 ? null : FIRST);
   for (const step of steps) await sim.step(step);
@@ -1138,18 +1161,18 @@ async function playSteps(seed: number, devices: number, steps: Step[]): Promise<
 }
 
 /** The shortest prefix that fails, without the steps it does not need. */
-async function shortest(seed: number, devices: number, steps: Step[], fails: (outcome: Outcome) => boolean): Promise<Outcome> {
+async function shortest(seed: number, devices: number, steps: Step[], namesStarts: boolean, fails: (outcome: Outcome) => boolean): Promise<Outcome> {
   let kept = steps;
   for (let length = 1; length <= steps.length; length += 1) {
-    if (!fails(await playSteps(seed, devices, steps.slice(0, length)))) continue;
+    if (!fails(await playSteps(seed, devices, steps.slice(0, length), namesStarts))) continue;
     kept = steps.slice(0, length);
     break;
   }
   for (let index = kept.length - 1; index >= 0; index -= 1) {
     const fewer = kept.filter((_, position) => position !== index);
-    if (fails(await playSteps(seed, devices, fewer))) kept = fewer;
+    if (fails(await playSteps(seed, devices, fewer, namesStarts))) kept = fewer;
   }
-  return playSteps(seed, devices, kept);
+  return playSteps(seed, devices, kept, namesStarts);
 }
 
 /**
@@ -1168,17 +1191,20 @@ function maybeMoved(from: readonly string[], to: readonly string[], among: reado
   return places.filter((place) => stayed(places.filter((other) => other !== place)) === most).map(({ id }) => id);
 }
 
-/** Which tabs were closed or changed is gone with the documents of an owner that lost them, so only these are counted apart. */
-const LOST_WITH_DOCUMENTS = ["returned", "lost", "label", "pinned", "ratio", "place", "order"];
+/**
+ * Which tabs were closed or changed is gone with the documents of an owner that lost them, so only these are
+ * counted apart. A running session and an open browser tab have to be there all the same.
+ */
+const LOST_WITH_DOCUMENTS = ["returned", "label", "pinned", "ratio", "place", "order"];
 
 /** Plays `count` seeds from FROM on; throws with the shortest form of the first seed for each kind of failure. */
-async function sweep(count: number, extraOf: (seed: number) => readonly Op[], counted: readonly string[] = []) {
+async function sweep(count: number, extraOf: (seed: number) => readonly Op[], counted: readonly string[] = [], namesStarts = false) {
   const excused = new Map<string, number>();
   const skipped = new Map<string, number>();
   const failed = new Map<string, number[]>();
   for (let seed = FROM; seed < FROM + count; seed += 1) {
     const { devices, steps } = stepsOf(seed, extraOf(seed));
-    const outcome = await playSteps(seed, devices, steps);
+    const outcome = await playSteps(seed, devices, steps, namesStarts);
     for (const [what, times] of Object.entries(outcome.skipped)) skipped.set(what, (skipped.get(what) ?? 0) + times);
     const isCounted = (problem: string) => counted.includes(kindOf(problem));
     for (const problem of [...outcome.excused, ...outcome.wrong.filter(isCounted)]) {
@@ -1192,7 +1218,7 @@ async function sweep(count: number, extraOf: (seed: number) => readonly Op[], co
   for (const [kind, seeds] of failed) {
     const [seed] = seeds;
     const { devices, steps } = stepsOf(seed, extraOf(seed));
-    const { wrong, story } = await shortest(seed, devices, steps, (outcome) => outcome.wrong.some((problem) => kindOf(problem) === kind));
+    const { wrong, story } = await shortest(seed, devices, steps, namesStarts, (outcome) => outcome.wrong.some((problem) => kindOf(problem) === kind));
     report.push(
       `"${kind}" fails for ${seeds.length} of ${count} seeds: ${seeds.slice(0, 100).join(" ")}`,
       `seed ${seed} with ${devices} desktops, shortest failing steps:`, ...story, ...wrong.map((problem) => `  -> ${problem}`),
@@ -1845,7 +1871,14 @@ describe("several desktops and a phone on one layout", () => {
   });
 
   it("still agree when the owner lost its documents", async () => {
-    const { excused: counts } = await sweep(Math.ceil(SEEDS / 5), () => ["owner loses its documents"], LOST_WITH_DOCUMENTS);
+    const { excused: counts } = await sweep(Math.ceil(SEEDS / 5), () => ["owner loses its documents"], LOST_WITH_DOCUMENTS, true);
     console.info(`multi-device simulation: after an owner lost its documents: ${JSON.stringify(counts)}`);
+  }, 60_000 * Math.max(1, SEEDS / 200));
+
+  // Such an owner takes a put onto the lost document for one onto the new document of the same number,
+  // and that can leave out a tab or pane only the new one shows.
+  it("still agree when an older owner, which names no start of a document, lost its documents", async () => {
+    const { excused: counts } = await sweep(Math.ceil(SEEDS / 5), () => ["owner loses its documents"], [...LOST_WITH_DOCUMENTS, "lost", "unplaced"]);
+    console.info(`multi-device simulation: after an older owner lost its documents: ${JSON.stringify(counts)}`);
   }, 60_000 * Math.max(1, SEEDS / 200));
 });
