@@ -93,15 +93,24 @@ const withoutSessions = (tabs: SharedTab[], isGone: (sessionId: string) => boole
   const paneTree = mapLeaves(tab.paneTree, (leaf) => (isGone(leaf.backendSessionId) ? null : leaf));
   return paneTree ? [{ ...tab, paneTree }] : [];
 });
-/** `keep_one_leaf` of the daemon: a new leaf of a pane that still has the one `stored` shows it in goes. */
+/**
+ * `keep_one_leaf` of the daemon: a new leaf of a pane that still has the one `stored` shows it in goes, and
+ * one the daemon placed gives way to that of a window.
+ */
 function withOneLeaf(stored: SharedTab[], tabs: SharedTab[]): SharedTab[] {
-  const leaves = (of: SharedTab[]) => of.flatMap((tab) => leavesOf(tab.paneTree).map((leaf) => ({ name: nameOf(leaf.backendSessionId), key: `${tab.id} ${leaf.leafId}` })));
-  const before = new Set(leaves(stored).map(({ name, key }) => `${name} ${key}`));
-  const shown = new Set(leaves(tabs).filter(({ name, key }) => before.has(`${name} ${key}`)).map(({ name }) => name));
-  const isSpare = (name: string, key: string) => shown.has(name) && !before.has(`${name} ${key}`);
+  const leavesIn = (of: SharedTab[]) => of.flatMap((tab) => leavesOf(tab.paneTree).map((leaf) => ({
+    name: nameOf(leaf.backendSessionId), key: `${tab.id} ${leaf.leafId}`, isPlaced: leaf.leafId.startsWith("pane:owner-") && tab.id === leaf.leafId.replace("pane:", "tab:"),
+  })));
+  const before = new Set(leavesIn(stored).map(({ name, key }) => `${name} ${key}`));
+  const leaves = leavesIn(tabs).map((leaf) => ({ ...leaf, isNew: !before.has(`${leaf.name} ${leaf.key}`) }));
+  const spare = new Set(leaves.filter(({ name, isNew, isPlaced }) => {
+    const same = leaves.filter((other) => other.name === name);
+    const isBrought = same.some((other) => other.isNew && !other.isPlaced) && !same.some((other) => !other.isNew && !other.isPlaced);
+    return isBrought ? isPlaced : isNew && same.some((other) => !other.isNew);
+  }).map(({ name, key }) => `${name} ${key}`));
   return tabs.flatMap((tab) => {
     if (!tab.paneTree) return [tab];
-    const paneTree = mapLeaves(tab.paneTree, (leaf) => (isSpare(nameOf(leaf.backendSessionId), `${tab.id} ${leaf.leafId}`) ? null : leaf));
+    const paneTree = mapLeaves(tab.paneTree, (leaf) => (spare.has(`${nameOf(leaf.backendSessionId)} ${tab.id} ${leaf.leafId}`) ? null : leaf));
     return paneTree ? [{ ...tab, paneTree }] : [];
   });
 }
@@ -205,7 +214,10 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
   const unanswered: Flight[] = [];
   /** Every tab a document held, as far as the owner did not lose it since. */
   const held = new Set<string>();
-  /** Browser tabs that no document held and no other window showed when a restart left all browser tabs out. */
+  /**
+   * Browser tabs that no document held and no other window showed when a restart left all browser tabs out, and those
+   * that no window showed since such a restart when the documents were lost.
+   */
   const unrestored = new Set<string>();
   /** Who closed a tab or a session. */
   const closers = new Map<string, string>();
@@ -238,6 +250,8 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
   let droppedPanes: string[] = [];
   /** The tab each window had each pane in when the document was lost last, as `pane tab`. */
   let shownAtLoss = new Set<string>();
+  /** Browser tabs that a window had until it restarted without them. */
+  const leftOut = new Set<string>();
   let starts = 0;
   const historyOf = (revision: number) => history.get(`${generation}/${revision}`) ?? new Set<number>();
 
@@ -648,7 +662,11 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
     device.run = null;
     if (!keepsBrowserTabs) {
       const elsewhere = new Set(devices.filter((other) => other !== device).flatMap((other) => idsOf(readShared(other))));
-      for (const tab of readShared(device)) if (!tab.paneTree && !held.has(tab.id) && !elsewhere.has(tab.id)) unrestored.add(tab.id);
+      for (const tab of readShared(device)) {
+        if (tab.paneTree) continue;
+        leftOut.add(tab.id);
+        if (!held.has(tab.id) && !elsewhere.has(tab.id)) unrestored.add(tab.id);
+      }
     }
     // What App saves and reads back.
     saveBrowserSettings({ restoreTabsOnLaunch: keepsBrowserTabs });
@@ -784,6 +802,8 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
     }
     if (op === "owner loses its documents") {
       generation += 1;
+      const shownIds = new Set(devices.flatMap((each) => idsOf(readShared(each))));
+      for (const { id } of doc.tabs) if (leftOut.has(id) && !shownIds.has(id)) unrestored.add(id);
       held.clear();
       shownAtLoss = new Set(devices.flatMap((each) => [...placesOf(readShared(each))].map(([name, tab]) => `${name} ${tab}`)));
       if (doc.revision > 0) droppedPanes = [...placesOf(doc.tabs).keys()];

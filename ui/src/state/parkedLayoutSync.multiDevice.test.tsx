@@ -92,15 +92,24 @@ const withoutSessions = (tabs: SharedTab[], isGone: (sessionId: string) => boole
   const paneTree = mapLeaves(tab.paneTree, (leaf) => (isGone(leaf.backendSessionId) ? null : leaf));
   return paneTree ? [{ ...tab, paneTree }] : [];
 });
-/** `keep_one_leaf` of the daemon: a new leaf of a pane that still has the one `stored` shows it in goes. */
+/**
+ * `keep_one_leaf` of the daemon: a new leaf of a pane that still has the one `stored` shows it in goes, and
+ * one the daemon placed gives way to that of a window.
+ */
 function withOneLeaf(stored: SharedTab[], tabs: SharedTab[]): SharedTab[] {
-  const leaves = (of: SharedTab[]) => of.flatMap((tab) => leavesOf(tab.paneTree).map((leaf) => ({ name: nameOf(leaf.backendSessionId), key: `${tab.id} ${leaf.leafId}` })));
-  const before = new Set(leaves(stored).map(({ name, key }) => `${name} ${key}`));
-  const shown = new Set(leaves(tabs).filter(({ name, key }) => before.has(`${name} ${key}`)).map(({ name }) => name));
-  const isSpare = (name: string, key: string) => shown.has(name) && !before.has(`${name} ${key}`);
+  const leavesIn = (of: SharedTab[]) => of.flatMap((tab) => leavesOf(tab.paneTree).map((leaf) => ({
+    name: nameOf(leaf.backendSessionId), key: `${tab.id} ${leaf.leafId}`, isPlaced: leaf.leafId.startsWith("pane:owner-") && tab.id === leaf.leafId.replace("pane:", "tab:"),
+  })));
+  const before = new Set(leavesIn(stored).map(({ name, key }) => `${name} ${key}`));
+  const leaves = leavesIn(tabs).map((leaf) => ({ ...leaf, isNew: !before.has(`${leaf.name} ${leaf.key}`) }));
+  const spare = new Set(leaves.filter(({ name, isNew, isPlaced }) => {
+    const same = leaves.filter((other) => other.name === name);
+    const isBrought = same.some((other) => other.isNew && !other.isPlaced) && !same.some((other) => !other.isNew && !other.isPlaced);
+    return isBrought ? isPlaced : isNew && same.some((other) => !other.isNew);
+  }).map(({ name, key }) => `${name} ${key}`));
   return tabs.flatMap((tab) => {
     if (!tab.paneTree) return [tab];
-    const paneTree = mapLeaves(tab.paneTree, (leaf) => (isSpare(nameOf(leaf.backendSessionId), `${tab.id} ${leaf.leafId}`) ? null : leaf));
+    const paneTree = mapLeaves(tab.paneTree, (leaf) => (spare.has(`${nameOf(leaf.backendSessionId)} ${tab.id} ${leaf.leafId}`) ? null : leaf));
     return paneTree ? [{ ...tab, paneTree }] : [];
   });
 }
