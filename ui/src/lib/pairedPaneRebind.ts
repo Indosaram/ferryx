@@ -18,8 +18,8 @@ import { createPairedDaemonProjectAdapter, type PairedDaemonProjectAdapter } fro
 import { isPairedProxySessionId, isPairedWorkspaceId, resolvePairedStartup } from "./remoteProject";
 import { coalesceListCalls } from "./sshRecovery";
 import { isStandbyBackendSessionId } from "./sessionLifecycle";
-import { describeTerminal, pairedTerminalReattach, replacementSessionId, toIpcError } from "./tauri";
-import type { OwnerSessionRef, PaneContinuity, TerminalSession } from "./types";
+import { describeTerminal, getTerminalRemoteStatus, pairedTerminalReattach, replacementSessionId, toIpcError } from "./tauri";
+import type { OwnerSessionRef, PaneContinuity, TerminalRemoteStatus, TerminalSession } from "./types";
 
 export type PairedOwnerAdapter = Pick<PairedDaemonProjectAdapter, "context" | "capabilities" | "sessions" | "session">;
 
@@ -146,6 +146,42 @@ export async function adoptOwnerSession(
   return row?.running ? { ...(await attachOwnerSession(owner, row)), row } : null;
 }
 
+/** A pane whose machine refuses to attach it here, for example while another device controls it. */
+export function refusedPane(session: TerminalSession, reason: string, failure: TerminalRemoteStatus["failure"]): TerminalSession {
+  return {
+    ...session,
+    recoveryState: { phase: "blocked", reason },
+    backendUnavailableReason: reason,
+    remoteConnectionState: "disconnected",
+    reconnectLifecycle: "failed",
+    remoteFailure: failure,
+  };
+}
+
+/**
+ * Marks a pane that was just given its proxy when another device controls it: the refusal may have
+ * been announced before the pane had the proxy, and is not announced again.
+ */
+export async function showRefusal(context: PairedPaneContext, workspaceId: string, sessionId: string): Promise<void> {
+  const given = context.getState(workspaceId)?.sessions[sessionId];
+  if (!given?.backendSessionId) return;
+  try {
+    const { paired } = await getTerminalRemoteStatus(given.backendSessionId);
+    const failure = paired?.state === "disconnected" ? paired.failure : null;
+    const state = context.getState(workspaceId);
+    const session = state?.sessions[sessionId];
+    if (failure?.message !== "CONTROL_CONFLICT" || !state || !session) return;
+    // An announcement since then is newer than this answer.
+    if (session.backendSessionId !== given.backendSessionId || session.recoveryState ||
+        session.remoteConnectionState !== given.remoteConnectionState || session.remoteGeneration !== given.remoteGeneration) return;
+    context.dispatch(workspaceId, { type: "RESTORE_WORKSPACE", state: {
+      ...state, sessions: { ...state.sessions, [sessionId]: refusedPane(session, failure.message, failure) },
+    } });
+  } catch (error) {
+    console.warn("Could not read who controls a pane:", error);
+  }
+}
+
 /**
  * Binds the existing frontend session to the owner's session in `row`. The pane stays mounted and
  * its output sequence starts over; a pane that moved on meanwhile is left alone.
@@ -176,6 +212,7 @@ export async function followOwnerSession(
     ...(!plainShell && row.agentType ? { agentType: row.agentType } : {}),
     ...(!plainShell && providerSession ? { providerSession } : {}),
   });
+  void showRefusal(context, workspaceId, pane.sessionId);
   return true;
 }
 

@@ -3,6 +3,7 @@ import {
   followUnattachedPanes,
   isAwaitingOwner,
   isHeldElsewhere,
+  refusedPane,
   settleExitedPairedPane,
   settleLostPairedPane,
   type PairedPaneContext,
@@ -185,18 +186,6 @@ export type PairedRemoteWatcherOptions = {
   subscribePanesChanged?: (listener: (hostId: string) => void) => Promise<() => void>;
   retryIntervalMs?: number;
 };
-
-/** A pane whose machine refuses to attach it here, for example while another device controls it. */
-export function refusedPane(session: TerminalSession, reason: string, failure: TerminalRemoteStatus["failure"]): TerminalSession {
-  return {
-    ...session,
-    recoveryState: { phase: "blocked", reason },
-    backendUnavailableReason: reason,
-    remoteConnectionState: "disconnected",
-    reconnectLifecycle: "failed",
-    remoteFailure: failure,
-  };
-}
 
 function isPairedProject(project: PairedRemoteWatcherProject): boolean {
   return project.target?.kind === "pairedDaemon" || isPairedWorkspaceId(project.workspaceId);

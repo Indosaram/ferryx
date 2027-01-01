@@ -3,13 +3,12 @@ import { isAgentReplacement } from "../lib/agentResume";
 import { mapLimit } from "../lib/mapLimit";
 import { isPaneEnded, NO_RECORD_REASON, OWNER_ENDED_REASON, paneContinuitySupport, recordedEnd } from "../lib/paneContinuity";
 import { localPaneSessionId } from "../lib/localPaneRebind";
-import { followOwnerSession, movedToOwnerSession, ownerPaneState, ownerSessionIdOf, readListedPane, settleLostPairedPane } from "../lib/pairedPaneRebind";
-import { refusedPane } from "../lib/pairedRemoteWatcher";
+import { followOwnerSession, movedToOwnerSession, ownerPaneState, ownerSessionIdOf, readListedPane, settleLostPairedPane, showRefusal } from "../lib/pairedPaneRebind";
 import { owningBackendSessionId } from "../lib/pairedSessionOwners";
 import { isPairedProxySessionId, isPairedWorkspaceId, isPendingSshSessionId } from "../lib/remoteProject";
 import { shellReplacementsSettled } from "../lib/shellReplacement";
 import { askAboutLastSession } from "../lib/sshRecovery";
-import { describeTerminal, getTerminalRemoteStatus, layoutGet, layoutPut, listTerminalInventory, pairedTerminalReattach, toIpcError } from "../lib/tauri";
+import { describeTerminal, layoutGet, layoutPut, listTerminalInventory, pairedTerminalReattach, toIpcError } from "../lib/tauri";
 import type { AgentProviderSession, PaneContinuity, RegisteredProject, TerminalSession, Worktree } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import {
@@ -449,22 +448,6 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
   };
 
   /**
-   * Marks a pane its machine refused while the pane was being adopted: that was announced before any
-   * pane had the proxy, and is not announced again. Later announcements reach the pane by themselves.
-   */
-  const showRefusal = (id: string, proxySessionId: string) => {
-    void getTerminalRemoteStatus(proxySessionId).then(({ paired }) => {
-      const failure = paired?.state === "disconnected" ? paired.failure : null;
-      const current = scope.isCurrent() ? scope.getState() : null;
-      const session = current?.sessions[id];
-      if (failure?.message !== "CONTROL_CONFLICT" || !current || session?.backendSessionId !== proxySessionId) return;
-      // Only as it was adopted: an announcement since then is newer than this answer.
-      if (session.lifecycle !== "working" || session.remoteConnectionState !== "connected") return;
-      writeSessions(current, { [id]: refusedPane(session, failure.message, failure) });
-    }).catch((error: unknown) => console.warn("Could not read who controls a pane:", error));
-  };
-
-  /**
    * Fills in the host-side identity of panes that appeared from a document. The layout only
    * carries the backend session id, while attaching needs the daemon epoch and the working
    * directory, and both live on the host's session list.
@@ -682,7 +665,7 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
       if (parked) return;
       picks.forEach(({ id }, index) => {
         const adoption = adoptions[index];
-        if (patched[id] && adoption.status === "fulfilled" && adoption.value) showRefusal(id, adoption.value.sessionId);
+        if (patched[id] && adoption.status === "fulfilled" && adoption.value) void showRefusal(context, workspaceId, id);
       });
       // A row without a process may not say why: the owner is asked, and the answer shown.
       for (const { id, row } of picks) {

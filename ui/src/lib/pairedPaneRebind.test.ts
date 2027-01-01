@@ -6,9 +6,11 @@ import { notePaneContinuitySupport, resetPaneContinuitySupport } from "./paneCon
 import { followOwnerSession, followUnattachedPanes, isAwaitingOwner, ownerPaneState, settleExitedPairedPane, settleLostPairedPane, type PairedOwnerAdapter, type PairedPaneContext } from "./pairedPaneRebind";
 import type { PaneContinuity, TerminalSession } from "./types";
 
+const native = vi.hoisted(() => ({ reattach: vi.fn(), status: vi.fn() }));
 vi.mock("./tauri", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./tauri")>()),
-  pairedTerminalReattach: async () => "proxy-new",
+  pairedTerminalReattach: native.reattach,
+  getTerminalRemoteStatus: native.status,
   describeTerminal: async () => null,
 }));
 
@@ -52,6 +54,8 @@ describe("paired pane loss and rebind", () => {
   beforeEach(() => {
     resetPaneContinuitySupport();
     remoteHostStore.reset();
+    native.reattach.mockReset().mockResolvedValue("proxy-new");
+    native.status.mockReset().mockResolvedValue({ type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false });
   });
 
   it("waits, not loses, while the host has not said whether it restores panes", async () => {
@@ -294,6 +298,27 @@ describe("paired pane loss and rebind", () => {
 
     expect(context.session()).toMatchObject({ lifecycle: "exited", backendSessionId: "proxy-old", continuity });
     expect(collectAutoResumeCandidates(context.getState())).toEqual([]);
+  });
+
+  it.each([
+    ["the proxy it kept over a restart", "proxy-old"],
+    ["a new proxy", "proxy-new"],
+  ])("says who controls a pane that is refused under %s", async (_which, proxy) => {
+    const failure = { kind: "disconnected", message: "CONTROL_CONFLICT", holder: "Phone", takeover: true };
+    native.reattach.mockResolvedValue(proxy);
+    native.status.mockResolvedValue({ type: "remoteSessionDetailsOk", details: null, legacyDirectSsh: false,
+      paired: { state: "disconnected", generation: 0, failure } });
+    // The refusal is already shown, or was announced before the pane had the proxy.
+    const context = workspace(pane({ recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" } }));
+    const owner = { context: { hostId: HOST, generation: "1" } };
+
+    await followOwnerSession(context, owner as PairedOwnerAdapter, WORKSPACE, binding, {
+      target: { machineId: "host-a", daemonEpoch: "7", sessionId: "remote-1" }, cwd: "/srv/repo", running: true,
+    } as Parameters<typeof followOwnerSession>[4]);
+
+    await vi.waitFor(() => expect(context.session()).toMatchObject({ backendSessionId: proxy, remoteConnectionState: "disconnected",
+      recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" }, remoteFailure: failure }));
+    expect(native.status).toHaveBeenCalledWith(proxy);
   });
 
   it("drops the agent identity of a pane reopened as a plain shell", async () => {
