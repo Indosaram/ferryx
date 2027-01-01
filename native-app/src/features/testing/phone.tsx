@@ -17,6 +17,7 @@ import { createLink, type Link } from "../../connection/link";
 import { fakeApp, fakeConnection, fakeNetwork, manualClock, settle } from "../../connection/testing/fakes";
 import type { AccountSession, ContinuityPointer, LiveConnection, ResponseLike, Route, RoutePreferences, SessionTarget, Target } from "../../connection/types";
 import { RootStack } from "../../navigation/RootStack";
+import { strings } from "../../strings";
 import { createMemoryThemeStorage, ThemeProvider } from "../../ui";
 import { AccountProvider } from "../account/AccountProvider";
 import type { AccountComputer, AccountService } from "../account/service";
@@ -164,6 +165,13 @@ export async function openPhone({ stored = {}, computers = [], service: given, o
     },
     settled: () => act(settle),
   };
+}
+
+/** As above, on the screen of the computers, which home leads to. */
+export async function openPhoneAtComputers(options: PhoneOptions) {
+  const phone = await openPhone(options);
+  await phone.header(strings.home.computers);
+  return phone;
 }
 
 /** The list renders rows once the native side has reported its size. */

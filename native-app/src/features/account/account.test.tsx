@@ -113,7 +113,7 @@ test("a session that another part of the app stored or ended changes the first s
   const phone = await openPhone({ computers: [computer("studio")] });
   await act(async () => phone.data.signIn({ origin: RELAY, token: "account-3", accountId: "me", email: "me@example.com" }));
   await phone.settled();
-  expect(screen.getByTestId("machines")).toBeTruthy();
+  expect(phone.navigation.getCurrentRoute()?.name).toBe("Home");
   await act(async () => phone.data.sessionEnded({ token: "account-3" }));
   await phone.settled();
   expect(screen.getByTestId("sign-in")).toBeTruthy();
