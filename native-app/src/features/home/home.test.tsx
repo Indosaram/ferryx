@@ -94,7 +94,7 @@ describe("the list", () => {
     await fireEvent.press(await screen.findByTestId("computer:laptop"));
     await fireEvent.press(screen.getByTestId("order:name"));
     await phone.settled();
-    expect(JSON.parse(phone.kept.get("ferryx.mobile.homeView.v1") ?? "")).toMatchObject({ order: "name", show: "current", collapsed: ["account:studio/group-app"], computer: "account:laptop" });
+    expect(JSON.parse(phone.kept.get("ferryx.native.homeView.v1") ?? "")).toMatchObject({ order: "name", show: "current", collapsed: ["account:studio/group-app"], computer: "account:laptop" });
     await screen.unmount();
     await home({ studio: studioWith({ projects: [project("app", ["login"])] }), laptop: studioWith({ projects: [project("site", ["blog"])] }) }, { stored: Object.fromEntries(phone.kept) });
     screen.getByTestId("worktree:blog");

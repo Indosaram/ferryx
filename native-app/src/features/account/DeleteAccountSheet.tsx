@@ -7,13 +7,14 @@ import { Button, haptic, Sheet, space, Text, TextField } from "../../ui";
 import { useAccount } from "./AccountProvider";
 import type { AccountParams } from "./screens";
 
-/** Why the account was not deleted, in one sentence. */
+/** What is left to do after a deletion that did not go through, in words. */
 export function deleteError(error: unknown): string {
   const say = strings.account.remove.errors;
   const { code, status } = (error ?? {}) as { code?: string; status?: number };
   if (code === "CONFIRMATION_MISMATCH") return say.mismatch;
   if (code === "SUBSCRIPTION_ACTIVE") return say.subscription;
   if (code === "UNAUTHORIZED") return say.expired;
+  if (code === "NOT_REMOVED_HERE") return say.notRemovedHere;
   return status === undefined ? say.unreachable : say.failed;
 }
 

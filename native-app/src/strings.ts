@@ -66,6 +66,8 @@ export const strings = {
     signedOut: "Your session expired. Sign in again to reach your computers. Unsent messages are still here.",
     phoneKeyUnread: "The security keys on this phone could not be read, so Ferryx can't connect. It keeps trying; unlocking the phone or restarting it can help.",
     unreachable: (name: string) => `${name} can't be reached right now. Ferryx keeps trying.`,
+    computerOffline: (name: string) => `${name} is offline. Ferryx connects again by itself when it is back.`,
+    phoneOffline: (name: string) => `This phone is offline. Ferryx connects to ${name} again by itself when the network is back.`,
     reconnecting: (name: string) => `Reconnecting to ${name}`,
     slow: "Still connecting... your computer may be asleep.",
     sessionExpired: (name: string) => `Your session expired. Sign in again to reconnect to ${name}.`,
@@ -130,6 +132,8 @@ export const strings = {
     signOut: "Sign out",
     signOutQuestion: "Sign out of Ferryx?",
     signOutDetail: "Unsent messages and drafts on this phone are removed. Your computers keep running.",
+    signOutFailed: "You are still signed in",
+    signOutFailedDetail: "This phone could not remove the account's data. Free up some space, then sign out again.",
     cancel: "Cancel",
     remove: {
       open: "Delete account",
@@ -143,6 +147,7 @@ export const strings = {
         expired: "Your sign-in expired. Sign in again, then retry.",
         unreachable: "Couldn't reach Ferryx. Your account was not changed as far as this phone knows. Try again.",
         failed: "Couldn't delete the account. Try again in a moment.",
+        notRemovedHere: "Your account was deleted, but this phone could not remove its data. Free up some space, then press the button again.",
       },
     },
     plan: {

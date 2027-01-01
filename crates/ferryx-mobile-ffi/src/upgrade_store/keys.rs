@@ -11,6 +11,8 @@ pub const TOKEN_KEY: &str = "ferryx_remote_token_account";
 pub const IDENTITY_KEY: &str = "ferryx.account.identity";
 /// The X25519 pair of the web app, the one paired machines admit: `{ publicKey, privateKey }`.
 pub const ATTACH_KEY: &str = "idb:ferryx.account/ferryx.account.attachKey";
+/// Entries of the new app alone. They never leave the sealed store: the page keeps plain text.
+pub const NATIVE_PREFIX: &str = "ferryx.native.";
 pub const PIN_PREFIX: &str = "ferryx.account.machine_attach_key_pin.";
 /// The databases of the page, by the start of their entries. An entry in IndexedDB is named
 /// `idb:<database>/<record key>`.

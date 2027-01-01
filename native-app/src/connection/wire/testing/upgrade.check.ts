@@ -194,13 +194,19 @@ test("going back to the previous app and returning keeps the key, the pairing an
   const t = await setup();
   const first = await startApp(t.home, t.page);
   expect(await report(first.engine, first.target("Den"), "before")).toBe("lan");
+  const link = { origin: "https://account.test", handle: "a-credential", email: "me@example.com", sentAt: 5 };
+  first.data.keepPendingSignIn(link);
   await first.data.setDraft(DRAFT, { text: "from the new app", attachments: [] });
   await first.close();
+  const restarted = await startApp(t.home, t.page);
+  expect(restarted.data.pendingSignIn()).toEqual(link);
+  await restarted.close();
 
   // The page of the previous app takes everything, works on it, and copies it to the store.
   const old = coreHost(t.home);
   const entriesOf = (storage: Record<string, string>) => Object.entries(storage).map(([key, value]) => ({ key, value }));
   const taken = await old.store<{ id: string; edit: number; entries: { key: string; value: string }[] }>("pageBegins", { page: { entries: entriesOf(t.page.storage) } });
+  expect(JSON.stringify(taken)).not.toContain(link.handle);
   await old.store("pageOwns", { id: taken.id });
   const values = Object.fromEntries(taken.entries.map(({ key, value }) => [key, value]));
   expect(JSON.parse(values[ATTACH_KEY]!)).toEqual(t.key);
