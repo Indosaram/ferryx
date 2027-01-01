@@ -163,6 +163,7 @@ describe("the sessions of a worktree", () => {
     const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => studio.connection });
     const target: SessionTarget = { machine: "account:studio", workspaceId: "app", worktreeSlug: "login", worktree: null, sessionId: "later", daemonEpoch: null, title: "Later" };
     await act(async () => phone.navigation.dispatch(CommonActions.navigate("Session", target)));
+    await phone.settled();
     expect(screen.getAllByLabelText(strings.sessions.opening)).toHaveLength(1);
     await phone.pass(SLOW_MS);
     screen.getByText(strings.sessions.slow);

@@ -32,3 +32,6 @@ jest.mock("@expo/ui/community/menu", () => {
       } }, children),
   };
 });
+
+// Its native side answers nothing here.
+jest.mock("expo-crypto", () => ({ ...jest.requireActual("expo-crypto"), randomUUID: jest.requireActual("node:crypto").randomUUID }));

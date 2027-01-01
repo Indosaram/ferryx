@@ -21,7 +21,7 @@ beforeEach(() => void jest.spyOn(Alert, "alert").mockImplementation(() => undefi
 afterEach(() => jest.restoreAllMocks());
 
 test("the list shows each computer with its state and what its agents do", async () => {
-  await openPhone({
+  await openPhoneAtComputers({
     stored: { ...SIGNED_IN, ...PAIRED },
     computers: [computer("studio"), computer("laptop", { online: false })],
     open: async (target) =>

@@ -29,7 +29,7 @@ export type DeleteResult =
 
 const isSsh = ({ workspaceId }: DeleteTarget) => workspaceId.startsWith("ssh:");
 const routeOf = (target: DeleteTarget) => (isSsh(target) ? "/api/v1/workspace/ssh-worktrees" : "/api/v1/workspace/worktrees");
-const textOf = <Key extends string>(texts: Readonly<Record<Key, string>>, code: string): string | undefined => (code in texts ? texts[code as Key] : undefined);
+const textOf = <Key extends string>(texts: Readonly<Record<Key, string>>, code: string): string | undefined => (Object.hasOwn(texts, code) ? texts[code as Key] : undefined);
 
 function previewOf({ revision, dirtyCount, liveSessionIds, supervisorWork, branchDeletion }: Json): Preview {
   const merged = (branchDeletion as { merged?: unknown } | null | undefined)?.merged;

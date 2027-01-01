@@ -39,6 +39,8 @@ export function WorktreeList({ fleet, view, query = "", header, testID }: Worktr
   const onAway = useCallback(() => setAwayOpen((open) => !open), []);
   const onRetry = useCallback(() => void store.refresh(), [store]);
 
+  // For one computer only that one counts.
+  const reading = view.computer === null ? fleet.reading === "some" : fleet.sections.find(({ key }) => key === view.computer)?.state === "loading";
   const empty = query.trim() !== "" ? { title: strings.home.noneFound, message: strings.home.noneFoundDetail(query.trim()) } : emptyOf(view, () => setView({ computer: null, show: "current" }));
   return (
     <List
@@ -51,9 +53,9 @@ export function WorktreeList({ fleet, view, query = "", header, testID }: Worktr
       onRefresh={onRetry}
       renderItem={(row) => <HomeRowView row={row} actions={actions} now={now} opening={opening} onCollapse={onCollapse} onAway={onAway} onRetry={onRetry} />}
       header={header}
-      empty={fleet.reading === "some" ? undefined : <EmptyState {...empty} />}
+      empty={reading ? undefined : <EmptyState {...empty} />}
       // One spinner for all computers that still answer, below what is there already.
-      footer={fleet.reading === "some" ? <Loading label={strings.home.loading} inline /> : undefined}
+      footer={reading ? <Loading label={strings.home.loading} inline /> : undefined}
     />
   );
 }

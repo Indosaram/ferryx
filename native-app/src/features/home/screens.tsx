@@ -2,9 +2,9 @@ import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import { useMemo } from "react";
 
 import { strings } from "../../strings";
-import { largeTitle, Loading, useSheetOptions } from "../../ui";
+import { largeTitle, useSheetOptions } from "../../ui";
 import type { AccountParams } from "../account/screens";
-import type { MachineContent } from "../machines/MachineScreen";
+import { type MachineContent, MachineSummary } from "../machines/MachineScreen";
 import { useFleetState } from "../worktrees/WorktreesProvider";
 import type { WorktreeParams, WorktreeScreensOptions } from "../worktrees/screens";
 import { HomeFilterSheet } from "./HomeFilterSheet";
@@ -28,11 +28,11 @@ export function useHomeScreens(notices: readonly string[], { contents, layout }:
   );
 }
 
-/** What is on one computer: the same list, for it alone. */
-export const MachineWorktrees: MachineContent = function MachineWorktrees({ machine: { key } }) {
+/** What is on one computer: its state, and the same list for it alone. */
+export const MachineWorktrees: MachineContent = function MachineWorktrees({ machine, target }) {
+  const { key } = machine;
   const [{ order, collapsed }] = useHomeView();
   const fleet = useFleetState();
   const view = useMemo(() => ({ computer: key, show: "current" as const, order, collapsed }), [key, order, collapsed]);
-  if (fleet.sections.find((section) => section.key === key)?.state === "loading") return <Loading label={strings.home.loading} />;
-  return <WorktreeList testID="machine-worktrees" fleet={fleet} view={view} />;
+  return <WorktreeList testID="machine" fleet={fleet} view={view} header={<MachineSummary machine={machine} target={target} />} />;
 };

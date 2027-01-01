@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { createNavigationContainerRef, NavigationContainer } from "@react-navigation/native";
 import type { NativeStackNavigationOptions } from "@react-navigation/native-stack";
 import { act, fireEvent, render, screen } from "@testing-library/react-native";
+import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { SafeAreaProvider, initialWindowMetrics } from "react-native-safe-area-context";
 
 import { PhoneData } from "../../../modules/ferryx-migration";
@@ -118,21 +119,23 @@ export async function openPhone({ stored = {}, computers = [], service: given, o
   });
   const navigation = createNavigationContainerRef<RootStackParamList>();
   await render(
-    <SafeAreaProvider initialMetrics={initialWindowMetrics}>
-      <ThemeProvider storage={createMemoryThemeStorage()}>
-        <ConnectionProvider access={data} hosts={data} engine={engine}>
-          <AccountProvider data={data} service={service} clock={clock}>
-            <MachinesProvider clock={clock}>
-              <WorktreesProvider clock={clock}>
-                <NavigationContainer ref={navigation}>
-                  <RootStack notices={notices} />
-                </NavigationContainer>
-              </WorktreesProvider>
-            </MachinesProvider>
-          </AccountProvider>
-        </ConnectionProvider>
-      </ThemeProvider>
-    </SafeAreaProvider>,
+    <GestureHandlerRootView>
+      <SafeAreaProvider initialMetrics={initialWindowMetrics}>
+        <ThemeProvider storage={createMemoryThemeStorage()}>
+          <ConnectionProvider access={data} hosts={data} engine={engine}>
+            <AccountProvider data={data} service={service} clock={clock}>
+              <MachinesProvider clock={clock}>
+                <WorktreesProvider clock={clock}>
+                  <NavigationContainer ref={navigation}>
+                    <RootStack notices={notices} />
+                  </NavigationContainer>
+                </WorktreesProvider>
+              </MachinesProvider>
+            </AccountProvider>
+          </ConnectionProvider>
+        </ThemeProvider>
+      </SafeAreaProvider>
+    </GestureHandlerRootView>,
   );
   await act(settle);
   return {
