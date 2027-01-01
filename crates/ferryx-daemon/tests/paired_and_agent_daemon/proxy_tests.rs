@@ -1173,8 +1173,8 @@ async fn replayed(replays: Vec<((u16, u16), u64, String)>, size: (u16, u16)) -> 
     replayed_from(replays, size, &[]).await
 }
 
-/// `sent` says per replay where it starts, if the owner says so, and whether it does not continue
-/// what the pane holds; one without an entry starts at its end and continues it.
+/// `sent` says per replay where it starts, or that the owner holds older output back, and whether it
+/// does not continue what the pane holds; one without an entry starts at its end and continues it.
 async fn replayed_from(
     replays: Vec<((u16, u16), u64, String)>,
     size: (u16, u16),
@@ -1192,11 +1192,11 @@ async fn replayed_from(
         async move {
             ws.on_upgrade(move |mut socket| async move {
                 let ((cols, rows), end, replay) = &replays[connection];
-                let attached = json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":"7","cols":cols,"rows":rows,"startSequence":"1","endSequence":end.to_string(),"replayGap":null});
-                socket.send(Message::Text(attached.to_string().into())).await.unwrap();
                 let (start, is_cut) = sent.get(connection).copied().unwrap_or((Some(*end), false));
+                let attached = json!({"type":"attached","target":{"machineId":"a","daemonEpoch":"1","sessionId":"s"},"generation":"7","cols":cols,"rows":rows,"startSequence":"1","endSequence":end.to_string(),"replayGap":null,"deferredHistory":start.is_none()});
+                socket.send(Message::Text(attached.to_string().into())).await.unwrap();
                 let gap = is_cut.then(|| crate::remote::terminal_wire::ReplayGap { requested_after_sequence: replays[connection - 1].1, available_from_sequence: *end });
-                let metadata = Metadata::Replay { start, end: Some(*end), gap };
+                let metadata = Metadata::Replay { start: start.or(Some(*end)), end: Some(*end), gap };
                 let frame = encode_frame(metadata, replay.as_bytes(), false).unwrap();
                 socket.send(Message::Binary(frame.into())).await.unwrap();
                 while let Some(Ok(_)) = socket.recv().await {}
