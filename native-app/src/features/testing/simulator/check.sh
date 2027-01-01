@@ -70,7 +70,7 @@ input.requestMediaDataWhenReady(on: DispatchQueue(label: "film")) {
 }
 done.wait(); if writer.status != .completed { print(writer.error as Any); exit(1) }
 SW
-xcrun swiftc -O make.swift -o make 2>&1 | grep error; ./make || echo "FIXTURES failed"; rm -f make make.swift
+xcrun swiftc -O make.swift -o make 2>&1 | grep error; ./make || echo "FIXTURES failed"; rm -f make make.swift film.mp4.sb-*
 ls -l | awk '{print $5,$9}'
 cat > notes.md <<'MD'
 # Release notes 릴리스 노트
@@ -131,8 +131,7 @@ ui.build_configurations.each { |c| c.build_settings['TEST_TARGET_NAME'] = 'P' }
 p.save
 s = Xcodeproj::XCScheme.new; s.add_build_target(app); s.add_test_target(ui); s.set_launch_target(app); s.save_as('P.xcodeproj', 'P', true)
 RB
-gems=$(ls -d /opt/homebrew/Cellar/cocoapods/*/libexec | tail -1)
-GEM_HOME="$gems" GEM_PATH="$gems" /opt/homebrew/opt/ruby/bin/ruby gen.rb 2>&1 | tail -3 || true
+/usr/bin/ruby gen.rb 2>&1 | tail -3
 [ -d P.xcodeproj ] || { echo "no driver project"; exit 1; }
 
 rt=$(xcrun simctl list runtimes | grep -o 'com.apple.CoreSimulator.SimRuntime.iOS-[0-9-]*' | tail -1)
