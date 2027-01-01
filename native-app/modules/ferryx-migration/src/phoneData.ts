@@ -117,7 +117,8 @@ export type PhoneDataOptions = {
 export class PhoneData {
   private readonly listeners = new Set<() => void>();
   private identity: "importing" | "ready" = "importing";
-  private expired = false;
+  /** The token of the session that the service ended in this run, also when it could not be removed from the store. */
+  private ended: string | null = null;
 
   private constructor(
     private readonly storage: UpgradeStorage,
@@ -138,7 +139,7 @@ export class PhoneData {
     const token = this.storage.get(TOKEN_KEY);
     const origin = this.storage.get(TOKEN_ORIGIN_KEY);
     // A token goes to the service that gave it out, never to another one the user chose since.
-    if (!token || !origin || origin !== (this.storage.get(ORIGIN_KEY) ?? DEFAULT_ORIGIN)) return null;
+    if (!token || token === this.ended || !origin || origin !== (this.storage.get(ORIGIN_KEY) ?? DEFAULT_ORIGIN)) return null;
     return { origin, token, deviceName: this.options.deviceName, installationId: this.installationId()! };
   }
 
@@ -164,7 +165,7 @@ export class PhoneData {
       [IDENTITY_KEY]: JSON.stringify({ tokenHash, origin, accountId }),
       [ORIGIN_KEY]: origin === DEFAULT_ORIGIN ? null : origin,
       [DRAFT_OWNER_KEY]: owner,
-    }, () => (this.expired = false));
+    }, () => (this.ended = null));
   }
 
   /** The user signs out: unsent texts go too. */
@@ -176,14 +177,14 @@ export class PhoneData {
   sessionEnded(session: Pick<AccountSession, "token">): void {
     // The answer can be about a token that was replaced meanwhile.
     if (this.storage.get(TOKEN_KEY) !== session.token) return;
-    this.expired = true;
-    this.keep("The ended session", this.withoutSession());
+    this.ended = session.token;
+    void this.storage.set(this.withoutSession()).catch(warn("The ended session")).then(() => this.tell());
     void this.signOutCar();
   }
 
   /** Whether the service ended the session in this run, and nobody signed in since. */
   sessionExpired(): boolean {
-    return this.expired;
+    return this.ended !== null;
   }
 
   subscribe(listener: () => void): () => void {
