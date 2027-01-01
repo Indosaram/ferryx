@@ -1,6 +1,7 @@
 //! Runs the tunnels of `ferryx-mobile-ffi` for a TypeScript process that has no native module.
 //!
 //!   ferryx-core-host <key directory>
+//!   ferryx-core-host direct <identity file> <address> <file of the bound keys>
 //!   ferryx-core-host machine <identity file> <relay> <machine token> <ICE address>
 //!
 //! A line of JSON in is one call `{ id, op, ... }`; a line out is its answer `{ id, ok }` or
@@ -110,6 +111,10 @@ async fn main() {
     if let [mode, identity, relay, token, ice_ip] = args.as_slice() {
         assert_eq!(mode, "machine");
         return machine::run(identity, relay, token, ice_ip).await;
+    }
+    if let [mode, identity, address, bound] = args.as_slice() {
+        assert_eq!(mode, "direct");
+        return machine::listen(identity, address, bound).await;
     }
     let dir = PathBuf::from(args.first().expect("key directory"));
     let tunnels = Tunnels::default();

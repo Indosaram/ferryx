@@ -10,7 +10,7 @@ import { createEngine, networkOf } from "./index";
 import { createPairedOpener } from "./paired";
 import { standardErrors, type WirePorts } from "./ports";
 
-type Reply = { status: number; body?: unknown; headers?: Record<string, string>; text?: string } | Error;
+type Reply = { status: number; body?: unknown; headers?: Record<string, string>; text?: string; stalls?: boolean } | Error;
 
 const E2E = { "x-ferryx-relay-e2e": "1" };
 let relayNumber = 0;
@@ -46,7 +46,8 @@ function setup({ clock = manualClock(), access = fakeAccess(), webrtc = false }:
       calls.push({ method: init?.method ?? "GET", url, auth: (init?.headers as Record<string, string> | undefined)?.Authorization, body });
       const reply = service.reply(`${origin === SESSION.origin ? "" : origin}${pathname}`) ?? relay(pathname + search);
       if (reply instanceof Error) throw reply;
-      return new Response(reply.text ?? JSON.stringify(reply.body ?? {}), { status: reply.status, headers: reply.headers });
+      // As on the phone: the answer is there before its body.
+      return new Response(reply.stalls ? new ReadableStream() : (reply.text ?? JSON.stringify(reply.body ?? {})), { status: reply.status, headers: reply.headers });
     }),
     app: app.port,
     access: access.port,
@@ -247,6 +248,32 @@ describe("an account computer over the relay", () => {
     for (const code of ["PAIR_EXCHANGE_FAILED", "PAIR_EXCHANGE_FAILED", "PAIRING_REFUSED"]) {
       await expect(t.account(signal())).rejects.toMatchObject({ code });
     }
+  });
+
+  test.each([
+    ["a full plan", { status: 402 }, { status: 402 }],
+    ["a suspended plan", { status: 403, body: { code: "REMOTE_SUSPENDED" } }, { code: "REMOTE_SUSPENDED" }],
+  ])("%s refuses every grant with its own reason", async (_name, reply, want) => {
+    const t = setup();
+    t.service.reply = (path) => (path.endsWith("/grants") ? reply : undefined);
+    for (let attempt = 0; attempt < 4; attempt += 1) await expect(t.account(signal())).rejects.toMatchObject(want);
+  });
+
+  test.each([
+    ["/machines", 200, "REQUEST_TIMEOUT"],
+    ["/grants", 403, "REQUEST_TIMEOUT"],
+    ["/attach/session", 503, "RELAY_TIMEOUT"],
+  ])("an answer of %s (%s) whose body never comes ends at the deadline", async (end, status, code) => {
+    const t = setup();
+    t.service.reply = (path) => (path.endsWith(end) ? { status, stalls: true } : undefined);
+    const opening = t.account(signal());
+    const ended = jest.fn();
+    opening.catch(ended);
+    await settle();
+    expect(ended).not.toHaveBeenCalled();
+    t.clock.advance(15_000);
+    await settle();
+    expect(ended).toHaveBeenCalledWith(expect.objectContaining({ code }));
   });
 
   test("a computer that is offline gets no grant and no session", async () => {
@@ -473,6 +500,31 @@ describe("a paired computer", () => {
     const t = setup();
     await expect(t.paired({ ...RELAY, hints: [LAN], attachPublicKey: undefined })(signal())).rejects.toMatchObject({ code: "REPAIR_REQUIRED" });
     expect([t.calls, t.machine.probed, t.machine.opened]).toEqual([[], [], []]);
+  });
+
+  test.each([
+    ["auto", {}],
+    ["direct", RELAY],
+  ] as const)("a computer that removed this phone says so when no relay may be used (%s)", async (transport, relay) => {
+    const t = setup();
+    t.preferences.transport = transport;
+    t.machine.probes(({ origin }) => (origin === LAN.url ? "UNREACHABLE" : "UNAUTHENTICATED"));
+    await expect(t.paired({ ...relay, hints: [LAN, TAIL] })(signal())).rejects.toMatchObject({ code: "UNAUTHENTICATED" });
+    expect(t.machine.opened).toEqual([]);
+  });
+
+  test("a changed key is told before a refusal of another address", async () => {
+    const t = setup();
+    t.machine.probes(({ origin }) => (origin === LAN.url ? "MACHINE_KEY_CHANGED" : "UNAUTHENTICATED"));
+    await expect(t.paired({ hints: [LAN, TAIL] })(signal())).rejects.toMatchObject({ code: "MACHINE_KEY_CHANGED" });
+  });
+
+  test("addresses that all fail the handshake say that, and not that the computer is offline", async () => {
+    const t = setup();
+    t.machine.probes(() => "HANDSHAKE_FAILED");
+    await expect(t.paired({ hints: [LAN, TAIL] })(signal())).rejects.toMatchObject({ code: "HANDSHAKE_FAILED" });
+    t.machine.probes(({ origin }) => (origin === LAN.url ? "HANDSHAKE_FAILED" : "UNREACHABLE"));
+    await expect(t.paired({ hints: [LAN, TAIL] })(signal())).rejects.toMatchObject({ code: "MACHINE_OFFLINE" });
   });
 
   test("a pin that differs from the record is refused before any address or tunnel is dialed", async () => {

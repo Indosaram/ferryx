@@ -7,7 +7,7 @@
 // The relay is the real one, without TLS. WebRTC is the daemon's driver on one side and werift, a
 // WebRTC in TypeScript, in place of react-native-webrtc on the other.
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { networkInterfaces, tmpdir } from "node:os";
 import { createServer } from "node:net";
@@ -339,6 +339,28 @@ test("a move to another network in the middle of a request fails it once and nev
   await link.connection()!.fetch("/report", { method: "POST", body: "after" });
   await peer.line(/REPORT after/);
   expect(peer.log.filter((line) => line.includes("REPORT y")).length).toBeLessThanOrEqual(1);
+}, 60_000);
+
+test("a computer that removed this phone, and has no relay, stops it", async () => {
+  const bound = join(mkdtempSync(join(tmpdir(), "bound-")), "keys");
+  const start = async (address: string) => {
+    const machine = startWatched(need("CORE_HOST"), ["direct", identity, address, bound]);
+    return { ...machine, address: (await machine.line(/READY/)).slice("READY ".length) };
+  };
+  writeFileSync(bound, "");
+  const first = await start("127.0.0.1:0");
+  const { link, app, core } = phone([first.address]);
+  writeFileSync(bound, await core.attachPublicKey());
+  link.want();
+  await reach(link, "connected");
+  await first.kill();
+  writeFileSync(bound, "");
+  const second = await start(first.address);
+  app.show(false);
+  app.show(true);
+  await reach(link, "stopped");
+  expect(link.state().phase).toEqual({ name: "stopped", fault: { code: "REPAIR_REQUIRED" } });
+  expect(second.log).toContain("REFUSED ATTACH_KEY_NOT_BOUND");
 }, 60_000);
 
 test("a computer that cannot prove the pinned key gets no request", async () => {

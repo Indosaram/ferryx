@@ -4,11 +4,12 @@
 
 use std::collections::HashSet;
 use std::future::Future;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use ferryx_attach_core::{
     parse_attach_identity, AttachIdentity, AttachResponder, WebSocketByteStream,
 };
@@ -19,7 +20,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use str0m::{change::SdpOffer, Candidate, Rtc};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::UdpSocket;
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
 
@@ -74,6 +75,40 @@ pub async fn run(identity: &str, relay: &str, token: &str, ice_ip: &str) {
         tokio::spawn(session_of(Arc::clone(&machine), session.to_owned(), opaque));
     }
     println!("LEFT");
+}
+
+/// Serves phones that come straight to `address`, if their key is in the file `bound`.
+pub async fn listen(identity: &str, address: &str, bound: &str) {
+    let machine = Arc::new(Machine {
+        identity: parse_attach_identity(&std::fs::read(identity).expect("identity"))
+            .expect("identity"),
+        relay: String::new(),
+        ice_ip: Ipv4Addr::LOCALHOST.into(),
+        channels: Mutex::default(),
+    });
+    let listener = TcpListener::bind(address).await.expect("address");
+    println!("READY {}", listener.local_addr().expect("address"));
+    loop {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        tokio::spawn(direct_session(Arc::clone(&machine), tcp, bound.to_owned()));
+    }
+}
+
+async fn direct_session(machine: Arc<Machine>, tcp: TcpStream, bound: String) {
+    let Ok(socket) = tokio_tungstenite::accept_async(tcp).await else {
+        return;
+    };
+    let responder =
+        AttachResponder::new(&machine.identity, MACHINE_ID, "direct", EPOCH).expect("responder");
+    let keys = std::fs::read_to_string(bound).expect("bound keys");
+    let is_bound = |key: &[u8; 32]| keys.lines().any(|line| line == STANDARD.encode(key));
+    match responder
+        .accept(WebSocketByteStream::new(socket), is_bound)
+        .await
+    {
+        Ok((secure, _)) => serve(machine, secure_byte_stream(secure), "direct").await,
+        Err(error) => println!("REFUSED {error}"),
+    }
 }
 
 async fn session_of(machine: Arc<Machine>, session: String, opaque: bool) {

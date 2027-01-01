@@ -113,6 +113,36 @@ describe("failing and recovering", () => {
     expect(t.attempts).toHaveLength(2);
   });
 
+  test("a server that is overloaded says when to come back", async () => {
+    const t = setup();
+    t.link.want();
+    await t.fail("ALLOCATE_SESSION_FAILED", 503, 120);
+    expect(t.phase()).toEqual({ name: "retrying", fault: { code: "TRANSPORT_ERROR", retryAfterSeconds: 120 } });
+    t.app.show(false);
+    t.app.show(true);
+    t.clock.advance(119_999);
+    expect(t.attempts).toHaveLength(1);
+    t.clock.advance(1);
+    expect(t.attempts).toHaveLength(2);
+  });
+
+  test("a handshake that fails three times in a row is not retried without end", async () => {
+    const t = setup();
+    const next = async (code: string) => {
+      await t.fail(code);
+      t.clock.advance(30_000);
+    };
+    t.link.want();
+    // Another failure in between starts the count again.
+    for (const code of ["HANDSHAKE_FAILED", "HANDSHAKE_FAILED", "UNREACHABLE", "HANDSHAKE_FAILED", "HANDSHAKE_FAILED"]) await next(code);
+    expect(t.phase().name).toBe("connecting");
+    await next("HANDSHAKE_FAILED");
+    expect(t.phase()).toEqual({ name: "stopped", fault: { code: "UPDATE_REQUIRED" } });
+    t.link.restart();
+    await next("HANDSHAKE_FAILED");
+    expect(t.phase().name).toBe("connecting");
+  });
+
   test("a good connection that drops is opened again at once, a flapping one waits", async () => {
     const t = setup();
     t.link.want();
