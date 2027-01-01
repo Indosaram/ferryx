@@ -96,11 +96,13 @@ anyhow = "1.0"
 async-trait = "0.1"
 base64 = "0.23"
 bytes = "1.12"
+console = { version = "0.15", default-features = false }
 dirs = "6"
 futures-util = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 libc = "0.2"
 parking_lot = "0.12"
+qrcode = { version = "0.14", default-features = false }
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -117,6 +119,7 @@ uuid = { version = "1.26", features = ["v4", "serde"] }
 zeroize = { version = "1.9", features = ["zeroize_derive"] }
 
 [dev-dependencies]
+rqrr = { version = "0.10", default-features = false }
 ferryx-account = { path = "../ferryx-account", features = ["test-support"] }
 ferryx-agent-control = { path = "../ferryx-agent-control", features = ["test-support"] }
 ferryx-browser = { path = "../ferryx-browser", features = ["test-support"] }
