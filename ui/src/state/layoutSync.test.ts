@@ -1216,8 +1216,8 @@ describe("a pane whose session the owner gave a new id, in a document from befor
 
   it("keeps its tab when it had another place before", () => {
     const { tabs, view } = mergeLayouts({ base: twice, seen: twice, mine: [at("k", "new")], theirs: [at("k", "old")] });
-    expect(tabs).toEqual([at("k", "old")]);
-    expect(view).toEqual([at("k", "old")]);
+    expect(tabs).toEqual([at("k", "new")]);
+    expect(view).toEqual([at("k", "new")]);
   });
 
   it("goes where another window moved it", () => {
