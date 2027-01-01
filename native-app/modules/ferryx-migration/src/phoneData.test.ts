@@ -42,14 +42,15 @@ async function open(stored: Record<string, string>, coreKey: () => Promise<strin
   });
   const storage = new UpgradeStorage({ upgradeStoreRecord: record }, [...kept].map(([key, value]) => ({ key, value })));
   const clearCar = jest.fn(async () => undefined as void);
+  const repairKey = jest.fn(async () => undefined as void);
   const data = await PhoneData.open(storage, {
-    clearCar,
+    clearCar, repairKey,
     deviceName: "My phone", randomUUID: () => "new-id", sha256Hex: async (text) => sha256(text), attachPublicKey: coreKey,
   });
   // The writes without an answer are done once a later one is.
   const settle = () => storage.set({});
   const hosts = () => JSON.parse(kept.get("ferryx_remote_hosts")!) as { hosts: Record<string, Record<string, unknown>>; activeHostId: string | null };
-  return { data, kept, record, settle, hosts, clearCar };
+  return { data, kept, record, settle, hosts, clearCar, repairKey };
 }
 const inventory = (...rows: { hostId: string }[]) => ({
   ferryx_remote_hosts: JSON.stringify({ hosts: Object.fromEntries(rows.map((row) => [row.hostId, row])), activeHostId: rows[0]?.hostId ?? null, discovering: false }),
@@ -77,8 +78,9 @@ describe("the account", () => {
     const heard = jest.fn();
     data.subscribe(heard);
     data.sessionEnded({ token: "account-0" });
-    expect(data.session()).not.toBeNull();
+    expect([data.session() === null, data.sessionExpired()]).toEqual([false, false]);
     data.sessionEnded(data.session()!);
+    expect(data.sessionExpired()).toBe(true);
     await settle();
     expect(heard).toHaveBeenCalledTimes(1);
     expect([...kept.keys()].sort()).toEqual([...Object.keys({ ...TEXTS, ...INSTALLATION }), "ferryx_remote_hosts"].sort());
@@ -98,6 +100,7 @@ describe("the account", () => {
     await settle();
     expect(clearCar).toHaveBeenCalledTimes(1);
     await data.signIn({ origin: RELAY, token: "account-2", accountId: "me" });
+    expect(data.sessionExpired()).toBe(false);
     await data.signIn({ origin: RELAY, token: "other-1", accountId: "other" });
     expect(clearCar).toHaveBeenCalledTimes(3);
     await data.signOut();
@@ -150,6 +153,24 @@ describe("the key of this phone", () => {
     expect((await open(ATTACH, async () => "another")).data.attachIdentity()).toBe("importing");
     const locked = async () => Promise.reject(new Error("s3cr3t"));
     expect((await open(ATTACH, locked)).data.attachIdentity()).toBe("importing");
+  });
+
+  it("becomes ready in the same run once it could be repaired, and says so once", async () => {
+    let used = "another";
+    const { data, repairKey } = await open(ATTACH, async () => used);
+    const heard = jest.fn();
+    data.subscribe(heard);
+    repairKey.mockRejectedValueOnce(Object.assign(new Error("s3cr3t"), { tag: "KeyUnavailable" }));
+    await data.retryIdentity();
+    await data.retryIdentity();
+    expect([data.attachIdentity(), heard.mock.calls.length]).toEqual(["importing", 0]);
+    repairKey.mockImplementation(async () => void (used = "imported"));
+    await Promise.all([data.retryIdentity(), data.retryIdentity()]);
+    expect([data.attachIdentity(), heard.mock.calls.length]).toEqual(["ready", 1]);
+    // Tunnels can be open now, and the key must not change below them.
+    repairKey.mockClear();
+    await data.retryIdentity();
+    expect(repairKey).not.toHaveBeenCalled();
   });
 });
 

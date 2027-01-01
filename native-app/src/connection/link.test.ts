@@ -126,6 +126,17 @@ describe("failing and recovering", () => {
     expect(t.attempts).toHaveLength(2);
   });
 
+  test("a phone whose key cannot be read right now goes on trying, and keeps its pairing", async () => {
+    const t = setup();
+    t.link.want();
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      await t.fail("ATTACH_STORE_FAILED");
+      expect(t.phase()).toEqual({ name: "retrying", fault: { code: "ATTACH_STORE_FAILED" } });
+      t.clock.advance(60_000);
+      expect(t.phase()).toEqual({ name: "connecting", after: { code: "ATTACH_STORE_FAILED" } });
+    }
+  });
+
   test("a handshake that fails three times in a row is not retried without end", async () => {
     const t = setup();
     const next = async (code: string) => {

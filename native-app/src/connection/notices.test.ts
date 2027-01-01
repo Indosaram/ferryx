@@ -31,6 +31,14 @@ describe("what a person sees", () => {
     expect(JSON.stringify(notice)).not.toContain(code);
   });
 
+  test("a key of this phone that cannot be read is said at once, and stays said during the next attempt", () => {
+    const fault = { code: "ATTACH_STORE_FAILED" } as const;
+    const notice = at({ name: "retrying", fault });
+    expect(notice).toMatchObject({ kind: "fault", actions: ["restart"], message: expect.stringContaining("this phone") });
+    expect(at({ name: "connecting", after: fault })).toEqual(notice);
+    expect(at({ name: "connecting", after: { code: "MACHINE_OFFLINE" } })).toEqual({ kind: "none" });
+  });
+
   test("only replacing a stored pairing asks for a confirmation", () => {
     expect(at(stopped("REPAIR_REQUIRED"), 0, "paired")).toHaveProperty("confirm");
     expect(at(stopped("REPAIR_REQUIRED"))).not.toHaveProperty("confirm");

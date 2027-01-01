@@ -6,13 +6,14 @@ import { App } from "../App";
 import { strings } from "../strings";
 import { createMemoryThemeStorage } from "../ui";
 import type { Started } from "./startPhone";
+import { phoneData } from "./testing";
 
 const mockStart = jest.fn<Promise<Started>, [MigrationChoice | undefined]>();
 jest.mock("./startPhone", () => ({ startPhone: (choice?: MigrationChoice) => mockStart(choice) }));
 jest.mock("../coreStart", () => ({ coreFailure: null }));
 
-const ready = (notices: string[] = []): Started => ({
-  state: "ready", phone: { data: {} as never, themes: createMemoryThemeStorage(), notices },
+const ready = (notices: string[] = [], data = phoneData()): Started => ({
+  state: "ready", phone: { data, themes: createMemoryThemeStorage(), notices },
 });
 const blocked = (notice: MigrationNotice, choices: MigrationChoice[] = []): Started => ({ state: "blocked", notice, choices });
 const { notices, retry, choice: wordsOf, loading } = strings.migration;
@@ -75,6 +76,50 @@ test("what could not be carried over is said on the first screen", async () => {
   await open();
   await home();
   expect(screen.getByRole("alert")).toHaveTextContent(notices.signInAgain);
+});
+
+test("a key that cannot be used yet is said, tried again, and no longer said once it can", async () => {
+  let identity: "importing" | "ready" = "importing";
+  let tell = () => {};
+  const retryIdentity = jest.fn(async () => {});
+  const data = phoneData({
+    attachIdentity: () => identity,
+    retryIdentity,
+    subscribe: (listener) => {
+      const before = tell;
+      tell = () => (before(), listener());
+      return () => {};
+    },
+  });
+  mockStart.mockResolvedValue(ready([], data));
+  const back: ((state: AppStateStatus) => void)[] = [];
+  jest.spyOn(AppState, "addEventListener").mockImplementation((_, listener) => {
+    back.push(listener);
+    return { remove: () => back.splice(back.indexOf(listener), 1) } as never;
+  });
+  await open();
+  await home();
+  expect(screen.getByRole("alert")).toHaveTextContent(strings.migration.keyMissing);
+  await act(async () => jest.advanceTimersByTimeAsync(5_000));
+  expect(retryIdentity).toHaveBeenCalledTimes(1);
+  await act(async () => jest.advanceTimersByTimeAsync(10_000));
+  expect(retryIdentity).toHaveBeenCalledTimes(2);
+  retryIdentity.mockImplementation(async () => {
+    identity = "ready";
+    tell();
+  });
+  await act(async () => back.slice().forEach((listener) => listener("active")));
+  expect(retryIdentity).toHaveBeenCalledTimes(3);
+  expect(screen.queryByRole("alert")).toBeNull();
+  await act(async () => jest.advanceTimersByTimeAsync(600_000));
+  expect(retryIdentity).toHaveBeenCalledTimes(3);
+});
+
+test("a session that the service ended is said on the first screen", async () => {
+  mockStart.mockResolvedValue(ready([], phoneData({ sessionExpired: () => true })));
+  await open();
+  await home();
+  expect(screen.getByRole("alert")).toHaveTextContent(strings.connection.signedOut);
 });
 
 test.each<MigrationNotice>(["oldDataUnread", "newerVersion", "locked", "storageFailed"])("%s is explained, with a way to try again", async (notice) => {
