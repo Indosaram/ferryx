@@ -1077,6 +1077,45 @@ mod tests {
         assert_eq!(mirror_rows(&pane)[2], prompt.trim_end());
     }
 
+    /// A pane can be narrower than the screen its repaint was made for, which wraps the history to
+    /// more rows than that screen had.
+    #[test]
+    fn a_repaint_loses_no_row_at_any_width_and_height() {
+        let wide = "가".repeat(28);
+        for history in [0, 1, 10, 20, 31, 100] {
+            // One row of text, one of wide characters, a blank one, and a wide one after text.
+            let printed: String = (0..history + 30)
+                .map(|line| match line % 4 {
+                    0 => format!("{line:03} {}\r\n", "x".repeat(53)),
+                    1 => format!("{wide}\r\n"),
+                    2 => "\r\n".to_string(),
+                    _ => format!("{line:03} 한글\r\n"),
+                })
+                .collect();
+            for end in ["$ ", "last\r\n\r\n\r\n$ "] {
+                let mut mirror = ScreenMirror::new(60, 30).unwrap();
+                mirror.feed(format!("{printed}{end}").as_bytes());
+                let repaint = mirror.repaint().unwrap();
+                for cols in [9, 20, 40, 50, 59, 60, 61, 140] {
+                    for rows in [2, 10, 29, 30, 31, 60] {
+                        let mut pane = ScreenMirror::new(cols, rows).unwrap();
+                        pane.feed(&repaint);
+                        let mut plain = ScreenMirror::new(cols, rows).unwrap();
+                        plain.feed(format!("{printed}{end}").as_bytes());
+                        let text = |mirror: &ScreenMirror| {
+                            mirror_rows(mirror).join("\n").trim_end().to_string()
+                        };
+                        assert_eq!(
+                            text(&pane),
+                            text(&plain),
+                            "{history} rows of history, {cols}x{rows}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// The viewer has a theme of its own.
     #[test]
     fn a_repaint_sets_only_the_colors_a_program_changed() {
