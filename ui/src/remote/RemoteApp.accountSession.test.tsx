@@ -1543,6 +1543,8 @@ describe("RemoteApp - Account Session Phone Flow", () => {
       );
       expect(openedTerminal).toBe(true);
     });
+    // An older gateway is not asked to take the session from another device.
+    expect(mockTunnelTransport.openWebSocket.mock.calls.some((call: any[]) => String(call[0]).includes("takeover"))).toBe(false);
 
     // Remount/refresh proof: remounting RemoteApp begins with intentional blank/picker top state.
     // User selects the same worktree again after reload.

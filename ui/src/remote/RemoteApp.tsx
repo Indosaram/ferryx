@@ -4511,6 +4511,7 @@ export const RemoteHostConnection: React.FC<{
       if (activeTunnelConnection) {
         // In machine account mode, discover or create the machine session directly via /api/v1/sessions
         let targetSession: MinimalMachineSession | null = null;
+        let isOpenedHere = false;
         const machineId = activeTunnelConnection.machine.machineId;
         if (option.machineId && option.machineId !== machineId) {
           throw new SelectionFailure("SESSION_GONE");
@@ -4741,6 +4742,7 @@ export const RemoteHostConnection: React.FC<{
               throw new SelectionFailure("OUTCOME_UNKNOWN", createRes.status);
             }
             targetSession = parsedCreated as MinimalMachineSession;
+            isOpenedHere = createPayload.opener === "viewer";
             noteSessionsPayload(machineId, { completeness: "partial", sessions: [targetSession] });
           } else {
             status = createRes.status;
@@ -4861,6 +4863,9 @@ export const RemoteHostConnection: React.FC<{
             ...prev,
             context: activeContext,
           }));
+          // A desktop that follows the document can attach to the new session first. It is the person
+          // opening it here who controls it.
+          if (sid && isOpenedHere) setTerminalRetry((current) => ({ ...current, takeoverSessionId: sid }));
 
           setInitialAccountTarget(null);
           // A late answer that lands supersedes its own timeout banner.

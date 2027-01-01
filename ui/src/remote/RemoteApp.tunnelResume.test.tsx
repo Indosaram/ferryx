@@ -1,4 +1,4 @@
-import { hasRemoteWorkspaceHeader } from "./testOpenTerminal";
+import { hasRemoteWorkspaceHeader, openRemoteTerminalView } from "./testOpenTerminal";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
@@ -186,6 +186,14 @@ describe("RemoteApp account tunnel resume", () => {
 
     await waitFor(() => expect(created).toHaveLength(1));
     expect(created[0]).toMatchObject({ startup: { kind: "shell" }, opener: "viewer" });
+
+    // A desktop that shows the new tab may have attached to it first: the person who opened it gets it, once.
+    tunnel.openWebSocket.mockImplementation(async (path: string) => new MockSocket(path));
+    await waitFor(() => expect(hasRemoteWorkspaceHeader()).toBe(true));
+    await act(async () => { openRemoteTerminalView(); });
+    const dials = () => tunnel.openWebSocket.mock.calls.map(([path]) => String(path)).filter((path) => path.startsWith("/api/v1/terminal/first"));
+    await waitFor(() => expect(dials()).not.toHaveLength(0));
+    expect(dials().filter((path) => path.includes("takeover=1"))).toEqual([dials()[0]]);
   });
 
   it("opens a first shell before the phone gives up on it when the host never says what it supports", async () => {
