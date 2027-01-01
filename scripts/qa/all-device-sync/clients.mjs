@@ -341,7 +341,8 @@ export class Desktop extends Session {
     await this.fill('#account-email', email);
     await approve(() => this.click('[data-testid="account-sign-in"] button[type="submit"]'));
     await this.until('signed in', () => this.count('[data-testid="account-status-bar"]'));
-    await this.press('escape');
+    // An Escape goes nowhere when the form that had the focus has just been replaced.
+    await this.click('button', 'Back to app');
     await this.until('settings closed', async () => (await this.count('[data-testid="settings-nav"]')) === 0);
   }
 
