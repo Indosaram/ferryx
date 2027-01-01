@@ -173,6 +173,7 @@ const nameOf = (sessionId: string) => sessionId.replace(/-r\d+$/, "");
 
 /** A put: what its device knew when it left, and what it says of each tab otherwise than the owner's document did. */
 type Flight = { by: string; known: ReadonlySet<number>; isKilled: boolean; hasArrived: boolean; sent: SharedTab[]; onto: SharedTab[] };
+type Since = "" | ", while a window still had the old one";
 type Device = {
   id: string;
   isPaired: boolean;
@@ -184,6 +185,8 @@ type Device = {
   order: string[];
   snapshot: string;
   seen: Set<number>;
+  /** Which document it last had: the number of losses before that one began. */
+  heard: number;
   read: Set<number>;
   closing: Set<string>;
   applyWait: number;
@@ -221,9 +224,14 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
   const unrestored = new Set<string>();
   /** Who closed a tab or a session. */
   const closers = new Map<string, string>();
-  /** What was closed since the documents were lost last, and how many edits there were then. */
-  const closedSinceLoss = new Set<string>();
-  let editsAtLoss = Infinity;
+  /**
+   * What was closed or edited since the documents were lost last, and whether a window had yet to hear of the
+   * loss then: it cannot tell a tab that was closed or named since from one that the new document never held.
+   */
+  const closedSinceLoss = new Map<string, Since>();
+  const editedSinceLoss = new Map<number, Since>();
+  const begunIn = new Map<string, number>();
+  const sinceLoss = (): Since => (devices.every((each) => each.heard === generation) ? "" : ", while a window still had the old one");
   /** Tabs that left the document with their last pane, so that whoever puts one back starts it anew. */
   const goneTabs = new Set<string>();
   /** Edits that whoever made them took back, or closed the tab of, before the owner had them. */
@@ -266,6 +274,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
     const dropped = doc.revision === 0 ? droppedPanes : [];
     if (doc.revision === 0) droppedPanes = [];
     const startId = namesStarts ? doc.startId ?? `start-${starts += 1}` : undefined;
+    if (startId) begunIn.set(startId, generation);
     doc = { ...doc, ...(startId ? { startId } : {}), revision: doc.revision + 1, tabs: wire(kept) };
     for (const name of dropped) if (!placesOf(doc.tabs).has(name)) run(placeDropped(name));
     for (const tab of doc.tabs) held.add(tab.id);
@@ -284,6 +293,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
   function record(by: string, known: ReadonlySet<number>, field: Edit["field"], target: string, value: unknown, isMove = false, from?: unknown): number {
     const id = edits.length;
     edits.push({ id, by, field, target, value, from, before: new Set(known), isMove });
+    if (generation > 0) editedSinceLoss.set(id, sinceLoss());
     return id;
   }
 
@@ -519,6 +529,8 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
     }
   }
 
+  const hear = (device: Device, shared: SharedLayout) => { device.heard = begunIn.get(shared.startId ?? "") ?? generation; };
+
   /** One loop on the memory the last one left, as one effect of useLayoutSync runs it. */
   function openLoop(device: Device) {
     const document = { workspaceId: device.id, worktreeKey: "main" };
@@ -553,6 +565,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
         if (own.length > 0 && shownTab && (value === valueOf(tab) || value !== valueOf(shownTab))) for (const each of own) accepted.set(each.id, latest + 0.5);
       }
       device.seen = new Set([...device.seen, ...historyOf(shared.revision)]);
+      hear(device, shared);
       const shown = readShared(device);
       device.snapshot = JSON.stringify(shown);
       return shown;
@@ -597,7 +610,10 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
         return readShared(device);
       },
       applyRemote,
-      onPublished: (shared) => { device.order = idsOf(shared.tabs); },
+      onPublished: (shared) => {
+        device.order = idsOf(shared.tabs);
+        hear(device, shared);
+      },
     });
     const leave = runDocumentLoop(document, ROOT, running);
     device.snapshot = JSON.stringify(readShared(device));
@@ -703,7 +719,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
 
   const devices: Device[] = Array.from({ length: count }, (_, index) => ({
     id: `desk${index}`, isPaired: index > 0, isOnline: true, isMounted: index === 0 || index % 2 === 1, isBusy: false,
-    state: createInitialState([row], `desk${index}`), order: [], snapshot: "[]", seen: new Set(), read: new Set(), closing: new Set(),
+    state: createInitialState([row], `desk${index}`), order: [], snapshot: "[]", seen: new Set(), heard: 0, read: new Set(), closing: new Set(),
     applyWait: 0, answerWait: 0, loss: null, flights: new Set(), run: null,
   }));
 
@@ -763,7 +779,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
 
   const noteClose = (id: string, who: string) => {
     closers.set(id, who);
-    closedSinceLoss.add(id);
+    if (generation > 0) closedSinceLoss.set(id, sinceLoss());
   };
   const closeSessions = (device: Device, ids: string[]) => {
     for (const id of ids) {
@@ -813,7 +829,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       for (const { id } of doc.tabs) if (leftOut.has(id) && !shownIds.has(id)) unrestored.add(id);
       held.clear();
       closedSinceLoss.clear();
-      editsAtLoss = edits.length;
+      editedSinceLoss.clear();
       shownAtLoss = new Set(devices.flatMap((each) => [...placesOf(readShared(each))].map(([name, tab]) => `${name} ${tab}`)));
       if (doc.revision > 0) droppedPanes = [...placesOf(doc.tabs).keys()];
       doc = { workspaceId: doc.workspaceId, worktreeKey: doc.worktreeKey, revision: 0, tabs: [] };
@@ -1035,12 +1051,11 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       return tab ? read(tab) : null;
     };
     /** With the documents went which names and closes there were, but not those given since. */
-    const judge = (problem: string, tabs: string[], isExcused: boolean, isSinceLoss = false) => {
+    const judge = (problem: string, tabs: string[], isExcused: boolean, since?: Since) => {
       if (isExcused) excused.push(problem);
       else if (tabs.some((id) => unrestored.has(id))) excused.push(`not restored, ${problem}`);
-      else wrong.push(isSinceLoss ? `since the documents were lost, ${problem}` : problem);
+      else wrong.push(since === undefined ? problem : `since the documents were lost${since}, ${problem}`);
     };
-    const isClosedSince = (id: string) => editsAtLoss !== Infinity && closedSinceLoss.has(id);
 
     for (const device of devices) {
       const shown = readShared(device);
@@ -1057,14 +1072,14 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       if (session.isLive && shown.some((leaf) => leaf.id !== session.id)) wrong.push(`session: ${session.name} is shown under an old id`);
       if (session.isLive === closedSessions.has(session.name)) wrong.push(`session: ${session.name} was ${session.isLive ? "" : "not "}closed`);
       if (!session.isLive && shown.length > 0) judge(`returned: closed ${session.name}`, [], arrived.some((flight) => flight.by !== closers.get(session.name)
-        && placesOf(flight.sent).has(session.name) && !placesOf(flight.onto).has(session.name)), isClosedSince(session.name));
+        && placesOf(flight.sent).has(session.name) && !placesOf(flight.onto).has(session.name)), closedSinceLoss.get(session.name));
     }
     const ids = idsOf(doc.tabs);
     if (new Set(ids).size !== ids.length) wrong.push(`tabs: one is there twice in ${ids}`);
     for (const id of openedTabs) {
       // One that is there although it was closed is as its sender had it: what others did to it went with the close.
       if (closedTabs.has(id)) goneTabs.add(id);
-      if (closedTabs.has(id) && ids.includes(id)) judge(`returned: ${id}`, [id], arrived.some((flight) => flight.by !== closers.get(id) && isNewIn(flight, id)), isClosedSince(id));
+      if (closedTabs.has(id) && ids.includes(id)) judge(`returned: ${id}`, [id], arrived.some((flight) => flight.by !== closers.get(id) && isNewIn(flight, id)), closedSinceLoss.get(id));
       if (!closedTabs.has(id) && !ids.includes(id)) {
         if (unrestored.has(id)) excused.push(`not restored, lost: ${id}`);
         else wrong.push(`lost: ${id}`);
@@ -1098,7 +1113,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
         if (last.length > 0 && !last.some((each) => each.value === value)) {
           judge(`${field}: ${tab.id} has ${String(value)}, not ${last.map((each) => String(each.value)).join(" or ")}`,
             [tab.id], isSentAgain([tab.id], last, inTab(tab.id, read), (each) => each.value),
-            field === "label" && last.every((each) => each.id >= editsAtLoss));
+            field === "label" && last.every((each) => editedSinceLoss.has(each.id)) ? last.map((each) => editedSinceLoss.get(each.id)!).sort().at(-1) : undefined);
         }
       }
       const shape = shapeOf(tab);
