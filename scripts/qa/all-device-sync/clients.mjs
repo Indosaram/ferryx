@@ -411,7 +411,58 @@ export const NATIVE_STAND_INS = `{
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
 }`;
 
+/**
+ * Notes what a phone page was told, from its first script on and across the sign-in's page change:
+ * warnings, errors, and how each request and socket ended. No body, query or header is kept.
+ */
+export const PAGE_RECORD = `{
+  const KEY = "qa.record";
+  const text = (value) => value instanceof Error || value instanceof DOMException ? value.name + ": " + value.message + " " + (value.code ?? "") + " " + String(value.stack).slice(0, 400)
+    : typeof value === "string" ? value : (() => { try { return JSON.stringify(value); } catch { return String(value); } })();
+  const note = (...parts) => {
+    const line = new Date().toISOString() + " " + parts.map(text).join(" ").slice(0, 1000);
+    try { sessionStorage.setItem(KEY, ((sessionStorage.getItem(KEY) ?? "") + line + "\\n").slice(-400000)); } catch (error) { window.qaRecordError = String(error); }
+  };
+  const route = (input) => { const url = new URL(input?.url ?? input, location.href); return url.origin === location.origin ? url.pathname : url.origin + url.pathname; };
+  note("page", location.pathname);
+  for (const level of ["warn", "error"]) {
+    const original = console[level].bind(console);
+    console[level] = (...args) => { note("console." + level, ...args); original(...args); };
+  }
+  addEventListener("error", (event) => note("error", event.error ?? event.message));
+  addEventListener("unhandledrejection", (event) => note("unhandled", event.reason));
+  const request = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    const since = performance.now();
+    const ended = (how) => note("fetch", init?.method ?? "GET", route(input), how, Math.round(performance.now() - since) + "ms");
+    return request(input, init).then((answer) => { ended(answer.status); return answer; }, (error) => { ended(text(error)); throw error; });
+  };
+  const Socket = window.WebSocket;
+  window.WebSocket = class extends Socket {
+    constructor(url, protocols) {
+      super(url, protocols);
+      const name = route(url);
+      this.addEventListener("open", () => note("socket", name, "open"));
+      this.addEventListener("close", ({ code, reason }) => note("socket", name, "closed", code, reason));
+    }
+  };
+  const openStore = indexedDB.open.bind(indexedDB);
+  indexedDB.open = (...args) => {
+    const opening = openStore(...args);
+    opening.addEventListener("error", () => note("store", args[0], opening.error));
+    opening.addEventListener("blocked", () => note("store", args[0], "blocked"));
+    return opening;
+  };
+}`;
+
 export class Phone extends Session {
+  async record() { writeFileSync(path.join(this.evidence, `page-${this.name}.log`), await this.run('return sessionStorage.getItem("qa.record") ?? "nothing recorded: " + window.qaRecordError;')); }
+
+  async dump(label) {
+    await super.dump(label);
+    await this.record();
+  }
+
   static launch(name, port, browser, evidence) {
     return this.open(name, port, { 'webkitgtk:browserOptions': { binary: browser, args: ['--automation', '--enable-write-console-messages-to-stdout=true'] } }, evidence);
   }

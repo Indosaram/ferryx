@@ -10,7 +10,7 @@ import net from 'node:net';
 
 import { reserveFreePort, waitUntil } from '../browser-vault-everywhere/cluster.mjs';
 import { serveFront } from '../supervisor-f3/web-front.mjs';
-import { Desktop, NATIVE_STAND_INS, Phone } from './clients.mjs';
+import { Desktop, NATIVE_STAND_INS, PAGE_RECORD, Phone } from './clients.mjs';
 import { desktopDifferences, documentTabs, leavesOf, phoneDifferences, sessionsWithSeveralLeaves } from './compare.mjs';
 import { outsideConnections, processesOf, serveGate } from './processes.mjs';
 
@@ -82,10 +82,12 @@ export async function scenario({ cluster, plan, options, report }) {
   // ---- the shared server ------------------------------------------------------------------
   const frontPort = reserveFreePort();
   cluster.accountOrigin = `http://127.0.0.1:${frontPort}`;
+  // Five sign-in mails an hour are right for a person, and too few for a run that starts many phones.
+  process.env.FERRYX_ACCOUNT_LOGIN_PER_HOUR = '1000';
   await cluster.startAccountService();
   const phoneDist = path.join(plan.runDir, 'phone');
   cpSync(plan.binaries.phoneDist, phoneDist, { recursive: true });
-  writeFileSync(path.join(phoneDist, 'native-stand-ins.js'), NATIVE_STAND_INS);
+  writeFileSync(path.join(phoneDist, 'native-stand-ins.js'), `${PAGE_RECORD}\n${NATIVE_STAND_INS}`);
   const page = path.join(phoneDist, 'index.html');
   writeFileSync(page, readFileSync(page, 'utf8').replace('<script', '<script src="/native-stand-ins.js"></script><script'));
   const front = serveFront({ port: 0, relayPort: cluster.accountPort, uiDist: phoneDist });
@@ -347,6 +349,7 @@ export async function scenario({ cluster, plan, options, report }) {
       report.failures.push(text);
     }
     for (const client of clients.filter((candidate) => candidate.shows === key && !candidate.offline)) await client.screenshot(`content-${step.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}-${key.replace(':', '-')}`);
+    for (const client of clients.filter((candidate) => candidate instanceof Phone)) await client.record();
     log(`${step}: content of ${key}: ${rows.filter((row) => !row.after || row.ms === null).map((row) => `${row.client} ${row.ms} ms${row.tookOver ? ' taken over' : ''}${row.colors === undefined ? '' : ` ${row.colors} colors`}`).join(', ')}`);
   };
   /**
@@ -483,7 +486,9 @@ export async function scenario({ cluster, plan, options, report }) {
         const since = Date.now();
         const phone = await phoneOf(`phone-start-${round}`);
         await phone.home();
-        const row = { client: phone.name, ms: Date.now() - since };
+        await phone.record();
+        const record = readFileSync(path.join(evidence, `page-${phone.name}.log`), 'utf8');
+        const row = { client: phone.name, ms: Date.now() - since, failedLoads: record.split('Account machine list failed').length - 1 };
         (report.starts ??= []).push(row);
         log(`${row.client} lists the worktrees after ${row.ms} ms`);
         await phone.call('DELETE', '');
