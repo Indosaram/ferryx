@@ -1,4 +1,7 @@
 import type { SidebarModel, SidebarProjectNode } from "../components/sidebar/sidebarModel";
+import type { RemoteSidebarTarget } from "./RemoteSidebar";
+import { normalizeRemotePath } from "./remoteSessionInventory";
+import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
 
 /**
  * Each member's filter labels, in member order, as `projectFilterLabels` wrote them: a local member
@@ -64,4 +67,31 @@ export function dropMembersShownElsewhere(model: SidebarModel, sectionMachineId:
     collapsedGroupIds: model.collapsedGroupIds.filter((groupId) => kept.has(groupId)),
     emptyState: projects.length > 0 ? null : "noProjects",
   };
+}
+
+export function sshOwnerTarget(
+  sections: readonly RemoteSidebarSection[],
+  sectionMachineId: string,
+  workspaceId: string,
+  worktreeSlug: string | null,
+  worktreePath?: string | null,
+): RemoteSidebarTarget | null {
+  const section = sections.find((candidate) => candidate.machineId === sectionMachineId);
+  const project = section?.model?.projects.find((candidate) =>
+    candidate.members.some((member) => member.workspaceId === workspaceId));
+  const member = project?.members.find((candidate) => candidate.workspaceId === workspaceId);
+  const ownerMachineId = member?.kind === "ssh" ? (member as { ownerMachineId?: unknown }).ownerMachineId : null;
+  if (typeof ownerMachineId !== "string" || ownerMachineId === sectionMachineId) return null;
+  const owner = sections.find((candidate) => candidate.machineId === ownerMachineId);
+  if (!owner?.model || owner.state !== "ok") return null;
+  const sourceNode = project?.worktrees.find((node) =>
+    node.workspaceId === workspaceId && (node.worktreeSlug ?? null) === (worktreeSlug ?? null)
+    && (!worktreePath || normalizeRemotePath(node.path) === normalizeRemotePath(worktreePath)));
+  const path = normalizeRemotePath(worktreePath ?? sourceNode?.path);
+  if (!path) return null;
+  for (const ownerProject of owner.model.projects) {
+    const node = ownerProject.worktrees.find((candidate) => normalizeRemotePath(candidate.path) === path);
+    if (node) return { machineId: ownerMachineId, project: ownerProject, node };
+  }
+  return null;
 }

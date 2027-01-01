@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 
 import type { SidebarModel } from "../components/sidebar/sidebarModel";
-import { sidebarRowOption, sidebarSessionOption, sshOwnerTarget, type RemoteWorkspaceModel } from "./RemoteSessionList";
+import { sshOwnerTarget } from "./sectionMembers";
+import { sidebarRowOption, sidebarSessionOption, type RemoteWorkspaceModel } from "./RemoteSessionList";
 import { assignSessionsToWorktrees } from "./worktreeSessions";
 import { selectInventorySession, type RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
