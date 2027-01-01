@@ -78,6 +78,23 @@ test("a sheet is never taller than the screen; what has no room scrolls", async 
   expect(StyleSheet.flatten(body.parent?.props.style).maxHeight).toBeLessThan(Dimensions.get("window").height);
 });
 
+test("the last button of a sheet as tall as the iPhone's screen ends above the home indicator", async () => {
+  const insets = { top: 62, left: 0, right: 0, bottom: 34 };
+  await render(
+    <SafeAreaProvider initialMetrics={{ insets, frame: { x: 0, y: 0, width: 402, height: 874 } }}>
+      <Sheet title="Delete?" onClose={() => undefined}>
+        <Button label="Cancel" onPress={() => undefined} />
+      </Sheet>
+    </SafeAreaProvider>,
+  );
+  const end = () => StyleSheet.flatten(screen.getByTestId("sheet-body").props.contentContainerStyle)?.paddingBottom ?? 0;
+  await fireEvent(screen.getByTestId("sheet-body"), "layout", { nativeEvent: { layout: { x: 0, y: 0, width: 402, height: 700 } } });
+  await fireEvent(screen.getByTestId("sheet-body"), "contentSizeChange", 402, 700);
+  expect(end()).toBe(0);
+  await fireEvent(screen.getByTestId("sheet-body"), "contentSizeChange", 402, 760);
+  expect(end()).toBeGreaterThan(insets.bottom);
+});
+
 test("a question takes one answer", async () => {
   const onAnswer = jest.fn();
   const question = { question: "계속할까요?", choices: ["예", "아니요"], recommended: 0, onAnswer };

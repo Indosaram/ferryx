@@ -23,8 +23,10 @@ export function Sheet({ title, onClose, scrolls = false, children }: SheetProps)
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const { height } = useWindowDimensions();
+  const ios = Platform.OS === "ios";
   const [room, setRoom] = useState(0);
   const [needed, setNeeded] = useState(0);
+  const tall = room > 0 && needed > room + 1;
   // One native view: the iOS sheet fits a scrolling body below it only when the two are its direct children.
   const head = (
     <View collapsable={false}>
@@ -47,15 +49,21 @@ export function Sheet({ title, onClose, scrolls = false, children }: SheetProps)
     );
   }
   return (
-    <View style={{ maxHeight: height - insets.top - space.l, paddingBottom: bottomPadding(insets.bottom) }}>
+    // Kept as a view: the iPhone sheet stretches a scrolling body it finds right below it to the screen's edge.
+    <View
+      collapsable={false}
+      style={{ maxHeight: height - insets.top - (ios ? 0 : space.l), paddingBottom: ios && tall ? 0 : bottomPadding(insets.bottom) }}
+    >
       {head}
       <ScrollView
         testID="sheet-body"
         style={styles.body}
+        // As tall as the screen, an iPhone sheet reaches below the home indicator.
+        contentContainerStyle={ios && tall ? { paddingBottom: insets.bottom + space.l } : undefined}
         alwaysBounceVertical={false}
         keyboardShouldPersistTaps="handled"
         // A shorter sheet is lifted above the keyboard as a whole.
-        automaticallyAdjustKeyboardInsets={needed > room + 1}
+        automaticallyAdjustKeyboardInsets={tall}
         onLayout={({ nativeEvent }) => setRoom(nativeEvent.layout.height)}
         onContentSizeChange={(_width, tall) => setNeeded(tall)}
       >
