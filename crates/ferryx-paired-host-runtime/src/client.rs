@@ -3245,6 +3245,21 @@ fn map_result(
 #[path = "client_tests.rs"]
 mod tests;
 
+/// Lists an offline host online again once it answers a request of the daemon's own, instead of
+/// at the next probe, which is up to a [`PROBE_CADENCE`] away.
+async fn record_answer(service: &PairedHostService, host: &HostView, status: u16) {
+    if !host.online && (200..300).contains(&status) {
+        service
+            .record_reachability(
+                host.host_id.clone(),
+                host.generation,
+                ReachabilityState::Online,
+                None,
+            )
+            .await;
+    }
+}
+
 /// One supervisor request to the paired host on `machine_id` over its shared end-to-end
 /// encrypted session only: a host without the machine attach key is refused
 /// (`REPAIR_REQUIRED`), never sent through the relay's plaintext proxied route. Returns the
@@ -3295,13 +3310,15 @@ pub async fn supervisor_secure_request(
         session_kind: ferryx_remote_core::relay_protocol::SessionKind::Http,
     };
     let mut cancellation = lease.cancellation();
-    tokio::select! { biased;
+    let response = tokio::select! { biased;
         _ = cancellation.changed() => Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
         result = tokio::time::timeout(
             Duration::from_secs(120),
             super::secure_http::shared_request(&target, method, path, &headers, body, limit, method == "GET"),
         ) => result.map_err(|_| ClientError::local("TIMEOUT"))?,
-    }
+    }?;
+    record_answer(service, &host, response.status).await;
+    Ok(response)
 }
 
 /// One request to a paired host addressed by its inventory id, over the host's shared
@@ -3399,13 +3416,15 @@ pub async fn host_secure_request_with(
         session_kind: ferryx_remote_core::relay_protocol::SessionKind::Http,
     };
     let mut cancellation = lease.cancellation();
-    tokio::select! { biased;
+    let response = tokio::select! { biased;
         _ = cancellation.changed() => Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
         result = tokio::time::timeout(
             options.timeout,
             super::secure_http::shared_request(&target, method, path, &headers, body, limit, options.retry),
         ) => result.map_err(|_| ClientError::local("TIMEOUT"))?,
-    }
+    }?;
+    record_answer(service, &host, response.status).await;
+    Ok(response)
 }
 
 #[cfg(test)]
