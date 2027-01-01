@@ -636,6 +636,7 @@ fn credentials_serde_and_host_storage_round_trip_and_legacy_migration() {
         relay_origin: "https://relay.ferryx.dev".into(),
         account_session_token: "acct-secret".into(),
         installation_id: "inst-123".into(),
+        device_name: None,
         holder_machine_id: Some("m-1".into()),
         bot_id: Some("work".into()),
         machines: vec![CarAccountMachine {
@@ -911,6 +912,7 @@ async fn account_noise_ik_e2ee_grant_cache_reuse_chat_and_live_pcm_ws_round_trip
             relay_origin: format!("http://{entry_account_addr}"),
             account_session_token: "acct-sess-tok".into(),
             installation_id: "install-car-1".into(),
+            device_name: None,
             holder_machine_id: Some("m-1".into()),
             bot_id: None,
             machines: vec![CarAccountMachine {
@@ -1102,6 +1104,7 @@ async fn account_mode_fails_closed_on_machine_key_changed() {
             relay_origin: format!("http://{relay_addr}"),
             account_session_token: "acct-tok".into(),
             installation_id: "inst-1".into(),
+            device_name: None,
             holder_machine_id: Some("m-1".into()),
             bot_id: None,
             machines: vec![CarAccountMachine {
@@ -1200,9 +1203,7 @@ async fn the_car_asks_again_with_an_adopted_key_and_as_a_device_of_its_own() {
         }]
     }))
     .unwrap();
-    store
-        .save_credentials(&credentials)
-        .expect("save creds");
+    store.save_credentials(&credentials).expect("save creds");
 
     let client = CarClient::new(store.clone());
     for _ in 0..3 {
@@ -1214,9 +1215,9 @@ async fn the_car_asks_again_with_an_adopted_key_and_as_a_device_of_its_own() {
     assert_eq!(grants[1]["attachPublicKey"], adopted.public_key);
     // The computer lists it beside the phone, by the phone's name.
     let listed = ("inst-1.car".to_owned(), "Android - Chrome (car)".to_owned());
-    assert!(grants.iter().all(
-        |grant| grant["installationId"] == listed.0 && grant["deviceLabel"] == listed.1
-    ));
+    assert!(grants
+        .iter()
+        .all(|grant| grant["installationId"] == listed.0 && grant["deviceLabel"] == listed.1));
     let paired = host_state.paired_devices.lock().unwrap();
     assert_eq!(*paired, [listed.clone(), listed]);
 }
@@ -1255,6 +1256,7 @@ async fn account_mode_evicts_stale_device_token_on_401_and_regrants_once() {
             relay_origin: format!("http://{relay_addr}"),
             account_session_token: "acct-tok".into(),
             installation_id: "inst-401".into(),
+            device_name: None,
             holder_machine_id: Some("m-1".into()),
             bot_id: None,
             machines: vec![CarAccountMachine {

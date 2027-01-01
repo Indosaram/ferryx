@@ -64,6 +64,9 @@ pub enum CarCredentials {
         account_session_token: String,
         #[serde(rename = "installationId")]
         installation_id: String,
+        /// The name the phone has in a machine's list of devices.
+        #[serde(default, rename = "deviceName")]
+        device_name: Option<String>,
         #[serde(default, rename = "holderMachineId")]
         holder_machine_id: Option<String>,
         #[serde(default, rename = "botId")]
@@ -180,6 +183,7 @@ pub fn validate_credentials(credentials: &CarCredentials) -> Result<CarCredentia
             relay_origin,
             account_session_token,
             installation_id,
+            device_name,
             holder_machine_id,
             bot_id,
             machines,
@@ -205,6 +209,11 @@ pub fn validate_credentials(credentials: &CarCredentials) -> Result<CarCredentia
                 relay_origin,
                 account_session_token,
                 installation_id,
+                device_name: device_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
                 holder_machine_id: holder_machine_id
                     .as_deref()
                     .map(str::trim)

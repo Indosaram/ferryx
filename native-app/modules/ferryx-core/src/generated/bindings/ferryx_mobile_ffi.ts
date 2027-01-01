@@ -4891,7 +4891,7 @@ inner: {baseUrl: string; token: string; label?: string }): Direct_ {
     type Account__interface = {
         tag: CarCredentials_Tags.Account;
         inner: 
-Readonly<{accountOrigin: string; relayOrigin: string; accountSessionToken: string; installationId: string; holderMachineId?: string; botId?: string; machines: Array<CarAccountMachine>}>
+Readonly<{accountOrigin: string; relayOrigin: string; accountSessionToken: string; installationId: string; deviceName?: string; holderMachineId?: string; botId?: string; machines: Array<CarAccountMachine>}>
     };
     class Account_ extends UniffiEnum implements Account__interface {
         /**
@@ -4901,15 +4901,15 @@ Readonly<{accountOrigin: string; relayOrigin: string; accountSessionToken: strin
         readonly [uniffiTypeNameSymbol] = "CarCredentials";
         readonly tag = CarCredentials_Tags.Account;
         readonly inner: 
-Readonly<{accountOrigin: string; relayOrigin: string; accountSessionToken: string; installationId: string; holderMachineId?: string; botId?: string; machines: Array<CarAccountMachine>}>;
+Readonly<{accountOrigin: string; relayOrigin: string; accountSessionToken: string; installationId: string; deviceName?: string; holderMachineId?: string; botId?: string; machines: Array<CarAccountMachine>}>;
         constructor(
-inner: {accountOrigin: string; relayOrigin: string; accountSessionToken: string; installationId: string; holderMachineId?: string; botId?: string; machines: Array<CarAccountMachine> }) {
+inner: {accountOrigin: string; relayOrigin: string; accountSessionToken: string; installationId: string; deviceName?: string; holderMachineId?: string; botId?: string; machines: Array<CarAccountMachine> }) {
             super("CarCredentials", "Account");
 
             this.inner = Object.freeze(inner);
         }
         static new(
-inner: {accountOrigin: string; relayOrigin: string; accountSessionToken: string; installationId: string; holderMachineId?: string; botId?: string; machines: Array<CarAccountMachine> }): Account_ {
+inner: {accountOrigin: string; relayOrigin: string; accountSessionToken: string; installationId: string; deviceName?: string; holderMachineId?: string; botId?: string; machines: Array<CarAccountMachine> }): Account_ {
             return new Account_(inner);
         }
 
@@ -4944,7 +4944,7 @@ const FfiConverterTypeCarCredentials = (() => {
         readFromCursor(c: UniffiCursor): TypeName {
             switch (c.readI32()) {
                 case 1: return new CarCredentials.Direct({baseUrl: FfiConverterString.readFromCursor(c), token: FfiConverterString.readFromCursor(c), label: FfiConverterOptionalString.readFromCursor(c) });
-                case 2: return new CarCredentials.Account({accountOrigin: FfiConverterString.readFromCursor(c), relayOrigin: FfiConverterString.readFromCursor(c), accountSessionToken: FfiConverterString.readFromCursor(c), installationId: FfiConverterString.readFromCursor(c), holderMachineId: FfiConverterOptionalString.readFromCursor(c), botId: FfiConverterOptionalString.readFromCursor(c), machines: FfiConverterSequenceTypeCarAccountMachine.readFromCursor(c) });
+                case 2: return new CarCredentials.Account({accountOrigin: FfiConverterString.readFromCursor(c), relayOrigin: FfiConverterString.readFromCursor(c), accountSessionToken: FfiConverterString.readFromCursor(c), installationId: FfiConverterString.readFromCursor(c), deviceName: FfiConverterOptionalString.readFromCursor(c), holderMachineId: FfiConverterOptionalString.readFromCursor(c), botId: FfiConverterOptionalString.readFromCursor(c), machines: FfiConverterSequenceTypeCarAccountMachine.readFromCursor(c) });
                 default: throw new UniffiInternalError.UnexpectedEnumCase();
             }
         }
@@ -4965,6 +4965,7 @@ const FfiConverterTypeCarCredentials = (() => {
                     FfiConverterString.writeIntoCursor(inner.relayOrigin, c);
                     FfiConverterString.writeIntoCursor(inner.accountSessionToken, c);
                     FfiConverterString.writeIntoCursor(inner.installationId, c);
+                    FfiConverterOptionalString.writeIntoCursor(inner.deviceName, c);
                     FfiConverterOptionalString.writeIntoCursor(inner.holderMachineId, c);
                     FfiConverterOptionalString.writeIntoCursor(inner.botId, c);
                     FfiConverterSequenceTypeCarAccountMachine.writeIntoCursor(inner.machines, c);
@@ -4992,6 +4993,7 @@ const FfiConverterTypeCarCredentials = (() => {
                     size += FfiConverterString.allocationSize(inner.relayOrigin);
                     size += FfiConverterString.allocationSize(inner.accountSessionToken);
                     size += FfiConverterString.allocationSize(inner.installationId);
+                    size += FfiConverterOptionalString.allocationSize(inner.deviceName);
                     size += FfiConverterOptionalString.allocationSize(inner.holderMachineId);
                     size += FfiConverterOptionalString.allocationSize(inner.botId);
                     size += FfiConverterSequenceTypeCarAccountMachine.allocationSize(inner.machines);
