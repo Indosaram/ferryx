@@ -34,6 +34,8 @@ export interface Link {
 }
 
 const RETRY_JITTER = 0.2;
+/** Attempts in a row whose handshake is not understood before the person is told. */
+const MAX_HANDSHAKES = 3;
 
 const sameSession = (a: AccountSession | null, b: AccountSession | null) => a?.token === b?.token && a?.origin === b?.origin;
 
@@ -50,6 +52,8 @@ export function createLink(open: Opener, usesAccount: boolean, ports: LinkPorts)
   let attempt: { generation: number; abort: AbortController; connection: LiveConnection | null } | null = null;
   let stopWaiting: () => void = () => {};
   let disposed = false;
+  /** Attempts in a row that ended in the handshake. */
+  let handshakes = 0;
 
   function dispatch(event: LinkEvent): void {
     if (disposed) return;
@@ -99,12 +103,16 @@ export function createLink(open: Opener, usesAccount: boolean, ports: LinkPorts)
         // A late connection belongs to nobody. The computer must not keep it either.
         if (attempt !== mine) return connection.close();
         mine.connection = connection;
+        handshakes = 0;
         void connection.closed.then(() => dispatch({ type: "closed", generation }));
         dispatch({ type: "opened", generation });
       },
       (error: unknown) => {
         if (attempt !== mine) return;
-        const fault = faultOf(error);
+        // Once may be a damaged answer. Again and again, the two do not understand each other.
+        handshakes = (error as { code?: unknown } | null)?.code === "HANDSHAKE_FAILED" ? handshakes + 1 : 0;
+        const fault = handshakes < MAX_HANDSHAKES ? faultOf(error) : ({ code: "UPDATE_REQUIRED" } as const);
+        if (fault.code === "UPDATE_REQUIRED") handshakes = 0;
         ports.warn(`connection attempt ${generation} failed: ${describe(error)}`);
         dispatch({ type: "failed", generation, fault });
         if (usesAccount && fault.code === "UNAUTHORIZED" && openedFor) access.sessionEnded(openedFor);

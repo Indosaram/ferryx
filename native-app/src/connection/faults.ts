@@ -49,18 +49,14 @@ const CODES: Readonly<Record<string, FaultCode>> = {
 export function faultOf(error: unknown): Fault {
   const { code, status, retryAfterSeconds } = (error ?? {}) as { code?: unknown; status?: unknown; retryAfterSeconds?: unknown };
   const known = typeof code === "string" ? CODES[code] : undefined;
-  if (known === "RATE_LIMITED" || (known === undefined && status === 429)) {
-    return {
-      code: "RATE_LIMITED",
-      ...(typeof retryAfterSeconds === "number" && retryAfterSeconds > 0 ? { retryAfterSeconds } : {}),
-    };
-  }
+  const wait = typeof retryAfterSeconds === "number" && retryAfterSeconds > 0 ? { retryAfterSeconds } : {};
+  if (known === "RATE_LIMITED" || (known === undefined && status === 429)) return { code: "RATE_LIMITED", ...wait };
   if (known) return { code: known };
   // A proxy in between also answers 401 and uses the word; only the service says both.
   if (code === "UNAUTHORIZED" && status === 401) return { code: "UNAUTHORIZED" };
   if (status === 402) return { code: "PLAN_LIMIT" };
   if (status === 403) return { code: "ACCOUNT_MISMATCH" };
-  return { code: "TRANSPORT_ERROR" };
+  return { code: "TRANSPORT_ERROR", ...wait };
 }
 
 /** Faults that waiting can end. Every other one needs the person, so it is never retried alone. */

@@ -2,7 +2,7 @@
 import { parseDirectWebRtcCapabilities } from "../../../../packages/remote-core/src/directPathUpgrade";
 import { accountHomeRelayRoute } from "../../../../packages/remote-core/src/homeRelay";
 
-import { ConnectionError } from "../faults";
+import { ConnectionError, faultOf, isTransient } from "../faults";
 import type { AccountSession, LiveConnection } from "../types";
 import { admits, objectOf } from "./admission";
 import { accountOrigin, refusal, requestGrant, type AccountComputer } from "./accountApi";
@@ -19,10 +19,10 @@ interface Pairing {
 }
 
 const MAX_REFUSALS = 3;
-/** An answer that says no, rather than later or not now. */
+/** An answer that says no without a reason that stops the phone by itself, such as the plan. */
 const isRefusal = (error: unknown): boolean => {
   const { code, status } = (error ?? {}) as { code?: unknown; status?: unknown };
-  return typeof status === "number" && status >= 400 && status < 500 && ![401, 408, 425, 429].includes(status) && code !== "MACHINE_OFFLINE";
+  return typeof status === "number" && status >= 400 && status < 500 && ![401, 408, 425, 429].includes(status) && code !== "MACHINE_OFFLINE" && isTransient(faultOf(error));
 };
 
 /** Opens connections to one computer. What it learned by pairing is kept in memory only. */

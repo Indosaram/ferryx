@@ -24,14 +24,29 @@ export interface WirePorts {
   warn(message: string): void;
 }
 
+/** Waits for the body of an answer too, but not longer than the request may last. */
+async function whole(response: Response, signal: AbortSignal | null | undefined): Promise<Response> {
+  let stop = () => {};
+  const aborted = new Promise<null>((resolve) => {
+    stop = () => resolve(null);
+  });
+  signal?.addEventListener("abort", stop, { once: true });
+  // The status of an answer counts even if its body is lost on the way.
+  const body = await Promise.race([response.text().catch(() => ""), aborted]);
+  signal?.removeEventListener("abort", stop);
+  if (signal?.aborted) throw new TypeError("the body did not arrive in time");
+  return new Response(body || null, { status: response.status, headers: response.headers });
+}
+
 /**
  * Expo's fetch has an error class of its own for a host that does not answer, and the relay code
- * passes over such a host by the TypeError that the standard asks for.
+ * passes over such a host by the TypeError that the standard asks for. It also answers before the
+ * body is there, which would leave the body without the deadline of the request.
  */
 export function standardErrors(fetch: FetchPort): FetchPort {
   return async (url, init) => {
     try {
-      return await fetch(url, init);
+      return await whole(await fetch(url, init), init?.signal);
     } catch (error) {
       if (error instanceof TypeError || init?.signal?.aborted) throw error;
       throw new TypeError("the request got no answer");

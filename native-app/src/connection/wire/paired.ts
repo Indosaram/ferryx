@@ -27,6 +27,13 @@ function hintsOf(origins: readonly PublishedOriginRecord[]): RouteHint[] {
 
 type Direct = Extract<DirectRouteDecision, { transport: "direct" }>;
 
+/** Why no address may be used. A refusal comes from the computer itself, as only it has the pinned key. */
+function noRoute({ rejected }: DirectRouteDecision, otherwise: string): ConnectionError {
+  const code = ["MACHINE_KEY_CHANGED", "UNAUTHENTICATED"].find((known) => rejected.some((route) => route.code === known));
+  const noneUnderstood = rejected.length > 0 && rejected.every((route) => route.code === "HANDSHAKE_FAILED");
+  return new ConnectionError(code ?? (noneUnderstood ? "HANDSHAKE_FAILED" : otherwise), "no direct address proved the pinned key");
+}
+
 export function createPairedOpener(computer: PairedComputer, ports: WirePorts) {
   const { machineId, hostId } = computer;
   let { deviceToken } = computer;
@@ -114,9 +121,9 @@ export function createPairedOpener(computer: PairedComputer, ports: WirePorts) {
           return undefined;
         });
       } else if (decision.transport === "none") {
-        throw new ConnectionError(decision.machineKeyChanged ? "MACHINE_KEY_CHANGED" : decision.code, "no direct address proved the pinned key");
+        throw noRoute(decision, decision.code);
       } else if (!relayOrigin) {
-        throw new ConnectionError(decision.reason === "MACHINE_KEY_CHANGED" ? decision.reason : "MACHINE_OFFLINE", "no address of this computer answered");
+        throw noRoute(decision, "MACHINE_OFFLINE");
       }
     } else if (!relayOrigin) {
       throw new ConnectionError("MACHINE_OFFLINE", "this computer was paired without a relay");
