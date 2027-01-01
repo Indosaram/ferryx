@@ -206,6 +206,9 @@ pub fn register_canonical_project(
 pub struct RegisterProjectRequest {
     pub workspace_id: String,
     pub repo_path: PathBuf,
+    /// Set by a window that repeats what it lists; nobody asked to add the project.
+    #[serde(default)]
+    pub is_listed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

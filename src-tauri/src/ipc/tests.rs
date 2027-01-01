@@ -784,6 +784,7 @@ async fn test_project_registration_then_daemon_spawn() {
         RegisterProjectRequest {
             workspace_id: "workspace-reg-test".into(),
             repo_path: repo.path().to_path_buf(),
+            is_listed: false,
         },
     )
     .await

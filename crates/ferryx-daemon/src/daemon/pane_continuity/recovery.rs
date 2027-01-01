@@ -1435,6 +1435,7 @@ impl DaemonSessionService {
             // once the plan is written; it does not wait for the processes that are still ending.
             if tabs_missing && !self.recovery_unplanned() {
                 tabs_missing = false;
+                self.settle_document_keys().await;
                 self.await_missing_tabs(None).await;
                 ferryx_foundation::task::spawn(Self::place_when_due(
                     self.this.clone(),

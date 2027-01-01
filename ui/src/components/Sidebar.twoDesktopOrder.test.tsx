@@ -64,7 +64,7 @@ const row = (path: string, branch: string): Worktree => ({
 const main = row("/srv/repo", "main");
 const one = row("/srv/repo-one", "one");
 const two = row("/srv/repo-two", "two");
-const keyOf = (worktree: Worktree) => ownerRowKey(worktree, "/srv/repo");
+const keyOf = (worktree: Worktree) => ownerRowKey(worktree, { workspaceId: "repo", repoRoot: "/srv/repo" });
 const ONE_TWO = [keyOf(main), keyOf(one), keyOf(two)];
 const TWO_ONE = [keyOf(main), keyOf(two), keyOf(one)];
 

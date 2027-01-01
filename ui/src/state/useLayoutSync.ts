@@ -11,7 +11,7 @@ import { onLocalPanesChanged, onPairedHostPanesChanged } from "../lib/tauri";
 import type { RegisteredProject } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import { createLayoutDocument, forgetAdoptedOwners, layoutContentRoot, type LayoutDocument } from "./layoutDocument";
-import { takenUp, wireWorktreeKey, type LayoutSyncLoop } from "./layoutSync";
+import { ownerWorkspaceId, takenUp, wireWorktreeKey, type LayoutSyncLoop } from "./layoutSync";
 import { forgetWorkspace, getLayoutMemory, getLayoutStart, layoutDocumentAt, setLayoutStart, takeOverDocument, updateLayoutMemory } from "./layoutMemories";
 import { remoteHostStore } from "./remoteHostStore";
 import { isWorkspaceUnread } from "./workspaceRestore";
@@ -112,8 +112,7 @@ export function useLayoutSync({
   const isPaired = paired !== null;
   const remoteWorkspaceId = paired?.remoteWorkspaceId;
   const workspaceId = project.workspaceId;
-  // The document is scoped to one worktree: a managed worktree travels as its identity slug,
-  // the main checkout as `main`, an unmanaged external one as a digest. A raw path never does.
+  // The document is scoped to one worktree. A raw path never leaves the machine.
   const activeWorktree = state.worktrees.find((worktree) => isSameWorktreePath(worktree.path, state.activeWorktreePath ?? ""));
   // Worktree rows hydrate after the first layout poll, so on a fresh window the active path is
   // often the only identity available. Without it the key degrades to undefined - the
@@ -121,7 +120,7 @@ export function useLayoutSync({
   // first and names tabs with no pane tree, which is what blanks a restored window. The active
   // path alone is enough to derive the same bucket the hydrated row would produce.
   const worktreeRow = activeWorktree ?? (state.activeWorktreePath ? { path: state.activeWorktreePath } : undefined);
-  const wireKey = wireWorktreeKey(worktreeRow, project.repoRoot);
+  const wireKey = wireWorktreeKey(worktreeRow, project.repoRoot, ownerWorkspaceId(project));
   const localWorktreePath = state.activeWorktreePath ?? activeWorktree?.path ?? null;
   const contentRoot = layoutContentRoot(project.repoRoot, wireKey, localWorktreePath);
   const wireKeyRef = useRef<string | undefined>(wireKey);

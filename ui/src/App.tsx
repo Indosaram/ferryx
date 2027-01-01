@@ -378,7 +378,7 @@ import { useWorkspaceRuntime } from "./state/workspaceRuntime";
 import { useLayoutSync, usePairedLayoutAdapter } from "./state/useLayoutSync";
 import { useParkedLayoutSync } from "./state/useParkedLayoutSync";
 import { useUnsavedPanes } from "./state/useUnsavedPanes";
-import { captureLayoutRecords, setLayoutSaver, withLayoutRecords } from "./state/layoutMemories";
+import { captureLayoutRecords, saveLayoutNow, setLayoutSaver, withLayoutRecords } from "./state/layoutMemories";
 import { listPairedProjectWorktrees, readyPairedHost } from "./state/pairedProjectWorktrees";
 import { useMailUnreadCount } from "./mail/unreadStore";
 import { useMailShellMonitor } from "./mail/useMailShellMonitor";
@@ -642,7 +642,10 @@ export function reportLocalRegistrationFailure(project: RegisteredProject, error
 
 // Restored workspace tabs spawn as soon as the shell mounts. Boot awaits the active project
 // before publishing the bootstrap, then heals the inactive projects in the background.
-export async function ensureLocalProjectsRegistered(projects: RegisteredProject[]): Promise<void> {
+/** With `isListed`, one that was removed stays away; without it, a person wants the project. */
+export async function ensureLocalProjectsRegistered(
+  projects: RegisteredProject[], options: { isListed?: true } = {},
+): Promise<void> {
   if (!isTauriRuntime()) return;
   const pending = projects.filter(
     (project) =>
@@ -656,7 +659,7 @@ export async function ensureLocalProjectsRegistered(projects: RegisteredProject[
   await Promise.all(
     pending.map(async (project) => {
       try {
-        await registerProject({ workspaceId: project.workspaceId, repoPath: project.repoRoot });
+        await registerProject({ workspaceId: project.workspaceId, repoPath: project.repoRoot, ...options });
         healedLocalWorkspaceIds.add(project.workspaceId);
       } catch (error) {
         console.warn("Local workspace registration skipped:", project.workspaceId, error);
@@ -1040,7 +1043,7 @@ export function App() {
         ]);
         if (!cancelled) {
           setBootstrap(prepared);
-          void ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId !== prepared.activeProjectId));
+          void ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId !== prepared.activeProjectId), { isListed: true });
         }
       })
       .catch(async (error) => {
@@ -1099,7 +1102,7 @@ export function App() {
           ]);
           if (!cancelled) {
             setBootstrap(prepared);
-            void ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId !== prepared.activeProjectId));
+            void ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId !== prepared.activeProjectId), { isListed: true });
           }
         }
       });
@@ -2849,36 +2852,59 @@ function WorkspaceApp({
   }, [persistSessionStrict]);
 
   // The saves of projects that are not open which still wait for their time.
-  const saveParkedNowRef = useRef<() => (Promise<void> | undefined)[]>(() => []);
+  const saveParkedNowRef = useRef<() => Promise<void>[]>(() => []);
   // A put, its answer and a pane closed in a parked layout change the saved records, not the layout shown.
   useEffect(() => {
-    const waiting = new Map<string, { timer: ReturnType<typeof setTimeout>; save: () => Promise<void> | undefined }>();
+    const waiting = new Map<string, ReturnType<typeof setTimeout>>();
+    /** By workspace; `isAskedAgain` once something changed that the write under way does not hold. */
+    const writing = new Map<string, { isAskedAgain: boolean; done: Promise<void> }>();
     const isShownNow = (workspaceId: string) => (stateRef.current.workspaceId ?? activeProjectRef.current.workspaceId) === workspaceId;
-    setLayoutSaver((workspaceId) => {
+    const save = (workspaceId: string) => {
+      const project = savedProjectsRef.current.find((candidate) => candidate.workspaceId === workspaceId);
+      const isShown = isShownNow(workspaceId);
+      const owned = isShown ? stateRef.current : getWorkspaceSnapshot(workspaceId);
+      // A saved layout that was not read yet must not be replaced.
+      if (!project || !owned || owned.worktrees.length === 0 || isWorkspaceUnread(workspaceId)) return;
+      return persistSession(workspaceId, project.repoRoot, owned, isShown);
+    };
+    const saveNow = (workspaceId: string): Promise<void> => {
+      clearTimeout(waiting.get(workspaceId));
+      waiting.delete(workspaceId);
+      const now = writing.get(workspaceId);
+      if (now) {
+        now.isAskedAgain = true;
+        return now.done;
+      }
+      const write = { isAskedAgain: false, done: Promise.resolve() };
+      writing.set(workspaceId, write);
+      write.done = (async () => {
+        do {
+          write.isAskedAgain = false;
+          await save(workspaceId);
+        } while (write.isAskedAgain);
+        writing.delete(workspaceId);
+      })();
+      return write.done;
+    };
+    setLayoutSaver((workspaceId, isEdit) => {
       const isParked = !isShownNow(workspaceId);
       // Every window follows the projects that are not open, and one of them saves those.
-      if (waiting.has(workspaceId) || (isParked && !isPrimary)) return;
-      const save = () => {
-        waiting.delete(workspaceId);
-        const project = savedProjectsRef.current.find((candidate) => candidate.workspaceId === workspaceId);
-        const isShown = isShownNow(workspaceId);
-        const owned = isShown ? stateRef.current : getWorkspaceSnapshot(workspaceId);
-        // A saved layout that was not read yet must not be replaced.
-        if (!project || !owned || owned.worktrees.length === 0 || isWorkspaceUnread(workspaceId)) return;
-        return persistSession(workspaceId, project.repoRoot, owned, isShown);
-      };
-      waiting.set(workspaceId, { save, timer: setTimeout(() => void save(), isParked ? 2_000 : 500) });
+      if (isParked && !isPrimary) return;
+      if (isEdit) void saveNow(workspaceId);
+      else if (!waiting.has(workspaceId)) waiting.set(workspaceId, setTimeout(() => void saveNow(workspaceId), isParked ? 2_000 : 500));
     });
-    saveParkedNowRef.current = () => [...waiting].filter(([workspaceId]) => !isShownNow(workspaceId)).map(([, { timer, save }]) => {
-      clearTimeout(timer);
-      return save();
-    });
+    saveParkedNowRef.current = () => [
+      ...[...writing].filter(([workspaceId]) => !waiting.has(workspaceId)).map(([, { done }]) => done),
+      ...[...waiting.keys()].filter((workspaceId) => !isShownNow(workspaceId)).map(saveNow),
+    ];
     return () => {
       setLayoutSaver(undefined);
       saveParkedNowRef.current = () => [];
-      for (const { timer } of waiting.values()) clearTimeout(timer);
+      for (const timer of waiting.values()) clearTimeout(timer);
     };
   }, [isPrimary, persistSession, stateRef]);
+
+  const saveSettledRatio = useCallback(() => saveLayoutNow(stateRef.current.workspaceId ?? activeProjectRef.current.workspaceId), [stateRef]);
 
   // Layout sync: after a local layout change the host publishes it (300ms debounce) and every
   // window long-polls for remote changes. A remote document only reshapes this view.
@@ -9337,6 +9363,7 @@ function WorkspaceApp({
             onCloseBrowserSession={handleCloseBrowserSession}
             onSetRatio={setPaneRatio}
             onSetGroupRatio={setTabGroupRatio}
+            onRatioSettled={saveSettledRatio}
             onEqualizePaneRun={equalizePaneRun}
             onTogglePaneExpanded={handleTogglePaneExpanded}
             onEqualizeGroupRun={equalizeTabGroupRun}

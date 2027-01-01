@@ -134,6 +134,7 @@ async fn local_registration_never_canonicalizes_a_remote_id_into_a_local_project
         RegisterProjectRequest {
             workspace_id: "ssh:remote".into(),
             repo_path: root.path().to_path_buf(),
+            is_listed: false,
         },
     )
     .await

@@ -161,9 +161,7 @@ pub(super) fn named_sessions(
     records: &BTreeMap<String, PaneRecord>,
 ) -> HashSet<String> {
     layouts
-        .layouts
-        .iter()
-        .filter(|layout| layout.worktree_key.is_some())
+        .seen_documents()
         .flat_map(leaf_sessions)
         .map(|id| current_id_in(records, id))
         .collect()

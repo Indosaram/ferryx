@@ -7,7 +7,7 @@ use super::*;
 use crate::daemon::session_service::{
     validate_layout_tabs, validate_layout_workspace_id, LayoutPutError,
 };
-use crate::remote::machine_protocol::validate_shared_worktree_key;
+use crate::remote::machine_protocol::{validate_shared_worktree_key, LayoutBase, SharedLayout};
 
 /// Query string of the layout long-poll.
 #[derive(serde::Deserialize)]
@@ -17,7 +17,48 @@ pub struct LayoutQuery {
     /// `main`, `wt:<slug>` or `ext:<hex>`; absent is the workspace-level document.
     #[serde(default)]
     worktree_key: Option<String>,
+    /// As in `LayoutPutRequest`.
+    #[serde(default)]
+    worktree_folder: Option<String>,
     after_revision: Option<u64>,
+}
+
+/// The key this machine gives the worktree `key` names. A desktop that opened the project over SSH
+/// keeps its worktrees in a folder of its own, which can hold a slug this project has as well.
+async fn own_key(
+    services: &crate::machine_backend::MachineServices,
+    workspace_id: &str,
+    key: Option<&str>,
+    folder: Option<String>,
+) -> Option<String> {
+    let asked = key.map(str::to_owned);
+    let (Some(slug), Some(folder)) = (key.and_then(|key| key.strip_prefix("wt:")), folder) else {
+        return asked;
+    };
+    let (workspaces, workspace, slug) = (
+        services.workspaces.clone(),
+        workspace_id.to_owned(),
+        slug.to_owned(),
+    );
+    let found = tokio::task::spawn_blocking(move || {
+        let manager = workspaces.worktree_manager(&workspace, false).ok()?;
+        let folder = manager
+            .repo_root()
+            .join(ferryx_foundation::worktree_naming::WORKTREE_DIR)
+            .join(folder);
+        Some(ferryx_foundation::worktree_naming::worktree_layout_key(
+            &folder.join(slug).to_string_lossy(),
+            &workspace,
+        ))
+    })
+    .await;
+    found.ok().flatten().or(asked)
+}
+
+/// `layout` under the key it was asked for.
+fn named_as(mut layout: SharedLayout, key: Option<&str>) -> SharedLayout {
+    layout.worktree_key = key.map(str::to_owned);
+    layout
 }
 
 /// Whether a bucket selector is usable: absent, or one of the three accepted key forms.
@@ -41,18 +82,17 @@ pub async fn get(
     {
         return failure("INVALID_REQUEST", &id);
     }
-    let sessions = state
+    let services = state
         .machine_services
         .as_ref()
-        .expect("authorized services")
-        .sessions
-        .clone();
-    let worktree_key = query.worktree_key.as_deref();
+        .expect("authorized services");
+    let sessions = services.sessions.clone();
+    let asked = query.worktree_key.as_deref();
+    let own = own_key(services, &query.workspace_id, asked, query.worktree_folder).await;
+    let worktree_key = own.as_deref();
     let Some(after_revision) = query.after_revision else {
-        return answer(
-            sessions.layout_for(&query.workspace_id, worktree_key).await,
-            &id,
-        );
+        let layout = sessions.layout_for(&query.workspace_id, worktree_key).await;
+        return answer(layout.map(|layout| named_as(layout, asked)), &id);
     };
     let revoked = match state.auth_manager.device_revocation(&device) {
         Ok(revoked) => revoked,
@@ -67,11 +107,11 @@ pub async fn get(
             worktree_key,
             after_revision,
             crate::daemon::session_service::LAYOUT_LONG_POLL_TIMEOUT,
-        ) => answer(layout, &id),
+        ) => answer(layout.map(|layout| named_as(layout, asked)), &id),
     }
 }
 
-fn answer(layout: Option<crate::remote::machine_protocol::SharedLayout>, id: &str) -> Response {
+fn answer(layout: Option<SharedLayout>, id: &str) -> Response {
     match layout {
         Some(layout) => response(200, serde_json::json!({"layout": layout})),
         None => failure("MACHINE_SERVICE_UNAVAILABLE", id),
@@ -100,24 +140,35 @@ pub async fn put(
     {
         return failure("INVALID_REQUEST", &id);
     }
-    let sessions = state
+    let services = state
         .machine_services
         .as_ref()
-        .expect("authorized services")
-        .sessions
-        .clone();
-    match sessions
-        .put_layout_for(
-            &request.workspace_id,
-            request.worktree_key.as_deref(),
-            request.base_revision,
-            request.tabs,
-        )
-        .await
-    {
-        Ok(layout) => response(200, serde_json::json!({"layout": layout})),
+        .expect("authorized services");
+    let asked = request.worktree_key.as_deref();
+    let own = own_key(
+        services,
+        &request.workspace_id,
+        asked,
+        request.worktree_folder,
+    )
+    .await;
+    let written = services.sessions.put_layout_for(
+        &request.workspace_id,
+        own.as_deref(),
+        LayoutBase {
+            revision: request.base_revision,
+            start_id: request.base_start_id,
+        },
+        request.tabs,
+    );
+    match written.await {
+        Ok(layout) => {
+            let layout = named_as(layout, asked);
+            response(200, serde_json::json!({"layout": layout}))
+        }
         // A stale base carries the stored document, so the client rebases without a second read.
         Err(LayoutPutError::Conflict(layout)) => {
+            let layout = named_as(layout, asked);
             response(409, serde_json::json!({"layout": layout, "conflict": true}))
         }
         Err(LayoutPutError::Unavailable) => failure("MACHINE_SERVICE_UNAVAILABLE", &id),

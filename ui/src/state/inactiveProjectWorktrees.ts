@@ -31,7 +31,7 @@ export type WorktreeFreshness = {
 
 
 export type InactiveProjectWorktreeServices = {
-  registerProject: (request: { workspaceId: string; repoPath: string }) => Promise<RegisteredProject>;
+  registerProject: (request: { workspaceId: string; repoPath: string; isListed: true }) => Promise<RegisteredProject>;
   listWorktrees: (workspaceId: string) => Promise<Worktree[]>;
   onWorktreeChanged?: (handler: (payload: WorktreeChangedPayload) => void) => Promise<() => void>;
 };
@@ -323,6 +323,7 @@ export function useInactiveProjectWorktrees(
             const registered = await services.registerProject({
               workspaceId: project.workspaceId,
               repoPath: project.repoRoot,
+              isListed: true,
             });
             registrationSucceeded = true;
             if (!cancelled) onRegisteredRef.current?.(registered);

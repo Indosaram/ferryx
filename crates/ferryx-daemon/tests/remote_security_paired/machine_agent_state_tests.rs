@@ -4762,6 +4762,17 @@ async fn ssh_documents_of_an_unlinked_machine_are_unknown_and_never_overwrite_it
         assert_eq!(leaf_session(&target.layout_for(&remote_id, None)), "theirs");
         let mut tabs = current.tabs;
         tabs[0].label = "renamed".into();
+        // The machine's document can be another one at the same revision.
+        let another = m::LayoutBase {
+            revision: current.revision,
+            start_id: Some("another".into()),
+        };
+        assert!(matches!(
+            writer
+                .write_layout(&ssh_id, None, another, tabs.clone())
+                .await,
+            Err(LayoutPutError::Conflict(_))
+        ));
         writer
             .write_layout(&ssh_id, None, current.revision, tabs)
             .await
@@ -4980,6 +4991,111 @@ async fn a_phones_pane_on_a_plain_ssh_host_gets_a_tab_in_the_document_kept_here(
             0
         );
         assert!(!waits("linked"));
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+/// Where an SSH project keeps its worktree `slug` on its machine.
+fn ssh_worktree_digest(workspace: &Path, ssh_id: &str, slug: &str) -> String {
+    let folder = format!("ssh-{}", &ssh_id["ssh:".len()..][..12]);
+    let root = workspace.canonicalize().unwrap();
+    let path = root.join(".ferryx-worktrees").join(folder).join(slug);
+    ferryx_foundation::worktree_naming::worktree_digest_key(&path.to_string_lossy())
+}
+
+/// A desktop that opened a project over SSH and the machine that has it keep worktrees in folders of
+/// their own. One slug in both names two worktrees, and each has its document on that machine.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_slug_of_an_ssh_desktop_and_its_target_names_two_documents() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let host = fixture.pair().await?;
+        let remote_id = register_workspace(&fixture.host_state, &workspace).await?;
+        let (desktop, ssh_id) = ssh_desktop(&fixture, &root.path().join("viewer"), &workspace);
+        fixture
+            .paired_service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, SSH_HOST.into())
+            .await
+            .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
+        let named = |id: &str| {
+            let mut tabs = one_leaf("");
+            tabs[0].id = id.into();
+            tabs
+        };
+        let slug = Some("wt:feat");
+        let target = fixture.host.session_service();
+        let theirs = target
+            .put_layout_for(&remote_id, slug, 0, named("theirs"))
+            .await
+            .map_err(|error| anyhow::anyhow!("target put: {error:?}"))?;
+
+        let sessions = desktop.session_service();
+        let read = sessions.read_layout(&ssh_id, slug).await;
+        assert_eq!(read.expect("a linked machine").revision, 0);
+        let written = sessions
+            .write_layout(&ssh_id, slug, 0, named("ours"))
+            .await
+            .map_err(|error| anyhow::anyhow!("put: {error:?}"))?;
+        assert_eq!(written.worktree_key.as_deref(), slug);
+        assert_eq!(target.layout_for(&remote_id, slug), theirs);
+        let digest = ssh_worktree_digest(&workspace, &ssh_id, "feat");
+        let ours = target.layout_for(&remote_id, Some(&digest));
+        assert_eq!(ours.tabs, named("ours"));
+        let read = sessions.read_layout(&ssh_id, slug).await;
+        assert_eq!(read.expect("a linked machine").tabs, named("ours"));
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+/// What an installed desktop kept for a worktree of an SSH project under the digest of its path joins
+/// the document of that worktree, and that desktop goes on under the key it knows.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_document_of_an_ssh_worktree_joins_its_own() {
+    run_ssh_commands_here();
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path()).canonicalize().unwrap();
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let (desktop, ssh_id) = ssh_desktop(&fixture, &root.path().join("viewer"), &workspace);
+        let sessions = desktop.session_service();
+        let store = sessions.ssh_store_path_for_test();
+        let hosts = std::fs::read_to_string(&store)?;
+        std::fs::write(&store, hosts.replace("target.invalid", LOCAL_SSH_HOSTNAME))?;
+        let asked = sessions.read_current_layout(&ssh_id, None).await;
+        assert_eq!(asked.expect("the machine answers").revision, 0);
+
+        let digest = ssh_worktree_digest(&workspace, &ssh_id, "feat");
+        let kept = one_leaf("");
+        let old = sessions
+            .write_layout(&ssh_id, Some(&digest), 0, kept.clone())
+            .await
+            .map_err(|error| anyhow::anyhow!("put: {error:?}"))?;
+        assert_eq!(old.revision, 1);
+
+        let own = sessions.read_layout(&ssh_id, Some("wt:feat")).await;
+        let own = own.expect("a layout kept here");
+        assert_eq!((own.revision, &own.tabs), (2, &kept));
+        let old = sessions.read_layout(&ssh_id, Some(&digest)).await;
+        let old = old.expect("a layout kept here");
+        assert_eq!((old.revision, &old.tabs), (2, &kept));
+        assert_eq!(old.worktree_key, Some(digest));
+        let stored = sessions.pane_continuity.layouts();
+        let of_project = stored
+            .layouts
+            .iter()
+            .filter(|layout| layout.workspace_id == ssh_id);
+        assert_eq!(of_project.count(), 1);
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -6370,4 +6486,76 @@ async fn the_phones_ssh_delete_refuses_while_a_panes_folder_is_unknown() {
 
     fixture.close().await;
     outcome.unwrap();
+}
+
+/// What its machine answers is kept for when it does not answer, also after the project was removed
+/// and added again.
+#[tokio::test]
+async fn an_ssh_project_added_again_is_kept_here_again() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let outcome = async {
+        let host = fixture.pair().await?;
+        register_workspace(&fixture.host_state, &workspace).await?;
+        let (desktop, ssh_id) = ssh_desktop(&fixture, &root.path().join("viewer"), &workspace);
+        fixture
+            .paired_service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, SSH_HOST.into())
+            .await
+            .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
+        let sessions = desktop.session_service();
+        let slug = Some("wt:feat");
+        let mut tabs = one_leaf("");
+        tabs[0].id = "t".into();
+        let read = sessions.read_layout(&ssh_id, slug).await.expect("linked");
+        sessions
+            .write_layout(&ssh_id, slug, read.revision, tabs.clone())
+            .await
+            .map_err(|error| anyhow::anyhow!("put: {error:?}"))?;
+        sessions
+            .handle_unregister_workspace(&ssh_id)
+            .await
+            .map_err(|error| anyhow::anyhow!(error))?;
+        // The same host and folder give the same id, and the project is in the store again.
+        let read = sessions.read_layout(&ssh_id, slug).await.expect("linked");
+        let mut more = tabs.clone();
+        more[0].id = "u".into();
+        let put = sessions
+            .write_layout(&ssh_id, slug, read.revision, more)
+            .await;
+        sessions.read_layout(&ssh_id, slug).await;
+        let kept = sessions.layout_for(&ssh_id, slug).tabs.len();
+        anyhow::ensure!(kept == 1, "nothing is kept here any more");
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    fixture.close().await;
+    outcome.unwrap();
+}
+
+/// The daemon removes an SSH project before the list of SSH projects drops it. A window that writes
+/// in between must not undo the removal.
+#[tokio::test]
+async fn a_write_before_an_ssh_project_is_off_its_list_does_not_undo_the_removal() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let (desktop, ssh_id) = ssh_desktop(&fixture, &root.path().join("viewer"), &workspace);
+    let sessions = desktop.session_service();
+    let mut tabs = one_leaf("");
+    tabs[0].id = "t".into();
+    sessions.handle_unregister_workspace(&ssh_id).await.unwrap();
+    let listed = sessions
+        .put_layout_for(&ssh_id, Some("main"), 0, tabs.clone())
+        .await;
+    assert_eq!(listed.unwrap().revision, 1);
+
+    let store = sessions.ssh_store_path_for_test();
+    crate::ssh::projects::unregister(&store, &ssh_id).unwrap();
+    let late = sessions
+        .put_layout_for(&ssh_id, Some("main"), 1, tabs)
+        .await;
+    assert!(late.is_err());
+    fixture.close().await;
 }

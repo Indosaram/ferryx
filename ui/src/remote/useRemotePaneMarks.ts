@@ -22,6 +22,17 @@ export type RemotePaneMarksInput = {
   readonly viewing: boolean;
 };
 
+/** `selection` with the folder of its worktree, which names its shared layout, where one listed row has that slug. */
+export function withWorktreePath(
+  selection: RemoteSidebarSelection | null,
+  section: RemoteSidebarSection | undefined,
+): RemoteSidebarSelection | null {
+  if (!selection || selection.worktreePath || selection.worktreeSlug === null) return selection;
+  const rows = section?.model?.projects.flatMap((project) => project.worktrees)
+    .filter((node) => node.workspaceId === selection.workspaceId && node.worktreeSlug === selection.worktreeSlug) ?? [];
+  return rows.length === 1 ? { ...selection, worktreePath: rows[0].path } : selection;
+}
+
 /**
  * Where the session on screen lives. Its own row says so: a pane this device holds without a desktop
  * window moves no selection. A session no row lists is where `selection` points.
@@ -31,15 +42,15 @@ export function paneSelection(
   selection: RemoteSidebarSelection | null,
   section: RemoteSidebarSection | undefined,
 ): RemoteSidebarSelection | null {
-  if (!entry) return selection;
+  if (!entry) return withWorktreePath(selection, section);
   const { workspaceId, worktreeSlug, cwd } = entry;
-  if (worktreeSlug !== null) return { workspaceId, worktreeSlug };
+  if (worktreeSlug !== null) return withWorktreePath({ workspaceId, worktreeSlug }, section);
   // A pane started elsewhere can sit in any worktree; the row that holds its folder names it.
   const nodes = section?.model?.projects.flatMap((project) => project.worktrees)
     .filter((node) => node.workspaceId === workspaceId) ?? [];
   const owned = isAbsoluteRemotePath(cwd) ? assignSessionsToWorktrees([entry], nodes) : null;
   const node = nodes.find((row) => owned?.has(row.key) && isPathWithinWorktree(cwd, row.path));
-  if (node && node.worktreeSlug !== null) return { workspaceId, worktreeSlug: node.worktreeSlug };
+  if (node && node.worktreeSlug !== null) return { workspaceId, worktreeSlug: node.worktreeSlug, worktreePath: node.path };
   const worktreePath = node?.path
     ?? (selection?.workspaceId === workspaceId && selection.worktreeSlug === null ? selection.worktreePath : null);
   return { workspaceId, worktreeSlug, ...(worktreePath ? { worktreePath } : {}) };

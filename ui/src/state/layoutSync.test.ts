@@ -33,6 +33,7 @@ import {
   toSharedLayout,
   unshownSharedTabs,
   wireWorktreeKey,
+  worktreePathDigest,
   withUnshownTabs,
   type LayoutSyncLoop,
   type LayoutSyncLoopOptions,
@@ -394,6 +395,47 @@ describe("createLayoutSyncLoop", () => {
     }
   });
 
+  it.each([["its put", false], ["its read", true]])("keeps an edit that was never sent when %s finds the document lost and another window begins it first", async (_how, isRead) => {
+    vi.useFakeTimers();
+    try {
+      const tab = (label: string): SharedTab => ({ id: "a", kind: "browser", label, pinned: false, paneTree: null, content: { paneKind: "browser", url: "https://a.test/" } });
+      let layout = [tab("old")];
+      let stored: SharedLayout = { ...emptyDoc(3), startId: "first", tabs: layout };
+      const bases: number[] = [];
+      const begunMeanwhile: SharedLayout = { ...emptyDoc(1), startId: "second", tabs: [tab("old")] };
+      let answerRead = (_doc: SharedLayout) => {};
+      const loop = createLayoutSyncLoop({
+        isPaired: false,
+        transport: {
+          get: (after) => (after === null ? Promise.resolve(stored) : new Promise((resolve) => { answerRead = resolve; })),
+          put: async (base, tabs) => {
+            bases.push(base);
+            if (base === 0) stored = begunMeanwhile;
+            if (base !== stored.revision) return { layout: stored, conflict: true };
+            stored = { ...stored, revision: base + 1, tabs };
+            return { layout: stored, conflict: false };
+          },
+        },
+        readLocal: () => layout,
+        applyRemote: (doc) => { layout = doc.tabs; },
+      });
+      void loop.start();
+      await vi.advanceTimersByTimeAsync(0);
+      stored = emptyDoc(0);
+      layout = [tab("mine")];
+      loop.localChanged();
+      if (isRead) answerRead(stored);
+      await vi.advanceTimersByTimeAsync(5_000);
+      // The read came first only if nothing was ever sent onto the lost document.
+      expect(bases).toEqual(isRead ? [0, 1] : [3, 0, 1]);
+      expect(stored).toMatchObject({ startId: "second", tabs: [{ label: "mine" }] });
+      expect(layout).toMatchObject([{ label: "mine" }]);
+      loop.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("sends an edit again once the document's owner is reachable", async () => {
     vi.useFakeTimers();
     try {
@@ -611,57 +653,69 @@ function worktree(path: string, identity?: { wsId: string; slug: string } | null
 }
 
 describe("wireWorktreeKey", () => {
-  // The same paths and values as `an_external_layout_key_is_the_one_the_desktop_saves_under` in ssh_worktrees.rs.
+  // Also in the table of `a_worktree_has_the_key_the_clients_use` in `worktree_naming.rs`.
   it.each([
     ["/repo/wt/feat", "ext:a02f472d64efd099"],
     ["C:\\Repo\\wt\\Feat", "ext:7b5d2652bc11432e"],
     ["\\\\?\\c:\\repo\\wt\\feat\\", "ext:7b5d2652bc11432e"],
     ["\\\\?\\UNC\\Host\\share\\Feat", "ext:6502db4a08d97a26"],
   ])("digests an external worktree path %s", (path, key) => {
-    expect(wireWorktreeKey(worktree(path))).toBe(key);
+    expect(wireWorktreeKey(worktree(path), null, "ws")).toBe(key);
   });
 
   it("derives the same bucket for the desktop and a paired client of one managed worktree", () => {
     // The paired client sees the host's worktree through its identity, never through a path.
     const desktop = worktree("/Users/alice/repo/.ferryx-worktrees/ws/feat-1", { wsId: "ws", slug: "feat-1" });
     const paired = worktree("C:\\Users\\alice\\repo\\.ferryx-worktrees\\ws\\feat-1", { wsId: "ws", slug: "feat-1" });
-    expect(wireWorktreeKey(desktop, "/Users/alice/repo")).toBe("wt:feat-1");
-    expect(wireWorktreeKey(paired, "/Users/alice/repo")).toBe("wt:feat-1");
+    expect(wireWorktreeKey(desktop, "/Users/alice/repo", "ws")).toBe("wt:feat-1");
+    expect(wireWorktreeKey(paired, "/Users/alice/repo", "ws")).toBe("wt:feat-1");
   });
 
-  // The same names as the daemon gives them (`slug_from_worktree_path` in `worktree_naming.rs`).
+  // The table of `a_worktree_has_the_key_the_clients_use` in `worktree_naming.rs`.
   it.each([
-    ["/repo/.ferryx-worktrees/ws/feat-1", "wt:feat-1"],
-    ["C:\\repo\\.ferryx-worktrees\\ws\\feat-1\\", "wt:feat-1"],
-    ["/repo/.orca-worktrees/ws/old", "wt:old"],
-    ["/repo/.orca-worktrees/wt-old", "wt:old"],
-  ])("names the managed worktree %s without an identity by its folder", (path, key) => {
-    expect(wireWorktreeKey({ path }, "/repo")).toBe(key);
-    expect(wireWorktreeKey({ path, identity: null }, "/repo")).toBe(key);
+    ["ws", "/repo/.ferryx-worktrees/ws/feat-1", "wt:feat-1"],
+    ["ws", "C:\\repo\\.ferryx-worktrees\\ws\\feat-1\\", "wt:feat-1"],
+    ["ws", "/repo/.orca-worktrees/ws/old", "wt:old"],
+    ["ssh:0123456789abcdef", "/repo/.ferryx-worktrees/ssh-0123456789ab/feat", "wt:feat"],
+    ["ws", "/repo/.ferryx-worktrees/old/feat-1", null],
+    ["ws", "/repo/.orca-worktrees/wt-old", null],
+    ["ws", "/repo/.ferryx-worktrees/ssh-0123456789ab/feat", null],
+    ["ws", "/repo/.ferryx-worktrees/ws/fix/login", null],
+    ["ws", "/repo/.ferryx-worktrees/ws/\ub85c\uadf8\uc778", null],
+    ["ws", "/repo/.ferryx-worktrees/ws/a..b", null],
+    ["ws", "/repo/.ferryx-worktrees/ws", null],
+    ["ws", "/repo/side/", "ext:268c576ca5482ab0"],
+    ["ws", "/repo/\uac00", "ext:d46c87959b02b7b1"],
+    ["ws", "\\\\?\\C:\\Repo\\Side", "ext:b2114a05b67cbde9"],
+  ])("names for the project %s the worktree %s", (workspaceId, path, named) => {
+    const key = named ?? `ext:${worktreePathDigest(path)}`;
+    expect(isValidSharedWorktreeKey(key)).toBe(true);
+    expect(wireWorktreeKey({ path }, "/repo", workspaceId)).toBe(key);
+    expect(wireWorktreeKey({ path, identity: null }, "/repo", workspaceId)).toBe(key);
     // Registered as a project of its own, it is that project's main checkout.
-    expect(wireWorktreeKey({ path }, path)).toBe("main");
+    expect(wireWorktreeKey({ path }, path, workspaceId)).toBe("main");
   });
 
   it("names the main checkout `main` and never a path", () => {
-    expect(wireWorktreeKey(worktree("/Users/alice/repo"), "/Users/alice/repo/")).toBe("main");
-    expect(wireWorktreeKey(worktree("."), "/Users/alice/repo")).toBe("main");
+    expect(wireWorktreeKey(worktree("/Users/alice/repo"), "/Users/alice/repo/", "ws")).toBe("main");
+    expect(wireWorktreeKey(worktree("."), "/Users/alice/repo", "ws")).toBe("main");
   });
 
   it("digests an unmanaged external worktree into 16 hex characters", () => {
-    const external = wireWorktreeKey(worktree("/Volumes/scratch/feature-b"), "/Users/alice/repo");
+    const external = wireWorktreeKey(worktree("/Volumes/scratch/feature-b"), "/Users/alice/repo", "ws");
     expect(external).toMatch(/^ext:[0-9a-f]{16}$/);
     // Deterministic and path-free: the same checkout always lands in the same bucket.
-    expect(wireWorktreeKey(worktree("/Volumes/scratch/feature-b"), "/Users/alice/repo")).toBe(external);
+    expect(wireWorktreeKey(worktree("/Volumes/scratch/feature-b"), "/Users/alice/repo", "ws")).toBe(external);
     expect(external).not.toContain("scratch");
     expect(external).not.toContain("feature-b");
     expect(isValidSharedWorktreeKey(external ?? "")).toBe(true);
     // A different checkout cannot collide by accident with a managed slug.
-    expect(wireWorktreeKey(worktree("/Volumes/scratch/feature-c"), "/Users/alice/repo")).not.toBe(external);
+    expect(wireWorktreeKey(worktree("/Volumes/scratch/feature-c"), "/Users/alice/repo", "ws")).not.toBe(external);
   });
 
   it("refuses a slug the host would reject instead of leaking its path", () => {
     const unsafe = worktree("/Users/alice/repo/.ferryx-worktrees/ws/../escape", { wsId: "ws", slug: "../escape" });
-    const key = wireWorktreeKey(unsafe, "/Users/alice/repo");
+    const key = wireWorktreeKey(unsafe, "/Users/alice/repo", "ws");
     expect(key).toMatch(/^ext:[0-9a-f]{16}$/);
     expect(isValidSharedWorktreeKey(key ?? "")).toBe(true);
   });
@@ -1415,6 +1469,20 @@ describe("layouts that converge", () => {
       Parameters<typeof ownerLayoutSessions>[0];
     expect(ownerLayoutSessions(rows, "main", "/repo").map((item) => item.inWorktree)).toEqual([true, false, false]);
     expect(ownerLayoutSessions(rows, "wt:x", "/repo").map((item) => item.inWorktree)).toEqual([false, true, true]);
+  });
+
+  it("takes a session opened in another folder with the same slug for one of that folder", () => {
+    const listed = (sessionId: string, wsId: string, slug: string) =>
+      ({ target: { sessionId }, cwd: "/gone", worktree: { wsId, slug }, running: true, providerSession: null });
+    const rows = [listed("own", "ws", "feat"), listed("other", "old", "feat"), listed("deep", "ws", "fix/login")] as unknown as
+      Parameters<typeof ownerLayoutSessions>[0];
+    const inFolder = (folder: string) => {
+      const path = `/repo/.ferryx-worktrees/${folder}`;
+      const key = wireWorktreeKey({ identity: null, path }, "/repo", "ws")!;
+      return ownerLayoutSessions(rows, key, "/repo", path).filter((item) => item.inWorktree).map((item) => item.sessionId);
+    };
+    expect(inFolder("old/feat")).toEqual(["other"]);
+    expect(inFolder("ws/fix/login")).toEqual(["deep"]);
   });
 
   it("tells a worktree apart by its own path, whatever way Windows spells it", () => {

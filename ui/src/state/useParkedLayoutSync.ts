@@ -3,12 +3,12 @@ import { useEffect, useRef } from "react";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import { isAccountPlaceholderWorkspaceId } from "../lib/effectiveProjects";
 import { createPairedDaemonProjectAdapter, type PairedDaemonProjectAdapter } from "../lib/pairedDaemonProject";
-import { isPairedProxySessionId } from "../lib/remoteProject";
-import { listTerminalInventory, onWorkspaceLayoutChanged, type WorkspaceLayoutChange } from "../lib/tauri";
+import { onHostCapabilities } from "../lib/paneContinuity";
+import { onWorkspaceLayoutChanged, type WorkspaceLayoutChange } from "../lib/tauri";
 import type { RegisteredProject, Worktree } from "../lib/types";
-import { createLayoutDocument, epochOf, forgetAdoptedOwners, layoutContentRoot } from "./layoutDocument";
+import { createLayoutDocument, forgetAdoptedOwners, layoutContentRoot, localDaemonEpoch } from "./layoutDocument";
 import { documentSettled, hasDocumentLoop, onLayoutEdit, takeOverDocument } from "./layoutMemories";
-import { settledWithin, wireWorktreeKey } from "./layoutSync";
+import { ownerWorkspaceId, settledWithin, wireWorktreeKey } from "./layoutSync";
 import { readyPairedHost } from "./pairedProjectWorktrees";
 import { remoteHostStore } from "./remoteHostStore";
 import { showFollowed } from "./useLayoutSync";
@@ -18,6 +18,10 @@ import { createInitialState, releaseRemovedTabs, type WorkspaceAction, type Work
 
 const MAX_PASSES = 4;
 const MAX_PASSES_PER_PAIRED_HOST = 2;
+/** One place stays for this machine: a paired one that does not answer keeps its places for long. */
+const MAX_PAIRED_PASSES = MAX_PASSES - 1;
+/** A paired machine that did not finish a pass by then no longer holds up the others. Its own share stays the limit for it. */
+const SLOW_PASS_MS = 5_000;
 const FIRST_RETRY_MS = 5_000;
 const LAST_RETRY_MS = 60_000;
 const FULL_PASS_AGE_MS = 60_000;
@@ -62,7 +66,7 @@ function createParkedLayoutSync(options: () => UseParkedLayoutSyncOptions) {
   let documents = new Map<string, ParkedDocument>();
   let queue: string[] = [];
   /** By document; `true` once another pass was asked for. */
-  const running = new Map<string, { host: string | null; isAskedAgain: boolean }>();
+  const running = new Map<string, { host: string | null; isAskedAgain: boolean; isSlow: boolean; timer?: ReturnType<typeof setTimeout> }>();
   const retries = new Map<string, { timer: ReturnType<typeof setTimeout> | null; failures: number }>();
   const givenBack = new Set<string>();
   const readProjects = new Set<string>();
@@ -72,6 +76,8 @@ function createParkedLayoutSync(options: () => UseParkedLayoutSyncOptions) {
     workspaceId === options().openWorkspaceId
     && isSameWorktreePath(options().getState(workspaceId)?.activeWorktreePath ?? "", worktree.path);
 
+  /** Paired machines that said they share no layouts. They are not asked again until they reconnect or say otherwise. With the pairing generation that said so. */
+  const withoutLayouts = new Map<string, string | undefined>();
   // One adapter per pairing, so that what the owner supports is asked once.
   const adapters = new Map<string, { generation: string; adapter: PairedDaemonProjectAdapter }>();
   const adapterOf = ({ hostId, generation }: NonNullable<ParkedDocument["host"]>): PairedDaemonProjectAdapter => {
@@ -90,8 +96,7 @@ function createParkedLayoutSync(options: () => UseParkedLayoutSyncOptions) {
     if (held && !isFresh) return held;
     const asked = host
       ? adapterOf(host).capabilities().then(({ daemonEpoch }) => daemonEpoch)
-      : listTerminalInventory().then((rows) => epochOf(rows
-        .filter((row) => row.running !== false && !isPairedProxySessionId(row.sessionId)).map((row) => row.daemonEpoch)));
+      : localDaemonEpoch();
     epochs.set(key, asked);
     asked.catch(() => { if (epochs.get(key) === asked) epochs.delete(key); });
     return asked;
@@ -129,7 +134,7 @@ function createParkedLayoutSync(options: () => UseParkedLayoutSyncOptions) {
       }
       const host = ready && { hostId: ready.hostId, generation: ready.generation };
       for (const worktree of worktrees) {
-        const worktreeKey = wireWorktreeKey(worktree, project.repoRoot);
+        const worktreeKey = wireWorktreeKey(worktree, project.repoRoot, ownerWorkspaceId(project));
         const document = worktreeKey && { workspaceId, worktreeKey, project, worktree, worktrees, host };
         if (!document || isOnScreen(document)) continue;
         const key = keyOf(workspaceId, document.worktreeKey);
@@ -206,11 +211,12 @@ function createParkedLayoutSync(options: () => UseParkedLayoutSyncOptions) {
 
   const finish = (key: string, outcome: "settled" | "unsettled") => {
     const isAskedAgain = running.get(key)?.isAskedAgain === true;
+    clearTimeout(running.get(key)?.timer);
     running.delete(key);
     if (isStopped) return;
     if (isAskedAgain) retries.delete(key);
     if (isAskedAgain) ask(key, true);
-    else if (outcome === "settled" || !documents.has(key)) retries.delete(key);
+    else if (outcome === "settled" || !documents.has(key) || withoutLayouts.has(documents.get(key)?.host?.hostId ?? "")) retries.delete(key);
     else {
       const failures = retries.get(key)?.failures ?? 0;
       retries.set(key, {
@@ -226,18 +232,25 @@ function createParkedLayoutSync(options: () => UseParkedLayoutSyncOptions) {
 
   const runQueued = () => {
     for (const key of [...queue]) {
-      if (isStopped || running.size >= MAX_PASSES) return;
+      const counted = [...running.values()].filter((other) => !other.isSlow);
+      if (isStopped || counted.length >= MAX_PASSES) return;
       const document = documents.get(key);
-      if (!document || isOnScreen(document)) {
+      if (!document || isOnScreen(document) || withoutLayouts.has(document.host?.hostId ?? "")) {
         queue = queue.filter((queued) => queued !== key);
         continue;
       }
       // The loop of a worktree that just left the screen ends with the next render.
       if (hasDocumentLoop(document)) continue;
       const host = document.host?.hostId ?? null;
-      if (host && [...running.values()].filter((other) => other.host === host).length >= MAX_PASSES_PER_PAIRED_HOST) continue;
+      if (host && (counted.filter((other) => other.host).length >= MAX_PAIRED_PASSES
+        || [...running.values()].filter((other) => other.host === host).length >= MAX_PASSES_PER_PAIRED_HOST)) continue;
       queue = queue.filter((queued) => queued !== key);
-      running.set(key, { host, isAskedAgain: false });
+      const started: Exclude<ReturnType<typeof running.get>, undefined> = { host, isAskedAgain: false, isSlow: false };
+      if (host) started.timer = setTimeout(() => {
+        started.isSlow = true;
+        runQueued();
+      }, SLOW_PASS_MS);
+      running.set(key, started);
       void pass(key, document).catch((error: unknown) => {
         console.warn("A layout off screen could not be synced:", document.workspaceId, document.worktreeKey, error);
         return "unsettled" as const;
@@ -248,6 +261,15 @@ function createParkedLayoutSync(options: () => UseParkedLayoutSyncOptions) {
   /** Asks for a pass over every document that can be synced now and could not before. */
   function reconcile(): void {
     if (isStopped) return;
+    for (const [hostId, { generation }] of adapters) {
+      if (readyPairedHost(remoteHostStore.getState(), hostId)?.generation === generation) continue;
+      adapters.delete(hostId);
+    }
+    for (const [hostId, generation] of withoutLayouts) {
+      const ready = readyPairedHost(remoteHostStore.getState(), hostId);
+      if (ready?.generation === generation) continue;
+      withoutLayouts.delete(hostId);
+    }
     const before = documents;
     documents = listDocuments();
     if (fullPassAt === null && documents.size > 0) fullPassAt = Date.now();
@@ -279,6 +301,17 @@ function createParkedLayoutSync(options: () => UseParkedLayoutSyncOptions) {
       }
       runQueued();
     },
+    answered(hostId: string, capabilities: readonly string[]): void {
+      if (!capabilities.includes("layoutSyncV1")) {
+        withoutLayouts.set(hostId, readyPairedHost(remoteHostStore.getState(), hostId)?.generation);
+        return;
+      }
+      if (!withoutLayouts.delete(hostId)) return;
+      // Its adapter remembers the old answer.
+      adapters.delete(hostId);
+      for (const [key, document] of documents) if (document.host?.hostId === hostId) ask(key);
+      runQueued();
+    },
     edited({ workspaceId, worktreeKey }: { workspaceId: string; worktreeKey: string | undefined }): void {
       ask(keyOf(workspaceId, worktreeKey ?? ""), true);
       runQueued();
@@ -295,6 +328,7 @@ function createParkedLayoutSync(options: () => UseParkedLayoutSyncOptions) {
     stop(): void {
       isStopped = true;
       for (const { timer } of retries.values()) clearTimeout(timer ?? undefined);
+      for (const { timer } of running.values()) clearTimeout(timer);
     },
   };
 }
@@ -330,6 +364,7 @@ export function useParkedLayoutSync(options: UseParkedLayoutSyncOptions): void {
       else unlisten = stop;
     }).catch((error: unknown) => console.warn("Layout changes are not announced here:", error));
     const stopEdits = onLayoutEdit(created.edited);
+    const stopCapabilities = onHostCapabilities(created.answered);
     const stopHosts = remoteHostStore.subscribe(created.reconcile);
     const stopOwners = watchParkedOwners(() => optionsRef.current.openWorkspaceId);
     window.addEventListener("focus", created.focused);
@@ -339,6 +374,7 @@ export function useParkedLayoutSync(options: UseParkedLayoutSyncOptions): void {
       created.stop();
       unlisten?.();
       stopEdits();
+      stopCapabilities();
       stopHosts();
       stopOwners();
       window.removeEventListener("focus", created.focused);

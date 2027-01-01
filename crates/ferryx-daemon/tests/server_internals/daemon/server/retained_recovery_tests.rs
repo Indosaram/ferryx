@@ -100,6 +100,7 @@ async fn a_project_is_not_added_again_before_its_removal_is_finished() {
         let register = |id: &str, folder: &Path| DaemonRequest::RegisterWorkspace {
             workspace_id: id.into(),
             repo_root: folder.to_str().unwrap().into(),
+            is_listed: false,
         };
         let added = request(&daemon, register("ws", repo.path())).await;
         assert!(matches!(added, DaemonResponse::RegisterWorkspaceOk));
@@ -188,18 +189,24 @@ async fn a_project_is_not_added_again_before_its_removal_is_finished() {
         std::fs::remove_dir(&path).unwrap();
         let synced = request(&daemon, sync()).await;
         assert!(matches!(synced, DaemonResponse::RegisterWorkspaceOk));
-        let event = tokio::time::timeout(std::time::Duration::from_secs(30), events.recv())
+        // The layouts that went are announced on the same channel.
+        let resync = async {
+            while events.recv().await.unwrap().event != "desktop_local_projects_resync" {}
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(30), resync)
             .await
-            .expect("the desktop is asked for its list again")
-            .unwrap();
-        assert_eq!(event.event, "desktop_local_projects_resync");
+            .expect("the desktop is asked for its list again");
         let synced = request(&daemon, sync()).await;
         assert!(matches!(synced, DaemonResponse::RegisterWorkspaceOk));
-        assert_eq!(members(), 1, "{file}");
+        // The list alone does not add the project again; the request below does.
+        assert_eq!(members(), 0, "{file}");
         let records = service.pane_continuity.records();
         assert_eq!(records.records["a"].state, PaneState::Closed, "{file}");
         let added = request(&daemon, register("ws", repo.path())).await;
         assert!(matches!(added, DaemonResponse::RegisterWorkspaceOk));
+        let synced = request(&daemon, sync()).await;
+        assert!(matches!(synced, DaemonResponse::RegisterWorkspaceOk));
+        assert_eq!(members(), 1, "{file}");
         assert_eq!(service.layout("ws").revision, 0, "{file}");
 
         let next = DaemonServer::new_with_paths(
@@ -211,6 +218,39 @@ async fn a_project_is_not_added_again_before_its_removal_is_finished() {
         assert!(service.recovery.take_next().is_none(), "{file}");
         let records = service.pane_continuity.records();
         assert_eq!(records.records["a"].state, PaneState::Closed, "{file}");
+    }
+}
+
+/// Each window registers the projects it lists whenever another one is opened in it. Only somebody
+/// who adds the project brings back one that was removed.
+#[tokio::test]
+async fn a_window_that_repeats_its_projects_brings_back_no_removed_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    let daemon = Arc::new(DaemonServer::new_with_paths(
+        Some(dir.path().join("config")),
+        Some(dir.path().join("auth")),
+    ));
+    let register = |is_listed: bool| DaemonRequest::RegisterWorkspace {
+        workspace_id: "ws".into(),
+        repo_root: repo.path().to_str().unwrap().into(),
+        is_listed,
+    };
+    // One that was never removed is registered, as after the daemon lost its catalog.
+    let listed = request(&daemon, register(true)).await;
+    assert!(matches!(listed, DaemonResponse::RegisterWorkspaceOk));
+    daemon.handle_unregister_workspace("ws").await.unwrap();
+    for (is_listed, is_back) in [(true, false), (false, true), (true, true)] {
+        let answer = request(&daemon, register(is_listed)).await;
+        match answer {
+            DaemonResponse::RegisterWorkspaceOk => assert!(is_back),
+            DaemonResponse::Error { code, .. } => {
+                assert!(!is_back);
+                assert_eq!(code.as_deref(), Some("PROJECT_NOT_FOUND"));
+            }
+            answer => panic!("{answer:?}"),
+        }
+        assert_eq!(daemon.workspace_registry.contains("ws"), is_back);
     }
 }
 

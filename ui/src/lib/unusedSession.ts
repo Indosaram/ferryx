@@ -1,6 +1,6 @@
 import { reachesBySsh } from "./sshReach";
 import { invoke } from "@tauri-apps/api/core";
-import { forEachSharedLeaf, ownerLayoutSessions, withUnplacedSessions, wireWorktreeKey, type SharedLayout } from "../state/layoutSync";
+import { forEachSharedLeaf, ownerLayoutSessions, ownerWorkspaceId, withUnplacedSessions, wireWorktreeKey, type SharedLayout } from "../state/layoutSync";
 import { remoteHostStore } from "../state/remoteHostStore";
 import { listWorkspaceSnapshots } from "../state/workspaceSnapshotCache";
 import { findListedProject, listedProjects } from "./effectiveProjects";
@@ -88,14 +88,17 @@ async function pairedLayout({ adapter, remoteWorkspaceId }: PairedOwner, worktre
   }
 }
 
+/** The document of the worktree a pane is in. A branch of another project id names that id beside the slug. */
+function placeKey({ workspaceId, worktree, worktreePath }: SessionPlace, project: RegisteredProject | undefined): string {
+  const ownerId = ownerWorkspaceId(project) ?? workspaceId;
+  const identity = worktree?.wsId === ownerId ? worktree : null;
+  return wireWorktreeKey({ identity, path: worktreePath ?? "" }, project?.repoRoot, ownerId) ?? "main";
+}
+
 async function readSharedLayouts(backendSessionId: string, place: SessionPlace): Promise<boolean> {
   const project = findListedProject(place.workspaceId);
-  const key = wireWorktreeKey(
-    { path: place.worktreePath ?? "", ...(place.worktree ? { identity: place.worktree } : {}) },
-    project?.repoRoot,
-  );
   // An older client publishes the workspace-level document only.
-  const keys = [...new Set([key ?? "main", undefined])];
+  const keys = [...new Set([placeKey(place, project), undefined])];
   const owner = pairedOwnerOf(project);
   if (!owner) {
     const documents = await Promise.all(keys.map((worktreeKey) => layoutGetCurrent(place.workspaceId, worktreeKey)));
@@ -161,7 +164,8 @@ const WORKTREE_PANES_UNKNOWN_COPY =
 export async function hasSharedTerminals(
   workspaceId: string, worktree: Pick<Worktree, "identity" | "path">, worktreePaths: readonly string[], read: typeof readSharedLayout,
 ): Promise<boolean> {
-  const worktreeKey = wireWorktreeKey(worktree, findListedProject(workspaceId)?.repoRoot) ?? "main";
+  const project = findListedProject(workspaceId);
+  const worktreeKey = wireWorktreeKey(worktree, project?.repoRoot, ownerWorkspaceId(project) ?? workspaceId) ?? "main";
   try {
     const reading = read(workspaceId, { worktreeKey, worktreePath: worktree.path, worktreePaths });
     const layout = await withTimeout(reading, WORKTREE_PANES_TIMEOUT_MS, "Shared layout read");
@@ -239,9 +243,7 @@ export async function adoptUnshownTerminal(pane: UnboundPane, options: {
   if (project?.target?.kind !== "ssh") return null;
   const { hostId } = project.target;
   const worktreePath = pane.worktreePath || undefined;
-  const worktreeKey = wireWorktreeKey(
-    { path: worktreePath ?? project.repoRoot, ...(pane.worktree ? { identity: pane.worktree } : {}) }, project.repoRoot,
-  ) ?? "main";
+  const worktreeKey = placeKey({ ...pane, worktreePath: worktreePath ?? project.repoRoot }, project);
   const lastId = pane.lastBackendSessionId ?? null;
   const ask = async () => {
     await layoutGetCurrent(pane.workspaceId, worktreeKey);

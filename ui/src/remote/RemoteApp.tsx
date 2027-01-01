@@ -382,7 +382,7 @@ import { RemoteBrowserHandoffBanner } from "./RemoteBrowserHandoffBanner";
 import { directSidebarInventory } from "./directSidebarInventory";
 import type { SidebarFetch } from "./remoteSidebarSource";
 import { useRemoteSidebarModel } from "./useRemoteSidebarModel";
-import { paneSelection, useRemotePaneMarks, WORKSPACE_VIEW_CAPABILITY } from "./useRemotePaneMarks";
+import { paneSelection, useRemotePaneMarks, withWorktreePath, WORKSPACE_VIEW_CAPABILITY } from "./useRemotePaneMarks";
 import { AccountButton } from "./home/AccountButton";
 import { HOME_HEADER_ICON } from "./home/PhoneHomeHeader";
 import { optionForSession } from "./home/phoneHomeModel";
@@ -9654,15 +9654,15 @@ export const RemoteHostConnection: React.FC<{
   // The sign-in, incompatible-host and no-worktree-chosen screens show no pane.
   const paneScreen = Boolean(token) && !schemaBlocked;
   const shownMachineId = activeMachineId ?? DIRECT_SIDEBAR_MACHINE;
+  const shownSection = sidebarSections.find((section) => section.machineId === shownMachineId);
   useSharedTabPanes(
     paneScreen ? sidebarMachines.find((machine) => machine.machineId === shownMachineId) ?? null : null,
-    sidebarSelection,
+    withWorktreePath(sidebarSelection, shownSection),
     setSharedTabPanes,
   );
   useRemotePaneMarks({
     machine: paneScreen ? sidebarMachines.find((machine) => machine.machineId === shownMachineId) ?? null : null,
-    selection: paneSelection(selectedSessionEntry, sidebarSelection,
-      sidebarSections.find((section) => section.machineId === shownMachineId)),
+    selection: paneSelection(selectedSessionEntry, sidebarSelection, shownSection),
     sessionId: effectiveSessionId,
     supported: chatGateway?.capabilities.includes(WORKSPACE_VIEW_CAPABILITY) === true,
     viewing: paneScreen && !showPhoneHome && phoneOpening === null && planLimitNotice === null

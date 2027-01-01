@@ -381,6 +381,21 @@ describe("TerminalSplitView group and pane rendering", () => {
     );
   });
 
+  it("tells once that a divider was let go, after its last ratio", () => {
+    const calls: string[] = [];
+    render(<TerminalSplitView layout={splitLayout()} sessions={splitSessions()}
+      onSetRatio={(_tabId, _path, ratio) => calls.push(String(ratio))} onRatioSettled={() => calls.push("settled")} />);
+    const divider = screen.getByRole("separator", { name: "Resize terminal panes" });
+    vi.spyOn(divider.parentElement as HTMLElement, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 1000, 100));
+    fireEvent.pointerDown(divider, { clientX: 500, clientY: 20 });
+    fireEvent.pointerMove(window, { clientX: 600, clientY: 20 });
+    fireEvent.pointerMove(window, { clientX: 700, clientY: 20 });
+    expect(calls).not.toContain("settled");
+    fireEvent.pointerUp(window);
+    expect(calls.slice(-2)).toEqual(["0.7", "settled"]);
+    expect(calls.filter((call) => call === "settled")).toHaveLength(1);
+  });
+
   it("falls back to an even ratio when a terminal-pane resize container is too small", () => {
     const onSetRatio = vi.fn();
     const layout = splitLayout();

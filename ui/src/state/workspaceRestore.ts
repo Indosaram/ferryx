@@ -13,16 +13,34 @@ import { describeTerminal, getHostBootTimeMs, isTauriRuntime, listTerminalSessio
 import { resolveReplacedSessions } from "../lib/localPaneRebind";
 import { withTimeout } from "../lib/withTimeout";
 import { defaultTauriTransport } from "../lib/terminalTransport/tauriTransport";
-import { isTerminalTab, type PersistedWorkspaceSession } from "../lib/types";
+import { isTerminalTab, type LayoutState, type PersistedWorkspaceSession } from "../lib/types";
 import { switchDebug } from "../lib/switchDebug";
 import { getHmrWorkspaceState } from "./hmrWorkspaceState";
 import { recallLayoutRecords } from "./layoutMemories";
-import { recallPublished } from "./layoutSync";
+import { recallPublished, worktreeLayoutKey } from "./layoutSync";
 import { getWorkspaceSnapshot, setSavedSessionUnread, setWorkspaceSnapshot } from "./workspaceSnapshotCache";
 import type { WorkspaceState } from "./workspaceStore";
 
 function hasAnyTabs(state: WorkspaceState): boolean {
   return state.layout.tabs.length > 0 || Object.values(state.worktreeLayouts ?? {}).some((layout) => layout.tabs.length > 0);
+}
+
+/**
+ * What the window got for the project while the file was read is newer than the file. Worktrees that
+ * got nothing take their saved tabs.
+ */
+function withSavedLayouts(live: WorkspaceState, saved: WorkspaceState): WorkspaceState {
+  const layoutsOf = (state: WorkspaceState) => ({
+    ...state.worktreeLayouts,
+    ...(state.activeWorktreePath ? { [worktreeLayoutKey(state.worktreeLayouts, state.activeWorktreePath)]: state.layout } : {}),
+  });
+  const worktreeLayouts: Record<string, LayoutState> = layoutsOf(live);
+  for (const [path, layout] of Object.entries(layoutsOf(saved))) {
+    const key = worktreeLayoutKey(worktreeLayouts, path);
+    if (!worktreeLayouts[key]?.tabs.length) worktreeLayouts[key] = layout;
+  }
+  const shown = live.activeWorktreePath ? worktreeLayouts[worktreeLayoutKey(worktreeLayouts, live.activeWorktreePath)] : undefined;
+  return { ...live, worktreeLayouts, layout: shown ?? live.layout, sessions: { ...saved.sessions, ...live.sessions } };
 }
 
 export type WorkspaceRestoreStatus = "idle" | "loading" | "restored" | "failed";
@@ -271,12 +289,11 @@ export async function preloadWorkspaceSnapshots(
       preloadedRestoreStateByWorkspace.set(workspaceId, null);
       continue;
     }
-    // What the window got for the project while the file was read is newer than the file.
+    const savedState = prepareDiskRestoredState(workspaceId, restoredState);
     const live = getWorkspaceSnapshot(workspaceId);
-    const isNewer = live !== null && hasAnyTabs(live);
-    const preparedState = isNewer ? live : prepareDiskRestoredState(workspaceId, restoredState);
+    const preparedState = live && hasAnyTabs(live) ? withSavedLayouts(live, savedState) : savedState;
     if (hasReconnectingLocalSession(preparedState)) pendingLocalReconcileWorkspaces.add(workspaceId);
-    if (!isNewer) setWorkspaceSnapshot(workspaceId, preparedState);
+    setWorkspaceSnapshot(workspaceId, preparedState);
     preloadedRestoreStateByWorkspace.set(workspaceId, preparedState);
     switchDebug("workspace.preload.snapshot", {
       workspaceId,

@@ -20,6 +20,7 @@ async fn ipc_register(
                 DaemonRequest::RegisterWorkspace {
                     workspace_id: id,
                     repo_root: root.to_str().unwrap().into(),
+                    is_listed: false,
                 }
             }))
         {

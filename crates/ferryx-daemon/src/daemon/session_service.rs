@@ -1,6 +1,6 @@
 use super::workspace_service::DaemonWorkspaceService;
 use crate::remote::machine_protocol::{
-    drop_retired_shared_panes, SharedLayout, SharedPane, SharedTab,
+    drop_retired_shared_panes, LayoutBase, SharedLayout, SharedPane, SharedTab,
 };
 #[path = "predecessor_retire.rs"]
 pub mod predecessor_retire;
@@ -109,7 +109,7 @@ fn tab_names(layouts: &[SharedLayout]) -> HashMap<&str, &str> {
     names
 }
 
-fn layout_key(workspace_id: &str, worktree_key: Option<&str>) -> LayoutKey {
+pub(super) fn layout_key(workspace_id: &str, worktree_key: Option<&str>) -> LayoutKey {
     (workspace_id.to_owned(), worktree_key.map(str::to_owned))
 }
 
@@ -120,6 +120,11 @@ pub(super) type LayoutRecency = Arc<Mutex<HashMap<LayoutKey, u64>>>;
 pub(super) fn touch_layout(recency: &LayoutRecency, key: LayoutKey) {
     let access = LAYOUT_ACCESS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     recency.lock().insert(key, access);
+}
+
+/// Whether a write that is under way lost its project. The list of SSH projects is asked before it.
+fn is_refused(file: &super::pane_continuity::store::PaneLayouts, workspace_id: &str) -> bool {
+    file.removed.contains(workspace_id) && !crate::ssh::projects::is_remote(workspace_id)
 }
 
 pub(super) fn bump_layout_generation(sender: &tokio::sync::watch::Sender<u64>) {
@@ -247,9 +252,27 @@ pub(super) fn eviction_for(
     })
 }
 
+pub(super) fn new_layout_start() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 /// Puts `next` in place of the document at `position`, or appends it after `eviction`. Returns the
-/// evicted one.
+/// evicted one. A document this daemon starts gets its `start_id` here at the latest.
 pub(super) fn store_bucket(
+    file: &mut PaneLayouts,
+    position: Option<usize>,
+    mut next: SharedLayout,
+    eviction: Option<Eviction>,
+    recency: &LayoutRecency,
+) -> Option<LayoutKey> {
+    if position.is_none() {
+        next.start_id.get_or_insert_with(new_layout_start);
+    }
+    store_as_is(file, position, next, eviction, recency)
+}
+
+/// The same for a document that another daemon owns, which names its start itself.
+fn store_as_is(
     file: &mut PaneLayouts,
     position: Option<usize>,
     next: SharedLayout,
@@ -1547,6 +1570,11 @@ pub struct DaemonSessionService {
     /// `pane_continuity`, so they survive a restart and a handover; eviction keeps at most
     /// MAX_LAYOUT_BUCKETS of them, and an evicted bucket starts again at revision 0.
     pub(super) layout_recency: LayoutRecency,
+    /// What Git said about the worktrees that clients name by the digest of their path.
+    pub(super) digests:
+        Mutex<HashMap<LayoutKey, super::pane_continuity::document_key::KnownDigest>>,
+    #[cfg(feature = "test-support")]
+    pub(super) worktree_listings: std::sync::atomic::AtomicUsize,
     /// Sessions closed with `removePanes`, including those that have no pane record.
     pub(super) close_pending: Arc<tokio::sync::Notify>,
     pub(super) close_gates: Mutex<HashMap<String, Arc<super::paired_close::CloseGate>>>,
@@ -2191,16 +2219,13 @@ impl ferryx_remote_gateway::machine_backend::MachineDaemonBackend for DaemonSess
         &'a self,
         workspace_id: &'a str,
         worktree_key: Option<&'a str>,
-        base_revision: u64,
+        base: LayoutBase,
         tabs: Vec<crate::remote::machine_protocol::SharedTab>,
     ) -> futures_util::future::BoxFuture<
         'a,
         Result<crate::remote::machine_protocol::SharedLayout, LayoutPutError>,
     > {
-        Box::pin(
-            self.0
-                .write_layout(workspace_id, worktree_key, base_revision, tabs),
-        )
+        Box::pin(self.0.write_layout(workspace_id, worktree_key, base, tabs))
     }
 
     fn wait_layout_for<'a>(
@@ -2419,7 +2444,7 @@ impl DaemonSessionService {
                 }
                 let eviction =
                     eviction_for(file, position, &store, &recency, &metadata, &terminals);
-                let evicted = store_bucket(file, position, layout, eviction, &recency);
+                let evicted = store_as_is(file, position, layout, eviction, &recency);
                 touch_layout(&recency, key.clone());
                 Ok((true, evicted))
             });
@@ -2437,7 +2462,7 @@ impl DaemonSessionService {
     }
 
     /// Stores `tabs` as revision `base_revision + 1` of the workspace-level document. A caller
-    /// whose base is stale receives the stored document instead, so it can rebase without a
+    /// whose base is stale, or of another start of the document, receives the stored document instead, so it can rebase without a
     /// second read.
     #[cfg(feature = "test-support")]
     pub async fn put_layout(
@@ -2457,14 +2482,22 @@ impl DaemonSessionService {
         &self,
         workspace_id: &str,
         worktree_key: Option<&str>,
-        base_revision: u64,
+        base: impl Into<LayoutBase>,
         tabs: Vec<SharedTab>,
     ) -> Result<SharedLayout, LayoutPutError> {
+        let base = base.into();
         // A late open may rewrite the layouts, so the client sends its edit again afterwards.
         if self.recovery_unopened() {
             return Err(LayoutPutError::Unavailable);
         }
-        let key = layout_key(workspace_id, worktree_key);
+        if !self.takes_layouts_of(workspace_id).await {
+            return Err(LayoutPutError::Unavailable);
+        }
+        let key = self.document_of(workspace_id, worktree_key).await;
+        let named_as = |layout: SharedLayout| SharedLayout {
+            worktree_key: worktree_key.map(str::to_owned),
+            ..layout
+        };
         let store = Arc::clone(&self.pane_continuity);
         let recency = Arc::clone(&self.layout_recency);
         let removed = Arc::clone(&self.removed_panes);
@@ -2488,7 +2521,7 @@ impl DaemonSessionService {
                     }
                     None => SharedLayout::empty_for(&key.0, key.1.as_deref()),
                 };
-                if current.revision != base_revision {
+                if !base.is(&current) || is_refused(file, &key.0) {
                     return Err(current);
                 }
                 // A client that has not seen a recovery still names the replaced ids.
@@ -2515,6 +2548,10 @@ impl DaemonSessionService {
                     workspace_id: key.0.clone(),
                     worktree_key: key.1.clone(),
                     revision: current.revision.saturating_add(1),
+                    start_id: match position {
+                        Some(_) => current.start_id,
+                        None => Some(new_layout_start()),
+                    },
                     tabs,
                 };
                 let eviction =
@@ -2531,10 +2568,17 @@ impl DaemonSessionService {
         .await;
         match written {
             Ok(Ok(Ok(layout))) => {
-                self.pane_records.mark_named(&layout).await;
-                Ok(layout)
+                let stored = layout_key(&layout.workspace_id, layout.worktree_key.as_deref());
+                if !self.pane_continuity.layouts().unlisted.contains(&stored) {
+                    self.pane_records.mark_named(&layout).await;
+                }
+                self.take_rest(&stored).await;
+                Ok(named_as(layout))
             }
-            Ok(Ok(Err(current))) => Err(LayoutPutError::Conflict(current)),
+            Ok(Ok(Err(_))) if is_refused(&self.pane_continuity.layouts(), workspace_id) => {
+                Err(LayoutPutError::Unavailable)
+            }
+            Ok(Ok(Err(current))) => Err(LayoutPutError::Conflict(named_as(current))),
             Ok(Err(error)) => {
                 tracing::warn!(%error, workspace_id, "Could not save a shared layout");
                 Err(LayoutPutError::Unavailable)
@@ -2602,12 +2646,13 @@ impl DaemonSessionService {
         after_revision: u64,
         timeout: Duration,
     ) -> SharedLayout {
-        crate::daemon::pane_continuity::store::wait_for_other_revision(
+        // A document that is dropped and begun again can be back at the same revision by the next read.
+        let start_id = self.layout_for(workspace_id, worktree_key).start_id;
+        crate::daemon::pane_continuity::store::wait_while_held(
             self.layout_generation.subscribe(),
-            after_revision,
             timeout,
             || self.layout_for(workspace_id, worktree_key),
-            |layout| layout.revision,
+            |layout| layout.revision == after_revision && layout.start_id == start_id,
         )
         .await
     }
@@ -2625,6 +2670,7 @@ impl DaemonSessionService {
                 let before = file.layouts.len();
                 file.layouts
                     .retain(|layout| layout.workspace_id != workspace);
+                file.unlisted.retain(|key| key.0 != workspace);
                 Ok::<_, std::convert::Infallible>(before != file.layouts.len())
             });
             if matches!(forgotten, Ok(Ok(true))) {
@@ -2635,6 +2681,7 @@ impl DaemonSessionService {
         })
         .await;
         self.ssh_documents.lock().forget_workspace(workspace_id);
+        self.digests.lock().retain(|key, _| key.0 != workspace_id);
         match forgotten {
             Ok(Ok(_)) | Ok(Err(PaneStoreError::HandedOver)) => Ok(()),
             Ok(Err(error)) => {
@@ -2643,6 +2690,73 @@ impl DaemonSessionService {
             }
             Err(error) => Err(format!("MACHINE_SERVICE_UNAVAILABLE: {error}")),
         }
+    }
+
+    fn is_removed(&self, workspace_id: &str) -> bool {
+        self.pane_continuity
+            .layouts()
+            .removed
+            .contains(workspace_id)
+    }
+
+    /// Keeps a window that still lists a project from writing its layouts again, which it does when
+    /// it reads that they are gone. Call it once the catalog dropped the project.
+    async fn refuse_layouts_of(&self, workspace_id: &str) {
+        let workspace = workspace_id.to_owned();
+        let refused = self
+            .pane_continuity
+            .update_layouts(move |file| {
+                file.removed.insert(workspace);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .await;
+        if let Err(error) = refused {
+            tracing::warn!(%error, workspace_id, "A removed project may get layouts again");
+        }
+    }
+
+    /// Whether the layouts of a project may be written: not after its removal, until it is added again.
+    pub(super) async fn takes_layouts_of(&self, workspace_id: &str) -> bool {
+        if !self.is_removed(workspace_id) {
+            return true;
+        }
+        if !self.is_added(workspace_id).await {
+            return false;
+        }
+        // The list of SSH projects drops one only after its removal here, so the mark has to outlast
+        // a write in between. It refuses nothing while the project is in that list.
+        if crate::ssh::projects::is_remote(workspace_id) {
+            return true;
+        }
+        let workspace = workspace_id.to_owned();
+        let taken = self
+            .pane_continuity
+            .update_layouts(move |file| {
+                file.removed.remove(&workspace);
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .await;
+        taken.is_ok()
+    }
+
+    /// Whether the project is one of this machine, or in its list of SSH projects.
+    async fn is_added(&self, workspace_id: &str) -> bool {
+        let (workspaces, ssh_store) = (
+            Arc::clone(&self.workspace_service),
+            self.ssh_store_path.clone(),
+        );
+        let workspace = workspace_id.to_owned();
+        let is_back = ferryx_foundation::task::spawn_blocking(move || {
+            if crate::ssh::projects::is_remote(&workspace) {
+                return crate::ssh::projects::resolve(&ssh_store, &workspace).is_ok();
+            }
+            let catalog = workspaces.catalog();
+            catalog.is_ok_and(|catalog| placement::project_root(&catalog, &workspace).is_some())
+        });
+        is_back.await.unwrap_or_else(|error| {
+            tracing::error!(%error, workspace_id, "Looking for a removed project failed");
+            false
+        })
     }
 
     /// Records on disk that a project is being removed, before the catalog drops it.
@@ -2771,6 +2885,7 @@ impl DaemonSessionService {
     }
 
     async fn finish_removal(&self, workspace_id: &str) -> Result<(), String> {
+        self.refuse_layouts_of(workspace_id).await;
         self.forget_workspace_panes(workspace_id).await?;
         self.pane_records
             .close_exited_of(workspace_id)
@@ -2796,10 +2911,18 @@ impl DaemonSessionService {
                 service.finish_recorded_removals().await;
             });
         }
+        // A window sends what it lists at each focus, and may not have heard of a removal. Adding a
+        // project registers it first.
+        let mut listed = Vec::with_capacity(projects.len());
+        for project in projects {
+            if self.takes_layouts_of(&project.workspace_id).await {
+                listed.push(project);
+            }
+        }
         let service = Arc::clone(&self.workspace_service);
         ferryx_foundation::blocking::run_blocking(move || {
             service
-                .sync_desktop_local_projects(projects)
+                .sync_desktop_local_projects(listed)
                 .map_err(ferryx_foundation::ipc_error::IpcError::internal)
         })
         .await
@@ -6952,6 +7075,7 @@ impl DaemonSessionService {
         // Only once the catalog has dropped the project: a removal that fails or is cut off before
         // that leaves the project with its layout. One cut off or failing here keeps its record
         // and is finished from it.
+        self.refuse_layouts_of(workspace_id).await;
         self.forget_workspace_panes(workspace_id).await?;
         self.clear_removals([workspace_id.to_owned()].into()).await
     }

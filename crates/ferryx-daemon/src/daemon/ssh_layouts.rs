@@ -146,6 +146,13 @@ enum Forwarded<T> {
     Answer(T),
 }
 
+/// The folder an SSH project keeps its managed worktrees in. The target knows the project by an id of
+/// its own, whose folder can hold the same slug.
+fn folder_of(workspace_id: &str, worktree_key: Option<&str>) -> Option<String> {
+    worktree_key?.strip_prefix("wt:")?;
+    crate::ssh::worktree::remote_ws_segment(workspace_id).ok()
+}
+
 impl Target {
     async fn execute(&self, operation: Operation) -> Result<OperationResult, ClientError> {
         MachineClient::new()
@@ -388,13 +395,13 @@ impl DaemonSessionService {
         &self,
         workspace_id: &str,
         worktree_key: Option<&str>,
-        base_revision: u64,
+        base: m::LayoutBase,
         tabs: Vec<m::SharedTab>,
     ) -> Result<m::SharedLayout, LayoutPutError> {
         if !self.note_local_layout(workspace_id, worktree_key).await {
             return Err(LayoutPutError::Unavailable);
         }
-        self.put_layout_for(workspace_id, worktree_key, base_revision, tabs)
+        self.put_layout_for(workspace_id, worktree_key, base, tabs)
             .await
     }
 
@@ -981,7 +988,9 @@ impl DaemonSessionService {
                 .execute(Operation::LayoutPut {
                     workspace_id: remote_workspace.to_owned(),
                     worktree_key: layout.worktree_key.clone(),
+                    worktree_folder: folder_of(workspace_id, worktree_key.as_deref()),
                     base_revision: 0,
+                    base_start_id: None,
                     tabs,
                 })
                 .await;
@@ -1017,7 +1026,9 @@ impl DaemonSessionService {
                     .execute(Operation::LayoutPut {
                         workspace_id: remote_workspace.to_owned(),
                         worktree_key: worktree_key.clone(),
+                        worktree_folder: folder_of(workspace_id, worktree_key.as_deref()),
                         base_revision: layout.revision,
+                        base_start_id: layout.start_id.clone(),
                         tabs,
                     })
                     .await;
@@ -1037,7 +1048,9 @@ impl DaemonSessionService {
                     .execute(Operation::LayoutPut {
                         workspace_id: remote_workspace.to_owned(),
                         worktree_key: worktree_key.clone(),
+                        worktree_folder: folder_of(workspace_id, worktree_key.as_deref()),
                         base_revision: layout.revision,
+                        base_start_id: layout.start_id.clone(),
                         tabs: layout.tabs.clone(),
                     })
                     .await;
@@ -1100,6 +1113,7 @@ impl DaemonSessionService {
             .execute(Operation::LayoutGet {
                 workspace_id: remote.clone(),
                 worktree_key: worktree_key.map(str::to_owned),
+                worktree_folder: folder_of(workspace_id, worktree_key),
                 after_revision: None,
             })
             .await
@@ -1129,6 +1143,9 @@ impl DaemonSessionService {
         workspace_id: &str,
         worktree_key: Option<&str>,
     ) -> Option<m::SharedLayout> {
+        let asked = worktree_key.map(str::to_owned);
+        let (_, document) = self.document_of(workspace_id, worktree_key).await;
+        let worktree_key = document.as_deref();
         let mut layout = match self.forward_layout(workspace_id, worktree_key).await {
             Forwarded::Answer(layout) => layout,
             Forwarded::Local => {
@@ -1141,6 +1158,7 @@ impl DaemonSessionService {
                 return None;
             }
         };
+        layout.worktree_key = asked;
         self.hide_closing(&mut layout.tabs).await;
         Some(layout)
     }
@@ -1152,6 +1170,9 @@ impl DaemonSessionService {
         workspace_id: &str,
         worktree_key: Option<&str>,
     ) -> Option<m::SharedLayout> {
+        let asked = worktree_key.map(str::to_owned);
+        let (_, document) = self.document_of(workspace_id, worktree_key).await;
+        let worktree_key = document.as_deref();
         let mut read = self.forward_layout(workspace_id, worktree_key).await;
         let ask = match read {
             Forwarded::Unlinked => true,
@@ -1177,6 +1198,7 @@ impl DaemonSessionService {
             Forwarded::Local => self.local_layout(workspace_id, worktree_key).await,
             Forwarded::Unlinked | Forwarded::Unreachable => return None,
         };
+        layout.worktree_key = asked;
         self.hide_closing(&mut layout.tabs).await;
         Some(layout)
     }
@@ -1193,15 +1215,17 @@ impl DaemonSessionService {
         pending_leaves: &[String],
         timeout: Duration,
     ) -> Option<m::SharedLayout> {
+        let (_, document) = self.document_of(workspace_id, worktree_key).await;
         let mut layout = self
             .await_stored_layout(
                 workspace_id,
-                worktree_key,
+                document.as_deref(),
                 after_revision,
                 pending_leaves,
                 timeout,
             )
             .await?;
+        layout.worktree_key = worktree_key.map(str::to_owned);
         self.hide_closing(&mut layout.tabs).await;
         Some(layout)
     }
@@ -1295,6 +1319,7 @@ impl DaemonSessionService {
             let fetch = target.execute(Operation::LayoutGet {
                 workspace_id: remote.clone(),
                 worktree_key: worktree_key.map(str::to_owned),
+                worktree_folder: folder_of(workspace_id, worktree_key),
                 after_revision: Some(after_revision),
             });
             tokio::pin!(fetch);
@@ -1344,11 +1369,11 @@ impl DaemonSessionService {
         &self,
         workspace_id: &str,
         worktree_key: Option<&str>,
-        base_revision: u64,
+        base: impl Into<m::LayoutBase>,
         tabs: Vec<m::SharedTab>,
     ) -> Result<m::SharedLayout, LayoutPutError> {
         match self
-            .write_stored_layout(workspace_id, worktree_key, base_revision, tabs)
+            .write_stored_layout(workspace_id, worktree_key, base.into(), tabs)
             .await
         {
             Ok(mut layout) => {
@@ -1367,14 +1392,14 @@ impl DaemonSessionService {
         &self,
         workspace_id: &str,
         worktree_key: Option<&str>,
-        base_revision: u64,
+        base: m::LayoutBase,
         tabs: Vec<m::SharedTab>,
     ) -> Result<m::SharedLayout, LayoutPutError> {
         let target = match self.ssh_target(workspace_id).await {
             Forwarded::Answer(target) => target,
             Forwarded::Local => {
                 return self
-                    .put_local_layout(workspace_id, worktree_key, base_revision, tabs)
+                    .put_local_layout(workspace_id, worktree_key, base, tabs)
                     .await
             }
             Forwarded::Unlinked | Forwarded::Unreachable => {
@@ -1385,7 +1410,7 @@ impl DaemonSessionService {
             Forwarded::Answer(remote) => remote,
             Forwarded::Local => {
                 return self
-                    .put_local_layout(workspace_id, worktree_key, base_revision, tabs)
+                    .put_local_layout(workspace_id, worktree_key, base, tabs)
                     .await
             }
             Forwarded::Unlinked | Forwarded::Unreachable => {
@@ -1398,7 +1423,7 @@ impl DaemonSessionService {
             let read = Box::pin(self.forward_layout(workspace_id, worktree_key)).await;
             if matches!(read, Forwarded::Local) {
                 return self
-                    .put_local_layout(workspace_id, worktree_key, base_revision, tabs)
+                    .put_local_layout(workspace_id, worktree_key, base, tabs)
                     .await;
             }
             if !self.is_compared(&target, &remote, workspace_id, worktree_key) {
@@ -1418,6 +1443,7 @@ impl DaemonSessionService {
                 .execute(Operation::LayoutGet {
                     workspace_id: remote.clone(),
                     worktree_key: worktree_key.map(str::to_owned),
+                    worktree_folder: folder_of(workspace_id, worktree_key),
                     after_revision: None,
                 })
                 .await;
@@ -1430,7 +1456,9 @@ impl DaemonSessionService {
             .execute(Operation::LayoutPut {
                 workspace_id: remote.clone(),
                 worktree_key: worktree_key.map(str::to_owned),
-                base_revision,
+                worktree_folder: folder_of(workspace_id, worktree_key),
+                base_revision: base.revision,
+                base_start_id: base.start_id.clone(),
                 tabs: sent,
             })
             .await;
@@ -1441,7 +1469,7 @@ impl DaemonSessionService {
             Err(error) => {
                 return match target.failed::<()>(error) {
                     Forwarded::Local => {
-                        self.put_local_layout(workspace_id, worktree_key, base_revision, tabs)
+                        self.put_local_layout(workspace_id, worktree_key, base, tabs)
                             .await
                     }
                     Forwarded::Unlinked | Forwarded::Unreachable | Forwarded::Answer(()) => {

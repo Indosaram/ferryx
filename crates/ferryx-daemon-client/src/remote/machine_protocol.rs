@@ -892,6 +892,10 @@ pub struct SharedLayout {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_key: Option<String>,
     pub revision: u64,
+    /// New each time the daemon starts a document it does not have, so that clients can tell one begun
+    /// again from the one that was dropped or lost. Absent for one an older daemon started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_id: Option<String>,
     pub tabs: Vec<SharedTab>,
 }
 
@@ -907,6 +911,7 @@ impl SharedLayout {
             workspace_id: workspace_id.to_owned(),
             worktree_key: worktree_key.map(str::to_owned),
             revision: 0,
+            start_id: None,
             tabs: Vec::new(),
         }
     }
@@ -1068,8 +1073,48 @@ pub struct LayoutPutRequest {
     /// document legacy clients write.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_key: Option<String>,
+    /// The folder below the managed directory that holds a `wt:<slug>` worktree, where it is not the
+    /// one of this workspace id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_folder: Option<String>,
     pub base_revision: u64,
+    /// The start of the document that revision is of (`SharedLayout::start_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_start_id: Option<String>,
     pub tabs: Vec<SharedTab>,
+}
+
+/// The document a layout write was made from. A document that was dropped and begun again can be at
+/// the same revision; its start tells them apart. A client that knows no start names the revision only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutBase {
+    pub revision: u64,
+    pub start_id: Option<String>,
+}
+
+impl LayoutBase {
+    pub fn is(&self, layout: &SharedLayout) -> bool {
+        self.revision == layout.revision
+            && (self.start_id.is_none() || self.start_id == layout.start_id)
+    }
+}
+
+impl From<u64> for LayoutBase {
+    fn from(revision: u64) -> Self {
+        Self {
+            revision,
+            start_id: None,
+        }
+    }
+}
+
+impl From<&SharedLayout> for LayoutBase {
+    fn from(layout: &SharedLayout) -> Self {
+        Self {
+            revision: layout.revision,
+            start_id: layout.start_id.clone(),
+        }
+    }
 }
 
 /// One completed layout write: the stored document, and whether the caller's base lost.

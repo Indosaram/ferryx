@@ -93,6 +93,7 @@ pub async fn cmd_project_register(
 ) -> Result<RegisteredProject, IpcError> {
     let registry = (*registry).clone();
     let client = daemon_client.inner().clone();
+    let is_listed = request.is_listed;
     let registered = run_blocking(move || {
         register_canonical_project(
             &registry,
@@ -103,9 +104,10 @@ pub async fn cmd_project_register(
     .await?;
 
     client
-        .register_workspace(
+        .register_project(
             &registered.workspace_id,
             &registered.repo_root.to_string_lossy(),
+            is_listed,
         )
         .await?;
 
@@ -229,10 +231,15 @@ pub async fn cmd_layout_put(
     workspace_id: String,
     worktree_key: Option<String>,
     base_revision: u64,
+    base_start_id: Option<String>,
     tabs: Vec<crate::remote::machine_protocol::SharedTab>,
 ) -> Result<crate::remote::machine_protocol::LayoutPutOutcome, IpcError> {
+    let base = crate::remote::machine_protocol::LayoutBase {
+        revision: base_revision,
+        start_id: base_start_id,
+    };
     daemon_client
-        .layout_put(&workspace_id, worktree_key.as_deref(), base_revision, tabs)
+        .layout_put(&workspace_id, worktree_key.as_deref(), base, tabs)
         .await
 }
 

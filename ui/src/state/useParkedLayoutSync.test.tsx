@@ -34,7 +34,7 @@ vi.mock("./hmrWorkspaceState", () => {
   };
 });
 
-import { resetPaneContinuitySupport } from "../lib/paneContinuity";
+import { notePaneContinuitySupport, resetPaneContinuitySupport } from "../lib/paneContinuity";
 import type { PairedHostOperationRequest } from "../lib/pairedDaemonProject";
 import { followUnattachedPanes } from "../lib/pairedPaneRebind";
 import { resetPairedSessionOwnersForTest } from "../lib/pairedSessionOwners";
@@ -45,7 +45,7 @@ import { clearHmrWorkspaceState } from "./hmrWorkspaceState";
 import { createLayoutState } from "./layout";
 import { captureLayoutRecords, setLayoutSaver, withLayoutRecords } from "./layoutMemories";
 import * as layoutDocument from "./layoutDocument";
-import { applySharedLayout, type SharedPane, type SharedTab } from "./layoutSync";
+import { applySharedLayout, worktreePathDigest, type SharedPane, type SharedTab } from "./layoutSync";
 import { remoteHostKey, remoteHostStore } from "./remoteHostStore";
 import { useLayoutSync, usePairedLayoutAdapter } from "./useLayoutSync";
 import { useParkedLayoutSync } from "./useParkedLayoutSync";
@@ -57,11 +57,13 @@ import {
   type WorkspaceAction, type WorkspaceState,
 } from "./workspaceStore";
 
+/** The id a project has at its owner: the name of its folder. */
+const idOf = (repoRoot: string) => repoRoot.split("/").at(-1)!;
 const row = (path: string, slug?: string): Worktree => ({
   path, head: "", branch: "refs/heads/main", bare: false, detached: false, locked: null, prunable: null,
-  ...(slug ? { identity: { wsId: "ws", slug } } : {}),
+  ...(slug ? { identity: { wsId: path.split("/").at(-2)!, slug } } : {}),
 });
-const featureOf = (repoRoot: string, slug = "feat") => `${repoRoot}/.ferryx-worktrees/ws/${slug}`;
+const featureOf = (repoRoot: string, slug = "feat") => `${repoRoot}/.ferryx-worktrees/${idOf(repoRoot)}/${slug}`;
 const rowsOf = (repoRoot: string) => [row(repoRoot), row(featureOf(repoRoot), "feat")];
 
 const X: RegisteredProject = { workspaceId: "x", repoRoot: "/repo/x" };
@@ -104,7 +106,7 @@ const sessionsIn = (tabs: readonly SharedTab[]) => [...JSON.stringify(tabs).matc
 const ownerTab = (sessionId: string): SharedTab => ({ ...terminal(`tab:owner-${sessionId}`, leaf(`pane:owner-${sessionId}`, sessionId)), label: "Terminal" });
 const isOwnerTab = (tab: SharedTab) => tab.id.startsWith("tab:owner-");
 
-type Doc = { workspaceId: string; worktreeKey: string; revision: number; tabs: SharedTab[] };
+type Doc = { workspaceId: string; worktreeKey: string; revision: number; startId?: string; tabs: SharedTab[] };
 
 /** Every read of a document in flight, over all machines. */
 let reading = 0;
@@ -116,16 +118,23 @@ function machine(hostId: string | null) {
   const polls = new Set<() => void>();
   const keyOf = (workspaceId: string, worktreeKey: string) => `${workspaceId}/${worktreeKey}`;
   let readingHere = 0;
+  let starts = 0;
   const owner = {
     online: true,
     /** Whether it tells that a document changed. */
     announces: true,
     epoch: "7",
+    /** Whether it marks each start of a document; an older one does not. */
+    marksStarts: true,
+    /** What a paired one says it can do. */
+    capabilities: ["terminalCreateV1", "layoutSyncV1", "paneContinuityV1"],
     /** How many documents it keeps; the one written longest ago goes first. */
     capacity: Infinity,
     /** Those no document names; it lists the others too. */
     sessions: [] as string[],
     isListComplete: true,
+    /** The projects that were removed here; no window can write a document of one. */
+    removed: new Set<string>(),
     /** Reads and answers to puts wait for these. */
     holdReads: null as Promise<void> | null,
     holdAnswers: null as Promise<void> | null,
@@ -150,9 +159,11 @@ function machine(hostId: string | null) {
     /** Another device writes. */
     write(tabs: SharedTab[], workspaceId: string, worktreeKey: string) {
       const key = keyOf(workspaceId, worktreeKey);
-      const revision = (documents.get(key)?.revision ?? 0) + 1;
+      const last = documents.get(key);
+      const revision = (last?.revision ?? 0) + 1;
+      const startId = last ? last.startId : owner.marksStarts ? `start-${starts += 1}` : undefined;
       documents.delete(key);
-      documents.set(key, { workspaceId, worktreeKey, revision, tabs: wire(tabs) });
+      documents.set(key, { workspaceId, worktreeKey, revision, ...(startId ? { startId } : {}), tabs: wire(tabs) });
       const evicted = documents.size > owner.capacity ? [...documents.values()][0] : null;
       if (evicted) documents.delete(keyOf(evicted.workspaceId, evicted.worktreeKey));
       for (const wake of [...polls]) wake();
@@ -180,14 +191,16 @@ function machine(hostId: string | null) {
         reading -= 1;
       }
     }
-    while (after !== undefined && read().revision === after) await new Promise<void>((resolve) => { polls.add(resolve); });
+    const { startId } = read();
+    while (after !== undefined && read().revision === after && read().startId === startId) await new Promise<void>((resolve) => { polls.add(resolve); });
     reached();
     return wire(read());
   };
-  const put = async (workspaceId: string, worktreeKey: string, baseRevision: number, tabs: SharedTab[]) => {
+  const put = async (workspaceId: string, worktreeKey: string, baseRevision: number, tabs: SharedTab[], baseStartId?: string) => {
     reached();
+    if (owner.removed.has(workspaceId)) throw Object.assign(new Error("removed"), { code: "MACHINE_SERVICE_UNAVAILABLE" });
     const current = documents.get(keyOf(workspaceId, worktreeKey));
-    if ((current?.revision ?? 0) !== baseRevision) {
+    if ((current?.revision ?? 0) !== baseRevision || (owner.marksStarts && baseStartId && current?.startId !== baseStartId)) {
       return { conflict: true, layout: wire(current ?? { workspaceId, worktreeKey, revision: 0, tabs: [] }) };
     }
     owner.puts.push(keyOf(workspaceId, worktreeKey));
@@ -224,7 +237,7 @@ function answerPaired(host: Machine, machineId: string, { operation }: PairedHos
     case "capabilities":
       return { kind: "capabilities", data: {
         apiVersion: 1, machineId, daemonEpoch: host.epoch, platform: "linux", accessScope: "machine", permission: "control",
-        capabilities: ["terminalCreateV1", "layoutSyncV1", "paneContinuityV1"],
+        capabilities: host.capabilities,
         limits: { directoryEntries: 1000, terminalSessions: 64 },
       } };
     case "sessions":
@@ -240,7 +253,7 @@ function answerPaired(host: Machine, machineId: string, { operation }: PairedHos
     case "layoutGet":
       return host.get(operation.workspaceId, operation.worktreeKey ?? "", operation.afterRevision).then((data) => ({ kind: "layout", data }));
     case "layoutPut":
-      return host.put(operation.workspaceId, operation.worktreeKey ?? "", operation.baseRevision, operation.tabs as SharedTab[])
+      return host.put(operation.workspaceId, operation.worktreeKey ?? "", operation.baseRevision, operation.tabs as SharedTab[], operation.baseStartId)
         .then(({ conflict, layout }) => ({ kind: conflict ? "layoutConflict" : "layout", data: layout }));
     default:
       throw new Error(`unexpected operation ${operation.kind}`);
@@ -255,7 +268,7 @@ async function answer(command: string, args: Record<string, unknown> = {}): Prom
   }));
   switch (command) {
     case "cmd_layout_get": return local.get(workspaceId, worktreeKey, args.afterRevision as number | undefined);
-    case "cmd_layout_put": return local.put(workspaceId, worktreeKey, args.baseRevision as number, args.tabs as SharedTab[]);
+    case "cmd_layout_put": return local.put(workspaceId, worktreeKey, args.baseRevision as number, args.tabs as SharedTab[], args.baseStartId as string | undefined);
     case "cmd_terminal_inventory": return { completeness: "complete", sessions: listed() };
     case "cmd_terminal_list": return listed();
     case "cmd_terminal_describe": return { sessionId, running: true, cwd: "/described", daemonEpoch: local.epoch };
@@ -268,7 +281,7 @@ async function answer(command: string, args: Record<string, unknown> = {}): Prom
       return `daemon-session:${(args.descriptor as { target: { sessionId: string } }).target.sessionId}`;
     case "paired_host_operation": {
       const request = args.request as PairedHostOperationRequest;
-      const machineId = request.hostId === HOST_A ? "machine-a" : "machine-b";
+      const machineId = remoteHostStore.getState().hosts[request.hostId].machineId!;
       const result = await answerPaired(hosts[request.hostId], machineId, request);
       return { hostId: request.hostId, generation: request.generation, result: wire(result) };
     }
@@ -331,6 +344,8 @@ async function openWindow({ saved = null, known, running = () => [], restores = 
     renders += 1;
     const store = modules.useWorkspaceStore({
       workspaceId: shown.open.workspaceId, initialWorktrees: shown.listed[shown.open.workspaceId] ?? rowsOf(shown.open.repoRoot),
+      // As App, which reads what changes often where it draws it.
+      subscription: "structure",
     });
     const live = () => store.activity.getState();
     const accessTo = (workspaceId: string) => modules.createOwnedWorkspaceAccess(workspaceId, {
@@ -424,6 +439,8 @@ const added = (path: string, id = "added"): WorkspaceAction => ({
 });
 
 let saves: string[];
+/** Those of `saves` that must not wait. */
+let edits: string[];
 
 beforeEach(() => {
   localStorage.clear();
@@ -432,6 +449,7 @@ beforeEach(() => {
   mostReading = 0;
   commands = [];
   saves = [];
+  edits = [];
   savedFile = null;
   holdFile = null;
   local = machine(null);
@@ -439,7 +457,10 @@ beforeEach(() => {
   local.write([], "x", "main");
   hosts = { [HOST_A]: machine(HOST_A), [HOST_B]: machine(HOST_B) };
   native.invoke.mockImplementation(answer);
-  setLayoutSaver((workspaceId) => { saves.push(workspaceId); });
+  setLayoutSaver((workspaceId, isEdit) => {
+    saves.push(workspaceId);
+    if (isEdit) edits.push(workspaceId);
+  });
   remoteHostStore.setState((state) => ({
     ...state,
     nativeStatus: "ready",
@@ -696,6 +717,21 @@ describe("an edit made here", () => {
 
   const gone: WorkspaceAction = { type: "BROWSER_SESSION_GONE", browserId: "browser-shared-a" };
 
+  it.each([["the open project", X], ["another project", Y], ["a paired project", P]] as const)("sends the first tab of a worktree without a layout: %s", async (_name, project) => {
+    const owner = project === P ? hosts[HOST_A] : local;
+    const id = project === P ? "p" : project.workspaceId;
+    owner.sessions = ["s-any"];
+    owner.write([web("m")], id, "main");
+    const app = await openWindow({ projects: project === P ? [X, P] : [X, Y] });
+    await advance(90_000);
+    const path = featureOf(project.repoRoot);
+    expect(app.layoutAt(project.workspaceId, path)).toBeUndefined();
+    app.dispatch(project.workspaceId, added(path));
+    await advance(2_000);
+    expect(owner.ids(id, "wt:feat")).toEqual(["added"]);
+    expect(app.tabs(project.workspaceId, path)).toEqual(["added"]);
+  });
+
   it("closes a browser tab of a parked worktree from Browser mode", async () => {
     local.write([web("a"), web("b")], "y", "wt:feat");
     const app = await openWindow();
@@ -762,17 +798,39 @@ describe("a worktree that is opened, left or not listed during a pass", () => {
   it("shows each session once when it is opened while a pass reads its document", async () => {
     local.write([terminal("t")], "x", "wt:feat");
     const app = await openWindow();
-    const held = gate();
-    local.holdReads = held.opened;
+    local.reads = [];
+    local.holdReads = gate().opened;
     act(() => local.write([terminal("t"), terminal("new")], "x", "wt:feat"));
     await advance();
-    app.openWorktree(X_FEATURE);
+    expect(local.reads).toEqual(["x/wt:feat"]);
     local.holdReads = null;
-    held.open();
+    app.openWorktree(X_FEATURE);
     await advance(10_000);
     expect(app.sessionsAt("x", X_FEATURE).sort()).toEqual(["s-new", "s-t"]);
     expect(app.tabs("x", X_FEATURE)).toEqual(["t", "new"]);
     expect(local.puts).toEqual([]);
+  });
+
+  it("shows each session once when it is opened while a pass waits for the answer to its put", async () => {
+    local.write([terminal("t")], "x", "wt:feat");
+    const app = await openWindow();
+    const held = gate();
+    local.holdAnswers = held.opened;
+    app.dispatch("x", added(X_FEATURE));
+    await advance();
+    expect(local.puts).toEqual(["x/wt:feat"]);
+    local.reads = [];
+    app.openWorktree(X_FEATURE);
+    act(() => local.write([terminal("t"), web("added"), terminal("new")], "x", "wt:feat"));
+    await advance();
+    // The next loop waits for that answer.
+    expect(local.reads).not.toContain("x/wt:feat");
+    held.open();
+    await advance(10_000);
+    expect(app.sessionsAt("x", X_FEATURE).sort()).toEqual(["s-new", "s-t"]);
+    expect(app.tabs("x", X_FEATURE)).toEqual(["t", "added", "new"]);
+    expect(local.ids("x", "wt:feat")).toEqual(["t", "added", "new"]);
+    expect(local.puts).toEqual(["x/wt:feat"]);
   });
 
   it.each([["once it is answered", true], ["after 3 s without an answer", false]])(
@@ -1038,6 +1096,85 @@ describe("saved tabs", () => {
     expect(local.ids("y", "wt:feat")).toEqual(["f"]);
   });
 
+  it("of two folders with one slug stay apart, parked and opened in turn, whichever is listed first", async () => {
+    const other = `${Y.repoRoot}/.ferryx-worktrees/old/feat`;
+    // The desktop's own listing names no identity.
+    const folders = [row(Y_FEATURE), row(other)];
+    const state = { ...createInitialState([row(Y.repoRoot), ...folders], "y"), worktreeLayouts: {
+      [Y_FEATURE]: layoutOf([web("new-a"), web("new-b")], Y.repoRoot), [other]: layoutOf([web("old-a"), web("old-b")], Y.repoRoot),
+    } } as WorkspaceState;
+    const saved = wire(serializeWorkspaceState("y", Y.repoRoot, state, null, Y));
+    const start = { saved, restores: true };
+    const app = await openWindow({ ...start, listed: { x: rowsOf(X.repoRoot), y: [row(Y.repoRoot), ...folders] } });
+    const second = await openWindow({
+      ...start, listed: { x: rowsOf(X.repoRoot), y: [row(Y.repoRoot), ...folders].reverse() }, modules: await anotherWindow(),
+    });
+    await advance(10_000);
+    app.show({ open: Y });
+    for (const path of [Y_FEATURE, other, Y_FEATURE, Y.repoRoot]) {
+      app.openWorktree(path);
+      await advance(10_000);
+    }
+    for (const window of [app, second]) {
+      expect(window.tabs("y", Y_FEATURE)).toEqual(["new-a", "new-b"]);
+      expect(window.tabs("y", other)).toEqual(["old-a", "old-b"]);
+    }
+    expect(local.ids("y", "wt:feat")).toEqual(["new-a", "new-b"]);
+    expect(local.ids("y", `ext:${worktreePathDigest(other)}`)).toEqual(["old-a", "old-b"]);
+  });
+
+  it.each([["still has its documents", true], ["forgot them", false]])("of a project removed and added again follow the daemon, which %s", async (_name, isKept) => {
+    const saved = await savedWith({ "y/main": [web("a"), split("t")], "y/wt:feat": [terminal("f")] });
+    savedFile = saved;
+    const app = await openWindow({ saved, running });
+    await advance(10_000);
+    app.dispatch("y", { type: "CLOSE_TAB", tabId: "a" });
+    await advance(5_000);
+    expect(local.ids("y", "main")).toEqual(["t"]);
+    app.show({ projects: [X] });
+    act(() => { clearWorkspaceSnapshot("y"); clearHmrWorkspaceState("y"); });
+    if (!isKept) {
+      for (const key of ["y/main", "y/wt:feat"]) local.documents.delete(key);
+      local.sessions = [];
+    }
+    await advance(5_000);
+    local.puts = [];
+    app.show({ projects: [X, Y] });
+    for (const time of [10_000, 70_000]) {
+      await advance(time);
+      act(() => { window.dispatchEvent(new Event("focus")); });
+    }
+    await advance(10_000);
+    expect(app.tabs("y", Y.repoRoot)).toEqual(isKept ? ["t"] : []);
+    expect(app.tabs("y", Y_FEATURE)).toEqual(isKept ? ["f"] : []);
+    expect(local.ids("y", "main")).toEqual(isKept ? ["t"] : []);
+    expect(local.puts).toEqual([]);
+  });
+
+  it.each([["parked", X], ["on screen", Y]])("of a project another device removed do not bring it back while it is %s", async (_name, open) => {
+    const saved = await savedWith({ "y/main": [web("a")], "y/wt:feat": [web("f")] });
+    const app = await openWindow({ saved, open, restores: true });
+    await advance(10_000);
+    expect(local.ids("y", "wt:feat")).toEqual(["f"]);
+    commands = [];
+    local.puts = [];
+    local.removed.add("y");
+    for (const key of ["main", "wt:feat"]) local.documents.delete(`y/${key}`);
+    for (const worktreeKey of ["main", "wt:feat"]) act(() => local.announce({ workspaceId: "y", worktreeKey, revision: 0 }));
+    await advance(30_000);
+    expect(local.puts).toEqual([]);
+    expect([...local.documents.keys()].filter((key) => key.startsWith("y/"))).toEqual([]);
+    expect(new Set(commands.filter((command) => !command.startsWith("cmd_layout_") && !command.startsWith("cmd_terminal_")))).toEqual(new Set());
+
+    app.show({ open: X, projects: [X] });
+    await advance(10_000);
+    commands = [];
+    act(() => local.announce({ workspaceId: "y", worktreeKey: "main", revision: 0 }));
+    await advance(70_000);
+    expect(commands.filter((command) => command === "cmd_layout_put")).toEqual([]);
+    expect([...local.documents.keys()].filter((key) => key.startsWith("y/"))).toEqual([]);
+  });
+
   it("are not published while their file cannot be read, and are once it can", async () => {
     savedFile = await savedWith({ "y/main": [web("a")], "y/wt:feat": [web("f")] });
     holdFile = async () => { throw new Error("unreadable"); };
@@ -1054,7 +1191,7 @@ describe("saved tabs", () => {
   });
 
   it("do not replace what a project got here while their file was read", async () => {
-    savedFile = await savedWith({ "y/main": [web("a")] });
+    savedFile = await savedWith({ "y/main": [web("a")], "y/wt:feat": [web("f")] });
     const held = gate();
     holdFile = () => held.opened;
     const app = await openWindow({ known: [X] });
@@ -1063,6 +1200,9 @@ describe("saved tabs", () => {
     await advance(10_000);
     expect(app.tabs("y", Y.repoRoot)).toEqual(["here"]);
     expect(local.ids("y", "main")).toEqual(["here"]);
+    // The worktree that got nothing has its saved tabs.
+    expect(app.tabs("y", Y_FEATURE)).toEqual(["f"]);
+    expect(local.ids("y", "wt:feat")).toEqual(["f"]);
   });
 
   it("are published again as soon as a new daemon that lost the documents is there", async () => {
@@ -1254,6 +1394,90 @@ describe("an owner that cannot be reached", () => {
   });
 });
 
+it("a change here arrives within 2 s while two paired machines do not answer", async () => {
+  const app = await openWindow({ projects: [X, Y, P, Q] });
+  for (const owner of Object.values(hosts)) {
+    owner.holdReads = gate().opened;
+    owner.mostReading = 0;
+    act(() => owner.announce({ workspaceId: null }));
+  }
+  await advance();
+  expect(Object.values(hosts).map((owner) => owner.mostReading).sort()).toEqual([1, 2]);
+  act(() => local.write([web("l")], "y", "main"));
+  await advance(2_000);
+  expect(app.tabs("y", Y.repoRoot)).toEqual(["l"]);
+});
+
+it("a third paired machine does not wait for two that do not answer", async () => {
+  const third = remoteHostKey(RELAY, "machine-c");
+  const R: RegisteredProject = { ...P, workspaceId: `daemon:${"c".repeat(64)}`, repoRoot: "/srv/c", remoteWorkspaceId: "r", target: { kind: "pairedDaemon", hostId: third } } as RegisteredProject;
+  hosts[third] = machine(third);
+  const { hosts: paired } = remoteHostStore.getState();
+  remoteHostStore.setState((state) => ({ ...state, hosts: { ...paired, [third]: { ...paired[HOST_A], hostId: third, machineId: "machine-c", name: "machine-c" } } }));
+  hosts[third].write([web("r")], "r", "main");
+  for (const id of [HOST_A, HOST_B]) hosts[id].holdReads = gate().opened;
+  const app = await openWindow({ projects: [X, P, Q, R], listed: { x: rowsOf(X.repoRoot), [P.workspaceId]: rowsOf(P.repoRoot), [Q.workspaceId]: rowsOf(Q.repoRoot), [R.workspaceId]: rowsOf(R.repoRoot) } });
+  await advance(12_000);
+  expect(app.tabs(R.workspaceId, R.repoRoot)).toEqual(["r"]);
+  expect(Math.max(hosts[HOST_A].mostReading, hosts[HOST_B].mostReading)).toBeLessThanOrEqual(2);
+  act(() => hosts[third].write([web("r"), web("s")], "r", "main"));
+  await advance(2_000);
+  expect(app.tabs(R.workspaceId, R.repoRoot)).toEqual(["r", "s"]);
+});
+
+describe("a paired machine without shared layouts", () => {
+  it("is asked after a reconnect when another part of the app heard it before any pass", async () => {
+    setOnline(HOST_A, false);
+    hosts[HOST_A].write([web("a")], "p", "main");
+    const app = await openWindow({ projects: [X, P] });
+    act(() => notePaneContinuitySupport(HOST_A, ["terminalCreateV1"]));
+    setOnline(HOST_A, true);
+    await advance();
+    expect(app.tabs(P.workspaceId, P.repoRoot)).toEqual(["a"]);
+  });
+
+
+  const requests = () => commands.filter((command) => command === "paired_host_operation").length;
+  async function openWithout() {
+    hosts[HOST_A].capabilities = ["terminalCreateV1", "paneContinuityV1"];
+    hosts[HOST_A].write([web("a")], "p", "main");
+    setWorkspaceSnapshot(P.workspaceId, createInitialState(rowsOf(P.repoRoot), P.workspaceId));
+    const app = await openWindow({ projects: [X, P] });
+    await advance(10_000);
+    commands = [];
+    await advance(3_600_000);
+    act(() => { window.dispatchEvent(new Event("focus")); });
+    act(() => hosts[HOST_A].announce({ workspaceId: null }));
+    app.dispatch(P.workspaceId, added(P_FEATURE));
+    await advance(3_600_000);
+    expect(requests()).toBe(0);
+    hosts[HOST_A].capabilities = ["terminalCreateV1", "layoutSyncV1", "paneContinuityV1"];
+    return app;
+  }
+
+  it("is asked again once it reconnects, however soon", async () => {
+    const app = await openWithout();
+    hosts[HOST_A].capabilities = ["terminalCreateV1", "paneContinuityV1"];
+    setOnline(HOST_A, false);
+    setOnline(HOST_A, true);
+    await advance();
+    expect(app.tabs(P.workspaceId, P.repoRoot)).toEqual([]);
+    hosts[HOST_A].capabilities = ["terminalCreateV1", "layoutSyncV1", "paneContinuityV1"];
+    setOnline(HOST_A, false);
+    setOnline(HOST_A, true);
+    await advance();
+    expect(app.tabs(P.workspaceId, P.repoRoot)).toEqual(["a"]);
+  });
+
+  it("is asked again once another answer names them, and gets the edits made here", async () => {
+    const app = await openWithout();
+    act(() => notePaneContinuitySupport(HOST_A, hosts[HOST_A].capabilities));
+    await advance();
+    expect(app.tabs(P.workspaceId, P.repoRoot)).toEqual(["a"]);
+    expect(hosts[HOST_A].ids("p", "wt:feat")).toEqual(["added"]);
+  });
+});
+
 describe("a paired project that is not open", () => {
   const paneOf = (sessionId: string): TerminalSession => ({
     id: `local-${sessionId}`, cwd: P.repoRoot, workspaceId: P.workspaceId, worktree: null, worktreePath: P.repoRoot,
@@ -1325,6 +1549,113 @@ describe("a paired project that is not open", () => {
   });
 });
 
+describe("a document that was dropped or lost and begun again", () => {
+  const known = [web("a"), web("b"), terminal("t")];
+  /** Y main is known at `revision`, and its owner has it no longer. */
+  async function dropped(project: RegisteredProject, revision: number, marks: boolean, epoch = "7") {
+    const owner = project.target ? hosts[HOST_A] : local;
+    const id = project.remoteWorkspaceId ?? project.workspaceId;
+    owner.marksStarts = marks;
+    for (let count = 0; count < revision; count += 1) owner.write(known, id, "main");
+    owner.sessions = ["s-any", "s-t"];
+    const app = await openWindow({ projects: [X, project] });
+    expect(app.tabs(project.workspaceId, project.repoRoot)).toEqual(["a", "b", "t"]);
+    owner.documents.delete(`${id}/main`);
+    owner.epoch = epoch;
+    owner.puts = [];
+    return { app, owner, id, tabs: () => app.tabs(project.workspaceId, project.repoRoot) };
+  }
+
+  it.each([
+    ["a local owner", Y, 4, true], ["a paired owner", P, 4, true], ["an owner at the same revision", Y, 1, true],
+    ["an older local owner", Y, 4, false], ["an older paired owner", P, 4, false], ["an older owner at the same revision", Y, 1, false],
+  ] as const)("keeps every tab when %s started it for a new session", async (_name, project, revision, marks) => {
+    for (const epoch of ["7", "8"]) {
+      const { app, owner, id, tabs } = await dropped(project, revision, marks, epoch);
+      owner.sessions.push("s-new");
+      act(() => owner.write([ownerTab("s-new")], id, "main"));
+      await advance(60_000);
+      expect([...tabs()].sort()).toEqual(["a", "b", "t", "tab:owner-s-new"]);
+      expect([...owner.ids(id, "main")].sort()).toEqual(["a", "b", "t", "tab:owner-s-new"]);
+      expect(owner.puts).toHaveLength(1);
+      app.quit();
+      clearWorkspaceSnapshot(project.workspaceId);
+      clearHmrWorkspaceState(project.workspaceId);
+      owner.documents.clear();
+      owner.epoch = "7";
+    }
+  });
+
+  it.each([Y, P])("keeps every tab when its revision has passed the known one", async (project) => {
+    const { owner, id, tabs } = await dropped(project, 2, true);
+    owner.announces = false;
+    for (let count = 0; count < 5; count += 1) owner.write([web("phone")], id, "main");
+    owner.announces = true;
+    act(() => owner.write([web("phone")], id, "main"));
+    await advance(60_000);
+    expect([...tabs()].sort()).toEqual(["a", "b", "phone", "t"]);
+    expect([...owner.ids(id, "main")].sort()).toEqual(["a", "b", "phone", "t"]);
+  });
+
+  it.each([true, false])("keeps every tab when it holds a tab again that the owner made (starts are marked: %s)", async (marks) => {
+    local.marksStarts = marks;
+    for (let count = 0; count < 3; count += 1) local.write([web("a"), ownerTab("s-1")], "y", "main");
+    local.sessions = ["s-1"];
+    const app = await openWindow();
+    local.documents.delete("y/main");
+    act(() => local.write([ownerTab("s-1")], "y", "main"));
+    await advance(60_000);
+    expect([...app.tabs("y", Y.repoRoot)].sort()).toEqual(["a", "tab:owner-s-1"]);
+  });
+
+  it.each([true, false])("keeps every tab when the worktree is opened before the owner's list arrives (starts are marked: %s)", async (marks) => {
+    const { app, owner, id, tabs } = await dropped(P, 4, marks, "8");
+    const held = gate();
+    const list = native.invoke.getMockImplementation()!;
+    native.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      const kind = (args?.request as PairedHostOperationRequest | undefined)?.operation.kind;
+      if (kind === "sessions") await held.opened;
+      return list(command, args);
+    });
+    act(() => owner.write([web("c")], id, "main"));
+    await advance();
+    app.show({ open: P });
+    await advance();
+    held.open();
+    await advance(60_000);
+    app.show({ open: X });
+    await advance(60_000);
+    expect([...tabs()].sort()).toEqual(["a", "b", "c", "t"]);
+    expect([...owner.ids(id, "main")].sort()).toEqual(["a", "b", "c", "t"]);
+  });
+
+  it.each([["parked", X], ["on screen", Y]])("keeps every tab when an edit here comes before the new document at the known revision, worktree %s", async (_name, open) => {
+    local.write([web("a"), web("b")], "y", "main");
+    const app = await openWindow({ open });
+    expect(app.tabs("y", Y.repoRoot)).toEqual(["a", "b"]);
+    local.documents.delete("y/main");
+    local.announces = false;
+    local.write([web("c")], "y", "main");
+    app.dispatch("y", { type: "RENAME_TAB", tabId: "b", label: "mine" });
+    await advance(60_000);
+    expect([...app.tabs("y", Y.repoRoot)].sort()).toEqual(["a", "b", "c"]);
+    expect([...local.ids("y", "main")].sort()).toEqual(["a", "b", "c"]);
+  });
+
+  it.each([true, false])("keeps every tab when an edit was not sent yet (starts are marked: %s)", async (marks) => {
+    const { app, owner, id, tabs } = await dropped(P, 4, marks, "8");
+    owner.online = false;
+    app.dispatch(P.workspaceId, { type: "RENAME_TAB", tabId: "b", label: "mine" });
+    await advance(3_000);
+    owner.announces = false;
+    owner.write([web("c")], id, "main");
+    owner.online = true;
+    await advance(120_000);
+    expect([...tabs()].sort()).toEqual(["a", "b", "c", "t"]);
+    expect(owner.doc(id, "main")?.tabs.find((tab) => tab.id === "b")?.label).toBe("mine");
+  });
+});
+
 describe("an owner that keeps 256 documents", () => {
   const worktrees = [row(Y.repoRoot), ...Array.from({ length: 256 }, (_, index) => row(featureOf(Y.repoRoot, `w${index}`), `w${index}`))];
   const withTabs = () => {
@@ -1382,6 +1713,202 @@ describe("an owner that keeps 256 documents", () => {
     await advance(10_000);
     expect(local.doc("y", key)?.tabs.map((tab) => tab.label)).toEqual(["edited"]);
     expect(local.puts).toHaveLength(258);
+  });
+
+  // With a start of its own the document says nothing about the tab it lacks: the other window cannot tell
+  // the one who closed it from one who never saw it, so the tab comes back once.
+  it.each([
+    ["rename", true, { type: "RENAME_TAB", tabId: "a", label: "new" }, [["a", "new"], ["b", "b"]]],
+    ["rename", false, { type: "RENAME_TAB", tabId: "a", label: "new" }, [["a", "new"], ["b", "b"]]],
+    ["close", false, { type: "BROWSER_SESSION_GONE", browserId: "browser-shared-a" }, [["b", "b"]]],
+    ["close of a tab that comes back once", true, { type: "BROWSER_SESSION_GONE", browserId: "browser-shared-a" }, [["a", "a"], ["b", "b"]]],
+  ] as [string, boolean, WorkspaceAction, string[][]][])("agrees on a %s made in one window after it dropped the document, also in the other (starts are marked: %s)", async (_name, marks, action, tabs) => {
+    local.marksStarts = marks;
+    for (let revision = 0; revision < 4; revision += 1) local.write([web("a"), web("b")], "y", "main");
+    local.sessions = ["s-any"];
+    const first = await openWindow();
+    const second = await openWindow({ modules: await anotherWindow() });
+    local.documents.delete("y/main");
+    act(() => local.announce({ workspaceId: "y", worktreeKey: "main", revision: 0 }));
+    await advance(5_000);
+    expect(local.puts).toEqual([]);
+    first.dispatch("y", action);
+    await advance(30_000);
+    expect(local.doc("y", "main")?.tabs.map(({ id, label }) => [id, label])).toEqual(tabs);
+    for (const app of [first, second]) {
+      expect(app.tabs("y", Y.repoRoot)).toEqual(tabs.map(([id]) => id));
+      expect(app.labels("y", Y.repoRoot)).toEqual(tabs.map(([, label]) => label));
+    }
+  });
+
+  it.each(["y", "x"])("loses no tab when a desktop that was away begins a dropped document from an older one: %s on screen here", async (open) => {
+    local.sessions = ["s-any"];
+    local.write([web("a")], "y", "main");
+    const before = await openWindow();
+    const saved = before.save();
+    before.quit();
+    for (let count = 0; count < 3; count += 1) local.write([web("a"), web("b")], "y", "main");
+    const here = await openWindow({ open: open === "y" ? Y : X });
+    await advance(10_000);
+    expect(here.tabs("y", Y.repoRoot)).toEqual(["a", "b"]);
+    local.documents.delete("y/main");
+    const back = await openWindow({ modules: await anotherWindow(), saved, open: Y });
+    await advance(60_000);
+    for (const app of [here, back]) expect(app.tabs("y", Y.repoRoot)).toEqual(["a", "b"]);
+    expect(local.ids("y", "main")).toEqual(["a", "b"]);
+  });
+
+  it("is seen at once on screen when it is begun again at the known revision", async () => {
+    local.documents.delete("x/main");
+    local.sessions = ["s-any"];
+    local.write([web("m")], "x", "main");
+    const app = await openWindow();
+    await advance(5_000);
+    saves = [];
+    local.documents.delete("x/main");
+    act(() => local.write([web("m")], "x", "main"));
+    await advance();
+    // The next start needs to know which document this layout equals.
+    expect(saves).toContain("x");
+    expect(JSON.stringify(app.save().workspaces.x)).toContain(JSON.stringify({ startId: local.doc("x", "main")?.startId }).slice(1, -1));
+    local.documents.delete("x/main");
+    act(() => local.write([web("p")], "x", "main"));
+    await advance();
+    expect(app.tabs("x", X.repoRoot).sort()).toEqual(["m", "p"]);
+  });
+
+  it.each([["with", true], ["without", false]])("keeps the tabs of the new document when one on screen is edited at the same moment, known %s its start", async (_name, marks) => {
+    local.documents.delete("x/main");
+    local.sessions = ["s-any"];
+    local.marksStarts = marks;
+    local.write([web("m")], "x", "main");
+    const app = await openWindow();
+    await advance(5_000);
+    local.marksStarts = true;
+    local.documents.delete("x/main");
+    act(() => local.write([web("phone")], "x", "main"));
+    app.dispatch("x", { type: "RENAME_TAB", tabId: "m", label: "mine" });
+    await advance(10_000);
+    expect(local.doc("x", "main")?.tabs.map(({ label }) => label).sort()).toEqual(["mine", "phone"]);
+    expect(app.labels("x", X.repoRoot)?.sort()).toEqual(["mine", "phone"]);
+  });
+
+  it("loses no tab when the older document is from before the daemon marked starts", async () => {
+    local.sessions = ["s-any"];
+    local.marksStarts = false;
+    local.write([web("a")], "y", "main");
+    const before = await openWindow();
+    const saved = before.save();
+    before.quit();
+    for (let count = 0; count < 3; count += 1) local.write([web("a"), web("b")], "y", "main");
+    const here = await openWindow();
+    await advance(10_000);
+    local.marksStarts = true;
+    local.documents.delete("y/main");
+    const back = await openWindow({ modules: await anotherWindow(), saved, open: Y });
+    await advance(60_000);
+    for (const app of [here, back]) expect(app.tabs("y", Y.repoRoot)).toEqual(["a", "b"]);
+    expect(local.ids("y", "main")).toEqual(["a", "b"]);
+  });
+
+  const named = () => local.doc("y", "main")?.tabs.map(({ id, label, pinned }) => [id, label, pinned]);
+  const given: WorkspaceAction[] = [{ type: "RENAME_TAB", tabId: "a", label: "mine" }, { type: "SET_TAB_PINNED", tabId: "b", pinned: true }];
+
+  it.each([["by this window", true, false], ["by another one while this window looks", false, false], ["by this window, which was closed since", true, true]])(
+    "keeps a name and a pin given since %s when a desktop that was away begins it from an older one", async (_name, isOwn, isClosed) => {
+      local.sessions = ["s-any"];
+      local.write([web("a"), web("b")], "y", "main");
+      const before = await openWindow();
+      const old = before.save();
+      before.quit();
+      let here = await openWindow();
+      await advance(5_000);
+      if (isOwn) here.dispatch("y", ...given);
+      else act(() => local.write([{ ...web("a"), label: "mine" }, { ...web("b"), pinned: true }], "y", "main"));
+      await advance(10_000);
+      const wanted = [["a", "mine", false], ["b", "b", true]];
+      expect(named()).toEqual(wanted);
+      const saved = here.save();
+      if (isClosed) here.quit();
+      local.documents.delete("y/main");
+      const back = await openWindow({ modules: await anotherWindow(), saved: old, open: Y });
+      await advance(20_000);
+      if (isClosed) here = await openWindow({ saved });
+      await advance(60_000);
+      expect(named()).toEqual(wanted);
+      for (const app of [here, back]) expect(app.labels("y", Y.repoRoot)).toEqual(["mine", "b"]);
+    });
+
+  it("keeps a name given elsewhere in the new document that this window never had", async () => {
+    local.sessions = ["s-any"];
+    local.write([web("a")], "y", "main");
+    const app = await openWindow();
+    await advance(5_000);
+    app.dispatch("y", { type: "RENAME_TAB", tabId: "a", label: "mine" });
+    await advance(10_000);
+    local.documents.delete("y/main");
+    act(() => local.write([{ ...web("a"), label: "newer" }], "y", "main"));
+    await advance(60_000);
+    expect(app.labels("y", Y.repoRoot)).toEqual(["newer"]);
+    expect(named()).toEqual([["a", "newer", false]]);
+  });
+
+  it("follows a name that is set back to the former one in the same document", async () => {
+    local.sessions = ["s-any"];
+    local.write([web("a")], "y", "main");
+    const app = await openWindow();
+    await advance(5_000);
+    app.dispatch("y", { type: "RENAME_TAB", tabId: "a", label: "mine" });
+    await advance(10_000);
+    act(() => local.write([web("a")], "y", "main"));
+    await advance(60_000);
+    expect(app.labels("y", Y.repoRoot)).toEqual(["a"]);
+    expect(named()).toEqual([["a", "a", false]]);
+  });
+
+  it.each([["parked", X], ["on screen", Y]])("takes an edit made here that was not sent yet onto the new document, worktree %s", async (_name, open) => {
+    local.sessions = ["s-any"];
+    local.write([web("a"), web("b")], "y", "main");
+    const app = await openWindow({ open });
+    await advance(5_000);
+    local.documents.delete("y/main");
+    local.announces = false;
+    local.write([{ ...web("a"), label: "other" }, web("b"), web("c")], "y", "main");
+    app.dispatch("y", { type: "RENAME_TAB", tabId: "a", label: "mine" });
+    await advance(60_000);
+    expect(named()).toEqual([["a", "mine", false], ["b", "b", false], ["c", "c", false]]);
+    expect(app.labels("y", Y.repoRoot)).toEqual(["mine", "b", "c"]);
+  });
+
+  // Such a record says nothing about when the document began, so the other device may never have seen the tab
+  // it lacks: a tab that was closed there comes back once.
+  it("gives back a tab closed elsewhere once when this window's record is of a version that named no start", async () => {
+    local.sessions = ["s-any"];
+    for (let count = 0; count < 3; count += 1) local.write([web("a"), web("b")], "y", "main");
+    const before = await openWindow();
+    const saved = JSON.parse(JSON.stringify(before.save()).replace(/"startId":"[^"]+",?/g, "")) as PersistedWorkspaceSession;
+    before.quit();
+    local.write([web("b")], "y", "main");
+    const app = await openWindow({ saved });
+    await advance(60_000);
+    expect([...app.tabs("y", Y.repoRoot)].sort()).toEqual(["a", "b"]);
+    expect([...local.ids("y", "main")].sort()).toEqual(["a", "b"]);
+    app.dispatch("y", { type: "CLOSE_TAB", tabId: "a" });
+    await advance(60_000);
+    expect(app.tabs("y", Y.repoRoot)).toEqual(["b"]);
+    expect(local.ids("y", "main")).toEqual(["b"]);
+  });
+
+  it("takes no tab with it when a new daemon already holds a newer, smaller document", async () => {
+    for (let revision = 0; revision < 4; revision += 1) local.write([web("a"), web("b")], "y", "main");
+    local.sessions = ["s-any"];
+    const app = await openWindow();
+    local.documents.delete("y/main");
+    local.epoch = "8";
+    act(() => local.write([web("c")], "y", "main"));
+    await advance(30_000);
+    expect(app.tabs("y", Y.repoRoot).sort()).toEqual(["a", "b", "c"]);
+    expect(local.ids("y", "main").sort()).toEqual(["a", "b", "c"]);
   });
 
   it("gets a dropped document back once its worktree is opened", async () => {
@@ -1473,4 +2000,180 @@ describe("APPLY_PARKED_LAYOUT", () => {
     const later = row(featureOf(X.repoRoot, "later"), "later");
     expect(workspaceReducer(before, { type: "APPLY_PARKED_LAYOUT", worktree: later, layout, sessions: {} }).worktrees).toEqual([...before.worktrees, later]);
   });
+});
+
+describe("what is saved", () => {
+  const gone: WorkspaceAction = { type: "BROWSER_SESSION_GONE", browserId: "browser-shared-a" };
+  const withoutRecords = (saved: PersistedWorkspaceSession) => {
+    for (const workspace of Object.values(saved.workspaces)) {
+      delete workspace.layoutMemory;
+      delete workspace.sharedContent;
+    }
+    return saved;
+  };
+
+  it.each([["no pass runs", false], ["a pass waits for an answer that never comes", true]])(
+    "holds a tab closed while %s", async (_name, isDuring) => {
+      local.write([web("a"), web("b")], "y", "wt:feat");
+      const before = await openWindow();
+      if (isDuring) {
+        local.holdReads = gate().opened;
+        act(() => local.announce({ workspaceId: "y", worktreeKey: "wt:feat", revision: 1 }));
+        await advance();
+      }
+      expect(edits).toEqual([]);
+      before.dispatch("y", gone);
+      expect(edits).toEqual(["y"]);
+      const saved = before.save();
+      before.quit();
+
+      local.holdReads = null;
+      const app = await openWindow({ saved });
+      await advance(10_000);
+      expect(app.tabs("y", Y_FEATURE)).toEqual(["b"]);
+      expect(local.ids("y", "wt:feat")).toEqual(["b"]);
+    });
+
+  it("holds that a document was read which the saved layout already equals", async () => {
+    for (const [workspaceId, worktreeKey] of [["x", "main"], ["x", "wt:feat"], ["y", "main"]]) local.write([web("a"), web("b")], workspaceId, worktreeKey);
+    const old = await openWindow();
+    const saved = withoutRecords(old.save());
+    old.quit();
+
+    saves = [];
+    const first = await openWindow({ saved });
+    await advance(10_000);
+    expect(new Set(saves)).toEqual(new Set(["x", "y"]));
+    expect(edits).toEqual([]);
+    const next = first.save();
+    first.quit();
+    for (const [workspaceId, worktreeKey] of [["x", "main"], ["x", "wt:feat"], ["y", "main"]]) local.write([web("b")], workspaceId, worktreeKey);
+    const app = await openWindow({ saved: next });
+    await advance(10_000);
+    expect([app.tabs("x", X.repoRoot), app.tabs("x", X_FEATURE), app.tabs("y", Y.repoRoot)]).toEqual([["b"], ["b"], ["b"]]);
+    expect(local.puts).toEqual([]);
+    const last = app.save();
+    app.quit();
+
+    // Nothing is new to a start that finds all of it saved.
+    saves = [];
+    await openWindow({ saved: last });
+    await advance(10_000);
+    expect(saves).toEqual([]);
+  });
+
+  it("holds an edit of a person at once, of the layout on screen and of any other", async () => {
+    local.write([web("a"), web("b"), terminal("t")], "x", "main");
+    local.write([web("a"), web("b")], "x", "wt:feat");
+    local.write([web("a"), web("b")], "y", "main");
+    // Nothing was ever read of these.
+    setOnline(HOST_A, false);
+    setWorkspaceSnapshot(P.workspaceId, { ...createInitialState(rowsOf(P.repoRoot), P.workspaceId), layout: layoutOf([web("a"), web("b")]) });
+    const app = await openWindow({ projects: [X, Y, P] });
+    for (const id of ["x", "y", P.workspaceId]) {
+      for (const action of [
+        { type: "RENAME_TAB", tabId: "b", label: "mine" }, { type: "SET_TAB_PINNED", tabId: "b", pinned: true }, { type: "CLOSE_TAB", tabId: "a" },
+      ] satisfies WorkspaceAction[]) {
+        edits = [];
+        app.dispatch(id, action);
+        expect([action.type, edits]).toEqual([action.type, [id]]);
+      }
+    }
+    edits = [];
+    app.dispatch("x", added(X_FEATURE));
+    expect(edits).toEqual(["x"]);
+  });
+
+  it("holds the name given to a tab right before the window closes, and sends it after a restart", async () => {
+    for (const workspaceId of ["x", "y"]) local.write([web("a"), terminal("t")], workspaceId, "main");
+    const before = await openWindow();
+    let written: PersistedWorkspaceSession | null = null;
+    setLayoutSaver((_workspaceId, isEdit) => { if (isEdit) written = before.save(); });
+    for (const workspaceId of ["x", "y"]) {
+      before.dispatch(workspaceId, { type: "RENAME_TAB", tabId: "t", label: "mine" });
+      before.dispatch(workspaceId, { type: "RENAME_TAB", tabId: "a", label: "docs" });
+    }
+    before.quit();
+    expect(local.puts).toEqual([]);
+
+    const app = await openWindow({ saved: written });
+    await advance(10_000);
+    for (const workspaceId of ["x", "y"]) {
+      expect(local.doc(workspaceId, "main")?.tabs).toMatchObject([{ id: "a", label: "docs" }, { id: "t", customLabel: "mine" }]);
+      expect(app.stateOf(workspaceId)?.layout.tabs).toMatchObject([{ id: "a", label: "docs" }, { id: "t", customLabel: "mine" }]);
+    }
+  });
+
+  it("is not written at once for a title, a remote document or each step of a drag", async () => {
+    const split: SharedPane = { type: "split", direction: "horizontal", ratio: 0.5, first: leaf("leaf-t", "s-t"), second: leaf("leaf-u", "s-u") };
+    local.write([web("a"), terminal("t", split)], "x", "main");
+    local.write([web("a")], "y", "main");
+    const app = await openWindow();
+    await advance(10_000);
+    saves = [];
+    app.dispatch("x", { type: "UPDATE_BROWSER_TAB", tabId: "a", updates: { label: "title" } });
+    const [sessionId] = Object.keys(app.state().sessions);
+    app.dispatch("x", { type: "SESSION_TITLE_ACTIVITY", tabId: "t", sessionId, title: "vim" });
+    // The layout on screen is saved by App once it has rendered.
+    expect(saves).toEqual([]);
+    app.dispatch("y", { type: "UPDATE_BROWSER_TAB", tabId: "a", updates: { label: "title" } });
+    expect(saves).toEqual(["y"]);
+    await advance();
+    saves = [];
+    for (let step = 1; step <= 60; step += 1) app.dispatch("x", { type: "SET_PANE_RATIO", tabId: "t", path: "", ratio: 0.5 + step / 200 });
+    expect(app.state().layout.layoutsByTabId.t.root).toMatchObject({ ratio: 0.8 });
+    expect(saves).toEqual([]);
+    // One put for the whole drag: App writes these two requests as one.
+    await advance();
+    expect(saves).toEqual(["x", "x"]);
+    act(() => local.write([web("a"), web("n")], "y", "main"));
+    await advance(10_000);
+    expect(app.tabs("y", Y.repoRoot)).toEqual(["a", "n"]);
+    expect(edits).toEqual([]);
+  });
+});
+
+it("names a worktree by its folder while only its saved row is known", async () => {
+  local.write([web("m")], "x", "main");
+  local.write([web("a")], "x", "wt:feat");
+  const before = await openWindow();
+  const saved = before.save();
+  before.quit();
+
+  local.reads = [];
+  const app = await openWindow({ saved });
+  expect(app.state().worktrees.map((worktree) => worktree.identity)).toEqual([undefined, undefined]);
+  act(() => local.write([web("a"), web("b")], "x", "wt:feat"));
+  await advance(10_000);
+  app.openWorktree(X_FEATURE);
+  await advance();
+  expect(new Set(local.reads.filter((key) => key.startsWith("x/")))).toEqual(new Set(["x/main", "x/wt:feat"]));
+  expect(local.puts).toEqual([]);
+  expect(app.tabs("x", X_FEATURE)).toEqual(["a", "b"]);
+
+  app.dispatch("x", { type: "SET_WORKTREES", worktrees: rowsOf(X.repoRoot) });
+  await advance(10_000);
+  expect(app.tabs("x", X_FEATURE)).toEqual(["a", "b"]);
+  expect(local.puts).toEqual([]);
+});
+
+it("renders the window for a change of the open project only", async () => {
+  local.write([web("a")], "y", "main");
+  local.write([web("a")], "x", "wt:feat");
+  hosts[HOST_A].write([web("a")], "p", "main");
+  const app = await openWindow({ projects: [X, Y, P] });
+  await advance(10_000);
+  const rendersFor = async (owner: Machine, workspaceId: string, worktreeKey: string) => {
+    const before = app.renders();
+    for (let index = 0; index < 10; index += 1) {
+      act(() => owner.write([web("a", `l${index}`)], workspaceId, worktreeKey));
+      await advance();
+    }
+    return app.renders() - before;
+  };
+  expect(await rendersFor(local, "y", "main")).toBe(0);
+  expect(await rendersFor(hosts[HOST_A], "p", "main")).toBe(0);
+  // The sidebar shows the tabs of its worktrees.
+  expect(await rendersFor(local, "x", "wt:feat")).toBe(10);
+  expect(app.labels("y", Y.repoRoot)).toEqual(["l9"]);
 });

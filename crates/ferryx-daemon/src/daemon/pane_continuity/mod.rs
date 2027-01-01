@@ -2,6 +2,7 @@
 //! after it loses them.
 
 pub mod announce;
+pub(super) mod document_key;
 pub mod generation;
 mod listing;
 pub(crate) use listing::end_processes;

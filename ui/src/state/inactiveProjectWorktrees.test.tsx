@@ -109,9 +109,11 @@ describe("useInactiveProjectWorktrees", () => {
     await settleServices(services);
     expect(result.current[gitProject.workspaceId]).toEqual([mainWorktree]);
 
+    // Nobody adds the project here: one that another window removed has to stay away.
     expect(services.registerProject).toHaveBeenCalledWith({
       workspaceId: gitProject.workspaceId,
       repoPath: gitProject.repoRoot,
+      isListed: true,
     });
     expect(services.listWorktrees).toHaveBeenCalledTimes(1);
     expect(services.listWorktrees).toHaveBeenCalledWith(gitProject.workspaceId);

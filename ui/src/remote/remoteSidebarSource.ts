@@ -286,7 +286,7 @@ async function readOwner(fetchLike: SidebarFetch, removed?: ReadonlySet<string>)
           const leafWorker = async () => {
             while (remainingLeaves.size > 0 && rowIndex < worktreeRows.length) {
               const row = worktreeRows[rowIndex++]!;
-              const leaves = await layoutLeaves(fetchLike, workspaceId, wireWorktreeKey(row, repoRoot));
+              const leaves = await layoutLeaves(fetchLike, workspaceId, wireWorktreeKey(row, repoRoot, workspaceId));
               if (!leaves || leaves.length === 0) continue;
               let matched = false;
               for (const leaf of leaves) {
@@ -483,12 +483,12 @@ export type SharedTabPane = { sessionId: string; label: string | null; givenName
  */
 export async function readSharedTabPanes(
   fetchLike: SidebarFetch,
-  { workspaceId, worktreeSlug, worktreePath }: RemoteSidebarSelection,
+  selection: RemoteSidebarSelection,
 ): Promise<SharedTabPane[] | typeof NO_LAYOUT_ROUTE | null> {
+  const { workspaceId, worktreeSlug } = selection;
+  const selected = selectedKey(selection);
   // Without a slug the selection is an external worktree or the main checkout, whose path can be told too.
-  const keys = worktreeSlug
-    ? [wireWorktreeKey({ identity: { wsId: workspaceId, slug: worktreeSlug }, path: worktreePath ?? "" })]
-    : [worktreePath ? wireWorktreeKey({ identity: null, path: worktreePath }) : undefined, "main"];
+  const keys = worktreeSlug ? [selected] : [selected, "main"];
   const tabs: LayoutTab[] = [];
   for (const key of keys) {
     const read = await layoutTabs(fetchLike, workspaceId, key);
@@ -512,13 +512,13 @@ export async function readSharedTabPanes(
  */
 export async function sessionLeafIds(
   fetchLike: SidebarFetch,
-  { workspaceId, worktreeSlug, worktreePath }: RemoteSidebarSelection,
+  selection: RemoteSidebarSelection,
   sessionId: string,
 ): Promise<ReadonlySet<string> | null> {
+  const { workspaceId, worktreeSlug } = selection;
+  const selected = selectedKey(selection);
   // Without a slug the selection is the main checkout or an external worktree.
-  const keys = worktreeSlug
-    ? [wireWorktreeKey({ identity: { wsId: workspaceId, slug: worktreeSlug }, path: worktreePath ?? "" }), "main"]
-    : ["main", worktreePath ? wireWorktreeKey({ identity: null, path: worktreePath }) : undefined];
+  const keys = worktreeSlug ? [selected, "main"] : ["main", selected];
   let unread = false;
   for (const key of keys) {
     const leaves = await layoutLeaves(fetchLike, workspaceId, key);
@@ -527,6 +527,13 @@ export async function sessionLeafIds(
     if (shown.length > 0) return new Set(shown.map((leaf) => String(leaf.leafId)));
   }
   return unread ? null : new Set();
+}
+
+/** The document of the selected worktree. Its path decides: a folder that another project id left can have the same slug. */
+function selectedKey({ workspaceId, worktreeSlug, worktreePath }: RemoteSidebarSelection): string | undefined {
+  if (!worktreePath && !worktreeSlug) return undefined;
+  const identity = !worktreePath && worktreeSlug ? { wsId: workspaceId, slug: worktreeSlug } : null;
+  return wireWorktreeKey({ identity, path: worktreePath ?? "" }, null, workspaceId);
 }
 
 /**

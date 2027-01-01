@@ -7,7 +7,7 @@
 
 use super::records::PaneRecorder;
 use super::store::{
-    wait_for_other_revision, PaneContinuityStore, PaneState, PaneStoreError, WorkspaceViews,
+    wait_while_held, PaneContinuityStore, PaneState, PaneStoreError, WorkspaceViews,
 };
 use crate::agent_control::events::AgentEventBus;
 use crate::agent_control::AgentControlState;
@@ -271,12 +271,11 @@ impl WorkspaceViewService {
         after_revision: u64,
         timeout: Duration,
     ) -> WorkspaceView {
-        wait_for_other_revision(
+        wait_while_held(
             self.generation.subscribe(),
-            after_revision,
             timeout,
             || stored_view(&self.store.views(), workspace_id),
-            |view| view.revision,
+            |view| view.revision == after_revision,
         )
         .await
     }

@@ -1090,6 +1090,14 @@ async fn a_project_sync_does_not_wait_for_a_removal_and_is_asked_for_again_after
         .unwrap();
     assert_eq!(event.event, "desktop_local_projects_resync");
     assert_eq!(daemon.record("older").state, PaneState::Closed);
+    // A window that has not heard of the removal still lists it. Somebody has to add it again.
+    sync().await.unwrap();
+    assert_eq!(members(), 0);
+    let folder = host.repo.path().to_str().unwrap();
+    daemon
+        ._server
+        .handle_register_workspace("ws", folder)
+        .unwrap();
     sync().await.unwrap();
     assert_eq!(members(), 1);
 }

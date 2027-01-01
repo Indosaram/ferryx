@@ -49,6 +49,18 @@ pub struct PaneLayouts {
     /// removal cut off in between is finished later instead of leaving its layouts behind.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub removals: BTreeSet<String>,
+    /// Documents of no worktree that their project lists. Nobody can open one, so it counts for no
+    /// pane. Found out again by each daemon.
+    #[serde(skip)]
+    pub(crate) unlisted: BTreeSet<LayoutKey>,
+    /// Documents an earlier version kept under `wt:<slug>`, a key it gave to any folder with that
+    /// slug, until each is known to be of the project's own folder or moved to that of another.
+    /// Only the first version that writes this field looks for them: a file without it is older.
+    #[serde(default)]
+    pub(crate) unsettled_slugs: Option<BTreeSet<LayoutKey>>,
+    /// Removed projects. A window that still lists one must not write its layouts again.
+    #[serde(default)]
+    pub(crate) removed: BTreeSet<String>,
 }
 
 impl Default for PaneLayouts {
@@ -57,6 +69,9 @@ impl Default for PaneLayouts {
             schema_version: PANE_CONTINUITY_SCHEMA_VERSION,
             layouts: Vec::new(),
             removals: BTreeSet::new(),
+            unlisted: BTreeSet::new(),
+            unsettled_slugs: Some(BTreeSet::new()),
+            removed: BTreeSet::new(),
         }
     }
 }
@@ -80,21 +95,20 @@ impl Default for WorkspaceViews {
     }
 }
 
-/// The long-poll of a revisioned document: answers as soon as the revision read is not
-/// `after_revision`, else after `timeout` with whatever is stored. `changes` must be subscribed
-/// before the call, so a write between a read and the park is not missed. A lower revision
-/// answers too: a forgotten or quarantined document starts again at 0.
-pub async fn wait_for_other_revision<T>(
+/// The long-poll of a revisioned document: answers as soon as `is_held` denies the one read, else
+/// after `timeout` with whatever is stored. `changes` must be subscribed before the call, so a write
+/// between a read and the park is not missed. A caller compares for equality, as a forgotten or
+/// quarantined document starts again at 0.
+pub async fn wait_while_held<T>(
     mut changes: watch::Receiver<u64>,
-    after_revision: u64,
     timeout: Duration,
     read: impl Fn() -> T,
-    revision: impl Fn(&T) -> u64,
+    is_held: impl Fn(&T) -> bool,
 ) -> T {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let current = read();
-        if revision(&current) != after_revision {
+        if !is_held(&current) {
             return current;
         }
         match tokio::time::timeout_at(deadline, changes.changed()).await {
@@ -286,11 +300,45 @@ trait ContinuityFile:
     fn salvage(_bytes: &[u8]) -> Option<Self> {
         None
     }
+
+    /// Fills in what a file of an earlier version does not say.
+    fn upgrade(self) -> Self {
+        self
+    }
+}
+
+impl PaneLayouts {
+    /// The documents of worktrees that a window or phone can show.
+    pub(super) fn seen_documents(&self) -> impl Iterator<Item = &SharedLayout> {
+        self.layouts.iter().filter(|layout| {
+            let key = (layout.workspace_id.clone(), layout.worktree_key.clone());
+            key.1.is_some() && !self.unlisted.contains(&key)
+        })
+    }
 }
 
 impl ContinuityFile for PaneLayouts {
     fn schema_version(&self) -> u32 {
         self.schema_version
+    }
+
+    fn upgrade(mut self) -> Self {
+        let layouts = &self.layouts;
+        self.unsettled_slugs.get_or_insert_with(|| {
+            let slugs = layouts.iter().filter(|layout| {
+                let key = layout.worktree_key.as_deref();
+                key.is_some_and(|key| key.starts_with("wt:"))
+                    && !crate::ssh::projects::is_remote(&layout.workspace_id)
+            });
+            slugs
+                .map(|layout| (layout.workspace_id.clone(), layout.worktree_key.clone()))
+                .collect()
+        });
+        let keys = layouts
+            .iter()
+            .map(|layout| (layout.workspace_id.clone(), layout.worktree_key.clone()));
+        self.unlisted.extend(keys.filter(is_rest));
+        self
     }
 }
 
@@ -482,7 +530,9 @@ fn read_or_quarantine<T: ContinuityFile>(path: &Path) -> T {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return T::default(),
         Err(error) => error.to_string(),
         Ok(bytes) => match serde_json::from_slice::<T>(&bytes) {
-            Ok(value) if value.schema_version() == PANE_CONTINUITY_SCHEMA_VERSION => return value,
+            Ok(value) if value.schema_version() == PANE_CONTINUITY_SCHEMA_VERSION => {
+                return value.upgrade()
+            }
             Ok(value) => format!("unsupported schema version {}", value.schema_version()),
             Err(error) => {
                 kept = T::salvage(&bytes)
@@ -605,8 +655,7 @@ fn dropped_sessions(
     let kept = leaf_sessions(next);
     let mut dropped = leaf_sessions(previous);
     dropped.retain(|id| !id.is_empty() && !kept.contains(id));
-    let worktrees = |layout: &&SharedLayout| layout.worktree_key.is_some();
-    for layout in after.layouts.iter().filter(worktrees) {
+    for layout in after.seen_documents() {
         if dropped.is_empty() {
             break;
         }
@@ -615,6 +664,18 @@ fn dropped_sessions(
     }
     dropped.into_iter().map(str::to_owned).collect()
 }
+
+/// Where the tabs are kept that did not fit into the document `key`. No client can name that.
+pub(super) fn rest_of(key: &LayoutKey) -> LayoutKey {
+    let document = key.1.as_deref().unwrap_or_default();
+    (key.0.clone(), Some(format!("{REST}{document}")))
+}
+
+pub(super) fn is_rest(key: &LayoutKey) -> bool {
+    key.1.as_deref().is_some_and(|key| key.starts_with(REST))
+}
+
+const REST: &str = "rest:";
 
 fn layout_changes(
     before: &PaneLayouts,
@@ -638,6 +699,9 @@ fn layout_changes(
         .iter()
         .filter_map(|layout| {
             let previous = old.remove(&key(layout));
+            if is_rest(&key(layout)) {
+                return None;
+            }
             if previous == Some(layout) {
                 return None;
             }
@@ -655,7 +719,7 @@ fn layout_changes(
             .layouts
             .iter()
             .map(key)
-            .filter(|key| old.contains_key(key) && Some(key) != evicted)
+            .filter(|key| old.contains_key(key) && Some(key) != evicted && !is_rest(key))
             .map(|key| change(key, 0, Vec::new())),
     );
     changes

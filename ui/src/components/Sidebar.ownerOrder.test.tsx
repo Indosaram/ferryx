@@ -24,7 +24,7 @@ function worktree(slug: string): Worktree {
 
 const first = worktree("first");
 const second = worktree("second");
-const key = (row: Worktree) => ownerRowKey(row, "/repos/alpha");
+const key = (row: Worktree) => ownerRowKey(row, { workspaceId: "alpha", repoRoot: "/repos/alpha" });
 const storedOrder = { alpha: [`sidebar-worktree:alpha:${second.path}`, `sidebar-worktree:alpha:${first.path}`] };
 
 function renderSidebar(overrides: Partial<React.ComponentProps<typeof Sidebar>> = {}) {

@@ -547,6 +547,7 @@ vi.mock("./components/TerminalSplitView", () => {
       defaultAgentId,
       onReconnectAgentSession,
       onRestartPane,
+      onRatioSettled,
     }: {
       searchLeafId?: string | null;
       agents?: Array<{ name: string; command: string; args: string }>;
@@ -558,6 +559,7 @@ vi.mock("./components/TerminalSplitView", () => {
       defaultAgentId?: string | null;
       onReconnectAgentSession: (sessionId: string) => Promise<void>;
       onRestartPane?: (sessionId: string) => Promise<void> | void;
+      onRatioSettled?: () => void;
     }) => {
       reconnectWiring.callback = onReconnectAgentSession;
       reconnectWiring.restartCallback = onRestartPane ?? null;
@@ -575,6 +577,9 @@ vi.mock("./components/TerminalSplitView", () => {
           </button>
           <button type="button" onClick={() => onAddBrowserTab?.()}>
             New browser tab
+          </button>
+          <button type="button" onClick={onRatioSettled}>
+            Let go of a divider
           </button>
           {agents?.map((agent) => (
             <button key={agent.name} type="button" onClick={() => onLaunchAgent?.(agent)}>
@@ -861,7 +866,7 @@ describe("App project workspace flow", () => {
       expect(upToBootstrap).toMatch(/await Promise\.all\(\[[\s\S]*withTimeout\(/);
       expect(upToBootstrap).toContain("ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId === prepared.activeProjectId))");
       const afterBootstrap = branch.slice(branch.indexOf("setBootstrap(prepared)"));
-      expect(afterBootstrap).toContain("ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId !== prepared.activeProjectId))");
+      expect(afterBootstrap).toContain("ensureLocalProjectsRegistered(prepared.projects.filter((project) => project.workspaceId !== prepared.activeProjectId), { isListed: true })");
     }
   });
 
@@ -989,6 +994,19 @@ describe("App project workspace flow", () => {
     expect(native.registerProject).toHaveBeenCalledWith({ workspaceId: "heal-unit-a", repoPath: "/repo/heal-unit-a" });
     expect(native.registerProject).toHaveBeenCalledWith({ workspaceId: "heal-unit-b", repoPath: "/repo/heal-unit-b" });
     expect(native.registerProject).not.toHaveBeenCalledWith(expect.objectContaining({ workspaceId: "default" }));
+  });
+
+  it("registers saved projects as listed ones, and adds one again only when a person retries", async () => {
+    native.isTauriRuntime.mockReturnValue(true);
+    native.registerProject.mockClear();
+    const saved = { workspaceId: "heal-removed", repoRoot: "/repo/heal-removed", gitRoot: null };
+    native.registerProject.mockRejectedValueOnce(new Error("removed"));
+    await ensureLocalProjectsRegistered([saved], { isListed: true });
+    expect(native.registerProject.mock.calls).toEqual([
+      [{ workspaceId: "heal-removed", repoPath: "/repo/heal-removed", isListed: true }],
+    ]);
+    await ensureLocalProjectsRegistered([saved]);
+    expect(native.registerProject).toHaveBeenLastCalledWith({ workspaceId: "heal-removed", repoPath: "/repo/heal-removed" });
   });
 
   it("reports a runtime error in plain words, without its code or details", async () => {
@@ -4583,22 +4601,89 @@ describe("App project workspace flow", () => {
       expect(native.saveSession.mock.lastCall?.[0].activeWorkspaceId).toBe("default");
     });
 
+    const savedIds = () => native.saveSession.mock.lastCall?.[0].workspaces.parked?.layout.tabs.map((saved: { id: string }) => saved.id);
+    async function closeBrowserTab(id: string) {
+      const { createOwnedWorkspaceAccess } = await import("./state/workspaceOwnerAccess");
+      const access = createOwnedWorkspaceAccess("parked", {
+        isMounted: () => false, getState: () => { throw new Error("not mounted"); }, dispatch: () => { throw new Error("not mounted"); },
+      });
+      await act(async () => access.dispatch({ type: "BROWSER_SESSION_GONE", browserId: `browser-shared-${id}` }));
+    }
+
+    it("is saved at once when a person closes a tab while its owner does not answer", async () => {
+      const { flushCloseGuards } = await import("./lib/updater");
+      const app = await startWithParked();
+      app.write("a", "b", "c");
+      await waitFor(() => expect(app.parkedIds()).toEqual(["a", "b", "c"]));
+      await act(async () => { await flushCloseGuards(); });
+      expect(savedIds()).toEqual(["a", "b", "c"]);
+
+      let asked = 0;
+      native.layoutGet.mockImplementation(() => { asked += 1; return new Promise<never>(() => {}); });
+      app.write("a", "b", "c");
+      await waitFor(() => expect(asked).toBeGreaterThan(0));
+      const waits = vi.spyOn(globalThis, "setTimeout");
+      try {
+        await closeBrowserTab("a");
+        expect(savedIds()).toEqual(["b", "c"]);
+        expect(waits.mock.calls.filter(([, ms]) => ms === 2_000)).toEqual([]);
+      } finally {
+        waits.mockRestore();
+      }
+      expect(native.saveSession.mock.lastCall?.[0].activeWorkspaceId).toBe("default");
+    });
+
+    it("leaves the last position of a divider to one save when it is let go", async () => {
+      const { flushCloseGuards } = await import("./lib/updater");
+      await startWithParked();
+      await act(async () => { await flushCloseGuards(); });
+      const { layout } = workspace.storeState;
+      layout.layoutsByTabId["tab-1"] = { ...layout.layoutsByTabId["tab-1"], root: {
+        type: "split", direction: "horizontal", ratio: 0.7, first: { type: "leaf", leafId: "leaf-1" }, second: { type: "leaf", leafId: "leaf-2" },
+      } };
+      native.saveSession.mockClear();
+      const waits = vi.spyOn(globalThis, "setTimeout");
+      try {
+        await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Let go of a divider" })); });
+        expect(waits.mock.calls.filter(([, ms]) => ms === 500)).toEqual([]);
+      } finally {
+        waits.mockRestore();
+      }
+      expect(native.saveSession).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(native.saveSession.mock.lastCall?.[0].workspaces.default.layout)).toContain('"ratio":0.7');
+    });
+
+    it("is written once more, not once per edit, for the edits made during a write", async () => {
+      const { flushCloseGuards } = await import("./lib/updater");
+      const app = await startWithParked();
+      app.write("a", "b", "c", "d", "e");
+      await waitFor(() => expect(app.parkedIds()).toHaveLength(5));
+      await act(async () => { await flushCloseGuards(); });
+      let finish!: () => void;
+      native.saveSession.mockClear();
+      native.saveSession.mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
+      for (const id of ["a", "b", "c", "d"]) await closeBrowserTab(id);
+      expect(native.saveSession).toHaveBeenCalledTimes(1);
+      expect(savedIds()).toEqual(["b", "c", "d", "e"]);
+      await act(async () => { finish(); });
+      expect(native.saveSession).toHaveBeenCalledTimes(2);
+      expect(savedIds()).toEqual(["e"]);
+    });
+
     it("follows its document in a second window, which leaves the save to the first", async () => {
       native.isPrimaryWindow.mockReturnValue(false);
+      const { flushCloseGuards } = await import("./lib/updater");
+      const from = native.saveSession.mock.calls.length;
       const app = await startWithParked();
-      const timers = vi.spyOn(globalThis, "setTimeout");
-      try {
-        app.write("a", "b");
-        await waitFor(() => expect(app.parkedIds()).toEqual(["a", "b"]));
-        const { requestLayoutSave } = await import("./state/layoutMemories");
-        timers.mockClear();
-        requestLayoutSave("parked");
-        expect(timers).not.toHaveBeenCalled();
-        requestLayoutSave("default");
-        expect(timers).toHaveBeenCalledTimes(1);
-      } finally {
-        timers.mockRestore();
-      }
+      app.write("a", "b");
+      await waitFor(() => expect(app.parkedIds()).toEqual(["a", "b"]));
+      await closeBrowserTab("a");
+      expect(app.parkedIds()).toEqual(["b"]);
+      // This writes whatever still waits for its time.
+      await act(async () => { await flushCloseGuards(); });
+      const saved = native.saveSession.mock.calls.slice(from).map(([session]) => session);
+      expect(saved.length).toBeGreaterThan(0);
+      expect(saved.filter((session) => session.workspaces.parked)).toEqual([]);
     });
   });
 

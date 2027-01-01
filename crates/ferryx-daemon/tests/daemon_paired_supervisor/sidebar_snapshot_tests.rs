@@ -969,6 +969,7 @@ async fn list_catalog_projects_returns_every_catalog_workspace_with_its_root() {
             &DaemonRequest::RegisterWorkspace {
                 workspace_id: workspace_id.clone(),
                 repo_root: root.to_string_lossy().into_owned(),
+                is_listed: false,
             },
         )
         .await;

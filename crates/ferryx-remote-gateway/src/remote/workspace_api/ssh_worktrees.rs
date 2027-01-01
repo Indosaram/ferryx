@@ -102,30 +102,6 @@ fn is_within(cwd: &std::path::Path, checkout: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// The `ext:` key a layout of `checkout` is saved under: `worktreePathDigest` in the UI's
-/// `layoutSync.ts`.
-fn external_layout_key(checkout: &str) -> String {
-    let windows = checkout.starts_with(r"\\?\")
-        || (checkout.as_bytes().get(1) == Some(&b':')
-            && matches!(checkout.as_bytes().get(2), Some(b'/' | b'\\')));
-    let canonical = if windows {
-        let path = checkout.replace('\\', "/").to_lowercase();
-        let path = match path.strip_prefix("//?/unc/") {
-            Some(share) => format!("//{share}"),
-            None => path.strip_prefix("//?/").unwrap_or(&path).to_owned(),
-        };
-        path.trim_end_matches('/').to_owned()
-    } else {
-        checkout.trim_end_matches('/').to_owned()
-    };
-    let hash = |seed: u32| {
-        canonical.encode_utf16().fold(seed, |hash, unit| {
-            (hash ^ u32::from(unit)).wrapping_mul(0x0100_0193)
-        })
-    };
-    format!("ext:{:08x}{:08x}", hash(0x811c_9dc5), hash(0x9e37_79b9))
-}
-
 /// Whether `pane` is in `checkout`; `None` when nothing tells.
 fn is_in_checkout(pane: &WorkspacePane, checkout: &Checkout) -> Option<bool> {
     let in_folder = pane
@@ -142,9 +118,9 @@ fn is_in_checkout(pane: &WorkspacePane, checkout: &Checkout) -> Option<bool> {
     match key.strip_prefix("wt:") {
         Some(slug) if slug != checkout.identity.slug => Some(false),
         Some(_) => (!checkout.slug_shared).then_some(true),
-        None => key
-            .starts_with("ext:")
-            .then(|| key == external_layout_key(&checkout.path)),
+        None => key.starts_with("ext:").then(|| {
+            key == ferryx_foundation::worktree_naming::worktree_digest_key(&checkout.path)
+        }),
     }
 }
 
@@ -570,7 +546,7 @@ mod tests {
         assert_eq!(pane(Some("/repo"), None, None), Some(false));
         assert_eq!(pane(None, None, Some("wt:feat")), Some(true));
         assert_eq!(pane(None, None, Some("wt:feat-2")), Some(false));
-        let key = external_layout_key("/repo/wt/feat/");
+        let key = ferryx_foundation::worktree_naming::worktree_digest_key("/repo/wt/feat/");
         assert_eq!(pane(None, None, Some(&key)), Some(true));
         assert_eq!(pane(None, None, Some("ext:0000000000000000")), Some(false));
         assert_eq!(pane(None, None, None), None);
@@ -587,19 +563,6 @@ mod tests {
         assert_eq!(
             in_checkout(vec![saved], &shared).map(|panes| panes.len()),
             Err("WORKTREE_PANES_UNKNOWN".to_owned())
-        );
-    }
-
-    /// The same paths and values as "digests an external worktree path" in the UI's `layoutSync.test.ts`.
-    #[test]
-    fn an_external_layout_key_is_the_one_the_desktop_saves_under() {
-        assert_eq!(external_layout_key("/repo/wt/feat"), "ext:a02f472d64efd099");
-        for spelled in [r"C:\Repo\wt\Feat", r"\\?\c:\repo\wt\feat\"] {
-            assert_eq!(external_layout_key(spelled), "ext:7b5d2652bc11432e");
-        }
-        assert_eq!(
-            external_layout_key(r"\\?\UNC\Host\share\Feat"),
-            "ext:6502db4a08d97a26"
         );
     }
 
