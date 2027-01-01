@@ -90,7 +90,10 @@ function coreHost() {
     async openTunnelOver(params, carrier, timeoutMs) {
       const channel = channels.size;
       channels.set(channel, carrier);
-      const tunnel = await ask<number>("open", { params, timeoutMs, channel });
+      const tunnel = await ask<number>("open", { params, timeoutMs, channel }).catch((error: Error) => {
+        say(`over the channel: ${error.message}`);
+        throw error;
+      });
       opened.push("webrtc");
       return tunnelOf(tunnel);
     },
@@ -194,6 +197,17 @@ const createPeerConnection = ((configuration) => {
   for (const name of ["iceconnectionstatechange", "connectionstatechange", "icegatheringstatechange"]) {
     peer.addEventListener(name, () => say(`${name}: ice ${peer.iceConnectionState}, peer ${peer.connectionState}, gathering ${peer.iceGatheringState}`));
   }
+  // werift knows node's Buffer where a phone's WebRTC takes and gives ArrayBuffers.
+  const create = peer.createDataChannel.bind(peer);
+  peer.createDataChannel = (label: string, init: object) => {
+    const channel = create(label, init);
+    const listen = channel.addEventListener.bind(channel);
+    const send = channel.send.bind(channel);
+    channel.send = (data: Uint8Array) => send(Buffer.from(data));
+    channel.addEventListener = (name: string, listener: (event: object) => void) =>
+      listen(name, name !== "message" ? listener : ({ data }: { data: Buffer | string }) => listener({ data: typeof data === "string" ? data : new Uint8Array(data).buffer }));
+    return channel;
+  };
   return peer;
 }) as CreatePeerConnection;
 
