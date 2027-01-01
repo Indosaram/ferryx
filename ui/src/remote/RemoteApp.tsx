@@ -2598,12 +2598,9 @@ export const RemoteHostConnection: React.FC<{
   );
   // Before any composer reads a stored text, here and when the session changes.
   const [claimDrafts] = useState(() => {
-    const restored = accountSessionToken;
     const claim = () => {
       const accountId = getStoredAccountId(relayUrl);
-      if (accountId) {
-        claimAccountDrafts(window.localStorage, accountId, getStoredAccountSessionToken(relayUrl) === restored);
-      }
+      if (accountId) claimAccountDrafts(window.localStorage, accountId);
     };
     claim();
     return claim;

@@ -20,31 +20,26 @@ describe("unsent texts and the account they belong to", () => {
     for (const [key, value] of Object.entries({ ...TEXTS, ...SETTING })) localStorage.setItem(key, value);
   });
 
-  it("gives texts without an owner to the account of the stored session", () => {
-    claimAccountDrafts(localStorage, "account-a", true);
-    claimAccountDrafts(localStorage, "account-a", false);
+  it("keeps texts written without an account, and gives them to the first one that signs in", () => {
+    claimAccountDrafts(localStorage, "account-a");
+    claimAccountDrafts(localStorage, "account-a");
     expect(stored()).toEqual({ ...TEXTS, ...SETTING });
     expect(JSON.stringify(localStorage)).not.toContain("account-a");
   });
 
-  it("removes texts without an owner when someone signs in anew", () => {
-    claimAccountDrafts(localStorage, "account-a", false);
-    expect(stored()).toEqual(SETTING);
-  });
-
-  it.each([true, false])("removes the texts of another account (stored session: %s)", (restored) => {
-    claimAccountDrafts(localStorage, "account-a", true);
-    claimAccountDrafts(localStorage, "account-b", restored);
+  it("removes the texts of another account", () => {
+    claimAccountDrafts(localStorage, "account-a");
+    claimAccountDrafts(localStorage, "account-b");
     expect(stored()).toEqual(SETTING);
   });
 
   it("removes everything on a sign-out, and the next account keeps what it writes", () => {
-    claimAccountDrafts(localStorage, "account-a", true);
+    claimAccountDrafts(localStorage, "account-a");
     removeAccountDrafts(localStorage);
     expect(Object.keys(localStorage)).toEqual(Object.keys(SETTING));
-    claimAccountDrafts(localStorage, "account-b", false);
+    claimAccountDrafts(localStorage, "account-b");
     localStorage.setItem("ferryx.chat.composerStash:v1", "[1]");
-    claimAccountDrafts(localStorage, "account-b", true);
+    claimAccountDrafts(localStorage, "account-b");
     expect(stored()).toEqual({ ...SETTING, "ferryx.chat.composerStash:v1": "[1]" });
   });
 
@@ -53,7 +48,7 @@ describe("unsent texts and the account they belong to", () => {
     const set = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
       throw new DOMException("full", "QuotaExceededError");
     });
-    expect(() => claimAccountDrafts(localStorage, "account-a", true)).not.toThrow();
+    expect(() => claimAccountDrafts(localStorage, "account-a")).not.toThrow();
     set.mockRestore();
     warn.mockRestore();
     expect(stored()).toEqual({ ...TEXTS, ...SETTING });

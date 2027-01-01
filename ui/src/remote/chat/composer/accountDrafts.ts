@@ -26,18 +26,18 @@ export function removeAccountDrafts(storage: Storage): void {
 }
 
 /**
- * `accountId` is signed in. Texts of another account are removed. Texts from before there was an owner
- * are this account's only when its session was already stored (`restored`).
+ * `accountId` is signed in. Texts that are known to be another account's are removed. Texts without an
+ * owner were written without an account, or before owners were noted, and become this account's.
  */
-export function claimAccountDrafts(storage: Storage, accountId: string, restored: boolean): void {
+export function claimAccountDrafts(storage: Storage, accountId: string): void {
   const hash = hashOf(accountId);
   const owner = storage.getItem(DRAFT_ACCOUNT_KEY);
   if (owner === hash) return;
-  if (owner !== null || !restored) removeAccountDrafts(storage);
+  if (owner !== null) removeAccountDrafts(storage);
   try {
     storage.setItem(DRAFT_ACCOUNT_KEY, hash);
   } catch {
-    // Without room the texts stay without an owner, and the next sign-in removes them.
+    // Without room the texts stay without an owner; the next start tries again.
     console.warn("The owner of the unsent texts could not be stored");
   }
 }

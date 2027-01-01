@@ -208,6 +208,19 @@ describe("RemoteApp Account Worktree Follow-ups: Sign-out and Worktree Reload Re
     expect(text()).toBe("");
   });
 
+  it("keeps what someone wrote without an account at the first sign-in", async () => {
+    const draftTarget: ChatDraftTarget = { hostId: "mach-phone-1", supervisorId: "bot", threadId: "thr" };
+    saveDraft(localStorage, draftTarget, { text: "unsent", attachments: [] });
+    const queue = "ferryx.referenceChat.queue:h|s";
+    localStorage.setItem(queue, "{}");
+    globalThis.fetch = vi.fn().mockImplementation(() => Promise.resolve(new Response("Not Found", { status: 404 })));
+    render(<RemoteApp />);
+    act(() => storeAccountSessionToken("first-session", window.location.origin, "account-a"));
+    expect(loadDraft(localStorage, draftTarget).text).toBe("unsent");
+    expect(localStorage.getItem(queue)).toBe("{}");
+    expect(localStorage.getItem("ferryx.chatDrafts.account")).not.toBeNull();
+  });
+
   it("Item C: reload with stored target triggers automatic worktree selection once machine is online", async () => {
     storeAccountSessionToken("active-session-token", window.location.origin);
 
