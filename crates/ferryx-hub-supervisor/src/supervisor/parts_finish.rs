@@ -19,7 +19,9 @@ use std::time::Duration;
 use serde::Deserialize;
 use sqlx::SqlitePool;
 
+use crate::storage::WriteTx;
 use ferryx_hub_work::store;
+use ferryx_hub_work::store::pane::{self as pane_record, PaneState};
 
 use super::orchestration::HarnessInfo;
 use super::pane_host::{PaneRole, TurnOutcome};
@@ -801,7 +803,7 @@ impl Finisher {
             return Ok("interrupted by a restart".to_owned());
         };
         let Some(launcher) = self.workers.launcher() else {
-            self.note_state(run_id, "kept").await?;
+            self.note_state(run_id, PaneState::Kept).await?;
             return Ok(format!(
                 "interrupted by a restart; its pane {session} was left open: {}",
                 super::run_queue::NO_PANES
@@ -818,23 +820,21 @@ impl Finisher {
         let stopped = launcher.stop(&session).await;
         Ok(match stopped {
             Ok(()) => {
-                self.note_state(run_id, "closed").await?;
+                self.note_state(run_id, PaneState::Closed).await?;
                 "interrupted by a restart".to_owned()
             }
             Err(error) => {
-                self.note_state(run_id, "kept").await?;
+                self.note_state(run_id, PaneState::Kept).await?;
                 format!("interrupted by a restart; its pane {session} was not stopped: {error}")
             }
         })
     }
 
-    async fn note_state(&self, run_id: &str, state: &str) -> Result<(), SupervisorError> {
-        sqlx::query("UPDATE supervisor_goal_runs SET pane_state = ? WHERE run_id = ?")
-            .bind(state)
-            .bind(run_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+    async fn note_state(&self, run_id: &str, state: PaneState) -> Result<(), SupervisorError> {
+        let mut conn = self.pool.acquire().await?;
+        pane_record::set_pane_state(&mut conn, run_id, state, None)
+            .await
+            .map_err(super::work_apply::store_error)
     }
 
     /// Records the review's pane on its run.
@@ -842,21 +842,30 @@ impl Finisher {
         &self,
         run_id: &str,
         pane: &worker::WorkerPane,
-        state: &str,
+        state: PaneState,
     ) -> Result<(), SupervisorError> {
-        sqlx::query(
-            "UPDATE supervisor_goal_runs SET fap_thread = ?, pane_guard = ?, pane_launch = ?,
-                    pane_request = ?, pane_state = ?
-              WHERE run_id = ?",
-        )
-        .bind(pane.session_id())
-        .bind(pane.guard_id())
-        .bind(worker::launch_request(run_id))
-        .bind(run_id)
-        .bind(state)
-        .bind(run_id)
-        .execute(&self.pool)
-        .await?;
+        let launch = worker::launch_request(run_id);
+        let mut tx = self.pool.begin_write().await?;
+        let launched = pane_record::Launch {
+            launch: &launch,
+            request: Some(run_id),
+            cwd: None,
+        };
+        let opened = pane_record::Pane {
+            session: pane.session_id(),
+            guard: Some(pane.guard_id()),
+            conversation: None,
+        };
+        pane_record::record_launch(&mut tx, run_id, launched)
+            .await
+            .map_err(super::work_apply::store_error)?;
+        pane_record::record_pane(&mut tx, run_id, opened)
+            .await
+            .map_err(super::work_apply::store_error)?;
+        pane_record::set_pane_state(&mut tx, run_id, state, None)
+            .await
+            .map_err(super::work_apply::store_error)?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -881,14 +890,14 @@ impl Finisher {
             worker::Start::Uncertain { pane, why } => {
                 if let Some(pane) = pane {
                     pane.keep();
-                    if let Err(error) = self.note_pane(&run_id, &pane, "kept").await {
+                    if let Err(error) = self.note_pane(&run_id, &pane, PaneState::Kept).await {
                         tracing::warn!(%error, %run_id, "the pane of an uncertain review was not recorded");
                     }
                 }
                 return Err(why);
             }
         };
-        if let Err(error) = self.note_pane(&run_id, &pane, "open").await {
+        if let Err(error) = self.note_pane(&run_id, &pane, PaneState::Open).await {
             if let Err(stop) = pane.stop().await {
                 tracing::warn!(error = %stop, %run_id, "a review whose start was not recorded was not stopped");
             }
@@ -939,18 +948,18 @@ impl Finisher {
         };
         let state = if close {
             match pane.close().await {
-                Ok(()) => "closed",
+                Ok(()) => PaneState::Closed,
                 Err(error) => {
                     tracing::warn!(%error, %run_id, "a finished review pane was not closed; it is left for the owner");
-                    "kept"
+                    PaneState::Kept
                 }
             }
         } else {
             pane.keep();
-            "kept"
+            PaneState::Kept
         };
         if let Err(error) = self.note_state(&run_id, state).await {
-            tracing::warn!(%error, %run_id, state, "the state of a review pane was not recorded");
+            tracing::warn!(%error, %run_id, ?state, "the state of a review pane was not recorded");
         }
         verdict
     }

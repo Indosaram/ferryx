@@ -1,6 +1,8 @@
 use crate::work;
 use ferryx_hub_work::store::StoreError;
-use ferryx_hub_work::{Attempt, Command, NotSentReason, RunOutcome, SendResolution};
+use ferryx_hub_work::{
+    Attempt, Command, NotSentReason, Phase, Refusal, RunOutcome, SendResolution,
+};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
@@ -159,13 +161,15 @@ async fn dispatch_rows(pool: &SqlitePool, goal_id: &str) -> Vec<(String, String,
 }
 
 /// A command the work core refuses: nothing of the goal moves.
-async fn refused(pool: &SqlitePool, goal_id: &str, command: Command) {
+async fn refused(pool: &SqlitePool, goal_id: &str, command: Command) -> Refusal {
     let before = (
         state_of(pool, goal_id).await,
         dispatch_rows(pool, goal_id).await,
     );
     let outcome = work::try_command(pool, goal_id, command).await;
-    assert!(outcome.is_err(), "the command must be refused");
+    let Err(StoreError::Refused(refusal)) = outcome else {
+        panic!("the command must be refused");
+    };
     assert_eq!(
         before,
         (
@@ -173,6 +177,7 @@ async fn refused(pool: &SqlitePool, goal_id: &str, command: Command) {
             dispatch_rows(pool, goal_id).await
         )
     );
+    refusal
 }
 
 async fn fixture_on(pool: SqlitePool) -> Fixture {
@@ -627,17 +632,20 @@ async fn a_stale_revision_is_a_revision_conflict_and_changes_nothing() {
         "the revision-1 intent is superseded"
     );
 
-    refused(pool, goal_id, Command::Pause { revision: 1 }).await;
+    assert_eq!(
+        refused(pool, goal_id, Command::Pause { revision: 1 }).await,
+        Refusal::Stale
+    );
     let cancel = Command::Cancel {
         revision: 1,
         cancelled_with: Vec::new(),
     };
-    refused(pool, goal_id, cancel).await;
+    assert_eq!(refused(pool, goal_id, cancel).await, Refusal::Stale);
     let stale = Command::Correct {
         revision: 1,
         text: "Use DONE".to_owned(),
     };
-    refused(pool, goal_id, stale).await;
+    assert_eq!(refused(pool, goal_id, stale).await, Refusal::Stale);
     assert_eq!(state_of(pool, goal_id).await, (RunState::Ready, 2));
 
     let corrected = work::correct(pool, goal_id, 2, "Use DONE instead of READY.").await;
@@ -654,7 +662,7 @@ async fn a_stale_revision_is_a_revision_conflict_and_changes_nothing() {
         harness_id: String::new(),
         account_id: String::new(),
     };
-    refused(pool, goal_id, second).await;
+    assert_eq!(refused(pool, goal_id, second).await, Refusal::Stale);
 }
 
 #[tokio::test]
@@ -852,7 +860,10 @@ async fn unknown_vocabulary_and_malformed_input_are_refused() {
         request_revision: 1,
         evidence_id: "evidence".to_owned(),
     };
-    refused(pool, goal_id, passed).await;
+    assert_eq!(
+        refused(pool, goal_id, passed).await,
+        Refusal::InvalidPhase(Phase::Queued)
+    );
     let cancel = Command::Cancel {
         revision: 1,
         cancelled_with: Vec::new(),
@@ -864,12 +875,18 @@ async fn unknown_vocabulary_and_malformed_input_are_refused() {
         0,
         "cancelling supersedes the unsent intent"
     );
-    refused(pool, goal_id, Command::Resume { revision: 2 }).await;
+    assert_eq!(
+        refused(pool, goal_id, Command::Resume { revision: 2 }).await,
+        Refusal::InvalidPhase(Phase::Cancelled)
+    );
     let late = Command::Correct {
         revision: 2,
         text: "too late".to_owned(),
     };
-    refused(pool, goal_id, late).await;
+    assert_eq!(
+        refused(pool, goal_id, late).await,
+        Refusal::InvalidPhase(Phase::Cancelled)
+    );
 }
 
 #[tokio::test]
@@ -1091,23 +1108,38 @@ async fn dispatch_receipts_keep_claimed_started_and_settled_apart() {
     let request_id = admitted.dispatch_request_id.as_str();
     let attempt = work::claim(pool, goal_id).await;
 
-    refused(pool, goal_id, ended(&attempt)).await;
+    assert_eq!(
+        refused(pool, goal_id, ended(&attempt)).await,
+        Refusal::InvalidPhase(Phase::Sending)
+    );
     assert_eq!(dispatch_state(pool, request_id).await, "claimed");
     let mut other_run = attempt.clone();
     other_run.run_id = "run-other".to_owned();
-    refused(pool, goal_id, started_as(&other_run, "pane-7")).await;
+    assert_eq!(
+        refused(pool, goal_id, started_as(&other_run, "pane-7")).await,
+        Refusal::Stale
+    );
 
     work::command(pool, goal_id, started_as(&attempt, "pane-7")).await;
     assert_eq!(dispatch_state(pool, request_id).await, "started");
     let binding = execution_binding_of(pool, goal_id).await.unwrap().unwrap();
     assert_eq!(binding.provider_session_id.as_deref(), Some("pane-7"));
-    refused(pool, goal_id, started_as(&attempt, "pane-7")).await;
-    refused(pool, goal_id, ended(&other_run)).await;
+    assert_eq!(
+        refused(pool, goal_id, started_as(&attempt, "pane-7")).await,
+        Refusal::InvalidPhase(Phase::Running)
+    );
+    assert_eq!(
+        refused(pool, goal_id, ended(&other_run)).await,
+        Refusal::Stale
+    );
 
     work::command(pool, goal_id, ended(&attempt)).await;
     assert_eq!(dispatch_state(pool, request_id).await, "settled");
     assert_eq!(state_of(pool, goal_id).await, (RunState::Verifying, 1));
-    refused(pool, goal_id, ended(&attempt)).await;
+    assert_eq!(
+        refused(pool, goal_id, ended(&attempt)).await,
+        Refusal::InvalidPhase(Phase::Checking)
+    );
 }
 
 #[tokio::test]
@@ -1120,19 +1152,25 @@ async fn an_owner_pause_fences_stale_commands_and_blocks_dispatch() {
     assert_eq!(state_of(pool, goal_id).await, (RunState::Paused, 2));
 
     // Decisions made before the pause, against revision 1.
-    refused(pool, goal_id, Command::Pause { revision: 1 }).await;
-    refused(pool, goal_id, Command::Resume { revision: 1 }).await;
+    assert_eq!(
+        refused(pool, goal_id, Command::Pause { revision: 1 }).await,
+        Refusal::Stale
+    );
+    assert_eq!(
+        refused(pool, goal_id, Command::Resume { revision: 1 }).await,
+        Refusal::Stale
+    );
     let claim = || Command::Claim {
         run_id: "while-paused".to_owned(),
         harness_id: String::new(),
         account_id: String::new(),
     };
-    refused(pool, goal_id, claim()).await;
+    assert_eq!(refused(pool, goal_id, claim()).await, Refusal::Blocked);
 
     work::command(pool, goal_id, Command::Resume { revision: 2 }).await;
     assert_eq!(state_of(pool, goal_id).await.0, RunState::Ready);
     work::claim(pool, goal_id).await;
-    refused(pool, goal_id, claim()).await;
+    assert_eq!(refused(pool, goal_id, claim()).await, Refusal::Stale);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1193,7 +1231,10 @@ async fn an_uncertain_dispatch_reconciles_to_the_run_that_happened() {
     // A late receipt must name this attempt's generation.
     let mut wrong_generation = attempt.clone();
     wrong_generation.generation += 1;
-    refused(pool, goal_id, started_as(&wrong_generation, "pane-7")).await;
+    assert_eq!(
+        refused(pool, goal_id, started_as(&wrong_generation, "pane-7")).await,
+        Refusal::Stale
+    );
 
     work::command(pool, goal_id, started_as(&attempt, "pane-7")).await;
     assert_eq!(state_of(pool, goal_id).await.0, RunState::Running);
@@ -1448,8 +1489,11 @@ async fn a_late_receipt_of_a_resent_dispatch_leaves_the_newer_run_live() {
     assert_ne!(second.request, first.request, "a resend is a new request");
     work::command(pool, goal_id, started_as(&second, "S1")).await;
 
-    refused(pool, goal_id, started_as(&first, "S1")).await;
-    refused(pool, goal_id, ended(&first)).await;
+    assert_eq!(
+        refused(pool, goal_id, started_as(&first, "S1")).await,
+        Refusal::InvalidPhase(Phase::Running)
+    );
+    assert_eq!(refused(pool, goal_id, ended(&first)).await, Refusal::Stale);
     assert_ne!(dispatch_state(pool, r1).await, "started");
     assert!(live(pool, goal_id).await);
 
@@ -1473,7 +1517,7 @@ async fn a_live_run_resumes_to_running_and_refuses_new_claims() {
         harness_id: String::new(),
         account_id: String::new(),
     };
-    refused(pool, &goal_id, claim).await;
+    assert_eq!(refused(pool, &goal_id, claim).await, Refusal::Stale);
     assert!(live(pool, &goal_id).await);
 }
 
@@ -1495,8 +1539,14 @@ async fn a_dispatch_claimed_before_an_owner_hold_is_released_before_transmit() {
     work::command(pool, goal_id, not_sent(&attempt)).await;
     assert_eq!(dispatch_state(pool, r1).await, "released");
     assert_eq!(state_of(pool, goal_id).await, (RunState::Paused, 2));
-    refused(pool, goal_id, not_sent(&attempt)).await;
-    refused(pool, goal_id, started_as(&attempt, "S1")).await;
+    assert_eq!(
+        refused(pool, goal_id, not_sent(&attempt)).await,
+        Refusal::InvalidPhase(Phase::Queued)
+    );
+    assert_eq!(
+        refused(pool, goal_id, started_as(&attempt, "S1")).await,
+        Refusal::InvalidPhase(Phase::Queued)
+    );
 
     // A correction during the claim: the released send goes again with the corrected text.
     let goal_id = admit(&fixture, "msg-2").await.goal_id;
@@ -1533,9 +1583,9 @@ async fn scenario_a_a_dispatch_in_flight_blocks_every_path_to_a_second_send() {
         harness_id: String::new(),
         account_id: String::new(),
     };
-    refused(pool, goal_id, claim()).await;
+    assert_eq!(refused(pool, goal_id, claim()).await, Refusal::Stale);
     let r2 = work::correct(pool, goal_id, 1, "Second instruction.").await;
-    refused(pool, goal_id, claim()).await;
+    assert_eq!(refused(pool, goal_id, claim()).await, Refusal::Stale);
     assert!(ready_dispatches(pool, 10).await.unwrap().is_empty());
     let forced = sqlx::query(
         "UPDATE supervisor_dispatches SET state = 'claimed', claimed_at = 't' WHERE request_id = ?",
@@ -1551,7 +1601,7 @@ async fn scenario_a_a_dispatch_in_flight_blocks_every_path_to_a_second_send() {
 
     work::command(pool, goal_id, started_as(&attempt, "S1")).await;
     assert!(live(pool, goal_id).await);
-    refused(pool, goal_id, claim()).await;
+    assert_eq!(refused(pool, goal_id, claim()).await, Refusal::Stale);
 }
 
 /// Review scenario B: a claim left across a pause and resume stays the one in flight, and a
@@ -1569,10 +1619,13 @@ async fn scenario_b_a_stale_release_never_reopens_a_goal_with_a_newer_claim() {
         harness_id: String::new(),
         account_id: String::new(),
     };
-    refused(pool, &goal_id, claim).await;
+    assert_eq!(refused(pool, &goal_id, claim).await, Refusal::Stale);
     work::command(pool, &goal_id, not_sent(&first)).await;
     work::claim(pool, &goal_id).await;
-    refused(pool, &goal_id, not_sent(&first)).await;
+    assert_eq!(
+        refused(pool, &goal_id, not_sent(&first)).await,
+        Refusal::Stale
+    );
     assert_eq!(state_of(pool, &goal_id).await.0, RunState::Dispatching);
 }
 
@@ -1597,7 +1650,10 @@ async fn scenario_c_a_released_resend_does_not_revive_the_original() {
     )
     .await;
     work::command(pool, &goal_id, not_sent(&second)).await;
-    refused(pool, &goal_id, started_as(&first, "S1")).await;
+    assert_eq!(
+        refused(pool, &goal_id, started_as(&first, "S1")).await,
+        Refusal::InvalidPhase(Phase::Queued)
+    );
     assert!(!live(pool, &goal_id).await);
 }
 
@@ -1620,8 +1676,11 @@ async fn an_unconfirmed_claim_is_uncertain_until_the_owner_answers() {
         harness_id: String::new(),
         account_id: String::new(),
     };
-    refused(pool, goal_id, claim).await;
-    refused(pool, goal_id, unknown(&attempt)).await;
+    assert_eq!(refused(pool, goal_id, claim).await, Refusal::Stale);
+    assert_eq!(
+        refused(pool, goal_id, unknown(&attempt)).await,
+        Refusal::Stale
+    );
 
     resend(pool, goal_id).await;
     assert_eq!(state_of(pool, goal_id).await.0, RunState::Ready);

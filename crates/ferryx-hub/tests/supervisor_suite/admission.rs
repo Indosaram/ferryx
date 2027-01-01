@@ -1373,7 +1373,18 @@ async fn a_refusal_of_a_request_the_owner_revoked_is_not_resent() {
     );
     // The revocation is the hub's own: it is not counted as the pane refusing.
     assert_eq!(refused_record(&pool, &goal_id).await, None);
-    assert_eq!(refused_record(&pool, &goal_id).await, None);
+    // The instruction waits under a new request; the revoked one is never typed.
+    let control = Arc::new(RecordingControl::observing());
+    let later = dispatcher(&pool, control.clone());
+    later.sweep().await;
+    later.drain().await;
+    assert!(
+        sends(&control)
+            .iter()
+            .all(|(_, _, request)| *request != work.receipt.dispatch_request_id),
+        "{:?}",
+        sends(&control)
+    );
 }
 
 #[tokio::test]

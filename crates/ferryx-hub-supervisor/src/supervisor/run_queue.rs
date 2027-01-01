@@ -25,8 +25,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use ferryx_hub_work::store::pane::{self as pane_record, PaneState};
 use ferryx_hub_work::{
-    store, Attempt, BlockKind, Command, NotSentReason, Phase, RunFailure, RunOutcome,
+    store, Attempt, BlockKind, BlockRef, Command, NotSentReason, Phase, RunFailure, RunOutcome,
 };
 use serde_json::Value;
 use sqlx::{SqliteConnection, SqlitePool};
@@ -170,6 +171,10 @@ fn code_only(code: String) -> RunFailure {
         text: String::new(),
     }
 }
+
+/// The block of a run whose result cannot be read yet, and how long that is waited for.
+const RESULT_UNREAD: &str = "RUN_RESULT_UNREAD";
+const RESULT_UNREAD_LIMIT_MS: i64 = 10 * 60 * 1000;
 
 fn left_live(run_id: &str) -> String {
     format!("run {run_id} may still be live and was not stopped")
@@ -496,14 +501,10 @@ impl RunQueue {
 
     /// Records that the pane `session` is gone.
     async fn pane_closed(&self, session: &str) -> Result<(), SupervisorError> {
-        sqlx::query(
-            "UPDATE supervisor_goal_runs SET pane_state = 'closed'
-              WHERE fap_thread = ? AND pane_state IN ('open','kept')",
-        )
-        .bind(session)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        let mut conn = self.pool.acquire().await?;
+        pane_record::close_session(&mut conn, session)
+            .await
+            .map_err(work_apply::store_error)
     }
 
     /// The harness of goals that name none; otherwise the first available one.
@@ -866,7 +867,7 @@ impl RunQueue {
         if let Some(outcome) = outcome {
             let close = matches!(outcome, Outcome::Succeeded(_) | Outcome::Stopped(_));
             match self.finish(&run.run_id, &goal_id, outcome).await {
-                Ok(()) => self.settle_pane(&run, close).await,
+                Ok(_) => self.settle_pane(&run, close).await,
                 Err(error) => {
                     tracing::error!(%error, %goal_id, run_id = %run.run_id, "the end of a run was not recorded");
                     // Nothing is closed that the stored record does not account for.
@@ -891,27 +892,51 @@ impl RunQueue {
         };
         let state = if close {
             match pane.close().await {
-                Ok(()) => "closed",
+                Ok(()) => pane_record::PaneState::Closed,
                 Err(error) => {
                     tracing::warn!(%error, run_id = %run.run_id, "a finished worker pane was not closed; it is left for the owner");
-                    "kept"
+                    pane_record::PaneState::Kept
                 }
             }
         } else {
             pane.keep();
-            "kept"
+            pane_record::PaneState::Kept
         };
-        let recorded = sqlx::query(
-            "UPDATE supervisor_goal_runs SET pane_state = ?, pane_conversation = COALESCE(?, pane_conversation)
-              WHERE run_id = ?",
-        )
-        .bind(state)
-        .bind(pane.conversation())
-        .bind(&run.run_id)
-        .execute(&self.pool)
-        .await;
-        if let Err(error) = recorded {
-            tracing::warn!(%error, run_id = %run.run_id, state, "the state of a worker pane was not recorded");
+        self.set_pane(&run.run_id, state, pane.conversation()).await;
+    }
+
+    async fn set_pane(&self, run_id: &str, state: PaneState, conversation: Option<&str>) {
+        let recorded = async {
+            let mut conn = self.pool.acquire().await?;
+            pane_record::set_pane_state(&mut conn, run_id, state, conversation)
+                .await
+                .map_err(work_apply::store_error)
+        };
+        if let Err(error) = recorded.await {
+            tracing::warn!(%error, %run_id, ?state, "the state of a worker pane was not recorded");
+        }
+    }
+
+    /// Gives up a pane nothing was typed into, and records what became of it.
+    async fn discard(&self, run_id: &str, opened: pane::Opened) {
+        if opened.discard().await {
+            self.set_pane(run_id, pane_record::PaneState::Closed, None)
+                .await;
+            return;
+        }
+        self.release_pane(run_id).await;
+    }
+
+    /// A pane recorded open that was handed nothing holds no worker.
+    async fn release_pane(&self, run_id: &str) {
+        let released = async {
+            let mut conn = self.pool.acquire().await?;
+            pane_record::release_open(&mut conn, run_id)
+                .await
+                .map_err(work_apply::store_error)
+        };
+        if let Err(error) = released.await {
+            tracing::warn!(%error, %run_id, "an unused worker pane was not released");
         }
     }
 
@@ -1095,7 +1120,7 @@ impl RunQueue {
             Ok(opened) => {
                 // A hub that stops from here on finds the pane by its record ([`Self::recover`]).
                 if let Err(error) = self.opened(run, opened.pane()).await {
-                    opened.discard().await;
+                    self.discard(&run.run_id, opened).await;
                     return Some(Outcome::Failed(format!(
                         "the pane was not recorded: {error}"
                     )));
@@ -1103,7 +1128,7 @@ impl RunQueue {
                 // The last check, and the durable record that typing begins: without it a
                 // restart knows nothing was typed.
                 if let Err(error) = self.handing(run).await {
-                    opened.discard().await;
+                    self.discard(&run.run_id, opened).await;
                     return Some(Outcome::Stopped(error.to_string()));
                 }
                 pane::hand(opened, &prompt).await
@@ -1115,9 +1140,13 @@ impl RunQueue {
             // No hub control socket yet (a hub that is still starting): the run is given up
             // without counting against the goal or its agent, and the goal waits its turn again.
             pane::Start::Refused(error) if error.code == super::pane_host::GUARD_UNAVAILABLE => {
-                return Some(Outcome::Stopped(format!("{GUARD_WAIT}{error}")))
+                self.release_pane(&run.run_id).await;
+                return Some(Outcome::Stopped(format!("{GUARD_WAIT}{error}")));
             }
-            pane::Start::Refused(error) => return Some(Outcome::Failed(error.to_string())),
+            pane::Start::Refused(error) => {
+                self.release_pane(&run.run_id).await;
+                return Some(Outcome::Failed(error.to_string()));
+            }
             pane::Start::Uncertain { pane, why } => {
                 if let Some(pane) = pane {
                     if let Err(error) = self.started(run, &pane).await {
@@ -1306,17 +1335,19 @@ impl RunQueue {
         run: &AdmittedRun,
         spec: &pane::WorkerSpec,
     ) -> Result<(), SupervisorError> {
-        sqlx::query(
-            "UPDATE supervisor_goal_runs SET pane_launch = ?, pane_request = ?, pane_cwd = ?
-              WHERE run_id = ?",
+        let launch = pane::launch_request(&run.run_id);
+        let mut conn = self.pool.acquire().await?;
+        pane_record::record_launch(
+            &mut conn,
+            &run.run_id,
+            pane_record::Launch {
+                launch: &launch,
+                request: Some(&run.run_id),
+                cwd: Some(&spec.cwd),
+            },
         )
-        .bind(pane::launch_request(&run.run_id))
-        .bind(&run.run_id)
-        .bind(&spec.cwd)
-        .bind(&run.run_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        .await
+        .map_err(work_apply::store_error)
     }
 
     /// Records the pane opened for the run before the work is handed to it, so a hub that stops in
@@ -1340,27 +1371,14 @@ impl RunQueue {
         run: &AdmittedRun,
         pane: &pane::WorkerPane,
     ) -> Result<(), SupervisorError> {
-        let session = pane.session_id();
-        sqlx::query(
-            "UPDATE supervisor_goal_runs SET pane_state = 'closed'
-              WHERE fap_thread = ? AND run_id <> ? AND pane_state = 'kept'",
-        )
-        .bind(session)
-        .bind(&run.run_id)
-        .execute(&mut *conn)
-        .await?;
-        sqlx::query(
-            "UPDATE supervisor_goal_runs SET fap_thread = ?, pane_guard = ?, pane_state = 'open',
-                    pane_conversation = COALESCE(?, pane_conversation)
-              WHERE run_id = ?",
-        )
-        .bind(session)
-        .bind(pane.guard_id())
-        .bind(pane.conversation())
-        .bind(&run.run_id)
-        .execute(&mut *conn)
-        .await?;
-        Ok(())
+        let record = pane_record::Pane {
+            session: pane.session_id(),
+            guard: Some(pane.guard_id()),
+            conversation: pane.conversation(),
+        };
+        pane_record::record_pane(conn, &run.run_id, record)
+            .await
+            .map_err(work_apply::store_error)
     }
 
     async fn handing(&self, run: &AdmittedRun) -> Result<(), SupervisorError> {
@@ -1373,11 +1391,9 @@ impl RunQueue {
         if let Some(why) = super::claim_moved(&mut tx, request_id).await?.2 {
             return Err(SupervisorError::Invalid(why));
         }
-        sqlx::query("UPDATE supervisor_goal_runs SET handed_at = ? WHERE run_id = ?")
-            .bind(now_rfc3339())
-            .bind(&run.run_id)
-            .execute(&mut *tx)
-            .await?;
+        pane_record::record_handed(&mut tx, &run.run_id, &now_rfc3339())
+            .await
+            .map_err(work_apply::store_error)?;
         tx.commit().await?;
         Ok(())
     }
@@ -1538,11 +1554,11 @@ impl RunQueue {
             }
             Err(error) => return Err(work_apply::store_error(error)),
         }
-        sqlx::query("UPDATE supervisor_goal_runs SET pane_request = ? WHERE run_id = ?")
-            .bind(&request_id)
-            .bind(&run.run_id)
-            .execute(&self.pool)
-            .await?;
+        let mut conn = self.pool.acquire().await?;
+        pane_record::record_request(&mut conn, &run.run_id, &request_id)
+            .await
+            .map_err(work_apply::store_error)?;
+        drop(conn);
         let mut conn = self.pool.acquire().await?;
         let steered = super::require_dispatch(&mut conn, &request_id).await?;
         self.runtime.revocations().forget(&run.dispatch.request_id);
@@ -1559,7 +1575,7 @@ impl RunQueue {
         run_id: &str,
         goal_id: &str,
         outcome: Outcome,
-    ) -> Result<(), SupervisorError> {
+    ) -> Result<bool, SupervisorError> {
         let work = work_apply::load(&self.pool, goal_id).await?;
         let claimed = work
             .attempt()
@@ -1570,7 +1586,8 @@ impl RunQueue {
                 generation: claimed.generation,
                 run_id: run_id.to_owned(),
             };
-            return self.finish_unstarted(goal_id, attempt, outcome).await;
+            self.finish_unstarted(goal_id, attempt, outcome).await?;
+            return Ok(true);
         }
         let mut failed_for_good = None;
         let outcome = match outcome {
@@ -1610,8 +1627,7 @@ impl RunQueue {
             outcome,
             failed_for_good,
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     async fn finish_unstarted(
@@ -1652,14 +1668,17 @@ impl RunQueue {
                 return Ok(());
             }
         };
-        work_apply::not_sent(&self.pool, &self.runtime, goal_id, &attempt, reason, block)
-            .await
-            .map_err(work_apply::store_error)?;
-        sqlx::query("UPDATE supervisor_goal_runs SET failure = ? WHERE run_id = ?")
-            .bind(failure)
-            .bind(&run_id)
-            .execute(&self.pool)
-            .await?;
+        work_apply::not_sent(
+            &self.pool,
+            &self.runtime,
+            goal_id,
+            &attempt,
+            reason,
+            block,
+            failure.as_deref(),
+        )
+        .await
+        .map_err(work_apply::store_error)?;
         Ok(())
     }
 
@@ -1749,14 +1768,23 @@ impl RunQueue {
             };
             if !handed {
                 // A pane this claim opened holds no instruction: it is closed, never typed into.
-                sqlx::query(
-                    "UPDATE supervisor_goal_runs SET stop_asked_at = ?
-                      WHERE run_id = ? AND pane_state = 'open' AND pane_request IS NOT NULL",
+                let launched: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs
+                      WHERE run_id = ? AND pane_state = 'open' AND pane_request IS NOT NULL)",
                 )
-                .bind(chrono::Utc::now().to_rfc3339())
                 .bind(&attempt.run_id)
-                .execute(&self.pool)
+                .fetch_one(&self.pool)
                 .await?;
+                if launched {
+                    let mut conn = self.pool.acquire().await?;
+                    pane_record::ask_stop(
+                        &mut conn,
+                        &attempt.run_id,
+                        &chrono::Utc::now().to_rfc3339(),
+                    )
+                    .await
+                    .map_err(work_apply::store_error)?;
+                }
                 let pane: Option<String> = sqlx::query_scalar(
                     "SELECT fap_thread FROM supervisor_goal_runs
                       WHERE run_id = ? AND stop_asked_at IS NOT NULL AND pane_state = 'open'",
@@ -1872,20 +1900,18 @@ impl RunQueue {
         session: &str,
         request: &str,
     ) -> Result<(), SupervisorError> {
-        let Some(launcher) = self.workers.launcher() else {
-            return self
-                .finish(run_id, goal_id, Outcome::Uncertain(left_live(run_id)))
-                .await;
+        let read = match self.workers.launcher() {
+            Some(launcher) => match launcher.host().turn_result(request).await {
+                Ok(outcome) => Ok((launcher, outcome)),
+                Err(error) => Err(error.to_string()),
+            },
+            None => Err("the pane launcher is not installed yet".to_owned()),
         };
-        let outcome = match launcher.host().turn_result(request).await {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                tracing::warn!(%error, run_id, "the result of a run left by an earlier process was not read");
-                return self
-                    .finish(run_id, goal_id, Outcome::Uncertain(left_live(run_id)))
-                    .await;
-            }
+        let (launcher, outcome) = match read {
+            Ok(read) => read,
+            Err(why) => return self.await_result(run_id, goal_id, &why).await,
         };
+        self.result_read(goal_id).await?;
         let usage = match &outcome {
             TurnOutcome::Finished { usage, .. } => *usage,
             _ => None,
@@ -1903,21 +1929,21 @@ impl RunQueue {
                 let stopped = launcher.stop(session).await;
                 if let Err(error) = stopped {
                     tracing::warn!(%error, run_id, "a run left by an earlier process was not stopped");
-                    return self
-                        .finish(run_id, goal_id, Outcome::Uncertain(left_live(run_id)))
-                        .await;
+                    self.finish(run_id, goal_id, Outcome::Uncertain(left_live(run_id)))
+                        .await?;
+                    return Ok(());
                 }
                 record_turn(&self.pool, request, Some(goal_id), harness, None)
                     .await
                     .map_err(guard_error)?;
                 self.pane_closed(session).await?;
-                return self
-                    .finish(
-                        run_id,
-                        goal_id,
-                        Outcome::Stopped("the hub restarted during the run".into()),
-                    )
-                    .await;
+                self.finish(
+                    run_id,
+                    goal_id,
+                    Outcome::Stopped("the hub restarted during the run".into()),
+                )
+                .await?;
+                return Ok(());
             }
             TurnOutcome::Finished { text, .. } => Outcome::Succeeded(text),
             TurnOutcome::Failed { code, message } => Outcome::Failed(format!("{code}: {message}")),
@@ -1935,24 +1961,83 @@ impl RunQueue {
             .await
             .map_err(guard_error)?;
         let close = matches!(ended, Outcome::Succeeded(_) | Outcome::Stopped(_));
-        self.finish(run_id, goal_id, ended).await?;
+        // A result nothing recorded keeps its pane.
+        if !self.finish(run_id, goal_id, ended).await? {
+            return Ok(());
+        }
         let state = if close {
             match launcher.close(session).await {
-                Ok(()) => "closed",
+                Ok(()) => PaneState::Closed,
                 Err(error) => {
                     tracing::warn!(%error, run_id, "a finished worker pane was not closed; it is left for the owner");
-                    "kept"
+                    PaneState::Kept
                 }
             }
         } else {
-            "kept"
+            PaneState::Kept
         };
-        sqlx::query("UPDATE supervisor_goal_runs SET pane_state = ? WHERE run_id = ?")
-            .bind(state)
-            .bind(run_id)
-            .execute(&self.pool)
+        self.set_pane(run_id, state, None).await;
+        Ok(())
+    }
+
+    /// Leaves a run whose result cannot be read yet alone, and says so on its goal. The block's
+    /// own opening time bounds the wait; past it the owner is asked.
+    async fn await_result(
+        &self,
+        run_id: &str,
+        goal_id: &str,
+        why: &str,
+    ) -> Result<(), SupervisorError> {
+        let work = work_apply::load(&self.pool, goal_id).await?;
+        let reference = Some(BlockRef::Code(RESULT_UNREAD.to_owned()));
+        let since = work
+            .blocks
+            .iter()
+            .find(|block| block.reference == reference)
+            .map(|block| block.opened_at_ms);
+        let Some(since) = since else {
+            let open = Command::OpenBlock {
+                kind: BlockKind::HostUnreachable,
+                reference,
+                detail: Some(format!(
+                    "{RESULT_UNREAD}: the result of the run is not readable yet ({why})"
+                )),
+            };
+            return work_apply::apply(&self.pool, &self.runtime, goal_id, vec![open])
+                .await
+                .map(drop)
+                .map_err(work_apply::store_error);
+        };
+        if chrono::Utc::now().timestamp_millis() - since < RESULT_UNREAD_LIMIT_MS {
+            return Ok(());
+        }
+        tracing::warn!(
+            run_id,
+            goal_id,
+            why,
+            "the result of a run was not read in time"
+        );
+        self.result_read(goal_id).await?;
+        self.finish(run_id, goal_id, Outcome::Uncertain(left_live(run_id)))
             .await?;
         Ok(())
+    }
+
+    /// Closes the block of a result that was awaited.
+    async fn result_read(&self, goal_id: &str) -> Result<(), SupervisorError> {
+        let reference = Some(BlockRef::Code(RESULT_UNREAD.to_owned()));
+        let work = work_apply::load(&self.pool, goal_id).await?;
+        if !work.blocks.iter().any(|block| block.reference == reference) {
+            return Ok(());
+        }
+        let close = Command::CloseBlock {
+            kind: BlockKind::HostUnreachable,
+            reference,
+        };
+        work_apply::apply(&self.pool, &self.runtime, goal_id, vec![close])
+            .await
+            .map(drop)
+            .map_err(work_apply::store_error)
     }
 
     /// Settles run `run_id`, which an earlier version started on a harness thread of its own and

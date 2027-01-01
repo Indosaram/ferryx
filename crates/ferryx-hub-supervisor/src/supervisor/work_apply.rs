@@ -3,7 +3,7 @@
 
 use super::stop_workers::{stop_asked_workers, Stop};
 use crate::agent_control::AgentControl;
-use ferryx_hub_work::store::{self, Applied, Context, StoreError};
+use ferryx_hub_work::store::{self, pane, Applied, Context, StoreError};
 use ferryx_hub_work::{
     Attempt, BlockKind, BlockRef, Command, DispatchState, NotSentReason, Phase, RunFailure,
     RunOutcome, Work,
@@ -100,13 +100,26 @@ pub(super) async fn not_sent(
     attempt: &Attempt,
     reason: NotSentReason,
     then: Option<Command>,
+    failure: Option<&str>,
 ) -> Result<Applied, StoreError> {
-    let mut commands = vec![Command::NotSent {
+    let mut tx = pool.begin_write().await?;
+    let command = Command::NotSent {
         attempt: attempt.clone(),
         reason,
-    }];
-    commands.extend(then);
-    apply(pool, rt, goal_id, commands).await
+    };
+    let mut applied = apply_in(&mut tx, rt, goal_id, command).await?;
+    if let Some(then) = then {
+        let next = apply_in(&mut tx, rt, goal_id, then).await?;
+        applied.goals = next.goals;
+        applied.stop_workers.extend(next.stop_workers);
+    }
+    // One commit, so a refusal is never counted without the harness that caused it.
+    if let Some(failure) = failure {
+        pane::record_failure(&mut tx, &attempt.run_id, Some(failure)).await?;
+    }
+    tx.commit().await?;
+    announce(pool, rt, &applied).await;
+    Ok(applied)
 }
 
 /// The target's start receipt: the goal runs, and the target's run id is kept with it.
@@ -142,13 +155,7 @@ pub(super) async fn steer_refused(
     attempt: Attempt,
 ) -> Result<(), StoreError> {
     let mut tx = pool.begin_write().await?;
-    sqlx::query(
-        "UPDATE supervisor_goal_runs SET stop_asked_at = ? WHERE run_id = ? AND stop_asked_at IS NULL",
-    )
-    .bind(chrono::Utc::now().to_rfc3339())
-    .bind(&attempt.run_id)
-    .execute(&mut *tx)
-    .await?;
+    pane::ask_stop(&mut tx, &attempt.run_id, &chrono::Utc::now().to_rfc3339()).await?;
     let applied = apply_in(&mut tx, rt, goal_id, Command::SteerRefused { attempt }).await?;
     tx.commit().await?;
     announce(pool, rt, &applied).await;
@@ -165,14 +172,11 @@ pub(super) async fn end_stopped(
     handed: bool,
 ) -> Result<(), SupervisorError> {
     let now = chrono::Utc::now().to_rfc3339();
-    sqlx::query(
-        "UPDATE supervisor_goal_runs SET stop_asked_at = ?
-          WHERE run_id = ? AND pane_state = 'open' AND stop_asked_at IS NULL",
-    )
-    .bind(&now)
-    .bind(run_id)
-    .execute(pool)
-    .await?;
+    let mut conn = pool.acquire().await?;
+    pane::ask_stop(&mut conn, run_id, &now)
+        .await
+        .map_err(store_error)?;
+    drop(conn);
     if run_id.starts_with("review:") {
         let mut conn = pool.acquire().await?;
         return store::end_side_run(&mut conn, run_id, "stopped", None, &now)
@@ -257,6 +261,24 @@ pub(super) async fn end_run(
     let Some(attempt) = live_attempt(&work, run_id) else {
         return Ok(false);
     };
+    let outcome = match outcome {
+        // An idle pane the hub told to stop did not finish its work.
+        RunOutcome::Ok {
+            ref response,
+            ref waits,
+        } if response.is_empty()
+            && waits.is_empty()
+            && stopped_by_hub(pool, run_id, work.has_pause()).await? =>
+        {
+            RunOutcome::Interrupted {
+                failure: RunFailure {
+                    code: STOPPED_BY_HUB.to_owned(),
+                    text: String::new(),
+                },
+            }
+        }
+        outcome => outcome,
+    };
     let unrecorded = unrecorded_steer(&work, &attempt);
     let ended = Command::RunEnded {
         attempt,
@@ -270,6 +292,25 @@ pub(super) async fn end_run(
     Ok(true)
 }
 
+/// Whether the hub's stop is what left the worker idle: it reached the pane, or the pause that
+/// asked for it still holds. A worker that finished before either did its work.
+async fn stopped_by_hub(
+    pool: &SqlitePool,
+    run_id: &str,
+    paused: bool,
+) -> Result<bool, SupervisorError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs
+          WHERE run_id = ? AND stop_asked_at IS NOT NULL AND (pane_state = 'closed' OR ?))",
+    )
+    .bind(run_id)
+    .bind(paused)
+    .fetch_one(pool)
+    .await?)
+}
+
+const STOPPED_BY_HUB: &str = "STOPPED_BY_HUB";
+
 /// Settles a run whose row an earlier build ended without moving its goal: the row is live
 /// again only inside the transaction that ends it through the store.
 pub(super) async fn end_recorded_run(
@@ -280,10 +321,12 @@ pub(super) async fn end_recorded_run(
     outcome: RunOutcome,
 ) -> Result<(), SupervisorError> {
     let mut tx = pool.begin_write().await?;
-    sqlx::query("UPDATE supervisor_goal_runs SET state = 'running' WHERE run_id = ?")
-        .bind(run_id)
-        .execute(&mut *tx)
-        .await?;
+    if !pane::reopen_ended_run(&mut tx, run_id)
+        .await
+        .map_err(store_error)?
+    {
+        return Ok(());
+    }
     let work = store::load(&mut tx, goal_id).await.map_err(store_error)?;
     // Another sweep settled it, or it is not the run this goal is on.
     let Some(attempt) = live_attempt(&work, run_id) else {

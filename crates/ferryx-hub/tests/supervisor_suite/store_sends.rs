@@ -68,6 +68,8 @@ impl WorkerTransport for Pane {
 #[derive(Default)]
 struct Control {
     refusing: std::sync::atomic::AtomicBool,
+    /// The pane no longer exists: it cannot be stopped and the host does not list it.
+    gone: std::sync::atomic::AtomicBool,
     stops: Mutex<Vec<(Option<String>, String)>>,
 }
 
@@ -78,16 +80,27 @@ impl AgentControl for Control {
         host: Option<&str>,
         op: AgentOp,
     ) -> ferryx_hub::error::Result<serde_json::Value> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let offline = || ferryx_hub::error::HubError::Message("offline".to_owned());
+        let gone = self.gone.load(SeqCst);
         if let AgentOp::Stop { session_id, .. } = op {
             self.stops
                 .lock()
                 .unwrap()
                 .push((host.map(str::to_owned), session_id));
-            if self.refusing.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err(ferryx_hub::error::HubError::Message("offline".to_owned()));
+            if gone || self.refusing.load(SeqCst) {
+                return Err(offline());
             }
+            return Ok(serde_json::json!({}));
         }
-        Ok(serde_json::json!({ "sessions": [] }))
+        if self.refusing.load(SeqCst) {
+            return Err(offline());
+        }
+        let listed: Vec<_> = (!gone)
+            .then(|| serde_json::json!({ "sessionId": PANE }))
+            .into_iter()
+            .collect();
+        Ok(serde_json::json!({ "sessions": listed }))
     }
 }
 
@@ -649,4 +662,169 @@ async fn a_pane_the_run_queue_closed_first_leaves_no_block() {
           WHERE fap_thread = ? AND pane_state IN ('open','kept')",
     )
     .await;
+}
+
+fn context(revocations: &Revocations) -> Context<'_> {
+    Context {
+        revocations,
+        now_ms: 1,
+        delivery: None,
+    }
+}
+
+async fn resend(w: &World) {
+    let revocations = Revocations::default();
+    let resolve = Command::ResolveSend {
+        revision: w.work().await.revision,
+        resolution: SendResolution::Resend,
+    };
+    store::apply(&w.pool, &context(&revocations), &w.goal, resolve)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_lost_run_is_not_revived_and_resent_by_the_sweep() {
+    let w = World::new(&[]).await;
+    w.dispatcher.drain().await;
+    w.control
+        .gone
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    w.dispatcher.census_started_runs().await;
+    for _ in 0..2 {
+        w.dispatcher.sweep().await;
+        w.dispatcher.drain().await;
+    }
+    let work = w.work().await;
+    assert_eq!(work.phase, Phase::Running);
+    assert!(work.has_block(BlockKind::UnknownSend), "{:?}", work.blocks);
+    assert_eq!(w.typed(), [PANE]);
+}
+
+#[tokio::test]
+async fn a_resend_stops_a_kept_pane_before_it_sends() {
+    let w = World::new(&[Answer::Lost]).await;
+    w.dispatcher.drain().await;
+    sqlx::query("UPDATE supervisor_goal_runs SET pane_state = 'kept'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    resend(&w).await;
+    w.dispatcher.drain().await;
+    assert_eq!(*w.control.stops.lock().unwrap(), [(None, PANE.to_owned())]);
+    assert_eq!(w.typed(), [PANE, PANE]);
+}
+
+#[tokio::test]
+async fn a_store_error_after_typing_is_an_unknown_send() {
+    let w = World::new(&[Answer::Lost]).await;
+    sqlx::query(
+        "CREATE TRIGGER lost_acceptance BEFORE UPDATE OF accepted_at ON supervisor_dispatches
+         BEGIN SELECT RAISE(ABORT, 'disk'); END",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    w.dispatcher.drain().await;
+    w.wait_out_refusal().await;
+    w.dispatcher.sweep().await;
+    w.dispatcher.drain().await;
+    let work = w.work().await;
+    assert!(work.has_block(BlockKind::UnknownSend), "{:?}", work.blocks);
+    assert_eq!(w.typed(), [PANE]);
+}
+
+#[tokio::test]
+async fn a_run_whose_result_cannot_be_read_yet_is_left_alone_for_a_while() {
+    let w = World::new(&[]).await;
+    w.dispatcher.drain().await;
+    // A run of the queue, swept before its pane launcher is installed.
+    sqlx::query("UPDATE supervisor_goal_runs SET pane_request = run_id")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.dispatcher.sweep().await;
+    w.dispatcher.sweep().await;
+    let work = w.work().await;
+    assert_eq!(work.phase, Phase::Running);
+    assert!(!work.has_block(BlockKind::UnknownSend), "{:?}", work.blocks);
+    assert!(
+        work.has_block(BlockKind::HostUnreachable),
+        "{:?}",
+        work.blocks
+    );
+
+    sqlx::query("UPDATE work_blocks SET opened_at_ms = 0")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.dispatcher.sweep().await;
+
+    let work = w.work().await;
+    assert!(work.has_block(BlockKind::UnknownSend), "{:?}", work.blocks);
+    assert!(
+        !work.has_block(BlockKind::HostUnreachable),
+        "{:?}",
+        work.blocks
+    );
+}
+
+#[tokio::test]
+async fn an_ended_row_settled_by_the_sweep_keeps_its_response() {
+    let w = World::new(&[]).await;
+    w.dispatcher.drain().await;
+    for sql in [
+        "INSERT INTO hub_meta(key, value) SELECT 'run_response:' || goal_id, 'done it'
+           FROM supervisor_goals",
+        "UPDATE supervisor_goal_runs SET state = 'succeeded'",
+    ] {
+        sqlx::query(sql).execute(&w.pool).await.unwrap();
+    }
+    w.dispatcher.sweep().await;
+    let kept: String =
+        sqlx::query_scalar("SELECT value FROM hub_meta WHERE key LIKE 'run_response:%'")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(w.work().await.phase, Phase::Checking);
+    assert_eq!(kept, "done it");
+}
+
+#[tokio::test]
+async fn an_idle_pane_after_a_pause_is_an_interrupted_run() {
+    let w = World::new(&[]).await;
+    w.dispatcher.drain().await;
+    let revocations = Revocations::default();
+    let pause = Command::Pause {
+        revision: w.work().await.revision,
+    };
+    store::apply(&w.pool, &context(&revocations), &w.goal, pause)
+        .await
+        .unwrap();
+    w.dispatcher.sweep().await;
+    let runtime = SupervisorRuntime::of_test_thread();
+    record_pty_settle(&w.pool, &runtime, LOCAL_HOST_ID, PANE, "1", 2)
+        .await
+        .unwrap();
+    let work = w.work().await;
+    assert_eq!(work.phase, Phase::Queued);
+    assert!(work.has_pause(), "{:?}", work.blocks);
+}
+
+#[tokio::test]
+async fn a_pane_that_no_longer_exists_does_not_hold_the_goal_for_ever() {
+    let w = World::new(&[Answer::Lost]).await;
+    w.dispatcher.drain().await;
+    resend(&w).await;
+    w.control
+        .gone
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    w.dispatcher.drain().await;
+    let work = w.work().await;
+    assert!(
+        !work.has_block(BlockKind::HostUnreachable),
+        "{:?}",
+        work.blocks
+    );
+    assert_eq!(w.typed(), [PANE, PANE]);
 }

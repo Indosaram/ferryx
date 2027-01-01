@@ -842,6 +842,19 @@ async fn the_restart_census_holds_a_local_run_whose_pane_is_gone_and_never_resen
     assert!(dispatcher(&pool, control.clone()).drain().await.is_empty());
     assert_eq!(sends(&control), 0, "never resent");
     assert!(no_pane_mutation_but_sends(&control));
+    let later = dispatcher(&pool, control.clone());
+    for _ in 0..2 {
+        later.sweep().await;
+        assert!(later.drain().await.is_empty());
+    }
+    assert_eq!(
+        goal_state(&pool, &goal_id).await.0,
+        RunState::DeliveryUncertain
+    );
+    assert!(work::load(&pool, &goal_id)
+        .await
+        .has_block(BlockKind::UnknownSend));
+    assert_eq!(sends(&control), 0, "never resent");
 }
 
 #[tokio::test]
@@ -943,5 +956,17 @@ async fn the_restart_census_holds_a_paired_run_whose_host_observer_restarted() {
         "uncertain",
         "it may still run"
     );
+    assert_eq!(sends(&control), 0, "never resent");
+    for _ in 0..2 {
+        restarted.sweep().await;
+        restarted.drain().await;
+    }
+    assert_eq!(
+        goal_state(&pool, &goal_id).await.0,
+        RunState::DeliveryUncertain
+    );
+    assert!(work::load(&pool, &goal_id)
+        .await
+        .has_block(BlockKind::UnknownSend));
     assert_eq!(sends(&control), 0, "never resent");
 }

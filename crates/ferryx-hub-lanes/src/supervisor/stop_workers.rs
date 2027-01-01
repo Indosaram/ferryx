@@ -1,6 +1,7 @@
 //! The workers the work store asked to stop. The request is a column of the run row, written in
 //! the commit that asked, so a hub that dies or a stop that fails is repeated by the next sweep.
 
+use ferryx_hub_work::store::pane::{self, PaneState};
 use sqlx::SqlitePool;
 
 use super::SupervisorError;
@@ -30,7 +31,7 @@ pub async fn stop_asked_workers(
            FROM supervisor_goal_runs r
            LEFT JOIN supervisor_execution_bindings b ON b.goal_id = r.goal_id
            JOIN supervisor_goals g ON g.goal_id = r.goal_id
-          WHERE r.stop_asked_at IS NOT NULL AND r.pane_state = 'open'
+          WHERE r.stop_asked_at IS NOT NULL AND r.pane_state IN ('open','kept')
             AND r.fap_thread IS NOT NULL AND g.observed = 0
             AND (?2 IS NULL OR (r.run_id = ?2
                  AND r.pane_request IS NULL AND r.pane_guard IS NULL))
@@ -49,21 +50,26 @@ pub async fn stop_asked_workers(
             session_id: session.clone(),
             request_id: format!("work-stop:{run_id}"),
         };
-        let error = match control.execute(host, stop).await {
-            Ok(_) => {
-                sqlx::query(
-                    "UPDATE supervisor_goal_runs SET pane_state = 'closed' WHERE run_id = ?",
-                )
-                .bind(&run_id)
-                .execute(pool)
-                .await?;
-                None
+        let mut error = control
+            .execute(host, stop)
+            .await
+            .err()
+            .map(|error| error.to_string());
+        // A pane its host no longer has cannot be stopped, and holds no worker either.
+        if error.is_some() && gone(control, host, &session).await {
+            error = None;
+        }
+        match &error {
+            None => {
+                let mut conn = pool.acquire().await?;
+                pane::set_pane_state(&mut conn, &run_id, PaneState::Closed, None)
+                    .await
+                    .map_err(|error| SupervisorError::Storage(error.to_string()))?;
             }
-            Err(error) => {
+            Some(error) => {
                 tracing::warn!(%error, %run_id, %session, "a worker was not stopped; it is asked again");
-                Some(error.to_string())
             }
-        };
+        }
         stops.push(Stop {
             goal_id,
             session,
@@ -71,4 +77,19 @@ pub async fn stop_asked_workers(
         });
     }
     Ok(stops)
+}
+
+/// Whether `host` answers that it has no pane `session`.
+async fn gone(control: &dyn AgentControl, host: Option<&str>, session: &str) -> bool {
+    let Ok(listed) = control.execute(host, AgentOp::List).await else {
+        return false;
+    };
+    listed
+        .get("sessions")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|sessions| {
+            sessions.iter().all(|listed| {
+                listed.get("sessionId").and_then(serde_json::Value::as_str) != Some(session)
+            })
+        })
 }

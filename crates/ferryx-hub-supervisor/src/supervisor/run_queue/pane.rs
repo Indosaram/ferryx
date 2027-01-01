@@ -175,13 +175,17 @@ impl Opened {
 
     /// Gives the pane up without handing it anything: one opened for this work is closed, a reused
     /// one stays as it was.
-    pub async fn discard(self) {
-        if self.fresh {
-            if let Err(error) = self.pane.close().await {
-                tracing::warn!(%error, session = %self.pane.session_id, "an unused worker pane was not closed");
-            }
-        } else {
+    pub async fn discard(self) -> bool {
+        if !self.fresh {
             self.pane.end_turn();
+            return false;
+        }
+        match self.pane.close().await {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, session = %self.pane.session_id, "an unused worker pane was not closed");
+                false
+            }
         }
     }
 }

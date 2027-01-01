@@ -38,6 +38,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::storage::WriteTx;
+use ferryx_hub_work::store::pane;
 use ferryx_hub_work::{store, Attempt, BlockKind, Command, NotSentReason, RunFailure, RunOutcome};
 use sqlx::SqlitePool;
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -52,9 +53,9 @@ use super::receipts::{
 use super::run_queue::{LiveRun, RunAdmission, RunQueue, RUN_QUEUED};
 use super::work_apply::{self, store_error};
 use super::{
-    attach_session_in, claim_moved, execution_binding_of, goal_of, identity_of, Dispatch, DispatchRow,
-    ExecutionBinding, ExecutionKind, RunState, SupervisorError, SupervisorGoal, SupervisorRuntime,
-    DISPATCH_COLUMNS,
+    attach_session_in, claim_moved, execution_binding_of, goal_of, identity_of, Dispatch,
+    DispatchRow, ExecutionBinding, ExecutionKind, RunState, SupervisorError, SupervisorGoal,
+    SupervisorRuntime, DISPATCH_COLUMNS,
 };
 use crate::agent_control::{
     AgentControl, AgentOp, Delivery, StartReceipt, WorkerSend, LANE_LAUNCH_HELD, RECEIPT_MISMATCH,
@@ -367,7 +368,6 @@ impl Dispatcher {
                 () = tokio::time::sleep(self.rescan) => {}
                 _ = retry_sweep.tick() => {
                     self.retry_config_failures().await;
-                    self.resume_paired_hosts().await;
                 }
             }
         }
@@ -541,27 +541,24 @@ impl Dispatcher {
         if super::require_holder(&goal.goal_id).is_err() {
             return Ok(());
         }
-        let detail = format!(
-            "{PAIRED_HOST_UNREACHABLE}: host {host} is unreachable ({reason}); nothing was sent, and the dispatch goes out when the host answers again"
-        );
-        let noted = sqlx::query(
-            "UPDATE supervisor_goals SET state_detail = ?, updated_at = ?
-              WHERE goal_id = ? AND run_state = 'ready' AND revision = ? AND state_detail IS NOT ?",
-        )
-        .bind(&detail)
-        .bind(crate::storage::now_rfc3339())
-        .bind(&goal.goal_id)
-        .bind(goal.revision)
-        .bind(&detail)
-        .execute(&self.pool)
-        .await?
-        .rows_affected()
-            == 1;
-        if noted {
-            tracing::info!(goal_id = %goal.goal_id, host, reason, "a dispatch waits for its paired host");
-            self.runtime.changes().announce(&goal.goal_id);
+        if work_apply::load(&self.pool, &goal.goal_id)
+            .await?
+            .has_block(BlockKind::HostUnreachable)
+        {
+            return Ok(());
         }
-        Ok(())
+        let command = Command::OpenBlock {
+            kind: BlockKind::HostUnreachable,
+            reference: None,
+            detail: Some(format!(
+                "{PAIRED_HOST_UNREACHABLE}: host {host} is unreachable ({reason}); nothing was sent, and the dispatch goes out when the host answers again"
+            )),
+        };
+        tracing::info!(goal_id = %goal.goal_id, host, reason, "a dispatch waits for its paired host");
+        work_apply::apply(&self.pool, &self.runtime, &goal.goal_id, vec![command])
+            .await
+            .map(drop)
+            .map_err(store_error)
     }
 
     /// Goals held `host_unreachable` whose host answers again: the block is closed, and a run
@@ -591,6 +588,12 @@ impl Dispatcher {
         for (goal_id, host) in rows {
             if paired.reach(&host).await != HostReach::Reachable {
                 continue;
+            }
+            // Closed only once a send can go out, so the block is not closed and reopened.
+            if let Some(gate) = &self.fence {
+                if gate.ensure(Some(&host)).await.is_err() {
+                    continue;
+                }
             }
             match self.resume_goal(&goal_id, &host).await {
                 Ok(()) => resumed += 1,
@@ -729,7 +732,9 @@ impl Dispatcher {
         let ended: Vec<(String, String, String, Option<String>)> = sqlx::query_as(
             "SELECT r.goal_id, r.run_id, r.state, r.failure FROM supervisor_goal_runs r
                JOIN supervisor_goals g ON g.goal_id = r.goal_id AND g.phase = 'running'
-              WHERE r.state IN ('succeeded','failed','stopped') AND instr(r.run_id, 'review:') <> 1",
+              WHERE r.state IN ('succeeded','failed','stopped') AND instr(r.run_id, 'review:') <> 1
+                AND EXISTS(SELECT 1 FROM supervisor_dispatches d
+                     WHERE d.run_id = r.run_id AND d.state IN ('claimed','accepted','started'))",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -739,7 +744,13 @@ impl Dispatcher {
                 text: String::new(),
             };
             let outcome = match state.as_str() {
-                "succeeded" => settled_outcome(),
+                // The response the run left is kept; this records only that it ended.
+                "succeeded" => RunOutcome::Ok {
+                    response: super::run_queue::final_response(&self.pool, &goal_id)
+                        .await?
+                        .unwrap_or_default(),
+                    waits: Vec::new(),
+                },
                 "failed" => RunOutcome::Failed {
                     no_harness_left: false,
                     failure,
@@ -775,6 +786,7 @@ impl Dispatcher {
         }
         // A stop still owed goes out before anything else does.
         self.stop_asked().await;
+        self.resume_paired_hosts().await;
         // "Stop everything" holds every ready intent; an unreadable stop state holds them too.
         match super::owner_commands::is_stopped(&self.pool).await {
             Ok(false) => {}
@@ -864,13 +876,25 @@ impl Dispatcher {
             Ok(result) => Ok(result),
             Err(error) => {
                 tracing::warn!(%error, request_id, "supervisor dispatch failed after its claim");
-                self.hold(
-                    &claimed,
-                    &attempt,
-                    BlockKind::SetupMissing,
-                    format!("{DISPATCH_FAILED}: {error}; nothing was sent"),
+                // Once typing began it may have reached the worker.
+                let handed = sqlx::query_scalar::<_, bool>(
+                    "SELECT handed_at IS NOT NULL FROM supervisor_goal_runs WHERE run_id = ?",
                 )
-                .await
+                .bind(&attempt.run_id)
+                .fetch_one(&self.pool)
+                .await;
+                if matches!(handed, Ok(false)) {
+                    self.hold(
+                        &claimed,
+                        &attempt,
+                        BlockKind::SetupMissing,
+                        format!("{DISPATCH_FAILED}: {error}; nothing was sent"),
+                    )
+                    .await
+                } else {
+                    let code = format!("{DISPATCH_FAILED}: {error}");
+                    Ok(self.record_uncertain(&claimed, &attempt, code).await)
+                }
             }
         };
         self.runtime.revocations().forget(request_id);
@@ -1281,6 +1305,7 @@ impl Dispatcher {
             attempt,
             reason,
             then,
+            None,
         )
         .await
         {
@@ -1411,11 +1436,12 @@ impl Dispatcher {
         if let Some(released) = self.claim_gone(claimed, attempt).await? {
             return Ok(released);
         }
-        sqlx::query("UPDATE supervisor_goal_runs SET handed_at = ? WHERE run_id = ?")
-            .bind(crate::storage::now_rfc3339())
-            .bind(&attempt.run_id)
-            .execute(&self.pool)
-            .await?;
+        let mut conn = self.pool.acquire().await?;
+        let now = crate::storage::now_rfc3339();
+        pane::record_handed(&mut conn, &attempt.run_id, &now)
+            .await
+            .map_err(store_error)?;
+        drop(conn);
         let delivery = transport.deliver(&send, settle_tx).await;
         // A lane pause that landed while the transport waited for the pane revoked this request
         // in the typing fence, and the transport refused it before the first byte.
@@ -1434,13 +1460,14 @@ impl Dispatcher {
         session: &str,
     ) -> Result<(), SupervisorError> {
         let mut tx = self.pool.begin_write().await?;
-        sqlx::query(
-            "UPDATE supervisor_goal_runs SET fap_thread = ?, pane_state = 'open' WHERE run_id = ?",
-        )
-        .bind(session)
-        .bind(&attempt.run_id)
-        .execute(&mut *tx)
-        .await?;
+        let opened = pane::Pane {
+            session,
+            guard: None,
+            conversation: None,
+        };
+        pane::record_pane(&mut tx, &attempt.run_id, opened)
+            .await
+            .map_err(store_error)?;
         attach_session_in(
             &mut tx,
             &claimed.goal_id,
@@ -1669,11 +1696,16 @@ impl Dispatcher {
             .map_err(|error| SupervisorError::Storage(error.to_string()))?;
         let lane = super::lane_launch::context(&self.pool, goal, host, &cwd).await?;
         // On record first: a hub that dies around the launch asks the owner, as the pane may exist.
-        sqlx::query("UPDATE supervisor_goal_runs SET pane_launch = ? WHERE run_id = ?")
-            .bind(&attempt.run_id)
-            .bind(&attempt.run_id)
-            .execute(&self.pool)
-            .await?;
+        let launch = pane::Launch {
+            launch: &attempt.run_id,
+            request: None,
+            cwd: None,
+        };
+        let mut conn = self.pool.acquire().await?;
+        pane::record_launch(&mut conn, &attempt.run_id, launch)
+            .await
+            .map_err(store_error)?;
+        drop(conn);
         match paired.launch_agent_pane(host, &cwd, &lane).await {
             Ok(launched) => self.bind_launched(goal, claimed, attempt, launched).await,
             Err(refusal) => {
@@ -1713,12 +1745,14 @@ impl Dispatcher {
                     ))
                 }
             },
-            Err(SupervisorError::Sql(error)) => Err(SupervisorError::Sql(error)),
+            // The pane is open and nothing records it: a retry would launch a second one.
             Err(error) => {
                 tracing::warn!(%error, session_id = %session, goal_id = %goal.goal_id, "a launched pane was not bound to the goal and is left unused");
-                let detail = format!("{LAUNCH_FAILED}: pane {session} was not bound: {error}");
+                let detail = format!(
+                    "{LAUNCH_FAILED}: pane {session} was not bound and may still run: {error}"
+                );
                 Ok(Launch::Held(
-                    self.hold(claimed, attempt, BlockKind::SetupMissing, detail)
+                    self.hold(claimed, attempt, BlockKind::OwnerDecision, detail)
                         .await?,
                 ))
             }
@@ -1874,13 +1908,17 @@ impl Dispatcher {
             Delivery::Uncertain { accepted, code } => {
                 if accepted {
                     // Shown to the owner only; no decision reads it.
-                    sqlx::query(
+                    let noted = sqlx::query(
                         "UPDATE supervisor_dispatches SET accepted_at = ? WHERE request_id = ?",
                     )
                     .bind(chrono::Utc::now().to_rfc3339())
                     .bind(request_id)
                     .execute(&self.pool)
-                    .await?;
+                    .await;
+                    // The text was typed: no failure from here on may give the claim back.
+                    if let Err(error) = noted {
+                        tracing::warn!(%error, request_id, "the acceptance of a send was not noted");
+                    }
                 }
                 Ok(self.record_uncertain(sent, attempt, code).await)
             }

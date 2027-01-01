@@ -85,7 +85,9 @@ impl AgentHost for FakeHost {
     async fn steer(&self, _thread: &str, text: &str) -> ferryx_hub_core::error::Result<()> {
         let _ = self.calls.send(format!("steer {text}"));
         if self.refuses_steer.load(Ordering::SeqCst) {
-            return Err(ferryx_hub_core::error::HubError::config("the turn takes no input"));
+            return Err(ferryx_hub_core::error::HubError::config(
+                "the turn takes no input",
+            ));
         }
         Ok(())
     }
@@ -753,9 +755,21 @@ async fn a_hand_over_under_way_at_a_restart_is_held_and_never_typed_again() {
 
     f.queue.recover().await.unwrap();
     f.queue.recover().await.unwrap();
+    let dispatcher = Dispatcher::new(
+        f.pool.clone(),
+        Arc::clone(&f.runtime),
+        Arc::new(RecordingControl::observing()),
+        f.queue.clone(),
+        LOCAL_HOST_ID,
+    );
+    for _ in 0..2 {
+        dispatcher.sweep().await;
+        dispatcher.drain().await;
+    }
 
     let held = goal_of(&f.pool, &goal).await.unwrap().unwrap();
     assert_eq!(held.run_state, RunState::DeliveryUncertain);
+    assert_eq!(open_blocks(&f.pool, &goal).await, ["unknown_send"]);
     assert_eq!(owner_notices(&f.pool, &goal).await, 1);
     assert!(f.panes.closed().is_empty(), "the pane stays for the owner");
     assert!(f.runs.try_recv().is_err(), "nothing was handed over again");
@@ -820,7 +834,11 @@ async fn a_step_main_started_is_held_and_told_once_never_started_again_silently(
             f.queue.clone(),
             LOCAL_HOST_ID,
         );
-        dispatcher.drain().await;
+        for _ in 0..2 {
+            dispatcher.sweep().await;
+            dispatcher.drain().await;
+        }
+        assert_eq!(open_blocks(&f.pool, &goal).await, ["unknown_send"]);
         assert!(f.runs.try_recv().is_err(), "nothing started by itself");
         assert_eq!(owner_notices(&f.pool, &goal).await, 1);
 
@@ -1417,7 +1435,11 @@ async fn a_start_whose_handover_may_have_been_typed_holds_the_goal_and_is_never_
     next(&mut f.ended).await;
     let held = goal_of(&f.pool, &goal).await.unwrap().unwrap();
     assert_eq!(held.run_state, RunState::DeliveryUncertain);
-    assert!(f.dispatcher.drain().await.is_empty());
+    for _ in 0..2 {
+        f.dispatcher.sweep().await;
+        assert!(f.dispatcher.drain().await.is_empty());
+    }
+    assert_eq!(open_blocks(&f.pool, &goal).await, ["unknown_send"]);
     assert!(f.runs.try_recv().is_err(), "nothing was handed over again");
     assert!(f.panes.closed().is_empty(), "the pane stays for the owner");
 }
@@ -1433,7 +1455,13 @@ async fn a_run_held_as_unconfirmed_is_told_to_the_owner_once() {
     next(&mut f.ended).await;
     let held = goal_of(&f.pool, &goal).await.unwrap().unwrap();
     assert_eq!(held.run_state, RunState::DeliveryUncertain);
-    f.dispatcher.sweep().await;
+    for _ in 0..2 {
+        f.dispatcher.sweep().await;
+        f.dispatcher.drain().await;
+    }
+    let held = goal_of(&f.pool, &goal).await.unwrap().unwrap();
+    assert_eq!(held.run_state, RunState::DeliveryUncertain);
+    assert_eq!(open_blocks(&f.pool, &goal).await, ["unknown_send"]);
     assert_eq!(owner_notices(&f.pool, &goal).await, 1);
 }
 
@@ -1790,7 +1818,10 @@ async fn a_refused_steer_restarts_with_both_texts_once_the_worker_stopped() {
     assert_eq!(*f.host.stopped.lock().unwrap(), ["thread-1"]);
     let (state, instruction) = instructions(&f.pool, &goal).await.pop().unwrap();
     assert_eq!(state, "ready");
-    assert!(instruction.contains("READY") && instruction.contains("STEADY"), "{instruction}");
+    assert!(
+        instruction.contains("READY") && instruction.contains("STEADY"),
+        "{instruction}"
+    );
 }
 
 #[tokio::test]

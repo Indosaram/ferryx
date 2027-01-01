@@ -286,7 +286,8 @@ async fn an_unreachable_host_holds_the_dispatch_unsent_until_it_returns() {
         }]
     );
     let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
-    assert_eq!(goal.run_state, RunState::Ready, "nothing was claimed");
+    // Held by a block with a limit, shown degraded.
+    assert_eq!(goal.run_state, RunState::Degraded, "nothing was claimed");
     assert!(goal
         .state_detail
         .as_deref()
@@ -627,4 +628,53 @@ async fn a_lane_held_after_its_pane_opened_binds_the_pane_and_types_nothing() {
         .unwrap()
         .unwrap();
     assert_eq!(binding.provider_session_id.as_deref(), Some("remote-pane"));
+}
+
+/// The pane opened and the hub failed while recording it: neither the run row nor the binding
+/// names it, and no second pane is launched beside it without the owner.
+#[tokio::test]
+async fn a_launched_pane_whose_binding_was_not_written_launches_no_second_one() {
+    let pool = owner_pool().await;
+    let (goal_id, _, _) = admit(&pool, "m-1").await;
+    sqlx::query(
+        "CREATE TRIGGER cut BEFORE UPDATE ON supervisor_execution_bindings
+           WHEN NEW.provider_session_id IS NOT NULL
+         BEGIN SELECT RAISE(ABORT, 'cut'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let control = Arc::new(RecordingControl::observing());
+    let host = host();
+    let dispatcher = dispatcher(&pool, control.clone());
+    scoped(host.clone(), dispatcher.drain()).await;
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM supervisor_goal_runs WHERE fap_thread IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(recorded, 0);
+    sqlx::query("DROP TRIGGER cut")
+        .execute(&pool)
+        .await
+        .unwrap();
+    scoped(host.clone(), dispatcher.sweep()).await;
+    scoped(host.clone(), dispatcher.drain()).await;
+    let launches = host
+        .calls()
+        .iter()
+        .filter(|call| call.starts_with("launch "))
+        .count();
+    assert_eq!(launches, 1);
+    assert!(sends(&control).is_empty());
+    let asked: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM work_blocks
+          WHERE goal_id = ? AND kind = 'owner_decision' AND closed_at_ms IS NULL",
+    )
+    .bind(&goal_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(asked, 1);
 }
