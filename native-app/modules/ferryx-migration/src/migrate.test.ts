@@ -14,6 +14,8 @@ class FakeStore implements UpgradeStore {
   needsWebExport = true;
   unreadable = false;
   imported = false;
+  failures = 0;
+  pinsPending = false;
   wanted: string[] = [];
   failing: Partial<Record<keyof UpgradeStore, unknown>> = {};
   calls: string[] = [];
@@ -39,12 +41,16 @@ class FakeStore implements UpgradeStore {
     this.call("upgradeStoreImportWebBlob");
     this.backgrounds.set(key, data);
   }
-  async upgradeStoreFinishImport() {
+  async upgradeStoreFinishImport(webUnread: boolean) {
     this.call("upgradeStoreFinishImport");
-    const alreadyImported = this.imported;
-    this.imported = true;
-    this.needsWebExport = false;
-    return { signedIn: this.values.has(TOKEN), alreadyImported };
+    this.failures = webUnread ? this.failures + 1 : 0;
+    const waiting = webUnread && this.failures < 5;
+    this.imported ||= !waiting;
+    this.needsWebExport = waiting;
+    return {
+      signedIn: this.values.has(TOKEN), pinsPending: this.pinsPending,
+      webWaiting: waiting, webGivenUp: webUnread && !waiting,
+    };
   }
   async upgradeStoreEntries(): Promise<StoreEntry[]> {
     this.call("upgradeStoreEntries");
@@ -55,13 +61,13 @@ class FakeStore implements UpgradeStore {
   }
 }
 
+const EMPTY: OldOriginAnswer = { cursor: null, session: null, entries: [], unread: [], data: null };
 const old: OldOriginAnswer = {
-  cursor: null,
+  ...EMPTY,
   entries: [{ key: TOKEN, value: SECRET }, { key: BACKGROUND, value: "{}" }],
-  data: null,
 };
 const page = async (request: OldOriginRequest): Promise<OldOriginAnswer> =>
-  "background" in request ? { cursor: null, entries: [], data: "cG5n" } : old;
+  "background" in request ? { ...EMPTY, data: "cG5n" } : old;
 const unreadable = async (): Promise<OldOriginAnswer> => {
   throw new Error(`page failed at ${SECRET}`);
 };
@@ -82,7 +88,7 @@ describe("taking over the previous app's data", () => {
     store.values.set(TOKEN, SECRET);
     const read = jest.fn(page);
     const result = await migrate(store, read);
-    expect(result).toMatchObject({ state: "ready", signedIn: true, notice: null });
+    expect(result).toMatchObject({ state: "ready", session: "confirmed", notice: null });
     expect(result.state === "ready" && result.storage.get(TOKEN)).toBe(SECRET);
     expect(read).not.toHaveBeenCalled();
   });
@@ -91,23 +97,55 @@ describe("taking over the previous app's data", () => {
     const store = new FakeStore();
     store.wanted = [BACKGROUND];
     const read = jest.fn(page);
-    expect(await migrate(store, read)).toMatchObject({ state: "ready", signedIn: true, notice: null });
+    expect(await migrate(store, read)).toMatchObject({ state: "ready", session: "confirmed", notice: null });
     expect(read.mock.calls).toEqual([[{ rules: RULES }], [{ background: BACKGROUND }]]);
     expect(store.backgrounds.get(BACKGROUND)).toBe("cG5n");
     await migrate(store, read);
     expect(read).toHaveBeenCalledTimes(2);
   });
 
-  it("asks to sign in again when the old origin cannot be read, and says so once", async () => {
+  it("asks to sign in again while the old origin cannot be read, and takes it once it can", async () => {
     const store = new FakeStore();
-    expect(await migrate(store, unreadable)).toMatchObject({ state: "ready", signedIn: false, notice: "signInAgain" });
+    for (let start = 0; start < 2; start += 1) {
+      expect(await migrate(store, unreadable)).toMatchObject({ state: "ready", session: "none", notice: "signInAgain" });
+    }
     expect(MIGRATION_NOTICES.signInAgain).toContain("Mail on this phone is still here");
-    expect(await migrate(store, unreadable)).toMatchObject({ state: "ready", notice: null });
+    expect(await migrate(store, page)).toMatchObject({ state: "ready", session: "confirmed", notice: null });
+  });
+
+  it("does not trust the stored session, and says so, while the old origin is unread", async () => {
+    const store = new FakeStore();
+    store.values.set(TOKEN, SECRET);
+    expect(await migrate(store, unreadable)).toMatchObject({ session: "unconfirmed", notice: "olderChangesWait" });
+  });
+
+  it("stops asking after the last attempt, says it once and goes on", async () => {
+    const store = new FakeStore();
+    store.values.set(TOKEN, SECRET);
+    for (let start = 1; start < 5; start += 1) await migrate(store, unreadable);
+    expect(await migrate(store, unreadable)).toMatchObject({ session: "unconfirmed", notice: "olderChangesLost" });
+    const read = jest.fn(unreadable);
+    expect(await migrate(store, read)).toMatchObject({ session: "confirmed", notice: null });
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("takes what could be read and asks again for the rest", async () => {
+    const store = new FakeStore();
+    const partly = async () => ({ ...old, unread: ["idb:ferryx.account/"] });
+    expect(await migrate(store, partly)).toMatchObject({ session: "unconfirmed", notice: "olderChangesWait" });
+    expect(store.values.get(TOKEN)).toBe(SECRET);
+    expect(store.needsWebExport).toBe(true);
+  });
+
+  it("starts without the machine keys it could not save, and reports them", async () => {
+    const store = new FakeStore();
+    store.pinsPending = true;
+    expect(await migrate(store, page)).toMatchObject({ state: "ready", session: "confirmed", machineKeysPending: true });
   });
 
   it("says nothing on a new phone", async () => {
-    const empty = async () => ({ cursor: null, entries: [], data: null });
-    expect(await migrate(new FakeStore(), empty)).toMatchObject({ state: "ready", signedIn: false, notice: null });
+    const empty = async () => ({ ...EMPTY });
+    expect(await migrate(new FakeStore(), empty)).toMatchObject({ state: "ready", session: "none", notice: null });
   });
 
   it("asks to sign in again when the copy was damaged", async () => {
@@ -121,7 +159,7 @@ describe("taking over the previous app's data", () => {
     const store = new FakeStore();
     store.wanted = [BACKGROUND];
     const read = (request: OldOriginRequest) => ("background" in request ? unreadable() : page(request));
-    expect(await migrate(store, read)).toMatchObject({ state: "ready", signedIn: true, notice: null });
+    expect(await migrate(store, read)).toMatchObject({ state: "ready", session: "confirmed", notice: null });
   });
 
   it.each([
@@ -142,7 +180,7 @@ describe("taking over the previous app's data", () => {
       store.failing[step] = Object.assign(new Error(SECRET), { tag: "Storage" });
       expect(await migrate(store, page)).toMatchObject({ state: "blocked" });
       store.failing = {};
-      expect(await migrate(store, page)).toMatchObject({ state: "ready", signedIn: true, notice: null });
+      expect(await migrate(store, page)).toMatchObject({ state: "ready", session: "confirmed", notice: null });
       const read = jest.fn(page);
       await migrate(store, read);
       expect(read).not.toHaveBeenCalled();

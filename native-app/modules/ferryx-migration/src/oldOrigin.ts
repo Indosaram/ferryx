@@ -3,7 +3,15 @@ import type { KeyRule, StoreEntry } from "./store";
 
 /** What the page of the old origin reads: every listed value, or one theme background. */
 export type OldOriginRequest = { rules: KeyRule[] } | { background: string };
-export type OldOriginAnswer = { cursor: string | null; entries: StoreEntry[]; data: string | null };
+export type OldOriginAnswer = {
+  cursor: string | null;
+  /** The page's last sign-in or sign-out, when the store never got it. */
+  session: string | null;
+  entries: StoreEntry[];
+  /** Databases that could not be read, by the start of their keys: unknown, not empty. */
+  unread: string[];
+  data: string | null;
+};
 export type ReadOldOrigin = (request: OldOriginRequest) => Promise<OldOriginAnswer>;
 
 type FerryxMigration = {
@@ -34,17 +42,18 @@ async function readOldStorage(request) {
     };
   });
   const backgrounds = "idb:ferryx.themeBackgrounds/";
+  const nothing = { cursor: null, session: null, entries: [], unread: [], data: null };
   if (request.background) {
     const id = request.background.slice(backgrounds.length);
     const record = await records("ferryx.themeBackgrounds", "backgrounds", (store) => store.get(id));
-    if (!record) return { cursor: null, entries: [], data: null };
+    if (!record) return { ...nothing };
     const url = await new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onload = () => resolve(reader.result);
       reader.onerror = () => reject(new Error("FileReader"));
       reader.readAsDataURL(record.blob);
     });
-    return { cursor: null, entries: [], data: url.slice(url.indexOf(",") + 1) };
+    return { ...nothing, data: url.slice(url.indexOf(",") + 1) };
   }
   const listed = (key) => request.rules.some((rule) =>
     rule.key === key || (rule.prefix && key.startsWith(rule.prefix) && key !== rule.prefix));
@@ -53,16 +62,29 @@ async function readOldStorage(request) {
     const key = localStorage.key(index);
     if (listed(key)) entries.push({ key, value: localStorage.getItem(key) });
   }
-  const pair = await records("ferryx.account", "keys", (store) => store.get("ferryx.account.attachKey"));
-  if (pair) entries.push({
-    key: "idb:ferryx.account/ferryx.account.attachKey",
-    value: JSON.stringify({ publicKey: pair.publicKey, privateKey: pair.privateKey }),
-  });
-  for (const { themeId, mimeType, fileName, updatedAt } of
-    await records("ferryx.themeBackgrounds", "backgrounds", (store) => store.getAll()) || []) {
-    entries.push({ key: backgrounds + themeId, value: JSON.stringify({ themeId, mimeType, fileName, updatedAt }) });
+  const unread = [];
+  try {
+    const pair = await records("ferryx.account", "keys", (store) => store.get("ferryx.account.attachKey"));
+    if (pair) entries.push({
+      key: "idb:ferryx.account/ferryx.account.attachKey",
+      value: JSON.stringify({ publicKey: pair.publicKey, privateKey: pair.privateKey }),
+    });
+  } catch {
+    unread.push("idb:ferryx.account/");
   }
-  return { cursor: localStorage.getItem("ferryx.upgrade.cursor"), entries, data: null };
+  try {
+    for (const { themeId, mimeType, fileName, updatedAt } of
+      await records("ferryx.themeBackgrounds", "backgrounds", (store) => store.getAll()) || []) {
+      entries.push({ key: backgrounds + themeId, value: JSON.stringify({ themeId, mimeType, fileName, updatedAt }) });
+    }
+  } catch {
+    unread.push(backgrounds);
+  }
+  return {
+    ...nothing, entries, unread,
+    cursor: localStorage.getItem("ferryx.upgrade.cursor"),
+    session: localStorage.getItem("ferryx.upgrade.session"),
+  };
 }`;
 
 function page(request: OldOriginRequest): string {

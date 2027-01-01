@@ -5,7 +5,7 @@ jest.mock("expo", () => ({ requireNativeModule: () => ({ runInOldOrigin: mockRun
 
 const RULES = [{ key: "ferryx_remote_token_account", prefix: undefined }, { key: undefined, prefix: "ferryx.chatDraft." }];
 
-type Databases = Record<string, Record<string, Record<string, unknown>>>;
+type Databases = Record<string, Record<string, Record<string, unknown>> | "failing">;
 
 /** The page's globals: its storage, and databases that fail when something tries to create one. */
 function runPage(request: OldOriginRequest, storage: Record<string, string>, databases: Databases): Promise<OldOriginAnswer> {
@@ -27,6 +27,10 @@ function runPage(request: OldOriginRequest, storage: Record<string, string>, dat
           opening.onupgradeneeded();
           expect(aborted).toBe(true);
           opening.error = { name: "AbortError" };
+          return opening.onerror();
+        }
+        if (stores === "failing") {
+          opening.error = { name: "UnknownError", message: "secret" };
           return opening.onerror();
         }
         opening.result = {
@@ -77,9 +81,12 @@ it("reads listed values, the attach key and descriptions of backgrounds as the e
     "ferryx.chatDraft.": "no thread",
     "ferryx.projects": "desktop",
     "ferryx.upgrade.cursor": "s:4",
+    "ferryx.upgrade.session": "signedOut",
   };
   expect(await runPage({ rules: RULES }, storage, databases)).toEqual({
     cursor: "s:4",
+    session: "signedOut",
+    unread: [],
     entries: [
       { key: "ferryx_remote_token_account", value: "token" },
       { key: "ferryx.chatDraft.t", value: "text" },
@@ -97,9 +104,21 @@ it("reads one background, and creates no database on a new phone", async () => {
   const request = { background: "idb:ferryx.themeBackgrounds/dusk" };
   expect((await runPage(request, {}, databases)).data).toBe("cG5n");
   expect((await runPage(request, {}, {})).data).toBeNull();
-  expect(await runPage({ rules: RULES }, {}, {})).toEqual({ cursor: null, entries: [], data: null });
+  expect(await runPage({ rules: RULES }, {}, {})).toEqual({ cursor: null, session: null, entries: [], unread: [], data: null });
   const emptyStores = { "ferryx.account": {}, "ferryx.themeBackgrounds": {} };
   expect((await runPage({ rules: RULES }, {}, emptyStores)).entries).toEqual([]);
+});
+
+it("keeps what it could read when a database fails, and names the database", async () => {
+  const storage = { ferryx_remote_token_account: "token" };
+  const entries = [{ key: "ferryx_remote_token_account", value: "token" }];
+  const both = { "ferryx.account": "failing", "ferryx.themeBackgrounds": "failing" } as const;
+  expect(await runPage({ rules: RULES }, storage, both)).toMatchObject({
+    entries, unread: ["idb:ferryx.account/", "idb:ferryx.themeBackgrounds/"],
+  });
+  const one = await runPage({ rules: RULES }, storage, { ...databases, "ferryx.account": "failing" });
+  expect(one.unread).toEqual(["idb:ferryx.account/"]);
+  expect(one.entries).toHaveLength(2);
 });
 
 it("puts the request into the page safely and hides why a page failed", async () => {
