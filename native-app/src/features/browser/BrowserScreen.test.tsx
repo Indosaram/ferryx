@@ -1,41 +1,11 @@
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react-native";
 import { State } from "react-native-gesture-handler";
 import { fireGestureHandler, getByGestureTestId } from "react-native-gesture-handler/jest-utils";
 import { useKeyboardState } from "react-native-keyboard-controller";
 
-import { App, fakeHost, MAC, pressHeader } from "../testing/fakes";
-import type { Tab } from "./reference";
+import { pressHeader } from "../testing/fakes";
+import { DESKTOP_TAB, live, open, TAB, tap } from "./testing/browserApp";
 import { FakeBrowser } from "./testing/fakeBrowser";
-
-const LIST = "GET /api/v1/browser/sessions";
-const CAPABILITIES = "GET /api/v1/capabilities";
-const TAB: Tab = { browserId: "headless-1", title: "Example", url: "https://example.com/" };
-const DESKTOP_TAB: Tab = { browserId: "tab-2", title: "Docs", url: "https://docs.test/" };
-
-async function open(browser: FakeBrowser | null, tabs: Tab[] = [TAB], more: Parameters<typeof fakeHost>[0] = {}) {
-  const host = fakeHost({
-    [LIST]: () => ({ json: tabs }),
-    [CAPABILITIES]: () => ({ json: { capabilities: ["browserHeadlessV1", "browserHandoffV1"] } }),
-    ...more,
-  });
-  const plain = host.connection.openSocket;
-  host.connection.openSocket = (path) => (browser && path.startsWith("/api/v1/browser/") ? Promise.resolve(browser.socket) : plain(path));
-  await render(<App live={host.connection} screen="Browser" params={{ computer: MAC, place: { workspaceId: "w", worktreeSlug: "a b" } }} />);
-  return host;
-}
-
-/** A tab whose first frame is drawn. The page fills the surface's width and has free room above and below. */
-async function live(browser = new FakeBrowser(), tabs?: Tab[], more?: Parameters<typeof fakeHost>[0]) {
-  const host = await open(browser, tabs, more);
-  await screen.findByTestId("page-surface");
-  await fireEvent(screen.getByTestId("page-surface"), "layout", { nativeEvent: { layout: { x: 0, y: 0, width: 400, height: 800 } } });
-  await act(async () => browser.hello());
-  await waitFor(() => expect(browser.sent("browserSubscribe")).toHaveLength(1));
-  await act(async () => browser.frame(1));
-  return { host, browser };
-}
-const tap = (x: number, y: number) =>
-  act(async () => fireGestureHandler(getByGestureTestId("page-tap"), [{ state: State.BEGAN, x, y }, { state: State.ACTIVE, x, y }, { state: State.END, x, y }]));
 
 test("the tabs of the worktree are listed, and the picture is acknowledged when it is drawn", async () => {
   const { host, browser } = await live(undefined, [TAB, DESKTOP_TAB]);

@@ -1,5 +1,5 @@
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, ScrollView, StyleSheet } from "react-native";
 import { KeyboardAvoidingView, useKeyboardState } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -8,7 +8,7 @@ import { ConnectionStrip } from "../../connection/ConnectionStrip";
 import { strings } from "../../strings";
 import { Button, type HeaderAction, headerActions, Loading, space } from "../../ui";
 import { useComputer } from "../preview/computer";
-import { HandoffCards } from "./HandoffCards";
+import { HandoffCards, type HandoffDeed } from "./HandoffCards";
 import { hostRequest } from "./host";
 import { NewTabForm } from "./NewTabForm";
 import { PageView } from "./PageView";
@@ -24,7 +24,7 @@ const nameOf = ({ title, url }: Tab) => title?.trim() || url?.replace(/^https?:\
 
 /** The browser of a computer: its open tabs, one of them live, and a way to open another. */
 export function BrowserScreen({ route, navigation }: NativeStackScreenProps<BrowserParams, "Browser">) {
-  const { computer: target, place, browserId } = route.params;
+  const { computer: target, place, browserId, deed } = route.params;
   const computer = useComputer(target);
   const { tabs, capabilities, failed, reload, add, remove } = useBrowserTabs(computer, place);
   const handoffs = useHandoffs(computer, tabs ?? [], capabilities);
@@ -42,6 +42,14 @@ export function BrowserScreen({ route, navigation }: NativeStackScreenProps<Brow
     },
     [tabs, reload],
   );
+  const { answer } = handoffs;
+  const act = useCallback(({ requestId, browserId: tab, act: what }: HandoffDeed) => (what === "open" ? choose(tab) : answer(requestId, what)), [choose, answer]);
+  const acted = useRef<HandoffDeed | null>(null);
+  useEffect(() => {
+    if (!deed || deed === acted.current) return;
+    acted.current = deed;
+    act(deed);
+  }, [deed, act]);
   const onOpened = useCallback(
     (tab: Tab) => {
       add(tab);
@@ -73,7 +81,7 @@ export function BrowserScreen({ route, navigation }: NativeStackScreenProps<Brow
   return (
     <KeyboardAvoidingView testID="browser" behavior="padding" automaticOffset style={[styles.screen, { paddingBottom: bottom }]}>
       <ConnectionStrip link={computer.link} target={target} onSignIn={navigation.popToTop} />
-      {typing ? null : <HandoffCards handoffs={handoffs} open={openId ?? null} onOpen={choose} />}
+      {typing ? null : <HandoffCards handoffs={handoffs} open={openId ?? null} onAct={act} onMore={() => navigation.navigate("BrowserHandoffs", { pending: handoffs.pending, open: openId ?? null })} />}
       {!typing && tabs && tabs.length > 0 ? (
         <ScrollView horizontal testID="browser-tabs" accessibilityRole="tablist" showsHorizontalScrollIndicator={false} style={styles.tabs} contentContainerStyle={styles.tabRow}>
           {tabs.map((tab) => (

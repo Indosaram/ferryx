@@ -317,7 +317,9 @@ export const strings = {
       stopped: "The install stopped on the computer.",
     },
     handoff: {
+      title: "Help needed",
       needed: "Your help is needed",
+      help: (count: number) => (count === 1 ? "Your help is needed" : `Your help is needed (${count})`),
       noReason: "An agent asks for help in the browser.",
       takeOver: "Open tab",
       done: "Done",

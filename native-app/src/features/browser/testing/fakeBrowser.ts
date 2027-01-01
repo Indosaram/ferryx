@@ -16,6 +16,8 @@ export class FakeBrowser {
   readonly got: Sent[] = [];
   /** What a claim is answered with; null grants it. */
   refuseClaim: object | null = null;
+  /** What a command is answered with; null does it. */
+  refuseCommand: object | null = null;
   constructor(readonly commands: string[] = COMMANDS) {
     this.socket.send = (data) => this.take(JSON.parse(String(data)) as Sent);
   }
@@ -33,7 +35,7 @@ export class FakeBrowser {
       case "browserDriverRelease":
         return this.socket.say({ type: "browserDriverReleased", requestId });
       case "browserCommand":
-        return this.socket.say({ type: "browserResult", requestId });
+        return this.socket.say(this.refuseCommand ? { type: "browserError", requestId, retryable: false, message: "x", ...this.refuseCommand } : { type: "browserResult", requestId });
       case "browserHeartbeat":
         return this.socket.say({ type: "browserPong", requestId });
     }
