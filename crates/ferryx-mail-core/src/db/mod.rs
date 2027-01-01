@@ -482,7 +482,9 @@ pub fn init_database_pool(db_path: &Path) -> Result<SqlitePool, AppError> {
 /// Refuses a store a newer build wrote, before anything that could change the file.
 ///
 /// The check has its own read-only connection, which also leaves the write-ahead log alone when it
-/// closes. A store it cannot read is not refused here: opening it decides what is wrong with it.
+/// closes. Content that is no database under this key (plain text, another key, damage) is an
+/// answer, and opening it decides what to do. Any other failure is none, and then the store may not
+/// be opened: that could convert, migrate or replace it.
 fn refuse_newer_schema(db_path: &Path, key: Option<&str>) -> Result<(), AppError> {
     if !db_path.exists() {
         return Ok(());
@@ -507,7 +509,8 @@ fn refuse_newer_schema(db_path: &Path, key: Option<&str>) -> Result<(), AppError
     };
     match read() {
         Ok(conn) => migrations::check_schema_version(&conn),
-        Err(_) => Ok(()),
+        Err(error) if is_not_a_database(&error) => Ok(()),
+        Err(error) => Err(db_step_error("schema version check", db_path, &error)),
     }
 }
 

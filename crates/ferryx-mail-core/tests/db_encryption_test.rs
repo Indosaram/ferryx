@@ -208,6 +208,34 @@ fn a_plaintext_store_of_a_newer_build_is_refused_before_its_conversion() {
     assert!(contents(&path) == before, "the refused backup changed");
 }
 
+/// Without an answer about the version nothing may be converted, renamed or replaced.
+#[cfg(unix)]
+#[test]
+fn a_store_whose_version_cannot_be_read_is_left_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let readable = |path: &std::path::Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let plain = temp_db_path("unread-plaintext");
+    drop(init_database_pool(&plain).unwrap());
+    let encrypted = temp_db_path("unread-encrypted");
+    drop(init_encrypted_database_pool(&encrypted, KEY).unwrap());
+    let backup = temp_db_path("unread-backup");
+    drop(init_database_pool(&backup).unwrap());
+    let kept = backup.with_file_name("mail.db.plaintext-backup");
+    std::fs::rename(&backup, &kept).unwrap();
+
+    for (path, file) in [(&plain, &plain), (&encrypted, &encrypted), (&backup, &kept)] {
+        let before = contents(path);
+        readable(file, 0o000);
+        let result = init_encrypted_database_pool(path, KEY);
+        assert!(result.is_err(), "{} was opened", file.display());
+        assert!(file.exists(), "{} was moved", file.display());
+        readable(file, 0o600);
+        assert!(contents(path) == before, "{} changed", file.display());
+    }
+}
+
 #[test]
 fn a_newer_version_only_in_the_write_ahead_log_is_refused_and_unchanged() {
     let source = temp_db_path("newer-wal-source");
