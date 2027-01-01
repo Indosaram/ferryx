@@ -171,9 +171,11 @@ export async function showRefusal(context: PairedPaneContext, workspaceId: strin
     const state = context.getState(workspaceId);
     const session = state?.sessions[sessionId];
     if (failure?.message !== "CONTROL_CONFLICT" || !state || !session) return;
-    // An announcement since then is newer than this answer.
-    if (session.backendSessionId !== given.backendSessionId || session.recoveryState ||
-        session.remoteConnectionState !== given.remoteConnectionState || session.remoteGeneration !== given.remoteGeneration) return;
+    if (session.backendSessionId !== given.backendSessionId || session.recoveryState) return;
+    // An announcement since then may be newer than this answer, or older: it is asked again.
+    if (session.remoteConnectionState !== given.remoteConnectionState || session.remoteGeneration !== given.remoteGeneration) {
+      return showRefusal(context, workspaceId, sessionId);
+    }
     context.dispatch(workspaceId, { type: "RESTORE_WORKSPACE", state: {
       ...state, sessions: { ...state.sessions, [sessionId]: refusedPane(session, failure.message, failure) },
     } });
