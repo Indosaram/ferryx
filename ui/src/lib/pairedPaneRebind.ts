@@ -158,30 +158,41 @@ export function refusedPane(session: TerminalSession, reason: string, failure: T
   };
 }
 
+const REFUSAL_RETRY_MIN_MS = 250;
+const REFUSAL_RETRY_MAX_MS = 10_000;
+
 /**
  * Marks a pane that was just given its proxy when another device controls it: the refusal may have
- * been announced before the pane had the proxy, and is not announced again.
+ * been announced before the pane had the proxy, or before this window listened, and is not announced
+ * again. The proxy is asked until its machine has answered it or an announcement reached the pane.
  */
-export async function showRefusal(context: PairedPaneContext, workspaceId: string, sessionId: string): Promise<void> {
+export async function showRefusal(
+  context: PairedPaneContext, workspaceId: string, sessionId: string, retryMs = REFUSAL_RETRY_MIN_MS,
+): Promise<void> {
   const given = context.getState(workspaceId)?.sessions[sessionId];
   if (!given?.backendSessionId) return;
-  try {
-    const { paired } = await getTerminalRemoteStatus(given.backendSessionId);
-    const failure = paired?.state === "disconnected" ? paired.failure : null;
-    const state = context.getState(workspaceId);
-    const session = state?.sessions[sessionId];
-    if (failure?.message !== "CONTROL_CONFLICT" || !state || !session) return;
-    if (session.backendSessionId !== given.backendSessionId || session.recoveryState) return;
-    // An announcement since then may be newer than this answer, or older: it is asked again.
-    if (session.remoteConnectionState !== given.remoteConnectionState || session.remoteGeneration !== given.remoteGeneration) {
-      return showRefusal(context, workspaceId, sessionId);
-    }
-    context.dispatch(workspaceId, { type: "RESTORE_WORKSPACE", state: {
-      ...state, sessions: { ...state.sessions, [sessionId]: refusedPane(session, failure.message, failure) },
-    } });
-  } catch (error) {
+  const { backendSessionId } = given;
+  const paired = await getTerminalRemoteStatus(backendSessionId).then((status) => status.paired).catch((error: unknown) => {
     console.warn("Could not read who controls a pane:", error);
+    return undefined;
+  });
+  const state = context.getState(workspaceId);
+  const session = state?.sessions[sessionId];
+  if (!state || !session || session.backendSessionId !== backendSessionId || session.recoveryState) return;
+  const isAnnounced = session.remoteConnectionState !== given.remoteConnectionState || session.remoteGeneration !== given.remoteGeneration;
+  if (paired === undefined || paired?.state === "reconnecting") {
+    if (isAnnounced) return;
+    await new Promise((resolve) => setTimeout(resolve, retryMs));
+    if (context.getState(workspaceId)?.sessions[sessionId]?.backendSessionId !== backendSessionId) return;
+    return showRefusal(context, workspaceId, sessionId, Math.min(retryMs * 2, REFUSAL_RETRY_MAX_MS));
   }
+  const failure = paired?.state === "disconnected" ? paired.failure : null;
+  if (failure?.message !== "CONTROL_CONFLICT") return;
+  // An announcement since then may be newer than this answer, or older: it is asked again.
+  if (isAnnounced) return showRefusal(context, workspaceId, sessionId);
+  context.dispatch(workspaceId, { type: "RESTORE_WORKSPACE", state: {
+    ...state, sessions: { ...state.sessions, [sessionId]: refusedPane(session, failure.message, failure) },
+  } });
 }
 
 /**
