@@ -1561,6 +1561,14 @@ describe("several desktops and a phone on one layout", () => {
       [19, "phone launch", 1, 700, 859, 904], [20, "close pane", 1, 700, 45, 694], [22, "reorder", 0, 700, 608, 617], [23, "split", 1, 700, 4, 471],
       [24, "go offline", 1, 20000, 423, 549], [25, "open browser", 1, 700, 650, 526], [29, "name terminal", 1, 50, 160, 963],
     ]],
+    ["clear a name while away of a tab that the document left out", 41000753, 2, [
+      [1, "open terminal", 1, 50, 191, 899], [2, "open terminal", 1, 50, 277, 991], [4, "phone launch", 1, 20000, 316, 127],
+      [5, "close terminal", 1, 20000, 931, 850], [6, "mount or park", 1, 20000, 971, 905], [8, "open terminal", 1, 20000, 652, 577],
+      [10, "close terminal", 0, 20000, 446, 357], [11, "mount or park", 1, 20000, 758, 800], [12, "close terminal", 0, 310, 37, 968],
+      [15, "pin", 1, 20000, 325, 147], [16, "name terminal", 0, 6000, 141, 752], [18, "split", 1, 700, 363, 370],
+      [19, "phone launch", 1, 700, 859, 904], [20, "close pane", 1, 700, 45, 694], [22, "reorder", 0, 700, 608, 617], [23, "split", 1, 700, 4, 471],
+      [24, "go offline", 1, 20000, 423, 549], [25, "open browser", 1, 700, 650, 526], [29, "name terminal", 1, 50, 160, 963],
+    ]],
   ];
   it.each(found)("%s (seed %i)", async (_what, seed, devices, listed) => {
     const { wrong, story } = await playSteps(seed, devices, asSteps(listed));

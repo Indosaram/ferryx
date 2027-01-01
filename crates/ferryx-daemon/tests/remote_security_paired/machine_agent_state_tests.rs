@@ -2726,7 +2726,12 @@ async fn a_tab_whose_panes_are_all_hidden_keeps_its_pin() {
             .map_err(|error| anyhow::anyhow!("offline close: {error}"))?;
 
         let saved = sessions
-            .put_layout_for("ws", None, stored.revision, vec![leaf_tab("shared", &other)])
+            .put_layout_for(
+                "ws",
+                None,
+                stored.revision,
+                vec![leaf_tab("shared", &other)],
+            )
             .await
             .map_err(|_| anyhow::anyhow!("edit"))?;
         anyhow::ensure!(saved.tabs.len() == 1 && saved.tabs[0].pinned);

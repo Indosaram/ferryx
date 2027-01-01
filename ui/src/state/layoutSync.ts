@@ -2946,14 +2946,14 @@ export function createLayoutSyncLoop({
    * Keeps the name and pin of each tab of `mine` that `view` lacks, as others took its panes, and that
    * others may know a name of a tab still to be sent: the document has no such tab that could tell.
    */
-  function part(mine: SharedTab[], { view, tabs }: MergedLayout, theirs: SharedTab[]) {
+  function part(mine: SharedTab[], { view }: MergedLayout, theirs: SharedTab[]) {
     const ids = new Set(tabIdsOf(view));
-    const unsent = tabs.flatMap((tab): PartedTab[] => {
-      if (tab.customLabel === undefined || !tab.paneTree || theirs.some((their) => their.id === tab.id)) return [];
+    const unsent = view.flatMap((tab): PartedTab[] => {
+      if (!tab.paneTree || theirs.some((their) => their.id === tab.id)) return [];
       const before = parted.find(({ now }) => now.id === tab.id)?.before ?? seen?.find((other) => other.id === tab.id);
       if (!before?.customLabel) return [];
-      const now = withName({ ...before, paneTree: null }, tab.customLabel || undefined);
-      return [{ before: { ...before, paneTree: null }, now, isEdited: now.customLabel !== before.customLabel }];
+      const from = { ...before, paneTree: null };
+      return [{ before: from, now: withName(from, tab.customLabel || undefined), isEdited: true }];
     });
     const gone = mine.flatMap((now): PartedTab[] => {
       const before = seen?.find((tab) => tab.id === now.id);
