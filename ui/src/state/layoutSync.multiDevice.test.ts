@@ -248,9 +248,16 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
    */
   const broughtBy = new Map<string, { at: number; isCarried: boolean }>();
   /** The accepted limit: `word` came over from the lost document, unseen by whoever closed or named its tab since. */
-  const isCarriedOver = (word: string, saw: number) => {
+  const isCarriedOver = (word: string, saw: number | undefined) => {
     const brought = broughtBy.get(word);
-    return brought !== undefined && brought.isCarried && brought.at > saw;
+    return saw === undefined ? undefined : brought !== undefined && brought.isCarried && brought.at > saw;
+  };
+  /** The same for a name that never got into the document, as one that came over was there first; it can have another by now. */
+  const carriedNames = new Map<string, number>();
+  const isNameCarriedOver = (edit: Edit, name: string) => {
+    const saw = editedSinceLoss.get(edit.id);
+    return isCarriedOver(nameWord(edit.target, name), saw)
+      || (saw !== undefined && (carriedNames.get(edit.target) ?? 0) > saw && !broughtBy.has(nameWord(edit.target, String(edit.value))));
   };
   const sawOf = (who: string) => devices.find((each) => each.id === who)?.saw ?? 0;
   /** Tabs that left the document with their last pane, so that whoever puts one back starts it anew. */
@@ -306,6 +313,10 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
     for (const word of wordsOf(doc.tabs)) {
       if (!said.has(word)) broughtBy.set(word, { at: writes, isCarried: by !== undefined && (wasLost || by.carried.has(word)) });
       by?.carried.delete(word);
+    }
+    for (const tab of doc.tabs) {
+      const brought = broughtBy.get(nameWord(tab.id, givenNameOf(tab)));
+      if (brought?.at === writes && brought.isCarried) carriedNames.set(tab.id, writes);
     }
     for (const id of known) if (!accepted.has(id)) accepted.set(id, writes);
     documents.set(`${generation}/${doc.revision}`, doc.tabs);
@@ -564,19 +575,19 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
     }
   }
 
-  /** Notes which document a window has now that showed `before`; an empty one is none. */
+  /** Notes which document a window has now that showed `before`; an empty one is none. What a restart left out comes back from its memory. */
   function hear(device: Device, shared: SharedLayout, before: SharedTab[]) {
     if (shared.revision === 0) return;
     const from = (shared.startId === undefined ? device.answered.get(shared.revision) : begunIn.get(shared.startId)) ?? generation;
     const document = `${from}/${shared.revision}`;
+    const now = wordsOf([...shared.tabs, ...readShared(device)]);
     if (from > device.heard) {
       const said = wordsOf(documents.get(document) ?? []);
-      device.carried = new Set([...wordsOf(before)].filter((word) => !said.has(word)));
+      device.carried = new Set([...wordsOf(before), ...now].filter((word) => !said.has(word)));
     }
     device.heard = from;
     device.saw = writeOf.get(document) ?? 0;
-    const shown = wordsOf(readShared(device));
-    for (const word of device.carried) if (!shown.has(word)) device.carried.delete(word);
+    for (const word of device.carried) if (!now.has(word)) device.carried.delete(word);
   }
 
   /** One loop on the memory the last one left, as one effect of useLayoutSync runs it. */
@@ -880,6 +891,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       closedSinceLoss.clear();
       editedSinceLoss.clear();
       broughtBy.clear();
+      carriedNames.clear();
       shownAtLoss = new Set(devices.flatMap((each) => [...placesOf(readShared(each))].map(([name, tab]) => `${name} ${tab}`)));
       if (doc.revision > 0) droppedPanes = [...placesOf(doc.tabs).keys()];
       doc = { workspaceId: doc.workspaceId, worktreeKey: doc.worktreeKey, revision: 0, tabs: [] };
@@ -1100,13 +1112,11 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       const tab = tabs.find((other) => other.id === id);
       return tab ? read(tab) : null;
     };
-    /** With the documents went which names and closes there were, but not those given since: `saw` says what each had then. */
-    const judge = (problem: string, tabs: string[], isExcused: boolean, word?: string, saw: (number | undefined)[] = []) => {
+    /** With the documents went which names and closes there were, but of those given since only what came over from the lost one. */
+    const judge = (problem: string, tabs: string[], isExcused: boolean, isCarried?: boolean) => {
       if (isExcused) excused.push(problem);
       else if (tabs.some((id) => unrestored.has(id))) excused.push(`not restored, ${problem}`);
-      else if (word === undefined || saw.some((each) => each === undefined)) wrong.push(problem);
-      else if (saw.every((each) => isCarriedOver(word, each!))) wrong.push(`${CARRIED_OVER}${problem}`);
-      else wrong.push(`since the documents were lost, ${problem}`);
+      else wrong.push(`${isCarried === undefined ? "" : isCarried ? CARRIED_OVER : "since the documents were lost, "}${problem}`);
     };
 
     for (const device of devices) {
@@ -1124,14 +1134,14 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
       if (session.isLive && shown.some((leaf) => leaf.id !== session.id)) wrong.push(`session: ${session.name} is shown under an old id`);
       if (session.isLive === closedSessions.has(session.name)) wrong.push(`session: ${session.name} was ${session.isLive ? "" : "not "}closed`);
       if (!session.isLive && shown.length > 0) judge(`returned: closed ${session.name}`, [], arrived.some((flight) => flight.by !== closers.get(session.name)
-        && placesOf(flight.sent).has(session.name) && !placesOf(flight.onto).has(session.name)), paneWord(session.name), [closedSinceLoss.get(session.name)]);
+        && placesOf(flight.sent).has(session.name) && !placesOf(flight.onto).has(session.name)), isCarriedOver(paneWord(session.name), closedSinceLoss.get(session.name)));
     }
     const ids = idsOf(doc.tabs);
     if (new Set(ids).size !== ids.length) wrong.push(`tabs: one is there twice in ${ids}`);
     for (const id of openedTabs) {
       // One that is there although it was closed is as its sender had it: what others did to it went with the close.
       if (closedTabs.has(id)) goneTabs.add(id);
-      if (closedTabs.has(id) && ids.includes(id)) judge(`returned: ${id}`, [id], arrived.some((flight) => flight.by !== closers.get(id) && isNewIn(flight, id)), tabWord(id), [closedSinceLoss.get(id)]);
+      if (closedTabs.has(id) && ids.includes(id)) judge(`returned: ${id}`, [id], arrived.some((flight) => flight.by !== closers.get(id) && isNewIn(flight, id)), isCarriedOver(tabWord(id), closedSinceLoss.get(id)));
       if (!closedTabs.has(id) && !ids.includes(id)) {
         if (unrestored.has(id)) excused.push(`not restored, lost: ${id}`);
         else wrong.push(`lost: ${id}`);
@@ -1165,7 +1175,7 @@ function simulation(seed: number, count: number, { isQuick = false, dropsNames: 
         if (last.length > 0 && !last.some((each) => each.value === value)) {
           judge(`${field}: ${tab.id} has ${String(value)}, not ${last.map((each) => String(each.value)).join(" or ")}`,
             [tab.id], isSentAgain([tab.id], last, inTab(tab.id, read), (each) => each.value),
-            field === "label" ? nameWord(tab.id, givenNameOf(tab)) : undefined, last.map((each) => editedSinceLoss.get(each.id)));
+            field === "label" && last.every((each) => editedSinceLoss.has(each.id)) ? last.every((each) => isNameCarriedOver(each, givenNameOf(tab))) : undefined);
         }
       }
       const shape = shapeOf(tab);
