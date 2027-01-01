@@ -2238,8 +2238,8 @@ export function mergeLayouts({
       const paneTree = placeTrees(own.id, [own.paneTree]);
       // Others may still know a name or pin that was taken off here, also long ago.
       const named = seenTabs.get(own.id) ?? parted.find(({ now }) => now.id === own.id)?.before;
-      const isCleared = !own.customLabel && (Boolean(named?.customLabel) || replaced.some(([id, field]) => id === own.id && field === "customLabel"));
-      const isUnpinned = !own.pinned && (Boolean(named?.pinned) || replaced.some(([id, field]) => id === own.id && field === "pinned"));
+      const isCleared = !own.customLabel && (Boolean(named?.customLabel) || wasGiven(replaced, own.id, "customLabel"));
+      const isUnpinned = !own.pinned && (Boolean(named?.pinned) || wasGiven(replaced, own.id, "pinned"));
       if (paneTree) insertTab(tabs, { ...withPin(withName(own, isCleared ? "" : own.customLabel), own.pinned, isUnpinned), paneTree });
     } else if (((base && !isStart) || own.kind !== "terminal") && !baseTabs.has(own.id) && !isWindowOnly(own)) {
       insertTab(tabs, own);
@@ -2413,6 +2413,10 @@ const MAX_REPLACED = 4;
 const MAX_LEFT_PLACES = 64;
 
 /** `replaced` for the tabs of `now`, with what each had in `before` and has no more. */
+/** Whether the tab had a name or the pin before: no name and no pin are replaced values too. */
+const wasGiven = (replaced: readonly ReplacedValue[], tabId: string, field: GivenField): boolean => replaced
+  .some(([id, name, value]) => id === tabId && name === field && Boolean(value));
+
 function withReplaced(replaced: readonly ReplacedValue[], before: SharedTab[], now: SharedTab[]): ReplacedValue[] {
   const beforeTabs = new Map(before.map((tab) => [tab.id, tab]));
   const valuesOf = (tab: SharedTab, field: ReplacedValue[1], last: string | boolean | undefined, isNow: (old: string | boolean) => boolean) => {
@@ -3056,7 +3060,7 @@ export function createLayoutSyncLoop({
     return mine.flatMap((now): PartedTab[] => {
       const before = seen?.find((tab) => tab.id === now.id);
       if (!before || !now.paneTree || ids.has(now.id)) return [];
-      const isUnpinned = !before.pinned && (before.unpinned === true || replaced.some(([id, field]) => id === now.id && field === "pinned"));
+      const isUnpinned = !before.pinned && (before.unpinned === true || wasGiven(replaced, now.id, "pinned"));
       if (!now.pinned && !isUnpinned && !now.customLabel && !before.pinned && !before.customLabel) return [];
       const isEdited = before.pinned !== now.pinned || (before.customLabel ?? "") !== (now.customLabel ?? "");
       // Who brings it back without having seen them has neither, and still the pin that was taken off.

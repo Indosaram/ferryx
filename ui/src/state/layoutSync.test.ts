@@ -1402,6 +1402,20 @@ describe("a document begun again by a window that was away", () => {
     for (const tabs of [owner.stored().tabs, one.shown.tabs, two.shown.tabs]) expect(tabs.find(({ id }) => id === "tab-a")?.pinned).toBe(false);
   });
 
+  it("leaves a tab pinned that another window pinned while its last pane was moved away here", async () => {
+    const owner = ownerMock({ ...emptyDoc(1), tabs: [...at(0.5), web("w")] });
+    const one = windowOn(owner, owner.stored().tabs);
+    await pass(one.loop);
+    // Each moved one of the two panes to a tab of its own, so that the tab ends here.
+    one.edit([paneTab("a", pane("b")), paneTab("c", pane("a")), web("w")]);
+    await owner.transport().put(owner.stored().revision, [{ ...paneTab("a"), pinned: true }, paneTab("d", pane("b")), web("w")]);
+    await pass(one.loop);
+    // Another window split the tab before it heard of the move.
+    await owner.transport().put(owner.stored().revision, [{ ...paneTab("a", pane("e")), pinned: true }, ...owner.stored().tabs]);
+    await pass(one.loop);
+    for (const tabs of [owner.stored().tabs, one.shown.tabs]) expect(tabs.find(({ id }) => id === "tab-a")?.pinned).toBe(true);
+  });
+
   it("follows a pane to another tab that the owner restarted twice since, under an id nobody here heard of", () => {
     const as = (backendSessionId: string): SharedPane => ({ type: "leaf", leafId: "leaf-b", backendSessionId });
     const base = [paneTab("a", split(pane("a"), as("b")))];
