@@ -287,7 +287,9 @@ export async function scenario({ cluster, plan, options, report }) {
             const text = `${step}: ${client.name} does not show what session ${backendSessionId} of ${key} printed: ${error.message}; it shows ${JSON.stringify(last)}`;
             log(`FAIL ${text}`);
             report.failures.push(text);
-            rows.push({ client: client.name, session: backendSessionId, ms: null, tookOver, ...last });
+            const row = { client: client.name, session: backendSessionId, ms: null, tookOver, ...last };
+            rows.push(row);
+            if (client instanceof Desktop) row.pane = await client.paneState(leafId);
             await client.dump(`content-${number}`);
           }
         }
@@ -509,7 +511,8 @@ export async function scenario({ cluster, plan, options, report }) {
     await desktopB2.selectTab(second);
     await desktopB2.until('desktop B controls the terminal', async () => !(await desktopB2.takeOver()) && (await desktopB2.paneContent(leavesOf((await document('main')).tabs.find((tab) => tab.id === second).paneTree)[0].leafId)).text.trim() !== '');
     await desktopB2.click(`[data-leaf-id][data-tab-id="${second}"]`);
-    const words = `from-b-${plan.runId}`;
+    // Short enough for one row of the phone.
+    const words = 'typed-on-b';
     since = Date.now();
     await x11(b.env, 'type', '--delay', '20', `echo ${words}\n`);
     // The phone takes the terminal from desktop B and reads what was typed there.

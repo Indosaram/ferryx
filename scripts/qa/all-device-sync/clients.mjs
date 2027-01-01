@@ -161,6 +161,15 @@ export class Desktop extends Session {
     return pane ? { text: pane.text, colors: this.screen().colorsIn(pane.at) } : { text: '', colors: 0 };
   }
 
+  /** What this desktop saved and what its daemon says about the session of a leaf. */
+  async paneState(leafId) {
+    const sessionId = this.savedSession(leafId);
+    const file = path.join(this.sessionDir, 'session_state.json');
+    const saved = sessionId && Object.values(JSON.parse(readFileSync(file, 'utf8')).workspaces)
+      .flatMap((workspace) => Object.values(workspace.terminalSessions ?? {})).find((session) => session.backendSessionId === sessionId);
+    return { saved, status: sessionId && await this.run('return window.__TAURI_INTERNALS__.invoke("cmd_terminal_remote_status", { sessionId: arguments[0] }).catch((error) => ({ error }))', sessionId) };
+  }
+
   /** Presses "Use here" when the shown pane says another device controls it, and tells whether it did. */
   async takeOver() {
     const button = await this.find('[data-testid="terminal-pane-overlay"] button', 'Use here');
