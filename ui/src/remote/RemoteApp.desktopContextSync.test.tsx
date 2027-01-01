@@ -915,7 +915,8 @@ describe("always-follow desktop focus", () => {
     let reads = 0;
     let release!: () => void;
     const held = new Promise<void>((resolve) => { release = resolve; });
-    sessionsRead = () => { reads += 1; return reads > 1 ? held : undefined; };
+    // What a later focus reads is answered, so that it waits for the selection and not for an answer.
+    sessionsRead = () => { reads += 1; return reads === 2 || reads === 3 ? held : undefined; };
     armState(focusElsewhere(SID_DESKTOP));
     await act(async () => { socket.onmessage?.({ data: focusChanged() }); });
     await waitFor(() => expect(reads).toBe(3));
@@ -923,6 +924,7 @@ describe("always-follow desktop focus", () => {
       armState(focusElsewhere(SID_SECOND));
       await act(async () => { socket.onmessage?.({ data: focusChanged().replace(/9100/g, "9101") }); });
       await waitFor(() => expect(reads).toBeGreaterThan(3));
+      await act(async () => {});
     }
 
     await selectWorktreeRow();

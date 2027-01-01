@@ -1148,6 +1148,8 @@ struct Replayed {
     published: Vec<u8>,
     /// What the next pane that attaches from the start is sent.
     later: String,
+    /// Whether a pane that returns with what came before the last replay starts over.
+    returning_starts_over: bool,
     /// Whether scrolling up past the top asks the owner for more.
     asks_for_history: bool,
 }
@@ -1194,20 +1196,25 @@ async fn replayed(replays: Vec<((u16, u16), u64, String)>, size: (u16, u16)) -> 
         .unwrap()
         .receiver;
     proxy.remember_geometry(size.0, size.1);
+    let mut published = Vec::new();
+    let (mut held, mut last) = (0, 0);
     for _ in 0..count {
+        held = last;
         proxy
             .reattach(&MachineClient::new(), &service)
             .await
             .unwrap();
         let frame = tokio::time::timeout(Duration::from_secs(5), proxy.receive());
         frame.await.unwrap().unwrap();
-    }
-    let mut published = Vec::new();
-    while let Ok(chunk) = output.try_recv() {
-        published.extend_from_slice(&chunk.bytes);
+        while let Ok(chunk) = output.try_recv() {
+            published.extend_from_slice(&chunk.bytes);
+            last = chunk.sequence;
+        }
     }
     let later = hub.subscribe_with_sequence(proxy.id(), None).unwrap();
     let later = String::from_utf8(later.snapshot.history).unwrap();
+    let returning = hub.subscribe_with_sequence(proxy.id(), Some(held)).unwrap();
+    let returning_starts_over = returning.snapshot.gap.is_some();
     proxy.load_history().await.unwrap();
     let asks_for_history = attaches.load(SeqCst) > count;
     drop(proxy);
@@ -1217,6 +1224,7 @@ async fn replayed(replays: Vec<((u16, u16), u64, String)>, size: (u16, u16)) -> 
     Replayed {
         published,
         later,
+        returning_starts_over,
         asks_for_history,
     }
 }
@@ -1246,8 +1254,7 @@ async fn output_written_for_another_size_keeps_its_rows_in_this_pane() {
             );
         }
     }
-    // What the rendered screen replaced is not sent again.
-    assert_eq!(pane.later.matches("echo second").count(), 1);
+    assert!(pane.returning_starts_over);
     assert!(pane.asks_for_history, "the rendered screen is short");
     let marker = crate::terminal::paired_daemon::HISTORY_REBUILT;
     assert!(pane.published.ends_with(marker));
