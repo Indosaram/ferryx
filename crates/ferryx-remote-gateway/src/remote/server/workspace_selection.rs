@@ -173,10 +173,10 @@ pub async fn select_workspace(
         tab_id: payload.tab_id,
     };
 
-    // Per-device selection (todo 11): record the selection as the requesting device's
-    // own focus. The desktop event is informational only: the desktop focus is invariant
-    // under remote selection, so only this device's own selection changes, and a socket
-    // bound to this device follows it while the desktop and every other device keep theirs.
+    // Per-device selection (todo 11): the requesting device's own focus decides which
+    // session its sockets follow; the gateway's desktop selection is not written here.
+    // The desktop still gets the request, because only it can open or create the pane.
+    // Its UI currently moves its own focus when it does so.
     let device_selection = RemoteActiveDesktopSelection {
         workspace_id: Some(event_payload.workspace_id.clone()),
         worktree_slug: event_payload.worktree_slug.clone(),
