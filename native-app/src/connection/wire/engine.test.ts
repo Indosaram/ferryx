@@ -49,7 +49,7 @@ test("a computer that was paired again is connected with the new pairing while i
 
 test("a token this phone replaced itself, or a new address, is no new pairing", async () => {
   const { engine, target, hosts } = setup();
-  mockMachine.answer(({ headers }) => ({ status: 200, headers: headers.authorization === "Bearer old" ? { "x-ferryx-rotated-token": "fresh" } : {} }));
+  mockMachine.answer(({ headers }) => ({ status: 200, headers: headers.authorization === "Bearer old" ? { "x-ferryx-rotated-token": "fresh" } : undefined }));
   const held = engine.take(target());
   await settle();
   const connection = held.link.connection();

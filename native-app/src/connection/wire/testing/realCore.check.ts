@@ -1,21 +1,27 @@
 // The connection layer over the real Rust core, against the test peer of modules/ferryx-core: the
 // real Noise handshake, pins and probe over a local WebSocket. It is not part of the unit tests:
 //
-//   CORE_HOST=<ferryx-core-host> TEST_PEER=<ferryx-core-test-peer> jest --testMatch '**/realCore.check.ts'
+//   CORE_HOST=<ferryx-core-host> TEST_PEER=<ferryx-core-test-peer> RELAY=<ferryx-relay> \
+//     WERIFT=<node_modules/werift of a throwaway directory> jest --testMatch '**/realCore.check.ts'
+//
+// The relay is the real one, without TLS. WebRTC is the daemon's driver on one side and werift, a
+// WebRTC in TypeScript, in place of react-native-webrtc on the other.
 import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { networkInterfaces, tmpdir } from "node:os";
+import { createServer } from "node:net";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { type ChildProcess, spawn } from "node:child_process";
 
 import { systemClock } from "../../../../../packages/remote-core/src/ports";
+import type { CreatePeerConnection } from "../../../../../packages/remote-core/src/webrtcCarrier";
 
-import { createFerryxCore, type CoreErrorCode, FerryxCoreError, type NativeCore } from "../../../../modules/ferryx-core/src/core";
+import { createFerryxCore, type CoreErrorCode, FerryxCoreError, type NativeByteCarrier, type NativeCore, type NativeTunnel } from "../../../../modules/ferryx-core/src/core";
 import { createLink, type Link } from "../../link";
 import type { Phase } from "../../machine";
 import { fakeAccess, fakeApp, fakeHosts, fakeNetwork } from "../../testing/fakes";
-import type { RouteHint } from "../../types";
+import type { PairedComputer, RouteHint } from "../../types";
 import { createPairedOpener } from "../paired";
 import type { WirePorts } from "../ports";
 
@@ -29,7 +35,9 @@ function coreHost() {
   const calls = new Map<number, { resolve(value: never): void; reject(error: Error): void }>();
   let last = 0;
   createInterface({ input: child.stdout! }).on("line", (line) => {
-    const { id, ok, code } = JSON.parse(line) as { id: number; ok?: unknown; code?: CoreErrorCode };
+    const message = JSON.parse(line);
+    if (message.channel !== undefined) return void serveChannel(message);
+    const { id, ok, code } = message as { id: number; ok?: unknown; code?: CoreErrorCode };
     const call = calls.get(id)!;
     calls.delete(id);
     if (code) call.reject(new FerryxCoreError(code, code));
@@ -40,22 +48,46 @@ function coreHost() {
       calls.set((last += 1), { resolve, reject });
       child.stdin!.write(`${JSON.stringify({ id: last, op, ...body })}\n`);
     });
+  const channels = new Map<number, NativeByteCarrier>();
+  /** One call of the core to a channel that belongs to this side. */
+  async function serveChannel({ channel, what, ask: asked, data }: { channel: number; what: string; ask?: number; data?: string }) {
+    const carrier = channels.get(channel)!;
+    if (what === "close") return carrier.close();
+    const answer = (body: object) => child.stdin!.write(`${JSON.stringify({ op: "channel", ask: asked, ...body })}\n`);
+    try {
+      if (what === "send") {
+        await carrier.send(new Uint8Array(Buffer.from(data!, "base64")).buffer);
+        return answer({ data: null });
+      }
+      const bytes = await carrier.receive();
+      answer({ data: bytes ? Buffer.from(bytes).toString("base64") : null });
+    } catch (error) {
+      answer({ error: String(error) });
+    }
+  }
   const opened: string[] = [];
+  const tunnelOf = (tunnel: number): NativeTunnel => ({
+    async read() {
+      const data = await ask<string | null>("read", { tunnel });
+      return data === null ? undefined : new Uint8Array(Buffer.from(data, "base64")).buffer;
+    },
+    write: (bytes) => ask("write", { tunnel, data: Buffer.from(bytes).toString("base64") }),
+    close: () => ask("close", { tunnel }),
+    uniffiDestroy() {},
+  });
   const native: NativeCore = {
     async openTunnel(params, timeoutMs) {
       const tunnel = await ask<number>("open", { params, timeoutMs });
       opened.push(params.directWsUrl ?? "relay");
-      return {
-        async read() {
-          const data = await ask<string | null>("read", { tunnel });
-          return data === null ? undefined : new Uint8Array(Buffer.from(data, "base64")).buffer;
-        },
-        write: (bytes) => ask("write", { tunnel, data: Buffer.from(bytes).toString("base64") }),
-        close: () => ask("close", { tunnel }),
-        uniffiDestroy() {},
-      };
+      return tunnelOf(tunnel);
     },
-    openTunnelOver: () => Promise.reject(new Error("the peer's WebRTC needs a phone")),
+    async openTunnelOver(params, carrier, timeoutMs) {
+      const channel = channels.size;
+      channels.set(channel, carrier);
+      const tunnel = await ask<number>("open", { params, timeoutMs, channel });
+      opened.push("webrtc");
+      return tunnelOf(tunnel);
+    },
     probeDirectRoute: (request) => ask("probe", { request }),
     attachPublicKey: () => ask("key"),
     forgetMachineKey: (machineId) => ask("forget", { machineId }),
@@ -70,9 +102,9 @@ function coreHost() {
 const identity = join(directory(), "identity");
 let machineKey = "";
 
-/** Starts the peer and returns once it listens. Port 0 lets the system choose. */
-async function startPeer(address = "127.0.0.1:0") {
-  const child = spawn(need("TEST_PEER"), ["serve", identity, address, "127.0.0.1:0", "127.0.0.1", "true"], { stdio: ["ignore", "pipe", "inherit"] });
+/** Starts a program whose output tells what happened in it. */
+function startWatched(program: string, args: string[], env: Record<string, string> = {}) {
+  const child = spawn(program, args, { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, ...env } });
   children.push(child);
   const log: string[] = [];
   const waiting: [RegExp, (line: string) => void][] = [];
@@ -84,12 +116,50 @@ async function startPeer(address = "127.0.0.1:0") {
     const known = log.find((text) => pattern.test(text));
     return known ? Promise.resolve(known) : new Promise<string>((resolve) => waiting.push([pattern, resolve]));
   };
-  const [, direct = "", impostor = ""] = /direct=(\S+) impostor=(\S+)/.exec(await line(/READY/)) ?? [];
   const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
-  return { direct, impostor, log, line, async kill() { child.kill("SIGKILL"); await exited; } };
+  return { log, line, async kill() { child.kill("SIGKILL"); await exited; } };
 }
 
-function phone(addresses: string[], key = machineKey) {
+/** WebRTC leaves loopback out of its candidates, so both ends meet on an address of this host. */
+const hostAddress = () => Object.values(networkInterfaces()).flat().find((entry) => entry?.family === "IPv4" && !entry.internal)?.address ?? "127.0.0.1";
+
+/** Starts the peer and returns once it listens. Port 0 lets the system choose. */
+async function startPeer(address = "127.0.0.1:0") {
+  const peer = startWatched(need("TEST_PEER"), ["serve", identity, address, "127.0.0.1:0", hostAddress(), "true"]);
+  const [, direct = "", impostor = ""] = /direct=(\S+) impostor=(\S+)/.exec(await peer.line(/READY/)) ?? [];
+  return { ...peer, direct, impostor };
+}
+
+const freePort = () =>
+  new Promise<number>((resolve) => {
+    const server = createServer().listen(0, "127.0.0.1", () => {
+      const { port } = server.address() as { port: number };
+      server.close(() => resolve(port));
+    });
+  });
+
+/** The real relay on a port of its own, with one computer behind it. */
+async function startRelay(peer: string, port: number) {
+  const origin = `http://127.0.0.1:${port}`;
+  const relay = startWatched(need("RELAY"), ["--port", String(port), "--machine-token", "machine-secret"], {
+    FERRYX_ACCOUNT_DATA_DIR: directory(),
+    FERRYX_ACCOUNT_ORIGIN: origin,
+    FERRYX_ACCOUNT_MODE: "selfhost",
+    RUST_LOG: "info",
+    NO_COLOR: "1",
+  });
+  await relay.line(/listening on/);
+  const machine = startWatched(need("CORE_HOST"), ["machine", identity, directory(), origin, "machine-secret", peer]);
+  await machine.line(/JOINED/);
+  return { origin, machine, async kill() { await relay.kill(); await machine.line(/LEFT/); } };
+}
+
+const createPeerConnection = ((configuration) => {
+  const { RTCPeerConnection } = require(need("WERIFT"));
+  return new RTCPeerConnection(configuration);
+}) as CreatePeerConnection;
+
+function phone(addresses: string[], change: Partial<PairedComputer> = {}, webrtc = false) {
   const { core, opened } = coreHost();
   const access = fakeAccess();
   const app = fakeApp();
@@ -99,20 +169,22 @@ function phone(addresses: string[], key = machineKey) {
     core,
     clock: systemClock,
     crypto: { randomBytes: (length) => new Uint8Array(randomBytes(length)), sha1: async (data) => new Uint8Array(createHash("sha1").update(data).digest()) },
-    fetch: async () => {
-      throw new Error("nothing here may ask a relay");
-    },
+    fetch: change.relayOrigin
+      ? (input, init) => fetch(input, init)
+      : async () => {
+          throw new Error("nothing here may ask a relay");
+        },
     app: app.port,
     access: access.port,
     hosts: fakeHosts().port,
     computers: async () => [],
     preferences: () => ({ transport: "auto", directPath: true }),
-    createPeerConnection: undefined,
+    createPeerConnection: webrtc ? createPeerConnection : undefined,
     clientBuild: "check",
     warn: (message) => warnings.push(message),
   };
   const hints = addresses.map((address): RouteHint => ({ type: "lan", url: `http://${address}`, priority: 30 }));
-  const open = createPairedOpener({ hostId: "h", machineId: "test-peer", deviceToken: "device", attachPublicKey: key, enrollmentEpoch: "1", hints }, ports);
+  const open = createPairedOpener({ hostId: "h", machineId: "test-peer", deviceToken: "device", attachPublicKey: machineKey, enrollmentEpoch: "1", hints, ...change }, ports);
   const link = createLink(open, false, { clock: systemClock, network: network.port, app: app.port, access: access.port, random: Math.random, warn: (message) => warnings.push(message) });
   return { link, app, network, opened, warnings, core };
 }
@@ -214,3 +286,77 @@ test("a key that differs from the one this phone pinned is refused without diali
   await expect(core.openTunnel(params, { timeoutMs: 5_000 })).rejects.toMatchObject({ code: "MACHINE_KEY_CHANGED" });
   link.dispose();
 }, 60_000);
+
+describe("over a real relay", () => {
+  test("a request goes through once, and a relay that is started again is found again", async () => {
+    const peer = await startPeer();
+    const port = await freePort();
+    const first = await startRelay(peer.direct, port);
+    const { link, app } = phone([], { relayOrigin: first.origin });
+    link.want();
+    await reach(link, "connected");
+    expect(link.connection()!.route).toBe("relay");
+    const body = "z".repeat(3 * 1024 * 1024);
+    await link.connection()!.fetch("/report", { method: "POST", body, timeoutMs: 60_000 });
+    await first.machine.line(/REPORT/);
+    expect(first.machine.log.filter((line) => line === `REPORT ${body}`)).toHaveLength(1);
+
+    const old = link.connection();
+    await first.kill();
+    const second = await startRelay(peer.direct, port);
+    await reach(link, "connected");
+    // The link may not have noticed yet; a person who comes back makes it look.
+    app.show(false);
+    app.show(true);
+    await new Promise<void>((resolve) => {
+      const look = () => {
+        if (link.connection() && link.connection() !== old) resolve(stop());
+      };
+      const stop = link.subscribe(look);
+      look();
+    });
+    await link.connection()!.fetch("/report", { method: "POST", body: "after" });
+    await second.machine.line(/REPORT after/);
+    link.dispose();
+  }, 120_000);
+
+  test("a token that the computer does not take stops the phone", async () => {
+    const peer = await startPeer();
+    const relay = await startRelay(peer.direct, await freePort());
+    const { link } = phone([], { relayOrigin: relay.origin, deviceToken: "revoked" });
+    link.want();
+    await reach(link, "stopped");
+    expect(link.state().phase).toEqual({ name: "stopped", fault: { code: "REPAIR_REQUIRED" } });
+    expect(relay.machine.log.some((line) => line.includes("REPORT"))).toBe(false);
+    link.dispose();
+  }, 60_000);
+
+  test("a WebRTC channel takes over and carries the requests", async () => {
+    const peer = await startPeer();
+    const relay = await startRelay(peer.direct, await freePort());
+    const { link } = phone([], { relayOrigin: relay.origin }, true);
+    link.want();
+    await reach(link, "connected");
+    const connection = link.connection()!;
+    await new Promise<void>((resolve) => {
+      const stop = connection.onRoute((route) => route === "webrtc" && resolve(stop()));
+      if (connection.route === "webrtc") resolve();
+    });
+    const body = "w".repeat(2 * 1024 * 1024);
+    await connection.fetch("/report", { method: "POST", body, timeoutMs: 60_000 });
+    await peer.line(/REPORT/);
+    expect(peer.log.filter((line) => line.includes(`REPORT ${body}`))).toHaveLength(1);
+    expect(relay.machine.log.some((line) => line.includes("REPORT"))).toBe(false);
+
+    // The computer's end of the channel goes away; the relay is still there.
+    await peer.kill();
+    await new Promise<void>((resolve) => {
+      const stop = connection.onRoute((route) => route === "relay" && resolve(stop()));
+      if (connection.route === "relay") resolve();
+    });
+    await connection.fetch("/report", { method: "POST", body: "back", timeoutMs: 60_000 });
+    await relay.machine.line(/REPORT back/);
+    expect(relay.machine.log.filter((line) => line === "REPORT back")).toHaveLength(1);
+    link.dispose();
+  }, 120_000);
+});

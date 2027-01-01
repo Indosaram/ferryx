@@ -81,7 +81,7 @@ export function createPairedOpener(computer: PairedComputer, ports: WirePorts) {
         clock: ports.clock,
       });
 
-    async function openDirect({ candidate, route: proven }: Direct, until?: AbortSignal): Promise<DirectRoute> {
+    const openDirect = async ({ candidate, route: proven }: Direct, until?: AbortSignal): Promise<DirectRoute> => {
       const openStream = async () =>
         transportOf(
           await ports.core.openTunnel(
@@ -100,7 +100,7 @@ export function createPairedOpener(computer: PairedComputer, ports: WirePorts) {
       const opened = directRouteOver(kind, await openStream(), openStream);
       ports.hosts.rememberRoute(hostId, { kind, url: candidate.url, rttMs: proven.rttMs, at: proven.observedAtMs });
       return opened;
-    }
+    };
 
     let direct: DirectRoute | undefined;
     if (transport !== "relay") {
