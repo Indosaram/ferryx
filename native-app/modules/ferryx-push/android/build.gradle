@@ -1,0 +1,42 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.ferryx.push'
+version = '1.0.0'
+
+// Expo copies the file here (googleServicesFile in app.config.ts). Without it the app has no
+// Firebase, and says that it cannot receive alerts.
+def firebase = rootProject.file('app/google-services.json').exists()
+
+android {
+  namespace "com.ferryx.push"
+  defaultConfig {
+    versionCode 1
+    versionName '1.0.0'
+    consumerProguardFiles 'consumer-rules.pro'
+  }
+  sourceSets {
+    if (firebase) {
+      main.java.srcDir 'src/fcm/java'
+      main.manifest.srcFile 'src/fcm/AndroidManifest.xml'
+    }
+    // Hands a push to the app from adb, for device checks; never in a published build.
+    if (rootProject.findProperty('ferryxPushQa') == 'true') {
+      main.java.srcDir 'src/qa/java'
+      release.manifest.srcFile 'src/qa/AndroidManifest.xml'
+    }
+  }
+}
+
+dependencies {
+  // The seal keys and the decoder, compiled there from the files the current app ships.
+  implementation project(':ferryx-core')
+  implementation 'androidx.core:core-ktx:1.16.0'
+  if (firebase) {
+    implementation 'com.google.firebase:firebase-messaging:24.1.0'
+  }
+  testImplementation 'junit:junit:4.13.2'
+  testImplementation 'org.json:json:20240303'
+}

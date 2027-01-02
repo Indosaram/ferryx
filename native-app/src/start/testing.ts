@@ -1,6 +1,6 @@
 import type { PhoneData } from "../../modules/ferryx-migration";
 
-type Shown = Pick<PhoneData, "session" | "sessionExpired" | "attachIdentity" | "retryIdentity" | "subscribe" | "transport" | "directPath" | "hosts" | "accountEmail" | "accountOrigin" | "pendingSignIn" | "lastTarget" | "preference">;
+type Shown = Pick<PhoneData, "session" | "sessionExpired" | "attachIdentity" | "retryIdentity" | "subscribe" | "transport" | "directPath" | "hosts" | "accountEmail" | "accountOrigin" | "pendingSignIn" | "lastTarget" | "preference" | "alertHosts">;
 
 /** The stored state of a phone without an account, as far as the first screen asks. */
 export const phoneData = (change: Partial<Shown> = {}) =>
@@ -15,6 +15,7 @@ export const phoneData = (change: Partial<Shown> = {}) =>
     hosts: () => [],
     lastTarget: () => null,
     preference: () => null,
+    alertHosts: () => [],
     accountEmail: () => null,
     pendingSignIn: () => null,
     accountOrigin: () => "https://relay.ferryx.dev",

@@ -5,6 +5,7 @@ import { useEngine } from "../../connection/ConnectionProvider";
 import { ConnectionError, faultOf } from "../../connection/faults";
 import type { AccountSession, Clock } from "../../connection/types";
 import { internalBuild } from "../../internalBuild";
+import { useAlerts } from "../alerts/AlertsProvider";
 import { type AccountService, createAccountService } from "./service";
 import { createSignIn, type SignIn } from "./signIn";
 
@@ -56,6 +57,7 @@ export type AccountProviderProps = {
 /** The account of this phone. Sits below the ConnectionProvider. */
 export function AccountProvider({ data, children, service: given, clock = phoneClock }: AccountProviderProps) {
   const { app } = useEngine();
+  const { leaveAccount } = useAlerts();
   const account = useMemo(() => {
     const service = given ?? createAccountService({ fetch: (url, init) => fetch(url, init), clock });
     const signIn = createSignIn({ service, clock, app, origin: () => buildOrigin() ?? data.accountOrigin(), links: { read: () => (data.session() ? null : data.pendingSignIn()), keep: (link) => data.keepPendingSignIn(link) }, signedIn: (session) => data.signIn(session) });
@@ -77,6 +79,8 @@ export function AccountProvider({ data, children, service: given, clock = phoneC
         if (session) data.sessionEnded(session);
       },
       async signOut() {
+        // Needs the session, and waits for no computer that is away.
+        await leaveAccount();
         const session = data.session();
         if (session) service.logout(session).catch((error: unknown) => console.warn("The account service was not told of the sign-out", faultOf(error).code));
         await data.signOut();
@@ -86,12 +90,13 @@ export function AccountProvider({ data, children, service: given, clock = phoneC
         if (!session) return;
         if (deleted !== session.token) await service.deleteAccount(session, confirmEmail);
         deleted = session.token;
+        await leaveAccount();
         await data.signOut().catch(() => {
           throw new ConnectionError("NOT_REMOVED_HERE", "the account is deleted, its data on this phone is not");
         });
       },
     };
-  }, [given, clock, data, app]);
+  }, [given, clock, data, app, leaveAccount]);
   useEffect(() => {
     account.signIn.resume();
     let signedIn = data.session() !== null;

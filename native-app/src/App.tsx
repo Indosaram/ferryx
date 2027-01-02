@@ -7,7 +7,8 @@ import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-c
 
 import { ConnectionProvider } from "./connection/ConnectionProvider";
 import { coreFailure } from "./coreStart";
-import { AccountProvider } from "./features/account/AccountProvider";
+import { AccountProvider, phoneClock } from "./features/account/AccountProvider";
+import { AlertsProvider } from "./features/alerts/AlertsProvider";
 import { MachinesProvider } from "./features/machines/MachinesProvider";
 import { WorktreesProvider } from "./features/worktrees/WorktreesProvider";
 import { PhoneMailProvider } from "./features/mail/data";
@@ -34,19 +35,21 @@ export function App() {
             {phone ? (
               <PhoneProvider value={phone}>
                 <ConnectionProvider access={phone.data} hosts={phone.data}>
-                  <AccountProvider data={phone.data}>
-                    <MachinesProvider>
-                      <PhoneMailProvider>
-                        <WorktreesProvider>
-                          <Navigation>
-                            <VaultProvider>
-                              <RootStack notices={phone.notices} />
-                            </VaultProvider>
-                          </Navigation>
-                        </WorktreesProvider>
-                      </PhoneMailProvider>
-                    </MachinesProvider>
-                  </AccountProvider>
+                  <AlertsProvider data={phone.data} clock={phoneClock}>
+                    <AccountProvider data={phone.data}>
+                      <MachinesProvider>
+                        <PhoneMailProvider>
+                          <WorktreesProvider>
+                            <Navigation>
+                              <VaultProvider>
+                                <RootStack notices={phone.notices} />
+                              </VaultProvider>
+                            </Navigation>
+                          </WorktreesProvider>
+                        </PhoneMailProvider>
+                      </MachinesProvider>
+                    </AccountProvider>
+                  </AlertsProvider>
                 </ConnectionProvider>
               </PhoneProvider>
             ) : coreFailure ? (

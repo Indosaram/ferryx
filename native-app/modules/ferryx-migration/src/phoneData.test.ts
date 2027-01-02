@@ -340,6 +340,30 @@ it("keeps the approver of the previous app, and writes a new one as that app rea
   expect([kept.has("ferryx.vaultApprover"), data.preference("vaultApprover")]).toEqual([false, null]);
 });
 
+it("keeps the alert registrations as the previous app does, until the account or the computer goes", async () => {
+  const of = (hostId: string) => ({
+    [`ferryx.remote.phoneAlerts.${hostId}`]: "1", [`ferryx.remote.pushGrant.${hostId}`]: `grant-${hostId}`,
+    [`ferryx.remote.phoneAlertPrefs.${hostId}`]: '{"phoneFinishedMode":"everyTurn","phoneLoudness":{"error":"passive","finished":"shout"}}',
+  });
+  const { data, kept } = await open({
+    ...SIGNED_IN, ...INSTALLATION, ...of("studio"), ...of(ATTIC), "ferryx.settings.notifications:v1": '{"privacySilence":false,"volume":3}',
+    ferryx_remote_hosts: JSON.stringify({ activeHostId: null, hosts: { [ATTIC]: { hostId: ATTIC, name: "Attic" } } }),
+  });
+  expect(data.alertHosts().sort()).toEqual([ATTIC, "studio"].sort());
+  expect(data.alerts("studio")).toEqual({ on: true, grant: "grant-studio", token: null });
+  expect(data.alertChoices("studio")).toEqual({
+    phoneNeedsInput: true, phoneFinishedMode: "everyTurn", phoneErrorEnabled: true, phoneLoudness: { decision: null, finished: null, error: "passive" },
+  });
+  await data.setAlerts("studio", { on: false, grant: "grant-studio", token: null });
+  expect(kept.has("ferryx.remote.phoneAlerts.studio")).toBe(false);
+  await data.setPrivacySilence(true);
+  expect(JSON.parse(kept.get("ferryx.settings.notifications:v1")!)).toEqual({ privacySilence: true, volume: 3 });
+  await data.signOut();
+  expect(data.alertHosts()).toEqual([ATTIC]);
+  await data.forgetHost(ATTIC);
+  expect([...kept.keys()].filter((key) => /alert|push/i.test(key))).toEqual([]);
+});
+
 it("reads and writes settings and drafts as the previous app does", async () => {
   const draft = `ferryx.chatDraft.${encodeURIComponent(JSON.stringify([ATTIC, "session:s1", ""]))}`;
   const { data, kept } = await open({

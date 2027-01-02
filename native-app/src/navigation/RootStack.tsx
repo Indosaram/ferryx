@@ -8,6 +8,7 @@ import { Composer } from "../features/chat/composer";
 import { ChatPane } from "../features/chat/transcript/ChatPane";
 import { type FilesParams, useFileScreens } from "../features/files/screens";
 import { type PreviewParams, usePreviewScreens } from "../features/preview/screens";
+import { useAlertTaps } from "../features/alerts/useAlertTaps";
 import { type MachineParams, useMachineScreens } from "../features/machines/screens";
 import { type HomeParams, MachineWorktrees, useHomeScreens } from "../features/home/screens";
 import { type ChatSheetParams, useChatSheets } from "../features/chat/controls/screens";
@@ -45,7 +46,7 @@ export function RootStack({ notices }: { notices: readonly string[] }) {
   const machines = useMachineScreens({ notices: [], Content: MachineWorktrees });
   const navigation = useNavigation<NavigationProp<RootStackParamList>>();
   const mail = useMailScreens();
-  const account = useAccountScreens(mail ? { addMail: () => navigation.navigate("Mail") } : {});
+  const account = useAccountScreens({ phoneAlerts: () => navigation.navigate("Alerts"), ...(mail ? { addMail: () => navigation.navigate("Mail") } : {}) });
   const files = useFileScreens();
   const preview = usePreviewScreens();
   const browser = useBrowserScreens();
@@ -53,6 +54,7 @@ export function RootStack({ notices }: { notices: readonly string[] }) {
   const terminal = useTerminalScreens();
   const vault = useVaultScreens();
   const internal = useInternalScreens();
+  useAlertTaps();
   return (
     <Stack.Navigator screenOptions={useStackOptions()}>
       {/* Another key closes every screen of the account that is gone. */}

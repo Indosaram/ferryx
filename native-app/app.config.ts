@@ -86,6 +86,9 @@ export default function config(): ExpoConfig {
     android: {
       package: id,
       versionCode: versionCode(),
+      // The names of the Firebase project, no secret. Without the file the app says that it cannot
+      // receive alerts. It is made for the released app's id, so no other variant can use it.
+      googleServicesFile: variant === "release" ? process.env.FERRYX_ANDROID_GOOGLE_SERVICES_JSON : undefined,
       predictiveBackGestureEnabled: true,
       // libwebrtc watches the network, and without this the first connection kills the app.
       permissions: ["android.permission.ACCESS_NETWORK_STATE"],
@@ -107,6 +110,7 @@ export default function config(): ExpoConfig {
       ["expo-splash-screen", { image: "./assets/icon-foreground.png", backgroundColor: BACKGROUND }],
       // Before the entitlements: their extension target has to exist when this adds to it.
       "./plugins/mail-background",
+      "./plugins/push",
       "./plugins/entitlements",
       "./plugins/predictive-back",
       "./plugins/network-security",

@@ -12,8 +12,12 @@ const RUST = join(__dirname, "../../../crates/ferryx-mobile-ffi/src");
  * fails the build, and so does a listed class that the app holds.
  */
 const NOT_SHIPPED = {
-  "com.ferryx.mobile.FcmTokenSource": "push",
   "com.ferryx.mobile.auto.LiveVoiceForegroundService": "Android Auto",
+};
+
+/** Classes that only some builds hold: Rust reports their absence, and a build that holds one is checked. */
+const OPTIONAL = {
+  "com.ferryx.mobile.FcmTokenSource": "no google-services.json",
 };
 
 /** Stands for a call whose name or signature is not written out, so nothing can check it. */
@@ -101,7 +105,8 @@ function problems(names, classes, notShipped = NOT_SHIPPED) {
     const held = classes.get(name);
     if (notShipped[name]) {
       if (held) wrong.push(`${name} is in the app but still listed as not shipped`);
-    } else if (!held) wrong.push(`no class ${name}`);
+    } else if (!held && OPTIONAL[name]) continue;
+    else if (!held) wrong.push(`no class ${name}`);
     else for (const method of methods) {
       if (method === COMPOSED) wrong.push(`Rust calls ${name} by a composed name; write the name and the signature out`);
       else if (!held.includes(method)) wrong.push(`no static method ${name}.${method}`);
@@ -121,7 +126,8 @@ async function checkApp(file) {
   const wrong = problems(names, classes);
   if (wrong.length > 0) throw new Error(`ferryx-core: Rust cannot find its Kotlin side in ${file}:\n  ${wrong.join("\n  ")}`);
   for (const [name, methods] of names) {
-    console.log(NOT_SHIPPED[name] ? `not shipped: ${name} (${NOT_SHIPPED[name]})` : `found: ${name}, ${methods.size} methods`);
+    if (OPTIONAL[name] && !classes.has(name)) console.log(`left out: ${name} (${OPTIONAL[name]})`);
+    else console.log(NOT_SHIPPED[name] ? `not shipped: ${name} (${NOT_SHIPPED[name]})` : `found: ${name}, ${methods.size} methods`);
   }
 }
 

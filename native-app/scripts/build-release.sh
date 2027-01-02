@@ -11,6 +11,7 @@
 #   FERRYX_APP_ID_SUFFIX      appended to the development app id
 #   FERRYX_BUILD_NUMBER       refused unless above every published build
 #   FERRYX_CRASH_QA=1         adds the crash and hang triggers; never publish such a build
+#   FERRYX_PUSH_QA=1          lets adb hand the app a push (modules/ferryx-push/qa); never publish it
 # Android needs JAVA_HOME and ANDROID_HOME, which scripts/provision-linux-build-host.sh installs;
 # iOS needs Xcode and CocoaPods. Both need cargo for modules/ferryx-core, and Android needs cargo-ndk.
 set -euo pipefail
@@ -21,8 +22,8 @@ case "$platform" in
   ios | ios-simulator) native=ios ;;
   *) echo "build-release: unknown platform $platform" >&2; exit 2 ;;
 esac
-if [ "${FERRYX_CRASH_QA:-}" = 1 ] && [ "${FERRYX_APP_VARIANT:-}" = release ]; then
-  echo "build-release: crash QA is not for the release variant" >&2
+if [ "${FERRYX_CRASH_QA:-}${FERRYX_PUSH_QA:-}" != "" ] && [ "${FERRYX_APP_VARIANT:-}" = release ]; then
+  echo "build-release: crash and push QA are not for the release variant" >&2
   exit 2
 fi
 
@@ -85,6 +86,7 @@ case "$platform" in
     gradle_arguments=(--no-daemon --init-script "$PWD/scripts/release/unsigned.gradle"
       -Pandroid.enableMinifyInReleaseBuilds=true)
     [ "${FERRYX_CRASH_QA:-}" != 1 ] || gradle_arguments+=(-PferryxCrashQa=true)
+    [ "${FERRYX_PUSH_QA:-}" != 1 ] || gradle_arguments+=(-PferryxPushQa=true)
     (cd android && ./gradlew "${gradle_arguments[@]}" :app:assembleRelease :app:bundleRelease)
     build=android/app/build
     apk="$build/outputs/apk/release/app-release-unsigned.apk"

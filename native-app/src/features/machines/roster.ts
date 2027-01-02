@@ -32,6 +32,8 @@ export type RosterPorts = {
   service: Pick<AccountService, "computers" | "entitlement">;
   refused(session: AccountSession, error: unknown): boolean;
   clock: Clock;
+  /** Tells computers to stop alerting this phone, while it can still reach them. */
+  leaveAlerts(hostIds: readonly string[]): Promise<void>;
 };
 
 type Live = { hold: ReturnType<Engine["take"]>; stop: () => void; measured: LiveConnection | null; stopRoute: () => void; remeasure: () => void } & Pick<Machine, "route" | "latencyMs" | "agents">;
@@ -40,7 +42,7 @@ export type Roster = ReturnType<typeof createRoster>;
 
 const sameSession = (a: AccountSession | null, b: AccountSession | null) => a?.token === b?.token && a?.origin === b?.origin;
 
-export function createRoster({ engine, data, service, refused, clock }: RosterPorts) {
+export function createRoster({ engine, data, service, refused, clock, leaveAlerts }: RosterPorts) {
   const listeners = new Set<() => void>();
   const live = new Map<string, Live>();
   let session = data.session();
@@ -233,7 +235,11 @@ export function createRoster({ engine, data, service, refused, clock }: RosterPo
 
     /** Forgets what this phone holds of a computer: its pairing, if it has one of its own, and its key. */
     async forget({ key, listed: known, target }: Pick<Machine, "key" | "listed" | "target">): Promise<void> {
-      if (known === null) await data.forgetHost(key.slice("paired:".length));
+      if (known === null) {
+        const hostId = key.slice("paired:".length);
+        await leaveAlerts([hostId]);
+        await data.forgetHost(hostId);
+      }
       if (!target) return;
       const machineId = target.kind === "paired" ? target.computer.machineId : target.machineId;
       await engine.forget(machineId).catch((error: unknown) => console.warn("The key of a computer was not forgotten", faultOf(error).code));

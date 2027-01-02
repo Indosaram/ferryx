@@ -26,6 +26,13 @@ const classes = dexClasses(Buffer.from(KEPT, "base64"));
 const call = (method: string, signature: string) => `env.call_static_method(\n  class, "${method}",\n  "${signature}", &[])`;
 const source = (...calls: string[]) => `const BRIDGE: &str = "com.ferryx.mobile.Kept";\n${calls.join("\n")}`;
 
+test("the Firebase token source may be missing, and is checked where it is", () => {
+  const source = "com.ferryx.mobile.FcmTokenSource";
+  const names = new Map([[source, new Set(["fetch(Landroid/content/Context;)Ljava/lang/String;"])]]);
+  expect(problems(names, new Map(), {})).toEqual([]);
+  expect(problems(names, new Map([[source, []]]), {})).toEqual([`no static method ${source}.fetch(Landroid/content/Context;)Ljava/lang/String;`]);
+});
+
 test("reads the classes of a DEX file with their static methods", () => {
   expect([...classes]).toEqual([["com.ferryx.mobile.Kept", ["one(Ljava/lang/String;[B)Ljava/lang/String;", "two()V"]]]);
 });

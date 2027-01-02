@@ -13,6 +13,7 @@ jest.mock("expo-network", () => ({
 // A screen with a web view loads with the whole navigator, and Jest has no native part for it.
 jest.mock("react-native-webview", () => jest.requireActual("../src/features/testing/webview"));
 jest.mock("../modules/ferryx-composer", () => jest.requireActual("../src/features/chat/composer/testing/phoneParts"));
+jest.mock("../modules/ferryx-push", () => jest.requireActual("../src/features/alerts/testing/fakePush"));
 jest.mock("react-native-worklets", () => jest.requireActual("react-native-worklets/src/mock"));
 // The mail engine and its system sheets are native. An engine that never answers leaves mail at "checking".
 jest.mock("../modules/ferryx-mail-background", () => ({ mailFiles: {} }));

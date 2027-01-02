@@ -5,6 +5,7 @@
 mobile/ios-templates/CarPlay/tests/grammar_test.swift mobile/ios-templates/CarPlay/UtteranceGrammar.swift mobile/ios-templates/CarPlay/CarPlayChat.swift mobile/ios-templates/CarPlay/CarPlayRustBridge.swift
 mobile/android-templates/tests/CarAutoTest.kt mobile/android-templates/auto/CarAutoLogic.kt
 mobile/ios-templates/extensions/tests/sealed_push_test.swift mobile/ios-templates/extensions/shared/SealedPush.swift -- contracts/notification-wire-vectors.json
+native-app/modules/ferryx-push/tests/notify_test.swift native-app/targets/notify/NotificationService.swift native-app/targets/notify/NotifyMailHandler.swift native-app/modules/ferryx-push/ios/PushStore.swift mobile/ios-templates/extensions/shared/SealedPush.swift -- contracts/notification-wire-vectors.json
 mobile/ios-templates/extensions/tests/mail_alert_test.swift mobile/ios-templates/extensions/shared/MailAlert.swift
 mobile/ios-templates/extensions/tests/share_files_test.swift mobile/ios-templates/extensions/shared/ShareFiles.swift
 mobile/android-templates/tests/PushPayloadTest.kt mobile/android-templates/PushPayloadDecoder.kt

@@ -1,0 +1,12 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+  <application>
+    <!-- No token is made before the person allows alerts. -->
+    <meta-data android:name="firebase_messaging_auto_init_enabled" android:value="false"/>
+    <service android:name="com.ferryx.push.PushService" android:exported="false">
+      <intent-filter>
+        <action android:name="com.google.firebase.MESSAGING_EVENT"/>
+      </intent-filter>
+    </service>
+  </application>
+</manifest>
