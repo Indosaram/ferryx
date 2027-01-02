@@ -102,6 +102,7 @@ export default function config(): ExpoConfig {
       "./plugins/entitlements",
       "./plugins/predictive-back",
       "./plugins/network-security",
+      "./plugins/r8-keep-rules",
       "./modules/ferryx-core/plugin.js",
       // Lets the button navigation bar take the app's theme instead of the system's.
       ["expo-navigation-bar", { enforceContrast: false }],
