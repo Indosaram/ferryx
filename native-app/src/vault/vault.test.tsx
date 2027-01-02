@@ -186,6 +186,76 @@ test("a needed secret can be an item that is there already", async () => {
   expect(answers()).toMatchObject([{ approvalId: ID, item: '{"item_id":"i-2"}' }]);
 });
 
+test("a newly arriving request ahead in the queue does not replace the card under the finger", async () => {
+  const { phone, secure, list } = await open({ requests: [wire(HTTP)] });
+  expect(screen.getByText("An agent on attic requests Stripe live")).toBeTruthy();
+  list.requests = [wire(EXEC, { ...SHELL, id: "earlier" }), wire(HTTP)];
+  await phone.pass(POLL_MS);
+  expect(screen.getByText("An agent on attic requests Stripe live")).toBeTruthy();
+  expect(screen.getByText(say.waiting(1))).toBeTruthy();
+  await press("vault-approve");
+  await phone.settled();
+  expect(secure.signApproval).toHaveBeenCalledWith(expect.objectContaining({ approval: wire(HTTP) }));
+  expect(screen.getByText(say.interpreter)).toBeTruthy();
+});
+
+test("rapid taps on approve and reject only trigger one biometric prompt", async () => {
+  const { phone, secure, answers } = await open();
+  let finish = (_: Awaited<ReturnType<Secure["signApproval"]>>) => {};
+  secure.signApproval.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
+  await press("vault-approve");
+  await press("vault-approve");
+  await press("vault-reject");
+  expect(secure.signApproval).toHaveBeenCalledTimes(1);
+  expect(answers()).toEqual([]);
+  finish({ approvalId: ID, requestDigest: "d", interpreterApproved: false, signerDeviceId: APPROVER.id, signature: "s" });
+  await phone.settled();
+  expect(answers()).toHaveLength(1);
+});
+
+test("rapid taps on the need sheet submit only once", async () => {
+  const { phone, secure } = await open({ requests: [wire(NEED)] });
+  await press("vault-answer");
+  await phone.settled();
+  await pick("vault-need-existing", say.need.existing("GitHub"));
+  let finish = (_: Awaited<ReturnType<Secure["signApproval"]>>) => {};
+  secure.signApproval.mockImplementationOnce(() => new Promise((resolve) => (finish = resolve)));
+  await press("vault-need-save");
+  await press("vault-need-save");
+  expect(secure.signApproval).toHaveBeenCalledTimes(1);
+  finish({ approvalId: ID, requestDigest: "d", interpreterApproved: false, signerDeviceId: APPROVER.id, signature: "s" });
+  await phone.settled();
+});
+
+test("switching from a new secret to an existing item clears the typed secret", async () => {
+  const { phone } = await open({ requests: [wire(NEED)] });
+  await press("vault-answer");
+  await phone.settled();
+  await fireEvent.changeText(screen.getByTestId("vault-need-value"), "sk_live");
+  await pick("vault-need-existing", say.need.existing("GitHub"));
+  await pick("vault-need-existing", say.need.newItem);
+  expect(screen.getByTestId("vault-need-value").props.value).toBe("");
+});
+
+test("need sheet refuses to sign if the server swapped the payload under the same id", async () => {
+  const { phone, secure, list } = await open({ requests: [wire(NEED)] });
+  await press("vault-answer");
+  await phone.settled();
+  list.requests = [wire({ ...NEED, title: "Swapped" })];
+  await phone.pass(POLL_MS);
+  await pick("vault-need-existing", say.need.existing("GitHub"));
+  await press("vault-need-save");
+  await phone.settled();
+  expect(secure.signApproval).not.toHaveBeenCalled();
+});
+
+test("approving list_items does not sign an unshown duration", async () => {
+  const { phone, secure } = await open({ requests: [wire({ kind: "list_items" })] });
+  await press("vault-approve");
+  await phone.settled();
+  expect(secure.signApproval.mock.lastCall?.[0]).not.toHaveProperty("ttlSeconds");
+});
+
 describe("the saved secrets", () => {
   async function secrets() {
     const phone = await openPhone({ stored: SIGNED_IN });

@@ -60,10 +60,20 @@ test("requests are read every four seconds, and only while the app is on screen"
 test("approving signs the exact text the computer sent and sends the signature", async () => {
   const { approvals, secure, asked } = setup();
   await approvals.read();
-  await approvals.approve({ id: ID }, { ttlSeconds: 3600, maxUses: 5, interpreterApproved: true });
+  await approvals.approve({ id: ID, text: wire(HTTP) }, { ttlSeconds: 3600, maxUses: 5, interpreterApproved: true });
   expect(secure.signApproval).toHaveBeenCalledWith({ approval: wire(HTTP), hostLabel: "Studio", ttlSeconds: 3600, interpreterApproved: true, grant: { ttlSeconds: 3600, maxUses: 5 } });
   expect(asked[1]).toEqual({ path: "/api/v1/vault/approvals/answer", body: { approvalId: ID, attestation: { approvalId: ID, requestDigest: "d", interpreterApproved: true, signerDeviceId: APPROVER.id, signature: "s" } } });
   expect(waiting(approvals)).toEqual([]);
+});
+
+test("refuses to sign when the computer swaps the request under the same id", async () => {
+  const { approvals, secure, answers } = setup();
+  await approvals.read();
+  const shown = approvals.listing()!.approvals[0]!;
+  answers.list = async () => json(listing([wire({ kind: "list_items" })], [APPROVER.id]));
+  await approvals.read();
+  await expect(approvals.approve(shown, CHOICE)).rejects.toMatchObject({ code: "APPROVAL_NOT_FOUND" });
+  expect(secure.signApproval).not.toHaveBeenCalled();
 });
 
 test("an answered request does not come back from a list that was read before the answer", async () => {
@@ -90,7 +100,7 @@ test("a needed secret is signed as the same text that is sent", async () => {
   const { approvals, secure, asked, answers } = setup();
   answers.list = async () => json(listing([wire(NEED)], [APPROVER.id]));
   await approvals.read();
-  await approvals.fulfill({ id: ID }, { itemId: "i-2" });
+  await approvals.fulfill({ id: ID, text: wire(NEED) }, { itemId: "i-2" });
   const item = '{"item_id":"i-2"}';
   expect(secure.signApproval).toHaveBeenCalledWith({ approval: wire(NEED), hostLabel: "Studio", item });
   expect(asked[1]?.body).toMatchObject({ approvalId: ID, item, attestation: { signature: "s" } });
@@ -100,7 +110,7 @@ test("cancelling the biometric prompt sends nothing and keeps the key and the re
   const { approvals, secure, asked, store } = setup();
   await approvals.read();
   secure.signApproval.mockRejectedValueOnce(new SecureError("USER_CANCELLED"));
-  await expect(approvals.approve({ id: ID }, CHOICE)).rejects.toMatchObject({ code: "USER_CANCELLED" });
+  await expect(approvals.approve({ id: ID, text: wire(HTTP) }, CHOICE)).rejects.toMatchObject({ code: "USER_CANCELLED" });
   expect(asked).toHaveLength(1);
   expect([store.approver, waiting(approvals)]).toEqual([APPROVER, [ID]]);
 });
@@ -109,7 +119,7 @@ test("after the phone's biometrics changed nothing is sent, and the next setup m
   const { approvals, secure, asked, store } = setup();
   await approvals.read();
   secure.signApproval.mockRejectedValueOnce(new SecureError("SECRET_NOT_FOUND"));
-  await expect(approvals.approve({ id: ID }, CHOICE)).rejects.toMatchObject({ code: "SECRET_NOT_FOUND" });
+  await expect(approvals.approve({ id: ID, text: wire(HTTP) }, CHOICE)).rejects.toMatchObject({ code: "SECRET_NOT_FOUND" });
   expect([asked.length, store.approver]).toEqual([1, null]);
   secure.createApprover.mockResolvedValueOnce({ id: "new", publicKey: "new-public" });
   expect(await approvals.requestSetup()).toBe("ab12-cd34");
@@ -141,7 +151,7 @@ test("a refused answer keeps the request and says why", async () => {
   const { approvals, answers } = setup();
   await approvals.read();
   answers.answer = () => json({ error: { code: "APPROVER_NOT_FOUND", message: "x" } }, 409);
-  await expect(approvals.approve({ id: ID }, CHOICE)).rejects.toMatchObject({ code: "APPROVER_NOT_FOUND", status: 409 });
+  await expect(approvals.approve({ id: ID, text: wire(HTTP) }, CHOICE)).rejects.toMatchObject({ code: "APPROVER_NOT_FOUND", status: 409 });
   expect(waiting(approvals)).toEqual([ID]);
 });
 
@@ -162,7 +172,7 @@ test("a computer without a vault for this phone is asked once per connection; on
 
 test("nothing is signed for a request that is gone or without a connection", async () => {
   const { approvals, secure, now } = setup();
-  await expect(approvals.approve({ id: ID }, CHOICE)).rejects.toMatchObject({ code: "APPROVAL_NOT_FOUND" });
+  await expect(approvals.approve({ id: ID, text: wire(HTTP) }, CHOICE)).rejects.toMatchObject({ code: "APPROVAL_NOT_FOUND" });
   expect(secure.signApproval).not.toHaveBeenCalled();
   now.connection = null;
   await expect(approvals.deny({ id: ID })).rejects.toMatchObject({ code: "MACHINE_OFFLINE" });

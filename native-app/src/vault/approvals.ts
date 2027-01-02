@@ -58,7 +58,7 @@ export type ApprovalsPorts = {
   app: AppStatePort;
 };
 
-export type Choice = { ttlSeconds: number; maxUses: number; interpreterApproved: boolean };
+export type Choice = { ttlSeconds?: number; maxUses: number; interpreterApproved: boolean };
 export type Approvals = ReturnType<typeof createApprovals>;
 
 const posted = (body: unknown): RequestOptions => ({ method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
@@ -121,10 +121,10 @@ export function createApprovals({ connection, key, hostLabel, phoneLabel, clock,
     }
   }
 
-  async function sign(approvalId: string, choice: Omit<ApprovalDecision, "approval" | "hostLabel">): Promise<SignedApproval> {
-    const approval = settled.has(approvalId) ? undefined : listing?.texts.get(approvalId);
-    if (!approval) throw new ConnectionError("APPROVAL_NOT_FOUND", "the request is no longer waiting");
-    return key.sign({ approval, hostLabel: hostLabel(), ...choice });
+  async function sign(approval: Pick<Approval, "id" | "text">, choice: Omit<ApprovalDecision, "approval" | "hostLabel">): Promise<SignedApproval> {
+    const waiting = settled.has(approval.id) ? undefined : listing?.approvals.find(({ id }) => id === approval.id);
+    if (!waiting || waiting.text !== approval.text) throw new ConnectionError("APPROVAL_NOT_FOUND", "the request is no longer waiting");
+    return key.sign({ approval: approval.text, hostLabel: hostLabel(), ...choice });
   }
 
   return {
@@ -142,16 +142,16 @@ export function createApprovals({ connection, key, hostLabel, phoneLabel, clock,
     },
 
     /** Signs with biometrics. `maxUses` above one lets the same agent repeat it that often. */
-    async approve({ id }: Pick<Approval, "id">, { ttlSeconds, maxUses, interpreterApproved }: Choice): Promise<void> {
-      const grant = maxUses > 1 ? { ttlSeconds, maxUses } : undefined;
-      await answer(id, { attestation: await sign(id, { ttlSeconds, interpreterApproved, grant }) });
+    async approve(approval: Pick<Approval, "id" | "text">, { ttlSeconds, maxUses, interpreterApproved }: Choice): Promise<void> {
+      const grant = maxUses > 1 && ttlSeconds !== undefined ? { ttlSeconds, maxUses } : undefined;
+      await answer(approval.id, { attestation: await sign(approval, { ...(ttlSeconds !== undefined ? { ttlSeconds } : {}), interpreterApproved, grant }) });
     },
     /** Needs no signature. */
     deny: ({ id }: Pick<Approval, "id">) => answer(id, null),
     /** Gives the vault the secret an agent needs, signed like an approval. */
-    async fulfill({ id }: Pick<Approval, "id">, provided: { itemId: string } | { item: ItemDraft }): Promise<void> {
+    async fulfill(approval: Pick<Approval, "id" | "text">, provided: { itemId: string } | { item: ItemDraft }): Promise<void> {
       const item = itemText(provided);
-      await answer(id, { attestation: await sign(id, { item }), item });
+      await answer(approval.id, { attestation: await sign(approval, { item }), item });
     },
 
     /** Asks the computer's owner to accept this phone. Both screens then show the code. */

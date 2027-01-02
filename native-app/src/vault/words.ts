@@ -7,7 +7,8 @@ const say = strings.vault;
 export function requesterOf(principal: string, machines: Readonly<Record<string, string>>): string {
   const [, machineId, claimed = principal] = /^machine:([^/]+)\/(.*)$/.exec(principal) ?? [];
   const name = claimed.startsWith("ferryx-supervisor:") ? say.supervisor : claimed.startsWith("ferryx:") ? say.agent : claimed;
-  return machineId ? say.onMachine(name, machines[machineId] ?? say.pairedMachine) : name;
+  const machine = machineId && Object.hasOwn(machines, machineId) ? machines[machineId] : undefined;
+  return machineId ? say.onMachine(name, machine ?? say.pairedMachine) : name;
 }
 
 export function titleOf({ kind }: Approval, items: readonly NamedItem[], requester: string): string {

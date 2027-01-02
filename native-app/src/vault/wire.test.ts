@@ -31,7 +31,7 @@ test.each([
   ["a needed secret", wire(NEED)],
 ])("a request for %s reads as on the desktop", (_, text) => {
   const { id, principal, kind } = desktop.toApproval(JSON.parse(text));
-  expect(approvalOf(text)).toEqual({ id, principal, kind });
+  expect(approvalOf(text)).toEqual({ id, principal, kind, text });
 });
 
 test("an agent cannot hide that its program is a shell", () => {
@@ -77,4 +77,33 @@ test.each<[string, Partial<ItemForm>]>([
 
 test("an item that is there already is named by its id", () => {
   expect(itemText({ itemId: "i-2" })).toBe('{"item_id":"i-2"}');
+});
+
+test("duplicate approval ids are ignored so a later request cannot overwrite an earlier one", () => {
+  const first = wire(HTTP);
+  const second = wire(EXEC, SHELL);
+  const read = listingOf(listing([first, second]));
+  expect(read?.approvals).toHaveLength(1);
+  expect(read?.approvals[0]?.text).toBe(first);
+  expect(read?.texts.get(read.approvals[0]!.id)).toBe(first);
+});
+
+test("malformed, incomplete, or duplicate-key requests are rejected", () => {
+  expect(approvalOf('{"id":"1","id":"2","principal":"p","kind":{"kind":"list_items"}}')).toBeNull();
+  expect(approvalOf('{"id":"1","\\u0069d":"2","principal":"p","kind":{"kind":"list_items"}}')).toBeNull();
+  expect(approvalOf(wire({ kind: "list_items" }, { principal: "" }))).toBeNull();
+  expect(approvalOf(wire({ ...HTTP, purpose: { kind: "http", host_allow: ["api.stripe.com", 42], header_name: "Authorization" } }))).toBeNull();
+  expect(approvalOf(wire({ ...EXEC, purpose: { ...EXEC.purpose, argv_template: [{ Unknown: "x" }] } }))).toBeNull();
+  expect(approvalOf(wire(EXEC, { exec_details: { argv_template: "not-an-array" } }))).toBeNull();
+  expect(approvalOf(wire({ ...EXEC, purpose: { kind: "exec", program_path: "" } }))).toBeNull();
+});
+
+test("exec requests with divergent argv templates are rejected", () => {
+  const divergent = wire(EXEC, { exec_details: { ...SHELL.exec_details, argv_template: [{ Literal: "-c" }, { Literal: "echo hi" }] } });
+  expect(approvalOf(divergent)).toBeNull();
+});
+
+test("machine ids matching Object.prototype keys fall back to paired computer", () => {
+  expect(requesterOf("machine:toString/ferryx:claude", {})).toBe("An agent on a paired computer");
+  expect(requesterOf("machine:constructor/ferryx:claude", {})).toBe("An agent on a paired computer");
 });

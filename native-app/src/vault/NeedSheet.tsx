@@ -1,5 +1,5 @@
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { StyleSheet, View } from "react-native";
 
 import { strings } from "../strings";
@@ -49,10 +49,13 @@ function NeedForm({ vault, approval, need, done }: { vault: Vault; approval: App
   const [existing, setExisting] = useState(NEW);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const working = useRef(false);
   const items = vault.listing?.items ?? [];
   const set = (change: Partial<ItemForm>) => setForm((before) => ({ ...before, ...change }));
 
   const save = async () => {
+    if (working.current) return;
+    working.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -62,6 +65,7 @@ function NeedForm({ vault, approval, need, done }: { vault: Vault; approval: App
     } catch (failure) {
       haptic("error");
       setError(vaultError(failure, say.failed));
+      working.current = false;
       setBusy(false);
     } finally {
       set({ secret: "" });
@@ -81,7 +85,16 @@ function NeedForm({ vault, approval, need, done }: { vault: Vault; approval: App
         {items.length > 0 ? (
           <View>
             <RowGroup>
-              <Choice testID="vault-need-existing" label={say.use} value={existing} options={itemOptions(items)} onChange={setExisting} />
+              <Choice
+                testID="vault-need-existing"
+                label={say.use}
+                value={existing}
+                options={itemOptions(items)}
+                onChange={(next) => {
+                  setExisting(next);
+                  if (next !== NEW) set({ secret: "" });
+                }}
+              />
             </RowGroup>
           </View>
         ) : null}
@@ -111,7 +124,7 @@ function NeedForm({ vault, approval, need, done }: { vault: Vault; approval: App
         ) : null}
         {error ? <ErrorNote message={error} /> : null}
         <View style={styles.words}>
-          <Button testID="vault-need-save" kind="primary" wide label={existing === NEW ? say.save : say.useIt} busy={busy} disabled={existing === NEW && !isComplete(form)} onPress={() => void save()} />
+          <Button testID="vault-need-save" kind="primary" wide label={existing === NEW ? say.save : say.useIt} busy={busy} disabled={busy || (existing === NEW && !isComplete(form))} onPress={() => void save()} />
           <Text variant="caption" color="textSecondary">
             {strings.vault.presence}
           </Text>

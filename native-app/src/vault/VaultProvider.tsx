@@ -31,6 +31,7 @@ export function VaultProvider({ children, secure = phoneSecure }: { children: Re
   const key = useMemo(() => createApproverKey(data, secure), [data, secure]);
   const { open, answering } = useFront();
   const [vaults, setVaults] = useState<readonly Vault[]>([]);
+  const [pinned, setPinned] = useState<{ machine: string; id: string } | null>(null);
   const own = usePhoneData((stored) => stored.preference("vaultApprover")?.id ?? null);
 
   const report = useCallback((machine: string, vault: Vault | null) => {
@@ -42,7 +43,16 @@ export function VaultProvider({ children, secure = phoneSecure }: { children: Re
     // What belongs to the computer on screen comes first.
     .sort((a, b) => Number(b.machine === open) - Number(a.machine === open) || a.name.localeCompare(b.name))
     .flatMap((vault) => (vault.listing?.approvals ?? []).map((approval) => ({ vault, approval })));
-  const first = waiting[0];
+  const first = (pinned ? waiting.find(({ vault, approval }) => vault.machine === pinned.machine && approval.id === pinned.id) : undefined) ?? waiting[0];
+  const firstMachine = first?.vault.machine ?? null;
+  const firstId = first?.approval.id ?? null;
+  useEffect(() => {
+    if (!firstMachine || !firstId) {
+      if (pinned !== null) setPinned(null);
+      return;
+    }
+    if (pinned?.machine !== firstMachine || pinned.id !== firstId) setPinned({ machine: firstMachine, id: firstId });
+  }, [firstMachine, firstId, pinned]);
   return (
     <VaultContext.Provider value={vaults}>
       {children}

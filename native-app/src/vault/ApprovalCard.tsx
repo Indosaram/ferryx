@@ -1,5 +1,5 @@
 import { type NavigationProp, useNavigation } from "@react-navigation/native";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { AccessibilityInfo, Platform, ScrollView, StyleSheet, useWindowDimensions, View } from "react-native";
 import Animated, { FadeInUp } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -40,29 +40,38 @@ export function ApprovalCard({ vault, approval, more, accepted }: ApprovalCardPr
   const insets = useSafeAreaInsets();
   const { height } = useWindowDimensions();
   const navigation = useNavigation<NavigationProp<VaultParams>>();
+  const [shown] = useState(approval);
   const [small, setSmall] = useState(false);
   const [ttlSeconds, setTtlSeconds] = useState<(typeof DURATIONS)[number]>(900);
   const [maxUses, setMaxUses] = useState<(typeof USES)[number]>(1);
   const [interpreterApproved, setInterpreterApproved] = useState(false);
   const [busy, setBusy] = useState<"approve" | "reject" | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const { kind } = approval;
+  const working = useRef(false);
+  const { kind } = shown;
   const { items, machines } = vault.listing!;
-  const requester = requesterOf(approval.principal, machines);
-  const title = titleOf(approval, items, requester);
+  const requester = requesterOf(shown.principal, machines);
+  const title = titleOf(shown, items, requester);
   const purpose = kind.kind === "lease" ? kind.purpose : null;
   const interpreter = purpose?.kind === "exec" && purpose.interpreter;
   useEffect(() => AccessibilityInfo.announceForAccessibility(title), [title]);
 
   const decide = async (verb: "approve" | "reject") => {
+    if (working.current) return;
+    working.current = true;
     setBusy(verb);
     setError(null);
     try {
-      await (verb === "approve" ? vault.approvals.approve(approval, { ttlSeconds, maxUses, interpreterApproved }) : vault.approvals.deny(approval));
+      await (
+        verb === "approve"
+          ? vault.approvals.approve(shown, { ttlSeconds: kind.kind === "list_items" ? undefined : ttlSeconds, maxUses, interpreterApproved })
+          : vault.approvals.deny(shown)
+      );
       haptic(verb === "approve" ? "success" : "commit");
     } catch (failure) {
       haptic("error");
       setError(vaultError(failure, verb === "approve" ? say.approveFailed : say.rejectFailed));
+      working.current = false;
       setBusy(null);
     }
   };
@@ -102,10 +111,10 @@ export function ApprovalCard({ vault, approval, more, accepted }: ApprovalCardPr
             </View>
             <View style={styles.words}>
               <Text variant="secondary" color="textSecondary">
-                {purposeText(approval)}
+                {purposeText(shown)}
               </Text>
               {"reason" in kind && kind.reason ? <Text variant="secondary">{say.reason(kind.reason)}</Text> : null}
-              {requester !== approval.principal ? <Detail label={say.details.from}>{approval.principal}</Detail> : null}
+              {requester !== shown.principal ? <Detail label={say.details.from}>{shown.principal}</Detail> : null}
               {purpose?.kind === "exec" ? (
                 <>
                   <Detail label={say.details.program}>{purpose.programPath}</Detail>
@@ -147,7 +156,7 @@ export function ApprovalCard({ vault, approval, more, accepted }: ApprovalCardPr
             <View style={styles.actions}>
               <Button testID="vault-reject" label={say.reject} busy={busy === "reject"} disabled={busy !== null} onPress={() => void decide("reject")} />
               {!accepted ? null : kind.kind === "need" ? (
-                <Button testID="vault-answer" kind="primary" label={say.enter} disabled={busy !== null} onPress={() => navigation.navigate("VaultNeed", { machine: vault.machine, approval: approval.id })} />
+                <Button testID="vault-answer" kind="primary" label={say.enter} disabled={busy !== null} onPress={() => navigation.navigate("VaultNeed", { machine: vault.machine, approval: shown.id })} />
               ) : (
                 <Button testID="vault-approve" kind="primary" label={say.approve} busy={busy === "approve"} disabled={busy !== null || (interpreter && !interpreterApproved)} onPress={() => void decide("approve")} />
               )}
