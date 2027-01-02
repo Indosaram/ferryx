@@ -370,14 +370,15 @@ import {
   type WorkspaceTab,
   type Worktree,
 } from "./lib/types";
-import { registerWindowCloseGuard, startUpdatePolling } from "./lib/updater";
+import { startUpdatePolling } from "./lib/updater";
+import { useWindowCloseGuard } from "./lib/useWindowCloseGuard";
 import { maybeShowWindowsStoreMigrationNotice } from "./lib/windowsStoreMigration";
 import { collectLeafIds, findLeaf, type PaneDirection, type PaneView } from "./state/paneTree";
 import { usePendingWorktree } from "./state/pendingWorktree";
 import { openCreatedWorktree, type WorktreeSetupIo } from "./lib/worktreeSetup";
 import { findDirectionalLeafId, type PaneFocusDirection } from "./state/paneGeometry";
 import { clearDeletedSessions } from "./state/deletedWorktrees";
-import { moveClosedWindowPanes } from "./state/closedWindow";
+import { moveClosedWindowPanes, type MovedProject } from "./state/closedWindow";
 import { ensureBrowserSessionOnShow, useBrowserSessionHydration } from "./state/browserSessionHydration";
 import { markBrowserSessionFailure } from "./state/browserSessionFailures";
 import { getWorkspaceRestoreStatus, isWorkspaceUnread, preloadWorkspaceSnapshots, useWorkspaceRestore } from "./state/workspaceRestore";
@@ -391,7 +392,7 @@ import { useWorkspaceRuntime } from "./state/workspaceRuntime";
 import { useLayoutSync, usePairedLayoutAdapter } from "./state/useLayoutSync";
 import { useParkedLayoutSync } from "./state/useParkedLayoutSync";
 import { useUnsavedPanes } from "./state/useUnsavedPanes";
-import { captureLayoutRecords, saveLayoutNow, setLayoutSaver, withLayoutRecords } from "./state/layoutMemories";
+import { captureLayoutRecords, onLayoutRead, saveLayoutNow, setLayoutSaver, withLayoutRecords } from "./state/layoutMemories";
 import { listPairedProjectWorktrees, readyPairedHost } from "./state/pairedProjectWorktrees";
 import { useMailUnreadCount } from "./mail/unreadStore";
 import { useMailShellMonitor } from "./mail/useMailShellMonitor";
@@ -4308,18 +4309,15 @@ function WorkspaceApp({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [registeredProjectId, activeProject.workspaceId, workspaceRestoreStatus]);
 
-  useEffect(() => {
-    const unregister = registerWindowCloseGuard(async () => {
-      const snapshot = stateRef.current;
-      const target = activeProjectRef.current;
-      const isSwitching = snapshot.workspaceId !== undefined && snapshot.workspaceId !== target.workspaceId;
-      await Promise.all([
-        isSwitching ? undefined : persistSession(target.workspaceId, target.repoRoot, snapshot),
-        ...saveParkedNowRef.current(),
-      ]);
-    });
-    return unregister;
-  }, [persistSession]);
+  useWindowCloseGuard(async () => {
+    const snapshot = stateRef.current;
+    const target = activeProjectRef.current;
+    const isSwitching = snapshot.workspaceId !== undefined && snapshot.workspaceId !== target.workspaceId;
+    await Promise.all([
+      isSwitching ? undefined : persistSession(target.workspaceId, target.repoRoot, snapshot),
+      ...saveParkedNowRef.current(),
+    ]);
+  });
 
   // Saves are scheduled off this key, so it has to carry the agent resume identity too: `/new`
   // rotates providerSession without touching the backend id or the lifecycle, and a rotation that
@@ -6494,8 +6492,9 @@ function WorkspaceApp({
   const takenRequestRef = useRef(0);
   const takingOverRef = useRef(false);
   const takeoverWaitingRef = useRef(false);
-  /** Projects of a waiting file (`label/workspaceId`) whose panes were added here already. */
-  const takenProjectsRef = useRef(new Set<string>());
+  const readDuringTakeoverRef = useRef(false);
+  /** Projects of a waiting file (`label/workspaceId`) whose panes/edits were taken over already. */
+  const takenProjectsRef = useRef(new Map<string, MovedProject>());
   /** The open project whose own tabs a waiting file needs restored first. */
   const waitsForRestoreRef = useRef<string | null>(null);
   const orphanedSessionIdsRef = useRef<string[]>([]);
@@ -6520,15 +6519,20 @@ function WorkspaceApp({
     window.addEventListener("focus", retryTakeover);
     window.addEventListener("ferryx:window-focused", retryTakeover);
     const unsubscribe = remoteHostStore.subscribe(retryTakeover);
+    const unsubscribeLayoutRead = onLayoutRead(() => {
+      if (takingOverRef.current) readDuringTakeoverRef.current = true;
+      retryTakeover();
+    });
     return () => {
       disposed = true;
       unlisten?.();
       unsubscribe();
+      unsubscribeLayoutRead();
       window.removeEventListener("focus", retryTakeover);
       window.removeEventListener("ferryx:window-focused", retryTakeover);
     };
   }, [isNativeRuntime, retryTakeover]);
-  useEffect(retryTakeover, [accountProjects.ownProjects, accountProjects.projects, retryTakeover]);
+  useEffect(retryTakeover, [accountProjects.ownProjects, accountProjects.projects, projects, retryTakeover]);
   useEffect(() => {
     const awaited = waitsForRestoreRef.current;
     if (!awaited || (awaited === activeProject.workspaceId && isWorkspaceUnread(awaited))) return;
@@ -6544,6 +6548,7 @@ function WorkspaceApp({
     takingOverRef.current = true;
     takenRequestRef.current = takeoverRequest;
     takeoverWaitingRef.current = false;
+    readDuringTakeoverRef.current = false;
     const orphaned = orphanedSessionIdsRef.current.splice(0);
     const named = new Set<string>();
     const wait = (label: string | null, error?: unknown) => {
@@ -6576,6 +6581,8 @@ function WorkspaceApp({
             // Also at a later start: the file then holds only projects that were not settled. A file
             // without the mark is an older version's, which left them behind for good.
             keepAsleep: (closedNow || saved.closedByUser === true) && !takenProjectsRef.current.has(key),
+            taken: takenProjectsRef.current,
+            takenKey: key,
           },
         );
         if (moved.unknown) {
@@ -6583,17 +6590,19 @@ function WorkspaceApp({
           wait(label);
           return false;
         }
-        takenProjectsRef.current.add(key);
+        takenProjectsRef.current.set(key, moved);
         moved.named.forEach((sessionId) => named.add(sessionId));
         if (moved.changed) {
-          const owner = registered.find((candidate) => candidate.workspaceId === workspaceId) ?? moved.folded!;
+          const owner = registered.find((candidate) => candidate.workspaceId === workspaceId) ?? moved.folded;
+          const snapshot = getWorkspaceSnapshot(workspaceId);
+          if (!owner || !snapshot) return true;
           if (!projectsRef.current.some((candidate) => candidate.workspaceId === workspaceId)) {
             // Added in another window; the save below reads the list before the next render.
             projectsRef.current = [...projectsRef.current, owner];
             savedProjectsRef.current = [...savedProjectsRef.current.filter((candidate) => candidate.workspaceId !== workspaceId), owner];
             addLocalProject(owner);
           }
-          await persistSessionStrict(workspaceId, owner.repoRoot, getWorkspaceSnapshot(workspaceId)!);
+          await persistSessionStrict(workspaceId, owner.repoRoot, snapshot);
         }
         return true;
       };
@@ -6606,8 +6615,19 @@ function WorkspaceApp({
       })));
       const waiting = workspaceIds.filter((_, index) => !taken[index]);
       // Only after the saves: a quit before this line leaves a project in the file whose owner is asked again.
-      if (waiting.length === 0) await discardWindowSession(label);
-      else if (waiting.length < workspaceIds.length) await discardWindowSession(label, waiting);
+      if (waiting.length === 0) {
+        await discardWindowSession(label);
+        const prefix = `${label}/`;
+        for (const key of [...takenProjectsRef.current.keys()]) {
+          if (key.startsWith(prefix)) takenProjectsRef.current.delete(key);
+        }
+      } else if (waiting.length < workspaceIds.length) {
+        await discardWindowSession(label, waiting);
+        const waitingSet = new Set(waiting);
+        for (const workspaceId of workspaceIds) {
+          if (!waitingSet.has(workspaceId)) takenProjectsRef.current.delete(`${label}/${workspaceId}`);
+        }
+      }
     };
     void (async () => {
       for (const closed of await claimClosedWindowSessions()) {
@@ -6626,6 +6646,10 @@ function WorkspaceApp({
         }
         takingOverRef.current = false;
         setTakeoverDone((done) => done + 1);
+        if (takeoverWaitingRef.current && readDuringTakeoverRef.current) {
+          readDuringTakeoverRef.current = false;
+          setTakeoverRequest((request) => request + 1);
+        }
       });
   }, [addLocalProject, dispatchToWorkspace, isNativeRuntime, persistSessionStrict, projects.length, startupSettled, takeoverDone, takeoverRequest, workspaceRestoreStatus]);
 

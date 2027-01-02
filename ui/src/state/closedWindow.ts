@@ -4,7 +4,7 @@ import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
 import type { LayoutState, PersistedWorkspaceSession, RegisteredProject, TerminalSession, TerminalSessionList, Worktree } from "../lib/types";
 import { withTimeout } from "../lib/withTimeout";
 import { createLayoutState, pruneTabWithoutSessions } from "./layout";
-import { announceLayoutEdits, hasSavedUnsentEdit, recallLayoutMemories, recallLayoutRecords } from "./layoutMemories";
+import { announceLayoutEdits, hasSavedUnsentEdit, mergeClosedWindowEdits, recallLayoutMemories, recallLayoutRecords } from "./layoutMemories";
 import { isRecordedEnded, ownerHeldSessions } from "./ownerHeldSessions";
 import { canonicalPath, shownPanes, type ShownPane } from "./shownPanes";
 import { isWorkspaceUnread, OWNER_ANSWER_TIMEOUT_MS, prepareDiskRestoredState, readSavedWorkspace } from "./workspaceRestore";
@@ -55,6 +55,10 @@ export type MoveOptions = {
    * up. Only for a project that was not settled yet, where nobody can have closed them since.
    */
   keepAsleep?: boolean;
+  /** Projects already merged/moved in an earlier attempt whose save failed: repeats only the save. */
+  taken?: Map<string, MovedProject>;
+  /** Key in `taken` for this closed window and project (`${label}/${workspaceId}`). */
+  takenKey?: string;
 };
 
 /** What became of one project of a closed window's file. */
@@ -78,8 +82,8 @@ export type MovedProject = {
  * already, stays out.
  *
  * A project with unsent layout edits that this window has no layout of keeps the closed window's layout
- * as it is, because the edits were made to that one. Known limit: beside a layout of its own they are
- * dropped, so a tab closed there while its machine was out of reach comes back.
+ * as it is, because the edits were made to that one. Beside a layout of its own, unsent edits from the
+ * closed window are merged into this window's layout and memory via `mergeClosedWindowEdits`.
  *
  * With `listTerminalSessions` only panes their owner lists as running, restoring or resumable move;
  * one closed since the file was written stays closed.
@@ -90,8 +94,14 @@ export async function moveClosedWindowPanes(
   /** This window's own saved session, for a project it has not read yet. */
   loadOwn: () => Promise<PersistedWorkspaceSession | null>,
   dispatch: (workspaceId: string, action: WorkspaceAction) => void,
-  { projects, openWorkspaceId, duplicateOf, listTerminalSessions, keepAsleep }: MoveOptions,
+  { projects, openWorkspaceId, duplicateOf, listTerminalSessions, keepAsleep, taken, takenKey }: MoveOptions,
 ): Promise<MovedProject> {
+  const already = takenKey ? taken?.get(takenKey) : undefined;
+  if (already) return already;
+  const settle = (result: MovedProject): MovedProject => {
+    if (takenKey && !result.unknown) taken?.set(takenKey, result);
+    return result;
+  };
   const named = new Set<string>();
   const saved = await readSavedWorkspace(workspaceId, closed);
   if (!saved) return { changed: false, named, unknown: false };
@@ -156,11 +166,11 @@ export async function moveClosedWindowPanes(
   }
   // That was the last wait: from here on nothing else can change the workspace or the open project.
   if (isUnreadOpen()) return { changed: false, named, unknown: true, unread: true };
+  const left = new Set(all.map(({ session }) => session.id));
+  for (const { session } of open) left.delete(session.id);
   const isWhole = hasUnsent && ownState === null && needsOwn();
   if (isWhole) {
     recallLayoutMemories(closed, workspaceId);
-    const left = new Set(all.map(({ session }) => session.id));
-    for (const { session } of open) left.delete(session.id);
     // Every pane wakes when it is opened, as a moved one does.
     setWorkspaceSnapshot(workspaceId, prepareDiskRestoredState(workspaceId, withoutPanes(saved, left), "lazy"));
     announceLayoutEdits(workspaceId);
@@ -169,13 +179,62 @@ export async function moveClosedWindowPanes(
     setWorkspaceSnapshot(workspaceId, ownState ? prepareDiskRestoredState(workspaceId, ownState)
       : { ...saved, workspaceId, sessions: {}, layout: createLayoutState(), worktreeLayouts: {}, activityBySessionId: {} });
   }
-  const here = getWorkspaceSnapshot(workspaceId)!;
+  let here = getWorkspaceSnapshot(workspaceId)!;
+  if (hasUnsent && !isWhole) {
+    const closedPlain = withoutPanes(saved, left);
+    const merged = mergeClosedWindowEdits(closed, workspaceId, here, {
+      closedState: closedPlain,
+      closedSessions: closedPlain.sessions,
+      closedActivity: saved.activityBySessionId,
+    });
+    if (merged?.waiting) return { changed: false, named, unknown: true };
+    if (merged) {
+      const endedBackends = new Set(
+        [...left]
+          .flatMap((id) => [saved.sessions[id]?.backendSessionId, saved.sessions[id]?.ownerSessionId])
+          .filter((id): id is string => Boolean(id)),
+      );
+      const endedMinted = new Set(
+        merged.mintedSessionIds.filter((id) => {
+          const session = merged.state.sessions[id];
+          return Boolean(
+            (session?.backendSessionId && endedBackends.has(session.backendSessionId))
+            || (session?.ownerSessionId && endedBackends.has(session.ownerSessionId)),
+          );
+        }),
+      );
+      let finalState = endedMinted.size > 0
+        ? { ...withoutPanes(merged.state, endedMinted), activityBySessionId: merged.state.activityBySessionId }
+        : merged.state;
+      const keptMintedIds = merged.mintedSessionIds.filter((id) => !endedMinted.has(id) && Boolean(finalState.sessions[id]));
+      if (keptMintedIds.length > 0) {
+        const prepared = prepareDiskRestoredState(
+          workspaceId,
+          {
+            ...finalState,
+            sessions: Object.fromEntries(keptMintedIds.map((id) => [id, finalState.sessions[id]])),
+          },
+          "lazy",
+        ).sessions;
+        finalState = { ...finalState, sessions: { ...finalState.sessions, ...prepared } };
+      }
+      if (openWorkspaceId() === workspaceId) {
+        dispatch(workspaceId, { type: "RESTORE_WORKSPACE", state: finalState });
+      } else {
+        setWorkspaceSnapshot(workspaceId, finalState);
+      }
+      merged.notifyLoops();
+      announceLayoutEdits(workspaceId);
+      wakeLocalSessionRecovery(workspaceId);
+      here = getWorkspaceSnapshot(workspaceId) ?? finalState;
+    }
+  }
   const shownHere = shownPanes(here);
   const moving: ShownPane[] = open
     .filter(({ session }) => !before.has(session.id) && !shownHere.some((pane) => isSamePane(pane.session, session)))
     .map((pane) => ({ ...pane, session: withFreeId(pane.session, here.sessions) }));
   // Shown already, perhaps by an attempt whose save failed: it still has to be saved.
-  if (moving.length === 0) return { changed: true, named, unknown: false, folded };
+  if (moving.length === 0) return settle({ changed: true, named, unknown: false, folded });
   // A background tab wakes when it is opened, whatever the restore policy says about visible ones.
   const { sessions } = prepareDiskRestoredState(workspaceId,
     { ...saved, sessions: Object.fromEntries(moving.map(({ session }) => [session.id, session])) }, "lazy");
@@ -196,5 +255,5 @@ export async function moveClosedWindowPanes(
     });
   }
   wakeLocalSessionRecovery(workspaceId);
-  return { changed: true, named, unknown: false, folded };
+  return settle({ changed: true, named, unknown: false, folded });
 }

@@ -1488,6 +1488,8 @@ export type LayoutSyncLoop = {
    * hand-over waits for this, but not without a bound, before it reads `memory`.
    */
   settled: () => Promise<void>;
+  /** True while the loop has not read the document yet and the owner has not refused it permanently. */
+  isAwaitingRead: () => boolean;
 };
 
 /** Which session each leaf of a document names. */
@@ -2098,7 +2100,9 @@ export function mergeLayouts({
       || (leaf.paneKind ? !theirLeafIds.has(leaf.leafId)
         : sessionOf(leaf) === sessionOf(known) && !theirSessions.has(sessionOf(leaf))))) continue;
     if (nameless(leaf)) held.add(key);
-    else if (leaf.paneKind) added.add(key);
+    else if (leaf.paneKind) {
+      if (!stayingLeafIds.has(leaf.leafId)) added.add(key);
+    }
     else {
       const session = sessionOf(leaf);
       if (placedByWindow.has(session) || (baseSessions.has(session) && !theirSessions.has(session))) continue;
@@ -3526,8 +3530,8 @@ export function createLayoutSyncLoop({
       }
     } catch (error) {
       readAgain = null;
-      if (!stopped) fail(error);
       if (isOwnerUnreached(error)) isReached = false;
+      if (!stopped) fail(error);
       missedPanes = true;
       return "unjudged";
     }
@@ -3652,5 +3656,6 @@ export function createLayoutSyncLoop({
     flush,
     revision: () => known?.revision ?? 0,
     memory,
+    isAwaitingRead: () => known === null && (!isReached || !failing.has("document")),
   };
 }

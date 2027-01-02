@@ -1323,6 +1323,11 @@ describe("a browser pane moved to another tab and back while the put is on its w
     expect(mergeLayouts({ base: [paneTab("a", sharedFileA)], seen: [paneTab("a", sharedFileA)], mine: [], theirs: [paneTab("b", sharedFileB)] }).tabs)
       .toEqual([paneTab("b", sharedFileB)]);
   });
+
+  it("stays in one tab when moved to different tabs in two windows", () => {
+    const movedHere = [paneTab("a"), paneTab("b"), paneTab("c", browser)];
+    expect(placesOf(mergeLayouts({ base: before, seen: before, mine: movedHere, theirs: moved }).tabs)).toEqual(["tab-b"]);
+  });
 });
 
 describe("edits of two windows in one document", () => {
