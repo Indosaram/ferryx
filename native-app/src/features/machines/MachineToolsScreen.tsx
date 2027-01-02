@@ -1,5 +1,5 @@
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { useConnection, useLinkState } from "../../connection/ConnectionProvider";
 import { ConnectionStrip } from "../../connection/ConnectionStrip";
@@ -38,7 +38,7 @@ function resourceError(error: unknown): string {
 export function MachineToolsScreen({ navigation, route }: NativeStackScreenProps<MachineParams, "MachineTools">) {
   const machine = useMachine(route.params.machine);
   if (!machine?.target) return <EmptyState title={strings.machines.gone} />;
-  return <Tools target={machine.target} leave={navigation.popToTop} />;
+  return <Tools target={machine.target} leave={navigation.goBack} />;
 }
 
 function Tools({ target, leave }: { target: Target; leave: () => void }) {
@@ -103,10 +103,13 @@ function Accounts({ accounts: given, toggle }: { accounts: AgentAccount[]; toggl
   const [accounts, setAccounts] = useState(given);
   const [changing, setChanging] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const busy = useRef(false);
   const say = strings.machines.resources;
   useEffect(() => setAccounts(given), [given]);
   const change = useCallback(
     async ({ id, label }: AgentAccount, enabled: boolean) => {
+      if (busy.current) return;
+      busy.current = true;
       const show = (on: boolean) => setAccounts((rows) => rows.map((row) => (row.id === id ? { ...row, enabled: on } : row)));
       haptic("select");
       setChanging(id);
@@ -119,6 +122,7 @@ function Accounts({ accounts: given, toggle }: { accounts: AgentAccount[]; toggl
         show(!enabled);
         setError(say.toggleFailed(label));
       } finally {
+        busy.current = false;
         setChanging(null);
       }
     },

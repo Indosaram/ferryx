@@ -21,7 +21,7 @@ function setup(kept: { link: PendingSignIn | null } = { link: null }, startsAt =
     clock.advance(ms);
     await settle();
   };
-  return { signIn, app, requestLogin, pollLogin, signedIn, pass, kept, now: clock.now };
+  return { signIn, app, requestLogin, pollLogin, signedIn, pass, kept, clock, now: () => clock.now() };
 }
 
 describe("an app that ended while the person was in the mail", () => {
@@ -48,8 +48,10 @@ describe("an app that ended while the person was in the mail", () => {
   test("starts anew when the link ran out meanwhile", async () => {
     const t = setup((await sent()).kept, LINK_LIFE_MS);
     expect(t.signIn.state().step).toBe("email");
-    expect(t.kept.link).toBeNull();
+    // It is made while a screen is drawn: nothing is stored before `resume`.
+    expect(t.kept.link).not.toBeNull();
     t.signIn.resume();
+    expect(t.kept.link).toBeNull();
     await t.pass(POLL_MS);
     expect(t.pollLogin).not.toHaveBeenCalled();
   });
@@ -130,6 +132,20 @@ test.each([
   expect(t.signIn.state()).toMatchObject({ step: "waiting", sentAt: null, error });
 });
 
+test("a phone clock that is set back a little does not end a link", async () => {
+  const t = setup(undefined, 60_000);
+  await t.signIn.send("me@example.com");
+  const before = t.now();
+  const clock = jest.spyOn(t.clock, "now").mockReturnValue(before - 5_000);
+  await t.pass(POLL_MS);
+  expect(t.signIn.state()).toMatchObject({ error: null, sentAt: before });
+  expect(t.pollLogin).toHaveBeenCalled();
+  // By much is another matter: a link must not live on for days.
+  clock.mockReturnValue(before - LINK_LIFE_MS);
+  await t.pass(POLL_MS);
+  expect(t.signIn.state().error).toBe(say.expired);
+});
+
 test("a link is over after ten minutes without an answer", async () => {
   const t = setup();
   await t.signIn.send("me@example.com");
@@ -166,6 +182,21 @@ test("another address makes the first link stale, even while it is on its way", 
   expect(await sending).toBe(false);
   await t.pass(10 * POLL_MS);
   expect(t.pollLogin).not.toHaveBeenCalled();
+});
+
+test("a session that could not be stored does not end the link that was asked for meanwhile", async () => {
+  const t = setup();
+  let refuse!: (error: Error) => void;
+  t.signedIn.mockReturnValueOnce(new Promise<undefined>((_resolve, reject) => void (refuse = reject)));
+  t.pollLogin.mockResolvedValueOnce({ status: "approved", token: "account-1", accountId: "me", email: null });
+  await t.signIn.send("me@example.com");
+  await t.pass(POLL_MS);
+  t.requestLogin.mockResolvedValueOnce("handle-2");
+  await t.signIn.send("me@example.com");
+  refuse(new Error("disk full"));
+  await settle();
+  expect(t.signIn.state()).toMatchObject({ step: "waiting", sentAt: t.now(), error: null });
+  expect(t.kept.link).toMatchObject({ handle: "handle-2" });
 });
 
 test("a session that cannot be stored is not lost silently", async () => {

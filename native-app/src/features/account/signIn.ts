@@ -9,6 +9,8 @@ import type { AccountService } from "./service";
 
 export const POLL_MS = 2_000;
 export const LINK_LIFE_MS = 10 * 60_000;
+/** How far the clock of the phone may be set back without ending a link. */
+const CLOCK_SLACK_MS = 60_000;
 export const RESEND_MS = 30_000;
 /** Failed polls in a row before the person is told. */
 export const TROUBLE_AFTER = 3;
@@ -75,10 +77,12 @@ export function pollEnd(error: unknown): string | null {
 
 export function createSignIn({ service, clock, app, origin, links, signedIn }: SignInPorts): SignIn {
   const listeners = new Set<() => void>();
-  const alive = ({ sentAt }: PendingSignIn) => clock.now() >= sentAt && clock.now() - sentAt < LINK_LIFE_MS;
+  const alive = ({ sentAt }: PendingSignIn) => {
+    const age = clock.now() - sentAt;
+    return age >= -CLOCK_SLACK_MS && age < LINK_LIFE_MS;
+  };
   let link = links.read();
-  if (link && !alive(link)) forget();
-  let state: SignInState = link ? { ...START, step: "waiting", email: link.email, sentAt: link.sentAt } : START;
+  let state: SignInState = link && alive(link) ? { ...START, step: "waiting", email: link.email, sentAt: link.sentAt } : START;
   /** The running request for a link, or the link that is waited for. A newer one makes it stale. */
   let run: { stop: () => void } | null = null;
 
@@ -114,8 +118,13 @@ export function createSignIn({ service, clock, app, origin, links, signedIn }: S
         link = null;
         const { token, accountId, email } = answer;
         await signedIn({ origin: server, token, accountId, email: email ?? state.email }).then(
-          () => set(START),
           () => {
+            stop();
+            set(START);
+          },
+          () => {
+            // Another link was asked for meanwhile: that one counts.
+            if (run) return;
             forget();
             set({ sentAt: null, error: strings.account.signIn.errors.notSaved });
           },
@@ -187,7 +196,9 @@ export function createSignIn({ service, clock, app, origin, links, signedIn }: S
       set({ ...START, email: state.email });
     },
     resume() {
-      if (link && !run) void wait(link)();
+      if (!link || run) return;
+      if (alive(link)) void wait(link)();
+      else forget();
     },
     dispose: stop,
   };

@@ -27,6 +27,7 @@ export function ApproveComputerSheet({ navigation, route }: NativeStackScreenPro
       await service[verb](signedIn, request, code);
       haptic(verb === "approve" ? "success" : "commit");
       if (verb === "approve") roster.joined(request.name);
+      if (!navigation.isFocused()) return;
       if (navigation.getState().routes.some(({ name }) => name === "Machines")) navigation.popTo("Machines");
       else navigation.popToTop();
     } catch (failure) {

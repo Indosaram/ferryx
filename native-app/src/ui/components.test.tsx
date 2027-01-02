@@ -93,6 +93,26 @@ test("the last button of a sheet as tall as the iPhone's screen ends above the h
   expect(end()).toBe(0);
   await fireEvent(screen.getByTestId("sheet-body"), "contentSizeChange", 402, 760);
   expect(end()).toBeGreaterThan(insets.bottom);
+  // The room for the indicator does not count as content: once that fits again, it goes.
+  await fireEvent(screen.getByTestId("sheet-body"), "contentSizeChange", 402, 690 + end());
+  expect(end()).toBe(0);
+});
+
+test("an iPhone sheet too tall for the room above the keyboard scrolls its field into view", async () => {
+  await render(
+    <SafeAreaProvider initialMetrics={{ insets: { top: 47, left: 0, right: 0, bottom: 34 }, frame: { x: 0, y: 0, width: 390, height: 844 } }}>
+      <Sheet title="Delete?" onClose={() => undefined}>
+        <Button label="Cancel" onPress={() => undefined} />
+      </Sheet>
+    </SafeAreaProvider>,
+  );
+  const body = () => screen.getByTestId("sheet-body");
+  const laidOut = async (height: number) => fireEvent(body().parent!, "layout", { nativeEvent: { layout: { x: 0, y: 0, width: 390, height } } });
+  const screenHeight = Dimensions.get("window").height;
+  await laidOut(screenHeight * 0.4);
+  expect(body()).toHaveProp("automaticallyAdjustKeyboardInsets", false);
+  await laidOut(screenHeight * 0.6);
+  expect(body()).toHaveProp("automaticallyAdjustKeyboardInsets", true);
 });
 
 test("a field for a code opens Latin letters on a phone that writes Korean", async () => {
@@ -100,6 +120,9 @@ test("a field for a code opens Latin letters on a phone that writes Korean", asy
   expect(screen.getByTestId("code")).toHaveProp("keyboardType", "ascii-capable");
   await render(<TextField testID="theme" label="Theme" code multiline />);
   expect(screen.getByTestId("theme").props.keyboardType).toBeUndefined();
+  // Android shows what is typed on that keyboard.
+  await render(<TextField testID="token" label="Token" code secureTextEntry />);
+  expect(screen.getByTestId("token").props.keyboardType).toBeUndefined();
 });
 
 test("Android's keyboard leaves the field of a tall sheet room to scroll into view", async () => {
@@ -131,6 +154,24 @@ test("Android's keyboard leaves the field of a tall sheet room to scroll into vi
   await laidOut(300);
   await act(async () => keyboard.get("keyboardDidShow")?.({ endCoordinates: { height: 250 } }));
   expect(style()).toEqual(closed);
+  platform.restore();
+});
+
+test("a sheet that opens while Android's keyboard is up gives way to it, too", async () => {
+  const platform = jest.replaceProperty(Platform, "OS", "android");
+  const metrics = jest.spyOn(Keyboard, "metrics").mockReturnValue({ screenX: 0, screenY: 461, width: 320, height: 250 });
+  await render(
+    <SafeAreaProvider initialMetrics={{ insets: { top: 27, left: 0, right: 0, bottom: 40 }, frame: { x: 0, y: 0, width: 320, height: 711 } }}>
+      <Sheet title="Delete?" onClose={() => undefined}>
+        <Button label="Cancel" onPress={() => undefined} />
+      </Sheet>
+    </SafeAreaProvider>,
+  );
+  const outer = () => screen.getByTestId("sheet-body").parent!;
+  const { maxHeight } = StyleSheet.flatten(outer().props.style);
+  await fireEvent(outer(), "layout", { nativeEvent: { layout: { x: 0, y: 0, width: 320, height: maxHeight } } });
+  expect(StyleSheet.flatten(outer().props.style)).toMatchObject({ paddingBottom: 290 });
+  metrics.mockRestore();
   platform.restore();
 });
 
