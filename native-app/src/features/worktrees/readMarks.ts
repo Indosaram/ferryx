@@ -42,6 +42,7 @@ export function createReadMarks({ requests, onFrame }: Pick<Computer, "requests"
       if (!answer.conflict) return mine.forEach((mark) => written.add(nameOf(mark)));
       view = answer.view;
     }
+    failed = true;
   }
 
   async function lookOnce(): Promise<void> {

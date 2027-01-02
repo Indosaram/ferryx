@@ -94,9 +94,11 @@ export function createLanes({ clock, app, write, onChange }: LanePorts) {
       });
       return changed ? { ...model, projects } : model;
     },
-    dispose(): void {
+    /** Sends what still waits; resolves once every computer has answered. */
+    async dispose(): Promise<void> {
       stop();
       flush();
+      await Promise.allSettled(queue.values());
     },
   };
 }

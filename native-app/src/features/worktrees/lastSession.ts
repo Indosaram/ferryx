@@ -26,8 +26,10 @@ export function createLastSession({ continuity, network, stored, say }: LastSess
   const publisher = createPublisher(continuity);
   /** What this phone knows without asking; the account's answer takes over once it is there. */
   let last = stored.lastTarget();
+  let chosenHere = false;
   const reader = createPointerReader({ ...continuity, network }, (state: PointerState) => {
-    if (state.kind !== "known") return;
+    // An answer that was asked for before the person chose a session here is out of date.
+    if (state.kind !== "known" || chosenHere) return;
     const known = fromPointer(state.pointer);
     if (!known || same(known, last)) return;
     last = known;
@@ -44,6 +46,7 @@ export function createLastSession({ continuity, network, stored, say }: LastSess
     /** The person opened a session. Their other devices are told. */
     opened({ target: { workspaceId, worktreeSlug, sessionId }, machineId, worktreeLabel }: Opened): void {
       const chosen: LastTarget = { machineId, workspaceId, worktreeSlug, worktreeLabel, sessionId };
+      chosenHere = true;
       if (same(chosen, last)) return;
       last = chosen;
       stored.setLastTarget(chosen);

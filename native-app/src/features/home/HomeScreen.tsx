@@ -1,3 +1,4 @@
+import { useIsFocused } from "@react-navigation/native";
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { useDeferredValue, useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
 import { StyleSheet, View } from "react-native";
@@ -30,6 +31,7 @@ type Props = NativeStackScreenProps<HomeParams, "Home"> & {
 /** The first screen: the worktrees of every computer, and the agents that work in them. */
 export function HomeScreen({ navigation, route, notices, contents, layout }: Props) {
   const wide = useWide();
+  const focused = useIsFocused();
   const session = route.params?.session ?? null;
   const waiting = useWaiting();
   const roster = useRoster();
@@ -46,9 +48,10 @@ export function HomeScreen({ navigation, route, notices, contents, layout }: Pro
   const online = usePhoneOnline();
   const filtered = isFiltered(view);
 
+  // On its own: options that change while the person types would disturb the keyboard.
+  useLayoutEffect(() => navigation.setOptions(searchField(say.search, setQuery)), [navigation, searchField, say]);
   useLayoutEffect(() => {
     navigation.setOptions({
-      ...searchField(say.search, setQuery),
       // Signed out, the sign-in is the first screen and the way back leads there.
       ...(signedIn ? headerStart({ icon: "person", label: strings.account.open, onPress: () => navigation.navigate("Account") }) : {}),
       ...headerActions([
@@ -58,13 +61,14 @@ export function HomeScreen({ navigation, route, notices, contents, layout }: Pro
         { icon: "add", label: say.newWorktree, onPress: () => navigation.navigate("NewWorktree") },
       ]),
     });
-  }, [navigation, signedIn, filtered, say, searchField, wide, waiting]);
+  }, [navigation, signedIn, filtered, say, wide, waiting]);
   // The window became narrow: the session goes on, on a screen of its own.
   useLayoutEffect(() => {
-    if (wide || !session) return;
+    // What is open above home is finished first.
+    if (wide || !session || !focused) return;
     navigation.setParams({ session: undefined });
     navigation.navigate("Session", session);
-  }, [navigation, wide, session]);
+  }, [navigation, wide, focused, session]);
 
   // A filter on a computer that was removed would hide everything for good.
   const { computer } = view;

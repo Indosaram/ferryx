@@ -37,20 +37,22 @@ export function createOpener(fleet: Pick<Fleet, "state" | "computer">, { say }: 
 
   /** Starts a terminal, or a chat with `agent`. A second press while it starts does nothing. */
   async function start(place: Place, agent: string | null): Promise<SessionTarget | null> {
-    const key = placeKey(place);
-    if (opening.has(key)) return null;
-    if (place.locked) {
-      say(place.node.stale ? strings.worktrees.outOfDateDetail : strings.home.gone(place.section.name));
+    const places = [place, hostOf(place, fleet.state())];
+    const keys = places.map(placeKey);
+    if (keys.some((key) => opening.has(key))) return null;
+    const locked = places.find((one) => one.locked);
+    if (locked) {
+      say(locked.node.stale ? strings.worktrees.outOfDateDetail : strings.home.gone(locked.section.name));
       return null;
     }
-    set(new Set([...opening, key]));
+    set(new Set([...opening, ...keys]));
     try {
       const result = await started(place, agent);
       if (result.ok) return result.value;
       say(result.message);
       return null;
     } finally {
-      set(new Set([...opening].filter((other) => other !== key)));
+      set(new Set([...opening].filter((other) => !keys.includes(other))));
     }
   }
 

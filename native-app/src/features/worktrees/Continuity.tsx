@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { StyleSheet, View } from "react-native";
 
 import { strings } from "../../strings";
@@ -17,6 +17,13 @@ export function Continuity({ place, session, onRestored }: Props) {
   const [busy, setBusy] = useState(false);
   const say = strings.sessions;
   const state = session.continuity?.state ?? "none";
+  const shown = useRef(true);
+  useEffect(() => {
+    shown.current = true;
+    return () => {
+      shown.current = false;
+    };
+  }, []);
   useEffect(() => setFailure(null), [session.sessionId, state]);
 
   const restore = async () => {
@@ -24,10 +31,15 @@ export function Continuity({ place, session, onRestored }: Props) {
     const computer = fleet.computer(section.key);
     if (!computer) return setFailure(say.restoreFailed.unreachable(section.name));
     setBusy(true);
-    const result = await restoreSession(computer, section.name, session);
-    setBusy(false);
-    if (result.ok) onRestored(targetOf(place, result.value));
-    else setFailure(result.message);
+    try {
+      const result = await restoreSession(computer, section.name, session);
+      // The person went on to another session meanwhile.
+      if (!shown.current) return;
+      if (result.ok) onRestored(targetOf(place, result.value));
+      else setFailure(result.message);
+    } finally {
+      if (shown.current) setBusy(false);
+    }
   };
 
   switch (busy ? "restoring" : state) {

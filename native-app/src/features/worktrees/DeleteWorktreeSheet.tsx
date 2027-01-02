@@ -43,6 +43,8 @@ function Deletion({ place, slug, busy, onBusy, onDone }: DeletionProps) {
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const say = strings.worktrees.remove;
+  /** Known at once, where `busy` is known after the next drawing. */
+  const running = useRef(false);
 
   const read = useCallback(async () => {
     setPreview("reading");
@@ -56,13 +58,20 @@ function Deletion({ place, slug, busy, onBusy, onDone }: DeletionProps) {
   const blocker = blockerOf(target, preview, retires);
 
   async function remove(known: Preview | null): Promise<void> {
+    if (running.current) return;
     if (!confirming && asksTwice(target, known, choice)) return setConfirming(true);
     const computer = fleet.computer(section.key);
     if (!computer) return setError(say.unreachable(section.name));
+    running.current = true;
     onBusy(true);
     setError(null);
-    const result = await deleteWorktree(computer, section.name, target, known, choice);
-    onBusy(false);
+    let result: Awaited<ReturnType<typeof deleteWorktree>>;
+    try {
+      result = await deleteWorktree(computer, section.name, target, known, choice);
+    } finally {
+      running.current = false;
+      onBusy(false);
+    }
     if (result.kind === "confirm") return setConfirming(true);
     if (result.kind === "refused") {
       haptic("error");

@@ -50,6 +50,16 @@ export function NewWorktreeSheet({ navigation, route: { params } }: NativeStackS
   const running = useRef(false);
   useEffect(() => navigation.setOptions({ gestureEnabled: !busy }), [navigation, busy]);
 
+  /** Another name or another project is another request. */
+  function anew(): void {
+    setError(null);
+    requestId.current = randomUUID();
+  }
+  const onSite = (key: string) => {
+    setChosen(key);
+    anew();
+  };
+
   async function create(): Promise<void> {
     if (running.current || !host) return;
     if (slug === "") return setError(say.help);
@@ -87,9 +97,7 @@ export function NewWorktreeSheet({ navigation, route: { params } }: NativeStackS
                 value={typed}
                 onChangeText={(text) => {
                   setTyped(text);
-                  setError(null);
-                  // Another name is another request.
-                  requestId.current = randomUUID();
+                  anew();
                 }}
                 help={slug === "" ? say.help : say.preview(slug)}
                 error={error ?? (typed.trim() !== "" && slug === "" ? say.help : undefined)}
@@ -109,7 +117,7 @@ export function NewWorktreeSheet({ navigation, route: { params } }: NativeStackS
         {choices.length > 1 ? (
           <RowGroup title={say.project}>
             {choices.map((choice) => (
-              <Row key={choice.key} testID={`site:${choice.project.label}`} title={choice.project.label} detail={choice.section.name} selected={choice === site} disabled={busy} onPress={() => setChosen(choice.key)} />
+              <Row key={choice.key} testID={`site:${choice.project.label}`} title={choice.project.label} detail={choice.section.name} selected={choice === site} disabled={busy} onPress={() => onSite(choice.key)} />
             ))}
           </RowGroup>
         ) : null}

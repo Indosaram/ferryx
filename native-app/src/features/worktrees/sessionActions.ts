@@ -10,6 +10,14 @@ import { buildRemoteSessionCreateRequest, buildSessionAgentLaunchStartup, type S
 
 /** Enough to find a session again: it is another one once its daemon was restarted without it. */
 export type SessionRef = { readonly sessionId: string; readonly daemonEpoch: string | null };
+
+/** The session in an answer of the computer. */
+function refOf(row: Readonly<Record<string, unknown>>): SessionRef | null {
+  const target = recordOf(row.target);
+  const sessionId = target?.sessionId ?? row.sessionId;
+  const epoch = target?.daemonEpoch ?? row.daemonEpoch;
+  return typeof sessionId === "string" ? { sessionId, daemonEpoch: epoch === undefined || epoch === null ? null : String(epoch) } : null;
+}
 export type Outcome<Value = null> = { readonly ok: true; readonly value: Value } | { readonly ok: false; readonly message: string };
 
 const done = <Value>(value: Value): Outcome<Value> => ({ ok: true, value });
@@ -55,12 +63,10 @@ export async function startSession({ computer, name, node, agent }: NewSession):
         ...(node.worktreeSlug === null ? { worktreePath: node.path } : {}),
       }),
     });
-    const target = recordOf(row.target);
-    const sessionId = target?.sessionId ?? row.sessionId;
-    const epoch = target?.daemonEpoch ?? row.daemonEpoch;
-    if (typeof sessionId !== "string") return failed(agent ? say.chatUnknown : say.terminalUnknown);
+    const started = refOf(row);
+    if (!started) return failed(agent ? say.chatUnknown : say.terminalUnknown);
     computer.started(row);
-    return done({ sessionId, daemonEpoch: epoch === undefined || epoch === null ? null : String(epoch) });
+    return done(started);
   } catch (error) {
     console.warn("A session was not started", codeOf(error));
     return failed(startRefusal(error, { agent, external, computer: name }));
@@ -92,9 +98,10 @@ export async function restoreSession(computer: Computer, name: string, session: 
   const say = strings.sessions.restoreFailed;
   try {
     const row = await computer.requests.call(`${pathOf(session)}/restore`, { method: "POST" });
+    computer.started(row);
     await computer.refresh();
-    const sessionId = recordOf(row.target)?.sessionId ?? row.sessionId;
-    return done(typeof sessionId === "string" ? { ...session, sessionId } : session);
+    // A computer that was started again runs the session under a new epoch, never under the old one.
+    return done(refOf(row) ?? { sessionId: session.sessionId, daemonEpoch: null });
   } catch (error) {
     const code = codeOf(error);
     console.warn("A session was not restored", code);

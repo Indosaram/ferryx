@@ -55,7 +55,8 @@ export function useWorktreeActions() {
       },
       copyPath: (path: string) => void copy(path),
       copyBranch: (branch: string) => void copy(branch.replace(/^refs\/heads\//, "")),
-      openPullRequest: (url: string) => void Linking.openURL(url).catch(() => messages.say(url)),
+      // The address comes from the computer: only a web page is opened.
+      openPullRequest: (url: string) => void (/^https?:\/\//i.test(url) ? Linking.openURL(url).catch(() => messages.say(url)) : messages.say(url)),
       async reset({ section, sessions }: Place) {
         const computer = fleet.computer(section.key);
         if (!computer) return messages.say(strings.home.gone(section.name));

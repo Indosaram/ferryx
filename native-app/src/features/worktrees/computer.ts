@@ -42,6 +42,7 @@ export function createComputer(machineId: string, link: Link, ports: SocketPorts
   let again = false;
   let failures = 0;
   let cancelTimer = () => {};
+  let cancelFirst = () => {};
   let over = false;
 
   const set = (change: Partial<ComputerState>) => {
@@ -133,11 +134,12 @@ export function createComputer(machineId: string, link: Link, ports: SocketPorts
     if (next === connection && state.connected === (next !== null)) return;
     connection = next;
     cancelTimer();
+    cancelFirst();
     failures = 0;
     set({ connected: next !== null });
     if (!next) return;
     void readCapabilities();
-    cancelTimer = clock.after(FIRST_READ_MS, () => {
+    cancelFirst = clock.after(FIRST_READ_MS, () => {
       void read();
       void readSessions();
       void readAgents();
@@ -177,7 +179,7 @@ export function createComputer(machineId: string, link: Link, ports: SocketPorts
       void readSessions();
       void readAgents();
       if (state.capabilities.length === 0) void readCapabilities();
-      await read();
+      await Promise.all([read(), readSessions()]);
     },
     seen: sessions.seen,
     /** A session that this phone just started, as the computer answered it. */
@@ -189,6 +191,7 @@ export function createComputer(machineId: string, link: Link, ports: SocketPorts
     dispose() {
       over = true;
       cancelTimer();
+      cancelFirst();
       stop();
       events.close();
     },

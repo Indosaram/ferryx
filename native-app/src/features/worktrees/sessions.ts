@@ -19,6 +19,7 @@ export function heardInState(state: Json, now: number): ActivityObservation[] {
 
 export function createSessions(before: SessionInventory | null, now: () => number, onChange: (inventory: SessionInventory | null) => void) {
   let inventory = before;
+  /** What was heard of sessions that are not listed yet. */
   const heard = new Map<string, ActivityObservation>();
   const set = (next: SessionInventory | null) => {
     if (next === inventory) return;
@@ -28,13 +29,14 @@ export function createSessions(before: SessionInventory | null, now: () => numbe
   return {
     current: () => inventory,
     listed(incoming: SessionInventory): void {
-      const known = new Set(inventory?.entries.map(({ sessionId }) => sessionId));
       const merged = mergeSessionInventory(inventory, incoming);
-      const fresh = [...heard.values()].filter(({ sessionId }) => !known.has(sessionId));
+      const fresh = merged.entries.flatMap(({ sessionId }) => heard.get(sessionId) ?? []);
+      for (const { sessionId } of fresh) heard.delete(sessionId);
       set(applySessionActivity(merged, fresh, now()) ?? merged);
     },
     observe(observations: readonly ActivityObservation[]): void {
-      for (const observation of observations) heard.set(observation.sessionId, observation);
+      const known = new Set(inventory?.entries.map(({ sessionId }) => sessionId));
+      for (const observation of observations) if (!known.has(observation.sessionId)) heard.set(observation.sessionId, observation);
       if (inventory && observations.length > 0) set(applySessionActivity(inventory, observations, now()));
     },
     /** Takes an event that says what an agent does; false for any other event. */
@@ -47,6 +49,7 @@ export function createSessions(before: SessionInventory | null, now: () => numbe
     },
     /** Gone at once; the next list says the same. */
     ended(sessionId: string): void {
+      heard.delete(sessionId);
       if (inventory) set({ ...inventory, entries: inventory.entries.filter((entry) => entry.sessionId !== sessionId) });
     },
     /** The person saw how the agent ended. */
