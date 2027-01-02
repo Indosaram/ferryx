@@ -1141,7 +1141,10 @@ impl RelayState {
         let Some(permit) = service.try_acquire_in_flight() else {
             return refuse("PUSH_OVERLOADED");
         };
-        let acks = acks.clone();
+        // A reserved place for the answer also bounds what one computer can have on its way.
+        let Ok(answer) = acks.clone().try_reserve_owned() else {
+            return refuse("PUSH_OVERLOADED");
+        };
         let gateway = self.account_gateway();
         let public_key = self
             .inner
@@ -1155,7 +1158,7 @@ impl RelayState {
             let ack = service
                 .handle(gateway, machine_id, public_key, request)
                 .await;
-            let _ = acks.send(ack).await;
+            answer.send(ack);
         });
         None
     }
@@ -4823,7 +4826,7 @@ async fn handle_control_socket(
     let mut touch_ticks =
         tokio::time::interval_at(tokio::time::Instant::now() + touch_period, touch_period);
     touch_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let (push_acks, mut push_answers) = mpsc::channel(push_alerts::MAX_IN_FLIGHT_PUSH_ALERTS);
+    let (push_acks, mut push_answers) = mpsc::channel(push_alerts::MAX_IN_FLIGHT_PER_COMPUTER);
     loop {
         tokio::select! {
             _ = touch_ticks.tick(), if key_authenticated => {
@@ -12736,6 +12739,14 @@ pub(crate) mod tests {
         assert_eq!(refused.request_id, "bad");
         assert_eq!(refused.outcome, PushAlertOutcome::Refused);
         assert_eq!(refused.code.as_deref(), Some("NOT_ENROLLED"));
+
+        // A computer whose places are all taken is refused, while the relay still has room.
+        let (full, _held) = mpsc::channel(1);
+        let _place = full.clone().try_reserve_owned().unwrap();
+        let refused = state
+            .start_push_alert("owned-machine", make("more", "dead-tok"), &full)
+            .expect("refused at once");
+        assert_eq!(refused.code.as_deref(), Some("PUSH_OVERLOADED"));
 
         gate.notify_one();
         let second = answers.recv().await.unwrap();

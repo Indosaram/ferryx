@@ -206,7 +206,7 @@ impl RemoteServerHandle {
             crate::remote::state::RELAY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         *state.relay_epoch.write() = Some(epoch);
         *state.relay_client.write() = Some(client.clone());
-        state.push.set_relay_push(Arc::new(client.clone()));
+        state.push.set_relay_push(Some(Arc::new(client.clone())));
         self.published_relay = Some((state, epoch));
         crate::supervisor_bridge::supervisor_gateway_bridge().note_relay_published();
         self.relay_task = Some(ferryx_foundation::task::spawn(
@@ -235,6 +235,7 @@ impl RemoteServerHandle {
             if *slot == Some(epoch) {
                 *slot = None;
                 *state.relay_client.write() = None;
+                state.push.set_relay_push(None);
             }
         }
         for listener in &self.listeners {
@@ -666,7 +667,7 @@ pub async fn start_remote_server_inner(
             *state.relay_epoch.write() = Some(epoch);
             published_relay = Some((Arc::clone(&state), epoch));
             *state.relay_client.write() = Some(client.clone());
-            state.push.set_relay_push(Arc::new(client.clone()));
+            state.push.set_relay_push(Some(Arc::new(client.clone())));
             // The hub's lease client binds to this relay (it may have started without one).
             crate::supervisor_bridge::supervisor_gateway_bridge().note_relay_published();
             // run invokes connect_control and keeps servicing reverse tunnels/reconnects.

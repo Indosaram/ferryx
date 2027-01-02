@@ -1340,37 +1340,33 @@ impl RelayClient {
                 }
                 _ = ping_interval.tick() => {
                     ping_control(&mut write, last_inbound, self.control_timeouts.idle).await?;
+                    // Callers that timed out give their slot back even when the relay answers nothing.
+                    pending_pushes.retain(|_, tx| !tx.is_closed());
                     continue;
                 }
                 request = push_calls.recv(), if pending_pushes.len() < MAX_IN_FLIGHT_PUSH_ALERTS => {
-                    pending_pushes.retain(|_, tx| !tx.is_closed());
                     if let Some(call) = request {
-                        let req_id = call.request.request_id.clone();
-                        match serde_json::to_string(&call.request) {
-                            Ok(payload) => match tokio::time::timeout(
-                                CONTROL_WRITE_TIMEOUT,
-                                write.send(Message::Text(payload.into())),
-                            )
-                            .await
-                            {
-                                Ok(Ok(())) => {
-                                    pending_pushes.insert(req_id, call.ack);
-                                }
-                                Ok(Err(_)) => {
-                                    let _ = call.ack.send(Err(RelayPushError::Dropped));
-                                    let _ = write.close().await;
-                                }
-                                Err(_) => {
-                                    let _ = call.ack.send(Err(RelayPushError::Timeout));
-                                    let _ = write.close().await;
-                                }
-                            },
+                        // The caller gave up while the call was queued.
+                        if call.ack.is_closed() { continue; }
+                        // Queued before a reconnect to a relay without phone alerts.
+                        if !self.push_alert_capability() {
+                            let _ = call.ack.send(Err(RelayPushError::Unsupported));
+                            continue;
+                        }
+                        let payload = match serde_json::to_string(&call.request) {
+                            Ok(payload) => payload,
                             Err(_) => {
                                 let _ = call.ack.send(Err(RelayPushError::Refused(
                                     "push frame serialization failed".into(),
                                 )));
+                                continue;
                             }
+                        };
+                        if let Err(err) = send_control(&mut write, Message::Text(payload.into())).await {
+                            let _ = call.ack.send(Err(RelayPushError::Dropped));
+                            return Err(err.context("relay phone alert failed"));
                         }
+                        pending_pushes.insert(call.request.request_id, call.ack);
                     }
                     continue;
                 }

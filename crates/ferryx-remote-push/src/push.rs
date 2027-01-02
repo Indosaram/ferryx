@@ -1266,7 +1266,7 @@ pub enum RelayPushPlatform {
 }
 
 /// One sealed push send handed to [`RelayPushSender`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RelayPushRequest {
     pub platform: RelayPushPlatform,
     pub token: String,
@@ -1375,9 +1375,9 @@ impl PushService {
         }
     }
 
-    /// Attaches the relay push sender once (wired where `RelayClient` is created).
-    pub fn set_relay_push(&self, relay: SharedRelayPush) {
-        *self.relay.write() = Some(relay);
+    /// Follows the relay client of the gateway: set where it starts, `None` where it stops.
+    pub fn set_relay_push(&self, relay: Option<SharedRelayPush>) {
+        *self.relay.write() = relay;
     }
 
     pub fn relay(&self) -> Option<SharedRelayPush> {

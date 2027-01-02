@@ -2066,7 +2066,7 @@ mod tests {
             Err(RelayPushError::Unsupported),
             Ok(RelayPushOutcome::Gone),
         ]));
-        push.set_relay_push(relay.clone());
+        push.set_relay_push(Some(relay.clone()));
         push.store
             .subscribe_fcm("dev-1", "fcm-tok-1", true)
             .unwrap();
@@ -2116,7 +2116,7 @@ mod tests {
         let (release_tx, release_rx) = oneshot::channel();
         *relay.first_started.lock() = Some(started_tx);
         *relay.first_release.lock().await = Some(release_rx);
-        push.set_relay_push(relay.clone());
+        push.set_relay_push(Some(relay.clone()));
 
         let key_b64 =
             base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [9u8; 32]);

@@ -22,6 +22,8 @@ pub const MAX_ENVELOPE_BYTES: usize = 3 * 1024;
 const MAX_TOKEN_BYTES: usize = 4096;
 /// Maximum concurrent provider sends across the relay.
 pub const MAX_IN_FLIGHT_PUSH_ALERTS: usize = 64;
+/// Of those, what one computer can have on its way.
+pub const MAX_IN_FLIGHT_PER_COMPUTER: usize = 16;
 
 /// Token bucket: burst 30, steady 60/min (1 token/sec = 1 millitoken/ms).
 const BUCKET_BURST_MILLIS: u64 = 30 * 1_000;
