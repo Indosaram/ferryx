@@ -94,18 +94,21 @@ export function createComputer(machineId: string, link: Link, ports: SocketPorts
     });
   const readSessions = () =>
     quietly("The sessions", async () => {
+      const asked = connection;
       const parsed = parseSessionsPayload(machineId, await requests.call("/api/v1/sessions"), clock.now());
-      if (parsed.ok && !over) sessions.listed(parsed.inventory);
+      if (parsed.ok && !over && asked === connection) sessions.listed(parsed.inventory);
     });
   const readAgents = () =>
     quietly("The agents", async () => {
+      const asked = connection;
       const heard = heardInState(await requests.call("/api/v1/workspace/state"), clock.now());
-      if (!over) sessions.observe(heard);
+      if (!over && asked === connection) sessions.observe(heard);
     });
   const readCapabilities = () =>
     quietly("The abilities", async () => {
+      const asked = connection;
       const { capabilities } = await requests.call("/api/v1/capabilities");
-      if (Array.isArray(capabilities)) set({ capabilities: capabilities.filter((name): name is string => typeof name === "string") });
+      if (!over && asked === connection && Array.isArray(capabilities)) set({ capabilities: capabilities.filter((name): name is string => typeof name === "string") });
     });
 
   function onEvent(frame: string): void {

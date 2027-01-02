@@ -97,7 +97,10 @@ function Deletion({ place, slug, busy, onBusy, onDone }: DeletionProps) {
     }
     haptic("success");
     const { receipt } = result;
-    const restore = async () => messages.say((await restoreWorktree(computer, workspaceId, receipt ?? "")) ? say.restored(label) : say.restoreFailed(label));
+    const restore = async () => {
+      const current = fleet.computer(section.key);
+      messages.say(current && (await restoreWorktree(current, workspaceId, receipt ?? "")) ? say.restored(label) : say.restoreFailed(label));
+    };
     messages.say(result.note ?? say.deleted(label), receipt === null ? undefined : { label: say.restore, onPress: () => void restore() });
     onDone();
   }
