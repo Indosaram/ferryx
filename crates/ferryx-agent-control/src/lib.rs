@@ -1655,7 +1655,6 @@ mod tests {
             AgentControlOp::ScheduledSend(ScheduledSendPayload {
                 mode: SendMode::AtMs(1_700_000_000_000),
                 ..
-                receipt: false,
             })
         ));
         assert!(

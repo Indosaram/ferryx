@@ -2396,6 +2396,19 @@ async fn deliver(f: &Fixture) {
 const HEARD: &str = "SELECT EXISTS(SELECT 1 FROM (SELECT text FROM supervisor_app_transcript
                        UNION ALL SELECT text FROM chat_outbox) WHERE instr(text, ?) > 0)";
 
+/// Waits until a notice of its own asks `command`, and sees it reach the owner.
+async fn told_by_itself(
+    f: &Fixture,
+    changes: &mut tokio::sync::broadcast::Receiver<Change>,
+    command: &str,
+) {
+    let stored = "SELECT EXISTS(SELECT 1 FROM work_outbox
+                   WHERE kind = 'line' AND instr(payload, ?) > 0)";
+    until(&f.pool, changes, stored, command).await;
+    deliver(f).await;
+    until(&f.pool, changes, HEARD, command).await;
+}
+
 #[tokio::test]
 async fn a_question_asked_after_the_blocks_notice_went_out_is_told_by_itself() {
     let mut f = fixture().await;
@@ -2409,7 +2422,7 @@ async fn a_question_asked_after_the_blocks_notice_went_out_is_told_by_itself() {
     let _second =
         tokio::spawn(async move { queue.ask_command(&id, &run, "git push origin y").await });
 
-    until(&f.pool, &mut changes, HEARD, "git push origin y").await;
+    told_by_itself(&f, &mut changes, "git push origin y").await;
 }
 
 #[tokio::test]
@@ -2430,7 +2443,7 @@ async fn a_question_of_a_review_run_is_told_though_it_holds_nothing() {
     let mut changes = f.runtime.changes().subscribe();
     let _asked = ask(&f, &goal, "review:g:r1:head:1");
 
-    until(&f.pool, &mut changes, HEARD, "git push origin x").await;
+    told_by_itself(&f, &mut changes, "git push origin x").await;
 }
 
 #[tokio::test]

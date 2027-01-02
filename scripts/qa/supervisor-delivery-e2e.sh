@@ -767,6 +767,7 @@ scenario_slack() {
   py="$(slack_python)"
   "$py" -c 'import aiohttp' 2>/dev/null || not_run "aiohttp is not available for mock-slack.py"
   [ -f "$MOCK_SLACK" ] || not_run "missing $MOCK_SLACK"
+  grep -q "slack turn path is armed" "$CLI" || not_run "$CLI was built without the hub-slack feature"
 
   # Deleting is asked about, so the worker's rm becomes a question of the live run.
   command_owner "ask delete for demo" "Rule saved"

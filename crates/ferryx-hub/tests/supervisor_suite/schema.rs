@@ -367,7 +367,6 @@ async fn admission_rows(pool: &SqlitePool) -> [i64; 7] {
     ]
 }
 
-/// Row count of every table except the migration ledger.
 /// Tables 0951 moved into `supervisor_memory` and `supervisor_memory_injections`; the rows are
 /// followed by `one_memory_store_keeps_every_row`.
 const MERGED_INTO_ONE_MEMORY: [&str; 5] = [
@@ -378,6 +377,13 @@ const MERGED_INTO_ONE_MEMORY: [&str; 5] = [
     "supervisor_owner_memory",
 ];
 
+/// Whether a later migration took the table away: the merged ones, and the lane pauses 0980 turned
+/// into blocks and 0983 dropped.
+fn is_gone(table: &str) -> bool {
+    table == "lane_pauses" || MERGED_INTO_ONE_MEMORY.contains(&table)
+}
+
+/// Row count of every table except the migration ledger.
 async fn row_counts(pool: &SqlitePool) -> BTreeMap<String, i64> {
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT IN ('_sqlx_migrations', 'sqlite_sequence')
@@ -485,7 +491,7 @@ async fn an_old_schema_upgrades_keeping_every_row_and_scheduling_nothing() {
     );
     let after = row_counts(&pool).await;
     for (table, rows) in &before {
-        if MERGED_INTO_ONE_MEMORY.contains(&table.as_str()) {
+        if is_gone(table) {
             continue;
         }
         assert_eq!(after.get(table), Some(rows), "{table} lost or gained rows");
@@ -1983,7 +1989,7 @@ async fn telegram_and_system_adapters_widen_keeping_every_row_id_and_sequence() 
     }
     let counts_after = row_counts(pool).await;
     for (table, rows) in &counts_before {
-        if MERGED_INTO_ONE_MEMORY.contains(&table.as_str()) {
+        if is_gone(table) {
             continue;
         }
         assert_eq!(
