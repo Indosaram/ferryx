@@ -79,6 +79,12 @@ describe("the rows of home", () => {
     expect(shown([attic, studio], { ...EVERYTHING, computer: "attic" })).toEqual(["stale attic", "project old", "main"]);
   });
 
+  it("shows the last lists at once when every computer is away, until the person closes them", () => {
+    const attic = section("attic", [project("old", [])], [], { state: "away" });
+    expect(shown([attic], EVERYTHING)).toEqual(["1 away", "stale attic", "project old", "main"]);
+    expect(shown([attic], EVERYTHING, { awayOpen: false })).toEqual(["1 away"]);
+  });
+
   it("keeps the last list of a computer that stopped to answer", () => {
     expect(shown([section("studio", [project("app", [])], [], { state: "failed" })], EVERYTHING)).toEqual(["stale studio", "project app", "main"]);
     expect(shown([section("studio", [], [], { state: "failed", model: null })], EVERYTHING)).toEqual(["stale studio"]);

@@ -29,7 +29,7 @@ export function WorktreeList({ fleet, view, query = "", header, alone = false, t
   const { fleet: store, opener } = useWorktrees();
   const actions = useWorktreeActions();
   const [, setView] = useHomeView();
-  const [awayOpen, setAwayOpen] = useState(false);
+  const [awayOpen, setAwayOpen] = useState<boolean | null>(null);
   const opening = useSyncExternalStore(opener.subscribe, opener.opening);
   const now = useMinute();
   const rows = useMemo(() => homeRows(fleet.sections, view, { query, awayOpen }), [fleet.sections, view, query, awayOpen]);
@@ -39,7 +39,8 @@ export function WorktreeList({ fleet, view, query = "", header, alone = false, t
     haptic("select");
     setView({ collapsed: collapsed.includes(key) ? collapsed.filter((other) => other !== key) : [...collapsed, key] });
   }, [collapsed, setView]);
-  const onAway = useCallback(() => setAwayOpen((open) => !open), []);
+  const awayShown = rows.some((row) => row.kind === "away" && row.open);
+  const onAway = useCallback(() => setAwayOpen(!awayShown), [awayShown]);
   const onRetry = useCallback(() => void store.refresh(), [store]);
 
   // For one computer only that one counts.

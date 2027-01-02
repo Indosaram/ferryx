@@ -82,7 +82,7 @@ function rowsOfSection(section: Section, view: HomeView, query: string): readonl
   return rows;
 }
 
-export function homeRows(sections: readonly Section[], view: HomeView, { query = "", awayOpen = false }: { readonly query?: string; readonly awayOpen?: boolean } = {}): HomeRow[] {
+export function homeRows(sections: readonly Section[], view: HomeView, { query = "", awayOpen = null }: { readonly query?: string; /** Null until the person opened or closed it. */ readonly awayOpen?: boolean | null } = {}): HomeRow[] {
   const chosen = sections.filter(({ key }) => view.computer === null || view.computer === key);
   // A computer that the person chose is not hidden in the group of those that are away.
   const isAway = (section: Section) => section.state === "away" && view.computer === null;
@@ -90,7 +90,9 @@ export function homeRows(sections: readonly Section[], view: HomeView, { query =
   const away = chosen.filter(isAway);
   const named = here.length > 1 || (here.length === 1 && away.length > 0);
   const found = query.trim() === "" ? away : away.filter((section) => rowsOfSection(section, view, query).length > 0);
-  const open = awayOpen || (query.trim() !== "" && found.length > 0);
+  // When every computer is away, the last known lists are what there is to see.
+  const onlyLast = away.length === chosen.length && away.some((section) => rowsOfSection(section, view, query).length > 0);
+  const open = (awayOpen ?? onlyLast) || (query.trim() !== "" && found.length > 0);
   return [
     ...here.flatMap(({ section, rows }): HomeRow[] => [
       ...(named ? [{ kind: "computer", key: `computer:${section.key}`, section } as const] : []),

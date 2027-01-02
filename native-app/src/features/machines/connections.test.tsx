@@ -84,6 +84,15 @@ test("a start without a network shows the computers that were listed last, and s
   expect([...phone.kept.keys()].filter((key) => key.startsWith("ferryx.native.seen."))).toEqual([]);
 });
 
+test("a computer that was offline is tried when the service does not say who is there", async () => {
+  const first = await openPhoneAtComputers({ stored: SIGNED_IN, computers: [computer("studio", { online: false })] });
+  const stored = Object.fromEntries(first.kept);
+  await screen.unmount();
+  const phone = await openPhoneAtComputers({ stored, service: { computers: jest.fn(async () => Promise.reject(new TypeError("Network request failed"))) } });
+  await phone.settled();
+  expect(phone.opened.map(({ name }) => name)).toEqual(["studio"]);
+});
+
 test("a start without a network says that the phone is offline", async () => {
   const phone = await openPhoneAtComputers({ stored: SIGNED_IN, service: { computers: jest.fn(async () => Promise.reject(new TypeError("Network request failed"))) } });
   expect(screen.getByText(say.failed)).toBeTruthy();

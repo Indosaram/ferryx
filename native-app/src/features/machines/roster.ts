@@ -55,6 +55,8 @@ export function createRoster({ engine, data, service, refused, clock, leaveAlert
   const live = new Map<string, Live>();
   let session = data.session();
   let computers: AccountComputer[] = [];
+  /** The list is from before this start: who is there now is not known. */
+  let recalled = false;
   let reading: AbortController | null = null;
   let stopSlow = () => {};
   let stopJoining = () => {};
@@ -166,6 +168,7 @@ export function createRoster({ engine, data, service, refused, clock, leaveAlert
       const rows = await service.computers(asked, mine.signal);
       if (reading !== mine) return;
       computers = rows;
+      recalled = false;
       data.keepSeen(COMPUTERS, JSON.stringify(rows));
       update({ read: "done", failed: false, refreshing: false, plan: null, ...(state.joining && rows.some(({ name, machineId, online }) => online && (name ?? machineId) === state.joining) ? { joining: null } : {}) });
     } catch (error) {
@@ -175,6 +178,8 @@ export function createRoster({ engine, data, service, refused, clock, leaveAlert
       // The stored session changes with it, and then everything is read anew.
       if (refused(asked, error)) return;
       if (!isTransient(fault)) console.warn("The list of computers was refused", fault.code);
+      // Nobody says who is there, so the phone tries every computer instead of calling one offline.
+      if (recalled) computers = computers.map((computer) => ({ ...computer, online: true }));
       update({ read: "done", failed: true, refreshing: false });
     } finally {
       if (reading === mine) {
@@ -188,6 +193,7 @@ export function createRoster({ engine, data, service, refused, clock, leaveAlert
     stopSlow();
     stopJoining();
     computers = session ? seenComputers(data) : [];
+    recalled = true;
     update({ read: session ? "loading" : "done", failed: false, refreshing: false, plan: null, joining: null });
     if (session) stopSlow = clock.after(SLOW_MS, () => state.read === "loading" && set({ read: "slow" }));
     void read();
