@@ -17,10 +17,11 @@ type Mutation = { readonly requestId: string; readonly params: unknown; readonly
 function replyOf(status: number, body: Record<string, unknown> | null): Reply {
   if (status >= 200 && status < 300) return body?.ok === true ? { ok: true, data: body.data } : unknown("The answer could not be read");
   const error = recordOf(body?.error);
-  if (typeof error?.code !== "string") return status >= 400 && status < 500 && status !== 408 ? { ok: false, code: `HTTP_${status}`, message: "" } : unknown(`HTTP ${status}`);
+  const decided = status >= 400 && status < 500 && status !== 408;
+  if (typeof error?.code !== "string") return decided ? { ok: false, code: `HTTP_${status}`, message: "" } : unknown(`HTTP ${status}`);
   const refusal = { ok: false, code: error.code, message: typeof error.message === "string" ? error.message : "", details: error.details } as const;
   // A server between the two that gave up says nothing about the computer.
-  return status < 500 || queuedNothing(refusal) ? refusal : unknown(error.code);
+  return decided || queuedNothing(refusal) ? refusal : unknown(error.code);
 }
 
 /** Who a read is about. */

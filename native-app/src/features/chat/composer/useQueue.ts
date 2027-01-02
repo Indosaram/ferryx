@@ -1,8 +1,8 @@
 import { randomUUID } from "expo-crypto";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { Clock } from "../../../connection/types";
-import type { ChatLane, ReferenceTargetRef } from "../transcript/contract";
+import type { ChatLane } from "../transcript/contract";
 import { migrateLegacyFollowUpQueue, parseSendQueueRows, type QueuedRow, type QueueParams, referenceTargetKey, type Reply, SEND_QUEUE_CAPABILITY } from "./shared";
 import type { Stores } from "./stores";
 import { post } from "./wire";
@@ -18,32 +18,38 @@ export function useQueue(lane: ChatLane, current: () => ChatLane, stores: Stores
   const [shown, setShown] = useState<{ key: string | null; rows: readonly QueuedRow[] }>({ key: null, rows: NONE });
   const rows = shown.key === key ? shown.rows : NONE;
 
-  const ask = useCallback(async (at: ReferenceTargetRef, params: QueueParams, requestId: string = randomUUID()): Promise<Reply> => {
-    const reply = await post({ ...current(), target: at }, "queue", { requestId, params });
+  const keyNow = useRef(key);
+  keyNow.current = key;
+
+  const ask = useCallback(async (at: ChatLane, params: QueueParams, requestId: string = randomUUID()): Promise<Reply> => {
+    const reply = await post(at, "queue", { requestId, params });
     const next = reply.ok ? parseSendQueueRows(reply.data) : null;
-    if (next) setShown((now) => (now.key === referenceTargetKey(at) && JSON.stringify(now.rows) === JSON.stringify(next) ? now : { key: referenceTargetKey(at), rows: next }));
+    const of = at.target && referenceTargetKey(at.target);
+    // An answer about a chat that was left changes nothing here.
+    if (next && of === keyNow.current) setShown((now) => (now.key === of && JSON.stringify(now.rows) === JSON.stringify(next) ? now : { key: of, rows: next }));
     return reply;
-  }, [current]);
+  }, []);
 
   const waiting = rows.length > 0 || busy;
   useEffect(() => {
     if (!target || key === null) return;
+    const at = { ...current(), target };
     let over = false;
     let cancel = () => {};
     const look = async () => {
       if (link.connection()) {
         // The queue the previous app kept on the phone. The computer takes each message at most once.
-        await migrateLegacyFollowUpQueue(target, ask, stores.texts.storage).catch(() => console.warn("Queued messages were not handed over yet"));
-        await ask(target, { action: "list" });
+        await migrateLegacyFollowUpQueue(target, (_, params, requestId) => ask(at, params, requestId), stores.texts.storage).catch(() => console.warn("Queued messages were not handed over yet"));
+        if (!over) await ask(at, { action: "list" });
       }
-      if (!over && waiting) cancel = clock.after(POLL_MS, () => void look());
+      if (!over && (waiting || !link.connection())) cancel = clock.after(POLL_MS, () => void look());
     };
     void look();
     return () => {
       over = true;
       cancel();
     };
-  }, [key, link, ask, clock, stores, waiting]);
+  }, [key, link, ask, current, clock, stores, waiting]);
 
-  return useMemo(() => ({ able, rows, act: (params: QueueParams) => (target ? ask(target, params) : null) }), [able, rows, ask, target]);
+  return useMemo(() => ({ able, rows, act: (params: QueueParams) => (target ? ask({ ...current(), target }, params) : null) }), [able, rows, ask, current, target]);
 }

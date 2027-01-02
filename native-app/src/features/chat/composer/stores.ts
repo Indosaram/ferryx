@@ -34,6 +34,13 @@ function createStores(data: PhoneData, clock: Clock) {
       if (data.sessionExpired()) texts.flush();
       else texts.forget();
       files.clear();
+    }
+    if (signedIn !== now) {
+      // The next account must not see what these two remember of this one.
+      for (const key of texts.asked()) {
+        drafts.refreshStorageKey(key);
+        held.refreshStorageKey(key);
+      }
       changed();
     }
     signedIn = now;

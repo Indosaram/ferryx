@@ -24,6 +24,7 @@ export function useControls(current: () => ChatLane, { composer }: TranscriptFac
     const index = asked?.prompt.options.findIndex(({ label }) => label.trim().toLowerCase() === name.toLowerCase()) ?? -1;
     if (!asked || index < 0) return { text: say.picker, problem: true };
     const problem = await answer(asked, { optionIndex: index });
+    if (problem === "busy") return { text: say.picker, problem: true };
     return problem ? { text: problem, problem: true } : { text: say.applied(name), problem: false };
   }, [say]);
 

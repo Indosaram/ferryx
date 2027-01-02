@@ -53,7 +53,8 @@ export function PromptCard({ asked, prompting, current, typed, onTyped, onNote, 
     if (!answerable) return;
     haptic("commit");
     setProblem(null);
-    setProblem(await prompting.answer(asked, answer));
+    const answered = await prompting.answer(asked, answer);
+    if (answered !== "busy") setProblem(answered);
   };
   /** An option with files goes as text, because only text can name them. */
   const pick = (index: number) => {
@@ -89,7 +90,7 @@ export function PromptCard({ asked, prompting, current, typed, onTyped, onNote, 
         {prompt.answerStatus === "outcomeUnknown" ? (
           <>
             <Text variant="secondary" color="warning" accessibilityRole="alert">{say.unknown}</Text>
-            <Button label={say.unknownDismiss} busy={busy} onPress={() => void prompting.resolve(asked).then((done) => setProblem(done ? null : say.dismissFailed))} />
+            <Button label={say.unknownDismiss} busy={busy} onPress={() => void prompting.resolve(asked).then((done) => done !== "busy" && setProblem(done ? null : say.dismissFailed))} />
           </>
         ) : prompt.fallback || prompt.answerStatus === "terminalOnly" ? (
           <>
@@ -129,19 +130,19 @@ export function PromptCard({ asked, prompting, current, typed, onTyped, onNote, 
             ) : null}
           </>
         )}
-        {noting && approval ? <DeclineNote busy={busy} onSend={(note) => void declineWith(note)} /> : null}
-        {problem ? <Text variant="secondary" color="danger" accessibilityRole="alert" accessibilityLiveRegion="polite">{problem}</Text> : null}
+        {noting && approval ? <DeclineNote busy={busy} ready={answerable && !confirm} onSend={(note) => void declineWith(note)} /> : null}
+        {problem && problem !== say.unknown ? <Text variant="secondary" color="danger" accessibilityRole="alert" accessibilityLiveRegion="polite">{problem}</Text> : null}
       </ScrollView>
     </View>
   );
 
   /** The agent takes the refusal first. The note is the next message, so it goes only once that arrived. */
   async function declineWith(note: string): Promise<void> {
-    if (!approval) return;
+    if (!approval || !answerable) return;
     setProblem(null);
-    const failed = await prompting.answer(asked, { optionIndex: approval.declineIndex });
-    if (failed) return setProblem(failed);
-    onNote(note);
+    const answered = await prompting.answer(asked, { optionIndex: approval.declineIndex });
+    if (answered === null) onNote(note);
+    else if (answered !== "busy") setProblem(answered);
   }
 }
 
@@ -216,10 +217,11 @@ const MoreSign = ({ label }: { label: string }): ReactNode => (
   </View>
 );
 
-function DeclineNote({ busy, onSend }: { busy: boolean; onSend: (note: string) => void }) {
+/** What was typed stays while the refusal cannot be sent. */
+function DeclineNote({ busy, ready, onSend }: { busy: boolean; ready: boolean; onSend: (note: string) => void }) {
   const [note, setNote] = useState("");
   const say = strings.chatWriting.prompt;
-  return <OwnAnswer label={say.note} action={say.noteSend} value={note} busy={busy} ready onChange={setNote} onSend={() => onSend(note)} />;
+  return <OwnAnswer label={say.note} action={say.noteSend} value={note} busy={busy} ready={ready} onChange={setNote} onSend={() => onSend(note)} />;
 }
 
 function OwnAnswer({ label, action, value, busy, ready, onChange, onSend }: { label: string; action: string; value: string; busy: boolean; ready: boolean; onChange: (text: string) => void; onSend: () => void }) {

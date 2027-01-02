@@ -23,10 +23,10 @@ export const lost = (): never => {
   throw new Error("The connection ended");
 };
 
-let shown: { facts: TranscriptFacts; listeners: Set<() => void>; outgoing: OutgoingMessage[]; handle: { current: ComposerHandle | null }; providerSession: unknown; frame: (frame: string) => void };
+let shown: { facts: TranscriptFacts; listeners: Set<() => void>; outgoing: OutgoingMessage[]; handle: { current: ComposerHandle | null }; providerSession: unknown; replacement: string | null; frame: (frame: string) => void };
 const fresh = (facts: Partial<TranscriptFacts>): typeof shown => ({
   facts: { empty: false, running: false, composer: null, contextTokens: null, sentPrompts: [], ...facts },
-  listeners: new Set(), outgoing: [], handle: { current: null }, providerSession: undefined, frame: () => {},
+  listeners: new Set(), outgoing: [], handle: { current: null }, providerSession: undefined, replacement: null, frame: () => {},
 });
 
 /** Takes the place of the chat screen, whose own tests are beside it. */
@@ -38,15 +38,16 @@ export function TestChat({ target, session, link, computer: { state } }: Session
   const { capabilities } = state();
   const frames = useRef(new Set<(frame: string) => void>());
   shown.frame = (frame) => frames.current.forEach((listener) => listener(frame));
+  const sessionId = shown.replacement ?? session.sessionId;
   const lane = useMemo((): ChatLane => ({
-    machine: target.machine, session: { ...session, providerSession: shown.providerSession }, link, capabilities,
-    target: { target: { hostId: "host-1", ownerId: "owner-1", epoch: "7", backendSessionId: session.sessionId } },
+    machine: target.machine, session: { ...session, sessionId, providerSession: shown.providerSession }, link, capabilities,
+    target: { target: { hostId: "host-1", ownerId: "owner-1", epoch: "7", backendSessionId: sessionId } },
     onFrame(listener) {
       frames.current.add(listener);
       return () => void frames.current.delete(listener);
     },
     refreshTarget() {},
-  }), [target.machine, session, link, capabilities]);
+  }), [target.machine, session, sessionId, link, capabilities]);
   const transcript = useMemo(() => ({
     showOutgoing: (message: OutgoingMessage) => void shown.outgoing.push(message),
     withdrawOutgoing: (id: string) => void (shown.outgoing = shown.outgoing.filter((message) => message.id !== id)),
@@ -146,6 +147,15 @@ export async function chatPhone({ facts = {}, capabilities = [QUEUE], sessions =
     async say(more: Partial<TranscriptFacts>) {
       await act(async () => {
         shown.facts = { ...shown.facts, ...more };
+        for (const listener of [...shown.listeners]) listener();
+      });
+      await phone.settled();
+    },
+    /** The screen goes on with another session, without closing the message box. */
+    async replaceSession(sessionId: string) {
+      await act(async () => {
+        shown.replacement = sessionId;
+        shown.facts = { ...shown.facts };
         for (const listener of [...shown.listeners]) listener();
       });
       await phone.settled();

@@ -349,3 +349,58 @@ it("a sheet closes with its button", async () => {
   await phone.settled();
   expect(phone.navigation.getCurrentRoute()?.name).toBe("Session");
 });
+
+it("an answer whose result got lost cannot be given a second time until the person looked", async () => {
+  const { chat, ask, press, pressText } = await chatPhone();
+  await ask(question());
+  chat.has.routes["POST answer"] = lost;
+  await press("prompt-option-0");
+  // The computer does not know of the answer and still shows the question as open.
+  expect(screen.queryByTestId("prompt-option-0")).toBeNull();
+  screen.getByText(say.prompt.unknown);
+  chat.has.routes["POST prompt/resolve"] = () => refusal("REQUEST_CONFLICT", 409);
+  await pressText(say.prompt.unknownDismiss);
+  screen.getByTestId("prompt-option-0");
+  expect(chat.of("POST answer")).toHaveLength(1);
+});
+
+it("a question that is still open long after its answer was taken comes back", async () => {
+  const { phone, chat, ask, press } = await chatPhone();
+  await ask(question());
+  chat.has.routes["POST answer"] = () => answer({ ok: true, data: {} });
+  await press("prompt-option-0");
+  expect(screen.queryByTestId("prompt-card")).toBeNull();
+  await phone.pass(3_000);
+  expect(screen.queryByTestId("prompt-card")).toBeNull();
+  for (let passed = 0; passed < 4; passed += 1) await phone.pass(3_000);
+  screen.getByTestId("prompt-card");
+});
+
+it("a note is not sent while another answer is on its way", async () => {
+  const gate = deferred<ResponseLike>();
+  const { phone, chat, ask, press } = await chatPhone();
+  await ask(approval());
+  chat.has.routes["POST answer"] = () => gate.promise;
+  await phone.choose("prompt-more", say.prompt.declineNote);
+  await fireEvent.changeText(screen.getByTestId("prompt-own"), "use git clean");
+  const send = screen.getByTestId("prompt-send-own");
+  await fireEvent.press(screen.getByTestId("prompt-approve"));
+  await fireEvent.press(send);
+  await phone.settled();
+  expect(chat.of("POST submit")).toEqual([]);
+  await act(async () => gate.resolve(answer({ ok: true, data: {} })));
+  await phone.settled();
+  expect(answers(chat)).toEqual([expect.objectContaining({ answer: { optionIndex: 0 } })]);
+  expect(chat.of("POST submit")).toEqual([]);
+});
+
+it("the last favorite can be removed while only favorites are shown", async () => {
+  const choices = Array.from({ length: 8 }, (_, index) => ({ id: `m${index}`, label: `Model ${index}`, efforts: [] }));
+  const { press } = await chatPhone({ facts: { composer: composerOf({ models: { apply: "command", current: "m0", choices } }) } });
+  await press("chat-settings");
+  await press("favorite:m6");
+  await press("only-favorites");
+  expect(screen.getAllByTestId(/^model:/)).toHaveLength(1);
+  await press("favorite:m6");
+  expect(screen.getAllByTestId(/^model:/).length).toBeGreaterThan(1);
+});

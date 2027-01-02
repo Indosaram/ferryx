@@ -9,7 +9,7 @@ import { isUnknown, NO_CONNECTION, NO_TARGET, post, read } from "./wire";
 
 export type Refusal = "empty" | "noTarget" | "offline" | "tooLong" | "unresolved" | "busy" | "notStored" | "viewOnly" | "noAgent" | "refused";
 export type Origin = { readonly from: "box" } | { readonly from: "held"; readonly id: string }
-  /** The transcript or a command: the message box stays as it is. */
+  /** The transcript or a note: sending it leaves the message box alone. Refused, its text goes there. */
   | { readonly from: "app" }
   /** The first message of a chat that was started with one. */
   | { readonly from: "first" };
@@ -49,7 +49,11 @@ function whyOf(reply: Extract<Reply, { ok: false }>): Refusal {
 
 export function createDelivery({ stores, lane, transcript, facts, now, newId }: DeliveryPorts) {
   const { texts, drafts, held, outbox } = stores;
-  const same = (a: string, b: string) => referenceSentWords(a).trim() === referenceSentWords(b).trim();
+  const same = (a: string, b: string) => {
+    const [words, others] = [referenceSentWords(a), referenceSentWords(b)];
+    // Two messages that are only files are not the same message.
+    return words === "" && others === "" ? a.trim() === b.trim() : words === others;
+  };
   const mentions = (text: string, mention: string) => {
     const path = referenceMentionPathOf(mention);
     return path !== null && text.includes(`@${path}`);
@@ -171,6 +175,8 @@ export function createDelivery({ stores, lane, transcript, facts, now, newId }: 
       if (!target) return refused("noTarget");
       if (!at.link.connection()) return refused("offline");
       if (stores.isFlying(message.id)) return refused("busy");
+      // While the person was asked it was found after all, or another chat was opened.
+      if (!outbox.read(target).some(({ id }) => id === message.id)) return { state: "sent" };
       stores.setFlying(message.id, true);
       return carry(at, target, message, { from: "box" }, true);
     },

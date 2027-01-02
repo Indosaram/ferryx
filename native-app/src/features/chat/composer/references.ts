@@ -1,6 +1,6 @@
 // Quotes, sessions and pull requests that a message names. They stand at its start as the links that
 // every Ferryx app reads; the message box shows them as tiles and keeps them out of the typed text.
-const LINK = /^\[((?:\\.|[^\]\\])*)\]\(ferryx:\/\/(cite|chip)\/[^)\s]+\)\s*/;
+const LINK = /^\[((?:\\.|[^\]\\])*)\]\(ferryx:\/\/(cite|chip)\/[^)\s]+\)\s?/;
 
 export type NamedThing = { readonly link: string; readonly label: string; readonly quote: boolean };
 export type Written = { readonly named: readonly NamedThing[]; readonly body: string };

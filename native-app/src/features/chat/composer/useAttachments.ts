@@ -19,7 +19,7 @@ export function useAttachments({ current, files, onFiles, onProblem }: Options) 
   const [uploading, setUploading] = useState(0);
   const say = strings.chatWriting.files;
 
-  const add = useCallback(async (picked: readonly PickedFile[]): Promise<boolean> => {
+  const upload = useCallback(async (picked: readonly PickedFile[]): Promise<boolean> => {
     const fits = picked.filter(({ size }) => size <= MAX_FILE_BYTES);
     const large = picked.find((file) => !fits.includes(file));
     if (large) onProblem(say.tooLarge(large.name));
@@ -31,6 +31,8 @@ export function useAttachments({ current, files, onFiles, onProblem }: Options) 
     if (result.problem) onProblem(result.problem);
     return result.files.length === picked.length;
   }, [current, files, onFiles, onProblem, say]);
+
+  const add = useCallback((picked: readonly PickedFile[]) => upload(picked).finally(() => picked.forEach((file) => file.discard())), [upload]);
 
   const from = useCallback(async (source: PickSource) => {
     try {

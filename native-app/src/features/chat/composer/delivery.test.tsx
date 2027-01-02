@@ -1,13 +1,14 @@
 import { act, fireEvent, screen } from "@testing-library/react-native";
 import { Alert } from "react-native";
 
-import { deferred } from "../../../connection/testing/fakes";
+import { deferred, manualClock } from "../../../connection/testing/fakes";
 import type { ResponseLike } from "../../../connection/types";
 import { strings } from "../../../strings";
 import { openPhone, SIGNED_IN } from "../../testing/phone";
 import { agent } from "../../worktrees/screenTesting";
 import { answer, refusal } from "../../worktrees/testing";
 import { chatPhone, lost, question } from "../testing/chatPhone";
+import { storesOf } from "./stores";
 
 // The transcript is not part of this: its place is taken by the message box alone.
 jest.mock("../../worktrees/sessionContent", () => ({ ...jest.requireActual("../../worktrees/sessionContent"), contentOf: () => jest.requireActual("../testing/chatPhone").TestChat }));
@@ -275,4 +276,46 @@ it("unsent texts follow a session that its computer restored under another id", 
   });
   expect(text()).toBe("half a thought");
   expect(phone.kept.has(old)).toBe(false);
+});
+
+it("a lost message that turns up while the person is asked is not sent again", async () => {
+  const { phone, chat, type, press, say: tell } = await chatPhone({ before: ({ has }) => void (has.routes["POST submit"] = lost) });
+  await type("deploy it");
+  await press("send");
+  let sendAgain = () => {};
+  jest.spyOn(Alert, "alert").mockImplementation((_title, _detail, buttons) => void (sendAgain = () => buttons?.find(({ text }) => text === say.unknown.again)?.onPress?.()));
+  await phone.choose("unconfirmed-more", say.unknown.again);
+  await tell({ sentPrompts: ["deploy it"] });
+  await act(async () => sendAgain());
+  await phone.settled();
+  expect(chat.of("POST submit")).toHaveLength(1);
+});
+
+it("another message with only a file does not settle a lost one", async () => {
+  const mention = (name: string) => `@.ferryx-reference-chat-files/${name}/${name}.png`;
+  const { type, press, say: tell } = await chatPhone({ before: ({ has }) => void (has.routes["POST submit"] = lost) });
+  await type(mention("one"));
+  await press("send");
+  await tell({ sentPrompts: [mention("two")] });
+  screen.getByText(say.unknown.title);
+  await tell({ sentPrompts: [mention("two"), mention("one")] });
+  expect(screen.queryByText(say.unknown.title)).toBeNull();
+});
+
+it("a computer that ran out of time did not refuse the message", async () => {
+  const { type, press, text } = await chatPhone({ before: ({ has }) => void (has.routes["POST submit"] = () => refusal("REQUEST_TIMEOUT", 408)) });
+  await type("deploy it");
+  await press("send");
+  screen.getByText(say.unknown.title);
+  expect(text()).toBe("");
+});
+
+it("the next account sees nothing of what was typed before", async () => {
+  const { phone, type } = await chatPhone();
+  await type("secret");
+  const stores = storesOf(phone.data, manualClock());
+  const place = { target: { hostId: "host-1", ownerId: "", epoch: "", backendSessionId: "one" } };
+  expect(stores.drafts.read(place).text).toBe("secret");
+  await act(async () => void (await phone.data.signOut()));
+  expect(stores.drafts.read(place).text).toBe("");
 });

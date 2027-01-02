@@ -7,7 +7,7 @@ import type { ChatLane } from "../transcript/contract";
 import { type FileReceipt, referenceChatRoute, referenceFileLimitMessage, referenceMentionPathOf, stageReferenceChatFile } from "./shared";
 import { isUnknown, post, readQuery } from "./wire";
 
-export type PickedFile = { readonly name: string; readonly type: string; readonly size: number; bytes(): Promise<Uint8Array> };
+export type PickedFile = { readonly name: string; readonly type: string; readonly size: number; bytes(): Promise<Uint8Array>; /** Removes the copy the picker made. */ discard(): void };
 export type Uploaded = { readonly files: readonly FileReceipt[]; readonly problem: string | null };
 
 const UPLOAD_MS = 120_000;

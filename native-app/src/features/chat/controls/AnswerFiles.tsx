@@ -25,7 +25,10 @@ export function useAnswerFiles(current: () => ChatLane) {
     patch(id, { state: "uploading", problem: undefined });
     const before = latest.current.flatMap(({ receipt }) => (receipt ? [receipt] : []));
     const { files: [receipt], problem } = await uploadFiles(current(), [file], before);
-    if (!latest.current.some((entry) => entry.id === id)) return void (receipt && removeFile(current(), receipt));
+    const wanted = latest.current.some((entry) => entry.id === id);
+    // A failed one is read again when it is retried.
+    if (receipt || !wanted) file.discard();
+    if (!wanted) return void (receipt && removeFile(current(), receipt));
     patch(id, receipt ? { state: "ready", receipt } : { state: "failed", problem: problem ?? undefined });
   }
 
@@ -41,6 +44,7 @@ export function useAnswerFiles(current: () => ChatLane) {
     retry: (entry: Entry) => void upload(entry),
     remove(entry: Entry) {
       change((now) => now.filter(({ id }) => id !== entry.id));
+      if (entry.state === "failed") entry.file.discard();
       if (entry.receipt) void removeFile(current(), entry.receipt);
     },
   };

@@ -18,6 +18,7 @@ export function useDraft(place: ReferenceTargetRef, stores: Stores) {
   useEffect(() => {
     at.current = body.length;
     setCaret(body.length);
+    setMove(undefined);
     // Only when another chat is shown.
   }, [place]);
 
@@ -40,7 +41,11 @@ export function useDraft(place: ReferenceTargetRef, stores: Stores) {
       },
       bodyNow: () => now().body,
       caretNow: () => Math.min(at.current, now().body.length),
-      type: (text: string) => stores.drafts.set(place, join({ named: now().named, body: text })),
+      type(text: string) {
+        // The field does not tell of a cursor that was already there.
+        setMove(undefined);
+        stores.drafts.set(place, join({ named: now().named, body: text }));
+      },
       /** A change that the person did not type. */
       replace(text: string, position = text.length) {
         stores.drafts.set(place, join({ named: now().named, body: text }));

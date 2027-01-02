@@ -44,7 +44,7 @@ export function createTexts(store: ChatTexts, clock: Clock) {
       throw error;
     }
     for (const [key, value] of Object.entries(changes)) if (ahead.get(key) === value && !waiting.has(key)) ahead.delete(key);
-    setFailed(false);
+    if (waiting.size === 0) setFailed(false);
   }
 
   const quietly = () => void flush().catch(() => console.warn("An unsent text could not be stored"));
@@ -55,12 +55,16 @@ export function createTexts(store: ChatTexts, clock: Clock) {
     if (!collecting) cancelTimer ??= clock.after(TYPING_MS, quietly);
   }
 
+  const asked = new Set<string>();
   const read = (key: string) => (ahead.has(key) ? (ahead.get(key) ?? null) : store.get(key));
   const keysOf = (prefix: string) => [...new Set([...store.keys(prefix), ...ahead.keys()])].filter((key) => key.startsWith(prefix) && read(key) !== null);
   const keys = () => LISTED.flatMap(keysOf);
 
   const storage: TextStorage = {
-    getItem: read,
+    getItem(key) {
+      asked.add(key);
+      return read(key);
+    },
     setItem: write,
     removeItem: (key) => write(key, null),
     key: (index) => keys()[index] ?? null,
@@ -72,6 +76,8 @@ export function createTexts(store: ChatTexts, clock: Clock) {
   return {
     storage,
     keys: keysOf,
+    /** Every name that was read so far: who keeps a copy reads these again when the account changed. */
+    asked: () => [...asked],
     /** Everything `work` changes is stored together, all or none, before the promise resolves. */
     together(work: () => void): Promise<void> {
       collecting = true;

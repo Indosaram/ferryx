@@ -9,11 +9,11 @@ import type { Typed } from "../controls/PromptCard";
 import { referenceAnswerFromText, referencePromptNeedsConfirmation } from "../controls/shared";
 import { useControls } from "../controls/useControls";
 import { usePrompt } from "../controls/usePrompt";
-import type { ComposerProps } from "../transcript/contract";
+import type { ComposerProps, ReferenceTargetRef } from "../transcript/contract";
 import { createDelivery, type Origin, type Refusal, type SendResult } from "./delivery";
 import { isNamed, removeFile, withoutMention } from "./files";
 import type { Notice } from "./Parts";
-import { chipMarkdown, citationMarkdown, type ChipItem, type FileReceipt, type HeldMessage, INITIAL_RECALL, isPromptTooLong, LARGE_PASTE_BYTES, promptLengthMessage, type QueuedRow, queuedNothing, type QueueParams, referenceMentionInsertion, referenceMentionPathOf, slashCommandText, stepRecall } from "./shared";
+import { chipMarkdown, citationMarkdown, type ChipItem, type FileReceipt, type HeldMessage, INITIAL_RECALL, isPromptTooLong, LARGE_PASTE_BYTES, promptLengthMessage, type QueuedRow, queuedNothing, type QueueParams, referenceDraftKey, referenceMentionInsertion, referenceMentionPathOf, slashCommandText, stepRecall } from "./shared";
 import { saveDraft } from "./saved";
 import { storesOf } from "./stores";
 import type { Suggestion } from "./suggestions";
@@ -70,6 +70,12 @@ export function useComposer({ lane, facts, transcript, ref }: ComposerProps) {
   const typedText = useRef<string | null>(null);
   const placeNow = useRef(place);
   placeNow.current = place;
+  /** What took a while belongs to the chat it began in, and another one can be open by now. */
+  const isShown = useCallback((at: ReferenceTargetRef) => referenceDraftKey(at) === referenceDraftKey(placeNow.current), []);
+  const insertInto = (at: ReferenceTargetRef, text: string) => {
+    if (isShown(at)) draftNow.current.draft.insert(text);
+    else stores.drafts.set(at, (before) => (before === "" ? text : `${before}\n${text}`));
+  };
 
   const queue = useQueue(lane, current, stores, clock, facts.running);
   const stopping = useStopping(current, facts.running, clock, problem);
@@ -87,9 +93,11 @@ export function useComposer({ lane, facts, transcript, ref }: ComposerProps) {
       stores.setFiles(place, [...stores.files(place), ...added]);
       for (const { mentionText } of added) {
         const path = referenceMentionPathOf(mentionText);
-        if (path) draftNow.current.mention(path);
+        if (!path) continue;
+        if (isShown(place)) draftNow.current.mention(path);
+        else stores.drafts.set(place, (text) => referenceMentionInsertion(text, path, text.length).text);
       }
-    }, [stores, place]),
+    }, [stores, place, isShown]),
     onProblem: problem,
   });
   const mention = useCallback((path: string) => {
@@ -124,13 +132,14 @@ export function useComposer({ lane, facts, transcript, ref }: ComposerProps) {
   }, [refusalOf]);
 
   // A chat that was started with a message: its computer types it once the agent is ready.
-  const firstTried = useRef(false);
+  const firstTried = useRef<string | null>(null);
   const ready = lane.target !== null;
   useEffect(() => {
     const { machine, session: { sessionId } } = current();
     const first = stores.outbox.first(machine, sessionId);
-    if (first === null || !ready || firstTried.current) return;
-    firstTried.current = true;
+    const chat = `${machine}|${sessionId}`;
+    if (first === null || !ready || firstTried.current === chat) return;
+    firstTried.current = chat;
     const origin: Origin = { from: "first" };
     const toBox = () => stores.texts.together(() => {
       stores.outbox.setFirst(machine, sessionId, null);
@@ -152,7 +161,10 @@ export function useComposer({ lane, facts, transcript, ref }: ComposerProps) {
     if (!answer) return false;
     typedText.current = stores.drafts.read(place).text;
     if (referencePromptNeedsConfirmation(asked.prompt, answer)) setTyped({ promptId: asked.prompt.id, answer });
-    else problem(await prompting.answer(asked, answer));
+    else {
+      const answered = await prompting.answer(asked, answer);
+      if (answered !== "busy") problem(answered);
+    }
     return true;
   }
 
@@ -237,8 +249,8 @@ export function useComposer({ lane, facts, transcript, ref }: ComposerProps) {
     const before = draft.bodyNow();
     draft.replace(before, draft.caretNow());
     void attachments.add([textFile(added)]).then((attached) => {
-      if (attached) setNotice({ text: say.files.pastedText, problem: false });
-      else draftNow.current.draft.insert(added);
+      if (!attached) insertInto(place, added);
+      else if (isShown(place)) setNotice({ text: say.files.pastedText, problem: false });
     });
   }
 
@@ -262,6 +274,7 @@ export function useComposer({ lane, facts, transcript, ref }: ComposerProps) {
   async function removeAttachment(file: FileReceipt): Promise<void> {
     if (!(await removeFile(current(), file))) return problem(say.files.removeFailed);
     stores.setFiles(place, stores.files(place).filter((other) => other !== file));
+    if (!isShown(place)) return stores.drafts.set(place, (text) => withoutMention(text, file));
     const now = draftNow.current.draft;
     now.replace(withoutMention(now.bodyNow(), file));
   }
@@ -285,7 +298,7 @@ export function useComposer({ lane, facts, transcript, ref }: ComposerProps) {
 
   async function paste(): Promise<void> {
     const text = await attachments.paste(isLong);
-    if (text !== null) draftNow.current.draft.insert(text);
+    if (text !== null) insertInto(place, text);
   }
 
   const asking = prompting.asked !== null;

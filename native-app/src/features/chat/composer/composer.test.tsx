@@ -1,5 +1,6 @@
 import { act, fireEvent, screen } from "@testing-library/react-native";
 
+import { deferred } from "../../../connection/testing/fakes";
 import { strings } from "../../../strings";
 import { SIGNED_IN } from "../../testing/phone";
 import { agent } from "../../worktrees/screenTesting";
@@ -359,4 +360,65 @@ it("a real keyboard sends, sends the oldest queued message and edits the newest"
 it("the context ring tells how full the context is", async () => {
   await chatPhone({ facts: { composer: composerOf(), contextTokens: 184_000 } });
   expect(screen.getByTestId("context-ring").props.accessibilityLabel).toBe(say.context(92, "184k", "200k"));
+});
+
+it("spaces and empty lines at the start of the text stay beside a tile", async () => {
+  const { handle, phone, type, text } = await chatPhone();
+  await act(async () => handle().quote({ messageId: "m1", text: "stale" }));
+  await phone.settled();
+  await type("\n  - item");
+  expect(text()).toBe("\n  - item");
+});
+
+it("typing after the cursor was placed leaves it to the keyboard", async () => {
+  const { phone } = await chatPhone({ facts: { sentPrompts: ["first"] } });
+  await phone.choose("attach", say.recall);
+  const box = screen.getByTestId("message");
+  expect(box.props.selection).toEqual({ start: 5, end: 5 });
+  // The field already was there and tells only of the text.
+  await fireEvent.changeText(box, "first!");
+  expect(screen.getByTestId("message").props.selection).toBeUndefined();
+});
+
+it("a file that is uploaded after the chat was left belongs to the chat it was chosen in", async () => {
+  const gate = deferred<void>();
+  const { phone, chat, text, type, replaceSession } = await chatPhone();
+  await type("look");
+  const upload = chat.handle("POST files")!;
+  chat.has.routes["POST files"] = async (asked) => {
+    await gate.promise;
+    return upload(asked);
+  };
+  willPick({ photos: [picked("a.png", "image/png")] });
+  await phone.choose("attach", say.files.photos);
+  await replaceSession("three");
+  await type("other");
+  await act(async () => gate.resolve());
+  await phone.settled();
+  expect(text()).toBe("other");
+  expect(screen.queryByTestId("tile")).toBeNull();
+  await replaceSession("one");
+  expect(text()).toContain("@.ferryx/a.png");
+  expect(screen.getAllByTestId("tile")).toHaveLength(1);
+});
+
+it("the copies of pictures that were not read are removed too", async () => {
+  const { phone } = await chatPhone();
+  willPick({ files: [picked("huge.zip", "application/zip", "x", 11 * 1024 * 1024)] });
+  await phone.choose("attach", say.files.files);
+  expect(mockFiles.size).toBe(0);
+});
+
+it("a chat that was opened while the computer was away shows its queue afterwards", async () => {
+  const { phone, studio, chat, replaceSession } = await chatPhone();
+  await act(async () => phone.network.change(false));
+  await act(async () => studio.drop());
+  chat.has.queue = [QUEUED];
+  await replaceSession("three");
+  expect(screen.queryByText(QUEUED.text)).toBeNull();
+  await act(async () => phone.network.change(true));
+  await phone.pass(5_000);
+  await act(async () => studio.subscribed());
+  await phone.pass(5_000);
+  screen.getByText(QUEUED.text);
 });

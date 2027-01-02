@@ -21,9 +21,11 @@ export function Models({ agent, models, current, none, onPick }: ModelsProps) {
   const [onlyFavorites, setOnlyFavorites] = useState(false);
   const keyOf = ({ id }: Model) => `${agent}:${id}`;
   const isFavorite = (model: Model) => favorites.includes(keyOf(model));
+  // Without a favorite there is no switch to turn it off with.
+  const filtering = onlyFavorites && models.some(isFavorite);
   const words = search.trim().toLowerCase();
   const shown = models
-    .filter((model) => (!onlyFavorites || isFavorite(model)) && `${model.label} ${model.id}`.toLowerCase().includes(words))
+    .filter((model) => (!filtering || isFavorite(model)) && `${model.label} ${model.id}`.toLowerCase().includes(words))
     .sort((a, b) => Number(isFavorite(b)) - Number(isFavorite(a)));
   const toggle = (model: Model) => {
     const key = keyOf(model);
@@ -34,7 +36,7 @@ export function Models({ agent, models, current, none, onPick }: ModelsProps) {
       {models.length >= SEARCH_FROM ? <TextField testID="search-models" label={say.search} value={search} onChangeText={setSearch} autoCapitalize="none" autoCorrect={false} /> : null}
       {models.some(isFavorite) ? <RowGroup><SwitchRow testID="only-favorites" title={say.favorites} on={onlyFavorites} onChange={setOnlyFavorites} /></RowGroup> : null}
       <RowGroup title={say.models}>
-        {none !== undefined && words === "" && !onlyFavorites ? [<Row key="" testID="model:" title={none} selected={current === null} onPress={() => onPick(null)} />] : []}
+        {none !== undefined && words === "" && !filtering ? [<Row key="" testID="model:" title={none} selected={current === null} onPress={() => onPick(null)} />] : []}
         {shown.map((model) => (
           <View key={model.id} style={styles.model}>
             <View style={styles.row}><Row testID={`model:${model.id}`} title={model.label} detail={model.label === model.id ? undefined : model.id} selected={model.id === current} onPress={() => onPick(model.id)} /></View>
