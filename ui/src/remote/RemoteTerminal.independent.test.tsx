@@ -387,5 +387,104 @@ describe("Task 7 Independent Verification — Terminal Wake and Recovery Invalid
     expect(connectionStatus()).not.toHaveTextContent("Live");
     expect(tunnelCloseSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("keeps backing off when a machine socket closes after attached before the first grid, and resets backoff on the first grid", async () => {
+    vi.useFakeTimers();
+    const sockets: MockWebSocket[] = [];
+    const createWebSocket = vi.fn(() => {
+      const ws = new MockWebSocket("mock://machine-backoff");
+      sockets.push(ws);
+      return ws;
+    });
+
+    const firstGridFrame = JSON.stringify({
+      type: "grid",
+      cols: 80,
+      rows: 20,
+      cursor: { x: 0, y: 0, visible: false, blinking: false, wideTail: false, visualStyle: "block" },
+      lines: [{ index: 0, runs: [{ text: "ready", fg: null, bg: null, attrs: 0 }] }],
+    });
+
+    render(
+      <RemoteTerminal
+        sessionId="session-independent-1"
+        token="token-unused"
+        isAccountSession={true}
+        daemonEpoch="1"
+        createWebSocket={createWebSocket}
+      />
+    );
+
+    expect(sockets).toHaveLength(1);
+    const ws1 = sockets[0];
+    await ws1.waitForHandlers();
+    act(() => {
+      ws1.onopen?.();
+      ws1.onmessage?.({ data: attachedFrame("1", "1") });
+      ws1.onclose?.();
+    });
+
+    // First redial uses initial 1s backoff (jitter pinned to 0).
+    act(() => {
+      vi.advanceTimersByTime(999);
+    });
+    expect(sockets).toHaveLength(1);
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(sockets).toHaveLength(2);
+
+    // Second dial receives attached but closes before any grid frame: backoff must grow to 2s.
+    const ws2 = sockets[1];
+    await ws2.waitForHandlers();
+    act(() => {
+      ws2.onopen?.();
+      ws2.onmessage?.({ data: attachedFrame("2", "1") });
+      ws2.onclose?.();
+    });
+    act(() => {
+      vi.advanceTimersByTime(1999);
+    });
+    expect(sockets).toHaveLength(2);
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(sockets).toHaveLength(3);
+
+    // Third dial also closes after attached before any grid frame: backoff grows to 4s.
+    const ws3 = sockets[2];
+    await ws3.waitForHandlers();
+    act(() => {
+      ws3.onopen?.();
+      ws3.onmessage?.({ data: attachedFrame("3", "1") });
+      ws3.onclose?.();
+    });
+    act(() => {
+      vi.advanceTimersByTime(3999);
+    });
+    expect(sockets).toHaveLength(3);
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(sockets).toHaveLength(4);
+
+    // Fourth dial receives attached AND the first grid frame: backoff resets so a later close redials in 1s.
+    const ws4 = sockets[3];
+    await ws4.waitForHandlers();
+    act(() => {
+      ws4.onopen?.();
+      ws4.onmessage?.({ data: attachedFrame("4", "1") });
+      ws4.onmessage?.({ data: firstGridFrame });
+      ws4.onclose?.();
+    });
+    act(() => {
+      vi.advanceTimersByTime(999);
+    });
+    expect(sockets).toHaveLength(4);
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(sockets).toHaveLength(5);
+  });
 });
 

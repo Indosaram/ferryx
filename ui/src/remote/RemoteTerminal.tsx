@@ -2563,8 +2563,6 @@ export function RemoteTerminal({
                   currentIncarnation = String(parsed.generation);
                   clearHandshakeTimer();
                   isTerminalReadyRef.current = true;
-                  backoffAttempt = 0;
-                  reconnectAttempts = 0;
                   setConnected(true);
                   machineGenerationRef.current = parsed.generation;
                   acknowledgeOutcome(socket, parsed.generation);
@@ -2587,6 +2585,13 @@ export function RemoteTerminal({
           const frame = parseGridFrame(data);
           if (!frame) return;
           presentationSequence += 1;
+
+          // Machine sockets wait for the first grid frame before resetting redial backoff, so an
+          // owner that closes after `attached` without delivering a grid still backs off.
+          if (machineTransport && isTerminalReadyRef.current) {
+            backoffAttempt = 0;
+            reconnectAttempts = 0;
+          }
 
           // Legacy gateway sockets use the first valid full grid snapshot received on the
           // current request-bound socket as their presentation-ready boundary.
