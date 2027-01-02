@@ -206,6 +206,7 @@ export function useDecisionDeepLink({
       if (depsRef.current.captureMailLink(raw)) return;
       const parsed = parseDeepLinkUrl(raw, origin);
       if (!parsed) return;
+      followedUrls.add(raw);
       seqRef.current += 1;
       const next: DecisionFocus = { ...parsed, seq: seqRef.current };
       setFocus(next);
@@ -343,14 +344,15 @@ function isBareFileStem(candidate: string): boolean {
 }
 
 export function parseFileLinkHref(rawHref: string): ParsedFileLink | null {
-  if (rawHref.length === 0 || CONTROL_CHAR_REGEX.test(rawHref)) return null;
-  if (rawHref.startsWith("#") || rawHref.startsWith("?")) return null;
-  if (EXTERNAL_PROTOCOL.test(rawHref) || BLOCKED_SCHEME.test(rawHref)) return null;
-  if (rawHref.startsWith("//") || rawHref.startsWith("\\\\") || rawHref.startsWith("/\\")) {
+  const trimmed = rawHref.trim();
+  if (trimmed.length === 0 || CONTROL_CHAR_REGEX.test(trimmed)) return null;
+  if (trimmed.startsWith("#") || trimmed.startsWith("?")) return null;
+  if (EXTERNAL_PROTOCOL.test(trimmed) || BLOCKED_SCHEME.test(trimmed)) return null;
+  if (trimmed.startsWith("//") || trimmed.startsWith("\\\\") || trimmed.startsWith("/\\")) {
     return null;
   }
 
-  let working = rawHref;
+  let working = trimmed;
   let isFileUrl = false;
 
   if (/^file:/i.test(working)) {
@@ -384,10 +386,9 @@ export function parseFileLinkHref(rawHref: string): ParsedFileLink | null {
       const candidateWithoutLine = working.slice(0, colonMatch.index);
       if (IPV4_OR_NUMERIC_PORT.test(working)) return null;
       const parsedColon = parseLineNumber(colonMatch[1]);
-      if (parsedColon !== undefined) {
-        colonLine = parsedColon;
-        working = candidateWithoutLine;
-      }
+      if (parsedColon === undefined) return null;
+      colonLine = parsedColon;
+      working = candidateWithoutLine;
     }
   }
 
@@ -399,7 +400,16 @@ export function parseFileLinkHref(rawHref: string): ParsedFileLink | null {
   if (isFileUrl && WINDOWS_FILE_URL_DRIVE.test(decoded)) {
     decoded = decoded.slice(1);
   }
-  if (decoded.length === 0 || CONTROL_CHAR_REGEX.test(decoded)) return null;
+  if (
+    decoded.length === 0 ||
+    CONTROL_CHAR_REGEX.test(decoded) ||
+    decoded.startsWith("//") ||
+    decoded.startsWith("\\\\") ||
+    decoded.startsWith("/\\") ||
+    decoded.includes("?")
+  ) {
+    return null;
+  }
 
   const hasSeparator = decoded.includes("/") || decoded.includes("\\");
   if (!hasSeparator && !isBareFileStem(decoded)) return null;
@@ -409,15 +419,16 @@ export function parseFileLinkHref(rawHref: string): ParsedFileLink | null {
 }
 
 export function classifyMarkdownHref(rawHref: string): ClassifiedMarkdownLink {
-  if (rawHref.length === 0 || CONTROL_CHAR_REGEX.test(rawHref) || BLOCKED_SCHEME.test(rawHref)) {
+  const trimmed = rawHref.trim();
+  if (trimmed.length === 0 || CONTROL_CHAR_REGEX.test(trimmed) || BLOCKED_SCHEME.test(trimmed)) {
     // CHECK: Original `MarkdownLink` fell through to `<a href={href}>` for unsafe schemes
     // (`javascript:`, `vbscript:`, `data:`, etc.). Explicitly blocking them here.
     return { kind: "blocked", rawHref };
   }
-  if (EXTERNAL_PROTOCOL.test(rawHref)) {
-    return { kind: "external", url: rawHref };
+  if (EXTERNAL_PROTOCOL.test(trimmed)) {
+    return { kind: "external", url: trimmed };
   }
-  const fileTarget = parseFileLinkHref(rawHref);
+  const fileTarget = parseFileLinkHref(trimmed);
   if (fileTarget !== null) {
     return { kind: "file", target: fileTarget };
   }

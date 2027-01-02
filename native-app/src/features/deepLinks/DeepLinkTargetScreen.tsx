@@ -43,12 +43,14 @@ export function DeepLinkTargetScreen({
   onBridgeError,
 }: DeepLinkTargetScreenProps) {
   const [expiredNotice, setExpiredNotice] = useState<string | null>(null);
+  const [highlightedSessionRef, setHighlightedSessionRef] = useState<string | null>(null);
   const renderedRefs = useRef<Set<string>>(new Set());
 
   const handleLink = useCallback(
     (next: Parameters<NonNullable<DeepLinkTargetScreenProps["onNavigatePanel"]>>[0]) => {
       setExpiredNotice(null);
       if (next.panel !== panel) {
+        setHighlightedSessionRef(null);
         onNavigatePanel?.(next);
       }
     },
@@ -72,6 +74,12 @@ export function DeepLinkTargetScreen({
     onBridgeError,
   });
 
+  useEffect(() => {
+    if (focus !== null && focus.panel !== panel) {
+      acknowledge(focus.seq);
+    }
+  }, [focus, panel, acknowledge]);
+
   const cardRefs = useMemo(() => cards.map((card) => card.sessionRef), [cards]);
 
   const { targetSessionRef, done } = useFocusedDecision({
@@ -81,23 +89,38 @@ export function DeepLinkTargetScreen({
     acknowledge,
   });
 
+  const displayFocusedRef =
+    targetSessionRef ??
+    (highlightedSessionRef !== null && cardRefs.includes(highlightedSessionRef)
+      ? highlightedSessionRef
+      : null);
+
   const orderedCards = useMemo(
-    () => withFocusedRowFirst(cards, targetSessionRef),
-    [cards, targetSessionRef],
+    () => withFocusedRowFirst(cards, displayFocusedRef),
+    [cards, displayFocusedRef],
   );
 
   useEffect(() => {
+    const present = new Set(cardRefs);
+    for (const ref of renderedRefs.current) {
+      if (!present.has(ref)) {
+        renderedRefs.current.delete(ref);
+      }
+    }
+  }, [cardRefs]);
+
+  useEffect(() => {
     if (targetSessionRef === null) return;
-    if (renderedRefs.current.has(targetSessionRef)) {
-      done(renderedRefs.current);
+    if (renderedRefs.current.has(targetSessionRef) && done(renderedRefs.current)) {
+      setHighlightedSessionRef(targetSessionRef);
     }
   }, [targetSessionRef, done]);
 
   const markRendered = useCallback(
     (sessionRef: string) => {
       renderedRefs.current.add(sessionRef);
-      if (targetSessionRef === sessionRef) {
-        done(renderedRefs.current);
+      if (targetSessionRef === sessionRef && done(renderedRefs.current)) {
+        setHighlightedSessionRef(sessionRef);
       }
     },
     [targetSessionRef, done],
@@ -142,9 +165,9 @@ export function DeepLinkTargetScreen({
       {online && !armed ? (
         <ErrorNote message="Sign in to open linked sessions." />
       ) : null}
-      {status === "error" && errorMessage ? (
+      {status === "error" ? (
         <ErrorNote
-          message={errorMessage}
+          message={errorMessage || "Unable to load linked items."}
           action={{ label: "Try again", onPress: onRetry }}
         />
       ) : null}
@@ -185,7 +208,7 @@ export function DeepLinkTargetScreen({
         />
       }
       renderItem={(item) => {
-        const isFocused = item.sessionRef === targetSessionRef;
+        const isFocused = item.sessionRef === displayFocusedRef;
         return (
           <View
             testID={`session-card-${item.sessionRef}`}

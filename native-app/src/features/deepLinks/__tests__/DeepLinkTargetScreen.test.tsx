@@ -8,7 +8,9 @@ import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
 import {
   classifyMarkdownHref,
   DECISION_FOCUS_TTL_MS,
+  MAX_LINE_U32,
   parseDeepLinkUrl,
+  parseFileLinkHref,
   withFocusedRowFirst,
 } from "../deepLinkLogic";
 import { DeepLinkTargetScreen } from "../DeepLinkTargetScreen";
@@ -143,6 +145,30 @@ describe("deepLinkLogic", () => {
     });
   });
 
+  it("trims leading whitespace before scheme and UNC prefix checks", () => {
+    expect(classifyMarkdownHref("  javascript:alert(1)/x")).toEqual({
+      kind: "blocked",
+      rawHref: "  javascript:alert(1)/x",
+    });
+    expect(classifyMarkdownHref("  //evil-server/share/file.ts")).toEqual({
+      kind: "blocked",
+      rawHref: "  //evil-server/share/file.ts",
+    });
+    expect(classifyMarkdownHref("  https://example.com/a")).toEqual({
+      kind: "external",
+      url: "https://example.com/a",
+    });
+    expect(parseFileLinkHref("  //evil-server/share/file.ts")).toBeNull();
+  });
+
+  it("rejects percent-encoded UNC prefixes, queries, and out-of-range colon line numbers", () => {
+    expect(parseFileLinkHref("%2f%2fserver/share/secret.txt")).toBeNull();
+    expect(parseFileLinkHref("%5c%5cserver%5cshare%5csecret.txt")).toBeNull();
+    expect(parseFileLinkHref("src/a.ts%3ffoo=1")).toBeNull();
+    expect(parseFileLinkHref("src/a.ts:0")).toBeNull();
+    expect(parseFileLinkHref(`src/a.ts:${MAX_LINE_U32 + 1}`)).toBeNull();
+  });
+
   it("promotes focused row to index 0 while preserving order of others", async () => {
     const cards = makeCards();
     const promoted = withFocusedRowFirst(cards, "host-b:sess-2");
@@ -215,16 +241,154 @@ describe("DeepLinkTargetScreen", () => {
     expect(getByTestId("session-row-host-a:sess-1")).toBeTruthy();
   });
 
-  it("promotes targeted session card and ignores mail links", async () => {
+  it("promotes targeted session card and preserves focus after layout", async () => {
     const onNavigatePanel = jest.fn();
+    const onFocusExpired = jest.fn();
     const deps = makeDeps({
       captureMailLink: (url) => url.includes("mail-token"),
       getInitialUrl: () => `${ORIGIN}/?panel=decision&session=host-b:sess-2`,
     });
-    const { getByTestId } = await open(
+    const { getAllByTestId, getByTestId } = await open(
+      <DeepLinkTargetScreen {...makeProps({ deps, onNavigatePanel, onFocusExpired })} />,
+    );
+    expect(getAllByTestId(/^session-card-/).map((node) => node.props.testID)).toEqual([
+      "session-card-host-b:sess-2",
+      "session-card-host-a:sess-1",
+    ]);
+
+    await fireEvent(getByTestId("session-card-host-b:sess-2"), "layout", {
+      nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 88 } },
+    });
+
+    expect(getAllByTestId(/^session-card-/).map((node) => node.props.testID)).toEqual([
+      "session-card-host-b:sess-2",
+      "session-card-host-a:sess-1",
+    ]);
+    expect(getByTestId("session-row-host-b:sess-2").props.accessibilityState?.checked).toBe(true);
+
+    await act(async () => {
+      jest.advanceTimersByTime(DECISION_FOCUS_TTL_MS + 1000);
+    });
+    expect(onFocusExpired).not.toHaveBeenCalled();
+  });
+
+  it("ignores mail links without navigating or promoting cards", async () => {
+    const onNavigatePanel = jest.fn();
+    const deps = makeDeps({
+      captureMailLink: (url) => url.includes("mail-token"),
+      getInitialUrl: () => `${ORIGIN}/?panel=session&session=host-b:sess-2&mail-token=1`,
+    });
+    const { getAllByTestId } = await open(
       <DeepLinkTargetScreen {...makeProps({ deps, onNavigatePanel })} />,
     );
-    expect(getByTestId("session-row-host-b:sess-2")).toBeTruthy();
+    expect(onNavigatePanel).not.toHaveBeenCalled();
+    expect(getAllByTestId(/^session-card-/).map((node) => node.props.testID)).toEqual([
+      "session-card-host-a:sess-1",
+      "session-card-host-b:sess-2",
+    ]);
+  });
+
+  it("prunes removed cards from renderedRefs so reappearing cards wait for layout", async () => {
+    let emitUrl: ((url: unknown) => void) | undefined;
+    const onFocusExpired = jest.fn();
+    const deps = makeDeps({
+      subscribeNativeOpenUrl: (listener) => {
+        emitUrl = listener;
+        return () => {};
+      },
+    });
+    const cards = makeCards();
+    const baseProps = makeProps({ deps, cards, onFocusExpired });
+    const view = await open(<DeepLinkTargetScreen {...baseProps} />);
+
+    await fireEvent(view.getByTestId("session-card-host-b:sess-2"), "layout", {
+      nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 88 } },
+    });
+
+    const wrap = (nextCards: readonly DeepLinkCardItem[]) => (
+      <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+        <ThemeProvider storage={createMemoryThemeStorage()}>
+          <DeepLinkTargetScreen {...baseProps} cards={nextCards} />
+        </ThemeProvider>
+      </SafeAreaProvider>
+    );
+
+    await view.rerender(wrap([cards[0]!]));
+    await view.rerender(wrap(cards));
+
+    await act(async () => {
+      emitUrl?.(`${ORIGIN}/?panel=decision&session=host-b:sess-2`);
+    });
+    await act(async () => {
+      jest.advanceTimersByTime(DECISION_FOCUS_TTL_MS + 1000);
+    });
+    expect(onFocusExpired).toHaveBeenCalledTimes(1);
+  });
+
+  it("acknowledges cross-panel deep links without firing focus expiry", async () => {
+    const onNavigatePanel = jest.fn();
+    const onFocusExpired = jest.fn();
+    const deps = makeDeps({
+      getInitialUrl: () => `${ORIGIN}/?panel=session&session=host-b:sess-2`,
+    });
+    const { queryByText } = await open(
+      <DeepLinkTargetScreen {...makeProps({ deps, onNavigatePanel, onFocusExpired })} />,
+    );
+    expect(onNavigatePanel).toHaveBeenCalledWith({
+      panel: "session",
+      sessionRef: "host-b:sess-2",
+      seq: 1,
+    });
+    await act(async () => {
+      jest.advanceTimersByTime(DECISION_FOCUS_TTL_MS + 1000);
+    });
+    expect(onFocusExpired).not.toHaveBeenCalled();
+    expect(queryByText(/could not be found before the link expired/)).toBeNull();
+  });
+
+  it("deduplicates pending notification URL already delivered via live event", async () => {
+    let emitUrl: ((url: unknown) => void) | undefined;
+    let resolveBridge!: (url: string | null) => void;
+    const bridgePromise = new Promise<string | null>((resolve) => {
+      resolveBridge = resolve;
+    });
+    const onNavigatePanel = jest.fn();
+    const clearConsumedDeepLink = jest.fn();
+    const url = `${ORIGIN}/?panel=session&session=host-b:sess-2`;
+    const deps = makeDeps({
+      subscribeNativeOpenUrl: (listener) => {
+        emitUrl = listener;
+        return () => {};
+      },
+      takePendingNotificationUrl: () => bridgePromise,
+      clearConsumedDeepLink,
+    });
+
+    await open(<DeepLinkTargetScreen {...makeProps({ deps, onNavigatePanel })} />);
+    await act(async () => {
+      emitUrl?.(url);
+    });
+    expect(onNavigatePanel).toHaveBeenCalledTimes(1);
+    expect(clearConsumedDeepLink).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveBridge(url);
+      await Promise.resolve();
+    });
+    expect(onNavigatePanel).toHaveBeenCalledTimes(1);
+    expect(clearConsumedDeepLink).toHaveBeenCalledTimes(1);
+  });
+
+  it("renders fallback error banner with retry when cards exist and errorMessage is omitted", async () => {
+    const onRetry = jest.fn();
+    const { getByText, getByLabelText } = await open(
+      <DeepLinkTargetScreen
+        {...makeProps({ status: "error", errorMessage: undefined, onRetry })}
+      />,
+    );
+    expect(getByText("Unable to load linked items.")).toBeTruthy();
+    await fireEvent.press(getByLabelText("Try again"));
+    expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
   it("disables file link when onOpenFile is absent and blocks unsafe schemes", async () => {

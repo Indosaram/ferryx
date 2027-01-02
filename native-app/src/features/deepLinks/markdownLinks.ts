@@ -242,6 +242,10 @@ export function parseFileLinkHref(href: string): FileLinkTarget | null {
     return null;
   }
 
+  if (!hasPathSeparator(decoded) && !isBareFileStem(decoded)) {
+    return null;
+  }
+
   // Colon line takes precedence over hash line.
   const line = colonLine ?? hashLine;
   return line === undefined ? { path: decoded } : { path: decoded, line };

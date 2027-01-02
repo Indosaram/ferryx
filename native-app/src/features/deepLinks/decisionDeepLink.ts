@@ -533,7 +533,9 @@ export function createDecisionDeepLinkController(
         },
         (error: unknown) => {
           // Do not silently swallow bridge errors.
-          options.onBridgeError?.(error);
+          if (!disposed) {
+            options.onBridgeError?.(error);
+          }
         },
       );
     },

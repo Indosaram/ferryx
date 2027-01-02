@@ -307,6 +307,30 @@ describe("decisionDeepLink controller lifecycle, ordering, and TTL", () => {
     controller.dispose();
   });
 
+  test("does not invoke onBridgeError if disposed before takePendingNotificationUrl rejects", async () => {
+    const clock = new FakeClock();
+    let rejectBridge!: (error: unknown) => void;
+    const bridgeResult = new Promise<string | null>((_resolve, reject) => {
+      rejectBridge = reject;
+    });
+    const fake = createFakeTransport({ bridgeResult });
+    const errors: unknown[] = [];
+
+    const controller = createDecisionDeepLinkController({
+      origin: ORIGIN,
+      scheduler: clock,
+      transport: fake.transport,
+      onBridgeError: (e) => errors.push(e),
+    });
+
+    controller.start();
+    controller.dispose();
+    rejectBridge(new Error("late ipc failure"));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(errors).toEqual([]);
+  });
+
   test("withFocusedRowFirst promotes target row and preserves relative order", () => {
     const rows = [{ id: "a:1" }, { id: "b:2" }, { id: "c:3" }];
     expect(withFocusedRowFirst(rows, "c:3", (r) => r.id)).toEqual([

@@ -252,6 +252,7 @@ export function useLiveStopwatch(
 }
 
 export function formatDurationCompact(ms: number, live: boolean): string {
+  if (!Number.isFinite(ms)) return live ? "0.0s" : "0ms";
   const safe = Math.max(0, ms);
   if (!live && safe < 1000) {
     const rounded = Math.round(safe);

@@ -54,6 +54,14 @@ describe("markdownLinks parsing and classification", () => {
     expect(parseFileLinkHref("127.0.0.1:8080")).toBeNull();
   });
 
+  test("rejects bare hostnames, IP addresses, and non-file words without path separators", () => {
+    expect(parseFileLinkHref("example.com")).toBeNull();
+    expect(parseFileLinkHref("127.0.0.1")).toBeNull();
+    expect(parseFileLinkHref("hello")).toBeNull();
+    expect(classifyMarkdownHref("example.com").kind).toBe("invalid");
+    expect(parseFileLinkHref("Makefile")).toEqual({ path: "Makefile" });
+  });
+
   test("rejects UNC paths, remote file:// hosts, queries, anchors, and control chars", () => {
     expect(parseFileLinkHref("//server/share/a.ts")).toBeNull();
     expect(parseFileLinkHref("\\\\server\\share\\a.ts")).toBeNull();

@@ -130,10 +130,10 @@ export function LiveStatusScreen({
           />
         </View>
       ) : null}
-      {status === "error" && errorMessage ? (
+      {status === "error" ? (
         <View style={styles.banner}>
           <ErrorNote
-            message={errorMessage}
+            message={errorMessage || "Unable to load live status."}
             action={{ label: "Try again", onPress: onRetry }}
           />
         </View>
@@ -175,6 +175,7 @@ export function LiveStatusScreen({
             <PaneStatusRow
               key={pane.id}
               pane={pane}
+              online={online}
               now={deps.now}
               onSelect={onSelectPane}
             />
@@ -236,17 +237,20 @@ function WorktreeStatusRow({
 
 function PaneStatusRow({
   pane,
+  online,
   now,
   onSelect,
 }: {
   readonly pane: ChatPaneStatusItem;
+  readonly online: boolean;
   readonly now?: () => number;
   readonly onSelect?: (paneId: string) => void;
 }) {
   const { active, claimNow } = usePaneActivityClaim(pane.visible);
-  const elapsed = useLiveStopwatch(pane.startedAt, pane.running, now);
+  const liveRunning = online && pane.running;
+  const elapsed = useLiveStopwatch(pane.startedAt, liveRunning, now);
   const value =
-    elapsed !== null ? formatDurationCompact(elapsed, pane.running) : undefined;
+    elapsed !== null ? formatDurationCompact(elapsed, liveRunning) : undefined;
 
   return (
     <Row

@@ -115,6 +115,10 @@ describe("liveStatusLogic", () => {
     expect(formatDurationCompact(400, true)).toBe("0.4s");
     expect(formatDurationCompact(12_340, true)).toBe("12.3s");
     expect(formatDurationCompact(125_000, false)).toBe("2m 05s");
+    expect(formatDurationCompact(Number.NaN, false)).toBe("0ms");
+    expect(formatDurationCompact(Number.NaN, true)).toBe("0.0s");
+    expect(formatDurationCompact(Number.POSITIVE_INFINITY, false)).toBe("0ms");
+    expect(formatDurationCompact(Number.NEGATIVE_INFINITY, true)).toBe("0.0s");
   });
 
   it("prefers phone selection over desktop signals and picks deepest nested worktree", () => {
@@ -196,12 +200,33 @@ describe("LiveStatusScreen", () => {
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
-  it("renders offline state and marks worktrees offline", async () => {
-    const { getByText, getAllByText } = await renderScreen(
-      <LiveStatusScreen {...makeProps({ online: false })} />,
+  it("renders offline state, marks worktrees offline, and pauses pane stopwatch", async () => {
+    let clock = 2_000;
+    const { getByText, getAllByText, getByTestId } = await renderScreen(
+      <LiveStatusScreen
+        {...makeProps({ online: false, deps: makeDeps({ now: () => clock }) })}
+      />,
     );
     expect(getByText(/You are offline/)).toBeTruthy();
     expect(getAllByText("Offline").length).toBeGreaterThan(0);
+    expect(within(getByTestId("pane-row-pane-1")).getByText("1.0s")).toBeTruthy();
+    await act(() => {
+      clock = 2_500;
+      jest.advanceTimersByTime(STOPWATCH_TICK_MS * 5);
+    });
+    expect(within(getByTestId("pane-row-pane-1")).getByText("1.0s")).toBeTruthy();
+  });
+
+  it("renders fallback error banner with retry when content exists and errorMessage is omitted", async () => {
+    const onRetry = jest.fn();
+    const { getByText, getByLabelText } = await renderScreen(
+      <LiveStatusScreen
+        {...makeProps({ status: "error", errorMessage: undefined, onRetry })}
+      />,
+    );
+    expect(getByText("Unable to load live status.")).toBeTruthy();
+    await fireEvent.press(getByLabelText("Try again"));
+    expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
   it("renders cleanly at largest text fontScale", async () => {
