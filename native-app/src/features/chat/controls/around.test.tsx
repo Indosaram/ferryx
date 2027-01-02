@@ -44,10 +44,15 @@ it("a chat or a terminal starts from the list of sessions", async () => {
 it("the chat shows that its agent waits, and when the computer is away", async () => {
   const { phone, studio } = await chatPhone({ attention: [{ backendSessionId: "one", state: "waiting", agentType: "claude" }] });
   screen.getByText(strings.sessions.status.waiting);
-  await act(async () => phone.network.change(false));
-  await act(async () => studio.drop());
-  await phone.pass(30_000);
-  screen.getByTestId("connection-fault");
+  jest.useFakeTimers();
+  try {
+    await act(async () => phone.network.change(false));
+    await act(async () => studio.drop());
+    await act(async () => jest.advanceTimersByTime(3_000));
+    screen.getByText(strings.connection.phoneOffline("studio"));
+  } finally {
+    jest.useRealTimers();
+  }
 });
 
 it("an account over its limit sees what it can do about it", async () => {

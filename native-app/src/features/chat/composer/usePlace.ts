@@ -1,6 +1,7 @@
 import { useEffect, useMemo } from "react";
 
 import type { ChatLane, ReferenceTargetRef } from "../transcript/contract";
+import type { SessionEntry } from "../../worktrees/shared";
 import type { Stores } from "./stores";
 
 const PREFIXES = ["ferryx.referenceChat.draft:", "ferryx.referenceChat.queue:", "ferryx.native.chatOutbox:"] as const;
@@ -17,8 +18,11 @@ function beforeHello(stores: Stores, machine: string, sessionId: string): Refere
   return named(`machine-${machine.replace(/\|/g, "-")}`, sessionId);
 }
 
+/** The worktrees feature puts these on the sessions it lists. */
+type Listed = ChatLane["session"] & Partial<Pick<SessionEntry, "replacedIds" | "continuity">>;
+
 /** The ids this session had before its computer restored it, whose unsent texts are its own. */
-const earlier = ({ replacedIds = [], continuity }: ChatLane["session"]) => [...new Set([...replacedIds, ...(continuity?.recoveredFrom ? [continuity.recoveredFrom] : [])])].join("|");
+const earlier = ({ replacedIds = [], continuity }: Listed) => [...new Set([...replacedIds, ...(continuity?.recoveredFrom ? [continuity.recoveredFrom] : [])])].join("|");
 
 /** What the texts of this chat are stored under, also while its computer is away. */
 export function usePlace({ target, machine, session }: ChatLane, stores: Stores): ReferenceTargetRef {

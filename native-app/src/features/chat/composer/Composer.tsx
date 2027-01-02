@@ -26,7 +26,6 @@ export function Composer(props: ComposerProps) {
   const { lane, facts } = props;
   const box = useComposer(props);
   const { colors } = useTheme();
-  /** The chat as a whole makes room for the keyboard. */
   const { data } = useAccount();
   const input = useRef<ComponentRef<typeof TextInput>>(null);
   const shelf = useRef<ShelfHandle>(null);
