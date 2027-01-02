@@ -161,9 +161,8 @@ export function detectLanguage(text: string, supportedCodes: readonly string[]):
 
 export function isPotentialIdnHomograph(email: string): boolean {
   if (!email) return false;
-  const parts = email.split("@");
-  if (parts.length < 2) return false;
-  return isHomographDomain(parts[1]);
+  const domain = email.split("@")[1];
+  return domain !== undefined && isHomographDomain(domain);
 }
 
 /**

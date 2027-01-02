@@ -64,7 +64,7 @@ async function open(mails: Wire.Email[], { answers = {}, attachments = [], ports
     IsThreadMuted: () => false,
     ...answers,
   });
-  const store = createMailStore(fake.source, { clock: manualClock(), network: fakeNetwork() });
+  const store = createMailStore(fake.source, { clock: manualClock(), network: fakeNetwork().port });
   const navigation = createNavigationContainerRef<ReaderParams & { Before: undefined }>();
   function Screens() {
     const reader = useReaderScreens();
@@ -155,7 +155,7 @@ describe("the text of a message", () => {
   });
 
   test("a tapped link opens only when it is secure", async () => {
-    const openURL = jest.spyOn(Linking, "openURL").mockResolvedValue(true);
+    const openURL = jest.spyOn(Linking, "openURL").mockResolvedValue(undefined);
     const compose = jest.fn();
     await open([full(1, { body_html: "<p>raw</p>" })], { ports: { compose } });
     const tap = async (url: string) => {
@@ -468,7 +468,7 @@ describe("the sheets", () => {
     const { navigation } = await open([full(1)], { answers: { SearchContacts: () => [contact], ToggleVip: () => Promise.reject(new Error("x")) } });
     await go(navigation, () => navigation.navigate("MailAddress", { accountId: "a", address: "sender@example.com" }));
     await press(screen.getByTestId("mail-vip"));
-    expect(screen.getByTestId("mail-vip")).toHaveAccessibilityState({ checked: false });
+    expect(screen.getByTestId("mail-vip")).not.toBeChecked();
     expect(screen.getByText("The priority could not be changed.")).toBeTruthy();
   });
 

@@ -1,7 +1,7 @@
 import { useIsFocused, useNavigation } from "@react-navigation/native";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Platform, RefreshControl, type ScrollView, StyleSheet, View } from "react-native";
-import { KeyboardAwareScrollView } from "react-native-keyboard-controller";
+import { Platform, RefreshControl, StyleSheet, View } from "react-native";
+import { KeyboardAwareScrollView, type KeyboardAwareScrollViewRef } from "react-native-keyboard-controller";
 
 import { useAccounts, useMailStore, useThread, type Wire } from "../data";
 import { Button, CONTENT_WIDTH, ErrorNote, MenuButton, space, useTheme } from "../../../ui";
@@ -39,7 +39,7 @@ export function Conversation({ detail, refreshing, onRefresh }: { detail: Wire.E
   const actions = useMessageActions(email, { pinned, onLeave: () => navigation.goBack() });
   const open = useOpenMessages(messages, email.id);
   const visit = useVisits();
-  const scroll = useRef<ScrollView>(null);
+  const scroll = useRef<KeyboardAwareScrollViewRef>(null);
   const placed = useRef(false);
 
   const { opened } = ports;

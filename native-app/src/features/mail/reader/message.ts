@@ -43,7 +43,7 @@ export function fileSize(bytes: number): string {
   return `${size < 10 ? size.toFixed(1) : Math.round(size)} ${unit}`;
 }
 
-export type LinkTarget = { kind: "compose"; address: string } | { kind: "open" | "insecure"; url: string };
+export type LinkTarget = { kind: "compose"; address: string } | { kind: "open"; url: string } | { kind: "insecure"; url: string };
 
 /** What a tapped link of a message may do; null for everything that is not for the web or for mail. */
 export function linkTarget(href: string): LinkTarget | null {
