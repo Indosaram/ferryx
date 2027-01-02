@@ -12,7 +12,7 @@ import {
   Settings,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { openSettingsSection } from "../../../lib/browserExtensions";
 import {
@@ -74,18 +74,33 @@ export function MahoChannelsPanel({
   const [channels, setChannels] = useState<BrowserChannel[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyIds, setBusyIds] = useState<Set<string>>(() => new Set());
+  const reqIdRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqIdRef.current += 1;
+    };
+  }, []);
 
   const load = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     setError(null);
     try {
       const items = await listChannels();
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
       setChannels(items);
     } catch (err) {
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
       setError(extractParityError(err, "Could not load connected channels.").message);
     } finally {
-      setLoading(false);
+      if (mountedRef.current && reqId === reqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [listChannels]);
 
@@ -94,15 +109,24 @@ export function MahoChannelsPanel({
   }, [load]);
 
   const handleToggleRouting = async (channel: BrowserChannel) => {
-    setBusyId(channel.id);
+    reqIdRef.current += 1;
+    setBusyIds((prev) => new Set(prev).add(channel.id));
     setError(null);
     try {
       const updated = await toggleChannel(channel.id, !channel.browserRoutingEnabled);
+      if (!mountedRef.current) return;
       setChannels((current) => current.map((item) => (item.id === updated.id ? updated : item)));
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(extractParityError(err, "Could not update browser task routing.").message);
     } finally {
-      setBusyId((current) => (current === channel.id ? null : current));
+      if (mountedRef.current) {
+        setBusyIds((prev) => {
+          const next = new Set(prev);
+          next.delete(channel.id);
+          return next;
+        });
+      }
     }
   };
 
@@ -120,15 +144,15 @@ export function MahoChannelsPanel({
     <section
       aria-label="Browser channels"
       data-testid="maho-channels-panel"
-      className="flex h-full min-h-0 flex-col gap-2 px-2 py-2 text-[var(--maho-space-foreground,var(--foreground))]"
+      className="flex h-full min-h-0 flex-col gap-2 px-2 py-2 text-foreground"
     >
       <header className="flex items-center justify-between gap-1.5">
         <div className="flex min-w-0 items-center gap-1.5">
-          <Radio className="size-3.5 shrink-0 text-[var(--maho-space-muted-foreground,var(--muted-foreground))]" aria-hidden="true" />
+          <Radio className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
           <h2 className="truncate text-xs font-semibold">Channels</h2>
           <span
             data-testid="maho-channels-online-count"
-            className="rounded-full bg-[var(--maho-space-surface-hover,var(--surface-hover))] px-1.5 py-0.5 text-[10px] font-medium text-[var(--maho-space-muted-foreground,var(--muted-foreground))]"
+            className="rounded-full bg-[var(--surface-hover)] px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground"
           >
             {onlineCount}/{channels.length}
           </span>
@@ -140,7 +164,7 @@ export function MahoChannelsPanel({
             title="Refresh channels"
             disabled={loading}
             onClick={() => void load()}
-            className="inline-flex size-6 items-center justify-center rounded-md text-[var(--maho-space-muted-foreground,var(--muted-foreground))] transition-colors hover:bg-[var(--maho-space-surface-hover,var(--surface-hover))] hover:text-[var(--maho-space-foreground,var(--foreground))] disabled:opacity-40"
+            className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground disabled:opacity-40"
           >
             <RefreshCw className={`size-3 ${loading ? "animate-spin" : ""}`} aria-hidden="true" />
           </button>
@@ -150,7 +174,7 @@ export function MahoChannelsPanel({
             title="Open Settings"
             data-testid="maho-channels-settings-btn"
             onClick={handleOpenSettings}
-            className="inline-flex size-6 items-center justify-center rounded-md text-[var(--maho-space-muted-foreground,var(--muted-foreground))] transition-colors hover:bg-[var(--maho-space-surface-hover,var(--surface-hover))] hover:text-[var(--maho-space-foreground,var(--foreground))]"
+            className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
           >
             <Settings className="size-3.5" aria-hidden="true" />
           </button>
@@ -159,7 +183,7 @@ export function MahoChannelsPanel({
               type="button"
               aria-label="Close channels"
               onClick={onClose}
-              className="inline-flex size-6 items-center justify-center rounded-md text-[var(--maho-space-muted-foreground,var(--muted-foreground))] transition-colors hover:bg-[var(--maho-space-surface-hover,var(--surface-hover))] hover:text-[var(--maho-space-foreground,var(--foreground))]"
+              className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
             >
               <X className="size-3.5" aria-hidden="true" />
             </button>
@@ -180,7 +204,7 @@ export function MahoChannelsPanel({
 
       <div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto">
         {loading && channels.length === 0 ? (
-          <div className="flex items-center justify-center gap-2 py-6 text-[11px] text-[var(--maho-space-muted-foreground,var(--muted-foreground))]">
+          <div className="flex items-center justify-center gap-2 py-6 text-[11px] text-muted-foreground">
             <LoaderCircle className="size-3.5 animate-spin" aria-hidden="true" />
             <span>Loading channels…</span>
           </div>
@@ -188,17 +212,17 @@ export function MahoChannelsPanel({
           <ul aria-label="Connected chat channels" className="flex flex-col gap-1.5">
             {channels.map((channel) => {
               const Icon = providerIcon(channel.provider);
-              const isBusy = busyId === channel.id;
+              const isBusy = busyIds.has(channel.id);
               return (
                 <li
                   key={channel.id}
                   data-testid={`maho-channel-row-${channel.provider}`}
                   data-status={channel.status}
-                  className="flex flex-col gap-1.5 rounded-lg border border-border/50 bg-[var(--maho-space-surface-hover,var(--card))] p-2"
+                  className="flex flex-col gap-1.5 rounded-lg border border-border/50 bg-card p-2"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-1.5">
-                      <Icon className="size-3.5 shrink-0 text-[var(--maho-space-muted-foreground,var(--muted-foreground))]" aria-hidden="true" />
+                      <Icon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
                       <span className="truncate text-xs font-medium">{channel.name}</span>
                     </div>
                     <span
@@ -210,7 +234,7 @@ export function MahoChannelsPanel({
                   </div>
 
                   {channel.workspaceLabel || channel.projectLabel ? (
-                    <div className="flex flex-wrap items-center gap-1 text-[10px] text-[var(--maho-space-muted-foreground,var(--muted-foreground))]">
+                    <div className="flex flex-wrap items-center gap-1 text-[10px] text-muted-foreground">
                       {channel.workspaceLabel ? <span>{channel.workspaceLabel}</span> : null}
                       {channel.workspaceLabel && channel.projectLabel ? <span aria-hidden="true">·</span> : null}
                       {channel.projectLabel ? <span>{channel.projectLabel}</span> : null}
@@ -218,13 +242,13 @@ export function MahoChannelsPanel({
                   ) : null}
 
                   {channel.statusDetail ? (
-                    <p className="text-[10px] text-[var(--maho-space-muted-foreground,var(--muted-foreground))]">
+                    <p className="text-[10px] text-muted-foreground">
                       {channel.statusDetail}
                     </p>
                   ) : null}
 
                   <div className="flex items-center justify-between gap-2 pt-0.5">
-                    <span className="text-[11px] text-[var(--maho-space-muted-foreground,var(--muted-foreground))]">
+                    <span className="text-[11px] text-muted-foreground">
                       Route browser tasks
                     </span>
                     <button
@@ -253,7 +277,7 @@ export function MahoChannelsPanel({
         <button
           type="button"
           onClick={handleOpenSettings}
-          className="flex w-full items-center justify-center gap-1.5 rounded-md border border-border/60 bg-[var(--maho-space-surface-hover,var(--card))] px-2 py-1.5 text-[11px] font-medium transition-colors hover:opacity-90"
+          className="flex w-full items-center justify-center gap-1.5 rounded-md border border-border/60 bg-card px-2 py-1.5 text-[11px] font-medium transition-colors hover:bg-[var(--surface-hover)]"
         >
           <Settings className="size-3" aria-hidden="true" />
           <span>Manage Hub channels in Settings</span>

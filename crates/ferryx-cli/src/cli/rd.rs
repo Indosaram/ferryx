@@ -85,244 +85,47 @@ pub fn parse_rd_allowed_apps_env(raw: Option<&str>) -> Result<AppAllowlist, Stri
     AppAllowlist::parse(entries)
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn parse_macos_frontmost_output(raw: &str) -> Option<RdFocusedApp> {
-    let line = raw.lines().next()?.trim_end_matches(['\r', '\n']);
-    let (raw_name, raw_bundle) = match line.split_once('\t') {
-        Some((n, b)) => (n.trim(), b.trim()),
-        None => (line.trim(), ""),
-    };
-    let clean = |s: &str| {
-        (!s.is_empty() && !s.eq_ignore_ascii_case("missing value")).then(|| s.to_owned())
-    };
-    let name = clean(raw_name);
-    let bundle_id = clean(raw_bundle);
-    let app = RdFocusedApp {
-        process_name: name.clone(),
-        name,
-        bundle_id,
-        window_title: None,
-    };
-    app.has_identity().then_some(app)
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn parse_hyprctl_activewindow_json(raw: &str) -> Option<RdFocusedApp> {
-    let value: Value = serde_json::from_str(raw).ok()?;
-    let class = value
-        .get("class")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let initial_class = value
-        .get("initialClass")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let title = value
-        .get("title")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let app = RdFocusedApp {
-        name: class.clone().or_else(|| initial_class.clone()),
-        bundle_id: initial_class.filter(|ic| class.as_deref() != Some(ic.as_str())),
-        process_name: class,
-        window_title: title,
-    };
-    app.has_identity().then_some(app)
-}
-
-#[cfg(any(target_os = "linux", test))]
-fn parse_xprop_wm_class(raw: &str) -> Option<RdFocusedApp> {
-    let (_, rhs) = raw.split_once('=')?;
-    let mut quoted = Vec::new();
-    let mut in_quotes = false;
-    let mut cur = String::new();
-    for ch in rhs.chars() {
-        if ch == '"' {
-            if in_quotes {
-                let trimmed = cur.trim();
-                if !trimmed.is_empty() {
-                    quoted.push(trimmed.to_owned());
-                }
-                cur.clear();
-            }
-            in_quotes = !in_quotes;
-        } else if in_quotes {
-            cur.push(ch);
-        }
-    }
-    let process_name = quoted.first().cloned();
-    let name = quoted.get(1).cloned().or_else(|| process_name.clone());
-    let app = RdFocusedApp {
-        name,
-        bundle_id: None,
-        process_name,
-        window_title: None,
-    };
-    app.has_identity().then_some(app)
-}
-
-#[cfg(any(target_os = "windows", test))]
-fn parse_windows_foreground_output(raw: &str) -> Option<RdFocusedApp> {
-    let line = raw.lines().find(|l| !l.trim().is_empty())?.trim();
-    let (raw_proc, raw_title) = match line.split_once('\t') {
-        Some((p, t)) => (p.trim(), t.trim()),
-        None => (line, ""),
-    };
-    if raw_proc.is_empty() {
-        return None;
-    }
-    let app = RdFocusedApp {
-        name: Some(raw_proc.to_owned()),
-        bundle_id: None,
-        process_name: Some(raw_proc.to_owned()),
-        window_title: (!raw_title.is_empty()).then(|| raw_title.to_owned()),
-    };
-    app.has_identity().then_some(app)
-}
-
-/// Queries the local OS for the currently focused (frontmost) application.
+/// Queries the local OS for the currently focused (frontmost) application via the shared
+/// [`ferryx_mcp_server::tools_rd::detect_local_frontmost_app`] helper.
 ///
 /// Returns `None` on any query error, missing helper, or unsupported display server so callers
 /// enforcing an [`AppAllowlist`] fail closed (`RD_APP_NOT_ALLOWED`).
 pub(crate) fn detect_local_frontmost_app() -> Option<RdFocusedApp> {
-    #[cfg(target_os = "macos")]
-    {
-        let script = r#"tell application "System Events"
-set p to first application process whose frontmost is true
-set n to name of p
-set b to ""
-try
-set b to bundle identifier of p
-end try
-return n & tab & b
-end tell"#;
-        let output = std::process::Command::new("osascript")
-            .args(["-e", script])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let text = String::from_utf8(output.stdout).ok()?;
-        parse_macos_frontmost_output(&text)
-    }
+    ferryx_mcp_server::tools_rd::detect_local_frontmost_app().map(|app| RdFocusedApp {
+        name: app.name,
+        bundle_id: app.bundle_id,
+        process_name: app.process_name,
+        window_title: app.window_title,
+    })
+}
 
-    #[cfg(target_os = "linux")]
-    {
-        if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
-            if let Ok(output) = std::process::Command::new("hyprctl")
-                .args(["activewindow", "-j"])
-                .stdin(std::process::Stdio::null())
-                .output()
-            {
-                if output.status.success() {
-                    if let Ok(text) = String::from_utf8(output.stdout) {
-                        if let Some(app) = parse_hyprctl_activewindow_json(&text) {
-                            return Some(app);
-                        }
-                    }
-                }
-            }
-        }
-        if let Ok(win_out) = std::process::Command::new("xdotool")
-            .arg("getactivewindow")
-            .stdin(std::process::Stdio::null())
-            .output()
-        {
-            if win_out.status.success() {
-                if let Ok(win_id) = String::from_utf8(win_out.stdout) {
-                    let win_id = win_id.trim();
-                    if !win_id.is_empty() && win_id.bytes().all(|b| b.is_ascii_digit()) {
-                        let mut app = std::process::Command::new("xprop")
-                            .args(["-id", win_id, "WM_CLASS"])
-                            .stdin(std::process::Stdio::null())
-                            .output()
-                            .ok()
-                            .filter(|o| o.status.success())
-                            .and_then(|o| String::from_utf8(o.stdout).ok())
-                            .and_then(|s| parse_xprop_wm_class(&s));
-                        if app.is_none() {
-                            if let Ok(cls_out) = std::process::Command::new("xdotool")
-                                .args(["getwindowclassname", win_id])
-                                .stdin(std::process::Stdio::null())
-                                .output()
-                            {
-                                if cls_out.status.success() {
-                                    if let Ok(cls) = String::from_utf8(cls_out.stdout) {
-                                        let trimmed = cls.trim();
-                                        if !trimmed.is_empty() {
-                                            app = Some(RdFocusedApp {
-                                                name: Some(trimmed.to_owned()),
-                                                bundle_id: None,
-                                                process_name: Some(trimmed.to_owned()),
-                                                window_title: None,
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(ref mut found) = app {
-                            if let Ok(pid_out) = std::process::Command::new("xdotool")
-                                .args(["getwindowpid", win_id])
-                                .stdin(std::process::Stdio::null())
-                                .output()
-                            {
-                                if pid_out.status.success() {
-                                    if let Ok(pid_str) = String::from_utf8(pid_out.stdout) {
-                                        let pid_str = pid_str.trim();
-                                        if !pid_str.is_empty()
-                                            && pid_str.bytes().all(|b| b.is_ascii_digit())
-                                        {
-                                            if let Ok(comm) =
-                                                std::fs::read_to_string(format!("/proc/{pid_str}/comm"))
-                                            {
-                                                let comm = comm.trim();
-                                                if !comm.is_empty() {
-                                                    found.process_name = Some(comm.to_owned());
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if app.as_ref().is_some_and(RdFocusedApp::has_identity) {
-                            return app;
-                        }
-                    }
-                }
-            }
-        }
-        None
+/// Enforces ambient `FERRYX_RD_ALLOWED_APPS` on `rd share` operations.
+///
+/// Issuing a new share link grants full-desktop watch or control access that would bypass the
+/// per-app allowlist, so `RdShareOp::Issue` is refused fail-closed whenever an allowlist is
+/// active. Invalid `FERRYX_RD_ALLOWED_APPS` values fail closed for all share commands.
+fn check_rd_share_allowlist(
+    ambient_env: Option<&str>,
+    op: Option<&RdShareOp>,
+) -> Result<(), (String, String, Option<Value>)> {
+    let allowed_apps = parse_rd_allowed_apps_env(ambient_env).map_err(|err| {
+        (
+            "INVALID_REQUEST".to_owned(),
+            format!("invalid {RD_ALLOWED_APPS_ENV}: {err}"),
+            None,
+        )
+    })?;
+    if !allowed_apps.is_empty() && matches!(op, Some(RdShareOp::Issue { .. })) {
+        return Err((
+            RD_APP_NOT_ALLOWED_CODE.to_owned(),
+            format!(
+                "Remote desktop `rd share issue` refused: issuing a share is not permitted while {RD_ALLOWED_APPS_ENV} restricts access to [{}]",
+                allowed_apps.entries().join(", ")
+            ),
+            Some(json!({ "allowedApps": allowed_apps.entries() })),
+        ));
     }
-
-    #[cfg(target_os = "windows")]
-    {
-        let ps = r#"Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class FxWin { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid); }'; $h = [FxWin]::GetForegroundWindow(); if ($h -eq [IntPtr]::Zero) { exit 1 }; $p = 0; [void][FxWin]::GetWindowThreadProcessId($h, [ref]$p); if ($p -eq 0) { exit 1 }; $proc = Get-Process -Id $p -ErrorAction Stop; Write-Output ($proc.ProcessName + "`t" + $proc.MainWindowTitle)"#;
-        let output = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", ps])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        let text = String::from_utf8(output.stdout).ok()?;
-        parse_windows_foreground_output(&text)
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        None
-    }
+    Ok(())
 }
 
 /// Enforces `allowed_apps` on `op` using real OS focus detection (`detect_local`) for local
@@ -1768,17 +1571,26 @@ pub fn run_rd_cli(args: &[String]) -> i32 {
             }
         }
         RdCliCommand::McpServe { host, allowed_apps } => {
-            if !allowed_apps.is_empty() {
-                if let Ok(encoded) = serde_json::to_string(&allowed_apps) {
-                    std::env::set_var(RD_ALLOWED_APPS_ENV, encoded);
-                }
-            }
-            crate::rd_mcp::run_rd_mcp_stdio(host)
+            crate::rd_mcp::run_rd_mcp_stdio(host, allowed_apps)
         }
         RdCliCommand::Share { host, op, open } => {
+            if let Err((code, message, details)) = check_rd_share_allowlist(
+                std::env::var(RD_ALLOWED_APPS_ENV).ok().as_deref(),
+                Some(&op),
+            ) {
+                print_err(&code, &message, details);
+                return exit_code_for_error(&code);
+            }
             run_share(|client| share_command(client, host, op, open))
         }
         RdCliCommand::ShareOpen { host, grant_id } => {
+            if let Err((code, message, details)) = check_rd_share_allowlist(
+                std::env::var(RD_ALLOWED_APPS_ENV).ok().as_deref(),
+                None,
+            ) {
+                print_err(&code, &message, details);
+                return exit_code_for_error(&code);
+            }
             run_share(|client| share_open_command(client, host, grant_id))
         }
         RdCliCommand::Op {
@@ -2200,9 +2012,20 @@ mod tests {
 
     #[test]
     fn frontmost_app_parsers_and_real_allowlist_enforcement_fail_closed() {
-        let mac = parse_macos_frontmost_output("Safari\tcom.apple.Safari\n").unwrap();
-        assert_eq!(mac.name.as_deref(), Some("Safari"));
-        assert_eq!(mac.bundle_id.as_deref(), Some("com.apple.Safari"));
+        use ferryx_mcp_server::tools_rd::{
+            parse_hyprctl_activewindow_json, parse_macos_frontmost_output,
+            parse_windows_foreground_output, parse_xprop_wm_class,
+        };
+
+        let mac_shared = parse_macos_frontmost_output("Safari\tcom.apple.Safari\n").unwrap();
+        assert_eq!(mac_shared.name.as_deref(), Some("Safari"));
+        assert_eq!(mac_shared.bundle_id.as_deref(), Some("com.apple.Safari"));
+        let mac = RdFocusedApp {
+            name: mac_shared.name,
+            bundle_id: mac_shared.bundle_id,
+            process_name: mac_shared.process_name,
+            window_title: mac_shared.window_title,
+        };
         assert!(parse_macos_frontmost_output("missing value\tmissing value\n").is_none());
         assert!(parse_macos_frontmost_output("   \n").is_none());
 
@@ -2282,6 +2105,33 @@ mod tests {
                 panic!("exempt op should not query local OS focus")
             })
             .is_ok());
+        }
+    }
+
+    #[test]
+    fn rd_share_allowlist_guard_refuses_issue_when_env_active_and_fails_closed_on_invalid() {
+        let issue = RdShareOp::Issue {
+            label: "Alice".into(),
+            scope: RdShareScope::Control,
+            ttl_secs: 60,
+        };
+        // Unset env allows issue.
+        assert!(check_rd_share_allowlist(None, Some(&issue)).is_ok());
+        // Active allowlist refuses issue with RD_APP_NOT_ALLOWED_CODE (EXIT_REFUSED).
+        let (code, _, _) =
+            check_rd_share_allowlist(Some(r#"["Safari"]"#), Some(&issue)).unwrap_err();
+        assert_eq!(code, RD_APP_NOT_ALLOWED_CODE);
+        assert_eq!(exit_code_for_error(&code), EXIT_REFUSED);
+        // Non-issue share ops (list / revoke / share-open) remain permitted under valid env.
+        assert!(check_rd_share_allowlist(Some(r#"["Safari"]"#), Some(&RdShareOp::List)).is_ok());
+        assert!(check_rd_share_allowlist(Some(r#"["Safari"]"#), None).is_ok());
+        // Malformed/wildcard ambient env fails closed on both Share and ShareOpen.
+        for bad in [r#"["*"]"#, "[bad-json"] {
+            let (code, _, _) = check_rd_share_allowlist(Some(bad), Some(&RdShareOp::List))
+                .unwrap_err();
+            assert_eq!(code, "INVALID_REQUEST");
+            assert_eq!(exit_code_for_error(&code), EXIT_INVALID);
+            assert!(check_rd_share_allowlist(Some(bad), None).is_err());
         }
     }
 

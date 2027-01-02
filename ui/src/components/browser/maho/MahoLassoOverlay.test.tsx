@@ -8,6 +8,7 @@ vi.mock("../../../lib/browserTauri", async (importOriginal) => ({
 
 import {
   buildLassoContextPrompt,
+  computeLassoToolbarPosition,
   MahoLassoOverlay,
   normalizeLassoRect,
 } from "./MahoLassoOverlay";
@@ -168,5 +169,19 @@ describe("MahoLassoOverlay", () => {
     // Subsequent stray pointerMove must not resurrect a stuck drag rectangle.
     fireEvent.pointerMove(overlay, { clientX: 300, clientY: 320, pointerId: 7 });
     expect(screen.queryByTestId("maho-lasso-rect")).toBeNull();
+  });
+
+  it("clamps quick-actions toolbar within viewport bounds near bottom-right edges", () => {
+    const pos = computeLassoToolbarPosition(
+      { x: 920, y: 720, width: 120, height: 60 },
+      1000,
+      800,
+      360,
+      80,
+    );
+    expect(pos.left).toBeLessThanOrEqual(1000 - 360 - 12);
+    expect(pos.left).toBeGreaterThanOrEqual(12);
+    expect(pos.top + 80).toBeLessThanOrEqual(800 - 12);
+    expect(pos.top).toBeGreaterThanOrEqual(64);
   });
 });

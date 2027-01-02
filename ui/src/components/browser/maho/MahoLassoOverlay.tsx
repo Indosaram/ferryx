@@ -12,7 +12,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 
 import { focusAppWebview } from "../../../lib/browserTauri";
 import { copyTextToClipboard } from "../../../lib/clipboard";
@@ -41,6 +41,34 @@ export type LassoActionRequest = {
 };
 
 const MIN_DRAG_PIXELS = 6;
+const TOOLBAR_MARGIN = 12;
+const TOOLBAR_TOP_FLOOR = 64;
+const TOOLBAR_GAP = 10;
+const FALLBACK_TOOLBAR_WIDTH = 360;
+const FALLBACK_TOOLBAR_HEIGHT = 76;
+
+export function computeLassoToolbarPosition(
+  rect: LassoSelectionRect,
+  viewportWidth: number,
+  viewportHeight: number,
+  toolbarWidth: number,
+  toolbarHeight: number,
+): { left: number; top: number } {
+  const effectiveW = toolbarWidth > 0 ? toolbarWidth : FALLBACK_TOOLBAR_WIDTH;
+  const effectiveH = toolbarHeight > 0 ? toolbarHeight : FALLBACK_TOOLBAR_HEIGHT;
+  const maxLeft = Math.max(TOOLBAR_MARGIN, viewportWidth - effectiveW - TOOLBAR_MARGIN);
+  const left = Math.min(Math.max(TOOLBAR_MARGIN, rect.x), maxLeft);
+
+  const belowTop = rect.y + rect.height + TOOLBAR_GAP;
+  const maxTop = Math.max(TOOLBAR_TOP_FLOOR, viewportHeight - effectiveH - TOOLBAR_MARGIN);
+  let top = belowTop;
+  if (belowTop + effectiveH > viewportHeight - TOOLBAR_MARGIN) {
+    const aboveTop = rect.y - effectiveH - TOOLBAR_GAP;
+    top = aboveTop >= TOOLBAR_TOP_FLOOR ? aboveTop : maxTop;
+  }
+  top = Math.min(Math.max(TOOLBAR_TOP_FLOOR, top), maxTop);
+  return { left: Math.round(left), top: Math.round(top) };
+}
 
 export function normalizeLassoRect(
   startX: number,
@@ -122,11 +150,37 @@ export function MahoLassoOverlay({
   onCopyText = copyTextToClipboard,
 }: MahoLassoOverlayProps) {
   const overlayRef = useRef<HTMLDivElement>(null);
+  const toolbarRef = useRef<HTMLDivElement>(null);
   const dragOriginRef = useRef<{ x: number; y: number } | null>(null);
 
   const [dragging, setDragging] = useState(false);
   const [rect, setRect] = useState<LassoSelectionRect | null>(null);
   const [selectedText, setSelectedText] = useState(initialSelectedText);
+  const [toolbarPos, setToolbarPos] = useState<{ left: number; top: number }>({
+    left: TOOLBAR_MARGIN,
+    top: TOOLBAR_TOP_FLOOR,
+  });
+
+  const updateToolbarPosition = useCallback(() => {
+    if (!rect || typeof window === "undefined") return;
+    const measured = toolbarRef.current?.getBoundingClientRect();
+    setToolbarPos(
+      computeLassoToolbarPosition(
+        rect,
+        window.innerWidth,
+        window.innerHeight,
+        measured?.width ?? 0,
+        measured?.height ?? 0,
+      ),
+    );
+  }, [rect]);
+
+  useLayoutEffect(() => {
+    if (!open || !rect || dragging) return;
+    updateToolbarPosition();
+    window.addEventListener("resize", updateToolbarPosition);
+    return () => window.removeEventListener("resize", updateToolbarPosition);
+  }, [dragging, open, rect, updateToolbarPosition]);
 
   useEffect(() => {
     if (!open) {
@@ -306,6 +360,7 @@ export function MahoLassoOverlay({
 
       {hasSelection && !dragging ? (
         <div
+          ref={toolbarRef}
           data-lasso-interactive="true"
           data-testid="maho-lasso-actions"
           role="toolbar"
@@ -313,12 +368,12 @@ export function MahoLassoOverlay({
           style={
             rect
               ? {
-                  left: `${Math.max(12, rect.x)}px`,
-                  top: `${Math.max(64, rect.y + rect.height + 10)}px`,
+                  left: `${toolbarPos.left}px`,
+                  top: `${toolbarPos.top}px`,
                 }
               : undefined
           }
-          className={`${rect ? "absolute" : "mx-auto mt-16 w-fit"} flex flex-col gap-2 rounded-xl border border-border bg-popover p-2 text-popover-foreground shadow-xl`}
+          className={`${rect ? "absolute" : "mx-auto mt-16 w-fit"} flex max-w-[calc(100vw-1.5rem)] flex-col gap-2 rounded-xl border border-border bg-popover p-2 text-popover-foreground shadow-xl`}
         >
           {selectedText.trim() ? (
             <p

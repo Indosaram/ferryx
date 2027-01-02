@@ -125,6 +125,49 @@ fn parse_worktree_identity(
     })
 }
 
+async fn enforce_desktop_mcp_rd_allowlist(
+    allowed_apps: &crate::mcp::tools_rd::AppAllowlist,
+    tool_name: &str,
+    args: &Value,
+    host: Option<&str>,
+    detect_local: impl FnOnce() -> Option<crate::mcp::tools_rd::RdFocusedApp> + Send + 'static,
+) -> Result<(), McpToolError> {
+    use crate::mcp::tools_rd;
+
+    if allowed_apps.is_empty() || !tools_rd::rd_tool_requires_app_allowlist(tool_name, args) {
+        return Ok(());
+    }
+    if let Some(remote_host) = host {
+        return Err(tools_rd::RdAppAllowlistRefusal {
+            code: tools_rd::RD_APP_NOT_ALLOWED_CODE.to_owned(),
+            message: format!(
+                "Remote desktop tool `{tool_name}` refused: cannot verify focused application on remote host `{remote_host}` against local allowedApps [{}]",
+                allowed_apps.entries().join(", ")
+            ),
+            focused_app: None,
+            allowed_apps: allowed_apps.entries().to_vec(),
+        }
+        .to_mcp_tool_error());
+    }
+    let observed = ferryx_foundation::blocking::run_blocking(move || Ok(detect_local()))
+        .await
+        .ok()
+        .flatten();
+    tools_rd::enforce_rd_tool_app_allowlist(allowed_apps, tool_name, args, observed.as_ref())
+}
+
+fn inject_rd_status_allowed_apps(
+    tool_name: &str,
+    allowed_apps: &crate::mcp::tools_rd::AppAllowlist,
+    value: &mut Value,
+) {
+    if tool_name == crate::mcp::tools_rd::TOOL_RD_STATUS && !allowed_apps.is_empty() {
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("allowedApps".to_owned(), json!(allowed_apps.entries()));
+        }
+    }
+}
+
 impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
     fn execute_tool<'a>(&'a self, name: &'a str, args: Value) -> McpToolFuture<'a> {
         let name = name.to_string();
@@ -1161,6 +1204,24 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
+
+                    let allowed_apps = tools_rd::parse_rd_allowed_apps_env(
+                        std::env::var(tools_rd::RD_ALLOWED_APPS_ENV).ok().as_deref(),
+                    )
+                    .map_err(|err| {
+                        McpToolError::invalid_params(
+                            "INVALID_CONFIG",
+                            format!("invalid {}: {err}", tools_rd::RD_ALLOWED_APPS_ENV),
+                        )
+                    })?;
+                    enforce_desktop_mcp_rd_allowlist(
+                        &allowed_apps,
+                        other,
+                        &args,
+                        host.as_deref(),
+                        tools_rd::detect_local_frontmost_app,
+                    )
+                    .await?;
                     let lease_key = match host.as_deref() {
                         None => None,
                         Some(raw) => {
@@ -1292,6 +1353,8 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                             }
                             ipc_to_mcp(err)
                         })?;
+
+                    inject_rd_status_allowed_apps(other, &allowed_apps, &mut value);
 
                     if is_claim {
                         if let Some(tok) = value.get("leaseToken").and_then(Value::as_str) {
@@ -1463,5 +1526,91 @@ mod tests {
         let (_, title, body) = notification_notice(&json!({ "title": " " }));
         assert_eq!(title, "MCP Notification");
         assert_eq!(body, "");
+    }
+
+    #[tokio::test]
+    async fn desktop_mcp_rd_allowlist_enforces_local_focus_blocks_remote_and_injects_status() {
+        use crate::mcp::tools_rd::{
+            self, AppAllowlist, RdFocusedApp, RD_APP_NOT_ALLOWED_CODE, TOOL_RD_ACT,
+            TOOL_RD_CLIPBOARD_READ, TOOL_RD_CLIPBOARD_WRITE, TOOL_RD_SCREENSHOT, TOOL_RD_STATUS,
+            TOOL_RD_SWITCH_DISPLAY,
+        };
+
+        let allowlist = AppAllowlist::parse(["Safari"]).unwrap();
+        let click_args = json!({
+            "action": { "action": "click", "x": 0.5, "y": 0.5, "normalized": true }
+        });
+
+        // Local matching OS focus succeeds.
+        assert!(enforce_desktop_mcp_rd_allowlist(
+            &allowlist,
+            TOOL_RD_ACT,
+            &click_args,
+            None,
+            || Some(RdFocusedApp::from_name("Safari")),
+        )
+        .await
+        .is_ok());
+
+        // Local mismatched or unknown OS focus fails closed with RD_APP_NOT_ALLOWED.
+        for (tool, args) in [
+            (TOOL_RD_ACT, click_args.clone()),
+            (TOOL_RD_CLIPBOARD_READ, json!({})),
+            (TOOL_RD_CLIPBOARD_WRITE, json!({ "text": "hello" })),
+            (TOOL_RD_SWITCH_DISPLAY, json!({ "displayIndex": 1 })),
+        ] {
+            let wrong = enforce_desktop_mcp_rd_allowlist(&allowlist, tool, &args, None, || {
+                Some(RdFocusedApp::from_name("Finder"))
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(wrong.error_code, RD_APP_NOT_ALLOWED_CODE, "{tool}");
+
+            let unknown =
+                enforce_desktop_mcp_rd_allowlist(&allowlist, tool, &args, None, || None)
+                    .await
+                    .unwrap_err();
+            assert_eq!(unknown.error_code, RD_APP_NOT_ALLOWED_CODE, "{tool}");
+
+            // Remote host fails closed without consulting local OS focus.
+            let remote = enforce_desktop_mcp_rd_allowlist(
+                &allowlist,
+                tool,
+                &args,
+                Some("maho-win"),
+                || panic!("remote RD call must not inspect local OS focus"),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(remote.error_code, RD_APP_NOT_ALLOWED_CODE, "{tool}");
+        }
+
+        // Exempt tools and emergency release_all pass without probing local focus.
+        for (tool, args) in [
+            (TOOL_RD_STATUS, json!({})),
+            (TOOL_RD_SCREENSHOT, json!({})),
+            (
+                TOOL_RD_ACT,
+                json!({ "action": { "action": "release_all" } }),
+            ),
+        ] {
+            assert!(enforce_desktop_mcp_rd_allowlist(
+                &allowlist,
+                tool,
+                &args,
+                Some("maho-win"),
+                || panic!("exempt tool must not inspect local OS focus"),
+            )
+            .await
+            .is_ok());
+        }
+
+        // Status response injects allowedApps when non-empty.
+        let mut status = json!({ "enabled": true });
+        inject_rd_status_allowed_apps(TOOL_RD_STATUS, &allowlist, &mut status);
+        assert_eq!(status["allowedApps"], json!(["safari"]));
+
+        // Invalid FERRYX_RD_ALLOWED_APPS fails closed.
+        assert!(tools_rd::parse_rd_allowed_apps_env(Some(r#"["*"]"#)).is_err());
     }
 }

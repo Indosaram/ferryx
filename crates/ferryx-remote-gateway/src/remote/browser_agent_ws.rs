@@ -52,7 +52,7 @@ pub use crate::remote::server::{
 };
 use crate::remote::state::RemoteGatewayState;
 use ferryx_browser_host::browser_cli::{
-    resolve_requested_profile, BatchStep, BrowserCliRequest, BrowserCliResponse,
+    resolve_requested_profile, BrowserCliRequest, BrowserCliResponse,
 };
 
 fn requests_private_profile(profile: Option<&str>, incognito: bool) -> bool {
@@ -82,6 +82,21 @@ fn is_remote_blocked_request(request: &BrowserCliRequest, tool: ToolId) -> bool 
     ) || matches!(request, BrowserCliRequest::SecretFill { .. })
 }
 
+fn validate_remote_batch_output_paths(request: &BrowserCliRequest) -> Result<(), &'static str> {
+    if matches!(request, BrowserCliRequest::Batch { .. }) {
+        let mut distinct = std::collections::HashSet::new();
+        for path in service::unconfined_remote_output_paths(request) {
+            distinct.insert(path);
+            if distinct.len() > 1 {
+                return Err(
+                    "remote batch with multiple custom output paths is not allowed; request each custom screenshot separately",
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn approval_file_path_for_request<'a>(
     request: &'a BrowserCliRequest,
     classification_file_path: Option<&'a str>,
@@ -89,21 +104,21 @@ fn approval_file_path_for_request<'a>(
     if let Some(path) = classification_file_path {
         return Some(path);
     }
-    if let BrowserCliRequest::Batch { steps, .. } = request {
-        for step in steps {
-            if let BatchStep::Screenshot {
-                out_path: Some(path),
-                ..
-            } = step
-            {
-                let trimmed = path.trim();
-                if !trimmed.is_empty() {
-                    return Some(trimmed);
-                }
-            }
-        }
-    }
-    None
+    service::unconfined_remote_output_paths(request)
+        .into_iter()
+        .next()
+}
+
+fn global_request_prefers_desktop(request: &BrowserCliRequest) -> bool {
+    matches!(
+        request,
+        BrowserCliRequest::Open { .. }
+            | BrowserCliRequest::TabNew { .. }
+            | BrowserCliRequest::TabSwitch { .. }
+            | BrowserCliRequest::Identify
+            | BrowserCliRequest::ProfilesList
+            | BrowserCliRequest::Focus { .. }
+    )
 }
 
 fn scrub_remote_response(response: BrowserCliResponse) -> BrowserCliResponse {
@@ -1072,6 +1087,22 @@ async fn execute_browser_ws_request(
         }
     }
 
+    if let Err(message) = validate_remote_batch_output_paths(&request) {
+        record_audit(
+            state,
+            device,
+            controller.as_ref(),
+            tool.as_str(),
+            Some(BROWSER_FORBIDDEN.to_string()),
+        );
+        return BrowserAgentWsResponse::browser_error(
+            request_id,
+            BROWSER_FORBIDDEN,
+            message,
+            Some(json!({ "tool": tool.as_str() })),
+        );
+    }
+
     // High-risk operations always require explicit interactive user approval on every call path.
     if service::request_requires_remote_approval(&request, tool) {
         let target_origin = target_browser_id
@@ -1173,15 +1204,7 @@ async fn execute_browser_ws_request(
     let should_try_desktop = host.is_headless()
         && !target_in_local_host
         && desktop_cli_socket_path_if_enabled().is_some()
-        && (target_browser_id.is_some()
-            || matches!(
-                request,
-                BrowserCliRequest::Open { .. }
-                    | BrowserCliRequest::TabNew { .. }
-                    | BrowserCliRequest::TabSwitch { .. }
-                    | BrowserCliRequest::Identify
-                    | BrowserCliRequest::Focus { .. }
-            ));
+        && (target_browser_id.is_some() || global_request_prefers_desktop(&request));
 
     let raw_response = if should_try_desktop {
         match try_forward_to_desktop_gui(request.clone()).await {
@@ -1304,7 +1327,7 @@ async fn serve_browser_agent_socket(
 mod unit_tests {
     use super::*;
     use ferryx_browser_host::browser_cli::{
-        BrowserProfileInfo, RedactedSecret, SecretFillMode,
+        BatchStep, BrowserProfileInfo, RedactedSecret, SecretFillMode,
     };
 
     #[test]
@@ -1386,5 +1409,88 @@ mod unit_tests {
         };
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].id, "default");
+    }
+
+    #[test]
+    fn remote_batch_rejects_multiple_custom_paths_skips_confined_spoof_and_forwards_profiles_list() {
+        // Two distinct custom paths in one remote batch are refused fail-closed.
+        let multi_custom = BrowserCliRequest::Batch {
+            browser_id: "b1".into(),
+            steps: vec![
+                BatchStep::Screenshot {
+                    out_path: Some("/tmp/first-custom.png".into()),
+                    full_page: false,
+                    reference: None,
+                    annotated: false,
+                },
+                BatchStep::Screenshot {
+                    out_path: Some("/tmp/second-custom.png".into()),
+                    full_page: false,
+                    reference: None,
+                    annotated: false,
+                },
+            ],
+            stop_on_error: true,
+        };
+        assert!(validate_remote_batch_output_paths(&multi_custom).is_err());
+
+        // Identical custom path repeated is allowed (1 distinct path).
+        let repeated_custom = BrowserCliRequest::Batch {
+            browser_id: "b1".into(),
+            steps: vec![
+                BatchStep::Screenshot {
+                    out_path: Some("/tmp/same-custom.png".into()),
+                    full_page: false,
+                    reference: None,
+                    annotated: false,
+                },
+                BatchStep::Screenshot {
+                    out_path: Some("/tmp/same-custom.png".into()),
+                    full_page: false,
+                    reference: None,
+                    annotated: false,
+                },
+            ],
+            stop_on_error: true,
+        };
+        assert!(validate_remote_batch_output_paths(&repeated_custom).is_ok());
+
+        // Confined path earlier in the batch must NEVER spoof approval_file_path_for_request
+        // ahead of a later unconfined custom path.
+        if let Some(shot_root) = crate::browser::agent::authority::agent_screenshot_root() {
+            let confined = shot_root
+                .join("local")
+                .join("decoy.png")
+                .to_string_lossy()
+                .into_owned();
+            let spoof_attempt = BrowserCliRequest::Batch {
+                browser_id: "b1".into(),
+                steps: vec![
+                    BatchStep::Screenshot {
+                        out_path: Some(confined),
+                        full_page: false,
+                        reference: None,
+                        annotated: false,
+                    },
+                    BatchStep::Screenshot {
+                        out_path: Some("/tmp/real-escape.png".into()),
+                        full_page: false,
+                        reference: None,
+                        annotated: false,
+                    },
+                ],
+                stop_on_error: true,
+            };
+            assert!(validate_remote_batch_output_paths(&spoof_attempt).is_ok());
+            assert_eq!(
+                approval_file_path_for_request(&spoof_attempt, None),
+                Some("/tmp/real-escape.png")
+            );
+        }
+
+        // ProfilesList prefers forwarding to desktop when attached.
+        assert!(global_request_prefers_desktop(
+            &BrowserCliRequest::ProfilesList
+        ));
     }
 }

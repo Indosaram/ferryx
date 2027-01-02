@@ -1074,6 +1074,13 @@ pub fn merged_history_search(
         let store = ContextAwarenessStore::open(&context_path)?;
         let hits = store.search(trimmed_query, limit, since_ms, source)?;
         for hit in hits {
+            if hit
+                .app_name
+                .as_deref()
+                .is_some_and(|app| settings.is_app_excluded(app))
+            {
+                continue;
+            }
             if let Some(ref url) = hit.url {
                 if !history_url_allowed(url, &settings) {
                     continue;
@@ -1198,6 +1205,13 @@ pub fn read_unified_entries(
     if !capture_ids.is_empty() && context_path.is_file() {
         let store = ContextAwarenessStore::open(&context_path)?;
         for cap in store.read_by_ids(&capture_ids)? {
+            if cap
+                .app_name
+                .as_deref()
+                .is_some_and(|app| settings.is_app_excluded(app))
+            {
+                continue;
+            }
             if let Some(ref url) = cap.url {
                 if !history_url_allowed(url, &settings) {
                     continue;
@@ -1852,5 +1866,76 @@ Clone https://alice:s3cr3tpw@git.example.com/org/repo.git now\n";
         assert!(!details[0].content_text.contains("topsecretpw"));
         assert!(!details[0].content_text.contains("tok123"));
         assert!(!details[0].content_text.contains("VisibleTitlePw"));
+    }
+
+    #[test]
+    fn retroactive_excluded_apps_filters_already_stored_captures() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings_path = ContextAwarenessSettings::default_path(dir.path());
+        let mut settings = ContextAwarenessSettings {
+            enabled: true,
+            excluded_domains: Vec::new(),
+            excluded_apps: Vec::new(),
+            retention_days: 30,
+        };
+        settings.save(&settings_path).unwrap();
+
+        let mut store =
+            ContextAwarenessStore::open(&ContextAwarenessStore::default_path(dir.path())).unwrap();
+        let signal_cap = store
+            .record_capture(
+                &settings,
+                ContextCaptureInput {
+                    source: CaptureSource::App,
+                    url: None,
+                    app_name: Some("Signal".into()),
+                    title: "Private Chat".into(),
+                    summary: "Sensitive roadmap notes".into(),
+                    content_text: "Retroactive filter check keyword alpha".into(),
+                    captured_at_ms: 100_000,
+                    profile_id: "default".into(),
+                },
+            )
+            .unwrap();
+        let notes_cap = store
+            .record_capture(
+                &settings,
+                ContextCaptureInput {
+                    source: CaptureSource::App,
+                    url: None,
+                    app_name: Some("Notes".into()),
+                    title: "Public Notes".into(),
+                    summary: "General roadmap notes".into(),
+                    content_text: "Retroactive filter check keyword alpha".into(),
+                    captured_at_ms: 90_000,
+                    profile_id: "default".into(),
+                },
+            )
+            .unwrap();
+
+        // Both captures appear before exclusion is added.
+        let before = merged_history_search(dir.path(), Some("alpha"), 10, None, None).unwrap();
+        assert_eq!(before.len(), 2);
+
+        // Retroactively exclude Signal (case-insensitive) and persist settings.
+        assert!(settings.add_excluded_app("signal").unwrap());
+        settings.save(&settings_path).unwrap();
+
+        // Both search and timeline merged queries must filter out the already-stored Signal capture.
+        let after_search =
+            merged_history_search(dir.path(), Some("alpha"), 10, None, None).unwrap();
+        assert_eq!(after_search.len(), 1);
+        assert_eq!(after_search[0].id, notes_cap.id);
+
+        let after_timeline = merged_history_search(dir.path(), None, 10, None, None).unwrap();
+        assert_eq!(after_timeline.len(), 1);
+        assert_eq!(after_timeline[0].id, notes_cap.id);
+
+        // Direct read_unified_entries by ID must also skip the retroactively excluded app capture.
+        let details =
+            read_unified_entries(dir.path(), &[signal_cap.id.clone(), notes_cap.id.clone()])
+                .unwrap();
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0].id, notes_cap.id);
     }
 }

@@ -127,6 +127,24 @@ describe("browserInlineAutocomplete security guard & prompt builder", () => {
       reason: "unsupported-field",
     });
 
+    // Sensitive OTP / credit-card fields never copy raw value into React state.
+    const otpInput = document.createElement("input");
+    otpInput.type = "text";
+    otpInput.setAttribute("autocomplete", "one-time-code");
+    otpInput.value = "654321";
+    document.body.appendChild(otpInput);
+    try {
+      otpInput.focus();
+      const otpCtx = readFocusedDomFieldContext({ profileId: "default" });
+      expect(otpCtx.value).toBeNull();
+      expect(evaluateAutocompleteField(otpCtx)).toMatchObject({
+        allowed: false,
+        reason: "sensitive-autocomplete",
+      });
+    } finally {
+      otpInput.remove();
+    }
+
     // Focus on a non-editable button element.
     const button = document.createElement("button");
     button.textContent = "Click";

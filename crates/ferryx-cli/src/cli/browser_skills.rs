@@ -860,4 +860,67 @@ mod tests {
         );
         server.abort();
     }
+
+    #[test]
+    fn slack_xoxc_with_verified_tab_host_only_cookies_builds_non_empty_cookie_header() {
+        use ferryx_browser::browser::model::BrowserCookieEntry;
+
+        let d_entry = BrowserCookieEntry {
+            name: "d".into(),
+            value: "xoxd-browser-session".into(),
+        };
+        let mut base_args = BTreeMap::new();
+        base_args.insert(
+            "token".into(),
+            "xoxc-111111111111-222222222222-abcdef123456".into(),
+        );
+
+        // 1. Verified https://app.slack.com tab.
+        let app_tabs = vec![tab(
+            "slack-app",
+            "https://app.slack.com/client/T1/C1",
+            BrowserProfileId::Default,
+        )];
+        let app_meta = catalog::describe_invocation("slack", "auth.test", &base_args).unwrap();
+        let (_, app_host) = select_authorized_tab(&app_tabs, None, &app_meta).unwrap();
+        assert_eq!(app_host, "app.slack.com");
+        let app_cookies = vec![SkillCookie::from_browser_entry(&d_entry, &app_host)];
+        let SkillExecutionPlan::Http(app_req) =
+            catalog::build_execution("slack", "auth.test", &base_args, &app_cookies).unwrap()
+        else {
+            panic!("expected HTTP");
+        };
+        assert_eq!(app_req.url, "https://app.slack.com/api/auth.test");
+        let allowed: Vec<&str> = app_req
+            .allowed_cookie_domains
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let header = CookieHeader::build_for_url(&app_req.url, &allowed, &app_cookies).unwrap();
+        assert!(!header.is_empty());
+        assert!(header.has_cookie("d"));
+
+        // 2. Verified https://acme.slack.com workspace tab.
+        let acme_tabs = vec![tab(
+            "slack-acme",
+            "https://acme.slack.com/messages/general",
+            BrowserProfileId::Default,
+        )];
+        let mut acme_args = base_args.clone();
+        acme_args.insert("workspace".into(), "acme".into());
+        let acme_meta = catalog::describe_invocation("slack", "auth.test", &acme_args).unwrap();
+        let (_, acme_host) = select_authorized_tab(&acme_tabs, None, &acme_meta).unwrap();
+        assert_eq!(acme_host, "acme.slack.com");
+        let acme_cookies = vec![SkillCookie::from_browser_entry(&d_entry, &acme_host)];
+        let SkillExecutionPlan::Http(acme_req) =
+            catalog::build_execution("slack", "auth.test", &acme_args, &acme_cookies).unwrap()
+        else {
+            panic!("expected HTTP");
+        };
+        assert_eq!(acme_req.url, "https://acme.slack.com/api/auth.test");
+        let acme_header =
+            CookieHeader::build_for_url(&acme_req.url, &allowed, &acme_cookies).unwrap();
+        assert!(!acme_header.is_empty());
+        assert!(acme_header.has_cookie("d"));
+    }
 }

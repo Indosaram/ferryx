@@ -660,7 +660,8 @@ export function MahoBrowserChatPanel({
             readCtx,
           );
       if (controller.signal.aborted) return;
-      const instruction = buildPageAgentInstruction(currentTab, pendingPrompt.text, contexts);
+      const instructionTab = pendingPrompt.includePageContext === false ? null : currentTab;
+      const instruction = buildPageAgentInstruction(instructionTab, pendingPrompt.text, contexts);
       const isCurrentTabPrivate = Boolean(
         currentTab && (currentTab.private || isPrivateBrowserProfileId(currentTab.profileId)),
       );

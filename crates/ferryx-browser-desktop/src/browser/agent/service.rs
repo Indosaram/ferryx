@@ -399,10 +399,7 @@ pub async fn execute_vault<R: tauri::Runtime>(
             let generation = manager.get_state(browser_id)?.generation;
             let binding = credential_binding(browser_id, &handle, generation)?;
             let (item_id, lease_id) = CREDENTIAL_GRANTS
-                .take_leased(&grant, &binding, VaultAction::Totp, &origin)
-                .or_else(|| {
-                    CREDENTIAL_GRANTS.take_leased(&grant, &binding, VaultAction::Fill, &origin)
-                })
+                .take_leased_any(&grant, &binding, &[VaultAction::Totp, VaultAction::Fill], &origin)
                 .ok_or_else(refused)?;
             if lease_id.trim().is_empty() {
                 return Err(refused());
@@ -1823,5 +1820,42 @@ mod tests {
                 .expect("eval filled"),
             "Chromium TOTP must report filled=true when script returns filled"
         );
+    }
+
+    #[test]
+    fn totp_accepts_fill_grant_from_request_use_without_destroying_it_first() {
+        use crate::browser::agent::protocol::VaultAction;
+        use crate::browser::vault::origin_of_page;
+
+        let origin = origin_of_page("https://totp-regression.test/login").expect("origin");
+        let binding = format!("totp-regression:{}", uuid::Uuid::new_v4());
+        // RequestUse issues a VaultAction::Fill leased grant; A::Totp must accept it atomically
+        // via take_leased_any without a prior mismatched take_leased destroying the token.
+        let grant = CREDENTIAL_GRANTS.issue_leased(
+            &binding,
+            "login-item-1",
+            origin.clone(),
+            VaultAction::Fill,
+            "broker-lease-1".into(),
+        );
+        let redeemed = CREDENTIAL_GRANTS.take_leased_any(
+            &grant,
+            &binding,
+            &[VaultAction::Totp, VaultAction::Fill],
+            &origin,
+        );
+        assert_eq!(
+            redeemed,
+            Some(("login-item-1".into(), "broker-lease-1".into()))
+        );
+        // The grant remains strictly one-shot after redemption.
+        assert!(CREDENTIAL_GRANTS
+            .take_leased_any(
+                &grant,
+                &binding,
+                &[VaultAction::Totp, VaultAction::Fill],
+                &origin,
+            )
+            .is_none());
     }
 }

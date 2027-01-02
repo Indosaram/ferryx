@@ -10,7 +10,7 @@ use std::io::{BufRead, Read, Write};
 use std::sync::OnceLock;
 
 use ferryx_daemon_protocol::protocol::{
-    RdAgentCropRect, RdAgentInputAction, RdAgentMouseButton, RdAgentOp,
+    AppAllowlist, RdAgentCropRect, RdAgentInputAction, RdAgentMouseButton, RdAgentOp,
     RdAgentScreenshotFormat, RD_ALLOWED_APPS_ENV,
 };
 use serde_json::{json, Map, Value};
@@ -602,7 +602,53 @@ fn canonical_host_key(
     Some(lookup)
 }
 
-pub fn run_rd_mcp_stdio(default_host: Option<String>) -> i32 {
+/// Resolves the effective RD per-app allowlist by combining ambient `FERRYX_RD_ALLOWED_APPS`
+/// with explicit CLI `--app` entries.
+///
+/// Narrow-only invariant: CLI `--app` may restrict an ambient policy but may NEVER widen or
+/// override it. If both ambient and CLI `--app` are non-empty, every requested CLI entry must
+/// already be permitted by the ambient allowlist and their intersection must be non-empty;
+/// otherwise this fails closed.
+pub(crate) fn resolve_effective_rd_allowed_apps(
+    ambient_env: Option<&str>,
+    cli_allowed_apps: &[String],
+) -> Result<AppAllowlist, String> {
+    let ambient = crate::cli::rd::parse_rd_allowed_apps_env(ambient_env)
+        .map_err(|err| format!("invalid {RD_ALLOWED_APPS_ENV}: {err}"))?;
+    let requested = AppAllowlist::parse(cli_allowed_apps)
+        .map_err(|err| format!("invalid --app allowlist: {err}"))?;
+    if ambient.is_empty() {
+        return Ok(requested);
+    }
+    if requested.is_empty() {
+        return Ok(ambient);
+    }
+    let mut disallowed = Vec::new();
+    let mut narrowed = Vec::new();
+    for entry in requested.entries() {
+        if ambient.matches_identifier(entry) {
+            narrowed.push(entry.clone());
+        } else {
+            disallowed.push(entry.clone());
+        }
+    }
+    if !disallowed.is_empty() {
+        return Err(format!(
+            "refused --app [{}]: exceeds ambient {RD_ALLOWED_APPS_ENV} policy [{}]",
+            disallowed.join(", "),
+            ambient.entries().join(", ")
+        ));
+    }
+    if narrowed.is_empty() {
+        return Err(format!(
+            "refused --app: empty intersection with ambient {RD_ALLOWED_APPS_ENV} policy [{}]",
+            ambient.entries().join(", ")
+        ));
+    }
+    AppAllowlist::parse(narrowed)
+}
+
+pub fn run_rd_mcp_stdio(default_host: Option<String>, cli_allowed_apps: Vec<String>) -> i32 {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -616,12 +662,13 @@ pub fn run_rd_mcp_stdio(default_host: Option<String>) -> i32 {
 
     let controller_id = format!("mcp-{}", uuid::Uuid::new_v4());
     let controller_label = "ferryx-rd-mcp".to_owned();
-    let allowed_apps = match crate::cli::rd::parse_rd_allowed_apps_env(
+    let allowed_apps = match resolve_effective_rd_allowed_apps(
         std::env::var(RD_ALLOWED_APPS_ENV).ok().as_deref(),
+        &cli_allowed_apps,
     ) {
         Ok(list) => list,
         Err(err) => {
-            eprintln!("ferryx-rd mcp invalid {RD_ALLOWED_APPS_ENV}: {err}");
+            eprintln!("ferryx-rd mcp {err}");
             return 2;
         }
     };
@@ -1014,6 +1061,59 @@ mod tests {
                 .unwrap_err()
                 .code,
             RD_APP_NOT_ALLOWED_CODE
+        );
+    }
+
+    #[test]
+    fn resolve_effective_rd_allowed_apps_is_narrow_only_and_fails_closed_on_widening() {
+        // Neither ambient nor CLI -> unrestricted.
+        assert!(resolve_effective_rd_allowed_apps(None, &[])
+            .unwrap()
+            .is_empty());
+
+        // CLI only -> uses CLI list.
+        assert_eq!(
+            resolve_effective_rd_allowed_apps(None, &["Safari".into()])
+                .unwrap()
+                .entries(),
+            &["safari".to_owned()]
+        );
+
+        // Ambient only -> preserves ambient list.
+        assert_eq!(
+            resolve_effective_rd_allowed_apps(Some(r#"["Safari","Terminal"]"#), &[])
+                .unwrap()
+                .entries(),
+            &["safari".to_owned(), "terminal".to_owned()]
+        );
+
+        // Narrowing subset of ambient -> allowed and narrowed.
+        assert_eq!(
+            resolve_effective_rd_allowed_apps(
+                Some(r#"["Safari","com.apple.Terminal"]"#),
+                &["safari".into()],
+            )
+            .unwrap()
+            .entries(),
+            &["safari".to_owned()]
+        );
+
+        // Attempting to widen ambient policy with an extra app -> refused fail-closed.
+        let widen = resolve_effective_rd_allowed_apps(
+            Some(r#"["Safari"]"#),
+            &["Safari".into(), "Finder".into()],
+        )
+        .expect_err("widening ambient allowlist must fail closed");
+        assert!(widen.contains("exceeds ambient"), "{widen}");
+
+        // Disjoint CLI --app (empty intersection) -> refused fail-closed.
+        let disjoint = resolve_effective_rd_allowed_apps(Some(r#"["Safari"]"#), &["Finder".into()])
+            .expect_err("disjoint --app must fail closed");
+        assert!(disjoint.contains("exceeds ambient"), "{disjoint}");
+
+        // Invalid ambient env fails closed even when CLI --app is valid.
+        assert!(
+            resolve_effective_rd_allowed_apps(Some(r#"["*"]"#), &["Safari".into()]).is_err()
         );
     }
 }

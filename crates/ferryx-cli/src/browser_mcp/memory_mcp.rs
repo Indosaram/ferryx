@@ -38,6 +38,9 @@ pub const MEMORY_MCP_TOOLS: [&str; 4] = [
     "history_read",
 ];
 
+/// Maximum number of IDs accepted in a single `history_read` call.
+pub const MAX_HISTORY_READ_IDS: usize = 200;
+
 /// Read-only Markdown memory filesystem scanner, path validator, and BM25 search engine.
 pub mod memory_fs {
     use std::collections::{HashMap, HashSet};
@@ -50,6 +53,10 @@ pub mod memory_fs {
     pub const FERRYX_MEMORY_DIR_ENV: &str = "FERRYX_MEMORY_DIR";
     /// Maximum Markdown file size read into memory (2 MiB).
     pub const MAX_MEMORY_FILE_BYTES: u64 = 2 * 1024 * 1024;
+    /// Maximum prefix bytes read per file during `list_memory_files` title extraction.
+    pub const MAX_MEMORY_TITLE_READ_BYTES: u64 = 4096;
+    /// Maximum cumulative bytes read across all files during one `search_memory_files` call (64 MiB).
+    pub const MAX_MEMORY_SEARCH_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
     const MAX_WALK_DEPTH: usize = 16;
     const MAX_INDEXED_FILES: usize = 5_000;
 
@@ -233,17 +240,13 @@ pub mod memory_fs {
         i64::try_from(dur.as_millis()).ok()
     }
 
-    /// Opens `path` without following symlinks (`O_NOFOLLOW` on Unix), verifies the opened
-    /// descriptor is a regular file with matching `(dev, ino)` on Unix, and reads at most
-    /// `max_bytes` bytes using a bounded `Read::take(max_bytes + 1)`.
-    fn open_regular_file_bounded(
+    /// Opens `path` without following symlinks (`O_NOFOLLOW` on Unix) and verifies the opened
+    /// descriptor is a regular file with matching `(dev, ino)` on Unix.
+    fn open_verified_regular_file(
         path: &Path,
         expected_meta: &fs::Metadata,
-        max_bytes: u64,
         label: &str,
-    ) -> Result<(String, u64), String> {
-        use std::io::Read;
-
+    ) -> Result<(fs::File, fs::Metadata), String> {
         let mut opts = fs::OpenOptions::new();
         opts.read(true);
         #[cfg(unix)]
@@ -277,7 +280,21 @@ pub mod memory_fs {
         }
         #[cfg(not(unix))]
         let _ = expected_meta;
+        Ok((file, opened_meta))
+    }
 
+    /// Opens `path` without following symlinks (`O_NOFOLLOW` on Unix), verifies the opened
+    /// descriptor is a regular file with matching `(dev, ino)` on Unix, and reads at most
+    /// `max_bytes` bytes using a bounded `Read::take(max_bytes + 1)`.
+    fn open_regular_file_bounded(
+        path: &Path,
+        expected_meta: &fs::Metadata,
+        max_bytes: u64,
+        label: &str,
+    ) -> Result<(String, u64), String> {
+        use std::io::Read;
+
+        let (file, _opened_meta) = open_verified_regular_file(path, expected_meta, label)?;
         let mut raw = Vec::new();
         file.take(max_bytes + 1)
             .read_to_end(&mut raw)
@@ -291,6 +308,37 @@ pub mod memory_fs {
         let content = String::from_utf8(raw)
             .map_err(|err| format!("memory file `{label}` is not valid UTF-8: {err}"))?;
         Ok((content, byte_len))
+    }
+
+    /// Opens `path` with the same `O_NOFOLLOW` + `(dev, ino)` regular-file verification as
+    /// [`open_regular_file_bounded`] and reads at most `prefix_bytes` bytes for lightweight title
+    /// extraction, returning `(utf8_prefix, full_file_len)`.
+    fn open_regular_file_prefix_bounded(
+        path: &Path,
+        expected_meta: &fs::Metadata,
+        prefix_bytes: u64,
+        label: &str,
+    ) -> Result<(String, u64), String> {
+        use std::io::Read;
+
+        let (file, opened_meta) = open_verified_regular_file(path, expected_meta, label)?;
+        let mut raw = Vec::new();
+        file.take(prefix_bytes)
+            .read_to_end(&mut raw)
+            .map_err(|err| format!("failed to read memory file `{label}`: {err}"))?;
+        let prefix = match String::from_utf8(raw) {
+            Ok(s) => s,
+            Err(err) => {
+                let valid_len = err.utf8_error().valid_up_to();
+                let bytes = err.into_bytes();
+                if bytes.len() as u64 == prefix_bytes && bytes.len() - valid_len < 4 {
+                    String::from_utf8_lossy(&bytes[..valid_len]).into_owned()
+                } else {
+                    return Err(format!("memory file `{label}` is not valid UTF-8"));
+                }
+            }
+        };
+        Ok((prefix, opened_meta.len()))
     }
 
     /// Lists all regular `.md` files under `roots` without following any symlinks.
@@ -350,14 +398,14 @@ pub mod memory_fs {
                             continue;
                         }
                         let (title, bytes) = if meta.len() <= MAX_MEMORY_FILE_BYTES {
-                            match open_regular_file_bounded(
+                            match open_regular_file_prefix_bounded(
                                 &child_path,
                                 &meta,
-                                MAX_MEMORY_FILE_BYTES,
+                                MAX_MEMORY_TITLE_READ_BYTES,
                                 &rel,
                             ) {
-                                Ok((body, byte_len)) => {
-                                    (extract_title_from_markdown(&body, &rel), byte_len)
+                                Ok((head, byte_len)) => {
+                                    (extract_title_from_markdown(&head, &rel), byte_len)
                                 }
                                 Err(err)
                                     if err.contains("symlink")
@@ -492,14 +540,46 @@ pub mod memory_fs {
         tokens
     }
 
+    fn count_tokens_for_query(
+        text: &str,
+        query_set: &HashSet<&str>,
+    ) -> (usize, HashMap<String, usize>) {
+        let mut doc_len = 0usize;
+        let mut tf: HashMap<String, usize> = HashMap::new();
+        let mut current = String::new();
+        for ch in text.chars() {
+            if ch.is_alphanumeric() {
+                for lower in ch.to_lowercase() {
+                    current.push(lower);
+                }
+            } else if !current.is_empty() {
+                doc_len += 1;
+                if query_set.contains(current.as_str()) {
+                    *tf.entry(std::mem::take(&mut current)).or_insert(0) += 1;
+                } else {
+                    current.clear();
+                }
+            }
+        }
+        if !current.is_empty() {
+            doc_len += 1;
+            if query_set.contains(current.as_str()) {
+                *tf.entry(current).or_insert(0) += 1;
+            }
+        }
+        (doc_len, tf)
+    }
+
     struct IndexedMemoryDoc {
         path: String,
         title: String,
-        content: String,
         body_tf: HashMap<String, usize>,
         heading_terms: HashSet<String>,
         path_terms: HashSet<String>,
         doc_len: usize,
+        phrase_match: bool,
+        heading: Option<String>,
+        snippet: String,
     }
 
     fn best_snippet_and_heading(
@@ -552,13 +632,22 @@ pub mod memory_fs {
     }
 
     /// Searches all `.md` files in `roots` using Okapi BM25 lexical scoring boosted by heading
-    /// and filename matches, returning ranked snippets.
+    /// and filename matches, returning ranked snippets under [`MAX_MEMORY_SEARCH_TOTAL_BYTES`].
     pub fn search_memory_files(
         roots: &[PathBuf],
         query: &str,
         limit: usize,
     ) -> Result<Vec<MemorySearchHit>, String> {
-        if limit == 0 {
+        search_memory_files_with_budget(roots, query, limit, MAX_MEMORY_SEARCH_TOTAL_BYTES)
+    }
+
+    pub(crate) fn search_memory_files_with_budget(
+        roots: &[PathBuf],
+        query: &str,
+        limit: usize,
+        max_total_bytes: u64,
+    ) -> Result<Vec<MemorySearchHit>, String> {
+        if limit == 0 || max_total_bytes == 0 {
             return Ok(Vec::new());
         }
         let limit = limit.min(100);
@@ -574,41 +663,67 @@ pub mod memory_fs {
                 .cloned()
                 .collect()
         };
+        let query_set: HashSet<&str> = unique_query.iter().map(String::as_str).collect();
         let query_lower = query.trim().to_lowercase();
 
         let listed = list_memory_files(roots)?;
         let mut docs: Vec<IndexedMemoryDoc> = Vec::with_capacity(listed.len());
+        let mut total_bytes_read: u64 = 0;
         for entry in &listed {
-            if entry.bytes > MAX_MEMORY_FILE_BYTES {
+            if total_bytes_read >= max_total_bytes {
+                break;
+            }
+            if entry.bytes > MAX_MEMORY_FILE_BYTES
+                || total_bytes_read.saturating_add(entry.bytes) > max_total_bytes
+            {
                 continue;
             }
             let Ok(file) = read_memory_file(roots, &entry.path) else {
                 continue;
             };
-            let body_tokens = tokenize(&file.content);
-            let doc_len = body_tokens.len();
-            let mut body_tf: HashMap<String, usize> = HashMap::new();
-            for tok in body_tokens {
-                *body_tf.entry(tok).or_insert(0) += 1;
+            total_bytes_read = total_bytes_read.saturating_add(file.bytes);
+            if total_bytes_read > max_total_bytes {
+                break;
             }
+
+            // Compute term frequencies (query terms only), phrase match, and bounded snippet now
+            // so `file.content` is dropped immediately rather than kept resident across all files.
+            let (doc_len, body_tf) = count_tokens_for_query(&file.content, &query_set);
             let mut heading_terms: HashSet<String> = HashSet::new();
             for line in file.content.lines() {
                 if line.trim_start().starts_with('#') {
                     for tok in tokenize(line) {
-                        heading_terms.insert(tok);
+                        if query_set.contains(tok.as_str()) {
+                            heading_terms.insert(tok);
+                        }
                     }
                 }
             }
-            let path_terms: HashSet<String> = tokenize(&file.path).into_iter().collect();
+            let path_terms: HashSet<String> = tokenize(&file.path)
+                .into_iter()
+                .filter(|tok| query_set.contains(tok.as_str()))
+                .collect();
+            let has_any_hit =
+                !body_tf.is_empty() || !heading_terms.is_empty() || !path_terms.is_empty();
+            let (phrase_match, heading, snippet) = if has_any_hit {
+                let pm =
+                    unique_query.len() > 1 && file.content.to_lowercase().contains(&query_lower);
+                let (h, s) = best_snippet_and_heading(&file.content, &unique_query);
+                (pm, h, s)
+            } else {
+                (false, None, String::new())
+            };
 
             docs.push(IndexedMemoryDoc {
                 path: file.path,
                 title: file.title,
-                content: file.content,
                 body_tf,
                 heading_terms,
                 path_terms,
                 doc_len,
+                phrase_match,
+                heading,
+                snippet,
             });
         }
 
@@ -659,16 +774,15 @@ pub mod memory_fs {
             if score <= 0.0 {
                 continue;
             }
-            if unique_query.len() > 1 && doc.content.to_lowercase().contains(&query_lower) {
+            if unique_query.len() > 1 && doc.phrase_match {
                 score += 1.5;
             }
 
-            let (heading, snippet) = best_snippet_and_heading(&doc.content, &unique_query);
             hits.push(MemorySearchHit {
                 path: doc.path.clone(),
                 title: doc.title.clone(),
-                heading,
-                snippet,
+                heading: doc.heading.clone(),
+                snippet: doc.snippet.clone(),
                 score: (score * 1000.0).round() / 1000.0,
             });
         }
@@ -832,7 +946,8 @@ fn list_tools() -> Value {
                             "type": "array",
                             "items": { "type": "string" },
                             "minItems": 1,
-                            "description": "Capture IDs (`cap_*`) or history visit IDs (`hist_*`)."
+                            "maxItems": MAX_HISTORY_READ_IDS,
+                            "description": "Capture IDs (`cap_*`) or history visit IDs (`hist_*`), up to 200 per call."
                         }
                     },
                     "required": ["ids"]
@@ -1025,6 +1140,17 @@ async fn call_tool(config: &MemoryMcpConfig, id: Value, params: Option<&Value>) 
                     tool_err("INVALID_ARGUMENT", "`ids` must be a non-empty array of strings"),
                 );
             };
+            if raw_ids.len() > MAX_HISTORY_READ_IDS {
+                return rpc_error(
+                    id,
+                    INVALID_PARAMS,
+                    &format!("`ids` exceeds maximum of {MAX_HISTORY_READ_IDS} entries"),
+                    Some(json!({
+                        "maxIds": MAX_HISTORY_READ_IDS,
+                        "received": raw_ids.len(),
+                    })),
+                );
+            }
             let mut ids = Vec::with_capacity(raw_ids.len());
             for item in raw_ids {
                 let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
@@ -1456,5 +1582,86 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].path, "huge.md");
         assert_eq!(listed[0].title, "huge");
+    }
+
+    #[test]
+    fn list_memory_files_reads_only_title_prefix_and_search_enforces_cumulative_byte_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("mem");
+        std::fs::create_dir_all(&root).unwrap();
+
+        // A file with a heading near the start and > 4096 bytes of body extracts the title
+        // cleanly and reports its true file length.
+        let mut long_body = String::from("# Long Document Title\n\n");
+        long_body.push_str(&"padding ".repeat(1_000)); // > 8 KiB
+        std::fs::write(root.join("a-long.md"), &long_body).unwrap();
+
+        // A file whose only heading sits past the 4096-byte title prefix falls back to its stem,
+        // proving list_memory_files does not read past MAX_MEMORY_TITLE_READ_BYTES.
+        let mut late_heading = "x".repeat((memory_fs::MAX_MEMORY_TITLE_READ_BYTES as usize) + 64);
+        late_heading.push_str("\n# Late Heading Beyond Prefix\n");
+        std::fs::write(root.join("b-late.md"), &late_heading).unwrap();
+
+        let listed = memory_fs::list_memory_files(&[root.clone()]).unwrap();
+        let a = listed.iter().find(|e| e.path == "a-long.md").unwrap();
+        assert_eq!(a.title, "Long Document Title");
+        assert_eq!(a.bytes, long_body.len() as u64);
+        let b = listed.iter().find(|e| e.path == "b-late.md").unwrap();
+        assert_eq!(b.title, "b-late");
+        assert_eq!(b.bytes, late_heading.len() as u64);
+
+        // Cumulative byte budget stops scanning once the budget is reached.
+        let budget_root = dir.path().join("budget");
+        std::fs::create_dir_all(&budget_root).unwrap();
+        let chunk_a = format!("# Doc A\nneedle {}\n", "a".repeat(600));
+        let chunk_b = format!("# Doc B\nneedle {}\n", "b".repeat(600));
+        std::fs::write(budget_root.join("01-first.md"), &chunk_a).unwrap();
+        std::fs::write(budget_root.join("02-second.md"), &chunk_b).unwrap();
+
+        let limited = memory_fs::search_memory_files_with_budget(
+            &[budget_root.clone()],
+            "needle",
+            10,
+            (chunk_a.len() as u64) + 10,
+        )
+        .unwrap();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].path, "01-first.md");
+
+        let full = memory_fs::search_memory_files_with_budget(
+            &[budget_root],
+            "needle",
+            10,
+            memory_fs::MAX_MEMORY_SEARCH_TOTAL_BYTES,
+        )
+        .unwrap();
+        assert_eq!(full.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn history_read_rejects_ids_exceeding_max_cap_with_invalid_params() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_config(dir.path());
+        let too_many: Vec<String> = (0..=MAX_HISTORY_READ_IDS)
+            .map(|i| format!("cap_{i}"))
+            .collect();
+
+        let resp = handle(
+            &cfg,
+            Ok(json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "history_read",
+                    "arguments": { "ids": too_many }
+                }
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp["error"]["code"], INVALID_PARAMS);
+        assert_eq!(resp["error"]["data"]["maxIds"], MAX_HISTORY_READ_IDS);
+        assert_eq!(resp["error"]["data"]["received"], MAX_HISTORY_READ_IDS + 1);
     }
 }

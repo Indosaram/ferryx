@@ -428,6 +428,12 @@ export async function createBrowserSubProfile(
   note?: string,
 ): Promise<BrowserSubProfile> {
   const normalizedProfile = profileId.trim() || "default";
+  if (normalizedProfile.toLowerCase() === "private") {
+    throw makeParityError(
+      "INVALID_ARGUMENT",
+      "Ephemeral sub-profiles are not supported under the private profile.",
+    );
+  }
   const cleanedName = name.trim();
   if (!cleanedName) {
     throw makeParityError("INVALID_ARGUMENT", "Sub-profile name cannot be empty.");
@@ -539,6 +545,12 @@ export async function openBrowserSubProfileTab(
   options?: { browserId?: string; visible?: boolean },
 ): Promise<BrowserState> {
   const normalizedProfile = profileId.trim() || "default";
+  if (normalizedProfile.toLowerCase() === "private") {
+    throw makeParityError(
+      "INVALID_ARGUMENT",
+      "Ephemeral sub-profiles are not supported under the private profile.",
+    );
+  }
   const cleanedSubProfile = subProfileName.trim();
   const cleanedUrl = url.trim();
   if (!cleanedSubProfile) {
@@ -1139,13 +1151,34 @@ function normalizeChannelRecord(raw: unknown, routingMap: Record<string, boolean
   };
 }
 
+function readRawProviderChannelState(
+  rawSnapshot: unknown,
+  provider: BrowserChannelProvider,
+): Record<string, unknown> | null {
+  if (!rawSnapshot || typeof rawSnapshot !== "object") return null;
+  const hub = (rawSnapshot as Record<string, unknown>).hub;
+  if (!hub || typeof hub !== "object") return null;
+  const hubObj = hub as Record<string, unknown>;
+  const direct = hubObj[provider];
+  if (direct && typeof direct === "object" && !Array.isArray(direct)) {
+    return direct as Record<string, unknown>;
+  }
+  const channels = hubObj.channels;
+  if (channels && typeof channels === "object" && !Array.isArray(channels)) {
+    const nested = (channels as Record<string, unknown>)[provider];
+    if (nested && typeof nested === "object" && !Array.isArray(nested)) {
+      return nested as Record<string, unknown>;
+    }
+  }
+  return null;
+}
+
 function channelsFromSupervisorSnapshot(
   rawSnapshot: unknown,
   routingMap: Record<string, boolean>,
 ): BrowserChannel[] {
   const snapshot = normalizeSnapshot(rawSnapshot);
   const hubRunning = snapshot.hub.available && snapshot.hub.running;
-  const messengerIds = new Set((snapshot.hub.messengers ?? []).map((item) => item.id.toLowerCase()));
   const firstProject = snapshot.supervisor?.projects?.[0]?.name ?? null;
   const hubProblems = snapshot.hub.chatProblems ?? [];
 
@@ -1182,26 +1215,59 @@ function channelsFromSupervisorSnapshot(
       }
     }
 
-    const builtIn = messengerIds.has(provider);
+    // `hub.messengers` lists compile-time built-in adapters only; never treat an unconfigured
+    // Slack/Discord adapter as online unless Hub reports explicit configured/running state.
     const problem = hubProblems.find((entry) => entry.code.toLowerCase().includes(provider));
-    const status: BrowserChannelStatus = problem
-      ? "attention"
-      : builtIn && hubRunning
-        ? "online"
-        : "disconnected";
-    const statusDetail = problem
-      ? problem.message
-      : builtIn && hubRunning
-        ? "Connected via Hub"
-        : "Not connected";
+    const channelState = readRawProviderChannelState(rawSnapshot, provider);
+    if (channelState) {
+      const configured = channelState.configured === true;
+      const running = channelState.running === true || channelState.connected === true;
+      const conflict = typeof channelState.conflict === "string" && channelState.conflict.trim()
+        ? channelState.conflict.trim()
+        : null;
+      const lastError = typeof channelState.lastError === "string" && channelState.lastError.trim()
+        ? channelState.lastError.trim()
+        : typeof channelState.error === "string" && channelState.error.trim()
+          ? channelState.error.trim()
+          : null;
+      const issue = conflict ?? lastError ?? problem?.message ?? null;
+      const status: BrowserChannelStatus = !configured
+        ? "disconnected"
+        : issue
+          ? "attention"
+          : running && hubRunning
+            ? "online"
+            : "disconnected";
+      const statusDetail = !configured
+        ? "Not configured"
+        : issue
+          ? issue
+          : running && hubRunning
+            ? "Connected via Hub"
+            : "Configured";
+      const activeContext = configured && (status === "online" || status === "attention");
+      return {
+        id: channelId,
+        provider,
+        name: label,
+        status,
+        statusDetail,
+        workspaceLabel: activeContext ? (snapshot.hub.holderLabel ?? "Local Hub") : null,
+        projectLabel: activeContext ? firstProject : null,
+        browserRoutingEnabled: Boolean(routingMap[channelId]),
+      };
+    }
+
+    const status: BrowserChannelStatus = problem ? "attention" : "disconnected";
+    const statusDetail = problem ? problem.message : "Not configured";
     return {
       id: channelId,
       provider,
       name: label,
       status,
       statusDetail,
-      workspaceLabel: builtIn && hubRunning ? (snapshot.hub.holderLabel ?? "Local Hub") : null,
-      projectLabel: builtIn && hubRunning ? firstProject : null,
+      workspaceLabel: null,
+      projectLabel: null,
       browserRoutingEnabled: Boolean(routingMap[channelId]),
     };
   });

@@ -106,6 +106,71 @@ fn required_origin_for(args: &BTreeMap<String, String>) -> Result<String, SkillE
     }
 }
 
+fn is_allowed_slack_api_origin(origin: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(origin) else {
+        return false;
+    };
+    if parsed.scheme() != "https"
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(super::normalize_host) else {
+        return false;
+    };
+    if host == "app.slack.com" {
+        return true;
+    }
+    if let Some(sub) = host.strip_suffix(".slack.com") {
+        return !sub.contains('.') && validate_workspace_subdomain(sub).is_ok();
+    }
+    false
+}
+
+/// Resolves `(effective_required_origin, api_base)` for a Slack API call.
+///
+/// For `xoxc-` cookie-authenticated calls, targets `{origin}/api` on an allowed Slack origin
+/// (`https://app.slack.com` or `https://<workspace>.slack.com`, preferring the verified tab's
+/// `host_only` cookie host when `--arg workspace` was not explicitly pinned) so `host_only: true`
+/// session cookies extracted from the verified Slack tab match the request URL. Falls back to
+/// `https://slack.com/api` for non-cookie tokens or disallowed origins.
+fn resolve_slack_api_origin_and_base(
+    required_origin: String,
+    has_explicit_workspace: bool,
+    requires_cookies: bool,
+    cookies: &[SkillCookie],
+) -> (String, String) {
+    if !requires_cookies {
+        return (required_origin, SLACK_API_BASE.to_owned());
+    }
+    if !has_explicit_workspace {
+        if let Some(cookie_host) = cookies
+            .iter()
+            .filter(|c| c.host_only && c.name == "d" && !c.value.is_empty())
+            .chain(cookies.iter().filter(|c| c.host_only && !c.value.is_empty()))
+            .map(|c| super::normalize_host(&c.domain))
+            .find(|host| {
+                host == "slack.com" || is_allowed_slack_api_origin(&format!("https://{host}"))
+            })
+        {
+            let origin = format!("https://{cookie_host}");
+            return (origin.clone(), format!("{origin}/api"));
+        }
+    }
+    let normalized_origin = required_origin.trim().trim_end_matches('/').to_owned();
+    if is_allowed_slack_api_origin(&normalized_origin) {
+        let base = format!("{normalized_origin}/api");
+        (normalized_origin, base)
+    } else {
+        (required_origin, SLACK_API_BASE.to_owned())
+    }
+}
+
 pub fn spec() -> SkillSpec {
     SkillSpec {
         name: "slack",
@@ -275,13 +340,19 @@ pub fn build_execution(
     })?;
     let token = resolve_slack_token(args, cookies)?;
     let requires_cookies = token.starts_with("xoxc-");
-    let required_origin = required_origin_for(args)?;
+    let has_explicit_workspace = get_arg(args, &["workspace"]).is_some();
+    let (required_origin, api_base) = resolve_slack_api_origin_and_base(
+        required_origin_for(args)?,
+        has_explicit_workspace,
+        requires_cookies,
+        cookies,
+    );
     let auth_header = ("Authorization".to_owned(), format!("Bearer {token}"));
 
     let req = match canonical {
         "auth.test" => SkillHttpRequest {
             method: HttpMethod::Post,
-            url: format!("{SLACK_API_BASE}/auth.test"),
+            url: format!("{api_base}/auth.test"),
             required_origin,
             allowed_cookie_domains: vec!["slack.com".into()],
             headers: vec![
@@ -303,7 +374,7 @@ pub fn build_execution(
             let qs = form_encode_pairs(&pairs);
             SkillHttpRequest {
                 method: HttpMethod::Get,
-                url: format!("{SLACK_API_BASE}/conversations.list?{qs}"),
+                url: format!("{api_base}/conversations.list?{qs}"),
                 required_origin,
                 allowed_cookie_domains: vec!["slack.com".into()],
                 headers: vec![auth_header, ("Accept".into(), "application/json".into())],
@@ -325,7 +396,7 @@ pub fn build_execution(
             let qs = form_encode_pairs(&pairs);
             SkillHttpRequest {
                 method: HttpMethod::Get,
-                url: format!("{SLACK_API_BASE}/conversations.history?{qs}"),
+                url: format!("{api_base}/conversations.history?{qs}"),
                 required_origin,
                 allowed_cookie_domains: vec!["slack.com".into()],
                 headers: vec![auth_header, ("Accept".into(), "application/json".into())],
@@ -345,7 +416,7 @@ pub fn build_execution(
             ]);
             SkillHttpRequest {
                 method: HttpMethod::Get,
-                url: format!("{SLACK_API_BASE}/search.messages?{qs}"),
+                url: format!("{api_base}/search.messages?{qs}"),
                 required_origin,
                 allowed_cookie_domains: vec!["slack.com".into()],
                 headers: vec![auth_header, ("Accept".into(), "application/json".into())],
@@ -367,7 +438,7 @@ pub fn build_execution(
             }
             SkillHttpRequest {
                 method: HttpMethod::Post,
-                url: format!("{SLACK_API_BASE}/chat.postMessage"),
+                url: format!("{api_base}/chat.postMessage"),
                 required_origin,
                 allowed_cookie_domains: vec!["slack.com".into()],
                 headers: vec![
@@ -546,11 +617,22 @@ mod tests {
             panic!("expected HTTP");
         };
         assert_eq!(req.method, HttpMethod::Post);
-        assert_eq!(req.url, "https://slack.com/api/chat.postMessage");
+        assert_eq!(req.url, "https://app.slack.com/api/chat.postMessage");
         assert!(req.requires_cookies);
         // Debug redacts Authorization header.
         let dbg = format!("{req:?}");
         assert!(!dbg.contains("abcdef123456"));
+
+        // Non-cookie bot tokens target the canonical https://slack.com/api endpoint.
+        let mut bot_args = BTreeMap::new();
+        bot_args.insert("token".into(), "xoxb-111111111111-bot-token".into());
+        let SkillExecutionPlan::Http(bot_req) =
+            build_execution("auth.test", &bot_args, &[]).unwrap()
+        else {
+            panic!("expected HTTP");
+        };
+        assert_eq!(bot_req.url, "https://slack.com/api/auth.test");
+        assert!(!bot_req.requires_cookies);
 
         let ok_resp = SkillHttpResponse {
             status: 200,
@@ -571,5 +653,87 @@ mod tests {
             parse_response("auth.test", &auth_err),
             Err(SkillError::MissingAuth(_))
         ));
+    }
+
+    #[test]
+    fn slack_xoxc_targets_verified_tab_origin_so_host_only_cookies_are_sent() {
+        use super::super::CookieHeader;
+        use crate::browser::model::BrowserCookieEntry;
+
+        let d_entry = BrowserCookieEntry {
+            name: "d".into(),
+            value: "xoxd-session-secret".into(),
+        };
+
+        // 1. Default app.slack.com tab with host_only: true cookie.
+        let app_cookies = vec![SkillCookie::from_browser_entry(&d_entry, "app.slack.com")];
+        assert!(app_cookies[0].host_only);
+        let mut app_args = BTreeMap::new();
+        app_args.insert(
+            "token".into(),
+            "xoxc-111111111111-222222222222-abcdef123456".into(),
+        );
+        let SkillExecutionPlan::Http(app_req) =
+            build_execution("auth.test", &app_args, &app_cookies).unwrap()
+        else {
+            panic!("expected HTTP");
+        };
+        assert_eq!(app_req.url, "https://app.slack.com/api/auth.test");
+        let app_allowed: Vec<&str> = app_req
+            .allowed_cookie_domains
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let app_header =
+            CookieHeader::build_for_url(&app_req.url, &app_allowed, &app_cookies).unwrap();
+        assert!(!app_header.is_empty());
+        assert!(app_header.has_cookie("d"));
+
+        // 2. Explicit workspace acme.slack.com tab with host_only: true cookie.
+        let acme_cookies = vec![SkillCookie::from_browser_entry(&d_entry, "acme.slack.com")];
+        let mut acme_args = BTreeMap::new();
+        acme_args.insert(
+            "token".into(),
+            "xoxc-111111111111-222222222222-abcdef123456".into(),
+        );
+        acme_args.insert("workspace".into(), "acme".into());
+        let SkillExecutionPlan::Http(acme_req) =
+            build_execution("conversations.list", &acme_args, &acme_cookies).unwrap()
+        else {
+            panic!("expected HTTP");
+        };
+        assert!(acme_req
+            .url
+            .starts_with("https://acme.slack.com/api/conversations.list?"));
+        let acme_allowed: Vec<&str> = acme_req
+            .allowed_cookie_domains
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let acme_header =
+            CookieHeader::build_for_url(&acme_req.url, &acme_allowed, &acme_cookies).unwrap();
+        assert!(!acme_header.is_empty());
+        assert!(acme_header.has_cookie("d"));
+
+        // 3. Unpinned workspace with verified acme.slack.com tab host_only cookie targets acme.slack.com.
+        let SkillExecutionPlan::Http(inferred_req) =
+            build_execution("auth.test", &app_args, &acme_cookies).unwrap()
+        else {
+            panic!("expected HTTP");
+        };
+        assert_eq!(inferred_req.url, "https://acme.slack.com/api/auth.test");
+        let inferred_header =
+            CookieHeader::build_for_url(&inferred_req.url, &acme_allowed, &acme_cookies).unwrap();
+        assert!(!inferred_header.is_empty());
+        assert!(inferred_header.has_cookie("d"));
+
+        // 4. Disallowed origin falls back to https://slack.com/api.
+        let (_, fallback_base) = resolve_slack_api_origin_and_base(
+            "https://evil.example".into(),
+            true,
+            true,
+            &[],
+        );
+        assert_eq!(fallback_base, SLACK_API_BASE);
     }
 }

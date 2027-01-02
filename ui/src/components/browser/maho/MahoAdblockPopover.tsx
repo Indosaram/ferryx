@@ -94,6 +94,16 @@ export function MahoAdblockPopover({
   });
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const reqIdRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqIdRef.current += 1;
+    };
+  }, []);
 
   const currentHost = status?.host ?? hostFromUrl(url);
 
@@ -103,21 +113,32 @@ export function MahoAdblockPopover({
   }, []);
 
   const refresh = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     setError(null);
     try {
       const next = await getStatus(browserId ?? null);
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
       setStatus(next);
     } catch (err) {
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
       setError(extractParityError(err, "Could not load Adblock status.").message);
     } finally {
-      setLoading(false);
+      if (mountedRef.current && reqId === reqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [browserId, getStatus]);
 
   useEffect(() => {
     void refresh();
   }, [refresh, url]);
+
+  useEffect(() => {
+    if (open) {
+      void refresh();
+    }
+  }, [open, refresh]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -132,10 +153,17 @@ export function MahoAdblockPopover({
 
   useEffect(() => {
     if (!open) return;
+    let cancelled = false;
     popoverRef.current?.focus();
     void focusAppWebview()
       .catch(() => undefined)
-      .then(() => popoverRef.current?.focus());
+      .then(() => {
+        if (cancelled) return;
+        const pop = popoverRef.current;
+        if (pop && !pop.contains(document.activeElement)) {
+          pop.focus();
+        }
+      });
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
@@ -152,6 +180,7 @@ export function MahoAdblockPopover({
     window.addEventListener("keydown", onKeyDown, true);
     document.addEventListener("pointerdown", onPointerDown, true);
     return () => {
+      cancelled = true;
       window.removeEventListener("keydown", onKeyDown, true);
       document.removeEventListener("pointerdown", onPointerDown, true);
     };
@@ -159,10 +188,12 @@ export function MahoAdblockPopover({
 
   const handleToggleGlobal = async () => {
     if (busy) return;
+    const reqId = ++reqIdRef.current;
     setBusy(true);
     setError(null);
     try {
       const next = await setEnabled(!(status?.enabled ?? true), browserId ?? null);
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
       setStatus((prev) => ({
         ...next,
         browserId: next.browserId ?? prev?.browserId ?? browserId,
@@ -171,19 +202,22 @@ export function MahoAdblockPopover({
         blockedDomains: next.blockedDomains.length > 0 ? next.blockedDomains : (prev?.blockedDomains ?? []),
       }));
     } catch (err) {
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
       setError(extractParityError(err, "Could not update Adblock state.").message);
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
   const handleToggleSite = async () => {
     if (busy || !currentHost) return;
+    const reqId = ++reqIdRef.current;
     setBusy(true);
     setError(null);
     const currentlyAllowed = Boolean(status?.siteAllowed || status?.allowedSites.includes(currentHost));
     try {
       const next = await setSiteException(currentHost, !currentlyAllowed, browserId ?? null);
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
       setStatus((prev) => ({
         ...next,
         browserId: next.browserId ?? prev?.browserId ?? browserId,
@@ -192,9 +226,10 @@ export function MahoAdblockPopover({
         blockedDomains: next.blockedDomains.length > 0 ? next.blockedDomains : (prev?.blockedDomains ?? []),
       }));
     } catch (err) {
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
       setError(extractParityError(err, "Could not update site exception.").message);
     } finally {
-      setBusy(false);
+      if (mountedRef.current) setBusy(false);
     }
   };
 
@@ -346,7 +381,7 @@ export function MahoAdblockPopover({
         title={blockedCount > 0 ? `Adblock: ${blockedCount} blocked on this tab` : "Adblock"}
         data-testid="maho-adblock-trigger"
         onClick={() => setOpen(!open)}
-        className="relative inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-[var(--maho-space-muted-foreground,var(--muted-foreground))] transition-colors hover:bg-[var(--maho-space-surface-hover,var(--surface-hover))] hover:text-[var(--maho-space-foreground,var(--foreground))]"
+        className="relative inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
       >
         <ShieldIcon className="size-3.5" aria-hidden="true" />
         {blockedCount > 0 ? (

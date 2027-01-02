@@ -1314,14 +1314,22 @@ fn adopt_cef_popup<R: tauri::Runtime>(
             return;
         }
     };
-    if !crate::browser::cef_engine::adopt(
+    let inherited_sub_profile = opener.and_then(|opener_id| {
+        crate::browser::cef_engine::tab_sub_profile(opener_id)
+            .or_else(|| crate::ipc_browser_parity::sub_profile_for_tab(opener_id))
+    });
+    if !crate::browser::cef_engine::adopt_with_sub_profile(
         profile,
         &state.browser_id,
         popup,
         Some(state.session_sequence),
+        inherited_sub_profile.clone(),
     ) {
         discard_failed_session(manager, &state.browser_id);
         return;
+    }
+    if let Some(token) = inherited_sub_profile {
+        crate::ipc_browser_parity::bind_tab_sub_profile(&state.browser_id, token);
     }
     // The engine opened it from the page the user works in.
     if let Some(window) = crate::hooks::focused_window(app) {

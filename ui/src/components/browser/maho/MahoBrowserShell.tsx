@@ -43,6 +43,7 @@ import { listen } from "@tauri-apps/api/event";
 import { createMahoThumbnailStore, useMahoThumbnails, type MahoThumbnailStore } from "./mahoThumbnailStore";
 import { copyTextToClipboard } from "../../../lib/clipboard";
 import { isMacHost } from "../../../lib/platform";
+import { isMacShortcutPlatform } from "../../../lib/shortcuts";
 import { openBrowserExtensionPage, openSettingsSection } from "../../../lib/browserExtensions";
 import { getBrowserScroll, recordBrowserScroll } from "../../../lib/browserHistory";
 import {
@@ -147,6 +148,7 @@ import { MahoSubProfilesPopover } from "./MahoSubProfilesPopover";
 import { MahoLassoOverlay, type LassoActionRequest } from "./MahoLassoOverlay";
 import { MahoInlineAutocomplete } from "./MahoInlineAutocomplete";
 import {
+  evaluateAutocompleteField,
   readFocusedDomFieldContext,
   type InlineAutocompleteFieldContext,
   type InlineAutocompleteMode,
@@ -700,10 +702,24 @@ export function useMahoBrowserShell({
     const body = `[Browser routine: ${routine.name}]\n${routine.prompt.trim()}`;
     handleAskPage(body, undefined, { source: "routine", includePageContext: false });
   }, [handleAskPage]);
+  const lassoReqIdRef = useRef(0);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  useEffect(() => {
+    if (!active) {
+      lassoReqIdRef.current += 1;
+      setLassoOpen(false);
+      setAutocompleteOpen(false);
+      autocompleteTargetRef.current = null;
+    }
+  }, [active]);
   const openLasso = useCallback(async () => {
+    const reqId = ++lassoReqIdRef.current;
     const currentId = selectFocusedBrowserId(store.getState());
     if (currentId) {
       const selected = await readTabSelection(currentId).catch(() => null);
+      if (reqId !== lassoReqIdRef.current || !activeRef.current) return;
+      if (selectFocusedBrowserId(store.getState()) !== currentId) return;
       setLassoInitialSelection(selected ?? "");
     } else {
       setLassoInitialSelection("");
@@ -742,29 +758,85 @@ export function useMahoBrowserShell({
     );
     setAutocompleteOpen(true);
   }, [store]);
+  const closeInlineAutocomplete = useCallback(() => {
+    setAutocompleteOpen(false);
+    autocompleteTargetRef.current = null;
+  }, []);
   const handleAcceptAutocomplete = useCallback((text: string, _mode: InlineAutocompleteMode) => {
     const target = autocompleteTargetRef.current;
+    const current = store.getState();
+    const focusedId = selectFocusedBrowserId(current);
+    const focusedTabNow = focusedId ? current.tabs[focusedId] ?? null : null;
+    const isPrivateNow = Boolean(
+      focusedTabNow && (focusedTabNow.private || isPrivateBrowserProfileId(focusedTabNow.profileId)),
+    );
     if (target && target.isConnected) {
       if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+        const liveEligibility = evaluateAutocompleteField({
+          tagName: target instanceof HTMLTextAreaElement ? "textarea" : "input",
+          inputType: target instanceof HTMLInputElement ? target.type : null,
+          autocomplete: target.getAttribute("autocomplete"),
+          readOnly: target.readOnly,
+          disabled: target.disabled,
+          profileId: autocompleteField?.profileId ?? focusedTabNow?.profileId ?? null,
+          isPrivateTab: Boolean(autocompleteField?.isPrivateTab || isPrivateNow),
+        });
+        if (!liveEligibility.allowed) {
+          throw new Error(liveEligibility.message);
+        }
         const start = target.selectionStart ?? target.value.length;
         const end = target.selectionEnd ?? target.value.length;
         const nextValue = `${target.value.slice(0, start)}${text}${target.value.slice(end)}`;
-        target.value = nextValue;
+        const proto =
+          target instanceof HTMLTextAreaElement
+            ? HTMLTextAreaElement.prototype
+            : HTMLInputElement.prototype;
+        const nativeValueSetter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+        if (nativeValueSetter) {
+          nativeValueSetter.call(target, nextValue);
+        } else {
+          target.value = nextValue;
+        }
         target.dispatchEvent(new Event("input", { bubbles: true }));
         target.focus();
+        autocompleteTargetRef.current = null;
         return;
       }
       if (target.isContentEditable) {
-        target.textContent = text;
-        target.dispatchEvent(new Event("input", { bubbles: true }));
+        const liveEligibility = evaluateAutocompleteField({
+          tagName: target.tagName.toLowerCase(),
+          autocomplete: target.getAttribute("autocomplete"),
+          isContentEditable: true,
+          profileId: autocompleteField?.profileId ?? focusedTabNow?.profileId ?? null,
+          isPrivateTab: Boolean(autocompleteField?.isPrivateTab || isPrivateNow),
+        });
+        if (!liveEligibility.allowed) {
+          throw new Error(liveEligibility.message);
+        }
         target.focus();
+        const selection = typeof window !== "undefined" ? window.getSelection() : null;
+        if (selection && selection.rangeCount > 0 && target.contains(selection.anchorNode)) {
+          const range = selection.getRangeAt(0);
+          range.deleteContents();
+          const textNode = document.createTextNode(text);
+          range.insertNode(textNode);
+          range.setStartAfter(textNode);
+          range.collapse(true);
+          selection.removeAllRanges();
+          selection.addRange(range);
+        } else {
+          target.appendChild(document.createTextNode(text));
+        }
+        target.dispatchEvent(new Event("input", { bubbles: true }));
+        autocompleteTargetRef.current = null;
         return;
       }
     }
+    autocompleteTargetRef.current = null;
     void copyTextToClipboard(text)
       .then(() => toast.success("Suggestion copied to clipboard"))
       .catch(reportMahoActionFailure("Inline autocomplete"));
-  }, []);
+  }, [autocompleteField, store]);
   const handleOpenInSubProfile = useCallback((subProfile: BrowserSubProfile, url: string) => {
     void openMahoSubProfileTab(subProfile, url, store).catch(reportMahoActionFailure("Open in sub-profile"));
   }, [store]);
@@ -1517,24 +1589,36 @@ export function useMahoBrowserShell({
   // Browser-mode shortcuts for Lasso selection (Cmd/Ctrl+Shift+Y) and Inline Autocomplete (Cmd/Ctrl+J).
   useEffect(() => {
     if (!active) return;
+    const hasOtherOpenDialog = (excludeTestId: string): boolean => {
+      if (typeof document === "undefined") return false;
+      return Array.from(document.querySelectorAll('[role="dialog"]')).some(
+        (node) => node.getAttribute("data-testid") !== excludeTestId,
+      );
+    };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || !(event.metaKey || event.ctrlKey) || event.altKey) return;
+      const isMac = isMacShortcutPlatform();
+      const primaryModifier = isMac
+        ? event.metaKey && !event.ctrlKey
+        : event.ctrlKey && !event.metaKey;
+      if (event.defaultPrevented || !primaryModifier || event.altKey) return;
       const key = event.key.toLowerCase();
       if (event.shiftKey && key === "y") {
+        if (!lassoOpen && hasOtherOpenDialog("maho-lasso-overlay")) return;
         event.preventDefault();
         if (lassoOpen) setLassoOpen(false);
         else void openLasso();
         return;
       }
       if (!event.shiftKey && key === "j") {
+        if (!autocompleteOpen && hasOtherOpenDialog("maho-inline-autocomplete")) return;
         event.preventDefault();
-        if (autocompleteOpen) setAutocompleteOpen(false);
+        if (autocompleteOpen) closeInlineAutocomplete();
         else openInlineAutocomplete();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [active, autocompleteOpen, lassoOpen, openInlineAutocomplete, openLasso]);
+  }, [active, autocompleteOpen, closeInlineAutocomplete, lassoOpen, openInlineAutocomplete, openLasso]);
 
   const copyUrl = useCallback((url: string) => {
     void copyTextToClipboard(url).catch(reportMahoActionFailure("Copy link"));
@@ -1637,8 +1721,8 @@ export function useMahoBrowserShell({
                 }}
                 className={`inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] transition-colors ${
                   !libraryOpen && sidebarPanel === "routines"
-                    ? "bg-[var(--maho-space-surface-hover,var(--surface-hover))] text-[var(--maho-space-foreground,var(--foreground))]"
-                    : "text-[var(--maho-space-muted-foreground,var(--muted-foreground))] hover:bg-[var(--maho-space-surface-hover,var(--surface-hover))] hover:text-[var(--maho-space-foreground,var(--foreground))]"
+                    ? "bg-[var(--surface-hover)] text-foreground"
+                    : "text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground"
                 }`}
               >
                 <Clock className="size-3.5" aria-hidden="true" />
@@ -1656,8 +1740,8 @@ export function useMahoBrowserShell({
                 }}
                 className={`inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] transition-colors ${
                   !libraryOpen && sidebarPanel === "channels"
-                    ? "bg-[var(--maho-space-surface-hover,var(--surface-hover))] text-[var(--maho-space-foreground,var(--foreground))]"
-                    : "text-[var(--maho-space-muted-foreground,var(--muted-foreground))] hover:bg-[var(--maho-space-surface-hover,var(--surface-hover))] hover:text-[var(--maho-space-foreground,var(--foreground))]"
+                    ? "bg-[var(--surface-hover)] text-foreground"
+                    : "text-muted-foreground hover:bg-[var(--surface-hover)] hover:text-foreground"
                 }`}
               >
                 <Radio className="size-3.5" aria-hidden="true" />
@@ -1675,7 +1759,7 @@ export function useMahoBrowserShell({
                 title="Lasso selection (Cmd/Ctrl+Shift+Y)"
                 data-testid="maho-sidebar-lasso-trigger"
                 onClick={() => void openLasso()}
-                className="inline-flex size-6 items-center justify-center rounded-md text-[var(--maho-space-muted-foreground,var(--muted-foreground))] transition-colors hover:bg-[var(--maho-space-surface-hover,var(--surface-hover))] hover:text-[var(--maho-space-foreground,var(--foreground))]"
+                className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
               >
                 <Crosshair className="size-3.5" aria-hidden="true" />
               </button>
@@ -1684,8 +1768,9 @@ export function useMahoBrowserShell({
                 aria-label="Inline autocomplete"
                 title="Inline autocomplete (Cmd/Ctrl+J)"
                 data-testid="maho-sidebar-autocomplete-trigger"
+                onMouseDown={(event) => event.preventDefault()}
                 onClick={openInlineAutocomplete}
-                className="inline-flex size-6 items-center justify-center rounded-md text-[var(--maho-space-muted-foreground,var(--muted-foreground))] transition-colors hover:bg-[var(--maho-space-surface-hover,var(--surface-hover))] hover:text-[var(--maho-space-foreground,var(--foreground))]"
+                className="inline-flex size-6 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
               >
                 <Wand2 className="size-3.5" aria-hidden="true" />
               </button>
@@ -1917,7 +2002,7 @@ export function useMahoBrowserShell({
       <MahoInlineAutocomplete
         open={autocompleteOpen}
         field={autocompleteField}
-        onClose={() => setAutocompleteOpen(false)}
+        onClose={closeInlineAutocomplete}
         onAccept={handleAcceptAutocomplete}
       />
     </>

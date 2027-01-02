@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 pub const RD_APP_NOT_ALLOWED_CODE: &str = "RD_APP_NOT_ALLOWED";
+pub const RD_ALLOWED_APPS_ENV: &str = "FERRYX_RD_ALLOWED_APPS";
 
 /// Focused application identity reported by a host or caller for RD `--app` allowlist checks.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +19,8 @@ pub struct RdFocusedApp {
     pub bundle_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_title: Option<String>,
 }
 
 impl RdFocusedApp {
@@ -210,6 +213,289 @@ fn strip_ext(token: &str) -> &str {
     token
 }
 
+/// Parses an ambient `FERRYX_RD_ALLOWED_APPS` environment value (JSON string array or newline-
+/// separated entries) into a validated [`AppAllowlist`].
+pub fn parse_rd_allowed_apps_env(raw: Option<&str>) -> Result<AppAllowlist, String> {
+    let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(AppAllowlist::default());
+    };
+    if raw.starts_with('[') {
+        let entries: Vec<String> = serde_json::from_str(raw)
+            .map_err(|err| format!("invalid {RD_ALLOWED_APPS_ENV} JSON array: {err}"))?;
+        return AppAllowlist::parse(entries);
+    }
+    let entries: Vec<&str> = raw
+        .split('\n')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    AppAllowlist::parse(entries)
+}
+
+pub fn parse_macos_frontmost_output(raw: &str) -> Option<RdFocusedApp> {
+    let line = raw.lines().next()?.trim_end_matches(['\r', '\n']);
+    let (raw_name, raw_bundle) = match line.split_once('\t') {
+        Some((n, b)) => (n.trim(), b.trim()),
+        None => (line.trim(), ""),
+    };
+    let clean = |s: &str| {
+        (!s.is_empty() && !s.eq_ignore_ascii_case("missing value")).then(|| s.to_owned())
+    };
+    let name = clean(raw_name);
+    let bundle_id = clean(raw_bundle);
+    let app = RdFocusedApp {
+        process_name: name.clone(),
+        name,
+        bundle_id,
+        window_title: None,
+    };
+    app.has_identity().then_some(app)
+}
+
+pub fn parse_hyprctl_activewindow_json(raw: &str) -> Option<RdFocusedApp> {
+    let value: Value = serde_json::from_str(raw).ok()?;
+    let class = value
+        .get("class")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let initial_class = value
+        .get("initialClass")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let title = value
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let app = RdFocusedApp {
+        name: class.clone().or_else(|| initial_class.clone()),
+        bundle_id: initial_class.filter(|ic| class.as_deref() != Some(ic.as_str())),
+        process_name: class,
+        window_title: title,
+    };
+    app.has_identity().then_some(app)
+}
+
+pub fn parse_xprop_wm_class(raw: &str) -> Option<RdFocusedApp> {
+    let (_, rhs) = raw.split_once('=')?;
+    let mut quoted = Vec::new();
+    let mut in_quotes = false;
+    let mut cur = String::new();
+    for ch in rhs.chars() {
+        if ch == '"' {
+            if in_quotes {
+                let trimmed = cur.trim();
+                if !trimmed.is_empty() {
+                    quoted.push(trimmed.to_owned());
+                }
+                cur.clear();
+            }
+            in_quotes = !in_quotes;
+        } else if in_quotes {
+            cur.push(ch);
+        }
+    }
+    let process_name = quoted.first().cloned();
+    let name = quoted.get(1).cloned().or_else(|| process_name.clone());
+    let app = RdFocusedApp {
+        name,
+        bundle_id: None,
+        process_name,
+        window_title: None,
+    };
+    app.has_identity().then_some(app)
+}
+
+pub fn parse_windows_foreground_output(raw: &str) -> Option<RdFocusedApp> {
+    let line = raw.lines().find(|l| !l.trim().is_empty())?.trim();
+    let (raw_proc, raw_title) = match line.split_once('\t') {
+        Some((p, t)) => (p.trim(), t.trim()),
+        None => (line, ""),
+    };
+    if raw_proc.is_empty() {
+        return None;
+    }
+    let app = RdFocusedApp {
+        name: Some(raw_proc.to_owned()),
+        bundle_id: None,
+        process_name: Some(raw_proc.to_owned()),
+        window_title: (!raw_title.is_empty()).then(|| raw_title.to_owned()),
+    };
+    app.has_identity().then_some(app)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn resolve_linux_frontmost_app(
+    is_hyprland: bool,
+    query_hyprland: impl FnOnce() -> Option<RdFocusedApp>,
+    query_x11: impl FnOnce() -> Option<RdFocusedApp>,
+) -> Option<RdFocusedApp> {
+    if is_hyprland {
+        // On Hyprland, NEVER fall through to X11 `xdotool`: XWayland can report a stale X11
+        // window while a native Wayland window is actually focused.
+        return query_hyprland();
+    }
+    query_x11()
+}
+
+/// Queries the local OS for the currently focused (frontmost) application.
+///
+/// Returns `None` on any query error, missing helper, or unsupported display server so callers
+/// enforcing an [`AppAllowlist`] fail closed (`RD_APP_NOT_ALLOWED`).
+pub fn detect_local_frontmost_app() -> Option<RdFocusedApp> {
+    #[cfg(target_os = "macos")]
+    {
+        let script = r#"tell application "System Events"
+set p to first application process whose frontmost is true
+set n to name of p
+set b to ""
+try
+set b to bundle identifier of p
+end try
+return n & tab & b
+end tell"#;
+        let output = std::process::Command::new("osascript")
+            .args(["-e", script])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        parse_macos_frontmost_output(&text)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let is_hyprland = std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some();
+        resolve_linux_frontmost_app(
+            is_hyprland,
+            || {
+                let output = std::process::Command::new("hyprctl")
+                    .args(["activewindow", "-j"])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .ok()?;
+                if !output.status.success() {
+                    return None;
+                }
+                let text = String::from_utf8(output.stdout).ok()?;
+                parse_hyprctl_activewindow_json(&text)
+            },
+            || {
+                let win_out = std::process::Command::new("xdotool")
+                    .arg("getactivewindow")
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .ok()?;
+                if !win_out.status.success() {
+                    return None;
+                }
+                let win_id_owned = String::from_utf8(win_out.stdout).ok()?;
+                let win_id = win_id_owned.trim();
+                if win_id.is_empty() || !win_id.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let mut app = std::process::Command::new("xprop")
+                    .args(["-id", win_id, "WM_CLASS"])
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .and_then(|s| parse_xprop_wm_class(&s));
+                if app.is_none() {
+                    if let Ok(cls_out) = std::process::Command::new("xdotool")
+                        .args(["getwindowclassname", win_id])
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                    {
+                        if cls_out.status.success() {
+                            if let Ok(cls) = String::from_utf8(cls_out.stdout) {
+                                let trimmed = cls.trim();
+                                if !trimmed.is_empty() {
+                                    app = Some(RdFocusedApp {
+                                        name: Some(trimmed.to_owned()),
+                                        bundle_id: None,
+                                        process_name: Some(trimmed.to_owned()),
+                                        window_title: None,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(ref mut found) = app {
+                    if let Ok(pid_out) = std::process::Command::new("xdotool")
+                        .args(["getwindowpid", win_id])
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                    {
+                        if pid_out.status.success() {
+                            if let Ok(pid_str) = String::from_utf8(pid_out.stdout) {
+                                let pid_str = pid_str.trim();
+                                if !pid_str.is_empty()
+                                    && pid_str.bytes().all(|b| b.is_ascii_digit())
+                                {
+                                    if let Ok(comm) =
+                                        std::fs::read_to_string(format!("/proc/{pid_str}/comm"))
+                                    {
+                                        let comm = comm.trim();
+                                        if !comm.is_empty() {
+                                            found.process_name = Some(comm.to_owned());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                app.filter(RdFocusedApp::has_identity)
+            },
+        )
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let ps = r#"Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public static class FxWin { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid); }'; $h = [FxWin]::GetForegroundWindow(); if ($h -eq [IntPtr]::Zero) { exit 1 }; $p = 0; [void][FxWin]::GetWindowThreadProcessId($h, [ref]$p); if ($p -eq 0) { exit 1 }; $proc = Get-Process -Id $p -ErrorAction Stop; Write-Output ($proc.ProcessName + "`t" + $proc.MainWindowTitle)"#;
+        let output = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-Command", ps])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        parse_windows_foreground_output(&text)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// Returns `true` when `tool_name` with `args` is gated by a non-empty per-app allowlist.
+pub fn rd_tool_requires_app_allowlist(tool_name: &str, args: &Value) -> bool {
+    match tool_name {
+        TOOL_RD_ACT => {
+            args.get("action")
+                .and_then(|a| a.get("action"))
+                .and_then(Value::as_str)
+                != Some("release_all")
+        }
+        TOOL_RD_CLIPBOARD_WRITE | TOOL_RD_CLIPBOARD_READ | TOOL_RD_SWITCH_DISPLAY => true,
+        _ => false,
+    }
+}
+
 /// Validates and extracts the optional `allowedApps` string array from RD tool arguments.
 pub fn parse_allowed_apps_arg(args: &Value) -> Result<AppAllowlist, McpToolError> {
     let Some(raw) = args.get("allowedApps").filter(|v| !v.is_null()) else {
@@ -248,30 +534,12 @@ pub fn enforce_rd_tool_app_allowlist(
     args: &Value,
     os_focused_app: Option<&RdFocusedApp>,
 ) -> Result<(), McpToolError> {
-    if server_allowlist.is_empty() {
+    if server_allowlist.is_empty() || !rd_tool_requires_app_allowlist(tool_name, args) {
         return Ok(());
     }
-    match tool_name {
-        TOOL_RD_ACT => {
-            if args
-                .get("action")
-                .and_then(|a| a.get("action"))
-                .and_then(Value::as_str)
-                == Some("release_all")
-            {
-                return Ok(());
-            }
-            server_allowlist
-                .check_focused_app(os_focused_app)
-                .map_err(|refusal| refusal.to_mcp_tool_error())
-        }
-        TOOL_RD_CLIPBOARD_WRITE | TOOL_RD_CLIPBOARD_READ | TOOL_RD_SWITCH_DISPLAY => {
-            server_allowlist
-                .check_focused_app(os_focused_app)
-                .map_err(|refusal| refusal.to_mcp_tool_error())
-        }
-        _ => Ok(()),
-    }
+    server_allowlist
+        .check_focused_app(os_focused_app)
+        .map_err(|refusal| refusal.to_mcp_tool_error())
 }
 
 /// Enforces `allowlist` on a `ferryx_rd_act` call against the OS-observed `focused_app`.
@@ -784,5 +1052,62 @@ mod tests {
                 "{exempt_tool} must remain allowed"
             );
         }
+    }
+
+    #[test]
+    fn shared_frontmost_parsers_and_hyprland_fail_closed_without_x11_fallthrough() {
+        let mac = parse_macos_frontmost_output("Safari\tcom.apple.Safari\n").unwrap();
+        assert_eq!(mac.name.as_deref(), Some("Safari"));
+        assert_eq!(mac.bundle_id.as_deref(), Some("com.apple.Safari"));
+        assert!(parse_macos_frontmost_output("missing value\tmissing value\n").is_none());
+
+        let hypr = parse_hyprctl_activewindow_json(
+            r#"{"class":"firefox","initialClass":"org.mozilla.firefox","title":"Docs"}"#,
+        )
+        .unwrap();
+        assert_eq!(hypr.name.as_deref(), Some("firefox"));
+        assert_eq!(hypr.bundle_id.as_deref(), Some("org.mozilla.firefox"));
+        assert_eq!(hypr.window_title.as_deref(), Some("Docs"));
+        assert!(parse_hyprctl_activewindow_json("{}").is_none());
+
+        let xprop = parse_xprop_wm_class(r#"WM_CLASS(STRING) = "code", "Code""#).unwrap();
+        assert_eq!(xprop.process_name.as_deref(), Some("code"));
+        assert_eq!(xprop.name.as_deref(), Some("Code"));
+
+        let win = parse_windows_foreground_output("notepad\tUntitled\r\n").unwrap();
+        assert_eq!(win.process_name.as_deref(), Some("notepad"));
+        assert_eq!(win.window_title.as_deref(), Some("Untitled"));
+
+        // Hyprland session: empty/failed hyprctl MUST return None and NEVER fall through to X11.
+        let hypr_none = resolve_linux_frontmost_app(
+            true,
+            || None,
+            || panic!("Hyprland must never fall through to X11 xdotool"),
+        );
+        assert!(hypr_none.is_none());
+
+        let hypr_some = resolve_linux_frontmost_app(
+            true,
+            || Some(hypr.clone()),
+            || panic!("Hyprland must never call X11 fallback"),
+        );
+        assert_eq!(hypr_some, Some(hypr));
+
+        // Non-Hyprland Linux session uses X11 query.
+        let x11_some = resolve_linux_frontmost_app(
+            false,
+            || panic!("non-Hyprland must not call hyprctl"),
+            || Some(xprop.clone()),
+        );
+        assert_eq!(x11_some, Some(xprop));
+
+        // Env parser accepts JSON arrays & newline lists, rejects wildcards.
+        assert_eq!(
+            parse_rd_allowed_apps_env(Some(r#"["Safari","com.apple.Terminal"]"#))
+                .unwrap()
+                .entries(),
+            &["safari".to_owned(), "com.apple.terminal".to_owned()]
+        );
+        assert!(parse_rd_allowed_apps_env(Some(r#"["*"]"#)).is_err());
     }
 }

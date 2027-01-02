@@ -1051,8 +1051,16 @@ pub async fn print_to_pdf_file(
     let state = manager.get_state(browser_id)?;
     super::runtime::recheck_read_grant(&state.url)?;
     let out_owned = out_path.map(str::to_string);
+    let controller = super::runtime::ADMITTED_CONTROLLER
+        .try_with(|id| id.to_string())
+        .ok()
+        .or_else(|| {
+            super::runtime::ACT_FENCE
+                .try_with(|fence| fence.controller.to_string())
+                .ok()
+        });
     let target = ferryx_foundation::blocking::run_blocking(move || {
-        super::runtime::resolve_pdf_target_path(out_owned.as_deref())
+        super::runtime::resolve_pdf_target_path(out_owned.as_deref(), controller.as_deref())
     })
     .await?;
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -1165,6 +1173,28 @@ pub async fn secret_fill<R: tauri::Runtime>(
         ));
     }
     super::runtime::check_eval_blocks_secret(&state.url)?;
+    if has_agent_controller() {
+        let live = if is_engine_tab(browser_id) {
+            query_live_url(app, manager, browser_id, &state.url).await
+        } else if state.trusted_bridge == crate::browser::TrustedBridgeKind::Isolated {
+            if let Some(webview) = app.get_webview(&state.webview_label) {
+                match crate::browser::bridge::eval_in_world(webview, "location.href".into()).await {
+                    Ok(raw) => parse_live_url(&raw).unwrap_or_else(|| state.url.clone()),
+                    Err(_) => state.url.clone(),
+                }
+            } else {
+                state.url.clone()
+            }
+        } else {
+            state.url.clone()
+        };
+        super::runtime::check_eval_blocks_secret(&live)?;
+        super::runtime::recheck_origin_grant(
+            &live,
+            super::GrantScope::Interact,
+            super::ToolId::Act,
+        )?;
+    }
     let isolated = agent_world_isolated(browser_id);
     let postcondition = postcondition
         .as_ref()
@@ -1870,5 +1900,124 @@ mod tests {
             layout_err.code,
             IpcErrorCode::from_code_str(super::super::BROWSER_FORBIDDEN)
         );
+    }
+
+    #[tokio::test]
+    async fn secret_fill_rechecks_live_origin_grant_and_eval_block() {
+        use super::super::runtime::{with_state_for_test, ADMITTED_CONTROLLER};
+        use super::super::{ApprovalResolution, ControllerId, GrantScope};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Instant;
+
+        const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        let app = mock_app();
+        let manager = Arc::new(BrowserManager::new());
+        let live_url = Arc::new(parking_lot::Mutex::new(
+            "https://ungranted-secret.test/form".to_string(),
+        ));
+        let injected = Arc::new(AtomicBool::new(false));
+        let live_url_ref = Arc::clone(&live_url);
+        let injected_ref = Arc::clone(&injected);
+
+        let cdp = FakeCdp::start("page-secret-live-url", move |method, params| {
+            world(method, 53).unwrap_or_else(|| {
+                let expr = params["expression"].as_str().unwrap_or_default();
+                if expr == "location.href" {
+                    let url = live_url_ref.lock().clone();
+                    Reply::Ok(json!({ "result": { "type": "string", "value": url } }))
+                } else {
+                    injected_ref.store(true, Ordering::SeqCst);
+                    evaluated(json!({ "ok": true }))
+                }
+            })
+        });
+        let tab = session(&manager, &cdp.tab);
+
+        let controller = with_state_for_test(|state| {
+            let now = Instant::now();
+            let id = ControllerId::generate();
+            let p = state
+                .request_pairing(id, "page-secret-live-qa", SECRET, now)
+                .unwrap();
+            state
+                .resolve(p, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+            let g1 = state
+                .request_origin_grant(id, "https://fixture.test", &[GrantScope::Interact], now)
+                .unwrap();
+            state
+                .resolve(g1, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+            let g2 = state
+                .request_origin_grant(
+                    id,
+                    "https://eval-held.test",
+                    &[GrantScope::Interact, GrantScope::Eval],
+                    now,
+                )
+                .unwrap();
+            state
+                .resolve(g2, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+            id
+        });
+        let secret_name = format!("sec_{}", uuid::Uuid::new_v4().simple());
+        ferryx_browser_host::browser::agent::secrets::SECRET_STORE
+            .set(
+                &controller.to_string(),
+                &secret_name,
+                zeroize::Zeroizing::new("top-secret-token".to_string()),
+            )
+            .expect("store secret");
+
+        // 1. Live URL redirected to an ungranted origin -> BROWSER_FORBIDDEN before injection.
+        let err = ADMITTED_CONTROLLER
+            .scope(
+                controller,
+                secret_fill(
+                    app.handle(),
+                    &manager,
+                    &tab.browser_id,
+                    tab.generation,
+                    None,
+                    &secret_name,
+                    ferryx_browser_host::browser_cli::SecretFillMode::Type,
+                    None,
+                ),
+            )
+            .await
+            .expect_err("redirected ungranted origin must refuse secret_fill");
+        assert_eq!(
+            err.code,
+            IpcErrorCode::from_code_str(super::super::BROWSER_FORBIDDEN)
+        );
+        assert!(!injected.load(Ordering::SeqCst));
+
+        // 2. Live URL redirected to an origin where controller holds Eval -> BROWSER_CREDENTIAL_BLOCKED.
+        *live_url.lock() = "https://eval-held.test/login".to_string();
+        let eval_err = ADMITTED_CONTROLLER
+            .scope(
+                controller,
+                secret_fill(
+                    app.handle(),
+                    &manager,
+                    &tab.browser_id,
+                    tab.generation,
+                    None,
+                    &secret_name,
+                    ferryx_browser_host::browser_cli::SecretFillMode::Type,
+                    None,
+                ),
+            )
+            .await
+            .expect_err("eval-granted live origin must block secret_fill");
+        assert_eq!(
+            eval_err.code,
+            IpcErrorCode::Custom("BROWSER_CREDENTIAL_BLOCKED".into())
+        );
+        assert!(!injected.load(Ordering::SeqCst));
+
+        ferryx_browser_host::browser::agent::secrets::SECRET_STORE
+            .clear(&controller.to_string(), Some(&secret_name));
     }
 }

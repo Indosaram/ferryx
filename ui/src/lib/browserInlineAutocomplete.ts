@@ -318,33 +318,38 @@ export function readFocusedDomFieldContext(tabMeta?: {
   if (!active || !(active instanceof HTMLElement)) return base;
 
   if (active instanceof HTMLInputElement) {
+    const autocomplete = active.getAttribute("autocomplete");
+    const isSensitive =
+      active.type.toLowerCase() === "password" || hasSensitiveAutocompleteToken(autocomplete);
     return {
       ...base,
       tagName: "input",
       inputType: active.type,
-      autocomplete: active.getAttribute("autocomplete"),
+      autocomplete,
       name: active.name || null,
       id: active.id || null,
       ariaLabel: active.getAttribute("aria-label"),
       placeholder: active.placeholder || null,
-      value: active.type.toLowerCase() === "password" ? null : active.value,
+      value: isSensitive ? null : active.value,
       readOnly: active.readOnly,
       disabled: active.disabled,
     };
   }
   if (active instanceof HTMLTextAreaElement) {
+    const autocomplete = active.getAttribute("autocomplete");
+    const isSensitive = hasSensitiveAutocompleteToken(autocomplete);
     const start = active.selectionStart ?? 0;
     const end = active.selectionEnd ?? 0;
-    const selectionText = end > start ? active.value.slice(start, end) : null;
+    const selectionText = !isSensitive && end > start ? active.value.slice(start, end) : null;
     return {
       ...base,
       tagName: "textarea",
-      autocomplete: active.getAttribute("autocomplete"),
+      autocomplete,
       name: active.name || null,
       id: active.id || null,
       ariaLabel: active.getAttribute("aria-label"),
       placeholder: active.placeholder || null,
-      value: active.value,
+      value: isSensitive ? null : active.value,
       selectionText,
       readOnly: active.readOnly,
       disabled: active.disabled,

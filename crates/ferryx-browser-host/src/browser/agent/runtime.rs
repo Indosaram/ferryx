@@ -1295,7 +1295,7 @@ pub async fn admit_cli(
 }
 
 /// High-risk browser operations that ALWAYS require explicit interactive user approval on every
-/// call path (cookie read/write, storage read/write, state export/import, uploads, vault).
+/// call path (cookie read/write, storage read/write, state export/import, uploads, downloads, vault).
 pub const fn tool_requires_remote_approval(tool: ToolId) -> bool {
     matches!(
         tool,
@@ -1306,6 +1306,7 @@ pub const fn tool_requires_remote_approval(tool: ToolId) -> bool {
             | ToolId::StateExport
             | ToolId::StateImport
             | ToolId::Upload
+            | ToolId::DownloadStart
             | ToolId::VaultList
             | ToolId::VaultRequestUse
             | ToolId::VaultFill
@@ -1341,6 +1342,60 @@ fn is_confined_agent_output_path(root: Option<PathBuf>, raw_path: &str, ext: &st
         .is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
+/// Returns every non-empty output file path on `request` that escapes the managed agent
+/// screenshot/PDF directories (using the exact same confinement check as
+/// [`request_requires_remote_approval`]). Empty and confined paths are omitted.
+pub fn unconfined_remote_output_paths(request: &BrowserCliRequest) -> Vec<&str> {
+    let mut out = Vec::new();
+    match request {
+        BrowserCliRequest::Screenshot { out_path, .. } => {
+            let trimmed = out_path.trim();
+            if !trimmed.is_empty()
+                && !is_confined_agent_output_path(
+                    super::authority::agent_screenshot_root(),
+                    trimmed,
+                    "png",
+                )
+            {
+                out.push(trimmed);
+            }
+        }
+        BrowserCliRequest::Pdf { out_path, .. } => {
+            if let Some(custom) = out_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                if !is_confined_agent_output_path(
+                    super::authority::agent_pdf_root(),
+                    custom,
+                    "pdf",
+                ) {
+                    out.push(custom);
+                }
+            }
+        }
+        BrowserCliRequest::Batch { steps, .. } => {
+            let shot_root = super::authority::agent_screenshot_root();
+            for step in steps {
+                if let crate::browser_cli::BatchStep::Screenshot {
+                    out_path: Some(p), ..
+                } = step
+                {
+                    let trimmed = p.trim();
+                    if !trimmed.is_empty()
+                        && !is_confined_agent_output_path(shot_root.clone(), trimmed, "png")
+                    {
+                        out.push(trimmed);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Whether `request` (classified as `tool`) requires explicit per-call user approval over
 /// `/api/v1/browser/agent`.
 pub fn request_requires_remote_approval(request: &BrowserCliRequest, tool: ToolId) -> bool {
@@ -1348,40 +1403,7 @@ pub fn request_requires_remote_approval(request: &BrowserCliRequest, tool: ToolI
     {
         return true;
     }
-    match request {
-        BrowserCliRequest::Screenshot { out_path, .. } => {
-            let trimmed = out_path.trim();
-            !trimmed.is_empty()
-                && !is_confined_agent_output_path(
-                    super::authority::agent_screenshot_root(),
-                    trimmed,
-                    "png",
-                )
-        }
-        BrowserCliRequest::Pdf { out_path, .. } => match out_path.as_deref().map(str::trim) {
-            None | Some("") => false,
-            Some(custom) => !is_confined_agent_output_path(
-                super::authority::agent_pdf_root(),
-                custom,
-                "pdf",
-            ),
-        },
-        BrowserCliRequest::Batch { steps, .. } => steps.iter().any(|step| match step {
-            crate::browser_cli::BatchStep::Screenshot {
-                out_path: Some(p), ..
-            } => {
-                let trimmed = p.trim();
-                !trimmed.is_empty()
-                    && !is_confined_agent_output_path(
-                        super::authority::agent_screenshot_root(),
-                        trimmed,
-                        "png",
-                    )
-            }
-            _ => false,
-        }),
-        _ => false,
-    }
+    !unconfined_remote_output_paths(request).is_empty()
 }
 
 /// Secret-free controller identity and granted scopes verified on the calling machine before
@@ -2208,14 +2230,28 @@ pub fn generate_vault_password_reply(
 
 /// Resolves and confines a PDF output path. When `out_path` is `None`, creates a fresh file
 /// inside `<data>/agent-pdfs/<controller>/<uuid>.pdf`.
-pub fn resolve_pdf_target_path(out_path: Option<&str>) -> Result<PathBuf, IpcError> {
+///
+/// Pass `controller` captured on the async task before hopping into `run_blocking`, because
+/// Tokio task-locals (`ADMITTED_CONTROLLER`) do not cross onto blocking pool threads.
+pub fn resolve_pdf_target_path(
+    out_path: Option<&str>,
+    controller: Option<&str>,
+) -> Result<PathBuf, IpcError> {
+    let fallback_controller;
+    let effective_controller = match controller {
+        Some(id) => Some(id),
+        None => {
+            fallback_controller = ADMITTED_CONTROLLER
+                .try_with(|id| id.to_string())
+                .ok()
+                .or_else(|| ACT_FENCE.try_with(|fence| fence.controller.to_string()).ok());
+            fallback_controller.as_deref()
+        }
+    };
     let raw = match out_path.map(str::trim).filter(|p| !p.is_empty()) {
         Some(path) => path.to_string(),
-        None => {
-            let controller = ADMITTED_CONTROLLER.try_with(|id| id.to_string()).ok();
-            super::authority::new_agent_pdf_path(controller.as_deref())
-                .map_err(|error| IpcError::new(IpcErrorCode::IoError, error))?
-        }
+        None => super::authority::new_agent_pdf_path(effective_controller)
+            .map_err(|error| IpcError::new(IpcErrorCode::IoError, error))?,
     };
     let target = resolve_screenshot_path(&raw)?;
     if let Some(root) = super::authority::agent_pdf_root() {
@@ -2747,5 +2783,74 @@ mod phase1_runtime_tests {
             &batch_custom_shot,
             ToolId::Batch
         ));
+        assert_eq!(
+            unconfined_remote_output_paths(&batch_custom_shot),
+            vec!["/tmp/batch-escape.png"]
+        );
+
+        assert!(tool_requires_remote_approval(ToolId::DownloadStart));
+        let download_start = BrowserCliRequest::Download {
+            browser_id: Some("b1".into()),
+            url: Some("https://example.test/file.bin".into()),
+            path: Some("/tmp/file.bin".into()),
+            id: None,
+            action: "start".into(),
+        };
+        assert!(request_requires_remote_approval(
+            &download_start,
+            ToolId::DownloadStart
+        ));
+
+        // Confined screenshot paths are skipped while unconfined paths are returned.
+        if let Some(shot_root) = super::super::authority::agent_screenshot_root() {
+            let confined = shot_root
+                .join("local")
+                .join("safe.png")
+                .to_string_lossy()
+                .into_owned();
+            let mixed_batch = BrowserCliRequest::Batch {
+                browser_id: "b1".into(),
+                steps: vec![
+                    crate::browser_cli::BatchStep::Screenshot {
+                        out_path: Some(confined),
+                        full_page: false,
+                        reference: None,
+                        annotated: false,
+                    },
+                    crate::browser_cli::BatchStep::Screenshot {
+                        out_path: Some("/tmp/real-custom.png".into()),
+                        full_page: false,
+                        reference: None,
+                        annotated: false,
+                    },
+                ],
+                stop_on_error: true,
+            };
+            assert_eq!(
+                unconfined_remote_output_paths(&mixed_batch),
+                vec!["/tmp/real-custom.png"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_pdf_target_path_preserves_captured_controller_across_run_blocking() {
+        let Some(pdf_root) = super::super::authority::agent_pdf_root() else {
+            return;
+        };
+        let controller_id = ControllerId::generate();
+        let expected_dir = super::super::authority::agent_pdf_dir(&pdf_root, Some(&controller_id));
+        let target = ADMITTED_CONTROLLER
+            .scope(controller_id, async {
+                let captured = ADMITTED_CONTROLLER.try_with(|id| id.to_string()).ok();
+                ferryx_foundation::blocking::run_blocking(move || {
+                    resolve_pdf_target_path(None, captured.as_deref())
+                })
+                .await
+            })
+            .await
+            .expect("resolve per-controller pdf target across run_blocking");
+        assert_eq!(target.parent(), Some(expected_dir.as_path()));
+        let _ = std::fs::remove_dir_all(&expected_dir);
     }
 }

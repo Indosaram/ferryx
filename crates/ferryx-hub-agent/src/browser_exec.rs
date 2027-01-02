@@ -12,7 +12,7 @@
 //!   live `steer` interruption, FIFO `queue` draining, `WaitingUser` handoff/resume, timeout
 //!   enforcement, and browser bridge execution.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -352,6 +352,27 @@ impl Default for BrowserExecRequest {
     }
 }
 
+/// Returns `true` when `profile` names a private/incognito profile (`"private"`, `"private-*"`,
+/// `"private:*"`, or `"subprofile:private:*"`, case-insensitively) that must never be persisted.
+pub fn is_private_profile_name(profile: Option<&str>) -> bool {
+    let Some(raw) = profile.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    lower == "private"
+        || lower.starts_with("private-")
+        || lower.starts_with("private:")
+        || lower == "subprofile:private"
+        || lower.starts_with("subprofile:private:")
+}
+
+/// Returns `true` when `host` targets the local desktop browser (`None`, blank, or `"local"`).
+pub fn is_local_host_target(host: Option<&str>) -> bool {
+    host.map(str::trim)
+        .filter(|h| !h.is_empty())
+        .is_none_or(|h| h.eq_ignore_ascii_case("local"))
+}
+
 impl BrowserExecRequest {
     /// Validates request parameters before creating a session.
     pub fn validate(&self) -> Result<()> {
@@ -363,9 +384,20 @@ impl BrowserExecRequest {
         }
         if let Some(profile) = self.profile.as_deref() {
             validate_identifier("profile", profile)?;
+            if is_private_profile_name(Some(profile)) && self.save_session {
+                return Err(HubError::config(
+                    "cannot persist a private browser profile session (`saveSession=true` is not allowed for private profiles)",
+                ));
+            }
         }
         if let Some(host) = self.host.as_deref() {
             validate_identifier("host", host)?;
+            if !is_local_host_target(Some(host)) {
+                return Err(HubError::config(format!(
+                    "remote-host browser exec (`host={}`) is not supported yet; omit `host` or use `local` to execute against the local browser",
+                    host.trim()
+                )));
+            }
         }
         if let Some(title) = self.title.as_deref() {
             let trimmed = title.trim();
@@ -653,8 +685,119 @@ impl Default for PersistedExecStore {
 struct StoreInner {
     save_sessions_default: bool,
     sessions: HashMap<String, BrowserExecSession>,
+    running_sessions: HashSet<String>,
     active_turns: HashMap<String, ActiveTurnHandle>,
     write_seq: u64,
+}
+
+/// RAII claim ensuring at most one `run_session` loop drives a session at a time, released
+/// automatically even if the driving future is cancelled/dropped mid-turn.
+struct SessionRunGuard {
+    store: Arc<BrowserExecSessionStore>,
+    session_id: String,
+}
+
+impl Drop for SessionRunGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .store
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        guard.running_sessions.remove(&self.session_id);
+    }
+}
+
+/// RAII guard spanning one active turn until `finish_turn_async` takes over; if the driving
+/// future is cancelled/dropped mid-turn, `Drop` cleans up `active_turns` and settles any still
+/// `Running` turn/session to `Stopped` so the session is never wedged.
+struct ActiveTurnGuard {
+    store: Arc<BrowserExecSessionStore>,
+    session_id: String,
+    turn_id: String,
+    armed: bool,
+}
+
+impl ActiveTurnGuard {
+    fn new(store: Arc<BrowserExecSessionStore>, session_id: String, turn_id: String) -> Self {
+        Self {
+            store,
+            session_id,
+            turn_id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut guard = self
+            .store
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if guard
+            .active_turns
+            .get(&self.session_id)
+            .is_some_and(|handle| handle.turn_id == self.turn_id)
+        {
+            if let Some(handle) = guard.active_turns.remove(&self.session_id) {
+                let _ = handle.cancel_tx.send(TurnCancelReason::Stop);
+            }
+        }
+        let now = now_ms();
+        let should_persist = if let Some(session) = guard.sessions.get_mut(&self.session_id) {
+            let mut changed = false;
+            if let Some(turn) = session
+                .turns
+                .iter_mut()
+                .rev()
+                .find(|t| t.turn_id == self.turn_id)
+            {
+                if turn.status == BrowserExecTurnStatus::Running {
+                    turn.status = BrowserExecTurnStatus::Stopped;
+                    turn.finished_at_ms.get_or_insert(now);
+                    changed = true;
+                }
+            }
+            if session.status == BrowserExecStatus::Running {
+                session.status = BrowserExecStatus::Stopped;
+                changed = true;
+            }
+            if changed {
+                session.updated_at_ms = now;
+            }
+            changed
+                && session.save_session
+                && !session.incognito
+                && !is_private_profile_name(session.profile.as_deref())
+        } else {
+            false
+        };
+        let pending = if should_persist {
+            self.store.prepare_persist(&mut guard).ok().flatten()
+        } else {
+            None
+        };
+        drop(guard);
+        if let Some(pending) = pending {
+            let io_lock = Arc::clone(&self.store.io_lock);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = write_pending_persist(&io_lock, pending);
+                });
+            } else {
+                let _ = write_pending_persist(&io_lock, pending);
+            }
+        }
+    }
 }
 
 struct PendingPersist {
@@ -683,8 +826,8 @@ impl BrowserExecSessionStore {
         let persisted = read_store_file(&path)?;
         let mut sessions = HashMap::with_capacity(persisted.sessions.len());
         for mut session in persisted.sessions {
-            // Defense in depth: never retain an incognito session if hand-edited onto disk.
-            if session.incognito {
+            // Defense in depth: never retain an incognito/private session if hand-edited onto disk.
+            if session.incognito || is_private_profile_name(session.profile.as_deref()) {
                 continue;
             }
             // Any turn left `Running` across a process crash is settled as `Stopped`.
@@ -704,6 +847,7 @@ impl BrowserExecSessionStore {
             inner: Mutex::new(StoreInner {
                 save_sessions_default: persisted.save_sessions_default,
                 sessions,
+                running_sessions: HashSet::new(),
                 active_turns: HashMap::new(),
                 write_seq: 0,
             }),
@@ -728,6 +872,7 @@ impl BrowserExecSessionStore {
             inner: Mutex::new(StoreInner {
                 save_sessions_default: true,
                 sessions: HashMap::new(),
+                running_sessions: HashSet::new(),
                 active_turns: HashMap::new(),
                 write_seq: 0,
             }),
@@ -740,13 +885,38 @@ impl BrowserExecSessionStore {
         self.storage_path.as_deref()
     }
 
-    /// Returns whether `id` currently has an active turn running.
+    /// Returns whether `id` currently has an active runner or turn running.
     pub fn is_session_running(&self, id: &str) -> bool {
+        let trimmed = id.trim();
         let guard = self
             .inner
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
-        guard.active_turns.contains_key(id.trim())
+        guard.running_sessions.contains(trimmed) || guard.active_turns.contains_key(trimmed)
+    }
+
+    fn try_claim_runner(self: &Arc<Self>, session_id: &str) -> Result<SessionRunGuard> {
+        let trimmed_id = session_id.trim();
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !guard.sessions.contains_key(trimmed_id) {
+            return Err(HubError::message(format!(
+                "browser exec session `{trimmed_id}` not found"
+            )));
+        }
+        if guard.active_turns.contains_key(trimmed_id)
+            || !guard.running_sessions.insert(trimmed_id.to_owned())
+        {
+            return Err(HubError::message(format!(
+                "browser exec session `{trimmed_id}` is busy: a turn is already running"
+            )));
+        }
+        Ok(SessionRunGuard {
+            store: Arc::clone(self),
+            session_id: trimmed_id.to_owned(),
+        })
     }
 
     /// Current default policy for persisting new non-incognito sessions.
@@ -806,8 +976,11 @@ impl BrowserExecSessionStore {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
 
-        // Incognito sessions are strictly RAM-only, even if the caller passed save_session=true.
-        let save_session = if request.incognito {
+        // Incognito and private-profile sessions are strictly RAM-only, even if the caller passed
+        // save_session=true.
+        let effective_incognito =
+            request.incognito || is_private_profile_name(request.profile.as_deref());
+        let save_session = if effective_incognito {
             false
         } else {
             request.save_session
@@ -820,7 +993,7 @@ impl BrowserExecSessionStore {
             id: format!("bses_{}", uuid::Uuid::new_v4().simple()),
             title,
             status: BrowserExecStatus::Queued,
-            profile: if request.incognito {
+            profile: if effective_incognito {
                 None
             } else {
                 request
@@ -828,7 +1001,7 @@ impl BrowserExecSessionStore {
                     .map(|p| p.trim().to_owned())
                     .filter(|p| !p.is_empty())
             },
-            incognito: request.incognito,
+            incognito: effective_incognito,
             host: request
                 .host
                 .map(|h| h.trim().to_owned())
@@ -915,7 +1088,12 @@ impl BrowserExecSessionStore {
             .sessions
             .values()
             .filter(|s| include_archived || s.status != BrowserExecStatus::Archived)
-            .filter(|s| include_unsaved || (s.save_session && !s.incognito))
+            .filter(|s| {
+                include_unsaved
+                    || (s.save_session
+                        && !s.incognito
+                        && !is_private_profile_name(s.profile.as_deref()))
+            })
             .filter(|s| {
                 host_filter.is_none_or(|h| {
                     s.host
@@ -968,11 +1146,16 @@ impl BrowserExecSessionStore {
             .ok_or_else(|| HubError::message(format!("browser exec session `{trimmed}` not found")))
     }
 
-    fn resume_session_in_memory(
+    fn resume_session_in_memory_inner(
         &self,
         id: &str,
         prompt: Option<String>,
-    ) -> Result<(BrowserExecSession, Option<PendingPersist>)> {
+        claim_store: Option<&Arc<Self>>,
+    ) -> Result<(
+        BrowserExecSession,
+        Option<PendingPersist>,
+        Option<SessionRunGuard>,
+    )> {
         let trimmed_id = id.trim();
         let cleaned_prompt = match prompt {
             Some(raw) => {
@@ -986,6 +1169,8 @@ impl BrowserExecSessionStore {
             .inner
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
+        let already_running = guard.running_sessions.contains(trimmed_id)
+            || guard.active_turns.contains_key(trimmed_id);
         let session = guard.sessions.get_mut(trimmed_id).ok_or_else(|| {
             HubError::message(format!("browser exec session `{trimmed_id}` not found"))
         })?;
@@ -1026,6 +1211,7 @@ impl BrowserExecSessionStore {
                     session.queued_prompts.push_back(continuation);
                 }
                 BrowserExecStatus::Running => {}
+                BrowserExecStatus::Queued if already_running => {}
                 BrowserExecStatus::Queued
                 | BrowserExecStatus::Completed
                 | BrowserExecStatus::Failed
@@ -1043,12 +1229,45 @@ impl BrowserExecSessionStore {
         session.error = None;
         session.updated_at_ms = now_ms();
         let snapshot = session.clone();
-        let pending = if snapshot.save_session && !snapshot.incognito {
+        let run_guard = match claim_store {
+            Some(store_arc) if !already_running => {
+                guard.running_sessions.insert(trimmed_id.to_owned());
+                Some(SessionRunGuard {
+                    store: Arc::clone(store_arc),
+                    session_id: trimmed_id.to_owned(),
+                })
+            }
+            _ => None,
+        };
+        let pending = if snapshot.save_session
+            && !snapshot.incognito
+            && !is_private_profile_name(snapshot.profile.as_deref())
+        {
             self.prepare_persist(&mut guard)?
         } else {
             None
         };
+        Ok((snapshot, pending, run_guard))
+    }
+
+    fn resume_session_in_memory(
+        &self,
+        id: &str,
+        prompt: Option<String>,
+    ) -> Result<(BrowserExecSession, Option<PendingPersist>)> {
+        let (snapshot, pending, _) = self.resume_session_in_memory_inner(id, prompt, None)?;
         Ok((snapshot, pending))
+    }
+
+    async fn resume_session_and_claim_async(
+        self: &Arc<Self>,
+        id: &str,
+        prompt: Option<String>,
+    ) -> Result<(BrowserExecSession, Option<SessionRunGuard>)> {
+        let (snapshot, pending, run_guard) =
+            self.resume_session_in_memory_inner(id, prompt, Some(self))?;
+        self.commit_persist_async(pending).await?;
+        Ok((snapshot, run_guard))
     }
 
     /// Resumes an existing non-archived session, optionally appending a new prompt to execute.
@@ -1458,6 +1677,30 @@ impl BrowserExecSessionStore {
         Ok(next)
     }
 
+    async fn begin_next_turn_guarded_async(
+        self: &Arc<Self>,
+        session_id: &str,
+    ) -> Result<
+        Option<(
+            BrowserExecSession,
+            BrowserExecTurn,
+            TurnCancelReceiver,
+            ActiveTurnGuard,
+        )>,
+    > {
+        let (next, pending) = self.begin_next_turn_in_memory(session_id)?;
+        let Some((snapshot, turn, cancel_rx)) = next else {
+            return Ok(None);
+        };
+        let guard = ActiveTurnGuard::new(
+            Arc::clone(self),
+            session_id.to_owned(),
+            turn.turn_id.clone(),
+        );
+        self.commit_persist_async(pending).await?;
+        Ok(Some((snapshot, turn, cancel_rx, guard)))
+    }
+
     fn finish_turn_in_memory(
         &self,
         session_id: &str,
@@ -1623,8 +1866,11 @@ impl BrowserExecSessionStore {
         let mut persistable: Vec<BrowserExecSession> = inner
             .sessions
             .values()
-            // Strict privacy fence: incognito and unsaved sessions are NEVER written to disk.
-            .filter(|s| s.save_session && !s.incognito)
+            // Strict privacy fence: incognito, private-profile, and unsaved sessions are NEVER
+            // written to disk.
+            .filter(|s| {
+                s.save_session && !s.incognito && !is_private_profile_name(s.profile.as_deref())
+            })
             .cloned()
             .collect();
         persistable.sort_by(|a, b| a.created_at_ms.cmp(&b.created_at_ms).then_with(|| a.id.cmp(&b.id)));
@@ -2124,9 +2370,18 @@ impl BrowserExecEngine {
 
     /// Drives pending prompts (steering prompt first, then FIFO queue) for `session_id`.
     pub async fn run_session(&self, session_id: &str) -> Result<BrowserExecSession> {
+        let run_guard = self.store.try_claim_runner(session_id)?;
+        self.run_session_with_guard(run_guard).await
+    }
+
+    async fn run_session_with_guard(
+        &self,
+        run_guard: SessionRunGuard,
+    ) -> Result<BrowserExecSession> {
+        let session_id = run_guard.session_id.as_str();
         loop {
-            let Some((session_snapshot, turn, mut cancel_watch)) =
-                self.store.begin_next_turn_async(session_id).await?
+            let Some((session_snapshot, turn, mut cancel_watch, mut turn_guard)) =
+                self.store.begin_next_turn_guarded_async(session_id).await?
             else {
                 return self.store.inspect_session(session_id);
             };
@@ -2199,6 +2454,7 @@ impl BrowserExecEngine {
                     | TurnSettlement::Interrupted { .. }
                     | TurnSettlement::WaitingUser { .. }
             );
+            turn_guard.disarm();
             let updated = self
                 .store
                 .finish_turn_async(session_id, &turn.turn_id, settlement)
@@ -2220,16 +2476,22 @@ impl BrowserExecEngine {
     }
 
     /// Resumes `session_id` with an optional follow-up prompt and executes queued turns.
+    ///
+    /// Atomically claims the session runner under the store lock so concurrent `resume_and_run`
+    /// calls queue onto the active runner instead of racing into `SESSION_BUSY`.
     pub async fn resume_and_run(
         &self,
         session_id: &str,
         prompt: Option<String>,
     ) -> Result<BrowserExecSession> {
-        let resumed = self.store.resume_session_async(session_id, prompt).await?;
-        if self.store.is_session_running(session_id) {
+        let (resumed, run_guard) = self
+            .store
+            .resume_session_and_claim_async(session_id, prompt)
+            .await?;
+        let Some(run_guard) = run_guard else {
             return Ok(resumed);
-        }
-        self.run_session(session_id).await
+        };
+        self.run_session_with_guard(run_guard).await
     }
 }
 
@@ -2844,7 +3106,7 @@ mod tests {
             .create_session(BrowserExecRequest {
                 prompt: "Audit dashboard".into(),
                 profile: Some("ops".into()),
-                host: Some("studio-mac".into()),
+                host: Some("local".into()),
                 model: Some("claude-sonnet".into()),
                 effort: ExecEffort::Ultrabrowse,
                 speed: ExecSpeed::Ultrafast,
@@ -2855,7 +3117,6 @@ mod tests {
             .unwrap();
         let instr = build_browser_exec_instructions(&normal, "Audit dashboard");
         assert!(instr.system_prompt.contains("Target browser profile: `ops`"));
-        assert!(instr.system_prompt.contains("paired remote host `studio-mac`"));
         assert!(instr.system_prompt.contains("ASK policy"));
         assert!(instr.system_prompt.contains("Ultrabrowse mode"));
         assert!(instr.system_prompt.contains("Ultrafast pacing"));
@@ -3012,7 +3273,7 @@ mod tests {
             .create_session(BrowserExecRequest {
                 prompt: "Open https://example.com".into(),
                 profile: Some("work".into()),
-                host: Some("studio".into()),
+                host: Some("local".into()),
                 permission: ExecPermission::Guard,
                 ..BrowserExecRequest::default()
             })
@@ -3020,14 +3281,14 @@ mod tests {
         let nav = build_bridge_nav_args(&work_session, None, "https://example.com/");
         assert_eq!(nav["profile"], "work");
         assert_eq!(nav["incognito"], false);
-        assert_eq!(nav["host"], "studio");
+        assert_eq!(nav["host"], "local");
 
         let incog_session = store
             .create_session(BrowserExecRequest {
                 prompt: "Open https://example.com".into(),
                 profile: Some("work".into()),
                 incognito: true,
-                host: Some("studio".into()),
+                host: Some("local".into()),
                 permission: ExecPermission::FullAccess,
                 ..BrowserExecRequest::default()
             })
@@ -3035,7 +3296,7 @@ mod tests {
         let incog_nav = build_bridge_nav_args(&incog_session, None, "https://example.com/");
         assert_eq!(incog_nav["incognito"], true);
         assert!(incog_nav.get("profile").is_none());
-        assert_eq!(incog_nav["host"], "studio");
+        assert_eq!(incog_nav["host"], "local");
 
         // Ask blocks mutating actions; allows read-only checks.
         assert!(permission_gate_reason(
@@ -3072,5 +3333,231 @@ mod tests {
             Some("https://shop.example.com/checkout")
         )
         .is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_run_session_future_drops_active_turn_and_stays_resumable() {
+        let store = Arc::new(BrowserExecSessionStore::in_memory());
+        let blocking_runner = Arc::new(MockRunner::blocking_first());
+        let engine = Arc::new(BrowserExecEngine::new(store.clone(), blocking_runner.clone()));
+
+        let created = engine
+            .create_session_async(BrowserExecRequest {
+                prompt: "in-flight task".into(),
+                ..BrowserExecRequest::default()
+            })
+            .await
+            .unwrap();
+
+        let eng_clone = engine.clone();
+        let sid = created.id.clone();
+        let handle = tokio::spawn(async move { eng_clone.run_session(&sid).await });
+        blocking_runner.started.notified().await;
+        assert!(store.is_session_running(&created.id));
+
+        // Simulate client disconnect / task cancellation dropping `run_session` mid-turn.
+        handle.abort();
+        let _ = handle.await;
+
+        assert!(
+            !store.is_session_running(&created.id),
+            "ActiveTurnGuard and SessionRunGuard must clean up when future is dropped"
+        );
+        let settled = store.inspect_session(&created.id).unwrap();
+        assert_eq!(settled.status, BrowserExecStatus::Stopped);
+        assert_eq!(settled.turns.len(), 1);
+        assert_eq!(settled.turns[0].status, BrowserExecTurnStatus::Stopped);
+
+        // Session is no longer wedged and resumes cleanly on the next call.
+        let fresh_engine = BrowserExecEngine::new(store, Arc::new(MockRunner::immediate()));
+        let resumed = fresh_engine
+            .resume_and_run(&created.id, Some("follow up after cancel".into()))
+            .await
+            .unwrap();
+        assert_eq!(resumed.status, BrowserExecStatus::Completed);
+        assert_eq!(
+            resumed.last_answer.as_deref(),
+            Some("done:follow up after cancel")
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_resume_and_run_avoids_busy_toctou_and_drains_both_prompts() {
+        let store = Arc::new(BrowserExecSessionStore::in_memory());
+        let seed_engine = BrowserExecEngine::new(store.clone(), Arc::new(MockRunner::immediate()));
+
+        // Seed a session into WaitingUser with an empty queue so only resumed prompts run.
+        let paused = seed_engine
+            .execute(BrowserExecRequest {
+                prompt: "NEEDS_USER initial pause".into(),
+                ..BrowserExecRequest::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(paused.status, BrowserExecStatus::WaitingUser);
+        assert!(paused.queued_prompts.is_empty());
+
+        let runner = Arc::new(MockRunner::blocking_first());
+        let engine = Arc::new(BrowserExecEngine::new(store.clone(), runner.clone()));
+
+        // 1. Pre-turn TOCTOU window: runner claim is held before `begin_next_turn`, and a
+        //    concurrent `resume_and_run` queues onto the session instead of returning SESSION_BUSY.
+        {
+            let pre_claim = store.try_claim_runner(&paused.id).unwrap();
+            let queued = engine
+                .resume_and_run(&paused.id, Some("queued-under-claim".into()))
+                .await
+                .expect("resume_and_run must not fail busy while runner claim is held");
+            assert_eq!(queued.queued_prompts.back().map(String::as_str), Some("queued-under-claim"));
+            drop(pre_claim);
+        }
+        // Drain that queued prompt cleanly via immediate runner before testing concurrent active run.
+        let drained = seed_engine.run_session(&paused.id).await.unwrap();
+        assert_eq!(drained.status, BrowserExecStatus::Completed);
+        assert_eq!(drained.last_answer.as_deref(), Some("done:queued-under-claim"));
+
+        // 2. Concurrent active-turn `resume_and_run`: first caller claims runner and blocks in
+        //    turn 1; second caller queues follow-up without SESSION_BUSY and returns immediately;
+        //    first caller drains both prompts in order once unblocked.
+        let e1 = engine.clone();
+        let id1 = paused.id.clone();
+        let t1 = tokio::spawn(async move { e1.resume_and_run(&id1, Some("first".into())).await });
+        runner.started.notified().await;
+
+        let r2 = engine
+            .resume_and_run(&paused.id, Some("second".into()))
+            .await
+            .expect("second resume_and_run must queue cleanly instead of returning SESSION_BUSY");
+        assert_eq!(r2.queued_prompts.back().map(String::as_str), Some("second"));
+
+        runner.release.notify_one();
+        let r1 = t1
+            .await
+            .unwrap()
+            .expect("first resume_and_run must drain both prompts cleanly");
+        assert_eq!(r1.status, BrowserExecStatus::Completed);
+        assert_eq!(r1.last_answer.as_deref(), Some("done:second"));
+
+        let ran: Vec<String> = runner
+            .executed_prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(p, _)| p.clone())
+            .collect();
+        assert_eq!(ran, vec!["first".to_string(), "second".to_string()]);
+    }
+
+    #[test]
+    fn non_local_host_fails_closed_in_validation_and_create_session() {
+        let store = BrowserExecSessionStore::in_memory();
+        for remote in ["air", "studio-mac", "cloud-box-1"] {
+            let req = BrowserExecRequest {
+                prompt: "Inspect page".into(),
+                host: Some(remote.into()),
+                ..BrowserExecRequest::default()
+            };
+            let err = req.validate().unwrap_err();
+            assert!(matches!(err, HubError::Config(_)), "{err:?}");
+            assert!(
+                err.to_string().contains("not supported"),
+                "expected clear unsupported message, got: {err}"
+            );
+            assert!(matches!(
+                store.create_session(req),
+                Err(HubError::Config(_))
+            ));
+        }
+
+        // Local host targets remain permitted.
+        for local in [None, Some("local"), Some("LOCAL")] {
+            let req = BrowserExecRequest {
+                prompt: "Inspect local page".into(),
+                host: local.map(str::to_owned),
+                ..BrowserExecRequest::default()
+            };
+            assert!(store.create_session(req).is_ok());
+        }
+    }
+
+    #[test]
+    fn private_profile_name_privacy_fence_rejects_save_normalizes_and_never_persists() {
+        assert!(is_private_profile_name(Some("private")));
+        assert!(is_private_profile_name(Some("Private")));
+        assert!(is_private_profile_name(Some("PRIVATE")));
+        assert!(is_private_profile_name(Some("private-qa")));
+        assert!(is_private_profile_name(Some("private:tab1")));
+        assert!(is_private_profile_name(Some("subprofile:private:work")));
+        assert!(!is_private_profile_name(None));
+        assert!(!is_private_profile_name(Some("default")));
+        assert!(!is_private_profile_name(Some("work")));
+        assert!(!is_private_profile_name(Some("privateer")));
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("browser").join("exec-sessions.json");
+        let store = BrowserExecSessionStore::open(&store_path).unwrap();
+
+        // Private profile + save_session=true must be rejected in validation.
+        for bad_profile in ["private", "Private", "private-1", "private:abc"] {
+            let req = BrowserExecRequest {
+                prompt: "secret".into(),
+                profile: Some(bad_profile.into()),
+                save_session: true,
+                ..BrowserExecRequest::default()
+            };
+            assert!(
+                matches!(req.validate(), Err(HubError::Config(_))),
+                "profile `{bad_profile}` with save_session=true must be rejected"
+            );
+        }
+
+        // Private profile with save_session=false normalizes to incognito RAM-only session.
+        let normalized = store
+            .create_session(BrowserExecRequest {
+                prompt: "PRIVATE_PROFILE_SECRET".into(),
+                profile: Some("Private-QA".into()),
+                incognito: false,
+                save_session: false,
+                ..BrowserExecRequest::default()
+            })
+            .unwrap();
+        assert!(normalized.incognito);
+        assert!(normalized.profile.is_none());
+        assert!(!normalized.save_session);
+
+        // Save one normal session so the store file is written, then verify no private leakage.
+        let normal = store
+            .create_session(BrowserExecRequest {
+                prompt: "normal task".into(),
+                profile: Some("work".into()),
+                save_session: true,
+                ..BrowserExecRequest::default()
+            })
+            .unwrap();
+        let on_disk = std::fs::read_to_string(&store_path).unwrap();
+        assert!(on_disk.contains(&normal.id));
+        assert!(!on_disk.contains(&normalized.id));
+        assert!(!on_disk.contains("PRIVATE_PROFILE_SECRET"));
+
+        // Defense in depth: hand-edited on-disk session with profile="private" is dropped on open.
+        let poisoned = json!({
+            "version": BROWSER_EXEC_STORE_VERSION,
+            "saveSessionsDefault": true,
+            "sessions": [
+                {
+                    "id": "bses_poisoned_private",
+                    "title": "Poisoned",
+                    "status": "completed",
+                    "profile": "Private",
+                    "incognito": false,
+                    "saveSession": true,
+                    "createdAtMs": 1,
+                    "updatedAtMs": 1
+                }
+            ]
+        });
+        std::fs::write(&store_path, serde_json::to_vec(&poisoned).unwrap()).unwrap();
+        let reopened = BrowserExecSessionStore::open(&store_path).unwrap();
+        assert!(reopened.inspect_session("bses_poisoned_private").is_err());
     }
 }

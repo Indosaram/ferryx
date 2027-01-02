@@ -24,10 +24,32 @@ pub const MAX_EXEC_TIMEOUT_SECS: u64 = 86_400;
 pub const BROWSER_EXEC_STORE_VERSION: u32 = 1;
 
 pub const EXIT_OK: i32 = 0;
+pub const EXIT_FAILED: i32 = 1;
 pub const EXIT_INVALID: i32 = 2;
 pub const EXIT_NOT_FOUND: i32 = 3;
 pub const EXIT_REFUSED: i32 = 4;
 pub const EXIT_UNAVAILABLE: i32 = 5;
+
+/// Returns `true` when `profile` names a private/incognito profile (`"private"`, `"private-*"`,
+/// `"private:*"`, or `"subprofile:private:*"`, case-insensitively) that must never be persisted.
+pub fn is_private_profile_name(profile: Option<&str>) -> bool {
+    let Some(raw) = profile.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    lower == "private"
+        || lower.starts_with("private-")
+        || lower.starts_with("private:")
+        || lower == "subprofile:private"
+        || lower.starts_with("subprofile:private:")
+}
+
+/// Returns `true` when `host` targets the local desktop browser (`None`, blank, or `"local"`).
+pub fn is_local_host_target(host: Option<&str>) -> bool {
+    host.map(str::trim)
+        .filter(|h| !h.is_empty())
+        .is_none_or(|h| h.eq_ignore_ascii_case("local"))
+}
 
 /// Reasoning / browsing effort level (wire-compatible with `ferryx_hub_agent::browser_exec::ExecEffort`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -366,16 +388,18 @@ impl LocalBrowserExecStore {
                 BROWSER_EXEC_STORE_VERSION
             ));
         }
-        parsed.sessions.retain(|s| !s.incognito);
+        parsed
+            .sessions
+            .retain(|s| !s.incognito && !is_private_profile_name(s.profile.as_deref()));
         Ok(parsed)
     }
 
     pub fn save(&self, data: &BrowserExecStoreData) -> Result<(), String> {
         let mut sanitized = data.clone();
         sanitized.version = BROWSER_EXEC_STORE_VERSION;
-        sanitized
-            .sessions
-            .retain(|s| s.save_session && !s.incognito);
+        sanitized.sessions.retain(|s| {
+            s.save_session && !s.incognito && !is_private_profile_name(s.profile.as_deref())
+        });
         sanitized.sessions.sort_by(|a, b| {
             a.created_at_ms
                 .cmp(&b.created_at_ms)
@@ -386,10 +410,13 @@ impl LocalBrowserExecStore {
         write_private_atomically(&self.path, &bytes)
     }
 
-    /// Upserts a non-incognito, saved session into the local store. Incognito or unsaved
-    /// sessions are intentionally ignored without touching disk.
+    /// Upserts a non-incognito, saved session into the local store. Incognito, private-profile,
+    /// or unsaved sessions are intentionally ignored without touching disk.
     pub fn upsert_session(&self, session: &BrowserExecSessionRecord) -> Result<(), String> {
-        if session.incognito || !session.save_session {
+        if session.incognito
+            || !session.save_session
+            || is_private_profile_name(session.profile.as_deref())
+        {
             return Ok(());
         }
         let mut data = self.load()?;
@@ -711,9 +738,9 @@ fn parse_browser_exec_args(
         i += 1;
     }
 
-    if incognito && save_session {
+    if (incognito || is_private_profile_name(profile.as_deref())) && save_session {
         return Err(
-            "cannot combine --incognito with --save-session: private incognito sessions are strictly RAM-only and never persisted to disk".to_owned(),
+            "cannot combine --incognito or a private --profile with --save-session: private sessions are strictly RAM-only and never persisted to disk".to_owned(),
         );
     }
 
@@ -852,12 +879,26 @@ pub fn resolve_hub_bearer_token() -> Option<String> {
 }
 
 /// Dispatches a parsed `browser exec` command to the Hub HTTP endpoint, syncing non-incognito
-/// saved sessions into `store` and returning formatted stdout output.
-pub async fn execute_browser_exec_cli(
+/// saved sessions into `store` and returning `(formatted_stdout, exit_code)`.
+///
+/// Fails closed when `--host` targets a non-local machine and returns [`EXIT_FAILED`] when the
+/// session completes with [`BrowserExecStatus::Failed`] while still returning its formatted output.
+pub async fn execute_browser_exec_cli_with_status(
     command: &BrowserExecCliCommand,
     store: &LocalBrowserExecStore,
     hub_base_url: Option<&str>,
-) -> Result<String, BrowserExecCliError> {
+) -> Result<(String, i32), BrowserExecCliError> {
+    if !is_local_host_target(command.host.as_deref()) {
+        let remote = command.host.as_deref().unwrap_or("").trim();
+        return Err(BrowserExecCliError::new(
+            "INVALID_REQUEST",
+            format!(
+                "remote-host `browser exec` (--host {remote}) is not supported yet; omit --host or use --host local to run against the local browser"
+            ),
+            EXIT_INVALID,
+        ));
+    }
+
     let Some(base_url) = hub_base_url.map(str::trim).filter(|s| !s.is_empty()) else {
         return Err(BrowserExecCliError::new(
             "HUB_UNAVAILABLE",
@@ -866,7 +907,9 @@ pub async fn execute_browser_exec_cli(
         ));
     };
 
-    let effective_save = if command.incognito {
+    let effective_incognito =
+        command.incognito || is_private_profile_name(command.profile.as_deref());
+    let effective_save = if effective_incognito {
         false
     } else if command.save_session {
         true
@@ -878,7 +921,7 @@ pub async fn execute_browser_exec_cli(
     };
 
     let target_desc = command.host.as_deref().unwrap_or("local");
-    let profile_desc = if command.incognito {
+    let profile_desc = if effective_incognito {
         "incognito"
     } else {
         command.profile.as_deref().unwrap_or("default")
@@ -890,8 +933,8 @@ pub async fn execute_browser_exec_cli(
 
     let payload = json!({
         "prompt": command.prompt,
-        "profile": if command.incognito { Value::Null } else { json!(command.profile) },
-        "incognito": command.incognito,
+        "profile": if effective_incognito { Value::Null } else { json!(command.profile) },
+        "incognito": effective_incognito,
         "host": command.host,
         "model": command.model,
         "effort": command.effort,
@@ -984,9 +1027,13 @@ pub async fn execute_browser_exec_cli(
             )
         })?;
 
-    // Enforce incognito privacy fence client-side too.
-    if command.incognito || session.incognito {
+    // Enforce incognito/private privacy fence client-side too.
+    if effective_incognito
+        || session.incognito
+        || is_private_profile_name(session.profile.as_deref())
+    {
         session.incognito = true;
+        session.profile = None;
         session.save_session = false;
     } else if effective_save && session.save_session {
         if let Err(err) = store.upsert_session(&session) {
@@ -998,8 +1045,26 @@ pub async fn execute_browser_exec_cli(
         "[browser exec] session {} finished with status {}",
         session.id, session.status
     );
-    format_browser_exec_output(&session, command.json)
-        .map_err(|err| BrowserExecCliError::new("FORMAT_ERROR", err, EXIT_UNAVAILABLE))
+    let formatted = format_browser_exec_output(&session, command.json)
+        .map_err(|err| BrowserExecCliError::new("FORMAT_ERROR", err, EXIT_UNAVAILABLE))?;
+    let exit_code = if session.status == BrowserExecStatus::Failed {
+        EXIT_FAILED
+    } else {
+        EXIT_OK
+    };
+    Ok((formatted, exit_code))
+}
+
+/// Dispatches a parsed `browser exec` command to the Hub HTTP endpoint, syncing non-incognito
+/// saved sessions into `store` and returning formatted stdout output.
+pub async fn execute_browser_exec_cli(
+    command: &BrowserExecCliCommand,
+    store: &LocalBrowserExecStore,
+    hub_base_url: Option<&str>,
+) -> Result<String, BrowserExecCliError> {
+    execute_browser_exec_cli_with_status(command, store, hub_base_url)
+        .await
+        .map(|(output, _)| output)
 }
 
 /// Formats a [`BrowserExecSessionRecord`] for stdout (JSON or concise human summary).
@@ -1059,14 +1124,17 @@ pub fn run_browser_exec_cli(command: BrowserExecCliCommand) -> Result<(), String
         .map_err(|err| err.to_string())?;
     let store = LocalBrowserExecStore::default_location()?;
     let hub_url = resolve_hub_base_url();
-    let output = runtime
-        .block_on(execute_browser_exec_cli(
+    let (output, exit_code) = runtime
+        .block_on(execute_browser_exec_cli_with_status(
             &command,
             &store,
             hub_url.as_deref(),
         ))
         .map_err(|err| err.format_display(command.json))?;
     println!("{output}");
+    if exit_code != EXIT_OK {
+        return Err("browser exec session finished with status failed".to_owned());
+    }
     Ok(())
 }
 
@@ -1117,14 +1185,14 @@ pub fn run_browser_exec_cli_with_exit(args: &[String]) -> i32 {
         }
     };
     let hub_url = resolve_hub_base_url();
-    match runtime.block_on(execute_browser_exec_cli(
+    match runtime.block_on(execute_browser_exec_cli_with_status(
         &command,
         &store,
         hub_url.as_deref(),
     )) {
-        Ok(output) => {
+        Ok((output, exit_code)) => {
             println!("{output}");
-            EXIT_OK
+            exit_code
         }
         Err(err) => {
             if command.json {
@@ -1517,6 +1585,176 @@ mod tests {
         let disk_text = std::fs::read_to_string(store.path()).unwrap();
         assert!(!disk_text.contains("bses_private_1"));
         assert!(!disk_text.contains("Private lookup"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cli_enforces_private_profile_fence_remote_host_refusal_and_failed_exit_code() {
+        // 1. `--profile private --save-session` (and private-* / private:*) rejected at parse time.
+        for bad_profile in ["private", "Private", "private-qa", "private:1"] {
+            assert!(
+                parse_browser_exec_cli([
+                    "ferryx-cli",
+                    "browser",
+                    "exec",
+                    "--profile",
+                    bad_profile,
+                    "--save-session",
+                    "secret task"
+                ])
+                .unwrap()
+                .is_err(),
+                "`--profile {bad_profile} --save-session` must be rejected"
+            );
+        }
+
+        // 2. LocalBrowserExecStore::{upsert_session, save, load} strip private profiles.
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalBrowserExecStore::at(dir.path().join("browser").join("exec-sessions.json"));
+        let now = now_unix_ms();
+        let make_rec = |id: &str, profile: Option<&str>| BrowserExecSessionRecord {
+            id: id.to_owned(),
+            title: id.to_owned(),
+            status: BrowserExecStatus::Completed,
+            profile: profile.map(str::to_owned),
+            incognito: false,
+            host: None,
+            model: None,
+            effort: BrowserExecEffort::Medium,
+            speed: BrowserExecSpeed::Default,
+            permission: BrowserExecPermission::Guard,
+            timeout_secs: DEFAULT_EXEC_TIMEOUT_SECS,
+            save_session: true,
+            agent_label: None,
+            active_tab_id: None,
+            turns: Vec::new(),
+            queued_prompts: VecDeque::new(),
+            steer_prompt: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+            last_answer: None,
+            error: None,
+        };
+        store
+            .upsert_session(&make_rec("bses_priv_upsert", Some("Private")))
+            .unwrap();
+        assert!(!store.path().exists());
+
+        store
+            .save(&BrowserExecStoreData {
+                version: BROWSER_EXEC_STORE_VERSION,
+                save_sessions_default: true,
+                sessions: vec![
+                    make_rec("bses_ok_save", Some("work")),
+                    make_rec("bses_priv_save", Some("private-1")),
+                ],
+            })
+            .unwrap();
+        let raw_disk = std::fs::read_to_string(store.path()).unwrap();
+        assert!(raw_disk.contains("bses_ok_save"));
+        assert!(!raw_disk.contains("bses_priv_save"));
+
+        // Hand-edited private profile record on disk is stripped on load.
+        std::fs::write(
+            store.path(),
+            serde_json::to_vec(&BrowserExecStoreData {
+                version: BROWSER_EXEC_STORE_VERSION,
+                save_sessions_default: true,
+                sessions: vec![
+                    make_rec("bses_ok_load", Some("work")),
+                    make_rec("bses_priv_load", Some("private:secret")),
+                ],
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.sessions.len(), 1);
+        assert_eq!(loaded.sessions[0].id, "bses_ok_load");
+
+        // 3. Non-local --host fails closed with EXIT_INVALID before touching Hub.
+        let remote_cmd = parse_browser_exec_cli([
+            "ferryx-cli",
+            "browser",
+            "exec",
+            "--host",
+            "studio-mac",
+            "check remote page",
+        ])
+        .unwrap()
+        .unwrap();
+        let remote_err = execute_browser_exec_cli_with_status(&remote_cmd, &store, None)
+            .await
+            .unwrap_err();
+        assert_eq!(remote_err.code, "INVALID_REQUEST");
+        assert_eq!(remote_err.exit_code, EXIT_INVALID);
+        assert!(remote_err.message.contains("not supported"));
+
+        // 4. Failed session still renders output (with ok:false) and returns non-zero EXIT_FAILED.
+        let app = Router::new().route(
+            "/api/browser/exec",
+            post(|Json(body): Json<Value>| async move {
+                let now = now_unix_ms();
+                Json(json!({
+                    "ok": false,
+                    "session": {
+                        "id": "bses_failed_1",
+                        "title": body["prompt"].as_str().unwrap_or("fail"),
+                        "status": "failed",
+                        "profile": body["profile"],
+                        "incognito": body["incognito"],
+                        "host": body["host"],
+                        "effort": body["effort"],
+                        "speed": body["speed"],
+                        "permission": body["permission"],
+                        "timeoutSecs": body["timeoutSecs"],
+                        "saveSession": false,
+                        "turns": [],
+                        "queuedPrompts": [],
+                        "createdAtMs": now,
+                        "updatedAtMs": now,
+                        "error": "bridge rejected navigation"
+                    }
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let fail_json_cmd = parse_browser_exec_cli([
+            "ferryx-cli",
+            "browser",
+            "exec",
+            "--json",
+            "trigger failure",
+        ])
+        .unwrap()
+        .unwrap();
+        let (json_out, exit_code) =
+            execute_browser_exec_cli_with_status(&fail_json_cmd, &store, Some(&base_url))
+                .await
+                .unwrap();
+        assert_eq!(exit_code, EXIT_FAILED);
+        let parsed: Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["session"]["status"], "failed");
+        assert_eq!(parsed["session"]["error"], "bridge rejected navigation");
+
+        let fail_human_cmd =
+            parse_browser_exec_cli(["ferryx-cli", "browser", "exec", "trigger failure"])
+                .unwrap()
+                .unwrap();
+        let (human_out, human_exit) =
+            execute_browser_exec_cli_with_status(&fail_human_cmd, &store, Some(&base_url))
+                .await
+                .unwrap();
+        assert_eq!(human_exit, EXIT_FAILED);
+        assert!(human_out.contains("status: failed"));
+        assert!(human_out.contains("error: bridge rejected navigation"));
 
         server.abort();
     }

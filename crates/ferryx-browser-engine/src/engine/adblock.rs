@@ -130,24 +130,43 @@ pub(super) fn register_tab(browser_id: i32, tab: &str) {
 }
 
 /// Updates the top-level document host for `browser_id`, optionally resetting its per-page
-/// blocked counter on main-frame navigation (UI thread).
-pub(super) fn update_tab_url(browser_id: i32, url: &str, reset_count: bool) {
+/// blocked counter on main-frame navigation (UI thread). Returns the tab ID when a non-zero
+/// `blocked_count` was reset to `0` so the caller can emit a reset event to the host.
+fn update_tab_url_inner(browser_id: i32, url: &str, reset_count: bool) -> Option<String> {
     if browser_id <= 0 {
-        return;
+        return None;
     }
     let host = extract_host(url).unwrap_or_default();
     let mut tabs = TAB_STATE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(entry) = tabs.get_mut(&browser_id) {
-        if !host.is_empty() {
-            entry.page_host = host;
-        } else if reset_count {
-            entry.page_host.clear();
+    let entry = tabs.get_mut(&browser_id)?;
+    if !host.is_empty() {
+        entry.page_host = host;
+    } else if reset_count {
+        entry.page_host.clear();
+    }
+    if reset_count {
+        let had_blocks = entry.blocked_count > 0;
+        entry.blocked_count = 0;
+        if had_blocks && !entry.tab.is_empty() {
+            return Some(entry.tab.clone());
         }
-        if reset_count {
-            entry.blocked_count = 0;
-        }
+    }
+    None
+}
+
+/// Updates the top-level document host for `browser_id`, optionally resetting its per-page
+/// blocked counter on main-frame navigation (UI thread). When a non-zero counter resets to `0`,
+/// emits [`Event::AdblockBlocked`] with `count = 0` so the host clears stale counts on clean or
+/// allowlisted navigations.
+pub(super) fn update_tab_url(browser_id: i32, url: &str, reset_count: bool) {
+    if let Some(tab) = update_tab_url_inner(browser_id, url, reset_count) {
+        super::emit(Event::AdblockBlocked {
+            tab,
+            count: 0,
+            domain: String::new(),
+        });
     }
 }
 
@@ -458,6 +477,52 @@ mod tests {
         );
 
         forget_browser(101);
+        clear_all();
+    }
+
+    #[test]
+    fn update_tab_url_signals_reset_only_when_clearing_nonzero_count() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_all();
+        configure(
+            true,
+            vec!["doubleclick.net".into()],
+            vec!["trusted.example.com".into()],
+            Vec::new(),
+        );
+
+        register_tab(202, "tab-reset");
+        // Initial navigation with zero prior blocks does not emit a redundant reset.
+        assert_eq!(
+            update_tab_url_inner(202, "https://news.example.org/", true),
+            None
+        );
+
+        // Block one sub-resource on the page.
+        assert_eq!(
+            evaluate_request(202, "https://doubleclick.net/ad.js", None, false),
+            Some((Some("tab-reset".into()), 1, "doubleclick.net".into()))
+        );
+
+        // Non-reset URL update keeps the counter intact and emits no reset.
+        assert_eq!(
+            update_tab_url_inner(202, "https://news.example.org/#section", false),
+            None
+        );
+
+        // Main-frame navigation to a clean/allowlisted page resets count to 0 and signals reset.
+        assert_eq!(
+            update_tab_url_inner(202, "https://trusted.example.com/", true).as_deref(),
+            Some("tab-reset")
+        );
+
+        // Subsequent clean navigation has count 0 already, so no redundant reset is emitted.
+        assert_eq!(
+            update_tab_url_inner(202, "https://clean.example.org/", true),
+            None
+        );
+
+        forget_browser(202);
         clear_all();
     }
 }

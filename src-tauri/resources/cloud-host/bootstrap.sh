@@ -784,8 +784,12 @@ setup_browser_profile() {
     '~/'*) fx_profile_dir="$HOME/${fx_profile_dir#\~/}" ;;
   esac
   case "$fx_profile_dir" in
-    *'..'* | *[[:space:]]*) fail 1 "FX_CLOUD_BROWSER_PROFILE_DIR contains unsafe path characters" ;;
+    "$FX_RPC_DIR/browser-profiles/"*) ;;
+    *) fail 1 "FX_CLOUD_BROWSER_PROFILE_DIR must be under $FX_RPC_DIR/browser-profiles/" ;;
   esac
+  fx_slug="${fx_profile_dir#"$FX_RPC_DIR/browser-profiles/"}"
+  [ -n "$fx_slug" ] || fail 1 "FX_CLOUD_BROWSER_PROFILE_DIR must include a profile directory name"
+  require_plain_token "$fx_slug" "FX_CLOUD_BROWSER_PROFILE_DIR"
   mkdir -p "$FX_RPC_DIR" "$FX_RPC_DIR/browser-profiles" "$fx_profile_dir"
   chmod 700 "$FX_RPC_DIR" "$FX_RPC_DIR/browser-profiles" "$fx_profile_dir" 2>/dev/null || true
   fx_marker="$fx_profile_dir/.ferryx-browser-profile"

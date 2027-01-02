@@ -563,6 +563,21 @@ impl BrowserBridgeClient {
 
     /// Executes one hub browser action (`navigate`, `snapshot`, `eval`, `screenshot`, `upload`).
     pub async fn execute(&self, args: &Value) -> Result<Value> {
+        if let Some(raw_host) = args.get("host") {
+            if !raw_host.is_null() {
+                let Some(host) = raw_host.as_str() else {
+                    return Err(HubError::config(
+                        "invalid `host` value for browser bridge: expected string or null",
+                    ));
+                };
+                let trimmed = host.trim();
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("local") {
+                    return Err(HubError::config(format!(
+                        "remote-host browser bridge execution (`host={trimmed}`) is not supported yet; omit `host` or use `local`"
+                    )));
+                }
+            }
+        }
         let action = args
             .get("action")
             .and_then(Value::as_str)
@@ -1421,5 +1436,50 @@ mod tests {
             .is_err());
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn non_local_host_fails_closed_before_touching_local_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = BrowserBridgeClient::new(BrowserBridgeConfig {
+            runtime_dir: dir.path().to_path_buf(),
+            controllers_dir: None,
+            controller_id: None,
+            loopback_allowlist: LoopbackAllowlist::default(),
+            allowed_upload_roots: Vec::new(),
+            dns_resolver: mock_resolver(vec![(
+                "example.com",
+                vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+            )]),
+        });
+
+        let nav_err = client
+            .execute(&json!({
+                "action": "navigate",
+                "url": "https://example.com/",
+                "host": "studio-mac"
+            }))
+            .await
+            .unwrap_err();
+        assert!(matches!(nav_err, HubError::Config(_)), "{nav_err:?}");
+        assert!(nav_err.to_string().contains("not supported"));
+
+        let snap_err = client
+            .execute(&json!({
+                "action": "snapshot",
+                "host": "air"
+            }))
+            .await
+            .unwrap_err();
+        assert!(matches!(snap_err, HubError::Config(_)), "{snap_err:?}");
+
+        let bad_type_err = client
+            .execute(&json!({
+                "action": "snapshot",
+                "host": 123
+            }))
+            .await
+            .unwrap_err();
+        assert!(matches!(bad_type_err, HubError::Config(_)), "{bad_type_err:?}");
     }
 }

@@ -178,6 +178,16 @@ describe("browserParityIpc sub-profiles", () => {
 
     await removeBrowserSubProfile("default", "sandbox-1");
     expect(await listBrowserSubProfiles("default")).toHaveLength(0);
+
+    // Private profile is strictly rejected in fallback mode too.
+    await expect(createBrowserSubProfile("private", "bad-sub")).rejects.toMatchObject({
+      code: "INVALID_ARGUMENT",
+    });
+    await expect(
+      openBrowserSubProfileTab("private", "bad-sub", "https://example.com"),
+    ).rejects.toMatchObject({
+      code: "INVALID_ARGUMENT",
+    });
   });
 
   it("invokes exact Tauri sub-profile commands including cmd_browser_open_sub_profile_tab inside Tauri", async () => {

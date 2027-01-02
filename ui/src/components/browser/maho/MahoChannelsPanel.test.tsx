@@ -172,7 +172,14 @@ describe("browserParityIpc channels bridge", () => {
             available: true,
             running: true,
             holderLabel: "Mac Studio",
-            messengers: [{ id: "slack", buttons: true, maxText: 3900 }],
+            messengers: [
+              { id: "slack", buttons: true, maxText: 3900 },
+              { id: "discord", buttons: true, maxText: 2000 },
+            ],
+            slack: {
+              configured: true,
+              running: true,
+            },
             telegram: {
               configured: true,
               owner: true,
@@ -194,6 +201,7 @@ describe("browserParityIpc channels bridge", () => {
     const channels = await listBrowserChannels();
     expect(channels.find((item) => item.provider === "slack")?.status).toBe("online");
     expect(channels.find((item) => item.provider === "telegram")?.status).toBe("online");
+    // Discord is built-in in `messengers` only (no configured channel state) -> stays disconnected.
     expect(channels.find((item) => item.provider === "discord")?.status).toBe("disconnected");
   });
 

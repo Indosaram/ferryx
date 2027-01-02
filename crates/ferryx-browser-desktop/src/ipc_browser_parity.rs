@@ -11,7 +11,7 @@
 //! All synchronous disk and SQLite operations run on blocking threads via
 //! `ferryx_foundation::blocking::run_blocking`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -22,11 +22,11 @@ use tauri::{AppHandle, Manager, State};
 
 use crate::browser::adblock::{AdblockEngine, AdblockError};
 use crate::browser::library::context_awareness::{
-    ContextAwarenessError, ContextAwarenessSettings, ContextAwarenessStore,
+    redact_capture_text, ContextAwarenessError, ContextAwarenessSettings, ContextAwarenessStore,
 };
 use crate::browser::sub_profiles::{
-    is_valid_partition_token, partition_token, sanitize_slug, SubProfile, SubProfileError,
-    SubProfileManager, SUB_PROFILE_IDLE_TTL,
+    is_valid_partition_token, sanitize_slug, SubProfile, SubProfileError, SubProfileManager,
+    SUB_PROFILE_IDLE_TTL,
 };
 use crate::browser::{BrowserManager, BrowserProfileId, BrowserState, CreateBrowserRequest};
 use ferryx_foundation::blocking::run_blocking;
@@ -100,8 +100,8 @@ fn push_adblock_to_cef(engine: &AdblockEngine, profile: &str) {
             profile,
             snap.enabled,
             snap.blocked_domains,
-            snap.exception_domains,
             snap.allowed_hosts,
+            snap.exception_domains,
         );
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
@@ -277,7 +277,7 @@ pub async fn cmd_browser_adblock_set_site_exception<R: tauri::Runtime>(
     allowed: bool,
     browser_id: Option<String>,
 ) -> Result<BrowserAdblockStatusDto, IpcError> {
-    let (profile, _) = tab_profile_and_host(&app, browser_id.as_deref());
+    let (profile, tab_host) = tab_profile_and_host(&app, browser_id.as_deref());
     let profile_for_write = profile.clone();
     let (engine, normalized) = run_blocking(move || {
         let engine = adblock_engine(&app)?;
@@ -301,7 +301,7 @@ pub async fn cmd_browser_adblock_set_site_exception<R: tauri::Runtime>(
         &engine,
         &profile,
         browser_id,
-        Some(normalized),
+        tab_host.or(Some(normalized)),
     ))
 }
 
@@ -357,14 +357,10 @@ pub async fn cmd_browser_sub_profiles_create(
     note: Option<String>,
 ) -> Result<BrowserSubProfileDto, IpcError> {
     let profile = normalize_profile_id(&profile_id);
-    let mut created = SUB_PROFILES
-        .create(&profile, &name)
+    let cleaned_note = note.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let created = SUB_PROFILES
+        .create_with_note(&profile, &name, cleaned_note)
         .map_err(sub_profile_error_to_ipc)?;
-    if let Some(text) = note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        created = SUB_PROFILES
-            .note(&profile, &name, text)
-            .map_err(sub_profile_error_to_ipc)?;
-    }
     Ok(sub_profile_to_dto(created))
 }
 
@@ -400,8 +396,7 @@ fn resolve_sub_profile_for_open(
     if trimmed.is_empty() {
         return Err(sub_profile_error_to_ipc(SubProfileError::InvalidName));
     }
-    let expected_parent = sanitize_slug(profile)
-        .ok_or_else(|| sub_profile_error_to_ipc(SubProfileError::InvalidParentProfile))?;
+    let expected_parent = normalize_profile_id(profile);
     let entry = if is_valid_partition_token(trimmed) {
         let found = SUB_PROFILES.get(trimmed).ok_or_else(|| {
             sub_profile_error_to_ipc(SubProfileError::NotFound {
@@ -417,14 +412,22 @@ fn resolve_sub_profile_for_open(
         }
         found
     } else {
-        let (token, _, _) =
-            partition_token(profile, trimmed).map_err(sub_profile_error_to_ipc)?;
-        SUB_PROFILES.get(&token).ok_or_else(|| {
-            sub_profile_error_to_ipc(SubProfileError::NotFound {
-                parent_profile: expected_parent,
-                name: trimmed.to_string(),
+        let requested_slug = sanitize_slug(trimmed);
+        SUB_PROFILES
+            .list(&expected_parent)
+            .into_iter()
+            .find(|item| {
+                item.name.eq_ignore_ascii_case(trimmed)
+                    || requested_slug
+                        .as_deref()
+                        .is_some_and(|slug| item.slug == slug)
             })
-        })?
+            .ok_or_else(|| {
+                sub_profile_error_to_ipc(SubProfileError::NotFound {
+                    parent_profile: expected_parent,
+                    name: trimmed.to_string(),
+                })
+            })?
     };
 
     if !is_valid_partition_token(&entry.id) {
@@ -575,6 +578,47 @@ pub async fn cmd_browser_context_awareness_set_enabled<R: tauri::Runtime>(
     .await
 }
 
+fn filter_and_redact_context_hits(
+    hits: Vec<crate::browser::library::context_awareness::ContextSearchHit>,
+    settings: &ContextAwarenessSettings,
+    limit: usize,
+) -> Vec<BrowserContextHistoryHitDto> {
+    hits.into_iter()
+        .filter_map(|hit| {
+            if hit
+                .app_name
+                .as_deref()
+                .is_some_and(|app| settings.is_app_excluded(app))
+            {
+                return None;
+            }
+            let raw_url = hit.url?;
+            let parsed = url::Url::parse(raw_url.trim()).ok()?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return None;
+            }
+            let host = parsed.host_str()?;
+            if settings.is_domain_excluded(host) {
+                return None;
+            }
+            let raw_snippet = if !hit.snippet.is_empty() {
+                hit.snippet
+            } else {
+                hit.summary
+            };
+            Some(BrowserContextHistoryHitDto {
+                id: hit.id,
+                url: crate::browser::agent::redact::redact_url(&raw_url),
+                title: redact_capture_text(&hit.title),
+                snippet: redact_capture_text(&raw_snippet),
+                visited_at_ms: hit.captured_at_ms,
+                score: -hit.rank,
+            })
+        })
+        .take(limit)
+        .collect()
+}
+
 pub async fn cmd_browser_context_awareness_search<R: tauri::Runtime>(
     app: AppHandle<R>,
     query: String,
@@ -587,35 +631,21 @@ pub async fn cmd_browser_context_awareness_search<R: tauri::Runtime>(
         if !db_path.exists() {
             return Ok(Vec::new());
         }
+        let settings_path = ContextAwarenessSettings::default_path(&data_dir);
+        let settings =
+            ContextAwarenessSettings::load(&settings_path).map_err(context_error_to_ipc)?;
         let store = ContextAwarenessStore::open(&db_path).map_err(context_error_to_ipc)?;
         let cleaned = query.trim();
+        let fetch_limit = limit.saturating_mul(4).min(MAX_SEARCH_LIMIT * 4);
         let hits = store
             .search(
                 (!cleaned.is_empty()).then_some(cleaned),
-                limit,
+                fetch_limit,
                 None,
                 None,
             )
             .map_err(context_error_to_ipc)?;
-        Ok(hits
-            .into_iter()
-            .filter_map(|hit| {
-                let url = hit.url?;
-                let snippet = if !hit.snippet.is_empty() {
-                    hit.snippet
-                } else {
-                    hit.summary
-                };
-                Some(BrowserContextHistoryHitDto {
-                    id: hit.id,
-                    url,
-                    title: hit.title,
-                    snippet,
-                    visited_at_ms: hit.captured_at_ms,
-                    score: -hit.rank,
-                })
-            })
-            .collect())
+        Ok(filter_and_redact_context_hits(hits, &settings, limit))
     })
     .await
 }
@@ -747,17 +777,6 @@ fn build_channels_from_snapshot(
             .and_then(|arr| arr.first())
             .and_then(|first| first.get("name")),
     );
-    let messengers: HashSet<String> = hub
-        .get("messengers")
-        .and_then(|v| v.as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| non_empty_json_str(item.get("id")))
-                .map(|id| id.to_ascii_lowercase())
-                .collect()
-        })
-        .unwrap_or_default();
     let chat_problems: Vec<(String, String)> = hub
         .get("chatProblems")
         .and_then(|v| v.as_array())
@@ -824,16 +843,70 @@ fn build_channels_from_snapshot(
                 }
             }
 
-            let built_in = messengers.contains(*provider);
+            // `hub.messengers` only lists compile-time built-in adapters; never infer that
+            // Slack or Discord is connected unless Hub reports an explicit configured channel
+            // health object for the provider.
+            let channel_state = hub
+                .get(*provider)
+                .and_then(|v| v.as_object())
+                .or_else(|| {
+                    hub.get("channels")
+                        .and_then(|c| c.get(*provider))
+                        .and_then(|v| v.as_object())
+                });
             let problem = chat_problems
                 .iter()
                 .find(|(code, _)| code.to_ascii_lowercase().contains(*provider));
+
+            if let Some(ch) = channel_state {
+                let configured = ch
+                    .get("configured")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let running = ch
+                    .get("running")
+                    .and_then(|v| v.as_bool())
+                    .or_else(|| ch.get("connected").and_then(|v| v.as_bool()))
+                    .unwrap_or(false);
+                let issue = non_empty_json_str(ch.get("conflict"))
+                    .or_else(|| non_empty_json_str(ch.get("lastError")))
+                    .or_else(|| non_empty_json_str(ch.get("error")))
+                    .or_else(|| problem.map(|(_, msg)| msg.clone()));
+                let (status, status_detail, active_context) = if !configured {
+                    ("disconnected", Some("Not configured".to_string()), false)
+                } else if let Some(msg) = issue {
+                    ("attention", Some(msg), true)
+                } else if running && hub_running {
+                    ("online", Some("Connected via Hub".to_string()), true)
+                } else {
+                    ("disconnected", Some("Configured".to_string()), false)
+                };
+                return BrowserChannelDto {
+                    id: (*id).to_string(),
+                    provider: (*provider).to_string(),
+                    name: (*name).to_string(),
+                    status: status.to_string(),
+                    status_detail,
+                    workspace_label: if active_context {
+                        holder_label
+                            .clone()
+                            .or_else(|| Some("Local Hub".to_string()))
+                    } else {
+                        None
+                    },
+                    project_label: if active_context {
+                        first_project.clone()
+                    } else {
+                        None
+                    },
+                    browser_routing_enabled,
+                };
+            }
+
             let (status, status_detail) = if let Some((_, message)) = problem {
                 ("attention", Some(message.clone()))
-            } else if built_in && hub_running {
-                ("online", Some("Connected via Hub".to_string()))
             } else {
-                ("disconnected", Some("Not connected".to_string()))
+                ("disconnected", Some("Not configured".to_string()))
             };
             BrowserChannelDto {
                 id: (*id).to_string(),
@@ -841,18 +914,8 @@ fn build_channels_from_snapshot(
                 name: (*name).to_string(),
                 status: status.to_string(),
                 status_detail,
-                workspace_label: if built_in && hub_running {
-                    holder_label
-                        .clone()
-                        .or_else(|| Some("Local Hub".to_string()))
-                } else {
-                    None
-                },
-                project_label: if built_in && hub_running {
-                    first_project.clone()
-                } else {
-                    None
-                },
+                workspace_label: None,
+                project_label: None,
                 browser_routing_enabled,
             }
         })
@@ -937,7 +1000,14 @@ mod tests {
                 "available": true,
                 "running": true,
                 "holderLabel": "Studio Mac",
-                "messengers": [{ "id": "slack", "buttons": true }],
+                "messengers": [
+                    { "id": "slack", "buttons": true },
+                    { "id": "discord", "buttons": true }
+                ],
+                "slack": {
+                    "configured": true,
+                    "running": true
+                },
                 "telegram": {
                     "owner": false,
                     "running": false,
@@ -956,12 +1026,68 @@ mod tests {
         assert!(channels[0].browser_routing_enabled);
         assert_eq!(channels[1].id, "hub:telegram");
         assert_eq!(channels[1].status, "attention");
+        // Discord is listed in built-in `messengers` only, not configured -> stays disconnected.
         assert_eq!(channels[2].id, "hub:discord");
         assert_eq!(channels[2].status, "disconnected");
+        assert_eq!(channels[2].status_detail.as_deref(), Some("Not configured"));
 
         let serialized = serde_json::to_string(&channels).expect("serialize");
         assert!(!serialized.contains("SECRET_SHOULD_NEVER_SERIALIZE"));
         assert!(!serialized.contains("botToken"));
+    }
+
+    #[test]
+    fn context_awareness_search_filters_excluded_domains_and_apps_and_redacts() {
+        use crate::browser::library::context_awareness::{CaptureSource, ContextSearchHit};
+
+        let mut settings = ContextAwarenessSettings::default();
+        settings.add_excluded_domain("secret.internal").unwrap();
+        settings.add_excluded_app("1Password").unwrap();
+
+        let hits = vec![
+            ContextSearchHit {
+                id: "1".into(),
+                source: CaptureSource::Browser,
+                url: Some("https://secret.internal/admin".into()),
+                app_name: None,
+                title: "Secret".into(),
+                summary: "hidden".into(),
+                snippet: "hidden".into(),
+                captured_at_ms: 10,
+                profile_id: "default".into(),
+                rank: -1.0,
+            },
+            ContextSearchHit {
+                id: "2".into(),
+                source: CaptureSource::App,
+                url: Some("https://docs.example.com/page".into()),
+                app_name: Some("1Password".into()),
+                title: "Vault".into(),
+                summary: "blocked app".into(),
+                snippet: "blocked app".into(),
+                captured_at_ms: 20,
+                profile_id: "default".into(),
+                rank: -1.0,
+            },
+            ContextSearchHit {
+                id: "3".into(),
+                source: CaptureSource::Browser,
+                url: Some("https://docs.example.com/view?token=ghp_1234567890abcdefghij".into()),
+                app_name: None,
+                title: "Docs".into(),
+                summary: "Authorization: Bearer super_secret_token_value".into(),
+                snippet: "Authorization: Bearer super_secret_token_value".into(),
+                captured_at_ms: 30,
+                profile_id: "default".into(),
+                rank: -2.0,
+            },
+        ];
+
+        let filtered = filter_and_redact_context_hits(hits, &settings, 10);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "3");
+        assert!(!filtered[0].url.contains("ghp_1234567890abcdefghij"));
+        assert!(!filtered[0].snippet.contains("super_secret_token_value"));
     }
 
     #[test]

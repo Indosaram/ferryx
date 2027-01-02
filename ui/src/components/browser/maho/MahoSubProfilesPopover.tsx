@@ -105,7 +105,7 @@ export function MahoSubProfilesPopover({
   const [subProfiles, setSubProfiles] = useState<BrowserSubProfile[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [busyName, setBusyName] = useState<string | null>(null);
+  const [busyNames, setBusyNames] = useState<Set<string>>(() => new Set());
 
   const [nameDraft, setNameDraft] = useState("");
   const [noteDraft, setNoteDraft] = useState("");
@@ -120,6 +120,16 @@ export function MahoSubProfilesPopover({
 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const reqIdRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      reqIdRef.current += 1;
+    };
+  }, []);
 
   const updatePosition = useCallback(() => {
     if (!triggerRef.current) return;
@@ -127,15 +137,20 @@ export function MahoSubProfilesPopover({
   }, []);
 
   const load = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
     setLoading(true);
     setError(null);
     try {
       const items = await listSubProfiles(profileId);
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
       setSubProfiles(items);
     } catch (err) {
+      if (!mountedRef.current || reqId !== reqIdRef.current) return;
       setError(extractParityError(err, "Could not load sub-profiles.").message);
     } finally {
-      setLoading(false);
+      if (mountedRef.current && reqId === reqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [listSubProfiles, profileId]);
 
@@ -156,11 +171,18 @@ export function MahoSubProfilesPopover({
 
   useEffect(() => {
     if (!open) return;
+    let cancelled = false;
     void load();
     popoverRef.current?.focus();
     void focusAppWebview()
       .catch(() => undefined)
-      .then(() => popoverRef.current?.focus());
+      .then(() => {
+        if (cancelled) return;
+        const pop = popoverRef.current;
+        if (pop && !pop.contains(document.activeElement)) {
+          pop.focus();
+        }
+      });
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
@@ -177,6 +199,7 @@ export function MahoSubProfilesPopover({
     window.addEventListener("keydown", onKeyDown, true);
     document.addEventListener("pointerdown", onPointerDown, true);
     return () => {
+      cancelled = true;
       window.removeEventListener("keydown", onKeyDown, true);
       document.removeEventListener("pointerdown", onPointerDown, true);
     };
@@ -186,10 +209,12 @@ export function MahoSubProfilesPopover({
     event.preventDefault();
     const cleanedName = nameDraft.trim();
     if (!cleanedName || creating) return;
+    reqIdRef.current += 1;
     setCreating(true);
     setError(null);
     try {
       const created = await createSubProfile(profileId, cleanedName, noteDraft.trim() || undefined);
+      if (!mountedRef.current) return;
       setSubProfiles((current) => [created, ...current.filter((item) => item.name !== created.name)]);
       setNameDraft("");
       setNoteDraft("");
@@ -197,38 +222,57 @@ export function MahoSubProfilesPopover({
         onOpenInSubProfile?.(created, currentUrl);
       }
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(extractParityError(err, "Could not create sub-profile.").message);
     } finally {
-      setCreating(false);
+      if (mountedRef.current) setCreating(false);
     }
   };
 
   const handleSaveNote = async (name: string) => {
-    setBusyName(name);
+    reqIdRef.current += 1;
+    setBusyNames((prev) => new Set(prev).add(name));
     setError(null);
     try {
       const updated = await updateSubProfileNote(profileId, name, editingNoteDraft);
+      if (!mountedRef.current) return;
       setSubProfiles((current) => current.map((item) => (item.name === updated.name ? updated : item)));
       setEditingName(null);
       setEditingNoteDraft("");
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(extractParityError(err, "Could not update note.").message);
     } finally {
-      setBusyName((current) => (current === name ? null : current));
+      if (mountedRef.current) {
+        setBusyNames((prev) => {
+          const next = new Set(prev);
+          next.delete(name);
+          return next;
+        });
+      }
     }
   };
 
   const handleRemove = async (name: string) => {
-    setBusyName(name);
+    reqIdRef.current += 1;
+    setBusyNames((prev) => new Set(prev).add(name));
     setError(null);
     try {
       await removeSubProfile(profileId, name);
+      if (!mountedRef.current) return;
       setSubProfiles((current) => current.filter((item) => item.name !== name));
       if (editingName === name) setEditingName(null);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(extractParityError(err, "Could not remove sub-profile.").message);
     } finally {
-      setBusyName((current) => (current === name ? null : current));
+      if (mountedRef.current) {
+        setBusyNames((prev) => {
+          const next = new Set(prev);
+          next.delete(name);
+          return next;
+        });
+      }
     }
   };
 
@@ -329,7 +373,7 @@ export function MahoSubProfilesPopover({
                 <ul aria-label="Active sub-profiles" className="space-y-1.5">
                   {subProfiles.map((item) => {
                     const isEditing = editingName === item.name;
-                    const isBusy = busyName === item.name;
+                    const isBusy = busyNames.has(item.name);
                     return (
                       <li
                         key={`${item.profileId}:${item.name}`}
@@ -446,7 +490,7 @@ export function MahoSubProfilesPopover({
         title="Multi-account sub-profiles"
         data-testid="maho-subprofiles-trigger"
         onClick={() => setOpen(!open)}
-        className="relative inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-[var(--maho-space-muted-foreground,var(--muted-foreground))] transition-colors hover:bg-[var(--maho-space-surface-hover,var(--surface-hover))] hover:text-[var(--maho-space-foreground,var(--foreground))]"
+        className="relative inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-muted-foreground transition-colors hover:bg-[var(--surface-hover)] hover:text-foreground"
       >
         <Users className="size-3.5" aria-hidden="true" />
         {subProfiles.length > 0 ? (

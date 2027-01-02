@@ -122,8 +122,13 @@ export function MahoInlineAutocomplete({
 
   const handleAccept = async () => {
     if (!eligibility.allowed || !suggestion.trim() || generating) return;
-    await Promise.resolve(onAccept(suggestion, mode));
-    onClose();
+    setError(null);
+    try {
+      await Promise.resolve(onAccept(suggestion, mode));
+      onClose();
+    } catch (err) {
+      setError(extractParityError(err, "Failed to insert suggestion.").message);
+    }
   };
 
   return (

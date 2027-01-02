@@ -1478,6 +1478,21 @@
       return fail('unknown', 'no focused element for secret typing');
     }
     var tag = tagOf(el);
+    if (tag === 'iframe' || tag === 'frame' || tag === 'object' || tag === 'embed' || tag === 'button' || tag === 'select') {
+      return fail('unsupported', 'focused element is not a fillable text control');
+    }
+    var hasValueSetter = !!VALUE_SETTERS[tag];
+    if (tag === 'input') {
+      var inputType = call(M.lower, '' + (call(M.inputType, el) || 'text'));
+      if (inputType === 'button' || inputType === 'submit' || inputType === 'reset' || inputType === 'image' ||
+          inputType === 'checkbox' || inputType === 'radio' || inputType === 'file' || inputType === 'hidden') {
+        return fail('unsupported', 'focused element is not a fillable text control');
+      }
+    }
+    var isEditable = !!(M.editable && call(M.editable, el) === true);
+    if (!hasValueSetter && !isEditable) {
+      return fail('unsupported', 'focused element is not a fillable text control');
+    }
     typeInto(el, tag, '' + own(op.action, 'text'));
     return { ok: true };
   }

@@ -238,7 +238,7 @@ async fn resume_session(
         Ok(session) => (
             StatusCode::OK,
             Json(json!({
-                "ok": true,
+                "ok": session.status != BrowserExecStatus::Failed,
                 "session": session,
             })),
         )
@@ -341,6 +341,9 @@ mod tests {
             _cancel: TurnCancelReceiver,
         ) -> Result<TurnOutcome> {
             let prompt = ctx.instructions.user_prompt;
+            if prompt.contains("FAIL_TURN") {
+                return Err(HubError::message("simulated turn failure"));
+            }
             if prompt.contains("PAUSE_FOR_USER") {
                 return Ok(TurnOutcome::WaitingUser {
                     message: "waiting for user".into(),
@@ -395,7 +398,7 @@ mod tests {
                 Some(json!({
                     "prompt": "PAUSE_FOR_USER verify login",
                     "profile": "work",
-                    "host": "air",
+                    "host": "local",
                     "saveSession": true
                 })),
             ))
@@ -410,7 +413,7 @@ mod tests {
         // GET /api/browser/sessions
         let resp = app
             .clone()
-            .oneshot(req("GET", "/api/browser/sessions?host=air", None))
+            .oneshot(req("GET", "/api/browser/sessions?host=local", None))
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -507,5 +510,86 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
         assert_eq!(json_body(resp).await["code"], "SESSION_NOT_FOUND");
+    }
+
+    #[tokio::test]
+    async fn resume_and_exec_report_ok_false_on_failed_turns_and_reject_remote_host_or_private_save(
+    ) {
+        let pool = crate::storage::memory().await.unwrap();
+        let store = Arc::new(BrowserExecSessionStore::in_memory());
+        let engine = Arc::new(BrowserExecEngine::new(store, Arc::new(TestRunner)));
+        let app = crate::http::router_with_browser_exec(
+            pool.clone(),
+            crate::sync::MemoryStore::from_hub_pool(pool),
+            std::path::PathBuf::from("/nonexistent"),
+            engine,
+        );
+
+        // Remote host fails closed with HTTP 400 INVALID_REQUEST.
+        let resp = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/api/browser/exec",
+                Some(json!({
+                    "prompt": "check remote",
+                    "host": "air"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = json_body(resp).await;
+        assert_eq!(body["ok"], false);
+        assert_eq!(body["code"], "INVALID_REQUEST");
+
+        // Private profile with saveSession=true fails closed with HTTP 400 INVALID_REQUEST.
+        let resp = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/api/browser/exec",
+                Some(json!({
+                    "prompt": "secret",
+                    "profile": "Private",
+                    "saveSession": true
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(resp).await["code"], "INVALID_REQUEST");
+
+        // Start a session that pauses, then resume it with a failing turn -> ok must be false.
+        let resp = app
+            .clone()
+            .oneshot(req(
+                "POST",
+                "/api/browser/exec",
+                Some(json!({
+                    "prompt": "PAUSE_FOR_USER step",
+                    "profile": "work"
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let id = json_body(resp).await["session"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let resp = app
+            .oneshot(req(
+                "POST",
+                &format!("/api/browser/sessions/{id}/resume"),
+                Some(json!({ "prompt": "FAIL_TURN now" })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let resumed = json_body(resp).await;
+        assert_eq!(resumed["ok"], false);
+        assert_eq!(resumed["session"]["status"], "failed");
     }
 }

@@ -1962,8 +1962,16 @@ async fn pdf_on_tab(
     print_background: bool,
 ) -> Result<(String, u64), IpcError> {
     let out_owned = out_path.map(str::to_string);
+    let controller = runtime::ADMITTED_CONTROLLER
+        .try_with(|id| id.to_string())
+        .ok()
+        .or_else(|| {
+            runtime::ACT_FENCE
+                .try_with(|fence| fence.controller.to_string())
+                .ok()
+        });
     let target = ferryx_foundation::blocking::run_blocking(move || {
-        runtime::resolve_pdf_target_path(out_owned.as_deref())
+        runtime::resolve_pdf_target_path(out_owned.as_deref(), controller.as_deref())
     })
     .await?;
     let state = manager.get_state(browser_id)?;
@@ -2067,6 +2075,11 @@ async fn secret_fill_on_tab(
         return Err(
             BrowserError::AutomationUnsupported(AutomationLimit::SystemWebview).into(),
         );
+    }
+    if has_agent_controller() {
+        let live = query_live_url(engine, &tab, &state.url).await;
+        runtime::check_eval_blocks_secret(&live)?;
+        runtime::recheck_origin_grant(&live, super::GrantScope::Interact, super::ToolId::Act)?;
     }
     let postcondition = postcondition
         .as_ref()
@@ -4274,5 +4287,129 @@ mod tests {
             }
             other => panic!("expected aborted BatchCompleted, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn daemon_host_secret_fill_rechecks_live_url_for_origin_grant_and_eval_block() {
+        let live_url = Arc::new(Mutex::new("https://ungranted-secret.test/form".to_string()));
+        let injected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let live_url_ref = Arc::clone(&live_url);
+        let injected_ref = Arc::clone(&injected);
+
+        let engine = FakeCdpHeadlessEngine::new("secret-live-url", move |_session, method, params| {
+            if let Some(reply) = world(method, 37) {
+                return reply;
+            }
+            if method == "Runtime.evaluate" {
+                let expr = params["expression"].as_str().unwrap_or_default();
+                if expr == "location.href" {
+                    let current = live_url_ref.lock().clone();
+                    return Reply::Ok(json!({ "result": { "type": "string", "value": current } }));
+                }
+                injected_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+                return evaluated(json!({ "ok": true }));
+            }
+            Reply::Ok(json!({}))
+        });
+        let headless = HeadlessBrowserBackend::new(engine);
+        let host = DaemonBrowserAgentHost::new(headless, None, None);
+
+        let controller = with_state_for_test(|state| {
+            let now = std::time::Instant::now();
+            let id = ControllerId::generate();
+            let p = state
+                .request_pairing(id, "daemon-secret-live-qa", TEST_SECRET, now)
+                .unwrap();
+            state
+                .resolve(p, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+            let g1 = state
+                .request_origin_grant(id, "https://daemon.test", &[GrantScope::Interact], now)
+                .unwrap();
+            state
+                .resolve(g1, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+            let g2 = state
+                .request_origin_grant(
+                    id,
+                    "https://eval-held.test",
+                    &[GrantScope::Interact, GrantScope::Eval],
+                    now,
+                )
+                .unwrap();
+            state
+                .resolve(g2, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+            id
+        });
+        let secret_name = format!("sec_{}", uuid::Uuid::new_v4().simple());
+        super::super::secrets::SECRET_STORE
+            .set(
+                &controller.to_string(),
+                &secret_name,
+                zeroize::Zeroizing::new("daemon-secret-value".to_string()),
+            )
+            .expect("store secret");
+
+        let BrowserCliResponse::Opened { browser, .. } = host
+            .run_tool(BrowserCliRequest::Open {
+                url: "https://daemon.test/page".into(),
+                workspace_id: None,
+                worktree_path: None,
+                profile: None,
+                incognito: false,
+            })
+            .await
+        else {
+            panic!("expected Opened");
+        };
+        let gen = host.resolve_tab(&browser.browser_id).unwrap().generation;
+
+        // 1. Live URL redirected to an ungranted origin -> BROWSER_FORBIDDEN before injection.
+        let ungranted = ADMITTED_CONTROLLER
+            .scope(
+                controller,
+                host.run_tool(BrowserCliRequest::SecretFill {
+                    browser_id: browser.browser_id.clone(),
+                    generation: gen,
+                    reference: None,
+                    secret_name: secret_name.clone(),
+                    mode: crate::browser_cli::SecretFillMode::Type,
+                    postcondition: None,
+                }),
+            )
+            .await;
+        match ungranted {
+            BrowserCliResponse::Error { code, .. } => {
+                assert_eq!(code, super::super::protocol::BROWSER_FORBIDDEN);
+            }
+            other => panic!("expected BROWSER_FORBIDDEN, got {other:?}"),
+        }
+        assert!(!injected.load(std::sync::atomic::Ordering::SeqCst));
+
+        // 2. Live URL redirected to an eval-granted origin -> BROWSER_CREDENTIAL_BLOCKED.
+        *live_url.lock() = "https://eval-held.test/login".to_string();
+        let eval_blocked = ADMITTED_CONTROLLER
+            .scope(
+                controller,
+                host.run_tool(BrowserCliRequest::SecretFill {
+                    browser_id: browser.browser_id.clone(),
+                    generation: gen,
+                    reference: None,
+                    secret_name: secret_name.clone(),
+                    mode: crate::browser_cli::SecretFillMode::Type,
+                    postcondition: None,
+                }),
+            )
+            .await;
+        match eval_blocked {
+            BrowserCliResponse::Error { code, .. } => {
+                assert_eq!(code, "BROWSER_CREDENTIAL_BLOCKED");
+            }
+            other => panic!("expected BROWSER_CREDENTIAL_BLOCKED, got {other:?}"),
+        }
+        assert!(!injected.load(std::sync::atomic::Ordering::SeqCst));
+
+        super::super::secrets::SECRET_STORE.clear(&controller.to_string(), Some(&secret_name));
     }
 }

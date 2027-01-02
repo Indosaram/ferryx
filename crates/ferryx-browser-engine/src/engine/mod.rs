@@ -296,13 +296,6 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
-/// Registers a browser identifier's mapping (used by `osr.rs` and adblock tab tracking).
-fn register_browser_key(id: i32, key: Key) {
-    if let Key::Tab(tab) = key {
-        adblock::register_tab(id, &tab);
-    }
-}
-
 /// Returns (or creates) an isolated in-memory [`RequestContext`] for `partition` so tabs in the
 /// same ephemeral sub-profile share an in-memory cookie jar isolated from the parent profile.
 fn sub_profile_request_context(partition: &str) -> Option<RequestContext> {
@@ -513,7 +506,11 @@ fn same(view: &BrowserView, browser: &mut Browser) -> bool {
         .is_some_and(|other| View::from(view).is_same(Some(&mut View::from(&other))) != 0)
 }
 
+/// Registers a browser identifier's mapping (used by `osr.rs` and adblock tab tracking).
 fn register_browser_key(id: i32, key: Key) {
+    if let Key::Tab(ref tab) = key {
+        adblock::register_tab(id, tab);
+    }
     BROWSER_KEYS.with_borrow_mut(|keys| keys.insert(id, key));
 }
 

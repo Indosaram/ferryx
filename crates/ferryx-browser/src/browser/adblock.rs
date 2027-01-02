@@ -570,10 +570,25 @@ pub fn normalize_host(host_or_url: &str) -> Result<String, AdblockError> {
             .ok_or_else(|| AdblockError::InvalidHost(trimmed.to_string()))?
             .to_string()
     } else {
-        // Strip optional path/port if user passed `example.com/foo` or `example.com:8080`.
+        // Strip optional path/port if user passed `example.com/foo`, `example.com:8080`, or `[::1]:8080`.
         let without_path = trimmed.split(['/', '?', '#']).next().unwrap_or("");
         let without_port = if without_path.starts_with('[') {
-            without_path
+            let Some(end) = without_path.find(']') else {
+                return Err(AdblockError::InvalidHost(trimmed.to_string()));
+            };
+            let rest = &without_path[end + 1..];
+            if !rest.is_empty()
+                && !rest
+                    .strip_prefix(':')
+                    .is_some_and(|port| !port.is_empty() && port.parse::<u16>().is_ok())
+            {
+                return Err(AdblockError::InvalidHost(trimmed.to_string()));
+            }
+            let inner = &without_path[1..end];
+            if inner.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(AdblockError::InvalidHost(trimmed.to_string()));
+            }
+            &without_path[..=end]
         } else {
             without_path.split(':').next().unwrap_or("")
         };
@@ -683,26 +698,40 @@ fn parse_easylist_rule(raw_line: &str) -> Option<ParsedRule> {
     };
 
     let pattern = if let Some(rest) = pattern_raw.strip_prefix("||") {
-        // Extract domain up to `^`, `/`, `*`, or end.
+        // Extract domain up to `^`, `/`, `*`, `?`, `:`, or end.
         let end = rest
             .find(['^', '/', '*', '?', ':'])
             .unwrap_or(rest.len());
-        let raw_domain = &rest[..end];
-        let domain = normalize_host(raw_domain).ok()?;
-        let tail = &rest[end..];
-        let path_pattern = if tail.is_empty() || tail == "^" {
-            None
+        let delim = rest.as_bytes().get(end).copied();
+        if delim == Some(b'*') {
+            // Do not truncate `||ad*.example.com^` into domain `"ad"`; match as a wildcard
+            // substring rule instead (rejecting degenerate pure-wildcard rules like `||*`).
+            let cleaned = rest.to_ascii_lowercase();
+            if cleaned.is_empty() || cleaned.chars().all(|c| matches!(c, '*' | '^')) {
+                return None;
+            }
+            RulePattern::Substring(cleaned)
         } else {
-            let trimmed_tail = tail.strip_prefix('^').unwrap_or(tail);
-            if trimmed_tail.is_empty() {
+            let raw_domain = &rest[..end];
+            let domain = normalize_host(raw_domain).ok()?;
+            let tail = &rest[end..];
+            let path_pattern = if tail.is_empty() || tail == "^" {
                 None
             } else {
-                Some(trimmed_tail.to_ascii_lowercase())
+                let trimmed_tail = tail.strip_prefix('^').unwrap_or(tail);
+                if trimmed_tail.is_empty() {
+                    None
+                } else if trimmed_tail.starts_with('?') {
+                    // Align `||example.com^?utm=1` with `req_path_lower` (`/?utm=1`).
+                    Some(format!("/{}", trimmed_tail.to_ascii_lowercase()))
+                } else {
+                    Some(trimmed_tail.to_ascii_lowercase())
+                }
+            };
+            RulePattern::DomainAnchor {
+                domain,
+                path_pattern,
             }
-        };
-        RulePattern::DomainAnchor {
-            domain,
-            path_pattern,
         }
     } else {
         // Strip leading/trailing single `|` URL anchor markers if present.
@@ -1584,5 +1613,123 @@ mod tests {
         assert!(snap
             .exception_domains
             .contains(&"allowed.doubleclick.net".to_string()));
+    }
+
+    #[test]
+    fn normalize_host_strips_port_from_bracketed_ipv6_and_rejects_malformed() {
+        assert_eq!(normalize_host("[::1]:8080").unwrap(), "[::1]");
+        assert_eq!(normalize_host("[::1]:8080/api?x=1").unwrap(), "[::1]");
+        assert_eq!(
+            normalize_host("[2001:DB8::1]:443").unwrap(),
+            "[2001:db8::1]"
+        );
+        assert_eq!(normalize_host("[::1]").unwrap(), "[::1]");
+        assert_eq!(normalize_host("http://[::1]:8080/app").unwrap(), "[::1]");
+
+        assert!(normalize_host("[::1").is_err());
+        assert!(normalize_host("[]").is_err());
+        assert!(normalize_host("[::1]:notaport").is_err());
+        assert!(normalize_host("[::1]extra").is_err());
+        assert!(normalize_host("[not-an-ipv6]:80").is_err());
+    }
+
+    #[test]
+    fn easylist_domain_anchor_wildcard_and_query_tails_match_safely() {
+        let engine = AdblockEngine::in_memory();
+        let added = engine
+            .add_custom_rules(
+                "default",
+                "||ad*.example.com^\n\
+                 ||*\n\
+                 ||querytarget.example.org^?utm=1\n\
+                 ||directquery.example.org?ref=ad\n",
+            )
+            .unwrap();
+        // `||*` is rejected; the other 3 rules compile safely.
+        assert_eq!(added, 3);
+
+        // `||ad*.example.com^` blocks matching ad subdomains without truncating to `.ad`.
+        assert_eq!(
+            engine.should_block(
+                "default",
+                "https://adserver.example.com/tag.js",
+                Some("https://publisher.test/"),
+                ResourceKind::Script,
+            ),
+            BlockDecision::Block {
+                domain: "adserver.example.com".into()
+            }
+        );
+        assert_eq!(
+            engine.should_block(
+                "default",
+                "https://news.ad/app.js",
+                Some("https://publisher.test/"),
+                ResourceKind::Script,
+            ),
+            BlockDecision::Allow
+        );
+        assert_eq!(
+            engine.should_block(
+                "default",
+                "https://safe.example.com/app.js",
+                Some("https://publisher.test/"),
+                ResourceKind::Script,
+            ),
+            BlockDecision::Allow
+        );
+
+        // `||querytarget.example.org^?utm=1` and `||directquery.example.org?ref=ad` align with `/?...`.
+        assert_eq!(
+            engine.should_block(
+                "default",
+                "https://querytarget.example.org/?utm=1",
+                Some("https://publisher.test/"),
+                ResourceKind::Script,
+            ),
+            BlockDecision::Block {
+                domain: "querytarget.example.org".into()
+            }
+        );
+        assert_eq!(
+            engine.should_block(
+                "default",
+                "https://querytarget.example.org?utm=1",
+                Some("https://publisher.test/"),
+                ResourceKind::Script,
+            ),
+            BlockDecision::Block {
+                domain: "querytarget.example.org".into()
+            }
+        );
+        assert_eq!(
+            engine.should_block(
+                "default",
+                "https://querytarget.example.org/",
+                Some("https://publisher.test/"),
+                ResourceKind::Script,
+            ),
+            BlockDecision::Allow
+        );
+        assert_eq!(
+            engine.should_block(
+                "default",
+                "https://querytarget.example.org/docs?utm=1",
+                Some("https://publisher.test/"),
+                ResourceKind::Script,
+            ),
+            BlockDecision::Allow
+        );
+        assert_eq!(
+            engine.should_block(
+                "default",
+                "https://directquery.example.org/?ref=ad",
+                Some("https://publisher.test/"),
+                ResourceKind::Image,
+            ),
+            BlockDecision::Block {
+                domain: "directquery.example.org".into()
+            }
+        );
     }
 }

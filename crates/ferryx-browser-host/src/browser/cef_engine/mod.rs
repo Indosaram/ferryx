@@ -560,16 +560,14 @@ const SUB_PROFILE_FEATURE_WAIT: Duration = Duration::from_secs(5);
 
 fn wait_for_profile_feature(profile: &str, feature: &str, wait_budget: Duration) -> bool {
     let deadline = Instant::now() + wait_budget;
+    let mut features = ENGINE_FEATURES.lock();
     loop {
-        {
-            let features = ENGINE_FEATURES.lock();
-            if let Some(announced) = features.get(profile) {
-                return announced.contains(feature);
-            }
+        if let Some(announced) = features.get(profile) {
+            return announced.contains(feature);
         }
-        if !ENGINES.lock().contains_key(profile) {
-            return false;
-        }
+        // Check `TABS` then `ENGINES` while holding `ENGINE_FEATURES` (strict lock order:
+        // `ENGINE_FEATURES` -> `TABS` -> `ENGINES`) so neither `Event::Created` nor engine
+        // shutdown can race between this check and `wait_until`.
         let legacy_already_created = TABS
             .lock()
             .values()
@@ -577,9 +575,8 @@ fn wait_for_profile_feature(profile: &str, feature: &str, wait_budget: Duration)
         if legacy_already_created {
             return false;
         }
-        let mut features = ENGINE_FEATURES.lock();
-        if let Some(announced) = features.get(profile) {
-            return announced.contains(feature);
+        if !ENGINES.lock().contains_key(profile) {
+            return false;
         }
         if ENGINE_FEATURES_NOTIFY
             .wait_until(&mut features, deadline)
@@ -1569,15 +1566,21 @@ fn reopen(
 
 /// Ends the profile's engine when it serves no tab any more.
 fn end_if_idle(profile: &str) {
-    // The tab check and the engine removal share the `TABS` guard, so an open that registers its
-    // entry in between cannot find this engine running and then lose it. Nothing takes `TABS`
-    // while holding `ENGINES`, so this order cannot deadlock.
+    // Lock order `ENGINE_FEATURES` -> `TABS` -> `ENGINES` matches `wait_for_profile_feature` so
+    // an open registering a tab cannot lose this engine, a restarted engine cannot lose its
+    // features, and there is no deadlock or lost wakeup.
+    let mut features = ENGINE_FEATURES.lock();
     let tabs = TABS.lock();
     if tabs.values().any(|other| other.profile == profile) {
         return;
     }
     let engine = ENGINES.lock().remove(profile);
     drop(tabs);
+    if engine.is_some() {
+        features.remove(profile);
+        ENGINE_FEATURES_NOTIFY.notify_all();
+    }
+    drop(features);
     // Dropping the input tells the engine to quit; its single waiter thread reaps it.
     if let Some(Engine { process, input, .. }) = engine {
         drop(input);
@@ -1740,6 +1743,10 @@ fn read_events(
                     entry.handle = Some(*handle as isize);
                     entry.created = true;
                 }
+                // Synchronize with `wait_for_profile_feature`, which checks `TABS` while holding
+                // `ENGINE_FEATURES`, so a legacy engine's `Created` never suffers a lost wakeup.
+                let _features = ENGINE_FEATURES.lock();
+                ENGINE_FEATURES_NOTIFY.notify_all();
             }
             Event::Address { tab, url } => {
                 if let Some(entry) = TABS.lock().get_mut(tab) {
@@ -1934,6 +1941,13 @@ pub fn tab_session_sequence(browser_id: &str) -> Option<u64> {
         .and_then(|tab| tab.session_sequence)
 }
 
+/// The ephemeral sub-profile partition token the tab's engine window was opened with, if any.
+pub fn tab_sub_profile(browser_id: &str) -> Option<String> {
+    TABS.lock()
+        .get(browser_id)
+        .and_then(|tab| tab.sub_profile.clone())
+}
+
 /// Switches every engine is started with: audio and video with sound wait for a user
 /// gesture, as in Chrome's default for sites the user has not engaged with.
 const ENGINE_SWITCHES: &[&str] = &["--autoplay-policy=user-gesture-required"];
@@ -2019,6 +2033,12 @@ static TAB_ADBLOCK_STATS: LazyLock<Mutex<HashMap<String, TabAdblockStats>>> =
 fn note_adblock_blocked(tab: &str, count: u64, domain: &str) {
     let mut stats = TAB_ADBLOCK_STATS.lock();
     let entry = stats.entry(tab.to_string()).or_default();
+    if count == 0 {
+        entry.blocked_count = 0;
+        entry.blocked_domains.clear();
+        entry.last_domain = None;
+        return;
+    }
     if count <= entry.blocked_count {
         entry.blocked_domains.clear();
         entry.last_domain = None;
@@ -2205,12 +2225,25 @@ fn answer_devtools(id: u32, ok: bool, result: String) {
 
 /// Makes a window the engine opened on its own the window of the Ferryx tab `browser_id`.
 pub fn adopt(profile: &str, browser_id: &str, popup: u32, session_sequence: Option<u64>) -> bool {
+    adopt_with_sub_profile(profile, browser_id, popup, session_sequence, None)
+}
+
+/// Makes a window the engine opened on its own the window of the Ferryx tab `browser_id`,
+/// preserving its inherited ephemeral `sub_profile` partition token across crash restarts.
+pub fn adopt_with_sub_profile(
+    profile: &str,
+    browser_id: &str,
+    popup: u32,
+    session_sequence: Option<u64>,
+    sub_profile: Option<String>,
+) -> bool {
     // The engine already made the window, so no `Created` follows for it.
     insert_tab(
         browser_id,
         Tab {
             created: true,
             session_sequence,
+            sub_profile,
             ..Tab::new(profile)
         },
     );
@@ -2953,6 +2986,7 @@ pub mod fake {
             profile.to_string(),
             names.iter().map(|name| name.to_string()).collect(),
         );
+        ENGINE_FEATURES_NOTIFY.notify_all();
     }
 
     /// Registers `tab` under `profile` while no engine runs for that profile.
@@ -5349,5 +5383,182 @@ mod tests {
         assert!(!is_cef_tab("sp-tab-legacy"));
         assert_eq!(lines.lock().len(), 1);
         fake::remove(profile);
+    }
+
+    #[test]
+    fn note_adblock_blocked_resets_counter_and_domains_on_zero_count() {
+        let tab = "adblock-zero-reset-tab";
+        note_adblock_blocked(tab, 2, "doubleclick.net");
+        note_adblock_blocked(tab, 3, "taboola.com");
+        assert_eq!(tab_adblock_count(tab), 3);
+
+        // Clean / allowlisted navigation sends count=0 with empty domain.
+        note_adblock_blocked(tab, 0, "");
+        assert_eq!(
+            tab_adblock_stats(tab),
+            TabAdblockStats {
+                blocked_count: 0,
+                last_domain: None,
+                blocked_domains: HashMap::new(),
+            }
+        );
+
+        // Even if a non-empty domain arrives alongside count=0, it must not be recorded.
+        note_adblock_blocked(tab, 0, "ignored.example");
+        assert_eq!(
+            tab_adblock_stats(tab),
+            TabAdblockStats {
+                blocked_count: 0,
+                last_domain: None,
+                blocked_domains: HashMap::new(),
+            }
+        );
+
+        reset_tab_adblock_stats(tab);
+    }
+
+    #[test]
+    fn adopt_with_sub_profile_tracks_and_preserves_partition_across_reopen() {
+        let profile = "adopt-subprofile-profile";
+        let lines = recording_engine(profile);
+        let token = "subprofile:default:qa-popup:a1b2c3d4".to_string();
+
+        assert!(adopt_with_sub_profile(
+            profile,
+            "popup-tab-1",
+            7,
+            Some(42),
+            Some(token.clone()),
+        ));
+        assert_eq!(tab_sub_profile("popup-tab-1"), Some(token.clone()));
+        assert_eq!(tab_session_sequence("popup-tab-1"), Some(42));
+
+        // Legacy `adopt` delegates with `None`.
+        assert!(adopt(profile, "popup-tab-plain", 8, Some(43)));
+        assert_eq!(tab_sub_profile("popup-tab-plain"), None);
+
+        // Crash restart `reopen` preserves the adopted popup's sub-profile partition token.
+        let open_id = TABS
+            .lock()
+            .get("popup-tab-1")
+            .map(|entry| entry.open_id)
+            .expect("adopted tab entry");
+        let rect = PhysicalRect {
+            x: 10,
+            y: 20,
+            width: 800,
+            height: 600,
+        };
+        let orphan = Orphan {
+            tab: "popup-tab-1".into(),
+            url: "https://oauth.example.com/login".into(),
+            rect,
+            visible: true,
+            open_id,
+            sub_profile: tab_sub_profile("popup-tab-1"),
+        };
+        reopen(profile, &orphan, || Ok(())).expect("reopen adopted popup");
+        assert_eq!(tab_sub_profile("popup-tab-1"), Some(token.clone()));
+        assert_eq!(
+            lines.lock().last().unwrap(),
+            &EngineCommand::Open {
+                tab: "popup-tab-1".into(),
+                rect: rect.into(),
+                visible: true,
+                url: "https://oauth.example.com/login".into(),
+                sub_profile: Some(token),
+            }
+            .to_line()
+        );
+
+        fake::remove(profile);
+    }
+
+    #[test]
+    fn end_if_idle_clears_engine_features_and_wakes_feature_waiters() {
+        let profile = "idle-clear-features-profile";
+        let tab = "idle-clear-features-tab";
+        let child = Command::new("sort")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("stand-in process starts");
+        let process = EngineProcess::spawn_detached(child).expect("watch stand-in process");
+        let input = EngineInput::spawn(std::io::sink(), profile, process.pid())
+            .expect("stand-in input writer");
+        ENGINES.lock().insert(
+            profile.to_string(),
+            Engine {
+                process: process.clone(),
+                input,
+                parent: HEADLESS_PARENT,
+                sink: Arc::new(|_: &str, _: Event| {}),
+                relaunch: None,
+            },
+        );
+        insert_tab(tab, Tab::new(profile));
+        ENGINE_FEATURES.lock().insert(
+            profile.to_string(),
+            HashSet::from([ferryx_browser_engine_protocol::FEATURE_SUB_PROFILES.to_string()]),
+        );
+
+        // While a tab is still open, `end_if_idle` keeps both the engine and its features.
+        end_if_idle(profile);
+        assert!(ENGINES.lock().contains_key(profile));
+        assert!(ENGINE_FEATURES.lock().contains_key(profile));
+
+        // Once the last tab closes, `end_if_idle` stops the engine and clears `ENGINE_FEATURES`.
+        TABS.lock().remove(tab);
+        end_if_idle(profile);
+        assert!(!ENGINES.lock().contains_key(profile));
+        assert!(
+            !ENGINE_FEATURES.lock().contains_key(profile),
+            "end_if_idle must clear stale ENGINE_FEATURES for the stopped profile"
+        );
+        let _ = EXITING.lock().remove(profile);
+        process.wait();
+
+        // Also verify `wait_for_profile_feature` wakes promptly (well below wait_budget) when
+        // `end_if_idle` stops an engine that has not announced features yet.
+        let wake_profile = "idle-wake-features-profile";
+        let wake_child = Command::new("sort")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("wake stand-in process starts");
+        let wake_process =
+            EngineProcess::spawn_detached(wake_child).expect("watch wake stand-in process");
+        let wake_input = EngineInput::spawn(std::io::sink(), wake_profile, wake_process.pid())
+            .expect("wake stand-in input writer");
+        ENGINES.lock().insert(
+            wake_profile.to_string(),
+            Engine {
+                process: wake_process.clone(),
+                input: wake_input,
+                parent: HEADLESS_PARENT,
+                sink: Arc::new(|_: &str, _: Event| {}),
+                relaunch: None,
+            },
+        );
+        ENGINE_FEATURES.lock().remove(wake_profile);
+
+        let started = Instant::now();
+        let waiter = std::thread::spawn(move || {
+            wait_for_profile_feature(
+                wake_profile,
+                ferryx_browser_engine_protocol::FEATURE_SUB_PROFILES,
+                Duration::from_secs(5),
+            )
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        end_if_idle(wake_profile);
+        let supported = waiter.join().expect("waiter thread joins");
+        assert!(!supported);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "wait_for_profile_feature should wake promptly on idle shutdown"
+        );
+        let _ = EXITING.lock().remove(wake_profile);
+        wake_process.wait();
     }
 }

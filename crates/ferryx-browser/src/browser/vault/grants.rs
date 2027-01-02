@@ -108,9 +108,22 @@ impl CredentialGrants {
         action: VaultAction,
         origin: &CredentialOrigin,
     ) -> Option<(String, String)> {
+        self.take_leased_any(token, handle, &[action], origin)
+    }
+
+    /// Consumes a one-shot leased grant if it matches `handle`, `origin`, any action in `actions`,
+    /// and has not expired. Removes even an incorrectly presented token under a single lock so a
+    /// failed attempt cannot be retried and multi-action checks do not self-destruct on mismatch.
+    pub fn take_leased_any(
+        &self,
+        token: &str,
+        handle: &str,
+        actions: &[VaultAction],
+        origin: &CredentialOrigin,
+    ) -> Option<(String, String)> {
         let grant = self.grants.lock().remove(token)?;
         if grant.handle != handle
-            || grant.action != action
+            || !actions.contains(&grant.action)
             || &grant.origin != origin
             || Instant::now() >= grant.expires
         {
@@ -214,6 +227,105 @@ mod tests {
             .is_none());
         assert!(grants
             .take_leased(&token, "binding", VaultAction::Fill, &origin("a.test"))
+            .is_none());
+    }
+
+    #[test]
+    fn take_leased_any_matches_any_allowed_action_atomically_and_consumes_once() {
+        let grants = CredentialGrants::default();
+        // A Fill grant (e.g. from RequestUse) is accepted when checking [Totp, Fill] atomically.
+        let fill_token = grants.issue_leased(
+            "binding",
+            "item-1",
+            origin("a.test"),
+            VaultAction::Fill,
+            "lease-1".into(),
+        );
+        assert_eq!(
+            grants.take_leased_any(
+                &fill_token,
+                "binding",
+                &[VaultAction::Totp, VaultAction::Fill],
+                &origin("a.test"),
+            ),
+            Some(("item-1".into(), "lease-1".into()))
+        );
+        // One-shot: second attempt fails.
+        assert!(grants
+            .take_leased_any(
+                &fill_token,
+                "binding",
+                &[VaultAction::Totp, VaultAction::Fill],
+                &origin("a.test"),
+            )
+            .is_none());
+
+        // A Totp grant is also accepted by [Totp, Fill].
+        let totp_token = grants.issue_leased(
+            "binding",
+            "item-2",
+            origin("a.test"),
+            VaultAction::Totp,
+            "lease-2".into(),
+        );
+        assert_eq!(
+            grants.take_leased_any(
+                &totp_token,
+                "binding",
+                &[VaultAction::Totp, VaultAction::Fill],
+                &origin("a.test"),
+            ),
+            Some(("item-2".into(), "lease-2".into()))
+        );
+
+        // Disallowed action still consumes the token on the single attempt.
+        let other_token = grants.issue_leased(
+            "binding",
+            "item-3",
+            origin("a.test"),
+            VaultAction::RequestUse,
+            "lease-3".into(),
+        );
+        assert!(grants
+            .take_leased_any(
+                &other_token,
+                "binding",
+                &[VaultAction::Totp, VaultAction::Fill],
+                &origin("a.test"),
+            )
+            .is_none());
+        assert!(grants
+            .take_leased_any(
+                &other_token,
+                "binding",
+                &[VaultAction::RequestUse],
+                &origin("a.test"),
+            )
+            .is_none());
+
+        // Wrong origin or handle is refused and consumes the token.
+        let wrong_origin = grants.issue_leased(
+            "binding",
+            "item-4",
+            origin("a.test"),
+            VaultAction::Fill,
+            "lease-4".into(),
+        );
+        assert!(grants
+            .take_leased_any(
+                &wrong_origin,
+                "binding",
+                &[VaultAction::Totp, VaultAction::Fill],
+                &origin("b.test"),
+            )
+            .is_none());
+        assert!(grants
+            .take_leased_any(
+                &wrong_origin,
+                "binding",
+                &[VaultAction::Totp, VaultAction::Fill],
+                &origin("a.test"),
+            )
             .is_none());
     }
 
