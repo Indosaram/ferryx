@@ -112,8 +112,8 @@ export const WORK_STATE_SQL_EXCEPTIONS = {
     columns: ["{table}.{column}"],
   },
   "crates/ferryx-hub-http/src/import.rs": {
-    reason: "copies the legacy gateway's tables",
-    columns: ["{table}.{list}", "{table}.{set}"],
+    reason: "copies the legacy gateway's tables and lanes, whose status moves only without a goal",
+    columns: ["lanes.status", "{table}.{list}", "{table}.{set}"],
   },
   "crates/ferryx-hub-lanes/src/lanes/state.rs": {
     reason: "moves lanes.status only for lanes without a goal",
@@ -151,6 +151,7 @@ const WORK_SQL_PATTERNS = [
     "gi",
   ),
   /\bUPDATE(?:\s+OR\s+\w+)?\s+lanes\s+SET\b(?:(?!\bWHERE\b)[^;])*?\bstatus\s*=/gi,
+  /\b(?:INSERT\s+(?:OR\s+\w+\s+)?|REPLACE\s+)INTO\s+lanes\b/gi,
   // A table named at run time, the verb possibly too. Upper case only: `Event::Update {` is Rust.
   /(?:\bUPDATE(?:\s+OR\s+\w+)?|"\{\w+\})\s+\{\w*\}\s+SET\b/g,
   /\b(?:INSERT(?:\s+OR\s+\w+)?|REPLACE)\s+INTO\s+\{\w*\}/g,
@@ -341,7 +342,9 @@ export function workStateSqlViolations(
       pattern.lastIndex = 0;
       let match;
       while ((match = pattern.exec(text)) !== null) {
-        const written = writtenColumns(match[0], text.slice(match.index + match[0].length));
+        let written = writtenColumns(match[0], text.slice(match.index + match[0].length));
+        // A lane row is no work state by itself; its status is.
+        if (/INTO\s+lanes$/i.test(match[0])) written = written.filter(column => ["lanes.status", "lanes.*"].includes(column));
         const refused = written.filter(column => !allowed.includes(column));
         for (const column of written) used.add(`${file} ${column}`);
         if (refused.length === 0) continue;

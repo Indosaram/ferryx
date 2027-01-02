@@ -87,6 +87,7 @@ test("only SQL that writes work state is refused", () => {
   for (const write of [
     'q("UPDATE supervisor_goals SET phase = ?")',
     'q("UPDATE lanes SET status = ?")',
+    'q("INSERT INTO lanes(key,status) VALUES(?,?)")',
     'q("UPDATE {table} SET host_id = ?")',
     'q("{verb} {table} SET host_id = ?")',
     'q("INSERT OR IGNORE INTO {table} (a) VALUES (?)")',
