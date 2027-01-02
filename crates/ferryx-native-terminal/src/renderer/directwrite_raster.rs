@@ -801,6 +801,8 @@ pub fn measure_cell_metrics(family_stack: &str, font_size: f32) -> Option<(f32, 
     let Ok(mut guard) = cache.lock() else {
         return None;
     };
+    let sample_px = (font_size * 4.0).round().clamp(16.0, 256.0);
+    let scale = font_size / sample_px;
     let probe: [u16; 1] = ['M' as u16];
     let mut requested: Vec<&str> = Vec::new();
     for candidate in family_stack.split(',') {
@@ -824,7 +826,7 @@ pub fn measure_cell_metrics(family_stack: &str, font_size: f32) -> Option<(f32, 
             if !guard.family_exists_cached(resolved_family) {
                 continue;
             }
-            let Some(font) = guard.get_or_create_font(resolved_family, font_size, false, false)
+            let Some(font) = guard.get_or_create_font(resolved_family, sample_px, false, false)
             else {
                 continue;
             };
@@ -842,8 +844,9 @@ pub fn measure_cell_metrics(family_stack: &str, font_size: f32) -> Option<(f32, 
             if line_px <= 0 {
                 continue;
             }
-            let advance_px = sz.cx as f32;
-            let line_height_px = line_px as f32;
+            let advance_px = (sz.cx as f32) * scale;
+            // Ceil fractional line height so the cell never clips a font's ascent + descent.
+            let line_height_px = ((line_px as f32) * scale).ceil();
             if advance_px.is_finite()
                 && advance_px > 0.0
                 && line_height_px.is_finite()
