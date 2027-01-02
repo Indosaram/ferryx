@@ -434,6 +434,14 @@ export type TerminalSession = {
   /** Transient SSH transport state, separate from process lifecycle. Never persisted. */
   remoteConnectionState?: SshRecoveryStatus["state"];
   remoteGeneration?: number | null;
+  /** Transient: highest positive remote generation observed on this backend binding. Never persisted. */
+  remoteHighWaterGeneration?: number | null;
+  /**
+   * Transient: generation floor recorded when this binding was refused or disconnected.
+   * A later `connected` write must carry a generation strictly above this floor unless it came
+   * from a fresh daemon status read made after the refusal/disconnect. Never persisted.
+   */
+  remoteDisconnectedAfterGeneration?: number | null;
   remoteFailure?: RemoteFailure | null;
   remoteReplayGap?: RemoteReplayGap | null;
   /** Transient: SSH auto recovery stopped after its attempt limit; Reconnect resumes it. Never persisted. */

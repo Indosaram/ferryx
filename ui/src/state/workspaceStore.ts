@@ -31,6 +31,7 @@ import { planWorktreeSessionAdoption } from "./orphanAdoption";
 import { TimeoutError, withTimeout } from "../lib/withTimeout";
 import { closeUnusedSession, hasSharedTerminals, readSharedLayout, type SessionPlace } from "../lib/unusedSession";
 import { isPairedProxySessionId, isPairedWorkspaceId, isRemoteWorkspaceId, resolvePairedStartup } from "../lib/remoteProject";
+import { reconcileRemoteSessionUpdate } from "../lib/pairedGenerationFence";
 import { isPaneEnded, isRemoteSessionGoneCode, OWNER_ENDED_REASON } from "../lib/paneContinuity";
 import { createStandbyBackendSessionId, isStandbyBackendSessionId, REMOTE_SESSION_GONE_REASON } from "../lib/sessionLifecycle";
 import { groupProjects, repoFolderName } from "../lib/projectGrouping";
@@ -1087,7 +1088,7 @@ export type WorkspaceAction =
     }
   /** Adds rows, or replaces those with the same path; it never removes a worktree, tab or session. */
   | { type: "ADD_WORKTREES"; worktrees: readonly Worktree[] }
-  | { type: "RESTORE_WORKSPACE"; state: WorkspaceState }
+  | { type: "RESTORE_WORKSPACE"; state: WorkspaceState; freshRemoteStatus?: boolean }
   /** The layout of a worktree that is not on screen, and the sessions it adds or changes. */
   | { type: "APPLY_PARKED_LAYOUT"; worktree: Worktree; layout: LayoutState; sessions: Record<string, TerminalSession> }
   | { type: "SELECT_WORKTREE"; path: string }
@@ -1228,7 +1229,7 @@ export type WorkspaceAction =
       type: "LOCAL_SESSIONS_RECONCILED";
       live: import("./workspaceRestore").LocalLiveSessionMap | null;
     }
-  | { type: "SESSION_REMOTE_STATUS"; status: import("../lib/types").SshRecoveryStatus; daemonEpoch?: string | null }
+  | { type: "SESSION_REMOTE_STATUS"; status: import("../lib/types").SshRecoveryStatus; daemonEpoch?: string | null; freshRemoteStatus?: boolean }
   /** SSH auto recovery slowed down to capped background retries after `SSH_AUTO_RETRY_LIMIT` attempts, or resumed. */
   | { type: "SESSION_REMOTE_RECOVERY_PAUSED"; backendSessionId: string; paused: boolean }
   /** What became of the last session of an SSH pane that was restored without a running one. */
@@ -5990,17 +5991,24 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
       };
       return {
         ...restoredWorkspace,
-        sessions: { ...restoredWorkspace.sessions, ...Object.fromEntries(
-          Object.entries(state.sessions).filter(([id, current]) => {
-            const incoming = restoredWorkspace.sessions[id];
-            return incoming && current.backendSessionId && (
+        sessions: Object.fromEntries(
+          Object.entries(restoredWorkspace.sessions).map(([id, incoming]) => {
+            const current = state.sessions[id];
+            if (!current || !current.backendSessionId) return [id, incoming];
+            if (
               incoming.backendSessionId !== current.backendSessionId ||
               // A session shown before its daemon described it has no incarnation yet: that is filled in.
               (current.incarnation != null && incoming.incarnation !== current.incarnation) ||
               (localSplitIntent(incoming)?.generation ?? 0) < (localSplitIntent(current)?.generation ?? 0)
-            );
+            ) {
+              return [id, current];
+            }
+            const reconciled = reconcileRemoteSessionUpdate(current, incoming, {
+              freshRead: action.freshRemoteStatus,
+            });
+            return [id, reconciled ?? current];
           }),
-        ) },
+        ),
         workspaceId: restoredWorkspace.workspaceId ?? state.workspaceId,
         worktreeLayouts: restoredWorkspace.worktreeLayouts ?? {},
         activityBySessionId: restoredWorkspace.activityBySessionId ?? {},
@@ -6913,10 +6921,8 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           && sameData(session.remoteReplayGap ?? null, action.status.replayGap ?? null)
           && (!restoreFailure || sameData(session.continuity ?? null, restoreFailure))
           && session.lifecycle === lifecycle) continue;
-        changed = true;
-        if (restoreFailure) lostSessionIds.push(id);
         const { remoteAutoRetryPaused: _paused, ...rest } = session;
-        sessions[id] = {
+        const candidate: TerminalSession = {
           ...(clearsPause ? rest : session),
           remoteConnectionState: action.status.state,
           remoteGeneration: action.status.generation,
@@ -6932,6 +6938,13 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           ...(daemonEpoch != null ? { daemonEpoch } : {}),
           ...(epochChanged ? { lastOutputSequence: null } : {}),
         };
+        const reconciled = reconcileRemoteSessionUpdate(session, candidate, {
+          freshRead: action.freshRemoteStatus,
+        });
+        if (!reconciled) continue;
+        changed = true;
+        if (restoreFailure) lostSessionIds.push(id);
+        sessions[id] = reconciled;
       }
       if (!changed) return state;
       return settleActivityForDeadSessions({ ...state, sessions }, lostSessionIds);
@@ -7529,11 +7542,15 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
           ? {
               remoteConnectionState: "connected",
               remoteGeneration: 1,
+              remoteHighWaterGeneration: null,
+              remoteDisconnectedAfterGeneration: null,
               remoteFailure: null,
               remoteReplayGap: null,
             }
           : {
               ...(session.remoteConnectionState !== undefined ? { remoteConnectionState: undefined } : {}),
+              ...(session.remoteHighWaterGeneration != null ? { remoteHighWaterGeneration: null } : {}),
+              ...(session.remoteDisconnectedAfterGeneration != null ? { remoteDisconnectedAfterGeneration: null } : {}),
               ...(session.remoteFailure != null ? { remoteFailure: null } : {}),
               ...(session.remoteReplayGap != null ? { remoteReplayGap: null } : {}),
             }),

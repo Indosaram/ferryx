@@ -295,6 +295,7 @@ import { getCachedSshHosts, useSshHosts } from "./lib/sshHosts";
 import { useTailscaleTargetsByHost } from "./lib/tailscaleDiscovery";
 import { createPairedDaemonProjectAdapter } from "./lib/pairedDaemonProject";
 import { isUnadoptedPane, retryUnadoptedPane, settleExitedPairedPane, settleLostPairedPane } from "./lib/pairedPaneRebind";
+import { canAcceptRemoteConnected } from "./lib/pairedGenerationFence";
 import { createTakeoverPresses } from "./lib/takeoverPresses";
 import { isOwnerManagedPane } from "./lib/paneContinuity";
 import { beginConversationAttempt, reconnectAgentSession, type ConversationAttempt } from "./lib/agentReconnect";
@@ -3838,7 +3839,7 @@ function WorkspaceApp({
           if (currentGeneration <= 0 || currentGeneration < (admissionIdentity.generation ?? 0)) return;
           const currentState = workspaceStateFor(captured.workspaceId);
           const current = currentState?.sessions[sessionId] ?? lastRestoredSessionsRef.current[sessionId];
-          if (!current) return;
+          if (!current || !canAcceptRemoteConnected(current, currentGeneration)) return;
           const readySession = {
             ...current,
             daemonEpoch: captured.daemonEpoch,

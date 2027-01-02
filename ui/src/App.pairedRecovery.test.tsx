@@ -661,6 +661,95 @@ describe("App paired recovery boundary", () => {
     stop();
   });
 
+  it("does not clear a CONTROL_CONFLICT refusal with a late same-generation connected replay from an in-flight Use here press", async () => {
+    let release!: (result: import("./lib/types").PairedSessionRetryResult) => void;
+    const response = new Promise<import("./lib/types").PairedSessionRetryResult>((resolve) => { release = resolve; });
+    native.retryPairedSession.mockReturnValue(response);
+    const identity = { backendSessionId: "paired-proxy-123", daemonEpoch: "epoch-paired", incarnation: "inc-paired" };
+    const descriptor = {
+      ...identity,
+      hostId: PAIRED_HOST_ID,
+      target: { machineId: "host-a", daemonEpoch: "epoch-paired", sessionId: "host-session-1" },
+    };
+    const watcherEmit = native.terminalRemoteStatusHandler;
+    if (!watcherEmit) throw new Error("Paired watcher did not subscribe to terminal_remote_status");
+
+    // 1. Pane is connected at generation 38 through the real paired watcher + workspaceReducer.
+    await act(async () => {
+      watcherEmit({ sessionId: "paired-proxy-123", descriptor, generation: 38, state: "connected", failure: null, replayGap: null });
+    });
+    expect(storeObservation.state?.sessions["paired-session"]).toMatchObject({
+      remoteConnectionState: "connected",
+      remoteGeneration: 38,
+    });
+
+    // 2. User presses "Use here" while another device takes over: watcher receives reconnecting(0) then CONTROL_CONFLICT(0).
+    const outcomes: import("./state/workspaceStore").LocalRecoveryAdmissionResult[] = [];
+    const cancel = await requestPairedAdmission((result) => outcomes.push(result), true);
+    const retryEmit = native.terminalRemoteStatusHandler;
+    if (!retryEmit) throw new Error("Retry started without a status subscription");
+    const conflict = {
+      kind: "disconnected" as const,
+      message: "CONTROL_CONFLICT",
+      holder: "Linux - Safari",
+      takeover: true,
+      takenGeneration: 41,
+    };
+    const broadcast = (status: import("./lib/types").TerminalRemoteStatus) => {
+      watcherEmit(status);
+      if (retryEmit !== watcherEmit) retryEmit(status);
+    };
+    try {
+      await act(async () => {
+        broadcast({ sessionId: "paired-proxy-123", descriptor, generation: 0, state: "reconnecting", failure: null, replayGap: null });
+        broadcast({ sessionId: "paired-proxy-123", descriptor, generation: 0, state: "disconnected", failure: conflict, replayGap: null });
+      });
+      expect(storeObservation.state?.sessions["paired-session"]).toMatchObject({
+        remoteConnectionState: "disconnected",
+        recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" },
+        remoteFailure: conflict,
+      });
+
+      // 3. cmd_retry_paired_session replays connected(38) before returning admitted: true (generation: 38).
+      await act(async () => {
+        broadcast({ sessionId: "paired-proxy-123", descriptor, generation: 38, state: "connected", failure: null, replayGap: null });
+        release({
+          admitted: true,
+          ownerUnavailable: false,
+          staleTuple: false,
+          blocked: false,
+          affirmativeExit: false,
+          actorIdentity: { ...identity, generation: 38 },
+        });
+        await response;
+      });
+
+      // Neither the watcher nor refreshSessionIdentity may clear the refusal or settle ready with generation 38.
+      expect(outcomes).toEqual([{ kind: "pending" }]);
+      expect(storeObservation.state?.sessions["paired-session"]).toMatchObject({
+        remoteConnectionState: "disconnected",
+        recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" },
+        remoteFailure: conflict,
+      });
+
+      // 4. A real takeover yielding generation 42 (> 38) succeeds and connects.
+      await act(async () => {
+        broadcast({ sessionId: "paired-proxy-123", descriptor, generation: 42, state: "connected", failure: null, replayGap: null });
+      });
+      expect(outcomes.at(-1)).toMatchObject({
+        kind: "ready",
+        session: { remoteConnectionState: "connected", remoteGeneration: 42, recoveryState: null },
+      });
+      expect(storeObservation.state?.sessions["paired-session"]).toMatchObject({
+        remoteConnectionState: "connected",
+        remoteGeneration: 42,
+        recoveryState: null,
+      });
+    } finally {
+      cancel();
+    }
+  });
+
   it.each(([
     "session", "descriptor-session", "descriptor-epoch", "descriptor-incarnation", "descriptor-host",
     "target-machine", "target-session", "target-epoch", "generation", "retryable", "prose", "failure-kind",

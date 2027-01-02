@@ -1489,6 +1489,11 @@ export async function onTerminalRemoteStatus(handler: (status: import("./types")
   return listenToThisWindow<import("./types").TerminalRemoteStatus>("terminal_remote_status", event => handler(event.payload));
 }
 
+export async function onPairedSessionNotSent(handler: (payload: { sessionId: string }) => void): Promise<UnlistenFn> {
+  if (!isTauri()) return () => undefined;
+  return listenToThisWindow<{ sessionId: string }>("paired_session_not_sent", event => handler(event.payload));
+}
+
 /**
  * Tells the backend whether a JS listener consumes this session's output bytes. Only listened
  * sessions get a byte-carrying managed pump; the rest stream exit, status and gap events only.

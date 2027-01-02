@@ -16,6 +16,7 @@ import {
 } from "./paneContinuity";
 import { createPairedDaemonProjectAdapter, type PairedDaemonProjectAdapter } from "./pairedDaemonProject";
 import { isPairedProxySessionId, isPairedWorkspaceId, resolvePairedStartup } from "./remoteProject";
+import { disconnectedGenerationFloor, remoteHighWater } from "./pairedGenerationFence";
 import { coalesceListCalls } from "./sshRecovery";
 import { isStandbyBackendSessionId } from "./sessionLifecycle";
 import { describeTerminal, getTerminalRemoteStatus, pairedTerminalReattach, replacementSessionId, toIpcError } from "./tauri";
@@ -148,6 +149,8 @@ export async function adoptOwnerSession(
 
 /** A pane whose machine refuses to attach it here, for example while another device controls it. */
 export function refusedPane(session: TerminalSession, reason: string, failure: TerminalRemoteStatus["failure"]): TerminalSession {
+  const highWater = remoteHighWater(session);
+  const floor = Math.max(disconnectedGenerationFloor(session) ?? 0, highWater);
   return {
     ...session,
     recoveryState: { phase: "blocked", reason },
@@ -155,6 +158,8 @@ export function refusedPane(session: TerminalSession, reason: string, failure: T
     remoteConnectionState: "disconnected",
     reconnectLifecycle: "failed",
     remoteFailure: failure,
+    ...(highWater > 0 ? { remoteHighWaterGeneration: highWater } : {}),
+    remoteDisconnectedAfterGeneration: floor,
   };
 }
 

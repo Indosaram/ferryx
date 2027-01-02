@@ -16,9 +16,16 @@ import {
 } from "./pairedHostReachability";
 import { noteMachineAnswered } from "./machineContact";
 import { isPairedProxySessionId, isPairedWorkspaceId } from "./remoteProject";
+import { canAcceptRemoteConnected, reconcileRemoteSessionUpdate, remoteHighWater } from "./pairedGenerationFence";
 import { LAUNCH_PROFILE_HUB_ONLY } from "./rolePanes";
 import { isStandbyBackendSessionId } from "./sessionLifecycle";
-import { onPairedHostPanesChanged, onTerminalRemoteStatus, toIpcError } from "./tauri";
+import {
+  getTerminalRemoteStatus,
+  onPairedHostPanesChanged,
+  onPairedSessionNotSent,
+  onTerminalRemoteStatus,
+  toIpcError,
+} from "./tauri";
 import type { PairedTerminalStatusDescriptor, TerminalRemoteStatus, TerminalSession } from "./types";
 import type {
   LocalRecoveryAdmissionResult,
@@ -94,6 +101,42 @@ const TRANSIENT_MESSAGE_RE =
   /\b(timed?\s*out|timeout|(host|daemon|remote|service|temporarily)\s+unavailable|unreachable|connection\s+(refused|reset|closed|lost|aborted)|network|offline|econnrefused|econnreset|broken pipe|eof|socket hang up|reboot|restarting)\b/i;
 
 export { isRemoteSessionGoneCode };
+
+const notSentListeners = new Set<(sessionId: string) => void>();
+
+/** True when a daemon write/resize failure reports that a paired proxy holds no active controller. */
+export function isPairedNotSentError(error: unknown): boolean {
+  if (!error) return false;
+  const parsed = (typeof toIpcError === "function" ? toIpcError(error) : error) as
+    | { code?: unknown; message?: unknown; details?: unknown }
+    | null
+    | undefined;
+  if (typeof parsed?.code === "string" && parsed.code.trim().toUpperCase() === "PAIRED_NOT_SENT") {
+    return true;
+  }
+  const details =
+    parsed?.details && typeof parsed.details === "object"
+      ? (parsed.details as Record<string, unknown>)
+      : null;
+  if (typeof details?.message === "string" && details.message.trim().toUpperCase() === "PAIRED_NOT_SENT") {
+    return true;
+  }
+  const message =
+    typeof parsed?.message === "string"
+      ? parsed.message
+      : error instanceof Error
+        ? error.message
+        : typeof error === "string"
+          ? error
+          : "";
+  return message.includes("PAIRED_NOT_SENT");
+}
+
+/** Notifies active paired watchers that input/resize on `sessionId` was answered with `PAIRED_NOT_SENT`. */
+export function notifyPairedNotSent(sessionId: string): void {
+  if (!sessionId) return;
+  for (const listener of notSentListeners) listener(sessionId);
+}
 
 /**
  * True when an error from reconnecting/respawning a remote session indicates a temporary outage
@@ -185,6 +228,10 @@ export type PairedRemoteWatcherOptions = {
   onHostOnline?: (hostId: string | null) => void;
   /** A paired host announced that its panes changed. */
   subscribePanesChanged?: (listener: (hostId: string) => void) => Promise<() => void>;
+  /** Surface host reported `PAIRED_NOT_SENT` on a PTY resize. */
+  subscribeNotSent?: typeof onPairedSessionNotSent;
+  /** Reads the daemon's current paired status once on `PAIRED_NOT_SENT` self-repair. */
+  readRemoteStatus?: typeof getTerminalRemoteStatus;
   retryIntervalMs?: number;
 };
 
@@ -364,6 +411,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     sessionId: string,
     expectedBackendId: string,
     updater: (current: TerminalSession) => TerminalSession | null,
+    patchOptions?: { freshRead?: boolean },
   ) => {
     if (stopped) return;
     const currentState = options.getState(workspaceId);
@@ -371,12 +419,17 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     if (!currentState || !current || current.backendSessionId !== expectedBackendId) return;
     const next = updater(current);
     if (!next) return;
+    const reconciled = reconcileRemoteSessionUpdate(current, next, {
+      freshRead: patchOptions?.freshRead,
+    });
+    if (!reconciled) return;
     options.dispatch(workspaceId, {
       type: "RESTORE_WORKSPACE",
       state: {
         ...currentState,
-        sessions: { ...currentState.sessions, [sessionId]: next },
+        sessions: { ...currentState.sessions, [sessionId]: reconciled },
       },
+      ...(patchOptions?.freshRead ? { freshRemoteStatus: true } : {}),
     });
   };
 
@@ -426,15 +479,14 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
 
     const highWater = Math.max(
       maxObservedGeneration.get(backendSessionId) ?? 0,
-      typeof session.remoteGeneration === "number" ? session.remoteGeneration : 0,
+      remoteHighWater(session),
     );
     if (highWater > 0) {
       maxObservedGeneration.set(backendSessionId, highWater);
     }
 
     if (status.state === "connected") {
-      if (status.generation <= 0) return;
-      if (status.generation < highWater) return;
+      if (!canAcceptRemoteConnected(session, status.generation, { observedHighWater: highWater })) return;
       const reported = lastReport.get(backendSessionId);
       lastReport.set(backendSessionId, status);
       if (reported && (reported.state !== "connected" || status.generation > reported.generation)) {
@@ -536,6 +588,78 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
       else unsubscribePanesChanged = unsubscribe;
     })
     .catch((error: unknown) => console.warn("Paired pane changes are not observed:", error));
+
+  // Self-repair: if a pane shown as connected gets `PAIRED_NOT_SENT` on resize or input, ask the
+  // daemon for its current paired status once for this connected stretch and display it.
+  const notSentChecked = new Set<string>();
+  const readRemoteStatus = options.readRemoteStatus ?? getTerminalRemoteStatus;
+  const handlePairedNotSent = (backendSessionId: string) => {
+    if (stopped || !backendSessionId || typeof readRemoteStatus !== "function") return;
+    const match = findMatchingPairedSession(options.listProjects(), options.getState, backendSessionId);
+    if (!match) return;
+    const { project, session } = match;
+    if (session.remoteConnectionState !== "connected" || session.recoveryState?.phase === "blocked") return;
+    const checkKey = `${backendSessionId}\u0000${session.remoteGeneration ?? 0}`;
+    if (notSentChecked.has(checkKey)) return;
+    notSentChecked.add(checkKey);
+    void Promise.resolve(readRemoteStatus(backendSessionId))
+      .then((response) => {
+        if (stopped) return;
+        const paired = response?.paired;
+        if (!paired || paired.state === "connected") return;
+        const latestState = options.getState(project.workspaceId);
+        const latest = latestState?.sessions[session.id];
+        if (
+          !latest ||
+          latest.backendSessionId !== backendSessionId ||
+          latest.remoteConnectionState !== "connected" ||
+          latest.recoveryState?.phase === "blocked"
+        ) {
+          return;
+        }
+        const failureMessage = paired.failure?.message ?? null;
+        if (paired.state === "expired") {
+          disposeInFlight(project.workspaceId, session.id);
+          maxObservedGeneration.delete(backendSessionId);
+          if (isRemoteSessionGoneCode(failureMessage)) {
+            void settleLostPairedPane(options, project, { sessionId: session.id, backendSessionId });
+          } else if (!failureMessage) {
+            void settleExitedPairedPane(options, project, { sessionId: session.id, backendSessionId });
+          }
+          return;
+        }
+        if (
+          paired.state === "disconnected" &&
+          paired.failure?.kind === "disconnected" &&
+          failureMessage &&
+          PAIRED_PERMANENT_BLOCK_CODES.has(failureMessage)
+        ) {
+          disposeInFlight(project.workspaceId, session.id);
+          applySessionPatch(project.workspaceId, session.id, backendSessionId, (current) =>
+            refusedPane(current, failureMessage, paired.failure),
+          );
+          return;
+        }
+        applySessionPatch(project.workspaceId, session.id, backendSessionId, (current) => ({
+          ...current,
+          remoteConnectionState: paired.state,
+          remoteGeneration: paired.generation,
+          remoteFailure: paired.failure ?? null,
+        }));
+      })
+      .catch(() => undefined);
+  };
+  notSentListeners.add(handlePairedNotSent);
+  let unsubscribeNotSent: (() => void) | null = null;
+  const subscribeNotSent = options.subscribeNotSent ?? onPairedSessionNotSent;
+  if (typeof subscribeNotSent === "function") {
+    void Promise.resolve(subscribeNotSent(({ sessionId }) => handlePairedNotSent(sessionId)))
+      .then((unsubscribe) => {
+        if (stopped) unsubscribe?.();
+        else unsubscribeNotSent = typeof unsubscribe === "function" ? unsubscribe : null;
+      })
+      .catch(() => undefined);
+  }
 
   const nudgePairedSessions = (
     targetHostId: string | null,
@@ -669,6 +793,8 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     unsubscribeSnapshots?.();
     unsubscribeReachability();
     unsubscribePanesChanged?.();
+    notSentListeners.delete(handlePairedNotSent);
+    unsubscribeNotSent?.();
     unlistenStatus?.();
     unlistenStatus = null;
     for (const dispose of inFlight.values()) dispose();

@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  isPairedNotSentError,
   isRemoteSessionGoneCode,
   isTransientRemoteReconnectError,
+  notifyPairedNotSent,
   PAIRED_REMOTE_WATCHER_RETRY_INTERVAL_MS,
   startPairedRemoteWatcher,
   type PairedRemoteWatcherProject,
@@ -442,6 +444,287 @@ describe("pairedRemoteWatcher", () => {
     reachabilityState = "online";
     for (const listener of reachListeners) listener();
     expect(refreshPaired).toHaveBeenCalledTimes(1);
+
+    stop();
+  });
+
+  it("rejects late same-generation connected events and stale refresh results after CONTROL_CONFLICT, and accepts a higher generation or fresh read", async () => {
+    const project: PairedRemoteWatcherProject = {
+      workspaceId: PAIRED_WORKSPACE_ID,
+      target: { kind: "pairedDaemon", hostId: HOST_ID },
+    };
+    let state = makeState([pairedSession({ remoteConnectionState: "connected", remoteGeneration: 38 })]);
+    let emitStatus: ((status: TerminalRemoteStatus) => void) | null = null;
+    let settleRefresh: ((result: LocalRecoveryAdmissionResult) => void) | null = null;
+    const refreshPaired = vi.fn((_wsId: string, _sessId: string, onResult: (result: LocalRecoveryAdmissionResult) => void) => {
+      settleRefresh = onResult;
+      onResult({ kind: "pending" });
+      return () => undefined;
+    });
+
+    const stop = startPairedRemoteWatcher({
+      listProjects: () => [project],
+      getState: (id) => (id === PAIRED_WORKSPACE_ID ? state : null),
+      dispatch: (_id, action) => {
+        state = workspaceReducer(state, action);
+      },
+      refreshPaired,
+      subscribeStatus: async (handler) => {
+        emitStatus = handler;
+        return () => { emitStatus = null; };
+      },
+      subscribeReachability: () => () => undefined,
+      getReachability: () => ({ supported: true, entry: null }),
+      retryIntervalMs: 0,
+    });
+    await Promise.resolve();
+
+    // 1. Displaced by another device: reconnecting(0) then CONTROL_CONFLICT(0).
+    emitStatus!({
+      sessionId: "paired-proxy-1",
+      descriptor: matchingDescriptor(),
+      state: "reconnecting",
+      generation: 0,
+      failure: null,
+      replayGap: null,
+    });
+    // A nudge started while reconnecting holds a callback that may resolve late with gen 38.
+    window.dispatchEvent(new Event("focus"));
+    expect(refreshPaired).toHaveBeenCalledTimes(1);
+
+    const conflict = {
+      kind: "disconnected" as const,
+      message: "CONTROL_CONFLICT",
+      holder: "Linux - Safari",
+      takeover: true,
+      takenGeneration: 41,
+    };
+    emitStatus!({
+      sessionId: "paired-proxy-1",
+      descriptor: matchingDescriptor(),
+      state: "disconnected",
+      generation: 0,
+      failure: conflict,
+      replayGap: null,
+    });
+    expect(state.sessions["pane-1"]).toMatchObject({
+      remoteConnectionState: "disconnected",
+      recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" },
+      remoteFailure: conflict,
+    });
+
+    // 2. Late connected(38) event from cmd_retry_paired_session replay must NOT clear the block.
+    emitStatus!({
+      sessionId: "paired-proxy-1",
+      descriptor: matchingDescriptor(),
+      state: "connected",
+      generation: 38,
+      failure: null,
+      replayGap: null,
+    });
+    expect(state.sessions["pane-1"]).toMatchObject({
+      remoteConnectionState: "disconnected",
+      recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" },
+      remoteFailure: conflict,
+    });
+
+    // 3. A stale refreshPaired "ready" callback carrying gen 38 must NOT clear the block either.
+    settleRefresh?.({
+      kind: "ready",
+      session: {
+        ...state.sessions["pane-1"],
+        remoteConnectionState: "connected",
+        remoteGeneration: 38,
+        recoveryState: null,
+        remoteFailure: null,
+      },
+    });
+    expect(state.sessions["pane-1"]).toMatchObject({
+      remoteConnectionState: "disconnected",
+      recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" },
+    });
+
+    // 4. Direct RESTORE_WORKSPACE from any other writer with gen 38 is also rejected by the shared rule.
+    state = workspaceReducer(state, {
+      type: "RESTORE_WORKSPACE",
+      state: {
+        ...state,
+        sessions: {
+          ...state.sessions,
+          "pane-1": {
+            ...state.sessions["pane-1"],
+            remoteConnectionState: "connected",
+            remoteGeneration: 38,
+            recoveryState: null,
+            remoteFailure: null,
+          },
+        },
+      },
+    });
+    expect(state.sessions["pane-1"]).toMatchObject({
+      remoteConnectionState: "disconnected",
+      recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" },
+    });
+
+    // 5. A fresh daemon read made after the refusal CAN return to connected even at gen 38 (older daemon).
+    const afterFreshRead = workspaceReducer(state, {
+      type: "RESTORE_WORKSPACE",
+      freshRemoteStatus: true,
+      state: {
+        ...state,
+        sessions: {
+          ...state.sessions,
+          "pane-1": {
+            ...state.sessions["pane-1"],
+            remoteConnectionState: "connected",
+            remoteGeneration: 38,
+            recoveryState: null,
+            remoteFailure: null,
+          },
+        },
+      },
+    });
+    expect(afterFreshRead.sessions["pane-1"]).toMatchObject({
+      remoteConnectionState: "connected",
+      remoteGeneration: 38,
+      recoveryState: null,
+    });
+
+    // 6. A takeover succeeding at generation 42 (> 38) reconnects the blocked pane.
+    emitStatus!({
+      sessionId: "paired-proxy-1",
+      descriptor: matchingDescriptor(),
+      state: "connected",
+      generation: 42,
+      failure: null,
+      replayGap: null,
+    });
+    expect(state.sessions["pane-1"]).toMatchObject({
+      remoteConnectionState: "connected",
+      remoteGeneration: 42,
+      recoveryState: null,
+      remoteFailure: null,
+    });
+
+    stop();
+  });
+
+  it("connects a newly opened window on its first report with no prior generation", async () => {
+    const project: PairedRemoteWatcherProject = {
+      workspaceId: PAIRED_WORKSPACE_ID,
+      target: { kind: "pairedDaemon", hostId: HOST_ID },
+    };
+    let state = makeState([
+      pairedSession({ remoteConnectionState: "disconnected", remoteGeneration: undefined }),
+    ]);
+    let emitStatus: ((status: TerminalRemoteStatus) => void) | null = null;
+    const stop = startPairedRemoteWatcher({
+      listProjects: () => [project],
+      getState: (id) => (id === PAIRED_WORKSPACE_ID ? state : null),
+      dispatch: (_id, action) => {
+        state = workspaceReducer(state, action);
+      },
+      refreshPaired: vi.fn(() => () => undefined),
+      subscribeStatus: async (handler) => {
+        emitStatus = handler;
+        return () => { emitStatus = null; };
+      },
+      subscribeReachability: () => () => undefined,
+      getReachability: () => ({ supported: true, entry: null }),
+      retryIntervalMs: 0,
+    });
+    await Promise.resolve();
+
+    emitStatus!({
+      sessionId: "paired-proxy-1",
+      descriptor: matchingDescriptor(),
+      state: "connected",
+      generation: 38,
+      failure: null,
+      replayGap: null,
+    });
+    expect(state.sessions["pane-1"]).toMatchObject({
+      remoteConnectionState: "connected",
+      remoteGeneration: 38,
+      recoveryState: null,
+    });
+
+    stop();
+  });
+
+  it("self-repairs once without looping when PAIRED_NOT_SENT arrives on resize or input for a connected pane", async () => {
+    expect(isPairedNotSentError({ code: "INTERNAL_ERROR", message: "Disconnected: PAIRED_NOT_SENT" })).toBe(true);
+    expect(isPairedNotSentError({ code: "PAIRED_NOT_SENT", message: "failed" })).toBe(true);
+    expect(isPairedNotSentError({ code: "INTERNAL_ERROR", message: "other error" })).toBe(false);
+
+    const project: PairedRemoteWatcherProject = {
+      workspaceId: PAIRED_WORKSPACE_ID,
+      target: { kind: "pairedDaemon", hostId: HOST_ID },
+    };
+    let state = makeState([pairedSession({ remoteConnectionState: "connected", remoteGeneration: 38 })]);
+    let emitNotSent: ((payload: { sessionId: string }) => void) | null = null;
+    const conflict = {
+      kind: "disconnected" as const,
+      message: "CONTROL_CONFLICT",
+      holder: "Linux - Safari",
+      takeover: true,
+      takenGeneration: 41,
+    };
+    const readRemoteStatus = vi.fn().mockResolvedValueOnce({
+      type: "remoteSessionDetailsOk",
+      details: null,
+      legacyDirectSsh: false,
+      paired: { state: "connected", generation: 38, failure: null },
+    });
+
+    const stop = startPairedRemoteWatcher({
+      listProjects: () => [project],
+      getState: (id) => (id === PAIRED_WORKSPACE_ID ? state : null),
+      dispatch: (_id, action) => {
+        state = workspaceReducer(state, action);
+      },
+      refreshPaired: vi.fn(() => () => undefined),
+      subscribeStatus: async () => () => undefined,
+      subscribeNotSent: async (handler) => {
+        emitNotSent = handler;
+        return () => { emitNotSent = null; };
+      },
+      readRemoteStatus,
+      subscribeReachability: () => () => undefined,
+      getReachability: () => ({ supported: true, entry: null }),
+      retryIntervalMs: 0,
+    });
+    await Promise.resolve();
+
+    // Repeated PAIRED_NOT_SENT while still connected at gen 38 probes only once (no loop).
+    emitNotSent!({ sessionId: "paired-proxy-1" });
+    notifyPairedNotSent("paired-proxy-1");
+    emitNotSent!({ sessionId: "paired-proxy-1" });
+    await Promise.resolve();
+    expect(readRemoteStatus).toHaveBeenCalledTimes(1);
+    expect(state.sessions["pane-1"].remoteConnectionState).toBe("connected");
+
+    // On a later connected generation (42), PAIRED_NOT_SENT probes once and surfaces CONTROL_CONFLICT.
+    state = {
+      ...state,
+      sessions: {
+        "pane-1": { ...state.sessions["pane-1"], remoteConnectionState: "connected", remoteGeneration: 42 },
+      },
+    };
+    readRemoteStatus.mockResolvedValueOnce({
+      type: "remoteSessionDetailsOk",
+      details: null,
+      legacyDirectSsh: false,
+      paired: { state: "disconnected", generation: 0, failure: conflict },
+    });
+    notifyPairedNotSent("paired-proxy-1");
+    await Promise.resolve();
+    expect(readRemoteStatus).toHaveBeenCalledTimes(2);
+    expect(state.sessions["pane-1"]).toMatchObject({
+      remoteConnectionState: "disconnected",
+      recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" },
+      remoteFailure: conflict,
+    });
 
     stop();
   });
