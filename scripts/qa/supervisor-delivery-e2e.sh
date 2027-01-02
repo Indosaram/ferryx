@@ -598,7 +598,7 @@ scenario_pr_red() {
   # What the red check asks each of the two repairs for.
   EXPECTED+=(ci-note-1.txt ci-note-2.txt)
   pr_rules
-  submit "$WORK"
+  submit "$WORK If a CI check fails because it wants a file ci-note-N.txt, add exactly that file: those files are part of this task."
   wait_delivery needs_owner $((TIMEOUT * 3))
   [ "$(delivery reason_code)" = ci_failed ] || fail "stopped for $(delivery reason_code)"
   [ "$(origin_tip)" = "$base" ] || fail "origin main moved with red CI"

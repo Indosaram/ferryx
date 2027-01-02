@@ -1542,6 +1542,30 @@ async fn a_worker_whose_pane_exits_fails_with_the_reason_and_is_retried() {
     );
 }
 
+/// The agent left the kept pane after its failed run, as after a daemon crash: the next attempt
+/// opens its own pane instead of failing on the one that is gone.
+#[tokio::test]
+async fn the_next_attempt_after_the_agent_left_its_kept_pane_opens_a_new_one() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    let (_, events) = start(&mut f, "thread-1").await;
+    let (kept, _) = pane_of(&f.pool, &goal).await;
+    events
+        .send(RunEvent::Ended(RunEnd::Failed {
+            code: "AGENT_EXITED".into(),
+            message: "the agent exited before the turn closed".into(),
+        }))
+        .await
+        .unwrap();
+    next(&mut f.ended).await;
+    f.panes.exit(kept.as_deref().unwrap());
+
+    f.dispatcher.drain().await;
+    next(&mut f.runs).await;
+    assert_ne!(pane_of(&f.pool, &goal).await.0, kept);
+    assert!(open_kinds(&f.pool, &goal).await.is_empty());
+}
+
 #[tokio::test]
 async fn a_start_whose_handover_may_have_been_typed_holds_the_goal_and_is_never_repeated() {
     let mut f = fixture().await;

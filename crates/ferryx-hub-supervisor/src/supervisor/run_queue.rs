@@ -1199,7 +1199,18 @@ impl RunQueue {
             return Ok((None, None));
         }
         if let (Some("kept"), Some(session), Some(guard)) = (state.as_deref(), session, guard) {
-            return Ok((Some((session, guard)), None));
+            // Its agent may have left since: an exit ends a run as well, and a daemon that
+            // restarted brings the pane back without one. A pane that cannot be read is not given up.
+            let left = match self.workers.launcher() {
+                Some(launcher) => matches!(
+                    launcher.host().read(&session).await,
+                    Ok(reading) if reading.as_ref().is_none_or(|reading| !reading.agent_alive())
+                ),
+                None => false,
+            };
+            if !left {
+                return Ok((Some((session, guard)), None));
+            }
         }
         Ok((None, conversation))
     }
