@@ -183,6 +183,7 @@ export const RemoteBrowserSharingIndicator: React.FC<RemoteBrowserSharingIndicat
       role="status"
       aria-label="Remote Browser Sharing Status"
       data-testid="remote-browser-sharing-indicator"
+      style={{ paddingLeft: "calc(0.75rem + var(--workspace-traffic-light-clearance, 0px))" }}
       className={`flex items-center justify-between px-3 py-1 bg-amber-950/40 border-b border-amber-600/40 text-amber-200 text-xs select-none z-30 shrink-0 ${className}`}
     >
       <div className="flex items-center gap-2">

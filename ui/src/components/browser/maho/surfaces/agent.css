@@ -3,11 +3,7 @@
  * Scoped strictly to agent control surfaces (`.maho-control-activity`,
  * `.maho-agent-tasks`, `.maho-tab-borrow-chip`, `.maho-agent-banner-wrap`,
  * `.maho-browser-chat`) and the top-bar chip slot when an agent chip is mounted.
- * Consumes only Ferryx semantic tokens and `--maho-space-*` variables; defines
- * no global root rules and no custom properties.
- *
- * Focus rings keep a transparent outline next to the box-shadow: forced-colors
- * mode drops shadows and paints that outline instead.
+ * Consumes Ferryx's live `:root` semantic tokens exclusively.
  */
 
 /* ---- Top bar slot & Control Activity Chip -------------------------------- */
@@ -44,7 +40,7 @@
   min-width: 0;
   max-width: 100%;
   overflow: hidden;
-  font-family: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: inherit;
 }
 
 .maho-control-activity .maho-control-activity__chip {
@@ -59,9 +55,9 @@
   padding: 0 4px 0 7px;
   gap: 5px;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 28%, transparent);
-  background: color-mix(in srgb, var(--maho-space-surface-hover, var(--muted)) 78%, transparent);
-  color: var(--maho-space-foreground, var(--foreground));
+  border: 1px solid var(--border);
+  background: var(--panel, var(--card));
+  color: var(--foreground);
   font-size: 11px;
   line-height: 1;
   overflow: hidden;
@@ -82,24 +78,9 @@
   color: var(--status-working);
 }
 
-.maho-control-activity .maho-control-activity__chip[data-state="acting"],
-.maho-control-activity .maho-control-activity__chip[data-state="reading"] {
-  border-color: color-mix(in srgb, var(--status-working) 34%, color-mix(in srgb, var(--maho-space-outline, var(--border)) 24%, transparent));
-}
-
-.maho-control-activity .maho-control-activity__chip[data-state="paused"],
-.maho-control-activity .maho-control-activity__chip[data-state="waitingApproval"] {
-  border-color: color-mix(in srgb, var(--status-warning) 40%, color-mix(in srgb, var(--maho-space-outline, var(--border)) 24%, transparent));
-}
-
 .maho-control-activity .maho-control-activity__chip[data-state="paused"] > svg,
 .maho-control-activity .maho-control-activity__chip[data-state="waitingApproval"] > svg {
   color: var(--status-warning);
-}
-
-.maho-control-activity .maho-control-activity__chip[data-state="disconnected"],
-.maho-control-activity .maho-control-activity__chip[data-state="error"] {
-  border-color: color-mix(in srgb, var(--destructive) 48%, transparent);
 }
 
 .maho-control-activity .maho-control-activity__chip[data-state="disconnected"] > svg,
@@ -126,7 +107,7 @@
   white-space: nowrap;
   font-size: 11px;
   line-height: 1.2;
-  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+  color: var(--muted-foreground);
 }
 
 .maho-control-activity .maho-control-activity__receipt {
@@ -138,7 +119,7 @@
   white-space: nowrap;
   font-size: 11px;
   line-height: 1.2;
-  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+  color: var(--muted-foreground);
 }
 
 /* Inside the narrow sidebar top bar, Agent Tasks rows directly below display the full
@@ -160,9 +141,9 @@
   height: 15px;
   padding: 0 4px;
   border-radius: 4px;
-  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 30%, transparent);
-  background: color-mix(in srgb, var(--maho-space-surface, var(--muted)) 62%, transparent);
-  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+  border: 1px solid var(--border);
+  background: var(--muted);
+  color: var(--muted-foreground);
   font-size: 10px;
   font-weight: 600;
   line-height: 1;
@@ -178,21 +159,20 @@
   height: 18px;
   padding: 0 6px;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 34%, transparent);
-  background: color-mix(in srgb, var(--maho-space-surface, var(--background)) 78%, transparent);
-  color: var(--maho-space-foreground, var(--foreground));
+  border: 1px solid var(--border);
+  background: var(--secondary);
+  color: var(--secondary-foreground, var(--foreground));
   font-size: 10px;
   font-weight: 500;
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
 .maho-control-activity .maho-control-activity__chip > button:hover:not(:disabled) {
-  background: var(--maho-space-foreground, var(--foreground));
-  border-color: var(--maho-space-foreground, var(--foreground));
-  color: var(--maho-space-surface, var(--background));
+  background: var(--surface-hover, var(--accent));
+  color: var(--foreground);
 }
 
 .maho-control-activity .maho-control-activity__chip > button:disabled {
@@ -206,9 +186,8 @@
 }
 
 .maho-control-activity .maho-control-activity__chip > button:focus-visible {
-  outline: 1.5px solid transparent;
+  outline: 1.5px solid var(--ring);
   outline-offset: -1.5px;
-  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent, var(--ring));
 }
 
 /* ---- Tab Borrow Chip ----------------------------------------------------- */
@@ -221,10 +200,10 @@
   height: 18px;
   padding: 0 6px;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 28%, transparent);
-  background: color-mix(in srgb, var(--maho-space-surface-hover, var(--muted)) 72%, transparent);
-  color: var(--maho-space-muted-foreground, var(--muted-foreground));
-  font-family: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  border: 1px solid var(--border);
+  background: var(--muted);
+  color: var(--muted-foreground);
+  font-family: inherit;
   font-size: 10px;
   font-weight: 500;
   line-height: 1;
@@ -238,11 +217,11 @@
   gap: 6px;
   margin: 2px 4px 4px;
   padding: 8px;
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--maho-space-surface-hover, var(--surface-hover)) 55%, transparent);
-  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 18%, transparent);
-  color: var(--maho-space-foreground, var(--foreground));
-  font-family: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  border-radius: var(--radius);
+  background: var(--panel, var(--card));
+  border: 1px solid var(--border);
+  color: var(--foreground);
+  font-family: inherit;
   font-size: 12px;
 }
 
@@ -255,18 +234,18 @@
   padding: 2px 4px;
   border-radius: 6px;
   text-align: start;
-  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+  color: var(--muted-foreground);
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.02em;
   line-height: 1.2;
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 .maho-agent-tasks .maho-agent-tasks__header:hover {
-  background: color-mix(in srgb, var(--maho-space-surface-hover, var(--surface-hover)) 72%, transparent);
-  color: var(--maho-space-foreground, var(--foreground));
+  background: var(--surface-hover, var(--muted));
+  color: var(--foreground);
 }
 
 .maho-agent-tasks .maho-agent-tasks__header:focus:not(:focus-visible) {
@@ -275,9 +254,8 @@
 }
 
 .maho-agent-tasks .maho-agent-tasks__header:focus-visible {
-  outline: 1.5px solid transparent;
+  outline: 1.5px solid var(--ring);
   outline-offset: -1.5px;
-  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent, var(--ring));
 }
 
 .maho-agent-tasks__title {
@@ -297,8 +275,8 @@
   height: 16px;
   padding: 0 5px;
   border-radius: 999px;
-  background: color-mix(in srgb, var(--maho-space-outline, var(--border)) 20%, transparent);
-  color: var(--maho-space-foreground, var(--foreground));
+  background: var(--muted);
+  color: var(--foreground);
   font-size: 10px;
   font-weight: 600;
   line-height: 1;
@@ -308,7 +286,7 @@
 .maho-agent-tasks__list {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
 }
 
 .maho-agent-tasks .maho-agent-tasks__row {
@@ -316,12 +294,12 @@
   align-items: center;
   gap: 6px;
   padding: 5px 6px;
-  border-radius: 7px;
-  transition: background-color 140ms ease;
+  border-radius: 6px;
+  transition: background-color 120ms ease;
 }
 
 .maho-agent-tasks .maho-agent-tasks__row:hover {
-  background: color-mix(in srgb, var(--maho-space-surface-hover, var(--surface-hover)) 72%, transparent);
+  background: var(--surface-hover, var(--muted));
 }
 
 .maho-agent-tasks__row-main {
@@ -341,7 +319,7 @@
   padding: 0;
   border-radius: 4px;
   text-align: start;
-  color: var(--maho-space-foreground, var(--foreground));
+  color: var(--foreground);
   font-size: 11.5px;
   font-weight: 500;
   line-height: 1.3;
@@ -359,9 +337,8 @@
 }
 
 .maho-agent-tasks__row-button:focus-visible {
-  outline: 1.5px solid transparent;
+  outline: 1.5px solid var(--ring);
   outline-offset: -1.5px;
-  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent, var(--ring));
 }
 
 .maho-agent-tasks__row-label {
@@ -409,7 +386,7 @@
   white-space: nowrap;
   font-size: 11px;
   line-height: 1.3;
-  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+  color: var(--muted-foreground);
 }
 
 .maho-agent-tasks__disconnect {
@@ -420,20 +397,20 @@
   height: 22px;
   padding: 0 7px;
   border-radius: 6px;
-  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 26%, transparent);
-  background: color-mix(in srgb, var(--maho-space-surface, var(--background)) 55%, transparent);
-  color: var(--maho-space-foreground, var(--foreground));
+  border: 1px solid var(--border);
+  background: var(--background);
+  color: var(--foreground);
   font-size: 11px;
   font-weight: 500;
   line-height: 1;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
 .maho-agent-tasks__disconnect:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--destructive) 14%, var(--maho-space-surface, var(--background)));
-  border-color: color-mix(in srgb, var(--destructive) 44%, transparent);
+  background: color-mix(in srgb, var(--destructive) 12%, var(--background));
+  border-color: color-mix(in srgb, var(--destructive) 40%, var(--border));
   color: var(--destructive);
 }
 
@@ -448,9 +425,8 @@
 }
 
 .maho-agent-tasks__disconnect:focus-visible {
-  outline: 1.5px solid transparent;
+  outline: 1.5px solid var(--ring);
   outline-offset: -1.5px;
-  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent, var(--ring));
 }
 
 /* Handoff & Approval cards inside Agent Tasks */
@@ -460,20 +436,20 @@
   flex-direction: column;
   gap: 7px;
   padding: 8px 9px;
-  border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 22%, transparent);
-  background: color-mix(in srgb, var(--maho-space-surface, var(--card)) 78%, transparent);
-  color: var(--maho-space-foreground, var(--foreground));
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--foreground);
 }
 
 .maho-agent-tasks__card--handoff {
-  border-color: color-mix(in srgb, var(--status-warning) 26%, color-mix(in srgb, var(--maho-space-outline, var(--border)) 18%, transparent));
-  background: color-mix(in srgb, var(--status-warning) 8%, var(--maho-space-surface, var(--card)));
+  border-color: var(--status-warning-border, var(--border));
+  background: var(--status-warning-container, color-mix(in srgb, var(--status-warning) 10%, var(--card)));
 }
 
 .maho-agent-tasks__card--approval {
-  border-color: color-mix(in srgb, var(--status-working) 26%, color-mix(in srgb, var(--maho-space-outline, var(--border)) 18%, transparent));
-  background: color-mix(in srgb, var(--status-working) 8%, var(--maho-space-surface, var(--card)));
+  border-color: var(--status-working-border, var(--border));
+  background: var(--status-working-container, color-mix(in srgb, var(--status-working) 10%, var(--card)));
 }
 
 .maho-agent-tasks__card-body {
@@ -503,7 +479,7 @@
   flex: 1 1 auto;
   font-size: 11.5px;
   line-height: 1.38;
-  color: var(--maho-space-foreground, var(--foreground));
+  color: var(--foreground);
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
@@ -526,38 +502,32 @@
   height: 24px;
   min-height: 24px;
   padding: 0 9px;
-  border-radius: 7px;
+  border-radius: 6px;
   font-size: 11px;
   font-weight: 500;
   line-height: 1;
-  letter-spacing: -0.005em;
   box-shadow: none;
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, opacity 140ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease, opacity 120ms ease;
 }
 
 .maho-agent-tasks .maho-agent-btn--secondary {
-  background: color-mix(in srgb, var(--maho-space-surface, var(--background)) 78%, transparent);
-  border: 1px solid color-mix(in srgb, var(--maho-space-outline, var(--border)) 32%, transparent);
-  color: var(--maho-space-foreground, var(--foreground));
-  box-shadow: none;
+  background: var(--background);
+  border: 1px solid var(--input, var(--border));
+  color: var(--foreground);
 }
 
 .maho-agent-tasks .maho-agent-btn--secondary:hover:not(:disabled) {
-  background: var(--maho-space-surface-hover, var(--accent));
-  border-color: color-mix(in srgb, var(--maho-space-outline, var(--border)) 48%, transparent);
-  color: var(--maho-space-foreground, var(--foreground));
+  background: var(--surface-hover, var(--accent));
 }
 
 .maho-agent-tasks .maho-agent-btn--primary {
-  background: color-mix(in srgb, var(--maho-space-foreground, var(--primary)) 92%, var(--maho-space-surface, var(--background)));
+  background: var(--primary);
   border: 1px solid transparent;
-  color: var(--maho-space-surface, var(--primary-foreground));
-  box-shadow: none;
+  color: var(--primary-foreground);
 }
 
 .maho-agent-tasks .maho-agent-btn--primary:hover:not(:disabled) {
-  background: var(--maho-space-foreground, var(--primary));
-  color: var(--maho-space-surface, var(--primary-foreground));
+  opacity: 0.9;
 }
 
 .maho-agent-tasks .maho-agent-btn:disabled {
@@ -571,9 +541,8 @@
 }
 
 .maho-agent-tasks .maho-agent-btn:focus-visible {
-  outline: 1.5px solid transparent;
+  outline: 1.5px solid var(--ring);
   outline-offset: -1.5px;
-  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent, var(--ring));
 }
 
 /* ---- Controlled Banner & Human Handoff Help Bar ------------------------- */
@@ -583,7 +552,7 @@
   flex-direction: column;
   gap: 6px;
   padding: 6px 12px;
-  font-family: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: inherit;
   font-size: 12px;
   color: var(--foreground);
 }
@@ -599,21 +568,11 @@
   padding: 4px 10px 4px 12px;
   border-radius: 999px;
   background: var(--panel, var(--card));
-  border: 1px solid color-mix(in srgb, var(--status-working) 38%, var(--border));
+  border: 1px solid var(--border);
   box-shadow: 0 2px 10px rgb(0 0 0 / 12%);
   color: var(--foreground);
   font-size: 12px;
   line-height: 1.3;
-}
-
-.maho-agent-banner-wrap[data-state="paused"] .maho-agent-banner,
-.maho-agent-banner-wrap[data-state="waitingApproval"] .maho-agent-banner {
-  border-color: color-mix(in srgb, var(--status-warning) 42%, var(--border));
-}
-
-.maho-agent-banner-wrap[data-state="error"] .maho-agent-banner,
-.maho-agent-banner-wrap[data-state="disconnected"] .maho-agent-banner {
-  border-color: color-mix(in srgb, var(--destructive) 48%, var(--border));
 }
 
 .maho-agent-banner-wrap .maho-agent-banner__dot {
@@ -675,8 +634,6 @@
   opacity: 0.6;
 }
 
-/* Override maho.css's `.maho-agent-banner > button` primary fill so outline Stop/Revoke
-   renders cleanly with reliable contrast in both light and dark themes. */
 .maho-agent-banner-wrap .maho-agent-banner > button {
   border-radius: 999px;
   background: var(--background);
@@ -687,7 +644,7 @@
 
 .maho-agent-banner-wrap .maho-agent-banner > button:hover:not(:disabled) {
   background: var(--accent);
-  color: var(--accent-foreground);
+  color: var(--accent-foreground, var(--foreground));
 }
 
 .maho-agent-banner-wrap .maho-agent-banner > button:focus:not(:focus-visible) {
@@ -696,9 +653,8 @@
 }
 
 .maho-agent-banner-wrap .maho-agent-banner > button:focus-visible {
-  outline: 1.5px solid transparent;
+  outline: 1.5px solid var(--ring);
   outline-offset: -1.5px;
-  box-shadow: inset 0 0 0 1.5px var(--ring);
 }
 
 .maho-agent-banner-wrap .maho-agent-help-bar {
@@ -706,9 +662,9 @@
   align-items: center;
   gap: 10px;
   padding: 7px 12px;
-  border-radius: 10px;
-  border: 1px solid color-mix(in srgb, var(--status-warning) 40%, var(--border));
-  background: color-mix(in srgb, var(--status-warning) 10%, var(--card));
+  border-radius: var(--radius);
+  border: 1px solid var(--status-warning-border, var(--border));
+  background: var(--status-warning-container, color-mix(in srgb, var(--status-warning) 10%, var(--card)));
   color: var(--foreground);
   font-size: 12px;
   line-height: 1.35;
@@ -738,11 +694,11 @@
 .maho-agent-banner-wrap .maho-agent-btn {
   height: 24px;
   min-height: 24px;
-  border-radius: 7px;
+  border-radius: 6px;
   font-size: 11px;
   font-weight: 500;
   line-height: 1;
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
 .maho-agent-banner-wrap .maho-agent-btn--primary {
@@ -753,8 +709,7 @@
 }
 
 .maho-agent-banner-wrap .maho-agent-btn--primary:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--primary) 88%, var(--background));
-  color: var(--primary-foreground);
+  opacity: 0.9;
 }
 
 .maho-agent-banner-wrap .maho-agent-btn--secondary {
@@ -766,7 +721,7 @@
 
 .maho-agent-banner-wrap .maho-agent-btn--secondary:hover:not(:disabled) {
   background: var(--accent);
-  color: var(--accent-foreground);
+  color: var(--accent-foreground, var(--foreground));
 }
 
 .maho-agent-banner-wrap .maho-agent-btn:focus:not(:focus-visible) {
@@ -775,9 +730,8 @@
 }
 
 .maho-agent-banner-wrap .maho-agent-btn:focus-visible {
-  outline: 1.5px solid transparent;
+  outline: 1.5px solid var(--ring);
   outline-offset: -1.5px;
-  box-shadow: inset 0 0 0 1.5px var(--ring);
 }
 
 /* ---- Reduced motion ----------------------------------------------------- */
@@ -796,7 +750,7 @@
   }
 }
 
-/* ---- Browser Workspace Chat Panel (Aside-style Worktree Chat drawer) ----- */
+/* ---- Browser Workspace Chat Panel (Worktree Chat drawer) ---------------- */
 
 .maho-browser-chat {
   display: flex;
@@ -807,7 +761,7 @@
   min-width: 0;
   background-color: var(--background);
   color: var(--foreground);
-  font-family: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  font-family: inherit;
 }
 
 .maho-browser-chat__header {
@@ -860,8 +814,8 @@
 
 .maho-browser-chat__select:focus-visible,
 .maho-browser-chat__agent-select:focus-visible {
-  outline: 1.5px solid transparent;
-  box-shadow: 0 0 0 1.5px var(--ring);
+  outline: 1.5px solid var(--ring);
+  outline-offset: -1.5px;
 }
 
 .maho-browser-chat__icon-btn {
@@ -874,7 +828,7 @@
   border-radius: 6px;
   color: var(--muted-foreground);
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 .maho-browser-chat__icon-btn svg {
@@ -897,8 +851,8 @@
 .maho-browser-chat__stop-btn:focus-visible,
 .maho-browser-chat__retry:focus-visible,
 .maho-browser-chat__start-btn:focus-visible {
-  outline: 1.5px solid transparent;
-  box-shadow: 0 0 0 1.5px var(--ring);
+  outline: 1.5px solid var(--ring);
+  outline-offset: -1.5px;
 }
 
 .maho-browser-chat__context-btn {
@@ -915,7 +869,7 @@
   font-size: 11px;
   font-weight: 500;
   cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
 }
 
 .maho-browser-chat__context-btn svg {
@@ -1002,7 +956,7 @@
   gap: 5px;
   height: 28px;
   padding: 0 12px;
-  border-radius: 7px;
+  border-radius: 6px;
   border: 1px solid var(--border);
   background-color: var(--card);
   color: var(--foreground);

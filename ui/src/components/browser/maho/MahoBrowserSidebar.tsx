@@ -1,8 +1,6 @@
-// The Maho browser sidebar: Maho's Arc-style rail, composed from its sections.
-//
-// One `[data-maho-space]` container carries the Space palette (`spacePaletteStyle`)
-// and `maho.css`; everything inside reads only `--maho-*` custom properties, so a
-// Space retints the whole rail and nothing leaks into the rest of the app.
+// The Maho browser sidebar: composed from its sections and styled directly
+// through Ferryx's live semantic theme tokens (`--worktree-sidebar`, `--panel`,
+// `--border`, `--ring`, etc.) via `maho.css` and `surfaces/sidebar.css`.
 //
 // Sections that belong to other todos arrive as slots (`agentSection` for Todo 14,
 // `nowPlayingSlot` for Todo 13, `libraryContent` for Todo 12), which means those
@@ -43,9 +41,8 @@ import { MahoSidebarTopBar } from "./MahoSidebarTopBar";
 import { MahoSyncStatusBadge } from "./MahoSyncStatusBadge";
 import { MahoTodayList } from "./MahoTodayList";
 import { applyMahoDrop, displayHost, parseMahoDragId } from "./mahoBrowserTabActions";
-import { spacePaletteStyle, type MahoScheme } from "./mahoSpacePalette";
+import type { ThemeAppearance } from "../../../lib/themePalettes";
 import type { SyncedTabActions } from "./mahoTabContextMenu";
-import { useMahoThemeBase } from "./mahoThemeBase";
 import "./maho.css";
 import "./surfaces/sidebar.css";
 
@@ -53,7 +50,7 @@ export type MahoBrowserSidebarProps = {
   store?: BrowserStore;
   /** Space to render; defaults to the store's active Space. */
   spaceId?: string;
-  scheme?: MahoScheme;
+  scheme?: ThemeAppearance;
   collapsed?: boolean;
   onToggleSidebar?: () => void;
   /** Active Space's tab, if the caller already knows it (and keeps it in sync). */
@@ -178,11 +175,7 @@ export function MahoBrowserSidebar({
     [store],
   );
 
-  const themeBase = useMahoThemeBase(scheme);
-
   if (!space) return null;
-
-  const paletteStyle = spacePaletteStyle(space.color, scheme, themeBase);
 
   return (
     <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
@@ -195,7 +188,6 @@ export function MahoBrowserSidebar({
         data-maho-scheme={scheme}
         data-creating-space={creatingSpace ? "true" : undefined}
         style={{
-          ...paletteStyle,
           "--maho-traffic-light-clearance": `${isMacHost() ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}px`,
           "--maho-traffic-light-top-clearance": `${isMacHost() ? MAC_TRAFFIC_LIGHT_CLEARANCE : 0}px`,
         } as CSSProperties}

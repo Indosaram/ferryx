@@ -9,6 +9,7 @@ import { BUILD_STAMP } from "./lib/buildStamp";
 import { installSettingsRuntimeBridge } from "./lib/settingsRuntimeBridge";
 import { installContextMenuGuard } from "./lib/contextMenuGuard";
 import { ContextMenuHost } from "./components/ui/ContextMenuHost";
+import { RootErrorBoundary } from "./components/RootErrorBoundary";
 import { isMacShortcutPlatform } from "./lib/shortcuts";
 import { installShortcutDiagnostics } from "./lib/shortcutDiagnostics";
 import { installPageHiddenAttribute } from "./lib/pageVisibility";
@@ -80,8 +81,10 @@ async function boot() {
     const { MailPopoutShell } = await import("./mail/MailPopoutShell");
     ReactDOM.createRoot(el).render(
       <React.StrictMode>
-        <MailPopoutShell />
-        <ContextMenuHost />
+        <RootErrorBoundary>
+          <MailPopoutShell />
+          <ContextMenuHost />
+        </RootErrorBoundary>
       </React.StrictMode>,
     );
     void bootTrace("mail.popout.render.done");
@@ -158,8 +161,10 @@ async function boot() {
     void bootTrace("app.imported");
     ReactDOM.createRoot(el).render(
       <React.StrictMode>
-        <App />
-        <ContextMenuHost />
+        <RootErrorBoundary>
+          <App />
+          <ContextMenuHost />
+        </RootErrorBoundary>
       </React.StrictMode>,
     );
     void bootTrace("render.done");
@@ -169,8 +174,10 @@ async function boot() {
   const { RemoteApp } = await import("./remote/RemoteApp");
   ReactDOM.createRoot(el).render(
     <React.StrictMode>
-      <RemoteApp />
-      <ContextMenuHost />
+      <RootErrorBoundary>
+        <RemoteApp />
+        <ContextMenuHost />
+      </RootErrorBoundary>
     </React.StrictMode>,
   );
 }

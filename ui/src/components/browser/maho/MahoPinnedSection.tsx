@@ -1,13 +1,13 @@
 // Maho Pinned: the Active Space header plus the Pinned tabs and Folders tree.
 //
-// The header owns the Space identity (name, color dot, rename/color popover); the
+// The header owns the Space identity (name, icon badge, rename/icon popover); the
 // tree is a flat two-level list because `browserStore` folders nest at most one
 // level deep (`parentId` on a folder, `folderId` on a pinned tab). Both folder rows
 // and the Pinned body are drop targets, so dragging a Today tab here pins it.
 
 import { useDndContext, useDroppable } from "@dnd-kit/core";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
-import { FolderOpen, FolderPlus, Folder as FolderIcon, Palette, Trash2 } from "lucide-react";
+import { FolderOpen, FolderPlus, Folder as FolderIcon, Pencil, Trash2 } from "lucide-react";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { handleContextMenuKeyDown, openContextMenu, type NativeMenuPoint } from "../../../lib/contextMenu";
 import {
@@ -35,7 +35,6 @@ import {
 import { MahoBrowserTabRow } from "./MahoBrowserTabRow";
 import { MahoSpaceIdentity } from "./MahoSpaceIdentity";
 import { closeMahoTabFromRow, mahoDragId } from "./mahoBrowserTabActions";
-import { SPACE_PRESETS } from "./mahoSpacePalette";
 import type { SyncedTabActions } from "./mahoTabContextMenu";
 
 export type MahoPinnedSectionProps = {
@@ -54,26 +53,7 @@ export type MahoPinnedSectionProps = {
   syncedTabActions?: SyncedTabActions;
 };
 
-function SpaceColorSwatches({ space, store }: { space: BrowserSpace; store: BrowserStore }) {
-  return (
-    <div className="maho-space-colors" role="group" aria-label="Space color">
-      {SPACE_PRESETS.map((preset) => (
-        <button
-          key={preset.id}
-          type="button"
-          className="maho-space-colors__swatch"
-          style={{ backgroundColor: preset.hex }}
-          aria-label={preset.label}
-          aria-pressed={space.color.toLowerCase() === preset.hex.toLowerCase()}
-          data-color={preset.hex}
-          onClick={() => store.recolorSpace(space.id, preset.hex)}
-        />
-      ))}
-    </div>
-  );
-}
-
-/** Active Space header: name, color indicator, and the rename/color popover. */
+/** Active Space header: name, icon badge, and the rename/icon popover. */
 export function MahoSpaceHeader({ store = browserStore, space }: { store?: BrowserStore; space: BrowserSpace }) {
   const [editing, setEditing] = useState(false);
   const [draftName, setDraftName] = useState(space.name);
@@ -89,7 +69,9 @@ export function MahoSpaceHeader({ store = browserStore, space }: { store?: Brows
 
   return (
     <div className="maho-space-header">
-      <MahoSpaceIdentity icon={space.icon} fallback="Globe" />
+      <span className="maho-space-header__badge" aria-hidden="true">
+        <MahoSpaceIdentity icon={space.icon} fallback="Globe" />
+      </span>
       {editing ? (
         <form
           className="maho-space-header__rename"
@@ -123,18 +105,17 @@ export function MahoSpaceHeader({ store = browserStore, space }: { store?: Brows
         className="maho-row__action"
         aria-label={editing ? "Close Space editor" : "Edit Space"}
         aria-expanded={editing}
-        title="Rename or recolor Space"
+        title="Edit Space"
         onClick={() => {
           setDraftName(space.name);
           setEditing((current) => !current);
         }}
       >
-        <Palette aria-hidden="true" />
+        <Pencil aria-hidden="true" />
       </button>
       {editing ? (
         <div className="maho-space-popover" role="dialog" aria-label={`Edit Space ${space.name}`} data-slot="popover-popup" data-maho-nonmodal="">
-          <span className="maho-space-popover__label">Color</span>
-          <SpaceColorSwatches space={space} store={store} />
+          <span className="maho-space-popover__label">Icon</span>
           <div className="maho-create-space-pane__icons" role="group" aria-label="Space identity icon">
             <button type="button" aria-label="No icon" aria-pressed={!space.icon} onClick={() => store.setSpaceIcon(space.id, undefined)}>None</button>
             {SPACE_IDENTITY_ICONS.map((icon) => <button type="button" key={icon} aria-label={icon} aria-pressed={space.icon === icon} onClick={() => store.setSpaceIcon(space.id, icon)}><MahoSpaceIdentity icon={icon} /></button>)}

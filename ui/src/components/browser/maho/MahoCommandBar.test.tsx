@@ -79,7 +79,6 @@ describe("buildMahoCommandBarResults", () => {
       browserId: "tab-github",
       url: "https://github.com/ferryx/ferryx",
       spaceName: "Personal",
-      spaceColor: "#6C8CFF",
     });
     expect(results[0].score).toBeGreaterThan(results[1].score);
     expect(results.map((row) => row.source)).toEqual(["tab", "history", "action", "bookmark"]);

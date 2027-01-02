@@ -31,7 +31,6 @@ vi.mock("../../lib/browserExtensions", async (original) => ({
 import { BOOKMARK_BAR_ROOT, BOOKMARK_OTHER_ROOT } from "../../lib/browserLibrary";
 import { folderOptions } from "../BrowserLibraryPanel";
 import { createMahoThumbnailStore } from "./maho/mahoThumbnailStore";
-import { spacePaletteStyle } from "./maho/mahoSpacePalette";
 import {
   __resetRecentBrowserHistoryCacheForTests,
   useRecentBrowserHistory,
@@ -133,22 +132,6 @@ describe("Wave 2 Browser UI performance regressions", () => {
     store.prune((id) => id === "tab-200");
     expect(store.size()).toBe(1);
     unsub();
-  });
-
-  it("caches spacePaletteStyle objects and bounds cache size", () => {
-    const a = spacePaletteStyle("#3b82f6", "light");
-    const b = spacePaletteStyle("#3b82f6", "light");
-    expect(a).toBe(b);
-    expect(Object.isFrozen(a)).toBe(true);
-
-    const dark = spacePaletteStyle("#3b82f6", "dark");
-    expect(dark).not.toBe(a);
-
-    for (let i = 0; i < 100; i += 1) {
-      const hex = `#${((0x100000 + i * 1234) & 0xffffff).toString(16).padStart(6, "0")}`;
-      const style = spacePaletteStyle(hex, i % 2 === 0 ? "light" : "dark");
-      expect(style).toBeTruthy();
-    }
   });
 
   it("formats and groups downloads consistently with hoisted Intl formatters", () => {

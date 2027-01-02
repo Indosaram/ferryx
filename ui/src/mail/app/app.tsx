@@ -1592,7 +1592,11 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   // Below `md` the list pane is hidden while a message is open, so its card cannot be seen then.
   const listPaneHidden = belowMd && !!(mail.selectedEmail || mail.emailLoading || mail.authRecoveryError);
   const errorBanner = mail.error && !(listErrorCardShown && !listPaneHidden && mail.accounts.length > 0 && syntheticView !== "calendar") ? (
-      <div role="alert" className="flex items-center justify-between gap-3 border-b border-destructive/30 bg-destructive/10 px-4 py-1 text-sm text-destructive">
+      <div
+        role="alert"
+        style={{ paddingLeft: "calc(1rem + var(--mail-traffic-light-clearance, 0px))" }}
+        className="flex items-center justify-between gap-3 border-b border-destructive/30 bg-destructive/10 px-4 py-1 text-sm text-destructive"
+      >
         {/* The localized summary leads; the backend's diagnostic stays behind "Details". */}
         <div className="min-w-0 py-1">
           {t("email.syncFailedBody")}
@@ -1608,7 +1612,11 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   ) : null;
 
   const offlineBanner = connectionStatus !== "online" ? (
-    <div role="status" className="flex items-center justify-center gap-2 border-b border-status-warning/30 bg-status-warning/10 px-4 py-1.5 text-xs text-status-warning-on">
+    <div
+      role="status"
+      style={{ paddingLeft: "calc(1rem + var(--mail-traffic-light-clearance, 0px))" }}
+      className="flex items-center justify-center gap-2 border-b border-status-warning/30 bg-status-warning/10 px-4 py-1.5 text-xs text-status-warning-on"
+    >
       <span>{connectionStatus === "offline" ? t("offline.banner") : t("offline.partial")}</span>
       {pendingMutationCount > 0 && (
         <span className="rounded-full bg-status-warning/20 px-2 py-0.5">

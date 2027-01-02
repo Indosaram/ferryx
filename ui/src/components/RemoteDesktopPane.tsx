@@ -611,6 +611,10 @@ export function RemoteDesktopPane({
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const rdSessionId = session?.rdSessionId ?? null;
+  const cursorSessionRef = useRef<{ hostId: string; rdSessionId: string | null }>({
+    hostId,
+    rdSessionId,
+  });
   // Derived above the session-id effect so that effect can read them without a temporal dead zone.
   const status = session?.status ?? "connecting";
   const wireState = session?.wireState ?? (status === "connected" ? "connected" : null);
@@ -1126,9 +1130,21 @@ export function RemoteDesktopPane({
   }, []);
 
   useEffect(() => {
-    resetCursorShape();
-    return resetCursorShape;
-  }, [rdSessionId, resetCursorShape]);
+    const prev = cursorSessionRef.current;
+    cursorSessionRef.current = { hostId, rdSessionId };
+    // Preserve cursor shapes that arrive in flight while `cmd_rd_connect` resolves (`null -> id`)
+    // for the same host; reset on disconnect/end (`rdSessionId === null`), session replacement, or
+    // host switch so neither the cache nor CSS cursor holds stale/revoked object URLs. Unmount
+    // revocation is handled by the dedicated unmount cleanup effect below.
+    if (
+      prev.hostId !== hostId
+      || rdSessionId === null
+      || (prev.rdSessionId !== null && prev.rdSessionId !== rdSessionId)
+    ) {
+      resetCursorShape();
+      setRemoteCursor(undefined);
+    }
+  }, [hostId, rdSessionId, resetCursorShape]);
 
   // Every frame of the session fans out here: status lives in the store snapshot, everything the
   // presenter needs (video, meta, audio, clipboard, cursor, native presentation) lands here.

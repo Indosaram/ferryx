@@ -285,7 +285,7 @@ export interface AnswerRequest {
 export type PanelEvent =
   | { type: 'panel.decision'; sessionRef: SessionRef; decision: Escalation | null }
   | { type: 'panel.action'; action: ActionEntry }
-  | { type: 'panel.session'; session: FleetSession }
+  | { type: 'panel.session'; session?: FleetSession }
   | { type: 'panel.sessionRemoved'; sessionRef: SessionRef }
   | { type: 'panel.resync'; reason: string; skipped?: number | null; sessionRef?: SessionRef | null }
   | { type: 'panel.rules'; rules: StandingRule[] }

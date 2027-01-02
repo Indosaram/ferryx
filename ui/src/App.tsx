@@ -1,5 +1,5 @@
 import { exit as exitApp } from "@tauri-apps/plugin-process";
-import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type CSSProperties } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import { STARTUP_TIMEOUT_MS } from "./lib/startupTimeout";
@@ -3319,6 +3319,11 @@ function WorkspaceApp({
   );
 
   const restartFocusedPane = useCallback((targetTabId?: string) => {
+    if (!targetTabId && restartPaneRequestRef.current) {
+      setRestartPaneRequest(null);
+      return;
+    }
+    if (!targetTabId && pendingCloseRef.current) return;
     if (!targetTabId && (activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop")) return;
     const current = stateRef.current;
     const tabId = targetTabId ?? current.layout.activeTabId;
@@ -4391,6 +4396,8 @@ function WorkspaceApp({
     canResume: boolean;
     resumeStartup: SpawnTerminalRequest["startup"] | null;
   } | null>(null);
+  const restartPaneRequestRef = useRef(restartPaneRequest);
+  restartPaneRequestRef.current = restartPaneRequest;
   const [isSidebarOpen, setIsSidebarOpen] = useState(loadSidebarOpen);
   // The Activity Bar's mode: the rail is always visible, so this (not the drawer width) decides what
   // the main area shows. Persisted per window under `ferryx.activity.mode`.
@@ -4566,6 +4573,8 @@ function WorkspaceApp({
     liveSessionCount: number;
     runningAgentCount: number;
   } | null>(null);
+  const pendingCloseRef = useRef(pendingClose);
+  pendingCloseRef.current = pendingClose;
   const [worktreeStatuses, setWorktreeStatuses] = useState<Record<string, DirtyState | undefined>>({});
   // The agent chosen in the Add Worktree dialog for a worktree created in a non-active project
   // starts once the project switch lands the pending worktree.
@@ -5871,6 +5880,7 @@ function WorkspaceApp({
   );
 
   const handleCloseActiveSurface = useCallback(() => {
+    if (pendingCloseRef.current || restartPaneRequestRef.current) return;
     if (activeRemoteHostRef.current || activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
     const currentState = stateRef.current;
     const activeTabId = currentState.layout.activeTabId;
@@ -9279,6 +9289,7 @@ function WorkspaceApp({
           activeHostId={remoteDesktopHostId}
           onSelectHost={setRemoteDesktopHostId}
           onOpenBesideTerminal={handleOpenRemoteDesktopBeside}
+          trafficLightClearancePx={isMacPlatform ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
         />
       ) : null}
 
@@ -9286,6 +9297,11 @@ function WorkspaceApp({
         data-testid="workspace-surface"
         data-slot="sidebar-inset"
         hidden={!workspaceSurfaceVisible}
+        style={
+          isMacPlatform && !isSidebarOpen
+            ? ({ "--workspace-traffic-light-clearance": `${MAC_TRAFFIC_LIGHT_OVERHANG}px` } as CSSProperties)
+            : undefined
+        }
         onPointerDownCapture={handlePaneTouched}
         onKeyDownCapture={(event) => {
           if (!["Shift", "Control", "Alt", "Meta"].includes(event.key)) handlePaneTouched(event);
@@ -9320,7 +9336,12 @@ function WorkspaceApp({
             onExit={exitBroadcast}
           />
         ) : null}
-        {!activeRemoteHost ? <DesktopSupervisorSetupBanner projects={setupProjects} className="mx-3 mt-2" /> : null}
+        {!activeRemoteHost ? (
+          <DesktopSupervisorSetupBanner
+            projects={setupProjects}
+            className={cn("mx-3 mt-2", isMacPlatform && !isSidebarOpen && "ml-9")}
+          />
+        ) : null}
         {activeRemoteHost ? (
           <div className="flex-1 flex flex-col min-h-0 bg-background overflow-hidden">
             <Suspense fallback={null}>
@@ -9482,6 +9503,7 @@ function WorkspaceApp({
         activeHostId={remoteDesktopHostId}
         onSelectHost={setRemoteDesktopHostId}
         onOpenBesideTerminal={handleOpenRemoteDesktopBeside}
+        trafficLightClearancePx={isMacPlatform && !isSidebarOpen ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
       />
       {/* Mounted once Mail mode is visited and kept alive while hidden so drafts, scroll position,
           and unread counts survive switches to other Activity Modes. */}

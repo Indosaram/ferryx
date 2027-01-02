@@ -151,8 +151,6 @@ import { activateMahoTab, closeMahoTab, landOnMahoTab, tabNeedsSession } from ".
 import { sharedClosedTabStack } from "../../../lib/closedTabStack";
 import { useBrowserAutoArchive } from "./mahoAutoArchive";
 import { useResolvedTheme } from "../../../lib/appearanceSettings";
-import { spacePaletteStyle, type MahoScheme } from "./mahoSpacePalette";
-import { useMahoThemeBase } from "./mahoThemeBase";
 import { tidyTodayTabs } from "./mahoTabTidy";
 
 import { BROWSER_MODE_SHORTCUT_EVENT, reportMahoActionFailure, type BrowserModeShortcutDetail } from "./browserModeShortcutEvent";
@@ -504,7 +502,6 @@ export function useMahoBrowserShell({
   onSessionClosedRef.current = onSessionClosed;
   const activeSpaceId = useBrowserStore((snapshot) => snapshot.activeSpaceId, store);
   const miniBrowserId = useBrowserStore((snapshot) => snapshot.miniBrowserId, store);
-  const spaceColor = useBrowserStore((snapshot) => snapshot.spaces[snapshot.activeSpaceId]?.color, store);
   const focusedBrowserId = useBrowserStore((snapshot) => selectFocusedBrowserId(snapshot), store);
   const focusedTab = useBrowserStore(
     (snapshot) => {
@@ -600,8 +597,7 @@ export function useMahoBrowserShell({
     Boolean(commandTargetTab?.canGoBack),
     Boolean(commandTargetTab?.canGoForward),
   );
-  const scheme: MahoScheme = useResolvedTheme();
-  const themeBase = useMahoThemeBase(scheme);
+  const scheme = useResolvedTheme();
 
   const [width, setWidth] = useState(() => loadSidebarWidthForMode("browser"));
   const widthRef = useRef(width);
@@ -1399,9 +1395,8 @@ export function useMahoBrowserShell({
       data-slot="sidebar"
       data-maho-space={activeSpaceId}
       data-maho-scheme={scheme}
-      className="maho-drawer relative flex h-full shrink-0 flex-col overflow-hidden"
+      className="maho-drawer relative flex h-full shrink-0 flex-col overflow-hidden bg-worktree-sidebar text-worktree-sidebar-foreground"
       style={{
-        ...(spaceColor ? spacePaletteStyle(spaceColor, scheme, themeBase) : {}),
         width: `${width}px`,
         minWidth: `${RANGE.min}px`,
         maxWidth: `${RANGE.max}px`,
@@ -1477,7 +1472,7 @@ export function useMahoBrowserShell({
         data-testid="browser-drawer-resize"
         className="no-drag group absolute inset-y-0 right-0 z-30 w-1.5 cursor-col-resize touch-none outline-none focus-visible:bg-ring/55"
       >
-        <span className="pointer-events-none mx-auto block h-full w-px bg-transparent transition-colors group-hover:bg-ring/50 group-focus-visible:bg-ring" aria-hidden="true" />
+        <span className="pointer-events-none mx-auto block h-full w-px bg-worktree-sidebar-border transition-colors group-hover:bg-ring/45 group-focus-visible:bg-ring" aria-hidden="true" />
       </div>
     </aside>
   ) : null;
@@ -1697,7 +1692,7 @@ export type MahoBrowserMiniPaneProps = {
  */
 export function MahoBrowserMiniPane({ visible, onOpenInSpace, store = browserStore }: MahoBrowserMiniPaneProps) {
   const miniBrowserId = useBrowserStore((snapshot) => snapshot.miniBrowserId, store);
-  const scheme: MahoScheme = useResolvedTheme();
+  const scheme = useResolvedTheme();
   if (!visible || !miniBrowserId) return null;
   return (
     <div data-testid="maho-mini-slot" className="contents">
