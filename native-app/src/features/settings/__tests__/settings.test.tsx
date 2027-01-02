@@ -56,16 +56,14 @@ function createMemoryStore(initial?: Record<string, string>): DraftKeyValueStore
   };
 }
 
+const WINDOW = ReactNative.Dimensions.get("window");
+
 function mockFontScale(scale: number) {
-  return jest.spyOn(ReactNative, "useWindowDimensions").mockReturnValue({
-    width: 390,
-    height: 844,
-    scale: 3,
-    fontScale: scale,
-  });
+  ReactNative.Dimensions.set({ window: { ...WINDOW, fontScale: scale } });
 }
 
 afterEach(() => {
+  ReactNative.Dimensions.set({ window: WINDOW });
   jest.restoreAllMocks();
 });
 
@@ -354,7 +352,10 @@ describe("SavedSecretsScreen", () => {
 
 describe("SupervisorSettingsScreen", () => {
   it("shows loading while checking, then ready with project memory above automations", async () => {
+    let answer = () => {};
+    const answered = new Promise<void>((resolve) => { answer = resolve; });
     const fetchLike: SupervisorFetch = jest.fn(async (path) => {
+      await answered;
       if (path === CAPABILITIES_PATH) {
         return { status: 200, body: JSON.stringify({ capabilities: [SUPERVISOR_SETTINGS_CAPABILITY] }) };
       }
@@ -370,6 +371,7 @@ describe("SupervisorSettingsScreen", () => {
     );
 
     expect(getByLabelText("Checking computer capabilities")).toBeTruthy();
+    answer();
     await waitFor(() => {
       expect(getByTestId("phone-supervisor-settings")).toBeTruthy();
       expect(getByTestId("phone-supervisor-project-memory")).toBeTruthy();
