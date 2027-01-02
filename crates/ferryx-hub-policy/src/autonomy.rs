@@ -13,7 +13,7 @@ use sqlx::SqlitePool;
 
 use crate::effect::{classify_command, requires_always_ask, Effect};
 use crate::error::{HubError, Result};
-use crate::storage::now_rfc3339;
+use crate::storage::{now_rfc3339, WriteTx};
 
 pub const ENABLED_ENV: &str = "OMON_ACTION_LOOP_ENABLED";
 pub const LEDGER_ENV: &str = "OMON_APPROVAL_LEDGER_ENABLED";
@@ -21,10 +21,12 @@ pub const DAILY_CAP_ENV: &str = "OMON_ACTION_LOOP_DAILY_CAP";
 pub const CALENDAR_CMD_ENV: &str = "OMON_ACTION_LOOP_CALENDAR_CMD";
 pub const DEFAULT_DAILY_CAP: i64 = 24;
 pub const COALESCE_WINDOW: Duration = Duration::from_secs(120);
-pub const REQUEUE_AFTER: Duration = Duration::from_secs(30 * 60);
-pub const MAX_ATTEMPTS: i64 = 3;
-/// An inbox item older than this is not an action-loop candidate, and an outcome still
-/// `enqueued` after this long is closed as `failed`. Without it, the 2026-10-23 migration
+/// A quiet batch starts a lead turn of its own this long after it was written.
+pub const BATCH_DUE_AFTER: Duration = Duration::from_secs(30 * 60);
+/// An item the lead got and left open this long is given once more, then closed as unanswered.
+pub const UNANSWERED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+/// An inbox item older than this is not an action-loop candidate, and an item still not handed
+/// to the lead after this long is closed as `failed`. Without it, the 2026-10-23 migration
 /// backlog (7,951 enqueued rows) kept coming back to the lead lane every 30 minutes.
 pub const MAX_ITEM_AGE: Duration = Duration::from_secs(72 * 60 * 60);
 pub const MAX_LISTED_ITEMS: usize = 20;
@@ -65,19 +67,21 @@ struct LoopItem {
 }
 
 impl LoopItem {
-    /// One readable line per item: `[카톡 · 봇 처리] 여신님: <message>` (`[KakaoTalk · Bot can
-    /// handle]` for an English owner). The owner sees this text in the turn status message, so
-    /// it carries no internal kind names.
+    /// One readable line per item: `[카톡 · 봇 처리] 여신님: <message> [inbox:i1]` (`[KakaoTalk ·
+    /// Bot can handle]` for an English owner). The owner sees this text in the turn status
+    /// message, so it carries no internal kind names; the trailing id is what the lead closes
+    /// the item by.
     fn format_entry(&self) -> String {
         let source = source_label(&self.source);
         let tag = match kind_label(&self.kind) {
             Some(kind) => format!("[{source} · {kind}]"),
             None => format!("[{source}]"),
         };
-        match &self.link {
-            Some(link) if !link.is_empty() => format!("{tag} {} ({link})", self.line),
-            _ => format!("{tag} {}", self.line),
-        }
+        let link = match &self.link {
+            Some(link) if !link.is_empty() => format!(" ({link})"),
+            _ => String::new(),
+        };
+        format!("{tag} {}{link} [{}]", self.line, self.item_key)
     }
 }
 
@@ -152,7 +156,8 @@ impl ActionLoop {
         self
     }
 
-    /// Unseen inbox rows become one lane event and `enqueued` outcomes.
+    /// Unseen inbox rows become `enqueued` outcomes on one lane event per
+    /// [`MAX_LISTED_ITEMS`] of them.
     /// A full daily cap leaves them unseen so the next flush can still emit them.
     pub async fn flush(&self, now: DateTime<Utc>) -> Result<Option<i64>> {
         let owner = self
@@ -202,88 +207,26 @@ impl ActionLoop {
         .bind(end.to_rfc3339())
         .fetch_one(&self.pool)
         .await?;
-        if today >= self.daily_cap {
+        let room = usize::try_from(self.daily_cap - today).unwrap_or(0);
+        if room == 0 {
             return Ok(None);
         }
-        let shown: Vec<_> = items.iter().take(MAX_LISTED_ITEMS).collect();
-        let mut body = shown
-            .iter()
-            .map(|item| item.format_entry())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if items.len() > MAX_LISTED_ITEMS {
-            body.push_str(&format!("\n… {} more", items.len() - MAX_LISTED_ITEMS));
-        }
         let release_at = in_quiet_hours(now).then(|| next_0800(now).to_rfc3339());
-        let event_id = insert_event(
-            &self.pool,
-            &self.lead_session_key,
-            "action_loop",
-            &body,
-            release_at.as_deref(),
-        )
-        .await?;
-        let identity = items
-            .iter()
-            .map(|item| item.item_key.as_str())
-            .collect::<Vec<_>>()
-            .join(",");
-        let wake_policy = if items
-            .iter()
-            .any(|item| item.kind == "inbox_owner" || item.kind == "inbox_urgent")
-        {
-            "wake"
-        } else {
-            "quiet"
-        };
-        sqlx::query(
-            "UPDATE lane_events SET subject_id = ?, state_id = ?, wake_policy = ? WHERE id = ?",
-        )
-        .bind(format!("action_loop:{identity}"))
-        .bind(
-            items
-                .iter()
-                .map(|item| item.attempts.to_string())
-                .collect::<Vec<_>>()
-                .join(","),
-        )
-        .bind(wake_policy)
-        .bind(event_id)
-        .execute(&self.pool)
-        .await?;
-        let stamp = now.to_rfc3339();
-        for item in &items {
-            sqlx::query(
-                "INSERT INTO action_loop_seen(item_key, seen_at) VALUES(?,?)
-                 ON CONFLICT(item_key) DO NOTHING",
+        let mut tx = self.pool.begin_write().await?;
+        let mut first = None;
+        for batch in items.chunks(MAX_LISTED_ITEMS).take(room) {
+            let event_id = enqueue_batch(
+                &mut tx,
+                &self.lead_session_key,
+                batch,
+                now,
+                release_at.as_deref(),
             )
-            .bind(&item.item_key)
-            .bind(&stamp)
-            .execute(&self.pool)
             .await?;
-            sqlx::query(
-                "INSERT INTO action_loop_outcomes(item_key, lane_event_id, kind, source, line, link, status, attempts, enqueued_at, updated_at)
-                 VALUES(?,?,?,?,?,?, 'enqueued', ?,?,?)
-                 ON CONFLICT(item_key) DO UPDATE SET
-                    attempts = excluded.attempts,
-                    lane_event_id = excluded.lane_event_id,
-                    status = 'enqueued',
-                    updated_at = excluded.updated_at
-                 WHERE action_loop_outcomes.status NOT IN ('executed', 'verified')",
-            )
-            .bind(&item.item_key)
-            .bind(event_id)
-            .bind(&item.kind)
-            .bind(&item.source)
-            .bind(&item.line)
-            .bind(&item.link)
-            .bind(item.attempts)
-            .bind(&stamp)
-            .bind(&stamp)
-            .execute(&self.pool)
-            .await?;
+            first.get_or_insert(event_id);
         }
-        Ok(Some(event_id))
+        tx.commit().await?;
+        Ok(first)
     }
 
     /// Runs proposals the ledger allows, then writes an `action_report` event.
@@ -445,8 +388,12 @@ impl ActionLoop {
                     {
                         tracing::warn!(%error, "owner alert sweep failed");
                     }
-                    let pending = unseen_inbox(&self.pool, Utc::now()).await.unwrap_or_default();
-                    if !pending.is_empty() && deadline.is_none() {
+                    let now = Utc::now();
+                    let pending = !unseen_inbox(&self.pool, now).await.unwrap_or_default().is_empty()
+                        || unanswered_due(&self.pool, &self.lead_session_key, now)
+                            .await
+                            .unwrap_or_default();
+                    if pending && deadline.is_none() {
                         deadline = Some(tokio::time::Instant::now() + self.coalesce_window);
                     }
                 }
@@ -500,7 +447,7 @@ fn may_execute(
 }
 
 /// Before 08:00 in the owner's time zone.
-fn in_quiet_hours(now: DateTime<Utc>) -> bool {
+pub fn in_quiet_hours(now: DateTime<Utc>) -> bool {
     crate::locale::current().local_hour(now) < 8
 }
 
@@ -519,6 +466,90 @@ fn next_0800(now: DateTime<Utc>) -> DateTime<Utc> {
         .earliest()
         .map(|at| at.with_timezone(&Utc))
         .unwrap_or(now)
+}
+
+/// Writes one batch: its lane event, due time and `enqueued` items. A batch without an owner or
+/// urgent item is quiet and starts its own turn once [`BATCH_DUE_AFTER`] has passed.
+async fn enqueue_batch(
+    conn: &mut sqlx::SqliteConnection,
+    lead: &str,
+    batch: &[LoopItem],
+    now: DateTime<Utc>,
+    release_at: Option<&str>,
+) -> Result<i64> {
+    let mut body = batch
+        .iter()
+        .map(LoopItem::format_entry)
+        .collect::<Vec<_>>()
+        .join("\n");
+    body.push('\n');
+    body.push_str(&crate::locale::text(
+        "항목마다 action_item_resolve로 닫아 주세요(goal, dismissed, told_owner).",
+        "Close every item with action_item_resolve (goal, dismissed or told_owner).",
+    ));
+    let identity = batch
+        .iter()
+        .map(|item| item.item_key.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let attempts = batch
+        .iter()
+        .map(|item| item.attempts.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let wake = batch
+        .iter()
+        .any(|item| item.kind == "inbox_owner" || item.kind == "inbox_urgent");
+    let due = (!wake).then(|| now.timestamp_millis() + BATCH_DUE_AFTER.as_millis() as i64);
+    let stamp = now.to_rfc3339();
+    let event_id = sqlx::query(
+        "INSERT INTO lane_events(lane_key, lead_session_key, kind, body, created_at, release_at, subject_id, state_id, wake_policy, batch_due_at_ms)
+         VALUES(NULL,?,'action_loop',?,?,?,?,?,?,?)",
+    )
+    .bind(lead)
+    .bind(&body)
+    .bind(&stamp)
+    .bind(release_at)
+    .bind(format!("action_loop:{identity}"))
+    .bind(attempts)
+    .bind(if wake { "wake" } else { "quiet" })
+    .bind(due)
+    .execute(&mut *conn)
+    .await?
+    .last_insert_rowid();
+    for item in batch {
+        sqlx::query(
+            "INSERT INTO action_loop_seen(item_key, seen_at) VALUES(?,?)
+             ON CONFLICT(item_key) DO NOTHING",
+        )
+        .bind(&item.item_key)
+        .bind(&stamp)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(
+            "INSERT INTO action_loop_outcomes(item_key, lane_event_id, kind, source, line, link, status, attempts, enqueued_at, updated_at)
+             VALUES(?,?,?,?,?,?, 'enqueued', ?,?,?)
+             ON CONFLICT(item_key) DO UPDATE SET
+                attempts = excluded.attempts,
+                lane_event_id = excluded.lane_event_id,
+                status = 'enqueued',
+                delivered_at_ms = NULL,
+                updated_at = excluded.updated_at
+             WHERE action_loop_outcomes.status NOT IN ('executed', 'verified')",
+        )
+        .bind(&item.item_key)
+        .bind(event_id)
+        .bind(&item.kind)
+        .bind(&item.source)
+        .bind(&item.line)
+        .bind(&item.link)
+        .bind(item.attempts)
+        .bind(&stamp)
+        .bind(&stamp)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(event_id)
 }
 
 async fn foreign_lead_items(pool: &SqlitePool, lead: &str) -> Result<Vec<String>> {
@@ -665,22 +696,49 @@ fn age_cutoff(now: DateTime<Utc>) -> String {
     (now - chrono::Duration::from_std(MAX_ITEM_AGE).unwrap_or_default()).to_rfc3339()
 }
 
+fn unanswered_cutoff_ms(now: DateTime<Utc>) -> i64 {
+    now.timestamp_millis() - UNANSWERED_AFTER.as_millis() as i64
+}
+
+/// Whether `lead` holds an item it got [`UNANSWERED_AFTER`] ago and never closed.
+async fn unanswered_due(pool: &SqlitePool, lead: &str, now: DateTime<Utc>) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM action_loop_outcomes o
+                         JOIN lane_events e ON e.id = o.lane_event_id
+                        WHERE o.status = 'enqueued' AND o.delivered_at_ms <= ?
+                          AND e.lead_session_key = ?)",
+    )
+    .bind(unanswered_cutoff_ms(now))
+    .bind(lead)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Closes items that ran out of time and returns the ones the lead is to get once more.
 async fn requeue_stale(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<LoopItem>> {
-    let oldest = age_cutoff(now);
+    let stamp = now.to_rfc3339();
     sqlx::query(
         "UPDATE action_loop_outcomes SET status = 'failed', detail = 'expired: not handled within 72h', updated_at = ?
-         WHERE status = 'enqueued' AND enqueued_at < ?",
+         WHERE status = 'enqueued' AND delivered_at_ms IS NULL AND enqueued_at < ?",
     )
-    .bind(now.to_rfc3339())
-    .bind(&oldest)
+    .bind(&stamp)
+    .bind(age_cutoff(now))
     .execute(pool)
     .await?;
-    let cutoff = (now - chrono::Duration::from_std(REQUEUE_AFTER).unwrap_or_default()).to_rfc3339();
+    let cutoff = unanswered_cutoff_ms(now);
+    sqlx::query(
+        "UPDATE action_loop_outcomes SET status = 'failed', result = 'unanswered', resolved_at_ms = ?, updated_at = ?
+         WHERE status = 'enqueued' AND delivered_at_ms <= ? AND (attempts >= 2 OR source = 'mail')",
+    )
+    .bind(now.timestamp_millis())
+    .bind(&stamp)
+    .bind(cutoff)
+    .execute(pool)
+    .await?;
     let rows: Vec<(String, String, String, String, Option<String>, i64)> = sqlx::query_as(
         "SELECT item_key, kind, source, line, link, attempts FROM action_loop_outcomes
-         WHERE status = 'enqueued' AND kind <> 'inbox_owner' AND source <> 'mail' AND attempts < ? AND updated_at < ?",
+         WHERE status = 'enqueued' AND delivered_at_ms <= ?",
     )
-    .bind(MAX_ATTEMPTS)
     .bind(cutoff)
     .fetch_all(pool)
     .await?;
@@ -697,40 +755,80 @@ async fn requeue_stale(pool: &SqlitePool, now: DateTime<Utc>) -> Result<Vec<Loop
         .collect())
 }
 
-/// Lane-event delivery reasons that count as the item being handled: the lead's turn (or the
-/// supervisor goal's wake) is the handling. A failed turn is re-injected by the hub resume path,
-/// so the action loop does not requeue it.
+/// Lane-event delivery reasons that hand the event's items over: the lead's turn or the
+/// supervisor goal's wake.
 pub const DELIVERED_REASONS: [&str; 2] = ["lead_turn", "supervisor_wake"];
 
-/// Closes the `enqueued` action-loop items carried by `lane_event_ids`, delivered as `reason`:
-/// they become `executed` with detail `delivered: <reason>`, so `requeue_stale` never lists
-/// them again. Any other reason (`jev_skip`, `duplicate`, `misrouted`, ...) leaves them open.
-/// An `inbox_owner` row stays open: `executed` there would claim the owner was told, and only
-/// the owner alert path may say that (see [`record_outcome`]).
-pub async fn close_delivered(
+/// Records on the open items of `lane_event_ids` that they were handed over at `stamp`. They
+/// stay `enqueued` until [`resolve_item`] closes them. Any other reason (`jev_skip`,
+/// `duplicate`, `misrouted`, ...) records nothing.
+pub async fn mark_delivered(
     pool: &SqlitePool,
     lane_event_ids: &[i64],
     reason: &str,
     stamp: &str,
 ) -> Result<u64> {
-    if lane_event_ids.is_empty() || !DELIVERED_REASONS.contains(&reason) {
+    if !DELIVERED_REASONS.contains(&reason) {
         return Ok(0);
     }
-    let detail = format!("delivered: {reason}");
-    let mut closed = 0;
+    let mut marked = 0;
     for id in lane_event_ids {
-        closed += sqlx::query(
-            "UPDATE action_loop_outcomes SET status = 'executed', detail = ?, updated_at = ?
-             WHERE lane_event_id = ? AND status = 'enqueued' AND kind <> 'inbox_owner'",
+        marked += sqlx::query(
+            "UPDATE action_loop_outcomes
+             SET delivered_at_ms = CAST(ROUND((julianday(?) - 2440587.5) * 86400000) AS INTEGER),
+                 updated_at = ?
+             WHERE lane_event_id = ? AND status = 'enqueued'",
         )
-        .bind(&detail)
+        .bind(stamp)
         .bind(stamp)
         .bind(id)
         .execute(pool)
         .await?
         .rows_affected();
     }
-    Ok(closed)
+    Ok(marked)
+}
+
+/// How the lead closed an item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Resolution {
+    /// A goal was opened for it (the goal id).
+    Goal(String),
+    /// Nothing to do (the reason).
+    Dismissed(String),
+    /// The lead told the owner itself.
+    ToldOwner,
+}
+
+/// Closes the open item `item` (the id in the turn text) as `executed`. False when there is no
+/// open item of that id.
+pub async fn resolve_item(
+    pool: &SqlitePool,
+    item: &str,
+    resolution: Resolution,
+    now_ms: i64,
+) -> Result<bool> {
+    let (result, detail) = match resolution {
+        Resolution::Goal(goal) => ("goal", Some(goal)),
+        Resolution::Dismissed(reason) => ("dismissed", Some(reason)),
+        Resolution::ToldOwner => ("told_owner", None),
+    };
+    let stamp = DateTime::from_timestamp_millis(now_ms)
+        .unwrap_or_default()
+        .to_rfc3339();
+    let closed = sqlx::query(
+        "UPDATE action_loop_outcomes
+         SET status = 'executed', result = ?, detail = ?, resolved_at_ms = ?, updated_at = ?
+         WHERE item_key = ? AND status = 'enqueued'",
+    )
+    .bind(result)
+    .bind(detail)
+    .bind(now_ms)
+    .bind(stamp)
+    .bind(item)
+    .execute(pool)
+    .await?;
+    Ok(closed.rows_affected() > 0)
 }
 
 async fn insert_event(
@@ -928,7 +1026,7 @@ mod tests {
         };
         assert_eq!(
             item.format_entry(),
-            "[카톡 · 봇 처리] 여신님: 이거 한국어로 번역 가능?"
+            "[카톡 · 봇 처리] 여신님: 이거 한국어로 번역 가능? [inbox:k]"
         );
         assert_eq!(item_text("X", "New login", "body"), "New login");
         assert_eq!(readable_reason("bot_can_handle"), None);
@@ -1124,7 +1222,7 @@ mod tests {
                 link: None,
                 attempts: 1,
             };
-            assert_eq!(item.format_entry(), "[KakaoTalk · Needs you] Ann: lunch?");
+            assert_eq!(item.format_entry(), "[KakaoTalk · Needs you] Ann: lunch? [inbox:k]");
         });
     }
 
@@ -1253,6 +1351,55 @@ mod tests {
         assert_eq!(status, "failed");
     }
 
+    #[tokio::test]
+    async fn an_ignored_item_is_given_once_more_then_closed_unanswered() {
+        let pool = crate::storage::memory().await.unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-10-22T03:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        sqlx::query("INSERT INTO inbox_items(id, source, source_ref, snippet, received_at, raw_hash, collected_at) VALUES('i1','imessage','m1','ping',?,'h',?)")
+            .bind(now.to_rfc3339())
+            .bind(now.to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO inbox_decisions(item_id, class, reason, status, decided_at) VALUES('i1','bot','r','open',?)")
+            .bind(now.to_rfc3339())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let loop_ = ActionLoop::new(pool.clone(), "lead").with_cap(24);
+        let first = loop_.flush(now).await.unwrap().expect("listed");
+        mark_delivered(&pool, &[first], "lead_turn", &now.to_rfc3339())
+            .await
+            .unwrap();
+        let soon = now + chrono::Duration::hours(23);
+        assert!(loop_.flush(soon).await.unwrap().is_none());
+        let later = now + chrono::Duration::hours(25);
+        let second = loop_.flush(later).await.unwrap().expect("given once more");
+        mark_delivered(&pool, &[second], "lead_turn", &later.to_rfc3339())
+            .await
+            .unwrap();
+        let last = later + chrono::Duration::hours(25);
+        assert!(loop_.flush(last).await.unwrap().is_none());
+        let row: (String, Option<String>, i64) = sqlx::query_as(
+            "SELECT status, result, attempts FROM action_loop_outcomes WHERE item_key = 'inbox:i1'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row, ("failed".into(), Some("unanswered".into()), 2));
+        let closed = resolve_item(
+            &pool,
+            "inbox:i1",
+            Resolution::Dismissed("late".into()),
+            last.timestamp_millis(),
+        )
+        .await
+        .unwrap();
+        assert!(!closed);
+    }
+
     /// 2026-10-28: owner items rode the action loop into a lead turn in the home channel while
     /// the alert sweep also posted them to the owner DM. They now reach the owner DM only.
     #[tokio::test]
@@ -1283,7 +1430,7 @@ mod tests {
                 .unwrap();
         assert!(body.contains("bot"), "{body}");
         assert!(
-            !body.contains("own"),
+            !body.contains("inbox:own"),
             "an owner item is not handed to the lead: {body}"
         );
         let posted: Vec<(String, String)> =

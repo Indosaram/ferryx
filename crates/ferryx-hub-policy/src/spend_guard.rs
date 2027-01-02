@@ -1228,11 +1228,11 @@ async fn forget_held_checks(conn: &mut sqlx::SqliteConnection) -> Result<()> {
 }
 
 /// What waits on this computer now because a limit, a fence or a missing agent holds it, as
-/// `(key, line)`: each task that is to run or to be reviewed, each job that runs
-/// once, and the other checks that are tried again. All of it still happens by itself; what never
-/// does is an event ([`tell_owner`]). Read again at each pass, so a line is only posted while it is
-/// true. It is told once for the day in its key. Under a stop the owner asked for there is nothing
-/// to tell him.
+/// `(key, line)`: each task whose check or review is held, each job that runs once, and the other
+/// checks that are tried again. A task that is to run is not here: its `capacity` block tells. All
+/// of it still happens by itself; what never does is an event ([`tell_owner`]). Read again at each
+/// pass, so a line is only posted while it is true. It is told once for the day in its key. Under a
+/// stop the owner asked for there is nothing to tell him.
 pub async fn waits(conn: &mut sqlx::SqliteConnection) -> Result<Vec<(String, String)>> {
     let stopped: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_stop)")
         .fetch_one(&mut *conn)
@@ -1247,7 +1247,7 @@ pub async fn waits(conn: &mut sqlx::SqliteConnection) -> Result<Vec<(String, Str
         "SELECT g.goal_id, l.title, substr(l.queued_reason, length(?1) + 1)
            FROM lanes l JOIN supervisor_goals g ON g.lane_key = l.key
           WHERE instr(l.queued_reason, ?1) = 1
-            AND (g.run_state IN ('ready', 'verifying')
+            AND (g.run_state = 'verifying'
                  OR EXISTS (SELECT 1 FROM supervisor_deliveries d
                              WHERE d.goal_id = g.goal_id AND d.state = 'reviewing'))",
     )
@@ -1378,100 +1378,6 @@ async fn tell_check_lost(pool: &SqlitePool, why: &str) -> Result<()> {
         ),
     )
     .await
-}
-
-/// Where [`tell_no_harness`] keeps since when, and until when, no agent could take a task.
-const NO_HARNESS_KEY: &str = "no_harness_since";
-/// How long no agent must have been available before the owner hears of it.
-const NO_HARNESS_AFTER_SECS: i64 = 60;
-/// A wait not seen for this long is over; the next one is timed anew.
-const NO_HARNESS_GAP_SECS: i64 = 300;
-
-/// Tells the owner that no agent can take the waiting tasks, naming `goal_id` as the first, once
-/// that has lasted a minute and at most once a day. `listed` says why for each harness. A stop the
-/// owner asked for is not reported back.
-pub async fn tell_no_harness(pool: &SqlitePool, goal_id: &str, listed: &str) -> Result<()> {
-    if crate::control_state::supervisor_stopped(pool).await? {
-        return Ok(());
-    }
-    let now = chrono::Utc::now();
-    let seen = now.timestamp();
-    let kept: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
-        .bind(NO_HARNESS_KEY)
-        .fetch_optional(pool)
-        .await?;
-    let since = kept
-        .as_deref()
-        .and_then(|value| value.split_once(','))
-        .and_then(|(since, last)| Some((since.parse::<i64>().ok()?, last.parse::<i64>().ok()?)))
-        .filter(|(_, last)| seen - last <= NO_HARNESS_GAP_SECS)
-        .map_or(seen, |(since, _)| since);
-    sqlx::query("INSERT OR REPLACE INTO hub_meta(key, value) VALUES(?, ?)")
-        .bind(NO_HARNESS_KEY)
-        .bind(format!("{since},{seen}"))
-        .execute(pool)
-        .await?;
-    if seen - since < NO_HARNESS_AFTER_SECS {
-        return Ok(());
-    }
-    let title = goal_title(pool, goal_id).await?;
-    tell_owner(
-        pool,
-        &format!("held-no-agent:{}", now.date_naive()),
-        &crate::locale::text(
-            &format!("작업을 맡을 수 있는 에이전트가 없어 작업들이 기다리는 중입니다(첫 작업: \"{title}\"). {listed}\n이 컴퓨터에서 에이전트에 로그인하거나 에이전트를 설치해 주세요. 기다리는 작업은 그다음 저절로 시작합니다."),
-            &format!("Tasks are waiting: no agent can take them (first: \"{title}\"). {listed}\nSign in to or install an agent on this computer; waiting tasks then start by themselves."),
-        ),
-    )
-    .await
-}
-
-/// An agent can take a task again: the wait is over, and a message about it that is not sent yet is
-/// dropped. One that is sent, or being sent, stays told for its day.
-pub async fn harness_available(pool: &SqlitePool) -> Result<()> {
-    let mut tx = pool.begin_write().await?;
-    sqlx::query("DELETE FROM hub_meta WHERE key = ?")
-        .bind(NO_HARNESS_KEY)
-        .execute(&mut *tx)
-        .await?;
-    let unsent: Vec<String> = sqlx::query_scalar(&format!(
-        "SELECT substr(l.key, ?1) FROM hub_meta l
-           LEFT JOIN hub_meta p ON p.key = ?2 || substr(l.key, ?1)
-           LEFT JOIN chat_outbox o ON o.id = CAST(p.value AS INTEGER)
-          WHERE l.key LIKE ?3 AND l.value <> ''
-            AND (p.key IS NULL OR CAST(p.value AS INTEGER) < 0
-                 OR (NOT {POST_OVER}
-                     AND NOT COALESCE(o.send_claim IS NOT NULL
-                                      AND julianday(o.send_claim_until) > julianday(?4), 0)))"
-    ))
-    .bind(after(NOTICE_PREFIX))
-    .bind(NOTICE_POST_PREFIX)
-    .bind(format!("{NOTICE_PREFIX}held-no-agent:%"))
-    .bind(crate::storage::now_rfc3339())
-    .fetch_all(&mut *tx)
-    .await?;
-    for key in unsent {
-        cancel_post(&mut tx, &key).await?;
-        // Not emptied: a wait that starts later that day is told.
-        sqlx::query("DELETE FROM hub_meta WHERE key = ?")
-            .bind(format!("{NOTICE_PREFIX}{key}"))
-            .execute(&mut *tx)
-            .await?;
-    }
-    tx.commit().await?;
-    Ok(())
-}
-
-/// The title of the lane of `goal_id`, or the id where there is none.
-async fn goal_title(pool: &SqlitePool, goal_id: &str) -> Result<String> {
-    let title: Option<String> = sqlx::query_scalar(
-        "SELECT l.title FROM lanes l JOIN supervisor_goals g ON g.lane_key = l.key
-          WHERE g.goal_id = ?",
-    )
-    .bind(goal_id)
-    .fetch_optional(pool)
-    .await?;
-    Ok(title.unwrap_or_else(|| goal_id.to_owned()))
 }
 
 /// Tells the owner, once a day for each chat, of a guest's message in the chat `session` that a
