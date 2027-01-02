@@ -937,7 +937,6 @@ scenario_crash() {
     echo 'hi' >"$REPO/greeting.txt"
     isolated git -C "$REPO" add greeting.txt
     isolated git -C "$REPO" commit -qm "reset after $pt"
-    FIXTURE="$(isolated git -C "$REPO" rev-parse HEAD)"
   done
 
   cat "$coverage"
