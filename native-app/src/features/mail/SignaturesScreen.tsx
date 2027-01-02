@@ -62,7 +62,7 @@ export function SignaturesScreen({
   const hasLoadedRef = useRef(false);
   const loadRequestIdRef = useRef(0);
   const editorFlushRef = useRef<(() => RichTextEditorFlushResult) | null>(null);
-  const sanitizedHtmlCacheRef = useRef>(new Map());
+  const sanitizedHtmlCacheRef = useRef<ReadonlyMap<string, string>>(new Map());
 
   const loadSignatures = useCallback(async () => {
     const requestId = ++loadRequestIdRef.current;

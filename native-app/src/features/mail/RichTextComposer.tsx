@@ -392,7 +392,7 @@ export function RichTextComposer({
               setEditorError(null);
             }}
             onSubmitEditing={applyLink}
-            placeholder="[https://example.com](https://example.com)"
+            placeholder="https://example.com"
             placeholderTextColor={colors.textTertiary}
             autoCapitalize="none"
             autoCorrect={false}

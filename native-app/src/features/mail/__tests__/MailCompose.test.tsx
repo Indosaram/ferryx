@@ -340,11 +340,11 @@ describe("RichTextComposer", () => {
       ok: false,
       message: "Enter a full URL starting with https://, http://, or mailto:.",
     });
-    expect(validateLinkUrl("[https://example.com](https://example.com)")).toEqual({ ok: true, href: "[https://example.com](https://example.com)" });
+    expect(validateLinkUrl("https://example.com")).toEqual({ ok: true, href: "https://example.com" });
     expect(validateLinkUrl("mailto:alice@example.com")).toEqual({ ok: true, href: "mailto:alice@example.com" });
     expect(validateLinkUrl("")).toEqual({ ok: true, href: "" });
 
-    const { Surface, controls } = createFakeEditorSurface("[https://old.example](https://old.example)");
+    const { Surface, controls } = createFakeEditorSurface("https://old.example");
     const pickInlineImage: InlineImagePicker = jest.fn(async () => null);
 
     const { getByTestId, getByText } = await render(
@@ -358,15 +358,15 @@ describe("RichTextComposer", () => {
     );
 
     await fireEvent.press(getByTestId("toolbar-link"));
-    expect(getByTestId("link-url-input").props.placeholder).toBe("[https://example.com](https://example.com)");
+    expect(getByTestId("link-url-input").props.placeholder).toBe("https://example.com");
     await fireEvent.changeText(getByTestId("link-url-input"), "javascript:alert(1)");
     await fireEvent.press(getByTestId("link-save"));
     expect(controls.setLinkSpy).not.toHaveBeenCalled();
     expect(getByText("Only https://, http://, and mailto: links are allowed.")).toBeTruthy();
 
-    await fireEvent.changeText(getByTestId("link-url-input"), "[https://safe.example](https://safe.example)");
+    await fireEvent.changeText(getByTestId("link-url-input"), "https://safe.example");
     await fireEvent.press(getByTestId("link-save"));
-    expect(controls.setLinkSpy).toHaveBeenCalledWith("[https://safe.example](https://safe.example)");
+    expect(controls.setLinkSpy).toHaveBeenCalledWith("https://safe.example");
   });
 
   it("shows Undo and Redo on mobile and enforces the 2 MB inline image limit", async () => {
