@@ -103,7 +103,7 @@ describe("PhoneMailProvider", () => {
 
     const { unmount } = await render(
       <StrictMode>
-        <PhoneMailProvider device={device}>
+        <PhoneMailProvider enablePush={async () => ({ granted: true, tokenStored: true })} device={device}>
           <Probe />
         </PhoneMailProvider>
       </StrictMode>,

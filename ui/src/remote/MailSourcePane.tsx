@@ -4,7 +4,8 @@ import { cn } from "../lib/cn";
 import { MailSourceProvider } from "../mail/MailSourceProvider";
 import { ScheduleComputerContext } from "../mail/app/schedule_handoff";
 import type { MailTransport } from "../mail/shellTransport";
-import { AlertComputerContext, type MailAlertWatcher } from "../mail/mailAlerts";
+import { AlertComputerContext } from "../mail/alertComputer";
+import type { MailAlertWatcher } from "../mail/mailAlerts";
 import { RemoteMailSurface, remoteMailLabels, type RemoteMailSurfaceProps } from "./RemoteMailSurface";
 import type { LocalMail } from "./useLocalMail";
 

@@ -47,7 +47,7 @@ export function ThemeProvider({ storage, children }: { storage: ThemeStorage; ch
   // System menus, alerts, the keyboard and the status bar follow the app's appearance, not only ours.
   const followsSystem = mode === "system" && (!document || themeScheme(document, "light") !== themeScheme(document, "dark"));
   const override = followsSystem ? "unspecified" : scheme;
-  useLayoutEffect(() => Appearance.setColorScheme(override), [override]);
+  useLayoutEffect(() => void Appearance.setColorScheme(override), [override]);
   // After the override above: changing Android's night mode puts both system bars back to the system's look.
   useEffect(() => {
     if (Platform.OS !== "android") return;

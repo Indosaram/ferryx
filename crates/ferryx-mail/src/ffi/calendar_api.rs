@@ -1480,6 +1480,62 @@ pub(crate) async fn google_calendar_create_event_internal(
     Ok(parsed)
 }
 
+async fn google_calendar_get_event_internal(
+    ctx: &AppCtx,
+    account_id: &str,
+    calendar_id: &str,
+    external_id: &str,
+) -> std::result::Result<GEvent, MailFfiError> {
+    let (client, token) = get_client_and_token(ctx, account_id).await?;
+    let network = |e: reqwest::Error| {
+        MailFfiError::Core(ferryx_mail_core::error::AppError::Network(format!(
+            "get event: {e}"
+        )))
+    };
+    client
+        .get(format!(
+            "https://www.googleapis.com/calendar/v3/calendars/{}/events/{}",
+            url_encode(calendar_id),
+            url_encode(external_id)
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(network)?
+        .json()
+        .await
+        .map_err(network)
+}
+
+/// The times of an edit of a whole series. The edit was made on one occurrence, and the calendar
+/// service writes it to the first one: with the times of the occurrence the series would start
+/// there, and everything before it would be gone. `None` when an all-day series becomes a timed
+/// one or the reverse.
+fn series_times(
+    first: &str,
+    occurrence: &str,
+    dtstart: &str,
+    dtend: Option<&str>,
+    all_day: bool,
+) -> Option<(String, Option<String>)> {
+    if all_day {
+        let day = |s: &str| chrono::NaiveDate::parse_from_str(s.get(..10)?, "%Y-%m-%d").ok();
+        if first.len() != 10 {
+            return None;
+        }
+        let back = day(first)? - day(occurrence)?;
+        let moved = |s: &str| Some((day(s)? + back).to_string());
+        return Some((moved(dtstart)?, dtend.and_then(moved)));
+    }
+    let time = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
+    let back = time(first)? - time(occurrence)?;
+    let moved = |s: &str| {
+        Some((time(s)? + back).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    };
+    Some((moved(dtstart)?, dtend.and_then(moved)))
+}
+
 pub(crate) async fn google_calendar_update_event_internal(
     ctx: &AppCtx,
     account_id: &str,
@@ -4147,6 +4203,8 @@ pub extern "C" fn MahoMailUpdateCalendarEvent(
         };
         accept_read(callback, user_data, move |ctx| {
             Box::pin(async move {
+                let mut req = req;
+                let mut edited_series = None;
                 let (row, exists_on_same_account) = with_db_blocking(&ctx, {
                     let event_id = req.event_id.clone();
                     let target_calendar_id = req.target_calendar_id.clone();
@@ -4194,6 +4252,53 @@ pub extern "C" fn MahoMailUpdateCalendarEvent(
                         external_id.clone().unwrap_or_default()
                     };
 
+                    if req.edit_scope.as_deref() == Some("all")
+                        && recurring_event_id.is_some()
+                        && (source == "google" || source == "microsoft")
+                    {
+                        let first = if source == "google" {
+                            let calendar = google_calendar_id.as_deref().unwrap_or("primary");
+                            google_calendar_get_event_internal(&ctx, &account_id, calendar, &target_id)
+                                .await?
+                                .start
+                                .and_then(|start| pick_start(&start).0)
+                        } else {
+                            crate::ffi::calendar_providers::microsoft::microsoft_event_start(
+                                &ctx,
+                                &account_id,
+                                &target_id,
+                            )
+                            .await?
+                        };
+                        let occurrence: String = with_db_blocking(&ctx, {
+                            let event_id = req.event_id.clone();
+                            move |db| {
+                                Ok(db.query_row(
+                                    "SELECT dtstart FROM calendar_events WHERE id = ?1",
+                                    params![event_id],
+                                    |row| row.get(0),
+                                )?)
+                            }
+                        })
+                        .await?;
+                        (req.dtstart, req.dtend) = first
+                            .and_then(|first| {
+                                series_times(
+                                    &first,
+                                    &occurrence,
+                                    &req.dtstart,
+                                    req.dtend.as_deref(),
+                                    req.all_day,
+                                )
+                            })
+                            .ok_or_else(|| {
+                                MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(
+                                    "A repeating event cannot change between all day and timed.".to_string(),
+                                ))
+                            })?;
+                        edited_series = Some(account_id.clone());
+                    }
+
                     if source == "microsoft" && !target_id.is_empty() {
                         match crate::ffi::calendar_providers::microsoft::update_microsoft_event(
                             &ctx,
@@ -4203,6 +4308,8 @@ pub extern "C" fn MahoMailUpdateCalendarEvent(
                         )
                         .await
                         {
+                            // The first event of a series is no occurrence of its own.
+                            Ok(_) if edited_series.is_some() => {}
                             Ok(ev) => {
                                 let cal = google_calendar_id.as_deref().unwrap_or("primary");
                                 ctx.with_db(|conn| {
@@ -4482,19 +4589,22 @@ pub extern "C" fn MahoMailUpdateCalendarEvent(
                                 let travel_time_minutes = req.travel_time_minutes;
                                 let event_type = req.event_type.clone();
                                 let event_id = req.event_id.clone();
+                                let series = edited_series.is_some();
                                 move |db| {
-                                    let account_email: String = db.query_row(
-                                        "SELECT email FROM accounts WHERE id = ?1",
-                                        [&account_id],
-                                        |row| row.get(0),
-                                    )?;
-                                    upsert_event(
-                                        db,
-                                        &account_id,
-                                        Some(&account_email),
-                                        &active_cal_id,
-                                        &gevent,
-                                    )?;
+                                    if !series {
+                                        let account_email: String = db.query_row(
+                                            "SELECT email FROM accounts WHERE id = ?1",
+                                            [&account_id],
+                                            |row| row.get(0),
+                                        )?;
+                                        upsert_event(
+                                            db,
+                                            &account_id,
+                                            Some(&account_email),
+                                            &active_cal_id,
+                                            &gevent,
+                                        )?;
+                                    }
                                     db.execute(
                                         "UPDATE calendar_events SET category = ?1, travel_time_minutes = ?2, event_type = ?3 WHERE id = ?4",
                                         params![final_category, travel_time_minutes, event_type, event_id],
@@ -4535,7 +4645,7 @@ pub extern "C" fn MahoMailUpdateCalendarEvent(
                 }
 
                 let event_id = req.event_id;
-                with_db_blocking(&ctx, move |db| {
+                let answer = with_db_blocking(&ctx, move |db| {
                     let record = db.query_row(
                         "SELECT ce.id, ce.account_id, ce.email_id, ce.uid, ce.summary, ce.description, \
                                 ce.dtstart, ce.dtend, ce.location, ce.organizer, ce.status, ce.rsvp_status, \
@@ -4550,7 +4660,17 @@ pub extern "C" fn MahoMailUpdateCalendarEvent(
                     )?;
                     Ok(serde_json::to_string(&record)?)
                 })
-                .await
+                .await?;
+                // Every occurrence changed, and may have another id now.
+                if let Some(account_id) = edited_series {
+                    if let Err(e) =
+                        crate::ffi::calendar_providers::sync_account_calendar(&ctx, &account_id)
+                            .await
+                    {
+                        log::warn!("calendar: the changed series was not read again: {e}");
+                    }
+                }
+                Ok(answer)
             })
         })
     })

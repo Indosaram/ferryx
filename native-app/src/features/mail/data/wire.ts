@@ -1,6 +1,6 @@
 // The shapes of the mail engine, which the desktop app names too. Only types: no code of the desktop
 // app is part of this one.
-import type { AccountResponse as AccountRecord, ComposeEmailRequest } from "../../../../../ui/src/mail/app/types";
+import type { AccountResponse as AccountRecord, ComposeEmailRequest, SendLaterRequest } from "../../../../../ui/src/mail/app/types";
 
 export type * from "../../../../../ui/src/mail/app/types";
 export type { GoogleCalendarFreeBusyResponse, SendEmailResult } from "../../../../../ui/src/mail/app/mail_types";

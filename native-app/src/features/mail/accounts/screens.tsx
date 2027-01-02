@@ -1,26 +1,28 @@
 import { createNativeStackNavigator, type NativeStackScreenProps } from "@react-navigation/native-stack";
-import type { ComponentType } from "react";
 import { View } from "react-native";
 
 import type { ProviderId } from "../../../../../ui/src/mail/common/mail/mail_onboarding_config";
 import { strings } from "../../../strings";
-import { Loading, Screen, space, useSheetOptions } from "../../../ui";
+import { Screen, space, useSheetOptions } from "../../../ui";
+import { useCalendarScreens } from "../calendar/screens";
 import { ComposeScreen } from "../compose/ComposeScreen";
 import { ScheduledScreen, ScheduledTimeSheet } from "../compose/ScheduledScreen";
 import { ComposeLinkSheet, ComposeTemplateSheet, ComposeTimeSheet } from "../compose/sheets";
 import { composeWords, scheduledWords } from "../compose/words";
-import { useMailStoreNow, usePhoneMailNow } from "../data";
+import { usePhoneMailNow } from "../data";
 import { FoldersScreen, MoveScreen } from "../lists/FoldersScreen";
 import type { MailParams, OpenMailbox } from "../lists/params";
 import { SearchScreen } from "../lists/SearchScreen";
 import { TimeSheet } from "../lists/TimeSheet";
 import { listWords } from "../lists/words";
 import { useReaderScreens } from "../reader/screens";
+import { useSettingsScreens } from "../settings/screens";
 import { AccountScreen } from "./AccountScreen";
 import { AddedScreen } from "./AddedScreen";
 import { CredentialsScreen } from "./CredentialsScreen";
 import { ExchangeScreen } from "./ExchangeScreen";
 import { MailAccountsScreen, MailScreen } from "./MailScreen";
+import { opened } from "./opened";
 import { ProviderPicker } from "./ProviderPicker";
 import { SetupStep } from "./SetupStep";
 import { SignInScreen } from "./SignInScreen";
@@ -41,11 +43,6 @@ export type MailAccountParams = {
 
 const Stack = createNativeStackNavigator<MailParams>();
 
-/** The screens that need an open mail store wait here while the chosen computer is being reached. */
-const opened = <Props extends object>(Body: ComponentType<Props>) =>
-  function Opened(props: Props) {
-    return useMailStoreNow() ? <Body {...props} /> : <Loading label={strings.mail.preparing} />;
-  };
 const SignIn = opened(SignInScreen);
 const Credentials = opened(CredentialsScreen);
 const Exchange = opened(ExchangeScreen);
@@ -78,6 +75,8 @@ function AddScreen({ navigation }: NativeStackScreenProps<MailAccountParams, "Ma
 export function useMailScreens() {
   const sheet = useSheetOptions();
   const reader = useReaderScreens();
+  const calendar = useCalendarScreens();
+  const settings = useSettingsScreens();
   const say = strings.mail;
   if (!usePhoneMailNow()) return null;
   return (
@@ -95,6 +94,8 @@ export function useMailScreens() {
       <Stack.Screen name="MailScheduled" component={Scheduled} options={{ title: scheduledWords.title }} />
       <Stack.Screen name="MailScheduledTime" component={ScheduledTime} options={sheet()} />
       {reader}
+      {calendar}
+      {settings}
       <Stack.Screen name="MailAdd" component={AddScreen} options={{ title: say.addAccount }} />
       <Stack.Screen name="MailSignIn" component={SignIn} options={{ title: say.addAccount }} />
       <Stack.Screen name="MailCredentials" component={Credentials} options={{ title: say.credentials.title }} />

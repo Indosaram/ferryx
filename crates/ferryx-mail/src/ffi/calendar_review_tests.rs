@@ -256,3 +256,27 @@ fn cc02_flush_cannot_report_success_for_undeliverable_calendar_reply() {
         1
     );
 }
+
+#[test]
+fn an_edit_of_a_series_is_written_to_its_first_event() {
+    // 10:00 to 11:00 in New York, where the clocks changed between the first event and this one.
+    let first = "2026-10-05T10:00:00-04:00";
+    let occurrence = "2026-11-16T15:00:00Z";
+    let timed = |from: &str, to: &str| series_times(first, occurrence, from, Some(to), false);
+    assert_eq!(
+        timed(occurrence, "2026-11-16T16:00:00Z"),
+        Some(("2026-10-05T10:00:00-04:00".into(), Some("2026-10-05T11:00:00-04:00".into())))
+    );
+    assert_eq!(
+        timed("2026-11-16T16:00:00Z", "2026-11-16T17:30:00Z"),
+        Some(("2026-10-05T11:00:00-04:00".into(), Some("2026-10-05T12:30:00-04:00".into())))
+    );
+}
+
+#[test]
+fn an_all_day_series_moves_by_days_and_does_not_become_timed() {
+    let moved = series_times("2026-10-05", "2026-11-16", "2026-11-17", Some("2026-11-19"), true);
+    assert_eq!(moved, Some(("2026-10-06".into(), Some("2026-10-08".into()))));
+    assert_eq!(series_times("2026-10-05", "2026-11-16", "2026-11-16T10:00:00Z", None, false), None);
+    assert_eq!(series_times("2026-10-05T10:00:00Z", "2026-11-16T10:00:00Z", "2026-11-16", None, true), None);
+}

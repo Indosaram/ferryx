@@ -21,15 +21,15 @@ function detailsOf(json: string): Record<string, unknown> {
   return typeof details === "object" && details !== null ? { ...details } : {};
 }
 
-const { AlertMode, AlertPreview, AlertReason, AlertState, SettingsScreen } = bindings;
-const MODE = { off: AlertMode.Off, all: AlertMode.All, people: AlertMode.People };
-const PREVIEW = { sender_subject: AlertPreview.SenderSubject, sender_only: AlertPreview.SenderOnly, generic: AlertPreview.Generic };
 const nameIn = <K extends string>(names: Record<K, number>, value: number) => (Object.keys(names) as K[]).find((name) => names[name] === value)!;
 /** The name of a generated variant as the desktop writes it: BestEffort is bestEffort. */
 const lower = <T extends string>(name: string) => (name.charAt(0).toLowerCase() + name.slice(1)) as T;
 
 function alertsOf(engine: <T>(work: (engine: MailEngine) => Promise<T>) => Promise<T>): MailAlertsApi {
-  const change = ({ problem = null, revokedHandle = null }: bindings.AlertChange) => ({ problem, revokedHandle });
+  const { AlertMode, AlertPreview, AlertReason, AlertState, SettingsScreen } = bindings;
+  const MODE = { off: AlertMode.Off, all: AlertMode.All, people: AlertMode.People };
+  const PREVIEW = { sender_subject: AlertPreview.SenderSubject, sender_only: AlertPreview.SenderOnly, generic: AlertPreview.Generic };
+  const change = ({ problem, revokedHandle }: bindings.AlertChange) => ({ problem: problem ?? null, revokedHandle: revokedHandle ?? null });
   return {
     overview: () =>
       engine(async (mail): Promise<AlertOverview> => {

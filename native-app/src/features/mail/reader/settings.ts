@@ -1,14 +1,16 @@
 // The mail settings that an open message depends on, as the engine keeps them for every Ferryx app.
-import { useEffect, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 
 import type { BodyRequest } from "../../../../../packages/mail-html/src/request";
 import { DEFAULT_TOOLBAR_CONFIG, sanitizeConfig, type ToolbarConfig } from "../../../../../ui/src/mail/app/utils/toolbarConfig";
+import { type BehaviorPrefs, DEFAULT_BEHAVIOR_PREFS, parseBehaviorPrefs } from "../../../../../ui/src/mail/settings/mail_behavior_prefs";
 import { type MailStore, useMailStore } from "../data";
 import { useNotices } from "./Notices";
 import { readerWords } from "./words";
 
+type Stored = { raw: string | null; state: "reading" | "ready" | "failed" };
 type Setting = {
-  get(): string | null;
+  get(): Stored;
   subscribe(listener: () => void): () => void;
   read(): Promise<void>;
   /** Shows the change at once and saves one after the other. Rejects when it could not be saved, and takes it back. */
@@ -24,41 +26,47 @@ function settingOf(store: MailStore, key: string): Setting {
   const known = all.get(key);
   if (known) return known;
   const listeners = new Set<() => void>();
-  let value: string | null = null;
-  let wasRead = false;
+  let stored: Stored = { raw: null, state: "reading" };
   let writes = 0;
   let saving: Promise<unknown> = Promise.resolve();
-  const show = (next: string | null) => {
-    if (next === value) return;
-    value = next;
+  const show = (raw: string | null, state: Stored["state"] = "ready") => {
+    if (raw === stored.raw && state === stored.state) return;
+    stored = { raw, state };
     for (const listener of [...listeners]) listener();
   };
   const setting: Setting = {
-    get: () => value,
+    get: () => stored,
     subscribe(listener) {
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
     async read() {
       const before = writes;
-      const next = await store.source.call("GetAppSetting", key);
-      wasRead = true;
-      // What was chosen here meanwhile is newer.
-      if (before === writes) show(next);
+      try {
+        const next = await store.source.call("GetAppSetting", key);
+        // What was chosen here meanwhile is newer.
+        if (before === writes) show(next);
+      } catch (error) {
+        if (stored.state === "reading") show(null, "failed");
+        throw error;
+      }
     },
     async change(edit) {
-      // A change of the default would replace everything that is stored.
-      if (!wasRead) await setting.read();
-      const before = value;
-      const next = edit(before);
-      writes += 1;
-      show(next);
-      const saved = saving.then(() => store.source.call("SetAppSetting", key, next));
+      const before = stored.raw;
+      const mine = ++writes;
+      const shown = edit(before);
+      show(shown);
+      const saved = saving.then(async () => {
+        // Another device may have changed another part of the same setting.
+        const next = edit(await store.source.call("GetAppSetting", key));
+        await store.source.call("SetAppSetting", key, next);
+        if (mine === writes) show(next);
+      });
       saving = saved.catch(() => undefined);
       try {
         await saved;
       } catch (error) {
-        if (value === next) show(before);
+        if (mine === writes) await setting.read().catch(() => show(before));
         throw error;
       }
     },
@@ -67,16 +75,23 @@ function settingOf(store: MailStore, key: string): Setting {
   return setting;
 }
 
+export type SettingState = { state: Stored["state"]; retry: () => void };
+
 /** `parse` gets null until the setting was read, and answers anything unreadable with its default. */
-function useSetting<T>(key: string, parse: (raw: unknown) => T): [T, (edit: (now: T) => T) => void] {
-  const setting = settingOf(useMailStore(), key);
+export function useSetting<T>(key: string, parse: (raw: unknown) => T): [T, (edit: (now: T) => T) => void, SettingState] {
+  const store = useMailStore();
+  const setting = settingOf(store, key);
   const { fail } = useNotices();
-  const raw = useSyncExternalStore(setting.subscribe, setting.get);
+  const { raw, state } = useSyncExternalStore(setting.subscribe, setting.get);
+  const retry = useCallback(() => void setting.read().catch((error: unknown) => console.warn(`[mail] the setting ${key} was not read`, error)), [setting, key]);
   useEffect(() => {
-    setting.read().catch((error: unknown) => console.warn(`[mail] the setting ${key} was not read`, error));
-  }, [setting, key]);
+    retry();
+    return store.onEvent((event) => {
+      if (event.kind === "behaviorPrefsChanged") retry();
+    });
+  }, [store, retry]);
   const value = useMemo(() => read(raw, parse), [raw, parse]);
-  return [value, (edit) => void setting.change((now) => JSON.stringify(edit(read(now, parse)))).catch(() => fail(readerWords.errors.setting))];
+  return [value, (edit) => void setting.change((now) => JSON.stringify(edit(read(now, parse)))).catch(() => fail(readerWords.errors.setting)), { state, retry }];
 }
 
 function read<T>(raw: string | null, parse: (raw: unknown) => T): T {
@@ -103,6 +118,15 @@ export function readingOf(raw: unknown): Reading {
   };
 }
 export const useReading = (): Reading => useSetting("mail_behavior_prefs", readingOf)[0];
+
+/** Every mail preference, which the desktop app keeps in the same setting. What this app does not know stays as it is. */
+export function useBehavior() {
+  const [stored, change, { state, retry }] = useSetting("mail_behavior_prefs", record);
+  const prefs = useMemo(() => parseBehaviorPrefs(JSON.stringify(stored)) ?? DEFAULT_BEHAVIOR_PREFS, [stored]);
+  const set = <Key extends keyof BehaviorPrefs>(key: Key, value: BehaviorPrefs[Key]) =>
+    change((now) => ({ ...now, version: 1, revision: (Number(now.revision) || 0) + 1, [key]: value }));
+  return { prefs, set, state, retry };
+}
 
 const toolbarOf = (raw: unknown): ToolbarConfig => (raw === null ? DEFAULT_TOOLBAR_CONFIG : sanitizeConfig(raw));
 export const useToolbar = () => useSetting("toolbar_config", toolbarOf);

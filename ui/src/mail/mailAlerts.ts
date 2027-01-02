@@ -1,7 +1,5 @@
 // New-mail alerts of this phone's own accounts (`mobile/src-tauri/src/mail/alerts/settings.rs`),
 // and the paired computer that can watch one of them.
-import { createContext } from "react";
-
 export type AlertMode = "off" | "all" | "people";
 export type AlertPreview = "sender_subject" | "sender_only" | "generic";
 export type AlertState = "off" | "immediate" | "computer" | "fast" | "bestEffort" | "unavailable";
@@ -115,6 +113,3 @@ export interface AlertComputerSource {
   readonly label: string;
   readonly watcher: MailAlertWatcher;
 }
-
-/** The connected paired computer, if it has mail. */
-export const AlertComputerContext = createContext<AlertComputerSource | null>(null);

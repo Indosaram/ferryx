@@ -2,7 +2,9 @@ import type { NativeStackNavigationProp } from "@react-navigation/native-stack";
 
 import type { Mailbox } from "../data";
 import type { MailAccountParams } from "../accounts/screens";
+import type { CalendarParams } from "../calendar/params";
 import type { ReaderParams } from "../reader/params";
+import type { SettingsParams } from "../settings/params";
 
 /** A mailbox with the name it has on the screen. */
 export type OpenMailbox = { mailbox: Mailbox; title: string };
@@ -24,5 +26,5 @@ export type ListParams = {
   MailMove: { ids: readonly string[]; accountId: string };
 };
 
-export type MailParams = MailAccountParams & ReaderParams & ListParams;
+export type MailParams = MailAccountParams & ReaderParams & ListParams & CalendarParams & SettingsParams;
 export type MailNavigation = NativeStackNavigationProp<MailParams>;

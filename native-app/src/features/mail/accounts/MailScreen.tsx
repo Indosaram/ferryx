@@ -6,11 +6,13 @@ import { View } from "react-native";
 import { strings } from "../../../strings";
 import { type HeaderAction, headerActions, type MenuAction, Row, RowGroup, Screen, space } from "../../../ui";
 import { useAccount, usePhoneData } from "../../account/AccountProvider";
+import { calendarWords } from "../calendar/words";
 import { useAccounts, useMailHealth, usePhoneMail } from "../data";
 import { Mailbox, useOpenMailbox } from "../lists/Mailbox";
 import type { MailParams } from "../lists/params";
 import { listWords } from "../lists/words";
 import { usePorts } from "../reader/ports";
+import { settingsWords } from "../settings/words/home";
 import { LostSignIn, MailGate } from "./MailGate";
 import { MailHealthNote } from "./MailHealthNote";
 import { SignInNeeded } from "./SignInNeeded";
@@ -72,6 +74,8 @@ function OpenMail({ navigation, route, onOpened }: Props & { onOpened: (opened: 
         selected: smart,
         onSelect: () => void data.setPreference("mailInboxMode", smart ? "classic" : "smart").catch(() => console.warn("[mail] the order of the inbox was not kept")),
       },
+      { label: calendarWords.title, icon: "calendar", onSelect: () => navigation.navigate("MailCalendar") },
+      { label: settingsWords.title, icon: "settings", onSelect: () => navigation.navigate("MailSettings") },
       { label: listWords.accounts, icon: "person", onSelect: () => navigation.navigate("MailAccounts") },
       { label: say.addAccount, icon: "add", onSelect: () => navigation.navigate("MailAdd") },
     ];

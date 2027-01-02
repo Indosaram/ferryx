@@ -8,8 +8,8 @@ import { ErrorNote } from "../../components/ui/ErrorNote";
 import { toIpcError } from "../../lib/tauri";
 import { errorDetail, type PlainError } from "../../lib/userFacingError";
 import { Button } from "../common/ui/button";
+import { AlertComputerContext } from "../alertComputer";
 import {
-  AlertComputerContext,
   type AccountAlert,
   type AlertDelivery,
   type AlertMode,

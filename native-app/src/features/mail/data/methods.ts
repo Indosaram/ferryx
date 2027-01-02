@@ -162,8 +162,8 @@ export type MailMethods = {
   NaturalLanguageSearch: Method<[request: Wire.NlSearchRequest], Wire.SearchResult>;
 
   // PGP and S/MIME
-  GeneratePgpKey: Method<[request: { account_id: string; email: string; name: string; key_type: string }], Wire.PgpKeyInfo>;
-  ImportPgpKey: Method<[request: { account_id: string; key_data: string }], Wire.PgpKeyInfo>;
+  GeneratePgpKey: Method<[request: { account_id: string; email: string; name: string; key_type: string; passphrase?: string }], Wire.PgpKeyInfo>;
+  ImportPgpKey: Method<[request: { account_id: string; key_data: string; passphrase?: string }], Wire.PgpKeyInfo>;
   ExportPgpKey: Method<[keyId: string, includePrivate: boolean], { key_data: string }>;
   ListPgpKeys: Method<OfAccount, Wire.PgpKeyInfo[]>;
   DeletePgpKey: Method<[keyId: string], null>;

@@ -5,6 +5,7 @@ import { StyleSheet, View } from "react-native";
 
 import { needsSignIn, useMessage, type Wire } from "../data";
 import { Button, ErrorNote, Icon, IconButton, Loading, radius, space, Text, Touch, useTheme } from "../../../ui";
+import { InviteCard } from "../calendar/InviteCard";
 import { Attachments } from "./Attachments";
 import { BodyView, type BodyViewProps } from "./BodyView";
 import { addressOf, isPotentialIdnHomograph, messageTime, parseAddressList, relativeDate, senderName } from "./message";
@@ -93,6 +94,7 @@ export function MessageContent({ detail: { email, attachments }, children, ...bo
     <View style={styles.content}>
       <Addresses email={email} />
       {children}
+      <InviteCard email={email} attachments={attachments} />
       <BodyView email={email} {...body} />
       <Attachments email={email} attachments={attachments} />
       <View style={styles.actions}>

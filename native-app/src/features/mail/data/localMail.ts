@@ -2,6 +2,7 @@
 // store, so a phone without mail gets no key.
 import { mailError, needsReset } from "./errors";
 import type { PhoneMail } from "./phone";
+import type { DecisionSync } from "./wire";
 
 /** `reset`: a store exists whose key is gone, so nothing in it can be read. */
 export type LocalMailState = "checking" | "none" | "ready" | "reset";
@@ -17,6 +18,8 @@ export interface LocalMail {
   get(): LocalMailNow;
   subscribe(listener: () => void): () => void;
   refresh(): Promise<void>;
+  /** Gives the engine the account as it is now, and answers how the encrypted sync stands. */
+  sync(): Promise<DecisionSync>;
   /** Deletes the store that cannot be read. Only after the person confirmed it. */
   reset(): Promise<void>;
   dispose(): void;
@@ -60,16 +63,19 @@ export function createLocalMail(phone: PhoneMail, session: SessionPort): LocalMa
 
   // Sync runs with mail closed, so a sign-out or another account has to reach the engine from here.
   // One after the other: an older session must not arrive last.
-  let handedOver: Promise<void> = Promise.resolve();
-  function handOver() {
-    handedOver = handedOver.then(async () => {
-      if (now.state !== "ready") return;
+  let handedOver: Promise<unknown> = Promise.resolve();
+  function sync(): Promise<DecisionSync> {
+    const mine = handedOver.then(() => {
       const { origin, token } = session.get() ?? { origin: "", token: "" };
-      await phone.call("MailSyncConfigure", origin, token);
-    }).catch((error: unknown) => {
-      // The sync settings hand it over again and show what fails.
-      console.warn("[mail] the account was not handed over", mailError(error).code);
+      return phone.call("MailSyncConfigure", origin, token);
     });
+    handedOver = mine.catch(() => undefined);
+    return mine;
+  }
+  function handOver() {
+    if (now.state !== "ready") return;
+    // The sync settings hand it over again and show what fails.
+    sync().catch((error: unknown) => console.warn("[mail] the account was not handed over", mailError(error).code));
   }
 
   const stopSession = session.subscribe(handOver);
@@ -85,6 +91,7 @@ export function createLocalMail(phone: PhoneMail, session: SessionPort): LocalMa
       return () => listeners.delete(listener);
     },
     refresh,
+    sync,
     async reset() {
       await phone.reset();
       await refresh();

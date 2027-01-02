@@ -2,7 +2,7 @@ import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { useState } from "react";
 import { View } from "react-native";
 
-import { isProtonUnsupportedOnPhone, PROVIDER_SETUP_GUIDES } from "../../../../../ui/src/mail/common/mail/mail_onboarding_config";
+import { isProtonUnsupportedOnPhone } from "../../../../../ui/src/mail/common/mail/mail_onboarding_config";
 import { strings } from "../../../strings";
 import { Button, EmptyState, haptic, Row, RowGroup, Screen, space, Status, SwitchRow, Text, TextField } from "../../../ui";
 import { mailError, useMailStore, type Wire } from "../data";
@@ -10,6 +10,7 @@ import { MailErrorNote } from "./MailErrorNote";
 import type { MailAccountParams } from "./screens";
 import { ServerFields } from "./ServerFields";
 import { isAddress, NO_SERVERS, serverProblem, type ServerForm, wireOf } from "./servers";
+import { SetupGuide } from "./SetupGuide";
 import { SetupStep } from "./SetupStep";
 import { TrustPanel } from "./TrustPanel";
 import { useServerTrust } from "./useServerTrust";
@@ -114,21 +115,13 @@ export function CredentialsScreen({ navigation, route }: NativeStackScreenProps<
 
   const proton = isProtonUnsupportedOnPhone(provider, email, source.kind === "phone");
   if (proton && provider === "proton") return <EmptyState title="Proton Mail" message={strings.mail.setup.proton} />;
-  const guide = PROVIDER_SETUP_GUIDES[provider];
   const disabled = busy !== null;
   const open = advanced || trust.discovery?.status === "manual";
   return (
     <Screen testID="mail-credentials">
       <View style={{ gap: space.l }}>
         <SetupStep step={2} />
-        {guide ? (
-          <View style={{ paddingHorizontal: space.l, gap: space.xs }}>
-            <Text variant="headline">{guide.titleFallback}</Text>
-            {guide.steps.map(([key, text], at) => (
-              <Text key={key} color="textSecondary">{`${at + 1}. ${text}`}</Text>
-            ))}
-          </View>
-        ) : null}
+        <SetupGuide provider={provider} />
         <TextField testID="mail-email" label={say.email} placeholder={say.emailPlaceholder} value={email} onChangeText={edit(setEmail)} onBlur={leaveEmail} disabled={disabled}
           error={proton ? strings.mail.setup.proton : undefined} inputMode="email" autoCapitalize="none" autoComplete="email" autoCorrect={false} textContentType="username" />
         <TextField testID="mail-password" label={say.password} help={say.passwordHelp} value={password} onChangeText={edit(setPassword)} disabled={disabled} secureTextEntry autoCapitalize="none" autoComplete="current-password" textContentType="password" />

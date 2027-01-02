@@ -25,7 +25,7 @@ export function TourSheet({ navigation }: NativeStackScreenProps<MailAccountPara
         <Text variant="caption" color="textSecondary" accessibilityLiveRegion="polite">{say.step(at + 1, say.steps.length)}</Text>
         <Button testID="tour-next" kind="primary" wide label={last ? say.start : say.next} onPress={() => (last ? navigation.goBack() : setAt(at + 1))} />
         {at > 0 ? <Button testID="tour-back" wide label={say.back} onPress={() => setAt(at - 1)} /> : null}
-        {last ? null : <Button testID="tour-skip" kind="plain" label={say.skip} onPress={navigation.goBack} />}
+        {last ? null : <Button testID="tour-skip" kind="plain" wide label={say.skip} onPress={navigation.goBack} />}
       </View>
     </Sheet>
   );

@@ -6,6 +6,7 @@ import { strings } from "../../../strings";
 import { Button, ErrorNote, Loading, Row, RowGroup, Screen, space, Text } from "../../../ui";
 import { useAccount } from "../../account/AccountProvider";
 import { useMailStore } from "../data";
+import { FastAlertsOffer } from "../settings/FastAlerts";
 import { GraphOffer } from "./GraphOffer";
 import type { MailAccountParams } from "./screens";
 import { SetupStep } from "./SetupStep";
@@ -78,6 +79,7 @@ export function AddedScreen({ navigation, route }: NativeStackScreenProps<MailAc
       <View style={{ gap: space.l }}>
         <SetupStep step={4} />
         {extras}
+        <FastAlertsOffer account={account} />
         <View style={{ paddingHorizontal: space.l, gap: space.s }}>
           <Text variant="title" accessibilityRole="header">{say.added.title}</Text>
           <Text color="textSecondary">{say.added.body}</Text>

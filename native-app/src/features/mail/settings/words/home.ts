@@ -1,0 +1,17 @@
+export const settingsWords = {
+  title: "Mail settings",
+  accounts: "Accounts",
+  alerts: "New mail alerts",
+  alertsDetail: "How each account of this phone tells you about new mail",
+  behavior: "Writing and sync",
+  signatures: "Signatures",
+  templates: "Templates",
+  rules: "Rules and screening",
+  security: "Privacy and security",
+  calendar: "Calendar",
+  newMail: "New mail",
+  check: "Check for new mail",
+  every: { 5: "Every 5 minutes", 15: "Every 15 minutes", 30: "Every 30 minutes", 60: "Every hour" } as Readonly<Record<number, string>>,
+  sound: "Sound in the app",
+  soundDetail: "Plays when new mail arrives while Ferryx is open",
+} as const;

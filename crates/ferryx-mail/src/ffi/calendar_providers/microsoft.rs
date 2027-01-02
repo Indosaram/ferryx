@@ -711,6 +711,35 @@ pub async fn update_microsoft_event(
     })
 }
 
+/// When an event starts, as the calendar keeps it.
+pub async fn microsoft_event_start(
+    ctx: &AppCtx,
+    account_id: &str,
+    external_id: &str,
+) -> Result<Option<String>> {
+    let (client, token) = get_graph_client_and_token(ctx, account_id).await?;
+    let network = |e: reqwest::Error| {
+        MailFfiError::Core(ferryx_mail_core::error::AppError::Network(format!(
+            "Microsoft Graph get event: {e}"
+        )))
+    };
+    let event: GraphEvent = client
+        .get(format!(
+            "{GRAPH_API}/me/events/{}?$select=id,start,isAllDay",
+            encode_segment(external_id)
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(network)?
+        .json()
+        .await
+        .map_err(network)?;
+    let all_day = event.is_all_day.unwrap_or(false);
+    Ok(event.start.map(|s| normalize_graph_dt(&s.date_time, all_day)))
+}
+
 pub async fn delete_microsoft_event(
     ctx: &AppCtx,
     account_id: &str,

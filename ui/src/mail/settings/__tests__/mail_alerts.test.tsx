@@ -4,7 +4,8 @@ import { beforeAll, describe, expect, it, vi } from "vitest";
 import i18n from "../../app/i18n";
 import en from "../../app/i18n/locales/en.json";
 import ko from "../../app/i18n/locales/ko.json";
-import { AlertComputerContext, type AccountAlert, type AlertOverview, type MailAlertsApi } from "../../mailAlerts";
+import { AlertComputerContext } from "../../alertComputer";
+import type { AccountAlert, AlertOverview, MailAlertsApi } from "../../mailAlerts";
 import { MailAlertsPane } from "../mail_alerts";
 
 const pane = { key: "mail-alerts", navTitle: "Alerts", title: "New mail alerts" };
