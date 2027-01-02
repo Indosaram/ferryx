@@ -577,7 +577,7 @@ final class TerminalViewInputTests: XCTestCase {
     show()
     view.tapped(x: 1, y: 1)
     view.tapped(x: 199, y: 1)
-    assertEvents(["modes:true,false", "tap:ab c@0", "tap:ab c@-1"])
+    assertEvents(["modes:true,false", "tap:ab c@0", "tap:ab c@3"])
   }
 
   func testAScreenReaderReadsRows() {
