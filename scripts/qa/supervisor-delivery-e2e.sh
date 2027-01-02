@@ -354,7 +354,8 @@ new_machine() {
   S="$ROOT/$NAME"
   MARK="$RUN_ID-$NAME"
   REPO="$S/ws/demo"
-  mkdir -p "$S"/{home/.omo/agent,tmp,run,data,sessions,account,bin,evidence,ws}
+  # The daemon puts its state reporter only into an extensions folder that is already there.
+  mkdir -p "$S"/{home/.omo/agent/extensions,tmp,run,data,sessions,account,bin,evidence,ws}
   chmod 700 "$S" "$S/run" "$S/data" "$S/home/.omo/agent"
   trap finish_scenario EXIT
   local file

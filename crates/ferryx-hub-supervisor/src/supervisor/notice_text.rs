@@ -1,9 +1,7 @@
 //! The words of one outbox notice: what stopped, why, and what the owner can do, in his locale.
 
 use ferryx_hub_work::store::{self, DueNotice, Subject};
-use ferryx_hub_work::{
-    Block, BlockKind, BlockRef, Dependency, NoticeKind, OwnerAction, Releaser,
-};
+use ferryx_hub_work::{Block, BlockKind, BlockRef, Dependency, NoticeKind, OwnerAction, Releaser};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
