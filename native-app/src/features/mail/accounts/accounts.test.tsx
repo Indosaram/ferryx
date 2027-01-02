@@ -5,6 +5,7 @@ import { deferred } from "../../../connection/testing/fakes";
 import { strings } from "../../../strings";
 import { computer, openComputer, openPhone, SIGNED_IN } from "../../testing/phone";
 import { MailError } from "../data";
+import { listWords } from "../lists/words";
 import { account, fakePhoneMail } from "../data/testing";
 import type { Account } from "../data/wire";
 
@@ -214,6 +215,8 @@ test("a mailbox whose organization turned off IMAP is offered Microsoft Graph", 
   const outlook = { ...full("o"), auth_type: "oauth2_outlook" } as Account;
   const mail = fakePhoneMail({ ListAccounts: () => [account("o")], GetAccount: () => outlook, ProbeMicrosoftAccess: () => ({ account_id: "o", imap: "disabled", smtp: "enabled", switch_offered: true }) as never });
   const phone = await openMail(mail);
+  await phone.headerMenu(listWords.more, listWords.accounts);
+  await phone.settled();
   await press("mail-account-o");
   await phone.settled();
   expect(screen.getByText(say.graph.imap)).toBeTruthy();
@@ -236,6 +239,8 @@ test("an account is changed by what was changed, and another server asks for the
     UpdateAccount: ({ password }) => (password ? full("a") : Promise.reject(new MailError("MAIL_CREDENTIALS_REQUIRED", "password"))),
   });
   const phone = await openMail(mail);
+  await phone.headerMenu(listWords.more, listWords.accounts);
+  await phone.settled();
   await press("mail-account-a");
   await phone.settled();
   await type("imap-port", "70000");
@@ -256,6 +261,8 @@ test("the name of a provider's account is saved although it has no servers to ch
   const graph = { ...full("o"), auth_type: "oauth2_outlook", protocol: "graph", imap_host: "", imap_port: 0, smtp_host: "", smtp_port: 0 } as Account;
   const mail = fakePhoneMail({ ListAccounts: () => [account("o")], GetAccount: () => graph, UpdateAccount: () => graph });
   const phone = await openMail(mail);
+  await phone.headerMenu(listWords.more, listWords.accounts);
+  await phone.settled();
   await press("mail-account-o");
   await phone.settled();
   await type("account-name", "Work");
@@ -268,6 +275,8 @@ test("an account is removed only after the question", async () => {
   const mail = fakePhoneMail({ ListAccounts: () => [account("a")], GetAccount: () => full("a") });
   const alert = jest.spyOn(Alert, "alert");
   const phone = await openMail(mail);
+  await phone.headerMenu(listWords.more, listWords.accounts);
+  await phone.settled();
   await press("mail-account-a");
   await phone.settled();
   await press("account-remove");
@@ -380,6 +389,8 @@ test("POP3 accounts do not offer None as incoming encryption", async () => {
   const pop3 = { ...full("p"), protocol: "pop3", imap_port: 995 } as Account;
   const mail = fakePhoneMail({ ListAccounts: () => [account("p")], GetAccount: () => pop3 });
   const phone = await openMail(mail);
+  await phone.headerMenu(listWords.more, listWords.accounts);
+  await phone.settled();
   await press("mail-account-p");
   await phone.settled();
   expect(menuLabels("imap-encryption")).toEqual([say.credentials.encryptions.Tls, say.credentials.encryptions.StartTls]);
@@ -406,6 +417,8 @@ test("an Exchange account shows one server field and saves it to both hosts", as
   } as Account;
   const mail = fakePhoneMail({ ListAccounts: () => [account("e")], GetAccount: () => ews, UpdateAccount: () => ews });
   const phone = await openMail(mail);
+  await phone.headerMenu(listWords.more, listWords.accounts);
+  await phone.settled();
   await press("mail-account-e");
   await phone.settled();
   expect(screen.getByTestId("account-server").props.value).toBe("https://mail.corp.example/ews");

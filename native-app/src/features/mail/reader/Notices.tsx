@@ -4,7 +4,7 @@ import Animated, { FadeInDown, FadeOut } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { Button, CONTENT_WIDTH, haptic, Icon, radius, space, Text, useTheme } from "../../../ui";
-import { type MessageChange, useMailStore } from "../data";
+import { type MessageChange, useMailStoreNow } from "../data";
 import { readerWords } from "./words";
 
 export const UNDO_MS = 6_000;
@@ -39,7 +39,7 @@ export function useNotices(): Notices {
 
 /** Short notices above every mail screen, so that an undo outlives the message it was about. */
 export function MailNoticeProvider({ children }: { children: ReactNode }) {
-  const store = useMailStore();
+  const store = useMailStoreNow();
   const [notice, setNotice] = useState<Notice | null>(null);
   const count = useRef(0);
   const undecided = useRef(new Set<(undone: boolean) => void>());
@@ -94,7 +94,7 @@ export function MailNoticeProvider({ children }: { children: ReactNode }) {
           if (await decision) throw UNDONE;
           await commit();
         };
-        (change ? store.change(change, work) : work()).catch((error: unknown) => {
+        (change && store ? store.change(change, work) : work()).catch((error: unknown) => {
           if (error !== UNDONE) onFailed(error);
         });
         show({ text, action: { label: readerWords.done.undo, onPress: () => decide(true) } });

@@ -6,13 +6,14 @@ import { largeTitle, useSheetOptions } from "../../ui";
 import type { AccountParams } from "../account/screens";
 import { type MachineContent, MachineSummary } from "../machines/MachineScreen";
 import { useFleetState } from "../worktrees/WorktreesProvider";
+import type { MailParams } from "../mail/lists/params";
 import type { WorktreeParams, WorktreeScreensOptions } from "../worktrees/screens";
 import { HomeFilterSheet } from "./HomeFilterSheet";
 import { HomeScreen } from "./HomeScreen";
 import { useHomeView } from "./useHomeView";
 import { WorktreeList } from "./WorktreeList";
 
-export type HomeParams = WorktreeParams & Pick<AccountParams, "Account"> & { HomeFilter: undefined };
+export type HomeParams = WorktreeParams & Pick<AccountParams, "Account"> & Pick<MailParams, "Mail"> & { HomeFilter: undefined };
 
 const Stack = createNativeStackNavigator<HomeParams>();
 

@@ -7,6 +7,7 @@ import { strings } from "../../strings";
 import { EmptyState, ErrorNote, headerActions, headerStart, Loading, Row, Screen, SIDEBAR_WIDTH, space, Text, useSearchField, useTheme, useWide } from "../../ui";
 import { useAccount, usePhoneData, useSignedIn } from "../account/AccountProvider";
 import { askSignOut } from "../account/askSignOut";
+import { MailEntry } from "../mail/MailEntry";
 import { PlanLimitNotice } from "../account/PlanLimitNotice";
 import { useRoster, useRosterState } from "../machines/MachinesProvider";
 import { resumeOf } from "../worktrees/lastSession";
@@ -109,6 +110,7 @@ export function HomeScreen({ navigation, route, notices, contents, layout }: Pro
           {notices.map((notice) => <ErrorNote key={notice} message={notice} />)}
           <KeyNotice />
           {failed && online ? <ErrorNote message={strings.machines.failed} action={{ label: say.retry, onPress: () => void store.refresh() }} /> : null}
+          {query === "" && !filtered ? <MailEntry onPress={() => navigation.navigate("Mail")} /> : null}
           {query === "" && !filtered ? <ResumeRow /> : null}
         </View>
       }

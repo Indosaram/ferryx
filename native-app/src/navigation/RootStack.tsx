@@ -18,8 +18,11 @@ import { SessionTerminal } from "../features/terminal/SessionTerminal";
 import { type TerminalParams, useTerminalScreens } from "../features/terminal/screens";
 import { useWorktreeScreens, type WorktreeScreensOptions } from "../features/worktrees/screens";
 import type { SessionContentProps } from "../features/worktrees/sessionContent";
-import { type MailAccountParams, useMailScreens } from "../features/mail/accounts/screens";
-import { useLocalMail, usePhoneMailNow } from "../features/mail/data";
+import { useMailScreens } from "../features/mail/accounts/screens";
+import { usePhoneMailNow } from "../features/mail/data";
+import type { MailParams } from "../features/mail/lists/params";
+import { MailEntry } from "../features/mail/MailEntry";
+import { MailLayer } from "../features/mail/MailLayer";
 import { internalBuild } from "../internalBuild";
 import { BuildInfoScreen } from "../screens/BuildInfoScreen";
 import { strings } from "../strings";
@@ -27,7 +30,7 @@ import { Row, RowGroup, useStackOptions } from "../ui";
 import { type GalleryParams, useGalleryScreens } from "../ui/gallery/screens";
 import { useVaultScreens, type VaultParams } from "../vault/screens";
 
-export type RootStackParamList = GalleryParams & AccountParams & MachineParams & HomeParams & FilesParams & PreviewParams & BrowserParams & ChatSheetParams & TerminalParams & MailAccountParams & VaultParams & {
+export type RootStackParamList = GalleryParams & AccountParams & MachineParams & HomeParams & FilesParams & PreviewParams & BrowserParams & ChatSheetParams & TerminalParams & MailParams & VaultParams & {
   /** Builds made with EXPO_PUBLIC_FERRYX_MAIL_CHECK only. */
   MailReaderCheck: undefined;
 };
@@ -67,25 +70,28 @@ export function RootStack({ notices }: { notices: readonly string[] }) {
   const vault = useVaultScreens();
   const internal = useInternalScreens();
   useAlertTaps();
+  const options = useStackOptions();
   return (
-    <Stack.Navigator screenOptions={useStackOptions()}>
-      {/* Another key closes every screen of the account that is gone. */}
-      <Stack.Group navigationKey={signedIn ? "signed-in" : "signed-out"}>
-        {signedIn ? null : signIn}
-        {home}
-        {worktrees}
-        {machines}
-        {files}
-        {preview}
-        {browser}
-        {chat}
-        {mail}
-        {signedIn ? account : null}
-        {terminal}
-        {vault}
-        {internal}
-      </Stack.Group>
-    </Stack.Navigator>
+    <MailLayer>
+      <Stack.Navigator screenOptions={options}>
+        {/* Another key closes every screen of the account that is gone. */}
+        <Stack.Group navigationKey={signedIn ? "signed-in" : "signed-out"}>
+          {signedIn ? null : signIn}
+          {home}
+          {worktrees}
+          {machines}
+          {files}
+          {preview}
+          {browser}
+          {chat}
+          {mail}
+          {signedIn ? account : null}
+          {terminal}
+          {vault}
+          {internal}
+        </Stack.Group>
+      </Stack.Navigator>
+    </MailLayer>
   );
 }
 
@@ -116,22 +122,11 @@ function WithoutAccount() {
   const navigation = useNavigation<NavigationProp<RootStackParamList>>();
   const paired = usePhoneData((data) => data.hosts().length);
   const mail = usePhoneMailNow();
-  const { state, unread } = useLocalMail();
   const say = strings.account;
   if (paired === 0 && !mail && !internalBuild()) return null;
   return (
     <RowGroup>
-      {mail ? (
-        <Row
-          testID="phone-mail"
-          icon="mail"
-          title={state === "ready" || state === "reset" ? strings.mail.open : strings.mail.addAccount}
-          detail={strings.mail.openDetail}
-          value={unread > 0 ? strings.mail.unread(unread) : undefined}
-          opens
-          onPress={() => navigation.navigate("Mail")}
-        />
-      ) : null}
+      <MailEntry onPress={() => navigation.navigate("Mail")} />
       {paired > 0 ? (
         <Row testID="paired-computers" icon="computer" title={say.signIn.pairedComputers} detail={say.signIn.pairedDetail(paired)} opens onPress={() => navigation.navigate("Home")} />
       ) : null}

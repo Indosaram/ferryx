@@ -149,6 +149,10 @@ const PREFERENCES = {
     read: (stored) => stored === "true",
     write: (value) => (value ? "true" : null),
   } as Codec<boolean>,
+  /** The inbox as one list, or sorted into sections. */
+  mailInboxMode: choice("ferryx.mail.inboxMode", ["classic", "smart"]),
+  /** The last searches, as ui/src/mail/app/components/layout/EmailList.tsx writes them. */
+  mailSearches: text("ferryx.mail.searchHistory"),
   /** How mail is translated, or null before the person chose. */
   mailTranslation: {
     key: "ferryx.mail.translationConfig",

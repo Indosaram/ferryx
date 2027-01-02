@@ -6,18 +6,25 @@ import type { ProviderId } from "../../../../../ui/src/mail/common/mail/mail_onb
 import { strings } from "../../../strings";
 import { Loading, Screen, space, useSheetOptions } from "../../../ui";
 import { useMailStoreNow, usePhoneMailNow } from "../data";
+import { FoldersScreen, MoveScreen } from "../lists/FoldersScreen";
+import type { MailParams, OpenMailbox } from "../lists/params";
+import { SearchScreen } from "../lists/SearchScreen";
+import { TimeSheet } from "../lists/TimeSheet";
+import { listWords } from "../lists/words";
+import { useReaderScreens } from "../reader/screens";
 import { AccountScreen } from "./AccountScreen";
 import { AddedScreen } from "./AddedScreen";
 import { CredentialsScreen } from "./CredentialsScreen";
 import { ExchangeScreen } from "./ExchangeScreen";
-import { MailScreen } from "./MailScreen";
+import { MailAccountsScreen, MailScreen } from "./MailScreen";
 import { ProviderPicker } from "./ProviderPicker";
 import { SetupStep } from "./SetupStep";
 import { SignInScreen } from "./SignInScreen";
 import { TourSheet } from "./TourSheet";
 
 export type MailAccountParams = {
-  Mail: undefined;
+  /** Without `open` it is the inbox of every account. */
+  Mail: { open: OpenMailbox } | undefined;
   MailAdd: undefined;
   MailSignIn: { provider: "gmail" | "outlook" };
   MailCredentials: { provider: ProviderId };
@@ -28,7 +35,7 @@ export type MailAccountParams = {
   MailTour: undefined;
 };
 
-const Stack = createNativeStackNavigator<MailAccountParams>();
+const Stack = createNativeStackNavigator<MailParams>();
 
 /** The screens that need an open mail store wait here while the chosen computer is being reached. */
 const opened = <Props extends object>(Body: ComponentType<Props>) =>
@@ -40,6 +47,11 @@ const Credentials = opened(CredentialsScreen);
 const Exchange = opened(ExchangeScreen);
 const Added = opened(AddedScreen);
 const Account = opened(AccountScreen);
+const Accounts = opened(MailAccountsScreen);
+const Folders = opened(FoldersScreen);
+const Move = opened(MoveScreen);
+const Search = opened(SearchScreen);
+const Time = opened(TimeSheet);
 
 function AddScreen({ navigation }: NativeStackScreenProps<MailAccountParams, "MailAdd">) {
   return (
@@ -52,16 +64,21 @@ function AddScreen({ navigation }: NativeStackScreenProps<MailAccountParams, "Ma
   );
 }
 
-/** Mail works with and without a Ferryx account. `Mailbox` is what an open mailbox shows (plan todo 22). */
-export function useMailScreens({ Mailbox }: { Mailbox?: ComponentType } = {}) {
+/** Mail works with and without a Ferryx account. The navigator that gets these needs a `MailLayer` above it. */
+export function useMailScreens() {
   const sheet = useSheetOptions();
+  const reader = useReaderScreens();
   const say = strings.mail;
   if (!usePhoneMailNow()) return null;
   return (
     <>
-      <Stack.Screen name="Mail" options={{ title: say.title }}>
-        {(props) => <MailScreen {...props} Mailbox={Mailbox} />}
-      </Stack.Screen>
+      <Stack.Screen name="Mail" component={MailScreen} options={{ title: say.title }} />
+      <Stack.Screen name="MailFolders" component={Folders} options={{ title: listWords.folders }} />
+      <Stack.Screen name="MailAccounts" component={Accounts} options={{ title: listWords.accounts }} />
+      <Stack.Screen name="MailSearch" component={Search} options={{ title: listWords.find.title }} />
+      <Stack.Screen name="MailMove" component={Move} options={{ title: listWords.actions.move }} />
+      <Stack.Screen name="MailTime" component={Time} options={sheet()} />
+      {reader}
       <Stack.Screen name="MailAdd" component={AddScreen} options={{ title: say.addAccount }} />
       <Stack.Screen name="MailSignIn" component={SignIn} options={{ title: say.addAccount }} />
       <Stack.Screen name="MailCredentials" component={Credentials} options={{ title: say.credentials.title }} />

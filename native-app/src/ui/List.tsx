@@ -20,11 +20,13 @@ export type ListProps<Item> = {
   /** Pulling down calls this; `refreshing` keeps the platform's spinner in place. */
   onRefresh?: () => void;
   refreshing?: boolean;
+  /** Called close to the end, for the next page. */
+  onEnd?: () => void;
   testID?: string;
 };
 
 /** A long list that scrolls under the header and the home indicator. */
-export function List<Item>({ data, keyOf, renderItem, estimatedItemSize, header, empty, footer, typeOf, onRefresh, refreshing = false, testID }: ListProps<Item>) {
+export function List<Item>({ data, keyOf, renderItem, estimatedItemSize, header, empty, footer, typeOf, onRefresh, refreshing = false, onEnd, testID }: ListProps<Item>) {
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   return (
@@ -39,6 +41,8 @@ export function List<Item>({ data, keyOf, renderItem, estimatedItemSize, header,
       ListEmptyComponent={empty}
       ListFooterComponent={footer}
       getItemType={typeOf}
+      onEndReached={onEnd}
+      onEndReachedThreshold={0.5}
       contentInsetAdjustmentBehavior="automatic"
       // Android draws under its navigation bar: end above it, so that no row shows through the buttons.
       style={Platform.OS === "android" && { marginBottom: insets.bottom }}
