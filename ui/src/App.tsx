@@ -45,6 +45,7 @@ import { effectiveCollapsedGroupIds, seedCollapsedProjects } from "./components/
 import { liveAccountCollapse, useAccountCollapse } from "./components/sidebar/useAccountCollapse";
 import { getAccountSidebarView } from "./lib/accountSidebarView";
 import { WorkspaceContextChip } from "./components/sidebar/WorkspaceContextChip";
+import { WorktreeCheckpointsButton } from "./components/WorktreeCheckpointsPopover";
 import { agentHistoryProviderLabel, type AgentHistoryEntry } from "./lib/agentHistory";
 import { ConfirmCloseTabDialog } from "./components/ConfirmCloseTabDialog";
 import { StopSupervisorDialog } from "./components/StopSupervisorDialog";
@@ -8961,7 +8962,21 @@ function WorkspaceApp({
   // PTY attachments and native surfaces, which is exactly the reload this Activity Bar exists to
   // avoid. Browser and Remote Desktop only hide it and draw their own canvas beside it.
   const worktreeDrawerMode = activityMode === "worktrees" ? activityMode : null;
-  const workspaceContextChip = activeWorktree ? <WorkspaceContextChip project={activeProject} worktree={activeWorktree} /> : null;
+  const activeManagedWorktreeIdentity = activeWorktree && !isRemoteProject(activeProject)
+    ? worktreeIdentity(activeWorktree)
+    : null;
+  const workspaceContextChip = activeWorktree ? (
+    <div className="flex min-w-0 max-w-full items-center gap-1">
+      <WorkspaceContextChip project={activeProject} worktree={activeWorktree} />
+      {activeManagedWorktreeIdentity ? (
+        <WorktreeCheckpointsButton
+          workspaceId={activeProject.workspaceId}
+          worktree={activeManagedWorktreeIdentity}
+          worktreeLabel={activeWorktree.branch?.replace(/^refs\/heads\//, "") ?? activeManagedWorktreeIdentity.slug}
+        />
+      ) : null}
+    </div>
+  ) : null;
   const chatWorkspaceLabel = useMemo(
     () => projectDisplayLabel(activeProject, activeProjectHostLabel ?? null, true),
     [activeProject, activeProjectHostLabel],

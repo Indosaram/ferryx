@@ -71,6 +71,13 @@ pub struct WorktreeSettingsResponse {
     pub configured_prefix: Option<String>,
     /// The command typed into the first shell of every new worktree, if any.
     pub setup_command: Option<String>,
+    /// Whether automatic per-turn checkpoints are enabled for managed worktrees (`ferryx.worktree.autoTurnCheckpoints`).
+    #[serde(default = "default_auto_turn_checkpoints")]
+    pub auto_turn_checkpoints: bool,
+}
+
+fn default_auto_turn_checkpoints() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +89,10 @@ pub struct WorktreeSettingsSetRequest {
     /// `None` clears the stored setup command.
     #[serde(default)]
     pub setup_command: Option<String>,
+    /// Optional per-repository override for `ferryx.worktree.autoTurnCheckpoints`.
+    /// When omitted (`None`), the existing setting is preserved.
+    #[serde(default)]
+    pub auto_turn_checkpoints: Option<bool>,
 }
 
 fn worktree_settings_for(
@@ -98,6 +109,10 @@ fn worktree_settings_for(
             manager.repo_root(),
         ),
         setup_command: crate::naming::configured_setup_command(
+            manager.settings_path(),
+            manager.repo_root(),
+        ),
+        auto_turn_checkpoints: crate::naming::configured_auto_turn_checkpoints(
             manager.settings_path(),
             manager.repo_root(),
         ),
@@ -146,11 +161,12 @@ pub fn worktree_settings_set(
             "No Ferryx data directory; set FERRYX_DATA_DIR to store worktree settings",
         )
     })?;
-    crate::naming::write_repo_settings(
+    crate::naming::write_repo_settings_full(
         path,
         manager.repo_root(),
         request.branch_prefix.as_deref(),
         request.setup_command.as_deref(),
+        request.auto_turn_checkpoints,
     )
     .map_err(|error| IpcError::from(WorktreeError::Io(error)))?;
     Ok(worktree_settings_for(&request.workspace_id, &manager))

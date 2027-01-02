@@ -302,6 +302,18 @@ fn reports_tool_result(agent: &str, event: &str) -> bool {
     )
 }
 
+/// Whether `event` marks the start of an agent turn (prompt submitted / task started), allowing
+/// the daemon to capture an automatic turn-boundary worktree checkpoint.
+pub fn is_turn_start_event(agent: &str, event: &str) -> bool {
+    matches!(
+        (agent, event),
+        ("claude" | "codex" | "grok", "UserPromptSubmit")
+            | ("cursor", "beforeSubmitPrompt")
+            | ("cline", "TaskStart" | "TaskResume")
+            | ("antigravity", "PreInvocation")
+    )
+}
+
 /// [`prepare`], plus the guard's decision for this invocation: a decision adds a sanitized
 /// `lastAction`, the `degradedPolicyReason` when the custom policy failed to load, and a
 /// `guardEvent` in the daemon's `AgentGuardEvent` wire shape, decided at `now_ms`.
@@ -360,6 +372,9 @@ pub fn prepare_report(
     }
     if event == "StopFailure" {
         report.insert("turnFailed".into(), Value::from(true));
+    }
+    if is_turn_start_event(agent, event) {
+        report.insert("turnStarted".into(), Value::from(true));
     }
     if let Some(model) = started_model(agent, event, &payload) {
         report.insert("model".into(), Value::from(model));
@@ -1649,6 +1664,8 @@ mod shared_tests {
             assert_eq!(report["sessionId"], "pane-1", "{name}");
             let failed = report.get("turnFailed") == Some(&Value::from(true));
             assert_eq!(failed, event == "StopFailure", "{name}");
+            let started = report.get("turnStarted") == Some(&Value::from(true));
+            assert_eq!(started, is_turn_start_event(agent, event), "{name}");
             // A pane with only the loopback TCP ingress sends the token; otherwise the line is the
             // same report.
             let (endpoint, line) = tcp.unwrap_or_else(|| panic!("{name} must report over TCP"));

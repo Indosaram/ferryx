@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   MobileChatWorkspace,
   type MobileChatWorkspaceProps,
@@ -23,7 +23,14 @@ import type { VoiceCallPort } from "../lib/voiceCall";
 import { desktopVoicePort } from "../lib/voiceCallPort";
 import { useVoiceConversation } from "../lib/useVoiceConversation";
 import type { TerminalActivityState } from "../lib/activity";
+import { listWorktreeCheckpoints, type WorktreeCheckpoint } from "../lib/tauri";
 import type { TerminalSession } from "../lib/types";
+import { isLocalManagedWorktree, matchCheckpointsToTurns } from "../lib/worktreeCheckpoints";
+import {
+  TurnRewindButton,
+  WorktreeCheckpointsButton,
+  type WorktreeCheckpointsApi,
+} from "./WorktreeCheckpointsPopover";
 
 function fallbackWorkspaceLabel(session: TerminalSession): string | undefined {
   const cwd = session.cwd?.trim();
@@ -97,6 +104,8 @@ export interface DesktopChatPaneProps {
   readonly onReconnecting?: (reconnecting: boolean) => void;
   /** The Live conversation port; the desktop one when absent, none when null. */
   readonly voicePort?: VoiceCallPort | null;
+  /** Optional checkpoint IPC override for worktree checkpoints and turn rewind actions. */
+  readonly checkpointsApi?: WorktreeCheckpointsApi;
 }
 
 export function DesktopChatPane({
@@ -137,6 +146,7 @@ export function DesktopChatPane({
   readsWithoutAgent,
   onReconnecting,
   voicePort: ownVoicePort,
+  checkpointsApi,
 }: DesktopChatPaneProps) {
   const lane = useDesktopChat({ session, activityState, identity, transport, visible, pollMs, fileStaging, readsWithoutAgent });
   // A pane nobody pointed at is not the active one; a caller that says nothing gets the
@@ -157,6 +167,84 @@ export function DesktopChatPane({
   const voicePort = ownVoicePort === undefined ? defaultVoicePort : ownVoicePort;
   const voiceConversation = useVoiceConversation({ port: voicePort, send: lane.send, messages: lane.messages });
   const worktreeLabel = session.worktree?.slug ?? undefined;
+  const managedWorktree = isLocalManagedWorktree(session.workspaceId, session.worktree)
+    ? session.worktree
+    : null;
+  const [worktreeCheckpoints, setWorktreeCheckpoints] = useState<WorktreeCheckpoint[]>([]);
+
+  const loadCheckpoints = useCallback(async () => {
+    if (!managedWorktree) {
+      setWorktreeCheckpoints([]);
+      return;
+    }
+    try {
+      const listFn = checkpointsApi?.list ?? listWorktreeCheckpoints;
+      const items = await listFn({ workspaceId: session.workspaceId, worktree: managedWorktree });
+      setWorktreeCheckpoints(items);
+    } catch {
+      // Keep the chat pane responsive when checkpoints are unavailable.
+    }
+  }, [checkpointsApi, managedWorktree, session.workspaceId]);
+
+  useEffect(() => {
+    if (!visible || !managedWorktree) return;
+    void loadCheckpoints();
+  }, [visible, managedWorktree, lane.isRunning, lane.messages.length, loadCheckpoints]);
+
+  const decoratedMessages = useMemo(() => {
+    const base = decorateMessages ? decorateMessages(lane.messages) : lane.messages;
+    if (!managedWorktree || worktreeCheckpoints.length === 0) return base;
+    const byTurn = matchCheckpointsToTurns(base, worktreeCheckpoints);
+    if (byTurn.size === 0) return base;
+    return base.map((msg) => {
+      const checkpoint = byTurn.get(msg.id);
+      if (!checkpoint) return msg;
+      const rewindButton = (
+        <TurnRewindButton
+          workspaceId={session.workspaceId}
+          worktree={managedWorktree}
+          checkpoint={checkpoint}
+          restoreCheckpoint={checkpointsApi?.restore}
+          onRestored={() => void loadCheckpoints()}
+        />
+      );
+      return {
+        ...msg,
+        headerSlot: msg.headerSlot ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {msg.headerSlot}
+            {rewindButton}
+          </div>
+        ) : (
+          rewindButton
+        ),
+      };
+    });
+  }, [
+    checkpointsApi?.restore,
+    decorateMessages,
+    lane.messages,
+    loadCheckpoints,
+    managedWorktree,
+    session.workspaceId,
+    worktreeCheckpoints,
+  ]);
+
+  const effectiveHeaderActions = managedWorktree ? (
+    <>
+      <WorktreeCheckpointsButton
+        workspaceId={session.workspaceId}
+        worktree={managedWorktree}
+        worktreeLabel={branchName ?? worktreeLabel}
+        api={checkpointsApi}
+        onCheckpointsChanged={setWorktreeCheckpoints}
+        onRestored={() => void loadCheckpoints()}
+      />
+      {headerActions}
+    </>
+  ) : (
+    headerActions
+  );
   const resolvedWorkspaceLabel = workspaceLabel?.trim() || fallbackWorkspaceLabel(session);
   // The composer's prompt recall (t3code composerPromptHistory) recalls what THIS lane sent,
   // newest last: the user turns of the transcript, deduplicated in order.
@@ -264,7 +352,7 @@ export function DesktopChatPane({
             attaching={lane.attaching}
             attachError={attachError}
             headerTitle={title ?? "Chat"}
-            headerActions={headerActions}
+            headerActions={effectiveHeaderActions}
             headerSubtitle={session.cwd}
             headerBranch={branchName}
             headerPr={prBadge}
@@ -276,7 +364,7 @@ export function DesktopChatPane({
             onContinueInNewPane={onContinueInNewPane}
             continuationHeld={continuationHeld}
             harnessChoices={harnessChoices}
-            messages={decorateMessages ? decorateMessages(lane.messages) : lane.messages}
+            messages={decoratedMessages}
             banner={banner}
             emptyState={emptyState}
             decisionCards={decisionCards}

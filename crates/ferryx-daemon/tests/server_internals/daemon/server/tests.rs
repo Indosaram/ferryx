@@ -3436,9 +3436,143 @@ fn a_report_line_says_whether_the_turn_failed() {
     let line = r#"{"type":"agentState","sessionId":"s","state":"idle","agent":"claude"}"#;
     let (_, plain) = DaemonServer::parse_agent_state_line(line).unwrap();
     assert!(!plain.turn_failed);
+    assert!(!plain.turn_started);
     let failed = line.replace("\"idle\"", "\"idle\",\"turnFailed\":true");
     let (_, failed) = DaemonServer::parse_agent_state_line(&failed).unwrap();
     assert!(failed.turn_failed);
+    let started = line.replace("\"idle\"", "\"working\",\"turnStarted\":true");
+    let (_, started) = DaemonServer::parse_agent_state_line(&started).unwrap();
+    assert!(started.turn_started);
+}
+
+#[tokio::test]
+async fn managed_turn_checkpoint_captures_via_run_blocking_and_honors_config_and_scope() {
+    use ferryx_daemon::daemon::turn_checkpoint::{
+        maybe_capture_managed_turn_checkpoint, should_capture_turn_checkpoint,
+    };
+    use ferryx_foundation::worktree_naming::write_repo_auto_turn_checkpoints;
+    use ferryx_worktree::checkpoint::list_checkpoints;
+    use ferryx_worktree::test_support::setup_test_repo;
+    use ferryx_worktree::CreateWorktreeOptions;
+
+    // State-transition and explicit flag rules.
+    assert!(should_capture_turn_checkpoint(None, "working", false));
+    assert!(should_capture_turn_checkpoint(
+        Some("idle"),
+        "working",
+        false
+    ));
+    assert!(!should_capture_turn_checkpoint(
+        Some("working"),
+        "working",
+        false
+    ));
+    assert!(!should_capture_turn_checkpoint(
+        Some("blocked"),
+        "working",
+        false
+    ));
+    assert!(should_capture_turn_checkpoint(
+        Some("working"),
+        "working",
+        true
+    ));
+    assert!(!should_capture_turn_checkpoint(
+        Some("working"),
+        "idle",
+        false
+    ));
+
+    let (_temp, manager) = setup_test_repo();
+    let wt_path = manager.worktree_path_for("ws-turn", "feat").unwrap();
+    let worktree = manager
+        .create_worktree(CreateWorktreeOptions::new("ws-turn", "feat", &wt_path))
+        .unwrap();
+    let subdir = worktree.path.join("nested");
+    std::fs::create_dir_all(&subdir).unwrap();
+    std::fs::write(subdir.join("work.txt"), "turn-1\n").unwrap();
+    let settings = manager.settings_path().unwrap().to_path_buf();
+
+    // Captures automatically from a subdirectory inside a managed worktree (default enabled).
+    let captured = maybe_capture_managed_turn_checkpoint(
+        subdir.clone(),
+        "ws-turn".into(),
+        true,
+        Some("claude".into()),
+        Some(settings.clone()),
+        1_000,
+    )
+    .await
+    .unwrap()
+    .expect("managed worktree turn should capture checkpoint");
+    assert_eq!(captured.label, "turn:claude");
+
+    // Unchanged tree deduplicates cleanly.
+    assert_eq!(
+        maybe_capture_managed_turn_checkpoint(
+            subdir.clone(),
+            "ws-turn".into(),
+            true,
+            Some("claude".into()),
+            Some(settings.clone()),
+            2_000,
+        )
+        .await
+        .unwrap(),
+        None
+    );
+
+    // Primary repo (not a managed worktree) and remote workspaces are skipped.
+    assert_eq!(
+        maybe_capture_managed_turn_checkpoint(
+            manager.repo_root().to_path_buf(),
+            "ws-turn".into(),
+            false,
+            Some("claude".into()),
+            Some(settings.clone()),
+            3_000,
+        )
+        .await
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        maybe_capture_managed_turn_checkpoint(
+            subdir.clone(),
+            "ssh:box:ws".into(),
+            true,
+            Some("claude".into()),
+            Some(settings.clone()),
+            3_100,
+        )
+        .await
+        .unwrap(),
+        None
+    );
+
+    // Opting out via ferryx.worktree.autoTurnCheckpoints disables capture even when dirty.
+    write_repo_auto_turn_checkpoints(&settings, manager.repo_root(), Some(false)).unwrap();
+    std::fs::write(subdir.join("work.txt"), "turn-2-disabled\n").unwrap();
+    assert_eq!(
+        maybe_capture_managed_turn_checkpoint(
+            subdir.clone(),
+            "ws-turn".into(),
+            true,
+            Some("claude".into()),
+            Some(settings.clone()),
+            4_000,
+        )
+        .await
+        .unwrap(),
+        None
+    );
+
+    assert_eq!(
+        list_checkpoints(manager.repo_root(), Some(&worktree.path))
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]

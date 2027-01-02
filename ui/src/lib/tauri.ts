@@ -627,6 +627,8 @@ export type WorktreeSettings = {
   configuredPrefix: string | null;
   /** Typed into the first shell of every new worktree of this repository. */
   setupCommand: string | null;
+  /** Whether automatic turn-boundary checkpoints are enabled (`ferryx.worktree.autoTurnCheckpoints`). */
+  autoTurnCheckpoints?: boolean;
 };
 
 export async function getWorktreeSettings(workspaceId: string) {
@@ -641,8 +643,76 @@ export async function setWorktreeSettings(request: {
   workspaceId: string;
   branchPrefix: string | null;
   setupCommand: string | null;
+  autoTurnCheckpoints?: boolean | null;
 }) {
   return invokeCommand<WorktreeSettings>("cmd_worktree_settings_set", { request });
+}
+
+/** One GC-safe anchored worktree checkpoint under `refs/ferryx/checkpoints/`. */
+export type WorktreeCheckpoint = {
+  id: string;
+  refName: string;
+  commitOid: string;
+  treeOid: string;
+  parentOid: string | null;
+  label: string;
+  createdMs: number;
+  worktreePath: string;
+};
+
+/** Result of restoring a checkpoint, including the pre-restore safety snapshot (`auto-pre-restore:<id>`). */
+export type WorktreeCheckpointRestoreResult = WorktreeCheckpoint & {
+  safetyCheckpoint: WorktreeCheckpoint;
+};
+
+export type WorktreeCheckpointCreateRequest = {
+  workspaceId: string;
+  worktree: WorktreeIdentity;
+  label?: string | null;
+};
+
+export type WorktreeCheckpointListRequest = {
+  workspaceId: string;
+  worktree: WorktreeIdentity;
+};
+
+export type WorktreeCheckpointRefRequest = {
+  workspaceId: string;
+  worktree: WorktreeIdentity;
+  refName: string;
+};
+
+export async function createWorktreeCheckpoint(
+  request: WorktreeCheckpointCreateRequest,
+): Promise<WorktreeCheckpoint> {
+  return invokeCommand<WorktreeCheckpoint>("cmd_worktree_checkpoint_create", {
+    request: {
+      workspaceId: request.workspaceId,
+      worktree: request.worktree,
+      label: request.label ?? null,
+    },
+  });
+}
+
+export async function listWorktreeCheckpoints(
+  request: WorktreeCheckpointListRequest,
+): Promise<WorktreeCheckpoint[]> {
+  if (!isTauri()) return [];
+  return invokeCommand<WorktreeCheckpoint[]>("cmd_worktree_checkpoint_list", { request });
+}
+
+export async function restoreWorktreeCheckpoint(
+  request: WorktreeCheckpointRefRequest,
+): Promise<WorktreeCheckpointRestoreResult> {
+  return invokeCommand<WorktreeCheckpointRestoreResult>("cmd_worktree_checkpoint_restore", {
+    request,
+  });
+}
+
+export async function deleteWorktreeCheckpoint(
+  request: WorktreeCheckpointRefRequest,
+): Promise<void> {
+  await invokeCommand<void>("cmd_worktree_checkpoint_delete", { request });
 }
 
 export async function createWorktree(request: {

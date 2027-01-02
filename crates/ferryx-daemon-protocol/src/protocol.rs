@@ -1579,6 +1579,9 @@ pub struct AgentStateReportLine {
     /// The agent says its turn just ended in an error. Absent from older hooks.
     #[serde(default)]
     pub turn_failed: bool,
+    /// The agent says a new turn just started (e.g. `UserPromptSubmit`). Absent from older hooks.
+    #[serde(default)]
+    pub turn_started: bool,
     /// Every permission request the agent holds open now. Absent from reporters that do not say.
     #[serde(default, deserialize_with = "deserialize_lenient_option")]
     pub permissions: Option<Vec<ferryx_remote_chat::types::PendingPermission>>,

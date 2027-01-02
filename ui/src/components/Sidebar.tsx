@@ -81,6 +81,9 @@ import {
 import { resetAgentState, type RegisteredProject } from "../lib/tauri";
 import { getWorkspaceSnapshot, setWorkspaceSnapshot } from "../state/workspaceSnapshotCache";
 import type { ActiveAgent, DirtyState, Worktree } from "../lib/types";
+import { worktreeIdentity, type WorktreeIdentity } from "../lib/types";
+import { WorktreeCheckpointsPopover } from "./WorktreeCheckpointsPopover";
+import { worktreeLabel } from "./sidebar/sidebarLabels";
 import type { LaneLifecycleAction } from "../state/workspaceStore";
 import { SidebarDragRow } from "./sidebar-dnd/SidebarDragRow";
 import { sidebarCollisionDetection } from "./sidebar-dnd/sidebarCollision";
@@ -334,6 +337,11 @@ export function Sidebar({
   const [chosenView, setChosenView] = useState<SidebarViewId>(panelMode ? "supervisor" : "worktrees");
   const sidebarView: SidebarViewId = panelMode ? view ?? chosenView : "worktrees";
   const [inboxOpen, setInboxOpen] = useState(false);
+  const [checkpointsTarget, setCheckpointsTarget] = useState<{
+    readonly workspaceId: string;
+    readonly worktree: WorktreeIdentity;
+    readonly label: string;
+  } | null>(null);
   const dragRef = useRef<{ startX: number; startWidth: number } | null>(null);
   const [resizing, setResizing] = useState(false);
   const loadWidth = useCallback(
@@ -890,6 +898,12 @@ export function Sidebar({
           ...(onResetAgentState
             ? { onResetAgentState: (target: Worktree) => void handleRowResetAgentState(target, node.groupId) }
             : {}),
+          onOpenCheckpoints: (target: Worktree) => {
+            const identity = worktreeIdentity(target);
+            const wsId = target.workspaceId ?? project.workspaceId;
+            if (!identity || !wsId || isRemoteWorkspaceId(wsId) || isPairedWorkspaceId(wsId)) return;
+            setCheckpointsTarget({ workspaceId: wsId, worktree: identity, label: worktreeLabel(target) });
+          },
           sortableWorkspaceId: node.groupId,
           agentsByPath,
           laneState: row.lifecycle,
@@ -1303,6 +1317,15 @@ export function Sidebar({
           <InboxPopover onClose={() => setInboxOpen(false)} onFocusSession={onFocusSupervisorSession ?? noop}
             items={inboxItems} onFocusItem={onFocusInboxItem}
             onAcknowledgeItem={onAcknowledgeInboxItem} onAcknowledgeAll={onAcknowledgeAllInbox} />
+        ) : null}
+
+        {checkpointsTarget ? (
+          <WorktreeCheckpointsPopover
+            workspaceId={checkpointsTarget.workspaceId}
+            worktree={checkpointsTarget.worktree}
+            worktreeLabel={checkpointsTarget.label}
+            onClose={() => setCheckpointsTarget(null)}
+          />
         ) : null}
 
         <div
