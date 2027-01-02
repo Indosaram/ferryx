@@ -44,6 +44,8 @@ android {
 }
 
 dependencies {
+  // The link of a tapped notice, compiled there with the key stores.
+  implementation project(':ferryx-core')
   if (push) implementation push
   implementation 'androidx.work:work-runtime-ktx:2.10.0'
   implementation 'com.google.android.gms:play-services-auth:22.0.0'
