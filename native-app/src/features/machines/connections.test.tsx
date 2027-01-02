@@ -1,20 +1,27 @@
 import { act, fireEvent, screen } from "@testing-library/react-native";
 import { Alert, Platform } from "react-native";
 
+import { RETRY_BASE_MS } from "../../connection/machine";
 import { strings } from "../../strings";
-import { answer, computer, DRAFT, layOut, openComputer, openPhone, openRow, PAIRED, pressInList, refused, SIGNED_IN } from "../testing/phone";
+import { answer, computer, DRAFT, layOut, openComputer, openPhone, openPhoneAtComputers, openRow, PAIRED, pressInList, refused, SIGNED_IN } from "../testing/phone";
 import { statusOf } from "./describe";
 import { createMachineTools } from "./tools";
 
 const say = strings.machines;
 const press = (testID: string) => fireEvent.press(screen.getByTestId(testID));
 const online = () => openComputer().connection;
+type Phone = Awaited<ReturnType<typeof openPhone>>;
+/** Presses the destructive answer of the last question. Fails when nothing was asked. */
+async function confirm() {
+  const answer = jest.mocked(Alert.alert).mock.lastCall?.[2]?.find(({ style }) => style === "destructive");
+  await act(async () => answer!.onPress!());
+}
 beforeEach(() => void jest.spyOn(Alert, "alert").mockImplementation(() => undefined));
 afterEach(() => jest.restoreAllMocks());
 
-test("a computer that could not be reached is tried again by itself, the others stay", async () => {
+test("a computer that stopped for a reason is retried on its own when asked, the others stay", async () => {
   let broken = true;
-  const phone = await openPhone({
+  const phone = await openPhoneAtComputers({
     stored: SIGNED_IN,
     computers: [computer("studio"), computer("laptop")],
     open: async (target) => (broken && target.name === "studio" ? Promise.reject(refused("DIRECT_ROUTE_UNAVAILABLE")) : online()),
@@ -30,8 +37,25 @@ test("a computer that could not be reached is tried again by itself, the others 
   expect(screen.queryByText(say.status.failed)).toBeNull();
 });
 
+test("a computer that could not be reached is tried again without being asked", async () => {
+  let broken = true;
+  const phone = await openPhoneAtComputers({
+    stored: SIGNED_IN,
+    computers: [computer("studio"), computer("laptop")],
+    open: async (target) => (broken && target.name === "studio" ? Promise.reject(refused("TRANSPORT_ERROR")) : online()),
+  });
+  await layOut("machines");
+  expect(screen.getByText(say.status.failed)).toBeTruthy();
+  const before = phone.opened.length;
+  broken = false;
+  await phone.pass(RETRY_BASE_MS);
+  expect(phone.opened.slice(before).map(({ name }) => name)).toEqual(["studio"]);
+  expect(screen.queryByText(say.status.failed)).toBeNull();
+  expect(screen.getAllByText(say.status.online)).toHaveLength(2);
+});
+
 test("when every computer is offline the list says so and keeps them", async () => {
-  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio", { online: false })] });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, computers: [computer("studio", { online: false })] });
   await layOut("machines");
   expect(screen.getByTestId("all-offline")).toBeTruthy();
   expect(screen.getByText("studio")).toBeTruthy();
@@ -39,9 +63,41 @@ test("when every computer is offline the list says so and keeps them", async () 
   expect(phone.opened).toEqual([]);
 });
 
+test.each([
+  ["the computer", (phone: Phone) => phone.settled()],
+  ["its resources", async (phone: Phone) => {
+    await press("open-tools");
+    await phone.settled();
+  }],
+])("%s on an offline computer say so without a spinner, and recover by themselves", async (_screen, go) => {
+  let there = false;
+  const phone = await openPhoneAtComputers({
+    stored: SIGNED_IN,
+    computers: [computer("studio")],
+    open: async () => (there ? online() : Promise.reject(refused("MACHINE_OFFLINE"))),
+  });
+  await layOut("machines");
+  await openRow("machine-account:studio");
+  await go(phone);
+  const offline = strings.connection.computerOffline("studio");
+  for (const ms of [0, 2_500, 60_000]) {
+    await phone.pass(ms);
+    expect(screen.getByText(offline)).toBeTruthy();
+    expect(screen.queryByLabelText(strings.connection.reconnecting("studio"))).toBeNull();
+  }
+  const before = phone.opened.length;
+  await fireEvent.press(screen.getByText(strings.connection.tryAgain));
+  await phone.settled();
+  expect(phone.opened.length).toBe(before + 1);
+  expect(screen.getByText(offline)).toBeTruthy();
+  there = true;
+  await phone.pass(30_000);
+  expect(screen.queryByText(offline)).toBeNull();
+});
+
 test("a row names the route and how long its computer takes to answer", async () => {
   const studio = openComputer();
-  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => studio.connection });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => studio.connection });
   await layOut("machines");
   expect(screen.getByText(new RegExp(`^${strings.connection.route.relay} · 0 ms`))).toBeTruthy();
   await act(async () => studio.changeRoute("webrtc"));
@@ -52,6 +108,7 @@ test("a row names the route and how long its computer takes to answer", async ()
 test("without an account and without pairings the list says how to get computers", async () => {
   const phone = await openPhone({ stored: PAIRED });
   await press("paired-computers");
+  await phone.header(strings.home.computers);
   await act(async () => phone.data.forgetHost("https://relay.ferryx.dev/host/attic"));
   await phone.settled();
   await layOut("machines");
@@ -61,6 +118,7 @@ test("without an account and without pairings the list says how to get computers
 test("opening a paired computer makes it the last used one", async () => {
   const phone = await openPhone({ stored: PAIRED });
   await press("paired-computers");
+  await phone.header(strings.home.computers);
   await layOut("machines");
   await openRow("machine-paired:https://relay.ferryx.dev/host/attic");
   await phone.settled();
@@ -69,7 +127,7 @@ test("opening a paired computer makes it the last used one", async () => {
 });
 
 test("a computer of the account is opened without a code", async () => {
-  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")] });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, computers: [computer("studio")] });
   expect(phone.opened).toEqual([{ kind: "account", machineId: "studio", name: "studio" }]);
   await layOut("machines");
   expect(screen.getByText(say.status.online)).toBeTruthy();
@@ -77,7 +135,7 @@ test("a computer of the account is opened without a code", async () => {
 });
 
 test("a slow first list leads to the connection details", async () => {
-  const phone = await openPhone({ stored: SIGNED_IN, service: { computers: jest.fn(() => new Promise<never>(() => {})) } });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, service: { computers: jest.fn(() => new Promise<never>(() => {})) } });
   await phone.pass(10_000);
   await fireEvent.press(screen.getByText(say.details));
   expect(screen.getByTestId("connection-details")).toBeTruthy();
@@ -85,7 +143,7 @@ test("a slow first list leads to the connection details", async () => {
 
 test("after an update the same screen checks again and goes on", async () => {
   let old = true;
-  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => (old ? Promise.reject(refused("UPDATE_REQUIRED")) : online()) });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => (old ? Promise.reject(refused("UPDATE_REQUIRED")) : online()) });
   await layOut("machines");
   await openRow("machine-account:studio");
   await phone.settled();
@@ -99,13 +157,14 @@ test("after an update the same screen checks again and goes on", async () => {
 test("a pairing that the computer refuses is replaced through the sign-in, and drafts stay", async () => {
   const phone = await openPhone({ stored: { ...PAIRED, ...DRAFT }, open: async () => Promise.reject(refused("REPAIR_REQUIRED")) });
   await press("paired-computers");
+  await phone.header(strings.home.computers);
   await layOut("machines");
   expect(screen.getByText(say.status.unpaired)).toBeTruthy();
   await openRow("machine-paired:https://relay.ferryx.dev/host/attic");
   await phone.settled();
   await fireEvent.press(screen.getByText(strings.connection.signInAgain));
-  const asked = jest.mocked(Alert.alert).mock.lastCall?.[2];
-  if (asked) await act(async () => asked.find(({ style }) => style === "destructive")?.onPress?.());
+  expect(phone.data.hosts()).toHaveLength(1);
+  await confirm();
   await phone.settled();
   expect(screen.getByTestId("sign-in")).toBeTruthy();
   expect(phone.data.hosts()).toHaveLength(0);
@@ -115,7 +174,7 @@ test("a pairing that the computer refuses is replaced through the sign-in, and d
 test("the plan limit closes the connections, and says what is used and until when", async () => {
   Platform.OS = "ios";
   const studio = openComputer();
-  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => studio.connection });
+  const phone = await openPhoneAtComputers({ stored: { ...SIGNED_IN, ...DRAFT }, computers: [computer("studio")], open: async () => studio.connection });
   expect(studio.connection).toMatchObject({ closes: 0 });
   jest.mocked(phone.service.entitlement).mockResolvedValue({ plan: "free", status: "stopped", limit: 1, used: 3, graceEndsAt: 1_798_000_000 });
   jest.mocked(phone.service.computers).mockRejectedValue(refused("REMOTE_SUSPENDED", 402, { plan: "free", status: "stopped", graceEndsAt: 1_798_000_000 }));
@@ -125,10 +184,13 @@ test("the plan limit closes the connections, and says what is used and until whe
   expect(screen.getByText(/Grace period end/)).toBeTruthy();
   expect(studio.connection).toMatchObject({ closes: 1 });
   await press("plan-sign-out");
-  const asked = jest.mocked(Alert.alert).mock.lastCall?.[2];
-  if (asked) await act(async () => asked.find(({ style }) => style === "destructive")?.onPress?.());
+  await phone.settled();
+  expect(jest.mocked(Alert.alert).mock.lastCall?.slice(0, 2)).toEqual([strings.account.signOutQuestion, strings.account.signOutDetail]);
+  expect(phone.kept.has("ferryx.chatDraft.a")).toBe(true);
+  await confirm();
   await phone.settled();
   expect(screen.getByTestId("sign-in")).toBeTruthy();
+  expect(phone.kept.has("ferryx.chatDraft.a")).toBe(false);
 });
 
 test("a computer whose key is unknown is not called unpaired", () => {

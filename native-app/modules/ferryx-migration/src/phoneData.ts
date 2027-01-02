@@ -6,6 +6,8 @@ import { storeErrorName } from "./store";
 // `PhoneData` is its `PhoneAccess` and its `HostMemory`.
 
 export type AccountSession = { origin: string; token: string; deviceName: string; installationId: string };
+/** An emailed sign-in link that waits to be confirmed. Its handle fetches the session, so it is a credential. */
+export type PendingSignIn = { origin: string; handle: string; email: string; sentAt: number };
 export type TransportPreference = "auto" | "relay" | "direct";
 export type RouteHint = { type: "lan" | "tailscale" | "relay"; url: string; priority: number };
 export type ProvenAddress = { kind: "lan" | "tailscale"; url: string; rttMs: number; at: number };
@@ -38,11 +40,22 @@ export type DraftTarget = { hostId: string; threadId?: string } & ({ sessionId: 
 /** Attachments stay as the composer wrote them. */
 export type Draft = { text: string; attachments: readonly unknown[] };
 
+/** The session that was open last on this phone. */
+export type LastTarget = {
+  readonly machineId: string;
+  readonly workspaceId: string;
+  readonly worktreeSlug: string | null;
+  readonly worktreeLabel: string | null;
+  readonly sessionId: string | null;
+};
+
 const TOKEN_KEY = "ferryx_remote_token_account";
 const TOKEN_ORIGIN_KEY = "ferryx.account.tokenOrigin";
 const IDENTITY_KEY = "ferryx.account.identity";
 const EMAIL_KEY = "ferryx.account.email";
 const ORIGIN_KEY = "ferryx.account.origin";
+/** Names with this start stay in the sealed store: a return to the previous app does not copy them (`NATIVE_PREFIX` in Rust). */
+const PENDING_SIGN_IN_KEY = "ferryx.native.pendingSignIn";
 const DEFAULT_ORIGIN = "https://relay.ferryx.dev";
 /** What goes with the account when its session ends. The store has the same rule; a test compares them. */
 export const SESSION_KEYS = [TOKEN_KEY, TOKEN_ORIGIN_KEY, IDENTITY_KEY, EMAIL_KEY] as const;
@@ -58,6 +71,8 @@ const DRAFT_PREFIXES = [
 ];
 const STASH_KEY = "ferryx.chat.composerStash:v1";
 const DRAFT_OWNER_KEY = "ferryx.chatDrafts.account";
+
+const LAST_TARGET_PREFIX = "ferryx.account.last_target.";
 
 const HOSTS_KEY = "ferryx_remote_hosts";
 const HOST_TOKEN_PREFIX = "ferryx_remote_token_";
@@ -95,6 +110,8 @@ const PREFERENCES = {
     read: (stored) => listOf(parse(stored)).filter((id): id is string => typeof id === "string"),
     write: JSON.stringify,
   } as Codec<string[]>,
+  /** Filters, order and closed projects of the worktree list, as features/home writes them. */
+  homeView: text("ferryx.native.homeView.v1"),
   preferredHarness: text("ferryx.mobile.preferredHarness.v1"),
   preferredEffort: text("ferryx.mobile.preferredEffort.v1"),
   preferredPermissionMode: text("ferryx.mobile.preferredPermissionMode.v1"),
@@ -164,6 +181,19 @@ export class PhoneData {
     return this.storage.get(ORIGIN_KEY) ?? DEFAULT_ORIGIN;
   }
 
+  /** The link that was asked for before the app ended, if one was. Its reader decides whether it still counts. */
+  pendingSignIn(): PendingSignIn | null {
+    const { origin, handle, email, sentAt } = recordOf(parse(this.storage.get(PENDING_SIGN_IN_KEY))) ?? {};
+    const known = textOf(origin) && textOf(handle) && textOf(email) && typeof sentAt === "number";
+    return known ? ({ origin, handle, email, sentAt } as PendingSignIn) : null;
+  }
+
+  /** Keeps the link for the next start of the app, or forgets it. The sign-in itself forgets it too. */
+  keepPendingSignIn(link: PendingSignIn | null): void {
+    if (link === null && this.storage.get(PENDING_SIGN_IN_KEY) === null) return;
+    this.keep("The sign-in link", { [PENDING_SIGN_IN_KEY]: link && JSON.stringify(link) });
+  }
+
   /** Unsent texts of another account are removed; those without an owner become this account's. */
   async signIn({ origin, token, accountId, email = null }: { origin: string; token: string; accountId: string; email?: string | null }): Promise<void> {
     const [tokenHash, owner] = await Promise.all([this.options.sha256Hex(token), this.options.sha256Hex(accountId)]);
@@ -179,6 +209,7 @@ export class PhoneData {
       [ORIGIN_KEY]: origin === DEFAULT_ORIGIN ? null : origin,
       [EMAIL_KEY]: email,
       [DRAFT_OWNER_KEY]: owner,
+      [PENDING_SIGN_IN_KEY]: null,
     }, () => (this.ended = null));
   }
 
@@ -333,6 +364,27 @@ export class PhoneData {
     return this.change({ [draftKey(target)]: empty ? null : JSON.stringify({ text, attachments }) });
   }
 
+  /** Of the account service in use. The previous app kept one for the account and one for its session. */
+  lastTarget(): LastTarget | null {
+    const suffixes = this.storage.keys(LAST_TARGET_PREFIX).filter((key) => key.includes(`.${encodeURIComponent(this.accountOrigin())}.`));
+    const own = this.lastTargetKey();
+    for (const key of [own, ...suffixes.filter((other) => other !== own)]) {
+      const target = targetOf(this.storage.get(key));
+      if (target) return target;
+    }
+    return null;
+  }
+
+  setLastTarget(target: LastTarget): void {
+    const own = this.lastTargetKey();
+    const old = this.storage.keys(LAST_TARGET_PREFIX).filter((key) => key !== own);
+    this.keep("The last session", { ...gone(old), [own]: JSON.stringify(target) });
+  }
+
+  private lastTargetKey(): string {
+    return `${LAST_TARGET_PREFIX}v3.${encodeURIComponent(this.accountOrigin())}.phone`;
+  }
+
   private installationId(): string | null {
     for (const key of INSTALLATION_KEYS) {
       const id = this.storage.get(key)?.trim();
@@ -482,6 +534,14 @@ function texts<Name extends string>(row: Row, names: Name[]): { [Key in Name]?: 
 const gone = (keys: readonly string[]) => Object.fromEntries(keys.map((key) => [key, null])) as Record<string, null>;
 const warn = (what: string) => (error: unknown) => console.warn(`${what} could not be saved`, storeErrorName(error));
 const textOf = (value: unknown): string | null => (typeof value === "string" && value !== "" ? value : null);
+/** The previous app may have written the value with a mark of its own around it. */
+function targetOf(stored: string | null): LastTarget | null {
+  const outer = recordOf(parse(stored));
+  const target = outer?.accountCacheIntent === 1 ? recordOf(parse(textOf(outer.value))) : outer;
+  const [machineId, workspaceId] = [textOf(target?.machineId), textOf(target?.workspaceId)];
+  if (!target || !machineId || !workspaceId) return null;
+  return { machineId, workspaceId, worktreeSlug: textOf(target.worktreeSlug), worktreeLabel: textOf(target.worktreeLabel), sessionId: textOf(target.sessionId) };
+}
 const listOf = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 const recordOf = (value: unknown): Row | null => (value && typeof value === "object" && !Array.isArray(value) ? (value as Row) : null);
 

@@ -1,26 +1,34 @@
 import { type NavigationProp, useNavigation } from "@react-navigation/native";
 
-import type { Link } from "../../connection/link";
 import { strings } from "../../strings";
 import { EmptyState } from "../../ui";
 import { useMachine } from "../machines/MachinesProvider";
+import type { WorktreeParams } from "../worktrees/screens";
+import type { SessionContentProps } from "../worktrees/sessionContent";
+import { targetOf } from "../worktrees/target";
 import type { TerminalParams } from "./screens";
 import { Terminal, type TerminalHost } from "./Terminal";
 
-/** What the screen of a session hands over: the part of its `SessionContentProps` (plan todo 13) a terminal needs. */
-export type SessionTerminalProps = TerminalHost & {
-  readonly target: { readonly machine: string; readonly sessionId: string; readonly daemonEpoch: string | null };
-  /** As its computer lists it now, which may know the run that `target` does not name. */
-  readonly session: { readonly daemonEpoch: string | null };
-  readonly link: Link;
-};
-
 /** The terminal of an opened session: the `terminal` of `SessionContents`. */
-export function SessionTerminal({ target: { machine, sessionId, daemonEpoch: named }, session, link, ...host }: SessionTerminalProps) {
-  const navigation = useNavigation<NavigationProp<TerminalParams>>();
+export function SessionTerminal({ target: { machine }, session: { sessionId, daemonEpoch }, place, link, ...host }: SessionContentProps & TerminalHost) {
+  const navigation = useNavigation<NavigationProp<TerminalParams & WorktreeParams>>();
   const kind = useMachine(machine)?.target?.kind;
-  const daemonEpoch = session.daemonEpoch ?? named;
-  // Its computer names the run as soon as it lists the session.
+  // An account names the run of the daemon it means. Its computer tells it with the next list of sessions.
   if (!kind || (kind === "account" && daemonEpoch === null)) return <EmptyState title={strings.terminal.ended.blocked} message={strings.terminal.ended.reasons.STALE_EPOCH} />;
-  return <Terminal {...host} key={`${sessionId}/${daemonEpoch}`} link={link} target={{ kind, sessionId, daemonEpoch: daemonEpoch ?? "" }} onCustomizeKeys={() => navigation.navigate("TerminalKeys")} />;
+  /** In the order of the bar above the terminal. */
+  const toNeighbour = (direction: "next" | "previous") => {
+    const all = [...place.sessions].sort((a, b) => a.sessionId.localeCompare(b.sessionId));
+    const to = all[all.findIndex((other) => other.sessionId === sessionId) + (direction === "next" ? 1 : -1)];
+    if (to) navigation.navigate("Session", targetOf(place, to));
+  };
+  return (
+    <Terminal
+      {...host}
+      key={`${sessionId}/${daemonEpoch}`}
+      link={link}
+      target={{ kind, sessionId, daemonEpoch: daemonEpoch ?? "" }}
+      onNeighbour={toNeighbour}
+      onCustomizeKeys={() => navigation.navigate("TerminalKeys")}
+    />
+  );
 }

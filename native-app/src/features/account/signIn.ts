@@ -1,5 +1,7 @@
 // One sign-in with an emailed link: the phone asks for the link, the person confirms it in a browser
-// on any device, and the phone finds that out by asking. It outlives the screens that show it.
+// on any device, and the phone finds that out by asking. It outlives the screens that show it, and
+// the app: the system may end that while the person reads the mail.
+import type { PendingSignIn } from "../../../modules/ferryx-migration";
 import { type ConnectionError, faultOf } from "../../connection/faults";
 import type { AppStatePort, Clock } from "../../connection/types";
 import { strings } from "../../strings";
@@ -30,6 +32,9 @@ export type SignIn = {
   send(email: string): Promise<boolean>;
   /** Forgets the link: another address is to be used. */
   cancel(): void;
+  /** Goes on asking about a link of the run before. */
+  resume(): void;
+  /** Stops asking; the link stays for the next start. */
   dispose(): void;
 };
 
@@ -38,6 +43,8 @@ export type SignInPorts = {
   clock: Clock;
   app: AppStatePort;
   origin(): string;
+  /** Where the link outlives the app. A credential: nothing but the sealed store may hold it. */
+  links: { read(): PendingSignIn | null; keep(link: PendingSignIn | null): void };
   /** Stores the session; the app goes on from there. */
   signedIn(session: { origin: string; token: string; accountId: string; email: string | null }): Promise<void>;
 };
@@ -66,9 +73,12 @@ export function pollEnd(error: unknown): string | null {
   return [400, 401, 403, 404].includes(statusOf(error) ?? 0) ? say.usedOrExpired : null;
 }
 
-export function createSignIn({ service, clock, app, origin, signedIn }: SignInPorts): SignIn {
+export function createSignIn({ service, clock, app, origin, links, signedIn }: SignInPorts): SignIn {
   const listeners = new Set<() => void>();
-  let state = START;
+  const alive = ({ sentAt }: PendingSignIn) => clock.now() >= sentAt && clock.now() - sentAt < LINK_LIFE_MS;
+  let link = links.read();
+  if (link && !alive(link)) forget();
+  let state: SignInState = link ? { ...START, step: "waiting", email: link.email, sentAt: link.sentAt } : START;
   /** The running request for a link, or the link that is waited for. A newer one makes it stale. */
   let run: { stop: () => void } | null = null;
 
@@ -80,14 +90,18 @@ export function createSignIn({ service, clock, app, origin, signedIn }: SignInPo
     run?.stop();
     run = null;
   };
+  function forget(): void {
+    link = null;
+    links.keep(null);
+  }
 
-  function wait(server: string, handle: string): void {
-    const sentAt = clock.now();
+  function wait(waited: PendingSignIn): () => Promise<void> {
+    const { origin: server, handle, sentAt } = waited;
     let asking = false;
     let failures = 0;
     const ask = async () => {
       if (asking || run !== mine) return;
-      if (clock.now() - sentAt >= LINK_LIFE_MS) return end(strings.account.signIn.errors.expired);
+      if (!alive(waited)) return end(strings.account.signIn.errors.expired);
       asking = true;
       try {
         const answer = await service.pollLogin(server, handle);
@@ -97,10 +111,14 @@ export function createSignIn({ service, clock, app, origin, signedIn }: SignInPo
         if (answer.status === "pending") return;
         // The service gave its one answer, so nothing more is asked whatever the storing says.
         stop();
+        link = null;
         const { token, accountId, email } = answer;
         await signedIn({ origin: server, token, accountId, email: email ?? state.email }).then(
           () => set(START),
-          () => set({ sentAt: null, error: strings.account.signIn.errors.notSaved }),
+          () => {
+            forget();
+            set({ sentAt: null, error: strings.account.signIn.errors.notSaved });
+          },
         );
       } catch (error) {
         if (run !== mine) return;
@@ -123,9 +141,11 @@ export function createSignIn({ service, clock, app, origin, signedIn }: SignInPo
     };
     run = mine;
     set({ step: "waiting", sending: false, sentAt, trouble: false, error: null });
+    return ask;
 
     function end(error: string): void {
       stop();
+      forget();
       set({ sentAt: null, trouble: false, error });
     }
   }
@@ -140,6 +160,7 @@ export function createSignIn({ service, clock, app, origin, signedIn }: SignInPo
       const email = given.trim();
       if (!email || state.sending) return false;
       stop();
+      forget();
       const mine = { stop: () => {} };
       run = mine;
       set({ email, sending: true, error: null, trouble: false });
@@ -147,7 +168,9 @@ export function createSignIn({ service, clock, app, origin, signedIn }: SignInPo
       try {
         const handle = await service.requestLogin(server, email);
         if (run !== mine) return false;
-        wait(server, handle);
+        link = { origin: server, handle, email, sentAt: clock.now() };
+        links.keep(link);
+        wait(link);
         return true;
       } catch (error) {
         if (run === mine) {
@@ -160,7 +183,11 @@ export function createSignIn({ service, clock, app, origin, signedIn }: SignInPo
     },
     cancel() {
       stop();
+      forget();
       set({ ...START, email: state.email });
+    },
+    resume() {
+      if (link && !run) void wait(link)();
     },
     dispose: stop,
   };

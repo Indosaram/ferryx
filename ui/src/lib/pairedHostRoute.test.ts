@@ -1,6 +1,8 @@
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { pairedPathLabel } from "./machineStatus";
+
 type Handler = (event: { payload: unknown }) => void;
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -177,7 +179,7 @@ describe("pairedHostRoute store", () => {
     expect(result.current).toEqual({ supported: true, entry: route("a", "direct") });
     act(() => fire(route("a", "ssh")));
     expect(result.current).toEqual({ supported: true, entry: route("a", "ssh") });
-    expect(m.pairedPathLabel("relay", result.current)).toBe("SSH");
+    expect(pairedPathLabel("relay", result.current)).toBe("SSH");
     act(() => fire(route("a", "disconnected")));
     expect(result.current.entry?.state).toBe("disconnected");
   });
@@ -227,15 +229,14 @@ describe("pairedHostRoute store", () => {
     expect(mocks.listen).not.toHaveBeenCalled();
   });
 
-  it("labels the path from the route when supported, else from the transport", async () => {
-    const m = await load();
-    expect(m.pairedPathLabel("relay", { supported: true, entry: route("a", "direct") })).toBe("Direct");
-    expect(m.pairedPathLabel("relay", { supported: true, entry: route("a", "attempting") })).toBe("Connecting");
-    expect(m.pairedPathLabel("relay", { supported: true, entry: route("a", "disconnected") })).toBe("Offline");
-    expect(m.pairedPathLabel("relay", { supported: true, entry: route("a", "relay") })).toBe("Relay");
-    expect(m.pairedPathLabel("relay", { supported: true, entry: null })).toBe("Relay");
-    expect(m.pairedPathLabel("tailscale", { supported: true, entry: null })).toBe("tailscale");
-    expect(m.pairedPathLabel("relay", { supported: false, entry: null })).toBe("Relay");
-    expect(m.pairedPathLabel("tailscale", { supported: false, entry: null })).toBe("tailscale");
+  it("labels the path from the route when supported, else from the transport", () => {
+    expect(pairedPathLabel("relay", { supported: true, entry: route("a", "direct") })).toBe("Direct");
+    expect(pairedPathLabel("relay", { supported: true, entry: route("a", "attempting") })).toBe("Connecting");
+    expect(pairedPathLabel("relay", { supported: true, entry: route("a", "disconnected") })).toBe("Offline");
+    expect(pairedPathLabel("relay", { supported: true, entry: route("a", "relay") })).toBe("Relay");
+    expect(pairedPathLabel("relay", { supported: true, entry: null })).toBe("Relay");
+    expect(pairedPathLabel("tailscale", { supported: true, entry: null })).toBe("tailscale");
+    expect(pairedPathLabel("relay", { supported: false, entry: null })).toBe("Relay");
+    expect(pairedPathLabel("tailscale", { supported: false, entry: null })).toBe("tailscale");
   });
 });

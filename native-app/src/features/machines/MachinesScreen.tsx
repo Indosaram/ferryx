@@ -5,6 +5,7 @@ import { Alert, StyleSheet, View } from "react-native";
 import { strings } from "../../strings";
 import { EmptyState, ErrorNote, haptic, headerActions, List, Loading, Row, Screen, space, Text } from "../../ui";
 import { useAccount, usePhoneData, useSignedIn } from "../account/AccountProvider";
+import { askSignOut } from "../account/askSignOut";
 import { PlanLimitNotice } from "../account/PlanLimitNotice";
 import { canRetry, detailOf, problemOf, statusOf } from "./describe";
 import { useRoster, useRosterState } from "./MachinesProvider";
@@ -35,7 +36,7 @@ export function MachinesScreen({ navigation, notices }: Props) {
     );
   }, [navigation, signedIn, plan, say.add]);
 
-  if (plan) return <PlanLimitNotice limit={plan} busy={refreshing} onRetry={() => void roster.refresh()} onSignOut={() => void signOut()} />;
+  if (plan) return <PlanLimitNotice limit={plan} busy={refreshing} onRetry={() => void roster.refresh()} onSignOut={() => askSignOut(signOut)} />;
   if (read === "loading") return <Loading label={say.loading} />;
   if (read === "slow") {
     return (

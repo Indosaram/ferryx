@@ -28,7 +28,7 @@ use crate::car_bridge::credentials::{CarStore, DeviceTokenCache};
 use crate::mail::keystore::{load_or_create_secret, KeystoreError, MailKeyError, MailPlatform};
 use disk::{Head, Key, Owner, Unsealed};
 use document::{hold_messages, BlobRef, Change, Document, Ended, Entry};
-use keys::{Databases, KeyScope, ATTACH_KEY, PIN_PREFIX, TOKEN_KEY};
+use keys::{Databases, KeyScope, ATTACH_KEY, NATIVE_PREFIX, PIN_PREFIX, TOKEN_KEY};
 
 const KEY_NAME: &str = "ferryx-upgrade-store-key";
 const DIRECTORY: &str = "upgrade-store";
@@ -614,7 +614,11 @@ impl UpgradeStore {
         Ok(Handover {
             id: Uuid::new_v4(),
             edit: head.edit,
-            entries: values(&document),
+            entries: {
+                let mut entries = values(&document);
+                entries.retain(|key, _| !key.starts_with(NATIVE_PREFIX));
+                entries
+            },
         })
     }
 

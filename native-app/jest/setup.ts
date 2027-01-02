@@ -1,3 +1,10 @@
+// Jest prints the stack of a failed expectation, and in Bun's stack the message is missing.
+const capture = Error.captureStackTrace;
+Error.captureStackTrace = (target: Error, from) => {
+  capture(target, from);
+  if (target.message && !target.stack?.includes(target.message)) target.stack = `${target.name}: ${target.message}\n${target.stack ?? ""}`;
+};
+
 jest.mock("react-native-keyboard-controller", () => jest.requireActual("react-native-keyboard-controller/jest"));
 jest.mock("expo-network", () => ({
   addNetworkStateListener: () => ({ remove() {} }),
@@ -9,4 +16,28 @@ jest.mock("react-native-worklets", () => jest.requireActual("react-native-workle
 jest.mock("react-native-safe-area-context", () => ({
   ...jest.requireActual("react-native-safe-area-context"),
   initialWindowMetrics: { frame: { x: 0, y: 0, width: 390, height: 844 }, insets: { top: 47, bottom: 34, left: 0, right: 0 } },
+}));
+
+// The system menu is native. Here it is a view that hears the name of an entry; an entry that is not
+// there or cannot be chosen fails the test.
+jest.mock("@expo/ui/community/menu", () => {
+  const { createElement } = jest.requireActual("react");
+  const { View } = jest.requireActual("react-native");
+  return {
+    MenuView: ({ actions, onPressAction, children }: { actions: { title: string; attributes?: { disabled?: boolean } }[]; onPressAction(event: object): void; children: unknown }) =>
+      createElement(View, { onAccessibilityAction({ nativeEvent: { actionName } }: { nativeEvent: { actionName: string } }) {
+        const entry = actions.find(({ title }) => title === actionName);
+        if (!entry || entry.attributes?.disabled) throw new Error(`The menu does not offer "${actionName}", only ${actions.map(({ title }) => title).join(", ")}`);
+        onPressAction({ nativeEvent: { event: actionName } });
+      } }, children),
+  };
+});
+
+// Its native side answers nothing here.
+jest.mock("expo-crypto", () => ({ ...jest.requireActual("expo-crypto"), randomUUID: jest.requireActual("node:crypto").randomUUID }));
+
+// The stand-in of React Native is as wide as a tablet. Tests are about a phone unless they say otherwise.
+jest.mock("react-native/Libraries/Utilities/useWindowDimensions", () => ({
+  __esModule: true,
+  default: () => ({ width: 390, height: 844, scale: 3, fontScale: 1 }),
 }));

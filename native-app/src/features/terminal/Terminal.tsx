@@ -9,7 +9,7 @@ import { useEngine } from "../../connection/ConnectionProvider";
 import type { Link } from "../../connection/link";
 import type { Clock } from "../../connection/types";
 import { strings } from "../../strings";
-import { Button, haptic, Loading, type MenuAction, MenuButton, space, useTheme } from "../../ui";
+import { Button, haptic, Loading, type MenuAction, space, useTheme } from "../../ui";
 import { phoneClock, useAccount, usePhoneData } from "../account/AccountProvider";
 import { FindBar } from "./FindBar";
 import { ImageRefused, uploadImage } from "./images";
@@ -33,8 +33,6 @@ const PATIENCE_MS = 1_000;
 
 /** What the screen around a terminal offers it. Without one of these the terminal does without. */
 export type TerminalHost = {
-  /** Shows these in the menu of the screen. Otherwise the terminal has a button of its own. */
-  readonly onMenu?: (actions: readonly MenuAction[]) => void;
   readonly onNeighbour?: (direction: "next" | "previous") => void;
   readonly onBackToChat?: () => void;
   /** Questions of the agent that wait for an answer. */
@@ -53,7 +51,7 @@ export type TerminalProps = TerminalHost & {
 };
 
 /** One terminal of a computer, with everything around it that a phone needs to work in it. */
-export function Terminal({ link, target, onCustomizeKeys, onMenu, onNeighbour, onBackToChat, questions, onOpenFile, followsHost = false, clock = phoneClock }: TerminalProps) {
+export function Terminal({ link, target, onCustomizeKeys, onNeighbour, onBackToChat, questions, onOpenFile, followsHost = false, clock = phoneClock }: TerminalProps) {
   const say = strings.terminal;
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
@@ -173,11 +171,6 @@ export function Terminal({ link, target, onCustomizeKeys, onMenu, onNeighbour, o
     { label: say.menu.showKeyboard, icon: "keyboard", onSelect: showKeyboard },
     { label: say.menu.keepAwake, icon: "sun", selected: keepAwake, onSelect: () => store("keepScreenOn", !keepAwake) },
   ];
-  const menu = useStableMenu(actions);
-  useEffect(() => {
-    onMenu?.(menu);
-    return () => onMenu?.([]);
-  }, [onMenu, menu]);
 
   const ended = view?.status === "ended" ? view.outcome : null;
   const held = view?.held ?? "";
@@ -219,7 +212,6 @@ export function Terminal({ link, target, onCustomizeKeys, onMenu, onNeighbour, o
         {!hasScreen && !ended ? <View style={[StyleSheet.absoluteFill, styles.middle]} pointerEvents="none"><Loading label={say.connecting} /></View> : null}
         <View style={styles.top} pointerEvents="box-none">
           {questions && questions.count > 0 ? <Button kind="primary" icon="question" label={say.questions(questions.count)} onPress={questions.onJump} /> : null}
-          {onMenu ? null : <MenuButton testID="terminal-options" label={say.options} actions={menu} />}
         </View>
         {dock === "mini" ? <MiniDock {...keys} room={room} onExpand={() => setDock("keys")} /> : null}
         <View style={styles.bottom} pointerEvents="box-none">
@@ -258,6 +250,7 @@ export function Terminal({ link, target, onCustomizeKeys, onMenu, onNeighbour, o
           line={line}
           onLine={(on) => store("terminalInputMode", on ? "line" : "direct")}
           compact={line && writing}
+          menu={actions}
         />
       )}
     </View>
@@ -284,14 +277,6 @@ function useNotice() {
     return () => clearTimeout(timer);
   }, [notice]);
   return [notice?.text ?? null, useCallback((text: string) => setNotice({ text }), [])] as const;
-}
-
-/** The menu changes for its host only when it looks different; its entries always do what they would do now. */
-function useStableMenu(actions: readonly MenuAction[]): readonly MenuAction[] {
-  const latest = useRef(actions);
-  useEffect(() => void (latest.current = actions));
-  const looks = JSON.stringify(actions);
-  return useMemo(() => (JSON.parse(looks) as Omit<MenuAction, "onSelect">[]).map((action, index) => ({ ...action, onSelect: () => latest.current[index]?.onSelect() })), [looks]);
 }
 
 const styles = StyleSheet.create({

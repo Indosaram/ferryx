@@ -1,5 +1,5 @@
-import type { ReactNode } from "react";
-import { Platform, StyleSheet, View } from "react-native";
+import { type ReactNode, useState } from "react";
+import { Platform, ScrollView, StyleSheet, useWindowDimensions, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { IconButton } from "./Button";
@@ -10,15 +10,23 @@ import { space } from "./tokens";
 export type SheetProps = {
   title: string;
   onClose: () => void;
-  /** The body scrolls: use with `sheetOptions({ detents })` and a Screen or a List inside. */
+  /** The body is a scrolling view of its own: use with `sheetOptions({ detents })` and a Screen or a List inside. */
   scrolls?: boolean;
   children: ReactNode;
 };
 
-/** The content of a screen shown with `sheetOptions`: a title, a way out and a body. */
+/**
+ * The content of a screen shown with `sheetOptions`: a title, a way out and a body. A sheet that is
+ * as tall as its content scrolls once that is taller than the screen, as with large text.
+ */
 export function Sheet({ title, onClose, scrolls = false, children }: SheetProps) {
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
+  const { height } = useWindowDimensions();
+  const ios = Platform.OS === "ios";
+  const [room, setRoom] = useState(0);
+  const [needed, setNeeded] = useState(0);
+  const tall = room > 0 && needed > room + 1;
   // One native view: the iOS sheet fits a scrolling body below it only when the two are its direct children.
   const head = (
     <View collapsable={false}>
@@ -41,9 +49,26 @@ export function Sheet({ title, onClose, scrolls = false, children }: SheetProps)
     );
   }
   return (
-    <View style={{ paddingBottom: bottomPadding(insets.bottom) }}>
+    // Kept as a view: the iPhone sheet stretches a scrolling body it finds right below it to the screen's edge.
+    <View
+      collapsable={false}
+      style={{ maxHeight: height - insets.top - (ios ? 0 : space.l), paddingBottom: ios && tall ? 0 : bottomPadding(insets.bottom) }}
+    >
       {head}
-      {children}
+      <ScrollView
+        testID="sheet-body"
+        style={styles.body}
+        // As tall as the screen, an iPhone sheet reaches below the home indicator.
+        contentContainerStyle={ios && tall ? { paddingBottom: insets.bottom + space.l } : undefined}
+        alwaysBounceVertical={false}
+        keyboardShouldPersistTaps="handled"
+        // A shorter sheet is lifted above the keyboard as a whole.
+        automaticallyAdjustKeyboardInsets={tall}
+        onLayout={({ nativeEvent }) => setRoom(nativeEvent.layout.height)}
+        onContentSizeChange={(_width, tall) => setNeeded(tall)}
+      >
+        {children}
+      </ScrollView>
     </View>
   );
 }
@@ -66,4 +91,5 @@ const styles = StyleSheet.create({
     paddingBottom: space.s,
   },
   title: { flex: 1 },
+  body: { flexGrow: 0, flexShrink: 1 },
 });

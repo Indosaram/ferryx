@@ -4,22 +4,30 @@ import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import { usePhoneData, useSignedIn } from "../features/account/AccountProvider";
 import { type AccountParams, useAccountScreens, useSignInScreens } from "../features/account/screens";
 import { type MachineParams, useMachineScreens } from "../features/machines/screens";
+import { type HomeParams, MachineWorktrees, useHomeScreens } from "../features/home/screens";
+import { SessionTerminal } from "../features/terminal/SessionTerminal";
 import { type TerminalParams, useTerminalScreens } from "../features/terminal/screens";
+import { useWorktreeScreens, type WorktreeScreensOptions } from "../features/worktrees/screens";
 import { internalBuild } from "../internalBuild";
 import { BuildInfoScreen } from "../screens/BuildInfoScreen";
 import { strings } from "../strings";
 import { Row, RowGroup, useStackOptions } from "../ui";
 import { type GalleryParams, useGalleryScreens } from "../ui/gallery/screens";
 
-export type RootStackParamList = GalleryParams & AccountParams & MachineParams & TerminalParams;
+export type RootStackParamList = GalleryParams & AccountParams & MachineParams & HomeParams & TerminalParams;
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
-/** Signed out, the app starts with the sign-in; signed in, with the computers. `notices`: what the start could not carry over. */
+/** What shows an open session: plan todo 15 adds `chat`. */
+const SESSION: WorktreeScreensOptions = { contents: { terminal: SessionTerminal } };
+
+/** Signed out, the app starts with the sign-in; signed in, with the worktrees of all computers. `notices`: what the start could not carry over. */
 export function RootStack({ notices }: { notices: readonly string[] }) {
   const signedIn = useSignedIn();
   const signIn = useSignInScreens(notices, <WithoutAccount />);
-  const machines = useMachineScreens({ notices });
+  const home = useHomeScreens(signedIn ? notices : [], SESSION);
+  const worktrees = useWorktreeScreens(SESSION);
+  const machines = useMachineScreens({ notices: [], Content: MachineWorktrees });
   const account = useAccountScreens();
   const terminal = useTerminalScreens();
   const internal = useInternalScreens();
@@ -28,6 +36,8 @@ export function RootStack({ notices }: { notices: readonly string[] }) {
       {/* Another key closes every screen of the account that is gone. */}
       <Stack.Group navigationKey={signedIn ? "signed-in" : "signed-out"}>
         {signedIn ? null : signIn}
+        {home}
+        {worktrees}
         {machines}
         {signedIn ? account : null}
         {terminal}
@@ -67,7 +77,7 @@ function WithoutAccount() {
   return (
     <RowGroup>
       {paired > 0 ? (
-        <Row testID="paired-computers" icon="computer" title={say.signIn.pairedComputers} detail={say.signIn.pairedDetail(paired)} opens onPress={() => navigation.navigate("Machines")} />
+        <Row testID="paired-computers" icon="computer" title={say.signIn.pairedComputers} detail={say.signIn.pairedDetail(paired)} opens onPress={() => navigation.navigate("Home")} />
       ) : null}
       {internalBuild() ? <Row testID="open-build-info" icon="settings" title={say.buildInfo} opens onPress={() => navigation.navigate("BuildInfo")} /> : null}
     </RowGroup>

@@ -133,15 +133,6 @@ export function usePairedHostRoute(hostId: string): PairedHostRouteView {
   return useMemo(() => ({ supported: isSupported, entry }), [isSupported, entry]);
 }
 
-/** Chip text for a paired row: the live route when the daemon reports it, else the transport. */
-export function pairedPathLabel(transport: string, route: PairedHostRouteView): string {
-  if (route.supported && route.entry) {
-    const labels = { direct: "Direct", relay: "Relay", ssh: "SSH", attempting: "Connecting", disconnected: "Offline" } as const;
-    return labels[route.entry.state];
-  }
-  return transport === "relay" ? "Relay" : transport;
-}
-
 export function resetPairedHostRouteForTests(): void {
   lifecycle += 1;
   unlisten?.();

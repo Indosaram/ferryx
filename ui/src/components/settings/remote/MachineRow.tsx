@@ -4,12 +4,13 @@ import { DEFAULT_MACHINE_LABEL } from "../../../lib/pairedHostInventory";
 import {
   MACHINE_STATUS_EXPLANATIONS,
   pairedMachineStatus,
+  pairedPathLabel,
   sshMachineStatus,
   type MachineState,
   type MachineStatus,
 } from "../../../lib/machineStatus";
 import { usePairedHostReachability } from "../../../lib/pairedHostReachability";
-import { pairedPathLabel, usePairedHostRoute } from "../../../lib/pairedHostRoute";
+import { usePairedHostRoute } from "../../../lib/pairedHostRoute";
 import type { SshHost, SshTargetSummary } from "../../../lib/sshHosts";
 import { plainError, type PlainError } from "../../../lib/userFacingError";
 import type { HostEndpoint } from "../../../state/remoteHostStore";

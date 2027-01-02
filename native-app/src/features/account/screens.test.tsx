@@ -34,9 +34,22 @@ test("the first screen of a phone without an account is the sign-in; the emailed
   jest.mocked(phone.service.pollLogin).mockResolvedValue(approved);
   await phone.pass(POLL_MS);
   expect(screen.queryByTestId("check-email")).toBeNull();
-  expect(screen.getByTestId("machines")).toBeTruthy();
+  expect(phone.navigation.getCurrentRoute()?.name).toBe("Home");
   expect(phone.data.session()).toMatchObject({ token: "account-2", origin: RELAY });
   expect(phone.data.accountEmail()).toBe("me@example.com");
+});
+
+test("an app that the system ended opens where the person left it, and the confirmed link signs in", async () => {
+  const before = await openPhone();
+  await ask();
+  await before.settled();
+  await screen.unmount();
+  const phone = await openPhone({ stored: Object.fromEntries(before.kept), service: { pollLogin: jest.fn(async () => ({ status: "pending" }) as const) } });
+  expect(screen.getByTestId("check-email")).toBeTruthy();
+  jest.mocked(phone.service.pollLogin).mockResolvedValue(approved);
+  await phone.pass(POLL_MS);
+  expect(phone.navigation.getCurrentRoute()?.name).toBe("Home");
+  expect([...phone.kept.values()].join()).not.toContain("handle-1");
 });
 
 test("a typing mistake is said at the field, and typing again takes it away", async () => {
@@ -62,9 +75,9 @@ test("a link that ran out is replaced from the same screen", async () => {
 });
 
 test("without an account the paired computers stay within reach", async () => {
-  await openPhone({ stored: PAIRED });
+  const phone = await openPhone({ stored: PAIRED });
   await press("paired-computers");
-  expect(screen.getByTestId("machines")).toBeTruthy();
+  expect(phone.navigation.getCurrentRoute()?.name).toBe("Home");
 });
 
 test("a session the service revoked asks for one sign-in and keeps drafts and paired computers", async () => {
@@ -74,7 +87,7 @@ test("a session the service revoked asks for one sign-in and keeps drafts and pa
   });
   expect(screen.getAllByTestId("sign-in")).toHaveLength(1);
   expect(screen.getAllByText(strings.connection.signedOut)).toHaveLength(1);
-  expect(screen.queryByTestId("machines")).toBeNull();
+  expect(phone.navigation.getCurrentRoute()?.name).not.toBe("Home");
   await phone.pass(120_000);
   expect(screen.getAllByTestId("sign-in")).toHaveLength(1);
   expect(Alert.alert).not.toHaveBeenCalled();
@@ -95,6 +108,17 @@ test("signing out is asked first, tells the service and shows the sign-in", asyn
   expect(phone.kept.has("ferryx.chatDraft.a")).toBe(false);
   expect(screen.getByTestId("sign-in")).toBeTruthy();
   expect(screen.queryByText(strings.connection.signedOut)).toBeNull();
+});
+
+test("a sign-out that this phone could not store says so", async () => {
+  const phone = await openPhone({ stored: SIGNED_IN });
+  await phone.header(say.open);
+  await press("sign-out");
+  jest.spyOn(phone.data, "signOut").mockRejectedValue(new Error("no space"));
+  await confirm();
+  await phone.settled();
+  expect(jest.mocked(Alert.alert).mock.lastCall?.[0]).toBe(say.signOutFailed);
+  expect(screen.getByTestId("account")).toBeTruthy();
 });
 
 describe("deleting the account", () => {
@@ -120,6 +144,7 @@ describe("deleting the account", () => {
   test.each([
     [refused("CONFIRMATION_MISMATCH", 400), say.remove.errors.mismatch],
     [refused("SUBSCRIPTION_ACTIVE", 409), say.remove.errors.subscription],
+    [refused("UNAUTHORIZED", 401), say.remove.errors.expired],
     [new TypeError("Network request failed"), say.remove.errors.unreachable],
   ])("%s keeps the account and says why", async (failure, words) => {
     const phone = await open({ deleteAccount: jest.fn(async () => Promise.reject(failure)) });
@@ -129,6 +154,23 @@ describe("deleting the account", () => {
     expect(screen.getByText(words)).toBeTruthy();
     expect(phone.data.session()).not.toBeNull();
   });
+});
+
+test("after the deletion a failure on this phone is called that, and only that part is tried again", async () => {
+  const phone = await openPhone({ stored: SIGNED_IN });
+  await phone.header(say.open);
+  await press("open-delete");
+  await fireEvent.changeText(screen.getByTestId("confirm-email"), "me@example.com");
+  jest.spyOn(phone.data, "signOut").mockRejectedValueOnce(new Error("no space"));
+  await press("confirm-delete");
+  await phone.settled();
+  expect(screen.getByText(say.remove.errors.notRemovedHere)).toBeTruthy();
+  expect(screen.queryByText(say.remove.errors.unreachable)).toBeNull();
+  await press("confirm-delete");
+  await phone.settled();
+  expect(phone.service.deleteAccount).toHaveBeenCalledTimes(1);
+  expect(phone.data.session()).toBeNull();
+  expect(screen.getByTestId("sign-in")).toBeTruthy();
 });
 
 describe("the plan limit", () => {
@@ -145,7 +187,7 @@ describe("the plan limit", () => {
     jest.mocked(phone.service.computers).mockResolvedValue([computer("studio")]);
     await press("plan-retry");
     await phone.settled();
-    expect(screen.getByTestId("machines")).toBeTruthy();
+    expect(phone.navigation.getCurrentRoute()?.name).toBe("Home");
   });
 
   test("Android opens the prices in the browser", async () => {

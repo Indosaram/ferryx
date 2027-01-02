@@ -7,7 +7,7 @@ import { isLaneLifecycleModel } from "../lib/sidebarPersistence";
 import type { RegisteredProject } from "../lib/tauri";
 import type { AgentState, Worktree } from "../lib/types";
 import { decodeWorkspaceView, type PaneMarkRead, type WorkspaceView } from "../lib/workspaceView";
-import { wireWorktreeKey } from "../state/layoutSync";
+import { wireWorktreeKey } from "../lib/worktreeWireKey";
 import { AGENT_STATES, PUBLISHED_ATTENTION_ROWS_CAP, sidebarSessionSignals } from "../components/sidebar/sidebarSessionSignals";
 import { isSidebarSyncStatus } from "../components/sidebar/sidebarSyncStatus";
 import type { RemoteSidebarSelection } from "./remoteSidebarLive";

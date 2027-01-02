@@ -1,5 +1,6 @@
 import { DarkTheme, DefaultTheme, type Theme as NavigationTheme } from "@react-navigation/native";
 import type { NativeStackHeaderItem, NativeStackNavigationOptions } from "@react-navigation/native-stack";
+import { useCallback } from "react";
 import { Platform, StyleSheet, View } from "react-native";
 import { useReducedMotion } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -76,6 +77,26 @@ export function useSheetOptions(): (options?: { detents?: number[] }) => NativeS
   });
 }
 
+/** The system's search field in the header. `onSearch` hears every change, and "" once the search is closed. */
+export function useSearchField(): (placeholder: string, onSearch: (query: string) => void) => NativeStackNavigationOptions {
+  const { colors } = useTheme();
+  return useCallback((placeholder, onSearch) => ({
+    headerSearchBarOptions: {
+      placeholder,
+      autoCapitalize: "none",
+      obscureBackground: false,
+      hideWhenScrolling: false,
+      tintColor: colors.link,
+      textColor: colors.text,
+      hintTextColor: colors.textSecondary,
+      headerIconColor: colors.text,
+      onChangeText: ({ nativeEvent }) => onSearch(nativeEvent.text),
+      onCancelButtonPress: () => onSearch(""),
+      onClose: () => onSearch(""),
+    },
+  }), [colors]);
+}
+
 export type HeaderAction = { icon: IconName; label: string } & ({ onPress: () => void } | { menu: readonly MenuAction[] });
 
 /** Buttons and menus at the trailing end of a header, in reading order. */
@@ -94,6 +115,12 @@ export function headerActions(actions: readonly HeaderAction[]): NativeStackNavi
       </View>
     ),
   };
+}
+
+/** One button at the leading end of the header of a first screen, which has no way back. */
+export function headerStart(action: Extract<HeaderAction, { onPress: () => void }>): NativeStackNavigationOptions {
+  if (Platform.OS === "ios") return { unstable_headerLeftItems: () => [barItem(action)] };
+  return { headerLeft: () => <IconButton icon={action.icon} label={action.label} onPress={action.onPress} /> };
 }
 
 const symbol = (name: IconName) => ({ type: "sfSymbol", name: icons[name].ios }) as const;

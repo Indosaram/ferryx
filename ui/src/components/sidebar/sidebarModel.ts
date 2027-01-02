@@ -5,7 +5,7 @@ import { groupProjects, type ProjectGroup } from "../../lib/projectGrouping";
 import { gitRemoteOwner } from "../../lib/gitRemoteOwner";
 import type { LaneLifecycleState, LaneOwner, LaneOwnerOf, LanePullRequestView, SidebarLaneLifecycle, WorktreeOrder } from "../../lib/sidebarPersistence";
 import { worktreeLifecycleIdentity } from "../../lib/sidebarPersistence";
-import { groupMemberSections, groupSectionId, laneOwnerLookup } from "../../lib/accountProjectIdentity";
+import { groupMemberSections, groupSectionId, laneOwnerLookup } from "../../lib/laneSections";
 import type { RegisteredProject } from "../../lib/tauri";
 import { worktreeIdentity, type AgentOutcome, type AgentState, type HostConnectivity, type Worktree } from "../../lib/types";
 import type { HostPlatform } from "../../lib/platform";

@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { ScrollView, StyleSheet, View } from "react-native";
 
 import { strings } from "../../strings";
-import { space, useTheme } from "../../ui";
+import { type MenuAction, MenuButton, space, useTheme } from "../../ui";
 import { ArrowPad } from "./ArrowPad";
 import { DockKey } from "./DockKey";
 import { type Arrow, CHORD_KEYS, LOCK_HOLD_MS, type Modifier, MODIFIERS, type Modifiers, PAGE_KEYS, SWIPED, SYMBOL_KEYS, tapModifier } from "./keys";
@@ -31,6 +31,8 @@ export type KeyDockProps = DockActions & {
   readonly onLine: (line: boolean) => void;
   /** One row: a text field takes the space. */
   readonly compact: boolean;
+  /** What the terminal can do besides its keys. */
+  readonly menu: readonly MenuAction[];
 };
 
 const ARROWS = [["Left", "arrowLeft"], ["Up", "send"], ["Down", "arrowDown"], ["Right", "arrowRight"]] as const;
@@ -39,7 +41,7 @@ const shortened = (chord: string) => chord.replace("Shift+", "\u21e7").replace("
 
 /** The keys a phone's keyboard lacks. */
 export function KeyDock(props: KeyDockProps) {
-  const { onKey, onInterrupt, onHideKeyboard, config, expanded, onExpanded, line, onLine, compact } = props;
+  const { onKey, onInterrupt, onHideKeyboard, config, expanded, onExpanded, line, onLine, compact, menu } = props;
   const say = strings.terminal.dock;
   const [pad, setPad] = useState(false);
   return (
@@ -61,6 +63,7 @@ export function KeyDock(props: KeyDockProps) {
           <DockKey label={say.backspace} icon="backspace" repeats style={styles.fill} onPress={() => onKey("Backspace")} />
           <DockKey label={say.enter} icon="enter" style={styles.fill} onPress={() => onKey("Enter")} />
           <DockKey label={say.hideKeyboard} icon="hideKeyboard" style={styles.fill} onPress={onHideKeyboard} />
+          <MenuButton testID="terminal-options" label={strings.terminal.options} actions={menu} />
         </View>
       )}
     </View>
