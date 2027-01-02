@@ -60,7 +60,7 @@ function makeProps(overrides: Partial<DeepLinkTargetScreenProps> = {}): DeepLink
 }
 
 describe("deepLinkLogic", () => {
-  it("parses decision, session, chat thread, pane chat, and legacy supervisor routes", () => {
+  it("parses decision, session, chat thread, pane chat, and legacy supervisor routes", async () => {
     expect(parseDeepLinkUrl(`${ORIGIN}/?panel=decision&session=h1:s1`, ORIGIN)).toEqual({
       panel: "decision",
       sessionRef: "h1:s1",
@@ -85,7 +85,7 @@ describe("deepLinkLogic", () => {
     });
   });
 
-  it("rejects mismatched origin, invalid sessionRef/threadId, and empty chat message", () => {
+  it("rejects mismatched origin, invalid sessionRef/threadId, and empty chat message", async () => {
     expect(parseDeepLinkUrl("https://evil.test/?panel=decision&session=h1:s1", ORIGIN)).toBeNull();
     expect(parseDeepLinkUrl(`${ORIGIN}/?panel=decision&session=invalid`, ORIGIN)).toEqual({
       panel: "decision",
@@ -96,7 +96,7 @@ describe("deepLinkLogic", () => {
     expect(parseDeepLinkUrl(`${ORIGIN}/?panel=chat&session=h1:s1&message=`, ORIGIN)).toBeNull();
   });
 
-  it("classifies file links, Korean dotfiles, external links, and blocks unsafe schemes", () => {
+  it("classifies file links, Korean dotfiles, external links, and blocks unsafe schemes", async () => {
     expect(classifyMarkdownHref("src/app.ts:42#L10")).toEqual({
       kind: "file",
       target: { path: "src/app.ts", line: 42 },
@@ -119,7 +119,7 @@ describe("deepLinkLogic", () => {
     });
   });
 
-  it("promotes focused row to index 0 while preserving order of others", () => {
+  it("promotes focused row to index 0 while preserving order of others", async () => {
     const cards = makeCards();
     const promoted = withFocusedRowFirst(cards, "host-b:sess-2");
     expect(promoted.map((c) => c.sessionRef)).toEqual(["host-b:sess-2", "host-a:sess-1"]);
@@ -136,76 +136,76 @@ describe("DeepLinkTargetScreen", () => {
     jest.restoreAllMocks();
   });
 
-  it("renders loading state with accessible progressbar label", () => {
-    const { getByLabelText } = render(
+  it("renders loading state with accessible progressbar label", async () => {
+    const { getByLabelText } = await render(
       <DeepLinkTargetScreen {...makeProps({ status: "loading", cards: [] })} />,
     );
     expect(getByLabelText("Loading decisions")).toBeTruthy();
   });
 
-  it("renders empty state and calls retry on action press", () => {
+  it("renders empty state and calls retry on action press", async () => {
     const onRetry = jest.fn();
-    const { getByText, getByLabelText } = render(
+    const { getByText, getByLabelText } = await render(
       <DeepLinkTargetScreen {...makeProps({ cards: [], onRetry })} />,
     );
     expect(getByText("No pending decisions")).toBeTruthy();
-    fireEvent.press(getByLabelText("Refresh"));
+    await fireEvent.press(getByLabelText("Refresh"));
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
-  it("renders error state with retry action", () => {
+  it("renders error state with retry action", async () => {
     const onRetry = jest.fn();
-    const { getByText, getByLabelText } = render(
+    const { getByText, getByLabelText } = await render(
       <DeepLinkTargetScreen
         {...makeProps({ status: "error", cards: [], errorMessage: "Sync failed.", onRetry })}
       />,
     );
     expect(getByText("Sync failed.")).toBeTruthy();
-    fireEvent.press(getByLabelText("Try again"));
+    await fireEvent.press(getByLabelText("Try again"));
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
-  it("renders offline banner and pauses focus expiry while offline", () => {
+  it("renders offline banner and pauses focus expiry while offline", async () => {
     const onFocusExpired = jest.fn();
     const deps = makeDeps({
       getInitialUrl: () => `${ORIGIN}/?panel=decision&session=host-z:missing`,
     });
-    const { getByText } = render(
+    const { getByText } = await render(
       <DeepLinkTargetScreen {...makeProps({ online: false, deps, onFocusExpired })} />,
     );
     expect(getByText(/You are offline/)).toBeTruthy();
-    act(() => {
+    await act(async () => {
       jest.advanceTimersByTime(DECISION_FOCUS_TTL_MS + 1000);
     });
     expect(onFocusExpired).not.toHaveBeenCalled();
   });
 
-  it("renders cleanly at largest text fontScale without crashing", () => {
+  it("renders cleanly at largest text fontScale without crashing", async () => {
     jest.spyOn(ReactNative, "useWindowDimensions").mockReturnValue({
       width: 375,
       height: 812,
       scale: 2,
       fontScale: 2.5,
     });
-    const { getByTestId } = render(<DeepLinkTargetScreen {...makeProps()} />);
+    const { getByTestId } = await render(<DeepLinkTargetScreen {...makeProps()} />);
     expect(getByTestId("session-row-host-a:sess-1")).toBeTruthy();
   });
 
-  it("promotes targeted session card and ignores mail links", () => {
+  it("promotes targeted session card and ignores mail links", async () => {
     const onNavigatePanel = jest.fn();
     const deps = makeDeps({
       captureMailLink: (url) => url.includes("mail-token"),
       getInitialUrl: () => `${ORIGIN}/?panel=decision&session=host-b:sess-2`,
     });
-    const { getByTestId } = render(
+    const { getByTestId } = await render(
       <DeepLinkTargetScreen {...makeProps({ deps, onNavigatePanel })} />,
     );
     expect(getByTestId("session-row-host-b:sess-2")).toBeTruthy();
   });
 
-  it("disables file link when onOpenFile is absent and blocks unsafe schemes", () => {
+  it("disables file link when onOpenFile is absent and blocks unsafe schemes", async () => {
     const onOpenExternal = jest.fn();
-    const { getByTestId } = render(
+    const { getByTestId } = await render(
       <DeepLinkTargetScreen
         {...makeProps({
           markdownLinks: [
@@ -219,7 +219,7 @@ describe("DeepLinkTargetScreen", () => {
     );
     expect(getByTestId("markdown-file-link-f1").props.accessibilityState?.disabled).toBe(true);
     expect(getByTestId("markdown-blocked-link-b1").props.accessibilityState?.disabled).toBe(true);
-    fireEvent.press(getByTestId("markdown-external-link-e1"));
+    await fireEvent.press(getByTestId("markdown-external-link-e1"));
     expect(onOpenExternal).toHaveBeenCalledWith("https://example.com");
   });
 });
