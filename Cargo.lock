@@ -4382,6 +4382,7 @@ name = "ferryx-hub-checkpoint"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "ferryx-foundation",
  "ferryx-hub-core",
  "ferryx-hub-engine",
  "ferryx-hub-proto",

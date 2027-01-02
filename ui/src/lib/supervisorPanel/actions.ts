@@ -58,6 +58,11 @@ export interface PanelActions {
    * surface cannot spawn: the PR row then offers no action rather than a dead one.
    */
   readonly handOffPr?: (pr: HandOffTarget) => Promise<PanelActionResult>;
+  /**
+   * Subscribe or unsubscribe one pull request for auto-wake transition notifications. Absent when
+   * the surface cannot mutate PR watch subscriptions.
+   */
+  readonly toggleWatchPr?: (target: PrWatchTarget) => Promise<PanelActionResult>;
 }
 
 /** What a hand-off names: the PR, and the checkout the agent starts in. */
@@ -68,6 +73,14 @@ export interface HandOffTarget {
   readonly worktreePath: string;
   /** The exact text delivered to the new agent. */
   readonly prompt: string;
+}
+
+/** What a PR watch toggle names: the repository, PR number, branch, and desired watched state. */
+export interface PrWatchTarget {
+  readonly repo: string;
+  readonly number: number;
+  readonly headRefName: string;
+  readonly watched: boolean;
 }
 
 export const STALE_DECISION_MESSAGE = "This question changed. Look again.";

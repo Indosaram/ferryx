@@ -12,6 +12,7 @@ export type ProjectMenuActions = {
   readonly onCreateWorktree?: () => void;
   readonly onManageDisk?: () => void;
   readonly onOpenHistory?: () => void;
+  readonly onHandOffWorkspaceGroup?: () => void;
   readonly onRemoveProject?: () => void;
 };
 
@@ -29,6 +30,14 @@ export function openProjectMenu(
   const items: NativeMenuEntry[] = [
     { kind: "item", ...shared["add-worktree"], icon: "add" },
     { kind: "item", id: "manage-disk", label: "Manage Worktree Disk…", enabled: !remote && project.gitRoot !== null, icon: "disk" },
+    ...(actions.onHandOffWorkspaceGroup
+      ? [{
+          kind: "item" as const,
+          id: "handoff-workspace-group",
+          label: "Hand Off Workspace Group…",
+          enabled: project.gitRoot !== null,
+        }]
+      : []),
     {
       kind: "item",
       id: "toggle-external-prompt",
@@ -54,6 +63,7 @@ export function openProjectMenu(
     (id) => {
       if (id === "add-worktree") actions.onCreateWorktree?.();
       else if (id === "manage-disk") actions.onManageDisk?.();
+      else if (id === "handoff-workspace-group") actions.onHandOffWorkspaceGroup?.();
       else if (id === "toggle-external-prompt" && !remote) setExternalWorktreePromptMuted(project.workspaceId, !promptMuted);
       else if (id === "past-conversations") actions.onOpenHistory?.();
       else if (id === "reveal" && !remote) {
