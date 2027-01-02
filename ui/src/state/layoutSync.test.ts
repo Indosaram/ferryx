@@ -1302,6 +1302,27 @@ describe("a browser pane moved to another tab and back while the put is on its w
     expect(placesOf(mergeLayouts({ base: before, seen: before, mine: before, theirs: closed }).tabs)).toEqual([]);
     expect(placesOf(mergeLayouts({ base: before, seen: before, mine: before, theirs: moved }).tabs)).toEqual(["tab-b"]);
   });
+
+  it("stays closed when closed here while another window moved it, without closing moved or unseen panes", () => {
+    const closed = [paneTab("a"), paneTab("b")];
+    expect(placesOf(mergeLayouts({ base: before, seen: before, mine: closed, theirs: moved }).tabs)).toEqual([]);
+
+    const file: SharedPane = { type: "leaf", leafId: "leaf-file", backendSessionId: "", paneKind: "file", fileRelPath: "a.ts" };
+    const withFile = [paneTab("a", split(pane("a"), file))];
+    const movedFile = [paneTab("a"), paneTab("b", file)];
+    expect(mergeLayouts({ base: withFile, seen: withFile, mine: [paneTab("a")], theirs: movedFile }).tabs).toEqual([paneTab("a")]);
+
+    // Never shown here: must not be closed.
+    expect(placesOf(mergeLayouts({ base: closed, seen: closed, mine: closed, theirs: moved }).tabs)).toEqual(["tab-b"]);
+    // Moved here to another tab rather than closed: must not be closed.
+    const movedHere = [paneTab("a"), paneTab("b"), paneTab("c", browser)];
+    expect(placesOf(mergeLayouts({ base: before, seen: before, mine: movedHere, theirs: moved }).tabs)).toContain("tab-b");
+    // Shared default leaf ids in another tab are distinct panes, not the closed one.
+    const sharedFileA: SharedPane = { type: "leaf", leafId: "leaf-init", backendSessionId: "", paneKind: "file", fileRelPath: "a.ts" };
+    const sharedFileB: SharedPane = { type: "leaf", leafId: "leaf-init", backendSessionId: "", paneKind: "file", fileRelPath: "b.ts" };
+    expect(mergeLayouts({ base: [paneTab("a", sharedFileA)], seen: [paneTab("a", sharedFileA)], mine: [], theirs: [paneTab("b", sharedFileB)] }).tabs)
+      .toEqual([paneTab("b", sharedFileB)]);
+  });
 });
 
 describe("edits of two windows in one document", () => {
