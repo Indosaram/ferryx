@@ -2,7 +2,10 @@
 # Builds the release app as the device checks, in a checkout that is thrown away afterwards: it
 # replaces index.ts and widens metro.config.js in place.
 #
-#   qa/build.sh <android|ios-simulator> <peer public key> [build arguments...]
+#   [FERRYX_QA_HOST=<test peer address>] qa/build.sh <android|ios|ios-simulator> <peer public key>
+#
+# A real iPhone has no loopback to the peer: set FERRYX_QA_HOST to the LAN address the peer listens on,
+# then sign and install the archive with scripts/sign/device.mjs.
 set -euo pipefail
 platform=${1:?usage: build.sh <android|ios-simulator> <peer key>}
 key=${2:?the public key that \`test-peer keygen\` printed}
@@ -13,7 +16,7 @@ if git symbolic-ref -q HEAD >/dev/null || [ -n "$(git status --porcelain --untra
   exit 1
 fi
 wrong=$(head -c 32 /dev/urandom | base64)
-printf '{ "peerKey": "%s", "wrongKey": "%s", "directPort": 18970, "impostorPort": 18971 }\n' "$key" "$wrong" \
+printf '{ "host": "%s", "peerKey": "%s", "wrongKey": "%s", "directPort": 18970, "impostorPort": 18971 }\n' "${FERRYX_QA_HOST:-127.0.0.1}" "$key" "$wrong" \
   >modules/ferryx-core/qa/config.json
 # The app is only the checks.
 printf '%s\n' 'import { registerRootComponent } from "expo";' \

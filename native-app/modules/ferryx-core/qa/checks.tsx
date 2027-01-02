@@ -31,7 +31,7 @@ const direct = (machineId = "test-peer", key: string = config.peerKey, port = co
   sessionId: "direct",
   enrollmentEpoch: "1",
   pinnedMachineAttachPublicKey: key,
-  directWsUrl: `ws://127.0.0.1:${port}`,
+  directWsUrl: `ws://${config.host}:${port}`,
 });
 const open = (params = direct(), signal?: AbortSignal) => core.openTunnel(params, { timeoutMs: TIMEOUT, signal });
 const text = (value: string) => new TextEncoder().encode(value);
@@ -149,7 +149,7 @@ async function run(line: (value: string) => void) {
   await check("direct probe port", async () => {
     const answer = await nativeDirectProbe(core)(
       {
-        origin: `http://127.0.0.1:${config.directPort}`,
+        origin: `http://${config.host}:${config.directPort}`,
         machineId: "test-peer",
         enrollmentEpoch: "1",
         machineAttachPublicKey: config.peerKey,

@@ -1,1 +1,1 @@
-{ "peerKey": "", "wrongKey": "", "directPort": 18970, "impostorPort": 18971 }
+{ "host": "127.0.0.1", "peerKey": "", "wrongKey": "", "directPort": 18970, "impostorPort": 18971 }
