@@ -215,6 +215,9 @@ function VoiceSheetBody({
   );
 
   const [targets, setTargets] = useState<string[]>(() => filterInitialSessionIds(initialSessionIds, sessions));
+  const initialAppliedRef = useRef(sessions.length > 0);
+  const initialSessionIdsRef = useRef(initialSessionIds);
+  initialSessionIdsRef.current = initialSessionIds;
   const [text, setText] = useState("");
   const committedRef = useRef("");
   const [sendMode, setSendMode] = useState<VoiceSendModeId>("afterTurn");
@@ -224,22 +227,58 @@ function VoiceSheetBody({
   const [result, setResult] = useState<DispatchResult | null>(null);
   const [dispatchError, setDispatchError] = useState<string | null>(null);
   const [dictionaryOpen, setDictionaryOpen] = useState(false);
+  const joinedHints = useMemo(() => dictionaryHints.join("\n"), [dictionaryHints]);
+  const [dictionaryDraft, setDictionaryDraft] = useState(joinedHints);
+  const [dictionaryDirty, setDictionaryDirty] = useState(false);
+  const prevJoinedHintsRef = useRef(joinedHints);
   const [confirmingClose, setConfirmingClose] = useState(false);
 
   const resultLocked = result !== null && result.outcomes.length > 0;
   const controlsLocked = sending || resultLocked;
+  const controlsLockedRef = useRef(controlsLocked);
+  controlsLockedRef.current = controlsLocked;
   const dictationBlockedByOffline = offline && dictation.requiresNetwork === true;
   const canDictate = dictation.available && !dictationBlockedByOffline && !sending;
+  const canPressMic = (dictation.dictating && !sending) || canDictate;
+  const dictatingRef = useRef(dictation.dictating);
+  dictatingRef.current = dictation.dictating;
+  const dictationStopRef = useRef(dictation.stop);
+  dictationStopRef.current = dictation.stop;
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (dictatingRef.current) {
+        dictatingRef.current = false;
+        dictationStopRef.current();
+      }
     };
   }, []);
 
+  useEffect(() => {
+    if (dictationBlockedByOffline && dictation.dictating) {
+      dictatingRef.current = false;
+      dictationStopRef.current();
+    }
+  }, [dictationBlockedByOffline, dictation.dictating]);
+
+  useEffect(() => {
+    if (joinedHints !== prevJoinedHintsRef.current) {
+      prevJoinedHintsRef.current = joinedHints;
+      if (!dictionaryDirty) {
+        setDictionaryDraft(joinedHints);
+      }
+    }
+  }, [dictionaryDirty, joinedHints]);
+
   // Keep selected targets valid if `sessions` updates while the sheet is open.
   useEffect(() => {
+    if (!initialAppliedRef.current && sessions.length > 0) {
+      initialAppliedRef.current = true;
+      setTargets(filterInitialSessionIds(initialSessionIdsRef.current, sessions));
+      return;
+    }
     setTargets((current) => {
       const valid = new Set(sessions.map((session) => session.sessionId));
       const next = current.filter((id) => valid.has(id));
@@ -252,9 +291,11 @@ function VoiceSheetBody({
   useEffect(() => {
     return dictation.subscribe({
       onPartial: (partial) => {
+        if (controlsLockedRef.current || inflightRef.current) return;
         setText(joinUtterance(committedRef.current, partial));
       },
       onFinal: (finalText) => {
+        if (controlsLockedRef.current || inflightRef.current) return;
         const nextCommitted = joinUtterance(committedRef.current, finalText);
         committedRef.current = nextCommitted;
         setText(nextCommitted);
@@ -306,13 +347,13 @@ function VoiceSheetBody({
   );
 
   const handleToggleMic = useCallback(() => {
-    if (!canDictate) return;
+    if (!canPressMic) return;
     if (!dictation.dictating && resultLocked) {
       startNewMessage();
     }
     deps?.haptic?.("commit");
     dictation.toggle();
-  }, [canDictate, deps, dictation, resultLocked, startNewMessage]);
+  }, [canPressMic, deps, dictation, resultLocked, startNewMessage]);
 
   const handleSend = useCallback(async () => {
     // Synchronous ref guard prevents double-tap dispatch in the same render tick.
@@ -324,6 +365,7 @@ function VoiceSheetBody({
     setDispatchError(null);
     setConfirmingClose(false);
     if (dictation.dictating) {
+      dictatingRef.current = false;
       dictation.stop();
     }
     try {
@@ -403,6 +445,7 @@ function VoiceSheetBody({
       return;
     }
     if (dictation.dictating) {
+      dictatingRef.current = false;
       dictation.stop();
     }
     onClose();
@@ -410,6 +453,7 @@ function VoiceSheetBody({
 
   const handleDiscardAndClose = useCallback(() => {
     if (dictation.dictating) {
+      dictatingRef.current = false;
       dictation.stop();
     }
     setConfirmingClose(false);
@@ -580,7 +624,7 @@ function VoiceSheetBody({
                       ? copy.stopDictation
                       : copy.startDictation
                 }
-                disabled={!canDictate}
+                disabled={!canPressMic}
                 wide={isLargeText}
                 onPress={handleToggleMic}
               />
@@ -694,11 +738,21 @@ function VoiceSheetBody({
               </Touch>
               {dictionaryOpen ? (
                 <DictionaryHintsPanel
-                  hints={dictionaryHints}
+                  draft={dictionaryDraft}
                   config={resolvedDictConfig}
                   copy={copy}
                   theme={theme}
                   isLargeText={isLargeText}
+                  onChangeDraft={(next) => {
+                    setDictionaryDraft(next);
+                    setDictionaryDirty(true);
+                  }}
+                  onSaveComplete={(entries, persisted) => {
+                    setDictionaryDirty(false);
+                    if (persisted) {
+                      setDictionaryDraft(entries.join("\n"));
+                    }
+                  }}
                   onSave={onSaveDictionary}
                 />
               ) : null}
@@ -711,25 +765,26 @@ function VoiceSheetBody({
 }
 
 interface DictionaryHintsPanelProps {
-  readonly hints: readonly string[];
+  readonly draft: string;
   readonly config: DictionaryHintsConfig;
   readonly copy: VoiceCopy;
   readonly theme: VoiceThemeTokens;
   readonly isLargeText: boolean;
+  readonly onChangeDraft: (next: string) => void;
+  readonly onSaveComplete: (entries: readonly string[], persisted: boolean) => void;
   readonly onSave: (entries: readonly string[]) => Promise<boolean>;
 }
 
 function DictionaryHintsPanel({
-  hints,
+  draft,
   config,
   copy,
   theme,
   isLargeText,
+  onChangeDraft,
+  onSaveComplete,
   onSave,
 }: DictionaryHintsPanelProps) {
-  const joinedHints = useMemo(() => hints.join("\n"), [hints]);
-  const [draft, setDraft] = useState(joinedHints);
-  const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [noticeIsError, setNoticeIsError] = useState(false);
@@ -742,13 +797,6 @@ function DictionaryHintsPanel({
       mountedRef.current = false;
     };
   }, []);
-
-  // Fixes stale dictionary draft defect: sync when `hints` prop updates unless user has unsaved edits.
-  useEffect(() => {
-    if (!dirty) {
-      setDraft(joinedHints);
-    }
-  }, [dirty, joinedHints]);
 
   const parsed = useMemo(
     () => parseDictionaryDraft(draft, config.maxEntries, config.maxLength),
@@ -764,7 +812,7 @@ function DictionaryHintsPanel({
     try {
       const persisted = await onSave(parsed.entries);
       if (!mountedRef.current) return;
-      setDirty(false);
+      onSaveComplete(parsed.entries, persisted);
       setNotice(persisted ? copy.dictionarySaved : copy.dictionarySaveFailed);
       setNoticeIsError(!persisted);
     } catch {
@@ -777,7 +825,7 @@ function DictionaryHintsPanel({
         setSaving(false);
       }
     }
-  }, [copy.dictionarySaveFailed, copy.dictionarySaved, onSave, parsed.entries, saving]);
+  }, [copy.dictionarySaveFailed, copy.dictionarySaved, onSave, onSaveComplete, parsed.entries, saving]);
 
   return (
     <View testID="dictionary-panel" style={[styles.dictionaryPanel, { backgroundColor: theme.surface, borderColor: theme.border }]}>
@@ -791,8 +839,7 @@ function DictionaryHintsPanel({
         editable={!saving}
         value={draft}
         onChangeText={(next) => {
-          setDraft(next);
-          setDirty(true);
+          onChangeDraft(next);
           setNotice(null);
         }}
         textAlignVertical="top"

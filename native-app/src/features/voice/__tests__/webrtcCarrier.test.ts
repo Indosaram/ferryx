@@ -190,7 +190,7 @@ describe("webrtcCarrier pure helpers", () => {
     expect(() => parseWebRtcAnswer({ sdp: "v=0" })).toThrow(DirectPathError);
   });
 
-  it("slices frames into 16 KiB chunks and preserves zero-byte frames", () => {
+  it("slices frames into 16 KiB chunks with zero byteOffset and preserves zero-byte frames", () => {
     expect(sliceFrameChunks(new Uint8Array(0))).toHaveLength(1);
     expect(sliceFrameChunks(new Uint8Array(0))[0]?.length).toBe(0);
 
@@ -201,6 +201,10 @@ describe("webrtcCarrier pure helpers", () => {
       DATA_CHANNEL_CHUNK_BYTES,
       10,
     ]);
+    for (const chunk of chunks) {
+      expect(chunk.byteOffset).toBe(0);
+      expect(chunk.buffer.byteLength).toBe(chunk.byteLength);
+    }
   });
 });
 
@@ -432,5 +436,171 @@ describe("negotiateWebRtcCarrier & DirectWebRtcCarrier", () => {
     expect(closeEvents).toEqual([
       { code: CARRIER_CLOSE_CODE, wasClean: false, reason: "ice_failed" },
     ]);
+  });
+
+  it("serializes concurrent and queued sends without interleaving chunks under backpressure", async () => {
+    const { clock, peer, peerFactory, transport } = createHarness({
+      iceImmediateComplete: true,
+    });
+    const carrier = await negotiateWebRtcCarrier({
+      peerFactory,
+      transport,
+      clock,
+      random: FIXED_RANDOM,
+      deviceToken: "tok",
+      iceServers: [],
+    });
+
+    const frame1 = new Uint8Array(DATA_CHANNEL_CHUNK_BYTES * 2).fill(1);
+    const frame2 = new Uint8Array(DATA_CHANNEL_CHUNK_BYTES).fill(2);
+    const frame3 = new Uint8Array(DATA_CHANNEL_CHUNK_BYTES).fill(3);
+
+    // Queue frame1 and frame2 while connecting, then pause frame1 on backpressure after open.
+    const p1 = carrier.send(frame1);
+    const p2 = carrier.send(frame2);
+
+    peer.channel!.bufferedAmount = DATA_CHANNEL_HIGH_WATER_BYTES - DATA_CHANNEL_CHUNK_BYTES;
+    peer.channel!.triggerOpen();
+    await Promise.resolve();
+
+    // frame1 sent 1 chunk and is now paused; send frame3 while channel is open.
+    const p3 = carrier.send(frame3);
+    await Promise.resolve();
+
+    peer.channel!.drainTo(DATA_CHANNEL_LOW_WATER_BYTES);
+    await Promise.all([p1, p2, p3]);
+
+    expect(peer.channel!.sentChunks.map((c) => c[0])).toEqual([1, 1, 2, 3]);
+  });
+
+  it("closes carrier on ICE closed, stalled checking after disconnect, or pre-failed peer at construction", async () => {
+    const stalledReasons: string[] = [];
+    const h1 = createHarness({ iceImmediateComplete: true });
+    const c1 = await negotiateWebRtcCarrier({
+      peerFactory: h1.peerFactory,
+      transport: h1.transport,
+      clock: h1.clock,
+      random: FIXED_RANDOM,
+      deviceToken: "tok",
+      iceServers: [],
+      iceDisconnectedGraceMs: 5_000,
+      onClosed: (reason) => stalledReasons.push(reason),
+    });
+    h1.peer.channel?.triggerOpen();
+    h1.peer.setIceConnectionState("disconnected");
+    h1.peer.setIceConnectionState("checking");
+    h1.clock.advanceBy(5_000);
+    expect(stalledReasons).toEqual(["ice_disconnected"]);
+    expect(c1.getState().lifecycle).toBe("closed");
+
+    const closedReasons: string[] = [];
+    const h2 = createHarness({ iceImmediateComplete: true });
+    const c2 = await negotiateWebRtcCarrier({
+      peerFactory: h2.peerFactory,
+      transport: h2.transport,
+      clock: h2.clock,
+      random: FIXED_RANDOM,
+      deviceToken: "tok",
+      iceServers: [],
+      onClosed: (reason) => closedReasons.push(reason),
+    });
+    h2.peer.channel?.triggerOpen();
+    h2.peer.setIceConnectionState("closed");
+    expect(closedReasons).toEqual(["channel_closed"]);
+    expect(c2.getState().lifecycle).toBe("closed");
+
+    const preFailedReasons: string[] = [];
+    const h3 = createHarness({ iceImmediateComplete: true });
+    h3.peer.connectionState = "failed";
+    const c3 = await negotiateWebRtcCarrier({
+      peerFactory: h3.peerFactory,
+      transport: h3.transport,
+      clock: h3.clock,
+      random: FIXED_RANDOM,
+      deviceToken: "tok",
+      iceServers: [],
+      onClosed: (reason) => preFailedReasons.push(reason),
+    });
+    expect(preFailedReasons).toEqual(["ice_failed"]);
+    expect(c3.getState().lifecycle).toBe("closed");
+  });
+
+  it("aborts negotiation during ICE gathering or setRemoteDescription and cleans up peer", async () => {
+    const h1 = createHarness({ iceImmediateComplete: false });
+    const abort1 = new AbortController();
+    const p1 = negotiateWebRtcCarrier({
+      peerFactory: h1.peerFactory,
+      transport: h1.transport,
+      clock: h1.clock,
+      random: FIXED_RANDOM,
+      deviceToken: "tok",
+      iceServers: [],
+      signal: abort1.signal,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    abort1.abort();
+    await expect(p1).rejects.toMatchObject({ reason: "offer_refused" });
+    expect(h1.peer.closeCalls).toBe(1);
+    expect(h1.peer.channel?.closeCalls).toBe(1);
+
+    const h2 = createHarness({ iceImmediateComplete: true });
+    const abort2 = new AbortController();
+    let releaseRemote: () => void = () => undefined;
+    h2.peer.setRemoteDescription = async (desc) => {
+      h2.peer.remoteDescription = desc;
+      await new Promise<void>((resolve) => {
+        releaseRemote = resolve;
+      });
+    };
+    const p2 = negotiateWebRtcCarrier({
+      peerFactory: h2.peerFactory,
+      transport: h2.transport,
+      clock: h2.clock,
+      random: FIXED_RANDOM,
+      deviceToken: "tok",
+      iceServers: [],
+      signal: abort2.signal,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    abort2.abort();
+    releaseRemote();
+    await expect(p2).rejects.toMatchObject({ reason: "offer_refused" });
+    expect(h2.peer.closeCalls).toBe(1);
+    expect(h2.peer.channel?.closeCalls).toBe(1);
+  });
+
+  it("emits an error instead of a 0-byte frame on non-binary DataChannel messages", async () => {
+    const { clock, peer, peerFactory, transport } = createHarness({
+      iceImmediateComplete: true,
+    });
+    const carrier = await negotiateWebRtcCarrier({
+      peerFactory,
+      transport,
+      clock,
+      random: FIXED_RANDOM,
+      deviceToken: "tok",
+      iceServers: [],
+    });
+
+    const messages: Uint8Array[] = [];
+    const errors: unknown[] = [];
+    carrier.listen({
+      open: () => undefined,
+      message: (data) => messages.push(data),
+      error: (err) => errors.push(err),
+      close: () => undefined,
+    });
+
+    peer.channel?.onmessage?.({
+      data: "unexpected-text" as unknown as ArrayBuffer,
+    });
+
+    expect(messages).toHaveLength(0);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toBeInstanceOf(DirectPathError);
   });
 });

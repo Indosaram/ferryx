@@ -148,7 +148,7 @@ export function sliceFrameChunks(
   }
   const chunks: Uint8Array[] = [];
   for (let offset = 0; offset < frame.length; offset += chunkBytes) {
-    chunks.push(frame.subarray(offset, Math.min(offset + chunkBytes, frame.length)));
+    chunks.push(frame.slice(offset, Math.min(offset + chunkBytes, frame.length)));
   }
   return chunks;
 }
@@ -157,8 +157,9 @@ export function waitForIceGathering(
   peer: PeerConnectionLike,
   clock: Clock,
   budgetMs: number = ICE_GATHER_BUDGET_MS,
+  signal?: AbortSignal,
 ): Promise<void> {
-  if (peer.iceGatheringState === "complete") {
+  if (peer.iceGatheringState === "complete" || signal?.aborted) {
     return Promise.resolve();
   }
   return new Promise<void>((resolve) => {
@@ -171,6 +172,7 @@ export function waitForIceGathering(
       }
       settled = true;
       clock.clearTimeout(timer);
+      signal?.removeEventListener("abort", done);
       if (peer.onicegatheringstatechange === onStateChange) {
         peer.onicegatheringstatechange = prevHandler;
       }
@@ -185,6 +187,7 @@ export function waitForIceGathering(
     };
 
     const timer = clock.setTimeout(done, budgetMs);
+    signal?.addEventListener("abort", done, { once: true });
     peer.onicegatheringstatechange = onStateChange;
   });
 }
@@ -267,10 +270,24 @@ export class DirectWebRtcCarrier {
       if (this.closed) {
         return;
       }
-      const bytes =
-        event.data instanceof Uint8Array
-          ? event.data
-          : new Uint8Array(event.data);
+      const raw: unknown = event.data;
+      let bytes: Uint8Array;
+      if (raw instanceof Uint8Array) {
+        bytes = raw;
+      } else if (raw instanceof ArrayBuffer) {
+        bytes = new Uint8Array(raw);
+      } else if (ArrayBuffer.isView(raw)) {
+        bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+      } else {
+        this.emitOrBuffer({
+          type: "error",
+          error: new DirectPathError(
+            "attach_failed",
+            "Unexpected non-binary DataChannel message",
+          ),
+        });
+        return;
+      }
       this.emitOrBuffer({ type: "message", data: bytes });
     };
 
@@ -294,15 +311,18 @@ export class DirectWebRtcCarrier {
     };
 
     this.peer.onconnectionstatechange = () => {
-      if (this.peer.connectionState === "failed") {
-        this.finish("ice_failed");
-      }
+      this.handleConnectionStateChange();
     };
 
-    if (this.channel.readyState === "open") {
-      this.emitOrBuffer({ type: "open" });
-    } else if (this.channel.readyState === "closed") {
-      this.finish("channel_closed");
+    this.handleConnectionStateChange();
+    this.handleIceStateChange();
+
+    if (!this.closed) {
+      if (this.channel.readyState === "open") {
+        this.emitOrBuffer({ type: "open" });
+      } else if (this.channel.readyState === "closed") {
+        this.finish("channel_closed");
+      }
     }
   }
 
@@ -350,19 +370,25 @@ export class DirectWebRtcCarrier {
       );
     }
 
-    if (this.channel.readyState !== "open") {
-      if (this.pendingOutboundQueue.length >= this.maxPendingFrames) {
-        throw new DirectPathError(
-          "capacity",
-          "Outbound carrier queue is full while connecting",
-        );
-      }
-      return new Promise<void>((resolve, reject) => {
-        this.pendingOutboundQueue.push({ frame, resolve, reject });
-      });
+    if (
+      this.channel.readyState !== "open" &&
+      this.pendingOutboundQueue.length >= this.maxPendingFrames
+    ) {
+      throw new DirectPathError(
+        "capacity",
+        "Outbound carrier queue is full while connecting",
+      );
     }
 
-    await this.sendImmediate(frame);
+    const promise = new Promise<void>((resolve, reject) => {
+      this.pendingOutboundQueue.push({ frame, resolve, reject });
+    });
+
+    if (this.channel.readyState === "open") {
+      void this.flushPendingOutboundQueue();
+    }
+
+    return promise;
   }
 
   close(reason: DirectRouteFailureReason = "channel_closed"): void {
@@ -445,6 +471,17 @@ export class DirectWebRtcCarrier {
    * Defect fix: allows ICE consent recovery during brief mobile handoffs instead
    * of tearing down immediately on `iceConnectionState === "disconnected"`.
    */
+  private handleConnectionStateChange(): void {
+    if (this.closed) {
+      return;
+    }
+    if (this.peer.connectionState === "failed") {
+      this.finish("ice_failed");
+    } else if (this.peer.connectionState === "closed") {
+      this.finish("channel_closed");
+    }
+  }
+
   private handleIceStateChange(): void {
     if (this.closed) {
       return;
@@ -454,11 +491,19 @@ export class DirectWebRtcCarrier {
       this.finish("ice_failed");
       return;
     }
+    if (iceState === "closed") {
+      this.finish("channel_closed");
+      return;
+    }
     if (iceState === "disconnected") {
       if (this.iceGraceTimer === null) {
         this.iceGraceTimer = this.clock.setTimeout(() => {
           this.iceGraceTimer = null;
-          if (!this.closed && this.peer.iceConnectionState === "disconnected") {
+          if (
+            !this.closed &&
+            this.peer.iceConnectionState !== "connected" &&
+            this.peer.iceConnectionState !== "completed"
+          ) {
             this.finish("ice_disconnected");
           }
         }, this.iceDisconnectedGraceMs);
@@ -571,17 +616,28 @@ export async function negotiateWebRtcCarrier(
     }
   };
 
+  const throwIfAborted = (): void => {
+    if (options.signal?.aborted) {
+      throw new DirectPathError("offer_refused", "WebRTC negotiation aborted");
+    }
+  };
+
   try {
+    throwIfAborted();
     channel = peer.createDataChannel(DATA_CHANNEL_LABEL, { ordered: true });
     channel.binaryType = "arraybuffer";
 
     const offerDesc = await peer.createOffer();
+    throwIfAborted();
     await peer.setLocalDescription(offerDesc);
+    throwIfAborted();
     await waitForIceGathering(
       peer,
       options.clock,
       options.iceGatherBudgetMs ?? ICE_GATHER_BUDGET_MS,
+      options.signal,
     );
+    throwIfAborted();
 
     const localSdp = peer.localDescription?.sdp ?? offerDesc.sdp;
     const payload: WebRtcOffer = {
@@ -597,8 +653,10 @@ export async function negotiateWebRtcCarrier(
       timeoutMs: options.offerTimeoutMs ?? DEFAULT_OFFER_TIMEOUT_MS,
       externalSignal: options.signal,
     });
+    throwIfAborted();
 
     await peer.setRemoteDescription({ type: "answer", sdp: answer.sdp });
+    throwIfAborted();
 
     return new DirectWebRtcCarrier({
       sessionId: answer.sessionId,

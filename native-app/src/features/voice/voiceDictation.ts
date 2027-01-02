@@ -243,12 +243,18 @@ export function voiceDictationReducer(
       };
 
     case "DICTATION_PARTIAL":
+      if (!state.open || state.sending || state.resultLocked) {
+        return state;
+      }
       return {
         ...state,
         text: joinUtterance(state.committedText, action.partial),
       };
 
     case "DICTATION_FINAL": {
+      if (!state.open || state.sending || state.resultLocked) {
+        return state;
+      }
       const committedText = joinUtterance(state.committedText, action.finalText);
       return {
         ...state,
@@ -311,16 +317,21 @@ export function voiceDictationReducer(
     }
 
     case "OFFLINE_QUEUE_UPDATED": {
-      const nextResult = action.updatedResult ?? state.result;
+      if (action.updatedResult === null) {
+        return {
+          ...state,
+          offlineQueue: action.offlineQueue,
+        };
+      }
+      const nextResult = action.updatedResult;
       const allSucceeded =
-        nextResult !== null &&
         nextResult.outcomes.length > 0 &&
         nextResult.outcomes.every((o) => o.state.state !== "failed");
       return {
         ...state,
         offlineQueue: action.offlineQueue,
         result: nextResult,
-        resultLocked: nextResult !== null && nextResult.outcomes.length > 0,
+        resultLocked: nextResult.outcomes.length > 0,
         committedText: allSucceeded ? "" : state.committedText,
         text: allSucceeded ? "" : state.text,
       };
@@ -399,6 +410,8 @@ export class VoiceDictationController {
   // Defect fix: synchronous in-flight guard so same-tick double taps cannot double-dispatch.
   private dispatchInFlight = false;
   private flushInFlight = false;
+  private sessionEpoch = 0;
+  private dictionarySaveSeq = 0;
   private readonly confirmedRequestIds = new Set<string>();
 
   constructor(deps: VoiceDictationControllerDeps) {
@@ -425,6 +438,9 @@ export class VoiceDictationController {
     readonly autoStart?: boolean;
     readonly scheduledSendMinutes?: number;
   }): void {
+    this.sessionEpoch += 1;
+    this.dictionarySaveSeq += 1;
+    this.dispatchInFlight = false;
     this.emit({
       type: "OPEN",
       sessions: options.sessions,
@@ -451,6 +467,8 @@ export class VoiceDictationController {
   }
 
   forceClose(): void {
+    this.sessionEpoch += 1;
+    this.dispatchInFlight = false;
     if (this.state.dictating) {
       this.deps.dictationEngine.stop();
     }
@@ -515,8 +533,10 @@ export class VoiceDictationController {
   }
 
   async saveDictionaryDraft(): Promise<ParsedDictionaryDraft> {
+    const seq = ++this.dictionarySaveSeq;
+    const draftSnapshot = this.state.dictionaryDraft;
     const parsed = parseDictionaryDraft(
-      this.state.dictionaryDraft,
+      draftSnapshot,
       this.deps.dictionaryLimits,
     );
     let persisted = false;
@@ -527,11 +547,24 @@ export class VoiceDictationController {
         persisted = false;
       }
     }
-    this.emit({
+    if (seq !== this.dictionarySaveSeq) {
+      return parsed;
+    }
+    const action: VoiceDictationAction = {
       type: "DICTIONARY_SAVED",
       hints: parsed.entries,
       status: persisted ? "saved" : "session_only",
-    });
+    };
+    if (this.state.dictionaryDraft !== draftSnapshot) {
+      const liveDraft = this.state.dictionaryDraft;
+      this.state = {
+        ...voiceDictationReducer(this.state, action),
+        dictionaryDraft: liveDraft,
+      };
+      this.deps.onStateChange?.(this.state);
+    } else {
+      this.emit(action);
+    }
     return parsed;
   }
 
@@ -547,11 +580,13 @@ export class VoiceDictationController {
       return null;
     }
 
+    const epoch = this.sessionEpoch;
     this.dispatchInFlight = true;
-    if (this.state.dictating) {
+    const wasDictating = this.state.dictating;
+    this.emit({ type: "DISPATCH_START" });
+    if (wasDictating) {
       this.deps.dictationEngine.stop();
     }
-    this.emit({ type: "DISPATCH_START" });
 
     // Preserve target ordering as shown in the session list.
     const orderedTargets = this.state.sessions.filter((session) =>
@@ -574,6 +609,9 @@ export class VoiceDictationController {
         sendChoice,
         scheduledSendMinutes,
       );
+      if (this.sessionEpoch !== epoch) {
+        return null;
+      }
       const retryableSessionIds = outcomes
         .filter((o) => o.state.state === "failed" && o.retryable)
         .map((o) => o.sessionId);
@@ -587,7 +625,9 @@ export class VoiceDictationController {
       this.emit({ type: "DISPATCH_COMPLETE", result, queuedItems });
       return result;
     } finally {
-      this.dispatchInFlight = false;
+      if (this.sessionEpoch === epoch) {
+        this.dispatchInFlight = false;
+      }
     }
   }
 
@@ -605,6 +645,7 @@ export class VoiceDictationController {
       return null;
     }
 
+    const epoch = this.sessionEpoch;
     this.dispatchInFlight = true;
     this.emit({ type: "DISPATCH_START" });
 
@@ -624,6 +665,9 @@ export class VoiceDictationController {
         currentResult.sendChoice,
         currentResult.scheduledSendMinutes,
       );
+      if (this.sessionEpoch !== epoch) {
+        return null;
+      }
       const retriedBySession = new Map(
         retriedOutcomes.map((o) => [o.sessionId, o]),
       );
@@ -645,7 +689,9 @@ export class VoiceDictationController {
       });
       return nextResult;
     } finally {
-      this.dispatchInFlight = false;
+      if (this.sessionEpoch === epoch) {
+        this.dispatchInFlight = false;
+      }
     }
   }
 
@@ -665,15 +711,16 @@ export class VoiceDictationController {
 
     this.flushInFlight = true;
     try {
-      const remaining: OfflineQueuedDispatch[] = [];
-      let updatedResult = this.state.result;
+      const snapshot = [...this.state.offlineQueue];
+      const removedRequestIds = new Set<string>();
+      const processedOutcomes = new Map<string, DictationTargetOutcome>();
 
-      for (const item of this.state.offlineQueue) {
+      for (const item of snapshot) {
         if (this.confirmedRequestIds.has(item.requestId)) {
+          removedRequestIds.add(item.requestId);
           continue;
         }
         if (!this.deps.network.isOnline()) {
-          remaining.push(item);
           continue;
         }
 
@@ -687,28 +734,56 @@ export class VoiceDictationController {
         });
 
         if (outcome.state.state === "failed" && !this.deps.network.isOnline()) {
-          remaining.push(item);
           continue;
         }
 
-        if (updatedResult !== null) {
-          const nextOutcomes = updatedResult.outcomes.map((existing) =>
-            existing.requestId === item.requestId ? outcome : existing,
-          );
+        processedOutcomes.set(item.requestId, outcome);
+      }
+
+      const liveResult = this.state.result;
+      const liveResultRequestIds = new Set(
+        liveResult?.outcomes.map((o) => o.requestId) ?? [],
+      );
+      let updatedResult: DictationDispatchResult | null = null;
+      if (liveResult !== null) {
+        let matchedAny = false;
+        const nextOutcomes = liveResult.outcomes.map((existing) => {
+          const updated = processedOutcomes.get(existing.requestId);
+          if (updated !== undefined) {
+            matchedAny = true;
+            return updated;
+          }
+          return existing;
+        });
+        if (matchedAny) {
           const retryableSessionIds = nextOutcomes
             .filter((o) => o.state.state === "failed" && o.retryable)
             .map((o) => o.sessionId);
           updatedResult = {
-            ...updatedResult,
+            ...liveResult,
             outcomes: nextOutcomes,
             retryableSessionIds,
           };
         }
       }
 
+      const nextQueue = this.state.offlineQueue.filter((item) => {
+        if (removedRequestIds.has(item.requestId)) {
+          return false;
+        }
+        const outcome = processedOutcomes.get(item.requestId);
+        if (outcome === undefined) {
+          return true;
+        }
+        if (outcome.state.state === "failed" && outcome.retryable) {
+          return !liveResultRequestIds.has(item.requestId);
+        }
+        return false;
+      });
+
       this.emit({
         type: "OFFLINE_QUEUE_UPDATED",
-        offlineQueue: remaining,
+        offlineQueue: nextQueue,
         updatedResult,
       });
     } finally {

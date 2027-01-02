@@ -400,4 +400,165 @@ describe("VoiceDictationController", () => {
     controller.forceClose();
     expect(controller.getState().open).toBe(false);
   });
+
+  it("ignores stale in-flight send after forceClose and reopen without blocking or wiping new draft", async () => {
+    let resolveFirst: ((val: unknown) => void) | null = null;
+    const { controller } = setup({
+      submitImpl: () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        }),
+    });
+
+    controller.open({
+      sessions: SESSIONS,
+      initialSessionIds: ["s1"],
+      hints: [],
+    });
+    controller.editText("old draft");
+    const oldSend = controller.send();
+
+    controller.forceClose();
+    controller.open({
+      sessions: SESSIONS,
+      initialSessionIds: ["s1"],
+      hints: [],
+    });
+    controller.editText("new draft");
+
+    // Reopened sheet must not be blocked by the stale in-flight send.
+    controller.toggleMic();
+    expect(controller.getState().dictating).toBe(true);
+
+    resolveFirst?.({ ok: true, status: "sent" });
+    expect(await oldSend).toBeNull();
+    expect(controller.getState().text).toBe("new draft");
+    expect(controller.getState().resultLocked).toBe(false);
+  });
+
+  it("preserves newly queued offline messages, newer drafts, and unsurfaced retryable failures during flushOfflineQueue", async () => {
+    let releaseFirstFlush: ((val: unknown) => void) | null = null;
+    let calls = 0;
+    const { controller, setOnline } = setup({
+      online: false,
+      submitImpl: () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise((resolve) => {
+            releaseFirstFlush = resolve;
+          });
+        }
+        return Promise.resolve({
+          ok: false,
+          status: "failed",
+          retryable: true,
+          errorCode: "SERVER_500",
+          errorMessage: "Temporary failure",
+        });
+      },
+    });
+
+    controller.open({
+      sessions: SESSIONS,
+      initialSessionIds: ["s1"],
+      hints: [],
+    });
+    controller.editText("first offline");
+    await controller.send();
+
+    setOnline(true);
+    const flushPromise = controller.flushOfflineQueue();
+
+    // User starts a new message and queues a second offline message while flush is in flight.
+    controller.startNewMessage();
+    controller.editText("second offline");
+    setOnline(false);
+    await controller.send();
+
+    // User starts typing a third draft.
+    controller.startNewMessage();
+    controller.editText("active draft");
+
+    setOnline(true);
+    releaseFirstFlush?.({ ok: true, status: "sent" });
+    await flushPromise;
+
+    expect(controller.getState().text).toBe("active draft");
+    expect(controller.getState().resultLocked).toBe(false);
+    expect(controller.getState().offlineQueue).toHaveLength(1);
+    expect(controller.getState().offlineQueue[0]?.text).toBe("second offline");
+
+    // Flushing second offline fails with retryable 500 while online and not surfaced in result -> stays queued.
+    await controller.flushOfflineQueue();
+    expect(controller.getState().offlineQueue).toHaveLength(1);
+    expect(controller.getState().offlineQueue[0]?.text).toBe("second offline");
+  });
+
+  it("ignores trailing dictation partials and finals while sending or resultLocked", async () => {
+    let resolveSend: ((val: unknown) => void) | null = null;
+    const { controller, dictationEngine } = setup({
+      submitImpl: () =>
+        new Promise((resolve) => {
+          resolveSend = resolve;
+        }),
+    });
+
+    controller.open({
+      sessions: SESSIONS,
+      initialSessionIds: ["s1"],
+      hints: [],
+      autoStart: true,
+    });
+    dictationEngine.callbacks?.onFinal("initial");
+
+    const sendPromise = controller.send();
+    dictationEngine.callbacks?.onPartial("trailing partial");
+    dictationEngine.callbacks?.onFinal("trailing final");
+    expect(controller.getState().text).toBe("initial");
+
+    resolveSend?.({ ok: true, status: "sent" });
+    await sendPromise;
+    expect(controller.getState().text).toBe("");
+
+    dictationEngine.callbacks?.onPartial("late partial");
+    dictationEngine.callbacks?.onFinal("late final");
+    expect(controller.getState().text).toBe("");
+    expect(controller.getState().committedText).toBe("");
+  });
+
+  it("preserves concurrent dictionary draft edits and ignores out-of-order stale saves", async () => {
+    const resolvers: Array<(ok: boolean) => void> = [];
+    const storage: DictionaryHintStorage = {
+      save: () =>
+        new Promise<boolean>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    };
+    const { controller } = setup({ storage });
+    controller.open({
+      sessions: SESSIONS,
+      initialSessionIds: ["s1"],
+      hints: [],
+    });
+
+    controller.setDictionaryDraft("first");
+    const save1 = controller.saveDictionaryDraft();
+
+    controller.setDictionaryDraft("second");
+    const save2 = controller.saveDictionaryDraft();
+
+    controller.setDictionaryDraft("typing third");
+
+    // Second save resolves before first save.
+    resolvers[1]?.(true);
+    await save2;
+    expect(controller.getState().dictionaryHints).toEqual(["second"]);
+    expect(controller.getState().dictionaryDraft).toBe("typing third");
+
+    // Stale first save resolves last and must not overwrite newer hints or draft.
+    resolvers[0]?.(true);
+    await save1;
+    expect(controller.getState().dictionaryHints).toEqual(["second"]);
+    expect(controller.getState().dictionaryDraft).toBe("typing third");
+  });
 });

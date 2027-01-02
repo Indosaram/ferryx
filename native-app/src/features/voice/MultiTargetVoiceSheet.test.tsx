@@ -421,4 +421,119 @@ describe("MultiTargetVoiceSheet", () => {
       expect.arrayContaining([expect.objectContaining({ flexDirection: "column" })]),
     );
   });
+
+  it("stops network dictation and keeps stop button enabled when going offline mid-dictation", async () => {
+    const handle = createMockDictation({ requiresNetwork: true, dictating: true });
+    const baseProps = makeProps({ offline: false, dictation: handle.controller });
+    const { getByTestId, rerender } = await render(<MultiTargetVoiceSheet {...baseProps} />);
+
+    await rerender(<MultiTargetVoiceSheet {...baseProps} offline={true} />);
+    expect(handle.stopMock).toHaveBeenCalledTimes(1);
+    expect(getByTestId("voice-mic-button").props.accessibilityState.disabled).toBe(false);
+
+    await fireEvent.press(getByTestId("voice-mic-button"));
+    expect(handle.toggleMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("applies initialSessionIds when sessions load asynchronously after mount", async () => {
+    const baseProps = makeProps({
+      loading: true,
+      sessions: [],
+      initialSessionIds: ["s1", "s2"],
+    });
+    const { getByTestId, rerender } = await render(<MultiTargetVoiceSheet {...baseProps} />);
+
+    await rerender(<MultiTargetVoiceSheet {...baseProps} loading={false} sessions={SESSIONS} />);
+    expect(getByTestId("session-chip-s1").props.accessibilityState.checked).toBe(true);
+    expect(getByTestId("session-chip-s2").props.accessibilityState.checked).toBe(true);
+    expect(getByTestId("session-chip-s3").props.accessibilityState.checked).toBe(false);
+  });
+
+  it("stops active dictation when sheet is closed externally via open=false", async () => {
+    const handle = createMockDictation({ dictating: true });
+    const baseProps = makeProps({ open: true, dictation: handle.controller });
+    const { rerender } = await render(<MultiTargetVoiceSheet {...baseProps} />);
+
+    await rerender(<MultiTargetVoiceSheet {...baseProps} open={false} />);
+    expect(handle.stopMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("ignores trailing dictation events while sending and after resultLocked", async () => {
+    let resolveDispatch: ((value: DispatchResult) => void) | null = null;
+    const onDispatch = jest.fn<Promise<DispatchResult>, [Parameters<MultiTargetVoiceSheetProps["onDispatch"]>[0]]>(
+      () =>
+        new Promise<DispatchResult>((resolve) => {
+          resolveDispatch = resolve;
+        }),
+    );
+    const handle = createMockDictation({ dictating: true });
+    const { getByTestId } = await render(
+      <MultiTargetVoiceSheet {...makeProps({ dictation: handle.controller, onDispatch })} />,
+    );
+
+    await fireEvent.changeText(getByTestId("voice-transcript-input"), "Ship it");
+    await fireEvent.press(getByTestId("voice-send-button"));
+
+    await act(() => {
+      handle.emitPartial("trailing partial");
+      handle.emitFinal("trailing final");
+    });
+    expect(getByTestId("voice-transcript-input").props.value).toBe("Ship it");
+
+    await act(async () => {
+      resolveDispatch?.({
+        outcomes: [{ sessionId: "s1", sessionLabel: "Backend API", state: { state: "sent", label: "Sent" } }],
+        retryableSessionIds: [],
+      });
+    });
+
+    await waitFor(() => {
+      expect(getByTestId("voice-transcript-input").props.value).toBe("");
+    });
+
+    await act(() => {
+      handle.emitPartial("late partial");
+      handle.emitFinal("late final");
+    });
+    expect(getByTestId("voice-transcript-input").props.value).toBe("");
+  });
+
+  it("preserves unsaved dictionary draft across panel collapse and does not revert on save before prop sync", async () => {
+    const onSaveDictionary = jest
+      .fn<Promise<boolean>, [readonly string[]]>()
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false);
+
+    const { getByTestId } = await render(
+      <MultiTargetVoiceSheet
+        {...makeProps({
+          dictionaryHints: ["alpha"],
+          onSaveDictionary,
+        })}
+      />,
+    );
+
+    await fireEvent.press(getByTestId("dictionary-toggle"));
+    await fireEvent.changeText(getByTestId("dictionary-input"), "beta\ngamma");
+
+    // Collapse and reopen without saving -> unsaved draft is preserved.
+    await fireEvent.press(getByTestId("dictionary-toggle"));
+    await fireEvent.press(getByTestId("dictionary-toggle"));
+    expect(getByTestId("dictionary-input").props.value).toBe("beta\ngamma");
+
+    // Save resolves true before dictionaryHints prop updates -> draft stays saved entries, not stale "alpha".
+    await fireEvent.press(getByTestId("dictionary-save-button"));
+    await waitFor(() => {
+      expect(getByTestId("dictionary-notice").props.children).toBe("Saved.");
+    });
+    expect(getByTestId("dictionary-input").props.value).toBe("beta\ngamma");
+
+    // Edit and save resolves false -> draft is not reverted to stale "alpha".
+    await fireEvent.changeText(getByTestId("dictionary-input"), "delta");
+    await fireEvent.press(getByTestId("dictionary-save-button"));
+    await waitFor(() => {
+      expect(getByTestId("dictionary-notice").props.children).toContain("Could not save the dictionary");
+    });
+    expect(getByTestId("dictionary-input").props.value).toBe("delta");
+  });
 });
