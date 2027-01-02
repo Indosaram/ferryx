@@ -1,15 +1,14 @@
 import { NavigationContainer } from "@react-navigation/native";
 import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import { act, fireEvent, render, screen } from "@testing-library/react-native";
-import { Text as RNText } from "react-native";
 import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-context";
 
-import { settle } from "../../../connection/testing/fakes";
+import { fakeNetwork, manualClock, settle } from "../../../connection/testing/fakes";
 import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
 import { layOut, openRow } from "../../testing/phone";
 import { MailError } from "../data/errors";
 import { MailStoreProvider } from "../data/MailProvider";
-import type { MailStore } from "../data/store";
+import { createMailStore } from "../data/store";
 import { account, fakePhoneMail } from "../data/testing";
 import type * as Wire from "../data/wire";
 import { MailNoticeProvider } from "../reader/Notices";
@@ -70,17 +69,9 @@ async function openCalendar(answers: Answers = {}) {
     ...answers,
   });
 
-  const store = {
-    source: mail.phone,
-    accounts: {
-      get: () => ({ value: accounts, error: null, reading: false }),
-      subscribe: () => () => {},
-      refresh: async () => undefined,
-    },
-  } as unknown as MailStore;
+  const store = createMailStore(mail.phone, { clock: manualClock(), network: fakeNetwork().port });
 
   const openedEvents: string[] = [];
-  const createdDrafts: { start: string; allDay: boolean }[] = [];
 
   await render(
     <SafeAreaProvider initialMetrics={initialWindowMetrics}>
@@ -92,15 +83,9 @@ async function openCalendar(answers: Answers = {}) {
                 <Stack.Screen name="MailCalendar" component={CalendarScreen as never} />
                 <Stack.Screen name="MailCalendars" component={CalendarsSheet as never} />
                 <Stack.Screen name="MailEvent">
-                  {({ route }: { route: { params?: { id: string } } }) => {
-                    if (route.params?.id) openedEvents.push(route.params.id);
-                    return <RNText testID="opened-event">{route.params?.id}</RNText>;
-                  }}
-                </Stack.Screen>
-                <Stack.Screen name="MailEventEdit">
-                  {({ route }: { route: { params?: { start: string; allDay: boolean } } }) => {
-                    if (route.params) createdDrafts.push(route.params);
-                    return <RNText testID="opened-edit">{route.params?.start}</RNText>;
+                  {({ route }) => {
+                    openedEvents.push((route.params as { id: string }).id);
+                    return null;
                   }}
                 </Stack.Screen>
               </Stack.Navigator>
@@ -111,7 +96,7 @@ async function openCalendar(answers: Answers = {}) {
     </SafeAreaProvider>,
   );
   await act(settle);
-  return { mail, openedEvents, createdDrafts };
+  return { mail, openedEvents };
 }
 
 test("selecting a day shows its events and tapping one navigates to MailEvent", async () => {

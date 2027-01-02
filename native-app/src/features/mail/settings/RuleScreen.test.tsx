@@ -4,9 +4,10 @@ import { act, fireEvent, render, screen } from "@testing-library/react-native";
 import { Alert, type AlertButton } from "react-native";
 import { SafeAreaProvider, initialWindowMetrics } from "react-native-safe-area-context";
 
-import { settle } from "../../../connection/testing/fakes";
+import { fakeNetwork, manualClock, settle } from "../../../connection/testing/fakes";
 import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
-import { MailError, MailStoreProvider, type MailStore, type Wire } from "../data";
+import { MailError, MailStoreProvider, type Wire } from "../data";
+import { createMailStore } from "../data/store";
 import { account, fakePhoneMail, folder } from "../data/testing";
 import { MailNoticeProvider } from "../reader/Notices";
 import { RuleScreen } from "./RuleScreen";
@@ -46,15 +47,6 @@ const screened = (email: string, status: Wire.ScreenedSender["status"] = "pendin
   latest_email_id: null,
 });
 
-function createStore(mail: ReturnType<typeof fakePhoneMail>, accounts: readonly Wire.AccountSummary[]): MailStore {
-  const snapshot = { value: accounts, error: null, reading: false };
-  return {
-    source: mail.phone,
-    accounts: { get: () => snapshot, subscribe: () => () => {}, refresh: async () => undefined },
-    onEvent: (listener) => mail.phone.subscribe(listener),
-  } as unknown as MailStore;
-}
-
 async function openRules(answers: Answers = {}, accounts = [account("a")], initialRoute: keyof StackParams = "MailRules", ruleParams?: StackParams["MailRule"]) {
   const mail = fakePhoneMail({
     ListAccounts: () => [...accounts],
@@ -64,8 +56,8 @@ async function openRules(answers: Answers = {}, accounts = [account("a")], initi
     GetAppSetting: () => "false",
     ...answers,
   });
-  const store = createStore(mail, accounts);
-  render(
+  const store = createMailStore(mail.phone, { clock: manualClock(), network: fakeNetwork().port });
+  await render(
     <SafeAreaProvider initialMetrics={initialWindowMetrics}>
       <ThemeProvider storage={createMemoryThemeStorage()}>
         <MailStoreProvider store={store}>
@@ -130,15 +122,15 @@ test("validates a new rule and creates it disabled when turned off", async () =>
     { accountId: "a" },
   );
 
-  fireEvent.press(screen.getByTestId("rule-save"));
+  await fireEvent.press(screen.getByTestId("rule-save"));
   await act(settle);
   expect(mail.called("CreateMailRule")).toEqual([]);
 
-  fireEvent.changeText(screen.getByTestId("rule-name"), "Acme");
-  fireEvent.changeText(screen.getByTestId("condition-value-0"), "acme.com");
-  fireEvent.changeText(screen.getByTestId("action-folder-0"), "Receipts");
-  fireEvent.press(screen.getByTestId("rule-enabled"));
-  fireEvent.press(screen.getByTestId("rule-save"));
+  await fireEvent.changeText(screen.getByTestId("rule-name"), "Acme");
+  await fireEvent.changeText(screen.getByTestId("condition-value-0"), "acme.com");
+  await fireEvent.changeText(screen.getByTestId("action-folder-0"), "Receipts");
+  await fireEvent.press(screen.getByTestId("rule-enabled"));
+  await fireEvent.press(screen.getByTestId("rule-save"));
   await act(settle);
 
   expect(mail.called("CreateMailRule")).toEqual([
@@ -163,7 +155,7 @@ test("rolls back a failed gatekeeper toggle and approves a pending sender", asyn
     },
   });
 
-  fireEvent.press(screen.getByTestId("gatekeeper-switch"));
+  await fireEvent.press(screen.getByTestId("gatekeeper-switch"));
   await act(settle);
   expect(screen.getByTestId("gatekeeper-switch").props.accessibilityState.checked).toBe(false);
 

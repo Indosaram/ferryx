@@ -402,7 +402,8 @@ describe("menus", () => {
   });
 
   test("the undo of one button leaves the others where they were put since", async () => {
-    await open([full(1)]);
+    let stored: string | null = null;
+    await open([full(1)], { answers: { GetAppSetting: () => stored, SetAppSetting: (_key, value) => ((stored = JSON.stringify(value)), null) } });
     await choose("mail-action-star", "Hide this button");
     await choose("mail-action-archive", "Move to the menu");
     await press(screen.getByText("Undo"));

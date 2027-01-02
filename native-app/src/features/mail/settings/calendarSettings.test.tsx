@@ -103,7 +103,7 @@ test("deletes a category only after confirmation", async () => {
 });
 
 test("subscribes to a holiday calendar and exports ICS", async () => {
-  const share = jest.spyOn(Share, "share").mockResolvedValue({ action: Share.sharedAction });
+  const share = jest.spyOn(Share, "share").mockResolvedValue({ action: Share.sharedAction, activityType: undefined });
   const app = await openCalendarSettings({
     SubscribeHolidayCalendar: () => ({ calendars_synced: 1, events_upserted: 12, events_deleted: 0, reauthorize_required: false }),
     ExportCalendarIcs: () => "BEGIN:VCALENDAR\nEND:VCALENDAR",

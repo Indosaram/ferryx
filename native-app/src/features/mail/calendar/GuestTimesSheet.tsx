@@ -2,7 +2,6 @@ import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { StyleSheet, View } from "react-native";
 
-import { isMailRateLimited } from "../../../../../ui/src/mail/app/mail_errors";
 import { Button, ErrorNote, Loading, Row, RowGroup, Sheet, space, Text, TextField } from "../../../ui";
 import { mailError, useMailStore, type Wire } from "../data";
 import type { MailParams } from "../lists/params";
@@ -59,6 +58,11 @@ function setCachedFreeBusy(key: string, data: Wire.GoogleCalendarFreeBusyRespons
   }
   freeBusyCache.set(key, { timestamp: now, data });
 }
+
+const isRateLimited = (error: unknown): boolean => {
+  const { code, details } = mailError(error);
+  return code === "MAIL_RATE_LIMITED" || details.kind === "rate_limit";
+};
 
 function availableTimeZones(): readonly string[] {
   try {
@@ -240,7 +244,7 @@ export function GuestTimesSheet({ navigation, route: { params } }: Props) {
             break;
           } catch (error) {
             if (!isLatest()) return;
-            if (isMailRateLimited(error) && attempt < 3) {
+            if (isRateLimited(error) && attempt < 3) {
               notices.say(say.guestTimes.rateLimited);
               await wait(delay);
               if (!isLatest()) return;

@@ -191,14 +191,13 @@ function Composer({ navigation, route, written, composition }: Props & { written
     { label: say.smimeEncrypt, icon: "lock", selected: security.smimeEncrypt, onSelect: () => protect({ smimeEncrypt: !security.smimeEncrypt, pgp: false }) },
     { label: say.discard, icon: "delete", destructive: true, onSelect: () => void discard() },
   ];
-  const actions = useRef({ send, choose, more });
-  actions.current = { send, choose, more };
+  const actions = useRef({ choose, more });
+  actions.current = { choose, more };
   const marks = JSON.stringify([now.receipt, plain, security]);
   useLayoutEffect(() => {
     const header: HeaderAction[] = [
       { icon: "attach", label: say.attach, menu: actions.current.choose },
       { icon: "more", label: say.more, menu: actions.current.more },
-      { icon: "sendMail", label: say.send, onPress: () => void actions.current.send() },
     ];
     navigation.setOptions({ title: now.title, ...headerActions(header) });
   }, [navigation, now.title, marks, own]);

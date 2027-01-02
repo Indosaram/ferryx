@@ -1,7 +1,8 @@
 import { act, fireEvent, screen } from "@testing-library/react-native";
 import { Alert, type AlertButton, Share } from "react-native";
 
-import { pickFiles, type PickedFile } from "../../chat/composer/picking";
+import type { PickedFile } from "../../chat/composer/files";
+import { pickFiles } from "../../chat/composer/picking";
 import { MailError, type Wire } from "../data";
 import { isOn, openSettings } from "./testing";
 import { securityWords as say } from "./words/security";
@@ -75,7 +76,7 @@ test("a privacy switch keeps the other settings, and goes back when it was not s
 
 test("PGP keys support generate, file import with discard, export, and confirmed delete", async () => {
   let keys: Wire.PgpKeyInfo[] = [];
-  const share = jest.spyOn(Share, "share").mockResolvedValue({ action: Share.sharedAction });
+  const share = jest.spyOn(Share, "share").mockResolvedValue({ action: Share.sharedAction, activityType: undefined });
   const ask = jest.spyOn(Alert, "alert").mockImplementation(() => undefined);
   const app = await openSecurity({
     ListPgpKeys: () => keys,
@@ -131,7 +132,7 @@ test("PGP keys support generate, file import with discard, export, and confirmed
 
 test("S/MIME certificates support file import with passphrase clearing, export, and confirmed delete", async () => {
   let certs: Wire.SmimeIdentity[] = [];
-  const share = jest.spyOn(Share, "share").mockResolvedValue({ action: Share.sharedAction });
+  const share = jest.spyOn(Share, "share").mockResolvedValue({ action: Share.sharedAction, activityType: undefined });
   const ask = jest.spyOn(Alert, "alert").mockImplementation(() => undefined);
   const app = await openSecurity({
     ListSmimeIdentities: () => certs,

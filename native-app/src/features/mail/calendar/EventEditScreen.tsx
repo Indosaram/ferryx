@@ -375,19 +375,17 @@ export function EventEditScreen({ navigation, route: { params } }: Props) {
     if (!form || !accountId) return;
     const currentGuests = guestsRef.current ? guestsRef.current.finish() : form.guests;
     let cleanup = () => {};
-    const reg = registerGuestTimes({
-      onPick: (start, end) => {
-        cleanup();
-        setForm((prev) =>
-          prev
-            ? {
-                ...prev,
-                start: parseDateTimeLocal(start) ? start : isoToZonedDateTime(start, prev.timeZone),
-                end: parseDateTimeLocal(end) ? end : isoToZonedDateTime(end, prev.timeZone),
-              }
-            : prev,
-        );
-      },
+    const reg = registerGuestTimes((start, end) => {
+      cleanup();
+      setForm((prev) =>
+        prev
+          ? {
+              ...prev,
+              start: parseDateTimeLocal(start) ? start : isoToZonedDateTime(start, prev.timeZone),
+              end: parseDateTimeLocal(end) ? end : isoToZonedDateTime(end, prev.timeZone),
+            }
+          : prev,
+      );
     });
     cleanup = track(reg.dispose);
     navigation.navigate("MailEventGuestTimes", {

@@ -3,7 +3,8 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { Alert, Share, StyleSheet, View } from "react-native";
 
 import { Button, EmptyState, ErrorNote, headerActions, Loading, type MenuAction, Row, RowGroup, Screen, Sheet, space, TextField } from "../../../ui";
-import { type PickedFile, pickFiles } from "../../chat/composer/picking";
+import type { PickedFile } from "../../chat/composer/files";
+import { pickFiles } from "../../chat/composer/picking";
 import { toBase64 } from "../compose/files";
 import { mailError, useMailStore, type Wire } from "../data";
 import type { MailParams } from "../lists/params";

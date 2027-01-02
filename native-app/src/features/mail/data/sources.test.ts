@@ -31,6 +31,7 @@ function phone(engine: Partial<Record<keyof MailEngine, unknown>> = {}) {
     handOff: { of: (action: string) => `handoff:${action}`, run: async () => true },
     enablePush: async () => ({ granted: true, tokenStored: true }),
     notice: (notice: unknown) => notice,
+    alerts: () => ({}),
     links: (listener: (link: string) => void) => ((openLink = listener), () => {}),
   } as unknown as PhoneMailNative;
   const mail = createPhoneMail(native, app.port);

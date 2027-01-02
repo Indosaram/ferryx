@@ -47,6 +47,17 @@ test("mail opens with the inbox, and a message opens from it and is read", async
   expect(mail.called("MarkRead")).toEqual([["m1"]]);
 });
 
+test("mail that is opened again still has its buttons", async () => {
+  const { phone } = await open([inbox(1)]);
+  await act(async () => phone.back());
+  await phone.settled();
+  await press("phone-mail");
+  await phone.settled();
+  await phone.header(say.search);
+  await phone.settled();
+  expect(phone.current()?.name).toBe("MailSearch");
+});
+
 test("archived mail leaves at once, comes back with undo, and moves only after the time to undo", async () => {
   const { mail, phone } = await open([inbox(1, { subject: "Lunch" }), inbox(2, { subject: "Dinner" })]);
   const select = async () => {

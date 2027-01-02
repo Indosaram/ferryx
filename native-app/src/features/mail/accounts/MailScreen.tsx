@@ -44,12 +44,12 @@ export function MailScreen({ navigation, route }: Props) {
   return (
     <MailGate navigation={navigation}>
       <Tour show={showTour} />
-      <OpenMail navigation={navigation} route={route} onOpened={setOpened} />
+      <OpenMail navigation={navigation} route={route} opened={opened} onOpened={setOpened} />
     </MailGate>
   );
 }
 
-function OpenMail({ navigation, route, onOpened }: Props & { onOpened: (opened: boolean) => void }) {
+function OpenMail({ navigation, route, opened, onOpened }: Props & { opened: boolean; onOpened: (opened: boolean) => void }) {
   const { data } = useAccount();
   const open = useOpenMailbox(route.params?.open);
   const places = usePlaces();
@@ -61,6 +61,8 @@ function OpenMail({ navigation, route, onOpened }: Props & { onOpened: (opened: 
     return () => onOpened(false);
   }, [onOpened]);
   useLayoutEffect(() => {
+    // Until the screen around this one knows, it still writes the header of closed mail.
+    if (!opened) return;
     const say = strings.mail;
     const write = () => {
       const from = "accountId" in open.mailbox && open.mailbox.accountId ? open.mailbox.accountId : account;
@@ -88,7 +90,7 @@ function OpenMail({ navigation, route, onOpened }: Props & { onOpened: (opened: 
         { icon: "more", label: listWords.more, menu: more },
       ]),
     });
-  }, [navigation, data, open, places, compose, account, smart]);
+  }, [navigation, opened, data, open, places, compose, account, smart]);
   return <Mailbox key={JSON.stringify(open.mailbox)} open={open} />;
 }
 

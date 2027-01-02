@@ -4,9 +4,10 @@ import { act, fireEvent, render, screen } from "@testing-library/react-native";
 import { Alert, type AlertButton } from "react-native";
 import { SafeAreaProvider, initialWindowMetrics } from "react-native-safe-area-context";
 
-import { settle } from "../../../connection/testing/fakes";
+import { fakeNetwork, manualClock, settle } from "../../../connection/testing/fakes";
 import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
-import { MailError, MailStoreProvider, type MailStore, type Wire } from "../data";
+import { MailError, MailStoreProvider, type Wire } from "../data";
+import { createMailStore } from "../data/store";
 import { account, fakeMailSource } from "../data/testing";
 import type { MailParams } from "../lists/params";
 import { MailNoticeProvider } from "../reader/Notices";
@@ -43,15 +44,8 @@ const tpl = (id: string, more: Partial<Wire.EmailTemplate> = {}): Wire.EmailTemp
 });
 
 async function openScreen(initialRouteName: "MailSignatures" | "MailTemplates", answers: Answers = {}, accounts: Wire.AccountSummary[] = [account("a"), account("b")]) {
-  const mail = fakeMailSource(answers);
-  const store = {
-    source: mail.source,
-    accounts: {
-      get: () => ({ value: accounts, error: null, reading: false }),
-      subscribe: () => () => {},
-      refresh: async () => undefined,
-    },
-  } as unknown as MailStore;
+  const mail = fakeMailSource({ ListAccounts: () => accounts, ...answers });
+  const store = createMailStore(mail.source, { clock: manualClock(), network: fakeNetwork().port });
   const navigation = createNavigationContainerRef<MailParams>();
   await render(
     <SafeAreaProvider initialMetrics={initialWindowMetrics}>

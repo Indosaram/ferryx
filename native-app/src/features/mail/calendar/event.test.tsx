@@ -4,9 +4,10 @@ import { act, fireEvent, render, screen } from "@testing-library/react-native";
 import { Alert, type AlertButton, Linking, View } from "react-native";
 import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-context";
 
-import { settle } from "../../../connection/testing/fakes";
+import { fakeNetwork, manualClock, settle } from "../../../connection/testing/fakes";
 import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
 import { MailError, MailStoreProvider, type Wire } from "../data";
+import { createMailStore } from "../data/store";
 import { fakeMailSource } from "../data/testing";
 import { MailNoticeProvider } from "../reader/Notices";
 import { allDayLastDay, EventScreen, isInternalGoogleOrganizer, parseAttendees } from "./EventScreen";
@@ -20,7 +21,6 @@ type TestStackParams = {
 
 const Stack = createNativeStackNavigator<TestStackParams>();
 type Answers = NonNullable<Parameters<typeof fakeMailSource>[0]>;
-type Store = NonNullable<Parameters<typeof MailStoreProvider>[0]["store"]>;
 
 function makeEvent(more: Partial<Wire.CalendarEvent> = {}): Wire.CalendarEvent {
   return {
@@ -81,7 +81,7 @@ function makeEmail(more: Partial<Wire.Email> = {}): Wire.Email {
 
 async function openEvent(answers: Answers, id = "ev-1") {
   const fake = fakeMailSource(answers);
-  const store = { source: fake.source } as unknown as Store;
+  const store = createMailStore(fake.source, { clock: manualClock(), network: fakeNetwork().port });
   await render(
     <SafeAreaProvider initialMetrics={initialWindowMetrics}>
       <ThemeProvider storage={createMemoryThemeStorage()}>
@@ -104,7 +104,7 @@ async function openEvent(answers: Answers, id = "ev-1") {
 
 async function openInvite(email: Wire.Email, attachments: readonly Wire.Attachment[], answers: Answers) {
   const fake = fakeMailSource(answers);
-  const store = { source: fake.source } as unknown as Store;
+  const store = createMailStore(fake.source, { clock: manualClock(), network: fakeNetwork().port });
   const Host = () => <InviteCard email={email} attachments={attachments} />;
   await render(
     <SafeAreaProvider initialMetrics={initialWindowMetrics}>
@@ -191,6 +191,10 @@ test("EventScreen snoozes reminder and confirms recurring delete scope", async (
     DeleteCalendarEvent: () => null,
   });
 
+  await fireEvent.press(screen.getByTestId("event-snooze-5"));
+  await act(settle);
+  expect(fake.called("SnoozeCalendarEvent")).toEqual([[{ event_id: "ev-1", minutes: 5 }]]);
+
   await fireEvent.press(screen.getByTestId("event-delete"));
   const buttons = alert.mock.calls[0]?.[2] as AlertButton[];
   await act(async () => {
@@ -198,10 +202,6 @@ test("EventScreen snoozes reminder and confirms recurring delete scope", async (
     await settle();
   });
   expect(fake.called("DeleteCalendarEvent")).toEqual([["ev-1", "all"]]);
-
-  await fireEvent.press(screen.getByTestId("event-snooze-5"));
-  await act(settle);
-  expect(fake.called("SnoozeCalendarEvent")).toEqual([[{ event_id: "ev-1", minutes: 5 }]]);
   alert.mockRestore();
 });
 

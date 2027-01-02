@@ -130,18 +130,19 @@ export function DateTimeSheet({ navigation, route: { params } }: Props) {
           {weeks.map((week) => (
             <View key={week[0]!.key} style={styles.week}>
               {week.map((cell) => {
-                if (!cell.iso || cell.day === null) return <View key={cell.key} style={styles.cell} />;
-                const chosen = cell.iso === date;
+                const { iso } = cell;
+                if (!iso || cell.day === null) return <View key={cell.key} style={styles.cell} />;
+                const chosen = iso === date;
                 return (
                   <Touch
                     key={cell.key}
-                    testID={`dt-day-${cell.iso}`}
+                    testID={`dt-day-${iso}`}
                     accessibilityRole="radio"
                     accessibilityState={{ checked: chosen }}
-                    accessibilityLabel={cell.iso}
+                    accessibilityLabel={iso}
                     feedback="dim"
                     onPress={() => {
-                      setDate(cell.iso);
+                      setDate(iso);
                       setProblem(null);
                     }}
                     style={[styles.cell, chosen && { backgroundColor: colors.primary, borderRadius: radius.control }]}
