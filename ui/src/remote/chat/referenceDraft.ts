@@ -324,7 +324,8 @@ export class ReferenceDraftStore {
 
 export const referenceDrafts = new ReferenceDraftStore();
 
-if (typeof window !== "undefined") {
+// React Native has a `window` without events; its drafts live in one process.
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   const onStorage = (event: StorageEvent) => {
     if (event.key) referenceDrafts.refreshStorageKey(event.key);
   };
