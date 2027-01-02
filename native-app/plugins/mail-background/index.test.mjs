@@ -73,7 +73,7 @@ test("the notify extension compiles the mail alert handler, and a build without 
   entitlements.addExtension(project, notify, { sources: ["NotificationService.swift"], version: "1.0.0", buildNumber: "1" });
   expect(addNotifySources(project)).toBe(true);
   addNotifySources(project);
-  const target = project.pbxTargetByName("FerryxNotify");
+  const target = project.pbxNativeTargetSection()[project.findTargetKey('"FerryxNotify"')];
   const phase = target.buildPhases.map(({ value }) => project.hash.project.objects.PBXSourcesBuildPhase[value]).find(Boolean);
   expect(phase.files.map(({ comment }) => comment.split(" ")[0])).toEqual(["NotificationService.swift", "MailAlert.swift", "MailAlertHandler.swift"]);
 });

@@ -7,7 +7,7 @@ jest.mock("react-native-worklets", () => jest.requireActual("react-native-workle
 // The mail engine and its system sheets are native. An engine that never answers leaves mail at "checking".
 jest.mock("../modules/ferryx-mail-background", () => ({ mailFiles: {} }));
 jest.mock("../src/features/mail/data/native", () => ({
-  phoneMailNative: () => ({ launch: () => new Promise(() => {}), refusal: () => null, links: () => () => {} }),
+  phoneMailNative: () => ({ handOff: {}, launch: () => new Promise(() => {}), refusal: () => null, links: () => () => {} }),
 }));
 // The provider draws nothing until the native side reports the window's insets, so give it some. The
 // library itself stays real: a screen that reads the insets with no provider above it fails here too.
