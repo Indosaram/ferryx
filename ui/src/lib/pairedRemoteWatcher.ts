@@ -18,8 +18,14 @@ import { noteMachineAnswered } from "./machineContact";
 import { isPairedProxySessionId, isPairedWorkspaceId } from "./remoteProject";
 import { LAUNCH_PROFILE_HUB_ONLY } from "./rolePanes";
 import { isStandbyBackendSessionId } from "./sessionLifecycle";
-import { onPairedHostPanesChanged, onTerminalRemoteStatus, toIpcError } from "./tauri";
-import type { PairedTerminalStatusDescriptor, TerminalRemoteStatus, TerminalSession } from "./types";
+import { getTerminalRemoteStatus, onPairedHostPanesChanged, onPairedSessionNotSent, onTerminalRemoteStatus, toIpcError } from "./tauri";
+import type {
+  PairedRuntimeStatusTarget,
+  PairedSessionStatus,
+  PairedTerminalStatusDescriptor,
+  TerminalRemoteStatus,
+  TerminalSession,
+} from "./types";
 import type {
   LocalRecoveryAdmissionResult,
   WorkspaceAction,
@@ -160,6 +166,67 @@ export function pairedHostMachineId(hostId: string): string {
   return marker < 0 ? hostId : decodeURIComponent(hostId.slice(marker + "/host/".length));
 }
 
+const PAIRED_STATUS_VERIFY_MAX_ATTEMPTS = 3;
+const pairedNotSentListeners = new Set<(backendSessionId: string) => void>();
+
+export function isPairedNotSentError(error: unknown): boolean {
+  if (!error) return false;
+  const parsed = (typeof toIpcError === "function" ? toIpcError(error) : error) as
+    | { code?: unknown; message?: unknown; details?: unknown }
+    | null
+    | undefined;
+  if (typeof parsed?.code === "string" && parsed.code.trim().toUpperCase() === "PAIRED_NOT_SENT") return true;
+  const details = parsed?.details && typeof parsed.details === "object"
+    ? (parsed.details as Record<string, unknown>)
+    : null;
+  if (typeof details?.message === "string" && details.message.trim() === "PAIRED_NOT_SENT") return true;
+  return typeof parsed?.message === "string" && parsed.message.trim() === "PAIRED_NOT_SENT";
+}
+
+export function notifyPairedNotSent(backendSessionId: string): void {
+  for (const listener of pairedNotSentListeners) listener(backendSessionId);
+}
+
+/**
+ * A "connected" whose generation is below the highest seen, or not above it while the pane is
+ * refused or disconnected, is a doubt: ask the daemon instead of deciding from the number alone.
+ */
+export function isDoubtfulPairedConnected(
+  generation: number,
+  highWater: number,
+  session: Pick<TerminalSession, "recoveryState" | "remoteConnectionState">,
+): boolean {
+  if (generation < highWater) return true;
+  const refusedOrDisconnected =
+    session.recoveryState?.phase === "blocked" || session.remoteConnectionState === "disconnected";
+  return refusedOrDisconnected && generation <= highWater;
+}
+
+export type PairedStatusDecision =
+  | { kind: "connected"; generation: number }
+  | { kind: "refused"; reason: string; failure: NonNullable<PairedSessionStatus["failure"]> }
+  | { kind: "not_connected"; state: PairedSessionStatus["state"]; generation: number; failure: PairedSessionStatus["failure"] }
+  | { kind: "legacy" };
+
+export async function readPairedStatusDecision(
+  backendSessionId: string,
+  readStatus: typeof getTerminalRemoteStatus = getTerminalRemoteStatus,
+): Promise<PairedStatusDecision> {
+  const response = await readStatus(backendSessionId);
+  const paired = response?.paired;
+  if (!paired) return { kind: "legacy" };
+  if (paired.state === "connected" && Number.isSafeInteger(paired.generation) && paired.generation > 0) {
+    return { kind: "connected", generation: paired.generation };
+  }
+  const reason = paired.state === "disconnected" && paired.failure?.kind === "disconnected"
+    ? paired.failure.message
+    : null;
+  if (reason && PAIRED_PERMANENT_BLOCK_CODES.has(reason) && paired.failure) {
+    return { kind: "refused", reason, failure: paired.failure };
+  }
+  return { kind: "not_connected", state: paired.state, generation: paired.generation, failure: paired.failure };
+}
+
 export type PairedRemoteWatcherProject = {
   workspaceId: string;
   target?: { kind: string; hostId?: string } | null;
@@ -292,6 +359,19 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
   const maxObservedGeneration = new Map<string, number>();
   /** What the local daemon last reported of a proxy: its first "connected" can be left from an earlier link. */
   const lastReport = new Map<string, Pick<TerminalRemoteStatus, "state" | "generation">>();
+  const pushSeq = new Map<string, number>();
+  const verifying = new Set<string>();
+  const retryDoubt = new Set<string>();
+  const notSentChecked = new Set<string>();
+
+  const clearSessionTracking = (backendSessionId: string) => {
+    maxObservedGeneration.delete(backendSessionId);
+    lastReport.delete(backendSessionId);
+    pushSeq.delete(backendSessionId);
+    verifying.delete(backendSessionId);
+    retryDoubt.delete(backendSessionId);
+    notSentChecked.delete(backendSessionId);
+  };
 
   const disposeInFlight = (workspaceId: string, sessionId: string) => {
     const key = `${workspaceId}\u0000${sessionId}`;
@@ -315,16 +395,27 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     for (const { workspaceId } of options.listProjects().filter(isPairedProject)) {
       for (const session of Object.values(options.getState(workspaceId)?.sessions ?? {})) {
         const proxy = session.backendSessionId;
-        if (!proxy || !isPairedProxySessionId(proxy) || asked.has(proxy) || told.has(proxy)) continue;
-        if (!isUnreported(session)) continue;
-        asked.add(proxy);
-        void showRefusal(
-          { ...options, getState: (id) => (stopped ? null : options.getState(id)) }, workspaceId, session.id,
-        ).finally(() => {
-          asked.delete(proxy);
-          const latest = options.getState(workspaceId)?.sessions[session.id];
-          if (latest?.backendSessionId === proxy && isUnreported(latest)) told.add(proxy);
-        });
+        if (!proxy || isStandbyBackendSessionId(proxy)) continue;
+        if (isPairedProxySessionId(proxy) && !asked.has(proxy) && !told.has(proxy) && isUnreported(session)) {
+          asked.add(proxy);
+          void showRefusal(
+            { ...options, getState: (id) => (stopped ? null : options.getState(id)) }, workspaceId, session.id,
+          ).finally(() => {
+            asked.delete(proxy);
+            const latest = options.getState(workspaceId)?.sessions[session.id];
+            if (latest?.backendSessionId === proxy && isUnreported(latest)) told.add(proxy);
+          });
+          continue;
+        }
+        // A stale RESTORE_WORKSPACE snapshot may write "connected" over a refused/disconnected pane.
+        if (session.remoteConnectionState === "connected" && !session.recoveryState) {
+          const reported = lastReport.get(proxy);
+          const highWater = maxObservedGeneration.get(proxy) ?? 0;
+          const gen = typeof session.remoteGeneration === "number" ? session.remoteGeneration : 0;
+          if (reported && reported.state !== "connected" && gen <= highWater) {
+            verifyPairedStatus(workspaceId, session.id, proxy, { applyRefusal: true });
+          }
+        }
       }
     }
   };
@@ -380,6 +471,136 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     });
   };
 
+  const applyConnected = (
+    workspaceId: string,
+    sessionId: string,
+    backendSessionId: string,
+    generation: number,
+    owner: PairedRuntimeStatusTarget | null,
+  ) => {
+    const reported = lastReport.get(backendSessionId);
+    lastReport.set(backendSessionId, { state: "connected", generation });
+    if (reported && (reported.state !== "connected" || generation > reported.generation)) {
+      noteMachineAnswered(workspaceId);
+    }
+    maxObservedGeneration.set(backendSessionId, generation);
+    retryDoubt.delete(backendSessionId);
+    disposeInFlight(workspaceId, sessionId);
+    applySessionPatch(workspaceId, sessionId, backendSessionId, (current) => {
+      if (
+        current.remoteConnectionState === "connected" &&
+        current.remoteGeneration === generation &&
+        current.lifecycle === "running" &&
+        current.recoveryState == null &&
+        current.backendUnavailableReason == null &&
+        current.remoteFailure == null &&
+        (!owner || current.ownerSessionId === owner.sessionId)
+      ) {
+        return null;
+      }
+      return {
+        ...current,
+        ...(owner ? { ownerSessionId: owner.sessionId, daemonEpoch: owner.daemonEpoch } : {}),
+        lifecycle: "running",
+        remoteConnectionState: "connected",
+        remoteGeneration: generation,
+        remoteFailure: null,
+        remoteReplayGap: null,
+        recoveryState: null,
+        backendUnavailableReason: null,
+        reconnectLifecycle: "idle",
+        reconnectError: null,
+      };
+    });
+  };
+
+  const verifyPairedStatus = (
+    workspaceId: string,
+    sessionId: string,
+    backendSessionId: string,
+    opts: {
+      candidateGeneration?: number;
+      highWater?: number;
+      owner?: PairedRuntimeStatusTarget | null;
+      applyRefusal?: boolean;
+      attempt?: number;
+    },
+  ) => {
+    if (stopped || verifying.has(backendSessionId)) return;
+    const attempt = opts.attempt ?? 0;
+    const before = options.getState(workspaceId)?.sessions[sessionId];
+    if (!before || before.backendSessionId !== backendSessionId) return;
+    const seqBefore = pushSeq.get(backendSessionId) ?? 0;
+    const genBefore = before.remoteGeneration ?? null;
+    const stateBefore = before.remoteConnectionState ?? null;
+    verifying.add(backendSessionId);
+    void readPairedStatusDecision(backendSessionId)
+      .then((decision) => {
+        verifying.delete(backendSessionId);
+        if (stopped) return;
+        const latest = options.getState(workspaceId)?.sessions[sessionId];
+        if (!latest || latest.backendSessionId !== backendSessionId) return;
+        const pushArrived = (pushSeq.get(backendSessionId) ?? 0) !== seqBefore;
+        const paneChanged =
+          (latest.remoteGeneration ?? null) !== genBefore ||
+          (latest.remoteConnectionState ?? null) !== stateBefore;
+        if (pushArrived || paneChanged) {
+          if (attempt + 1 < PAIRED_STATUS_VERIFY_MAX_ATTEMPTS) {
+            verifyPairedStatus(workspaceId, sessionId, backendSessionId, {
+              ...opts,
+              attempt: attempt + 1,
+            });
+          }
+          return;
+        }
+        retryDoubt.delete(backendSessionId);
+        if (decision.kind === "connected") {
+          applyConnected(workspaceId, sessionId, backendSessionId, decision.generation, opts.owner ?? null);
+          return;
+        }
+        if (decision.kind === "legacy") {
+          if (
+            opts.candidateGeneration != null &&
+            opts.candidateGeneration > 0 &&
+            opts.candidateGeneration >= (opts.highWater ?? 0)
+          ) {
+            applyConnected(workspaceId, sessionId, backendSessionId, opts.candidateGeneration, opts.owner ?? null);
+          }
+          return;
+        }
+        if (decision.kind === "refused" && opts.applyRefusal) {
+          lastReport.set(backendSessionId, { state: "disconnected", generation: 0 });
+          applySessionPatch(workspaceId, sessionId, backendSessionId, (current) => {
+            if ((current.remoteGeneration ?? null) !== genBefore) return null;
+            return {
+              ...refusedPane(current, decision.reason, decision.failure),
+              ...(opts.owner ? { ownerSessionId: opts.owner.sessionId, daemonEpoch: opts.owner.daemonEpoch } : {}),
+            };
+          });
+          return;
+        }
+        if (decision.kind === "not_connected" && opts.applyRefusal) {
+          lastReport.set(backendSessionId, { state: decision.state, generation: decision.generation });
+          applySessionPatch(workspaceId, sessionId, backendSessionId, (current) => {
+            if ((current.remoteGeneration ?? null) !== genBefore || current.recoveryState?.phase === "blocked") {
+              return null;
+            }
+            return {
+              ...current,
+              remoteConnectionState: decision.state,
+              remoteGeneration: decision.generation,
+              remoteFailure: decision.failure ?? null,
+            };
+          });
+        }
+      })
+      .catch(() => {
+        verifying.delete(backendSessionId);
+        notSentChecked.delete(backendSessionId);
+        if (!stopped) retryDoubt.add(backendSessionId);
+      });
+  };
+
   const handleStatus = (status: TerminalRemoteStatus) => {
     if (stopped) return;
     if (!Number.isSafeInteger(status.generation) || status.generation < 0) return;
@@ -405,10 +626,12 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
 
     const ownerTarget = asPairedDescriptor(status.descriptor)?.target;
     const owner = ownerTarget && "machineId" in ownerTarget ? ownerTarget : null;
+    pushSeq.set(backendSessionId, (pushSeq.get(backendSessionId) ?? 0) + 1);
+    notSentChecked.delete(backendSessionId);
 
     if (isGone) {
       disposeInFlight(project.workspaceId, session.id);
-      maxObservedGeneration.delete(backendSessionId);
+      clearSessionTracking(backendSessionId);
       void settleLostPairedPane(options, project, {
         sessionId: session.id,
         backendSessionId,
@@ -419,7 +642,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
 
     if (isCleanExit) {
       disposeInFlight(project.workspaceId, session.id);
-      maxObservedGeneration.delete(backendSessionId);
+      clearSessionTracking(backendSessionId);
       void settleExitedPairedPane(options, project, { sessionId: session.id, backendSessionId, owner });
       return;
     }
@@ -434,44 +657,20 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
 
     if (status.state === "connected") {
       if (status.generation <= 0) return;
-      if (status.generation < highWater) return;
-      const reported = lastReport.get(backendSessionId);
-      lastReport.set(backendSessionId, status);
-      if (reported && (reported.state !== "connected" || status.generation > reported.generation)) {
-        noteMachineAnswered(project.workspaceId);
+      if (isDoubtfulPairedConnected(status.generation, highWater, session)) {
+        verifyPairedStatus(project.workspaceId, session.id, backendSessionId, {
+          candidateGeneration: status.generation,
+          highWater,
+          owner,
+        });
+        return;
       }
-      maxObservedGeneration.set(backendSessionId, status.generation);
-      disposeInFlight(project.workspaceId, session.id);
-      applySessionPatch(project.workspaceId, session.id, backendSessionId, (current) => {
-        if (
-          current.remoteConnectionState === "connected" &&
-          current.remoteGeneration === status.generation &&
-          current.lifecycle === "running" &&
-          current.recoveryState == null &&
-          current.backendUnavailableReason == null &&
-          current.remoteFailure == null &&
-          (!owner || current.ownerSessionId === owner.sessionId)
-        ) {
-          return null;
-        }
-        return {
-          ...current,
-          ...(owner ? { ownerSessionId: owner.sessionId, daemonEpoch: owner.daemonEpoch } : {}),
-          lifecycle: "running",
-          remoteConnectionState: "connected",
-          remoteGeneration: status.generation,
-          remoteFailure: null,
-          remoteReplayGap: null,
-          recoveryState: null,
-          backendUnavailableReason: null,
-          reconnectLifecycle: "idle",
-          reconnectError: null,
-        };
-      });
+      applyConnected(project.workspaceId, session.id, backendSessionId, status.generation, owner);
       return;
     }
 
     lastReport.set(backendSessionId, status);
+    retryDoubt.delete(backendSessionId);
     // Paired proxies report generation 0 whenever they hold no active controller (e.g. disconnected
     // or reconnecting mid-session). Reject lower non-zero generations as stale without erasing the
     // observed high-water mark.
@@ -552,6 +751,13 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
       if (!state) continue;
       for (const session of Object.values(state.sessions)) {
         if (!session.backendSessionId || isStandbyBackendSessionId(session.backendSessionId)) continue;
+        if (retryDoubt.has(session.backendSessionId)) {
+          retryDoubt.delete(session.backendSessionId);
+          verifyPairedStatus(project.workspaceId, session.id, session.backendSessionId, {
+            applyRefusal: session.remoteConnectionState === "connected",
+          });
+          continue;
+        }
         // Nothing to retry for a pane another device controls or one waiting for its owner: the
         // owner's rows say what became of it.
         if (isHeldElsewhere(session) || isAwaitingOwner(session)) {
@@ -593,6 +799,23 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
           clearFlight();
           if (stopped) return;
           if (result.kind === "ready") {
+            const current = options.getState(project.workspaceId)?.sessions[session.id];
+            if (!current || current.backendSessionId !== expectedBackendId) return;
+            const readyGen = typeof result.session.remoteGeneration === "number" ? result.session.remoteGeneration : 0;
+            const highWater = Math.max(
+              maxObservedGeneration.get(expectedBackendId) ?? 0,
+              typeof current.remoteGeneration === "number" ? current.remoteGeneration : 0,
+            );
+            if (
+              result.session.remoteConnectionState === "connected" &&
+              isDoubtfulPairedConnected(readyGen, highWater, current)
+            ) {
+              verifyPairedStatus(project.workspaceId, session.id, expectedBackendId, {
+                candidateGeneration: readyGen,
+                highWater,
+              });
+              return;
+            }
             applySessionPatch(project.workspaceId, session.id, expectedBackendId, () => result.session);
           }
         });
@@ -653,6 +876,22 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
   eventTarget?.addEventListener("online", handleWindowOnline);
   eventTarget?.addEventListener("focus", handleWindowFocus);
 
+  const handlePairedNotSent = (backendSessionId: string) => {
+    if (stopped || notSentChecked.has(backendSessionId)) return;
+    const match = findMatchingPairedSession(options.listProjects(), options.getState, backendSessionId);
+    if (!match || match.session.remoteConnectionState !== "connected" || match.session.recoveryState) return;
+    notSentChecked.add(backendSessionId);
+    verifyPairedStatus(match.project.workspaceId, match.session.id, backendSessionId, { applyRefusal: true });
+  };
+  pairedNotSentListeners.add(handlePairedNotSent);
+  let unlistenNotSent: (() => void) | null = null;
+  void onPairedSessionNotSent(({ sessionId }) => handlePairedNotSent(sessionId))
+    .then((unlisten) => {
+      if (stopped) unlisten();
+      else unlistenNotSent = unlisten;
+    })
+    .catch(() => undefined);
+
   const retryTimer = retryIntervalMs > 0
     ? setInterval(() => {
       ensureStatusSubscription();
@@ -666,6 +905,9 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     if (retryTimer !== null) clearInterval(retryTimer);
     eventTarget?.removeEventListener("online", handleWindowOnline);
     eventTarget?.removeEventListener("focus", handleWindowFocus);
+    pairedNotSentListeners.delete(handlePairedNotSent);
+    unlistenNotSent?.();
+    unlistenNotSent = null;
     unsubscribeSnapshots?.();
     unsubscribeReachability();
     unsubscribePanesChanged?.();
@@ -673,5 +915,11 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
     unlistenStatus = null;
     for (const dispose of inFlight.values()) dispose();
     inFlight.clear();
+    maxObservedGeneration.clear();
+    lastReport.clear();
+    pushSeq.clear();
+    verifying.clear();
+    retryDoubt.clear();
+    notSentChecked.clear();
   };
 }

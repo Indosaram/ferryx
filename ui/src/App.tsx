@@ -319,9 +319,11 @@ import { createAppReconnectDependencies } from "./lib/appReconnectDependencies";
 import { endedForGood, pairedRecoveryStatus, SSH_PAUSED_PROBE_INTERVAL_MS, startSshRecovery } from "./lib/sshRecovery";
 import { startParkedRemoteRecovery } from "./lib/parkedRemoteRecovery";
 import {
+  isDoubtfulPairedConnected,
   isRemoteSessionGoneCode,
   isTransientRemoteReconnectError,
   pairedHostMachineId,
+  readPairedStatusDecision,
   startPairedRemoteWatcher,
 } from "./lib/pairedRemoteWatcher";
 import { owningBackendSessionId, pairedSessionOwnersVersion, resolvePairedSessionOwners, subscribePairedSessionOwners } from "./lib/pairedSessionOwners";
@@ -3713,6 +3715,9 @@ function WorkspaceApp({
         let retryAdmitted = false;
         let pendingStatus: import("./lib/types").TerminalRemoteStatus | undefined;
         let admissionIdentity: import("./lib/types").PairedSessionActorIdentity | null = null;
+        let statusSeq = 0;
+        let sawRefusal = false;
+        let verifyingConnected = false;
 
         // The owner may have restored this pane under another id, so it decides whether it is lost.
         const settleLoss = (status: import("./lib/types").TerminalRemoteStatus | undefined, settlePane = settleLostPairedPane) => {
@@ -3754,9 +3759,8 @@ function WorkspaceApp({
           const failureMessage = status.failure?.message ?? null;
           const isGoneStatus = isRemoteSessionGoneCode(failureMessage);
           const isCleanExitStatus = status.state === "expired" && !failureMessage;
-          const controllerlessTerminal = status.generation === 0 && (isGoneStatus || isCleanExitStatus);
-          if (!Number.isSafeInteger(status.generation) || status.generation < 0 ||
-              (!controllerlessTerminal && status.generation < (captured.remoteGeneration ?? 0))) return;
+          if (!Number.isSafeInteger(status.generation) || status.generation < 0) return;
+          if (status.state !== "connected" && status.generation > 0 && status.generation < (captured.remoteGeneration ?? 0)) return;
           const descriptor = status.descriptor;
           const pairedDescriptor = descriptor && "hostId" in descriptor ? descriptor : null;
           const target = pairedDescriptor?.target;
@@ -3770,6 +3774,7 @@ function WorkspaceApp({
               pairedDescriptor.incarnation !== captured.incarnation || pairedDescriptor.daemonEpoch !== captured.daemonEpoch ||
               pairedDescriptor.hostId !== expectedTarget.hostId || target.machineId !== pairedHostMachineId(expectedTarget.hostId) ||
               target.daemonEpoch !== captured.daemonEpoch || !target.sessionId) return;
+          statusSeq += 1;
 
           if (isGoneStatus) {
             // The owning host says this exact target (descriptor tuple checked above) is gone
@@ -3797,7 +3802,10 @@ function WorkspaceApp({
               case "UNAUTHORIZED": case "PERMISSION_DENIED": case "PAIRED_HOST_WRONG_MACHINE":
               case "PAIRED_HOST_MIGRATION_PENDING": case "UNSUPPORTED_PROTOCOL": {
                 // Until the retry answers, a conflict is the one the user just pressed "Use here" on.
-                if (takeover && !retryAdmitted && reason === "CONTROL_CONFLICT") return;
+                if (takeover && !retryAdmitted && reason === "CONTROL_CONFLICT") {
+                  sawRefusal = true;
+                  return;
+                }
                 if (admissionIdentity && (admissionIdentity.backendSessionId !== captured.backendSessionId ||
                     admissionIdentity.daemonEpoch !== captured.daemonEpoch || admissionIdentity.incarnation !== captured.incarnation ||
                     (admissionIdentity.generation != null && (!Number.isSafeInteger(admissionIdentity.generation) ||
@@ -3836,33 +3844,65 @@ function WorkspaceApp({
 
           const currentGeneration = status.generation;
           if (currentGeneration <= 0 || currentGeneration < (admissionIdentity.generation ?? 0)) return;
-          const currentState = workspaceStateFor(captured.workspaceId);
-          const current = currentState?.sessions[sessionId] ?? lastRestoredSessionsRef.current[sessionId];
-          if (!current) return;
-          const readySession = {
-            ...current,
-            daemonEpoch: captured.daemonEpoch,
-            incarnation: captured.incarnation,
-            remoteGeneration: currentGeneration,
-            remoteConnectionState: "connected" as const,
-            remoteFailure: null,
-            remoteReplayGap: null,
-            recoveryState: null,
-            backendUnavailableReason: null,
-            lifecycle: "running" as const,
-            reconnectLifecycle: "idle" as const,
-            reconnectError: null,
+          const applyReady = (generation: number) => {
+            const currentState = workspaceStateFor(captured.workspaceId);
+            const current = currentState?.sessions[sessionId] ?? lastRestoredSessionsRef.current[sessionId];
+            if (!current) return;
+            const readySession = {
+              ...current,
+              daemonEpoch: captured.daemonEpoch,
+              incarnation: captured.incarnation,
+              remoteGeneration: generation,
+              remoteConnectionState: "connected" as const,
+              remoteFailure: null,
+              remoteReplayGap: null,
+              recoveryState: null,
+              backendUnavailableReason: null,
+              lifecycle: "running" as const,
+              reconnectLifecycle: "idle" as const,
+              reconnectError: null,
+            };
+            if (currentState?.sessions[sessionId]) {
+              dispatchToWorkspace(captured.workspaceId, {
+                type: "RESTORE_WORKSPACE",
+                state: { ...currentState, sessions: { ...currentState.sessions, [sessionId]: readySession } },
+              });
+            }
+            settle({ kind: "ready", session: readySession });
           };
-          if (currentState?.sessions[sessionId]) {
-            dispatchToWorkspace(captured.workspaceId, {
-              type: "RESTORE_WORKSPACE",
-              state: { ...currentState, sessions: { ...currentState.sessions, [sessionId]: readySession } },
-            });
+          const current = workspaceStateFor(captured.workspaceId)?.sessions[sessionId] ?? lastRestoredSessionsRef.current[sessionId];
+          if (!current) return;
+          const highWater = Math.max(
+            captured.remoteGeneration ?? 0,
+            typeof current.remoteGeneration === "number" ? current.remoteGeneration : 0,
+          );
+          if (isDoubtfulPairedConnected(currentGeneration, highWater, current) || (sawRefusal && currentGeneration <= highWater)) {
+            if (verifyingConnected) return;
+            const confirm = (attempt: number) => {
+              const seqAtAsk = statusSeq;
+              verifyingConnected = true;
+              void readPairedStatusDecision(captured.backendSessionId).then((decision) => {
+                verifyingConnected = false;
+                if (!live || settled || !checkCurrent()) return;
+                if (statusSeq !== seqAtAsk) {
+                  if (attempt + 1 < 3) confirm(attempt + 1);
+                  return;
+                }
+                if (decision.kind === "connected") {
+                  applyReady(decision.generation);
+                } else if (decision.kind === "legacy" && currentGeneration >= highWater) {
+                  applyReady(currentGeneration);
+                } else if (decision.kind === "refused") {
+                  settle({ kind: "blocked", reason: decision.reason });
+                }
+              }).catch(() => {
+                verifyingConnected = false;
+              });
+            };
+            confirm(0);
+            return;
           }
-          settle({
-            kind: "ready",
-            session: readySession,
-          });
+          applyReady(currentGeneration);
         };
 
         const subscriptionReady = onTerminalRemoteStatus((status) => {
@@ -3919,11 +3959,16 @@ function WorkspaceApp({
               return;
             }
             if (reason === "CONTROL_CONFLICT") {
+              const genAtBlock = workspaceStateFor(captured.workspaceId)?.sessions[sessionId]?.remoteGeneration ?? null;
               return heldPaneFailure(captured.backendSessionId).then((failure) => {
                 if (!live || settled || !checkCurrent()) return;
                 const current = workspaceStateFor(captured.workspaceId);
                 const held = current?.sessions[sessionId];
                 if (current && held) {
+                  if (held.remoteConnectionState === "connected" && (held.remoteGeneration ?? null) !== genAtBlock) {
+                    settle({ kind: "cancelled" });
+                    return;
+                  }
                   dispatchToWorkspace(captured.workspaceId, { type: "RESTORE_WORKSPACE", state: { ...current, sessions: {
                     ...current.sessions, [sessionId]: { ...held,
                       recoveryState: { phase: "blocked", reason }, backendUnavailableReason: reason,
