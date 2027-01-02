@@ -195,8 +195,9 @@ def check_requests(db_path, sessions_dir, turn_root):
         if not table_exists(conn, "supervisor_dispatches"):
             return []
         dispatches = conn.execute(
-            """SELECT d.request_id, d.state, g.observed FROM supervisor_dispatches d
-               JOIN supervisor_goals g USING(goal_id)"""
+            """SELECT d.request_id, d.state, g.observed, r.pane_request
+               FROM supervisor_dispatches d JOIN supervisor_goals g USING(goal_id)
+               LEFT JOIN supervisor_goal_runs r ON r.run_id = d.run_id"""
         ).fetchall()
     finally:
         conn.close()
@@ -205,8 +206,10 @@ def check_requests(db_path, sessions_dir, turn_root):
     records = turn_records(turn_root)
     # What the daemon typed, by text: the ids of the records that typed it.
     typed = {}
-    for request_id, state, observed in dispatches:
-        held = [r for r in records if request_id in (r["requestId"], r.get("alias"))]
+    for request_id, state, observed, pane_request in dispatches:
+        # The daemon keys a run's first instruction by the run's own request id.
+        ids = {request_id, pane_request} - {None}
+        held = [r for r in records if ids & {r["requestId"], r.get("alias")}]
         if len(held) > 1:
             errors.append(f"request {request_id} has {len(held)} turn records")
         if not held and state in ("started", "settled") and not observed:
