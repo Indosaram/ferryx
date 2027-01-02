@@ -337,6 +337,8 @@ function createParkedLayoutSync(options: () => UseParkedLayoutSyncOptions) {
 function watchParkedOwners(openWorkspaceId: () => string): () => void {
   const seen = new Map<string, WorkspaceState["sessions"]>();
   return subscribeWorkspaceSnapshots(() => {
+    const listed = new Set([...listWorkspaceSnapshots()].map(([workspaceId]) => workspaceId));
+    for (const workspaceId of seen.keys()) if (!listed.has(workspaceId)) seen.delete(workspaceId);
     for (const [workspaceId, { sessions }] of listWorkspaceSnapshots()) {
       if (workspaceId === openWorkspaceId() || seen.get(workspaceId) === sessions) continue;
       seen.set(workspaceId, sessions);

@@ -2474,13 +2474,16 @@ function withOthers(tabs: SharedTab[], more: SharedTab[]): SharedTab[] {
   return [...tabs, ...more.filter((tab) => !ids.has(tab.id))];
 }
 
+/** Of panes that no document ever named, as the owner restarted them before it listed them: the newest are kept. */
+const MAX_SHOWN_SINCE = 256;
+
 /** `shown` (see `LayoutSyncMemory.shownSince`) with the panes of `tabs`, less `left`, and without what `seen` names by now. */
 export function withShown(shown: readonly ShownPane[], seen: SharedTab[] | null, tabs: SharedTab[], left: SharedTab[] = []): ShownPane[] {
   const seenIds = new Set([...leavesByKey(seen ?? []).values()].map((leaf) => leaf.backendSessionId));
   const leftKeys = leavesByKey(left);
   const more = [...leavesByKey(tabs)].map(([key, leaf]): ShownPane => [key, leaf.backendSessionId])
     .filter(([key, id]) => id && !leftKeys.has(key) && !shown.some((other) => other[0] === key && other[1] === id));
-  return [...shown, ...more].filter(([, id]) => !seenIds.has(id));
+  return [...shown, ...more].filter(([, id]) => !seenIds.has(id)).slice(-MAX_SHOWN_SINCE);
 }
 
 /**

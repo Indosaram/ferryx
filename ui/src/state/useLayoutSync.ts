@@ -190,7 +190,7 @@ export function useLayoutSync({
     if (start) {
       if (isReturning) {
         if (isEmpty) return;
-        start.parked.push([start.last, live]);
+        if (start.last.layout !== live.layout || start.last.sessions !== live.sessions) start.parked.push([start.last, live]);
       }
       start.last = live;
       // The saved layout was never read and comes now: what was opened and closed before is not its start.

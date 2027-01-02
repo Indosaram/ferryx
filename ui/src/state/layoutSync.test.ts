@@ -34,6 +34,7 @@ import {
   unshownSharedTabs,
   wireWorktreeKey,
   worktreePathDigest,
+  withShown,
   withUnshownTabs,
   type LayoutSyncLoop,
   type LayoutSyncLoopOptions,
@@ -4351,5 +4352,14 @@ describe("terminal leaf conversation identity", () => {
       agentDoc({ leafId: "leaf-a", backendSessionId: "backend-dead" }),
     );
     expect(elsewhere.state.layout.layoutsByTabId.tab.sessionIdsByLeafId["leaf-a"]).toBe("layout-sync:backend-dead");
+  });
+});
+
+describe("the panes shown since the last document", () => {
+  it("are the newest ones, however many the owner never named", () => {
+    let shown: [string, string][] = [];
+    for (let index = 0; index < 300; index += 1) shown = withShown(shown, [], [paneTab(`${index}`)]);
+    expect(shown).toHaveLength(256);
+    expect([shown[0]![1], shown.at(-1)![1]]).toEqual(["44", "299"]);
   });
 });
