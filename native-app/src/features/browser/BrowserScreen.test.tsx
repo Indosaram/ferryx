@@ -48,6 +48,21 @@ test("a drag scrolls the page the way the finger moves it", async () => {
   expect(way).toBeCloseTo(100);
 });
 
+test("a drag that starts in the margin beside the page still scrolls the page", async () => {
+  const { browser } = await live();
+  await act(async () =>
+    fireGestureHandler(getByGestureTestId("page-drag"), [
+      { state: State.BEGAN, x: 200, y: 700, translationX: 0, translationY: 0 },
+      { state: State.ACTIVE, x: 200, y: 700, translationX: 0, translationY: 0 },
+      { x: 200, y: 650, translationX: 0, translationY: -50 },
+      { state: State.END, x: 200, y: 650, translationX: 0, translationY: -50, velocityX: 0, velocityY: 0 },
+    ]),
+  );
+  await waitFor(() => expect(browser.commandsSent()[0]).toMatchObject({ command: "scroll", u: 0.5, v: 0.5 }));
+  const way = browser.commandsSent().reduce((sum, { deltaY }) => sum + Number(deltaY), 0);
+  expect(way).toBeCloseTo(100);
+});
+
 test("text goes to the page whole, and an empty line sends Enter", async () => {
   const { browser } = await live();
   await fireEvent.press(screen.getByTestId("type-toggle"));

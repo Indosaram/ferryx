@@ -78,9 +78,13 @@ export function openStream(live: Pick<LiveConnection, "openSocket">, browserId: 
     if (ended) return;
     clearTimeout(readyTimer);
     streamId = subscription.streamId;
-    if (!visible) client.pause(browserId, streamId);
-    beat = setInterval(() => client.heartbeat().catch(fail), HEARTBEAT_MS);
+    if (visible) startBeat();
+    else client.pause(browserId, streamId);
     set({ status: state.page?.paused ? "paused" : "streaming", subscriptionId: subscription.subscriptionId });
+  };
+  const startBeat = () => {
+    clearInterval(beat);
+    beat = setInterval(() => state.client?.heartbeat().catch(fail), HEARTBEAT_MS);
   };
   start().catch(fail);
 
@@ -95,9 +99,13 @@ export function openStream(live: Pick<LiveConnection, "openSocket">, browserId: 
       visible = next;
       // A hidden app draws nothing, so nobody waits for the frame that was on its way.
       clearTimeout(shownTimer);
+      clearInterval(beat);
+      beat = undefined;
       if (ended || streamId === null) return;
-      if (next) state.client?.resume(browserId, streamId);
-      else state.client?.pause(browserId, streamId);
+      if (next) {
+        state.client?.resume(browserId, streamId);
+        startBeat();
+      } else state.client?.pause(browserId, streamId);
     },
     stop: () => end("left", false),
   };
