@@ -183,6 +183,10 @@ export function createComputer(machineId: string, link: Link, ports: SocketPorts
       if (state.capabilities.length === 0) void readCapabilities();
       await Promise.all([read(), readSessions()]);
     },
+    /** An agent that starts in an open terminal may send no event: the list of sessions names it. */
+    async readSessions(): Promise<void> {
+      if (connection) await readSessions();
+    },
     seen: sessions.seen,
     /** A session that this phone just started, as the computer answered it. */
     started(row: object): void {

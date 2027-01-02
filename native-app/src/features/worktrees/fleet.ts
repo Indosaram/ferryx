@@ -15,6 +15,8 @@ import { dropMembersShownElsewhere, type SessionInventory, type WorktreeModel } 
 export const TOGETHER_MS = 1_500;
 export const SLOW_MS = 10_000;
 export const REFRESH_MS = 400;
+/** How often the sessions are read again while the person looks at the list. */
+export const WATCH_MS = 20_000;
 /** A list that changes all the time is not kept each time. */
 export const KEEP_MS = 4_000;
 
@@ -204,6 +206,14 @@ export function createFleet(ports: FleetPorts) {
     },
     computer: (key: string): Computer | null => entries.get(key)?.computer ?? null,
     lanes: { act: lanes.act, undo: lanes.undo },
+    /** The list is on the screen until the returned function is called. */
+    watch(): () => void {
+      const read = () => {
+        if (!over && app.visible()) for (const { computer } of entries.values()) void computer.readSessions();
+      };
+      read();
+      return clock.every(WATCH_MS, read);
+    },
     /** The person pulled the list down: every computer is read again. */
     async refresh(): Promise<void> {
       if (over || refreshing) return;

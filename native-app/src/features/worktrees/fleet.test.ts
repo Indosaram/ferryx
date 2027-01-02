@@ -3,7 +3,7 @@ import { deferred, fakeAccess, fakeApp, fakeNetwork, manualClock, settle } from 
 import type { ResponseLike, Target } from "../../connection/types";
 import type { Machine } from "../machines/machine";
 import type { RosterState } from "../machines/roster";
-import { createFleet, type FleetState, KEEP_MS, SLOW_MS, TOGETHER_MS } from "./fleet";
+import { createFleet, type FleetState, KEEP_MS, SLOW_MS, TOGETHER_MS, WATCH_MS } from "./fleet";
 import type { WorktreeNode } from "./shared";
 import { answer, project, refusal, worktree, worktreeComputer } from "./testing";
 
@@ -139,6 +139,25 @@ test("a computer that drops out keeps its list and leaves the others alone", asy
   await settle();
   expect(phone.section("studio")?.state).toBe("ok");
   expect(phone.rows("studio").map(({ label }) => label)).toEqual(["main", "login", "search"]);
+});
+
+test("the sessions are read again while the list is on the screen, and not in the background", async () => {
+  const studio = worktreeComputer();
+  const phone = phoneWith({ studio });
+  await phone.pass(1_000);
+  const before = studio.count("/api/v1/sessions");
+  const stop = phone.fleet.watch();
+  await settle();
+  expect(studio.count("/api/v1/sessions")).toBe(before + 1);
+  await phone.pass(WATCH_MS);
+  expect(studio.count("/api/v1/sessions")).toBe(before + 2);
+  phone.app.show(false);
+  await phone.pass(WATCH_MS);
+  expect(studio.count("/api/v1/sessions")).toBe(before + 2);
+  phone.app.show(true);
+  stop();
+  await phone.pass(WATCH_MS);
+  expect(studio.count("/api/v1/sessions")).toBe(before + 2);
 });
 
 test("a project on several computers is listed once per computer that has it", async () => {

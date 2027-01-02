@@ -41,6 +41,7 @@ export function HomeScreen({ navigation, route, notices, contents, layout }: Pro
   const signedIn = useSignedIn();
   const fleet = useFleetState();
   const { fleet: store } = useWorktrees();
+  useEffect(() => (focused ? store.watch() : undefined), [focused, store]);
   const [view, setView] = useHomeView();
   const [query, setQuery] = useState("");
   const searchField = useSearchField();
