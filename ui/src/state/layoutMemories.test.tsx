@@ -1159,9 +1159,9 @@ describe("the unsent edits of a window that was closed", () => {
     main.act({ type: "SELECT_WORKTREE", path: FEATURE });
     await advance();
     expect(owner.doc("x", worktreeKey).tabs.map((tab) => [tab.id, tab.label])).toEqual([
+      ["local", "local"],
       ["two", "renamed-two"],
       ["n", "n"],
-      ["local", "local"],
     ]);
     main.quit();
   });
@@ -1226,9 +1226,9 @@ describe("the unsent edits of a window that was closed", () => {
     main.act({ type: "SELECT_WORKTREE", path: FEATURE });
     await advance();
     expect(owner.doc("x", worktreeKey).tabs.map((tab) => [tab.id, tab.label])).toEqual([
+      ["local", "local"],
       ["two", "renamed-two"],
       ["n", "n"],
-      ["local", "local"],
     ]);
     main.quit();
   });
