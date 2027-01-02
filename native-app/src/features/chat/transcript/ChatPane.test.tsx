@@ -3,7 +3,7 @@ import { AccessibilityInfo, Linking } from "react-native";
 
 import { strings } from "../../../strings";
 import { webViews } from "../../testing/webview";
-import { pressInList } from "../../testing/phone";
+import { layOut, pressInList } from "../../testing/phone";
 import { answer } from "../../worktrees/testing";
 import { answered, composed, disk, openChat, PICTURE, said, tool, words } from "./testing";
 
@@ -18,6 +18,13 @@ jest.mock("./ChatPane", () => {
   const actual = jest.requireActual<typeof import("./ChatPane")>("./ChatPane");
   const { FakeComposer } = jest.requireActual<typeof import("./testing")>("./testing");
   return { ...actual, ChatPane: (props: Parameters<typeof actual.ChatPane>[0]) => <actual.ChatPane {...props} composer={FakeComposer} /> };
+});
+
+const mockList: { current: { scrollToOffset(to: object): unknown; scrollToEnd(to: object): unknown } | null } = { current: null };
+jest.mock("@legendapp/list/react-native", () => {
+  const actual = jest.requireActual<typeof import("@legendapp/list/react-native")>("@legendapp/list/react-native");
+  const LegendList = ({ ref, ...props }: { ref: { current: unknown } }) => <actual.LegendList {...(props as never)} ref={(list) => void (ref.current = mockList.current = list)} />;
+  return { ...actual, LegendList };
 });
 
 const say = strings.chat;
@@ -111,6 +118,23 @@ describe("the phone's own copy", () => {
     await first.phone.settled();
     expect(disk.size).toBe(1);
     first.phone.app.show(true);
+    await act(async () => first.phone.navigation.goBack());
+    await first.phone.settled();
+    expect(screen.queryByText("kept words")).toBeNull();
+    // Nothing comes from the computer now.
+    first.world.routes = { "/api/v1/capabilities": () => new Promise(() => {}), "/api/v1/reference-chat/one/history": () => new Promise(() => {}) };
+    await pressInList(screen.getByTestId("session:one"));
+    await first.phone.settled();
+    await layOut("transcript");
+    seen("kept words");
+    screen.getByTestId("stored");
+    expect(screen.queryByLabelText(say.loading)).toBeNull();
+    first.world.routes = {};
+    await first.write([said("u1", "kept words"), answered("a1", [words("new words")])]);
+    await first.phone.pass(60_000);
+    await first.phone.settled();
+    seen("new words");
+    expect(screen.queryByTestId("stored")).toBeNull();
   });
 });
 
@@ -369,6 +393,13 @@ describe("pictures", () => {
     expect(screen.queryByTestId("picture-viewer")).toBeNull();
   });
 
+  it("holding a picture opens it with its actions", async () => {
+    await openChat([answered("a1", [{ kind: "image", mediaType: "image/png", ref: "i1" }])]);
+    await fireEvent(screen.getByTestId("image-i1"), "longPress");
+    screen.getByTestId("picture-copy");
+    screen.getByTestId("picture-share");
+  });
+
   it("a picture that is gone says so", async () => {
     await openChat([answered("a1", [{ kind: "image", mediaType: "image/png", ref: "i1" }])], { routes: { "/api/v1/reference-chat/one/image": () => ({ status: 404, headers: {}, body: new TextEncoder().encode("{}") }) } });
     seen(say.image.failed);
@@ -388,6 +419,15 @@ describe("reading", () => {
     await fireEvent.press(screen.getByTestId("scroll-to-end"));
     await scroll(2_300);
     expect(screen.queryByTestId("scroll-to-end")).toBeNull();
+  });
+
+  it("the page keys of a keyboard move by most of a screen", async () => {
+    await openChat([said("u1", "hi"), answered("a1", [words("hello")])]);
+    const moved = jest.spyOn(mockList.current!, "scrollToOffset").mockResolvedValue(undefined);
+    await scroll(1_000);
+    await fireEvent(screen.getByTestId("session"), "keyDown", { nativeEvent: { key: "PageUp" } });
+    await fireEvent(screen.getByTestId("session"), "keyDown", { nativeEvent: { key: "PageDown" } });
+    expect(moved.mock.calls.map(([to]) => (to as { offset: number }).offset)).toEqual([405, 1_595]);
   });
 
   it("earlier messages come on demand until the beginning", async () => {
