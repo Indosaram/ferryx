@@ -8,6 +8,7 @@ import type { DictationSubmit, HostSttOption } from "./chat/useMultiDictation";
 import { IconButton } from "../components/ui/IconButton";
 import { buildRemoteInventory, declaresOwnProperty, type RemoteInventoryModel } from "./remoteInventoryView";
 import { isPathWithinWorktree, normalizeRemotePath, isListedPane } from "./remoteSessionInventory";
+import { sshOwnerTarget } from "./sectionMembers";
 import { RemoteSidebar, type RemoteSidebarPending, type RemoteSidebarSessionTarget, type RemoteSidebarTarget } from "./RemoteSidebar";
 import type { RemoteWorktreeRowActions } from "./useRemoteWorktreeActions";
 import { RemoteTerminalTabStrip, stripTabs, type RemoteStripTab } from "./RemoteTerminalTabStrip";
@@ -15,6 +16,8 @@ import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
 import { useOverlayHistory } from "./home/usePhoneNavigation";
 import { useDragDismiss } from "./useDragDismiss";
 import { cn } from "../lib/cn";
+
+export { sshOwnerTarget };
 
 export type RemoteTerminalTabInfo = {
   id: string;
@@ -918,33 +921,6 @@ export function sidebarSessionOption(
     ...(session.daemonEpoch ? { daemonEpoch: session.daemonEpoch } : {}),
     ...(session.agentType?.trim() ? { agentType: session.agentType } : { preferTerminal: true }),
   };
-}
-
-export function sshOwnerTarget(
-  sections: readonly RemoteSidebarSection[],
-  sectionMachineId: string,
-  workspaceId: string,
-  worktreeSlug: string | null,
-  worktreePath?: string | null,
-): RemoteSidebarTarget | null {
-  const section = sections.find((candidate) => candidate.machineId === sectionMachineId);
-  const project = section?.model?.projects.find((candidate) =>
-    candidate.members.some((member) => member.workspaceId === workspaceId));
-  const member = project?.members.find((candidate) => candidate.workspaceId === workspaceId);
-  const ownerMachineId = member?.kind === "ssh" ? (member as { ownerMachineId?: unknown }).ownerMachineId : null;
-  if (typeof ownerMachineId !== "string" || ownerMachineId === sectionMachineId) return null;
-  const owner = sections.find((candidate) => candidate.machineId === ownerMachineId);
-  if (!owner?.model || owner.state !== "ok") return null;
-  const sourceNode = project?.worktrees.find((node) =>
-    node.workspaceId === workspaceId && (node.worktreeSlug ?? null) === (worktreeSlug ?? null)
-    && (!worktreePath || normalizeRemotePath(node.path) === normalizeRemotePath(worktreePath)));
-  const path = normalizeRemotePath(worktreePath ?? sourceNode?.path);
-  if (!path) return null;
-  for (const ownerProject of owner.model.projects) {
-    const node = ownerProject.worktrees.find((candidate) => normalizeRemotePath(candidate.path) === path);
-    if (node) return { machineId: ownerMachineId, project: ownerProject, node };
-  }
-  return null;
 }
 
 const PHONE_ACTION =

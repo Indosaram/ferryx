@@ -31,7 +31,7 @@ const Stack = createNativeStackNavigator<MachineParams>();
 export type MachineScreensOptions = {
   notices: readonly string[];
   /** What an open computer shows (plan todo 13). Without it: its state, its agents and its tools. */
-  Content?: MachineContent;
+  Content: MachineContent;
 };
 
 /** The list comes first: it is the first screen of a signed-in phone. */

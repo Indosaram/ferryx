@@ -82,7 +82,8 @@ import {
 } from "../lib/agentAccounts";
 import { closeTerminal } from "../lib/tauri";
 import { listSshHosts, type SshHost } from "../lib/sshHosts";
-import { isTailscaleProvisioned, useTailscaleTargetsByHost } from "../lib/tailscaleDiscovery";
+import { isTailscaleProvisioned } from "../lib/machineStatus";
+import { useTailscaleTargetsByHost } from "../lib/tailscaleDiscovery";
 import { groupMachines, type MachineGroup } from "../lib/machineGroups";
 import { remoteHostStore, type HostEndpoint } from "../state/remoteHostStore";
 import { cn } from "../lib/cn";

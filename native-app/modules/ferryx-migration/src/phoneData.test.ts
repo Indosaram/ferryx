@@ -108,6 +108,28 @@ describe("the account", () => {
     expect([...kept.keys()]).toEqual(Object.keys(INSTALLATION));
   });
 
+  it("keeps a link that waits to be confirmed until the sign-in, and never names its handle in the log", async () => {
+    const warnings = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    const link = { origin: RELAY, handle: "s3cr3t", email: "me@example.com", sentAt: 5 };
+    const { data, kept, record, settle } = await open(INSTALLATION);
+    data.keepPendingSignIn(link);
+    await settle();
+    expect((await open(Object.fromEntries(kept))).data.pendingSignIn()).toEqual(link);
+    data.keepPendingSignIn(null);
+    await settle();
+    expect([...kept.keys()]).toEqual(Object.keys(INSTALLATION));
+    data.keepPendingSignIn(link);
+    await data.signIn({ origin: RELAY, token: "account-2", accountId: "me" });
+    expect(data.pendingSignIn()).toBeNull();
+    expect([...kept.values()].join()).not.toContain("s3cr3t");
+    record.mockRejectedValueOnce(new Error("s3cr3t"));
+    data.keepPendingSignIn(link);
+    await settle();
+    expect(warnings).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(warnings.mock.calls)).not.toContain("s3cr3t");
+    warnings.mockRestore();
+  });
+
   it("signs the car out with the session, and with the account before", async () => {
     const { data, clearCar, settle } = await open({ ...SIGNED_IN, ...INSTALLATION });
     data.sessionEnded({ token: "account-0" });
@@ -170,6 +192,35 @@ describe("the account", () => {
       { exported: { key?: string; prefix?: string; scope?: string }[] };
     const ofAccount = list.exported.filter(({ scope }) => scope === "session" || scope === "account");
     expect([...SESSION_KEYS, ...ACCOUNT_PREFIXES]).toEqual(ofAccount.map(({ key, prefix }) => key ?? prefix));
+  });
+});
+
+describe("the session that was open last", () => {
+  const key = (scope: string, origin = RELAY) => `ferryx.account.last_target.v2.${encodeURIComponent(origin)}.${scope}`;
+  const old = { machineId: "attic", workspaceId: "w1", worktreeSlug: "fix", worktreeLabel: "Fix", worktreePath: "/w/fix", sessionId: "s1" };
+  const expected = { machineId: "attic", workspaceId: "w1", worktreeSlug: "fix", worktreeLabel: "Fix", sessionId: "s1" };
+
+  it.each([
+    ["plain", JSON.stringify(old)],
+    ["with the mark of its cache", JSON.stringify({ accountCacheIntent: 1, id: "a", value: JSON.stringify(old) })],
+  ])("is the one the previous app stored %s", async (_name, stored) => {
+    const { data } = await open({ ...SIGNED_IN, [key("s-hash")]: stored, [key("empty")]: "" });
+    expect(data.lastTarget()).toEqual(expected);
+  });
+
+  it("is not taken from another account service or from a damaged record", async () => {
+    const { data } = await open({ ...SIGNED_IN, [key("s", "https://other.example")]: JSON.stringify(old), [key("b")]: '{"machineId":"attic"}', [key("c")]: "{" });
+    expect(data.lastTarget()).toBeNull();
+  });
+
+  it("replaces the older one and goes with the account", async () => {
+    const { data, kept, settle } = await open({ ...SIGNED_IN, ...INSTALLATION, [key("s-hash")]: JSON.stringify(old) });
+    data.setLastTarget({ ...expected, sessionId: "s2" });
+    await settle();
+    expect(data.lastTarget()?.sessionId).toBe("s2");
+    expect(kept.has(key("s-hash"))).toBe(false);
+    await data.signOut();
+    expect(data.lastTarget()).toBeNull();
   });
 });
 

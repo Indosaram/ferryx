@@ -1,9 +1,10 @@
 import { act, fireEvent, render as renderNative, screen } from "@testing-library/react-native";
 import { notificationAsync } from "expo-haptics";
 import type { ReactElement } from "react";
-import { Platform } from "react-native";
+import { Dimensions, Platform, StyleSheet } from "react-native";
+import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-context";
 
-import { Button, createMemoryThemeStorage, createMemoryThemeStorage as mockThemes, ErrorNote, haptic, Loading, QuestionCard, Row, RowGroup, SwitchRow, Text, TextField, ThemeProvider } from ".";
+import { Button, createMemoryThemeStorage, createMemoryThemeStorage as mockThemes, ErrorNote, haptic, Loading, QuestionCard, Row, RowGroup, Sheet, SwitchRow, Text, TextField, ThemeProvider } from ".";
 import { App } from "../App";
 import { phoneData as mockData } from "../start/testing";
 import { type PageName, pages } from "./gallery/pages";
@@ -60,6 +61,21 @@ test("a busy button keeps its name and takes no press", async () => {
   expect(button).toBeDisabled();
   await fireEvent.press(button);
   expect(onPress).not.toHaveBeenCalled();
+});
+
+test("a sheet is never taller than the screen; what has no room scrolls", async () => {
+  await render(
+    <SafeAreaProvider initialMetrics={initialWindowMetrics}>
+      <Sheet title="Delete?" onClose={() => undefined}>
+        <Button testID="cancel" label="Cancel" onPress={() => undefined} />
+      </Sheet>
+    </SafeAreaProvider>,
+  );
+  const body = screen.getByTestId("sheet-body");
+  expect(body).toContainElement(screen.getByTestId("cancel"));
+  // As tall as its content, and the only part that gives way.
+  expect(StyleSheet.flatten(body.props.style)).toMatchObject({ flexGrow: 0, flexShrink: 1 });
+  expect(StyleSheet.flatten(body.parent?.props.style).maxHeight).toBeLessThan(Dimensions.get("window").height);
 });
 
 test("a question takes one answer", async () => {

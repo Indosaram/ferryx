@@ -1,3 +1,4 @@
+import type { PendingSignIn } from "../../../modules/ferryx-migration";
 import { ConnectionError } from "../../connection/faults";
 import { fakeApp, manualClock, settle } from "../../connection/testing/fakes";
 import { strings } from "../../strings";
@@ -7,19 +8,65 @@ import { createSignIn, LINK_LIFE_MS, POLL_MS } from "./signIn";
 
 const say = strings.account.signIn.errors;
 
-function setup() {
+/** `kept` is what the store of the phone holds; the next setup with it is the next start of the app. */
+function setup(kept: { link: PendingSignIn | null } = { link: null }, startsAt = 0) {
   const clock = manualClock();
+  clock.advance(startsAt);
   const app = fakeApp();
   const requestLogin = jest.fn(async (_origin: string, _email: string) => "handle-1");
   const pollLogin = jest.fn(async (_origin: string, _handle: string): Promise<LoginAnswer> => ({ status: "pending" }));
   const signedIn = jest.fn(async () => undefined);
-  const signIn = createSignIn({ service: { requestLogin, pollLogin }, clock, app: app.port, origin: () => "https://relay.test", signedIn });
+  const signIn = createSignIn({ service: { requestLogin, pollLogin }, clock, app: app.port, origin: () => "https://relay.test", links: { read: () => kept.link, keep: (link) => void (kept.link = link) }, signedIn });
   const pass = async (ms: number) => {
     clock.advance(ms);
     await settle();
   };
-  return { signIn, app, requestLogin, pollLogin, signedIn, pass };
+  return { signIn, app, requestLogin, pollLogin, signedIn, pass, kept, now: clock.now };
 }
+
+describe("an app that ended while the person was in the mail", () => {
+  const sent = async () => {
+    const before = setup();
+    await before.signIn.send("me@example.com");
+    before.signIn.dispose();
+    expect(before.kept.link).toEqual({ origin: "https://relay.test", handle: "handle-1", email: "me@example.com", sentAt: before.now() });
+    return before;
+  };
+
+  test("asks about the same link at the next start and signs in", async () => {
+    const before = await sent();
+    const t = setup(before.kept, 60_000);
+    expect(t.signIn.state()).toMatchObject({ step: "waiting", email: "me@example.com", sentAt: before.now() });
+    t.pollLogin.mockResolvedValue({ status: "approved", token: "account-1", accountId: "me", email: null });
+    t.signIn.resume();
+    await settle();
+    expect(t.pollLogin.mock.calls).toEqual([["https://relay.test", "handle-1"]]);
+    expect(t.signedIn).toHaveBeenCalledWith({ origin: "https://relay.test", token: "account-1", accountId: "me", email: "me@example.com" });
+    expect(t.requestLogin).not.toHaveBeenCalled();
+  });
+
+  test("starts anew when the link ran out meanwhile", async () => {
+    const t = setup((await sent()).kept, LINK_LIFE_MS);
+    expect(t.signIn.state().step).toBe("email");
+    expect(t.kept.link).toBeNull();
+    t.signIn.resume();
+    await t.pass(POLL_MS);
+    expect(t.pollLogin).not.toHaveBeenCalled();
+  });
+});
+
+test.each<[string, (t: ReturnType<typeof setup>) => unknown]>([
+  ["another address", (t) => t.signIn.cancel()],
+  ["the end of its time", async (t) => (await t.pass(LINK_LIFE_MS - POLL_MS), t.pass(POLL_MS))],
+  ["a refusal", (t) => (t.pollLogin.mockRejectedValue(refused("LOGIN_CODE_USED", 401)), t.pass(POLL_MS))],
+  ["a new request", (t) => (t.requestLogin.mockReturnValue(new Promise(() => {})), void t.signIn.send("me@example.com"))],
+])("%s deletes the kept link", async (_end, happen) => {
+  const t = setup();
+  await t.signIn.send("me@example.com");
+  expect(t.kept.link).not.toBeNull();
+  await happen(t);
+  expect(t.kept.link).toBeNull();
+});
 
 test("a confirmed link signs in by itself, once", async () => {
   const t = setup();
