@@ -71,6 +71,8 @@ const DRAFT_PREFIXES = [
 ];
 const STASH_KEY = "ferryx.chat.composerStash:v1";
 const DRAFT_OWNER_KEY = "ferryx.chatDrafts.account";
+/** Opens the chats kept on this phone. Without it nobody can read them, so it goes with the session. */
+const CHAT_KEY = "ferryx.native.chatKey.v1";
 
 const LAST_TARGET_PREFIX = "ferryx.account.last_target.";
 
@@ -86,6 +88,12 @@ const PRIORITY = { lan: 30, tailscale: 20 } as const;
 /** How the previous app writes a setting. */
 type Codec<T> = { key: string; read(stored: string | null): T; write(value: T): string | null };
 const text = (key: string): Codec<string | null> => ({ key, read: (stored) => stored, write: (value) => value });
+/** One of `values`; anything else reads as the first. */
+const choice = <Value extends string>(key: string, values: readonly [Value, ...Value[]]): Codec<Value> => ({
+  key,
+  read: (stored) => values.find((value) => value === stored) ?? values[0],
+  write: (value) => value,
+});
 const PREFERENCES = {
   terminalInputMode: {
     key: "ferryx.remote.terminalInputMode",
@@ -110,6 +118,11 @@ const PREFERENCES = {
   } as Codec<string[]>,
   /** Filters, order and closed projects of the worktree list, as features/home writes them. */
   homeView: text("ferryx.native.homeView.v1"),
+  /** How a chat shows what the agent does between its answers. */
+  toolCallVisibility: choice("ferryx.paneChat.toolCallVisibility", ["all", "hide-successful", "hide-all", "zen"]),
+  /** What a screen reader says by itself while an agent works. */
+  announceLevel: choice("ferryx.paneChat.announceLevel", ["status-and-messages", "status-only", "everything"]),
+  renderMath: { key: "ferryx.paneChat.renderMath", read: (stored) => stored !== "false", write: String } as Codec<boolean>,
   preferredHarness: text("ferryx.mobile.preferredHarness.v1"),
   preferredEffort: text("ferryx.mobile.preferredEffort.v1"),
   preferredPermissionMode: text("ferryx.mobile.preferredPermissionMode.v1"),
@@ -362,6 +375,15 @@ export class PhoneData {
     return this.change({ [draftKey(target)]: empty ? null : JSON.stringify({ text, attachments }) });
   }
 
+  /** The key of the chats kept on this phone, in base64. */
+  chatKey(): string | null {
+    return this.storage.get(CHAT_KEY);
+  }
+
+  setChatKey(key: string): Promise<void> {
+    return this.change({ [CHAT_KEY]: key });
+  }
+
   /** Of the account service in use. The previous app kept one for the account and one for its session. */
   lastTarget(): LastTarget | null {
     const suffixes = this.storage.keys(LAST_TARGET_PREFIX).filter((key) => key.includes(`.${encodeURIComponent(this.accountOrigin())}.`));
@@ -409,7 +431,7 @@ export class PhoneData {
   }
 
   private withoutSession(): Record<string, null> {
-    return gone([...SESSION_KEYS, ...ACCOUNT_PREFIXES.flatMap((prefix) => this.storage.keys(prefix))]);
+    return gone([...SESSION_KEYS, CHAT_KEY, ...ACCOUNT_PREFIXES.flatMap((prefix) => this.storage.keys(prefix))]);
   }
 
   private withoutDrafts(): Record<string, null> {
