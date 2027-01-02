@@ -35,6 +35,10 @@ where
 /// client-request ownership a transferred session keeps, and installing it is what makes this
 /// daemon an authoritative owner *before* it takes the PTY master. A record that disagrees with the
 /// predecessor's declaration, or is missing, refuses the session so the predecessor keeps it.
+///
+/// A shell that the remote gateway started for a daemon without any session belongs to no project:
+/// the predecessor declares no workspace and exports no record. It is taken over as it is, because
+/// refusing it ends the whole handover, and no later one could pass either while that shell runs.
 #[cfg(any(unix, feature = "test-support"))]
 pub fn adopt_transferred_ownership(
     metadata: &RwLock<SessionMetaTable>,
@@ -48,6 +52,9 @@ pub fn adopt_transferred_ownership(
         ));
     }
     let Some(workspace_id) = declared.workspace_id.as_deref().filter(|id| !id.is_empty()) else {
+        if exported.is_none() && declared.worktree.is_none() {
+            return Ok(());
+        }
         return Err(format!(
             "Missing authoritative workspace owner of '{session_id}'"
         ));
