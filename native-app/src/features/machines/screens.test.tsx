@@ -443,9 +443,10 @@ test("rapidly tapping two agent account switches sends only one toggle request",
 });
 
 test("failing to open pricing does not leave an unhandled rejection", async () => {
-  jest.replaceProperty(Platform, "OS", "android");
   const openURL = jest.spyOn(Linking, "openURL").mockRejectedValueOnce(new Error("no browser"));
   const phone = await openPhoneAtComputers({ stored: SIGNED_IN, service: { computers: jest.fn(async () => { throw refused("PLAN_LIMIT", 402); }) } });
+  jest.replaceProperty(Platform, "OS", "android");
+  await phone.settled();
   await press("pricing");
   await phone.settled();
   expect(openURL).toHaveBeenCalledTimes(1);
