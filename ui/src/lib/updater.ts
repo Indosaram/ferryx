@@ -1,8 +1,10 @@
 import { getVersion } from "@tauri-apps/api/app";
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { relaunch } from "@tauri-apps/plugin-process";
 
 import { UPDATE_BACKGROUND_DOWNLOAD_STORAGE_KEY, UPDATE_CHANNEL_STORAGE_KEY } from "./storageKeys";
+import { withTimeout } from "./withTimeout";
 
 export type UpdateFailure = "cancelled" | "stalled";
 
@@ -104,23 +106,84 @@ export type UpdateStatus = {
   installing?: boolean;
 };
 
+export const CLOSE_GUARD_FLUSH_TIMEOUT_MS = 2_000;
+
 type CloseGuardListener = () => Promise<void> | void;
 const closeGuardListeners = new Set<CloseGuardListener>();
 
+let closeFlushGeneration = 0;
+let closeFlushUnlisten: (() => void) | null = null;
+let closeFlushInstalled = false;
+
+function ensureWindowCloseFlush(): void {
+  if (closeFlushInstalled || !isTauri()) return;
+  let currentWindow: ReturnType<typeof getCurrentWindow>;
+  try {
+    currentWindow = getCurrentWindow();
+  } catch {
+    return;
+  }
+  if (typeof currentWindow?.onCloseRequested !== "function") return;
+  closeFlushInstalled = true;
+  const generation = ++closeFlushGeneration;
+  let allowClose = false;
+  let flushing = false;
+  void currentWindow.onCloseRequested((event) => {
+    if (allowClose) return;
+    event.preventDefault();
+    if (flushing) return;
+    flushing = true;
+    void flushCloseGuards(CLOSE_GUARD_FLUSH_TIMEOUT_MS).finally(() => {
+      allowClose = true;
+      flushing = false;
+      void currentWindow.destroy().catch(() => {
+        void currentWindow.close().catch(() => undefined);
+      });
+    });
+  }).then((unlisten) => {
+    if (generation !== closeFlushGeneration) unlisten();
+    else closeFlushUnlisten = unlisten;
+  }).catch((error: unknown) => {
+    if (generation === closeFlushGeneration) closeFlushInstalled = false;
+    console.warn("Window close flush listener could not be attached:", error);
+  });
+}
+
+function stopWindowCloseFlush(): void {
+  closeFlushGeneration += 1;
+  closeFlushInstalled = false;
+  const unlisten = closeFlushUnlisten;
+  closeFlushUnlisten = null;
+  unlisten?.();
+}
+
 export function registerWindowCloseGuard(listener: CloseGuardListener): () => void {
   closeGuardListeners.add(listener);
+  ensureWindowCloseFlush();
   return () => {
     closeGuardListeners.delete(listener);
+    if (closeGuardListeners.size === 0) stopWindowCloseFlush();
   };
 }
 
-export async function flushCloseGuards(): Promise<void> {
-  for (const listener of closeGuardListeners) {
-    try {
-      await listener();
-    } catch (e) {
-      console.error("Window close guard execution failed:", e);
+export async function flushCloseGuards(timeoutMs?: number): Promise<void> {
+  const run = (async () => {
+    for (const listener of closeGuardListeners) {
+      try {
+        await listener();
+      } catch (e) {
+        console.error("Window close guard execution failed:", e);
+      }
     }
+  })();
+  if (timeoutMs === undefined) {
+    await run;
+    return;
+  }
+  try {
+    await withTimeout(run, timeoutMs, "window close guards");
+  } catch (e) {
+    console.warn("Window close guard flush timed out:", e);
   }
 }
 

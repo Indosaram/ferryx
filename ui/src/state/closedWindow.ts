@@ -4,7 +4,7 @@ import { isStandbyBackendSessionId } from "../lib/sessionLifecycle";
 import type { LayoutState, PersistedWorkspaceSession, RegisteredProject, TerminalSession, TerminalSessionList, Worktree } from "../lib/types";
 import { withTimeout } from "../lib/withTimeout";
 import { createLayoutState, pruneTabWithoutSessions } from "./layout";
-import { announceLayoutEdits, hasSavedUnsentEdit, recallLayoutMemories, recallLayoutRecords } from "./layoutMemories";
+import { announceLayoutEdits, hasSavedUnsentEdit, mergeClosedWindowEdits, recallLayoutMemories, recallLayoutRecords } from "./layoutMemories";
 import { isRecordedEnded, ownerHeldSessions } from "./ownerHeldSessions";
 import { canonicalPath, shownPanes, type ShownPane } from "./shownPanes";
 import { isWorkspaceUnread, OWNER_ANSWER_TIMEOUT_MS, prepareDiskRestoredState, readSavedWorkspace } from "./workspaceRestore";
@@ -78,8 +78,8 @@ export type MovedProject = {
  * already, stays out.
  *
  * A project with unsent layout edits that this window has no layout of keeps the closed window's layout
- * as it is, because the edits were made to that one. Known limit: beside a layout of its own they are
- * dropped, so a tab closed there while its machine was out of reach comes back.
+ * as it is, because the edits were made to that one. Beside a layout of its own, unsent edits from the
+ * closed window are merged into this window's layout and memory via `mergeClosedWindowEdits`.
  *
  * With `listTerminalSessions` only panes their owner lists as running, restoring or resumable move;
  * one closed since the file was written stays closed.
@@ -169,7 +169,15 @@ export async function moveClosedWindowPanes(
     setWorkspaceSnapshot(workspaceId, ownState ? prepareDiskRestoredState(workspaceId, ownState)
       : { ...saved, workspaceId, sessions: {}, layout: createLayoutState(), worktreeLayouts: {}, activityBySessionId: {} });
   }
-  const here = getWorkspaceSnapshot(workspaceId)!;
+  let here = getWorkspaceSnapshot(workspaceId)!;
+  if (hasUnsent && !isWhole) {
+    const merged = mergeClosedWindowEdits(closed, workspaceId, here);
+    if (merged) {
+      setWorkspaceSnapshot(workspaceId, merged);
+      announceLayoutEdits(workspaceId);
+      here = merged;
+    }
+  }
   const shownHere = shownPanes(here);
   const moving: ShownPane[] = open
     .filter(({ session }) => !before.has(session.id) && !shownHere.some((pane) => isSamePane(pane.session, session)))

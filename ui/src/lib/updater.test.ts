@@ -48,6 +48,22 @@ const UPDATER_COMMANDS: Record<string, (args: unknown) => Promise<unknown>> = {
 
 vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: (...args: unknown[]) => relaunch(...args) }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: (...args: unknown[]) => getVersion(...args) }));
+type CloseRequestedHandler = (event: { preventDefault: () => void }) => void;
+let closeRequestedHandler: CloseRequestedHandler | null = null;
+const windowUnlisten = vi.fn();
+const windowDestroy = vi.fn(async () => {});
+const windowClose = vi.fn(async () => {});
+const onCloseRequested = vi.fn(async (handler: CloseRequestedHandler) => {
+  closeRequestedHandler = handler;
+  return windowUnlisten;
+});
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => ({
+    onCloseRequested,
+    destroy: windowDestroy,
+    close: windowClose,
+  }),
+}));
 vi.mock("@tauri-apps/api/core", () => ({
   isTauri: () => isTauri(),
   Channel: class {
@@ -928,6 +944,18 @@ describe("non-Tauri runtime", () => {
 });
 
 describe("window close guards", () => {
+  beforeEach(() => {
+    closeRequestedHandler = null;
+    onCloseRequested.mockClear();
+    windowUnlisten.mockClear();
+    windowDestroy.mockClear();
+    windowClose.mockClear();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("keeps running every registered guard", async () => {
     const updater = await freshModule();
     const first = vi.fn();
@@ -940,5 +968,67 @@ describe("window close guards", () => {
 
     expect(first).toHaveBeenCalledTimes(1);
     expect(second).not.toHaveBeenCalled();
+  });
+
+  it("flushes registered guards on plain window close before destroying the window", async () => {
+    const updater = await freshModule();
+    let finishGuard!: () => void;
+    const guard = vi.fn(() => new Promise<void>((resolve) => { finishGuard = resolve; }));
+    const preventDefault = vi.fn();
+
+    const remove = updater.registerWindowCloseGuard(guard);
+    await Promise.resolve();
+    expect(onCloseRequested).toHaveBeenCalledTimes(1);
+
+    closeRequestedHandler!({ preventDefault });
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(guard).toHaveBeenCalledTimes(1);
+    expect(windowDestroy).not.toHaveBeenCalled();
+
+    finishGuard();
+    await vi.waitFor(() => expect(windowDestroy).toHaveBeenCalledTimes(1));
+    remove();
+    expect(windowUnlisten).toHaveBeenCalledTimes(1);
+  });
+
+  it("times out a hanging close guard and still destroys the window", async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const updater = await freshModule();
+    const hangingGuard = vi.fn(() => new Promise<void>(() => {}));
+    const preventDefault = vi.fn();
+
+    const remove = updater.registerWindowCloseGuard(hangingGuard);
+    await Promise.resolve();
+
+    closeRequestedHandler!({ preventDefault });
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(windowDestroy).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(updater.CLOSE_GUARD_FLUSH_TIMEOUT_MS);
+    expect(windowDestroy).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalled();
+
+    remove();
+    warn.mockRestore();
+  });
+
+  it("flushes only once when close is requested repeatedly while flushing", async () => {
+    const updater = await freshModule();
+    let finishGuard!: () => void;
+    const guard = vi.fn(() => new Promise<void>((resolve) => { finishGuard = resolve; }));
+    const preventDefault = vi.fn();
+
+    const remove = updater.registerWindowCloseGuard(guard);
+    await Promise.resolve();
+
+    closeRequestedHandler!({ preventDefault });
+    closeRequestedHandler!({ preventDefault });
+    expect(preventDefault).toHaveBeenCalledTimes(2);
+    expect(guard).toHaveBeenCalledTimes(1);
+
+    finishGuard();
+    await vi.waitFor(() => expect(windowDestroy).toHaveBeenCalledTimes(1));
+    remove();
   });
 });

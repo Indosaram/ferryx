@@ -748,7 +748,7 @@ describe("the unsent edits of a window that was closed", () => {
     main.quit();
   });
 
-  it("give way to this window's own layout and memory", async () => {
+  it("merge into this window's own layout and memory", async () => {
     owner.write([web("a"), web("b"), terminal("t")]);
     const main = await start(null);
     const own = main.save();
@@ -759,8 +759,25 @@ describe("the unsent edits of a window that was closed", () => {
     owner.online = true;
     later.show({ project: X });
     await advance();
-    // Known limit: the close made in the closed window is not merged into them.
-    expect(idsOf(owner.doc().tabs)).toEqual(["a", "b", "t"]);
+    expect(idsOf(owner.doc().tabs)).toEqual(["b", "t"]);
+    later.quit();
+  });
+
+  it("keep both the closed window's close and this window's rename", async () => {
+    owner.write([web("a"), web("b"), terminal("t")]);
+    const main = await start(null);
+    owner.online = false;
+    main.act({ type: "RENAME_TAB", tabId: "b", label: "own-name" });
+    await advance(400);
+    const own = main.save();
+    main.quit();
+    const closed = await closedAfter([web("a"), web("b"), terminal("t")], { type: "CLOSE_TAB", tabId: "a" });
+    const later = await start(null, { project: Y });
+    await takeOver(closed, own);
+    owner.online = true;
+    later.show({ project: X });
+    await advance();
+    expect(owner.doc().tabs.map((tab) => [tab.id, tab.label])).toEqual([["b", "own-name"], ["t", "t"]]);
     later.quit();
   });
 });

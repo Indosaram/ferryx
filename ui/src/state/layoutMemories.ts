@@ -1,10 +1,12 @@
 import type { PersistedWorkspaceSession } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import {
+  applySharedLayoutToState,
   decodeSharedLayout,
   deepEqualJson,
   forgetPublished,
   inDocumentOrder,
+  mergeLayouts,
   publishedRecords,
   recallPublished,
   toSharedLayout,
@@ -433,4 +435,81 @@ export function recallLayoutMemories(saved: PersistedWorkspaceSession, workspace
 export function recallLayoutRecords(saved: PersistedWorkspaceSession): void {
   recallPublished(saved);
   for (const workspaceId of Object.keys(saved.workspaces ?? {})) recallLayoutMemories(saved, workspaceId);
+}
+
+/**
+ * Merges unsent layout edits from a closed window's saved session into this window's own state and
+ * memories for `workspaceId`, using the existing `mergeLayouts` rules so neither window's edits are
+ * dropped. Returns the updated state, or `null` when nothing changed.
+ */
+export function mergeClosedWindowEdits(
+  closed: PersistedWorkspaceSession,
+  workspaceId: string,
+  state: WorkspaceState,
+): WorkspaceState | null {
+  let nextState = state;
+  let changed = false;
+  for (const { document, memory: closedMemory, worktreePath } of savedMemories(closed, workspaceId)) {
+    if (!hasUnsentEdit(closedMemory)) continue;
+    const entry = entryOf(document);
+    const targetPath = entry?.worktreePath ?? worktreePath;
+    const isActive = targetPath === null
+      ? nextState.activeWorktreePath === null
+      : nextState.activeWorktreePath !== null && isSameWorktreePath(nextState.activeWorktreePath, targetPath);
+    const parkedEntry = isActive
+      ? undefined
+      : Object.entries(nextState.worktreeLayouts ?? {}).find(([path]) =>
+        targetPath === null ? false : isSameWorktreePath(path, targetPath));
+    const targetLayout = isActive ? nextState.layout : parkedEntry?.[1];
+    const hereMemory = entry ? currentOf(entry) : null;
+    const baseTabs = hereMemory?.seen ?? closedMemory.seen;
+    const localTabs = hereMemory?.mine ?? (targetLayout ? toSharedLayout(targetLayout, nextState.sessions) : []);
+    if (!targetLayout && !hereMemory) continue;
+    const merged = mergeLayouts({
+      base: baseTabs,
+      seen: closedMemory.seen,
+      mine: closedMemory.mine,
+      theirs: localTabs,
+      order: closedMemory.order,
+      seenOrder: closedMemory.seenOrder,
+      movedHere: closedMemory.movedHere,
+      shownSince: closedMemory.shownSince,
+      parted: closedMemory.parted,
+      replaced: closedMemory.replaced,
+      offered: closedMemory.unanswered.map((sent) => sent.mine),
+      arrivable: closedMemory.unanswered.filter((sent) => !sent.isUnreached).map((sent) => sent.mine),
+    });
+    if (deepEqualJson(merged.tabs, localTabs)) continue;
+    if (targetLayout) {
+      const revision = hereMemory?.known?.revision ?? closedMemory.known?.revision ?? 0;
+      const doc: SharedLayout = { workspaceId, revision, tabs: merged.tabs };
+      if (isActive) {
+        nextState = applySharedLayoutToState(nextState, doc).state;
+      } else if (parkedEntry) {
+        const applied = applySharedLayoutToState({ ...nextState, layout: parkedEntry[1] }, doc);
+        nextState = {
+          ...nextState,
+          sessions: applied.state.sessions,
+          worktreeLayouts: { ...nextState.worktreeLayouts, [parkedEntry[0]]: applied.state.layout },
+        };
+      }
+    }
+    if (entry?.loop) {
+      entry.edited = { read: entry.loop.memory().mine, mine: merged.tabs };
+      entry.loop.localChanged();
+    } else if (entry && hereMemory) {
+      entry.memory = withMine(hereMemory, merged.tabs);
+    } else {
+      addEntry(document, {
+        worktreePath: targetPath,
+        memory: withMine(closedMemory, merged.tabs),
+        isRecalled: true,
+        loop: null,
+        leftBy: null,
+        edited: null,
+      });
+    }
+    changed = true;
+  }
+  return changed ? nextState : null;
 }
