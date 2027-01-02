@@ -7,10 +7,14 @@ import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-c
 import { ConnectionProvider } from "../../connection/ConnectionProvider";
 import type { Engine } from "../../connection/engine";
 import { initialState } from "../../connection/machine";
-import { fakeAccess, FakeSocket, SESSION } from "../../connection/testing/fakes";
+import { fakeAccess, fakeApp, fakeNetwork, FakeSocket, SESSION } from "../../connection/testing/fakes";
 import type { LiveConnection, RequestOptions, ResponseLike, RoutePreferences, Target } from "../../connection/types";
+import type { PhoneData } from "../../../modules/ferryx-migration";
 import { RootStack } from "../../navigation/RootStack";
 import { createMemoryThemeStorage, ThemeProvider } from "../../ui";
+import { AccountProvider } from "../account/AccountProvider";
+import { MachinesProvider } from "../machines/MachinesProvider";
+import { WorktreesProvider } from "../worktrees/WorktreesProvider";
 import { memoryHosts } from "./memoryHosts";
 
 export const MAC: Target = { kind: "account", machineId: "m", name: "Mac" };
@@ -52,6 +56,9 @@ export function engineFor(live: LiveConnection | null): Engine {
   const link = { state: () => base, connection: () => live, subscribe: () => () => {}, restart() {} };
   return {
     access: { session: () => SESSION },
+    app: fakeApp().port,
+    network: fakeNetwork().port,
+    continuity: { session: () => null, read: async () => null },
     take: () => ({ link, update() {}, release() {} }),
     preferences: () => PREFERENCES,
     setPreferences() {},
@@ -62,6 +69,9 @@ export function engineFor(live: LiveConnection | null): Engine {
 
 export const goTo = createNavigationContainerRef<ParamListBase>();
 
+/** A phone without an account. */
+const PHONE = { session: () => null, hosts: () => [], lastTarget: () => null, attachIdentity: () => "ready", pendingSignIn: () => null, accountOrigin: () => "https://account.example", sessionExpired: () => false, preference: () => null, subscribe: () => () => {} } as unknown as PhoneData;
+
 /** The app's own navigator, opened on a screen of a feature. */
 export function App({ live, screen, params }: { live: LiveConnection | null; screen: string; params: object }) {
   return (
@@ -69,9 +79,15 @@ export function App({ live, screen, params }: { live: LiveConnection | null; scr
       <SafeAreaProvider initialMetrics={initialWindowMetrics}>
         <ThemeProvider storage={createMemoryThemeStorage()}>
           <ConnectionProvider access={fakeAccess().port} hosts={memoryHosts()} engine={engineFor(live)}>
-            <NavigationContainer ref={goTo} initialState={{ index: 1, routes: [{ name: "Home" }, { name: screen, params }] }}>
-              <RootStack notices={[]} />
-            </NavigationContainer>
+            <AccountProvider data={PHONE}>
+              <MachinesProvider>
+                <WorktreesProvider>
+                  <NavigationContainer ref={goTo} initialState={{ index: 1, routes: [{ name: "Home" }, { name: screen, params }] }}>
+                    <RootStack notices={[]} />
+                  </NavigationContainer>
+                </WorktreesProvider>
+              </MachinesProvider>
+            </AccountProvider>
           </ConnectionProvider>
         </ThemeProvider>
       </SafeAreaProvider>

@@ -23,7 +23,7 @@ jest.mock("./ChatPane", () => {
 const mockList: { current: { scrollToOffset(to: object): unknown; scrollToEnd(to: object): unknown } | null } = { current: null };
 jest.mock("@legendapp/list/react-native", () => {
   const actual = jest.requireActual<typeof import("@legendapp/list/react-native")>("@legendapp/list/react-native");
-  const LegendList = ({ ref, ...props }: { ref: { current: unknown } }) => <actual.LegendList {...(props as unknown as Parameters<typeof actual.LegendList>[0])} ref={(list) => void (ref.current = mockList.current = list)} />;
+  const LegendList = ({ ref, ...props }: { ref?: { current: unknown } }) => <actual.LegendList {...(props as unknown as Parameters<typeof actual.LegendList>[0])} ref={(list) => void (ref && (ref.current = mockList.current = list))} />;
   return { ...actual, LegendList };
 });
 
