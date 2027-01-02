@@ -4504,7 +4504,8 @@ describe("readAgain", () => {
     adoptRelease.resolve();
     expect(await secondRead.promise).toBeNull();
     const shown = await showedRestarted.promise;
-    expect(shown.tabs.map((t) => t.id)).toEqual(["restarted"]);
+    expect(shown.startId).toBe("s2");
+    expect(shown.tabs.map((t) => t.id)).toEqual(["restarted", "before"]);
     loop.stop();
   });
 
@@ -4541,7 +4542,7 @@ describe("readAgain", () => {
       adoptRelease.resolve();
       await vi.advanceTimersByTimeAsync(2_000);
       expect(afters.slice(0, 4)).toEqual([null, null, null, null]);
-      expect(local.map((t) => t.id)).toEqual(["restarted"]);
+      expect(local.map((t) => t.id)).toEqual(["restarted", "before"]);
       loop.stop();
     } finally {
       vi.useRealTimers();
