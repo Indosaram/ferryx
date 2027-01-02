@@ -1293,9 +1293,9 @@ describe("saved tabs", () => {
     const early = await openWindow({ ...start, saved });
     expect(local.puts).toEqual([]);
     local.online = true;
-    // It gets through some of them only (announcing a subset rather than workspaceId: null, which
-    // wakes the open worktree too since 623ea26dd and drains all 60 documents before quit).
-    act(() => { for (let i = 1; i <= 10; i += 1) local.announce({ workspaceId: `p${i}` }); });
+    // It gets through some of them only: a few projects are announced one by one, as a machine-wide
+    // announcement also wakes the worktree on screen and every document is there before the window quits.
+    act(() => { for (let i = 1; i <= 10; i += 1) local.announce({ workspaceId: `p${i}`, revision: 1 }); });
     for (let turn = 0; turn < 1_000 && local.documents.size < 10; turn += 1) await advance(1);
     const reached = local.documents.size;
     expect(reached).toBeGreaterThanOrEqual(10);
