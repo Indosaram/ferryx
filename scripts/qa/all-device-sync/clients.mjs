@@ -71,18 +71,22 @@ class Session {
         && effect.target?.contains(node) && effect.getKeyframes().some((frame) => ["transform", "translate", "top", "bottom", "height"].some((name) => name in frame)));`, { [ELEMENT]: element });
   }
 
+  async tapElement(element) {
+    try {
+      await this.call('POST', `/element/${element}/click`, {});
+    } catch (error) {
+      // A notice lies over the button: put it away, as a person would, and try again.
+      const notices = error.message.includes('intercepted') && await this.find('[data-testid="toast-clear-all"]');
+      if (notices) await this.call('POST', `/element/${notices}/click`, {});
+      throw error;
+    }
+  }
+
   async click(selector, text = null, timeoutMs = 30_000) {
     await this.until(`click ${selector} ${text ?? ''}`, async () => {
       const element = await this.find(selector, text);
       if (!element || !(await this.rests(element))) return false;
-      try {
-        await this.call('POST', `/element/${element}/click`, {});
-      } catch (error) {
-        // A notice lies over the button: put it away, as a person would, and try again.
-        const notices = error.message.includes('intercepted') && await this.find('[data-testid="toast-clear-all"]');
-        if (notices) await this.call('POST', `/element/${notices}/click`, {});
-        throw error;
-      }
+      await this.tapElement(element);
       return true;
     }, timeoutMs);
   }
@@ -554,10 +558,19 @@ export class Phone extends Session {
       workspaceId: row.dataset.workspaceId, slug: row.dataset.worktreeSlug, path: row.querySelector("[data-shortcut-worktree-path]")?.dataset.shortcutWorktreePath }));`);
   }
 
-  async home() {
-    await this.closeSheet();
-    if (await this.count('[data-testid="mobile-session-back"]')) await this.click('[data-testid="mobile-session-back"]');
-    await this.until('home', async () => (await this.worktrees()).length > 0);
+  async home(timeoutMs = 30_000) {
+    await this.until('home', async () => {
+      if (await this.count('[data-testid="mobile-session-switcher-sheet"]')) {
+        await this.press('escape');
+        return false;
+      }
+      const back = await this.find('[data-testid="mobile-session-back"]');
+      if (back) {
+        if (await this.rests(back)) await this.tapElement(back);
+        return false;
+      }
+      return (await this.worktrees()).length > 0;
+    }, timeoutMs);
   }
 
   async openWorktree(worktree) {
