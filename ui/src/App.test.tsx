@@ -249,6 +249,14 @@ vi.mock("./lib/windowIdentity", async (importOriginal) => ({
 }));
 
 vi.mock("./lib/tauri", () => ({
+  listWorkspaceActions: vi.fn(async () => ({ version: 1, actions: [], rootPath: "", sourcePath: null, digest: null })),
+  onPairedSessionNotSent: vi.fn(async () => () => undefined),
+  workspaceViewGet: vi.fn(async () => null),
+  // The checkpoints popover takes these when its module loads.
+  listWorktreeCheckpoints: vi.fn(async () => []),
+  createWorktreeCheckpoint: vi.fn(),
+  restoreWorktreeCheckpoint: vi.fn(),
+  deleteWorktreeCheckpoint: vi.fn(),
   onPairedHostPanesChanged: vi.fn(async () => () => undefined),
   onWorkspaceLayoutChanged: native.onWorkspaceLayoutChanged,
   layoutGet: native.layoutGet,
