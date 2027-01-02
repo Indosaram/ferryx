@@ -188,8 +188,9 @@ impl DaemonServer {
 /// Asks the predecessor to commit, and asks again at once while it refuses only because requests
 /// were still in flight after its [`COMMIT_DRAIN_DEADLINE`](crate::daemon::handover::COMMIT_DRAIN_DEADLINE).
 ///
-/// An older predecessor counts the polls of its paired devices among them, which stay open for up
-/// to 25 s and are opened again right after. It admits none while it waits, so asked without a
+/// An older predecessor counts a poll its own app keeps open at a paired computer among them
+/// (`pairedHostOperation` with `afterRevision`), which stays open for 25 s and is opened again
+/// right after. It admits none while it waits, so asked without a
 /// pause it runs out of them; asked some time later it finds new ones, and is never updated.
 /// `in_time` tells whether the handover request still stands for one more wait.
 #[cfg(any(unix, feature = "test-support"))]

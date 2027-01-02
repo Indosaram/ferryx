@@ -208,7 +208,7 @@ fn pane_liveness_relinquished_sessions_lose_their_installed_ownership() {
 }
 
 /// An older predecessor refuses a commit after it waited 5 s for the open requests, and opens its
-/// gate again. A device's poll stays open for 25 s, so only a successor that asks on gets through.
+/// gate again. Its app's poll stays open for 25 s, so only a successor that asks on gets through.
 #[tokio::test(start_paused = true)]
 async fn a_commit_outlasts_the_open_polls_of_an_older_predecessor() {
     let polls_end = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
