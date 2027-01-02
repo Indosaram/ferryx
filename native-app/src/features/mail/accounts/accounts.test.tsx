@@ -3,7 +3,6 @@ import { Alert, type AlertButton } from "react-native";
 
 import { deferred } from "../../../connection/testing/fakes";
 import { strings } from "../../../strings";
-import { Menu } from "../../../ui";
 import { computer, openComputer, openPhone, SIGNED_IN } from "../../testing/phone";
 import { MailError } from "../data";
 import { account, fakePhoneMail } from "../data/testing";
@@ -369,9 +368,9 @@ test("another computer's mail replaces this phone's, over its own connection", a
 });
 
 const menuLabels = (testID: string): string[] => {
-  const menu = screen.UNSAFE_getAllByType(Menu).find((one) => one.findAllByProps({ testID }).length > 0);
-  const actions = (menu?.props.actions ?? []) as readonly { label: string }[];
-  return actions.map((action) => action.label);
+  let node: ReturnType<typeof screen.getByTestId> | null = screen.getByTestId(testID);
+  while (node && !Array.isArray(node.props.actions)) node = node.parent;
+  return ((node?.props.actions ?? []) as readonly { title: string }[]).map((action) => action.title);
 };
 
 test("POP3 accounts do not offer None as incoming encryption", async () => {
