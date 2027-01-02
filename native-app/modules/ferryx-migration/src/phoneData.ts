@@ -53,6 +53,7 @@ const DRAFT_PREFIXES = [
   "ferryx.referenceChat.draft:",
   "ferryx.referenceChat.queue:",
   "ferryx.referenceChat.followUp:",
+  "ferryx.native.chatOutbox:",
   "ferryx.supervisorPane.outbox.",
   "ferryx.supervisorPane.servedBy.",
 ];
@@ -98,6 +99,14 @@ const PREFERENCES = {
   preferredPermissionMode: text("ferryx.mobile.preferredPermissionMode.v1"),
 };
 export type Preferences = { [Name in keyof typeof PREFERENCES]: ReturnType<(typeof PREFERENCES)[Name]["read"]> };
+
+/** The unsent texts of chats as they are stored: drafts, held and outgoing messages, and stashes. */
+export type ChatTexts = {
+  get(key: string): string | null;
+  keys(prefix: string): string[];
+  /** All of them or none. Durable once the promise resolves; when it rejects, nothing changed. */
+  set(changes: Readonly<Record<string, string | null>>): Promise<void>;
+};
 
 type Row = Record<string, unknown>;
 type Inventory = { activeHostId: string | null; rows: Map<string, Row> };
@@ -331,6 +340,13 @@ export class PhoneData {
     return this.change({ [draftKey(target)]: empty ? null : JSON.stringify({ text, attachments }) });
   }
 
+  /** For features/chat/composer. Signing out removes what it stores. */
+  readonly chatTexts: ChatTexts = {
+    get: (key) => this.storage.get(unsent(key)),
+    keys: (prefix) => this.storage.keys(unsent(prefix)),
+    set: async (changes) => this.storage.set(Object.fromEntries(Object.entries(changes).map(([key, value]) => [unsent(key), value]))),
+  };
+
   private installationId(): string | null {
     for (const key of INSTALLATION_KEYS) {
       const id = this.storage.get(key)?.trim();
@@ -439,6 +455,12 @@ export class PhoneData {
   private routeRecord(hostId: string, changes: Row): Record<string, string> {
     return { [ROUTE_PREFIX + hostId]: JSON.stringify({ v: 1, candidates: [], ...this.route(hostId), ...changes }) };
   }
+}
+
+/** Only a name that signing out removes may hold what a person wrote. */
+function unsent(key: string): string {
+  if (key !== STASH_KEY && !DRAFT_PREFIXES.some((prefix) => key.startsWith(prefix))) throw new Error(`not a name of an unsent text: ${key}`);
+  return key;
 }
 
 function draftKey(target: DraftTarget): string {
