@@ -584,10 +584,11 @@ impl PanelPresence {
         }
     }
 
-    pub fn shown(&self, now: Instant) -> bool {
-        locked(&self.viewers)
-            .values()
-            .any(|at| now.saturating_duration_since(*at) < PANEL_PRESENCE_STALE)
+    /// Whether any viewer that `counts` shows the panel.
+    pub fn shown(&self, now: Instant, counts: impl Fn(&str) -> bool) -> bool {
+        locked(&self.viewers).iter().any(|(viewer, at)| {
+            now.saturating_duration_since(*at) < PANEL_PRESENCE_STALE && counts(viewer)
+        })
     }
 
     pub fn viewer_shown(&self, viewer: &str, now: Instant) -> bool {

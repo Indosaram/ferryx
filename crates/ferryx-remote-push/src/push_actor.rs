@@ -42,10 +42,13 @@ const TRACKED_ALERT_SESSIONS: usize = 1024;
 pub trait PushGatewayView: Send + Sync {
     fn push_service(&self) -> &Arc<PushService>;
     fn live_device(&self, device_id: &str) -> Option<DeviceInfo>;
-    fn device_sees_session(&self, device: &DeviceInfo, machine_owned: bool) -> bool;
+    /// Whether a push about `session_ref` may reach `device`: its scope and its grant, as they
+    /// stand now.
+    async fn device_sees_session(&self, device: &DeviceInfo, session_ref: &str) -> bool;
+    /// Whether the device is limited to its grant, so host-wide notices must not reach it.
+    fn grant_scoped(&self, device: &DeviceInfo) -> bool;
     fn mobile_device_presence(&self, device_id: &str, now: Instant) -> MobileDevicePresence;
     fn desktop_presence_summary(&self, now: Instant) -> DesktopPresenceSummary;
-    fn ref_is_machine_owned(&self, session_ref: &str) -> bool;
     async fn push_labels(&self, backend_session_id: &str) -> (String, Option<String>);
     async fn attention_labels(&self, refs: &[String]) -> (String, Option<String>);
     fn current_foreground_visit_seq(&self) -> u64;
@@ -1252,10 +1255,6 @@ async fn handle_dispatch_decision(
             completions: Vec::new(),
         };
     };
-    let visible: Vec<(&String, bool)> = session_refs
-        .iter()
-        .map(|session_ref| (session_ref, state.ref_is_machine_owned(session_ref)))
-        .collect();
     let desktop_presence = state.desktop_presence_summary(now);
 
     let mut targets = Vec::new();
@@ -1263,11 +1262,12 @@ async fn handle_dispatch_decision(
         let Some(device) = state.live_device(&sub.device_id) else {
             continue;
         };
-        let refs: Vec<String> = visible
-            .iter()
-            .filter(|(_, machine_owned)| state.device_sees_session(&device, *machine_owned))
-            .map(|(session_ref, _)| (*session_ref).clone())
-            .collect();
+        let mut refs = Vec::new();
+        for session_ref in session_refs {
+            if state.device_sees_session(&device, session_ref).await {
+                refs.push(session_ref.clone());
+            }
+        }
         if refs.is_empty() {
             continue;
         }
@@ -1371,7 +1371,6 @@ async fn handle_dispatch_attention(
         PushKind::Error => NotifyPushKind::Error,
     };
     let muted = inner.is_muted(&edge.session_ref, &state.push_service().store);
-    let machine_owned = state.ref_is_machine_owned(&edge.session_ref);
     let desktop_presence = state.desktop_presence_summary(now);
 
     let held_template = || HeldAlert {
@@ -1388,7 +1387,7 @@ async fn handle_dispatch_attention(
         let Some(device) = state.live_device(&sub.device_id) else {
             continue;
         };
-        if !state.device_sees_session(&device, machine_owned) {
+        if !state.device_sees_session(&device, &edge.session_ref).await {
             continue;
         }
         match inner.arbitrate_for_device_with_claim(
@@ -1515,7 +1514,7 @@ async fn handle_flush_alert_batch(
         enqueued: 0,
         completions: Vec::new(),
     };
-    let held = inner.take_held_alerts(key, now);
+    let mut held = inner.take_held_alerts(key, now);
     if held.is_empty() {
         return empty();
     }
@@ -1528,8 +1527,21 @@ async fn handle_flush_alert_batch(
     else {
         return empty();
     };
-    if state.live_device(&sub.device_id).is_none() {
+    let Some(paired) = state.live_device(&sub.device_id) else {
         return empty();
+    };
+    // The owner may have scoped the device since these alerts were held.
+    if state.grant_scoped(&paired) {
+        let mut granted = Vec::new();
+        for entry in held {
+            if state
+                .device_sees_session(&paired, &entry.alert.session_ref)
+                .await
+            {
+                granted.push(entry);
+            }
+        }
+        held = granted;
     }
     let device = state.mobile_device_presence(&sub.device_id, now);
     let desktop_presence = state.desktop_presence_summary(now);
@@ -1685,7 +1697,10 @@ async fn handle_dispatch_goal_report(
         let Some(device) = state.live_device(&sub.device_id) else {
             continue;
         };
-        if device.access_scope != ferryx_remote_core::auth::DeviceAccessScope::Machine {
+        // Goal, chat and vault notices speak for the whole host, which no grant covers.
+        if device.access_scope != ferryx_remote_core::auth::DeviceAccessScope::Machine
+            || state.grant_scoped(&device)
+        {
             continue;
         }
         match inner.arbitrate_for_device(
@@ -1811,7 +1826,10 @@ async fn dispatch_subject_notice(
         let Some(device) = state.live_device(&sub.device_id) else {
             continue;
         };
-        if device.access_scope != ferryx_remote_core::auth::DeviceAccessScope::Machine {
+        // Goal, chat and vault notices speak for the whole host, which no grant covers.
+        if device.access_scope != ferryx_remote_core::auth::DeviceAccessScope::Machine
+            || state.grant_scoped(&device)
+        {
             continue;
         }
         match inner.arbitrate_for_device(

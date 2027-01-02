@@ -24,8 +24,13 @@ impl PushGatewayView for RemoteGatewayState {
         self.auth_manager.live_device(device_id)
     }
 
-    fn device_sees_session(&self, device: &DeviceInfo, machine_owned: bool) -> bool {
-        device_sees_session(device, machine_owned)
+    async fn device_sees_session(&self, device: &DeviceInfo, session_ref: &str) -> bool {
+        device_sees_session(device, self.ref_is_machine_owned(session_ref))
+            && self.session_ref_granted(device, session_ref).await
+    }
+
+    fn grant_scoped(&self, device: &DeviceInfo) -> bool {
+        RemoteGatewayState::grant_scoped(self, device)
     }
 
     fn mobile_device_presence(&self, device_id: &str, now: Instant) -> MobileDevicePresence {
@@ -43,10 +48,6 @@ impl PushGatewayView for RemoteGatewayState {
 
     fn desktop_presence_summary(&self, now: Instant) -> DesktopPresenceSummary {
         RemoteGatewayState::desktop_presence_summary(self, now)
-    }
-
-    fn ref_is_machine_owned(&self, session_ref: &str) -> bool {
-        RemoteGatewayState::ref_is_machine_owned(self, session_ref)
     }
 
     async fn push_labels(&self, backend_session_id: &str) -> (String, Option<String>) {

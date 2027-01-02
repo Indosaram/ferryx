@@ -151,6 +151,7 @@ ferryx-worktree = { path = "../ferryx-worktree", features = ["test-support"] }
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1", "http2", "server-auto"] }
+jwt-simple = { version = "=0.12.11", default-features = false, features = ["pure-rust"] }
 keyferryx-core = { path = "../keyferryx-core", features = ["scripted-presence"] }
 portable-pty = { version = "0.9", path = "../../src-tauri/vendor/portable-pty" }
 rand = "0.8"
