@@ -188,7 +188,7 @@ function SectionHead({ id, messages, open, onToggle, onDone }: Extract<Item, { k
   const name = say.sections[id];
   const count = say.sectionCount(messages.length, messages.filter((message) => !message.is_read).length);
   return (
-    <View style={[styles.section, { backgroundColor: colors.background }]}>
+    <View style={[styles.section, { backgroundColor: colors.screen }]}>
       <Touch testID={`mail-section-${id}`} accessibilityLabel={`${name}, ${count}`} accessibilityState={{ expanded: open }} onPress={onToggle} style={styles.sectionName}>
         <Icon name={open ? "expand" : "chevron"} size={18} color="textSecondary" />
         <Text variant="headline">{name}</Text>

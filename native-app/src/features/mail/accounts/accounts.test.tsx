@@ -53,7 +53,7 @@ test("the first account works without a Ferryx account: preset servers, a test, 
   await press("mail-done");
   await act(() => mail.send({ kind: "accountsChanged", accountId: "n1" }));
   await phone.settled();
-  expect(screen.getByText("me@yahoo.com")).toBeTruthy();
+  expect(screen.getByTestId("mailbox")).toBeTruthy();
   expect(phone.data.preference("mailTranslation")?.provider).toBe("skip");
 });
 
@@ -178,7 +178,7 @@ test("Google signs in outside the app; a cancel is no error, a denial says so, a
   const accounts = [account("old")];
   const mail = fakePhoneMail({ ListAccounts: () => accounts }, { signIn: () => answers[mail.signIns.length - 1]!.promise });
   const phone = await openMail(mail);
-  await phone.header(say.addAccount);
+  await phone.headerMenu(listWords.more, say.addAccount);
   await press("provider-gmail");
   await press("sign-in-start");
   await phone.settled();
@@ -360,18 +360,24 @@ test("the introduction is shown once, and the previous app's mark counts", async
 test("another computer's mail replaces this phone's, over its own connection", async () => {
   const mail = fakePhoneMail({ ListAccounts: () => [account("a")] });
   const attic = openComputer({
-    "/api/v1/mail/call": () => ({ status: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify({ ok: true, value: [account("theirs")] })) }),
+    "/api/v1/mail/call": () => {
+      const { method } = attic.asked.at(-1)?.body as { method: string };
+      return { status: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify({ ok: true, value: method === "ListAccounts" ? [account("theirs")] : [] })) };
+    },
     "/api/v1/mail/status": () => ({ status: 200, headers: {}, body: new TextEncoder().encode('{"configured":false}') }),
   });
   const phone = await openPhone({ mail: mail.phone, stored: { ...SIGNED_IN, "ferryx.mail.onboardingCompleted": "true" }, computers: [computer("attic")], open: async () => attic.connection });
   await act(async () => phone.navigate("Mail"));
   await phone.settled();
+  await phone.headerMenu(listWords.more, listWords.accounts);
   expect(screen.getByText("a@example.com")).toBeTruthy();
-  await phone.headerMenu(say.place, "attic");
-  await phone.settled();
+  await act(async () => phone.back());
+  await phone.headerMenu(listWords.more, "attic");
+  await phone.headerMenu(listWords.more, listWords.accounts);
   expect(screen.getByText("theirs@example.com")).toBeTruthy();
   expect(screen.queryByText("a@example.com")).toBeNull();
-  await phone.header(say.addAccount);
+  await act(async () => phone.back());
+  await phone.headerMenu(listWords.more, say.addAccount);
   await press("provider-gmail");
   expect(screen.getByText(say.oauthStep.onComputer("Gmail", "attic"))).toBeTruthy();
 });
@@ -396,7 +402,7 @@ test("POP3 accounts do not offer None as incoming encryption", async () => {
   expect(menuLabels("imap-encryption")).toEqual([say.credentials.encryptions.Tls, say.credentials.encryptions.StartTls]);
   expect(menuLabels("smtp-encryption")).toContain(say.credentials.encryptions.None);
   await act(async () => phone.back());
-  await phone.header(say.addAccount);
+  await phone.headerMenu(listWords.more, say.addAccount);
   await press("provider-other");
   expect(menuLabels("imap-encryption")).toContain(say.credentials.encryptions.None);
   await press("protocol-pop3");

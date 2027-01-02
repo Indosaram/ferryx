@@ -118,6 +118,7 @@ const DEFAULTS: Record<string, unknown> = {
   ListAccounts: [],
   ListFolders: [],
   ListEmails: [],
+  ListSavedSearches: [],
   ListThread: [],
   FilterMutedMessageIds: [],
   GetPendingMutationCount: 0,

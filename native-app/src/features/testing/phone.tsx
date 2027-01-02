@@ -215,6 +215,15 @@ export async function layOut(testID: string) {
 export const pressInList = (element: ReturnType<typeof screen.getByTestId>) => fireEvent(element, "click", {});
 export const openRow = (testID: string) => pressInList(screen.getByTestId(testID));
 
+/** Holds something inside a list until it answers. The test uses jest's timers. */
+export async function holdRow(testID: string) {
+  const row = screen.getByTestId(testID);
+  const event = { persist() {}, currentTarget: null, nativeEvent: { pageX: 0, pageY: 0, touches: [], changedTouches: [], timestamp: 0 } };
+  await fireEvent(row, "responderGrant", event);
+  await act(async () => jest.advanceTimersByTime(1_000));
+  await fireEvent(row, "responderTerminate", event);
+}
+
 type World = { data: PhoneData; clock: ReturnType<typeof manualClock>; network: ReturnType<typeof fakeNetwork>; app: ReturnType<typeof fakeApp>; pointer: { now: ContinuityPointer | null } };
 
 function testEngine({ data, clock, network, app, pointer }: World, open: (target: Target) => Promise<LiveConnection>) {

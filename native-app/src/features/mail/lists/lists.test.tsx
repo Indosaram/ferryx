@@ -2,7 +2,7 @@
 import { act, fireEvent, screen } from "@testing-library/react-native";
 import { Alert, type AlertButton } from "react-native";
 
-import { layOut, openPhone, openRow } from "../../testing/phone";
+import { holdRow, layOut, openPhone, openRow } from "../../testing/phone";
 import { MailError, type Wire } from "../data";
 import { account, fakePhoneMail, folder, message } from "../data/testing";
 import { UNDO_MS } from "../reader/Notices";
@@ -35,7 +35,9 @@ async function open(mails: Wire.EmailSummary[], answers: Answers = {}) {
 const inbox = (number: number, more: Partial<Wire.EmailSummary> = {}) => message(number, { account_id: "a", folder_id: "in", is_read: false, ...more });
 
 test("mail opens with the inbox, and a message opens from it and is read", async () => {
-  const { mail, phone } = await open([inbox(1, { subject: "Lunch" }), inbox(2)]);
+  const { mail, phone } = await open([inbox(1, { subject: "Lunch" }), inbox(2)], {
+    GetEmail: () => ({ email: { ...inbox(1), in_reply_to: null, to_addresses: "a@example.com", cc_addresses: null, bcc_addresses: null, body_text: "Noon?", body_html: null, raw_size: 1, created_at: "", mdn_requested: null }, attachments: [] }),
+  });
   expect(screen.getByText("Lunch")).toBeTruthy();
   await openRow("mail-row-m1");
   await phone.settled();
@@ -45,7 +47,7 @@ test("mail opens with the inbox, and a message opens from it and is read", async
 test("archived mail leaves at once, comes back with undo, and moves only after the time to undo", async () => {
   const { mail, phone } = await open([inbox(1, { subject: "Lunch" }), inbox(2, { subject: "Dinner" })]);
   const select = async () => {
-    await fireEvent(screen.getByTestId("mail-row-m1"), "longPress");
+    await holdRow("mail-row-m1");
     await fireEvent.press(label(say.actions.archive));
     await phone.settled();
   };
@@ -68,7 +70,7 @@ test("without a trash folder nothing is deleted before the person agrees", async
       throw new MailError("MAIL_NO_TRASH", "");
     },
   });
-  await fireEvent(screen.getByTestId("mail-row-m1"), "longPress");
+  await holdRow("mail-row-m1");
   await openRow("mail-row-m2");
   await fireEvent.press(label(say.actions.delete));
   await act(async () => jest.advanceTimersByTime(UNDO_MS));
@@ -92,7 +94,7 @@ test("a folder opens from the mailboxes, and its account may leave", async () =>
 
 test("snoozed mail leaves the list and carries the chosen time", async () => {
   const { mail, phone } = await open([inbox(1, { subject: "Lunch" })]);
-  await fireEvent(screen.getByTestId("mail-row-m1"), "longPress");
+  await holdRow("mail-row-m1");
   await fireEvent.press(label(say.actions.snooze));
   await phone.settled();
   await press("time-nextWeek");
