@@ -1725,9 +1725,10 @@ describe("App paired recovery boundary", () => {
       invoke.mockRestore();
     }
 
-    // Then: the restored session is asked for first, and the press displaces its holder once.
+    // Then: the app reads who holds the restored session as soon as the pane has its proxy, so the press
+    // is carried there without a request that would only be refused, and displaces its holder once.
     expect(native.retryPairedSession.mock.calls.map(([request]) => [request.backendSessionId, request.takeover ?? false])).toEqual([
-      ["paired-proxy-123", false], ["paired-proxy-123", true], ["paired-proxy-456", false], ["paired-proxy-456", true],
+      ["paired-proxy-123", false], ["paired-proxy-123", true], ["paired-proxy-456", true],
     ]);
     expect(storeObservation.state?.sessions["paired-session"]).toMatchObject({ backendSessionId: "paired-proxy-456" });
     expect(native.spawnTerminal).not.toHaveBeenCalled();
