@@ -290,12 +290,7 @@ async fn sink<S: AsyncRead + AsyncWrite + Unpin>(
 /// Starts a second peer and returns once it listens.
 async fn start_victim(peer: &Peer) {
     let mut child = Command::new(std::env::current_exe().expect("own path"))
-        .args([
-            "serve",
-            &peer.identity_file,
-            "127.0.0.1:18972",
-            "127.0.0.1:18973",
-        ])
+        .args(["serve", &peer.identity_file, "0.0.0.0:18972", "0.0.0.0:18973"])
         .args([&peer.ice_ip.to_string(), "true"])
         .stdout(std::process::Stdio::piped())
         .kill_on_drop(true)

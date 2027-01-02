@@ -120,3 +120,21 @@ build of the last good commit with a higher build number**.
 A rollback must still read the data the bad build wrote. If it changed a stored format, fix forward
 instead. Returning from 2.x to the Tauri 1.4.x app follows the same rule (version code above the
 installed one, same key) and is only safe while 2.x has not migrated the stored data one way.
+
+## Install a QA build on a real iPhone
+
+The development variant (`com.ferryx.mobile.next`) has no extensions, App Group or push, so a wildcard
+development profile signs it. Build on a Mac build host, sign and install on the Mac the phone is paired
+with. Nothing is registered at Apple and no key leaves that Mac.
+
+```bash
+# from a clean, committed checkout; exit 3 means the build host is busy, run it again
+bun native-app/scripts/release/release.mjs ios --variant development --out /tmp/ferryx-ios
+xcrun devicectl list devices                     # the UDID
+bun native-app/scripts/sign/device.mjs --device <UDID> /tmp/ferryx-ios/ferryx-unsigned.xcarchive
+```
+
+The phone has to be unlocked; a first install may need "Trust" on the phone, and a codesign keychain
+dialog needs the Mac's password. The device checks build the same way with
+`FERRYX_QA_HOST=<LAN address of the test peer> native-app/modules/ferryx-core/qa/build.sh ios <peer key>`
+(allow "local network" on the phone when asked).
