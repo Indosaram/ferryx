@@ -68,5 +68,5 @@ the steps, `clients.mjs` the desktop and the phone page, `compare.mjs` the compa
 `screen.mjs` the pixels, `processes.mjs` the network gate and what was started.
 `service-manager/` stands in for systemd in `handover`.
 
-Directories of the run are `~/.cache/all-device-sync-run-<id>` and `/tmp/ads-<id>`; one that touches a
+Directories of the run are `~/.cache/ads-<id>` and `/tmp/ads-<id>`; one that touches a
 directory of the installed app is refused. Unit tests: `bun test scripts/qa/all-device-sync`.

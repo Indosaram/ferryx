@@ -60,7 +60,8 @@ if (![undefined, 'tab', 'session'].includes(options.lose)) fail('--lose takes ta
 
 const evidence = assertOwnDirectory('evidence', options.evidence);
 const runId = makeQaRunId();
-const runDir = assertOwnDirectory('run directory', path.join(process.env.HOME, '.cache', `all-device-sync-run-${runId}`));
+// Short: the browser engine keeps a socket below it, and a Unix socket's path ends at 107 bytes.
+const runDir = assertOwnDirectory('run directory', path.join(process.env.HOME, '.cache', `ads-${runId}`));
 // Socket paths have to stay short, so the runtime directories are not under the run directory.
 const runtimeDir = assertOwnDirectory('runtime directory', `/tmp/ads-${runId}`);
 if (process.env.FERRYX_RUNTIME_DIR) assertOwnDirectory('FERRYX_RUNTIME_DIR', process.env.FERRYX_RUNTIME_DIR);
