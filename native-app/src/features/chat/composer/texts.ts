@@ -5,7 +5,7 @@ import type { Clock } from "../../../connection/types";
 import type { TextStorage } from "./shared";
 
 /** Typing is stored this long after a key, and at once when the app leaves the screen. */
-export const TYPING_MS = 400;
+const TYPING_MS = 400;
 
 /** The names whose older spellings the shared code looks for. */
 const LISTED = ["ferryx.referenceChat.draft:", "ferryx.referenceChat.queue:"];

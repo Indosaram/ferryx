@@ -13,7 +13,7 @@ const KINDS: readonly unknown[] = ["question", "approval", "plan", "menu"] satis
 
 const textOf = (value: unknown): string | null => (typeof value === "string" ? value : null);
 
-export function promptOf(body: Record<string, unknown> | null): Prompt | null {
+function promptOf(body: Record<string, unknown> | null): Prompt | null {
   const raw = body && (body.prompt === undefined ? body : recordOf(body.prompt));
   if (!raw) return null;
   const [id, agent, title, question] = [textOf(raw.promptId) ?? textOf(raw.id), textOf(raw.agent), textOf(raw.title), textOf(raw.question)];

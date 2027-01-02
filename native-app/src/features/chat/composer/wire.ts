@@ -4,7 +4,7 @@ import type { ChatLane } from "../transcript/contract";
 import { jsonOf, recordOf } from "../../machines/agents";
 import { canonicalReferenceRegistryId, queuedNothing, referenceChatRoute, type Reply } from "./shared";
 
-export const OUTCOME_UNKNOWN = "OPERATION_OUTCOME_UNKNOWN";
+const OUTCOME_UNKNOWN = "OPERATION_OUTCOME_UNKNOWN";
 export const NO_CONNECTION = "NO_CONNECTION";
 export const NO_TARGET = "NO_TARGET";
 
@@ -14,7 +14,7 @@ export const isUnknown = (reply: Reply): boolean => !reply.ok && reply.code === 
 
 type Mutation = { readonly requestId: string; readonly params: unknown; readonly timeoutMs?: number };
 
-export function replyOf(status: number, body: Record<string, unknown> | null): Reply {
+function replyOf(status: number, body: Record<string, unknown> | null): Reply {
   if (status >= 200 && status < 300) return body?.ok === true ? { ok: true, data: body.data } : unknown("The answer could not be read");
   const error = recordOf(body?.error);
   if (typeof error?.code !== "string") return status >= 400 && status < 500 && status !== 408 ? { ok: false, code: `HTTP_${status}`, message: "" } : unknown(`HTTP ${status}`);

@@ -11,7 +11,7 @@ import { createTexts } from "./texts";
 
 export type Stores = ReturnType<typeof createStores>;
 
-export function createStores(data: PhoneData, clock: Clock) {
+function createStores(data: PhoneData, clock: Clock) {
   const texts = createTexts(data.chatTexts, clock);
   const drafts = new ReferenceDraftStore(() => texts.storage);
   const held = new ReferenceQueueStore(() => texts.storage);
