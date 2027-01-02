@@ -1385,7 +1385,7 @@ pub(in crate::supervisor) fn worker_instruction(
         _ => source_body.to_owned(),
     };
     let mut text = format!(
-        "{}\n\nOwner request (verbatim):\n{}\n\nScope: {} on host {}. You start in a task-owned worktree of it when that path is the repository root, otherwise in that path; work only inside your starting directory. Allowed operations: {}.",
+        "{}\n\nOwner request (verbatim):\n{}\n\nThe hub has already registered and queued this request, and its turn has come: do the work itself now.\n\nScope: {} on host {}. You start in a task-owned worktree of it when that path is the repository root, otherwise in that path; work only inside your starting directory. Allowed operations: {}.",
         instruction.trim(),
         request,
         cwd,

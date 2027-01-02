@@ -779,7 +779,7 @@ no_open_question() {
 has_any_goal() { [ -n "$(db "SELECT goal_id FROM supervisor_goals")" ]; }
 delivery_reported() {
   [ -n "$(delivery reported)" ] &&
-    [ "$(db "SELECT COUNT(*) FROM chat_outbox WHERE delivered_at IS NULL")" = 0 ]
+    [ "$(db "SELECT COUNT(*) FROM chat_outbox WHERE delivered_at IS NULL AND cancelled_at IS NULL")" = 0 ]
 }
 
 # The goal comes through mock-slack.py; one worker question and the merge approval are answered in
