@@ -118,6 +118,7 @@ export async function chatPhone({ facts = {}, capabilities = [QUEUE], sessions =
   const login = worktree("app", "login", pullRequest ? { pullRequest: { prNumber: 12, state: "open", repo: "me/app", url: "https://github.com/me/app/pull/12" } as never } : {});
   const studio = worktreeComputer({ projects: [project("app", [login])], sessions, capabilities });
   studio.has.attention = attention;
+  studio.has.routes["GET /api/v1/capabilities"] = () => answer({ daemonEpoch: "7", referenceHostId: "host-1", referenceOwnerId: "owner-1", capabilities: studio.has.capabilities });
   const { connection } = studio;
   const plain = connection.fetch.bind(connection);
   connection.fetch = async (path, init) => {
