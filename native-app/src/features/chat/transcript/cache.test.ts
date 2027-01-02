@@ -11,8 +11,10 @@ const page = (text: string, count = 1) => ({ source: "claude-transcript", availa
 
 function keys() {
   let key: string | null = null;
+  let session: { token: string } | null = { token: "t" };
   const listeners = new Set<() => void>();
   return {
+    session: () => session,
     chatKey: () => key,
     async setChatKey(next: string) {
       key = next;
@@ -20,7 +22,7 @@ function keys() {
     },
     subscribe: (listener: () => void) => (listeners.add(listener), () => void listeners.delete(listener)),
     signOut() {
-      key = null;
+      key = session = null;
       for (const listener of listeners) listener();
     },
   };

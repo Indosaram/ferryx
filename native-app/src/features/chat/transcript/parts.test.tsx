@@ -1,6 +1,10 @@
 import { act, fireEvent, render, screen } from "@testing-library/react-native";
+import type { ReactNode } from "react";
+
+import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-context";
 
 import { strings } from "../../../strings";
+import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
 import { webViews } from "../../testing/webview";
 import { ActionsContext, type ChatActions } from "./context";
 import { ToolBody } from "./parts/Work";
@@ -10,7 +14,14 @@ import type { PayloadResult, ToolPart } from "./shared";
 import { MermaidBlock } from "./web/MermaidBlock";
 
 const say = strings.chat;
-const withActions = (actions: Partial<ChatActions>, child: React.ReactNode) => <ActionsContext value={{ folds: new Map(), ...actions } as ChatActions}>{child}</ActionsContext>;
+const storage = createMemoryThemeStorage();
+const withActions = (actions: Partial<ChatActions>, child: ReactNode) => (
+  <SafeAreaProvider initialMetrics={initialWindowMetrics}>
+    <ThemeProvider storage={storage}>
+      <ActionsContext value={{ folds: new Map(), ...actions } as ChatActions}>{child}</ActionsContext>
+    </ThemeProvider>
+  </SafeAreaProvider>
+);
 beforeEach(() => void (webViews.length = 0));
 
 describe("a picture", () => {
@@ -59,7 +70,7 @@ describe("a diagram", () => {
   const tell = (data: string, id?: string) => act(async () => page(id).onMessage!({ nativeEvent: { data } } as never));
 
   it("stays in its own page and ignores what is no message of it", async () => {
-    await render(<MermaidBlock source="graph TD; A-->B" />);
+    await render(withActions({}, <MermaidBlock source="graph TD; A-->B" />));
     expect(page().onShouldStartLoadWithRequest!({ url: "about:blank" } as never)).toBe(true);
     expect(page().onShouldStartLoadWithRequest!({ url: "data:text/html,<script>1</script>" } as never)).toBe(false);
     for (const data of ["no json", "null", '{"on":"height","height":-4}']) await tell(data);
@@ -67,13 +78,13 @@ describe("a diagram", () => {
   });
 
   it("becomes its text when its page ends again and again", async () => {
-    await render(<MermaidBlock source="graph TD; A-->B" />);
+    await render(withActions({}, <MermaidBlock source="graph TD; A-->B" />));
     for (let count = 0; count < 4; count += 1) await act(async () => page().onRenderProcessGone!({} as never));
     screen.getByText(say.diagram.failed);
   });
 
   it("closes its large view when it fails there", async () => {
-    await render(<MermaidBlock source="graph TD; A-->B" />);
+    await render(withActions({}, <MermaidBlock source="graph TD; A-->B" />));
     await fireEvent(screen.getByLabelText(say.diagram.large), "click", {});
     await tell('{"on":"failed"}', "mermaid-large");
     expect(screen.queryByTestId("mermaid-large")).toBeNull();

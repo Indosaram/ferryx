@@ -15,8 +15,9 @@ const ROOT = "chats";
 
 export type StoredChat = { readonly page: HistoryPage; /** The last message that was seen. */ readonly seen: string | null };
 
-/** The part of the stored phone data that holds the key. */
+/** The part of the stored phone data that holds the key, and whose it is. */
 export interface ChatKeys {
+  session(): { readonly token: string } | null;
   chatKey(): string | null;
   setChatKey(key: string): Promise<void>;
   subscribe(listener: () => void): () => void;
@@ -28,7 +29,7 @@ const root = () => new Directory(Paths.cache, ROOT);
 
 export function createChatCache(keys: ChatKeys, clock: Clock) {
   const waiting = new Map<string, { chat: StoredChat; cancel: () => void }>();
-  /** Counts the sign-outs: what began before one may leave nothing behind. */
+  /** Counts the changes of the account: what began before one may leave nothing behind. */
   let era = 0;
   let making: Promise<Crypto.AESEncryptionKey | null> | null = null;
   let held: { text: string; key: Promise<Crypto.AESEncryptionKey> } | null = null;
@@ -84,7 +85,7 @@ export function createChatCache(keys: ChatKeys, clock: Clock) {
     const sealed = await (await Crypto.aesEncryptAsync(new TextEncoder().encode(text), key)).combined();
     const file = await fileOf(name);
     // Signed out meanwhile: nothing of the account may come back.
-    if (mine !== era || keys.chatKey() === null) return;
+    if (mine !== era) return;
     root().create({ intermediates: true, idempotent: true });
     file.write(sealed);
     prune();
@@ -98,13 +99,14 @@ export function createChatCache(keys: ChatKeys, clock: Clock) {
     return write(name, entry.chat).catch((error: unknown) => console.warn("A chat could not be kept on the phone", (error as Error).name));
   };
 
-  let signedIn = keys.chatKey() !== null;
+  let token = keys.session()?.token;
+  let readable = keys.chatKey() !== null;
   // The app ended between the sign-out and the removal of the files.
-  if (!signedIn) clear();
+  if (!readable) clear();
   const stop = keys.subscribe(() => {
-    const now = keys.chatKey() !== null;
-    if (signedIn && !now) clear();
-    signedIn = now;
+    const [nowToken, nowReadable] = [keys.session()?.token, keys.chatKey() !== null];
+    if (nowToken !== token || (readable && !nowReadable)) clear();
+    [token, readable] = [nowToken, nowReadable];
   });
 
   return {
