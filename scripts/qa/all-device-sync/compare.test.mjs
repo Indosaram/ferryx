@@ -4,6 +4,7 @@ import {
   assertOwnDirectory,
   desktopDifferences,
   documentTabs,
+  lastPromptLine,
   lostWork,
   phoneDifferences,
   sessionsWithSeveralLeaves,
@@ -46,6 +47,18 @@ describe('comparison with the owner document', () => {
     ['a wrong number', [phone[0], { sessionId: 's2', label: 'build (3)' }, phone[2]]],
   ])('a phone with %s differs', (_, shown) => {
     expect(phoneDifferences(expected, shown)).toHaveLength(1);
+  });
+  test('a desktop that marks another tab as pinned differs, a list without marks does not', () => {
+    const pinned = documentTabs({ tabs: [{ ...layout.tabs[0], pinned: true }, ...layout.tabs.slice(1)] });
+    const marked = desktop.map((row) => ({ ...row, pinned: row.id === 't1' }));
+    expect(desktopDifferences(pinned, marked)).toEqual([]);
+    expect(desktopDifferences(pinned, desktop.map((row) => ({ ...row, pinned: false })))).toEqual(['pin of t1: document true, shown false']);
+    expect(desktopDifferences(expected, marked)).toEqual(['pin of t1: document false, shown true']);
+    expect(desktopDifferences(pinned, desktop)).toEqual([]);
+  });
+  test('the last prompt line is taken whole, past the blank rows below it', () => {
+    expect(lastPromptLine('$ ls\nfile\nroot@host:~/a# root@host:~/a#   \n\n')).toBe('root@host:~/a# root@host:~/a#');
+    expect(lastPromptLine('\n  \n')).toBe('');
   });
   test('a tab or session that is gone is lost unless the run closed it', () => {
     const seen = { tab: new Set(), session: new Set() };

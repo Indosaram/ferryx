@@ -368,7 +368,8 @@ export class Desktop extends Session {
   /** The tabs of the worktree on screen. */
   tabs() {
     return this.run(`return [...document.querySelectorAll('[role="tab"][data-tab-dnd-id]')].map((tab) => ({
-      id: tab.dataset.tabDndId, label: (tab.querySelector("span.truncate") ?? tab).textContent.trim(), selected: tab.getAttribute("aria-selected") === "true" }));`);
+      id: tab.dataset.tabDndId, label: (tab.querySelector("span.truncate") ?? tab).textContent.trim(), selected: tab.getAttribute("aria-selected") === "true",
+      pinned: Boolean(tab.querySelector('[aria-label="Pinned tab"]')) }));`);
   }
 
   async selectTab(id) {
@@ -398,7 +399,7 @@ export class Desktop extends Session {
     for (const workspace of Object.values(JSON.parse(readFileSync(file, 'utf8')).workspaces)) {
       const layouts = { ...workspace.worktreeLayouts, [workspace.activeWorktreePath]: workspace.layout };
       const key = Object.keys(layouts).find((saved) => saved === worktreePath || (isMain && saved === '.' && workspace.repoRoot === worktreePath));
-      if (key) return layouts[key].tabs.map((tab) => ({ id: tab.id, label: tab.customTitle ?? tab.label }));
+      if (key) return layouts[key].tabs.map((tab) => ({ id: tab.id, label: tab.customTitle ?? tab.label, pinned: tab.pinned === true }));
     }
     return null;
   }
@@ -410,18 +411,56 @@ export class Desktop extends Session {
 
   closeTab(id) { return this.click(`[data-shortcut-close-tab="${id}"]`); }
 
-  /** Renames through the command palette; the tab's context menu is a system menu. */
-  async renameTab(id, name) {
+  /** Moves the focused pane of the shown tab into a tab of its own and answers that tab's id. */
+  async detachPane() {
+    const before = new Set((await this.tabs()).map((tab) => tab.id));
+    await this.command('pane.detachToTab', 'Detach focused pane to new tab');
+    return (await this.until('a tab for the detached pane', async () => (await this.tabs()).find((tab) => !before.has(tab.id)))).value.id;
+  }
+
+  /** Drags a tab with the mouse and lets it go at `fraction` of the width of `target`, half way down. */
+  async dragTab(id, target, fraction) {
+    const { from, to } = await this.run(`
+      const [source, target, fraction] = arguments;
+      const point = (selector, across) => {
+        const box = document.querySelector(selector).getBoundingClientRect();
+        return { x: Math.round(box.left + box.width * across), y: Math.round(box.top + box.height / 2) };
+      };
+      // Left of the middle, where no close button is.
+      return { from: point(source, 0.3), to: point(target, fraction) };`, `[role="tab"][data-tab-dnd-id="${id}"]`, target, fraction);
+    const move = (point, duration) => ({ type: 'pointerMove', origin: 'viewport', duration, ...point });
+    await this.call('POST', '/actions', { actions: [{ type: 'pointer', id: 'mouse', parameters: { pointerType: 'mouse' }, actions: [
+      move(from, 0), { type: 'pointerDown', button: 0 },
+      // A drag starts only after some way, and the drop places appear with it.
+      move({ x: from.x + 24, y: from.y }, 100), move(to, 300), move({ x: to.x + 1, y: to.y }, 100),
+      { type: 'pointerUp', button: 0 },
+    ] }] });
+    this.tappedAt = Date.now();
+  }
+
+  /** Pins through the command palette, as `renameTab` renames. */
+  async pinTab(id) {
+    await this.revealTabAction(id, 'tab-pin');
+    this.tappedAt = Date.now();
+    await this.click(`[data-action-id="tab-pin:${id}"]`);
+    await this.until(`tab ${id} pinned`, async () => {
+      if (await this.count('[aria-label="Command palette"]')) return this.press('escape').then(() => false);
+      return (await this.tabs()).some((tab) => tab.id === id && tab.pinned);
+    });
+  }
+
+  /** Opens the command palette on the row of a tab, with its action `action` in sight. */
+  async revealTabAction(id, action) {
     // The strip numbers tabs of one name; the palette does not.
     const label = (await this.tabs()).find((tab) => tab.id === id).label.replace(/ \(\d+\)$/, '');
     await this.selectTab(id);
     await this.click('[data-testid="tabbar-command-palette-button"]');
     await this.fill('[aria-label="Command palette"] input', `#${label}`);
-    const rename = `[data-action-id="tab-rename:${id}"]`;
+    const wanted = `[data-action-id="${action}:${id}"]`;
     const more = '[aria-label="Command palette"] [aria-label="More actions"]';
     let row = 0;
-    await this.until(`rename action of ${label}`, async () => {
-      if (await this.count(rename)) return true;
+    await this.until(`${action} of ${label}`, async () => {
+      if (await this.count(wanted)) return true;
       if (await this.count('[aria-label="Back to commands"]')) return this.click('[aria-label="Back to commands"]').then(() => false);
       // Only the marked row offers its actions: look at one row further down each time.
       if (!(await this.count(more))) return false;
@@ -430,7 +469,12 @@ export class Desktop extends Session {
       if (await this.count(more)) await this.click(more);
       return false;
     });
-    await this.click(rename);
+  }
+
+  /** Renames through the command palette; the tab's context menu is a system menu. */
+  async renameTab(id, name) {
+    await this.revealTabAction(id, 'tab-rename');
+    await this.click(`[data-action-id="tab-rename:${id}"]`);
     await this.fill('[aria-label="Command palette"] input[role="textbox"]', name);
     this.tappedAt = Date.now();
     await this.click('[aria-label="Command palette"] button', 'Rename');
