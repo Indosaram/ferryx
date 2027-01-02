@@ -18,22 +18,37 @@ export function LineField({ ref, sessionId, onSend, onFocused }: LineFieldProps)
   const { colors, scheme } = useTheme();
   const say = strings.terminal.line;
   const [line, setLine] = useState(() => lineDraft(sessionId));
+  const draft = useRef(line);
   const cursor = useRef({ start: line.length, end: line.length });
+  const input = useRef<ComponentRef<typeof TextInput>>(null);
+  const bind = (node: ComponentRef<typeof TextInput> | null) => {
+    input.current = node;
+    if (typeof ref === "function") ref(node);
+    else if (ref) ref.current = node;
+  };
   const change = (next: string) => {
+    draft.current = next;
     setLine(next);
     keepLineDraft(sessionId, next);
   };
+  const lineBreak = () => {
+    const { start, end } = cursor.current;
+    cursor.current = { start: start + 1, end: start + 1 };
+    change(`${draft.current.slice(0, start)}\n${draft.current.slice(end)}`);
+  };
   const send = (text: string) => {
+    input.current?.clear?.();
     onSend(text.replace(/\u00a0/g, " "));
+    cursor.current = { start: 0, end: 0 };
     change("");
   };
   return (
     <LineKeys
       style={styles.line}
-      onLineBreak={() => change(`${line.slice(0, cursor.current.start)}\n${line.slice(cursor.current.end)}`)}
+      onLineBreak={lineBreak}
     >
       <TextInput
-        ref={ref}
+        ref={bind}
         accessibilityLabel={say.label}
         placeholder={say.placeholder}
         placeholderTextColor={colors.textTertiary}
@@ -55,7 +70,7 @@ export function LineField({ ref, sessionId, onSend, onFocused }: LineFieldProps)
         style={[styles.field, { fontSize: type.body.fontSize, color: colors.text, backgroundColor: colors.surface, borderColor: colors.inputBorder }]}
       />
       <View style={styles.button}>
-        <IconButton icon="send" label={say.send} onPress={() => send(line)} />
+        <IconButton icon="send" label={say.send} onPress={() => send(draft.current)} />
       </View>
     </LineKeys>
   );

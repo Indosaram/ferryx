@@ -234,6 +234,18 @@ describe("what was typed", () => {
     expect(t.session.view().sending).toBe(false);
   });
 
+  test("a reconnect clears the old sending count", async () => {
+    const t = await terminal(PAIRED);
+    await t.attach();
+    t.session.send("a");
+    await settle();
+    t.session.send("b");
+    await settle();
+    await t.reconnect();
+    t.say({ type: "inputAck", clientInstanceId: "phone", ptyIncarnation: "p1", inputEpoch: 2, acceptedSeq: 1, committedSeq: 1 });
+    expect(t.session.view().sending).toBe(false);
+  });
+
   test("what may have reached the program is shown, never sent again", async () => {
     const t = await terminal(PAIRED);
     await t.attach();
@@ -289,13 +301,16 @@ describe("the end", () => {
 
   test("a blocked terminal can be tried again", async () => {
     const t = await terminal(PAIRED);
+    t.session.fit({ cols: 50, rows: 30 }, false);
     await t.attach();
+    expect(t.sent("remoteResize")).toEqual([{ type: "remoteResize", generation: "g1", cols: 50, rows: 30 }]);
     t.say({ type: "terminalOutcome", state: "blocked", blockedReason: "permission_denied", target: { sessionId: "s1" } });
     expect(t.session.view().outcome).toMatchObject({ kind: "blocked", reason: "permission_denied" });
     t.session.retry();
     await settle();
     await t.attach();
     expect(t.session.view().status).toBe("live");
+    expect(t.sent("remoteResize")).toEqual([{ type: "remoteResize", generation: "g1", cols: 50, rows: 30 }]);
   });
 
   test("a stale generation is asked for anew", async () => {

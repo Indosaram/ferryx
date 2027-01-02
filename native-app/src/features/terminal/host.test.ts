@@ -68,6 +68,22 @@ describe("a picture", () => {
     await expect(uploadImage({}, connection, files(0), ids())).rejects.toThrow(say.image.unreadable);
     expect(sent).toEqual([]);
   });
+
+  test("sanitizes the mime type in the uploaded file name", async () => {
+    for (const mimeType of ["image/png; charset=utf-8", "image/"]) {
+      const { connection, sent } = computer(() => ({ status: 200, body: { remotePath: "/tmp/a.png" } }));
+      await uploadImage({ token: "t", mimeType, size: 5 }, connection, files(5), ids());
+      expect(sent[0].fileName).toBe("paste-id-1.png");
+    }
+  });
+
+  test("ignores cleanup errors when discarding the phone's copy", async () => {
+    const failingFiles = () => ({ ...files(5), discardImage: jest.fn(async () => { throw new Error("cleanup failed"); }) });
+    const ok = computer(() => ({ status: 200, body: { remotePath: "/tmp/a.png" } })).connection;
+    expect(await uploadImage({ token: "t", mimeType: "image/png", size: 5 }, ok, failingFiles(), ids())).toBe("/tmp/a.png");
+    const forbidden = computer(() => ({ status: 403 })).connection;
+    await expect(uploadImage({ token: "t", mimeType: "image/png", size: 5 }, forbidden, failingFiles(), ids())).rejects.toThrow(say.image.notAllowed);
+  });
 });
 
 describe("the look of the computer's terminal", () => {

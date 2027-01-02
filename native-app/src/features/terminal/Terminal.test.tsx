@@ -205,6 +205,40 @@ describe("keys", () => {
     expect(t.sent("signal")).toHaveLength(2);
   });
 
+  it("Ctrl+C from the keyboard or with Ctrl armed interrupts", async () => {
+    const t = await opened();
+    await t.type("\u0003");
+    await tap(dock.ctrl);
+    await t.type("c");
+    expect(t.written()).toBe("");
+    expect(t.sent("signal")).toEqual([
+      { type: "signal", signal: "interrupt", generation: 1 },
+      { type: "signal", signal: "interrupt", generation: 1 },
+    ]);
+  });
+
+  it("rapid modifier taps before re-render are all kept and double-tap locks", async () => {
+    await opened();
+    await act(async () => {
+      const ctrl = key(dock.ctrl);
+      const alt = key(dock.alt);
+      ctrl.props.onResponderGrant(touch());
+      ctrl.props.onResponderRelease(touch());
+      alt.props.onResponderGrant(touch());
+      alt.props.onResponderRelease(touch());
+    });
+    expect(key(dock.ctrl).props.accessibilityValue).toEqual({ text: dock.armed });
+    expect(key(dock.alt).props.accessibilityValue).toEqual({ text: dock.armed });
+    await act(async () => {
+      const shift = key(dock.shift);
+      shift.props.onResponderGrant(touch());
+      shift.props.onResponderRelease(touch());
+      shift.props.onResponderGrant(touch());
+      shift.props.onResponderRelease(touch());
+    });
+    expect(key(dock.shift).props.accessibilityValue).toEqual({ text: dock.locked });
+  });
+
   it("More has the symbols, pages and chords, and the keys for agents", async () => {
     const t = await opened();
     await tap(dock.more);
@@ -495,6 +529,17 @@ describe("a whole line", () => {
     await fireEvent(field(), "blur");
     key(dock.up);
   });
+
+  it("repeated Shift+Enter after a selection does not delete text", async () => {
+    await opened();
+    await tap(dock.line);
+    const field = () => screen.getByLabelText(say.line.label);
+    await fireEvent.changeText(field(), "abcd");
+    await fireEvent(field(), "selectionChange", { nativeEvent: { selection: { start: 1, end: 3 } } });
+    await fireEvent(screen.getByTestId("line-keys"), "accessibilityAction");
+    await fireEvent(screen.getByTestId("line-keys"), "accessibilityAction");
+    expect(field().props.value).toBe("a\n\nd");
+  });
 });
 
 describe("text that was not sent", () => {
@@ -614,6 +659,26 @@ describe("options", () => {
     await fireEvent.press(screen.getByLabelText(say.find.close));
     expect(t.sent("searchJump").at(-1)).toMatchObject({ row: null });
     expect(shown.props.found).toBeUndefined();
+  });
+
+  it("ignores a stale search result after editing the query or closing Find", async () => {
+    const t = await opened();
+    await t.does(() => shown.props.onModes?.(event({ bracketedPaste: false, search: true })));
+    await t.menu(say.menu.find);
+    jest.useFakeTimers({ doNotFake: ["setImmediate", "nextTick", "queueMicrotask"] });
+    await fireEvent.changeText(screen.getByLabelText(say.find.label), "err");
+    await act(async () => jest.advanceTimersByTime(200));
+    const [{ id: firstId }] = t.sent("search");
+    await fireEvent.changeText(screen.getByLabelText(say.find.label), "error");
+    await t.say({ type: "searchResult", id: firstId, matches: [{ row: 3, text: "err", startCol: 0, endCol: 2 }], truncated: false });
+    screen.getByText(say.find.searching);
+    expect(t.sent("searchJump")).toEqual([]);
+    await act(async () => jest.advanceTimersByTime(200));
+    jest.useRealTimers();
+    const { id: secondId } = t.sent("search").at(-1)!;
+    await fireEvent.press(screen.getByLabelText(say.find.close));
+    await t.say({ type: "searchResult", id: secondId, matches: [{ row: 9, text: "error", startCol: 0, endCol: 4 }], truncated: false });
+    expect(t.sent("searchJump").at(-1)).toMatchObject({ row: null });
   });
 
   it("finds on the screen where the computer cannot search", async () => {

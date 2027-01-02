@@ -40,6 +40,7 @@ export function tapped(link: Link, tap: Tap): Link {
       },
       fetch: (path, init) => connection.fetch(path, init),
       async openSocket(path) {
+        tap.refused(null);
         try {
           return listen(await connection.openSocket(path), tap);
         } catch (error) {

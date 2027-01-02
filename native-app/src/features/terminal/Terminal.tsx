@@ -116,9 +116,10 @@ export function Terminal({ link, target, onCustomizeKeys, onNeighbour, onBackToC
     }
     if (text === "\u001ba" && questions && questions.count > 0) return questions.onJump();
     const chord = encodeTyped(text, modifiers.current);
-    if (chord === null) return send(text);
+    if (chord === null) return text === INTERRUPT ? session?.interrupt() : send(text);
     setModifiers(releaseOnce(modifiers.current));
-    send(chord);
+    if (chord === INTERRUPT) session?.interrupt();
+    else send(chord);
     // The letter did not reach the program, so the keyboard must not go on with it.
     write("");
   };
@@ -260,9 +261,10 @@ export function Terminal({ link, target, onCustomizeKeys, onNeighbour, onBackToC
 function useModifiers() {
   const [shown, setShown] = useState<Modifiers>(NO_MODIFIERS);
   const current = useRef(shown);
-  const set = useCallback((next: Modifiers) => {
-    current.current = next;
-    setShown(next);
+  const set = useCallback((next: Modifiers | ((now: Modifiers) => Modifiers)) => {
+    const value = typeof next === "function" ? next(current.current) : next;
+    current.current = value;
+    setShown(value);
   }, []);
   return [useMemo(() => ({ shown, get current() { return current.current; } }), [shown]), set] as const;
 }

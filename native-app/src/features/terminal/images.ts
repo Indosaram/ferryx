@@ -29,6 +29,7 @@ export async function uploadImage({ token, mimeType = "", size = 0 }: PastedImag
     if (size === 0 || size > MAX_BYTES) throw new ImageRefused(strings.terminal.image.tooLarge);
     if (!connection) throw refusal(0);
     const uploadId = newId();
+    const ext = mimeType.split("/")[1]?.split(";")[0]?.replace(/[^a-zA-Z0-9]/g, "") || "png";
     const totalChunks = Math.ceil(size / CHUNK_BYTES);
     let path: unknown;
     for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
@@ -36,7 +37,7 @@ export async function uploadImage({ token, mimeType = "", size = 0 }: PastedImag
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          requestId: newId(), uploadId, fileName: `paste-${uploadId}.${mimeType.split("/")[1] ?? "png"}`, chunkIndex, totalChunks,
+          requestId: newId(), uploadId, fileName: `paste-${uploadId}.${ext}`, chunkIndex, totalChunks,
           data: await files.readImage(token, chunkIndex * CHUNK_BYTES, CHUNK_BYTES),
         }),
       });
@@ -46,6 +47,6 @@ export async function uploadImage({ token, mimeType = "", size = 0 }: PastedImag
     if (typeof path !== "string") throw refusal(0);
     return quoteRemotePath(path, path.includes("\\") ? "windows" : "posix");
   } finally {
-    await files.discardImage(token);
+    await files.discardImage(token).catch(() => undefined);
   }
 }

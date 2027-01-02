@@ -10,7 +10,7 @@ import { BUILTIN_KEY_PACKS, CORE_PACK_ID, type CustomKey, type DockConfig, parse
 
 export type DockActions = {
   readonly modifiers: Modifiers;
-  readonly onModifiers: (next: Modifiers) => void;
+  readonly onModifiers: (next: Modifiers | ((current: Modifiers) => Modifiers)) => void;
   /** A key that the waiting modifiers change, by the name `encodeKey` knows. */
   readonly onKey: (key: string) => void;
   /** Exactly these characters. */
@@ -97,10 +97,11 @@ export function ModifierKey({ name, modifiers, onModifiers, style }: Pick<DockAc
       stateName={state === "locked" ? say.locked : state === "once" ? say.armed : undefined}
       onPress={() => {
         const now = Date.now();
-        onModifiers(tapModifier(modifiers, name, now - tappedAt.current));
+        const elapsed = now - tappedAt.current;
         tappedAt.current = now;
+        onModifiers((current) => tapModifier(current, name, elapsed));
       }}
-      onHold={{ afterMs: LOCK_HOLD_MS, run: () => onModifiers({ ...modifiers, [name]: "locked" }) }}
+      onHold={{ afterMs: LOCK_HOLD_MS, run: () => onModifiers((current) => ({ ...current, [name]: "locked" })) }}
     />
   );
 }

@@ -71,6 +71,7 @@ export function createTerminalSession(link: Link, target: TerminalTarget, handle
   let sentSeq = 0;
   let cancelSkipped = () => {};
   let socket: TerminalSocket;
+  let opened = 0;
   let over = false;
 
   function set(change: Partial<TerminalView>): void {
@@ -134,9 +135,18 @@ export function createTerminalSession(link: Link, target: TerminalTarget, handle
     return sessionId === target.sessionId && (kind === "paired" || daemonEpoch === (target as { daemonEpoch?: string }).daemonEpoch);
   };
 
+  function resetSocketState(): void {
+    generation = null;
+    reattaches = false;
+    told = null;
+    sentSeq = 0;
+  }
+
   /** Nothing will change by asking again, so the socket is not opened again. */
   function end(outcome: Outcome): void {
+    opened += 1;
     socket.close();
+    resetSocketState();
     set({ status: "ended", outcome, sending: false });
   }
 
@@ -174,13 +184,10 @@ export function createTerminalSession(link: Link, target: TerminalTarget, handle
   }
 
   function onState(state: SocketState): void {
-    if (state.name !== "ready") {
-      generation = null;
-      reattaches = false;
-      told = null;
-    }
+    if (state.name !== "ready") resetSocketState();
     switch (state.name) {
       case "ready":
+        refusal = null;
         set({ status: "live", outcome: null });
         resize();
         // Whoever opens a terminal has seen what its agent ended with.
@@ -197,31 +204,44 @@ export function createTerminalSession(link: Link, target: TerminalTarget, handle
   }
 
   function open(): TerminalSocket {
+    const id = ++opened;
+    const active = () => !over && id === opened;
     return createTerminalSocket(
       tapped(link, {
-        heard,
+        heard(message) {
+          if (active()) heard(message);
+        },
         sent(message) {
-          if (message.type !== "remoteWrite" || typeof message.inputSeq !== "number") return;
+          if (!active() || message.type !== "remoteWrite" || typeof message.inputSeq !== "number") return;
           sentSeq = Math.max(sentSeq, message.inputSeq);
           set({ sending: true });
         },
-        refused: (error) => void (refusal = error),
+        refused(error) {
+          if (active()) refusal = error;
+        },
       }),
       target,
       {
         onFrame(data) {
-          if (typeof data !== "string") return;
+          if (!active() || typeof data !== "string") return;
           if (isGrid(data)) return handlers.onGrid(data);
           const message = parseJson(data);
           if (message) onMessage(message);
         },
-        onGap: skip,
-        onState,
+        onGap() {
+          if (active()) skip();
+        },
+        onState(state) {
+          if (active()) onState(state);
+        },
         onHeld(text) {
+          if (!active()) return;
           const held = view.held + text;
           set({ held: held.slice(0, MAX_HELD), dropped: view.dropped || held.length > MAX_HELD });
         },
-        onUnknown: (text) => set({ unknown: view.unknown + text }),
+        onUnknown(text) {
+          if (active()) set({ unknown: view.unknown + text });
+        },
       },
       ports,
     );

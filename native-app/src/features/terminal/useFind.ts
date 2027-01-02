@@ -27,10 +27,12 @@ export function useFind(session: TerminalSession | null, terminal: RefObject<Ter
   const searching = open && query !== "";
 
   useEffect(() => {
+    asked.current += 1;
     setFound(null);
     setShown(null);
     if (!searching || !hostSearches) return;
-    const timer = setTimeout(() => session?.search(++asked.current, query), SEARCH_DELAY_MS);
+    const id = asked.current;
+    const timer = setTimeout(() => session?.search(id, query), SEARCH_DELAY_MS);
     return () => clearTimeout(timer);
   }, [session, searching, hostSearches, query, socket]);
 
@@ -47,10 +49,10 @@ export function useFind(session: TerminalSession | null, terminal: RefObject<Ter
 
   const match = found?.matches[index];
   useEffect(() => {
-    if (!hostSearches || !match) return;
+    if (!searching || !hostSearches || !match) return;
     setShown(null);
     session?.jump(match);
-  }, [session, hostSearches, match]);
+  }, [session, searching, hostSearches, match]);
 
   const onMessage = useCallback((message: SearchResult | SearchView) => {
     if (message.type === "searchView") return setShown(message);
@@ -83,6 +85,7 @@ export function useFind(session: TerminalSession | null, terminal: RefObject<Ter
     step: (by: 1 | -1) => setIndex((before) => (count === 0 ? 0 : (before + by + count) % count)),
     show: () => setOpen(true),
     close() {
+      asked.current += 1;
       setOpen(false);
       setQuery("");
       setFound(null);
