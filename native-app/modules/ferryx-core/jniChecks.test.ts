@@ -52,6 +52,10 @@ test("a class listed as not shipped must be missing from the app and named in Ru
   expect(problems(new Map(), classes, kept)).toEqual(["com.ferryx.mobile.Kept is listed as not shipped, but Rust does not look for it"]);
 });
 
+test("every method that Rust calls is written out, so that a release build can check it", () => {
+  for (const [name, methods] of rustNames()) expect([name, [...methods].filter((method) => !method.includes("("))]).toEqual([name, []]);
+});
+
 test("reads the names out of the Rust source, the store's key bridge among them", () => {
   const names = rustNames();
   const missing = problems(names, new Map());

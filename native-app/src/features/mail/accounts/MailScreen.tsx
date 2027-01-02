@@ -1,4 +1,4 @@
-import { type NavigationProp, useNavigation } from "@react-navigation/native";
+import { type NavigationProp, useIsFocused, useNavigation } from "@react-navigation/native";
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { type ComponentType, useCallback, useEffect, useLayoutEffect } from "react";
 import { View } from "react-native";
@@ -71,8 +71,10 @@ function MailAccounts() {
 
 function Tour({ show }: { show: () => void }) {
   const { data } = useAccount();
+  // The first account arrives while its setup still lies above this screen.
+  const focused = useIsFocused();
   useEffect(() => {
-    if (!data.preference("mailTourDone")) show();
-  }, [data, show]);
+    if (focused && !data.preference("mailTourDone")) show();
+  }, [focused, data, show]);
   return null;
 }

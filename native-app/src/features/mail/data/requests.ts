@@ -18,7 +18,8 @@ export function parseMailLink(link: string): MailRequest | null {
   if (at < 0) return null;
   const query = new Map<string, string>();
   for (const part of link.slice(at + 1).split("#")[0]!.split("&")) {
-    const [name = "", value = ""] = part.split("=");
+    // An ID may end in "=" itself.
+    const [, name = "", value = ""] = /^([^=]*)=?(.*)$/.exec(part) ?? [];
     try {
       query.set(name, decodeURIComponent(value));
     } catch {
@@ -47,7 +48,8 @@ export function createMailRequests(phone: Pick<PhoneMail, "takeInbound" | "onInb
   let waiting: MailRequest[] = [];
   const handlers: ((request: MailRequest) => void)[] = [];
   let ready = false;
-  let taking: Promise<void> | null = null;
+  let taking = false;
+  let again = false;
 
   function deliver() {
     const handler = handlers.at(-1);
@@ -62,19 +64,27 @@ export function createMailRequests(phone: Pick<PhoneMail, "takeInbound" | "onInb
     deliver();
   }
 
-  function takeInbound() {
-    // The engine forgets what it gives out, so it is only asked while somebody can show it.
-    if (!ready || handlers.length === 0 || taking) return;
-    taking = (async () => {
-      for (let inbound = await phone.takeInbound(); inbound; inbound = await phone.takeInbound()) add({ kind: "compose", inbound });
-    })()
-      .catch((error: unknown) => console.warn("[mail] what was shared could not be read", mailError(error).code))
-      .finally(() => {
-        taking = null;
-      });
+  /** The engine forgets what it gives out, so it is only asked while somebody can show it. */
+  async function takeInbound(): Promise<void> {
+    again = true;
+    if (taking) return;
+    taking = true;
+    try {
+      while (again && ready && handlers.length > 0) {
+        again = false;
+        const inbound = await phone.takeInbound();
+        if (!inbound) continue;
+        again = true;
+        add({ kind: "compose", inbound });
+      }
+    } catch (error) {
+      console.warn("[mail] what was shared could not be read", mailError(error).code);
+    } finally {
+      taking = false;
+    }
   }
 
-  const stop = phone.onInbound(takeInbound);
+  const stop = phone.onInbound(() => void takeInbound());
   return {
     add,
     addLink(link) {
@@ -85,7 +95,7 @@ export function createMailRequests(phone: Pick<PhoneMail, "takeInbound" | "onInb
     handle(handler) {
       handlers.push(handler);
       deliver();
-      takeInbound();
+      void takeInbound();
       return () => {
         const at = handlers.indexOf(handler);
         if (at >= 0) handlers.splice(at, 1);
@@ -94,7 +104,7 @@ export function createMailRequests(phone: Pick<PhoneMail, "takeInbound" | "onInb
     setReady(next) {
       ready = next;
       deliver();
-      takeInbound();
+      void takeInbound();
     },
     dispose: stop,
   };

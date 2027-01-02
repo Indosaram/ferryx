@@ -89,7 +89,7 @@ private func delivered(_ world: World, _ kind: String, filtering: Bool = false) 
 private func sealed(_ world: World, filtering: Bool) -> UNNotificationContent {
     var shown: UNNotificationContent?
     world.handler(filtering: filtering).handle(
-        sealed: .init(key: "k", accountID: "a", category: "personal", sender: "Ada", subject: "Lunch"), content: push(nil)
+        sealed: SealedMailAlert(key: "k", accountID: "a", category: "personal", sender: "Ada", subject: "Lunch"), content: push(nil)
     ) { shown = $0 }
     return shown!
 }
@@ -107,6 +107,11 @@ private enum Tests {
         var shown = delivered(world, "gmail-changed")
         expect([shown.title, shown.body], ["Ada", "Lunch"], "the message is named")
         expect(world.recorded.count, 1, "and recorded as announced")
+
+        world = World()
+        var recordedFirst = false
+        expect(world.handler(filtering: false).handle(push("watched-arrived")) { _ in recordedFirst = world.watched == ["h"] }, true, "a watched signal is mail")
+        expect(recordedFirst, true, "it is recorded before iOS may end the process")
 
         world = World()
         world.online = false

@@ -56,6 +56,42 @@ test("the first account works without a Ferryx account: preset servers, a test, 
   expect(phone.data.preference("mailTranslation")?.provider).toBe("skip");
 });
 
+test("the introduction waits until the setup of the first account is over", async () => {
+  const accounts: ReturnType<typeof account>[] = [];
+  const mail = fakePhoneMail({ ListAccounts: () => accounts, AddAccount: () => (accounts.push(account("n")), accounts[0]!) }, EMPTY);
+  const phone = await openMail(mail, {});
+  await press("provider-yahoo");
+  await type("mail-email", "me@yahoo.com");
+  await fireEvent(screen.getByTestId("mail-email"), "blur");
+  await type("mail-password", "x");
+  mail.status.configured = true;
+  await press("mail-add");
+  await act(() => mail.send({ kind: "accountsChanged", accountId: "n" }));
+  await phone.settled();
+  expect(screen.getByTestId("mail-translation")).toBeTruthy();
+  expect(screen.queryByTestId("mail-tour")).toBeNull();
+  await press("translate-later");
+  await press("mail-done");
+  await phone.settled();
+  expect(screen.getByTestId("mail-tour")).toBeTruthy();
+});
+
+test("who leaves while the account is being added is not taken anywhere", async () => {
+  const added = deferred<ReturnType<typeof account>>();
+  const mail = fakePhoneMail({ AddAccount: () => added.promise }, EMPTY);
+  const phone = await openMail(mail);
+  await press("provider-yahoo");
+  await type("mail-email", "me@yahoo.com");
+  await fireEvent(screen.getByTestId("mail-email"), "blur");
+  await type("mail-password", "x");
+  await press("mail-add");
+  await act(async () => phone.back());
+  await act(async () => added.resolve(account("n")));
+  await phone.settled();
+  expect(screen.queryByTestId("mail-translation")).toBeNull();
+  expect(screen.getByTestId("mail-setup")).toBeTruthy();
+});
+
 test("servers that were looked up are used only after the person confirmed them", async () => {
   const search = deferred<never>();
   const mail = fakePhoneMail({ DiscoverMailSettings: () => search.promise, AddAccount: () => account("n") }, EMPTY);
@@ -75,6 +111,21 @@ test("servers that were looked up are used only after the person confirmed them"
   await press("mail-add");
   await phone.settled();
   expect(mail.called("AddAccount")[0]![0]).toMatchObject({ imap_host: "in.host.example", smtp_port: 465, username: "corp\\me" });
+});
+
+test("servers found for an address that was changed meanwhile are not used", async () => {
+  const search = deferred<never>();
+  const mail = fakePhoneMail({ DiscoverMailSettings: () => search.promise }, EMPTY);
+  const phone = await openMail(mail);
+  await press("provider-other");
+  await type("mail-email", "me@old.example");
+  await fireEvent(screen.getByTestId("mail-email"), "blur");
+  await type("mail-email", "me@new.example");
+  await act(async () => search.resolve({ status: "found", username: "old", redirected_to: null, imap_host: "in.old.example", imap_port: 993, imap_encryption: "Tls", smtp_host: "out.old.example", smtp_port: 465, smtp_encryption: "Tls" } as never));
+  await phone.settled();
+  expect(screen.queryByTestId("use-servers")).toBeNull();
+  await fireEvent(screen.getByTestId("mail-email"), "blur");
+  expect(mail.called("DiscoverMailSettings")).toEqual([["me@old.example"], ["me@new.example"]]);
 });
 
 test("the certificate of a server on the device is confirmed first, and again when it changes", async () => {
@@ -145,6 +196,20 @@ test("Google signs in outside the app; a cancel is no error, a denial says so, a
   expect(screen.getByTestId("mail-translation")).toBeTruthy();
 });
 
+test("a sign-in that was ended before the browser opened does not open it", async () => {
+  const known = deferred<ReturnType<typeof account>[]>();
+  const mail = fakePhoneMail({}, EMPTY);
+  const phone = await openMail(mail);
+  await press("provider-gmail");
+  mail.answers.ListAccounts = () => known.promise;
+  await press("sign-in-start");
+  await press("sign-in-cancel");
+  await act(async () => known.resolve([]));
+  await phone.settled();
+  expect(mail.signIns).toEqual([]);
+  expect(screen.getByTestId("sign-in-start")).toBeTruthy();
+});
+
 test("a mailbox whose organization turned off IMAP is offered Microsoft Graph", async () => {
   const outlook = { ...full("o"), auth_type: "oauth2_outlook" } as Account;
   const mail = fakePhoneMail({ ListAccounts: () => [account("o")], GetAccount: () => outlook, ProbeMicrosoftAccess: () => ({ account_id: "o", imap: "disabled", smtp: "enabled", switch_offered: true }) as never });
@@ -185,6 +250,18 @@ test("an account is changed by what was changed, and another server asks for the
   await phone.settled();
   expect(mail.called("UpdateAccount")).toEqual([[{ id: "a", imap_port: 143 }], [{ id: "a", imap_port: 143, password: "again" }]]);
   expect(screen.getByTestId("mail-accounts")).toBeTruthy();
+});
+
+test("the name of a provider's account is saved although it has no servers to check", async () => {
+  const graph = { ...full("o"), auth_type: "oauth2_outlook", protocol: "graph", imap_host: "", imap_port: 0, smtp_host: "", smtp_port: 0 } as Account;
+  const mail = fakePhoneMail({ ListAccounts: () => [account("o")], GetAccount: () => graph, UpdateAccount: () => graph });
+  const phone = await openMail(mail);
+  await press("mail-account-o");
+  await phone.settled();
+  await type("account-name", "Work");
+  await press("account-save");
+  await phone.settled();
+  expect(mail.called("UpdateAccount")).toEqual([[{ id: "o", display_name: "Work" }]]);
 });
 
 test("an account is removed only after the question", async () => {

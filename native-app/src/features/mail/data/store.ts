@@ -269,6 +269,11 @@ export function createMailStore(source: MailSource, { clock, network }: StorePor
     for (const id of connected.keys()) if (!known.has(id)) connected.delete(id);
     for (const id of retries.keys()) if (!known.has(id)) retries.delete(id);
     for (const id of syncing) if (!known.has(id)) syncing.delete(id);
+    for (const [id, resource] of folders) {
+      if (known.has(id)) continue;
+      folders.delete(id);
+      resource.clear();
+    }
     const signIn = new Map([...health.signIn].filter(([id]) => known.has(id)));
     setHealth({ signIn, syncing: syncing.size > 0, network: networkNow() });
   }
@@ -338,6 +343,12 @@ export function createMailStore(source: MailSource, { clock, network }: StorePor
       case "lifecycle":
         // An older engine may still report after a newer one started.
         if (event.generation < generation) break;
+        // An engine that ended does not report the end of what it was doing.
+        if ((generation > 0 && event.generation > generation) || (event.state !== "ready" && event.state !== "starting")) {
+          syncing.clear();
+          connected.clear();
+          setHealth({ syncing: false, indexing: null, network: networkNow() });
+        }
         generation = event.generation;
         setHealth({ lifecycle: event.state });
         // Mail that is switched off or failed leaves the screen.
@@ -373,19 +384,24 @@ export function createMailStore(source: MailSource, { clock, network }: StorePor
     }
   }
 
+  /** A store that does not exist yet must not come to be by a question. */
+  function whenConfigured(work: () => void) {
+    source.status().then(({ configured }) => {
+      if (configured && !disposed) work();
+    }, warn("the mail status is not known"));
+  }
+
   const stopEvents = source.subscribe(onEvent);
   const stopNetwork = network.subscribe(({ online }) => {
     const before = health.network;
     setHealth({ network: networkNow() });
     if (!online || before !== "offline") return;
-    source.call("FlushOutbox").then(countPending, warn("the outbox was not sent"));
+    whenConfigured(() => void source.call("FlushOutbox").then(countPending, warn("the outbox was not sent")));
   });
-  // A store that does not exist yet must not come to be by a question.
-  source.status().then((status) => {
-    if (!status.configured || disposed) return;
+  whenConfigured(() => {
     void countPending();
     source.call("StartScheduler").catch(warn("the send scheduler did not start"));
-  }, warn("the mail status is not known"));
+  });
 
   return {
     source,
@@ -436,9 +452,9 @@ export function createMailStore(source: MailSource, { clock, network }: StorePor
 }
 
 /** The value of a resource, read if it is not there. */
-async function valueOf<T>(resource: Resource<T>): Promise<T> {
+async function valueOf<T>(resource: OwnedResource<T>): Promise<T> {
   const now = resource.get();
-  if (now.value === null || now.error) await resource.refresh();
+  if (now.value === null || now.error || resource.outdated) await resource.refresh();
   const { value, error } = resource.get();
   if (value === null) throw error ?? new Error("The mail source went away");
   return value;

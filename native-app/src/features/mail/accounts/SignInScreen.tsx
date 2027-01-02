@@ -4,7 +4,7 @@ import { View } from "react-native";
 
 import { strings } from "../../../strings";
 import { Button, EmptyState, haptic, Loading, Screen, space, Text } from "../../../ui";
-import { mailError, type MailSource, useMailStore, usePhoneMail } from "../data";
+import { MailError, mailError, type MailSource, useMailStore, usePhoneMail } from "../data";
 import { MailErrorNote } from "./MailErrorNote";
 import type { MailAccountParams } from "./screens";
 import { SetupStep } from "./SetupStep";
@@ -23,8 +23,11 @@ export function SignInScreen({ navigation, route }: NativeStackScreenProps<MailA
   const say = strings.mail.oauthStep;
   const name = provider === "gmail" ? "Google" : "Microsoft";
 
+  const ended = useRef(false);
+
   const cancel = () => {
     if (!running.current) return;
+    ended.current = true;
     phone.cancelSignIn().catch((failure: unknown) => console.warn("[mail] the sign-in was not cancelled", mailError(failure).code));
   };
   const cancelLatest = useRef(cancel);
@@ -38,11 +41,15 @@ export function SignInScreen({ navigation, route }: NativeStackScreenProps<MailA
   }, []);
 
   async function signIn() {
+    if (running.current) return;
     running.current = true;
+    ended.current = false;
     setWaiting(true);
     setError(null);
     try {
       const before = await idsOf(source).catch(() => new Set<string>());
+      // Nothing has to be taken back yet when it was ended before the browser opened.
+      if (ended.current) throw new MailError("OAUTH_CANCELLED", "ended before it began");
       await phone.signIn(provider);
       // An account that was there already has been signed in again, and is not new.
       const added = [...(await idsOf(source))].find((id) => !before.has(id));

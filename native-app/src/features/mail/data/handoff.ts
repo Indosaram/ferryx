@@ -47,8 +47,15 @@ async function transfer(phone: MailSource, { label, source }: HandoffComputer, i
 
 export const handOffSchedule = (phone: MailSource, computer: HandoffComputer, id: string) => transfer(phone, computer, id, "");
 
+/**
+ * Only the computer that was given the schedule can say what became of it. Any other one would
+ * answer that it does not know it, or even that it will not send it.
+ */
+const holds = ({ source }: HandoffComputer, row: SendLaterItem) => source.id === row.handoff_host;
+
 /** Asks the computer what became of it; one that it never got is given again. */
 export async function refreshHandoff(phone: MailSource, computer: HandoffComputer, row: SendLaterItem): Promise<HandoffOutcome> {
+  if (!holds(computer, row)) return { kind: "checking" };
   const handoffId = row.handoff_id ?? "";
   const answer = await computer.source.call("QueryScheduleHandoff", handoffId);
   if (answer.state === "not_found" && row.status === "handing_off") return transfer(phone, computer, row.id, handoffId);
@@ -57,6 +64,7 @@ export async function refreshHandoff(phone: MailSource, computer: HandoffCompute
 
 /** `released` gives the schedule back to this phone, `dropped` removes it. A send under way is reported instead. */
 export async function cancelHandoff(phone: MailSource, computer: HandoffComputer, row: SendLaterItem, then: "released" | "dropped"): Promise<HandoffOutcome> {
+  if (!holds(computer, row)) return { kind: "checking" };
   const handoffId = row.handoff_id ?? "";
   const answer = await computer.source.call("CancelScheduleHandoff", handoffId);
   if (answer.state !== "cancelled" || then === "released") return record(phone, row.id, handoffId, answer);
@@ -64,8 +72,9 @@ export async function cancelHandoff(phone: MailSource, computer: HandoffComputer
   return { kind: "dropped" };
 }
 
-/** False when it was too late to move the time. */
+/** False when it was too late to move the time, or another computer has it. */
 export async function rescheduleHandoff(phone: MailSource, computer: HandoffComputer, row: SendLaterItem, at: string): Promise<boolean> {
+  if (!holds(computer, row)) return false;
   const handoffId = row.handoff_id ?? "";
   const { changed } = await computer.source.call("RescheduleScheduledSend", handoffId, at);
   if (changed) await phone.call("SettleScheduleHandoff", row.id, handoffId, "pending", at);
@@ -84,7 +93,7 @@ export async function dropHandoff(phone: MailSource, row: SendLaterItem): Promis
  */
 export async function copyHandoffToDraft(phone: MailSource, computer: HandoffComputer | null, row: SendLaterItem): Promise<"copied" | "sent" | "sending"> {
   const handoffId = row.handoff_id ?? "";
-  if (computer && computer.source.id === row.handoff_host) {
+  if (computer && holds(computer, row)) {
     try {
       const answer = await computer.source.call("QueryScheduleHandoff", handoffId);
       if (answer.state === "sent" || answer.state === "sending") {

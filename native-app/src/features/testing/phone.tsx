@@ -155,6 +155,7 @@ export async function openPhone({ stored = {}, computers = [], service: given, o
       if (action?.type !== "action") throw new Error(`The header has no "${entry}" in "${label}"`);
       await act(async () => action.onPress());
     },
+    back: () => navigation.goBack(),
     navigate: (screen: string) => navigation.dispatch(CommonActions.navigate(screen)),
     /** Lets time pass, then everything that waited for it. */
     async pass(ms: number) {
