@@ -319,8 +319,10 @@ async fn an_already_subscribed_scoped_device_is_pushed_only_what_its_grant_cover
         decide(&["local:batch-in", "local:batch-out"], "d3").await,
         2
     );
+    // The scoped phone holds `batch-in` alone, so acknowledging it withdraws that phone's
+    // alert while the unscoped phone still waits on `batch-out`.
+    assert_eq!(state.acknowledge_push("local:batch-in").await, 1);
     assert_eq!(state.acknowledge_push("local:batch-out").await, 1);
-    assert_eq!(state.acknowledge_push("local:batch-in").await, 2);
 }
 
 #[tokio::test]
