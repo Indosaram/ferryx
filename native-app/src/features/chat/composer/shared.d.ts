@@ -56,6 +56,8 @@ export declare class ReferenceDraftStore {
   subscribe(listener: () => void): () => void;
   read(target: ReferenceTargetRef): { readonly text: string };
   refresh(target: ReferenceTargetRef): void;
+  /** Reads one name of the storage again; any other name is passed over. */
+  refreshStorageKey(storageKey: string): void;
   set(target: ReferenceTargetRef, value: string | ((previous: string) => string)): void;
   /** Adds what was written under one name to what is there under the other. */
   move(from: ReferenceTargetRef, to: ReferenceTargetRef): void;
@@ -69,6 +71,7 @@ export declare class ReferenceQueueStore {
   subscribe(listener: () => void): () => void;
   read(owner: ReferenceTargetRef): readonly HeldMessage[];
   refresh(owner: ReferenceTargetRef): void;
+  refreshStorageKey(storageKey: string): void;
   add(owner: ReferenceTargetRef, text: string): HeldMessage;
   edit(owner: ReferenceTargetRef, id: string, text: string): void;
   remove(owner: ReferenceTargetRef, id: string): void;

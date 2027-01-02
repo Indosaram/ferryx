@@ -23,10 +23,10 @@ export const lost = (): never => {
   throw new Error("The connection ended");
 };
 
-let shown: { facts: TranscriptFacts; listeners: Set<() => void>; outgoing: OutgoingMessage[]; handle: { current: ComposerHandle | null }; providerSession: unknown; replacement: string | null; frame: (frame: string) => void };
+let shown: { facts: TranscriptFacts; listeners: Set<() => void>; outgoing: OutgoingMessage[]; handle: { current: ComposerHandle | null }; providerSession: unknown; replacement: string | null; away: boolean; frame: (frame: string) => void };
 const fresh = (facts: Partial<TranscriptFacts>): typeof shown => ({
   facts: { empty: false, running: false, composer: null, contextTokens: null, sentPrompts: [], ...facts },
-  listeners: new Set(), outgoing: [], handle: { current: null }, providerSession: undefined, replacement: null, frame: () => {},
+  listeners: new Set(), outgoing: [], handle: { current: null }, providerSession: undefined, replacement: null, away: false, frame: () => {},
 });
 
 /** Takes the place of the chat screen, whose own tests are beside it. */
@@ -40,7 +40,8 @@ export function TestChat({ target, session, link, computer: { state } }: Session
   shown.frame = (frame) => frames.current.forEach((listener) => listener(frame));
   const sessionId = shown.replacement ?? session.sessionId;
   const lane = useMemo((): ChatLane => ({
-    machine: target.machine, session: { ...session, sessionId, providerSession: shown.providerSession }, link, capabilities,
+    machine: target.machine, session: { ...session, sessionId, providerSession: shown.providerSession }, capabilities,
+    link: { ...link, connection: () => (shown.away ? null : link.connection()) },
     target: { target: { hostId: "host-1", ownerId: "owner-1", epoch: "7", backendSessionId: sessionId } },
     onFrame(listener) {
       frames.current.add(listener);
@@ -151,6 +152,8 @@ export async function chatPhone({ facts = {}, capabilities = [QUEUE], sessions =
       });
       await phone.settled();
     },
+    /** The message box finds no connection, until it is back. */
+    away: (on: boolean) => void (shown.away = on),
     /** The screen goes on with another session, without closing the message box. */
     async replaceSession(sessionId: string) {
       await act(async () => {

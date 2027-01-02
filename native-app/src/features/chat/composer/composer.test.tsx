@@ -410,15 +410,13 @@ it("the copies of pictures that were not read are removed too", async () => {
 });
 
 it("a chat that was opened while the computer was away shows its queue afterwards", async () => {
-  const { phone, studio, chat, replaceSession } = await chatPhone();
-  await act(async () => phone.network.change(false));
-  await act(async () => studio.drop());
+  const { phone, chat, away, replaceSession } = await chatPhone();
+  away(true);
   chat.has.queue = [QUEUED];
   await replaceSession("three");
-  expect(screen.queryByText(QUEUED.text)).toBeNull();
-  await act(async () => phone.network.change(true));
   await phone.pass(5_000);
-  await act(async () => studio.subscribed());
+  expect(screen.queryByText(QUEUED.text)).toBeNull();
+  away(false);
   await phone.pass(5_000);
   screen.getByText(QUEUED.text);
 });

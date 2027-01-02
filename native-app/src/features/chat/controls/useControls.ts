@@ -38,10 +38,11 @@ export function useControls(current: () => ChatLane, { composer }: TranscriptFac
     setPending(name);
     onNotice({ text: say.applying(name), problem: false });
     void applyControl(current(), control, valueId).then(async (status) => {
+      unsure.current = status === "unknown" ? key : null;
+      const notice = status === "picker" ? await inOwnList(name) : { text: { applied: say.applied, rejected: say.rejected, unknown: say.unknown }[status](name), problem: status !== "applied" };
       inFlight.current = false;
       setPending(null);
-      unsure.current = status === "unknown" ? key : null;
-      onNotice(status === "picker" ? await inOwnList(name) : { text: { applied: say.applied, rejected: say.rejected, unknown: say.unknown }[status](name), problem: status !== "applied" });
+      onNotice(notice);
     });
   }, [current, onNotice, say, inOwnList]);
 
