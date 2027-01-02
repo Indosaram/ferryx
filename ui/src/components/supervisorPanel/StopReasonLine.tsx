@@ -7,6 +7,7 @@ import { cn } from "../../lib/cn";
 import {
   BLOCK_ACTION_LABELS,
   describeGoalBlock,
+  plainDetail,
   questionCode,
   type KnownBlockAction,
 } from "../../lib/supervisorPanel/goalBlocks";
@@ -149,6 +150,7 @@ export function StopReasonLine({
   if (!summary) return null;
 
   const code = questionCode(summary.detail);
+  const detail = plainDetail(summary.detail);
   const wiredActions = summary.actions.filter(
     (action) => typeof handlers?.[action] === "function" && (action !== "answer" || code !== null),
   );
@@ -168,7 +170,7 @@ export function StopReasonLine({
       className={cn("flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1", className)}
     >
       <span className="min-w-0 break-words text-muted-foreground">{summary.line}</span>
-      {summary.detail ? <span className="min-w-0 basis-full break-words text-muted-foreground">{summary.detail}</span> : null}
+      {detail ? <span className="min-w-0 basis-full break-words text-muted-foreground">{detail}</span> : null}
       {hints.map((hint) => (
         <span key={hint} className="min-w-0 basis-full break-words text-muted-foreground">
           {hint}

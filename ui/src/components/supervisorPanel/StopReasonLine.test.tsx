@@ -72,6 +72,11 @@ describe("StopReasonLine", () => {
     expect(onCancel).toHaveBeenCalledTimes(1);
   });
 
+  it("leaves the typed codes out of the detail", () => {
+    render(<StopReasonLine blocks={[question]} />);
+    expect(screen.getByText("May this command run?")).toBeInTheDocument();
+  });
+
   it("sends the typed answer with the question's code, and the typed correction", () => {
     const answer = vi.fn();
     const correct = vi.fn();

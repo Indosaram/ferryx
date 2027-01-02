@@ -123,6 +123,11 @@ export function questionCode(detail: string | undefined): string | null {
   return /\bcommand:([0-9a-f]{6})/.exec(detail ?? "")?.[1] ?? null;
 }
 
+/** A block's detail without the typed codes in front of it; a detail that is only codes stays. */
+export function plainDetail(detail: string | undefined): string | undefined {
+  return detail?.replace(/^(?:[A-Z][A-Z0-9_]+:\s*|command:[0-9a-f]+:\s*)+(?=\S)/, "");
+}
+
 /**
  * Picks the first block and formats it for display. Returns null when `blocks` is missing, empty,
  * or starts with an unknown block kind so callers fall back to today's text.
