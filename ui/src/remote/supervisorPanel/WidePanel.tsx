@@ -226,7 +226,7 @@ export function WidePanel({
     );
   } else {
     body = (
-      <>
+      <div className="flex min-w-0 flex-col gap-3">
         <PanelSurface
           snapshot={state.snapshot}
           actions={actions}
@@ -237,7 +237,7 @@ export function WidePanel({
         {state.snapshot.setupRequired ? null : stopped}
         {state.snapshot.setupRequired ? null : parts}
         {state.snapshot.setupRequired ? null : settings}
-      </>
+      </div>
     );
   }
 
