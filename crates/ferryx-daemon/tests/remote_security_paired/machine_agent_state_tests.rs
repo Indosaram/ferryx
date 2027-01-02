@@ -6647,6 +6647,19 @@ async fn linked_ssh_target_layout_announcements_reach_desktop_remote_events() {
             .await
             .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
 
+        let platform = if cfg!(windows) {
+            crate::ssh::runtime::RemotePlatform::Windows
+        } else {
+            crate::ssh::runtime::RemotePlatform::Posix
+        };
+        let repo_root = workspace.to_string_lossy();
+        let repo_root = repo_root.strip_prefix(r"\\?\").unwrap_or(&repo_root);
+        let target_wt_path =
+            crate::ssh::worktree::remote_worktree_path(platform, repo_root, &remote_id, "feat");
+        let expected_target_wt =
+            ferryx_foundation::worktree_naming::worktree_layout_key(&target_wt_path, &ssh_id);
+        assert!(expected_target_wt.starts_with("ext:"));
+
         let sessions = desktop.session_service();
         let main_read = sessions
             .read_layout(&ssh_id, Some("main"))
@@ -6658,6 +6671,11 @@ async fn linked_ssh_target_layout_announcements_reach_desktop_remote_events() {
             .await
             .expect("linked desktop worktree");
         assert_eq!(own_read.revision, 0);
+        let target_wt_read = sessions
+            .read_layout(&ssh_id, Some(&expected_target_wt))
+            .await
+            .expect("linked target worktree");
+        assert_eq!(target_wt_read.revision, 0);
 
         let mut events = sessions.remote_event_tx.subscribe();
         desktop.start_paired_fleet();
@@ -6694,18 +6712,6 @@ async fn linked_ssh_target_layout_announcements_reach_desktop_remote_events() {
             .put_layout_for(&remote_id, Some("wt:feat"), 0, named("target-wt"))
             .await
             .map_err(|error| anyhow::anyhow!("target wt put: {error:?}"))?;
-        let platform = if cfg!(windows) {
-            crate::ssh::runtime::RemotePlatform::Windows
-        } else {
-            crate::ssh::runtime::RemotePlatform::Posix
-        };
-        let repo_root = workspace.to_string_lossy();
-        let repo_root = repo_root.strip_prefix(r"\\?\").unwrap_or(&repo_root);
-        let target_wt_path =
-            crate::ssh::worktree::remote_worktree_path(platform, repo_root, &remote_id, "feat");
-        let expected_target_wt =
-            ferryx_foundation::worktree_naming::worktree_layout_key(&target_wt_path, &ssh_id);
-        assert!(expected_target_wt.starts_with("ext:"));
         next_remote_event(
             &mut events,
             "workspace_layout_changed",

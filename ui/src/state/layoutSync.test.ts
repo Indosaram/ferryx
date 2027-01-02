@@ -4388,7 +4388,7 @@ describe("the panes shown since the last document", () => {
   });
 });
 
-describe("readAgain and long-poll cancellation", () => {
+describe("readAgain", () => {
   const browserTab = (id: string): SharedTab => ({
     id, kind: "browser", label: id, pinned: false, paneTree: null,
     content: { paneKind: "browser", url: `https://${id}.test/` },
@@ -4400,20 +4400,16 @@ describe("readAgain and long-poll cancellation", () => {
       let stored: SharedLayout = { ...emptyDoc(1), tabs: [browserTab("initial")] };
       let local: SharedTab[] = [];
       const applied: SharedLayout[] = [];
-      const freshSignals: Array<AbortSignal | undefined> = [];
       const loop = createLayoutSyncLoop({
         isPaired: false,
         transport: {
-          get: async (after, signal) => {
+          get: async (after) => {
             if (after === null) {
-              freshSignals.push(signal);
               return await new Promise<SharedLayout>((resolve) => {
                 setTimeout(() => resolve(stored), 400);
               });
             }
-            return await new Promise<SharedLayout>((_resolve, reject) => {
-              signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-            });
+            return await new Promise<SharedLayout>(() => {});
           },
           put: async (base, tabs) => ({ layout: { ...emptyDoc(base + 1), tabs }, conflict: false }),
         },
@@ -4434,49 +4430,10 @@ describe("readAgain and long-poll cancellation", () => {
       loop.readAgain();
       await vi.advanceTimersByTimeAsync(150);
       expect(applied.at(-1)?.tabs.map((t) => t.id)).toEqual(["initial", "steady"]);
-      expect(freshSignals.every((signal) => signal === undefined)).toBe(true);
       loop.stop();
     } finally {
       vi.useRealTimers();
     }
-  });
-
-  it("aborts a parked long-poll when readAgain breaks it so it does not run on", async () => {
-    let stored: SharedLayout = { ...emptyDoc(1), startId: "s1", tabs: [browserTab("before")] };
-    let local: SharedTab[] = [];
-    const parked = deferred<void>();
-    const showedAfter = deferred<SharedLayout>();
-    let parkedSignal: AbortSignal | undefined;
-    let abortedCount = 0;
-    const loop = createLayoutSyncLoop({
-      isPaired: false,
-      transport: {
-        get: async (after, signal) => {
-          if (after === null) return stored;
-          parkedSignal = signal;
-          signal?.addEventListener("abort", () => { abortedCount += 1; }, { once: true });
-          parked.resolve();
-          return await new Promise<SharedLayout>((_resolve, reject) => {
-            signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-          });
-        },
-        put: async (base, tabs) => ({ layout: { ...emptyDoc(base + 1), tabs }, conflict: false }),
-      },
-      readLocal: () => local,
-      applyRemote: (doc) => {
-        local = doc.tabs;
-        if (doc.tabs.some((t) => t.id === "after")) showedAfter.resolve(doc);
-      },
-    });
-    void loop.start();
-    await parked.promise;
-    stored = { ...emptyDoc(1), startId: "s2", tabs: [browserTab("after")] };
-    loop.readAgain();
-    expect(parkedSignal?.aborted).toBe(true);
-    expect(abortedCount).toBe(1);
-    const shown = await showedAfter.promise;
-    expect(shown.tabs.map((t) => t.id)).toEqual(["after"]);
-    loop.stop();
   });
 
   it("keeps a restart notice received while adopt() awaits so the next read is fresh", async () => {
@@ -4491,13 +4448,11 @@ describe("readAgain and long-poll cancellation", () => {
     const loop = createLayoutSyncLoop({
       isPaired: false,
       transport: {
-        get: async (after, signal) => {
+        get: async (after) => {
           gets += 1;
           if (gets === 2) secondRead.resolve(after);
           if (after === null) return stored;
-          return await new Promise<SharedLayout>((_resolve, reject) => {
-            signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
-          });
+          return await new Promise<SharedLayout>(() => {});
         },
         put: async (base, tabs) => ({ layout: { ...emptyDoc(base + 1), tabs }, conflict: false }),
       },
@@ -4522,5 +4477,45 @@ describe("readAgain and long-poll cancellation", () => {
     const shown = await showedRestarted.promise;
     expect(shown.tabs.map((t) => t.id)).toEqual(["restarted"]);
     loop.stop();
+  });
+
+  it("retries a fresh read after a failed or empty fresh read following readAgain", async () => {
+    vi.useFakeTimers();
+    try {
+      let stored: SharedLayout = { ...emptyDoc(1), startId: "s1", tabs: [browserTab("before")] };
+      let local: SharedTab[] = [];
+      const afters: Array<number | null> = [];
+      const adoptStarted = deferred<void>();
+      const adoptRelease = deferred<void>();
+      const loop = createLayoutSyncLoop({
+        isPaired: false,
+        transport: {
+          get: async (after) => {
+            afters.push(after);
+            if (afters.length === 1) return stored;
+            if (afters.length === 2) throw new Error("transient");
+            if (afters.length === 3) return null;
+            return after === null ? stored : await new Promise<SharedLayout>(() => {});
+          },
+          put: async (base, tabs) => ({ layout: { ...emptyDoc(base + 1), tabs }, conflict: false }),
+        },
+        readLocal: () => local,
+        applyRemote: async (doc) => {
+          if (local.length === 0) { adoptStarted.resolve(); await adoptRelease.promise; }
+          local = doc.tabs;
+        },
+      });
+      void loop.start();
+      await adoptStarted.promise;
+      stored = { ...emptyDoc(1), startId: "s2", tabs: [browserTab("restarted")] };
+      loop.readAgain();
+      adoptRelease.resolve();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(afters.slice(0, 4)).toEqual([null, null, null, null]);
+      expect(local.map((t) => t.id)).toEqual(["restarted"]);
+      loop.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
