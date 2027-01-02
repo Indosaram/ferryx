@@ -1,0 +1,55 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.ferryx.mail'
+version = '1.0.0'
+
+// The bridges Rust and Android call by name, compiled from the files the current app ships. Only
+// what differs between the two apps is replaced: the launcher activity, the Rust library, the
+// package of the strings and the provider that serves attachments.
+def templates = file('../../../../mobile/android-templates')
+def bridges = layout.buildDirectory.dir('generated/mail-bridges')
+def copyBridges = tasks.register('copyMailBridges', Copy) {
+  from(templates) {
+    include 'Mail*.kt', 'PushBridge.kt'
+    // modules/ferryx-core ships it, with the other key stores.
+    exclude 'MailKeystoreBridge.kt'
+  }
+  into bridges
+  filter { line ->
+    line.replaceAll(/Intent\((\w+), MainActivity::class\.java\)/, 'Intent($1, com.ferryx.mail.launcherActivity($1))')
+      .replace('R.string.', 'com.ferryx.mail.R.string.')
+      .replace('"ferryx_mobile_lib"', '"ferryx_mobile_ffi"')
+      .replace('".fileprovider"', '".mail.fileprovider"')
+  }
+}
+// The module that receives the pushes. A build without it has no mail pushes to handle.
+def push = findProject(':ferryx-push')
+tasks.named('preBuild').configure { dependsOn copyBridges }
+
+android {
+  namespace "com.ferryx.mail"
+  defaultConfig {
+    versionCode 1
+    versionName '1.0.0'
+    consumerProguardFiles 'consumer-rules.pro'
+  }
+  sourceSets {
+    main.java.srcDir bridges.get().asFile
+    if (push) main.java.srcDir 'src/push/java'
+    main.res.srcDirs += new File(templates, 'res')
+  }
+}
+
+dependencies {
+  // The link of a tapped notice, compiled there with the key stores.
+  implementation project(':ferryx-core')
+  if (push) implementation push
+  implementation 'androidx.work:work-runtime-ktx:2.10.0'
+  implementation 'com.google.android.gms:play-services-auth:22.0.0'
+  implementation 'androidx.credentials:credentials:1.5.0'
+  implementation 'androidx.credentials:credentials-play-services-auth:1.5.0'
+  implementation 'com.google.android.libraries.identity.googleid:googleid:1.1.1'
+}

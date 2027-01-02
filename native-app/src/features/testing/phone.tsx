@@ -2,9 +2,10 @@
 // state machine over an account service and computers that the test decides.
 import { createHash } from "node:crypto";
 
-import { createNavigationContainerRef, NavigationContainer } from "@react-navigation/native";
+import { CommonActions, createNavigationContainerRef, NavigationContainer } from "@react-navigation/native";
 import type { NativeStackNavigationOptions } from "@react-navigation/native-stack";
 import { act, fireEvent, render, screen } from "@testing-library/react-native";
+import type { ReactNode } from "react";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { SafeAreaProvider, initialWindowMetrics } from "react-native-safe-area-context";
 
@@ -16,7 +17,7 @@ import type { Engine } from "../../connection/engine";
 import { ConnectionError } from "../../connection/faults";
 import { createLink, type Link } from "../../connection/link";
 import { fakeApp, fakeConnection, fakeNetwork, manualClock, settle } from "../../connection/testing/fakes";
-import type { AccountSession, ContinuityPointer, LiveConnection, ResponseLike, Route, RoutePreferences, SessionTarget, Target } from "../../connection/types";
+import type { AccountSession, Clock, ContinuityPointer, LiveConnection, ResponseLike, Route, RoutePreferences, SessionTarget, Target } from "../../connection/types";
 import { RootStack, type RootStackParamList } from "../../navigation/RootStack";
 import { strings } from "../../strings";
 import { createMemoryThemeStorage, ThemeProvider } from "../../ui";
@@ -24,6 +25,7 @@ import { AccountProvider } from "../account/AccountProvider";
 import type { AccountComputer, AccountService } from "../account/service";
 import { MachinesProvider } from "../machines/MachinesProvider";
 import { WorktreesProvider } from "../worktrees/WorktreesProvider";
+import { type PhoneMail, PhoneMailProvider } from "../mail/data";
 
 export const RELAY = "https://relay.ferryx.dev";
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -81,10 +83,17 @@ export type PhoneOptions = {
   notices?: string[];
   /** The session that the account opened last, on any device. */
   lastSession?: ContinuityPointer | null;
+  /** The mail of this phone. Without it the app runs as if it had no mail engine. */
+  mail?: PhoneMail;
 };
 
+function WithMail({ phone, clock, children }: { phone?: PhoneMail; clock: Clock; children: ReactNode }) {
+  return phone ? <PhoneMailProvider phone={phone} clock={clock} device={SILENT}>{children}</PhoneMailProvider> : children;
+}
+const SILENT = { handOffBytes: async () => true, playNewMailSound() {} };
+
 /** The app behind its start, as it is once the stored state was read. */
-export async function openPhone({ stored = {}, computers = [], service: given, open = async () => openComputer().connection, notices = [], lastSession = null }: PhoneOptions = {}) {
+export async function openPhone({ stored = {}, computers = [], service: given, open = async () => openComputer().connection, notices = [], lastSession = null, mail }: PhoneOptions = {}) {
   const kept = new Map(Object.entries({ "ferryx.remote.installation-id": "phone-1", ...stored }));
   const storage = new UpgradeStorage(
     {
@@ -125,11 +134,13 @@ export async function openPhone({ stored = {}, computers = [], service: given, o
           <ConnectionProvider access={data} hosts={data} engine={engine}>
             <AccountProvider data={data} service={service} clock={clock}>
               <MachinesProvider clock={clock}>
-                <WorktreesProvider clock={clock}>
-                  <NavigationContainer ref={navigation}>
-                    <RootStack notices={notices} />
-                  </NavigationContainer>
-                </WorktreesProvider>
+                <WithMail phone={mail} clock={clock}>
+                  <WorktreesProvider clock={clock}>
+                    <NavigationContainer ref={navigation}>
+                      <RootStack notices={notices} />
+                    </NavigationContainer>
+                  </WorktreesProvider>
+                </WithMail>
               </MachinesProvider>
             </AccountProvider>
           </ConnectionProvider>
@@ -168,6 +179,8 @@ export async function openPhone({ stored = {}, computers = [], service: given, o
       await fireEvent(screen.getByTestId(testID), "accessibilityAction", { nativeEvent: { actionName: entry } });
       await act(settle);
     },
+    back: () => navigation.goBack(),
+    navigate: (screen: string) => navigation.dispatch(CommonActions.navigate(screen)),
     /** Lets time pass, then everything that waited for it. */
     async pass(ms: number) {
       await act(async () => {

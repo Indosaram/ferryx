@@ -1,0 +1,28 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+  <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+  <application>
+    <meta-data android:name="com.ferryx.push.MAIL_HANDLER" android:value="com.ferryx.mail.MailPush"/>
+    <receiver android:name="com.ferryx.mobile.MailNoticeReceiver" android:exported="false">
+      <intent-filter>
+        <action android:name="android.intent.action.BOOT_COMPLETED"/>
+      </intent-filter>
+    </receiver>
+    <!-- The redirect registered with Microsoft names the released app, whatever this build is called. -->
+    <activity android:name="com.ferryx.mobile.MailAuthRedirectActivity" android:exported="true">
+      <intent-filter>
+        <action android:name="android.intent.action.VIEW"/>
+        <category android:name="android.intent.category.DEFAULT"/>
+        <category android:name="android.intent.category.BROWSABLE"/>
+        <data android:scheme="msauth" android:host="com.ferryx.mobile"/>
+      </intent-filter>
+    </activity>
+    <provider
+      android:name="com.ferryx.mail.MailFileProvider"
+      android:authorities="${applicationId}.mail.fileprovider"
+      android:exported="false"
+      android:grantUriPermissions="true">
+      <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/mail_file_paths"/>
+    </provider>
+  </application>
+</manifest>

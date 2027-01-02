@@ -1,4 +1,5 @@
 import type { MigrationChoice } from "../modules/ferryx-migration/src/migrate";
+import { mail } from "./features/mail/accounts/strings";
 import type { StartNotice } from "./start/startPhone";
 
 const ATTACH_KEY_DATABASE = "idb:ferryx.account/";
@@ -51,6 +52,7 @@ function choice(way: MigrationChoice): { label: string; loses: string } {
 
 /** What the app says to people, in one place. Screens take their sentences from here. */
 export const strings = {
+  mail,
   connectionsUnavailable: (reason: string) => `Connections are unavailable in this app. (${reason})`,
   /** Taking over the previous app's data, see modules/ferryx-migration. */
   migration: {

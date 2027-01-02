@@ -14,10 +14,6 @@ const RUST = join(__dirname, "../../../crates/ferryx-mobile-ffi/src");
 const NOT_SHIPPED = {
   "com.ferryx.mobile.BiometricSecretBridge": "biometric unlock",
   "com.ferryx.mobile.FcmTokenSource": "push",
-  "com.ferryx.mobile.PushBridge": "push",
-  "com.ferryx.mobile.MailAuthBridge": "mail sign-in",
-  "com.ferryx.mobile.MailNoticeBridge": "mail notices",
-  "com.ferryx.mobile.MailPeriodicWork": "mail in the background",
   "com.ferryx.mobile.auto.LiveVoiceForegroundService": "Android Auto",
 };
 

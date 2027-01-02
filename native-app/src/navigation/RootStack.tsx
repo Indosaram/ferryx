@@ -15,13 +15,15 @@ import { SessionTerminal } from "../features/terminal/SessionTerminal";
 import { type TerminalParams, useTerminalScreens } from "../features/terminal/screens";
 import { useWorktreeScreens, type WorktreeScreensOptions } from "../features/worktrees/screens";
 import type { SessionContentProps } from "../features/worktrees/sessionContent";
+import { type MailAccountParams, useMailScreens } from "../features/mail/accounts/screens";
+import { useLocalMail, usePhoneMailNow } from "../features/mail/data";
 import { internalBuild } from "../internalBuild";
 import { BuildInfoScreen } from "../screens/BuildInfoScreen";
 import { strings } from "../strings";
 import { Row, RowGroup, useStackOptions } from "../ui";
 import { type GalleryParams, useGalleryScreens } from "../ui/gallery/screens";
 
-export type RootStackParamList = GalleryParams & AccountParams & MachineParams & HomeParams & FilesParams & PreviewParams & BrowserParams & ChatSheetParams & TerminalParams;
+export type RootStackParamList = GalleryParams & AccountParams & MachineParams & HomeParams & FilesParams & PreviewParams & BrowserParams & ChatSheetParams & TerminalParams & MailAccountParams;
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
@@ -36,7 +38,9 @@ export function RootStack({ notices }: { notices: readonly string[] }) {
   const home = useHomeScreens(signedIn ? notices : [], SESSION);
   const worktrees = useWorktreeScreens(SESSION);
   const machines = useMachineScreens({ notices: [], Content: MachineWorktrees });
-  const account = useAccountScreens();
+  const navigation = useNavigation<NavigationProp<RootStackParamList>>();
+  const mail = useMailScreens();
+  const account = useAccountScreens(mail ? { addMail: () => navigation.navigate("Mail") } : {});
   const files = useFileScreens();
   const preview = usePreviewScreens();
   const browser = useBrowserScreens();
@@ -55,6 +59,7 @@ export function RootStack({ notices }: { notices: readonly string[] }) {
         {preview}
         {browser}
         {chat}
+        {mail}
         {signedIn ? account : null}
         {terminal}
         {internal}
@@ -88,10 +93,23 @@ function useInternalScreens() {
 function WithoutAccount() {
   const navigation = useNavigation<NavigationProp<RootStackParamList>>();
   const paired = usePhoneData((data) => data.hosts().length);
+  const mail = usePhoneMailNow();
+  const { state, unread } = useLocalMail();
   const say = strings.account;
-  if (paired === 0 && !internalBuild()) return null;
+  if (paired === 0 && !mail && !internalBuild()) return null;
   return (
     <RowGroup>
+      {mail ? (
+        <Row
+          testID="phone-mail"
+          icon="mail"
+          title={state === "ready" || state === "reset" ? strings.mail.open : strings.mail.addAccount}
+          detail={strings.mail.openDetail}
+          value={unread > 0 ? strings.mail.unread(unread) : undefined}
+          opens
+          onPress={() => navigation.navigate("Mail")}
+        />
+      ) : null}
       {paired > 0 ? (
         <Row testID="paired-computers" icon="computer" title={say.signIn.pairedComputers} detail={say.signIn.pairedDetail(paired)} opens onPress={() => navigation.navigate("Home")} />
       ) : null}
