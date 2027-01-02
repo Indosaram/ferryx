@@ -11,7 +11,7 @@ jest.mock("./Menu", () => ({
 }));
 
 jest.mock("./Text", () => ({
-  Text: ({ children }: { children?: ReactNode }) => children ?? null,
+  Text: () => null,
 }));
 
 jest.mock("./Touch", () => ({
