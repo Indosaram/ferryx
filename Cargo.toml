@@ -100,9 +100,6 @@ exclude = [
     "src-tauri/tests/pty-input-native",
 ]
 
-[workspace.package]
-license = "MIT"
-
 [profile.release]
 lto = "thin"
 # Parallel LLVM codegen across 16 CGUs while ThinLTO still optimizes across units.

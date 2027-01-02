@@ -350,18 +350,16 @@ impl ScrollbackDiskStore {
         // Oldest first: files untouched in this process (from an earlier boot) sort by mtime
         // ahead of files touched in this process, which sort by strictly monotonic `touch_seq`
         // so coarse-mtime filesystems never scramble in-process LRU recency.
-        files.sort_by(|a, b| {
-            let key = |entry: &DiskEntry| {
-                let touched = entry.touch_seq > 0;
-                let stamp = if touched {
-                    u128::from(entry.touch_seq)
-                } else {
-                    entry.mtime_nanos
-                };
-                (touched, stamp, entry.id.as_str())
+        fn sort_key(entry: &DiskEntry) -> (bool, u128, &str) {
+            let touched = entry.touch_seq > 0;
+            let stamp = if touched {
+                u128::from(entry.touch_seq)
+            } else {
+                entry.mtime_nanos
             };
-            key(a).cmp(&key(b))
-        });
+            (touched, stamp, entry.id.as_str())
+        }
+        files.sort_by(|a, b| sort_key(a).cmp(&sort_key(b)));
 
         let mut touch_map = self.touch_order.lock();
         for item in files {
@@ -1815,7 +1813,7 @@ mod tests {
         assert!(alerts.is_empty(), "preloaded BEL must be muted");
 
         hub.enable_program_status("restored-1");
-        hub.publish("restored-1", b"fresh prompt$ ");
+        hub.publish("restored-1", b"fresh prompt$ ".as_slice());
 
         // Native WGPU / full replay path sees prior scrollback + dim separator + live output,
         // without the stripped `CSI c` device query.
@@ -1861,7 +1859,7 @@ mod tests {
             .scrollback_snapshot_bytes("restored-1")
             .expect("snapshot");
         assert!(String::from_utf8_lossy(&snap1).contains("fresh prompt$ "));
-        hub.publish("restored-1", b"ls\r\n");
+        hub.publish("restored-1", b"ls\r\n".as_slice());
         let (snap2, seq2) = hub
             .scrollback_snapshot_bytes("restored-1")
             .expect("snapshot2");

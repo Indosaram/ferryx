@@ -162,7 +162,8 @@ impl IssueTrackerProvider for GitHubProvider {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let gh_state = match state.to_ascii_lowercase().as_str() {
+                let lowered = state.to_ascii_lowercase();
+                let gh_state = match lowered.as_str() {
                     "open" | "opened" => "open",
                     "closed" => "closed",
                     "all" => "all",

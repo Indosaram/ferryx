@@ -347,14 +347,16 @@ pub fn which_with_pathext(name: &str, path: &OsStr, pathext: Option<&OsStr>) -> 
         if base.extension().is_some() && base.is_file() {
             return Some(base.to_path_buf());
         }
-        extensions
-            .iter()
-            .map(|extension| {
+        extensions.iter().find_map(|extension| {
+            let lower = extension.to_ascii_lowercase();
+            let mut try_ext = |ext: &str| {
                 let mut candidate = base.as_os_str().to_owned();
-                candidate.push(extension);
-                PathBuf::from(candidate)
-            })
-            .find(|candidate| candidate.is_file())
+                candidate.push(ext);
+                let path = PathBuf::from(candidate);
+                path.is_file().then_some(path)
+            };
+            try_ext(&lower).or_else(|| (lower != *extension).then(|| try_ext(extension)).flatten())
+        })
     };
     let named = Path::new(name);
     if named.is_absolute() || name.contains('/') || name.contains('\\') {

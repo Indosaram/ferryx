@@ -130,7 +130,7 @@ static CODEX_USAGE_LIMIT_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static GENERIC_USAGE_LIMIT_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:usage\s+limit\s+(?:reached|exceeded|hit|exhausted)|hit\s+your\s+usage\s+limit|exceeded\s+your\s+(?:current\s+)?(?:usage|weekly|monthly|session)\s+(?:limit|quota)|quota\s+(?:exceeded|exhausted)|resource_exhausted)\b",
+        r"(?i)\b(?:usage\s+limit\s+(?:reached|exceeded|hit|exhausted)|hit\s+your\s+usage\s+limit|exceeded\s+your\s+(?:current\s+)?(?:(?:weekly|monthly|session|5-?hour|five-?hour)(?:\s+usage)?|usage)\s+(?:limit|quota)|quota\s+(?:exceeded|exhausted)|resource_exhausted)\b",
     )
     .expect("valid regex")
 });

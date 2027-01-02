@@ -182,7 +182,8 @@ impl IssueTrackerProvider for GitLabProvider {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let gl_state = match state.to_ascii_lowercase().as_str() {
+                let lowered = state.to_ascii_lowercase();
+                let gl_state = match lowered.as_str() {
                     "open" | "opened" => "opened",
                     "closed" => "closed",
                     "all" => "all",
