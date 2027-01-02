@@ -3230,8 +3230,7 @@ async fn create_managed_worktree_for_fixture(
             .unwrap();
         std::fs::write(project_dir.join("init.txt"), b"init").unwrap();
         crate::worktree::run_git(&project_dir, &["add", "init.txt"]).unwrap();
-        crate::worktree::run_git(&project_dir, &["commit", "--no-gpg-sign", "-m", "init"])
-            .unwrap();
+        crate::worktree::run_git(&project_dir, &["commit", "--no-gpg-sign", "-m", "init"]).unwrap();
         let manager = crate::worktree::WorktreeManager::new(&project_dir);
         let path = manager.worktree_path_for(&ws_id, slug).unwrap();
         manager
@@ -3393,11 +3392,8 @@ async fn adopted_session_in_managed_worktree_gets_its_worktree() {
             .await;
 
     let session_id = uuid::Uuid::new_v4().to_string();
-    let mut cmd = portable_pty::CommandBuilder::new(if cfg!(windows) {
-        "cmd.exe"
-    } else {
-        "/bin/sh"
-    });
+    let mut cmd =
+        portable_pty::CommandBuilder::new(if cfg!(windows) { "cmd.exe" } else { "/bin/sh" });
     cmd.cwd(&wt_path);
     let (session_id, _lifecycle_rx) = service
         .terminal_service

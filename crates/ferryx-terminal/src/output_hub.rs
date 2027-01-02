@@ -3012,15 +3012,9 @@ impl TerminalOutputHub {
         // 2. Snapshot within the same critical section. The ledger is rotated into one slice
         // here, on attach, so resizes keep their O(1) ring eviction.
         hub.resize_ledger.make_contiguous();
-        let (
-            mut history,
-            mut history_segments,
-            history_start_sequence,
-            history_end_sequence,
-            gap,
-        ) = hub
-            .buffer
-            .snapshot_after_ranges(after_sequence, hub.resize_ledger.as_slices().0);
+        let (mut history, mut history_segments, history_start_sequence, history_end_sequence, gap) =
+            hub.buffer
+                .snapshot_after_ranges(after_sequence, hub.resize_ledger.as_slices().0);
         let gap = gap.or_else(|| {
             hub.replay_gap.clone().filter(|gap| {
                 after_sequence.is_some_and(|after| after < gap.available_from_sequence - 1)
@@ -3264,7 +3258,10 @@ impl TerminalOutputHub {
     /// Once frozen, no publish, gap, or resize on this predecessor may advance the session's
     /// sequence space past the snapshot the successor continues from. Call
     /// [`Self::resume_exported_session`] if the handover aborts and this daemon keeps the session.
-    pub fn export_session_state_for_handover(&self, session_id: &str) -> Option<SessionHubSnapshot> {
+    pub fn export_session_state_for_handover(
+        &self,
+        session_id: &str,
+    ) -> Option<SessionHubSnapshot> {
         let session_hub = {
             let sessions = self.sessions.read();
             sessions.get(session_id).cloned()

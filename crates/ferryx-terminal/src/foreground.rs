@@ -3076,11 +3076,9 @@ mod tests {
             modes.observe_and_publish(Some(Foreground::Shell), |_| true),
             "first shell sample on an adopted session must publish the reset once"
         );
-        assert!(
-            !modes.observe_and_publish(Some(Foreground::Shell), |_| {
-                panic!("adopted reset must only fire once")
-            })
-        );
+        assert!(!modes.observe_and_publish(Some(Foreground::Shell), |_| {
+            panic!("adopted reset must only fire once")
+        }));
     }
 
     #[test]

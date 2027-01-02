@@ -1514,9 +1514,7 @@ impl PtySession {
                 if let Some(hub) = self.output_hub() {
                     hub.resume_exported_session(&self.id);
                     let (cols, rows) = self.get_size();
-                    if cols > 0
-                        && rows > 0
-                        && hub.current_geometry(&self.id) != Some((cols, rows))
+                    if cols > 0 && rows > 0 && hub.current_geometry(&self.id) != Some((cols, rows))
                     {
                         let _ = hub.record_resize(&self.id, cols, rows);
                     }

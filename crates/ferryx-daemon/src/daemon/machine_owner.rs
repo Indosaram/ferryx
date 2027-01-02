@@ -282,7 +282,11 @@ impl DaemonSessionService {
             }
             let mut metadata = self.session_metadata.write();
             let still_live = self.terminal_service.get_session(&session_id).is_some()
-                || self.terminal_service.remote().details(&session_id).is_some()
+                || self
+                    .terminal_service
+                    .remote()
+                    .details(&session_id)
+                    .is_some()
                 || self
                     .terminal_service
                     .list_sessions()
