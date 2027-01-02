@@ -102,6 +102,8 @@ export default function config(): ExpoConfig {
     },
     plugins: [
       ["expo-splash-screen", { image: "./assets/icon-foreground.png", backgroundColor: BACKGROUND }],
+      // Before the entitlements: their extension target has to exist when this adds to it.
+      "./plugins/mail-background",
       "./plugins/entitlements",
       "./plugins/predictive-back",
       "./plugins/network-security",
