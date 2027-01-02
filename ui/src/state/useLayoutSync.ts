@@ -240,16 +240,16 @@ export function useLayoutSync({
       else stopWatchingPanes = unlisten;
     }).catch((error: unknown) => console.warn("Pane changes are not observed", error));
     // A broken event stream may mean the owner restarted at the same revision with a new start id;
-    // break any parked long-poll so the loop reads fresh under 5 s instead of waiting for timeout.
+    // break any parked long-poll so the loop reads fresh on reconnect instead of waiting for timeout.
     let stopWatchingLayouts: (() => void) | null = null;
     const ownerHost = isPaired ? hostId : null;
     const ownerId = isPaired ? remoteWorkspaceId : workspaceId;
-    void onWorkspaceLayoutChanged(({ hostId: changedHost, workspaceId: changedWorkspace, worktreeKey }) => {
+    void onWorkspaceLayoutChanged(({ hostId: changedHost, workspaceId: changedWorkspace, worktreeKey, revision }) => {
       if (changedWorkspace === null) {
         if (changedHost === null || changedHost === ownerHost) loop?.readAgain?.();
         return;
       }
-      if (changedHost === ownerHost && changedWorkspace === ownerId && worktreeKey === null) {
+      if (changedHost === ownerHost && changedWorkspace === ownerId && worktreeKey === null && revision === 0) {
         loop?.readAgain?.();
       }
     }).then((unlisten) => {

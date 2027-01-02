@@ -87,6 +87,14 @@ fn pending_parts(id: &str) -> Option<(&str, &str)> {
     rest.split_at_checked(length.parse().ok()?)
 }
 
+/// Current paired-host binding and target repo metadata for one `ssh:` workspace.
+struct WorkspaceLink {
+    host_id: String,
+    generation: u64,
+    repo_root: String,
+    platform: crate::ssh::runtime::RemotePlatform,
+}
+
 /// What this daemon remembers about the targets it forwards documents to.
 #[derive(Default)]
 pub(super) struct SshDocuments {
@@ -94,6 +102,10 @@ pub(super) struct SshDocuments {
     workspaces: HashMap<(String, u64, String), String>,
     /// Paired host id -> `ssh:` workspace ids linked to that host.
     host_workspaces: HashMap<String, HashSet<String>>,
+    /// `ssh:` workspace id -> its current linked host, generation, and target repo metadata.
+    workspace_links: HashMap<String, WorkspaceLink>,
+    /// (`ssh:` workspace id, target wire worktree key) -> desktop worktree key.
+    wire_worktree_keys: HashMap<(String, String), String>,
     /// Documents whose copy kept here was compared with the target's: (paired host id, generation,
     /// the target's workspace id, document).
     compared: HashSet<(String, u64, String, DocumentKey)>,
@@ -123,6 +135,130 @@ impl SshDocuments {
         });
     }
 
+    fn link_workspace(
+        &mut self,
+        workspace_id: &str,
+        host_id: &str,
+        generation: u64,
+        repo_root: &str,
+        platform: crate::ssh::runtime::RemotePlatform,
+    ) {
+        self.host_workspaces.retain(|existing_host, workspaces| {
+            if existing_host != host_id {
+                workspaces.remove(workspace_id);
+            }
+            existing_host == host_id || !workspaces.is_empty()
+        });
+        self.host_workspaces
+            .entry(host_id.to_owned())
+            .or_default()
+            .insert(workspace_id.to_owned());
+        let link_changed = self
+            .workspace_links
+            .get(workspace_id)
+            .is_some_and(|link| link.host_id != host_id || link.generation != generation);
+        if link_changed {
+            self.workspaces.retain(|(entry_host, entry_gen, ssh_ws), _| {
+                ssh_ws != workspace_id || (entry_host == host_id && *entry_gen == generation)
+            });
+            self.wire_worktree_keys
+                .retain(|(ssh_ws, _), _| ssh_ws != workspace_id);
+        }
+        self.workspace_links.insert(
+            workspace_id.to_owned(),
+            WorkspaceLink {
+                host_id: host_id.to_owned(),
+                generation,
+                repo_root: repo_root.to_owned(),
+                platform,
+            },
+        );
+    }
+
+    fn remember_wire_worktree_key(
+        &mut self,
+        workspace_id: &str,
+        remote_workspace_id: &str,
+        repo_root: &str,
+        platform: crate::ssh::runtime::RemotePlatform,
+        worktree_key: Option<&str>,
+    ) {
+        let Some(desktop_key) = worktree_key else {
+            return;
+        };
+        let wire_key = if let Some(slug) = desktop_key.strip_prefix("wt:") {
+            let Some(folder) = folder_of(workspace_id, Some(desktop_key)) else {
+                return;
+            };
+            if repo_root.is_empty() || slug.is_empty() {
+                return;
+            }
+            let path =
+                crate::ssh::worktree::remote_worktree_path(platform, repo_root, &folder, slug);
+            ferryx_foundation::worktree_naming::worktree_layout_key(&path, remote_workspace_id)
+        } else if desktop_key.starts_with("ext:") {
+            desktop_key.to_owned()
+        } else {
+            return;
+        };
+        self.wire_worktree_keys
+            .insert((workspace_id.to_owned(), wire_key), desktop_key.to_owned());
+    }
+
+    fn is_active_workspace_entry(
+        &self,
+        entry_host: &str,
+        entry_generation: u64,
+        ssh_workspace_id: &str,
+    ) -> bool {
+        if let Some(link) = self.workspace_links.get(ssh_workspace_id) {
+            return link.host_id == entry_host && link.generation == entry_generation;
+        }
+        !self
+            .workspaces
+            .keys()
+            .any(|(other_host, other_gen, other_ws)| {
+                other_ws == ssh_workspace_id
+                    && other_host == entry_host
+                    && *other_gen > entry_generation
+            })
+    }
+
+    fn desktop_worktree_key(
+        &self,
+        ssh_workspace_id: &str,
+        remote_workspace_id: &str,
+        target_key: Option<&str>,
+    ) -> Option<String> {
+        let key = target_key?;
+        if key == "main" {
+            return Some("main".to_owned());
+        }
+        if let Some(desktop) = self
+            .wire_worktree_keys
+            .get(&(ssh_workspace_id.to_owned(), key.to_owned()))
+        {
+            return Some(desktop.clone());
+        }
+        if let Some(slug) = key.strip_prefix("wt:").filter(|slug| !slug.is_empty()) {
+            let link = self.workspace_links.get(ssh_workspace_id)?;
+            if link.repo_root.is_empty() {
+                return None;
+            }
+            let path = crate::ssh::worktree::remote_worktree_path(
+                link.platform,
+                &link.repo_root,
+                remote_workspace_id,
+                slug,
+            );
+            return Some(ferryx_foundation::worktree_naming::worktree_layout_key(
+                &path,
+                ssh_workspace_id,
+            ));
+        }
+        None
+    }
+
     pub(super) fn forget_workspace(&mut self, workspace_id: &str) {
         self.workspaces
             .retain(|(_, _, ssh_workspace_id), _| ssh_workspace_id != workspace_id);
@@ -130,6 +266,9 @@ impl SshDocuments {
             workspaces.remove(workspace_id);
             !workspaces.is_empty()
         });
+        self.workspace_links.remove(workspace_id);
+        self.wire_worktree_keys
+            .retain(|(ssh_workspace_id, _), _| ssh_workspace_id != workspace_id);
         self.pending
             .retain(|_, pane| pane.workspace_id != workspace_id);
         self.checks.retain(|key, _| key.0 != workspace_id);
@@ -145,45 +284,69 @@ impl SshDocuments {
         change: Option<&crate::paired_host::fleet_watcher::PairedLayoutChange>,
     ) -> Vec<crate::daemon::protocol::DaemonRemoteEvent> {
         let mut workspaces = HashSet::new();
-        let (worktree_key, revision) = match change {
+        match change {
             Some(change) => {
-                for ((entry_host, _, ssh_workspace_id), remote_workspace_id) in &self.workspaces {
-                    if entry_host == host_id && remote_workspace_id == &change.workspace_id {
+                for ((entry_host, entry_gen, ssh_workspace_id), remote_workspace_id) in
+                    &self.workspaces
+                {
+                    if entry_host == host_id
+                        && remote_workspace_id == &change.workspace_id
+                        && self.is_active_workspace_entry(entry_host, *entry_gen, ssh_workspace_id)
+                    {
                         workspaces.insert(ssh_workspace_id.as_str());
                     }
                 }
-                // Managed SSH worktrees (`wt:<slug>`) can be stored under an `ext:` key on the
-                // target, so an `ext:` announcement wakes every parked worktree of the workspace.
-                let worktree_key = change
-                    .worktree_key
-                    .as_deref()
-                    .filter(|key| !key.starts_with("ext:"));
-                (worktree_key, change.revision)
+                let mut workspaces: Vec<&str> = workspaces.into_iter().collect();
+                workspaces.sort_unstable();
+                workspaces
+                    .into_iter()
+                    .map(|workspace_id| {
+                        let worktree_key = self.desktop_worktree_key(
+                            workspace_id,
+                            &change.workspace_id,
+                            change.worktree_key.as_deref(),
+                        );
+                        super::pane_continuity::announce::workspace_layout_changed_event(
+                            workspace_id,
+                            worktree_key.as_deref(),
+                            change.revision,
+                        )
+                    })
+                    .collect()
             }
             None => {
                 if let Some(known) = self.host_workspaces.get(host_id) {
-                    workspaces.extend(known.iter().map(String::as_str));
+                    for ssh_workspace_id in known {
+                        if self
+                            .workspace_links
+                            .get(ssh_workspace_id)
+                            .is_none_or(|link| link.host_id == host_id)
+                        {
+                            workspaces.insert(ssh_workspace_id.as_str());
+                        }
+                    }
                 }
-                for (entry_host, _, ssh_workspace_id) in self.workspaces.keys() {
-                    if entry_host == host_id {
+                for (entry_host, entry_gen, ssh_workspace_id) in self.workspaces.keys() {
+                    if entry_host == host_id
+                        && self.is_active_workspace_entry(entry_host, *entry_gen, ssh_workspace_id)
+                    {
                         workspaces.insert(ssh_workspace_id.as_str());
                     }
                 }
-                (None, 0)
+                let mut workspaces: Vec<&str> = workspaces.into_iter().collect();
+                workspaces.sort_unstable();
+                workspaces
+                    .into_iter()
+                    .map(|workspace_id| {
+                        super::pane_continuity::announce::workspace_layout_changed_event(
+                            workspace_id,
+                            None,
+                            0,
+                        )
+                    })
+                    .collect()
             }
-        };
-        let mut workspaces: Vec<&str> = workspaces.into_iter().collect();
-        workspaces.sort_unstable();
-        workspaces
-            .into_iter()
-            .map(|workspace_id| {
-                super::pane_continuity::announce::workspace_layout_changed_event(
-                    workspace_id,
-                    worktree_key,
-                    revision,
-                )
-            })
-            .collect()
+        }
     }
 }
 
@@ -192,6 +355,7 @@ struct Target {
     service: PairedHostService,
     view: HostView,
     repo_root: String,
+    platform: crate::ssh::runtime::RemotePlatform,
 }
 
 enum Forwarded<T> {
@@ -542,15 +706,20 @@ impl DaemonSessionService {
         let linked = hosts
             .into_iter()
             .find(|host| reaches_by_ssh(host, &aliases, &project.host_id));
+        let platform = project
+            .platform
+            .unwrap_or(crate::ssh::runtime::RemotePlatform::Posix);
         {
             let mut documents = self.ssh_documents.lock();
             if let Some(view) = &linked {
                 documents.probing.unlinked.remove(workspace_id);
-                documents
-                    .host_workspaces
-                    .entry(view.host_id.clone())
-                    .or_default()
-                    .insert(workspace_id.to_owned());
+                documents.link_workspace(
+                    workspace_id,
+                    &view.host_id,
+                    view.generation.0,
+                    &project.repo_root,
+                    platform,
+                );
             } else {
                 documents
                     .probing
@@ -568,6 +737,7 @@ impl DaemonSessionService {
                     service,
                     view,
                     repo_root: project.repo_root,
+                    platform,
                 })
             }
             None if is_plain => Forwarded::Local,
@@ -1156,6 +1326,22 @@ impl DaemonSessionService {
         self.ssh_documents.lock().compared.contains(&key)
     }
 
+    fn remember_ssh_worktree_key(
+        &self,
+        target: &Target,
+        workspace_id: &str,
+        remote_workspace_id: &str,
+        worktree_key: Option<&str>,
+    ) {
+        self.ssh_documents.lock().remember_wire_worktree_key(
+            workspace_id,
+            remote_workspace_id,
+            &target.repo_root,
+            target.platform,
+            worktree_key,
+        );
+    }
+
     async fn forward_layout(
         &self,
         workspace_id: &str,
@@ -1173,6 +1359,7 @@ impl DaemonSessionService {
             Forwarded::Unlinked => return Forwarded::Unlinked,
             Forwarded::Unreachable => return Forwarded::Unreachable,
         };
+        self.remember_ssh_worktree_key(&target, workspace_id, &remote, worktree_key);
         match target
             .execute(Operation::LayoutGet {
                 workspace_id: remote.clone(),
@@ -1380,6 +1567,7 @@ impl DaemonSessionService {
                 );
             }
             // Only the read is raced: adopting an answer opens panes and must not be cancelled.
+            self.remember_ssh_worktree_key(&target, workspace_id, &remote, worktree_key);
             let fetch = target.execute(Operation::LayoutGet {
                 workspace_id: remote.clone(),
                 worktree_key: worktree_key.map(str::to_owned),
@@ -1494,6 +1682,7 @@ impl DaemonSessionService {
                 return Err(LayoutPutError::Unavailable);
             }
         }
+        self.remember_ssh_worktree_key(&target, workspace_id, &remote, worktree_key);
         let mut sent = tabs.clone();
         self.to_target_ids(&target, &mut sent).await;
         let waiting: Vec<_> = self
@@ -1837,29 +2026,24 @@ impl DaemonSessionService {
 mod tests {
     use super::SshDocuments;
     use crate::paired_host::fleet_watcher::PairedLayoutChange;
+    use crate::ssh::runtime::RemotePlatform;
+    use ferryx_foundation::worktree_naming::worktree_layout_key;
 
     #[test]
     fn ssh_layout_change_events_translate_target_changes_and_reconnects() {
+        let ssh_ws = "ssh:0123456789abcdef";
+        let unmapped_ws = "ssh:fedcba9876543210";
+        let other_ws = "ssh:1111222233334444";
         let mut documents = SshDocuments::default();
+        documents.link_workspace(ssh_ws, "host-a", 1, "/srv/repo", RemotePlatform::Posix);
         documents.workspaces.insert(
-            (
-                "host-a".to_owned(),
-                1,
-                "ssh:box-a:/srv/repo".to_owned(),
-            ),
+            ("host-a".to_owned(), 1, ssh_ws.to_owned()),
             "remote-ws-1".to_owned(),
         );
-        documents
-            .host_workspaces
-            .entry("host-a".to_owned())
-            .or_default()
-            .insert("ssh:box-a:/srv/unmapped".to_owned());
+        documents.link_workspace(unmapped_ws, "host-a", 1, "/srv/unmapped", RemotePlatform::Posix);
+        documents.link_workspace(other_ws, "host-b", 1, "/srv/repo", RemotePlatform::Posix);
         documents.workspaces.insert(
-            (
-                "host-b".to_owned(),
-                1,
-                "ssh:box-b:/srv/repo".to_owned(),
-            ),
+            ("host-b".to_owned(), 1, other_ws.to_owned()),
             "remote-ws-1".to_owned(),
         );
 
@@ -1876,15 +2060,14 @@ mod tests {
         assert_eq!(
             direct[0].payload,
             serde_json::json!({
-                "workspaceId": "ssh:box-a:/srv/repo",
+                "workspaceId": ssh_ws,
                 "worktreeKey": "main",
                 "revision": "7",
             })
         );
 
-        // An `ext:` worktree key on the target may correspond to a desktop's `wt:<slug>`, so it
-        // wakes every parked worktree of the `ssh:` workspace.
-        let remapped = documents.layout_change_events(
+        // An unknown `ext:` worktree key falls back to `null` so parked worktrees catch up.
+        let unknown_ext = documents.layout_change_events(
             "host-a",
             Some(&PairedLayoutChange {
                 workspace_id: "remote-ws-1".to_owned(),
@@ -1892,11 +2075,11 @@ mod tests {
                 revision: 8,
             }),
         );
-        assert_eq!(remapped.len(), 1);
+        assert_eq!(unknown_ext.len(), 1);
         assert_eq!(
-            remapped[0].payload,
+            unknown_ext[0].payload,
             serde_json::json!({
-                "workspaceId": "ssh:box-a:/srv/repo",
+                "workspaceId": ssh_ws,
                 "worktreeKey": null,
                 "revision": "8",
             })
@@ -1909,7 +2092,7 @@ mod tests {
         assert_eq!(
             reconnect[0].payload,
             serde_json::json!({
-                "workspaceId": "ssh:box-a:/srv/repo",
+                "workspaceId": ssh_ws,
                 "worktreeKey": null,
                 "revision": "0",
             })
@@ -1917,14 +2100,14 @@ mod tests {
         assert_eq!(
             reconnect[1].payload,
             serde_json::json!({
-                "workspaceId": "ssh:box-a:/srv/unmapped",
+                "workspaceId": unmapped_ws,
                 "worktreeKey": null,
                 "revision": "0",
             })
         );
 
         // Forgetting a workspace stops further announcements for it.
-        documents.forget_workspace("ssh:box-a:/srv/repo");
+        documents.forget_workspace(ssh_ws);
         assert!(documents
             .layout_change_events(
                 "host-a",
@@ -1935,5 +2118,180 @@ mod tests {
                 }),
             )
             .is_empty());
+    }
+
+    #[test]
+    fn ssh_layout_change_events_translate_target_wt_and_remembered_ext_keys() {
+        let ssh_ws = "ssh:0123456789abcdef";
+        let mut documents = SshDocuments::default();
+        documents.link_workspace(ssh_ws, "host-a", 1, "/srv/repo", RemotePlatform::Posix);
+        documents.workspaces.insert(
+            ("host-a".to_owned(), 1, ssh_ws.to_owned()),
+            "remote-ws-1".to_owned(),
+        );
+
+        // A worktree the target created itself is announced as `wt:<slug>`, which this desktop
+        // names by the `ext:<digest>` of its path under the target's folder.
+        let expected_target_wt = worktree_layout_key(
+            "/srv/repo/.ferryx-worktrees/remote-ws-1/feat",
+            ssh_ws,
+        );
+        assert!(expected_target_wt.starts_with("ext:"));
+        let target_wt = documents.layout_change_events(
+            "host-a",
+            Some(&PairedLayoutChange {
+                workspace_id: "remote-ws-1".to_owned(),
+                worktree_key: Some("wt:feat".to_owned()),
+                revision: 3,
+            }),
+        );
+        assert_eq!(target_wt.len(), 1);
+        assert_eq!(
+            target_wt[0].payload,
+            serde_json::json!({
+                "workspaceId": ssh_ws,
+                "worktreeKey": expected_target_wt,
+                "revision": "3",
+            })
+        );
+
+        // A desktop-owned `wt:feat` forwarded to the target lives under the `ext:<digest>` of the
+        // `ssh-<id>` folder; remembering it translates that `ext:` back to `wt:feat`.
+        documents.remember_wire_worktree_key(
+            ssh_ws,
+            "remote-ws-1",
+            "/srv/repo",
+            RemotePlatform::Posix,
+            Some("wt:feat"),
+        );
+        let desktop_wt_wire = worktree_layout_key(
+            "/srv/repo/.ferryx-worktrees/ssh-0123456789ab/feat",
+            "remote-ws-1",
+        );
+        assert!(desktop_wt_wire.starts_with("ext:"));
+        let desktop_wt = documents.layout_change_events(
+            "host-a",
+            Some(&PairedLayoutChange {
+                workspace_id: "remote-ws-1".to_owned(),
+                worktree_key: Some(desktop_wt_wire),
+                revision: 4,
+            }),
+        );
+        assert_eq!(desktop_wt.len(), 1);
+        assert_eq!(
+            desktop_wt[0].payload,
+            serde_json::json!({
+                "workspaceId": ssh_ws,
+                "worktreeKey": "wt:feat",
+                "revision": "4",
+            })
+        );
+
+        // A directly forwarded external worktree `ext:<digest>` re-reads only itself.
+        let external = "ext:0123456789abcdef";
+        documents.remember_wire_worktree_key(
+            ssh_ws,
+            "remote-ws-1",
+            "/srv/repo",
+            RemotePlatform::Posix,
+            Some(external),
+        );
+        let external_ev = documents.layout_change_events(
+            "host-a",
+            Some(&PairedLayoutChange {
+                workspace_id: "remote-ws-1".to_owned(),
+                worktree_key: Some(external.to_owned()),
+                revision: 5,
+            }),
+        );
+        assert_eq!(external_ev.len(), 1);
+        assert_eq!(
+            external_ev[0].payload,
+            serde_json::json!({
+                "workspaceId": ssh_ws,
+                "worktreeKey": external,
+                "revision": "5",
+            })
+        );
+
+        // Without repo metadata a target `wt:` key cannot be computed, so it falls back to `null`
+        // rather than passing `wt:feat` through unchanged.
+        let mut unlinked_meta = SshDocuments::default();
+        unlinked_meta.workspaces.insert(
+            ("host-a".to_owned(), 1, ssh_ws.to_owned()),
+            "remote-ws-1".to_owned(),
+        );
+        let fallback = unlinked_meta.layout_change_events(
+            "host-a",
+            Some(&PairedLayoutChange {
+                workspace_id: "remote-ws-1".to_owned(),
+                worktree_key: Some("wt:feat".to_owned()),
+                revision: 6,
+            }),
+        );
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(
+            fallback[0].payload,
+            serde_json::json!({
+                "workspaceId": ssh_ws,
+                "worktreeKey": null,
+                "revision": "6",
+            })
+        );
+    }
+
+    #[test]
+    fn ssh_layout_change_events_drop_stale_host_links_and_old_generations() {
+        let ssh_ws = "ssh:0123456789abcdef";
+        let mut documents = SshDocuments::default();
+        documents.link_workspace(ssh_ws, "host-old", 1, "/srv/repo", RemotePlatform::Posix);
+        documents.workspaces.insert(
+            ("host-old".to_owned(), 1, ssh_ws.to_owned()),
+            "remote-old".to_owned(),
+        );
+
+        // Relinking the SSH workspace to another host drops the stale host entry.
+        documents.link_workspace(ssh_ws, "host-new", 2, "/srv/repo", RemotePlatform::Posix);
+        documents.workspaces.insert(
+            ("host-new".to_owned(), 2, ssh_ws.to_owned()),
+            "remote-new".to_owned(),
+        );
+        assert!(documents.layout_change_events("host-old", None).is_empty());
+        assert!(documents
+            .layout_change_events(
+                "host-old",
+                Some(&PairedLayoutChange {
+                    workspace_id: "remote-old".to_owned(),
+                    worktree_key: Some("main".to_owned()),
+                    revision: 2,
+                }),
+            )
+            .is_empty());
+
+        // An older generation entry left in `workspaces` for the same host is skipped.
+        documents.workspaces.insert(
+            ("host-new".to_owned(), 1, ssh_ws.to_owned()),
+            "remote-stale-gen".to_owned(),
+        );
+        assert!(documents
+            .layout_change_events(
+                "host-new",
+                Some(&PairedLayoutChange {
+                    workspace_id: "remote-stale-gen".to_owned(),
+                    worktree_key: Some("main".to_owned()),
+                    revision: 3,
+                }),
+            )
+            .is_empty());
+        let current = documents.layout_change_events(
+            "host-new",
+            Some(&PairedLayoutChange {
+                workspace_id: "remote-new".to_owned(),
+                worktree_key: Some("main".to_owned()),
+                revision: 4,
+            }),
+        );
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].payload["workspaceId"], ssh_ws);
     }
 }

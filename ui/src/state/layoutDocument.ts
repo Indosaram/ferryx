@@ -442,9 +442,9 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
     if (opening) await settledWithin(opening, SHELL_REPLACEMENT_WAIT_MS);
   };
   const transport: LayoutSyncTransport = {
-    get: async (afterRevision) => {
+    get: async (afterRevision, signal) => {
       if (parked) listedEpoch ??= await parked.ownerEpoch(false).catch(() => null);
-      const doc = await owner.get(afterRevision);
+      const doc = await owner.get(afterRevision, signal);
       if (doc && doc.revision > 0) {
         daemonEpoch = listedEpoch;
         isAnswered = true;

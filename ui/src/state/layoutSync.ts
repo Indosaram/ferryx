@@ -1280,7 +1280,7 @@ const POLL_RETRY_MS = 1_000;
 
 /** Transport the loop drives: the Tauri commands for a host workspace, the paired adapter otherwise. */
 export type LayoutSyncTransport = {
-  get: (afterRevision: number | null) => Promise<SharedLayout | null>;
+  get: (afterRevision: number | null, signal?: AbortSignal) => Promise<SharedLayout | null>;
   /** `baseStartId` for a document that names its start: one begun again can be at the same revision. */
   put: (baseRevision: number, tabs: SharedTab[], baseStartId?: string) => Promise<{ layout: SharedLayout; conflict: boolean }>;
 };
@@ -2889,6 +2889,8 @@ export function createLayoutSyncLoop({
   // The document may have changed in any way since, so the first read asks for whatever it is, as
   // does the one after a document that could not be judged.
   let unread = true;
+  /** Set by `readAgain()` and cleared only when a fresh read (`after === null`) is sent. */
+  let freshReadDue = false;
 
   type Rebased = {
     merged: MergedLayout;
@@ -3492,16 +3494,38 @@ export function createLayoutSyncLoop({
   async function pollOnce(): Promise<"news" | "same" | "unjudged" | "late"> {
     const held = known;
     // An edit waits for this answer while the owner is out of reach, so that is no long poll.
-    const after = unread || !isReached ? null : held?.revision ?? null;
+    const fresh = unread || freshReadDue || !isReached || held === null;
+    const after = fresh ? null : held.revision;
+    if (fresh) freshReadDue = false;
     let doc: SharedLayout | "again" | null;
+    const pollAbort = after === null ? null : new AbortController();
     try {
-      doc = await Promise.race([transport.get(after), new Promise<"again">((resolve) => { readAgain = () => resolve("again"); })]);
-      readAgain = null;
-      if (doc === "again") {
-        unread = true;
-        return "unjudged";
+      const request = transport.get(after, pollAbort?.signal);
+      if (after === null) {
+        // A fresh read is never dropped; if readAgain() fires while it is out, freshReadDue stays
+        // set so one more fresh read runs after this one finishes.
+        doc = await request;
+      } else {
+        // Only a parked long-poll is broken; abort its signal and silence any late rejection so it
+        // does not run on or surface unhandled errors.
+        request.catch(() => {});
+        doc = await Promise.race([
+          request,
+          new Promise<"again">((resolve) => {
+            readAgain = () => {
+              pollAbort?.abort();
+              resolve("again");
+            };
+          }),
+        ]);
+        readAgain = null;
+        if (doc === "again") {
+          unread = true;
+          return "unjudged";
+        }
       }
     } catch (error) {
+      readAgain = null;
       if (!stopped) fail(error);
       if (isOwnerUnreached(error)) isReached = false;
       missedPanes = true;
@@ -3568,7 +3592,7 @@ export function createLayoutSyncLoop({
       // bounded pause keeps a broken transport from spinning.
       const outcome = await pollOnce();
       // Read again at once, it may say nothing new: the next read waits for news at the owner.
-      let isWaiting = outcome !== "news" && outcome !== "late" && !(wasLate && outcome === "same");
+      let isWaiting = !freshReadDue && outcome !== "news" && outcome !== "late" && !(wasLate && outcome === "same");
       wasLate = outcome === "late";
       while (isWaiting && !stopped) {
         await pause();
@@ -3614,13 +3638,14 @@ export function createLayoutSyncLoop({
     stop() {
       stopped = true;
       clearWaits();
+      readAgain?.();
       paused?.();
     },
     localChanged,
     panesChanged,
     readAgain() {
       if (stopped) return;
-      unread = true;
+      freshReadDue = true;
       readAgain?.();
       paused?.();
     },
