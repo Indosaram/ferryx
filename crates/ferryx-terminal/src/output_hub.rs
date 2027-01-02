@@ -3430,8 +3430,8 @@ impl TerminalOutputHub {
             (exported_next_sequence, None)
         } else {
             let jumped = exported_next_sequence.saturating_add(UNFROZEN_PREDECESSOR_SEQUENCE_JUMP);
-            let jump = (jumped > exported_next_sequence)
-                .then_some((exported_next_sequence, jumped));
+            let jump =
+                (jumped > exported_next_sequence).then_some((exported_next_sequence, jumped));
             (jumped, jump)
         };
 
@@ -5183,9 +5183,7 @@ mod tests {
             assert!(idle.snapshot.history.is_empty());
         }
 
-        let first_new = hub2
-            .publish(sid, b"new-1\r\n".to_vec())
-            .expect("first new");
+        let first_new = hub2.publish(sid, b"new-1\r\n".to_vec()).expect("first new");
         let second_new = hub2
             .publish(sid, b"new-2\r\n".to_vec())
             .expect("second new");
@@ -5196,7 +5194,10 @@ mod tests {
                 .expect("delta reattach");
             assert_eq!(att.snapshot.gap, None);
             assert_eq!(att.snapshot.history, b"new-1\r\nnew-2\r\n");
-            assert_eq!(att.snapshot.history_start_sequence, Some(first_new.sequence));
+            assert_eq!(
+                att.snapshot.history_start_sequence,
+                Some(first_new.sequence)
+            );
             assert_eq!(att.snapshot.history_end_sequence, Some(second_new.sequence));
         }
 
@@ -5252,7 +5253,10 @@ mod tests {
             .expect("reattach after old evicted");
         assert_eq!(no_gap.snapshot.gap, None);
         assert_eq!(no_gap.snapshot.history, b"new-0123456789ab");
-        assert_eq!(no_gap.snapshot.history_start_sequence, Some(post_1.sequence));
+        assert_eq!(
+            no_gap.snapshot.history_start_sequence,
+            Some(post_1.sequence)
+        );
 
         let post_2 = hub_small_succ
             .publish(small_sid, b"newer-0123456789".to_vec())
