@@ -40,7 +40,7 @@ export function ScanCodeScreen({ navigation }: NativeStackScreenProps<MachinePar
   if (!permission.granted) {
     return (
       <View style={styles.fill}>
-        <EmptyState title={say.title} message={say.blocked} action={permission.canAskAgain ? undefined : { label: say.settings, onPress: () => void Linking.openSettings() }} />
+        <EmptyState title={say.title} message={say.blocked} action={permission.canAskAgain ? undefined : { label: say.settings, onPress: () => void Linking.openSettings().catch(() => {}) }} />
         <View style={[styles.foot, { paddingBottom: insets.bottom + space.l }]}>
           <Button testID="type-instead" wide label={say.typeInstead} onPress={navigation.goBack} />
         </View>

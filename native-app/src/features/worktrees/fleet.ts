@@ -62,7 +62,9 @@ export function createFleet(ports: FleetPorts) {
   const laneVersion = new Map<string, number>();
   let waited: "first" | "slow" | "over" = "first";
   let cancelTogether: (() => void) | null = null;
+  let cancelRefresh = () => {};
   let refreshing = false;
+  let over = false;
   let state: FleetState = { sections: [], reading: "first", refreshing: false, notice: null };
 
   const lanes = createLanes({
@@ -134,6 +136,7 @@ export function createFleet(ports: FleetPorts) {
   }
 
   function update(): void {
+    if (over) return;
     const usable = roster.state().machines.filter(isUsable);
     follow(usable);
     const listed = new Set(usable.map(({ target }) => machineIdOf(target)));
@@ -162,20 +165,31 @@ export function createFleet(ports: FleetPorts) {
     lanes: { act: lanes.act, undo: lanes.undo },
     /** The person pulled the list down: every computer is read again. */
     async refresh(): Promise<void> {
-      if (refreshing) return;
+      if (over || refreshing) return;
       refreshing = true;
       update();
       // Shorter than this the spinner of a pull would only flash.
-      const shown = new Promise<void>((done) => void clock.after(REFRESH_MS, done));
+      const shown = new Promise<void>((done) => {
+        const stopShown = clock.after(REFRESH_MS, done);
+        cancelRefresh = () => {
+          stopShown();
+          done();
+        };
+      });
       await Promise.allSettled([shown, roster.refresh(), ...[...entries.values()].map(({ computer }) => computer.refresh())]);
+      cancelRefresh = () => {};
       refreshing = false;
       update();
     },
-    dispose(): void {
+    /** The connections stay until the changes that still waited were sent. */
+    async dispose(): Promise<void> {
+      if (over) return;
+      over = true;
+      cancelRefresh();
       stop();
       stopSlow();
       cancelTogether?.();
-      lanes.dispose();
+      await lanes.dispose();
       for (const { computer, release } of entries.values()) {
         computer.dispose();
         release();

@@ -41,7 +41,7 @@ export function useWorktreeScreens({ contents, layout }: WorktreeScreensOptions 
         {(props) => <SessionScreen {...props} contents={contents} layout={layout} />}
       </Stack.Screen>
       <Stack.Screen name="Sessions" component={SessionsSheet} options={sheet({ detents: [0.6, 1] })} />
-      <Stack.Screen name="NewWorktree" component={NewWorktreeSheet} options={sheet({ detents: [0.6, 1] })} />
+      <Stack.Screen name="NewWorktree" component={NewWorktreeSheet} options={sheet()} />
       <Stack.Screen name="DeleteWorktree" component={DeleteWorktreeSheet} options={sheet()} />
     </>
   );

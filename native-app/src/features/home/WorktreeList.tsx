@@ -17,13 +17,15 @@ export type WorktreeListProps = {
   readonly view: HomeView;
   readonly query?: string;
   readonly header?: ReactElement;
+  /** The list of one computer on its own screen: its choice of computer is no filter. */
+  readonly alone?: boolean;
   readonly testID: string;
 };
 
 const keyOf = (row: HomeRow) => row.key;
 
 /** The worktrees that `view` lets through, as one list that is pulled down to be read again. */
-export function WorktreeList({ fleet, view, query = "", header, testID }: WorktreeListProps) {
+export function WorktreeList({ fleet, view, query = "", header, alone = false, testID }: WorktreeListProps) {
   const { fleet: store, opener } = useWorktrees();
   const actions = useWorktreeActions();
   const [, setView] = useHomeView();
@@ -42,7 +44,7 @@ export function WorktreeList({ fleet, view, query = "", header, testID }: Worktr
 
   // For one computer only that one counts.
   const reading = view.computer === null ? fleet.reading === "some" : fleet.sections.find(({ key }) => key === view.computer)?.state === "loading";
-  const empty = query.trim() !== "" ? { title: strings.home.noneFound, message: strings.home.noneFoundDetail(query.trim()) } : emptyOf(view, () => setView({ computer: null, show: "current" }));
+  const empty = query.trim() !== "" ? { title: strings.home.noneFound, message: strings.home.noneFoundDetail(query.trim()) } : emptyOf(alone ? { ...view, computer: null } : view, () => setView({ computer: null, show: "current" }));
   // The line of the computers that are offline is no answer to where the worktrees are.
   const onlyAway = rows.length === 1 && rows[0]?.kind === "away";
   const phoneOnline = usePhoneOnline();

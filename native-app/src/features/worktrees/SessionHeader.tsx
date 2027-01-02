@@ -13,6 +13,8 @@ export function NativeHeader({ title, menu, onAll }: SessionHeaderProps) {
   useLayoutEffect(() => {
     navigation.setOptions({ title, ...headerActions([{ icon: "sessions", label: strings.worktrees.allSessions, onPress: onAll }, { icon: "more", label: strings.worktrees.actions, menu }]) });
   }, [navigation, title, menu, onAll]);
+  // Once the session is gone, its name and its actions go too.
+  useLayoutEffect(() => () => navigation.setOptions({ title: "", ...headerActions([]) }), [navigation]);
   return null;
 }
 
