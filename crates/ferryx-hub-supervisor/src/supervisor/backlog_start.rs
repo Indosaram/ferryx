@@ -516,10 +516,7 @@ mod tests {
     }
 
     async fn claim_ready(pool: &SqlitePool, rt: &SupervisorRuntime) -> crate::supervisor::Dispatch {
-        let dispatch = testkit::ready_dispatches(pool, 1)
-            .await
-            .unwrap()
-            .remove(0);
+        let dispatch = testkit::ready_dispatches(pool, 1).await.unwrap().remove(0);
         let context = store::Context {
             revocations: rt.revocations(),
             now_ms: chrono::Utc::now().timestamp_millis(),

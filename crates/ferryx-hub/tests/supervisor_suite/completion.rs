@@ -45,8 +45,7 @@ use ferryx_hub::supervisor::notice_relay::deliver_due;
 use ferryx_hub::supervisor::receipts::{record_pty_settle, PtySettle};
 use ferryx_hub::supervisor::wakes::WakeScheduler;
 use ferryx_hub::supervisor::{
-    bind_project_host, create_project, ensure_identity, execution_binding_of, goal_of,
-    RunState,
+    bind_project_host, create_project, ensure_identity, execution_binding_of, goal_of, RunState,
 };
 use ferryx_hub_work::testkit::ready_dispatches;
 
