@@ -273,7 +273,8 @@ function parseHeld(raw: string | null): HeldMessage[] | null {
 // Machine switches remount the terminal; outstanding sends must share the same owner cache.
 export const referenceQueues = new ReferenceQueueStore();
 
-if (typeof window !== "undefined") {
+// React Native has a `window` without events; its queue lives in one process.
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
   const onStorage = (event: StorageEvent) => {
     if (event.key) referenceQueues.refreshStorageKey(event.key);
   };
