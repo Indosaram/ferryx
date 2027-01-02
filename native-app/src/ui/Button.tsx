@@ -60,10 +60,12 @@ export type IconButtonProps = {
   onPress: () => void;
   color?: ColorName;
   disabled?: boolean;
+  /** See `Icon`. */
+  fixed?: boolean;
   testID?: string;
 };
 
-export function IconButton({ icon, label, onPress, color, disabled = false, testID }: IconButtonProps) {
+export function IconButton({ icon, label, onPress, color, disabled = false, fixed, testID }: IconButtonProps) {
   return (
     <Touch
       testID={testID}
@@ -75,7 +77,7 @@ export function IconButton({ icon, label, onPress, color, disabled = false, test
       onPress={onPress}
       style={[styles.icon, disabled && styles.disabled]}
     >
-      <Icon name={icon} size={24} color={color} />
+      <Icon name={icon} size={24} fixed={fixed} color={color} />
     </Touch>
   );
 }

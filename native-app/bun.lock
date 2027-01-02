@@ -49,6 +49,7 @@
     },
   },
   "patchedDependencies": {
+    "react-native-screens@4.31.0": "patches/react-native-screens@4.31.0.patch",
     "react-native-webrtc@155.0.2": "patches/react-native-webrtc@155.0.2.patch",
   },
   "packages": {

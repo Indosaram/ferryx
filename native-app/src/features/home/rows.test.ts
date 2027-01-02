@@ -37,6 +37,7 @@ describe("the rows of home", () => {
   it("says when the order is not the desktop app's", () => {
     const own = section("studio", [project("app", ["login"])], [], { model: { source: "inventory", projects: [project("app", ["login"])], emptyState: null } });
     expect(shown([own], EVERYTHING)).toContain("unsynced");
+    expect(shown([own], EVERYTHING, { query: "login" })).not.toContain("unsynced");
     expect(shown([section("studio", [project("app", ["login"])])], EVERYTHING)).not.toContain("unsynced");
   });
 

@@ -96,7 +96,7 @@ export function homeRows(sections: readonly Section[], view: HomeView, { query =
       ...(named ? [{ kind: "computer", key: `computer:${section.key}`, section } as const] : []),
       ...(section.state === "failed" || section.state === "away" ? [{ kind: "stale", key: `stale:${section.key}`, section } as const] : []),
       ...rows,
-      ...(section.model?.source === "inventory" && rows.length > 0 ? [{ kind: "unsynced", key: `unsynced:${section.key}` } as const] : []),
+      ...(section.model?.source === "inventory" && rows.length > 0 && query.trim() === "" ? [{ kind: "unsynced", key: `unsynced:${section.key}` } as const] : []),
     ]),
     ...(found.length > 0 ? [{ kind: "away", key: "away", count: found.length, open } as const] : []),
     ...(open ? found.flatMap((section): HomeRow[] => [{ kind: "stale", key: `stale:${section.key}`, section }, ...rowsOfSection(section, view, query)]) : []),

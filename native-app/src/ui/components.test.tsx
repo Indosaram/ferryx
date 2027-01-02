@@ -1,7 +1,7 @@
 import { act, fireEvent, render as renderNative, screen } from "@testing-library/react-native";
 import { notificationAsync } from "expo-haptics";
 import type { ReactElement } from "react";
-import { Dimensions, Platform, StyleSheet } from "react-native";
+import { Dimensions, Keyboard, Platform, StyleSheet } from "react-native";
 import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-context";
 
 import { Button, createMemoryThemeStorage, createMemoryThemeStorage as mockThemes, ErrorNote, haptic, Loading, QuestionCard, Row, RowGroup, Sheet, SwitchRow, Text, TextField, ThemeProvider } from ".";
@@ -93,6 +93,45 @@ test("the last button of a sheet as tall as the iPhone's screen ends above the h
   expect(end()).toBe(0);
   await fireEvent(screen.getByTestId("sheet-body"), "contentSizeChange", 402, 760);
   expect(end()).toBeGreaterThan(insets.bottom);
+});
+
+test("a field for a code opens Latin letters on a phone that writes Korean", async () => {
+  await render(<TextField testID="code" label="Code" code />);
+  expect(screen.getByTestId("code")).toHaveProp("keyboardType", "ascii-capable");
+  await render(<TextField testID="theme" label="Theme" code multiline />);
+  expect(screen.getByTestId("theme").props.keyboardType).toBeUndefined();
+});
+
+test("Android's keyboard leaves the field of a tall sheet room to scroll into view", async () => {
+  const platform = jest.replaceProperty(Platform, "OS", "android");
+  const keyboard = new Map<string, (event: unknown) => void>();
+  jest.spyOn(Keyboard, "addListener").mockImplementation((name, listener) => {
+    keyboard.set(name, listener as (event: unknown) => void);
+    return { remove: () => keyboard.delete(name) } as ReturnType<typeof Keyboard.addListener>;
+  });
+  const insets = { top: 27, left: 0, right: 0, bottom: 40 };
+  await render(
+    <SafeAreaProvider initialMetrics={{ insets, frame: { x: 0, y: 0, width: 320, height: 711 } }}>
+      <Sheet title="Delete?" onClose={() => undefined}>
+        <Button label="Cancel" onPress={() => undefined} />
+      </Sheet>
+    </SafeAreaProvider>,
+  );
+  const outer = () => screen.getByTestId("sheet-body").parent!;
+  const style = () => StyleSheet.flatten(outer().props.style);
+  const laidOut = async (height: number) => fireEvent(outer(), "layout", { nativeEvent: { layout: { x: 0, y: 0, width: 320, height } } });
+  const closed = style();
+  // As tall as it gets: nothing is left to lift, so the whole keyboard is taken from the body.
+  await laidOut(closed.maxHeight);
+  await act(async () => keyboard.get("keyboardDidShow")?.({ endCoordinates: { height: 250 } }));
+  expect(style()).toMatchObject({ height: closed.maxHeight, paddingBottom: 250 + insets.bottom });
+  await act(async () => keyboard.get("keyboardDidHide")?.({}));
+  expect(style()).toEqual(closed);
+  // A short sheet is lifted as a whole.
+  await laidOut(300);
+  await act(async () => keyboard.get("keyboardDidShow")?.({ endCoordinates: { height: 250 } }));
+  expect(style()).toEqual(closed);
+  platform.restore();
 });
 
 test("a question takes one answer", async () => {
