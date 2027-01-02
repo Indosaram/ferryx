@@ -4357,7 +4357,7 @@ describe("terminal leaf conversation identity", () => {
 
 describe("the panes shown since the last document", () => {
   it("are the newest ones, however many the owner never named", () => {
-    let shown: [string, string][] = [];
+    let shown: ReturnType<typeof withShown> = [];
     for (let index = 0; index < 300; index += 1) shown = withShown(shown, [], [paneTab(`${index}`)]);
     expect(shown).toHaveLength(256);
     expect([shown[0]![1], shown.at(-1)![1]]).toEqual(["44", "299"]);
