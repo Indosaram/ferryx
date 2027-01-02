@@ -335,6 +335,15 @@ describe("the end", () => {
     expect(t.sent("remoteResize")).toEqual([{ type: "remoteResize", generation: "g1", cols: 50, rows: 30 }]);
   });
 
+  test("a terminal that lost its place asks again instead of saying that it moved", async () => {
+    const t = await terminal(ACCOUNT);
+    await t.attach();
+    t.say({ type: "terminalOutcome", state: "blocked", blockedReason: "SESSION_OWNERSHIP_CHANGED", target: { sessionId: "s1", daemonEpoch: "7" } });
+    await settle();
+    expect(t.live().sockets).toHaveLength(2);
+    expect(t.session.view().outcome).toBeNull();
+  });
+
   test("a stale generation is asked for anew", async () => {
     const t = await terminal(ACCOUNT);
     await t.attach();

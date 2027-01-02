@@ -99,6 +99,9 @@ export function createTerminalSocket(link: Link, target: TerminalTarget, handler
 
   function stopsWith({ code, status }: SocketEnd): TerminalStop | null {
     if (status === 401 || status === 403) return "UNAUTHORIZED";
+    // An open socket is also pushed out by a late attempt of this phone. Asking again tells: another device that holds
+    // the terminal, or a terminal that really moved, is then named by a refusal.
+    if (code === "SESSION_OWNERSHIP_CHANGED" && status === undefined) return null;
     if (code && LASTING.has(code)) return code === "SESSION_EXPIRED" && shown ? "EXITED" : (code as TerminalStop);
     return status === 409 && !(code && ADMITTED_AGAIN.has(code)) ? "CONTROL_CONFLICT" : null;
   }

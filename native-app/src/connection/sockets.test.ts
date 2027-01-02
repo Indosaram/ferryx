@@ -244,6 +244,17 @@ describe("a terminal of an account computer", () => {
     expect(socket.state()).toEqual({ name: "stopped", code: stop });
   });
 
+  test("a socket pushed out of an open terminal asks again, without taking over", async () => {
+    const t = setup();
+    const { socket } = await terminal(t);
+    t.last().say(attached("41"));
+    t.last().end(1008, "SESSION_OWNERSHIP_CHANGED");
+    expect(socket.state().name).toBe("retrying");
+    t.clock.advance(1_000);
+    await settle();
+    expect(t.last().path).not.toContain("takeover");
+  });
+
   test("a session that was shown and is gone has exited", async () => {
     const t = setup();
     const { socket } = await terminal(t);

@@ -191,6 +191,8 @@ export function createTerminalSession(link: Link, target: TerminalTarget, handle
         if (!isOurs(message.target)) return;
         if (message.state === "affirmative_exit") return end({ kind: "exited", code: Number.isInteger(message.exitCode) ? (message.exitCode as number) : null });
         if (message.state !== "blocked") return;
+        // A late attempt of this phone can push out its own socket: asking again tells whether someone else holds it.
+        if (message.blockedReason === "SESSION_OWNERSHIP_CHANGED") return socket.restart();
         return end({
           kind: "blocked",
           reason: typeof message.blockedReason === "string" ? message.blockedReason : "",
