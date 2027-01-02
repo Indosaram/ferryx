@@ -94,6 +94,30 @@ fn a_checkpoint_the_hub_cannot_import_is_a_refusal_not_a_silent_no_op() {
     );
 }
 
+#[test]
+fn restoring_a_checkpoint_keeps_its_next_sequence() {
+    let source = TerminalService::default();
+    let source_hub = source.output_hub();
+    let _output = source_hub.register_session("checkpointed");
+    let first = source_hub
+        .publish("checkpointed", b"hello\r\n".to_vec())
+        .expect("published chunk");
+    let expected_next = first.sequence + 1;
+    let bytes = source
+        .checkpoint_bytes("checkpointed")
+        .expect("checkpoint bytes");
+
+    let restored = TerminalService::default();
+    restored
+        .restore_checkpoint("checkpointed", &bytes)
+        .expect("checkpoint restores");
+    let next = restored
+        .output_hub()
+        .publish("checkpointed", b"after\r\n".to_vec())
+        .expect("post-restore chunk");
+    assert_eq!(next.sequence, expected_next);
+}
+
 #[tokio::test]
 async fn a_recovered_keeper_pump_answers_program_status_queries() {
     // F-R3-07: a recovered keeper session never opted into program status, so the mirror kept

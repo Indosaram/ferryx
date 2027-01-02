@@ -665,9 +665,12 @@ impl TerminalService {
     /// which keeps the durable record so the next startup pass retries with the checkpoint intact.
     #[cfg(unix)]
     pub fn restore_checkpoint(&self, session_id: &str, bytes: &[u8]) -> Result<(), String> {
-        let snapshot = serde_json::from_slice(bytes).map_err(|error| {
-            format!("a checkpoint for {session_id} did not deserialize: {error}")
-        })?;
+        let mut snapshot: ferryx_terminal::output_hub::SessionHubSnapshot =
+            serde_json::from_slice(bytes).map_err(|error| {
+                format!("a checkpoint for {session_id} did not deserialize: {error}")
+            })?;
+        // Keeper checkpoints replay post-checkpoint log bytes on the same sequence axis.
+        snapshot.hub_frozen_at_export = true;
         self.output_hub
             .import_session_state(session_id, snapshot)
             .map_err(|error| format!("the hub refused a checkpoint for {session_id}: {error}"))
