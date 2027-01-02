@@ -15,6 +15,8 @@ import { dropMembersShownElsewhere, type SessionInventory, type WorktreeModel } 
 export const TOGETHER_MS = 1_500;
 export const SLOW_MS = 10_000;
 export const REFRESH_MS = 400;
+/** A list that changes all the time is not kept each time. */
+export const KEEP_MS = 4_000;
 
 export type Section = {
   /** The computer's key in routes, as in the list of computers. */
@@ -40,6 +42,8 @@ export type FleetState = {
 export type FleetPorts = SocketPorts & {
   readonly engine: Pick<Engine, "take">;
   readonly roster: Pick<Roster, "state" | "subscribe" | "refresh">;
+  /** Keeps what each computer showed, so that a start without a network has it. */
+  readonly kept: { seen(name: string): string | null; keepSeen(name: string, text: string | null): void };
   /** A computer refused a change of a worktree. */
   readonly onRefused: (name: string, error: unknown) => void;
 };
@@ -53,11 +57,14 @@ export const machineIdOf = (target: Target): string => (target.kind === "account
 const isUsable = (machine: Machine): machine is Usable => machine.target !== null;
 
 export function createFleet(ports: FleetPorts) {
-  const { engine, roster, clock, app, onRefused } = ports;
+  const { engine, roster, clock, app, kept, onRefused } = ports;
   const listeners = new Set<() => void>();
   const entries = new Map<string, Entry>();
   /** What a computer showed last, also after its connection was given up. */
   const last = new Map<string, ComputerState>();
+  /** What is stored of each computer. */
+  const stored = new Map<string, ComputerState>();
+  let cancelKeep: (() => void) | null = null;
   const derived = new Map<string, { from: readonly unknown[]; section: Section }>();
   const laneVersion = new Map<string, number>();
   let waited: "first" | "slow" | "over" = "first";
@@ -115,6 +122,32 @@ export function createFleet(ports: FleetPorts) {
     return waited === "over" ? "some" : "first";
   }
 
+  const nameOf = (key: string) => `worktrees/${key}`;
+  const isNew = (key: string, { model, sessions }: ComputerState) => model !== null && (stored.get(key)?.model !== model || stored.get(key)?.sessions !== sessions);
+
+  /** Takes up what a computer showed before the app was started. */
+  function recall({ key }: Usable): void {
+    if (stored.has(key) || entries.has(key) || last.has(key)) return;
+    const text = kept.seen(nameOf(key));
+    if (text === null) return;
+    const before: ComputerState = { ...NOTHING, ...(JSON.parse(text) as Pick<ComputerState, "model" | "sessions" | "capabilities">) };
+    last.set(key, before);
+    stored.set(key, before);
+    // There is something to show, so the list waits for nobody.
+    waited = "over";
+  }
+
+  function keep(): void {
+    cancelKeep?.();
+    cancelKeep = null;
+    for (const [key, { computer }] of entries) {
+      const now = computer.state();
+      if (!isNew(key, now)) continue;
+      stored.set(key, now);
+      kept.keepSeen(nameOf(key), JSON.stringify({ model: now.model, sessions: now.sessions, capabilities: now.capabilities }));
+    }
+  }
+
   /** Holds a connection to each computer that the list of computers holds one to. */
   function follow(usable: readonly Usable[]): void {
     const wanted = new Set(usable.filter(({ phase }) => phase !== null).map(({ key }) => key));
@@ -125,7 +158,12 @@ export function createFleet(ports: FleetPorts) {
       computer.dispose();
       release();
     }
-    for (const key of [...last.keys()]) if (!usable.some((machine) => machine.key === key)) last.delete(key);
+    for (const key of new Set([...last.keys(), ...stored.keys()])) {
+      if (usable.some((machine) => machine.key === key)) continue;
+      last.delete(key);
+      stored.delete(key);
+      kept.keepSeen(nameOf(key), null);
+    }
     for (const { key, target } of usable) {
       if (!wanted.has(key) || entries.has(key)) continue;
       const hold = engine.take(target);
@@ -138,7 +176,9 @@ export function createFleet(ports: FleetPorts) {
   function update(): void {
     if (over) return;
     const usable = roster.state().machines.filter(isUsable);
+    for (const machine of usable) recall(machine);
     follow(usable);
+    if ([...entries].some(([key, { computer }]) => isNew(key, computer.state()))) cancelKeep ??= clock.after(KEEP_MS, keep);
     const listed = new Set(usable.map(({ target }) => machineIdOf(target)));
     const sections = usable.map((machine) => sectionOf(machine, listed));
     const same = sections.length === state.sections.length && sections.every((section, index) => section === state.sections[index]);
@@ -149,6 +189,7 @@ export function createFleet(ports: FleetPorts) {
   }
 
   const stop = roster.subscribe(update);
+  const stopApp = app.subscribe(() => !app.visible() && cancelKeep && keep());
   const stopSlow = clock.after(SLOW_MS, () => {
     if (waited === "first") waited = "slow";
     update();
@@ -187,6 +228,8 @@ export function createFleet(ports: FleetPorts) {
       over = true;
       cancelRefresh();
       stop();
+      stopApp();
+      cancelKeep?.();
       stopSlow();
       cancelTogether?.();
       await lanes.dispose();

@@ -27,7 +27,7 @@ export function WorktreesProvider({ children, clock = phoneClock }: { children: 
     const { network, app, continuity } = engine;
     const messages = createMessages(clock);
     const fleet = createFleet({
-      engine, roster, clock, network, app, random: Math.random,
+      engine, roster, clock, network, app, random: Math.random, kept: data,
       onRefused(name, error) {
         messages.say(error instanceof ConnectionError && error.status === 409 ? strings.home.laneChanged(name) : strings.home.laneFailed(name));
       },

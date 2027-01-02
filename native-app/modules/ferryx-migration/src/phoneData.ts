@@ -75,6 +75,9 @@ const DRAFT_OWNER_KEY = "ferryx.chatDrafts.account";
 /** Opens the chats kept on this phone. Without it nobody can read them, so it goes with the session. */
 const CHAT_KEY = "ferryx.native.chatKey.v1";
 
+/** What the account and its computers listed last, for a start without a network. */
+const SEEN_PREFIX = "ferryx.native.seen.v1.";
+
 const LAST_TARGET_PREFIX = "ferryx.account.last_target.";
 
 const HOSTS_KEY = "ferryx_remote_hosts";
@@ -497,6 +500,17 @@ export class PhoneData {
     return this.change({ [CHAT_KEY]: key });
   }
 
+  /** What was seen last under this name, until the person signs out. */
+  seen(name: string): string | null {
+    return this.storage.get(SEEN_PREFIX + name);
+  }
+
+  /** Tells nobody: who keeps it knows it already. */
+  keepSeen(name: string, text: string | null): void {
+    if (this.seen(name) === text) return;
+    this.storage.set({ [SEEN_PREFIX + name]: text }).catch(warn("What was seen last"));
+  }
+
   /** Of the account service in use. The previous app kept one for the account and one for its session. */
   lastTarget(): LastTarget | null {
     const suffixes = this.storage.keys(LAST_TARGET_PREFIX).filter((key) => key.includes(`.${encodeURIComponent(this.accountOrigin())}.`));
@@ -544,7 +558,7 @@ export class PhoneData {
   }
 
   private withoutSession(): Record<string, null> {
-    return gone([...SESSION_KEYS, CHAT_KEY, ...ACCOUNT_PREFIXES.flatMap((prefix) => this.storage.keys(prefix))]);
+    return gone([...SESSION_KEYS, CHAT_KEY, ...[SEEN_PREFIX, ...ACCOUNT_PREFIXES].flatMap((prefix) => this.storage.keys(prefix))]);
   }
 
   private withoutDrafts(): Record<string, null> {

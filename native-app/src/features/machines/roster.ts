@@ -28,7 +28,7 @@ export type RosterState = {
 
 export type RosterPorts = {
   engine: Pick<Engine, "take" | "forget" | "app" | "network">;
-  data: Pick<PhoneData, "session" | "hosts" | "subscribe" | "forgetHost" | "setActiveHost">;
+  data: Pick<PhoneData, "session" | "hosts" | "subscribe" | "forgetHost" | "setActiveHost" | "seen" | "keepSeen">;
   service: Pick<AccountService, "computers" | "entitlement">;
   refused(session: AccountSession, error: unknown): boolean;
   clock: Clock;
@@ -39,6 +39,14 @@ export type RosterPorts = {
 type Live = { hold: ReturnType<Engine["take"]>; stop: () => void; measured: LiveConnection | null; stopRoute: () => void; remeasure: () => void } & Pick<Machine, "route" | "latencyMs" | "agents">;
 
 export type Roster = ReturnType<typeof createRoster>;
+
+const COMPUTERS = "computers";
+
+/** The list as it was read last, so that a start without a network has one. */
+function seenComputers(data: RosterPorts["data"]): AccountComputer[] {
+  const text = data.seen(COMPUTERS);
+  return text === null ? [] : (JSON.parse(text) as AccountComputer[]);
+}
 
 const sameSession = (a: AccountSession | null, b: AccountSession | null) => a?.token === b?.token && a?.origin === b?.origin;
 
@@ -158,6 +166,7 @@ export function createRoster({ engine, data, service, refused, clock, leaveAlert
       const rows = await service.computers(asked, mine.signal);
       if (reading !== mine) return;
       computers = rows;
+      data.keepSeen(COMPUTERS, JSON.stringify(rows));
       update({ read: "done", failed: false, refreshing: false, plan: null, ...(state.joining && rows.some(({ name, machineId, online }) => online && (name ?? machineId) === state.joining) ? { joining: null } : {}) });
     } catch (error) {
       if (reading !== mine) return;
@@ -178,7 +187,7 @@ export function createRoster({ engine, data, service, refused, clock, leaveAlert
   function begin(): void {
     stopSlow();
     stopJoining();
-    computers = [];
+    computers = session ? seenComputers(data) : [];
     update({ read: session ? "loading" : "done", failed: false, refreshing: false, plan: null, joining: null });
     if (session) stopSlow = clock.after(SLOW_MS, () => state.read === "loading" && set({ read: "slow" }));
     void read();

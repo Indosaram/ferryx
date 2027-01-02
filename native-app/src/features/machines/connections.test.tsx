@@ -73,6 +73,16 @@ test("a phone without a network does not blame the computers", async () => {
   expect(screen.getByTestId("all-offline")).toHaveTextContent(say.allOffline);
 });
 
+test("a start without a network shows the computers that were listed last, and signing out removes them", async () => {
+  const first = await openPhoneAtComputers({ stored: SIGNED_IN, computers: [computer("studio")] });
+  const stored = Object.fromEntries(first.kept);
+  await screen.unmount();
+  const phone = await openPhoneAtComputers({ stored, service: { computers: jest.fn(async () => Promise.reject(new TypeError("Network request failed"))) } });
+  expect(screen.getAllByText("studio").length).toBeGreaterThan(0);
+  await act(() => phone.data.signOut());
+  expect([...phone.kept.keys()].filter((key) => key.startsWith("ferryx.native.seen."))).toEqual([]);
+});
+
 test("a start without a network says that the phone is offline", async () => {
   const phone = await openPhoneAtComputers({ stored: SIGNED_IN, service: { computers: jest.fn(async () => Promise.reject(new TypeError("Network request failed"))) } });
   expect(screen.getByText(say.failed)).toBeTruthy();

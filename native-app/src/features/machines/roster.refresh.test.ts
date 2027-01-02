@@ -21,6 +21,8 @@ function makeRoster() {
     },
     forgetHost: async () => undefined,
     setActiveHost: async () => undefined,
+    seen: () => null,
+    keepSeen: () => undefined,
   };
   const take = jest.fn((target: Target) => {
     const link = createLink(async () => openComputer().connection, target.kind === "account", {

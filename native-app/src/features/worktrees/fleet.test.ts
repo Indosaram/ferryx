@@ -3,7 +3,7 @@ import { deferred, fakeAccess, fakeApp, fakeNetwork, manualClock, settle } from 
 import type { ResponseLike, Target } from "../../connection/types";
 import type { Machine } from "../machines/machine";
 import type { RosterState } from "../machines/roster";
-import { createFleet, type FleetState, SLOW_MS, TOGETHER_MS } from "./fleet";
+import { createFleet, type FleetState, KEEP_MS, SLOW_MS, TOGETHER_MS } from "./fleet";
 import type { WorktreeNode } from "./shared";
 import { answer, project, refusal, worktree, worktreeComputer } from "./testing";
 
@@ -18,7 +18,7 @@ const machine = (name: string, more: Partial<Machine> = {}): Machine => ({
 });
 
 /** The store over computers that are all connected, and a list of computers the test changes. */
-function phoneWith(computers: Record<string, Studio>) {
+function phoneWith(computers: Record<string, Studio>, kept = new Map<string, string>()) {
   const [clock, network, app] = [manualClock(), fakeNetwork(), fakeApp()];
   const ports = { clock, network: network.port, app: app.port, random: () => 0 };
   const links: Link[] = [];
@@ -38,6 +38,7 @@ function phoneWith(computers: Record<string, Studio>) {
     },
     roster: { state: () => list, subscribe: (listener) => (listeners.add(listener), () => void listeners.delete(listener)), refresh: async () => undefined },
     onRefused: (name) => void refused.push(name),
+    kept: { seen: (name) => kept.get(name) ?? null, keepSeen: (name, text) => void (text === null ? kept.delete(name) : kept.set(name, text)) },
   });
   const phone = {
     fleet, app, refused,
@@ -68,6 +69,25 @@ async function ready(computers: Record<string, Studio>) {
   await settle();
   return phone;
 }
+
+test("a start without a network shows what each computer listed last, and a removed computer leaves nothing", async () => {
+  const kept = new Map<string, string>();
+  const studio = worktreeComputer({ projects: [project("app", [])] });
+  const before = phoneWith({ studio }, kept);
+  await settle();
+  studio.subscribed();
+  await settle();
+  const model = before.section("studio")?.model;
+  await before.pass(KEEP_MS);
+  await before.fleet.dispose();
+
+  const after = phoneWith({}, kept);
+  after.see({ read: "loading", machines: [machine("studio", { phase: null, listed: false })] });
+  expect(after.section("studio")).toMatchObject({ state: "away", model });
+  expect(after.fleet.state().reading).not.toBe("first");
+  after.see({ read: "done", machines: [] });
+  expect(kept.size).toBe(0);
+});
 
 describe("one state for the whole screen", () => {
   test("it reads until every computer answered", async () => {
