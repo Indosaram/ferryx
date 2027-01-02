@@ -2495,7 +2495,8 @@ impl TerminalOutputHub {
     pub fn session_pwd(&self, session_id: &str) -> Option<std::path::PathBuf> {
         let session_hub = self.sessions.read().get(session_id).cloned()?;
         let hub = session_hub.read();
-        hub.screen.as_ref()?.lock().pwd()
+        let pwd = hub.screen.as_ref()?.lock().pwd();
+        pwd
     }
 
     pub fn subscribe_grid_updates(
