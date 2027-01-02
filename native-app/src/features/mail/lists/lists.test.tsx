@@ -81,7 +81,7 @@ test("without a trash folder nothing is deleted before the person agrees", async
   expect(mail.called("BatchPermanentDelete")).toEqual([]);
   const buttons = ask.mock.calls[0]?.[2] as AlertButton[];
   await act(async () => buttons[1]?.onPress?.());
-  expect(mail.called("BatchPermanentDelete")).toEqual([[{ email_ids: ["m1", "m2"] }]]);
+  expect(mail.called("BatchPermanentDelete")).toEqual([[{ email_ids: ["m2", "m1"] }]]);
   ask.mockRestore();
 });
 

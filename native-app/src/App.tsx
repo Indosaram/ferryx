@@ -9,6 +9,7 @@ import { ConnectionProvider } from "./connection/ConnectionProvider";
 import { coreFailure } from "./coreStart";
 import { AccountProvider, phoneClock } from "./features/account/AccountProvider";
 import { AlertsProvider } from "./features/alerts/AlertsProvider";
+import { enablePush } from "./features/alerts/enablePush";
 import { MachinesProvider } from "./features/machines/MachinesProvider";
 import { WorktreesProvider } from "./features/worktrees/WorktreesProvider";
 import { PhoneMailProvider } from "./features/mail/data";
@@ -38,7 +39,7 @@ export function App() {
                   <AlertsProvider data={phone.data} clock={phoneClock}>
                     <AccountProvider data={phone.data}>
                       <MachinesProvider>
-                        <PhoneMailProvider>
+                        <PhoneMailProvider enablePush={enablePush}>
                           <WorktreesProvider>
                             <Navigation>
                               <VaultProvider>

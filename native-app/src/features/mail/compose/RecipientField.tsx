@@ -1,4 +1,4 @@
-import { type Ref, useEffect, useImperativeHandle, useRef, useState } from "react";
+import { type ComponentRef, type Ref, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { StyleSheet, TextInput, View } from "react-native";
 
 import { Icon, IconButton, radius, Row, space, Text, TOUCH, Touch, type, useTheme } from "../../../ui";
@@ -27,7 +27,7 @@ const PAUSE_MS = 150;
 export function RecipientField({ testID, label, value, onChange, accountId, autoFocus, onFocus, more, ref }: Props) {
   const { colors, scheme } = useTheme();
   const [text, setText] = useState("");
-  const input = useRef<TextInput>(null);
+  const input = useRef<ComponentRef<typeof TextInput>>(null);
   const contacts = useContacts(accountId, text, value);
 
   function add(recipients: readonly string[]): readonly string[] {

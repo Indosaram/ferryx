@@ -17,7 +17,7 @@ export function isValidEmail(email: string): boolean {
 
   // Extract address from "Name <addr>" format
   const angleMatch = trimmed.match(/<(.+?)>/);
-  const addr = angleMatch ? angleMatch[1].trim() : trimmed;
+  const addr = angleMatch?.[1]?.trim() ?? trimmed;
 
   return EMAIL_REGEX.test(addr);
 }

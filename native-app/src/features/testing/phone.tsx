@@ -91,7 +91,7 @@ export type PhoneOptions = {
 };
 
 function WithMail({ phone, clock, children }: { phone?: PhoneMail; clock: Clock; children: ReactNode }) {
-  return phone ? <PhoneMailProvider phone={phone} clock={clock} device={SILENT}>{children}</PhoneMailProvider> : children;
+  return phone ? <PhoneMailProvider enablePush={() => Promise.reject(new Error("no push in tests"))} phone={phone} clock={clock} device={SILENT}>{children}</PhoneMailProvider> : children;
 }
 const SILENT = { handOffBytes: async () => true, playNewMailSound() {} };
 

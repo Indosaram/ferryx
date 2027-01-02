@@ -1,8 +1,9 @@
 // The mail editor inside the app: one document that scrolls by itself. ../EditorPage.tsx shows it.
 import { Editor } from "@tiptap/core";
 
-import { buildQuoteHtml, buildSignatureHtml, plainTextToHtml, replaceSignatureHtml, type SignatureBody } from "../../../../../../packages/mail-editor/src/body";
+import { buildQuoteHtml, buildSignatureHtml, plainTextToHtml, replaceSignatureHtml } from "../../../../../../packages/mail-editor/src/body";
 import { mailExtensions } from "../../../../../../packages/mail-editor/src/extensions";
+import type { SignatureBody } from "../../../../../../packages/mail-editor/src/types";
 import { sanitizeEmailHtml } from "../../../../../../packages/mail-html/src/sanitizeHtml";
 import { type EditorCommand, type EditorContent, type EditorEvent, type EditorLook, type EditorStart, type Mark, MARKS } from "../protocol";
 import { composeWords } from "../words";

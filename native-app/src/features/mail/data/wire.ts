@@ -37,6 +37,9 @@ export type HandoffState = {
   error: string | null;
 };
 
+/** The same `schedule_id` again is the same mail. Without it the engine makes one. */
+export type ScheduleSendRequest = SendLaterRequest & { schedule_id?: string };
+
 /** A scheduled mail on its way to a computer. */
 export type HandoffRequest = Omit<ComposeEmailRequest, "account_id"> & { schedule_id: string; account_email: string; scheduled_at: string };
 

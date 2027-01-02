@@ -1,5 +1,5 @@
 // What the app and the editor page tell each other. The page has no network and runs only Ferryx's script.
-import type { QuoteSource, SignatureBody } from "../../../../../packages/mail-editor/src/body";
+import type { QuoteSource, SignatureBody } from "../../../../../packages/mail-editor/src/types";
 
 export const MARKS = ["bold", "italic", "strike", "bulletList", "orderedList", "blockquote"] as const;
 export type Mark = (typeof MARKS)[number];

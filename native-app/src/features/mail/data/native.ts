@@ -1,10 +1,11 @@
 // The mail engine of this phone for `createPhoneMail`.
 import { Linking, Platform } from "react-native";
 
+import type { AlertOverview, MailAlertsApi } from "../../../../../ui/src/mail/mailAlerts";
 import { bindings } from "../../../../modules/ferryx-core/src";
 import { type HandOffAction, mailFiles } from "../../../../modules/ferryx-mail-background";
 import { MailError } from "./errors";
-import type { PhoneMailNative } from "./phone";
+import type { MailEngine, PhoneMailNative } from "./phone";
 
 const HANDOFF: Record<HandOffAction, bindings.Handoff> = { open: bindings.Handoff.Open, save: bindings.Handoff.Save, share: bindings.Handoff.Share };
 const ACTION: Record<bindings.Handoff, HandOffAction> = { [bindings.Handoff.Open]: "open", [bindings.Handoff.Save]: "save", [bindings.Handoff.Share]: "share" };
@@ -20,8 +21,53 @@ function detailsOf(json: string): Record<string, unknown> {
   return typeof details === "object" && details !== null ? { ...details } : {};
 }
 
+const { AlertMode, AlertPreview, AlertReason, AlertState, SettingsScreen } = bindings;
+const MODE = { off: AlertMode.Off, all: AlertMode.All, people: AlertMode.People };
+const PREVIEW = { sender_subject: AlertPreview.SenderSubject, sender_only: AlertPreview.SenderOnly, generic: AlertPreview.Generic };
+const nameIn = <K extends string>(names: Record<K, number>, value: number) => (Object.keys(names) as K[]).find((name) => names[name] === value)!;
+/** The name of a generated variant as the desktop writes it: BestEffort is bestEffort. */
+const lower = <T extends string>(name: string) => (name.charAt(0).toLowerCase() + name.slice(1)) as T;
+
+function alertsOf(engine: <T>(work: (engine: MailEngine) => Promise<T>) => Promise<T>): MailAlertsApi {
+  const change = ({ problem = null, revokedHandle = null }: bindings.AlertChange) => ({ problem, revokedHandle });
+  return {
+    overview: () =>
+      engine(async (mail): Promise<AlertOverview> => {
+        const { permission = null, platform, accounts, ...rest } = await mail.alertOverview();
+        return {
+          ...rest,
+          permission,
+          platform: platform as AlertOverview["platform"],
+          accounts: accounts.map(({ provider, mode, preview, state, reason, lastChecked, computer, fast, ...account }) => ({
+            ...account,
+            provider: provider as AlertOverview["accounts"][number]["provider"],
+            mode: nameIn(MODE, mode),
+            preview: nameIn(PREVIEW, preview),
+            state: lower(AlertState[state]),
+            reason: reason === undefined ? null : lower(AlertReason[reason]),
+            lastChecked: lastChecked === undefined ? null : Number(lastChecked),
+            computer: computer ? { ...computer, handle: computer.handle ?? null } : null,
+            fast: fast ? { ...fast, unavailable: fast.unavailable ?? null } : null,
+          })),
+        };
+      }),
+    delivery: () => engine((mail) => mail.alertsDelivery()),
+    attention: () => engine((mail) => mail.alertsAttention()),
+    set: (accountId, mode, preview, newMail, token) => engine(async (mail) => change(await mail.setAlert(accountId, MODE[mode], PREVIEW[preview], newMail, token))),
+    requestPermission: () => engine(async (mail) => void (await mail.enablePush())),
+    openSettings: (screen) => engine((mail) => mail.openAlertSettings(screen === "battery" ? SettingsScreen.Battery : SettingsScreen.Notifications)),
+    graphConsent: (accountId) => engine((mail) => mail.consentToOutlookAlerts(accountId)),
+    googleIdToken: (nonce) => engine((mail) => mail.googleIdToken(nonce)),
+    hostSelect: (accountId, token) => engine((mail) => mail.selectAlertHost(accountId, token)),
+    hostRemove: (accountId) => engine((mail) => mail.removeAlertHost(accountId)),
+    setComputer: (accountId, computer) => engine((mail) => mail.setAlertComputer(accountId, computer ? { ...computer } : undefined)),
+    setFast: (accountId, on, consent) => engine(async (mail) => change(await mail.setFastAlerts(accountId, on, consent))),
+  };
+}
+
 /** `enablePush` is the phone's permission question and its push token (plan todo 10). */
 export const phoneMailNative = (enablePush: PhoneMailNative["enablePush"]): PhoneMailNative => ({
+  alerts: alertsOf,
   launch: (shell) => bindings.launchMail(shell),
   refusal: (error) => (bindings.MailCallError.Refused.instanceOf(error) ? new MailError(error.inner.code, error.inner.message, detailsOf(error.inner.details)) : null),
   handOff: {

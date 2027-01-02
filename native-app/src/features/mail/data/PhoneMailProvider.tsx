@@ -48,17 +48,15 @@ const PHONE = "phone";
 export type PhoneMailProviderProps = {
   children: ReactNode;
   /** The permission question and the push token of this phone (plan todo 10). */
-  enablePush?: PhoneMailNative["enablePush"];
+  enablePush: PhoneMailNative["enablePush"];
   /** Only tests give these. */
   phone?: PhoneMail;
   device?: MailDevice;
   clock?: Clock;
 };
 
-const noPush: PhoneMailNative["enablePush"] = () => Promise.reject(Object.assign(new Error("this build has no push service"), { code: "PUSH_UNAVAILABLE" }));
-
 /** Owns the mail of this phone and of the chosen computer. Sits below the MachinesProvider. */
-export function PhoneMailProvider({ children, enablePush = noPush, phone: givenPhone, device: givenDevice, clock = phoneClock }: PhoneMailProviderProps) {
+export function PhoneMailProvider({ children, enablePush, phone: givenPhone, device: givenDevice, clock = phoneClock }: PhoneMailProviderProps) {
   const engine = useEngine();
   const { data } = useAccount();
   const { machines } = useRosterState();

@@ -125,6 +125,8 @@ export default defineConfig({
           name: "mail",
           include: ["src/mail/**/*.test.{ts,tsx}"],
           setupFiles: ["./src/mail/app/__tests__/setup.ts"],
+          // The shared editor lies outside of ui. Loaded by Node, it would get a second copy of ProseMirror.
+          server: { deps: { inline: [/@tiptap\//, /\/prosemirror-/] } },
         },
       },
     ],

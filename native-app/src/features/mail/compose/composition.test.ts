@@ -42,7 +42,10 @@ test("what is written is a draft after a pause, and the same draft after the nex
 });
 
 test("a message that is only looked at makes no draft", async () => {
-  const { engine, composition, wait } = await open({ kind: "reply", email, all: false });
+  const { engine, composition, wait } = await open(
+    { kind: "reply", email, all: false },
+    { GetReplyContext: () => ({ original_subject: "Plan", original_from: "lee@example.com", original_date: "2027-01-02T00:00:00Z", original_body_text: "Hi", original_body_html: null }) },
+  );
   composition.setBody(text(""), true);
   await wait(SAVE_MS);
   expect(engine.called("SaveDraft")).toEqual([]);

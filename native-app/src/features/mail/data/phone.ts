@@ -2,6 +2,7 @@
 // Ferryx account and without a computer.
 import type { bindings } from "../../../../modules/ferryx-core/src";
 import type { HandOffAction } from "../../../../modules/ferryx-mail-background";
+import type { MailAlertsApi } from "../../../../../ui/src/mail/mailAlerts";
 import type { AppStatePort } from "../../../connection/types";
 import type { MailEvent } from "./events";
 import { MailError, mailError } from "./errors";
@@ -23,6 +24,8 @@ export type PhoneMailNative = {
   };
   enablePush: bindings.MailShell["enablePush"];
   notice(notice: DueNotice): bindings.ScheduledNotice;
+  /** Each call goes through the engine that `engine` gives it. */
+  alerts(engine: <T>(work: (engine: MailEngine) => Promise<T>) => Promise<T>): MailAlertsApi;
   /** Links the app was opened with and those that arrive later. */
   links(listener: (link: string) => void): () => void;
 };
@@ -48,8 +51,8 @@ export interface PhoneMail extends MailSource {
   showDueNotices(notices: readonly DueNotice[]): Promise<boolean>;
   /** What the system says while mail waits to be sent and the app is closed. */
   setOutboxText(title: string, body: string): Promise<void>;
-  /** The rest of the engine's typed API: mail alerts. Errors become a `MailError`. */
-  engine<T>(work: (engine: MailEngine) => Promise<T>): Promise<T>;
+  /** How new mail is announced, which the server of Ferryx or a computer helps with. */
+  readonly alerts: MailAlertsApi;
   dispose(): void;
 }
 
@@ -132,7 +135,7 @@ export function createPhoneMail(native: PhoneMailNative, app: AppStatePort): Pho
     id: "phone",
     kind: "phone",
     ...typedCalls((method, args) => engine(async (mail) => JSON.parse(await mail.call(method, JSON.stringify(args))) as unknown)),
-    engine,
+    alerts: native.alerts(engine),
     subscribe(listener) {
       listeners.add(listener);
       launch().catch(warn("mail does not report changes"));

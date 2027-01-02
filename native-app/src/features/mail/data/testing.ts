@@ -1,5 +1,6 @@
 // A mail source for tests: each method answers from a table, and the test sends the events.
 import { settle } from "../../../connection/testing/fakes";
+import type { MailAlertsApi } from "../../../../../ui/src/mail/mailAlerts";
 import type { MailEvent } from "./events";
 import type { MailCommands, MailMethods } from "./methods";
 import { MailError } from "./errors";
@@ -51,8 +52,24 @@ export function fakeMailSource(answers: Answers = {}, { kind = "phone", status =
   };
 }
 
+const alertsOf = (given: Partial<MailAlertsApi> = {}): MailAlertsApi => ({
+  overview: async () => ({ permission: true, platform: "android", filtering: false, accounts: [] }),
+  delivery: async () => ({ bestEffort: false, accountIds: [], lateAccountIds: [] }),
+  attention: async () => [],
+  set: async () => ({ problem: null, revokedHandle: null }),
+  requestPermission: async () => undefined,
+  openSettings: async () => undefined,
+  graphConsent: async () => undefined,
+  googleIdToken: async () => "google-token",
+  hostSelect: async (phoneAccountId) => ({ accountEmail: "a@example.com", phoneAccountId, mailboxHandle: "h1", relayUrl: "", capability: "" }),
+  hostRemove: async () => undefined,
+  setComputer: async () => undefined,
+  setFast: async () => ({ problem: null, revokedHandle: null }),
+  ...given,
+});
+
 /** This phone's mail for tests. `signIn` decides what the browser answers. */
-export function fakePhoneMail(answers: Answers = {}, options: { status?: MailStatus; signIn?: (provider: SignInProvider, accountId?: string) => Promise<void> } = {}) {
+export function fakePhoneMail(answers: Answers = {}, options: { alerts?: Partial<MailAlertsApi>; status?: MailStatus; signIn?: (provider: SignInProvider, accountId?: string) => Promise<void> } = {}) {
   const fake = fakeMailSource(answers, options);
   const status = { ...(options.status ?? { configured: true, opened: true }) };
   const inboundListeners = new Set<() => void>();
@@ -101,7 +118,7 @@ export function fakePhoneMail(answers: Answers = {}, options: { status?: MailSta
       return done.noticesAllowed;
     },
     setOutboxText: async () => undefined,
-    engine: () => Promise.reject(new MailError("UNKNOWN", "no engine in this test")),
+    alerts: alertsOf(options.alerts),
     dispose() {},
   };
   return {

@@ -105,7 +105,7 @@ export type MailMethods = {
   DeleteOutboxItem: Method<[id: string], null>;
   FlushOutbox: Method<[], number>;
   StartScheduler: Method<[], null>;
-  ScheduleSend: Method<[message: Wire.SendLaterRequest], Wire.SendLaterItem>;
+  ScheduleSend: Method<[message: Wire.ScheduleSendRequest], Wire.SendLaterItem>;
   ListScheduledSends: Method<OfAccount, Wire.SendLaterItem[]>;
   CancelScheduledSend: Method<[id: string], Wire.SendLaterChange>;
   /** `changed` is false when another tap has already taken it. */
