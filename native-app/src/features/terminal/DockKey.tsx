@@ -108,7 +108,7 @@ export function DockKey({ label, name = label, icon, onPress, repeats = false, o
       {icon ? (
         <Icon name={icon} size={20} color={ink} />
       ) : (
-        <Text variant="secondary" color={ink} numberOfLines={1} maxFontSizeMultiplier={1.3} style={styles.label}>
+        <Text variant="secondary" color={ink} numberOfLines={1} adjustsFontSizeToFit maxFontSizeMultiplier={1.3} style={styles.label}>
           {label}
         </Text>
       )}
