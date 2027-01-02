@@ -30,14 +30,6 @@ pub trait LanePorts: Send + Sync {
         reasons: &[String],
     ) -> Result<Option<Verification>, SupervisorError>;
 
-    /// Writes the report of a settled goal to the conversation it came from, once per settle.
-    async fn report_settled(
-        &self,
-        pool: &SqlitePool,
-        rt: &SupervisorRuntime,
-        goal_id: &str,
-    ) -> Result<(), SupervisorError>;
-
     /// Hands a `cron_problem` lane event to the remediator; `false` without one.
     async fn cron_event(&self, body: &str, lead: &str) -> crate::error::Result<bool>;
 
@@ -97,15 +89,6 @@ mod test_ports {
             _: &[String],
         ) -> Result<Option<Verification>, SupervisorError> {
             Ok(None)
-        }
-
-        async fn report_settled(
-            &self,
-            _: &SqlitePool,
-            _: &SupervisorRuntime,
-            _: &str,
-        ) -> Result<(), SupervisorError> {
-            Ok(())
         }
 
         async fn cron_event(&self, _: &str, _: &str) -> crate::error::Result<bool> {

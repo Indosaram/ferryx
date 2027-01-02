@@ -1358,12 +1358,34 @@ pub struct ReleaseToBody {
         deserialize_with = "ferryx_agent_control_proto::fence::deserialize_present_supervisor_id"
     )]
     supervisor_id: Option<String>,
+    /// The target's capabilities that the release depends on; a build that sends none is old.
+    #[serde(default)]
+    capabilities: Vec<String>,
+}
+
+impl ReleaseToBody {
+    /// The refusal of a target that could not open this hub's database; `None` when it can.
+    pub(crate) fn target_refusal(&self) -> Option<crate::supervisor_checkpoint::MoveError> {
+        use ferryx_agent_control_proto::fence;
+        let reads_work_core = ferryx_agent_control_proto::capability_advertised(
+            &self.capabilities,
+            fence::SUPERVISOR_WORK_CORE_CAPABILITY,
+        );
+        (!reads_work_core).then(|| {
+            crate::supervisor_checkpoint::MoveError::new(
+                409,
+                fence::SUPERVISOR_PEER_TOO_OLD,
+                "the machine taking the supervisor cannot open this hub; update it first",
+            )
+        })
+    }
 }
 
 /// `POST /api/v1/supervisor/release-to` on the holder, reached by the move target over the
 /// paired encrypted channel: stops the hub, publishes the final checkpoint and releases the
-/// lease reserved for `targetMachineId`. Answers `{checkpointId}`. A same-account machine peer
-/// is admitted regardless of the agent-control switch.
+/// lease reserved for `targetMachineId`. Answers `{checkpointId}`. A target without
+/// `supervisorWorkCoreV1` in `capabilities` is refused with 409 `SUPERVISOR_PEER_TOO_OLD`. A
+/// same-account machine peer is admitted regardless of the agent-control switch.
 pub async fn http_release_to(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -1390,6 +1412,10 @@ pub async fn http_release_to(
             "the body must be {targetMachineId}",
         );
     };
+    // Before the hub stops: a refused target leaves it running and the lease where it is.
+    if let Some(refusal) = body.target_refusal() {
+        return move_refusal(refusal);
+    }
     let bot_id = match merge_bot_ids(query.supervisor_id, body.supervisor_id) {
         Ok(bot_id) => bot_id,
         Err(response) => return response,

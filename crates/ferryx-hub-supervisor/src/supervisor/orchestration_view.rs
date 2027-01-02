@@ -484,7 +484,12 @@ async fn goal_entry(pool: &SqlitePool, goal: GoalRow) -> Result<serde_json::Map<
             _ => None,
         })
         .or_else(|| goal.state_detail.clone());
-    let entry = json!({
+    let mut conn = pool.acquire().await?;
+    let blocks = ferryx_hub_work::store::shown_blocks(&mut conn, &goal.goal_id)
+        .await
+        .map_err(|error| HubError::message(error.to_string()))?;
+    drop(conn);
+    let mut entry = json!({
         "goalId": goal.goal_id,
         "projectId": goal.project_id,
         "title": goal.title,
@@ -500,6 +505,9 @@ async fn goal_entry(pool: &SqlitePool, goal: GoalRow) -> Result<serde_json::Map<
             "state": run.state,
         })),
     });
+    if !blocks.is_empty() {
+        entry["blocks"] = json!(blocks);
+    }
     match entry {
         Value::Object(fields) => Ok(fields),
         _ => Err(HubError::message("a goal entry is not an object")),

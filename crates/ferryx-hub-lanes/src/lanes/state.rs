@@ -298,60 +298,6 @@ pub fn valid_key(key: &str) -> bool {
             .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
 }
 
-/// Inserts a lane only when no other lane whose key starts with `prefix` is still live. The
-/// predicate and the insert share one write transaction, so two concurrent callers (a racing
-/// tick, an MCP call, a restart) can never both reserve the slot. False means the slot is taken.
-pub async fn insert_lane_sole_live(
-    pool: &SqlitePool,
-    key: &str,
-    prefix: &str,
-    title: &str,
-    lead: &str,
-    cwd: &str,
-    done_signals: &str,
-) -> Result<bool, LaneTransitionError> {
-    if !valid_key(key) {
-        return Err(LaneTransitionError::Storage(format!(
-            "invalid lane key {key}"
-        )));
-    }
-    let mut tx = pool
-        .begin_write()
-        .await
-        .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
-    let taken: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM lanes WHERE key LIKE ? || '%' AND key <> ? AND status NOT IN ('verified_done','closed','failed'))",
-    )
-    .bind(prefix)
-    .bind(key)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
-    if taken {
-        tx.rollback()
-            .await
-            .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
-        return Ok(false);
-    }
-    sqlx::query(
-        "INSERT INTO lanes(key,title,lead_session_key,cwd,session_key,status,done_signals,last_activity_at) VALUES(?,?,?,?,?,'queued',?,?)",
-    )
-    .bind(key)
-    .bind(title)
-    .bind(lead)
-    .bind(cwd)
-    .bind(lead)
-    .bind(done_signals)
-    .bind(now_rfc3339())
-    .execute(&mut *tx)
-    .await
-    .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
-    tx.commit()
-        .await
-        .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
-    Ok(true)
-}
-
 pub async fn status_of(
     pool: &SqlitePool,
     key: &str,

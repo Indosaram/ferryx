@@ -160,7 +160,7 @@ pub(super) async fn is_run_thread(
     .await?)
 }
 
-/// The goal waits for something its owner is told of.
+/// The goal is held: its `capacity` block names why, and tells the owner once its limit passes.
 fn held(why: &str) -> Result<RunAdmission, SupervisorError> {
     Ok(RunAdmission::Waiting(format!("{RUN_HELD}{why}")))
 }
@@ -623,9 +623,6 @@ impl RunQueue {
             Err(reason) => {
                 // The listing answered and names nothing to start: that waits until the owner acts.
                 let listed = why_none(&harnesses, &history.failed);
-                crate::spend_guard::tell_no_harness(&self.pool, &goal.goal_id, &listed)
-                    .await
-                    .map_err(guard_error)?;
                 return Ok(RunAdmission::Waiting(format!(
                     "{RUN_QUEUED}: {reason} ({listed})"
                 )));
@@ -641,9 +638,6 @@ impl RunQueue {
                 .unwrap_or("no reason given");
             return held(&format!("harness {harness_id} is unavailable: {why}"));
         }
-        crate::spend_guard::harness_available(&self.pool)
-            .await
-            .map_err(guard_error)?;
         if let Err(refusal) = launcher.host().check_agent(&harness_id, None, None) {
             return held(&format!(
                 "harness {harness_id} cannot run in a pane: {refusal}"
@@ -1702,12 +1696,22 @@ impl RunQueue {
             // Refused before the first byte; the next attempt may use another agent.
             Outcome::Failed(cause) => {
                 let (failure, none_left) = self.failure_of(&run_id, goal_id, &cause).await?;
-                let block = none_left.then(|| run_failed(&cause));
-                (
-                    NotSentReason::Refused,
-                    Some(format!("{NOT_SENT}{failure}")),
-                    block,
-                )
+                if none_left && pane::refused_agent(&cause) {
+                    // No agent can be launched as things are set up: no try is counted, and no
+                    // agent is marked as failed, so a retry after the fix starts this one.
+                    let setup = Command::OpenBlock {
+                        kind: BlockKind::SetupMissing,
+                        reference: None,
+                        detail: Some(cause.clone()),
+                    };
+                    (NotSentReason::Held, Some(cause), Some(setup))
+                } else {
+                    (
+                        NotSentReason::Refused,
+                        Some(format!("{NOT_SENT}{failure}")),
+                        none_left.then(|| run_failed(&cause)),
+                    )
+                }
             }
             Outcome::Stopped(why) if !handed || guard_wait(Some(&why)) => {
                 (NotSentReason::Held, Some(why), None)

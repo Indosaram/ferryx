@@ -75,7 +75,7 @@ struct RecordedProblem {
 }
 
 /// Remediation's hub-facing effects for a replay: reruns answer with the recorded next run,
-/// lanes are not opened, and notices go through the real runtime's gate without a transport.
+/// no goal is admitted, and notices go through the real runtime's gate without a transport.
 struct RecordedRuntime {
     hub: ferryx_hub::cron_remediate::HubRuntime,
     rerun: Option<ferryx_hub::schedule::RunReceipt>,
@@ -83,11 +83,14 @@ struct RecordedRuntime {
 
 #[async_trait::async_trait]
 impl ferryx_hub::cron_remediate::Runtime for RecordedRuntime {
-    async fn open_lane(
+    async fn open_work(
         &self,
-        _request: ferryx_hub::cron_remediate::LaneRequest,
-    ) -> ferryx_hub::Result<()> {
-        Ok(())
+        request: ferryx_hub::cron_remediate::LaneRequest,
+    ) -> ferryx_hub::Result<ferryx_hub::cron_remediate::Opened> {
+        Ok(ferryx_hub::cron_remediate::Opened::Goal {
+            goal_id: "replay".into(),
+            lane_key: request.key,
+        })
     }
     async fn rerun(
         &self,

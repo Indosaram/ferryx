@@ -808,6 +808,83 @@ pub async fn request_goal(action: SupervisorGoalAction) -> (Value, i32) {
     }
 }
 
+fn block_kind_words(kind: &str) -> String {
+    let words = kind.replace(['_', '-'], " ");
+    let trimmed = words.trim();
+    if trimmed.is_empty() {
+        "blocked".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn format_goal_block_line(block: &Value) -> Option<String> {
+    let obj = block.as_object()?;
+    let kind = obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(block_kind_words)
+        .unwrap_or_else(|| "blocked".to_owned());
+    let mut parts = vec![kind];
+    if let Some(releaser) = obj
+        .get("releaser")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        parts.push(format!("waiting for {releaser}"));
+    }
+    if let Some(since_ms) = obj.get("sinceMs").and_then(Value::as_i64) {
+        parts.push(format!("since {since_ms}ms"));
+    }
+    if let Some(limit_ms) = obj.get("limitMs").and_then(Value::as_i64) {
+        parts.push(format!("limit {limit_ms}ms"));
+    }
+    if let Some(detail) = obj
+        .get("detail")
+        .and_then(Value::as_str)
+        .map(|text| text.replace(['\r', '\n'], " "))
+    {
+        let trimmed = detail.trim();
+        if !trimmed.is_empty() {
+            parts.push(format!("detail: {trimmed}"));
+        }
+    }
+    if let Some(actions) = obj.get("actions").and_then(Value::as_array) {
+        let names: Vec<&str> = actions
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .collect();
+        if !names.is_empty() {
+            parts.push(format!("actions: {}", names.join(", ")));
+        }
+    }
+    Some(format!("block: {}", parts.join(" | ")))
+}
+
+/// Format `ferryx-cli supervisor goal show` output: `--json` or a receipt without `blocks`
+/// prints the JSON unchanged; otherwise each open block is appended as one plain line.
+pub fn format_goal_show_output(value: &Value, json: bool) -> String {
+    let base = value.to_string();
+    if json {
+        return base;
+    }
+    let blocks = value
+        .get("blocks")
+        .or_else(|| value.get("goal").and_then(|goal| goal.get("blocks")))
+        .and_then(Value::as_array);
+    let Some(blocks) = blocks else {
+        return base;
+    };
+    let lines: Vec<String> = blocks.iter().filter_map(format_goal_block_line).collect();
+    if lines.is_empty() {
+        return base;
+    }
+    format!("{base}\n{}", lines.join("\n"))
+}
+
 /// Run `ferryx-cli supervisor ...`: print one JSON value on stdout and return the exit code.
 pub fn run_supervisor_cli(args: &[String]) -> i32 {
     if args.get(2).map(String::as_str) == Some("bots") {
@@ -835,12 +912,15 @@ pub fn run_supervisor_cli(args: &[String]) -> i32 {
     if args.get(2).map(String::as_str) == Some("request") {
         return super::supervisor_request::run_request_cli(args);
     }
+    let json_output = args.iter().any(|arg| arg == "--json");
+    let mut is_show = false;
     let (value, code) = match parse_supervisor_cli(args) {
         Err(UsageError(message)) => {
             let (value, _) = failure("INVALID_REQUEST", &message);
             (value, EXIT_INVALID)
         }
         Ok(action) => {
+            is_show = matches!(action, SupervisorGoalAction::Show { .. });
             let mutates = action.mutates();
             match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(runtime) => runtime.block_on(async {
@@ -857,7 +937,11 @@ pub fn run_supervisor_cli(args: &[String]) -> i32 {
             }
         }
     };
-    println!("{value}");
+    if is_show && code == EXIT_OK {
+        println!("{}", format_goal_show_output(&value, json_output));
+    } else {
+        println!("{value}");
+    }
     code
 }
 
@@ -1679,5 +1763,59 @@ mod tests {
         assert_eq!(value["record"]["projectId"], project.project_id.as_str());
         assert_eq!(value["record"]["open"], serde_json::json!([]));
         assert_eq!(value["record"]["closed"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn goal_show_prints_blocks_or_falls_back_when_missing_or_json() {
+        let without_blocks = serde_json::json!({
+            "ok": true,
+            "goal": {"laneKey": "ledger", "runState": "running"}
+        });
+        assert_eq!(
+            format_goal_show_output(&without_blocks, false),
+            without_blocks.to_string(),
+            "missing blocks prints exactly what it prints today"
+        );
+
+        let with_blocks = serde_json::json!({
+            "ok": true,
+            "goal": {
+                "laneKey": "ledger",
+                "blocks": [
+                    {
+                        "kind": "waiting_for_answer",
+                        "releaser": "owner",
+                        "sinceMs": 1_700_000_000_000_i64,
+                        "limitMs": 1_700_003_600_000_i64,
+                        "detail": "confirm deploy",
+                        "actions": ["approve", "discard"]
+                    },
+                    {
+                        "kind": "future_unknown_kind",
+                        "releaser": "host-b",
+                        "sinceMs": 1_700_000_005_000_i64,
+                        "actions": []
+                    }
+                ]
+            }
+        });
+        assert_eq!(
+            format_goal_show_output(&with_blocks, true),
+            with_blocks.to_string(),
+            "--json passes blocks through unchanged"
+        );
+
+        let rendered = format_goal_show_output(&with_blocks, false);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(lines.len(), 3, "{rendered}");
+        assert_eq!(lines[0], with_blocks.to_string());
+        assert_eq!(
+            lines[1],
+            "block: waiting for answer | waiting for owner | since 1700000000000ms | limit 1700003600000ms | detail: confirm deploy | actions: approve, discard"
+        );
+        assert_eq!(
+            lines[2],
+            "block: future unknown kind | waiting for host-b | since 1700000005000ms"
+        );
     }
 }

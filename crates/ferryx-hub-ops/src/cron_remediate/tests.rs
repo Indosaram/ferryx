@@ -6,7 +6,6 @@ struct RecordingFake {
     receipts: Mutex<Vec<RunReceipt>>,
     reruns: Mutex<Vec<(String, bool)>>,
     lanes: Mutex<Vec<LaneRequest>>,
-    lane_updates: Mutex<Vec<LaneRequest>>,
     outcomes: Mutex<Vec<String>>,
     gate: tokio::sync::OnceCell<HubRuntime>,
 }
@@ -206,13 +205,13 @@ fn receipt(status: &str, output: &str) -> RunReceipt {
 
 #[async_trait]
 impl Runtime for RecordingFake {
-    async fn open_lane(&self, request: LaneRequest) -> Result<()> {
+    async fn open_work(&self, request: LaneRequest) -> Result<Opened> {
+        let lane_key = request.key.clone();
         self.lanes.lock().unwrap().push(request);
-        Ok(())
-    }
-    async fn update_lane(&self, request: LaneRequest) -> Result<()> {
-        self.lane_updates.lock().unwrap().push(request);
-        Ok(())
+        Ok(Opened::Goal {
+            goal_id: "goal".into(),
+            lane_key,
+        })
     }
     async fn rerun(&self, job: &str, approved: bool) -> Result<RunReceipt> {
         self.reruns.lock().unwrap().push((job.into(), approved));
@@ -497,29 +496,35 @@ async fn repeated_cron_failure_reuses_the_existing_active_lane() {
         .unwrap();
 
     assert!(fake.lanes.lock().unwrap().is_empty(), "must not create a second lane");
-    {
-        let updates = fake.lane_updates.lock().unwrap();
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0].key, lane_key);
-        assert_eq!(updates[0].title, "Cron fix: daily-report");
-    }
     assert_eq!(problem(&pool, 2).await.unwrap().unwrap().lane_key.as_deref(), Some(lane_key));
 }
 
 #[tokio::test]
 async fn a_publishing_job_waits_for_the_owner_before_any_rerun() {
-    let (pool, id) = seeded(
-        "omon-playstore-daily-publish",
-        json!({"command": "true"}),
-        "connection reset",
-    )
-    .await;
+    let job = "omon-playstore-daily-publish";
+    let (pool, first_id) = seeded(job, json!({"command": "true"}), "first failure").await;
+    let lane_key = "cron-fix-publish-live";
+    crate::lanes::state::insert_lane(&pool, lane_key, "Cron fix", "meta", "/tmp", "[]")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE cron_problems SET status = 'needs_owner', lane_key = ? WHERE CAST(id AS INTEGER) = ?")
+        .bind(lane_key)
+        .bind(first_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO cron_problems(id, job_id, summary, created_at, status, kind, signature, detail, run_id, updated_at) VALUES('2', ?, 'connection reset', ?, 'open', 'failed', 'sig-2', 'connection reset', 'r2', ?)")
+        .bind(job)
+        .bind(now_rfc3339())
+        .bind(now_rfc3339())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let id = 2;
     let fake = Arc::new(RecordingFake::default());
     let r = remediator(&pool, "transient_retry_once", fake.clone());
     r.on_problem(id, "meta").await.unwrap();
     assert_eq!(status(&pool, id).await.0, "needs_owner");
-    let lane = fake.lanes.lock().unwrap()[0].clone();
-    assert!(lane.done.contains(".omo/cron-fix/"), "{}", lane.done);
     assert!(fake.reruns.lock().unwrap().is_empty());
     let message = fake.outcomes.lock().unwrap()[0].clone();
     assert!(message.contains("게시 재실행을 명시적으로 승인해 주셔야 다시 돌 수 있습니다"));
@@ -581,24 +586,20 @@ async fn an_exhausted_budget_and_a_stale_row_both_reach_the_owner() {
 }
 
 #[tokio::test]
-async fn the_hub_runtime_queues_lanes_reruns_and_redacted_outcomes() {
+async fn the_hub_runtime_reruns_and_records_redacted_outcomes() {
     let (pool, id) = seeded(
         "job",
         json!({"command": "printf 'sent 1'"}),
-        "Traceback: boom",
+        "connection reset",
     )
     .await;
-    let dir = std::env::temp_dir().join(format!("fx-remediate-{}", uuid::Uuid::new_v4().simple()));
-    let mut hub = HubRuntime::new(pool.clone(), None);
-    hub.briefs = dir.clone();
-    hub.log_paths = vec![dir.join("missing.log")];
     let r = Remediator {
         pool: pool.clone(),
         judge: Judge::scripted(|purpose, _, _| match purpose {
             Purpose::CronOutcome => "completed".into(),
-            _ => "script_bug_needs_fix".into(),
+            _ => "transient_retry_once".into(),
         }),
-        runtime: Arc::new(hub),
+        runtime: Arc::new(HubRuntime::new(pool.clone(), None)),
     };
     // The scheduler's queued event is what the dispatcher hands over.
     crate::lanes::dispatch::enqueue(
@@ -616,35 +617,6 @@ async fn the_hub_runtime_queues_lanes_reruns_and_redacted_outcomes() {
         0,
         "a handled event is delivered"
     );
-    let key = problem(&pool, id).await.unwrap().unwrap().lane_key.unwrap();
-    let (lane_status, brief_path): (String, String) =
-        sqlx::query_as("SELECT status, brief_path FROM lanes WHERE key = ?")
-            .bind(&key)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(lane_status, "queued");
-    let brief = std::fs::read_to_string(&brief_path).unwrap();
-    assert!(brief.contains("(gateway log not found; no excerpt)"));
-    let question: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM lane_events WHERE kind = 'question' AND lane_key = ?",
-    )
-    .bind(&key)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(question, 1);
-
-    // Settling the lane reruns the job natively; its real output verifies the fix.
-    let remediator = Arc::new(r);
-    let checks = {
-        // settle_lane uses the installed remediator; call its parts directly.
-        let receipt = remediator.verify_once(id).await.unwrap().unwrap();
-        assert_eq!(receipt.status, "succeeded");
-        assert_eq!(receipt.output.as_deref(), Some("sent 1"));
-        receipt
-    };
-    assert!(verified(&checks, &json!({})).unwrap());
     assert_eq!(status(&pool, id).await.0, "fixed");
     let stored: Vec<String> = sqlx::query_scalar("SELECT message FROM cron_remediation_outcomes")
         .fetch_all(&pool)
@@ -659,18 +631,9 @@ async fn the_hub_runtime_queues_lanes_reruns_and_redacted_outcomes() {
         .unwrap()
         .unwrap();
     assert!(
-        section.starts_with("## Cron\n- job: failed / fixed (lane: cron-fix-job-"),
+        section.starts_with("## Cron\n- job: failed / fixed"),
         "{section}"
     );
-    // A clean success closes the remediation lane.
-    reconcile_fixed(&pool, &crate::supervisor::SupervisorRuntime::of_test_thread(), "job", None).await.unwrap();
-    let closed: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
-        .bind(&key)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-    assert_eq!(closed, "verified_done");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -1534,8 +1497,8 @@ struct OvertakenThenFails {
 
 #[async_trait]
 impl Runtime for OvertakenThenFails {
-    async fn open_lane(&self, request: LaneRequest) -> Result<()> {
-        self.fake.open_lane(request).await
+    async fn open_work(&self, request: LaneRequest) -> Result<Opened> {
+        self.fake.open_work(request).await
     }
     async fn rerun(&self, _job: &str, _approved: bool) -> Result<RunReceipt> {
         let (_, mut detail) = status(&self.pool, self.id).await;
@@ -1586,8 +1549,8 @@ struct Overtaken {
 
 #[async_trait]
 impl Runtime for Overtaken {
-    async fn open_lane(&self, request: LaneRequest) -> Result<()> {
-        self.fake.open_lane(request).await
+    async fn open_work(&self, request: LaneRequest) -> Result<Opened> {
+        self.fake.open_work(request).await
     }
     async fn rerun(&self, job: &str, approved: bool) -> Result<RunReceipt> {
         // A newer verifier claims the attempt while this rerun is still running.
@@ -1655,8 +1618,8 @@ async fn a_superseded_verification_attempt_closes_no_owner_items() {
 }
 
 #[tokio::test]
-async fn abandoned_queued_remediation_lane_is_reaped_and_unblocks_new_remediation() {
-    let (pool, id) = seeded("job-b", json!({"command": "echo hi"}), "KeyError: boom").await;
+async fn an_abandoned_queued_remediation_lane_is_reaped() {
+    let pool = crate::storage::memory().await.unwrap();
     let stale = (chrono::Utc::now() - chrono::TimeDelta::seconds(STALE_REMEDIATING_SECS + 120))
         .to_rfc3339();
     // Simulate a remediation lane orphaned in `queued` with 0 turns and its event already skipped.
@@ -1680,14 +1643,10 @@ async fn abandoned_queued_remediation_lane_is_reaped_and_unblocks_new_remediatio
     .await
     .unwrap();
 
-    let mut hub = HubRuntime::new(pool.clone(), Some("owner".into()));
-    hub.transport = false;
-    let r = Remediator {
-        pool: pool.clone(),
-        judge: Judge::forced("script_bug_needs_fix"),
-        runtime: Arc::new(hub),
-    };
-    r.on_problem(id, "lead").await.unwrap();
+    assert_eq!(
+        Remediator::reap_stale_queued_lanes(&pool).await.unwrap(),
+        1
+    );
 
     let old_status: String =
         sqlx::query_scalar("SELECT status FROM lanes WHERE key = 'cron-fix-old-job-dead'")
@@ -1695,15 +1654,6 @@ async fn abandoned_queued_remediation_lane_is_reaped_and_unblocks_new_remediatio
             .await
             .unwrap();
     assert_eq!(old_status, "closed");
-
-    let new_lanes: Vec<(String, String)> = sqlx::query_as(
-        "SELECT key, title FROM lanes WHERE key LIKE 'cron-fix-job-b-%' AND status = 'queued'",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    assert_eq!(new_lanes.len(), 1);
-    assert_eq!(new_lanes[0].1, "Cron fix: job-b");
 }
 
 #[tokio::test]
@@ -1725,8 +1675,8 @@ struct Fake {
 
 #[async_trait]
 impl Runtime for Fake {
-    async fn open_lane(&self, _: LaneRequest) -> Result<()> {
-        Err(HubError::message("unexpected lane request"))
+    async fn open_work(&self, _: LaneRequest) -> Result<Opened> {
+        Err(HubError::message("unexpected work request"))
     }
     async fn rerun(&self, _: &str, _: bool) -> Result<RunReceipt> {
         Err(HubError::message("unexpected rerun"))

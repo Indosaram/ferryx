@@ -8,15 +8,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ferryx_hub_work::{store, Attempt, BlockKind, BlockRef, Command, Phase};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
 use super::{RunQueue, RUN_NEEDS_ANSWER};
+use crate::supervisor::notice_text::{OpenQuestion, QUESTION_KEY};
 use crate::supervisor::{work_apply, SupervisorError, SupervisorGoal};
 
-/// `hub_meta` key prefix of a goal's question waiting for the owner.
-const QUESTION_KEY: &str = "run_question:";
 /// Request id prefix of a command's question; its key is `<goal key>#<request id>`.
 const COMMAND_REQUEST: &str = "command:";
 /// The waiting commands of a queue and its clones.
@@ -55,18 +53,6 @@ impl Drop for Waiting {
             }
         });
     }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct OpenQuestion {
-    code: String,
-    request_id: String,
-    /// `(option id, label)`, in the order shown.
-    options: Vec<(String, String)>,
-    question: String,
-    /// No command waits for it any more.
-    #[serde(default)]
-    closed: bool,
 }
 
 impl RunQueue {
@@ -243,8 +229,7 @@ impl RunQueue {
         }
     }
 
-    /// Stores `open` under `key`, holds the goal with the live question and asks it where the
-    /// goal's work was asked.
+    /// Stores `open` under `key` and holds the goal with the live question, which its notice asks.
     async fn open_question(
         &self,
         key: &str,
@@ -252,7 +237,7 @@ impl RunQueue {
         run_id: &str,
         open: OpenQuestion,
     ) -> Result<(), SupervisorError> {
-        let (code, request_id) = (&open.code, &open.request_id);
+        let request_id = &open.request_id;
         let stored = serde_json::to_string(&open)
             .map_err(|error| SupervisorError::Storage(error.to_string()))?;
         sqlx::query(
@@ -286,26 +271,7 @@ impl RunQueue {
                 .map_err(work_apply::store_error)?;
         }
         self.runtime.changes().announce(goal_id);
-        let choices: String = open
-            .options
-            .iter()
-            .enumerate()
-            .map(|(index, (_, label))| format!("\n{}. {label}", index + 1))
-            .collect();
-        let body = crate::locale::text(
-            &format!(
-                "작업이 답을 기다립니다:\n{}{choices}\n'answer {code} <번호 또는 답>'으로 답해 주세요.",
-                open.question
-            ),
-            &format!(
-                "A task waits for your answer:\n{}{choices}\nReply 'answer {code} <number or text>'.",
-                open.question
-            ),
-        );
-        let key = format!("run-question:{run_id}:{request_id}");
-        super::super::goal_report::report_line(&self.pool, goal_id, &key, &body)
-            .await
-            .map(drop)
+        Ok(())
     }
 
     /// The owner's `answer <code> <reply>`. `None` when no open question has that code.

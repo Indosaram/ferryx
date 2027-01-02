@@ -41,6 +41,7 @@ use super::message_answers;
 use super::panel_contract::SessionRef;
 use super::turns::{Requester, TurnRecord};
 use super::{ChannelProvider, SupervisorRuntime};
+use crate::autonomy::{resolve_item, Resolution};
 use crate::secretary::SecretaryCall;
 use crate::supervisor::memory::MemoryCall;
 use crate::supervisor::scope::ConversationScope;
@@ -73,7 +74,11 @@ pub const HUB_EVENT_TOOLS: &[&str] = &[
     "supervisor_list_sessions",
     "supervisor_read_session",
     "supervisor_goal_verdict",
+    "action_item_resolve",
 ];
+
+/// The action item is unknown or already closed.
+pub const PANE_ACTION_ITEM_NOT_FOUND: &str = "ACTION_ITEM_NOT_FOUND";
 
 /// A call between turns, or of a turn that is not this session's.
 pub const PANE_NO_TURN: &str = "SUPERVISOR_WORK_SCOPE";
@@ -986,6 +991,7 @@ impl WorkToolHandler for PaneWorkTools {
             match &request.call {
                 WorkToolCall::BacklogList { .. }
                 | WorkToolCall::BacklogUpdate { .. }
+                | WorkToolCall::ActionItemResolve { .. }
                 | WorkToolCall::Memory(MemoryCall::Recall { .. } | MemoryCall::Forget { .. })
                 | WorkToolCall::Secretary(
                     SecretaryCall::ListJobs { .. }
@@ -1082,6 +1088,39 @@ impl WorkToolHandler for PaneWorkTools {
             self.tools(channel).finish_turn(scope, turn).await;
         }
     }
+}
+
+/// Closes a self-handled action item; a named goal must exist.
+pub async fn handle_action_item_resolve(
+    pool: &SqlitePool,
+    item: &str,
+    resolution: Resolution,
+    now_ms: i64,
+) -> Result<Value, WorkToolRejection> {
+    if let Resolution::Goal(goal_id) = &resolution {
+        let exists: Option<i64> =
+            sqlx::query_scalar("SELECT 1 FROM supervisor_goals WHERE goal_id = ?")
+                .bind(goal_id)
+                .fetch_optional(pool)
+                .await
+                .map_err(store)?;
+        if exists.is_none() {
+            return Err(WorkToolRejection::new(
+                "SUPERVISOR_WORK_INVALID",
+                "goal does not exist",
+            ));
+        }
+    }
+    let resolved = resolve_item(pool, item, resolution, now_ms)
+        .await
+        .map_err(|error| WorkToolRejection::new("SUPERVISOR_STORE", &error.to_string()))?;
+    if !resolved {
+        return Err(WorkToolRejection::new(
+            PANE_ACTION_ITEM_NOT_FOUND,
+            "action item is unknown or already closed",
+        ));
+    }
+    Ok(json!({ "ok": true, "item": item }))
 }
 
 #[cfg(test)]

@@ -20,7 +20,7 @@ use super::app_work::{requirements_from_call, MissingCheck};
 use super::orchestration::PlanPart;
 use super::run_queue::request_harness;
 use super::{
-    admit_in_tx, after_settle, goal_of, lane_done_signals, Admission, AdmitRequest, AdmitTerms,
+    admit_in_tx, goal_of, lane_done_signals, Admission, AdmitRequest, AdmitTerms,
     RunState, SupervisorError, SupervisorGoal, SupervisorRuntime,
 };
 use crate::goals::contract::RequirementSpec;
@@ -369,9 +369,6 @@ pub async fn submit_plan(
     rt.changes().announce(&parent_id);
     for goal_id in goal_ids.values() {
         rt.changes().announce(goal_id);
-    }
-    if terms.owner_hold.is_some() {
-        after_settle(pool, rt, &parent_id, RunState::AwaitingOwner).await;
     }
     Ok(admission)
 }

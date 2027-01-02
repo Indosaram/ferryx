@@ -1,6 +1,6 @@
 //! Lane pause and resume: the lead or owner stops driving a live lane, and the tracker shows it
-//! Paused. A goal's lane is paused through its goal (`owner_pause`, or `ceiling_pause` for a run
-//! at its ceiling); only a lane without a goal keeps a `lane_pauses` row.
+//! Paused. A lane is paused through its goal (`owner_pause`, or `ceiling_pause` for a run at its
+//! ceiling); a lane without a goal is history and cannot be paused.
 use std::collections::HashSet;
 
 use crate::supervisor::delivery::Revocations;
@@ -12,12 +12,9 @@ use crate::error::{HubError, Result};
 use crate::lanes::oversight::CEILING_HOLD;
 use crate::storage::{now_rfc3339, WriteTx};
 
-/// The keys of every paused lane: an open pause block of its goal, or, for a lane without a goal,
-/// an unresumed pause row. A row of a goal's lane is left from before blocks and says nothing.
-pub const PAUSED_LANES: &str = "(SELECT p.lane_key FROM lane_pauses p
-      WHERE p.resumed_at IS NULL
-        AND NOT EXISTS(SELECT 1 FROM supervisor_goals g WHERE g.lane_key = p.lane_key)
-    UNION SELECT g.lane_key FROM supervisor_goals g JOIN work_blocks b ON b.goal_id = g.goal_id
+/// The keys of every paused lane: its goal has an open pause block.
+pub const PAUSED_LANES: &str =
+    "(SELECT g.lane_key FROM supervisor_goals g JOIN work_blocks b ON b.goal_id = g.goal_id
       WHERE b.closed_at_ms IS NULL AND b.kind IN ('owner_pause', 'ceiling_pause'))";
 
 pub async fn is_paused(pool: &SqlitePool, key: &str) -> Result<bool> {
@@ -96,7 +93,8 @@ async fn note(conn: &mut SqliteConnection, key: &str, reason: &str) -> Result<()
     Ok(())
 }
 
-/// Pauses a live lane; false when it was already paused.
+/// Pauses a live lane; false when it was already paused. A lane without a goal is refused with
+/// [`HubError::LegacyLaneHistorical`].
 pub async fn pause(
     pool: &SqlitePool,
     rt: &crate::supervisor::SupervisorRuntime,
@@ -120,65 +118,33 @@ pub async fn pause_in(
     by: &str,
 ) -> Result<bool> {
     let status = lane_status(conn, key).await?;
-    if let Some(goal) = goal_of(conn, key).await? {
-        let work = load_goal(conn, &goal).await?;
-        if work.phase.is_final() || status == "closed" {
-            return Err(HubError::message(format!("cannot pause a {status} lane")));
-        }
-        let command = if by == CEILING_HOLD {
-            if work.has_pause() {
-                return Ok(false);
-            }
-            Command::OpenBlock {
-                detail: None,
-                kind: BlockKind::CeilingPause,
-                reference: None,
-            }
-        } else {
-            if work.has_block(BlockKind::OwnerPause) {
-                return Ok(false);
-            }
-            Command::Pause {
-                revision: work.revision,
-            }
-        };
-        goal_command(conn, rt.revocations(), &goal, command).await?;
-        note(conn, key, "paused").await?;
-        return Ok(true);
-    }
-    if matches!(status.as_str(), "closed" | "failed" | "verified_done") {
+    let Some(goal) = goal_of(conn, key).await? else {
+        return Err(HubError::LegacyLaneHistorical(format!(
+            "lane {key} has no goal and is history; adopt it to continue"
+        )));
+    };
+    let work = load_goal(conn, &goal).await?;
+    if work.phase.is_final() || status == "closed" {
         return Err(HubError::message(format!("cannot pause a {status} lane")));
     }
-    let paused: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM lane_pauses WHERE lane_key = ? AND resumed_at IS NULL)",
-    )
-    .bind(key)
-    .fetch_one(&mut *conn)
-    .await?;
-    if paused {
-        return Ok(false);
-    }
-    let now = now_rfc3339();
-    sqlx::query(
-        "INSERT INTO lane_pauses(lane_key, paused_at, paused_by, resumed_at) VALUES (?, ?, ?, NULL)
-         ON CONFLICT(lane_key) DO UPDATE SET paused_at = excluded.paused_at, paused_by = excluded.paused_by, resumed_at = NULL",
-    )
-    .bind(key)
-    .bind(&now)
-    .bind(by)
-    .execute(&mut *conn)
-    .await?;
-    let confirmed: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM lane_pauses WHERE lane_key = ? AND resumed_at IS NULL)",
-    )
-    .bind(key)
-    .fetch_one(&mut *conn)
-    .await?;
-    if !confirmed {
-        return Err(HubError::message(
-            "HOLD_UNCONFIRMED: not held; pause readback failed",
-        ));
-    }
+    let command = if by == CEILING_HOLD {
+        if work.has_pause() {
+            return Ok(false);
+        }
+        Command::OpenBlock {
+            detail: None,
+            kind: BlockKind::CeilingPause,
+            reference: None,
+        }
+    } else {
+        if work.has_block(BlockKind::OwnerPause) {
+            return Ok(false);
+        }
+        Command::Pause {
+            revision: work.revision,
+        }
+    };
+    goal_command(conn, rt.revocations(), &goal, command).await?;
     note(conn, key, "paused").await?;
     Ok(true)
 }
@@ -194,30 +160,20 @@ pub async fn resume(pool: &SqlitePool, key: &str) -> Result<bool> {
 
 /// [`resume`] inside the caller's transaction.
 pub async fn resume_in(conn: &mut SqliteConnection, key: &str) -> Result<bool> {
-    let now = now_rfc3339();
-    if let Some(goal) = goal_of(conn, key).await? {
-        let work = load_goal(conn, &goal).await?;
-        if !work.has_pause() {
-            return Ok(false);
-        }
-        let command = Command::Resume {
-            revision: work.revision,
-        };
-        // A resume revokes no claim, so there is no typing fence to reach.
-        goal_command(conn, &Revocations::default(), &goal, command).await?;
-    } else {
-        let cleared = sqlx::query(
-            "UPDATE lane_pauses SET resumed_at = ? WHERE lane_key = ? AND resumed_at IS NULL",
-        )
-        .bind(&now)
-        .bind(key)
-        .execute(&mut *conn)
-        .await?;
-        if cleared.rows_affected() != 1 {
-            return Ok(false);
-        }
+    let Some(goal) = goal_of(conn, key).await? else {
+        return Ok(false);
+    };
+    let work = load_goal(conn, &goal).await?;
+    if !work.has_pause() {
+        return Ok(false);
     }
+    let command = Command::Resume {
+        revision: work.revision,
+    };
+    // A resume revokes no claim, so there is no typing fence to reach.
+    goal_command(conn, &Revocations::default(), &goal, command).await?;
     note(conn, key, "resumed").await?;
+    let now = now_rfc3339();
     sqlx::query("UPDATE lanes SET last_activity_at = ?, updated_at = ? WHERE key = ?")
         .bind(&now)
         .bind(&now)

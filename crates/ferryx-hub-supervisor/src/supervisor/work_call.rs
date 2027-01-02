@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::autonomy::Resolution;
 use crate::supervisor::admission::OperationClass;
 use crate::supervisor::goal_verdict::Verdict;
 use crate::supervisor::memory::MemoryCall;
@@ -128,6 +129,11 @@ pub enum WorkToolCall {
         verdict: Verdict,
         reason: String,
         operations: Vec<OperationClass>,
+    },
+    /// Closes a self-handled action loop item handed to the lead.
+    ActionItemResolve {
+        item: String,
+        resolution: Resolution,
     },
 }
 
@@ -384,6 +390,23 @@ pub fn parse_work_call(data: &Value) -> Result<WorkToolCall, WorkToolRejection> 
                 operations: payload.operations,
             })
         }
+        Some("action_item_resolve") => {
+            let payload: ActionItemPayload = serde_json::from_value(payload).map_err(invalid)?;
+            let filled = |text: String| Some(text.trim().to_owned()).filter(|text| !text.is_empty());
+            let resolution = match (payload.goal, payload.dismissed, payload.told_owner) {
+                (Some(goal), None, None) => filled(goal).map(Resolution::Goal),
+                (None, Some(reason), None) => filled(reason).map(Resolution::Dismissed),
+                (None, None, Some(true)) => Some(Resolution::ToldOwner),
+                _ => None,
+            };
+            let (Some(item), Some(resolution)) = (filled(payload.item), resolution) else {
+                return Err(WorkToolRejection::new(
+                    "SUPERVISOR_WORK_INVALID",
+                    "action_item_resolve needs an item and exactly one of goal, dismissed or told_owner: true",
+                ));
+            };
+            Ok(WorkToolCall::ActionItemResolve { item, resolution })
+        }
         _ => Err(WorkToolRejection::new(
             "SUPERVISOR_WORK_UNKNOWN_ACTION",
             "the work request names no known action",
@@ -501,6 +524,18 @@ struct GoalVerdictPayload {
     reason: String,
     #[serde(default)]
     operations: Vec<OperationClass>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActionItemPayload {
+    item: String,
+    #[serde(default)]
+    goal: Option<String>,
+    #[serde(default)]
+    dismissed: Option<String>,
+    #[serde(default)]
+    told_owner: Option<bool>,
 }
 
 #[derive(Deserialize)]

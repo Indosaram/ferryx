@@ -15,12 +15,10 @@ pub const QUIET_KEY: &str = "supervisor_hold_released:";
 /// `lane_events` kind of that surfacing: the lead's once-per-active-stretch notice.
 pub const HELD_LANE_ACTIVE: &str = "held_lane_active";
 
-/// The lanes of the thread `?` that work goes on in: a goal's lane until its goal ends, whatever
-/// its status shows of the goal's blocks; a lane without a goal while it is `working` or `waiting`.
-const LIVE_THREAD_LANES: &str = "FROM lanes l LEFT JOIN supervisor_goals g ON g.lane_key = l.key
-     WHERE l.thread_channel_id = ?
-       AND (g.goal_id IS NULL AND l.status IN ('working', 'waiting')
-            OR g.phase NOT IN ('done', 'cancelled'))";
+/// The goal lanes of the thread `?` that work goes on in, until their goals end, whatever their
+/// status shows of the goal's blocks. A lane without a goal is history.
+const LIVE_THREAD_LANES: &str = "FROM lanes l JOIN supervisor_goals g ON g.lane_key = l.key
+     WHERE l.thread_channel_id = ? AND g.phase NOT IN ('done', 'cancelled')";
 
 /// Whether a Slack thread owns at least one live lane.
 pub async fn thread_has_active_lane(
@@ -43,7 +41,6 @@ pub async fn slack_thread_command(
     rt: &super::SupervisorRuntime,
     channel: &str,
     thread_ts: &str,
-    owner: &str,
 ) -> Result<Vec<String>, RequestFailure> {
     let thread = crate::lanes::threads::thread_ref(channel, thread_ts);
     let mut tx = pool
@@ -60,28 +57,19 @@ pub async fn slack_thread_command(
     let mut changed = Vec::new();
     let mut held = Vec::new();
     for (key, lead) in lanes {
-        let paused = match goal_of_lane(&mut tx, &key).await? {
-            Some(goal) if goal.run_state == RunState::Paused => false,
-            Some(goal) => {
-                let pause = Command::Pause {
-                    revision: revision_of(goal.revision),
-                };
-                let applied = command_in(&mut tx, rt, &goal.goal_id, pause)
-                    .await
-                    .map_err(|error| refused(&goal, goal.revision, error))?;
-                note_in(&mut tx, &goal.goal_id, super::request::OWNER_PAUSED).await?;
-                held.push(applied);
-                true
-            }
-            None => crate::lanes::pause::pause_in(&mut tx, rt, &key, owner)
-                .await
-                .map_err(|error| {
-                    RequestFailure::new(HOLD_UNCONFIRMED, format!("not held: {error}"))
-                })?,
-        };
-        if paused {
-            changed.push(format!("{key}:{lead}"));
+        let goal = goal_of_lane(&mut tx, &key).await?;
+        if goal.run_state == RunState::Paused {
+            continue;
         }
+        let pause = Command::Pause {
+            revision: revision_of(goal.revision),
+        };
+        let applied = command_in(&mut tx, rt, &goal.goal_id, pause)
+            .await
+            .map_err(|error| refused(&goal, goal.revision, error))?;
+        note_in(&mut tx, &goal.goal_id, super::request::OWNER_PAUSED).await?;
+        held.push(applied);
+        changed.push(format!("{key}:{lead}"));
     }
     tx.commit()
         .await
@@ -96,20 +84,17 @@ pub async fn slack_thread_command(
     Ok(changed)
 }
 
-/// The supervisor goal whose lane this is.
+/// The supervisor goal of a lane of [`LIVE_THREAD_LANES`].
 async fn goal_of_lane(
     conn: &mut sqlx::SqliteConnection,
     lane_key: &str,
-) -> Result<Option<SupervisorGoal>, RequestFailure> {
-    let goal_id: Option<String> =
+) -> Result<SupervisorGoal, RequestFailure> {
+    let goal_id: String =
         sqlx::query_scalar("SELECT goal_id FROM supervisor_goals WHERE lane_key = ?")
             .bind(lane_key)
-            .fetch_optional(&mut *conn)
+            .fetch_one(&mut *conn)
             .await?;
-    Ok(match goal_id {
-        Some(goal_id) => Some(super::require_goal(conn, &goal_id).await?),
-        None => None,
-    })
+    Ok(super::require_goal(conn, &goal_id).await?)
 }
 
 /// Pauses the goal and asks its live worker to stop.
@@ -232,31 +217,16 @@ pub async fn resume_slack_thread(
     let mut resumed = Vec::new();
     for key in keys {
         let mut tx = pool.begin_write().await?;
-        let applied = match goal_of_lane(&mut tx, &key).await? {
-            Some(goal) => {
-                let resume = Command::Resume {
-                    revision: revision_of(goal.revision),
-                };
-                let applied = command_in(&mut tx, rt, &goal.goal_id, resume)
-                    .await
-                    .map_err(|error| refused(&goal, goal.revision, error))?;
-                Some(applied)
-            }
-            None => {
-                if !crate::lanes::pause::resume_in(&mut tx, &key)
-                    .await
-                    .map_err(|error| RequestFailure::new("STORAGE", error.to_string()))?
-                {
-                    continue;
-                }
-                None
-            }
+        let goal = goal_of_lane(&mut tx, &key).await?;
+        let resume = Command::Resume {
+            revision: revision_of(goal.revision),
         };
+        let applied = command_in(&mut tx, rt, &goal.goal_id, resume)
+            .await
+            .map_err(|error| refused(&goal, goal.revision, error))?;
         clear_active_in(&mut tx, &key).await?;
         tx.commit().await?;
-        if let Some(applied) = applied {
-            announce(rt, &applied);
-        }
+        announce(rt, &applied);
         resumed.push(key);
     }
     Ok(resumed)

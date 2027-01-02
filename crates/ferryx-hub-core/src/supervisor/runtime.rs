@@ -2,10 +2,10 @@
 //!
 //! The daemon creates one [`SupervisorRuntime`] in each hub generation (`hub_runtime`'s
 //! `spawn_generation`) and hands it, or the one part a user needs, to everything that
-//! generation starts: the dispatcher, the wake scheduler, the due-claim driver, the request and
-//! work-tool contexts, the change forwarder and the report push. It owns:
+//! generation starts: the dispatcher, the wake scheduler, the request and work-tool contexts,
+//! the change forwarder and the report push. It owns:
 //!
-//! - the dispatcher, wake-scheduler and due-claim wakes;
+//! - the dispatcher and wake-scheduler wakes;
 //! - the goal-change announcements ([`super::changes`]) and the phone-origin report notices
 //!   ([`super::goal_report`]);
 //! - the typing fence's revocations ([`super::delivery`]);
@@ -50,7 +50,6 @@ pub struct SupervisorRuntime {
     id: u64,
     dispatch_wake: Arc<Notify>,
     wake_signal: Arc<Notify>,
-    due_signal: Arc<Notify>,
     changes: Changes,
     reports: ReportNotices,
     revocations: Arc<Revocations>,
@@ -70,7 +69,6 @@ impl SupervisorRuntime {
             id,
             dispatch_wake: Arc::new(Notify::new()),
             wake_signal: Arc::new(Notify::new()),
-            due_signal: Arc::new(Notify::new()),
             changes: Changes::new(),
             reports: ReportNotices::new(),
             revocations: Arc::new(Revocations::default()),
@@ -105,12 +103,6 @@ impl SupervisorRuntime {
     /// scheduler's rescan reads the durable rows instead.
     pub fn poke_wakes(&self) {
         self.wake_signal.notify_one();
-    }
-
-    /// The due-claim driver's wake ([`crate::lanes::settle_driver::DueDriver::run`]), notified
-    /// by every recorded claim.
-    pub fn due_signal(&self) -> Arc<Notify> {
-        Arc::clone(&self.due_signal)
     }
 
     /// Goal and app transcript change announcements.

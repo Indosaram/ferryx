@@ -1,7 +1,7 @@
 //! Replays stored rerun output through the real remediator and real Jev in an isolated DB.
 use async_trait::async_trait;
 use ferryx_hub::{
-    cron_remediate::{HubRuntime, LaneRequest, Problem, Remediator, Runtime},
+    cron_remediate::{HubRuntime, LaneRequest, Opened, Problem, Remediator, Runtime},
     error::{HubError, Result},
     judge::Judge,
     schedule::RunReceipt,
@@ -16,8 +16,8 @@ struct ReplayRuntime {
 
 #[async_trait]
 impl Runtime for ReplayRuntime {
-    async fn open_lane(&self, _: LaneRequest) -> Result<()> {
-        Err(HubError::message("replay must not open a lane"))
+    async fn open_work(&self, _: LaneRequest) -> Result<Opened> {
+        Err(HubError::message("replay must not open work"))
     }
     async fn rerun(&self, job: &str, _: bool) -> Result<RunReceipt> {
         Ok(RunReceipt {

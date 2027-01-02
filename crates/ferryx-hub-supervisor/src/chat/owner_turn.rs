@@ -167,9 +167,7 @@ async fn thread_hold(
             .join(", ")
     };
     Some(if hold {
-        match crate::supervisor::hold::slack_thread_command(pool, runtime, chat, thread, principal)
-            .await
-        {
+        match crate::supervisor::hold::slack_thread_command(pool, runtime, chat, thread).await {
             Ok(held) if held.is_empty() => {
                 "No working lanes in this thread needed a hold.".to_owned()
             }

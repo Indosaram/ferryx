@@ -257,12 +257,12 @@ struct NewLane {
     done: String,
     /// The requester's Slack thread ref (`slack:<channel>:<ts>`); ignored unless valid.
     thread: Option<String>,
-    /// Key prefix; the hub appends `-<4 hex>`. Defaults to "lane".
+    /// The tracker's prefix for the request's source id. Defaults to "lane".
     key_base: Option<String>,
 }
 
-/// The lane side of a tracker delegation: opens a queued lane, writes its brief, binds the
-/// thread. 201 with the lane.
+/// Admits a supervisor goal for the installation's owner and returns its lane JSON (201).
+/// Returns 409 `NO_SUPERVISOR_OWNER` when the installation has no owner identity.
 async fn create_lane(State(state): State<AgentState>, Json(body): Json<NewLane>) -> Reply {
     let title = body.title.trim();
     let cwd = body.cwd.trim();
@@ -277,7 +277,7 @@ async fn create_lane(State(state): State<AgentState>, Json(body): Json<NewLane>)
         .filter(|base| !base.is_empty())
         .unwrap_or("lane")
         .to_lowercase();
-    let key = match crate::lanes::actions::open_lane(
+    let key = match crate::supervisor::admit_http_lane(
         &state.pool,
         &key_base,
         title,
@@ -289,7 +289,7 @@ async fn create_lane(State(state): State<AgentState>, Json(body): Json<NewLane>)
     .await
     {
         Ok(key) => key,
-        Err(error) => return fail(StatusCode::CONFLICT, error.to_string()),
+        Err(error) => return fail(StatusCode::CONFLICT, error),
     };
     match load_lane(&state.pool, &key).await {
         Ok(Some(lane)) => (StatusCode::CREATED, Json(json!({ "lane": lane }))),

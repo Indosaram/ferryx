@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 
+pub use ferryx_hub_proto::supervisor::GoalBlock;
 pub use ferryx_hub_proto::supervisor::panel_contract::{
     attention_group, default_rules, effective_attention_group, ActionEntry, ActionKind,
     AnswerDecision, Attention, AttentionActivity, AttentionAxes, AttentionCompletion,
@@ -60,6 +61,9 @@ pub struct WorkItem {
     /// Why the goal is in its state (`supervisor_goals.state_detail`).
     pub detail: Option<String>,
     pub updated_at_ms: i64,
+    /// Open blocks explaining why the goal is stopped; absent from older hubs or when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<GoalBlock>,
 }
 
 /// Text sent to resume a session after a retry or cancel. `None`: unknown agent, escalate.
@@ -126,4 +130,54 @@ pub trait SessionControl: Send + Sync {
     ) -> Result<Option<String>>;
     /// Last `lines` lines of the terminal.
     async fn read_tail(&self, session: &SessionRef, lines: usize) -> Result<String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn work_item_decodes_without_blocks_and_omits_empty_blocks() {
+        let raw = serde_json::json!({
+            "goalId": "g-1",
+            "title": "Fix build",
+            "runState": "paused",
+            "origin": "owner",
+            "doneMeans": ["cargo test passes"],
+            "detail": null,
+            "updatedAtMs": 1_700_000_000_000i64,
+        });
+        let item: WorkItem = serde_json::from_value(raw).unwrap();
+        assert_eq!(item.goal_id, "g-1");
+        assert!(item.blocks.is_empty());
+
+        let encoded = serde_json::to_value(&item).unwrap();
+        assert!(encoded.get("blocks").is_none());
+    }
+
+    #[test]
+    fn work_item_decodes_with_unknown_block_kind() {
+        let raw = serde_json::json!({
+            "goalId": "g-2",
+            "title": "Wait on future block",
+            "runState": "paused",
+            "origin": "owner",
+            "doneMeans": [],
+            "detail": "waiting",
+            "updatedAtMs": 1_700_000_000_000i64,
+            "blocks": [{
+                "kind": "future_unknown_block_kind",
+                "releaser": "owner",
+                "sinceMs": 1_700_000_000_000i64,
+                "limitMs": 1_700_000_060_000i64,
+                "detail": "needs something new",
+                "actions": ["future_action"],
+            }],
+        });
+        let item: WorkItem = serde_json::from_value(raw).unwrap();
+        assert_eq!(item.blocks.len(), 1);
+        assert_eq!(item.blocks[0].kind, "future_unknown_block_kind");
+        assert_eq!(item.blocks[0].releaser, "owner");
+        assert_eq!(item.blocks[0].actions, vec!["future_action"]);
+    }
 }

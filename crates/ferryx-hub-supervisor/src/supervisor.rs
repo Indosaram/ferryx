@@ -36,6 +36,8 @@ pub mod goal_verdict;
 pub mod handover;
 pub mod history_continue;
 pub mod hold;
+mod http_lane;
+pub use http_lane::admit_http_lane;
 pub mod instructions;
 pub mod lane_launch;
 pub mod legacy_profile;

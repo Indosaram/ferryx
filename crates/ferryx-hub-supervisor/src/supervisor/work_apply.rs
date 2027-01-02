@@ -58,19 +58,25 @@ async fn apply_in(
     store::apply_in(conn, &context, goal_id, command).await
 }
 
-/// Announces the committed goals and tells the owner about those that now wait or ended. The
-/// report is keyed by goal, revision and state, so announcing twice writes it once.
-async fn announce(pool: &SqlitePool, rt: &SupervisorRuntime, applied: &Applied) {
+/// The restart script's crash points for the commands one commit carried.
+fn crash_points(names: &[&'static str]) {
+    for &name in names {
+        ferryx_hub_work::crash_point::reached(name, ferryx_hub_work::crash_point::At::Committed);
+    }
+    for &name in names {
+        ferryx_hub_work::crash_point::reached(
+            name,
+            ferryx_hub_work::crash_point::At::BeforeEffect,
+        );
+    }
+}
+
+/// Announces the committed goals.
+fn announce(rt: &SupervisorRuntime, applied: &Applied) {
     for work in &applied.goals {
         rt.changes().announce(&work.goal_id);
     }
     rt.poke_wakes();
-    for work in &applied.goals {
-        match work.run_state().parse() {
-            Ok(state) => super::after_settle(pool, rt, &work.goal_id, state).await,
-            Err(_) => tracing::error!(goal_id = %work.goal_id, "the goal's state is unreadable"),
-        }
-    }
 }
 
 /// Applies `commands` to one goal in one transaction.
@@ -82,7 +88,9 @@ pub(super) async fn apply(
 ) -> Result<Applied, StoreError> {
     let mut tx = pool.begin_write().await?;
     let mut all = Applied::default();
+    let mut names = Vec::with_capacity(commands.len());
     for command in commands {
+        names.push(command.name());
         let claims = matches!(command, Command::Claim { .. });
         let applied = apply_in(&mut tx, rt, goal_id, command).await?;
         // "Stop everything" may have committed since the caller looked.
@@ -97,7 +105,8 @@ pub(super) async fn apply(
         all.stop_workers.extend(applied.stop_workers);
     }
     tx.commit().await?;
-    announce(pool, rt, &all).await;
+    crash_points(&names);
+    announce(rt, &all);
     Ok(all)
 }
 
@@ -112,12 +121,15 @@ pub(super) async fn not_sent(
     failure: Option<&str>,
 ) -> Result<Applied, StoreError> {
     let mut tx = pool.begin_write().await?;
+    let mut names = Vec::with_capacity(3);
     let command = Command::NotSent {
         attempt: attempt.clone(),
         reason,
     };
+    names.push(command.name());
     let mut applied = apply_in(&mut tx, rt, goal_id, command).await?;
     if let Some(then) = then {
+        names.push(then.name());
         let next = apply_in(&mut tx, rt, goal_id, then).await?;
         applied.goals = next.goals;
         applied.stop_workers.extend(next.stop_workers);
@@ -144,12 +156,14 @@ pub(super) async fn not_sent(
                     "{CLAIM_EXPIRED}: {expired} sends took longer than ten minutes to be typed"
                 )),
             };
+            names.push(block.name());
             let next = apply_in(&mut tx, rt, goal_id, block).await?;
             applied.goals = next.goals;
         }
     }
     tx.commit().await?;
-    announce(pool, rt, &applied).await;
+    crash_points(&names);
+    announce(rt, &applied);
     Ok(applied)
 }
 
@@ -166,10 +180,12 @@ pub(super) async fn started(
         attempt: attempt.clone(),
         session: session.to_owned(),
     };
+    let name = command.name();
     let applied = apply_in(&mut tx, rt, goal_id, command).await?;
     pane::record_target_run(&mut tx, &attempt.run_id, target_run).await?;
     tx.commit().await?;
-    announce(pool, rt, &applied).await;
+    crash_points(&[name]);
+    announce(rt, &applied);
     Ok(applied)
 }
 
@@ -235,10 +251,12 @@ pub(super) async fn steered(
             )))
         }
     };
+    let name = result.name();
     let applied = apply_in(&mut tx, rt, goal_id, result).await?;
     pane::record_request(&mut tx, &run_id, request_id).await?;
     tx.commit().await?;
-    announce(pool, rt, &applied).await;
+    crash_points(&[name]);
+    announce(rt, &applied);
     Ok(())
 }
 
@@ -252,9 +270,12 @@ pub(super) async fn steer_refused(
 ) -> Result<(), StoreError> {
     let mut tx = pool.begin_write().await?;
     pane::ask_stop(&mut tx, &attempt.run_id, &chrono::Utc::now().to_rfc3339()).await?;
-    let applied = apply_in(&mut tx, rt, goal_id, Command::SteerRefused { attempt }).await?;
+    let command = Command::SteerRefused { attempt };
+    let name = command.name();
+    let applied = apply_in(&mut tx, rt, goal_id, command).await?;
     tx.commit().await?;
-    announce(pool, rt, &applied).await;
+    crash_points(&[name]);
+    announce(rt, &applied);
     Ok(())
 }
 
@@ -318,10 +339,12 @@ pub(super) async fn end_stopped(
             reason: NotSentReason::Held,
         }
     };
+    let name = command.name();
     match apply_in(&mut tx, rt, goal_id, command).await {
         Ok(applied) => {
             tx.commit().await?;
-            announce(pool, rt, &applied).await;
+            crash_points(&[name]);
+            announce(rt, &applied);
             Ok(())
         }
         Err(StoreError::Refused(_)) => Ok(()),
@@ -440,7 +463,9 @@ pub(super) async fn end_recorded_run(
     let Some(attempt) = live_attempt(&work, run_id) else {
         return Ok(());
     };
+    let mut names = Vec::with_capacity(2);
     if let Some(unrecorded) = unrecorded_steer(&work, &attempt) {
+        names.push(unrecorded.name());
         apply_in(&mut tx, rt, goal_id, unrecorded)
             .await
             .map_err(store_error)?;
@@ -450,11 +475,13 @@ pub(super) async fn end_recorded_run(
         outcome,
         usage: None,
     };
+    names.push(command.name());
     let applied = apply_in(&mut tx, rt, goal_id, command)
         .await
         .map_err(store_error)?;
     tx.commit().await?;
-    announce(pool, rt, &applied).await;
+    crash_points(&names);
+    announce(rt, &applied);
     Ok(())
 }
 

@@ -1,6 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::*;
+use crate::supervisor::work_call::parse_work_call;
 use crate::supervisor::work_router::{WorkScopeKind, WorkToolRouter};
 use crate::supervisor::{bind_project_host, create_project, ensure_identity};
 
@@ -478,6 +479,37 @@ async fn a_hub_event_turn_only_reads_and_its_submit_waits_for_the_owner() {
     assert!(
         detail.is_some_and(|detail| detail.contains(super::super::app_work::HUB_EVENT_NEEDS_OWNER))
     );
+}
+
+#[test]
+fn an_action_item_takes_exactly_one_resolution() {
+    let parse = |payload: Value| {
+        parse_work_call(&json!({"action": "action_item_resolve", "payload": payload}))
+    };
+    assert!(parse(json!({"item": "inbox:1", "told_owner": true})).is_ok());
+    for payload in [
+        json!({"item": "inbox:1"}),
+        json!({"item": "inbox:1", "goal": "g1", "told_owner": true}),
+        json!({"item": "inbox:1", "dismissed": "   "}),
+        json!({"item": "inbox:1", "told_owner": false}),
+        json!({"item": " ", "told_owner": true}),
+    ] {
+        let refused = parse(payload.clone()).unwrap_err();
+        assert_eq!(refused.code, "SUPERVISOR_WORK_INVALID", "{payload}");
+    }
+}
+
+#[tokio::test]
+async fn an_action_item_is_not_closed_with_an_unknown_goal() {
+    let refused = handle_action_item_resolve(
+        &owned_pool().await,
+        "inbox:1",
+        Resolution::Goal("missing-goal".to_owned()),
+        1_700_000_000_000,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "SUPERVISOR_WORK_INVALID");
 }
 
 /// A hub event of a member's work gets no more than the member has.

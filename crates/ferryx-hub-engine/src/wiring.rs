@@ -95,17 +95,6 @@ impl ferryx_hub_lanes::ports::LanePorts for Wiring {
         settlement::reject_claim(pool, rt, lane, reasons).await
     }
 
-    async fn report_settled(
-        &self,
-        pool: &SqlitePool,
-        rt: &SupervisorRuntime,
-        goal_id: &str,
-    ) -> Result<(), SupervisorError> {
-        goal_report::report_settled(pool, rt, goal_id)
-            .await
-            .map(|_| ())
-    }
-
     async fn cron_event(&self, body: &str, lead: &str) -> Result<bool, HubError> {
         cron_remediate::handle_event(body, lead).await
     }

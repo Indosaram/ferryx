@@ -1666,28 +1666,21 @@ impl Dispatcher {
     ) -> Result<Launch, SupervisorError> {
         let paired = crate::paired_lane::current();
         let refused = |step: &str, refusal: HostRefusal| {
-            let code = if refusal.code == PAIRED_HOST_UNREACHABLE {
-                PAIRED_HOST_UNREACHABLE
+            let (code, kind) = if refusal.code == PAIRED_HOST_UNREACHABLE {
+                (PAIRED_HOST_UNREACHABLE, BlockKind::HostUnreachable)
             } else {
-                REMOTE_LAUNCH_UNAVAILABLE
+                (REMOTE_LAUNCH_UNAVAILABLE, BlockKind::SetupMissing)
             };
-            format!(
+            let detail = format!(
                 "{code}: host {host} did not {step} for lane {}: {refusal}",
                 goal.lane_key
-            )
-        };
-        let held_as = |detail: &str| {
-            if detail.starts_with(PAIRED_HOST_UNREACHABLE) {
-                BlockKind::HostUnreachable
-            } else {
-                BlockKind::SetupMissing
-            }
+            );
+            (kind, detail)
         };
         if let Some(refusal) = unreported {
-            let detail = refused("report its resources", refusal);
+            let (kind, detail) = refused("report its resources", refusal);
             return Ok(Launch::Held(
-                self.hold(claimed, attempt, held_as(&detail), detail)
-                    .await?,
+                self.hold(claimed, attempt, kind, detail).await?,
             ));
         }
         let live_checkout = super::system_work::is_cron_goal(&self.pool, &goal.goal_id).await?;
@@ -1708,10 +1701,9 @@ impl Dispatcher {
                 .await
                 .map_err(|error| SupervisorError::Storage(error.to_string()))?,
                 Err(refusal) => {
-                    let detail = refused("create the lane worktree", refusal);
+                    let (kind, detail) = refused("create the lane worktree", refusal);
                     return Ok(Launch::Held(
-                        self.hold(claimed, attempt, held_as(&detail), detail)
-                            .await?,
+                        self.hold(claimed, attempt, kind, detail).await?,
                     ));
                 }
             },
@@ -1734,10 +1726,9 @@ impl Dispatcher {
         match paired.launch_agent_pane(host, &cwd, &lane).await {
             Ok(launched) => self.bind_launched(goal, claimed, attempt, launched).await,
             Err(refusal) => {
-                let detail = refused("launch a lane agent", refusal);
+                let (kind, detail) = refused("launch a lane agent", refusal);
                 Ok(Launch::Held(
-                    self.hold(claimed, attempt, held_as(&detail), detail)
-                        .await?,
+                    self.hold(claimed, attempt, kind, detail).await?,
                 ))
             }
         }

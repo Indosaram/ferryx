@@ -303,6 +303,7 @@ struct QueuedEvent {
     subject_id: Option<String>,
     state_id: Option<String>,
     wake_policy: String,
+    batch_due_at_ms: Option<i64>,
     created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -310,8 +311,10 @@ struct QueuedEvent {
 /// (the owner DM); routine ones go to the home channel session. A group is admitted when its
 /// oldest event is 30s old (urgent kinds at once), the target had no delivery in the last 30s
 /// and `admit` accepts the turn (false while the session is busy). Events are collapsed per
-/// (lane, kind) to the newest body, quiet ones are receipted as `jev_skip`, and the rest are
-/// receipted after delivery. An event whose lead is not a session key (the old `meta` lead) can
+/// (lane, kind) to the newest body (action-loop events only when their bodies are equal), quiet
+/// ones are receipted as `jev_skip`, and the rest are receipted after delivery. A group with only
+/// quiet events starts a turn once an action-loop batch is due, outside quiet hours; a turn takes
+/// one such batch. An event whose lead is not a session key (the old `meta` lead) can
 /// never be delivered and is receipted as misrouted.
 type EventRow = (
     i64,
@@ -323,6 +326,7 @@ type EventRow = (
     Option<String>,
     String,
     String,
+    Option<i64>,
 );
 
 pub async fn dispatch_tick<A, F>(
@@ -337,7 +341,7 @@ where
 {
     let stamp = now.to_rfc3339();
     let rows: Vec<EventRow> = sqlx::query_as(
-        "SELECT id, lane_key, lead_session_key, kind, body, subject_id, state_id, wake_policy, created_at FROM lane_events
+        "SELECT id, lane_key, lead_session_key, kind, body, subject_id, state_id, wake_policy, created_at, batch_due_at_ms FROM lane_events
          WHERE delivered_at IS NULL AND (release_at IS NULL OR release_at <= ?)
          ORDER BY id",
     )
@@ -346,7 +350,9 @@ where
     .await?;
     let mut misrouted = Vec::new();
     let mut groups = std::collections::BTreeMap::<String, Vec<QueuedEvent>>::new();
-    for (id, lane_key, lead, kind, body, subject_id, state_id, wake_policy, created_at) in rows {
+    for row in rows {
+        let (id, lane_key, lead, kind, body, subject_id, state_id, wake_policy, created_at, due) =
+            row;
         if kind == "cron_problem" {
             // One bad cron problem must not block every other lead's events.
             let taken = crate::ports::ports().cron_event(&body, &lead).await;
@@ -422,6 +428,7 @@ where
             subject_id,
             state_id,
             wake_policy,
+            batch_due_at_ms: due,
             created_at,
         };
         let target = if owner_dm_worthy(&event.kind, &event.body) {
@@ -450,7 +457,13 @@ where
         let Some(oldest) = events.iter().map(|event| event.created_at).min() else {
             continue;
         };
-        if !events.iter().any(|event| event.wake_policy == "wake") {
+        let batch_due = !crate::autonomy::in_quiet_hours(now)
+            && events.iter().any(|event| {
+                event
+                    .batch_due_at_ms
+                    .is_some_and(|due| due <= now.timestamp_millis())
+            });
+        if !batch_due && !events.iter().any(|event| event.wake_policy == "wake") {
             continue;
         }
         if !batch_window_elapsed(oldest, now)
@@ -479,19 +492,26 @@ where
         let Ok(session) = SessionKey::from_storage_key(&target) else {
             continue;
         };
+        // One action-loop batch per turn; the next one waits for the next turn.
+        let mut batches = 0;
         let quiet_events = events
             .iter()
             .filter(|event| event.wake_policy == "quiet")
+            .filter(|event| {
+                batches += usize::from(event.batch_due_at_ms.is_some());
+                event.batch_due_at_ms.is_none() || batches == 1
+            })
             .cloned()
             .collect::<Vec<_>>();
-        let mut collapsed =
-            std::collections::BTreeMap::<(Option<String>, String), (QueuedEvent, Vec<i64>)>::new();
+        let mut collapsed = std::collections::BTreeMap::new();
         for event in events
             .into_iter()
             .filter(|event| event.wake_policy == "wake")
         {
+            // Each action-loop body lists its own items, so only equal ones collapse.
+            let items = (event.kind == "action_loop").then(|| event.body.clone());
             let entry = collapsed
-                .entry((event.lane_key.clone(), event.kind.clone()))
+                .entry((event.lane_key.clone(), event.kind.clone(), items))
                 .or_insert_with(|| (event.clone(), Vec::new()));
             entry.1.push(event.id);
             if event.id >= entry.0.id {
@@ -517,20 +537,24 @@ where
             .iter()
             .flat_map(|(_, ids)| ids.iter().copied())
             .collect();
-        if ids.is_empty() {
+        if ids.is_empty() && !batch_due {
             continue;
         }
         let mut all_ids = ids;
         all_ids.extend(quiet_events.iter().map(|event| event.id));
-        let lines = selected
+        let mut lines = selected
             .iter()
             .map(|(event, _)| {
-                let body: String = event
-                    .body
-                    .chars()
-                    .take(600)
-                    .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
-                    .collect();
+                let body = if event.kind == "action_loop" {
+                    event.body.clone()
+                } else {
+                    event
+                        .body
+                        .chars()
+                        .take(600)
+                        .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+                        .collect()
+                };
                 format!(
                     "{} {}: {}",
                     event.lane_key.as_deref().unwrap_or("-"),
@@ -539,27 +563,24 @@ where
                 )
             })
             .collect::<Vec<_>>();
-        let quiet_block = quiet_events
-            .iter()
-            .map(|event| {
-                format!(
-                    "{} {}: {}",
-                    event.lane_key.as_deref().unwrap_or("-"),
-                    event.kind,
-                    event.body.chars().take(600).collect::<String>()
-                )
-            })
-            .collect::<Vec<_>>();
-        let lines = if quiet_block.is_empty() {
-            lines.join("\n")
-        } else {
+        if !quiet_events.is_empty() {
+            lines.push("[QUIET_EVENTS]".to_owned());
+        }
+        lines.extend(quiet_events.iter().map(|event| {
+            // A batch is never cut: every item in it is marked as handed over.
+            let limit = if event.kind == "action_loop" {
+                usize::MAX
+            } else {
+                600
+            };
             format!(
-                "{}\n[QUIET_EVENTS]\n{}",
-                lines.join("\n"),
-                quiet_block.join("\n")
+                "{} {}: {}",
+                event.lane_key.as_deref().unwrap_or("-"),
+                event.kind,
+                event.body.chars().take(limit).collect::<String>()
             )
-        };
-        if !admit(session, format!("[LANE_EVENT]\n{lines}")).await {
+        }));
+        if !admit(session, format!("[LANE_EVENT]\n{}", lines.join("\n"))).await {
             continue;
         }
         tracing::info!(lead_session_key = %target, events = all_ids.len(), "lane event admitted to lead turn");
@@ -623,9 +644,7 @@ async fn receipt(pool: &SqlitePool, ids: &[i64], stamp: &str, reason: &str) -> R
         .execute(pool)
         .await?;
     }
-    // Delivery to the lead (or the goal's wake) is the handling of the action-loop items the
-    // events carry; without this they stayed `enqueued` and were re-listed every 30 min.
-    crate::autonomy::close_delivered(pool, ids, reason, stamp).await?;
+    crate::autonomy::mark_delivered(pool, ids, reason, stamp).await?;
     Ok(())
 }
 
@@ -746,6 +765,86 @@ pub fn sibling_claim_busy(error: &crate::HubError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs one tick and returns the text of each turn it started.
+    async fn turns_at(pool: &SqlitePool, now: chrono::DateTime<chrono::Utc>) -> Vec<String> {
+        let mut turns = Vec::new();
+        dispatch_tick(
+            pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            now,
+            |_, text| {
+                turns.push(text);
+                async { true }
+            },
+        )
+        .await
+        .unwrap();
+        turns
+    }
+
+    /// Only quiet items used to start no turn at all until they expired after 72 h.
+    #[tokio::test]
+    async fn quiet_items_alone_start_a_turn_of_twenty_after_thirty_minutes() {
+        let pool = crate::storage::memory().await.unwrap();
+        let dm = SessionKey::new("slack", None::<String>, "D0DM", None::<String>, "U0OWNER")
+            .with_bot_id("U0BOT")
+            .storage_key();
+        // 12:00 KST, outside quiet hours.
+        let start = chrono::DateTime::parse_from_rfc3339("2026-10-22T03:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        for n in 0..25 {
+            let id = format!("i{n:02}");
+            sqlx::query("INSERT INTO inbox_items(id, source, source_ref, snippet, received_at, raw_hash, collected_at) VALUES(?,'imessage',?,'ping',?,'h',?)")
+                .bind(&id)
+                .bind(&id)
+                .bind(start.to_rfc3339())
+                .bind(start.to_rfc3339())
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO inbox_decisions(item_id, class, reason, status, decided_at) VALUES(?,'bot','r','open',?)")
+                .bind(&id)
+                .bind(start.to_rfc3339())
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let action_loop = crate::autonomy::ActionLoop::new(pool.clone(), dm);
+        action_loop.flush(start).await.unwrap().expect("listed");
+        let early = start + chrono::Duration::minutes(29);
+        assert!(turns_at(&pool, early).await.is_empty());
+        let due = start + chrono::Duration::minutes(31);
+        let first = turns_at(&pool, due).await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].matches("[inbox:").count(), 20);
+        let second = turns_at(&pool, due + chrono::Duration::minutes(1)).await;
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].matches("[inbox:").count(), 5);
+        for n in 0..25 {
+            let closed = crate::autonomy::resolve_item(
+                &pool,
+                &format!("inbox:i{n:02}"),
+                crate::autonomy::Resolution::Dismissed("no action needed".into()),
+                due.timestamp_millis(),
+            )
+            .await
+            .unwrap();
+            assert!(closed);
+        }
+        let open: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM action_loop_outcomes
+              WHERE status <> 'executed' OR delivered_at_ms IS NULL OR result IS NOT 'dismissed'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(open, 0);
+        assert!(turns_at(&pool, start + chrono::Duration::hours(72))
+            .await
+            .is_empty());
+    }
 
     #[tokio::test]
     async fn an_event_is_delivered_once() {

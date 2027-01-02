@@ -1149,7 +1149,7 @@ async fn hold_with(
         return Ok(skipped(REVISION_CONFLICT));
     };
     tx.commit().await?;
-    held(pool, rt, &goal.goal_id, &applied, detail).await
+    Ok(held(rt, &applied, detail))
 }
 
 async fn open_hold(
@@ -1187,19 +1187,12 @@ async fn set_detail(
     Ok(())
 }
 
-async fn held(
-    pool: &SqlitePool,
-    rt: &SupervisorRuntime,
-    goal_id: &str,
-    applied: &Applied,
-    detail: String,
-) -> Result<Verification, SupervisorError> {
+fn held(rt: &SupervisorRuntime, applied: &Applied, detail: String) -> Verification {
     super::announce_work(rt, applied);
-    super::after_settle(pool, rt, goal_id, RunState::AwaitingOwner).await;
-    Ok(Verification::Held {
+    Verification::Held {
         state: RunState::AwaitingOwner,
         detail,
-    })
+    }
 }
 
 /// Holds a publishing job's goal for the owner's approved rerun. The problem is read again in
@@ -1232,9 +1225,7 @@ pub async fn hold_publish(
         return Ok(Some(skipped(REVISION_CONFLICT)));
     };
     tx.commit().await?;
-    held(pool, rt, &goal.goal_id, &applied, detail)
-        .await
-        .map(Some)
+    Ok(Some(held(rt, &applied, detail)))
 }
 
 /// One corrective run for request `judged`: `CheckFailed`, which counts the rework turn and
@@ -1344,7 +1335,7 @@ pub(super) async fn correct_goal(
         let summary = format!("{asked} (the turn budget ran out with {unproven} unproven)");
         let turn_ref = last_settled(pool, &goal.goal_id).await;
         lessons_hurt(pool, judge, &goal.goal_id, &summary, turn_ref.as_deref()).await;
-        return held(pool, rt, &goal.goal_id, &applied, detail).await;
+        return Ok(held(rt, &applied, detail));
     }
     super::announce_work(rt, &applied);
     tracing::info!(goal = %goal.goal_id, code, %unproven, %request_id, "a corrective run is queued");
@@ -1512,7 +1503,7 @@ pub struct CompletionHandler {
 impl CompletionHandler {
     pub fn new(pool: SqlitePool, driver: CompletionDriver) -> Self {
         Self {
-            state: StateHandler::new(pool, Arc::clone(&driver.runtime)),
+            state: StateHandler,
             driver,
         }
     }

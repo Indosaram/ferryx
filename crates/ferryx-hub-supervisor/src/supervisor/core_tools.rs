@@ -208,6 +208,10 @@ pub static TOOLS: &[CoreTool] = &[
         "Give the verdict Ferryx asked for on a goal's run, once: complete closes the goal (only \
          when every check Ferryx ran passed); rework sends it back with reason as the worker's \
          instruction and operations as what that needs."),
+    tool!("action_item_resolve", "action_item_resolve", true, ["item"],
+        {"item": text(), "goal": text(), "dismissed": text(), "told_owner": boolean()},
+        "Close a self-handled action item with exactly one of goal (the goal id created for it), \
+         dismissed (the reason) or told_owner (true, after telling the owner)."),
 ];
 
 /// Which tools a turn may call.

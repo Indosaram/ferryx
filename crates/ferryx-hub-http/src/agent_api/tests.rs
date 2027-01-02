@@ -48,7 +48,15 @@ async fn lanes_carry_status_pause_brief_and_notifying_transitions() {
     let brief = std::env::temp_dir().join(format!("agent-api-brief-{}.md", std::process::id()));
     std::fs::write(&brief, "# Fix it\n\nbody").unwrap();
     lane(&pool, "a", "working", brief.to_str().unwrap()).await;
-    lane(&pool, "bb", "working", "").await;
+    let goal = ferryx_hub_work::testkit::admit(&pool, "bb")
+        .await
+        .unwrap()
+        .goal_id;
+    let held: String = sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
+        .bind(&goal)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     crate::lanes::state::transition(
         &pool,
         "a",
@@ -60,7 +68,7 @@ async fn lanes_carry_status_pause_brief_and_notifying_transitions() {
     crate::lanes::pause::pause(
         &pool,
         &crate::supervisor::SupervisorRuntime::of_test_thread(),
-        "bb",
+        &held,
         "session:lead",
     )
     .await
@@ -82,10 +90,10 @@ async fn lanes_carry_status_pause_brief_and_notifying_transitions() {
     assert_eq!(transitions[0]["to_status"], "blocked");
     assert_eq!(transitions[0]["reason"], "stuck");
     assert!(transitions[0]["at"].is_string());
-    // A pause keeps the status, so it is not a transition.
+    // A goal's lane shows its pause as blocked.
+    assert_eq!(lanes[1]["key"], held.as_str());
     assert_eq!(lanes[1]["paused"], true);
-    assert_eq!(lanes[1]["brief"], "");
-    assert_eq!(lanes[1]["transitions"], json!([]));
+    assert_eq!(lanes[1]["status"], "blocked");
     // The mirror tables are untouched.
     let issues: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tracker_issues")
         .fetch_one(&pool)
@@ -98,6 +106,9 @@ async fn lanes_carry_status_pause_brief_and_notifying_transitions() {
 #[tokio::test]
 async fn creating_a_lane_opens_it_queued_with_its_brief_and_thread() {
     let pool = crate::storage::memory().await.unwrap();
+    crate::supervisor::provision_owner(&pool, "qa-owner", "qa", "qa:qa", "local", "/work/.git")
+        .await
+        .unwrap();
     let app = router_with(pool.clone(), None);
     let (status, _) = call(&app, "POST", "/lanes", r#"{"title":"x","cwd":"/w"}"#).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -118,12 +129,41 @@ async fn creating_a_lane_opens_it_queued_with_its_brief_and_thread() {
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let lane = &body["lane"];
+    let mut keys: Vec<String> = lane.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        vec![
+            "brief",
+            "brief_path",
+            "created_at",
+            "cwd",
+            "key",
+            "model",
+            "paused",
+            "status",
+            "title",
+            "transitions",
+        ]
+    );
     let key = lane["key"].as_str().unwrap();
-    assert!(key.starts_with("agt-7-"), "{key}");
+    assert!(key.starts_with("sv-"), "{key}");
     assert_eq!(lane["status"], "queued");
     assert_eq!(lane["title"], "Import the ledger");
     assert_eq!(lane["cwd"], "/work");
     assert_eq!(lane["paused"], false);
+    let lane_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lanes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(lane_count, 1);
+    let goal_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_goals WHERE lane_key = ?")
+            .bind(key)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(goal_count, 1);
     let (done, thread): (String, Option<String>) =
         sqlx::query_as("SELECT done_signals, thread_channel_id FROM lanes WHERE key = ?")
             .bind(key)
@@ -141,6 +181,44 @@ async fn creating_a_lane_opens_it_queued_with_its_brief_and_thread() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(body["error"].as_str().unwrap().contains("thread binding"));
+}
+
+#[tokio::test]
+async fn creating_a_lane_without_an_owner_returns_conflict_and_writes_nothing() {
+    let pool = crate::storage::memory().await.unwrap();
+    let app = router_with(pool.clone(), None);
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/lanes",
+        &json!({
+            "title": "Import the ledger",
+            "brief": "Owner request: import it",
+            "cwd": "/work",
+            "done": "merged acme/app#12",
+            "key_base": "AGT-7",
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("NO_SUPERVISOR_OWNER"),
+        "{body}"
+    );
+    let lane_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lanes")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let goal_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_goals")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(lane_count, 0);
+    assert_eq!(goal_count, 0);
 }
 
 #[tokio::test]

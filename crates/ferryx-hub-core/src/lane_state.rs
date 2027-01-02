@@ -109,10 +109,6 @@ impl LaneStatus {
             }
         }
     }
-
-    pub fn can_transition_to(self, to: LaneStatus, reason: Option<&str>) -> bool {
-        to.allowed_from(reason).contains(&self)
-    }
 }
 
 impl std::fmt::Display for LaneStatus {

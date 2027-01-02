@@ -24,7 +24,7 @@ use super::completion::{correct_goal, hold_goal, RunEvidence, REVISION_CONFLICT,
 use super::dispatcher::LANE_PAUSED;
 use super::goal_delivery::Mode;
 use super::{
-    announce_work, goal_of, require_binding, require_holder, work_error, RunState, SupervisorError,
+    announce_work, goal_of, require_binding, require_holder, work_error, SupervisorError,
     SupervisorGoal, SupervisorRuntime,
 };
 use crate::goals::types::RequirementStatus;
@@ -244,7 +244,7 @@ pub async fn record_claim(
     tx.commit().await?;
     announce_work(rt, &applied);
     if done {
-        after_done(pool, rt, &goal.goal_id, &claim.run.request_id).await;
+        after_done(pool, &goal.goal_id, &claim.run.request_id).await;
         let request = CloseRequest {
             key: &goal.lane_key,
             reason: SETTLED_REASON,
@@ -267,7 +267,6 @@ pub async fn record_claim(
     )
     .await
     .map_err(storage)?;
-    rt.due_signal().notify_one();
     Ok(Claimed::Open { close_at })
 }
 
@@ -299,8 +298,7 @@ async fn mark_met(
     Ok(())
 }
 
-async fn after_done(pool: &SqlitePool, rt: &SupervisorRuntime, goal_id: &str, request_id: &str) {
-    super::after_settle(pool, rt, goal_id, RunState::Completed).await;
+async fn after_done(pool: &SqlitePool, goal_id: &str, request_id: &str) {
     if let Err(error) = super::lessons::goal_completed(pool, goal_id, Some(request_id)).await {
         tracing::warn!(%error, goal = %goal_id, "injected lessons were not marked helped");
     }
@@ -349,7 +347,7 @@ pub async fn complete_claim(
         Ok(applied) => announce_work(rt, &applied),
         Err(reason) => return Ok(ClaimClose::Stale(reason)),
     }
-    after_done(pool, rt, &goal_id, &record.run.request_id).await;
+    after_done(pool, &goal_id, &record.run.request_id).await;
     Ok(ClaimClose::Completed)
 }
 

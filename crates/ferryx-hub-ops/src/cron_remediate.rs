@@ -10,8 +10,8 @@
 //!   goal waits for the owner's `ferryx hub cron approve-rerun` instead. The fix stays
 //!   uncommitted in the live checkout, so the settlement gate does not refuse it as unsent
 //!   work. A natural recovery before the goal's own verifier run succeeded cancels the goal
-//!   `CRON_RECOVERED`. A hub with no supervisor owner to admit the goal for opens a
-//!   `cron-fix-*` remediation lane instead, which settles only when a hub-owned rerun verifies;
+//!   `CRON_RECOVERED`. A hub with no supervisor owner to admit the goal for records the problem
+//!   and its owner alert and opens no lane;
 //! - login, quota, or payment trouble goes to the owner;
 //! - a host/environment fault (a missing working directory, script or program, recorded by
 //!   `cron_exec` before any judge call) is one owner incident per missing path, whichever jobs
@@ -994,17 +994,17 @@ pub struct LaneRequest {
     pub lead: String,
 }
 
-/// How a script bug's fix was opened.
+/// What became of a script bug's fix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Opened {
-    /// A legacy `cron-fix-*` remediation lane under the request's key.
-    Lane,
     /// A supervisor goal, whose lane the problem now names.
     Goal { goal_id: String, lane_key: String },
     /// Nothing was opened: the owner has to act first (`CRON_NO_PROJECT`).
     NeedsOwner { code: &'static str, detail: String },
 }
 
+/// The hub has no supervisor owner, so no cron repair goal can be admitted.
+pub const CRON_NO_OWNER: &str = "NO_SUPERVISOR_OWNER";
 /// The job's working directory is in no supervisor project, so no goal can be admitted.
 pub const CRON_NO_PROJECT: &str = "CRON_NO_PROJECT";
 /// The job's working directory is not a git checkout: its goal waits for the owner.
@@ -1013,21 +1013,14 @@ pub const CRON_CWD_NOT_GIT: &str = "CRON_CWD_NOT_GIT";
 pub const CRON_VERIFY_TOO_SLOW: &str = "CRON_VERIFY_TOO_SLOW";
 /// A publishing job's fix is staged; it completes only after the owner's approved rerun.
 pub const CRON_PUBLISH_APPROVAL: &str = "CRON_PUBLISH_APPROVAL";
-/// Cancel detail of a cron goal whose job succeeded on its own.
-pub const CRON_RECOVERED: &str = "CRON_RECOVERED";
+pub use crate::supervisor::request::CRON_RECOVERED;
 /// Longest median run, in seconds, whose run-now receipt still fits the verifier's 120 s limit.
 pub const VERIFY_MAX_MEDIAN_SECS: f64 = 100.0;
 
 #[async_trait]
 pub trait Runtime: Send + Sync {
-    async fn open_lane(&self, request: LaneRequest) -> Result<()>;
-    /// Opens the fix of a script bug: a legacy lane unless the runtime admits supervisor goals.
-    async fn open_work(&self, request: LaneRequest) -> Result<Opened> {
-        self.open_lane(request).await.map(|()| Opened::Lane)
-    }
-    async fn update_lane(&self, _request: LaneRequest) -> Result<()> {
-        Ok(())
-    }
+    /// Opens the fix of a script bug as a supervisor goal.
+    async fn open_work(&self, request: LaneRequest) -> Result<Opened>;
     async fn rerun(&self, job: &str, approved: bool) -> Result<RunReceipt>;
     async fn quota_check(&self) -> Result<Value>;
     async fn log_excerpt(&self, job: &str) -> Result<String>;
@@ -1541,66 +1534,70 @@ impl Remediator {
                 self.verify_once(id).await?;
             }
             "script_bug_needs_fix" | "transient_retry_once" => {
-                let runs: Vec<(String, Option<String>)> = sqlx::query_as(
-                    "SELECT status, error FROM cron_runs WHERE job_id = ? ORDER BY started_at DESC LIMIT 3",
-                )
-                .bind(&problem.job_id)
-                .fetch_all(&self.pool)
-                .await?;
-                let logs = self.runtime.log_excerpt(&problem.job_id).await?;
-                let request = make_lane(
-                    &problem,
-                    &expression,
-                    &payload,
-                    &key,
-                    lead,
-                    &runs,
-                    output.as_deref(),
-                    &logs,
-                )?;
-                let opened = if reuse_active_lane {
-                    self.runtime.update_lane(request).await?;
-                    Opened::Lane
-                } else {
-                    match self.runtime.open_work(request).await {
+                // An active lane already carries the job's fix: nothing more is opened.
+                if !reuse_active_lane {
+                    let runs: Vec<(String, Option<String>)> = sqlx::query_as(
+                        "SELECT status, error FROM cron_runs WHERE job_id = ? ORDER BY started_at DESC LIMIT 3",
+                    )
+                    .bind(&problem.job_id)
+                    .fetch_all(&self.pool)
+                    .await?;
+                    let logs = self.runtime.log_excerpt(&problem.job_id).await?;
+                    let request = make_lane(
+                        &problem,
+                        &expression,
+                        &payload,
+                        &key,
+                        lead,
+                        &runs,
+                        output.as_deref(),
+                        &logs,
+                    )?;
+                    let opened = match self.runtime.open_work(request).await {
                         Ok(opened) => opened,
                         Err(error) => {
-                            // A live remediation lane holds the one pane: hand the problem back
-                            // rather than leaving it 'remediating' with nothing that could ever
-                            // settle it.
+                            // Hand the problem back rather than leaving it 'remediating' with
+                            // nothing that could ever settle it.
                             release_claim(&self.pool, id, &problem.detail).await?;
                             return Err(error);
                         }
-                    }
-                };
-                match opened {
-                    Opened::Lane => {}
-                    Opened::Goal { lane_key, .. } => {
-                        // The goal's verifier, not an immediate owner ask, decides a publishing
-                        // fix: its goal waits for the owner once the fix is staged.
-                        sqlx::query("UPDATE cron_problems SET lane_key = ? WHERE id = ?")
-                            .bind(&lane_key)
-                            .bind(id.to_string())
-                            .execute(&self.pool)
+                    };
+                    match opened {
+                        Opened::Goal { lane_key, .. } => {
+                            // The goal's verifier, not an immediate owner ask, decides a publishing
+                            // fix: its goal waits for the owner once the fix is staged.
+                            sqlx::query("UPDATE cron_problems SET lane_key = ? WHERE id = ?")
+                                .bind(&lane_key)
+                                .bind(id.to_string())
+                                .execute(&self.pool)
+                                .await?;
+                            return Ok(());
+                        }
+                        Opened::NeedsOwner { code, detail } => {
+                            sqlx::query("UPDATE cron_problems SET lane_key = NULL WHERE id = ?")
+                                .bind(id.to_string())
+                                .execute(&self.pool)
+                                .await?;
+                            problem.lane_key = None;
+                            let todo = if code == CRON_NO_OWNER {
+                                text(
+                                    "허브에 감독자 소유자를 설정",
+                                    "set a supervisor owner for the hub",
+                                )
+                            } else {
+                                text(
+                                    "이 작업의 작업 디렉터리를 감독자 프로젝트에 등록",
+                                    "add this job's working directory to a supervisor project",
+                                )
+                            };
+                            self.needs_owner(
+                                &problem,
+                                &Outcome::NeedsOwner(todo),
+                                Some(&format!("{code}: {detail}")),
+                            )
                             .await?;
-                        return Ok(());
-                    }
-                    Opened::NeedsOwner { code, detail } => {
-                        sqlx::query("UPDATE cron_problems SET lane_key = NULL WHERE id = ?")
-                            .bind(id.to_string())
-                            .execute(&self.pool)
-                            .await?;
-                        problem.lane_key = None;
-                        self.needs_owner(
-                            &problem,
-                            &Outcome::NeedsOwner(text(
-                                "이 작업의 작업 디렉터리를 감독자 프로젝트에 등록",
-                                "add this job's working directory to a supervisor project",
-                            )),
-                            Some(&format!("{code}: {detail}")),
-                        )
-                        .await?;
-                        return Ok(());
+                            return Ok(());
+                        }
                     }
                 }
                 if publishes {
@@ -2326,11 +2323,10 @@ pub fn make_lane(
     })
 }
 
-/// The hub's runtime: lanes in the hub database, reruns through the native runner, notices that
+/// The hub's runtime: goals in the hub database, reruns through the native runner, notices that
 /// need the owner in the owner DM and verified fixes in the home channel.
 pub struct HubRuntime {
     pub pool: SqlitePool,
-    pub briefs: PathBuf,
     /// The owner DM: needs-you notices.
     pub owner_session: Option<String>,
     /// The home channel: verified fixes. Falls back to the owner session.
@@ -2354,7 +2350,6 @@ impl HubRuntime {
             crate::supervisor_home::supervisor_home_in(&home, &crate::hub_env::active_bot());
         Self {
             pool,
-            briefs: hub_dir.join("cron-briefs"),
             owner_session,
             home_session: None,
             quota_url: quota_url_setting(),
@@ -2392,77 +2387,14 @@ impl Runtime for HubRuntime {
         Arc::clone(&self.supervisor)
     }
 
-    async fn open_lane(&self, request: LaneRequest) -> Result<()> {
-        tokio::fs::create_dir_all(&self.briefs).await?;
-        let brief = self.briefs.join(format!("{}.md", request.key));
-        tokio::fs::write(&brief, &request.brief).await?;
-        // Reap any abandoned queued remediation lane before claiming the sole live slot.
-        let _ = Remediator::reap_stale_queued_lanes(&self.pool).await?;
-        // One remediation pane at a time across every producer (a racing tick, an MCP call, a
-        // restart): the slot is reserved in the same transaction that inserts the lane, so two
-        // callers never both launch. A second problem waits for the live lane to settle.
-        let done_signals = match crate::lanes::signals::parse_signals(&request.done) {
-            Ok(signals) => serde_json::to_string(&signals)
-                .map_err(|error| HubError::message(error.to_string()))?,
-            Err(error) => return Err(HubError::message(error.to_string())),
-        };
-        let reserved = crate::lanes::state::insert_lane_sole_live(
-            &self.pool,
-            &request.key,
-            LANE_KEY_PREFIX,
-            &request.title,
-            &request.lead,
-            &request.cwd.to_string_lossy(),
-            &done_signals,
-        )
-        .await?;
-        if !reserved {
-            return Err(HubError::Io(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "a remediation lane is already live; this problem waits for it to settle",
-            )));
-        }
-        sqlx::query("UPDATE lanes SET brief_path = ? WHERE key = ?")
-            .bind(brief.to_string_lossy().as_ref())
-            .bind(&request.key)
-            .execute(&self.pool)
-            .await?;
-        // The lead hears about the new lane the way it hears about any lane question.
-        crate::lanes::dispatch::enqueue(
-            &self.pool,
-            &request.key,
-            &request.lead,
-            "question",
-            &json!({"lane": request.key, "brief": brief, "action": "cron remediation lane queued"})
-                .to_string(),
-        )
-        .await?;
-        Ok(())
-    }
-
     async fn open_work(&self, request: LaneRequest) -> Result<Opened> {
         if !goal_intake(&self.pool).await? {
-            self.open_lane(request).await?;
-            return Ok(Opened::Lane);
+            return Ok(Opened::NeedsOwner {
+                code: CRON_NO_OWNER,
+                detail: "no supervisor owner is configured to admit a cron repair goal".into(),
+            });
         }
         open_goal(&self.pool, &self.supervisor, &request).await
-    }
-
-    async fn update_lane(&self, request: LaneRequest) -> Result<()> {
-        // A supervisor goal already fixes this job; its verifier decides, so a repeated
-        // failure adds nothing for a lead to drive.
-        if crate::supervisor::supervisor_owns_lane(&self.pool, &request.key).await? {
-            return Ok(());
-        }
-        crate::lanes::dispatch::enqueue(
-            &self.pool,
-            &request.key,
-            &request.lead,
-            "question",
-            &json!({"lane": request.key, "brief": request.brief, "action": "another cron failure needs attention; update the existing remediation lane"}).to_string(),
-        )
-        .await?;
-        Ok(())
     }
 
     async fn rerun(&self, job: &str, approved: bool) -> Result<RunReceipt> {
@@ -2785,8 +2717,8 @@ pub async fn acknowledge_digest(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
-/// True when a script bug's fix becomes a supervisor goal: the installation has its one owner
-/// to admit it for. Otherwise the remediation lane path runs.
+/// True when a script bug's fix can become a supervisor goal: the installation has its one owner
+/// to admit it for. Otherwise no lane is opened and the owner is alerted.
 pub async fn goal_intake(pool: &SqlitePool) -> Result<bool> {
     Ok(crate::supervisor::admission::installation_owner(pool)
         .await
@@ -3088,8 +3020,7 @@ pub async fn follow_goals(pool: &SqlitePool) -> Result<usize> {
 }
 
 /// Cancels a supervisor goal whose cron job succeeded on its own, through the goal-control
-/// cancel path, with detail [`CRON_RECOVERED`]. Nothing is posted: a cancelled goal is not
-/// reported.
+/// cancel path, with detail [`CRON_RECOVERED`], which the notice relay does not post.
 async fn cancel_recovered(
     pool: &SqlitePool,
     rt: &crate::supervisor::SupervisorRuntime,
@@ -3428,7 +3359,6 @@ pub mod tests {
     /// The hub runtime with the owner DM set, posting nothing (its gate still records decisions).
     pub fn quiet_hub(pool: &SqlitePool, dir: &Path) -> Remediator {
         let mut hub = HubRuntime::new(pool.clone(), Some("owner-dm".into()));
-        hub.briefs = dir.join("briefs");
         hub.log_paths = vec![dir.join("missing.log")];
         hub.transport = false;
         Remediator {
@@ -3498,6 +3428,42 @@ pub mod tests {
             .unwrap();
             assert_eq!(pending, 0);
             assert!(runtime.outcomes.lock().unwrap().is_empty());
+        }
+
+        #[tokio::test]
+        async fn script_bug_without_owner_alerts_owner_and_opens_no_lane() {
+            let dir = job_checkout(true);
+            let (pool, id) = seeded(
+                "nightly",
+                json!({"name": "nightly", "workdir": dir.to_string_lossy(), "command": "true"}),
+                "Traceback (most recent call last): KeyError 'x'",
+            )
+            .await;
+            let remediator = quiet_hub(&pool, &dir);
+            remediator.on_problem(id, "lead").await.unwrap();
+
+            let row = problem(&pool, id).await.unwrap().unwrap();
+            assert_eq!(row.status, "needs_owner");
+            assert_eq!(row.lane_key, None);
+            let lanes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lanes")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(lanes, 0);
+            let goals: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_goals")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            assert_eq!(goals, 0);
+            let owner_items: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM inbox_decisions WHERE item_id = 'cron:job:nightly' AND status = 'open'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(owner_items, 1);
+
+            let _ = std::fs::remove_dir_all(&dir);
         }
     }
 }

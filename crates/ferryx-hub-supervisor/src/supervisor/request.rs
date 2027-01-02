@@ -20,7 +20,9 @@
 //! transaction.
 use std::sync::Arc;
 
-use ferryx_hub_work::store::{apply_in, load, open_blocks, Applied, Context, StoreError};
+use ferryx_hub_work::store::{
+    apply_in, load, open_blocks, shown_blocks, Applied, Context, StoreError,
+};
 use ferryx_hub_work::{BlockKind, BlockRef, Command, Phase, Refusal, RequestId, SendResolution};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -914,7 +916,7 @@ async fn correct_parts(
 /// Cancels `goal` at revision `expected` with `detail`, its open parts with it in one
 /// transaction, then asks each live worker to stop through `control` (`None` reports
 /// `not_available`). The goal-control `cancel` action and the hub's own cancels (a cron goal
-/// whose job recovered by itself, `CRON_RECOVERED`) share this one path. A handed-over session
+/// whose job recovered by itself, [`CRON_RECOVERED`]) share this one path. A handed-over session
 /// is the owner's own and is never stopped. Returns the worker stop's receipt.
 pub async fn cancel_goal(
     pool: &SqlitePool,
@@ -955,6 +957,15 @@ pub async fn cancel_goal(
         fields.insert("parts".into(), Value::Array(stops));
     }
     Ok(stop)
+}
+
+/// Cancel detail of a cron goal whose job succeeded on its own.
+pub const CRON_RECOVERED: &str = "CRON_RECOVERED";
+
+/// Whether the hub, not the owner, cancelled a goal whose stored detail is `detail`. Nobody is
+/// told: the job works again, or another goal replaces it.
+pub(super) fn cancelled_by_hub(detail: &str) -> bool {
+    detail.starts_with(CRON_RECOVERED) || detail == FAILED_GOAL_CANCELLED
 }
 
 /// The cancel detail of a failed goal the hub gives up on, so it cannot resume beside the goal
@@ -1113,7 +1124,6 @@ async fn resume(
         .await?;
     // The released lane starts a fresh active stretch: a hold set again alerts its lead again.
     super::hold::clear_active_in(&mut tx, &goal.lane_key).await?;
-    clear_lane_pause(&mut tx, &goal.lane_key).await?;
     note_released(&mut tx, &applied, &format!("resumed by {by}")).await?;
     // Nothing can follow without the owner: say so in the words he has always read.
     for work in applied.goals.iter().filter(|work| {
@@ -1635,41 +1645,6 @@ pub(super) async fn stop_worker(
     })
 }
 
-/// Clears a legacy lane pause row on a supervisor goal's lane, with its history line, inside
-/// the caller's transaction. False (nothing written) when the lane is not paused.
-async fn clear_lane_pause(
-    conn: &mut sqlx::SqliteConnection,
-    lane_key: &str,
-) -> Result<bool, RequestFailure> {
-    let now = crate::storage::now_rfc3339();
-    let cleared = sqlx::query(
-        "UPDATE lane_pauses SET resumed_at = ? WHERE lane_key = ? AND resumed_at IS NULL",
-    )
-    .bind(&now)
-    .bind(lane_key)
-    .execute(&mut *conn)
-    .await?;
-    if cleared.rows_affected() == 0 {
-        return Ok(false);
-    }
-    let status: Option<String> = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
-        .bind(lane_key)
-        .fetch_optional(&mut *conn)
-        .await?;
-    if let Some(status) = status {
-        sqlx::query(
-            "INSERT INTO lane_history(lane_key, at, from_status, to_status, reason) VALUES (?, ?, ?, ?, 'resumed')",
-        )
-        .bind(lane_key)
-        .bind(&now)
-        .bind(&status)
-        .bind(&status)
-        .execute(&mut *conn)
-        .await?;
-    }
-    Ok(true)
-}
-
 /// The legacy lane pause (`SupervisorSetPaused`, remote `POST /supervisor/pause`) as an
 /// adapter to this service. `Ok(None)`: the lane is not a supervisor goal's, the legacy lane
 /// pause applies unchanged. A supervisor goal's lane is paused or resumed through the goal
@@ -1701,18 +1676,7 @@ pub async fn lane_pause(
     };
     let goal = owned_goal(pool, context, &goal_id, None).await?;
     let action = match (paused, goal.run_state == RunState::Paused) {
-        (true, true) => return Ok(Some(false)),
-        (false, false) => {
-            // A legacy lane pause row stranded on the goal's lane (the dispatcher would hold
-            // the goal `LANE_PAUSED` on its next claim) is cleared; nothing else changes.
-            let mut tx = pool.begin_write().await?;
-            let cleared = clear_lane_pause(&mut tx, lane_key).await?;
-            tx.commit().await?;
-            if cleared {
-                context.runtime.poke_dispatcher();
-            }
-            return Ok(Some(cleared));
-        }
+        (true, true) | (false, false) => return Ok(Some(false)),
         (true, false) => "pause",
         (false, true) => "resume",
     };
@@ -1780,6 +1744,10 @@ pub async fn goal_receipt(pool: &SqlitePool, goal_id: &str) -> Result<Value, Req
     .bind(goal_id)
     .fetch_optional(pool)
     .await?;
+    let mut conn = pool.acquire().await?;
+    let blocks = shown_blocks(&mut conn, goal_id)
+        .await
+        .map_err(SupervisorError::from)?;
     let mut view = json!({
         "parentGoalId": parent,
         "parts": parts,
@@ -1803,6 +1771,13 @@ pub async fn goal_receipt(pool: &SqlitePool, goal_id: &str) -> Result<Value, Req
     // What an answer to an uncertain send names.
     if let (Some(uncertain), Some(fields)) = (uncertain, view.as_object_mut()) {
         fields.insert("uncertainRequestId".into(), Value::String(uncertain));
+    }
+    if let (false, Some(fields)) = (blocks.is_empty(), view.as_object_mut()) {
+        fields.insert(
+            "blocks".into(),
+            serde_json::to_value(blocks)
+                .map_err(|error| RequestFailure::new("INTERNAL", error.to_string()))?,
+        );
     }
     Ok(view)
 }
@@ -2086,5 +2061,47 @@ mod lesson_and_rule_operations {
         .await
         .unwrap_err();
         assert_eq!(unknown.code, "NOT_FOUND");
+    }
+}
+
+#[cfg(test)]
+mod goal_receipt_blocks {
+    use super::*;
+    use ferryx_hub_proto::supervisor::GoalBlock;
+    use ferryx_hub_work::testkit;
+
+    #[tokio::test]
+    async fn receipt_and_snapshot_include_open_blocks_and_omit_when_empty() {
+        let pool = crate::storage::memory().await.unwrap();
+        let open_id = testkit::admit(&pool, "sv-open").await.unwrap().goal_id;
+        testkit::put(&pool, &open_id, Phase::Queued, &[])
+            .await
+            .unwrap();
+        let blocked_id = testkit::admit(&pool, "sv-blocked").await.unwrap().goal_id;
+        testkit::put(
+            &pool,
+            &blocked_id,
+            Phase::Queued,
+            &[(BlockKind::WorkerQuestion, None)],
+        )
+        .await
+        .unwrap();
+
+        let open_receipt = goal_receipt(&pool, &open_id).await.unwrap();
+        assert!(open_receipt.get("blocks").is_none());
+
+        let blocked_receipt = goal_receipt(&pool, &blocked_id).await.unwrap();
+        let blocks: Vec<GoalBlock> =
+            serde_json::from_value(blocked_receipt["blocks"].clone()).unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].kind, "worker_question");
+
+        let snap = snapshot(&pool).await.unwrap();
+        let goals = snap["goals"].as_array().unwrap();
+        let snap_blocked = goals
+            .iter()
+            .find(|g| g["goalId"] == blocked_id)
+            .unwrap();
+        assert_eq!(snap_blocked["blocks"][0]["kind"], "worker_question");
     }
 }

@@ -14,7 +14,7 @@ use super::store::{
 use super::{
     deadline, decide, reminder_text, stuck, stuck_text, AgentState, Backend, Due, StateSource,
 };
-use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
+use crate::agent_control::{AgentControl, LOCAL_HOST_ID};
 use crate::clock::Clock;
 use crate::error::Result;
 use crate::lane_state::stop_clocks_in;
@@ -120,12 +120,11 @@ pub trait LaneStates: Send + Sync {
     async fn read(&self, lanes: &[LaneRef]) -> HashMap<String, LaneReading>;
 }
 
-/// The pane side of oversight: the reminder and the interrupt after a hold.
+/// The pane side of oversight: the reminder and the worktree fingerprint.
 #[async_trait]
 pub trait OversightEffects: Send + Sync {
     /// `true` only when the reminder positively started in the pane.
     async fn remind(&self, lane: &LaneRef, text: &str) -> bool;
-    async fn interrupt(&self, lane: &LaneRef);
     /// The lane's worktree fingerprint (HEAD plus the working-tree status), or `None` when it
     /// cannot be read (no git, an unreachable host): an unknown fingerprint is never stuck.
     async fn fingerprint(&self, _lane: &LaneRef) -> Option<String> {
@@ -451,14 +450,6 @@ impl Oversight {
                 .bind(&lane.key)
                 .fetch_one(&self.pool)
                 .await?;
-                // A goal's worker is stopped by what the hold recorded; only a lane without a
-                // goal is interrupted here.
-                let has_goal: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM supervisor_goals WHERE lane_key = ?)",
-                )
-                .bind(&lane.key)
-                .fetch_one(&self.pool)
-                .await?;
                 match &held {
                     Ok(_) => {
                         let stopped = if observed {
@@ -495,9 +486,6 @@ impl Oversight {
                         )
                         .await?;
                     }
-                }
-                if held.is_ok() && !has_goal {
-                    self.effects.interrupt(lane).await;
                 }
             }
         }
@@ -622,7 +610,7 @@ pub(super) fn reading_of(pane: &serde_json::Value, host: &str, pane_id: &str) ->
     }
 }
 
-/// Types reminders into the lane's pane and interrupts a held lane's running turn.
+/// Types reminders into the lane's pane.
 pub struct PaneEffects {
     pub control: Arc<dyn AgentControl>,
     pub clock: Arc<dyn Clock>,
@@ -659,20 +647,6 @@ impl OversightEffects for PaneEffects {
             .await
             .ok()
             .flatten()
-    }
-
-    async fn interrupt(&self, lane: &LaneRef) {
-        let Some(pane) = lane.pane.clone() else {
-            return;
-        };
-        let op = AgentOp::Stop {
-            session_id: pane,
-            request_id: format!("lane-oversight-hold-{}", lane.key),
-        };
-        if let Err(error) = self.control.execute(lane.host.as_deref(), op).await {
-            // The hold fence stays installed even when the interrupt fails.
-            tracing::warn!(%error, lane = %lane.key, "held lane interruption failed");
-        }
     }
 }
 

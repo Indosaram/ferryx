@@ -18,7 +18,6 @@ pub mod runner;
 pub mod settle;
 pub mod settle_checks;
 pub mod settle_close;
-pub mod settle_driver;
 pub mod settle_stop;
 pub mod settle_worktree;
 pub mod signals;

@@ -10,7 +10,6 @@ use crate::agent_control::{AgentControl, AgentOp, TaskLauncher};
 use crate::chat::session::SessionKey;
 use crate::cron::{self, CronJob, CronTarget};
 use crate::error::Result;
-use crate::lanes::runner::LaneRunner;
 use crate::lanes::state::{self, transition, LaneStatus};
 use crate::supervisor::admission;
 use crate::supervisor::core_tools;
@@ -347,11 +346,6 @@ pub fn tool_list() -> Vec<Value> {
         (
             "lane.resume",
             "Resume a paused lane.",
-            schema(json!({"key": {"type": "string"}}), &["key"]),
-        ),
-        (
-            "lane.drive",
-            "Drive a lane one step: launch or nudge its pane.",
             schema(json!({"key": {"type": "string"}}), &["key"]),
         ),
         (
@@ -968,56 +962,11 @@ async fn call_standard_tool(
             }
             Ok(json!({"key": key, "status": status.as_str()}))
         }
-        "lane.drive" => {
-            let key = required(args, "key")?;
-            // An admitted goal's lane is driven only by the hub's supervisor dispatcher; a
-            // legacy drive would launch a second worker.
-            refuse_supervisor_owned(context, &key, "the hub dispatcher drives it").await?;
-            // A lane of the gone legacy intake is history until adopted: never driven here.
-            if crate::lanes::runner::legacy_history(&context.pool, &key)
-                .await
-                .map_err(|error| error.to_string())?
-            {
-                return Err(crate::error::HubError::LegacyLaneHistorical(format!(
-                    "lane {key} is legacy history and is not driven; adopt it to continue"
-                ))
-                .to_string());
-            }
-            let active_lanes = state::local_active_lanes(&context.pool)
-                .await
-                .map_err(|error| error.to_string())?;
-            // Sampling reads /proc and statvfs, so it stays off the async workers. A sample that
-            // cannot be taken admits, the same rule as an unreadable metric inside the guard.
-            let load = match crate::running_bot::spawn_blocking(move || {
-                crate::lanes::guard::HostLoad::sample(active_lanes)
-            })
-            .await
-            {
-                Ok(load) => load,
-                Err(error) => {
-                    tracing::warn!(%error, "host load sampling failed; admitting with unknown metrics");
-                    crate::lanes::guard::HostLoad {
-                        load: 0.0,
-                        mem_free_pct: 100,
-                        disk_free_gb: u64::MAX,
-                        active_lanes,
-                    }
-                }
-            };
-            let runner = LaneRunner {
-                pool: context.pool.clone(),
-                runtime: Arc::clone(&context.runtime),
-                control: Arc::clone(&context.control),
-                launcher: Arc::clone(&context.launcher),
-                load,
-                thresholds: crate::lanes::guard::GuardThresholds::default(),
-            };
-            let report = runner
-                .drive(&key)
-                .await
-                .map_err(|error| error.to_string())?;
-            Ok(json!({"sessionId": report.session_id, "status": report.status.as_str()}))
-        }
+        "lane.drive" => Err(crate::error::HubError::LegacyLaneHistorical(
+            "lane.drive is historical; use `ferryx-cli supervisor goal` or the `supervisor.request` tool"
+                .to_owned(),
+        )
+        .to_string()),
         "lane_report" => lane_report(context, args).await,
         "lane_ask" => lane_ask(context, args).await,
         "lane_status" => {
@@ -1862,35 +1811,38 @@ mod tests {
 
     #[tokio::test]
     async fn a_paused_lane_refuses_supervisor_input_into_its_pane() {
-        use crate::lanes::state::{insert_lane, set_pane, transition, LaneStatus};
+        use crate::lanes::state::set_pane;
         let control = Arc::new(RecordingControl::default());
         let pool = crate::storage::memory().await.unwrap();
-        insert_lane(&pool, "ledger", "Ledger", "lead", "/repo", "file marker")
-            .await
-            .unwrap();
-        transition(&pool, "ledger", LaneStatus::Working, Some("launched"))
-            .await
-            .unwrap();
-        set_pane(&pool, "ledger", "pane-1").await.unwrap();
-        crate::lanes::pause::pause(
-            &pool,
-            &crate::supervisor::SupervisorRuntime::of_test_thread(),
-            "ledger",
-            "desktop",
-        )
-        .await
-        .unwrap();
         let context = McpContext {
             runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),
             launcher: Arc::new(FixedLauncher::new("pane")),
-            pool,
+            pool: pool.clone(),
             meta_session_id: "meta".into(),
             tracker_token: "t".into(),
             owner_route: None,
             cron_deliver: None,
             account_quota: None,
         };
+        let submit = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"supervisor.request",
+            "arguments":{"requestId":"mcp-pause","action":"submit","payload":{"request":"Write result.txt.",
+                "work":{"title":"Write result.txt","instruction":"Create result.txt containing READY.",
+                    "requirements":[{"id":"r1","text":"result.txt contains READY","verifier":"verify.sh exits 0"}]}}}}}});
+        let admitted = dispatch(&context, &submit).await;
+        let body: Value =
+            serde_json::from_str(admitted["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let key = body["receipt"]["lane_key"].as_str().unwrap();
+        set_pane(&pool, key, "pane-1").await.unwrap();
+        crate::lanes::pause::pause(
+            &pool,
+            &crate::supervisor::SupervisorRuntime::of_test_thread(),
+            key,
+            "desktop",
+        )
+        .await
+        .unwrap();
         let send = |session: &str| {
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"agents.send",
                 "arguments":{"sessionId": session, "text":"go","requestId":"r1"}}})
@@ -1943,10 +1895,13 @@ mod tests {
         let drive = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lane.drive",
             "arguments":{"key":"ledger"}}});
         let refused = dispatch(&context, &drive).await;
+        let refused_text = refused.to_string();
         assert!(
-            refused
-                .to_string()
-                .contains(crate::lanes::runner::LEGACY_LANE_HISTORICAL),
+            refused_text.contains("LEGACY_LANE_HISTORICAL"),
+            "{refused}"
+        );
+        assert!(
+            refused_text.contains("ferryx-cli supervisor goal"),
             "{refused}"
         );
         assert!(
@@ -2101,7 +2056,7 @@ mod tests {
         )
         .await;
         let tools = names["result"]["tools"].as_array().unwrap();
-        assert!(tools.iter().any(|tool| tool["name"] == "lane.drive"));
+        assert!(!tools.iter().any(|tool| tool["name"] == "lane.drive"));
         assert!(tools.iter().any(|tool| tool["name"] == "agents.stop"));
     }
 
@@ -2252,14 +2207,7 @@ mod tests {
             account_quota: None,
         };
         let tools = tool_list();
-        // 22 before `lane_goal_approve` went with the legacy goal loop (hardening plan B2);
-        // 23 with `message_context` (todo 22) and `apply_directive` (todo 23);
-        // 28 with `browser.navigate`, `browser.snapshot`, `browser.eval`, `browser.screenshot`,
-        // and `browser.upload`;
-        // 29 with `deliver_output`;
-        // 30 with `ferryx_agent_accounts_quota`;
-        // 38 with the 8 `rd.*` remote desktop agent tools.
-        assert_eq!(tools.len(), 38);
+        assert_eq!(tools.len(), 37);
         for tool in tools {
             let name = tool["name"].as_str().unwrap();
             let response = dispatch(
@@ -2686,7 +2634,10 @@ mod tests {
         );
 
         let drive = dispatch(&context, &call("lane.drive", json!({"key": lane_key}))).await;
-        assert!(drive.to_string().contains("SUPERVISOR_OWNED"), "{drive}");
+        assert!(
+            drive.to_string().contains("LEGACY_LANE_HISTORICAL"),
+            "{drive}"
+        );
         // Neither is its status: a close would remove a worktree its worker may run in.
         let close = dispatch(
             &context,
@@ -2705,13 +2656,10 @@ mod tests {
                 "{tool}: {refused}"
             );
         }
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM lane_pauses")
-                .fetch_one(&pool)
-                .await
-                .unwrap(),
-            0
-        );
+        assert!(crate::lanes::pause::paused_keys(&pool)
+            .await
+            .unwrap()
+            .is_empty());
         let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
             .bind(&lane_key)
             .fetch_one(&pool)

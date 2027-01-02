@@ -81,6 +81,23 @@ pub struct DailyMeasurements {
     pub owner_memories_stored: i64,
 }
 
+/// Per-day goal completion metrics computed directly from `supervisor_goals`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailyWorkMeasurements {
+    pub admitted: i64,
+    pub finished: i64,
+    pub cancelled: i64,
+    pub median_finish_ms: Option<i64>,
+}
+
+/// Live snapshot of open work and blocks past their escalation limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenWorkMeasurements {
+    pub open_now: i64,
+    /// JSON object of block kind -> count of open blocks past `escalate_at_ms`.
+    pub open_past_limit: Value,
+}
+
 /// Sample of one delivered wake turn: the time from the wake's due time (or its creation
 /// when it was immediate) to the turn's settle time. `day` names the UTC day of the wake.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -468,40 +485,152 @@ pub fn format_health_table(days: &[DailyMeasurements]) -> String {
     lines.join("\n")
 }
 
-/// The health JSON object: a compact table plus machine-readable daily rows. Used by both
-/// the control status reply and the dashboard health endpoint so they never diverge.
+/// Computes one UTC day's goal completion metrics from `supervisor_goals`.
+pub async fn daily_work_measurements(
+    pool: &SqlitePool,
+    day: &str,
+) -> Result<DailyWorkMeasurements> {
+    validate_day(day)?;
+    let (admitted, finished, cancelled): (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+            COALESCE(SUM(CASE WHEN substr(created_at, 1, 10) = ? THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN phase = 'done'
+                    AND substr(updated_at, 1, 10) = ? THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN phase = 'cancelled'
+                    AND substr(updated_at, 1, 10) = ? THEN 1 ELSE 0 END), 0)
+         FROM supervisor_goals",
+    )
+    .bind(day)
+    .bind(day)
+    .bind(day)
+    .fetch_one(pool)
+    .await?;
+
+    let finish_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT created_at, updated_at FROM supervisor_goals
+         WHERE phase = 'done' AND substr(updated_at, 1, 10) = ?",
+    )
+    .bind(day)
+    .fetch_all(pool)
+    .await?;
+    let mut durations = Vec::with_capacity(finish_rows.len());
+    for (created_at, updated_at) in finish_rows {
+        if let (Ok(start), Ok(end)) = (
+            DateTime::parse_from_rfc3339(&created_at),
+            DateTime::parse_from_rfc3339(&updated_at),
+        ) {
+            let ms = end.signed_duration_since(start).num_milliseconds();
+            if ms >= 0 {
+                durations.push(ms);
+            }
+        }
+    }
+    durations.sort_unstable();
+    let median_finish_ms = if durations.is_empty() {
+        None
+    } else {
+        Some(nearest_rank(&durations, 50))
+    };
+
+    Ok(DailyWorkMeasurements {
+        admitted,
+        finished,
+        cancelled,
+        median_finish_ms,
+    })
+}
+
+/// Computes live open goal counts and open blocks past their escalation limit at `now_ms`.
+pub async fn open_work_measurements(
+    pool: &SqlitePool,
+    now_ms: i64,
+) -> Result<OpenWorkMeasurements> {
+    let open_now: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM supervisor_goals
+         WHERE phase NOT IN ('done', 'cancelled')",
+    )
+    .fetch_one(pool)
+    .await?;
+
+    let past: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT kind, COUNT(*) FROM work_blocks
+         WHERE closed_at_ms IS NULL
+           AND escalate_at_ms IS NOT NULL
+           AND escalate_at_ms <= ?
+         GROUP BY kind
+         ORDER BY kind",
+    )
+    .bind(now_ms)
+    .fetch_all(pool)
+    .await?;
+
+    let mut open_past_limit = Map::new();
+    for (kind, count) in past {
+        open_past_limit.insert(kind, json!(count));
+    }
+
+    Ok(OpenWorkMeasurements {
+        open_now,
+        open_past_limit: Value::Object(open_past_limit),
+    })
+}
+
+/// The health JSON object: a compact table plus machine-readable daily rows and live work counts.
+/// Used by both the control status reply and the dashboard health endpoint so they never diverge.
 pub async fn health_summary(pool: &SqlitePool) -> Result<Value> {
+    health_summary_at(pool, Utc::now().timestamp_millis()).await
+}
+
+/// [`health_summary`] evaluated at an explicit `now_ms` (Unix epoch milliseconds).
+pub async fn health_summary_at(pool: &SqlitePool, now_ms: i64) -> Result<Value> {
     let days = last_n_days(pool, 7).await?;
     let table = format_health_table(&days);
-    let rows: Vec<Value> = days
-        .iter()
-        .map(|day| {
-            json!({
-                "day": day.day,
-                "model_calls_total": day.model_calls_total,
-                "model_calls_ok": day.model_calls_ok,
-                "model_calls_failed": day.model_calls_failed,
-                "model_calls_by_cause": day.model_calls_by_cause,
-                "judge_calls_total": day.judge_calls_total,
-                "judge_calls_capped": day.judge_calls_capped,
-                "owner_messages_total": day.owner_messages_total,
-                "owner_messages_answered_60s": day.owner_messages_answered_60s,
-                "goals_admitted": day.goals_admitted,
-                "lanes_opened": day.lanes_opened,
-                "lanes_closed": day.lanes_closed,
-                "lanes_rejected": day.lanes_rejected,
-                "reminders_sent": day.reminders_sent,
-                "holds_confirmed": day.holds_confirmed,
-                "wake_latency_p50_ms": day.wake_latency_p50_ms,
-                "wake_latency_p95_ms": day.wake_latency_p95_ms,
-                "memory_model_calls": day.memory_model_calls,
-                "owner_memories_stored": day.owner_memories_stored,
-            })
-        })
-        .collect();
+    let mut rows = Vec::with_capacity(days.len());
+    let mut latest_work = DailyWorkMeasurements {
+        admitted: 0,
+        finished: 0,
+        cancelled: 0,
+        median_finish_ms: None,
+    };
+    for day in &days {
+        let work = daily_work_measurements(pool, &day.day).await?;
+        rows.push(json!({
+            "day": day.day,
+            "model_calls_total": day.model_calls_total,
+            "model_calls_ok": day.model_calls_ok,
+            "model_calls_failed": day.model_calls_failed,
+            "model_calls_by_cause": day.model_calls_by_cause,
+            "judge_calls_total": day.judge_calls_total,
+            "judge_calls_capped": day.judge_calls_capped,
+            "owner_messages_total": day.owner_messages_total,
+            "owner_messages_answered_60s": day.owner_messages_answered_60s,
+            "goals_admitted": day.goals_admitted,
+            "lanes_opened": day.lanes_opened,
+            "lanes_closed": day.lanes_closed,
+            "lanes_rejected": day.lanes_rejected,
+            "reminders_sent": day.reminders_sent,
+            "holds_confirmed": day.holds_confirmed,
+            "wake_latency_p50_ms": day.wake_latency_p50_ms,
+            "wake_latency_p95_ms": day.wake_latency_p95_ms,
+            "memory_model_calls": day.memory_model_calls,
+            "owner_memories_stored": day.owner_memories_stored,
+            "admitted": work.admitted,
+            "finished": work.finished,
+            "cancelled": work.cancelled,
+            "medianFinishMs": work.median_finish_ms,
+        }));
+        latest_work = work;
+    }
+    let open = open_work_measurements(pool, now_ms).await?;
     Ok(json!({
         "table": table,
         "days": rows,
+        "admitted": latest_work.admitted,
+        "finished": latest_work.finished,
+        "cancelled": latest_work.cancelled,
+        "medianFinishMs": latest_work.median_finish_ms,
+        "openNow": open.open_now,
+        "openPastLimit": open.open_past_limit,
     }))
 }
 
@@ -1043,5 +1172,168 @@ mod tests {
         assert!(table.is_ascii(), "health table stays ASCII");
         assert_eq!(percent(3, 10), Some(30));
         assert_eq!(percent(0, 0), None);
+    }
+
+    #[tokio::test]
+    async fn work_measurements_and_health_summary_count_phases_and_past_limit_blocks() {
+        let pool = pool().await;
+        let today = Utc::now().format("%Y-%m-%d").to_string();
+        let yesterday = Utc::now()
+            .date_naive()
+            .pred_opt()
+            .expect("yesterday")
+            .format("%Y-%m-%d")
+            .to_string();
+        sqlx::query(
+            "INSERT INTO supervisor_identity(supervisor_id, owner_principal, created_at)
+             VALUES('11111111-1111-4111-8111-111111111111', 'owner', ?)",
+        )
+        .bind(format!("{today}T00:00:00+00:00"))
+        .execute(&pool)
+        .await
+        .expect("seed identity");
+        sqlx::query(
+            "INSERT INTO supervisor_projects(project_id, supervisor_id, name, repo_identity, created_at)
+             VALUES('22222222-2222-4222-8222-222222222222',
+                    '11111111-1111-4111-8111-111111111111', 'p', 'repo', ?)",
+        )
+        .bind(format!("{today}T00:00:00+00:00"))
+        .execute(&pool)
+        .await
+        .expect("seed project");
+
+        let goals = [
+            (
+                "g-done-1",
+                "done",
+                format!("{today}T01:00:00+00:00"),
+                format!("{today}T01:00:10+00:00"),
+            ),
+            (
+                "g-done-2",
+                "done",
+                format!("{today}T02:00:00+00:00"),
+                format!("{today}T02:00:30+00:00"),
+            ),
+            (
+                "g-done-3",
+                "done",
+                format!("{today}T03:00:00+00:00"),
+                format!("{today}T03:00:50+00:00"),
+            ),
+            (
+                "g-cancel",
+                "cancelled",
+                format!("{today}T04:00:00+00:00"),
+                format!("{today}T04:05:00+00:00"),
+            ),
+            (
+                "g-open",
+                "queued",
+                format!("{today}T05:00:00+00:00"),
+                format!("{today}T05:00:00+00:00"),
+            ),
+            (
+                "g-prev-done",
+                "done",
+                format!("{yesterday}T01:00:00+00:00"),
+                format!("{yesterday}T01:01:00+00:00"),
+            ),
+        ];
+        for (id, phase, created, updated) in &goals {
+            let lane_key = format!("k-{id}");
+            sqlx::query(
+                "INSERT INTO lanes(key, title, lead_session_key, cwd, session_key, status,
+                     done_signals, last_activity_at, created_at, updated_at)
+                 VALUES(?, 't', 'lead', '/w', 'lead', 'queued', '', ?, ?, ?)",
+            )
+            .bind(&lane_key)
+            .bind(updated)
+            .bind(created)
+            .bind(updated)
+            .execute(&pool)
+            .await
+            .expect("seed lane");
+            sqlx::query("INSERT INTO lane_goal(lane_key, updated_at) VALUES(?, ?)")
+                .bind(&lane_key)
+                .bind(updated)
+                .execute(&pool)
+                .await
+                .expect("seed lane goal");
+            sqlx::query(
+                "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key,
+                     owner_principal, phase, created_at, updated_at)
+                 VALUES(?, '11111111-1111-4111-8111-111111111111',
+                        '22222222-2222-4222-8222-222222222222', ?, 'owner', ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(&lane_key)
+            .bind(phase)
+            .bind(created)
+            .bind(updated)
+            .execute(&pool)
+            .await
+            .expect("seed goal");
+        }
+
+        let now_ms = 1_700_000_000_000_i64;
+        for (n, (kind, releaser, escalate_at_ms, closed_at_ms)) in [
+            ("worker_question", "owner", Some(now_ms - 1_000), None),
+            ("worker_question", "owner", Some(now_ms), None),
+            ("host_unreachable", "host", Some(now_ms - 5_000), None),
+            ("host_unreachable", "host", Some(now_ms + 5_000), None),
+            ("worker_question", "owner", Some(now_ms - 2_000), Some(now_ms - 100)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sqlx::query(
+                "INSERT INTO work_blocks(goal_id, kind, releaser, ref, goal_revision, opened_at_ms,
+                     notice_key, escalate_at_ms, closed_at_ms)
+                 VALUES('g-open', ?1, ?2, ?3, 1, 0, ?3, ?4, ?5)",
+            )
+            .bind(kind)
+            .bind(releaser)
+            .bind(format!("b{n}"))
+            .bind(escalate_at_ms)
+            .bind(closed_at_ms)
+            .execute(&pool)
+            .await
+            .expect("seed work block");
+        }
+
+        let daily = daily_work_measurements(&pool, &today)
+            .await
+            .expect("daily work");
+        assert_eq!(daily.admitted, 5);
+        assert_eq!(daily.finished, 3);
+        assert_eq!(daily.cancelled, 1);
+        assert_eq!(daily.median_finish_ms, Some(30_000));
+
+        let summary = health_summary_at(&pool, now_ms)
+            .await
+            .expect("health summary");
+        assert_eq!(summary["admitted"], 5);
+        assert_eq!(summary["finished"], 3);
+        assert_eq!(summary["cancelled"], 1);
+        assert_eq!(summary["medianFinishMs"], 30_000);
+        assert_eq!(summary["openNow"], 1);
+        assert_eq!(
+            summary["openPastLimit"],
+            json!({
+                "host_unreachable": 1,
+                "worker_question": 2,
+            })
+        );
+        let today_row = summary["days"]
+            .as_array()
+            .expect("days")
+            .iter()
+            .find(|row| row["day"] == json!(today))
+            .expect("today row");
+        assert_eq!(today_row["admitted"], 5);
+        assert_eq!(today_row["finished"], 3);
+        assert_eq!(today_row["cancelled"], 1);
+        assert_eq!(today_row["medianFinishMs"], 30_000);
     }
 }

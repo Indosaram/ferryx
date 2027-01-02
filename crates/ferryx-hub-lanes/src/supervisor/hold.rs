@@ -11,8 +11,8 @@ pub const HOLD_UNCONFIRMED: &str = "HOLD_UNCONFIRMED";
 
 /// Holds the lane of `run` at its ceiling on the hub-loop fence: the ceiling is noted as
 /// reported in the same transaction as the hold, so one without the other never stays. A failure
-/// is `HOLD_UNCONFIRMED` and changes nothing. `Ok(false)` when the run moved on. Only an explicit
-/// continue releases it.
+/// is `HOLD_UNCONFIRMED` and changes nothing. `Ok(false)` when the run moved on, or the lane has
+/// no goal and is history. Only an explicit continue releases it.
 pub async fn hold_at_ceiling(
     pool: &SqlitePool,
     rt: &super::SupervisorRuntime,
@@ -24,7 +24,8 @@ pub async fn hold_at_ceiling(
     };
     let mut tx = pool.begin_write().await?;
     let noted = sqlx::query(
-        "UPDATE lane_oversight SET ceiling_reported = 1 WHERE lane_key = ? AND run = ?",
+        "UPDATE lane_oversight SET ceiling_reported = 1 WHERE lane_key = ? AND run = ?
+            AND EXISTS(SELECT 1 FROM supervisor_goals g WHERE g.lane_key = lane_oversight.lane_key)",
     )
     .bind(lane)
     .bind(run)

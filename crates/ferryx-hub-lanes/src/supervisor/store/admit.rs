@@ -192,10 +192,6 @@ pub async fn admit_request_bound(
     tx.commit().await?;
     let goal_id = &admission.receipt.goal_id;
     rt.changes().announce(goal_id);
-    if terms.owner_hold.is_some() {
-        // A goal admitted already held is a settle the owner must hear about, where he asked.
-        after_settle(pool, rt, goal_id, RunState::AwaitingOwner).await;
-    }
     Ok(admission)
 }
 

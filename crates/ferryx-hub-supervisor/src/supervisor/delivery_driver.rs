@@ -501,8 +501,7 @@ impl Driver {
             self.advance(row, &repo, &mut holders, now).await;
         }
         self.clean_delivered(now).await?;
-        delivery_report::post_ends(&self.pool).await?;
-        super::goal_report::announce_uncertain(&self.pool).await
+        delivery_report::post_ends(&self.pool).await
     }
 
     async fn advance(

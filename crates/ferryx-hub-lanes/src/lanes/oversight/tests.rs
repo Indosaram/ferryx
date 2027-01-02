@@ -130,7 +130,6 @@ async fn probe_fingerprints_caps_concurrency_at_eight_and_handles_failures() {
         async fn remind(&self, _lane: &LaneRef, _text: &str) -> bool {
             false
         }
-        async fn interrupt(&self, _lane: &LaneRef) {}
         async fn fingerprint(&self, lane: &LaneRef) -> Option<String> {
             let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             self.max_in_flight.fetch_max(cur, Ordering::SeqCst);
@@ -202,7 +201,6 @@ async fn bench_10wh_oversight_fingerprint_bounded_concurrency() {
         async fn remind(&self, _lane: &LaneRef, _text: &str) -> bool {
             false
         }
-        async fn interrupt(&self, _lane: &LaneRef) {}
         async fn fingerprint(&self, lane: &LaneRef) -> Option<String> {
             tokio::time::sleep(Duration::from_millis(20)).await;
             Some(format!("fp:{}", lane.key))

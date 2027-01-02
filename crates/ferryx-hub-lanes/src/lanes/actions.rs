@@ -1,5 +1,5 @@
-//! Lane opening and owner lane actions for an external tracker (`/api/agent/lanes`): a
-//! queued lane with its brief written to the brief dir, and send / object / close / reopen.
+//! Owner lane actions for an external tracker (`/api/agent/lanes`): send / object / close /
+//! reopen, and the lane's brief text.
 use sqlx::SqlitePool;
 
 use crate::error::Result;
@@ -18,143 +18,6 @@ pub async fn read_brief_content(brief_path: &str) -> String {
         }
         Err(_) => String::new(),
     }
-}
-
-/// The lane side of a delegation: a queued lane keyed `<key_base>-<4 hex>`, its brief written to
-/// the tracker brief dir (not linked to the lane, as before), and a valid Slack thread ref bound.
-pub async fn open_lane(
-    pool: &SqlitePool,
-    key_base: &str,
-    title: &str,
-    brief: &str,
-    cwd: &str,
-    done: &str,
-    thread: Option<&str>,
-) -> Result<String> {
-    let request = LaneRequest {
-        key_base,
-        title,
-        brief,
-        cwd,
-        done,
-        thread,
-    };
-    open_lane_with_policy(pool, request, false).await
-}
-
-pub struct LaneRequest<'a> {
-    pub key_base: &'a str,
-    pub title: &'a str,
-    pub brief: &'a str,
-    pub cwd: &'a str,
-    pub done: &'a str,
-    pub thread: Option<&'a str>,
-}
-
-pub async fn open_lane_with_policy(
-    pool: &SqlitePool,
-    request: LaneRequest<'_>,
-    cron_remediation: bool,
-) -> Result<String> {
-    let LaneRequest {
-        key_base,
-        title,
-        brief,
-        cwd,
-        done,
-        thread,
-    } = request;
-    let parsed = crate::lanes::signals::parse_signals(done)
-        .map_err(|error| crate::error::HubError::message(error.to_string()))?;
-    if !cron_remediation
-        && parsed
-            .iter()
-            .all(|signal| matches!(signal, crate::lanes::signals::DoneSignal::File { .. }))
-    {
-        return Err(crate::error::HubError::message(
-            "needs a verifiable done check",
-        ));
-    }
-    // Every check is admitted on its own: a worker-creatable marker next to a real command is
-    // still a check the worker can satisfy itself.
-    if !cron_remediation {
-        for signal in &parsed {
-            crate::lanes::checks::admit_check(signal).map_err(|reason| {
-                crate::error::HubError::message(format!(
-                    "done check refused: {reason}. {}",
-                    crate::lanes::checks::CHECK_SYNTAX
-                ))
-            })?;
-        }
-    }
-    let brief_text = brief.trim();
-    if brief_text.is_empty()
-        || !brief_text.to_ascii_lowercase().contains("source:")
-        || !brief_text.to_ascii_lowercase().contains("owner request:")
-    {
-        return Err(crate::error::HubError::message(
-            "brief must contain the owner's original request and source message reference",
-        ));
-    }
-    let thread = thread
-        .filter(|value| crate::lanes::threads::parse_ref(value).is_some())
-        .ok_or_else(|| crate::error::HubError::message("lane requires a valid thread binding"))?;
-    for signal in &parsed {
-        if !cron_remediation {
-            if let crate::lanes::signals::DoneSignal::Command { .. } = signal {
-                let results = crate::lanes::signals::check_signals(
-                    std::slice::from_ref(signal),
-                    std::path::Path::new(cwd),
-                )
-                .await;
-                if results.first().is_some_and(|result| result.passed) {
-                    return Err(crate::error::HubError::message(format!(
-                        "command done check already passes at open: {}",
-                        results[0].detail
-                    )));
-                }
-            }
-        }
-    }
-    let stored_signals = serde_json::to_string(&parsed)
-        .map_err(|error| crate::error::HubError::message(error.to_string()))?;
-    let lane_key = sanitize_lane_key(&format!(
-        "{}-{:04x}",
-        key_base,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.subsec_nanos() & 0xffff)
-            .unwrap_or(1)
-    ));
-    let brief_dir = crate::hub_env::var("OMON_TRACKER_BRIEF_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir().join("ferryx-tracker-briefs"));
-    tokio::fs::create_dir_all(&brief_dir)
-        .await
-        .map_err(|error| crate::error::HubError::message(error.to_string()))?;
-    let brief_path = brief_dir.join(format!("{lane_key}.md"));
-    tokio::fs::write(&brief_path, brief)
-        .await
-        .map_err(|error| crate::error::HubError::message(error.to_string()))?;
-    crate::lanes::state::insert_lane(pool, &lane_key, title, "tracker", cwd, &stored_signals)
-        .await
-        .map_err(|error| crate::error::HubError::message(error.to_string()))?;
-    crate::lanes::worktree::create(pool, &lane_key, cwd).await?;
-    sqlx::query("UPDATE lanes SET thread_channel_id = ? WHERE key = ?")
-        .bind(thread)
-        .bind(&lane_key)
-        .execute(pool)
-        .await?;
-    let kickoff = format!("Starting: {title}. Done checks: {done}");
-    sqlx::query("INSERT INTO lane_events(lane_key, lead_session_key, kind, body, created_at) VALUES(?,?,?,?,?)")
-        .bind(&lane_key)
-        .bind("tracker")
-        .bind("kickoff")
-        .bind(kickoff)
-        .bind(now_rfc3339())
-        .execute(pool)
-        .await?;
-    Ok(lane_key)
 }
 
 pub async fn migrate_legacy_file_only_lanes(pool: &SqlitePool) -> Result<u64> {
@@ -205,24 +68,6 @@ pub async fn migrate_legacy_file_only_lanes(pool: &SqlitePool) -> Result<u64> {
         }
     }
     Ok(blocked)
-}
-
-fn sanitize_lane_key(key: &str) -> String {
-    let mut out = String::new();
-    for ch in key.chars() {
-        if ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' {
-            out.push(ch);
-        } else if ch.is_ascii_uppercase() {
-            out.push(ch.to_ascii_lowercase());
-        }
-    }
-    if out.is_empty() {
-        out.push_str("lane-1");
-    }
-    if out.len() > 48 {
-        out.truncate(48);
-    }
-    out
 }
 
 /// True for the actions that act on the lane: send, object, close and reopen.

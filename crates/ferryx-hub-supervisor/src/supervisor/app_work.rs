@@ -73,9 +73,9 @@ pub const HUB_EVENT_NEEDS_OWNER: &str =
     "OWNER_APPROVAL_REQUIRED: work proposed for a hub event waits for the owner";
 
 /// Whether a turn the owner did not write (a hub event) may make `call`: reads, status, a
-/// submit that admission holds for the owner, and the goal verdict Ferryx asked of that very turn
-/// ([`super::goal_verdict::record`] refuses it from any other). Every other tool, and any tool
-/// added later, is refused.
+/// submit that admission holds for the owner, closing a self-handled action item, and the goal
+/// verdict Ferryx asked of that very turn ([`super::goal_verdict::record`] refuses it from any
+/// other). Every other tool, and any tool added later, is refused.
 fn hub_event_tool(call: &WorkToolCall) -> bool {
     matches!(
         call,
@@ -85,6 +85,7 @@ fn hub_event_tool(call: &WorkToolCall) -> bool {
             | WorkToolCall::ListSessions
             | WorkToolCall::ReadSession { .. }
             | WorkToolCall::GoalVerdict { .. }
+            | WorkToolCall::ActionItemResolve { .. }
     )
 }
 
@@ -1211,6 +1212,18 @@ impl AppWorkTools {
                     verdict,
                     &reason,
                     &operations,
+                )
+                .await
+            }
+            WorkToolCall::ActionItemResolve { item, resolution } => {
+                if !turn_current(turns, &self.channel, turn) {
+                    return Err(no_turn());
+                }
+                super::pane_tools::handle_action_item_resolve(
+                    &self.pool,
+                    &item,
+                    resolution,
+                    super::transcript::now_ms(),
                 )
                 .await
             }

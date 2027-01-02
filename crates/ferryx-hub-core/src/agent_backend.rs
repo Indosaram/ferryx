@@ -33,8 +33,8 @@ pub enum Backend {
 }
 
 impl Backend {
-    /// The capability matrix. Panes are held by the hub-loop fence (`lane_pauses`: no hub
-    /// instruction reaches a held lane) plus a stop of the running turn on the pane's host; the
+    /// The capability matrix. Panes are held by the hub-loop fence (an open pause block:
+    /// no hub instruction reaches a held lane) plus a stop of the running turn on the pane's host; the
     /// mhc engine's native goal has no confirmed hold (`hold::confirm` reports
     /// `HOLD_UNCONFIRMED`). A paired host pane's state is the host's typed provider events the
     /// fleet listing forwards (`stateSource: provider` with an event sequence), never its screen.

@@ -200,26 +200,6 @@ pub async fn require_nothing_in_flight(
     }
 }
 
-/// Reports a goal a transition committed in a settled state ([`is_settled`]): the
-/// owner hears about a completion, a failure or a question wherever the request came from.
-///
-/// Every path that commits a settle calls this right after its transaction commits. A settle the
-/// verifier writes inside its own transaction ([`completion`]) never passes through
-/// [`transition_goal`], so the report has to be raised at the commit site to happen at all.
-/// [`crate::ports::LanePorts::report_settled`] keys on the goal and its state, so calling it again for the
-/// same settle writes nothing.
-pub async fn after_settle(pool: &SqlitePool, rt: &SupervisorRuntime, goal_id: &str, to: RunState) {
-    if !is_settled(to) {
-        return;
-    }
-    if let Err(error) = crate::ports::ports()
-        .report_settled(pool, rt, goal_id)
-        .await
-    {
-        tracing::warn!(goal_id, %error, "could not report the settled goal to its origin");
-    }
-}
-
 /// Every goal, dispatch and receipt write is a supervisor side effect: the lease is asked
 /// immediately before it, so a standby (or a holder whose lease ran out) writes nothing and
 /// the row stays as it was for the holder. `subject` names the goal or dispatch held.
@@ -379,12 +359,4 @@ pub async fn goal_grant(
             "goal {goal_id} has an unreadable operation grant: {error}"
         ))
     })
-}
-
-/// Whether `state` is a settle the owner must hear about.
-pub fn is_settled(state: RunState) -> bool {
-    matches!(
-        state,
-        RunState::Completed | RunState::Degraded | RunState::AwaitingOwner
-    )
 }

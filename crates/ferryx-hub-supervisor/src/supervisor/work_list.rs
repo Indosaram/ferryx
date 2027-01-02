@@ -82,6 +82,7 @@ impl WorkSource for SqliteWorkList {
         for (lane_key, text) in requirements {
             done_means.entry(lane_key).or_default().push(text);
         }
+        let mut conn = self.pool.acquire().await?;
         let mut work = Vec::with_capacity(goals.len());
         for (goal_id, lane_key, title, run_state, detail, updated_at, source_adapter) in goals {
             let run_state = RunState::from_str(&run_state)?;
@@ -93,7 +94,11 @@ impl WorkSource for SqliteWorkList {
             if run_state.is_terminal() && updated_at_ms < since_ms {
                 continue;
             }
+            let blocks = ferryx_hub_work::store::shown_blocks(&mut conn, &goal_id)
+                .await
+                .map_err(|error| HubError::message(error.to_string()))?;
             work.push(WorkItem {
+                blocks,
                 origin: origin_of(source_adapter.as_deref(), &title),
                 done_means: done_means.remove(&lane_key).unwrap_or_default(),
                 goal_id,

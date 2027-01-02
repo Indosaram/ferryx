@@ -438,16 +438,9 @@ mod tests {
         let (item_id, first) = started_item(&pool, &rt).await;
         let mut goal_id = first;
         for _ in 0..2 {
-            // The dispatcher's own steps for a launch that failed: claim, hold, report.
+            // The dispatcher's own steps for a launch that failed: claim, hold.
             claim_ready(&pool, &rt).await;
             degrade(&pool, &goal_id, "DISPATCH_FAILED: nothing was sent").await;
-            crate::supervisor::after_settle(
-                &pool,
-                &rt,
-                &goal_id,
-                crate::supervisor::RunState::Degraded,
-            )
-            .await;
             tick(&pool, &rt).await.unwrap();
             let item = backlog::get(&pool, &item_id).await.unwrap().unwrap();
             goal_id = item.goal_id.unwrap_or_default();
@@ -469,17 +462,8 @@ mod tests {
         lose_claims(&pool, &rt).await;
 
         for _ in 0..2 {
-            crate::supervisor::goal_report::announce_uncertain(&pool)
-                .await
-                .unwrap();
             tick(&pool, &rt).await.unwrap();
         }
-        let told: Vec<String> = sqlx::query_scalar("SELECT text FROM supervisor_app_transcript")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-        assert_eq!(told.len(), 1, "{told:?}");
-        assert!(told[0].contains(&goal_id), "{told:?}");
 
         let resend = format!("resend goal {goal_id}");
         let chatter = format!("please {resend} when you can");
@@ -487,18 +471,10 @@ mod tests {
         assert_eq!(goal_state(&pool, &goal_id).await, "delivery_uncertain");
 
         owner_commands::handle(&pool, &resend).await.unwrap();
-        crate::supervisor::goal_report::announce_uncertain(&pool)
-            .await
-            .unwrap();
         tick(&pool, &rt).await.unwrap();
         assert_eq!(goal_state(&pool, &goal_id).await, "ready");
         let resent = crate::supervisor::ready_dispatches(&pool, 1).await.unwrap();
         assert_eq!(resent[0].goal_id, goal_id);
-        let told: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM supervisor_app_transcript")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-        assert_eq!(told, 1);
 
         owner_commands::handle(&pool, &format!("cancel goal {goal_id}"))
             .await
@@ -639,102 +615,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn an_uncertain_message_leaves_out_a_title_that_looks_like_a_secret() {
-        let (pool, _) = owner_pool().await;
-        let rt = SupervisorRuntime::new();
-        backlog::set_max_open(&pool, 20).await.unwrap();
-        // One goal is told on its own, the four after it in one summary.
-        for (batch, goals) in [1_usize, 4].into_iter().enumerate() {
-            for n in 0..goals {
-                let source = format!("m22:c{batch}-{n}");
-                let work = sample_work(&format!("hidden-{batch}-{n}"));
-                backlog::add(&pool, &work, 0, Some(&source)).await.unwrap();
-                tick(&pool, &rt).await.unwrap();
-                claim_ready(&pool, &rt).await;
-            }
-            sqlx::query("UPDATE lanes SET title = 'rotate ghp_0123456789abcdefghij'")
-                .execute(&pool)
-                .await
-                .unwrap();
-            lose_claims(&pool, &rt).await;
-            crate::supervisor::goal_report::announce_uncertain(&pool)
-                .await
-                .unwrap();
-        }
-        let messages: Vec<String> =
-            sqlx::query_scalar("SELECT text FROM supervisor_app_transcript ORDER BY id")
-                .fetch_all(&pool)
-                .await
-                .unwrap();
-        assert_eq!(messages.len(), 2, "{messages:?}");
-        assert!(
-            messages.iter().all(|message| !message.contains("ghp_")),
-            "{messages:?}"
-        );
-        let goals: Vec<String> = sqlx::query_scalar("SELECT goal_id FROM supervisor_goals")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-        assert_eq!(goals.len(), 5);
-        assert!(goals.iter().all(|goal| messages
-            .iter()
-            .any(|message| message.contains(goal.as_str()))));
-    }
-
-    #[tokio::test]
-    async fn many_uncertain_goals_get_one_summary_and_a_later_one_its_own_message() {
-        let (pool, _) = owner_pool().await;
-        let rt = SupervisorRuntime::new();
-        backlog::set_max_open(&pool, 20).await.unwrap();
-        let start = |n: usize| {
-            let (pool, rt) = (pool.clone(), rt.clone());
-            async move {
-                let source = format!("m20:c{n}");
-                let work = sample_work(&format!("lost-{n}"));
-                backlog::add(&pool, &work, 0, Some(&source)).await.unwrap();
-                tick(&pool, &rt).await.unwrap();
-                claim_ready(&pool, &rt).await;
-            }
-        };
-        let told = || async {
-            sqlx::query_scalar::<_, String>(
-                "SELECT text FROM supervisor_app_transcript ORDER BY id",
-            )
-            .fetch_all(&pool)
-            .await
-            .unwrap()
-        };
-        for n in 0..12 {
-            start(n).await;
-        }
-        lose_claims(&pool, &rt).await;
-        for _ in 0..2 {
-            crate::supervisor::goal_report::announce_uncertain(&pool)
-                .await
-                .unwrap();
-        }
-        let messages = told().await;
-        assert_eq!(messages.len(), 1, "{messages:?}");
-        let goals: Vec<String> = sqlx::query_scalar("SELECT goal_id FROM supervisor_goals")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-        assert_eq!(goals.len(), 12);
-        assert!(
-            goals.iter().all(|goal| messages[0].contains(goal.as_str())),
-            "{messages:?}"
-        );
-
-        start(12).await;
-        lose_claims(&pool, &rt).await;
-        crate::supervisor::goal_report::announce_uncertain(&pool)
-            .await
-            .unwrap();
-        let messages = told().await;
-        assert_eq!(messages.len(), 2, "{messages:?}");
-        assert!(messages[1].contains("lost-12") && !messages[1].contains("lost-0"));
-    }
 
     #[tokio::test]
     async fn crash_after_cancelling_a_failed_goal_still_queues_the_item() {

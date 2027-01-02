@@ -1,29 +1,13 @@
-//! One five-part report per settled goal, posted in the conversation the goal came from (todo 13).
+//! The words of a goal's owner messages, where its conversation is, and the lines posted outside
+//! the notice relay.
 //!
-//! A goal that settles asks the owner something: it completed the work, it failed, or it needs
-//! an answer only the owner can give. Whichever it is, the answer belongs where the request was
-//! made, so [`report_settled`] reads the goal's run state and the origin of the request that
-//! admitted it (adapter, channel binding, source message: recorded at admission in
-//! `supervisor_requests`) and writes one report:
+//! [`settled_body`] is the five-part report of a done goal: outcome, what changed, checks
+//! run, checks not run, next step. The notice relay delivers it; [`origin_of`] says where.
+//! [`report_line`] posts one other line into the goal's conversation, and
+//! [`reconcile_uncertain`] finds the posts of either whose receipt was lost.
 //!
-//! - `desktop`, `phone`, `cli` and `mcp` origins (and a chat origin whose binding is gone) get
-//!   the report in the app transcript, keyed [`report_key`] so a replay writes nothing. A
-//!   `phone` origin also raises a [`ReportNotice`]; the daemon turns it into a push through
-//!   [`super::push_policy::report_push`].
-//! - `slack` and `discord` origins with a channel binding get the report queued into the same
-//!   channel and thread (`report_gate::queue_delivery_in`) and posted through the owner alert
-//!   outbox. The queue and its `supervisor_goal_reports` row commit together, so a restart never
-//!   queues it twice. A crash between Slack accepting the post and the local receipt leaves the
-//!   outbox row uncertain; [`reconcile_uncertain`] reads the thread (`conversations.replies`)
-//!   and records the receipt if the report is there. It never posts the report again.
-//!
-//! The report has five parts: outcome, what changed, checks run, checks not run, next step.
-//! `completed` is the outcome the owner asked for, `degraded` is the failure, `awaiting_owner`
-//! is the question. Any other run state is not settled and reports nothing.
-//!
-//! Every line that looks like a credential ([`looks_like_secret`]) is dropped: a settle detail
-//! can quote a log line, and a credential never reaches the owner's chat.
-pub use super::is_settled;
+//! Every report line that looks like a credential ([`looks_like_secret`]) is dropped: a settle
+//! detail can quote a log line, and a credential never reaches the owner's chat.
 pub use super::runtime::{ReportNotice, ReportNotices};
 use std::str::FromStr;
 
@@ -36,60 +20,7 @@ use super::memory_import::looks_like_secret;
 use super::transcript::{self, Role};
 use super::{ChannelProvider, RunState, SupervisorError};
 use crate::report_gate::{Report, Salience};
-use crate::storage::{now_rfc3339, WriteTx};
-
-/// The request id the report of `goal_id` at `revision` in `state` is stored under, and the
-/// topic key of its chat delivery: one goal revision settling one way is reported once, however
-/// many times it is called. An owner hold bumps the revision, so a later hold is a new report.
-pub fn report_key(goal_id: &str, revision: i64, state: RunState) -> String {
-    format!("goal-report:{goal_id}:r{revision}:{}", state.as_str())
-}
-
-/// The settle state a report of a goal in `state` is stored under: a degraded goal waiting on
-/// setup is its own report, so the failure after the last automatic retry is reported again.
-fn report_state(state: RunState, setup_wait: bool) -> String {
-    if setup_wait && state == RunState::Degraded {
-        format!("{}:setup", state.as_str())
-    } else {
-        state.as_str().to_owned()
-    }
-}
-
-/// [`report_key`] of a degraded goal waiting on setup.
-pub fn setup_wait_key(goal_id: &str, revision: i64) -> String {
-    format!(
-        "{}:setup",
-        report_key(goal_id, revision, RunState::Degraded)
-    )
-}
-
-/// The outcome word of a settle, as the owner reads it.
-fn outcome(state: RunState) -> Option<String> {
-    match state {
-        RunState::Completed => Some(crate::locale::text("완료", "completed")),
-        RunState::Degraded => Some(crate::locale::text("실패", "failed")),
-        RunState::AwaitingOwner => Some(crate::locale::text("확인 필요", "needs owner")),
-        _ => None,
-    }
-}
-
-fn next_step(state: RunState) -> String {
-    let (korean, english) = match state {
-        RunState::Completed => (
-            "결과를 확인해 주세요. 남은 일은 없습니다.",
-            "Review the result; nothing else is pending.",
-        ),
-        RunState::Degraded => (
-            "다시 하라고 하거나 고칠 점을 알려 주세요.",
-            "Tell me to retry, or give a correction.",
-        ),
-        _ => (
-            "위 내용에 답해 주시면 이어서 합니다.",
-            "Answer the question above so the goal can continue.",
-        ),
-    };
-    crate::locale::text(korean, english)
-}
+use crate::storage::now_rfc3339;
 
 /// The requirements of the goal's lane split into the checks that ran and those that did not.
 async fn checks_of(
@@ -176,9 +107,6 @@ pub(crate) fn plain_reason(reason: &str) -> String {
 
 /// Everything the five-part body is made of.
 struct Facts<'a> {
-    state: RunState,
-    /// The run failed with no harness left to try.
-    run_failed: bool,
     title: &'a str,
     detail: Option<&'a str>,
     /// The goal is done and records the evidence it was done on.
@@ -186,53 +114,25 @@ struct Facts<'a> {
     change: Option<String>,
     run: Vec<String>,
     not_run: Vec<String>,
-    /// A degraded goal held on setup with automatic retries left: it
-    /// waits on setup and is not reported as failed.
-    setup_wait: bool,
     /// What finished and what did not, for a split goal.
     parts: Option<String>,
-    /// The delivery of a completed goal that needs one.
+    /// The delivery, when the goal needs one.
     delivery: Option<DeliveryRecord>,
 }
 
-/// The headline word and next step of a goal waiting on setup.
-fn setup_wait_words() -> (String, String) {
-    (
-        format!(
-            "{}{}",
-            crate::lanes::threads::ThreadStatus::Waiting.prefix(),
-            crate::locale::text("설정 대기", "waiting on setup")
-        ),
-        crate::locale::text(
-            "설정이 갖춰지면 자동으로 다시 시도해요. 바로 다시 하려면 말씀해 주세요.",
-            "It retries automatically once the setup is fixed; tell me to retry now if you like.",
-        ),
-    )
-}
-
 /// The report body: outcome headline, then the five parts, without any line that looks like a
-/// credential. Empty when the state is not a settle.
+/// credential.
 fn body_of(facts: &Facts<'_>) -> String {
-    // A run that failed for good asked nothing: it reads as failed, with what he can do.
-    let state = if facts.run_failed {
-        RunState::Degraded
-    } else {
-        facts.state
-    };
-    let Some(word) = outcome(state) else {
-        return String::new();
-    };
-    let (word, next) = if facts.setup_wait && facts.state == RunState::Degraded {
-        setup_wait_words()
-    } else {
-        (word, next_step(state))
-    };
+    let word = crate::locale::text("완료", "completed");
     let next = match &facts.delivery {
         Some(delivery) if delivery.state.is_open() => crate::locale::text(
             "아래 전달 상태를 확인해 주세요.",
             "See the delivery line below.",
         ),
-        _ => next,
+        _ => crate::locale::text(
+            "결과를 확인해 주세요. 남은 일은 없습니다.",
+            "Review the result; nothing else is pending.",
+        ),
     };
     let detail = facts
         .detail
@@ -276,16 +176,6 @@ fn body_of(facts: &Facts<'_>) -> String {
         .to_owned()
 }
 
-/// Salience of the report: a question is the owner's to act on, an outcome is the result of what
-/// he asked for.
-fn salience_of(state: RunState) -> Salience {
-    if state == RunState::AwaitingOwner {
-        Salience::Action
-    } else {
-        Salience::Result
-    }
-}
-
 /// The conversation lane of a bound chat origin. The sender component is the owner's provider
 /// id (the last component of the principal), so the report lands in the same lane as the
 /// inbound message it answers.
@@ -314,7 +204,7 @@ pub fn session_of(
 }
 
 /// Where a goal's reports go: the conversation its request came from, or the app transcript.
-enum Origin {
+pub(super) enum Origin {
     /// The app transcript; `phone` when the request came from the phone (its report is pushed).
     App { phone: bool },
     /// The chat channel and thread of a bound Slack, Discord or Telegram request.
@@ -328,7 +218,7 @@ enum Origin {
 
 /// The origin of the request that admitted `goal_id`. A goal with no request, or a chat request
 /// whose binding is gone, reports in the app transcript, which is always the owner's.
-async fn origin_of(pool: &SqlitePool, goal_id: &str) -> Result<Origin, SupervisorError> {
+pub(super) async fn origin_of(pool: &SqlitePool, goal_id: &str) -> Result<Origin, SupervisorError> {
     // A part answers where the owner gave the whole command.
     let parent = super::plan_parts::parent_of(pool, goal_id).await?;
     let goal_id = parent.as_deref().unwrap_or(goal_id);
@@ -407,7 +297,19 @@ pub async fn report_line(
     let (key, body) = (key.to_owned(), body.to_owned());
     let origin = origin_of(pool, goal_id).await?;
     let (provider, channel_id, thread_id, source_message_id) = match origin {
-        Origin::App { .. } => return append_transcript(pool, &key, &body, None).await,
+        Origin::App { .. } => {
+            let (_, created) = transcript::append(
+                pool,
+                Role::Supervisor,
+                &body,
+                &[],
+                &key,
+                transcript::now_ms(),
+            )
+            .await
+            .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
+            return Ok(created);
+        }
         Origin::Chat {
             provider,
             channel_id,
@@ -459,94 +361,13 @@ pub(crate) fn uncertain_words(goal_id: &str) -> String {
     )
 }
 
-/// The most goals one pass tells the owner about one by one.
-const UNCERTAIN_SINGLES: usize = 3;
-/// The most goals the summary names by title.
-const UNCERTAIN_TITLED: usize = 10;
-
-/// Tells the owner, once per goal and revision, about each goal in `delivery_uncertain`; more
-/// than [`UNCERTAIN_SINGLES`] new ones at once get one summary. Read from the stored state, so a
-/// restart between that write and the message loses nothing. A told goal is marked in `hub_meta`
-/// under its message key.
-pub(crate) async fn announce_uncertain(pool: &SqlitePool) -> Result<(), SupervisorError> {
-    let goals: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT g.goal_id, l.title, 'delivery-uncertain:' || g.goal_id || ':r' || g.revision
-           FROM supervisor_goals g
-           JOIN lanes l ON l.key = g.lane_key
-          WHERE g.run_state = 'delivery_uncertain'
-            AND NOT EXISTS(SELECT 1 FROM hub_meta m
-                  WHERE m.key = 'delivery-uncertain:' || g.goal_id || ':r' || g.revision)
-          ORDER BY g.updated_at, g.goal_id",
-    )
-    .fetch_all(pool)
-    .await?;
-    const MARK: &str = "INSERT OR IGNORE INTO hub_meta(key, value) VALUES(?, '')";
-    if goals.len() <= UNCERTAIN_SINGLES {
-        for (goal_id, title, key) in goals {
-            let name = if looks_like_secret(&title) {
-                &goal_id
-            } else {
-                &title
-            };
-            let body = format!("{name}: {}", uncertain_words(&goal_id));
-            match report_line(pool, &goal_id, &key, &body).await {
-                Ok(_) => {
-                    sqlx::query(MARK).bind(&key).execute(pool).await?;
-                }
-                Err(error) => {
-                    tracing::warn!(%goal_id, %error, "an uncertain delivery was not reported");
-                }
-            }
-        }
-        return Ok(());
-    }
-    // Every id is named, so each goal can be acted on; only the first ones carry a title.
-    let listed: String = goals
-        .iter()
-        .enumerate()
-        .map(|(index, (goal_id, title, _))| {
-            if index < UNCERTAIN_TITLED && !looks_like_secret(title) {
-                format!("\n- {title} ({goal_id})")
-            } else {
-                format!("\n- {goal_id}")
-            }
-        })
-        .collect();
-    let count = goals.len();
-    let body = crate::locale::text(
-        &format!("작업 {count}건은 작업자가 시작했는지 확인되지 않아 다시 보내지 않았습니다. 첫 작업자가 아직 실행 중일 수 있으니 먼저 확인해 주세요.{listed}\n다시 보내려면 '작업 다시 보내기 <id>', 그만두려면 '작업 취소 <id>'라고만 보내 주세요."),
-        &format!("{count} goals were not sent again: it was not confirmed that a worker started. A first worker may still be running, so check that first.{listed}\nSend just 'resend goal <id>' to send one again, or 'cancel goal <id>' to give it up."),
-    );
-    // The message and every mark are one write: none is repeated and none is lost.
-    let mut tx = pool.begin_write().await?;
-    let batch = format!("delivery-uncertain-batch:{}", goals[0].2);
-    transcript::insert(
-        &mut tx,
-        Role::Supervisor,
-        &body,
-        &[],
-        &batch,
-        transcript::now_ms(),
-    )
-    .await
-    .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
-    for (_, _, key) in &goals {
-        sqlx::query(MARK).bind(key).execute(&mut *tx).await?;
-    }
-    tx.commit().await?;
-    Ok(())
-}
-
-/// Report the settle of `goal_id` in the conversation it came from, once. Returns whether
-/// something new was written; `false` when the goal is not settled, when it is already reported,
-/// or when the report would be empty.
-pub async fn report_settled(
+/// The five-part report of `goal_id` as it stands, without any line that looks like a
+/// credential; `None` when the goal is not done or there is nothing to say.
+pub(super) async fn settled_body(
     pool: &SqlitePool,
-    rt: &super::SupervisorRuntime,
     goal_id: &str,
-) -> Result<bool, SupervisorError> {
-    // One read of the lane and its goal: the report names the lane's own title, and the settle
-    // is the goal's run state (which the lane settled first, migration 0067).
+) -> Result<Option<String>, SupervisorError> {
+    // One read of the lane and its goal: the report names the lane's own title.
     let view = crate::lanes::view_by_goal(pool, goal_id)
         .await
         .map_err(|error| SupervisorError::Storage(error.to_string()))?
@@ -560,30 +381,15 @@ pub async fn report_settled(
             id: goal_id.to_owned(),
         });
     };
-    if !is_settled(goal.run_state) {
-        return Ok(false);
+    if goal.run_state != RunState::Completed {
+        return Ok(None);
     }
-    // The backlog or the delivery waiting on it speaks for this failure.
-    if super::run_queue::failed_for_good(pool, &goal).await?
-        && super::backlog::waits_on(pool, goal_id).await?
-    {
-        return Ok(false);
-    }
-    // A finished part is reported by its parent; a part that needs the owner still asks him.
-    if goal.run_state == RunState::Completed
-        && super::plan_parts::parent_of(pool, goal_id).await?.is_some()
-    {
-        return Ok(false);
-    }
-    let title = view.title.clone();
     let pr: Option<(String, String)> =
         sqlx::query_as("SELECT url, state FROM lane_pull_requests WHERE lane_key = ?")
             .bind(&goal.lane_key)
             .fetch_optional(pool)
             .await?;
     let (run, mut not_run) = checks_of(pool, &goal.lane_key).await?;
-    let setup_wait = goal.run_state == RunState::Degraded
-        && super::launch_retry_pending(pool, goal_id).await?;
     let files = super::parts_finish::committed_files(pool, goal_id).await?;
     let change: Vec<String> = pr
         .map(|(url, state)| format!("pull request {url} ({state})"))
@@ -591,9 +397,7 @@ pub async fn report_settled(
         .chain(files.map(|files| files.join(", ")))
         .collect();
     let change = (!change.is_empty()).then(|| change.join("; "));
-    if goal.run_state == RunState::Completed
-        && super::plan_parts::parent_of(pool, goal_id).await?.is_none()
-    {
+    if super::plan_parts::parent_of(pool, goal_id).await?.is_none() {
         let reviewed: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM supervisor_goal_runs
               WHERE goal_id = ? AND state = 'succeeded' AND instr(run_id, 'review:') = 1)",
@@ -646,8 +450,7 @@ pub async fn report_settled(
     }
     let delivery = goal_delivery::get_delivery(pool, goal_id)
         .await
-        .map_err(|error| SupervisorError::Storage(error.to_string()))?
-        .filter(|_| goal.run_state == RunState::Completed);
+        .map_err(|error| SupervisorError::Storage(error.to_string()))?;
     let verified: bool = sqlx::query_scalar(
         "SELECT phase = 'done' AND evidence_id IS NOT NULL AND evidence_revision IS NOT NULL
            FROM supervisor_goals WHERE goal_id = ?",
@@ -657,161 +460,52 @@ pub async fn report_settled(
     .await?;
     let body = body_of(&Facts {
         verified,
-        state: goal.run_state,
-        run_failed: super::run_queue::run_failed_for_good(pool, goal_id).await?,
-        title: &title,
+        title: &view.title,
         detail: goal.state_detail.as_deref(),
         change,
         run,
         not_run,
-        setup_wait,
         parts: super::parts_finish::parts_summary(pool, goal_id).await?,
         delivery,
     });
-    if body.trim().is_empty() {
-        return Ok(false);
-    }
-    let key = if setup_wait && goal.run_state == RunState::Degraded {
-        setup_wait_key(goal_id, goal.revision)
-    } else {
-        report_key(goal_id, goal.revision, goal.run_state)
-    };
-    let stored_state = report_state(goal.run_state, setup_wait);
-    let notice = ReportNotice {
-        goal_id: goal_id.to_owned(),
-        state: goal.run_state,
-        title: title.clone(),
-    };
-    let origin = origin_of(pool, goal_id).await?;
-    let (provider, channel_id, thread_id, source_message_id) = match origin {
-        Origin::App { phone } => {
-            return append_transcript(pool, &key, &body, phone.then_some((rt.reports(), notice)))
-                .await;
-        }
-        Origin::Chat {
-            provider,
-            channel_id,
-            thread_id,
-            source_message_id,
-        } => (provider, channel_id, thread_id, source_message_id),
-    };
-    let session = session_of(provider, &channel_id, &thread_id, &goal.owner_principal);
-    let already: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM supervisor_goal_reports
-                       WHERE goal_id = ? AND revision = ? AND state = ?)",
-    )
-    .bind(goal_id)
-    .bind(goal.revision)
-    .bind(&stored_state)
-    .fetch_one(pool)
-    .await?;
-    if already {
-        return Ok(false);
-    }
-    let mut report = Report::new(
-        Uuid::new_v4().to_string(),
-        "supervisor-goal",
-        &key,
-        salience_of(goal.run_state),
-        &body,
-    )
-    .with_state(&format!(
-        "{}:{}",
-        goal.run_state.as_str(),
-        goal.state_detail.as_deref().unwrap_or_default()
-    ))
-    .with_origin(&source_message_id);
-    // A settle answers the request the owner made, so the gate must read it as a reply to him and
-    // never as the hub's own unsolicited narration (which is withheld when it is not in the
-    // owner's language).
-    report.reply_to_owner = true;
-    let mut tx = pool.begin_write().await?;
-    let queued = crate::report_gate::queue_delivery_in(
-        &mut tx,
-        &session.storage_key(),
-        &report,
-        false,
-        &body,
-        None,
-    )
-    .await
-    .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
-    let inserted = sqlx::query(
-        "INSERT OR IGNORE INTO supervisor_goal_reports(goal_id, revision, state, provider,
-                channel_id, thread_id, origin_message_id, outbox_id, created_at)
-         VALUES(?,?,?,?,?,?,?,?,?)",
-    )
-    .bind(goal_id)
-    .bind(goal.revision)
-    .bind(&stored_state)
-    .bind(provider.as_str())
-    .bind(&channel_id)
-    .bind(&thread_id)
-    .bind(&source_message_id)
-    .bind(queued.1)
-    .bind(now_rfc3339())
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    tx.commit().await?;
-    let Some(outbox_id) = queued.1.filter(|_| inserted == 1) else {
-        return Ok(false);
-    };
-    crate::owner_alert::post_queued(pool, outbox_id, &session.storage_key(), &body)
-        .await
-        .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
-    Ok(true)
+    Ok((!body.is_empty()).then_some(body))
 }
 
-/// The report in the app transcript, idempotent on its request id. A report newly written for a
-/// phone origin also raises its push notice.
-async fn append_transcript(
-    pool: &SqlitePool,
-    key: &str,
-    body: &str,
-    push: Option<(&ReportNotices, ReportNotice)>,
-) -> Result<bool, SupervisorError> {
-    let (_, created) =
-        transcript::append(pool, Role::Supervisor, body, &[], key, transcript::now_ms())
-            .await
-            .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
-    if let Some((notices, notice)) = push.filter(|_| created) {
-        // No receiver is not an error: the push is best effort, the transcript row is the report.
-        notices.announce(notice);
-    }
-    Ok(created)
-}
-
-/// Settles the reports whose post may have reached the messenger without a recorded receipt (the
-/// outbox row is uncertain, or its sender died mid-post) by reading the thread: when the report's
-/// headline is in it, the receipt is recorded and the row is delivered. A report not found is
-/// left uncertain; it is never posted again. Returns how many reports were found.
+/// Settles the goal posts that may have reached the messenger without a recorded receipt (the
+/// outbox row is uncertain, or its sender died mid-post) by reading the thread: when the post's
+/// headline is in it, the receipt is recorded and the row is delivered. A post not found is
+/// left uncertain; it is never posted again. Returns how many posts were found.
 pub async fn reconcile_uncertain(pool: &SqlitePool) -> Result<usize, SupervisorError> {
-    type Row = (String, i64, String, String, String, String, i64, String);
-    let rows: Vec<Row> = sqlx::query_as(
-        "SELECT r.goal_id, r.revision, r.state, r.provider, r.channel_id, r.thread_id, o.id, o.text
-           FROM supervisor_goal_reports r
-           JOIN chat_outbox o ON o.id = r.outbox_id
-          WHERE r.reconciled_at IS NULL AND r.thread_id != ''
-            AND o.delivered_at IS NULL AND o.cancelled_at IS NULL
+    let rows: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT o.id, o.session_key, o.text FROM chat_outbox o
+          WHERE o.delivered_at IS NULL AND o.cancelled_at IS NULL
             AND (o.send_uncertain_at IS NOT NULL
                  OR (o.send_inflight IS NOT NULL
                      AND julianday(o.send_claim_until) <= julianday(?)))
+            AND EXISTS(SELECT 1 FROM report_delivery_parts p
+                  WHERE p.outbox_id = o.id
+                    AND json_extract(p.report_json, '$.source') = 'supervisor-goal')
           ORDER BY o.id",
     )
     .bind(now_rfc3339())
     .fetch_all(pool)
     .await?;
     let mut found = 0;
-    for (goal_id, revision, state, provider, channel, thread, outbox_id, text) in rows {
-        let Some(adapter) = crate::chat::adapter::adapter_for(&provider) else {
+    for (outbox_id, session_key, text) in rows {
+        let Ok(session) = crate::chat::session::SessionKey::from_storage_key(&session_key) else {
+            continue;
+        };
+        let (channel, Some(thread)) = (session.channel_id, session.thread_id) else {
+            continue;
+        };
+        let Some(adapter) = crate::chat::adapter::adapter_for(&session.platform) else {
             continue;
         };
         let headline = text.lines().next().unwrap_or_default().trim().to_owned();
         let messages = match adapter.thread_messages(&channel, &thread).await {
             Ok(messages) => messages,
             Err(error) => {
-                tracing::warn!(goal_id, %error, "the thread of an uncertain goal report was not read");
+                tracing::warn!(outbox_id, %error, "the thread of an uncertain goal post was not read");
                 continue;
             }
         };
@@ -820,8 +514,6 @@ pub async fn reconcile_uncertain(pool: &SqlitePool) -> Result<usize, SupervisorE
         }) else {
             continue;
         };
-        let now = now_rfc3339();
-        let mut tx = pool.begin_write().await?;
         sqlx::query(
             "UPDATE chat_outbox SET delivered_at = ?,
                     send_uncertain_at = COALESCE(send_uncertain_at,
@@ -830,25 +522,13 @@ pub async fn reconcile_uncertain(pool: &SqlitePool) -> Result<usize, SupervisorE
                     send_claim = NULL, send_claim_until = NULL, send_inflight = NULL
               WHERE id = ? AND delivered_at IS NULL",
         )
-        .bind(&now)
+        .bind(now_rfc3339())
         .bind(crate::chat::reply::before_lease())
         .bind(&channel)
         .bind(&ts)
         .bind(outbox_id)
-        .execute(&mut *tx)
+        .execute(pool)
         .await?;
-        sqlx::query(
-            "UPDATE supervisor_goal_reports SET reconciled_at = ?, posted_ts = ?
-              WHERE goal_id = ? AND revision = ? AND state = ?",
-        )
-        .bind(&now)
-        .bind(&ts)
-        .bind(&goal_id)
-        .bind(revision)
-        .bind(&state)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
         found += 1;
     }
     Ok(found)
