@@ -502,19 +502,25 @@ export async function scenario({ cluster, plan, options, report }) {
     }
   };
   /**
-   * Every client takes the session over again as soon as it is refused, until `isOver`. A phone that
+   * Every client takes the session over again after each refusal, until `isOver`, at the pace of a
+   * person: pressing without a pause only meets the relay's limit of attachments. A phone that
    * shows neither a line nor a card for longer than `blankLimitMs` leaves its person without a word.
    */
+  const READING_MS = 1_500;
   const contend = async (step, { leafId, sessionId }, isOver, blankLimitMs = 15_000) => Promise.all(clients.filter((client) => client.name !== 'desktop-a').map(async (client) => {
     if (client instanceof Phone) await client.openSession(sessionId);
     const row = { step, client: client.name, presses: 0, longestBlankMs: 0, longestUnreadyMs: 0 };
     (report.contention ??= []).push(row);
     const taking = takeOvers(client, leafId);
+    let refusedSince = null;
     let blankSince = null;
     let unreadySince = null;
     let isNoted = false;
     while (!isOver() || (unreadySince !== null && Date.now() - unreadySince < 60_000)) {
-      await taking.react().catch((error) => { (row.errors ??= []).push(error.message.slice(0, 200)); });
+      try {
+        refusedSince = await client.offersTakeOver(leafId) ? refusedSince ?? Date.now() : null;
+        if (refusedSince === null || Date.now() - refusedSince >= READING_MS) await taking.react();
+      } catch (error) { (row.errors ??= []).push(error.message.slice(0, 200)); }
       if (client instanceof Phone) {
         const shows = await client.terminalState();
         const now = Date.now();
