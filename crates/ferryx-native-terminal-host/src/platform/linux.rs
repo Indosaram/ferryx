@@ -1048,9 +1048,10 @@ mod tests {
             .unwrap();
         std::thread::scope(|scope| {
             for _ in 0..8 {
-                scope.spawn(|| {
+                let handle = app.handle().clone();
+                scope.spawn(move || {
                     for _ in 0..100_000 {
-                        drop(app.handle().clone());
+                        drop(handle.clone());
                     }
                 });
             }
