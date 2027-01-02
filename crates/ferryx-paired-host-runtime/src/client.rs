@@ -2861,6 +2861,19 @@ pub static RELAY_ANSWERED: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> 
     std::sync::LazyLock::new(Default::default);
 /// At most this many host probes run at once.
 pub const PROBE_CONCURRENCY: usize = 4;
+/// At most this many absent hosts have their dialing pause ended per probe pass, so a large offline
+/// fleet cannot exhaust the relay's per-IP allocation limit.
+const ABSENT_PROBES_PER_PASS: usize = 4;
+
+fn next_turn(count: usize, turn: &mut usize) -> Vec<usize> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let take = count.min(ABSENT_PROBES_PER_PASS);
+    let start = *turn % count;
+    *turn = (start + take) % count;
+    (0..take).map(|offset| (start + offset) % count).collect()
+}
 
 /// Whether the probe loop checks this host: paired, with a machine grant. Mirror-only,
 /// revoked and unknown hosts are never probed.
@@ -2911,6 +2924,7 @@ pub async fn run_probe_loop(
     let mut routes = Some(routes);
     let mut last_pass: Option<tokio::time::Instant> = None;
     let mut due = watched();
+    let mut absent_turn = 0usize;
     loop {
         if !due {
             let interval = match watched() {
@@ -2939,10 +2953,11 @@ pub async fn run_probe_loop(
         }
         coalesce_pending_wakes(&wake, &mut routes);
         if watched() {
-            // Other requests keep lengthening the pause on dialing an absent host, and would hide
-            // from this pass that it is back.
-            for host in absent_hosts(&service).await {
-                super::secure_http::forget_offline_pause(&host.machine_id);
+            // Wake only a bounded slice of absent hosts each pass so a large offline fleet cannot
+            // hit the relay's per-IP rate limit; the rest wait out their own pause (at most 60 s).
+            let absent = absent_hosts(&service).await;
+            for index in next_turn(absent.len(), &mut absent_turn) {
+                super::secure_http::forget_offline_pause(&absent[index].machine_id);
             }
         }
         probe_paired_hosts(&client, &service).await;

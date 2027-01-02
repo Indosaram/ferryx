@@ -3647,3 +3647,26 @@ fn rd_agent_error_envelopes_preserve_typed_rd_codes_through_projection() {
         );
     }
 }
+
+#[test]
+fn absent_probe_turn_rotates_bounded_slices_across_passes() {
+    let mut turn = 0;
+    let mut seen = Vec::new();
+    for _ in 0..3 {
+        let batch = next_turn(12, &mut turn);
+        assert_eq!(batch.len(), ABSENT_PROBES_PER_PASS);
+        seen.extend(batch);
+    }
+    seen.sort_unstable();
+    assert_eq!(seen, (0..12).collect::<Vec<_>>());
+
+    let mut small_turn = 0;
+    for _ in 0..3 {
+        let mut batch = next_turn(3, &mut small_turn);
+        batch.sort_unstable();
+        assert_eq!(batch, vec![0, 1, 2]);
+    }
+
+    let mut empty_turn = 0;
+    assert!(next_turn(0, &mut empty_turn).is_empty());
+}
