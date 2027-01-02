@@ -369,6 +369,7 @@ it("a question that is still open long after its answer was taken comes back", a
   await ask(question());
   chat.has.routes["POST answer"] = () => answer({ ok: true, data: {} });
   await press("prompt-option-0");
+  await phone.settled();
   expect(screen.queryByTestId("prompt-card")).toBeNull();
   await phone.pass(3_000);
   expect(screen.queryByTestId("prompt-card")).toBeNull();
