@@ -791,7 +791,7 @@ describe("toBrowserPaneTab", () => {
     const allPanes = panes(container);
     const primaryHeader = within(allPanes[0]).getByTestId("maho-contents-header");
     const secondaryHeader = within(allPanes[1]).getByTestId("maho-contents-header");
-    expect(primaryHeader.style.paddingLeft).toBe("24px");
+    expect(primaryHeader.style.paddingLeft).toBe("32px");
     expect(secondaryHeader.style.paddingLeft).toBe("");
   });
 

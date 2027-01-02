@@ -54,6 +54,7 @@ describe("DaemonSupervisionBanner", () => {
     render(<DaemonSupervisionBanner />);
     const alert = await screen.findByTestId("daemon-supervision-banner");
     expect(alert.getAttribute("role")).toBe("alert");
+    expect(alert.style.paddingLeft).toBe("calc(1rem + var(--workspace-traffic-light-clearance, 0px))");
     expect(alert.textContent).toContain(
       "The background service stopped and didn't restart automatically. Quit and reopen Ferryx to start it again.",
     );

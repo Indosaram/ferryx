@@ -231,7 +231,7 @@ export function MahoContentsHeader({
       data-tauri-drag-region
       style={
         trafficLightClearancePx > 0
-          ? { paddingLeft: `${Math.max(8, trafficLightClearancePx)}px` }
+          ? { paddingLeft: `${trafficLightClearancePx + 8}px` }
           : undefined
       }
       onPointerDown={onActivate}

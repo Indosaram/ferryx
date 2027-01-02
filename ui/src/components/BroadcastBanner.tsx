@@ -62,6 +62,7 @@ export function BroadcastBanner({
       aria-live="polite"
       data-testid="broadcast-banner"
       onKeyDown={onKeyDown}
+      style={{ paddingLeft: "calc(0.75rem + var(--workspace-traffic-light-clearance, 0px))" }}
       className="flex items-center gap-2 border-b border-border bg-card px-3 py-1.5 text-[12px] text-card-foreground"
     >
       <Radio className="size-3.5 shrink-0 text-primary" aria-hidden />

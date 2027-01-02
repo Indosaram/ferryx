@@ -31,6 +31,7 @@ export function InsecureTransportBanner() {
     <div
       role="alert"
       data-testid="insecure-transport-banner"
+      style={{ paddingLeft: "calc(1rem + var(--workspace-traffic-light-clearance, 0px))" }}
       className="flex items-center gap-2 bg-destructive px-4 py-2 text-[12px] font-medium text-destructive-foreground"
     >
       <ShieldAlert className="size-3.5 shrink-0" />
