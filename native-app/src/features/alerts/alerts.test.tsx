@@ -3,10 +3,12 @@ import { Alert } from "react-native";
 
 import type { ResponseLike } from "../../connection/types";
 import { answer, computer, layOut, openComputer, openPhone, openRow, PAIRED, type PhoneOptions, SIGNED_IN } from "../testing/phone";
+import { muteSession } from "./alerts";
 import { phonePush } from "./testing/fakePush";
 
 const HOST = "https://relay.ferryx.dev/host/attic";
 const ON = { "ferryx.remote.phoneAlerts.studio": "1", "ferryx.remote.pushGrant.studio": "grant-1", "ferryx.remote.pushToken.studio": "token-1" };
+const DEFAULTS = { phoneNeedsInput: true, phoneFinishedMode: "longTurns", phoneErrorEnabled: true, phoneLoudness: { decision: null, finished: null, error: null } };
 const ok = () => answer({ ok: true });
 const ROUTES = {
   "/api/v1/push/apns": () => answer({ ok: true, grant: "grant-1" }),
@@ -53,8 +55,7 @@ describe("turning alerts on", () => {
     await press("phone-alerts");
     expect(phonePush.calls).toEqual(["ask", "reset grant-1"]);
     expect(asked("apns")).toEqual([{
-      token: "token-1", sandbox: false, phoneNeedsInput: true, phoneFinishedMode: "longTurns", phoneErrorEnabled: true,
-      phoneLoudness: { decision: null, finished: null, error: null },
+      token: "token-1", sandbox: false, ...DEFAULTS,
     }]);
     expect(asked("seal-key")).toEqual([{ sealKeyB64: phonePush.keys.get("grant-1") }]);
     expect(Object.fromEntries([...kept].filter(([key]) => key.endsWith(".studio")))).toEqual(ON);
@@ -116,18 +117,56 @@ describe("turning alerts on", () => {
   });
 });
 
+it("turning alerts off takes the phone off the computer's list, and a failure leaves them on", async () => {
+  let status = 502;
+  const { asked, data } = await settingsOf({ "/api/v1/push/apns/unsubscribe": () => answer({ message: "busy" }, status) }, { stored: { ...SIGNED_IN, ...ON } });
+  await press("phone-alerts");
+  expect(screen.getByTestId("phone-alerts")).toBeChecked();
+  status = 200;
+  await press("phone-alerts");
+  expect(asked("apns/unsubscribe")).toHaveLength(2);
+  // The name of the phone stays, so that turning them on again sends the key with the registration.
+  expect(data.alerts("studio")).toEqual({ on: false, grant: "grant-1", token: null });
+});
+
 describe("the choices", () => {
-  it("go to the computer while alerts are on, and back when it refuses", async () => {
-    let status = 200;
-    const { asked, data } = await settingsOf({ "/api/v1/push/preferences": () => answer({ message: "read-only" }, status) }, { stored: { ...SIGNED_IN, ...ON } });
-    await press("alert-errors");
-    expect(asked("preferences")).toMatchObject([{ phoneErrorEnabled: false, phoneNeedsInput: true }]);
-    expect(data.alertChoices("studio").phoneErrorEnabled).toBe(false);
-    status = 403;
+  it.each([["alert-needs-input", "phoneNeedsInput"], ["alert-errors", "phoneErrorEnabled"]] as const)("go to the computer while alerts are on: %s", async (row, choice) => {
+    const { asked, data } = await settingsOf({}, { stored: { ...SIGNED_IN, ...ON } });
+    await press(row);
+    expect(asked("preferences")).toEqual([{ ...DEFAULTS, [choice]: false }]);
+    expect(data.alertChoices("studio")[choice]).toBe(false);
+  });
+
+  it("go back when the computer refuses them", async () => {
+    const { data } = await settingsOf({ "/api/v1/push/preferences": () => answer({ message: "read-only" }, 403) }, { stored: { ...SIGNED_IN, ...ON } });
     await press("alert-needs-input");
     expect(screen.getByText(/read-only/)).toBeTruthy();
     expect(data.alertChoices("studio").phoneNeedsInput).toBe(true);
     expect(screen.getByTestId("alert-needs-input")).toBeChecked();
+  });
+
+  const pick = async (testID: string, label: string) => {
+    await fireEvent(screen.getByTestId(testID), "pressAction", { nativeEvent: { event: label } });
+    await act(async () => new Promise<void>((resolve) => setImmediate(resolve)));
+  };
+
+  it("say when a finished turn counts", async () => {
+    const { asked } = await settingsOf({}, { stored: { ...SIGNED_IN, ...ON } });
+    await pick("alert-finished", "Every turn");
+    await pick("alert-finished", "Off");
+    expect(asked("preferences")).toMatchObject([{ phoneFinishedMode: "everyTurn" }, { phoneFinishedMode: "off" }]);
+  });
+
+  it("set how loud each kind is, and give one back to the computer", async () => {
+    const { asked } = await settingsOf({}, { stored: { ...SIGNED_IN, ...ON } });
+    await pick("alert-loudness-decision", "Time-sensitive");
+    await pick("alert-loudness-error", "Quiet");
+    await pick("alert-loudness-decision", "Default");
+    expect(asked("preferences").map((body) => (body as { phoneLoudness: unknown }).phoneLoudness)).toEqual([
+      { decision: "timeSensitive", finished: null, error: null },
+      { decision: "timeSensitive", finished: null, error: "passive" },
+      { decision: null, finished: null, error: "passive" },
+    ]);
   });
 
   it("stay on the phone while alerts are off", async () => {
@@ -190,6 +229,12 @@ describe("the registration", () => {
     // A computer that was paired without the account goes on.
     expect([...phonePush.keys.keys()]).toEqual(["grant-2"]);
   });
+});
+
+it("mutes the alerts about one session", async () => {
+  const studio = openComputer({ "/api/v1/push/session-mute": ok });
+  await muteSession(studio.connection, "mac:s1", true);
+  expect(studio.asked).toEqual([{ path: "/api/v1/push/session-mute", body: { sessionRef: "mac:s1", muted: true } }]);
 });
 
 describe("a tapped alert", () => {
