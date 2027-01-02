@@ -5,6 +5,7 @@ import { deferred } from "../../../connection/testing/fakes";
 import type { ResponseLike } from "../../../connection/types";
 import { strings } from "../../../strings";
 import { openPhone, SIGNED_IN } from "../../testing/phone";
+import { agent } from "../../worktrees/screenTesting";
 import { answer, refusal } from "../../worktrees/testing";
 import { chatPhone, lost, question } from "../testing/chatPhone";
 
@@ -256,4 +257,22 @@ it("a send that the person signed out of brings nothing back", async () => {
   await act(async () => gate.resolve(refusal("FORBIDDEN", 403)));
   await phone.pass(1_000);
   expect([...phone.kept.values()].filter((value) => value.includes("secret"))).toEqual([]);
+});
+
+it("a session that the service ended keeps what was just typed", async () => {
+  const { phone, type } = await chatPhone();
+  await type("precious");
+  await act(async () => phone.data.sessionEnded({ token: "account-1" }));
+  await phone.settled();
+  expect(phone.kept.get(DRAFT)).toContain("precious");
+});
+
+it("unsent texts follow a session that its computer restored under another id", async () => {
+  const old = "ferryx.referenceChat.draft:host-1|old";
+  const { phone, text } = await chatPhone({
+    sessions: [agent("one", { continuity: { state: "restored", owned: true, recoveredFrom: "old" } })],
+    stored: { ...SIGNED_IN, [old]: "half a thought" },
+  });
+  expect(text()).toBe("half a thought");
+  expect(phone.kept.has(old)).toBe(false);
 });

@@ -17,8 +17,13 @@ function beforeHello(stores: Stores, machine: string, sessionId: string): Refere
   return named(`machine-${machine.replace(/\|/g, "-")}`, sessionId);
 }
 
+/** The ids this session had before its computer restored it, whose unsent texts are its own. */
+const earlier = ({ replacedIds = [], continuity }: ChatLane["session"]) => [...new Set([...replacedIds, ...(continuity?.recoveredFrom ? [continuity.recoveredFrom] : [])])].join("|");
+
 /** What the texts of this chat are stored under, also while its computer is away. */
-export function usePlace({ target, machine, session: { sessionId } }: ChatLane, stores: Stores): ReferenceTargetRef {
+export function usePlace({ target, machine, session }: ChatLane, stores: Stores): ReferenceTargetRef {
+  const { sessionId } = session;
+  const replaced = earlier(session);
   const before = useMemo(() => beforeHello(stores, machine, sessionId), [stores, machine, sessionId]);
   const hostId = target?.target.hostId;
   const place = useMemo(() => (hostId === undefined ? before : named(hostId, sessionId)), [hostId, before, sessionId]);
@@ -26,13 +31,17 @@ export function usePlace({ target, machine, session: { sessionId } }: ChatLane, 
     // Another message box may have changed them, and signing out removes them.
     stores.drafts.refresh(place);
     stores.held.refresh(place);
-    if (hostId === undefined || before.target.hostId === hostId) return;
+    if (hostId === undefined) return;
+    const from = [...(before.target.hostId === hostId ? [] : [before]), ...replaced.split("|").filter((id) => id && id !== sessionId).map((id) => named(hostId, id))];
+    if (from.length === 0) return;
     void stores.texts.together(() => {
-      stores.held.move(before, place);
-      stores.drafts.move(before, place);
-      stores.outbox.move(before, place);
+      for (const old of from) {
+        stores.held.move(old, place);
+        stores.drafts.move(old, place);
+        stores.outbox.move(old, place);
+      }
     }).catch(() => console.warn("An unsent text could not be stored"));
     stores.changed();
-  }, [stores, before, place, hostId]);
+  }, [stores, before, place, hostId, sessionId, replaced]);
   return place;
 }

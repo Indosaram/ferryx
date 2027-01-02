@@ -1,8 +1,6 @@
 import { useNavigation } from "@react-navigation/native";
 import { type ComponentRef, useEffect, useRef, useState } from "react";
 import { StyleSheet, TextInput, type TextInputContentSizeChangeEvent, View } from "react-native";
-import { useKeyboardState } from "react-native-keyboard-controller";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { strings } from "../../../strings";
 import { Button, CONTENT_WIDTH, haptic, Icon, IconButton, Loading, Menu, type MenuAction, radius, space, Text, TOUCH, Touch, type, useTheme } from "../../../ui";
@@ -28,9 +26,7 @@ export function Composer(props: ComposerProps) {
   const { lane, facts } = props;
   const box = useComposer(props);
   const { colors } = useTheme();
-  const { bottom } = useSafeAreaInsets();
   /** The chat as a whole makes room for the keyboard. */
-  const typing = useKeyboardState((keyboard) => keyboard.isVisible);
   const { data } = useAccount();
   const input = useRef<ComponentRef<typeof TextInput>>(null);
   const shelf = useRef<ShelfHandle>(null);
@@ -48,8 +44,7 @@ export function Composer(props: ComposerProps) {
     const next: Desk = {
       lane, facts, controls: control.controls, change: control.change,
       insert: (text) => draft.insert(text),
-      draft: draft.draft,
-      clear: () => box.stores.drafts.set(box.place, ""),
+      place: box.place,
     };
     desk.current = next;
     setDesk(key, next);
@@ -116,7 +111,7 @@ export function Composer(props: ComposerProps) {
   const notice = box.notice?.offer === "newChat" ? { ...box.notice, action: { label: say.refusals.startWithIt, onPress: () => newChat() } } : box.notice;
 
   return (
-          <View style={[styles.place, { backgroundColor: colors.surface, borderColor: colors.border, paddingBottom: typing ? 0 : bottom }]}>
+          <View style={[styles.place, { backgroundColor: colors.surface, borderColor: colors.border }]}>
         <View style={styles.width}>
           <Shelf ref={shelf} items={decisions} />
           <Continuation lane={lane} />

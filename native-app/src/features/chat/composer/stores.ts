@@ -30,7 +30,9 @@ export function createStores(data: PhoneData, clock: Clock) {
   data.subscribe(() => {
     const now = data.session() !== null;
     if (signedIn && !now) {
-      texts.forget();
+      // A session that the service ended leaves the unsent texts to the same account.
+      if (data.sessionExpired()) texts.flush();
+      else texts.forget();
       files.clear();
       changed();
     }

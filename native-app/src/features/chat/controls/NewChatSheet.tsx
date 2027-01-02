@@ -1,5 +1,5 @@
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useRef, useState, useSyncExternalStore } from "react";
 import { StyleSheet, View } from "react-native";
 
 import { strings } from "../../../strings";
@@ -46,18 +46,10 @@ function Form({ at, chat, close }: { at: At; chat?: string; close: () => void })
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<Exclude<Launched, { state: "started" }> | null>(null);
   const once = useRef(false);
-  // The first message is a draft of this worktree until the chat has started.
-  const place = useMemo(() => newChatPlace(at.place.section.key, at.place.node.key), [at.place.section.key, at.place.node.key]);
+  // The first message is the draft of the chat this was opened from, else one of the worktree. It
+  // stays there until the chat has started.
+  const [place] = useState(() => desk?.place ?? newChatPlace(at.place.section.key, at.place.node.key));
   const first = stores.drafts.read(place).text;
-  const brought = useRef(false);
-  useEffect(() => {
-    if (brought.current || !desk || desk.draft.trim() === "") return;
-    brought.current = true;
-    void stores.texts.together(() => {
-      stores.drafts.set(place, desk.draft);
-      desk.clear();
-    }).catch(() => undefined);
-  }, [desk, place, stores]);
 
   const spec = getChatAgentLaunchCapabilities(options.agent);
   const models = knownModels(data, options.agent);

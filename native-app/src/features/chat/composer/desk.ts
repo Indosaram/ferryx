@@ -2,7 +2,7 @@
 // of its own and gets only the name of the chat.
 import { useSyncExternalStore } from "react";
 
-import type { ChatLane, TranscriptFacts } from "../transcript/contract";
+import type { ChatLane, ReferenceTargetRef, TranscriptFacts } from "../transcript/contract";
 import type { Control, Controls } from "../controls/chatControls";
 
 export type Desk = {
@@ -12,9 +12,8 @@ export type Desk = {
   change(control: Control, valueId: string): void;
   /** Puts a saved draft where the person writes. */
   insert(text: string): void;
-  /** What is written there now, and taking it away. */
-  readonly draft: string;
-  clear(): void;
+  /** What its draft is stored under. */
+  readonly place: ReferenceTargetRef;
 };
 
 const desks = new Map<string, Desk>();

@@ -63,7 +63,7 @@ type Options = {
   readonly stored?: Record<string, string>;
   readonly pullRequest?: boolean;
   readonly providerSession?: unknown;
-  /** What the computer says of its sessions: `{ sessionId, state }`. */
+  /** What the computer says of its sessions: `{ backendSessionId, state }`. */
   readonly attention?: object[];
   readonly before?: (computer: ReturnType<typeof agentComputer>) => void;
 };
