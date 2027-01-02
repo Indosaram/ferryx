@@ -248,13 +248,6 @@ impl AgentControl for RecordingControl {
     }
 }
 
-/// A pane opened on a paired host: its host-side session id and working directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemotePane {
-    pub session_id: String,
-    pub cwd: String,
-}
-
 /// Code of a lane launch that found no coding agent to start: nothing was launched and
 /// nothing was typed, so the goal is held instead of being sent to a shell.
 // `AGENT_LAUNCH_UNAVAILABLE` is re-exported from `ferryx_hub_proto::agent_control`.
@@ -332,24 +325,6 @@ pub trait TaskLauncher: Send + Sync {
             )));
         }
         self.launch_agent_pane(cwd).await
-    }
-
-    /// Paired hosts that can take a lane now (machine grant, paired, online).
-    async fn remote_hosts(&self) -> Result<Vec<String>> {
-        Ok(Vec::new())
-    }
-
-    /// Opens a lane pane on `host_id` in a new worktree of the project whose git remote
-    /// matches the repository at the local `cwd`.
-    async fn launch_remote_pane(
-        &self,
-        host_id: &str,
-        _cwd: &str,
-        _lane_key: &str,
-    ) -> Result<RemotePane> {
-        Err(HubError::message(format!(
-            "this launcher cannot open a pane on {host_id}"
-        )))
     }
 }
 

@@ -828,7 +828,8 @@ covering_test() {
     send_unknown) echo d7_proven_unsent_work_cannot_be_resolved_as_delivered ;;
     steer) echo steer_supersedes_the_started_dispatch_then_claims_the_correction_on_the_same_run ;;
     steered) echo v3_the_next_instruction_carries_everything_the_run_was_given ;;
-    steer_unknown | cancel) echo cancel_closes_dispatches_and_waits_and_tells_the_parent_only_when_it_stays ;;
+    steer_unknown) echo an_interrupted_run_closes_the_open_steer_question ;;
+    cancel) echo cancel_closes_dispatches_and_waits_and_tells_the_parent_only_when_it_stays ;;
     steer_refused) echo d2_refused_steer_queues_the_stopped_instruction_with_the_correction ;;
     asked | overdue) echo the_tables_hold_what_the_model_says_after_every_command ;;
     check_failed) echo a_failed_check_queues_one_dispatch_with_the_correction ;;

@@ -1,6 +1,5 @@
 use super::*;
 use crate::daemon::session_service::WithPaneEnv as _;
-use crate::paired_host::client::{ClientError, Operation, OperationResult};
 
 /// Maps a hub operation onto the daemon's agent-control request.
 /// The request id is the one the caller supplied. A lost answer is not given a new id.
@@ -539,64 +538,6 @@ pub fn remote_key(url: &str) -> String {
     url.strip_suffix(".git").unwrap_or(url).to_ascii_lowercase()
 }
 
-impl DaemonBridge {
-    pub async fn paired(
-        &self,
-        host: &crate::paired_host::inventory::HostView,
-        operation: Operation,
-    ) -> Result<OperationResult, HubError> {
-        self.paired_operation(host, operation)
-            .await
-            .map_err(|error| paired_error(host, &error))
-    }
-
-    /// Like [`Self::paired`], for a caller that acts on the refusal's code.
-    async fn paired_operation(
-        &self,
-        host: &crate::paired_host::inventory::HostView,
-        operation: Operation,
-    ) -> Result<OperationResult, ClientError> {
-        let request = crate::paired_host::client::OperationRequest {
-            host_id: host.host_id.clone(),
-            generation: host.generation,
-            operation,
-        };
-        self.client
-            .paired_host_operation(request)
-            .await
-            .map(|response| response.result)
-    }
-}
-
-fn paired_error(host: &crate::paired_host::inventory::HostView, error: &ClientError) -> HubError {
-    HubError::message(format!("{} paired host {}", error.code, host.host_id))
-}
-
-/// Creates a session that names its opener. A host from before that key existed is refused before
-/// anything is sent, and starts the session without it.
-pub async fn create_opened_session<S, Sent>(
-    mut request: crate::remote::machine_protocol::CreateSessionRequest,
-    send: S,
-) -> Result<OperationResult, ClientError>
-where
-    S: Fn(Operation) -> Sent,
-    Sent: std::future::Future<Output = Result<OperationResult, ClientError>>,
-{
-    let created = send(Operation::CreateSession {
-        request: request.clone(),
-    })
-    .await;
-    match created {
-        Err(error)
-            if error.code == ferryx_hub::agent_control::PAIRED_HOST_CAPABILITY_UNAVAILABLE =>
-        {
-            request.opener = None;
-            send(Operation::CreateSession { request }).await
-        }
-        created => created,
-    }
-}
-
 /// The coding agents a supervisor lane may start, when the owner has not configured one, in
 /// preference order. These are registry ids, not command names: the engine's own agent CLI is
 /// `maho` (its command is `mhc`). A hub install has the engine far more often than a
@@ -736,126 +677,6 @@ impl TaskLauncher for DaemonBridge {
                 "the daemon returned an unexpected answer to the lane's agent spawn",
             )),
         }
-    }
-
-    async fn remote_hosts(&self) -> Result<Vec<String>, HubError> {
-        use crate::paired_host::inventory::{AuthStatus, GrantScope};
-        let hosts = self
-            .client
-            .paired_host_list()
-            .await
-            .map_err(|error| HubError::message(error.message))?;
-        Ok(hosts
-            .into_iter()
-            .filter(|host| {
-                host.grant_scope == GrantScope::Machine
-                    && host.auth_status == AuthStatus::Paired
-                    && host.online
-                    && host.unavailable_reason.is_none()
-            })
-            .map(|host| host.host_id)
-            .collect())
-    }
-
-    async fn launch_remote_pane(
-        &self,
-        host_id: &str,
-        cwd: &str,
-        lane_key: &str,
-    ) -> Result<ferryx_hub::agent_control::RemotePane, HubError> {
-        use crate::remote::machine_protocol as m;
-        let output = ferryx_hub::child_env::command("git")
-            .arg("-C")
-            .arg(cwd)
-            .args(["config", "--get", "remote.origin.url"])
-            .output()
-            .await
-            .map_err(|error| HubError::message(error.to_string()))?;
-        let origin = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if !output.status.success() || origin.is_empty() {
-            return Err(HubError::message(format!(
-                "{cwd} has no origin remote to match on a paired host"
-            )));
-        }
-        let host = self
-            .client
-            .paired_host_list()
-            .await
-            .map_err(|error| HubError::message(error.message))?
-            .into_iter()
-            .find(|host| host.host_id == host_id)
-            .ok_or_else(|| HubError::message(format!("no paired host is named {host_id}")))?;
-        let OperationResult::Projects(projects) = self.paired(&host, Operation::Projects).await?
-        else {
-            return Err(HubError::message(
-                "the paired host answered projects with another result",
-            ));
-        };
-        let wanted = remote_key(&origin);
-        let workspace_id = projects
-            .projects
-            .iter()
-            .find(|project| {
-                project.metadata.availability == m::Availability::Ready
-                    && project
-                        .metadata
-                        .git_remote
-                        .as_deref()
-                        .is_some_and(|url| remote_key(url) == wanted)
-            })
-            .map(|project| project.remote_workspace_id.clone())
-            .ok_or_else(|| {
-                HubError::message(format!("{host_id} has no ready project for {origin}"))
-            })?;
-        let worktree = m::WorktreeIdentity {
-            ws_id: workspace_id.clone(),
-            slug: format!("lane-{lane_key}"),
-        };
-        let created = self
-            .paired_operation(
-                &host,
-                Operation::CreateWorktree {
-                    request: m::CreateWorktreeRequest {
-                        request_id: uuid::Uuid::new_v4().to_string(),
-                        workspace_id: workspace_id.clone(),
-                        worktree: worktree.clone(),
-                        base_ref: None,
-                    },
-                },
-            )
-            .await;
-        // A lane relaunched after a failed start reuses the worktree it already has.
-        if let Err(error) = created {
-            if error.code != "WORKTREE_EXISTS" {
-                return Err(paired_error(&host, &error));
-            }
-        }
-        let request = m::CreateSessionRequest {
-            request_id: uuid::Uuid::new_v4().to_string(),
-            workspace_id,
-            worktree: Some(worktree),
-            worktree_path: None,
-            cols: 100,
-            rows: 32,
-            inherit_from_session_id: None,
-            cwd_relative: None,
-            startup: m::Startup::Shell,
-            shell: None,
-            opener: Some(m::SessionOpener::Supervisor),
-        };
-        let created =
-            create_opened_session(request, |operation| self.paired_operation(&host, operation))
-                .await
-                .map_err(|error| paired_error(&host, &error))?;
-        let OperationResult::CreateSession(session) = created else {
-            return Err(HubError::message(
-                "the paired host answered create session with another result",
-            ));
-        };
-        Ok(ferryx_hub::agent_control::RemotePane {
-            session_id: session.target.session_id,
-            cwd: session.cwd,
-        })
     }
 
     async fn launch_pane(&self, cwd: &str, command: &[String]) -> Result<String, HubError> {

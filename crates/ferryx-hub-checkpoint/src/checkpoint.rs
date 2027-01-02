@@ -29,7 +29,7 @@ pub const SUPERVISOR_IDENTITY_MISMATCH: &str = "SUPERVISOR_IDENTITY_MISMATCH";
 /// filesystem alone would leave the two out of step. Refused before anything is written.
 pub const CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED: &str =
     "CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED";
-/// `held_detail` of a goal whose host has no mapping on the importing machine.
+/// Code of the block of a goal whose host has no mapping on the importing machine.
 pub const REMOTE_HOST_UNMAPPED: &str = "REMOTE_HOST_UNMAPPED";
 /// Manifest format version.
 pub use crate::archive::CHECKPOINT_FORMAT_VERSION;
