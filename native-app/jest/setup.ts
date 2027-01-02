@@ -33,6 +33,8 @@ jest.mock("@expo/ui/community/menu", () => {
   };
 });
 
+jest.mock("../modules/ferryx-terminal", () => jest.requireActual("../modules/ferryx-terminal/testing"));
+
 // Its native side answers nothing here.
 jest.mock("expo-crypto", () => ({ ...jest.requireActual("expo-crypto"), randomUUID: jest.requireActual("node:crypto").randomUUID }));
 

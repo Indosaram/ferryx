@@ -936,8 +936,10 @@ public final class TerminalView: ExpoView, UITextInput {
     if foreign, let printed = latinKey(key.keyCode) { plain = printed }
     // Keys that type nothing have key commands, which send them.
     guard plain.unicodeScalars.count == 1, !isControl(plain) else { return false }
-    // Ctrl+Shift+C is left for copying.
-    if control && shift && plain.lowercased() == "c" { return false }
+    if control && shift && plain.lowercased() == "c" {
+      copy(nil)
+      return true
+    }
     // The layout may have made the control character itself, such as U+001F of Ctrl+Shift+-.
     if control && isControl(key.characters) && plain.lowercased() != "v" {
       hold(key.keyCode, key.characters)

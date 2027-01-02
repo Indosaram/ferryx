@@ -1,58 +1,18 @@
 import { act, fireEvent, screen } from "@testing-library/react-native";
-import { Linking, View } from "react-native";
+import { Linking } from "react-native";
 
-import type { PastedImage, TerminalRef, TerminalViewProps } from "../../../modules/ferryx-terminal";
+import { event, shown } from "../../../modules/ferryx-terminal/testing";
 import { strings } from "../../strings";
 import type { FakeSocket } from "../../connection/testing/fakes";
 import { openRow } from "../testing/phone";
 import { agent, studioPhone } from "../worktrees/screenTesting";
 import { answer, session } from "../worktrees/testing";
 
-// The view is native. This one does what its tests in modules/ferryx-terminal hold the real ones to.
-const mockView = {
-  props: {} as TerminalViewProps,
-  frames: [] as string[],
-  calls: [] as string[],
-  clipboard: null as string | PastedImage | null,
-  matches: [] as { row: number; text: string; startCol: number; endCol: number }[],
-  copied: [] as string[],
-};
-const event = <T,>(nativeEvent: T) => ({ nativeEvent }) as never;
-jest.mock("../../../modules/ferryx-terminal", () => {
-  const { createElement, useImperativeHandle } = jest.requireActual("react");
-  const reactNative = jest.requireActual("react-native");
-  return {
-    Terminal: { copy: async (text: string) => void mockView.copied.push(text), readImage: async () => "AAAA", discardImage: async () => undefined },
-    LineKeys: ({ onLineBreak, children, ...rest }: { onLineBreak: () => void; children: unknown }) =>
-      createElement(reactNative.View, { ...rest, testID: "line-keys", onAccessibilityAction: onLineBreak }, children),
-    TerminalView({ ref, ...props }: TerminalViewProps) {
-      mockView.props = props;
-      useImperativeHandle(ref, (): TerminalRef => ({
-        async applyFrame(message) { mockView.frames.push(message); return 1; },
-        async reset() {},
-        async send(data) { if (data) mockView.props.onInput({ nativeEvent: { data, timeStamp: 0, written: true } } as never); else mockView.calls.push("flush"); },
-        async focus() { mockView.calls.push("focus"); },
-        async blur() { mockView.calls.push("blur"); },
-        async copyScreen() { mockView.calls.push("copyScreen"); return mockView.frames.length > 0; },
-        async pasteClipboard() {
-          const { clipboard } = mockView;
-          if (clipboard === null) return false;
-          if (typeof clipboard === "string") mockView.props.onPaste?.({ nativeEvent: { text: clipboard } } as never);
-          else mockView.props.onPasteImage?.({ nativeEvent: clipboard } as never);
-          return true;
-        },
-        async find() { return mockView.matches; },
-      }), []);
-      return createElement(reactNative.View, { testID: props.testID });
-    },
-  };
-});
-
 const say = strings.terminal;
 const { dock } = say;
 const GRID = '{"type":"grid","cols":50,"rows":30}';
 
-beforeEach(() => void Object.assign(mockView, { frames: [], calls: [], clipboard: null, matches: [], copied: [] }));
+beforeEach(() => void Object.assign(shown, { frames: [], calls: [], clipboard: null, matches: [], copied: [] }));
 afterEach(() => jest.restoreAllMocks());
 
 async function opened({ routes = {}, sessions = [agent("one"), agent("two")], attach = true }: { routes?: NonNullable<Parameters<typeof studioPhone>[0]>["routes"]; sessions?: ReturnType<typeof session>[]; attach?: boolean } = {}) {
@@ -70,7 +30,7 @@ async function opened({ routes = {}, sessions = [agent("one"), agent("two")], at
   const sent = (type: string) => socket().sent.map((text) => (text.startsWith("{") ? JSON.parse(text) : { type: "write", data: text })).filter((message) => message.type === type);
   const written = () => sent("write").map(({ data }) => data).join("");
   await fireEvent(screen.getByTestId("terminal"), "layout", {});
-  await act(async () => mockView.props.onGeometryChange?.(event({ cols: 50, rows: 30 })));
+  await act(async () => shown.props.onGeometryChange?.(event({ cols: 50, rows: 30 })));
   await phone.settled();
   const say_ = async (...messages: (object | string)[]) => {
     await act(async () => messages.forEach((message) => socket().say(message)));
@@ -80,7 +40,7 @@ async function opened({ routes = {}, sessions = [agent("one"), agent("two")], at
   return {
     phone, studio, socket, sent, written, say: say_,
     async type(data: string) {
-      await act(async () => mockView.props.onInput(event({ data, timeStamp: 0, written: false })));
+      await act(async () => shown.props.onInput(event({ data, timeStamp: 0, written: false })));
       await phone.settled();
     },
     async does(run: () => void) {
@@ -107,15 +67,15 @@ describe("opening", () => {
     screen.getByText(say.connecting);
     expect(t.socket().path).toContain("/api/v1/terminal/one?daemonEpoch=7&render=grid");
     await t.say({ type: "attached", generation: 1, endSequence: "4", target: { sessionId: "one", daemonEpoch: "7" } }, GRID);
-    expect(mockView.frames).toEqual([GRID]);
+    expect(shown.frames).toEqual([GRID]);
     expect(t.sent("resize")).toEqual([{ type: "resize", cols: 50, rows: 30, generation: 1 }]);
     expect(screen.queryByText(say.connecting)).toBeNull();
-    expect(mockView.calls).not.toContain("focus");
+    expect(shown.calls).not.toContain("focus");
   });
 
   it("looks like the terminal of the computer", async () => {
     await opened({ routes: { "GET /api/v1/terminal/preferences": () => answer({ fontSize: 16, fontFamily: "Menlo", theme: { background: "#101010" } }) } });
-    expect(mockView.props).toMatchObject({ fontSize: 16, fontFamilies: ["Menlo"], theme: { background: "#101010" } });
+    expect(shown.props).toMatchObject({ fontSize: 16, fontFamilies: ["Menlo"], theme: { background: "#101010" } });
   });
 
   it("says that output was skipped", async () => {
@@ -126,9 +86,9 @@ describe("opening", () => {
 
   it("a swipe opens the next terminal of the worktree", async () => {
     const t = await opened();
-    await t.does(() => mockView.props.onSwipe?.(event({ direction: "previous" as const })));
+    await t.does(() => shown.props.onSwipe?.(event({ direction: "previous" as const })));
     screen.getByText(strings.sessions.position(1, 2));
-    await t.does(() => mockView.props.onSwipe?.(event({ direction: "next" as const })));
+    await t.does(() => shown.props.onSwipe?.(event({ direction: "next" as const })));
     screen.getByText(strings.sessions.position(2, 2));
   });
 });
@@ -223,7 +183,7 @@ describe("keys", () => {
     await tap(dock.interrupt);
     await t.phone.settled();
     expect(t.sent("signal")).toEqual([{ type: "signal", signal: "interrupt", generation: 1 }]);
-    await t.does(() => mockView.props.onInput(event({ data: "값\u0003", timeStamp: 0, written: true })));
+    await t.does(() => shown.props.onInput(event({ data: "값\u0003", timeStamp: 0, written: true })));
     expect(t.written()).toBe("값");
     expect(t.sent("signal")).toHaveLength(2);
   });
@@ -273,7 +233,7 @@ describe("keys", () => {
   it("the keyboard can be hidden", async () => {
     await opened();
     await tap(dock.hideKeyboard);
-    expect(mockView.calls).toContain("blur");
+    expect(shown.calls).toContain("blur");
   });
 
   it("the keys a person chose get a row of their own, which is still there after a start", async () => {
@@ -322,9 +282,9 @@ describe("a whole line", () => {
     expect(t.written()).toBe("git status\r");
     expect(field().props.value).toBe("");
     await fireEvent.changeText(field(), "half a line");
-    await t.does(() => mockView.props.onSwipe?.(event({ direction: "next" as const })));
+    await t.does(() => shown.props.onSwipe?.(event({ direction: "next" as const })));
     expect(field().props.value).toBe("");
-    await t.does(() => mockView.props.onSwipe?.(event({ direction: "previous" as const })));
+    await t.does(() => shown.props.onSwipe?.(event({ direction: "previous" as const })));
     expect(field().props.value).toBe("half a line");
   });
 
@@ -350,7 +310,7 @@ describe("text that was not sent", () => {
     screen.getByText("ls\u21b5");
     expect(screen.getByText(say.send)).toBeOnTheScreen();
     await fireEvent.press(screen.getByText(say.copy));
-    expect(mockView.copied).toEqual(["ls\r"]);
+    expect(shown.copied).toEqual(["ls\r"]);
     await t.say({ type: "attached", generation: 1, endSequence: "4", target: { sessionId: "one", daemonEpoch: "7" } }, GRID);
     expect(t.written()).toBe("");
     await fireEvent.press(screen.getByText(say.send));
@@ -363,10 +323,10 @@ describe("text that was not sent", () => {
 describe("paste", () => {
   it("is cleaned, and marked for a program that asked for that", async () => {
     const t = await opened();
-    mockView.clipboard = "a\u001b[201~b\nc";
+    shown.clipboard = "a\u001b[201~b\nc";
     await t.menu(say.menu.paste);
     expect(t.written()).not.toContain("\u001b");
-    await t.does(() => mockView.props.onModes?.(event({ bracketedPaste: true, search: true })));
+    await t.does(() => shown.props.onModes?.(event({ bracketedPaste: true, search: true })));
     await tap(dock.more);
     await tap(dock.paste);
     await t.phone.settled();
@@ -382,7 +342,7 @@ describe("paste", () => {
   it("of a picture uploads it and writes its path; a refusal is explained", async () => {
     let status = 200;
     const t = await opened({ routes: { "POST /api/v1/workspace/paste-upload": () => answer({ remotePath: "/tmp/p.png" }, status) } });
-    mockView.clipboard = { token: "t", mimeType: "image/png", size: 3 };
+    shown.clipboard = { token: "t", mimeType: "image/png", size: 3 };
     await t.menu(say.menu.paste);
     expect(t.written()).toContain("/tmp/p.png");
     status = 403;
@@ -394,33 +354,33 @@ describe("paste", () => {
 describe("the screen under the fingers", () => {
   it("scrolls the output of the computer", async () => {
     const t = await opened();
-    await t.does(() => mockView.props.onScroll?.(event({ rows: -4 })));
+    await t.does(() => shown.props.onScroll?.(event({ rows: -4 })));
     expect(t.sent("scroll")).toEqual([{ type: "scroll", rows: -4, generation: 1 }]);
   });
 
   it("a tap opens an address, or the keyboard", async () => {
-    const open = jest.spyOn(Linking, "openURL").mockResolvedValue(true);
+    const open = jest.spyOn(Linking, "openURL").mockResolvedValue(undefined);
     const t = await opened();
-    await t.does(() => mockView.props.onTap?.(event({ text: "see https://ferryx.dev ok", offset: 8 })));
+    await t.does(() => shown.props.onTap?.(event({ text: "see https://ferryx.dev ok", offset: 8 })));
     expect(open).toHaveBeenCalledWith("https://ferryx.dev");
-    expect(mockView.calls).not.toContain("focus");
-    await t.does(() => mockView.props.onTap?.(event({ text: "see https://ferryx.dev ok", offset: -1 })));
-    expect(mockView.calls).toContain("focus");
+    expect(shown.calls).not.toContain("focus");
+    await t.does(() => shown.props.onTap?.(event({ text: "see https://ferryx.dev ok", offset: -1 })));
+    expect(shown.calls).toContain("focus");
     open.mockRejectedValue(new Error("no app"));
-    await t.does(() => mockView.props.onTap?.(event({ text: "see https://ferryx.dev ok", offset: 8 })));
+    await t.does(() => shown.props.onTap?.(event({ text: "see https://ferryx.dev ok", offset: 8 })));
     screen.getByText(say.linkFailed);
   });
 
   it("the size of two fingers is shown and kept", async () => {
     const t = await opened();
-    await t.does(() => mockView.props.onFontSize?.(event({ size: 20, done: false })));
+    await t.does(() => shown.props.onFontSize?.(event({ size: 20, done: false })));
     screen.getByText(say.textSize(20));
     expect(t.phone.data.preference("terminalFontSize")).toBeNull();
-    await t.does(() => mockView.props.onFontSize?.(event({ size: 21, done: true })));
-    expect(mockView.props.fontSize).toBe(21);
+    await t.does(() => shown.props.onFontSize?.(event({ size: 21, done: true })));
+    expect(shown.props.fontSize).toBe(21);
     expect(t.phone.data.preference("terminalFontSize")).toBe(21);
     await t.menu(say.menu.resetFontSize);
-    expect(mockView.props.fontSize).toBe(13);
+    expect(shown.props.fontSize).toBe(13);
   });
 });
 
@@ -430,16 +390,16 @@ describe("options", () => {
     await t.menu(say.menu.copyScreen);
     screen.getByText(say.copied);
     await t.menu(say.menu.showKeyboard);
-    expect(mockView.calls).toContain("focus");
-    const before = mockView.props.keepAwake;
+    expect(shown.calls).toContain("focus");
+    const before = shown.props.keepAwake;
     await t.menu(say.menu.keepAwake);
-    expect(mockView.props.keepAwake).toBe(!before);
+    expect(shown.props.keepAwake).toBe(!before);
     expect(t.phone.data.preference("keepScreenOn")).toBe(!before);
   });
 
   it("finds in all of the computer's history", async () => {
     const t = await opened();
-    await t.does(() => mockView.props.onModes?.(event({ bracketedPaste: false, search: true })));
+    await t.does(() => shown.props.onModes?.(event({ bracketedPaste: false, search: true })));
     await t.menu(say.menu.find);
     jest.useFakeTimers({ doNotFake: ["setImmediate", "nextTick", "queueMicrotask"] });
     await fireEvent.changeText(screen.getByLabelText(say.find.label), "err");
@@ -453,25 +413,25 @@ describe("options", () => {
     screen.getByText(say.find.everything);
     expect(t.sent("searchJump").at(-1)).toMatchObject({ row: 9 });
     await t.say({ type: "searchView", row: 9, viewportRow: 4 });
-    expect(mockView.props.found).toMatchObject({ row: 4, startCol: 0 });
+    expect(shown.props.found).toMatchObject({ row: 4, startCol: 0 });
     await fireEvent.press(screen.getByLabelText(say.find.previous));
     await t.say({ type: "searchView", row: null, viewportRow: null });
     screen.getByText(say.find.gone);
     await fireEvent.press(screen.getByLabelText(say.find.close));
     expect(t.sent("searchJump").at(-1)).toMatchObject({ row: null });
-    expect(mockView.props.found).toBeUndefined();
+    expect(shown.props.found).toBeUndefined();
   });
 
   it("finds on the screen where the computer cannot search", async () => {
     const t = await opened();
-    mockView.matches = [{ row: 1, text: "err", startCol: 0, endCol: 2 }];
+    shown.matches = [{ row: 1, text: "err", startCol: 0, endCol: 2 }];
     await t.menu(say.menu.find);
     await fireEvent.changeText(screen.getByLabelText(say.find.label), "err");
     await t.phone.settled();
     screen.getByText(say.find.position(1, 1));
     screen.getByText(say.find.loaded);
-    expect(mockView.props.found).toMatchObject({ row: 1, startCol: 0 });
-    mockView.matches = [];
+    expect(shown.props.found).toMatchObject({ row: 1, startCol: 0 });
+    shown.matches = [];
     await t.say(GRID);
     screen.getByText(say.find.none);
   });

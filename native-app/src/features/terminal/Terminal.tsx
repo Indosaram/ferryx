@@ -186,7 +186,7 @@ export function Terminal({ link, target, onCustomizeKeys, onNeighbour, onBackToC
   };
 
   return (
-    <View style={[styles.fill, { backgroundColor: colors.screen, paddingBottom: keyboard.open ? keyboard.height : insets.bottom }]}>
+    <View testID="session" style={[styles.fill, { backgroundColor: colors.screen, paddingBottom: keyboard.open ? keyboard.height : insets.bottom }]}>
       {find.open ? <FindBar find={find} /> : null}
       <View style={[styles.fill, { backgroundColor: settings.theme.background }]} onLayout={({ nativeEvent: { layout } }) => setRoom({ width: layout.width, height: layout.height })}>
         <TerminalView
