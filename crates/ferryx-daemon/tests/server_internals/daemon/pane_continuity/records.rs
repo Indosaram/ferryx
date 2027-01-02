@@ -1777,6 +1777,7 @@ mod spawned {
                 reason: None,
             },
             notice: None,
+            preloaded_scrollback: None,
             account_id: None,
         }
     }
@@ -1822,6 +1823,115 @@ mod spawned {
             .unwrap_err();
         assert!(error.contains("PANE_RESTORE_CANCELLED"));
         assert!(daemon.service.terminal_service.list_sessions().is_empty());
+    }
+
+    #[tokio::test]
+    async fn restore_spawn_preloads_redacted_scrollback_with_separator_and_close_deletes_snapshot()
+    {
+        let daemon = daemon_running("exec sleep 60");
+        daemon
+            .service
+            .scrollback_persistence
+            .store()
+            .save(
+                "lost".into(),
+                b"prior-line-1\r\nAuthorization: Bearer supersecret_token_987654\r\nKEYFERRYX_SESSION_TOKEN=kfx_secret_12345\r\n"
+                    .to_vec(),
+            )
+            .await
+            .unwrap();
+
+        let id = daemon
+            .service
+            .handle_restore_spawn(restore(), "restore-scrollback", "ws", options(), None)
+            .await
+            .unwrap();
+
+        let (attachment, _, _) = daemon
+            .service
+            .terminal_service
+            .output_hub()
+            .subscribe_with_screen_mirror_for_owner(&id, None, true)
+            .expect("attach restored session");
+        let replayed = String::from_utf8_lossy(&attachment.snapshot.history);
+        assert!(replayed.contains("prior-line-1"), "replayed: {replayed:?}");
+        assert!(
+            !replayed.contains("supersecret_token_987654")
+                && !replayed.contains("kfx_secret_12345"),
+            "secrets must be redacted before disk write: {replayed:?}"
+        );
+        assert!(
+            replayed.contains("\r\n\x1b[2m─── Session restored after restart ("),
+            "dim restart separator missing: {replayed:?}"
+        );
+
+        let screen = daemon
+            .service
+            .terminal_service
+            .output_hub()
+            .visible_screen_text(&id)
+            .expect("visible screen");
+        assert!(screen.text.contains("prior-line-1"));
+        assert!(screen.text.contains("─── Session restored after restart ("));
+
+        // Explicit close deletes persisted scrollback for both the active session and its ancestor.
+        daemon.service.handle_close(&id).await.unwrap();
+        assert_eq!(
+            daemon
+                .service
+                .scrollback_persistence
+                .store()
+                .load("lost".into())
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            daemon
+                .service
+                .scrollback_persistence
+                .store()
+                .load(id)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_spawn_skips_scrollback_when_persistence_disabled() {
+        let daemon = daemon_running("exec sleep 60");
+        daemon
+            .service
+            .scrollback_persistence
+            .store()
+            .save("lost".into(), b"should-not-preload\r\n".to_vec())
+            .await
+            .unwrap();
+        daemon
+            .service
+            .scrollback_persistence
+            .setting()
+            .set_blocking(false)
+            .unwrap();
+
+        let id = daemon
+            .service
+            .handle_restore_spawn(restore(), "restore-disabled", "ws", options(), None)
+            .await
+            .unwrap();
+        let (attachment, _, _) = daemon
+            .service
+            .terminal_service
+            .output_hub()
+            .subscribe_with_screen_mirror_for_owner(&id, None, true)
+            .expect("attach restored session");
+        let replayed = String::from_utf8_lossy(&attachment.snapshot.history);
+        assert!(
+            !replayed.contains("should-not-preload"),
+            "scrollback must not preload when setting is off: {replayed:?}"
+        );
+        daemon.service.handle_close(&id).await.unwrap();
     }
 }
 

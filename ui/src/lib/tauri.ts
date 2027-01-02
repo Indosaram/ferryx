@@ -187,6 +187,7 @@ export type TerminalPreferences = {
   defaultShell?: string | null;
   scrollback?: number;
   scrollbackCompression?: boolean;
+  persistScrollbackAcrossReboots?: boolean;
 };
 
 type WorktreeStatusRequest = {
@@ -503,6 +504,7 @@ export async function getTerminalPreferences(remote?: RemotePreferenceTarget): P
       defaultShell: null,
       scrollback: 50_000,
       scrollbackCompression: true,
+      persistScrollbackAcrossReboots: true,
     };
   }
   return invokeCommand<TerminalPreferences>("cmd_terminal_preferences");
@@ -515,6 +517,7 @@ export type TerminalOverrides = {
   shell?: string | null;
   scrollback?: number | null;
   scrollbackCompression?: boolean | null;
+  persistScrollbackAcrossReboots?: boolean | null;
 };
 
 export type TerminalOverridesRequest = TerminalOverrides;
@@ -529,6 +532,7 @@ export async function applyTerminalOverrides(
       shell: overrides.shell ?? null,
       scrollback: overrides.scrollback ?? null,
       scrollbackCompression: overrides.scrollbackCompression ?? null,
+      persistScrollbackAcrossReboots: overrides.persistScrollbackAcrossReboots ?? null,
     },
   });
 }

@@ -194,6 +194,7 @@ impl DaemonServer {
             self.session_service.pane_records.stop_recording_exits();
         } else {
             self.session_service.pane_records.mark_stopping().await;
+            self.session_service.flush_scrollback_on_shutdown().await;
         }
         // Runs beside the other steps; the exit waits for it below.
         let cron = crate::hub_runtime::settle_cron_before_exit();
@@ -1638,6 +1639,7 @@ impl DaemonServer {
         let agent_state_ingress = self.spawn_agent_state_listener();
         self.spawn_foreground_observer();
         self.session_service.spawn_pane_record_sync();
+        self.session_service.spawn_scrollback_persistence();
         // A pane spawned as another pane's child reports its block or stall to that parent.
         crate::daemon::parent_notice::spawn(&self.remote_state);
         // The typing gate's record of which panes hold a started agent.

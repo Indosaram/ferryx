@@ -45,7 +45,7 @@ mockIPC((cmd, args) => {
       return { id: "phone-1", publicKey: "qa" };
     case "get_terminal_settings":
     case "get_terminal_native_preferences":
-      return { fontFamily: null, fontSize: null, macosOptionAsAlt: null, shell: null, scrollback: null, scrollbackCompression: null, source: "builtin", status: "none", sourcePath: null };
+      return { fontFamily: null, fontSize: null, macosOptionAsAlt: null, shell: null, scrollback: null, scrollbackCompression: null, persistScrollbackAcrossReboots: true, source: "builtin", status: "none", sourcePath: null };
     case "get_update_status":
       return { state: "idle" };
     case "get_current_version":

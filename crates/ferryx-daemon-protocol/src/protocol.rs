@@ -307,6 +307,10 @@ pub const PASTE_UNKNOWN_CODE: &str = "PASTE_UNKNOWN";
 /// so a client can tell such a failure from an older daemon's untyped "malformed request" reply.
 pub const AGENT_INTEGRATION_ERROR_CODE: &str = "AGENT_INTEGRATION_FAILED";
 
+/// Error code a daemon that knows the scrollback persistence requests puts on failures, so clients
+/// can distinguish persistence errors from an older daemon's untyped malformed-request reply.
+pub const SCROLLBACK_PERSISTENCE_ERROR_CODE: &str = "SCROLLBACK_PERSISTENCE_FAILED";
+
 pub const LOCAL_SPLIT_VALIDITY_MS: u64 = 600_000;
 
 pub const ATTEMPT_TOTAL_BUDGET_MS: u64 = 15_000;

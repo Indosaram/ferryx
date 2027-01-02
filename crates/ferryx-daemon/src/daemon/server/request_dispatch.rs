@@ -2759,6 +2759,11 @@ impl DaemonServer {
                 Ok(DaemonRequest::GetAgentIntegration) => DaemonResponse::AgentIntegrationOk {
                     enabled: self.agent_integration.enabled(),
                 },
+                Ok(DaemonRequest::GetScrollbackPersistence) => {
+                    DaemonResponse::ScrollbackPersistenceOk {
+                        enabled: self.session_service.scrollback_persistence_enabled(),
+                    }
+                }
                 #[cfg(feature = "hub")]
                 Ok(DaemonRequest::SupervisorSnapshot { .. }) => DaemonResponse::SupervisorSnapshotOk {
                     snapshot: crate::hub_runtime::supervisor_snapshot(self.remote_state()).await,
@@ -3099,6 +3104,27 @@ impl DaemonServer {
                         Some(message) => DaemonResponse::Error {
                             message,
                             code: Some(crate::daemon::protocol::AGENT_INTEGRATION_ERROR_CODE.into()),
+                            details: None,
+                        },
+                    }
+                }
+                Ok(DaemonRequest::SetScrollbackPersistence { enabled }) => {
+                    let setting = Arc::clone(self.session_service.scrollback_persistence.setting());
+                    let saved = ferryx_foundation::blocking::run_blocking(move || {
+                        setting.set_blocking(enabled).map_err(|error| {
+                            ferryx_foundation::ipc_error::IpcError::internal(format!(
+                                "Failed to save scrollback persistence setting: {error}"
+                            ))
+                        })
+                    })
+                    .await;
+                    match saved {
+                        Ok(()) => DaemonResponse::ScrollbackPersistenceOk { enabled },
+                        Err(error) => DaemonResponse::Error {
+                            message: error.message,
+                            code: Some(
+                                crate::daemon::protocol::SCROLLBACK_PERSISTENCE_ERROR_CODE.into(),
+                            ),
                             details: None,
                         },
                     }

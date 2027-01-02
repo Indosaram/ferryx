@@ -15,6 +15,8 @@ export function worktreeOrderOutboxStorageKey(groupId: string): string {
 /** Worktrees deleted here whose sessions are not all closed yet, per project. */
 export const DELETED_WORKTREES_STORAGE_KEY = "ferryx.worktrees.deleted";
 export const TERMINAL_SETTINGS_STORAGE_KEY = "ferryx.terminal.settings";
+/** Persist redacted, compressed terminal scrollback tails across daemon restarts and reboots ("true" | "false"). */
+export const TERMINAL_PERSIST_SCROLLBACK_STORAGE_KEY = "ferryx.terminal.persistScrollbackAcrossReboots";
 export const NOTIFICATION_SETTINGS_STORAGE_KEY = "ferryx.settings.notifications:v1";
 export const APPEARANCE_SETTINGS_STORAGE_KEY = "ferryx.settings.appearance";
 export const APPEARANCE_SETTINGS_LEGACY_BACKUP_KEY = "ferryx.settings.appearance.legacyBackup";
