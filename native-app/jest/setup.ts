@@ -49,3 +49,10 @@ jest.mock("expo-crypto", () => ({ ...jest.requireActual("expo-crypto"), randomUU
 
 // The stand-in of React Native is as wide as a tablet. Tests are about a phone unless they say otherwise.
 jest.requireActual("react-native").Dimensions.set({ window: { width: 390, height: 844, scale: 3, fontScale: 1 } });
+
+// Bun has these everywhere, and a phone has none of them: code shared with the web app that reaches for
+// one while it loads closes the app at its start.
+for (const name of ["addEventListener", "removeEventListener", "dispatchEvent", "BroadcastChannel"]) {
+  Reflect.deleteProperty(globalThis, name);
+  if (name in globalThis) Object.defineProperty(globalThis, name, { value: undefined, configurable: true, writable: true });
+}
