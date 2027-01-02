@@ -53,9 +53,22 @@ export function ThemeProvider({ storage, children }: { storage: ThemeStorage; ch
     if (Platform.OS !== "android") return;
     // Both name what is drawn on the bar: light icons and buttons on a dark theme.
     const content = scheme === "dark" ? "light" : "dark";
-    setStatusBarStyle(content);
-    // The library's docs call this the bar's own color; on a phone it colors the buttons.
-    NavigationBar.setStyle(content);
+    const show = (style: "light" | "dark") => {
+      setStatusBarStyle(style);
+      // The library's docs call this the bar's own color; on a phone it colors the buttons.
+      NavigationBar.setStyle(style);
+    };
+    show(content);
+    // A switch of the system is laid out at the same moment, and about every second time the window kept
+    // the old look on a Galaxy. Said again once that is drawn, by way of the other look: what is said
+    // twice in a row is dropped.
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        show(content === "light" ? "dark" : "light");
+        show(content);
+      });
+    });
+    return () => cancelAnimationFrame(frame);
   }, [scheme, override]);
   // Shows behind the app while it rotates and while the keyboard moves.
   useEffect(() => void setBackgroundColorAsync(colors.screen), [colors.screen]);

@@ -29,20 +29,16 @@ jest.mock("../../ui", () => {
   };
 });
 
-jest.mock("./WorktreesProvider", () => ({
-  useFleetState: () => ({ sections: [{ key: "account:studio", name: "studio", capabilities: [] }] }),
-  useWorktrees: () => ({
-    fleet: { computer: () => mockComputer },
-    messages: { say: mockSay },
-  }),
-}));
+// One object each: a new one per render would start the effects of the sheet over and over.
+const mockSection = { key: "account:studio", name: "studio", capabilities: [] };
+const mockFleetState = { sections: [mockSection] };
+const mockWorktrees = { fleet: { computer: () => mockComputer }, messages: { say: mockSay } };
+const mockPlace = { section: mockSection, node: { key: "w:app/feature", workspaceId: "ws-1", worktreeSlug: "feature" }, label: "feature" };
+
+jest.mock("./WorktreesProvider", () => ({ useFleetState: () => mockFleetState, useWorktrees: () => mockWorktrees }));
 
 jest.mock("./places", () => ({
-  placeOf: () => ({
-    section: { key: "account:studio", name: "studio", capabilities: [] },
-    node: { key: "w:app/feature", workspaceId: "ws-1", worktreeSlug: "feature" },
-    label: "feature",
-  }),
+  placeOf: () => mockPlace,
 }));
 
 jest.mock("./deletion", () => ({
