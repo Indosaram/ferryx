@@ -550,7 +550,9 @@ impl Proxy {
         }
         if let Some((cols, rows)) = self.desired_geometry {
             let mut resize = serde_json::json!({"type":"resize","generation":generation,"cols":cols,"rows":rows});
-            if reattach_resize {
+            // A take-over is the user asking for the terminal: its size is theirs. Only a
+            // reconnect nobody asked for leaves a terminal someone else sized alone.
+            if reattach_resize && !takeover {
                 resize["reattach"] = true.into();
             }
             transport
