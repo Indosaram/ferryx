@@ -13,6 +13,9 @@ const browserPaneMock = vi.hoisted(() => ({ calls: [] as Array<{ browserId: stri
 const remotePaneMock = vi.hoisted(() => ({
   calls: [] as Array<{ hostId: string; browserId: string; visible: boolean }>,
 }));
+const pairedTabsMock = vi.hoisted(() => ({
+  openOrReusePairedBrowserTab: vi.fn(),
+}));
 
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: vi.fn(async () => undefined),
@@ -21,6 +24,13 @@ vi.mock("@tauri-apps/api/core", () => ({
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
 vi.mock("sonner", () => ({ toast: toastMocks, Toaster: () => null }));
 vi.mock("../../lib/nativeMenu", () => ({ openNativePopupMenu: menuMock.open }));
+vi.mock("../../lib/pairedBrowserTabs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../lib/pairedBrowserTabs")>();
+  return {
+    ...actual,
+    openOrReusePairedBrowserTab: (...args: unknown[]) => pairedTabsMock.openOrReusePairedBrowserTab(...args),
+  };
+});
 vi.mock("../BrowserPane", () => ({
   BrowserPane: ({ tab }: { tab: { browserId: string; url: string } }) => {
     browserPaneMock.calls.push({ browserId: tab.browserId, url: tab.url });
@@ -323,6 +333,113 @@ describe("SyncedTabBanners and synced-tab UI integration", () => {
     const livePane = screen.getByTestId("remote-browser-pane");
     expect(livePane).toHaveAttribute("data-host-id", onlineHost.hostId);
     expect(livePane).toHaveAttribute("data-browser-id", "studio-dev-3");
+    expect(browserPaneMock.calls).toHaveLength(0);
+  });
+
+  it("wakes an asleep foreign localhost tab on an online origin without ever mounting a local BrowserPane or Return-to-local", async () => {
+    const store = makeRegistryStore();
+    store.hydrateFromRegistrySnapshot({
+      revision: 1,
+      projected: {
+        profiles: [{ profileId: DEFAULT_PROFILE_ID, name: "Default", rank: "", createdAt: 100 }],
+        spaces: [
+          {
+            spaceId: DEFAULT_SPACE_ID,
+            name: "Personal",
+            color: "#6C8CFF",
+            profileId: DEFAULT_PROFILE_ID,
+            rank: "V",
+            createdAt: 100,
+          },
+        ],
+        folders: [],
+        tabs: [
+          {
+            tabId: "tab-asleep-localhost",
+            spaceId: DEFAULT_SPACE_ID,
+            profileId: DEFAULT_PROFILE_ID,
+            section: "today",
+            rank: "V",
+            url: "http://localhost:5173/admin",
+            title: "Asleep Dev",
+            originMachineId: "dev-studio",
+            createdAt: 100,
+            placementStamp: { wallMs: 100, counter: 0, deviceId: "dev-studio" },
+            contentStamp: { wallMs: 100, counter: 0, deviceId: "dev-studio" },
+          },
+        ],
+      },
+      rawState: { profiles: {}, spaces: {}, folders: {}, tabs: {} },
+      instances: [],
+      agentTabs: [],
+      profileDirs: { [DEFAULT_PROFILE_ID]: "default" },
+    });
+    store.touch("tab-asleep-localhost");
+
+    const onlineHost: HostEndpoint = {
+      hostId: "https://relay.test/host/dev-studio",
+      machineId: "dev-studio",
+      name: "Mac Studio",
+      displayName: "Mac Studio",
+      address: "https://relay.test",
+      transport: "relay",
+      authStatus: "paired",
+      grantScope: "machine",
+      online: true,
+      generation: "2",
+    };
+
+    pairedTabsMock.openOrReusePairedBrowserTab.mockResolvedValueOnce({
+      browserId: "headless-woken-1",
+      title: "Asleep Dev",
+      url: "http://localhost:5173/admin",
+      visible: true,
+    });
+    const onViewLive = vi.fn();
+
+    const { rerender } = render(
+      <BrowserModeCanvas
+        store={store}
+        active
+        pairedHosts={[onlineHost]}
+        onViewLiveOnMachine={onViewLive}
+        renderRemoteBrowserPane={(props) => (
+          <div data-testid="remote-browser-pane" data-host-id={props.hostId} data-browser-id={props.browserId} />
+        )}
+      />,
+    );
+
+    expect(screen.getByTestId("synced-tab-wake-localhost")).toHaveTextContent("Mac Studio");
+    expect(browserPaneMock.calls).toHaveLength(0);
+
+    await vi.waitFor(() => {
+      expect(pairedTabsMock.openOrReusePairedBrowserTab).toHaveBeenCalledTimes(1);
+      expect(onViewLive).toHaveBeenCalledWith(
+        "tab-asleep-localhost",
+        expect.objectContaining({
+          hostId: onlineHost.hostId,
+          remoteBrowserId: "headless-woken-1",
+          owner: "headless",
+        }),
+      );
+    });
+
+    // Once switched into explicit live view, "Open locally" must stay hidden for foreign localhost.
+    const wokenOffer = onViewLive.mock.calls[0][1];
+    rerender(
+      <BrowserModeCanvas
+        store={store}
+        active
+        pairedHosts={[onlineHost]}
+        liveViewByTabId={{ "tab-asleep-localhost": wokenOffer }}
+        onViewLiveOnMachine={onViewLive}
+        renderRemoteBrowserPane={(props) => (
+          <div data-testid="remote-browser-pane" data-host-id={props.hostId} data-browser-id={props.browserId} />
+        )}
+      />,
+    );
+    expect(screen.getByTestId("remote-browser-pane")).toHaveAttribute("data-browser-id", "headless-woken-1");
+    expect(screen.queryByTestId("synced-tab-live-open-local")).toBeNull();
     expect(browserPaneMock.calls).toHaveLength(0);
   });
 

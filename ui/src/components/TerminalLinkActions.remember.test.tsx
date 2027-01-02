@@ -4,7 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { loadBrowserSettings, saveBrowserSettings } from "../lib/browserSettings";
 import { openExternalUrl } from "../lib/browserTauri";
-import { registerBuiltInBrowserLinkOpener, requestTerminalLinkOpen } from "../lib/linkRouting";
+import {
+  registerBuiltInBrowserLinkOpener,
+  registerRemoteLocalhostLinkOpener,
+  requestTerminalLinkOpen,
+  routeContextualLink,
+} from "../lib/linkRouting";
 import { TerminalLinkActions } from "./TerminalLinkActions";
 
 vi.mock("../lib/browserTauri", () => ({ openExternalUrl: vi.fn(async () => undefined) }));
@@ -59,6 +64,7 @@ describe("remember terminal link destination", () => {
     await act(async () => fireEvent.click(screen.getByRole("button", { name: button })));
 
     expect(loadBrowserSettings()).toMatchObject({
+      linkClickTarget: destination,
       openLinksInBuiltInBrowser: builtin,
       showTerminalLinkActions: false,
       shiftOpensSystemBrowser: true,
@@ -98,5 +104,29 @@ describe("remember terminal link destination", () => {
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Built-in Browser" })));
     expect(await requestTerminalLinkOpen("https://example.com/shift", true)).toBe("external");
     expect(openExternalUrl).toHaveBeenCalledExactlyOnceWith("https://example.com/shift");
+  });
+
+  it("renders remote localhost chooser and persists Remember choice", async () => {
+    const remoteOpener = vi.fn(async () => "port-forward" as const);
+    const unregRemote = registerRemoteLocalhostLinkOpener(remoteOpener);
+    try {
+      saveBrowserSettings({ remoteLocalhostAction: "ask" });
+      render(<TerminalLinkActions />);
+      expect(
+        await routeContextualLink("http://localhost:5173/", {
+          source: "terminal",
+          origin: { kind: "paired", hostId: "host-pro", hostLabel: "Pro" },
+        }),
+      ).toBe("chooser");
+      if (!toasts.render) throw new Error("Expected remote localhost chooser");
+      render(toasts.render("choice"));
+      expect(screen.getByRole("button", { name: "Open on Pro" })).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("checkbox"));
+      await act(async () => fireEvent.click(screen.getByRole("button", { name: "Forward port" })));
+      expect(loadBrowserSettings().remoteLocalhostAction).toBe("port-forward");
+      expect(remoteOpener).toHaveBeenCalledWith(expect.objectContaining({ mode: "port-forward" }));
+    } finally {
+      unregRemote();
+    }
   });
 });

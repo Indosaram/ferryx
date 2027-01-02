@@ -8,7 +8,12 @@ import { decodeSharedLayout, isValidSharedWorktreeKey, type SharedLayout } from 
 import { decodeWorkspaceView, type WorkspaceView } from "./workspaceView";
 import type { AgentContinueStartup } from "./tauri";
 import type { AgentProviderSession } from "./types";
-import type { BrowserSessionSummary } from "../remote/headlessBrowserApi";
+import type {
+  BrowserSessionSummary,
+  EngineInstallAnswer,
+  EngineInstallFinished,
+  EngineInstallStatus,
+} from "../remote/headlessBrowserApi";
 
 export interface PairedHostContext { readonly hostId: string; readonly generation: string }
 export interface WorktreeIdentity { wsId: string; slug: string }
@@ -41,7 +46,11 @@ export type PairedHostOperation =
   | { kind: "layoutPut"; workspaceId: string; worktreeKey?: string; baseRevision: number; tabs: unknown }
   | { kind: "viewGet"; workspaceId: string; afterRevision?: number }
   | { kind: "viewPut"; workspaceId: string; baseRevision: number; worktreeOrder?: string[]; read: { leafId: string; episodeId: string }[] }
-  | { kind: "browserSessions" } | { kind: "browserOpen"; url: string } | { kind: "browserClose"; browserId: string };
+  | { kind: "browserSessions" }
+  | { kind: "browserOpen"; url: string }
+  | { kind: "browserClose"; browserId: string }
+  | { kind: "browserEngineStatus" }
+  | { kind: "browserEngineInstall" };
 export interface PairedHostOperationRequest extends PairedHostContext { operation: PairedHostOperation }
 export type PairedHostInvoke = (command: "paired_host_operation", args: { request: PairedHostOperationRequest }) => Promise<unknown>;
 export class PairedOperationError extends Error {
@@ -104,6 +113,7 @@ const requiredCapability: Record<AdmittedOperation["kind"], string> = {
   layoutGet: "layoutSyncV1", layoutPut: "layoutSyncV1",
   viewGet: "workspaceViewV1", viewPut: "workspaceViewV1",
   browserSessions: "browserRemoteV1", browserOpen: "browserHeadlessV1", browserClose: "browserHeadlessV1",
+  browserEngineStatus: "browserHeadlessV1", browserEngineInstall: "browserHeadlessV1",
 };
 function browserSession(value: unknown): BrowserSessionSummary {
   const row = object(value);
@@ -127,6 +137,37 @@ function browserSession(value: unknown): BrowserSessionSummary {
 }
 function browserSessions(value: unknown): BrowserSessionSummary[] {
   return Array.isArray(value) ? value.map(browserSession) : invalid();
+}
+function browserEngineLastInstall(value: unknown): EngineInstallFinished | null {
+  if (value === null || value === undefined) return null;
+  const row = object(value);
+  if (row.ok === true) return { kind: "finished", ok: true };
+  const details = row.details && typeof row.details === "object" && !Array.isArray(row.details)
+    ? (row.details as { reason?: unknown })
+    : null;
+  const reason = typeof details?.reason === "string" ? details.reason : null;
+  return {
+    kind: "finished",
+    ok: false,
+    code: typeof row.code === "string" ? row.code : "BROWSER_ENGINE_INSTALL_FAILED",
+    message: typeof row.message === "string" ? row.message : "",
+    reason,
+  };
+}
+function browserEngineStatus(value: unknown): EngineInstallStatus {
+  const row = object(value);
+  return {
+    ready: row.ready === true,
+    installing: row.installing === true,
+    lastInstall: browserEngineLastInstall(row.lastInstall),
+  };
+}
+function browserEngineInstall(value: unknown): EngineInstallAnswer {
+  const row = object(value);
+  return {
+    installed: row.installed === true,
+    started: row.started === true,
+  };
 }
 function safeError(value: unknown): PairedOperationError {
   try {
@@ -320,6 +361,10 @@ export function createPairedDaemonProjectAdapter(
     browserOpen: (url: string) => execute({ kind: "browserOpen", url }, browserSession),
     /** Closes a tab `browserOpen` opened. */
     browserClose: (browserId: string) => execute({ kind: "browserClose", browserId }, noContent),
+    /** Reads the paired host's headless Chromium engine install status. */
+    browserEngineStatus: () => execute({ kind: "browserEngineStatus" }, browserEngineStatus),
+    /** Starts installing the headless Chromium engine on the paired host. */
+    browserEngineInstall: () => execute({ kind: "browserEngineInstall" }, browserEngineInstall),
   };
 }
 function noContent(value: unknown): null { if (value !== null) return invalid(); return null; }
@@ -333,7 +378,15 @@ function acceptedKinds(operation: PairedHostOperation): string[] {
   if (operation.kind === "layoutPut") return ["layout", "layoutConflict"];
   if (operation.kind === "viewGet") return ["view"];
   if (operation.kind === "viewPut") return ["view", "viewConflict"];
-  if (operation.kind === "browserSessions" || operation.kind === "browserOpen" || operation.kind === "browserClose") return ["browser"];
+  if (
+    operation.kind === "browserSessions" ||
+    operation.kind === "browserOpen" ||
+    operation.kind === "browserClose" ||
+    operation.kind === "browserEngineStatus" ||
+    operation.kind === "browserEngineInstall"
+  ) {
+    return ["browser"];
+  }
   return [operation.kind];
 }
 function viewDocument(value: unknown, kind: string): { view: WorkspaceView; conflict: boolean } {

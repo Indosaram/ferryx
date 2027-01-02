@@ -149,6 +149,7 @@ export type PhoneSupervisorHomeProps = {
   readonly noCall?: boolean;
   /** Supervisor chat on the account's machines; omitted, no chat panel. */
   readonly chat?: PhoneChatSource | null;
+  readonly onOpenExternal?: (url: string) => void;
   /** A chat deep link's thread, opened in the chat panel. */
   readonly chatThreadId?: string | null;
 };
@@ -931,10 +932,11 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
             onThreadChange={setActiveChatThreadId}
             feed={[...feed, ...notices]}
             decisionItems={decisionItems}
+            onOpenExternal={props.onOpenExternal}
             activityContent={
               snapshot ? (
                 <>
-                  {prView ? <PrSection view={prView} actions={actions} touch /> : null}
+                  {prView ? <PrSection view={prView} actions={actions} onOpenExternal={props.onOpenExternal} touch /> : null}
                   <section aria-label={SUPERVISOR_COPY.rules} className="flex flex-col gap-2">
                     <div className="flex items-center justify-between px-0.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">
                       <span>{SUPERVISOR_COPY.rules}</span>

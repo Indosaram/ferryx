@@ -46,6 +46,7 @@ import { MachineDrawer, RemoveSshIntegrationDialog, type MachineDrawerContent, t
 import { MachineList, StaleMachineGroup } from "./remote/MachineList";
 import { MachineApprovalCard } from "./remote/MachineApprovalCard";
 import { PairedMachineRow, pairedDisplayName, SshMachineRow, sshRowStatus } from "./remote/MachineRow";
+import { PairedForwardsPanel } from "./remote/PairedForwardsPanel";
 import { SshTunnelsPanel } from "./remote/SshTunnelsPanel";
 import { ThisMachineSection } from "./remote/ThisMachineSection";
 import {
@@ -1072,6 +1073,9 @@ export function RemoteSection({
               onDetails={(hostId) => openDrawer(`ssh:${hostId}`)}
               detailsRef={(hostId) => bindDetails(`ssh:${hostId}`)}
             />
+
+            {/* Active local loopback port forwards into paired machines (tcp_forward_v1). */}
+            <PairedForwardsPanel store={store} enabled={isTauri()} />
 
             {/* Every tunnel the daemon reports, saved and ad-hoc, in one list. The capability is the
                 section's own input, so an absent one renders nothing and asks the daemon nothing. */}

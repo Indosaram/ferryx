@@ -1566,6 +1566,11 @@ where
 
 /// The two directions of [`DaemonClient::attach_paired_browser`]. An incoming message is a kind
 /// byte (`0x01` binary, `0x02` text) followed by its payload.
+/// A live raw byte stream attached to a paired host's TCP forward (`PairedTcpForwardAttach`).
+/// Keeps `BufReader<OwnedReadHalf>` intact via `tokio::io::join` so any bytes buffered past the
+/// handshake's trailing newline are never dropped.
+pub type PairedTcpForwardStream = tokio::io::Join<BufReader<OwnedReadHalf>, OwnedWriteHalf>;
+
 pub struct PairedBrowserMessages {
     pub outgoing: mpsc::Sender<String>,
     pub incoming: mpsc::Receiver<Vec<u8>>,
@@ -3656,6 +3661,8 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             | Operation::BrowserSessions
             | Operation::BrowserOpen { .. }
             | Operation::BrowserClose { .. }
+            | Operation::BrowserEngineStatus
+            | Operation::BrowserEngineInstall
             | Operation::BrowserAgent => None,
             // Idempotent: a holder's fence push raises a maximum and never types anything.
             Operation::SupervisorFence { .. } => None,
@@ -6197,6 +6204,61 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
         Ok(PairedBrowserMessages { outgoing, incoming })
     }
 
+    /// Opens a raw byte stream bridged to a paired host's TCP forward target
+    /// (`DaemonRequest::PairedTcpForwardAttach`). Returns `tokio::io::join(reader, writer)` so
+    /// bytes already buffered by `BufReader` past `PairedTcpForwardAttachOk`'s newline are
+    /// preserved across Unix sockets and Windows loopback TCP connections alike.
+    pub async fn attach_paired_tcp_forward(
+        &self,
+        host_id: String,
+        generation: crate::scoped_contracts::Epoch,
+        remote_host: String,
+        remote_port: u16,
+    ) -> Result<PairedTcpForwardStream, crate::paired_host::client::ClientError> {
+        let failed = |code: &str| crate::paired_host::client::ClientError {
+            code: code.to_owned(),
+            machine_error: None,
+            request_id: None,
+            ambiguous: false,
+        };
+        let unavailable = || failed("DAEMON_UNAVAILABLE");
+        let ActiveConnection {
+            mut reader,
+            mut writer,
+            ..
+        } = self
+            .connect_and_handshake()
+            .await
+            .map_err(|_| unavailable())?;
+        let request = DaemonRequest::PairedTcpForwardAttach {
+            host_id,
+            generation,
+            remote_host,
+            remote_port,
+        };
+        let mut json = serde_json::to_vec(&request).map_err(|_| failed("INVALID_REQUEST"))?;
+        json.push(b'\n');
+        writer.write_all(&json).await.map_err(|_| unavailable())?;
+        writer.flush().await.map_err(|_| unavailable())?;
+
+        let mut line = String::new();
+        let read = reader
+            .read_line(&mut line)
+            .await
+            .map_err(|_| unavailable())?;
+        if read == 0 {
+            return Err(unavailable());
+        }
+        match serde_json::from_str::<DaemonResponse>(line.trim()).map_err(|_| unavailable())? {
+            DaemonResponse::PairedTcpForwardAttachOk => Ok(tokio::io::join(reader, writer)),
+            DaemonResponse::PairedHostOperationError { error } => Err(error),
+            DaemonResponse::Error { code: None, .. } => Err(failed("DAEMON_UPDATE_REQUIRED")),
+            DaemonResponse::Error {
+                code: Some(code), ..
+            } => Err(failed(&code)),
+            _ => Err(unavailable()),
+        }
+    }
     /// Opens a `SubscribeGrid` frame stream and the sender for its resizes. `None`: this daemon
     /// predates `gridFramesV1`, and nothing but the capability query was sent to it.
     pub async fn subscribe_grid(
@@ -9858,5 +9920,95 @@ mod request_connection_pool_tests {
         );
 
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod paired_tcp_forward_attach_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn attach_paired_tcp_forward_preserves_bytes_buffered_after_ok_newline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, mut write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+
+            // 1. Handshake
+            reader.read_line(&mut line).await.unwrap();
+            let hs_ok = serde_json::json!({
+                "type": "handshakeOk",
+                "version": DAEMON_PROTOCOL_VERSION,
+                "pid": std::process::id(),
+                "epoch": 1,
+                "capabilities": [HANDSHAKE_FULL_CAPABILITIES_V1],
+            });
+            write_half
+                .write_all(format!("{hs_ok}\n").as_bytes())
+                .await
+                .unwrap();
+            write_half.flush().await.unwrap();
+
+            // 2. PairedTcpForwardAttach
+            line.clear();
+            reader.read_line(&mut line).await.unwrap();
+            let req: DaemonRequest = serde_json::from_str(line.trim()).unwrap();
+            assert!(matches!(
+                req,
+                DaemonRequest::PairedTcpForwardAttach {
+                    remote_port: 5173,
+                    ..
+                }
+            ));
+
+            // Write PairedTcpForwardAttachOk\n PLUS immediate server-banner bytes in ONE syscall
+            // so client-side BufReader prefetches them past the newline!
+            let mut combined =
+                serde_json::to_vec(&DaemonResponse::PairedTcpForwardAttachOk).unwrap();
+            combined.push(b'\n');
+            combined.extend_from_slice(b"SSH-2.0-BANNER\r\n");
+            write_half.write_all(&combined).await.unwrap();
+            write_half.flush().await.unwrap();
+
+            // Echo client payload back
+            let mut buf = [0u8; 4];
+            reader.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"PING");
+            write_half.write_all(b"PONG").await.unwrap();
+            write_half.flush().await.unwrap();
+        });
+
+        let client =
+            DaemonClient::<ConnectOnlyLifecycle>::existing_only_at(sock, Duration::from_secs(2));
+        let mut forward = client
+            .attach_paired_tcp_forward(
+                "host-pro".into(),
+                crate::scoped_contracts::Epoch(3),
+                "127.0.0.1".into(),
+                5173,
+            )
+            .await
+            .expect("attach paired tcp forward");
+
+        // Must receive the exact prefetched banner bytes — zero data loss!
+        let mut banner = [0u8; 16];
+        forward.read_exact(&mut banner).await.unwrap();
+        assert_eq!(&banner, b"SSH-2.0-BANNER\r\n");
+
+        forward.write_all(b"PING").await.unwrap();
+        forward.flush().await.unwrap();
+        let mut pong = [0u8; 4];
+        forward.read_exact(&mut pong).await.unwrap();
+        assert_eq!(&pong, b"PONG");
+        server.await.unwrap();
     }
 }

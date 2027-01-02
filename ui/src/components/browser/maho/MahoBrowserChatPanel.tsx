@@ -37,6 +37,7 @@ import {
 } from "../../../lib/browserAgentAttach";
 import { attachBrowserAgentController, getBrowserPageContext } from "../../../lib/browserAgent";
 import { openSettingsSection } from "../../../lib/browserExtensions";
+import { routeContextualLink } from "../../../lib/linkRouting";
 import {
   desktopChatTargetFor,
   newDesktopChatRequestId,
@@ -743,6 +744,14 @@ export function MahoBrowserChatPanel({
         title: activeHost ? `Browser · ${activeHost}` : "Browser Chat",
         workspaceLabel: "Browser",
         branchName: null,
+        onOpenExternal: (url, meta) => {
+          void routeContextualLink(url, {
+            source: "chat",
+            origin: { kind: "local" },
+            shiftKey: meta?.shiftKey,
+            modifierKey: meta?.modifierKey,
+          }).catch(() => undefined);
+        },
       }
     : null;
 

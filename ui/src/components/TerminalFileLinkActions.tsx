@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Cable, Copy, Download, ExternalLink, FileText, FolderOpen, Globe, X } from "lucide-react";
+import { ArrowRightLeft, Cable, Copy, Download, ExternalLink, FileText, FolderOpen, Globe, Monitor, X } from "lucide-react";
 
 import { copyTextToClipboard } from "../lib/clipboard";
 import { OPEN_VIA_LOCAL_PORT_FORWARD_LABEL } from "../lib/remoteLocalhostForward";
@@ -41,6 +41,10 @@ export interface TerminalFileLinkActionDetail {
   forwardLocalhost?: () => Promise<void>;
   /** The file lives on an SSH/paired host: hide actions that act on the local disk. */
   remote?: boolean;
+  /** True when `token` is a loopback URL originating from a paired or SSH remote session. */
+  isRemoteLoopbackUrl?: boolean;
+  remoteOriginKind?: "paired" | "ssh";
+  remoteHostLabel?: string;
 }
 
 export function TerminalFileLinkActions() {
@@ -239,6 +243,73 @@ export function TerminalFileLinkActions() {
                     >
                       Open
                     </button>
+                  </>
+                ) : detail.isRemoteLoopbackUrl ? (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      aria-label="Copy link"
+                      onClick={() => void handleCopy(token.target)}
+                      className="flex h-8 items-center gap-1.5 rounded-md border border-border px-2.5 text-[11px] hover:bg-accent"
+                    >
+                      <Copy className="size-3.5" />
+                      Copy link
+                    </button>
+                    {detail.forwardLocalhost ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        aria-label={OPEN_VIA_LOCAL_PORT_FORWARD_LABEL}
+                        onClick={() => {
+                          toast.dismiss(t);
+                          void detail.forwardLocalhost?.().catch((error) =>
+                            toastError(error, "Could not open local port forward."),
+                          );
+                        }}
+                        className="flex h-8 items-center gap-1.5 rounded-md border border-primary/50 bg-primary/10 px-2.5 text-[11px] font-medium text-foreground hover:bg-primary/20"
+                      >
+                        <Cable className="size-3.5" />
+                        {OPEN_VIA_LOCAL_PORT_FORWARD_LABEL}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        aria-label="Forward port"
+                        onClick={() =>
+                          void handleOpen(false, {
+                            remoteLocalhostMode: "port-forward",
+                            skipChooser: true,
+                          })
+                        }
+                        className={
+                          detail.remoteOriginKind === "paired"
+                            ? "flex h-8 items-center gap-1.5 rounded-md border border-border px-2.5 text-[11px] hover:bg-accent"
+                            : "flex h-8 items-center gap-1.5 rounded-md bg-foreground px-2.5 text-[11px] text-background hover:opacity-90"
+                        }
+                      >
+                        <ArrowRightLeft className="size-3.5" />
+                        Forward port
+                      </button>
+                    )}
+                    {detail.remoteOriginKind === "paired" ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        aria-label={`Open on ${detail.remoteHostLabel || "remote computer"}`}
+                        onClick={() =>
+                          void handleOpen(false, {
+                            remoteLocalhostMode: "remote-browser",
+                            skipChooser: true,
+                          })
+                        }
+                        className="flex h-8 items-center gap-1.5 rounded-md bg-foreground px-2.5 text-[11px] text-background hover:opacity-90"
+                      >
+                        <Monitor className="size-3.5" />
+                        Open on {detail.remoteHostLabel || "remote computer"}
+                      </button>
+                    ) : null}
                   </>
                 ) : (
                   <>

@@ -113,10 +113,19 @@ async fn authenticate_browser_handoff_control(
 #[allow(clippy::result_large_err)]
 async fn lookup_authorized_session(
     state: &RemoteGatewayState,
+    device: &DeviceInfo,
     browser_id: &str,
 ) -> Result<Option<crate::remote::browser_backend::RemoteBrowserSessionSummary>, Response> {
-    let Some(scope) = browser_scope_of(state, browser_id) else {
-        return Ok(None);
+    let scope = if is_machine_control(device) {
+        DesktopScope {
+            workspace_id: String::new(),
+            worktree_slug: String::new(),
+        }
+    } else {
+        let Some(scope) = browser_scope_of(state, browser_id) else {
+            return Ok(None);
+        };
+        scope
     };
     let sessions = state
         .browser_backend()
@@ -140,7 +149,7 @@ pub async fn browser_request_help(
     AxumPath(browser_id): AxumPath<String>,
     body: Result<Json<BrowserRequestHelpBody>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let _device = match authenticate_browser_handoff_control(&state, &headers).await {
+    let device = match authenticate_browser_handoff_control(&state, &headers).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -181,7 +190,7 @@ pub async fn browser_request_help(
         );
     }
 
-    let session = match lookup_authorized_session(&state, &browser_id).await {
+    let session = match lookup_authorized_session(&state, &device, &browser_id).await {
         Ok(Some(session)) => session,
         Ok(None) => {
             return handoff_error_response(
@@ -283,12 +292,12 @@ pub async fn browser_done_handoff(
     };
 
     let existing = state.get_browser_handoff(&browser_id);
-    let session = match lookup_authorized_session(&state, &browser_id).await {
+    let session = match lookup_authorized_session(&state, &device, &browser_id).await {
         Ok(session) => session,
         Err(response) => return response,
     };
 
-    if existing.is_none() && session.is_none() {
+    if session.is_none() && (existing.is_none() || !is_machine_control(&device)) {
         return handoff_error_response(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
@@ -357,7 +366,7 @@ pub async fn browser_handoff_status(
     headers: HeaderMap,
     AxumPath(browser_id): AxumPath<String>,
 ) -> Response {
-    let _device = match authenticate_browser_handoff_control(&state, &headers).await {
+    let device = match authenticate_browser_handoff_control(&state, &headers).await {
         Ok(device) => device,
         Err(response) => return response,
     };
@@ -371,12 +380,19 @@ pub async fn browser_handoff_status(
         );
     }
 
-    let session = match lookup_authorized_session(&state, &browser_id).await {
+    let session = match lookup_authorized_session(&state, &device, &browser_id).await {
         Ok(session) => session,
         Err(response) => return response,
     };
 
     if let Some(mut record) = state.get_browser_handoff(&browser_id) {
+        if session.is_none() && !is_machine_control(&device) {
+            return handoff_error_response(
+                StatusCode::NOT_FOUND,
+                "NOT_FOUND",
+                "browser session not found in shared inventory",
+            );
+        }
         if let Some(session) = session {
             if session.title.is_some() {
                 record.title = session.title;

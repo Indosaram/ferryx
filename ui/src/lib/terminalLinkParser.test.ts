@@ -124,4 +124,27 @@ describe("shared terminalLinkParser", () => {
     expect(fileLinkAtCell(runs, 5)).toEqual({ path: "README.md" });
     expect(fileLinkAtCell(runs, 13)).toEqual({ path: "README.md" });
   });
+
+  it("strips backticks and unmatched ]/} delimiters while preserving balanced IPv6 brackets", () => {
+    expect(resolveTokenAtCol("open `http://localhost:5173/app` now", 10)).toEqual({
+      type: "url",
+      target: "http://localhost:5173/app",
+    });
+    expect(resolveTokenAtCol("url [http://localhost:5173]", 10)).toEqual({
+      type: "url",
+      target: "http://localhost:5173",
+    });
+    expect(resolveTokenAtCol("url {http://localhost:3000/a}", 10)).toEqual({
+      type: "url",
+      target: "http://localhost:3000/a",
+    });
+    expect(resolveTokenAtCol("listen http://[::1]:8080/health", 12)).toEqual({
+      type: "url",
+      target: "http://[::1]:8080/health",
+    });
+    expect(resolveTokenAtCol("wrapped [http://[::1]:8080/health]", 14)).toEqual({
+      type: "url",
+      target: "http://[::1]:8080/health",
+    });
+  });
 });

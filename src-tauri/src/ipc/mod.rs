@@ -85,6 +85,8 @@ pub mod native_terminal_hyperlink;
 pub mod notifications;
 #[cfg(feature = "desktop")]
 pub mod paired_browser;
+#[cfg(feature = "desktop")]
+pub mod paired_forward;
 pub mod paired_host;
 #[cfg(test)]
 pub mod pane_liveness_contract;

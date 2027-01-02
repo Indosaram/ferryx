@@ -136,6 +136,8 @@ export interface PrSectionProps extends TouchProps {
   watchedPrs?: Readonly<Record<string, boolean | PrWatchState>>;
   /** Optional watch toggle callback; falls back to `actions.toggleWatchPr`. */
   onToggleWatchPr?: (target: PrWatchTarget) => Promise<PanelActionResult> | void;
+  /** Optional link router for PR check URLs (falls back to `openExternal`). */
+  onOpenExternal?: (url: string, meta?: { readonly shiftKey?: boolean; readonly modifierKey?: boolean }) => void;
 }
 
 const CHECK_ORDER: readonly PrCheckItemState[] = ['failing', 'cancelled', 'pending', 'neutral', 'passing'];
@@ -188,8 +190,9 @@ function FailingCheck({
   check,
   index,
   actions,
+  onOpenExternal,
   touch,
-}: { row: PullRequestRowView; check: PrCheck; index: number; actions: PanelActions } & TouchProps) {
+}: { row: PullRequestRowView; check: PrCheck; index: number; actions: PanelActions; onOpenExternal?: PrSectionProps['onOpenExternal'] } & TouchProps) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const handOff = actions.handOffPr;
@@ -226,7 +229,24 @@ function FailingCheck({
           <span className="text-status-warning"> · {CHECK_STATE_LABEL[check.state]}</span>
         </span>
         {url ? (
-          <button type="button" className={button} onClick={() => void openExternal(url)}>
+          <button
+            type="button"
+            className={button}
+            onClick={(event) => {
+              if (onOpenExternal) {
+                if (event.shiftKey || event.metaKey || event.ctrlKey) {
+                  onOpenExternal(url, {
+                    shiftKey: event.shiftKey,
+                    modifierKey: event.metaKey || event.ctrlKey,
+                  });
+                } else {
+                  onOpenExternal(url);
+                }
+              } else {
+                void openExternal(url);
+              }
+            }}
+          >
             {tr("Open check", "검사 열기")}
           </button>
         ) : null}
@@ -247,7 +267,7 @@ function FailingCheck({
   );
 }
 
-function PrChecks({ row, checks, actions, touch }: { row: PullRequestRowView; checks: readonly PrCheck[]; actions: PanelActions } & TouchProps) {
+function PrChecks({ row, checks, actions, onOpenExternal, touch }: { row: PullRequestRowView; checks: readonly PrCheck[]; actions: PanelActions; onOpenExternal?: PrSectionProps['onOpenExternal'] } & TouchProps) {
   const ordered = orderChecks(checks);
   const failing = ordered.filter((check) => check.state === 'failing');
   const rest = ordered.filter((check) => check.state !== 'failing');
@@ -261,7 +281,7 @@ function PrChecks({ row, checks, actions, touch }: { row: PullRequestRowView; ch
       {failing.length > 0 ? (
         <ul className="flex flex-col gap-1">
           {failing.map((check, index) => (
-            <FailingCheck key={`${check.name}:${index}`} row={row} check={check} index={index} actions={actions} touch={touch} />
+            <FailingCheck key={`${check.name}:${index}`} row={row} check={check} index={index} actions={actions} onOpenExternal={onOpenExternal} touch={touch} />
           ))}
         </ul>
       ) : null}
@@ -307,12 +327,14 @@ function PrRow({
   checks,
   watchState,
   onToggleWatchPr,
+  onOpenExternal,
 }: {
   row: PullRequestRowView;
   actions: PanelActions;
   checks?: readonly PrCheck[];
   watchState?: PrWatchState | null;
   onToggleWatchPr?: (target: PrWatchTarget) => Promise<PanelActionResult> | void;
+  onOpenExternal?: PrSectionProps['onOpenExternal'];
 } & TouchProps) {
   const [pending, setPending] = useState(false);
   const [watchPending, setWatchPending] = useState(false);
@@ -419,7 +441,7 @@ function PrRow({
           </button>
         ) : null}
       </div>
-      {checks && checks.length > 0 ? <PrChecks row={row} checks={checks} actions={actions} touch={touch} /> : null}
+      {checks && checks.length > 0 ? <PrChecks row={row} checks={checks} actions={actions} onOpenExternal={onOpenExternal} touch={touch} /> : null}
       {error ? (
         <ErrorNote
           error={error}
@@ -445,6 +467,7 @@ export function PrSection({
   status,
   watchedPrs,
   onToggleWatchPr,
+  onOpenExternal,
 }: PrSectionProps) {
   const statusText = status ? prLaneStatusText(status) : null;
   if (statusText && status) {
@@ -494,6 +517,7 @@ export function PrSection({
               checks={checks?.[row.number]}
               watchState={watchedPrs ? (resolvePrWatchState(row, watchedPrs) ?? { watched: false }) : undefined}
               onToggleWatchPr={onToggleWatchPr}
+              onOpenExternal={onOpenExternal}
             />
           ))}
         </ul>

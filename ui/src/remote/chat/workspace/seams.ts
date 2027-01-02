@@ -56,7 +56,7 @@ export interface MessageSeams {
   /** The reader asked to cite a selection: the workspace routes it into the composer. */
   readonly onCiteSelection?: (citation: CitationInsert) => void;
   readonly onOpenFile?: (path: string, line?: number) => void;
-  readonly onOpenExternal?: (url: string) => void;
+  readonly onOpenExternal?: (url: string, meta?: { readonly shiftKey?: boolean; readonly modifierKey?: boolean }) => void;
   /**
    * Tool rows in chat (t3code Settings -> Chat). The message renderer owns the filter, so the
    * mode reaches it rather than being pre-applied here: only the renderer knows the find-bar

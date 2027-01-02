@@ -109,7 +109,7 @@ export interface DesktopChatPaneProps {
   readonly toolCallVisibility?: ToolCallVisibility;
   /** A file path a turn names: the owner decides how to open it. */
   readonly onOpenFile?: (path: string, line?: number) => void;
-  readonly onOpenExternal?: (url: string) => void;
+  readonly onOpenExternal?: (url: string, meta?: { readonly shiftKey?: boolean; readonly modifierKey?: boolean }) => void;
   /** Screen reader announcements for the live turn (G4's level); absent announces nothing. */
   readonly announceLevel?: AnnounceLevel;
   /** Save/copy image bytes from the lightbox; without these it falls back to a download anchor. */

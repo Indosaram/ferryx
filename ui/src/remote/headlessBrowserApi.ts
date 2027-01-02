@@ -7,6 +7,8 @@
  * Errors are branched on their typed `code`, never on message text.
  */
 
+import { parseRemoteLoopbackUrl } from "../lib/remoteLoopbackLink";
+
 export type HostRequest = (path: string, init?: RequestInit) => Promise<Response>;
 
 export type MachineTabOwner = "desktop" | "headless" | "none";
@@ -93,10 +95,28 @@ async function refusal(response: Response): Promise<BrowserRouteError> {
   return parseBrowserRouteError(response.status, await response.text().catch(() => ""));
 }
 
-/** A typed address: an address with no scheme is taken as `https://`. */
+const LOOPBACK_OR_IPV4_HOST =
+  /^(?:(?:[a-z0-9-]+\.)*localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]|\d{1,3}(?:\.\d{1,3}){3})(?::\d{1,5})?(?:[/?#]|$)/i;
+
+/**
+ * Normalizes a typed address for remote headless browsing:
+ * - Loopback (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`, `0.0.0.0`, `[::]`) and IPv4
+ *   literals without a scheme default to `http://`.
+ * - Wildcard bind hosts (`0.0.0.0`, `[::]`) normalize to `127.0.0.1` / `[::1]`.
+ * - Other scheme-less hosts default to `https://`.
+ */
 export function normalizeTabUrl(input: string): string {
   const trimmed = input.trim();
-  if (trimmed.length === 0 || trimmed.includes("://")) return trimmed;
+  if (trimmed.length === 0) return trimmed;
+  if (trimmed.includes("://")) {
+    const loopback = parseRemoteLoopbackUrl(trimmed);
+    return loopback ? loopback.remoteUrl : trimmed;
+  }
+  if (LOOPBACK_OR_IPV4_HOST.test(trimmed)) {
+    const withHttp = `http://${trimmed}`;
+    const loopback = parseRemoteLoopbackUrl(withHttp);
+    return loopback ? loopback.remoteUrl : withHttp;
+  }
   return `https://${trimmed}`;
 }
 

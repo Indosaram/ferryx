@@ -492,7 +492,41 @@ describe("headlessBrowserApi", () => {
   it("normalizes a typed address and recognizes headless tab ids", () => {
     expect(normalizeTabUrl(" example.com ")).toBe("https://example.com");
     expect(normalizeTabUrl("http://example.com")).toBe("http://example.com");
+    expect(normalizeTabUrl("localhost:3000")).toBe("http://localhost:3000/");
+    expect(normalizeTabUrl("127.0.0.1:5173/app")).toBe("http://127.0.0.1:5173/app");
+    expect(normalizeTabUrl("[::1]:8080/api")).toBe("http://[::1]:8080/api");
+    expect(normalizeTabUrl("0.0.0.0:8000/health")).toBe("http://127.0.0.1:8000/health");
+    expect(normalizeTabUrl("http://[::]:3000/")).toBe("http://[::1]:3000/");
     expect(isHeadlessBrowserId("headless-abc")).toBe(true);
     expect(isHeadlessBrowserId("browser-abc")).toBe(false);
+  });
+
+  it("opens the install card directly with preserved URL when pendingOpenRequest sets needsInstall", async () => {
+    const host = fakeHost();
+    const onOpened = vi.fn();
+    render(
+      <RemoteBrowserNoTab
+        headlessSupported
+        request={host.request}
+        subscribeEvents={host.subscribeEvents}
+        onOpened={onOpened}
+        pendingOpenRequest={{ id: 1, url: "http://localhost:5173/app", needsInstall: true }}
+      />,
+    );
+    const installBtn = await screen.findByTestId("remote-browser-engine-install-btn");
+    const installSent = host.nextCall(0);
+    fireEvent.click(installBtn);
+    await answer(await installSent, json(202, { installed: false, started: true }));
+
+    const reopenSent = host.nextCall(1);
+    host.emit(ENGINE_INSTALL_FINISHED_EVENT, { ok: true });
+    const reopen = await reopenSent;
+    expect(JSON.parse(String(reopen.init?.body))).toEqual({ url: "http://localhost:5173/app" });
+    await answer(reopen, json(201, { browserId: "headless-5173", url: "http://localhost:5173/app", visible: true }));
+    expect(onOpened).toHaveBeenCalledWith({
+      browserId: "headless-5173",
+      url: "http://localhost:5173/app",
+      visible: true,
+    });
   });
 });

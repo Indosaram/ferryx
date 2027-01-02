@@ -165,6 +165,7 @@ pub const SYNCED_SETTING_KEYS: &[&str] = &[
     "modifierClickTarget",
     "shiftOpensSystemBrowser",
     "showTerminalLinkActions",
+    "remoteLocalhostAction",
     "localhostWorktreeLabels",
     "askWhereToSave",
     "searchSuggestions",
@@ -601,5 +602,16 @@ impl SharedSyncBatch {
     #[must_use]
     pub fn len(&self) -> usize {
         self.profiles.len() + self.spaces.len() + self.folders.len() + self.tabs.len()
+    }
+}
+
+#[cfg(test)]
+mod sync_setting_key_tests {
+    use super::*;
+
+    #[test]
+    fn synced_setting_keys_include_remote_localhost_action() {
+        assert!(SYNCED_SETTING_KEYS.contains(&"linkClickTarget"));
+        assert!(SYNCED_SETTING_KEYS.contains(&"remoteLocalhostAction"));
     }
 }

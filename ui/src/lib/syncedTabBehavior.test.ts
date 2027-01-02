@@ -42,6 +42,8 @@ describe("syncedTabBehavior", () => {
       "https://api.sub.localhost/v1",
       "http://127.0.0.1:8080/",
       "http://[::1]:4000/docs",
+      "http://0.0.0.0:3000/dev",
+      "http://[::]:5173/",
     ];
     for (const url of positiveUrls) {
       expect(isLocalhostUrl(url), `expected localhost match for ${url}`).toBe(true);
@@ -99,6 +101,24 @@ describe("syncedTabBehavior", () => {
         remoteBrowserId: "desktop-browser-7",
         reason: "foreign-localhost",
         label: "View live on Mac Studio",
+      });
+
+      // Foreign localhost + origin online + asleep (no live tab) -> wake-foreign-localhost.
+      const wakeStrategy = resolveSyncedTabOpenStrategy({
+        tab,
+        localMachineId: "macbook",
+        remoteLiveTab: null,
+        originMachineOnline: true,
+        originMachineName: "Mac Studio",
+        originHostId: "https://relay.test/host/mac-studio",
+      });
+      expect(wakeStrategy).toEqual({
+        mode: "wake-foreign-localhost",
+        hostId: "https://relay.test/host/mac-studio",
+        machineId: "mac-studio",
+        machineName: "Mac Studio",
+        url,
+        label: "Open live on Mac Studio",
       });
 
       // Foreign localhost + origin offline -> "Only on <machine>", never local webview.

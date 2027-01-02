@@ -5054,3 +5054,223 @@ async fn the_gateway_home_relay_client_starts_from_the_route_beside_its_identity
         serde_json::json!({ "type": "homeRelayRouteV1", "route": route })
     );
 }
+
+#[tokio::test]
+async fn machine_control_peer_views_tabs_across_workspaces_survives_worktree_switch_and_disconnects_on_revocation(
+) {
+    use futures_util::{SinkExt, StreamExt};
+
+    let state = Arc::new(RemoteGatewayState::new(
+        Arc::new(TerminalService::default()),
+        WorkspaceRegistry::new(),
+    ));
+    let pin = state
+        .auth_manager
+        .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
+        .expect("machine control grant");
+    let (token, device) = state
+        .auth_manager
+        .exchange_pairing_code(&pin, "air-machine")
+        .expect("exchange machine token");
+
+    use crate::remote::browser_backend::{
+        BoxFuture, BrowserCapabilities, BrowserCommandContext, BrowserCommandResult,
+        BrowserRemoteState, BrowserSubscribeIdentity, RemoteBrowserBackend,
+        RemoteBrowserSessionSummary,
+    };
+    use crate::remote::browser_protocol::BrowserSubscribeOptions;
+
+    struct WildcardScopeBackend(ScopeProbeBackend);
+
+    impl RemoteBrowserBackend for WildcardScopeBackend {
+        fn list_sessions<'a>(
+            &'a self,
+            scope: &'a DesktopScope,
+        ) -> BoxFuture<'a, Result<Vec<RemoteBrowserSessionSummary>, RemoteBrowserError>> {
+            Box::pin(async move {
+                if scope.workspace_id.is_empty() && scope.worktree_slug.is_empty() {
+                    self.0.seen_scopes.lock().unwrap().push(scope.clone());
+                    return Ok(self
+                        .0
+                        .inventory
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|(id, _, _)| RemoteBrowserSessionSummary {
+                            browser_id: id.clone(),
+                            title: Some(format!("title-{id}")),
+                            url: Some("https://example.com/page".into()),
+                            visible: true,
+                        })
+                        .collect());
+                }
+                self.0.list_sessions(scope).await
+            })
+        }
+        fn identify_session<'a>(
+            &'a self,
+            scope: &'a DesktopScope,
+        ) -> BoxFuture<'a, Result<Option<RemoteBrowserSessionSummary>, RemoteBrowserError>>
+        {
+            self.0.identify_session(scope)
+        }
+        fn get_state<'a>(
+            &'a self,
+            browser_id: &'a str,
+            scope: &'a DesktopScope,
+        ) -> BoxFuture<'a, Result<BrowserRemoteState, RemoteBrowserError>> {
+            self.0.get_state(browser_id, scope)
+        }
+        fn execute_command(
+            &self,
+            ctx: BrowserCommandContext,
+        ) -> BoxFuture<'_, Result<BrowserCommandResult, RemoteBrowserError>> {
+            self.0.execute_command(ctx)
+        }
+        fn subscribe_frames<'a>(
+            &'a self,
+            browser_id: &'a str,
+        ) -> BoxFuture<'a, Result<tokio::sync::broadcast::Receiver<Vec<u8>>, RemoteBrowserError>>
+        {
+            self.0.subscribe_frames(browser_id)
+        }
+        fn subscribe_viewer<'a>(
+            &'a self,
+            browser_id: &'a str,
+            device_id: &'a str,
+            viewer_instance_id: &'a str,
+            options: Option<BrowserSubscribeOptions>,
+        ) -> BoxFuture<
+            'a,
+            Result<
+                (
+                    String,
+                    u32,
+                    BrowserSubscribeOptions,
+                    BrowserSubscribeIdentity,
+                ),
+                RemoteBrowserError,
+            >,
+        > {
+            self.0
+                .subscribe_viewer(browser_id, device_id, viewer_instance_id, options)
+        }
+        fn unsubscribe_viewer<'a>(
+            &'a self,
+            browser_id: &'a str,
+            subscription_id: &'a str,
+        ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
+            self.0.unsubscribe_viewer(browser_id, subscription_id)
+        }
+        fn capabilities(&self) -> BoxFuture<'_, BrowserCapabilities> {
+            self.0.capabilities()
+        }
+    }
+
+    let backend = Arc::new(WildcardScopeBackend(ScopeProbeBackend::with_inventory(&[
+        ("b-ws-active", "ws-1", "main"),
+        ("b-ws-other", "ws-2", "feature"),
+        ("b-maho", "", ""),
+    ])));
+    state.set_browser_backend(backend);
+    // Desktop is currently showing ws-1/main; b-ws-other and b-maho are outside active selection.
+    state.set_active_selection(RemoteActiveDesktopSelection {
+        workspace_id: Some("ws-1".into()),
+        worktree_slug: Some("main".into()),
+        ..Default::default()
+    });
+
+    let (addr, stop_tx, task) = spawn_browser_test_gateway(Arc::clone(&state)).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Machine + Control can execute browser_command on non-active-workspace & Maho tabs,
+    //    while unknown/asleep IDs are still refused with 404.
+    for browser_id in ["b-ws-other", "b-maho"] {
+        let resp = client
+            .post(format!("http://{addr}/api/v1/browser/command"))
+            .bearer_auth(&token)
+            .json(&serde_json::json!({
+                "browserId": browser_id,
+                "command": "getState",
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::OK,
+            "browser_id={browser_id}"
+        );
+    }
+    let unknown = client
+        .post(format!("http://{addr}/api/v1/browser/command"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "browserId": "b-asleep-only",
+            "command": "getState",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // 2. Machine + Control can attach WebSocket to b-ws-other and STAY CONNECTED across
+    //    remote active_selection switches (no `desktop_scope_changed` disconnect!).
+    let ticket = mint_browser_ticket(&client, addr, &token, "b-ws-other").await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!(
+        "ws://{addr}/api/v1/browser/b-ws-other?ticket={ticket}"
+    ))
+    .await
+    .expect("machine ws upgrade for non-active-workspace tab");
+
+    let hello = ws.next().await.unwrap().unwrap().into_text().unwrap();
+    assert!(hello.contains("browserHello"));
+
+    state.set_active_selection(RemoteActiveDesktopSelection {
+        workspace_id: Some("ws-3".into()),
+        worktree_slug: Some("other".into()),
+        ..Default::default()
+    });
+
+    // Socket remains healthy and responds to browserHeartbeat after worktree switch.
+    ws.send(tokio_tungstenite::tungstenite::Message::Text(
+        serde_json::json!({ "type": "browserHeartbeat" })
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let heartbeat_or_no_revoke = tokio::time::timeout(Duration::from_millis(250), ws.next()).await;
+    if let Ok(Some(Ok(msg))) = heartbeat_or_no_revoke {
+        let text = msg.into_text().unwrap_or_default();
+        assert!(
+            !text.contains("desktop_scope_changed"),
+            "Machine + Control peer must NOT receive desktop_scope_changed on worktree switch: {text}"
+        );
+    }
+
+    // 3. Revoking the device terminates the socket promptly WITHOUT emitting desktop_scope_changed.
+    state.auth_manager.revoke_device(&device.id).unwrap();
+    let closed_or_eof = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(item) = ws.next().await {
+            match item {
+                Ok(tokio_tungstenite::tungstenite::Message::Text(text)) => {
+                    assert!(
+                        !text.contains("desktop_scope_changed"),
+                        "Revocation must not falsely emit desktop_scope_changed: {text}"
+                    );
+                }
+                Ok(tokio_tungstenite::tungstenite::Message::Close(_)) | Err(_) => break,
+                _ => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        closed_or_eof.is_ok(),
+        "Revoked Machine + Control WS must close promptly"
+    );
+
+    let _ = stop_tx.send(());
+    let _ = task.await;
+}

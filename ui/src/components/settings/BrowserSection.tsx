@@ -18,6 +18,7 @@ import {
   useBrowserSettings,
   type BrowserProfile,
   type BrowserSettingsState,
+  type RemoteLocalhostAction,
 } from "../../lib/browserSettings";
 import { clearAllBrowserHistory } from "../../lib/browserLibrary";
 import {
@@ -491,9 +492,10 @@ export function BrowserSection() {
       <BrowserPasswordsGroup />
       <BrowserSyncGroup />
 
-      <SettingsGroup title="Link Routing">
-        <div className="border-b border-border">
-          <SettingRow label="Click a link" description="Plain click in the embedded browser opens the chosen browser.">
+      <div id="browser-link-routing" className="scroll-mt-4">
+        <SettingsGroup title="Link Routing">
+          <div className="border-b border-border">
+            <SettingRow label="Click a link" description="Default browser for links clicked in the embedded browser, terminal, and chat.">
             <Select
               value={settings.linkClickTarget}
               onValueChange={(value) => {
@@ -542,6 +544,28 @@ export function BrowserSection() {
               checked={settings.showTerminalLinkActions}
               onCheckedChange={(checked) => void update({ showTerminalLinkActions: checked })}
             />
+          </SettingRow>
+          <SettingRow
+            label="Remote localhost links"
+            description="How localhost links in paired or SSH terminals and chats open. SSH-only hosts always use port forwarding."
+          >
+            <Select
+              value={settings.remoteLocalhostAction}
+              onValueChange={(value) => {
+                const remoteLocalhostAction: RemoteLocalhostAction =
+                  value === "port-forward" || value === "ask" ? value : "remote-browser";
+                void update({ remoteLocalhostAction });
+              }}
+            >
+              <FieldSelectTrigger id="browser-remote-localhost-action" aria-label="Remote localhost links">
+                <SelectValue />
+              </FieldSelectTrigger>
+              <SelectContent>
+                <SelectItem value="remote-browser">Remote browser on that machine</SelectItem>
+                <SelectItem value="port-forward">Forward port &amp; open locally</SelectItem>
+                <SelectItem value="ask">Ask every time</SelectItem>
+              </SelectContent>
+            </Select>
           </SettingRow>
           <SettingRow label="Localhost Worktree Labels" description="Append the source worktree/branch to localhost and 127.0.0.1 browser tab labels.">
             <Switch
@@ -595,6 +619,7 @@ export function BrowserSection() {
           ) : null}
         </div>
       </SettingsGroup>
+      </div>
 
       <SettingsGroup title="File Links">
         <div className="border-b border-border">

@@ -209,6 +209,10 @@ pub enum Operation {
     BrowserClose {
         browser_id: String,
     },
+    /// Reads the paired host's headless browser engine install status (`browserHeadlessV1`).
+    BrowserEngineStatus,
+    /// Starts installing the paired host's headless browser engine (`browserHeadlessV1`).
+    BrowserEngineInstall,
     /// Opens `/api/v1/browser/agent` on the paired host (`browserAgentV1`).
     BrowserAgent,
     /// One browser command on the paired host (`browserRemoteV1`). The host's browser backend
@@ -581,6 +585,19 @@ impl Operation {
                 r.method = Method::DELETE;
                 r.capability =
                     Some(crate::remote::headless_browser_backend::HEADLESS_BROWSER_CAPABILITY);
+            }
+            Self::BrowserEngineStatus => {
+                path = "browser/engine";
+                r.method = Method::GET;
+                r.capability =
+                    Some(crate::remote::headless_browser_backend::HEADLESS_BROWSER_CAPABILITY);
+            }
+            Self::BrowserEngineInstall => {
+                path = "browser/engine/install";
+                r.method = Method::POST;
+                r.capability =
+                    Some(crate::remote::headless_browser_backend::HEADLESS_BROWSER_CAPABILITY);
+                r.idempotent = false;
             }
             Self::ResourceProcesses { session_id } => {
                 path = "resources/processes";
@@ -2016,5 +2033,30 @@ mod tests {
         let wire: serde_json::Value =
             serde_json::from_slice(default_route.body.as_deref().expect("json body")).unwrap();
         assert!(wire.get("supervisorId").is_none());
+    }
+
+    #[test]
+    fn browser_engine_status_and_install_routes_require_headless_capability_and_safe_idempotency() {
+        let status = Operation::BrowserEngineStatus
+            .route()
+            .expect("status route");
+        assert_eq!(status.method, Method::GET);
+        assert_eq!(status.segments, vec!["browser", "engine"]);
+        assert_eq!(
+            status.capability,
+            Some(crate::remote::headless_browser_backend::HEADLESS_BROWSER_CAPABILITY)
+        );
+        assert!(status.idempotent);
+
+        let install = Operation::BrowserEngineInstall
+            .route()
+            .expect("install route");
+        assert_eq!(install.method, Method::POST);
+        assert_eq!(install.segments, vec!["browser", "engine", "install"]);
+        assert_eq!(
+            install.capability,
+            Some(crate::remote::headless_browser_backend::HEADLESS_BROWSER_CAPABILITY)
+        );
+        assert!(!install.idempotent);
     }
 }

@@ -209,6 +209,8 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "BROWSER_URL_SCHEME_DENIED"
         | "BROWSER_ENGINE_NOT_INSTALLED"
         | "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED"
+        | "BROWSER_ENGINE_INSTALL_BUSY"
+        | "BROWSER_PROFILE_IN_USE"
         // Detached async exec job refusals (`execJobsV1`).
         | "JOB_NOT_FOUND"
         | "JOB_ACCESS_FORBIDDEN"
@@ -352,6 +354,22 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
     ) {
         for key in ["worktreeRemoved", "branchDeleted", "pruned"] {
             if let Some(value) = error.details.get(key).and_then(serde_json::Value::as_bool) {
+                details.insert(key.into(), value.into());
+            }
+        }
+    }
+    if code == "BROWSER_ENGINE_NOT_INSTALLED" {
+        if let Some(value) = error
+            .details
+            .get("installable")
+            .and_then(serde_json::Value::as_bool)
+        {
+            details.insert("installable".into(), value.into());
+        }
+    }
+    if code == "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED" {
+        for key in ["installedVersion", "requiredVersion"] {
+            if let Some(value) = error.details.get(key).and_then(serde_json::Value::as_str) {
                 details.insert(key.into(), value.into());
             }
         }
@@ -3393,7 +3411,9 @@ fn map_result(
         Operation::Browser { .. }
         | Operation::BrowserSessions
         | Operation::BrowserOpen { .. }
-        | Operation::BrowserClose { .. } => OperationResult::Browser(decode(bytes)?),
+        | Operation::BrowserClose { .. }
+        | Operation::BrowserEngineStatus
+        | Operation::BrowserEngineInstall => OperationResult::Browser(decode(bytes)?),
         Operation::SupervisorRequest { .. }
         | Operation::SupervisorObserve { .. }
         | Operation::LaneLifecycle { .. }

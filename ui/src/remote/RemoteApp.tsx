@@ -365,13 +365,18 @@ import { AccountSheet, getStoredAccountEmail, storeAccountEmail } from "./home/A
 import { createSupervisorFrameBus, MACHINE_EVENTS_HIDDEN_GRACE_MS, useMachineEventSockets } from "./home/machineSupervisorSources";
 import { DIRECT_SIDEBAR_MACHINE, useRemoteSidebarMachines } from "./useRemoteSidebarMachines";
 import {
+  BrowserRouteError,
   HEADLESS_BROWSER_CAPABILITY,
   canOpenBrowserView,
   closeHeadlessTab,
   isHeadlessBrowserId,
+  openHeadlessTab,
   type BrowserSessionSummary,
   type HostRequest,
 } from "./headlessBrowserApi";
+import { openContactUrl, openHttpUrl } from "../lib/externalLinks";
+import { parseRemoteLoopbackUrl } from "../lib/remoteLoopbackLink";
+import type { PendingRemoteBrowserOpenRequest } from "./RemoteBrowserWorkspace";
 import {
   doneBrowserHandoff,
   parseBrowserHandoffFrame,
@@ -417,6 +422,7 @@ import {
   detectPreviewRuntime,
   MobileDevPreviewSheet,
   type PreviewAccessScope,
+  type PreviewInitialRequest,
   type PreviewMachine,
 } from "./MobileDevPreviewSheet";
 import {
@@ -9428,6 +9434,7 @@ export const RemoteHostConnection: React.FC<{
   // A chat push opens its thread in the chat panel of whichever surface is in use.
   const chatThreadId = decisionFocus.focus?.panel === "chat" ? (decisionFocus.focus.threadId ?? null) : null;
   const supervisorSettings = panelFetch ? <PhoneSupervisorSettings key={JSON.stringify([phoneBots.scope, panelHostId])} fetchLike={panelFetch} /> : null;
+  const handleOpenSupervisorLinkRef = useRef<(url: string) => void>(() => {});
   const panelBody = (
     <WidePanel
       // Keyed by the shown bot: nothing typed or read for another one survives a switch.
@@ -9443,6 +9450,7 @@ export const RemoteHostConnection: React.FC<{
       chatThreadId={chatThreadId}
       orchestration={phoneOrchestration}
       settings={supervisorSettings}
+      onOpenExternal={(url) => handleOpenSupervisorLinkRef.current(url)}
     />
   );
   // The wide remote's Supervisor tab is the same panel the phone home shows: the pinned host's
@@ -9519,6 +9527,9 @@ export const RemoteHostConnection: React.FC<{
   /* The paired computer's dev-server preview sheet on the phone (native companion only; the web
      app shows the companion-required card). */
   const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewInitialRequest, setPreviewInitialRequest] = useState<PreviewInitialRequest | null>(null);
+  const [pendingBrowserOpenRequest, setPendingBrowserOpenRequest] = useState<PendingRemoteBrowserOpenRequest | null>(null);
+  const remoteLinkReqSeqRef = useRef(0);
   const [previewMachine, setPreviewMachine] = useState<PreviewMachine | null>(null);
   const previewRelayOrigin = activeTunnelConnection
     ? activeTunnelConnection.machine.relayOrigin || relayUrl
@@ -10027,6 +10038,127 @@ export const RemoteHostConnection: React.FC<{
     ? resolveWaitingLastTarget(continuityPointer, accountDiscovery, getAccountLastSelectedTarget(relayUrl))
     : null;
   const headlessBrowserSupported = chatGateway?.capabilities.includes(HEADLESS_BROWSER_CAPABILITY) === true;
+  useEffect(() => {
+    remoteLinkReqSeqRef.current += 1;
+    setPendingBrowserOpenRequest(null);
+  }, [activeMachineId, token]);
+
+  const handleOpenRemoteLink = useCallback((url: string) => {
+    const trimmed = url.trim();
+    if (!trimmed) return;
+    if (/^(?:mailto|tel):/i.test(trimmed)) {
+      void openContactUrl(trimmed);
+      return;
+    }
+    const parsed = parseRemoteLoopbackUrl(trimmed);
+    if (!parsed) {
+      void openHttpUrl(trimmed);
+      return;
+    }
+    // Check synchronous preconditions rather than `previewMachine !== null`, because `previewMachine`
+    // is allocated lazily only after `previewOpen` flips to `true`.
+    const canStartNativePreview =
+      detectPreviewRuntime() === "native"
+      && previewAccessScope === "machine"
+      && Boolean(
+        token
+        && previewMachineId
+        && previewEpoch
+        && previewAttachKey
+        && (previewDirectUrl || activeTunnelConnection || previewRelayOrigin),
+      );
+    if (
+      canStartNativePreview
+      && parsed.protocol === "http:"
+      && !parsed.isSubdomainLocalhost
+      && (!parsed.hasNonRootPath || !headlessBrowserSupported)
+    ) {
+      remoteLinkReqSeqRef.current += 1;
+      setPreviewInitialRequest({
+        id: remoteLinkReqSeqRef.current,
+        port: parsed.port,
+        targetHost: parsed.targetLoopbackHost,
+        autoStart: true,
+      });
+      setPreviewOpen(true);
+      if (parsed.hasNonRootPath) {
+        toast.info("Dev preview opens at the server root (/).");
+      }
+      return;
+    }
+    if (headlessBrowserSupported && token) {
+      const reqId = ++remoteLinkReqSeqRef.current;
+      void openHeadlessTab(browserHostRequest, parsed.remoteUrl)
+        .then((session) => {
+          if (remoteLinkReqSeqRef.current !== reqId) return;
+          setPendingBrowserOpenRequest(null);
+          handleBrowserTabOpened(session);
+          setViewMode("browser");
+          if (phoneHome) phoneNav.openSession();
+        })
+        .catch((err: unknown) => {
+          if (remoteLinkReqSeqRef.current !== reqId) return;
+          if (err instanceof BrowserRouteError && err.code === "BROWSER_ENGINE_NOT_INSTALLED") {
+            const installable =
+              (err.details as { installable?: unknown } | undefined)?.installable !== false;
+            if (!installable) {
+              toast.error("No background browser is published for this computer's platform.");
+              return;
+            }
+            setPendingBrowserOpenRequest({
+              id: reqId,
+              url: parsed.remoteUrl,
+              needsInstall: true,
+            });
+            setSelectedBrowserId(null);
+            setViewMode("browser");
+            if (phoneHome) phoneNav.openSession();
+            return;
+          }
+          toast.error(userFacingError(err, { lead: "Couldn't open that localhost page on your computer." }));
+        });
+      return;
+    }
+    toast.info(
+      "This localhost link runs on your computer. Open it in the Ferryx mobile app preview or enable the background browser on that computer.",
+    );
+  }, [
+    activeTunnelConnection,
+    browserHostRequest,
+    handleBrowserTabOpened,
+    headlessBrowserSupported,
+    phoneHome,
+    phoneNav,
+    previewAccessScope,
+    previewAttachKey,
+    previewDirectUrl,
+    previewEpoch,
+    previewMachineId,
+    previewRelayOrigin,
+    token,
+  ]);
+
+  const handleOpenSupervisorLink = useCallback((url: string) => {
+    const trimmed = url.trim();
+    if (!trimmed) return;
+    if (/^(?:mailto|tel):/i.test(trimmed)) {
+      void openContactUrl(trimmed);
+      return;
+    }
+    const parsed = parseRemoteLoopbackUrl(trimmed);
+    if (!parsed) {
+      void openHttpUrl(trimmed);
+      return;
+    }
+    const activeTargetId = activeMachineId ?? previewMachineId ?? null;
+    if (panelHostId && (!token || !activeTargetId || activeTargetId !== panelHostId)) {
+      const label = panelComputerLabel || "that computer";
+      toast.info(`Open a session on ${label} first to view its localhost link.`);
+      return;
+    }
+    handleOpenRemoteLink(trimmed);
+  }, [activeMachineId, handleOpenRemoteLink, panelComputerLabel, panelHostId, previewMachineId, token]);
+  handleOpenSupervisorLinkRef.current = handleOpenSupervisorLink;
   const canOpenBrowser = canOpenBrowserView(Boolean(token), browserSessions.length, chatGateway?.capabilities);
   /* Only the iOS shell registers a push token (`request_push_permission` answers null elsewhere). */
   const phoneAlertsSupported = isIosCompanion();
@@ -10817,6 +10949,7 @@ export const RemoteHostConnection: React.FC<{
             chat: phoneChat,
             chatThreadId,
             settings: supervisorSettings,
+            onOpenExternal: handleOpenSupervisorLink,
           }}
           destination={phoneNav.destination}
           onSelectTab={phoneNav.selectTab}
@@ -11413,6 +11546,7 @@ export const RemoteHostConnection: React.FC<{
                 onStopExecution={() => void stopChatExecution()}
                 onInterrupt={() => void stopChatExecution()}
                 onOpenFile={canOpenFile ? openChatFile : undefined}
+                onOpenExternal={handleOpenRemoteLink}
                 continuationOffers={continuationAffordance?.modes}
                 onContinueInNewPane={continuationAffordance ? continueInNewPane : undefined}
                 continuationHeld={
@@ -11602,7 +11736,12 @@ export const RemoteHostConnection: React.FC<{
                   onOpened={handleBrowserTabOpened}
                   listFailed={browserListFailed}
                   onRefresh={() => void fetchBrowserSessions()}
-                  onBack={() => setViewMode("chat")}
+                  onBack={() => {
+                    setPendingBrowserOpenRequest(null);
+                    setViewMode("chat");
+                  }}
+                  pendingOpenRequest={pendingBrowserOpenRequest}
+                  onDismissPendingOpen={() => setPendingBrowserOpenRequest(null)}
                 />
               )}
             </div>
@@ -11621,6 +11760,7 @@ export const RemoteHostConnection: React.FC<{
               onBack={() => setViewMode("chat")}
               // A path the terminal printed opens in the same read-only viewer as a chat file link.
               onOpenFile={openTerminalFile}
+              onOpenUrl={handleOpenRemoteLink}
               embedded
               onSwipePreviousTab={handleSwipePreviousTab}
               onSwipeNextTab={handleSwipeNextTab}
@@ -11719,10 +11859,14 @@ export const RemoteHostConnection: React.FC<{
 
       <MobileDevPreviewSheet
         open={previewOpen}
-        onClose={() => setPreviewOpen(false)}
+        onClose={() => {
+          setPreviewOpen(false);
+          setPreviewInitialRequest(null);
+        }}
         machine={previewMachine}
         accessScope={previewAccessScope}
         mintPreviewTicket={mintPreviewTicket}
+        initialRequest={previewInitialRequest}
       />
 
       <RemoteSearchSheet

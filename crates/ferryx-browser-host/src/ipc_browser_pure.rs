@@ -472,6 +472,105 @@ pub fn is_external_scheme_target(url: &str) -> bool {
     ferryx_browser::browser::bridge::validate_external_scheme_url(url).is_ok()
 }
 
+/// Largest `mailto:` / `tel:` URI accepted by `cmd_browser_open_contact_uri`.
+pub const CONTACT_URI_MAX_BYTES: usize = 64 * 1024;
+
+/// Validates a `mailto:` or `tel:` URI from Ferryx's own UI (chat/terminal markdown links).
+/// Intentionally separate from `validate_url` (tab navigation) and `validate_external_scheme_url`
+/// (untrusted web-page offers): accepts only opaque `mailto:` and RFC 3966 `tel:` URIs with no
+/// authority (`mailto://...`) and no ASCII control characters.
+pub fn validate_contact_uri(raw: &str) -> Result<String, IpcError> {
+    let invalid = |msg: &str| IpcError::new(IpcErrorCode::BrowserUrlInvalid, msg);
+    if raw.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+        return Err(invalid("Contact URI must not contain control characters"));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(invalid("Contact URI cannot be empty"));
+    }
+    if trimmed.len() > CONTACT_URI_MAX_BYTES {
+        return Err(invalid("Contact URI exceeds maximum allowed length"));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|err| IpcError::new(IpcErrorCode::BrowserUrlInvalid, err.to_string()))?;
+    if !parsed.cannot_be_a_base() {
+        return Err(invalid("Contact URI must not include an authority"));
+    }
+    match parsed.scheme() {
+        "mailto" => {
+            if parsed.fragment().is_some() {
+                return Err(invalid("mailto: URI must not include a fragment"));
+            }
+            if trimmed
+                .bytes()
+                .any(|b| matches!(b, b'"' | b'\'' | b'\\' | b'<' | b'>' | b'`' | b' ' | b'\t'))
+            {
+                return Err(invalid(
+                    "mailto: URI must percent-encode spaces, quotes, and shell delimiters",
+                ));
+            }
+            let has_recipient = !parsed.path().trim().is_empty();
+            let mut has_query_content = false;
+            for (key, value) in parsed.query_pairs() {
+                let lower_key = key.trim().to_ascii_lowercase();
+                if matches!(
+                    lower_key.as_str(),
+                    "attach" | "attachment" | "x-attach" | "file"
+                ) {
+                    return Err(invalid(
+                        "mailto: URI must not request local file attachments",
+                    ));
+                }
+                if !lower_key.is_empty() || !value.trim().is_empty() {
+                    has_query_content = true;
+                }
+            }
+            if !has_recipient && !has_query_content {
+                return Err(invalid("Empty mailto: URI"));
+            }
+            Ok(parsed.to_string())
+        }
+        "tel" => {
+            if parsed.query().is_some() || parsed.fragment().is_some() {
+                return Err(invalid("tel: URI must not include a query or fragment"));
+            }
+            let body = parsed.path();
+            let mut segments = body.split(';');
+            let number = segments.next().unwrap_or("");
+            if number.is_empty()
+                || number.starts_with('-')
+                || !number.bytes().any(|b| b.is_ascii_digit())
+                || !number.bytes().all(|b| {
+                    b.is_ascii_digit()
+                        || matches!(b, b'+' | b'-' | b'.' | b'(' | b')' | b'*' | b'#' | b',')
+                })
+            {
+                return Err(invalid("Invalid tel: URI"));
+            }
+            for param in segments {
+                let Some((key, value)) = param.split_once('=') else {
+                    return Err(invalid("Invalid tel: URI parameter"));
+                };
+                if key.is_empty()
+                    || value.is_empty()
+                    || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    || !value.bytes().all(|b| {
+                        b.is_ascii_alphanumeric()
+                            || matches!(b, b'+' | b'-' | b'.' | b'_' | b'(' | b')' | b'*' | b'#')
+                    })
+                {
+                    return Err(invalid("Invalid tel: URI parameter"));
+                }
+            }
+            Ok(parsed.to_string())
+        }
+        _ => Err(IpcError::new(
+            IpcErrorCode::BrowserUrlSchemeDenied,
+            "Only mailto: and tel: URIs are allowed",
+        )),
+    }
+}
+
 pub fn decline_native_popup(
     manager: &BrowserManager,
     opener_browser_id: &str,
@@ -2717,5 +2816,56 @@ mod pure_tests {
             TrustedBridgeKind::Unavailable,
             false
         ));
+    }
+
+    #[test]
+    fn contact_uri_validator_accepts_safe_mailto_and_tel_and_rejects_authority_or_other_schemes() {
+        assert_eq!(
+            validate_contact_uri("mailto:dev@example.com").unwrap(),
+            "mailto:dev@example.com"
+        );
+        assert_eq!(
+            validate_contact_uri("  mailto:a@b.com?subject=Hi  ").unwrap(),
+            "mailto:a@b.com?subject=Hi"
+        );
+        assert_eq!(
+            validate_contact_uri("tel:+1-555-123-4567").unwrap(),
+            "tel:+1-555-123-4567"
+        );
+        assert_eq!(
+            validate_contact_uri("tel:(555)123-4567;ext=42").unwrap(),
+            "tel:(555)123-4567;ext=42"
+        );
+
+        for rejected in [
+            "",
+            "mailto:",
+            "mailto:?",
+            "mailto://evil.example/foo",
+            "mailto:a@b.com#frag",
+            "mailto:a@b.com\" /a \"C:\\secret.txt",
+            "mailto:a@b.com?subject=hello world",
+            "mailto:a@b.com?attach=/etc/passwd",
+            "mailto:a@b.com?Attachment=~/.ssh/id_rsa",
+            "mailto:a@b.com?x-attach=/tmp/file",
+            "mailto:a@b.com?file=/etc/hosts",
+            "tel:",
+            "tel://evil.example/123",
+            "tel:-flag",
+            "tel:abc",
+            "tel:+1234\n",
+            "tel:+15551234567?evil=1",
+            "tel:+15551234567#frag",
+            "mailto:a@b.com\r\nBcc:evil@x.com",
+            "https://example.com",
+            "http://localhost:3000",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                validate_contact_uri(rejected).is_err(),
+                "contact URI {rejected:?} must be rejected"
+            );
+        }
     }
 }

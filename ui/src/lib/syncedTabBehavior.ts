@@ -1,4 +1,5 @@
 import type { BrowserRegistryOp, BrowserRegistryPageState } from "./browserRegistryModel";
+import { parseRemoteLoopbackUrl } from "./remoteLoopbackLink";
 import { BROWSER_HISTORY_STORAGE_KEY, BROWSER_SCROLL_STORAGE_KEY } from "./storageKeys";
 import type { BrowserStoreTab, BrowserTabPageState } from "../state/browserStore";
 
@@ -41,6 +42,14 @@ export type SyncedTabOpenStrategy =
       machineName: string;
       remoteBrowserId: string;
       reason: "foreign-localhost";
+      label: string;
+    }
+  | {
+      mode: "wake-foreign-localhost";
+      hostId: string;
+      machineId: string;
+      machineName: string;
+      url: string;
       label: string;
     }
   | {
@@ -96,27 +105,10 @@ export type LocalWorkspaceKeysLookup =
 
 /**
  * Returns `true` iff `url` is an http(s) URL targeting a machine-local loopback host:
- * `localhost`, `*.localhost`, `127.0.0.1`, or `::1` (`[::1]`).
- *
- * Uses WHATWG `URL` hostname parsing so substrings like `notlocalhost.example.com` or
- * `localhost.example.com` are never misclassified.
+ * `localhost`, `*.localhost`, `127.0.0.1`, `[::1]`, `0.0.0.0`, or `[::]`.
  */
 export function isLocalhostUrl(url: string): boolean {
-  const trimmed = url.trim();
-  if (!trimmed) return false;
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    return false;
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
-  const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
-  if (!host) return false;
-  if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") {
-    return true;
-  }
-  return host.endsWith(".localhost") && host.length > ".localhost".length;
+  return parseRemoteLoopbackUrl(url) !== null;
 }
 
 /**
@@ -392,18 +384,25 @@ export function resolveSyncedTabOpenStrategy(
     const isOnline = originMachineOnline ?? Boolean(originLiveTab);
     if (isOnline) {
       const hostId = originLiveTab?.hostId || originHostId?.trim() || originMachineId!;
-      const remoteBrowserId = originLiveTab?.remoteBrowserId
-        || originRemoteBrowserId?.trim()
-        || tab.tabId
-        || tab.browserId;
+      const explicitRemoteBrowserId = originLiveTab?.remoteBrowserId || originRemoteBrowserId?.trim();
+      if (explicitRemoteBrowserId) {
+        return {
+          mode: "live-view",
+          hostId,
+          machineId: originMachineId!,
+          machineName,
+          remoteBrowserId: explicitRemoteBrowserId,
+          reason: "foreign-localhost",
+          label: `View live on ${machineName}`,
+        };
+      }
       return {
-        mode: "live-view",
+        mode: "wake-foreign-localhost",
         hostId,
         machineId: originMachineId!,
         machineName,
-        remoteBrowserId,
-        reason: "foreign-localhost",
-        label: `View live on ${machineName}`,
+        url: tab.url,
+        label: `Open live on ${machineName}`,
       };
     }
     return {

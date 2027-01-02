@@ -8,6 +8,7 @@ import {
 } from "./storageKeys";
 
 export type BrowserSearchEngine = "duckduckgo" | "google" | "bing" | "brave";
+export type RemoteLocalhostAction = "remote-browser" | "port-forward" | "ask";
 
 export type BrowserProfile = {
   id: string;
@@ -25,6 +26,7 @@ export type BrowserSettingsState = {
   modifierClickTarget: "builtin" | "external";
   shiftOpensSystemBrowser: boolean;
   showTerminalLinkActions: boolean;
+  remoteLocalhostAction: RemoteLocalhostAction;
   localhostWorktreeLabels: boolean;
   /** Ask where to save each download instead of saving it to the download folder. */
   askWhereToSave: boolean;
@@ -82,6 +84,7 @@ export const DEFAULT_BROWSER_SETTINGS: BrowserSettingsState = {
   modifierClickTarget: "builtin",
   shiftOpensSystemBrowser: true,
   showTerminalLinkActions: true,
+  remoteLocalhostAction: "remote-browser",
   localhostWorktreeLabels: true,
   askWhereToSave: false,
   profiles: [DEFAULT_BROWSER_PROFILE, PRIVATE_BROWSER_PROFILE],
@@ -95,6 +98,7 @@ export const DEFAULT_BROWSER_SETTINGS: BrowserSettingsState = {
 export const BROWSER_SETTINGS_EVENT = "ferryx:browser-settings";
 
 const SEARCH_ENGINES = new Set<BrowserSearchEngine>(["duckduckgo", "google", "bing", "brave"]);
+const REMOTE_LOCALHOST_ACTIONS = new Set<RemoteLocalhostAction>(["remote-browser", "port-forward", "ask"]);
 export const BROWSER_ZOOM_LEVELS = [75, 80, 90, 100, 110, 125, 150, 175, 200] as const;
 const ZOOM_LEVELS = new Set<number>(BROWSER_ZOOM_LEVELS);
 const PROFILE_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -325,6 +329,11 @@ export function normalizeBrowserSettings(value: unknown): BrowserSettingsState {
     showTerminalLinkActions: typeof source.showTerminalLinkActions === "boolean"
       ? source.showTerminalLinkActions
       : DEFAULT_BROWSER_SETTINGS.showTerminalLinkActions,
+    remoteLocalhostAction:
+      typeof source.remoteLocalhostAction === "string"
+      && REMOTE_LOCALHOST_ACTIONS.has(source.remoteLocalhostAction as RemoteLocalhostAction)
+        ? (source.remoteLocalhostAction as RemoteLocalhostAction)
+        : DEFAULT_BROWSER_SETTINGS.remoteLocalhostAction,
     localhostWorktreeLabels: typeof source.localhostWorktreeLabels === "boolean"
       ? source.localhostWorktreeLabels
       : DEFAULT_BROWSER_SETTINGS.localhostWorktreeLabels,
@@ -363,6 +372,7 @@ function settingsForPersistence(settings: BrowserSettingsState): Partial<Browser
     "modifierClickTarget",
     "shiftOpensSystemBrowser",
     "showTerminalLinkActions",
+    "remoteLocalhostAction",
     "localhostWorktreeLabels",
     "askWhereToSave",
     "defaultProfileId",
@@ -437,7 +447,13 @@ export function saveBrowserSettings(
       registryProfiles = nextProfiles;
     }
   }
-  const next = applyRegistryProfilesOverride(normalizeBrowserSettings({ ...previous, ...patch }));
+  const syncedPatch: Partial<BrowserSettingsState> = { ...patch };
+  if (patch.openLinksInBuiltInBrowser !== undefined && patch.linkClickTarget === undefined) {
+    syncedPatch.linkClickTarget = patch.openLinksInBuiltInBrowser ? "builtin" : "external";
+  } else if (patch.linkClickTarget !== undefined && patch.openLinksInBuiltInBrowser === undefined) {
+    syncedPatch.openLinksInBuiltInBrowser = patch.linkClickTarget === "builtin";
+  }
+  const next = applyRegistryProfilesOverride(normalizeBrowserSettings({ ...previous, ...syncedPatch }));
   try {
     storage?.setItem(BROWSER_SETTINGS_STORAGE_KEY, JSON.stringify(settingsForPersistence(next)));
     if (storage) {

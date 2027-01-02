@@ -1004,6 +1004,10 @@ export async function openExternalUrl(url: string): Promise<void> {
   return invoke<void>("cmd_browser_open_external", { url });
 }
 
+export async function openContactUri(url: string): Promise<void> {
+  return invoke<void>("cmd_browser_open_contact_uri", { url });
+}
+
 export async function findBrowser(
   browserId: string,
   query: string,

@@ -227,6 +227,8 @@ export interface DesktopSupervisorWorkspaceProps {
   readonly readOnly?: boolean;
   /** False while the workspace is hidden: its window-level shortcuts stand down. */
   readonly visible?: boolean;
+  /** Route external links from supervisor chat and PR checks. */
+  readonly onOpenExternal?: (url: string, meta?: { readonly shiftKey?: boolean; readonly modifierKey?: boolean }) => void;
   /** Initial workspace section ("overview" or "automations"). */
   readonly initialSection?: SupervisorWorkspaceSection;
   /** Optional cron client override for the Automations section. */
@@ -291,6 +293,7 @@ export function DesktopSupervisorWorkspace({
   menuItems = [],
   readOnly = false,
   visible = true,
+  onOpenExternal,
   initialSection = DEFAULT_SUPERVISOR_WORKSPACE_SECTION,
   cronClient,
   automations = true,
@@ -845,6 +848,7 @@ export function DesktopSupervisorWorkspace({
             activeSessionTitle={activeSessionTitle}
             active={visible && panel !== null}
             readOnly={false}
+            onOpenExternal={onOpenExternal}
             reconnecting={reconnecting}
             reconnectingError={connection?.error}
           />
@@ -860,7 +864,7 @@ export function DesktopSupervisorWorkspace({
                 <>
                   {workSection}
                   {orchestration}
-                  {prView ? <PrSection view={prView} actions={actions} checks={prChecks} status={prLane?.status} /> : null}
+                  {prView ? <PrSection view={prView} actions={actions} checks={prChecks} status={prLane?.status} onOpenExternal={onOpenExternal} /> : null}
                   <section aria-label={SUPERVISOR_COPY.rules} className="flex flex-col gap-2">
                     <div className={SECTION_HEADING}>
                       <span>{SUPERVISOR_COPY.rules}</span>
@@ -1222,7 +1226,7 @@ export function DesktopSupervisorWorkspace({
                     </section>
                   ) : null}
 
-                  {prView ? <PrSection view={prView} actions={actions} checks={prChecks} status={prLane?.status} /> : null}
+                  {prView ? <PrSection view={prView} actions={actions} checks={prChecks} status={prLane?.status} onOpenExternal={onOpenExternal} /> : null}
                 </fieldset>
 
 

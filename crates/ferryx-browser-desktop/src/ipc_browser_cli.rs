@@ -29,6 +29,22 @@ use tokio::io::BufReader;
 
 pub use crate::browser::agent::page::{browser_read_content, browser_text_snapshot};
 
+/// Defense-in-depth private-tab guard: private browser tabs are excluded from remote
+/// listings AND refused on every direct remote operation.
+fn reject_private_remote_tab(
+    manager: &BrowserManager,
+    browser_id: &str,
+) -> Result<crate::browser::BrowserState, IpcError> {
+    let state = manager.get_state(browser_id)?;
+    if state.profile_id.is_private() {
+        return Err(IpcError::new(
+            IpcErrorCode::Custom("BROWSER_FORBIDDEN".into()),
+            "private browser tabs are never accessible remotely",
+        ));
+    }
+    Ok(state)
+}
+
 pub async fn execute_remote_operation<R: tauri::Runtime>(
     app: &AppHandle<R>,
     manager: &Arc<BrowserManager>,
@@ -292,6 +308,7 @@ pub async fn execute_remote_operation<R: tauri::Runtime>(
             timeout_ms,
             ..
         } => {
+            reject_private_remote_tab(manager, &browser_id)?;
             let timeout =
                 timeout_ms.map(|ms| std::time::Duration::from_millis(clamp_wait_timeout_ms(ms)));
             crate::ipc_browser::wait_browser_session_with_timeout(
@@ -307,7 +324,7 @@ pub async fn execute_remote_operation<R: tauri::Runtime>(
         RemoteBrowserOperation::Eval {
             browser_id, script, ..
         } => {
-            let _state = manager.get_state(&browser_id)?;
+            reject_private_remote_tab(manager, &browser_id)?;
             let raw = crate::browser::agent::page::eval(app, manager, &browser_id, script).await?;
             let (truncated, was_truncated) =
                 crate::browser::remote_input::truncate_eval_result(&raw);
@@ -319,6 +336,12 @@ pub async fn execute_remote_operation<R: tauri::Runtime>(
         RemoteBrowserOperation::GetState { browser_id } => {
             let (state, instance_id, bounds, viewport_revision) =
                 manager.get_identity_snapshot(&browser_id)?;
+            if state.profile_id.is_private() {
+                return Err(IpcError::new(
+                    IpcErrorCode::Custom("BROWSER_FORBIDDEN".into()),
+                    "private browser tabs are never accessible remotely",
+                ));
+            }
             let (service_epoch, desktop_epoch) =
                 if let Some(svc) =
                     app.try_state::<Arc<crate::browser::remote_service::BrowserRemoteService>>()
@@ -411,6 +434,7 @@ pub async fn execute_remote_operation<R: tauri::Runtime>(
             device_id,
             connection_id,
         } => {
+            reject_private_remote_tab(manager, &browser_id)?;
             let is_mutation = command != "getState" && command != "snapshot";
             let service = app
                 .try_state::<Arc<crate::browser::remote_service::BrowserRemoteService>>()
@@ -562,6 +586,7 @@ pub async fn execute_remote_operation<R: tauri::Runtime>(
             viewer_instance_id,
             options,
         } => {
+            reject_private_remote_tab(manager, &browser_id)?;
             let service = app
                 .try_state::<Arc<crate::browser::remote_service::BrowserRemoteService>>()
                 .map(|s| Arc::clone(&s))
@@ -679,6 +704,7 @@ pub async fn execute_remote_operation<R: tauri::Runtime>(
             subscription_id,
             lease_epoch,
         } => {
+            reject_private_remote_tab(manager, &browser_id)?;
             let broker = app
                 .try_state::<Arc<crate::browser::remote_driver::RemoteDriverBroker>>()
                 .map(|b| Arc::clone(&b))
@@ -755,7 +781,7 @@ pub async fn execute_remote_operation<R: tauri::Runtime>(
             }
         }
         RemoteBrowserOperation::RequestHelp { browser_id, reason } => {
-            manager.get_state(&browser_id)?;
+            reject_private_remote_tab(manager, &browser_id)?;
             crate::browser::agent::service::request_help(app, &browser_id, Some(&reason))?;
             Ok(serde_json::json!({
                 "browserId": browser_id,
@@ -764,7 +790,7 @@ pub async fn execute_remote_operation<R: tauri::Runtime>(
             }))
         }
         RemoteBrowserOperation::DoneHandoff { browser_id, cancel } => {
-            manager.get_state(&browser_id)?;
+            reject_private_remote_tab(manager, &browser_id)?;
             crate::browser::agent::service::done_handoff_remote(app, &browser_id, cancel)?;
             Ok(serde_json::json!({
                 "browserId": browser_id,
@@ -773,7 +799,7 @@ pub async fn execute_remote_operation<R: tauri::Runtime>(
             }))
         }
         RemoteBrowserOperation::Snapshot { browser_id } => {
-            let state = manager.get_state(&browser_id)?;
+            let state = reject_private_remote_tab(manager, &browser_id)?;
             // Both engines: the Chromium engine over its DevTools API, the webview directly.
             let result = crate::browser::agent::page::eval(
                 app,

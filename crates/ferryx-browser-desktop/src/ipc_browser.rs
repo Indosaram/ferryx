@@ -5905,6 +5905,18 @@ pub async fn cmd_browser_open_external(url: String) -> Result<(), IpcError> {
     .await
 }
 
+pub async fn cmd_browser_open_contact_uri(url: String) -> Result<(), IpcError> {
+    let valid_url = ferryx_browser_host::ipc_browser_pure::validate_contact_uri(&url)?;
+    ferryx_foundation::blocking::run_blocking::<(), _>(move || {
+        #[cfg(target_os = "windows")]
+        let WindowsOpenRequest::ShellExecute { target } = windows_open_request(&valid_url);
+        #[cfg(not(target_os = "windows"))]
+        let target = valid_url.as_str();
+        open_system_target(std::ffi::OsStr::new(target))
+    })
+    .await
+}
+
 /// Carries out the guest's native new-window request (the webview always gets Deny). Windows
 /// sends a window.open click both here and through the broker; whichever arrives second finds
 /// the other's popup claim and does nothing, so one click opens one tab and raises no offer.

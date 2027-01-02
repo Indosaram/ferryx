@@ -28,7 +28,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
-import { ArrowLeftRight, CircleAlert, Columns2, Download, RefreshCw, Search, X } from "lucide-react";
+import { ArrowLeftRight, CircleAlert, Columns2, Download, Loader2, RefreshCw, Search, X } from "lucide-react";
 import { isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
@@ -58,6 +58,14 @@ import {
 } from "../../../lib/syncedTabBehavior";
 import { BROWSER_ENGINE_CHANGED_EVENT, openSettingsSection } from "../../../lib/browserExtensions";
 import {
+  getPairedBrowserEngineStatus,
+  installPairedBrowserEngine,
+  isPairedEngineInstallable,
+  openOrReusePairedBrowserTab,
+  readPairedErrorCode,
+} from "../../../lib/pairedBrowserTabs";
+import { normalizeTabUrl } from "../../../remote/headlessBrowserApi";
+import {
   installBrowserEngineBundledFirst,
   onBrowserPageFocused,
   type BrowserReloadOptions,
@@ -76,6 +84,232 @@ import "./surfaces/canvas.css";
 const LazyRemoteBrowserPane = lazy(() =>
   import("../../RemoteBrowserPane").then((mod) => ({ default: mod.RemoteBrowserPane })),
 );
+
+const WAKE_ENGINE_POLL_INTERVAL_MS = 1_500;
+const WAKE_ENGINE_INSTALL_TIMEOUT_MS = 10 * 60 * 1_000;
+const WAKE_TERMINAL_POLL_CODES = new Set([
+  "PAIRED_HOST_UNAVAILABLE",
+  "DAEMON_UPDATE_REQUIRED",
+  "UNAUTHORIZED",
+  "STALE_HOST_GENERATION",
+  "MACHINE_GRANT_REQUIRED",
+  "UNSUPPORTED_CAPABILITY",
+  "NATIVE_CONTEXT_REQUIRED",
+]);
+
+type ForeignLocalhostWakePhase =
+  | { kind: "waking" }
+  | { kind: "needsInstall"; message: string; installable: boolean }
+  | { kind: "installing" }
+  | { kind: "failed"; message: string };
+
+function ForeignLocalhostWakeView({
+  browserId,
+  originHost,
+  machineId,
+  machineName,
+  url,
+  onViewLiveOnMachine,
+  onRefreshRemoteTabs,
+}: {
+  browserId: string;
+  originHost?: HostEndpoint;
+  machineId: string;
+  machineName: string;
+  url: string;
+  onViewLiveOnMachine?: (browserId: string, offer: LiveViewOffer) => void;
+  onRefreshRemoteTabs?: () => void;
+}) {
+  const [phase, setPhase] = useState<ForeignLocalhostWakePhase>(() =>
+    originHost
+      ? { kind: "waking" }
+      : { kind: "failed", message: `${machineName} is not currently paired for remote browsing.` },
+  );
+  const attemptedKeyRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const clearPoll = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearPoll();
+    };
+  }, [clearPoll]);
+
+  const wakeNow = useCallback(async () => {
+    if (!originHost) {
+      setPhase({ kind: "failed", message: `${machineName} is not currently paired for remote browsing.` });
+      return;
+    }
+    setPhase({ kind: "waking" });
+    const targetUrl = normalizeTabUrl(url) || url;
+    try {
+      const opened = await openOrReusePairedBrowserTab(originHost, targetUrl);
+      if (!mountedRef.current) return;
+      onViewLiveOnMachine?.(browserId, {
+        hostId: originHost.hostId,
+        machineId,
+        machineName,
+        remoteBrowserId: opened.browserId,
+        owner: "headless",
+        label: `View live on ${machineName}`,
+      });
+      onRefreshRemoteTabs?.();
+    } catch (cause) {
+      if (!mountedRef.current) return;
+      const code = readPairedErrorCode(cause);
+      if (code === "BROWSER_ENGINE_NOT_INSTALLED") {
+        const installable = isPairedEngineInstallable(cause);
+        setPhase({
+          kind: "needsInstall",
+          installable,
+          message: installable
+            ? `${machineName} needs its background browser installed before opening ${url} live.`
+            : `No background browser is published for ${machineName}'s platform.`,
+        });
+      } else {
+        setPhase({ kind: "failed", message: plainError(cause, `Could not open ${url} on ${machineName}.`).text });
+      }
+    }
+  }, [browserId, machineId, machineName, onRefreshRemoteTabs, onViewLiveOnMachine, originHost, url]);
+
+  const wakeKey = `${browserId}::${originHost?.hostId ?? ""}::${url}`;
+  useEffect(() => {
+    if (!originHost) return;
+    if (attemptedKeyRef.current === wakeKey) return;
+    attemptedKeyRef.current = wakeKey;
+    void wakeNow();
+  }, [originHost, wakeKey, wakeNow]);
+
+  const startInstallPoll = useCallback((startedAt: number) => {
+    if (!originHost) return;
+    clearPoll();
+    const tick = async () => {
+      if (!mountedRef.current) return;
+      if (Date.now() - startedAt >= WAKE_ENGINE_INSTALL_TIMEOUT_MS) {
+        setPhase({ kind: "failed", message: `Installing the background browser on ${machineName} timed out.` });
+        return;
+      }
+      try {
+        const status = await getPairedBrowserEngineStatus(originHost);
+        if (!mountedRef.current) return;
+        if (status.ready) {
+          await wakeNow();
+          return;
+        }
+        if (!status.installing && status.lastInstall && !status.lastInstall.ok) {
+          setPhase({
+            kind: "failed",
+            message: status.lastInstall.message || `Background browser install failed on ${machineName}.`,
+          });
+          return;
+        }
+        pollTimerRef.current = setTimeout(() => void tick(), WAKE_ENGINE_POLL_INTERVAL_MS);
+      } catch (cause) {
+        if (!mountedRef.current) return;
+        const code = readPairedErrorCode(cause);
+        if (code && WAKE_TERMINAL_POLL_CODES.has(code)) {
+          setPhase({
+            kind: "failed",
+            message: plainError(cause, "Could not check background browser install status.").text,
+          });
+          return;
+        }
+        pollTimerRef.current = setTimeout(() => void tick(), WAKE_ENGINE_POLL_INTERVAL_MS);
+      }
+    };
+    pollTimerRef.current = setTimeout(() => void tick(), WAKE_ENGINE_POLL_INTERVAL_MS);
+  }, [clearPoll, machineName, originHost, wakeNow]);
+
+  const handleInstall = useCallback(async () => {
+    if (!originHost) return;
+    setPhase({ kind: "installing" });
+    try {
+      const answer = await installPairedBrowserEngine(originHost);
+      if (!mountedRef.current) return;
+      if (answer.installed) {
+        await wakeNow();
+        return;
+      }
+      startInstallPoll(Date.now());
+    } catch (cause) {
+      if (!mountedRef.current) return;
+      const code = readPairedErrorCode(cause);
+      if (code === "BROWSER_ENGINE_INSTALL_BUSY") {
+        startInstallPoll(Date.now());
+        return;
+      }
+      setPhase({
+        kind: "failed",
+        message: plainError(cause, `Could not install the background browser on ${machineName}.`).text,
+      });
+    }
+  }, [machineName, originHost, startInstallPoll, wakeNow]);
+
+  return (
+    <div
+      className="maho-canvas__empty"
+      role="status"
+      data-testid="synced-tab-wake-localhost"
+      data-machine-name={machineName}
+    >
+      <div className="maho-canvas__session-error">
+        <div className="maho-canvas__session-error-icon" aria-hidden="true">
+          {phase.kind === "waking" || phase.kind === "installing" ? (
+            <Loader2 className="animate-spin" aria-hidden="true" />
+          ) : (
+            <CircleAlert aria-hidden="true" />
+          )}
+        </div>
+        <div className="maho-canvas__session-error-copy">
+          <h2 className="maho-canvas__session-error-title">
+            {phase.kind === "waking"
+              ? `Opening live on ${machineName}…`
+              : phase.kind === "installing"
+                ? `Installing background browser on ${machineName}…`
+                : `Open live on ${machineName}`}
+          </h2>
+          <p className="maho-canvas__session-error-description">
+            {phase.kind === "waking" || phase.kind === "installing" ? url : phase.message}
+          </p>
+        </div>
+        {phase.kind === "needsInstall" && phase.installable ? (
+          <button
+            type="button"
+            data-testid="synced-tab-wake-install-engine"
+            className="maho-search-pill maho-canvas__session-error-action"
+            onClick={() => void handleInstall()}
+          >
+            <Download aria-hidden="true" />
+            <span>{`Install background browser on ${machineName}`}</span>
+          </button>
+        ) : null}
+        {phase.kind === "failed" || (phase.kind === "needsInstall" && !phase.installable) ? (
+          <button
+            type="button"
+            data-testid="synced-tab-wake-retry"
+            className="maho-search-pill maho-canvas__session-error-action"
+            onClick={() => {
+              onRefreshRemoteTabs?.();
+              void wakeNow();
+            }}
+          >
+            <RefreshCw aria-hidden="true" />
+            <span>Retry</span>
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+}
 
 /** Divider limits: neither pane may shrink below a quarter of the canvas. */
 export const MIN_SPLIT_RATIO = 0.25;
@@ -695,7 +929,10 @@ export function BrowserModeCanvas({
             const remoteLiveTab = findRemoteLiveTabForTab(pane.tab, remoteLiveTabsByTabId, localMachineId);
             const originHost = pane.tab.originMachineId
               ? pairedHosts?.find(
-                  (host) => host.machineId === pane.tab.originMachineId || host.hostId === pane.tab.originMachineId,
+                  (host) =>
+                    host.authStatus === "paired"
+                    && host.grantScope === "machine"
+                    && (host.machineId === pane.tab.originMachineId || host.hostId === pane.tab.originMachineId),
                 )
               : undefined;
             const strategy = resolveSyncedTabOpenStrategy({
@@ -720,7 +957,7 @@ export function BrowserModeCanvas({
                   label: strategy.label,
                 }
               : explicitLiveView;
-            const canReturnToLocal = strategy.mode !== "live-view";
+            const canReturnToLocal = strategy.mode !== "live-view" && strategy.mode !== "wake-foreign-localhost";
             const handleGo = () => {
               if (onGoToRemoteNavigation) {
                 onGoToRemoteNavigation(pane.tab.browserId);
@@ -855,6 +1092,17 @@ export function BrowserModeCanvas({
                         {renderRemotePane(activeLiveView.hostId, activeLiveView.remoteBrowserId)}
                       </div>
                     </div>
+                  ) : strategy.mode === "wake-foreign-localhost" ? (
+                    <ForeignLocalhostWakeView
+                      key={`${pane.tab.browserId}::${originHost?.hostId ?? ""}::${strategy.url}`}
+                      browserId={pane.tab.browserId}
+                      originHost={originHost}
+                      machineId={strategy.machineId}
+                      machineName={strategy.machineName}
+                      url={strategy.url}
+                      onViewLiveOnMachine={onViewLiveOnMachine}
+                      onRefreshRemoteTabs={onRefreshRemoteTabs}
+                    />
                   ) : (
                     <div className="flex h-full min-h-0 w-full flex-col">
                       <SyncedTabBannerStack

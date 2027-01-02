@@ -12,6 +12,7 @@ import { requestOpenPane } from "../../lib/openPaneRequest";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import type { ContinuedPane, SupervisorThread, SupervisorTurn, ThreadDetail } from "../../lib/supervisorChatTypes";
 import { ChatDensityProvider } from "../../remote/chat/ChatDensityContext";
+import type { LinkClickMeta } from "../../lib/linkRouting";
 import type { MobileChatMessageProps } from "../../remote/chat/MobileChatMessage";
 import { MobileChatWorkspace } from "../../remote/chat/MobileChatWorkspace";
 import { SupervisorReconnecting } from "../supervisorPanel/SupervisorReconnecting";
@@ -63,7 +64,7 @@ export type SupervisorHistoryProps = {
   readonly variant: "desktop" | "mobile";
   readonly onClose: () => void;
   readonly onOpenFile?: (path: string, line?: number) => void;
-  readonly onOpenExternal?: (url: string) => void;
+  readonly onOpenExternal?: (url: string, meta?: LinkClickMeta) => void;
 };
 
 export function historyMessages(turns: readonly SupervisorTurn[]): MobileChatMessageProps[] {

@@ -270,7 +270,7 @@ export interface MobileChatWorkspaceProps {
   readonly onSaveImage?: (src: string, name?: string) => void;
   readonly onCopyImage?: (src: string) => void;
   readonly onOpenFile?: (path: string, line?: number) => void;
-  readonly onOpenExternal?: (url: string) => void;
+  readonly onOpenExternal?: (url: string, meta?: { readonly shiftKey?: boolean; readonly modifierKey?: boolean }) => void;
   /**
    * Whether this pane is the one the user is looking at. A hidden pane (a background tab) is not,
    * and neither is the other leaf of a split until the user points at it. Window-scoped shortcuts
@@ -1194,7 +1194,16 @@ const MobileChatWorkspaceBody: React.FC<
             data-testid="chat-header-pr"
             data-pr-state={headerPr.state}
             title={prText}
-            onClick={() => onOpenExternal(safeUrl)}
+            onClick={(event) => {
+              if (event.shiftKey || event.metaKey || event.ctrlKey) {
+                onOpenExternal(safeUrl, {
+                  shiftKey: event.shiftKey,
+                  modifierKey: event.metaKey || event.ctrlKey,
+                });
+              } else {
+                onOpenExternal(safeUrl);
+              }
+            }}
             className={prClass}
           >
             <GitPullRequest aria-hidden="true" className="size-3 shrink-0" />

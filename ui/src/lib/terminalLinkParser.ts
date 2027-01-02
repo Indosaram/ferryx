@@ -270,15 +270,19 @@ export function resolveTokenAtCol(line: string, col: number, allowUnc = false): 
 
   const targetCharIndex = gridColToCharIndex(line, col);
 
-  // 1. Check URLs first (with balanced paren handling)
-  const URL_PATTERN = /\bhttps?:\/\/[^\s<>'"]+/gi;
+  // 1. Check URLs first (with balanced delimiter handling)
+  const URL_PATTERN = /\bhttps?:\/\/[^\s<>'"`]+/gi;
   let urlMatch: RegExpExecArray | null;
   while ((urlMatch = URL_PATTERN.exec(line)) !== null) {
     let url = urlMatch[0];
     while (
       /[.,;:!?]$/.test(url) ||
       (url.endsWith(")") &&
-        (url.match(/\(/g) || []).length < (url.match(/\)/g) || []).length)
+        (url.match(/\(/g) || []).length < (url.match(/\)/g) || []).length) ||
+      (url.endsWith("]") &&
+        (url.match(/\[/g) || []).length < (url.match(/\]/g) || []).length) ||
+      (url.endsWith("}") &&
+        (url.match(/\{/g) || []).length < (url.match(/\}/g) || []).length)
     ) {
       url = url.slice(0, -1);
     }

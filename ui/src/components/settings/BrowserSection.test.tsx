@@ -318,4 +318,10 @@ describe("BrowserSection review fixes", () => {
     fireEvent.blur(input);
     expect(input.value).toBe("Work");
   });
+
+  it("renders the Link Routing anchor and Remote localhost links preference", () => {
+    const { container } = render(<BrowserSection />);
+    expect(container.querySelector("#browser-link-routing")).not.toBeNull();
+    expect(screen.getByLabelText("Remote localhost links")).toBeInTheDocument();
+  });
 });

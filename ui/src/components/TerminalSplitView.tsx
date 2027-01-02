@@ -246,7 +246,7 @@ export type RenderChatPaneArgs = {
   branchName?: string | null;
   prBadge?: ChatPrBadge | null;
   onOpenFile?: (path: string, line?: number) => void;
-  onOpenExternal?: (url: string) => void;
+  onOpenExternal?: (url: string, meta?: { readonly shiftKey?: boolean; readonly modifierKey?: boolean }) => void;
   continuationOffers?: readonly {
     readonly mode: AgentContinueMode;
     readonly available: boolean;
@@ -288,7 +288,7 @@ type PaneChatProps = {
   /** Open a file link from a chat turn in the desktop file preview surface. */
   onOpenChatFile?: (session: TerminalSession, leafId: string, path: string, line?: number) => void;
   /** Open an external link from a chat turn or PR pill. */
-  onOpenChatExternal?: (url: string) => void;
+  onOpenChatExternal?: (session: TerminalSession, url: string, meta?: { readonly shiftKey?: boolean; readonly modifierKey?: boolean }) => void;
   onSetPaneView?: (tabId: string, leafId: string, view: PaneView) => void;
   onSetSessionExecutionMode?: (sessionId: string, mode: PaneExecutionMode) => void;
   /** Supplied by the owner of the chat pane. Without it no pane enters chat view. */
@@ -2836,7 +2836,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
                         branchName: chatBranchName,
                         prBadge: chatPrBadge,
                         onOpenFile: onOpenChatFile ? (path, line) => onOpenChatFile(session, leafId, path, line) : undefined,
-                        onOpenExternal: onOpenChatExternal,
+                        onOpenExternal: onOpenChatExternal ? (url, meta) => onOpenChatExternal(session, url, meta) : undefined,
                         continuationOffers: continuation?.modes,
                         onContinueInNewPane: continuation ? continueInNewPane : undefined,
                         continuationHeld,

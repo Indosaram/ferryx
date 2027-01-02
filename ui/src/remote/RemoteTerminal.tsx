@@ -118,6 +118,8 @@ type RemoteTerminalProps = {
   readonly onBack?: () => void;
   /** Opens a file path tapped in the terminal in the read-only viewer, read under this session's root. */
   readonly onOpenFile?: (path: string, line?: number, col?: number) => void;
+  /** Opens a URL tapped in the terminal; defaults to `openHttpUrl` when omitted. */
+  readonly onOpenUrl?: (url: string) => void;
   readonly embedded?: boolean;
   readonly activeTabId?: string | null;
   readonly onSwipeNextTab?: () => void;
@@ -1011,6 +1013,7 @@ export function RemoteTerminal({
   onOwnerLost,
   onBack,
   onOpenFile,
+  onOpenUrl,
   embedded = false,
   activeTabId,
   onSwipeNextTab,
@@ -1691,6 +1694,11 @@ export function RemoteTerminal({
     }
     if (!token) return false;
     if (token.type === "url") {
+      if (onOpenUrl) {
+        setLinkOpenError(null);
+        onOpenUrl(token.target);
+        return true;
+      }
       void openHttpUrl(token.target).then((opened) => {
         if (!opened) {
           setLinkOpenError("Could not open link.");

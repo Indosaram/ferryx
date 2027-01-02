@@ -102,7 +102,7 @@ export type SupervisorChatSurfaceProps = {
   /** A narrow mount: the sessions are a row above the chat instead of a column. */
   readonly compact?: boolean;
   readonly onOpenFile?: (path: string, line?: number) => void;
-  readonly onOpenExternal?: (url: string) => void;
+  readonly onOpenExternal?: (url: string, meta?: { readonly shiftKey?: boolean; readonly modifierKey?: boolean }) => void;
   /**
    * Shows a session's pane on this computer by its `local:<daemon session>` ref. Given only where
    * the holder is this computer; the terminal-only card then offers "Open terminal".

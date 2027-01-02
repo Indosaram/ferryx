@@ -7,12 +7,15 @@ import {
   openTerminalToken,
   registerBuiltInBrowserLinkOpener,
   registerMiniBrowserLinkOpener,
+  registerRemoteLocalhostLinkOpener,
+  REMOTE_LOCALHOST_ACTION_EVENT,
   requestTerminalLinkOpen,
   resolveTokenAtCol,
+  routeContextualLink,
   routeHttpLink,
   TERMINAL_LINK_ACTION_EVENT,
 } from "./linkRouting";
-import { openExternalUrl } from "./browserTauri";
+import { openContactUri, openExternalUrl } from "./browserTauri";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -23,12 +26,14 @@ vi.mock("@tauri-apps/api/core", () => ({
 vi.mock("./browserTauri", () => ({
   BROWSER_SHORTCUT_EVENT: "ferryx:browser-shortcut",
   openExternalUrl: vi.fn(() => Promise.resolve()),
+  openContactUri: vi.fn(() => Promise.resolve()),
 }));
 
 beforeEach(() => {
   localStorage.clear();
   resetBrowserSettings();
   vi.mocked(openExternalUrl).mockReset().mockResolvedValue(undefined);
+  vi.mocked(openContactUri).mockReset().mockResolvedValue(undefined);
 });
 
 describe("HTTP link routing", () => {
@@ -592,6 +597,159 @@ describe("Orca location suffix parsing", () => {
     expect(resolveTokenAtCol("see 127.0.0.1#L12-L20", 8)).toBeNull();
     expect(resolveTokenAtCol("version v1.2.3(4) released", 10)).toBeNull();
     expect(resolveTokenAtCol("version v1.2.3#L12 released", 10)).toBeNull();
+  });
+});
+
+describe("contextual link routing and terminal link fixes", () => {
+  it("preserves shiftKey for Transient Mini Pane when showTerminalLinkActions and shiftOpensSystemBrowser are false", async () => {
+    const openMini = vi.fn(() => Promise.resolve());
+    const openBuiltIn = vi.fn(() => Promise.resolve());
+    const unregMini = registerMiniBrowserLinkOpener(openMini);
+    const unregBuiltIn = registerBuiltInBrowserLinkOpener(openBuiltIn);
+    try {
+      saveBrowserSettings({ showTerminalLinkActions: false, shiftOpensSystemBrowser: false });
+      await expect(requestTerminalLinkOpen("https://example.com/peek", true)).resolves.toBe("mini");
+      expect(openMini).toHaveBeenCalledWith("https://example.com/peek");
+      expect(openBuiltIn).not.toHaveBeenCalled();
+    } finally {
+      unregMini();
+      unregBuiltIn();
+    }
+  });
+
+  it("routes Shift+click from chat source to Transient Mini Pane when shiftOpensSystemBrowser is false", async () => {
+    const openMini = vi.fn(() => Promise.resolve());
+    const unregMini = registerMiniBrowserLinkOpener(openMini);
+    try {
+      saveBrowserSettings({ shiftOpensSystemBrowser: false });
+      await expect(
+        routeContextualLink("https://example.com/chat", { source: "chat", shiftKey: true, origin: { kind: "local" } }),
+      ).resolves.toBe("mini");
+      expect(openMini).toHaveBeenCalledWith("https://example.com/chat");
+    } finally {
+      unregMini();
+    }
+  });
+
+  it("routes mailto: and tel: through safe contact opener", async () => {
+    const win = window as unknown as Record<string, unknown>;
+    const hadInternals = "__TAURI_INTERNALS__" in win;
+    const prevInternals = win.__TAURI_INTERNALS__;
+    win.__TAURI_INTERNALS__ = {};
+    try {
+      await expect(routeContextualLink("mailto:dev@example.com", { source: "chat" })).resolves.toBe("contact");
+      expect(openContactUri).toHaveBeenCalledWith("mailto:dev@example.com");
+      await expect(routeContextualLink("tel:+15551234567", { source: "chat" })).resolves.toBe("contact");
+      expect(openContactUri).toHaveBeenCalledWith("tel:+15551234567");
+      expect(openExternalUrl).not.toHaveBeenCalled();
+    } finally {
+      if (hadInternals) win.__TAURI_INTERNALS__ = prevInternals;
+      else delete win.__TAURI_INTERNALS__;
+    }
+  });
+
+  it("refuses unresolved-remote localhost links instead of falling back to local localhost", async () => {
+    const openBuiltIn = vi.fn(() => Promise.resolve());
+    const unreg = registerBuiltInBrowserLinkOpener(openBuiltIn);
+    try {
+      await expect(
+        routeContextualLink("http://localhost:5173/", {
+          source: "terminal",
+          origin: { kind: "unresolved-remote", label: "Pro" },
+        }),
+      ).resolves.toBe("refused");
+      expect(openBuiltIn).not.toHaveBeenCalled();
+      expect(openExternalUrl).not.toHaveBeenCalled();
+    } finally {
+      unreg();
+    }
+  });
+
+  it("routes paired and SSH loopback links via remoteLocalhostOpener and honors ask chooser", async () => {
+    const remoteOpener = vi.fn(
+      async (): Promise<"remote-browser" | "port-forward" | "refused"> => "remote-browser",
+    );
+    const unreg = registerRemoteLocalhostLinkOpener(remoteOpener);
+    const chooserEvents: string[] = [];
+    const listener = (e: Event) => chooserEvents.push((e as CustomEvent<{ url: string }>).detail.url);
+    window.addEventListener(REMOTE_LOCALHOST_ACTION_EVENT, listener);
+    try {
+      saveBrowserSettings({ remoteLocalhostAction: "remote-browser" });
+      await expect(
+        routeContextualLink("http://localhost:5173/app", {
+          source: "terminal",
+          origin: { kind: "paired", hostId: "host-pro", hostLabel: "Pro" },
+        }),
+      ).resolves.toBe("remote-browser");
+      expect(remoteOpener).toHaveBeenCalledWith(
+        expect.objectContaining({ mode: "remote-browser", url: "http://localhost:5173/app" }),
+      );
+
+      // SSH origin automatically resolves remote-browser preference to port-forward.
+      remoteOpener.mockResolvedValueOnce("port-forward");
+      await expect(
+        routeContextualLink("http://localhost:8000/", {
+          source: "chat",
+          origin: { kind: "ssh", hostId: "ssh-1", hostLabel: "Dev Box" },
+        }),
+      ).resolves.toBe("port-forward");
+      expect(remoteOpener).toHaveBeenLastCalledWith(
+        expect.objectContaining({ mode: "port-forward", url: "http://localhost:8000/" }),
+      );
+
+      // Ask mode dispatches chooser event unless skipChooser is set.
+      saveBrowserSettings({ remoteLocalhostAction: "ask" });
+      await expect(
+        routeContextualLink("http://127.0.0.1:3000", {
+          source: "terminal",
+          origin: { kind: "paired", hostId: "host-pro", hostLabel: "Pro" },
+        }),
+      ).resolves.toBe("chooser");
+      expect(chooserEvents).toEqual(["http://127.0.0.1:3000"]);
+    } finally {
+      window.removeEventListener(REMOTE_LOCALHOST_ACTION_EVENT, listener);
+      unreg();
+    }
+  });
+
+  it("bypasses terminal link chooser when openTerminalToken receives skipChooser or explicit destination", async () => {
+    const openBuiltIn = vi.fn(() => Promise.resolve());
+    const unreg = registerBuiltInBrowserLinkOpener(openBuiltIn);
+    const chooserSpy = vi.fn();
+    window.addEventListener(TERMINAL_LINK_ACTION_EVENT, chooserSpy);
+    try {
+      saveBrowserSettings({ showTerminalLinkActions: true, shiftOpensSystemBrowser: false });
+      await openTerminalToken({ type: "url", target: "https://example.com/no-double-popup" }, { skipChooser: true });
+      expect(chooserSpy).not.toHaveBeenCalled();
+      expect(openBuiltIn).toHaveBeenCalledWith("https://example.com/no-double-popup");
+
+      await openTerminalToken(
+        { type: "url", target: "https://example.com/forced-external" },
+        { skipChooser: true, destination: "external" },
+      );
+      expect(openExternalUrl).toHaveBeenCalledWith("https://example.com/forced-external");
+    } finally {
+      window.removeEventListener(TERMINAL_LINK_ACTION_EVENT, chooserSpy);
+      unreg();
+    }
+  });
+
+  it("refuses unsafe mailto/tel URIs cleanly without throwing or smuggling authorities", async () => {
+    const { safeContactUrl, safeExternalUrl } = await import("./externalLinks");
+    for (const bad of [
+      "mailto://evil.com/smuggled",
+      "mailto:a@b.com?attach=/etc/passwd",
+      "mailto:a@b.com?Attachment=~/.ssh/id_rsa",
+      'mailto:a@b.com" /a "C:\\secret.txt',
+      "mailto:a@b.com#frag",
+      "mailto:?",
+      "tel:+15551234567?evil=1",
+      "tel:+15551234567#frag",
+    ]) {
+      expect(safeContactUrl(bad), `safeContactUrl(${bad})`).toBeNull();
+      expect(safeExternalUrl(bad), `safeExternalUrl(${bad})`).toBeNull();
+      await expect(routeContextualLink(bad, { source: "chat" })).resolves.toBe("refused");
+    }
   });
 });
 

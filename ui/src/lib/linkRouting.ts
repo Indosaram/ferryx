@@ -3,8 +3,10 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { toast } from "sonner";
 import { isHttpUrl, loadBrowserSettings } from "./browserSettings";
 import { openExternalUrl } from "./browserTauri";
+import { openContactUrl, safeContactUrl } from "./externalLinks";
 import { resolveFilePreviewPath } from "./filePreviewCommands";
 import { fileOpenTargetFor } from "./fileOpenTargets";
+import { parseRemoteLoopbackUrl, type ParsedRemoteLoopback } from "./remoteLoopbackLink";
 import { isPairedWorkspaceId, isRemoteWorkspaceId } from "./remoteProject";
 import { revealPath } from "./tauri";
 import {
@@ -22,9 +24,41 @@ export function resolveTokenAtCol(line: string, col: number): TerminalParsedToke
 }
 
 export const TERMINAL_LINK_ACTION_EVENT = "ferryx:terminal-link-actions";
+export const REMOTE_LOCALHOST_ACTION_EVENT = "ferryx:remote-localhost-actions";
 
-export type LinkRoutingSource = "app" | "terminal" | "browser-popup" | "markdown" | "editor";
+export type LinkRoutingSource = "app" | "terminal" | "chat" | "browser-popup" | "markdown" | "editor";
 export type LinkDestination = "builtin" | "external" | "mini";
+export type RemoteLocalhostDestination = "remote-browser" | "port-forward" | "local";
+export type ContextualLinkResult = LinkDestination | "remote-browser" | "port-forward" | "chooser" | "contact" | "refused";
+
+export type LinkClickMeta = {
+  readonly shiftKey?: boolean;
+  readonly modifierKey?: boolean;
+};
+
+export type LinkOriginContext =
+  | { readonly kind: "local" }
+  | { readonly kind: "paired"; readonly hostId: string; readonly hostLabel: string; readonly workspaceId?: string }
+  | { readonly kind: "ssh"; readonly hostId: string; readonly hostLabel: string; readonly workspaceId?: string }
+  | { readonly kind: "unresolved-remote"; readonly label: string };
+
+export type RemoteLocalhostActionRequest = {
+  readonly url: string;
+  readonly origin: Extract<LinkOriginContext, { kind: "paired" | "ssh" }>;
+  readonly source: LinkRoutingSource;
+  readonly shiftKey?: boolean;
+  readonly modifierKey?: boolean;
+};
+
+export type RemoteLocalhostOpenRequest = {
+  readonly url: string;
+  readonly parsed: ParsedRemoteLoopback;
+  readonly origin: Extract<LinkOriginContext, { kind: "paired" | "ssh" }>;
+  readonly mode: "remote-browser" | "port-forward";
+  readonly source: LinkRoutingSource;
+  readonly shiftKey?: boolean;
+  readonly modifierKey?: boolean;
+};
 
 export type TerminalToken =
   | Extract<TerminalParsedToken, { type: "url" }>
@@ -74,6 +108,18 @@ export function hasMiniBrowserLinkOpener(): boolean {
   return miniBrowserLinkOpener !== null;
 }
 
+type RemoteLocalhostOpener = (
+  request: RemoteLocalhostOpenRequest,
+) => "remote-browser" | "port-forward" | "refused" | void | Promise<"remote-browser" | "port-forward" | "refused" | void>;
+let remoteLocalhostOpener: RemoteLocalhostOpener | null = null;
+
+export function registerRemoteLocalhostLinkOpener(opener: RemoteLocalhostOpener): () => void {
+  remoteLocalhostOpener = opener;
+  return () => {
+    if (remoteLocalhostOpener === opener) remoteLocalhostOpener = null;
+  };
+}
+
 export type WorktreePathOpener = (path: string) => boolean;
 let worktreePathOpener: WorktreePathOpener | null = null;
 
@@ -96,7 +142,7 @@ export async function routeHttpLink(url: string, options: LinkRoutingOptions = {
   const shiftPrefersMini =
     options.shiftKey === true &&
     !settings.shiftOpensSystemBrowser &&
-    (options.source === "terminal" || options.source === "app") &&
+    (options.source === "terminal" || options.source === "app" || options.source === "chat") &&
     miniBrowserLinkOpener !== null;
   const destination = options.destination
     ?? (options.shiftKey && settings.shiftOpensSystemBrowser
@@ -139,6 +185,98 @@ export async function routeHttpLink(url: string, options: LinkRoutingOptions = {
   return "external";
 }
 
+export type ContextualLinkOptions = LinkRoutingOptions & {
+  origin?: LinkOriginContext;
+  remoteLocalhostMode?: RemoteLocalhostDestination;
+  skipChooser?: boolean;
+};
+
+/**
+ * Unified desktop link router for Terminal, Workspace Chat, Browser Chat, Supervisor Chat,
+ * and PR checks. Handles safe `mailto:`/`tel:` contact URIs, routes remote loopback URLs
+ * (`localhost`, `127.0.0.1`, `[::1]`, `*.localhost`, `0.0.0.0`, `[::]`) according to origin
+ * and `remoteLocalhostAction`, and delegates all other HTTP(S) URLs to `routeHttpLink`.
+ */
+export async function routeContextualLink(
+  url: string,
+  options: ContextualLinkOptions = {},
+): Promise<ContextualLinkResult> {
+  const normalized = url.trim();
+  if (/^(?:mailto|tel):/i.test(normalized)) {
+    if (!safeContactUrl(normalized)) return "refused";
+    const opened = await openContactUrl(normalized);
+    return opened ? "contact" : "refused";
+  }
+
+  const origin = options.origin ?? { kind: "local" };
+  const source: LinkRoutingSource = options.source ?? "app";
+
+  const parsedLoopback = origin.kind !== "local" ? parseRemoteLoopbackUrl(normalized) : null;
+  if (origin.kind !== "local" && parsedLoopback) {
+    if (origin.kind === "unresolved-remote") {
+      toast.error(
+        `Could not resolve remote machine (${origin.label}) for ${normalized}. Refusing to open your local computer's localhost.`,
+      );
+      return "refused";
+    }
+    if (options.remoteLocalhostMode === "local") {
+      return routeHttpLink(normalized, {
+        shiftKey: options.shiftKey,
+        modifierKey: options.modifierKey,
+        source,
+        destination: options.destination,
+      });
+    }
+
+    const settings = loadBrowserSettings();
+    const configured = options.remoteLocalhostMode ?? settings.remoteLocalhostAction;
+    if (configured === "ask" && !options.skipChooser && typeof window !== "undefined") {
+      window.dispatchEvent(
+        new CustomEvent<RemoteLocalhostActionRequest>(REMOTE_LOCALHOST_ACTION_EVENT, {
+          detail: {
+            url: normalized,
+            origin,
+            source,
+            shiftKey: options.shiftKey,
+            modifierKey: options.modifierKey,
+          },
+        }),
+      );
+      return "chooser";
+    }
+
+    const resolvedMode: "remote-browser" | "port-forward" =
+      origin.kind === "ssh"
+        ? "port-forward"
+        : configured === "port-forward"
+          ? "port-forward"
+          : "remote-browser";
+
+    if (!remoteLocalhostOpener) {
+      toast.error(`Cannot open remote localhost link on ${origin.hostLabel} in this context.`);
+      return "refused";
+    }
+
+    const outcome = await remoteLocalhostOpener({
+      url: normalized,
+      parsed: parsedLoopback,
+      origin,
+      mode: resolvedMode,
+      source,
+      shiftKey: options.shiftKey,
+      modifierKey: options.modifierKey,
+    });
+    return outcome ?? resolvedMode;
+  }
+
+  return routeHttpLink(normalized, {
+    shiftKey: options.shiftKey,
+    modifierKey: options.modifierKey,
+    source,
+    destination: options.destination,
+  });
+}
+
 export async function requestTerminalLinkOpen(
   url: string,
   shiftKey = false,
@@ -149,10 +287,10 @@ export async function requestTerminalLinkOpen(
     return routeHttpLink(url, { shiftKey: true, source: "terminal" });
   }
   if (!settings.showTerminalLinkActions) {
-    return routeHttpLink(url, { source: "terminal" });
+    return routeHttpLink(url, { shiftKey, source: "terminal" });
   }
   if (typeof window === "undefined") {
-    return routeHttpLink(url, { source: "terminal" });
+    return routeHttpLink(url, { shiftKey, source: "terminal" });
   }
   window.dispatchEvent(new CustomEvent<TerminalLinkActionRequest>(TERMINAL_LINK_ACTION_EVENT, {
     detail: {
@@ -196,12 +334,16 @@ export type OpenTerminalTokenOptions = {
   editor?: "system" | "vscode" | "cursor" | "zed";
   preview?: boolean;
   source?: FilePreviewSource;
+  origin?: LinkOriginContext;
+  destination?: LinkDestination;
+  remoteLocalhostMode?: RemoteLocalhostDestination;
+  skipChooser?: boolean;
   forwardLocalhost?: () => Promise<void>;
 };
 
 /**
  * Opens a terminal token:
- * - URLs route through requestTerminalLinkOpen (or external on Shift)
+ * - URLs route through contextual remote/contact routing or requestTerminalLinkOpen
  * - File paths open via Tauri cmd_open_file_path with line/column
  */
 export async function openTerminalToken(
@@ -209,6 +351,32 @@ export async function openTerminalToken(
   options: OpenTerminalTokenOptions = {},
 ): Promise<boolean> {
   if (token.type === "url") {
+    const isRemoteLoopback =
+      options.origin !== undefined &&
+      options.origin.kind !== "local" &&
+      parseRemoteLoopbackUrl(token.target) !== null;
+
+    if (isRemoteLoopback || safeContactUrl(token.target)) {
+      await routeContextualLink(token.target, {
+        source: "terminal",
+        origin: options.origin,
+        shiftKey: options.shiftKey,
+        destination: options.destination,
+        remoteLocalhostMode: options.remoteLocalhostMode,
+        skipChooser: options.skipChooser,
+      });
+      return true;
+    }
+
+    if (options.skipChooser || options.destination) {
+      await routeHttpLink(token.target, {
+        source: "terminal",
+        shiftKey: options.shiftKey,
+        destination: options.destination,
+      });
+      return true;
+    }
+
     await requestTerminalLinkOpen(token.target, options.shiftKey, {
       forwardLocalhost: options.forwardLocalhost,
     });

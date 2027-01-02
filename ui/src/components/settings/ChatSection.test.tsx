@@ -83,4 +83,19 @@ describe("Settings -> Chat", () => {
     expect(listener).toHaveBeenCalledTimes(3);
     window.removeEventListener(PANE_CHAT_PREFERENCES_EVENT, listener);
   });
+
+  it("exposes a Link Routing shortcut jumping to Settings -> Browser -> Link Routing", () => {
+    const events: Array<{ section?: string; anchor?: string }> = [];
+    const onOpen = (e: Event) => events.push((e as CustomEvent<{ section?: string; anchor?: string }>).detail);
+    window.addEventListener("ferryx:open-settings", onOpen);
+    try {
+      render(<ChatSection />);
+      fireEvent.click(screen.getByRole("button", { name: "Open Link Routing" }));
+      expect(events).toEqual([
+        expect.objectContaining({ section: "browser", anchor: "browser-link-routing" }),
+      ]);
+    } finally {
+      window.removeEventListener("ferryx:open-settings", onOpen);
+    }
+  });
 });

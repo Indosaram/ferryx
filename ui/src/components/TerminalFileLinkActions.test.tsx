@@ -475,4 +475,60 @@ describe("TerminalFileLinkActions", () => {
     // nativeTerminalVisibility treats an opted-out dialog as non-yielding.
     expect(dialog.closest('[data-native-terminal-yield="off"]')).toBe(dialog);
   });
+
+  it("offers remote browser and port forward actions for paired loopback URLs", async () => {
+    const open = vi.fn(async () => undefined);
+    render(<TerminalFileLinkActions />);
+
+    window.dispatchEvent(
+      new CustomEvent(TERMINAL_FILE_LINK_ACTION_EVENT, {
+        detail: {
+          token: { type: "url", target: "http://localhost:5173/app" },
+          open,
+          isRemoteLoopbackUrl: true,
+          remoteOriginKind: "paired",
+          remoteHostLabel: "Pro",
+        },
+      }),
+    );
+
+    const openOnHost = screen.getByRole("menuitem", { name: "Open on Pro" });
+    const forwardPort = screen.getByRole("menuitem", { name: "Forward port" });
+    expect(screen.getByRole("menuitem", { name: "Copy link" })).toBeInTheDocument();
+    expect(forwardPort).toBeInTheDocument();
+
+    fireEvent.click(openOnHost);
+    await waitFor(() => {
+      expect(open).toHaveBeenCalledWith(false, {
+        remoteLocalhostMode: "remote-browser",
+        skipChooser: true,
+      });
+    });
+  });
+
+  it("offers Forward port (and hides remote browser) for SSH loopback URLs", async () => {
+    const open = vi.fn(async () => undefined);
+    render(<TerminalFileLinkActions />);
+
+    window.dispatchEvent(
+      new CustomEvent(TERMINAL_FILE_LINK_ACTION_EVENT, {
+        detail: {
+          token: { type: "url", target: "http://localhost:8000" },
+          open,
+          isRemoteLoopbackUrl: true,
+          remoteOriginKind: "ssh",
+          remoteHostLabel: "devbox",
+        },
+      }),
+    );
+
+    expect(screen.queryByRole("menuitem", { name: /Open on/i })).toBeNull();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Forward port" }));
+    await waitFor(() => {
+      expect(open).toHaveBeenCalledWith(false, {
+        remoteLocalhostMode: "port-forward",
+        skipChooser: true,
+      });
+    });
+  });
 });

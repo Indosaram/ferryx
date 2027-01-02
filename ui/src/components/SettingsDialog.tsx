@@ -55,6 +55,7 @@ export type SettingsDialogProps = {
   onClose: () => void;
   initialSection?: SectionId;
   initialAnchor?: string;
+  navigationNonce?: number;
   hasActiveWorkspaceBrowser?: boolean;
   remoteContext?: RemoteContext;
   onOpenMachineProject?: (target: MachineProjectTarget, context: RemoteContext) => void;
@@ -128,7 +129,7 @@ function hasWorktreeBrowserSession(): boolean {
   return false;
 }
 
-function SettingsDialogBody({ onClose, initialSection, initialAnchor, hasActiveWorkspaceBrowser = false, onOpenSshProject, onOpenMachineProject, onOpenRemoteDesktop, remoteContext, accountOrigin, globalHotkeyStatus }: SettingsDialogBodyProps) {
+function SettingsDialogBody({ onClose, initialSection, initialAnchor, navigationNonce, hasActiveWorkspaceBrowser = false, onOpenSshProject, onOpenMachineProject, onOpenRemoteDesktop, remoteContext, accountOrigin, globalHotkeyStatus }: SettingsDialogBodyProps) {
   const { settings, localSettings, nativePreferences, updateSettings, refreshNativePreferences } = useTerminalSettings();
   const [planAuth, setPlanAuth] = useState<PlanAuth>(() => resolvePlanAuth(accountOrigin));
   const [planUnavailable, setPlanUnavailable] = useState(false);
@@ -153,14 +154,24 @@ function SettingsDialogBody({ onClose, initialSection, initialAnchor, hasActiveW
     if (initialSection !== undefined) {
       setSection(resolveInitialSection(initialSection));
     }
-  }, [initialSection]);
+  }, [initialSection, navigationNonce]);
+  const lastScrolledAnchorKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!initialAnchor) return;
+    if (!initialAnchor) {
+      lastScrolledAnchorKeyRef.current = null;
+      return;
+    }
+    const anchorKey = `${navigationNonce ?? 0}::${initialAnchor}`;
+    if (lastScrolledAnchorKeyRef.current === anchorKey) return;
     const raf = window.requestAnimationFrame(() => {
-      document.getElementById(initialAnchor)?.scrollIntoView({ block: "start" });
+      const el = document.getElementById(initialAnchor);
+      if (el) {
+        lastScrolledAnchorKeyRef.current = anchorKey;
+        el.scrollIntoView({ block: "start" });
+      }
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [initialAnchor, section]);
+  }, [initialAnchor, navigationNonce, section]);
   const isMac = isMacShortcutPlatform();
   const advancedFeatures = useAdvancedFeatures();
   const hasStoreBrowser = useBrowserStore(

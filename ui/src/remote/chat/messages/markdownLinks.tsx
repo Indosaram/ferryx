@@ -10,11 +10,16 @@ import { handleExternalLinkClick } from "../../../lib/externalLinks";
  * <a href>. External links go through onOpenExternal.
  */
 
+export interface MarkdownLinkClickMeta {
+  readonly shiftKey?: boolean;
+  readonly modifierKey?: boolean;
+}
+
 export interface MarkdownLinkActions {
   /** Open a workspace file, optionally scrolled to `line` (1-based). */
   onOpenFile?: (path: string, line?: number) => void;
-  /** Open an external URL in the system browser. */
-  onOpenExternal?: (url: string) => void;
+  /** Open an external URL (or contact URI). Optional modifier metadata is supplied on modified clicks. */
+  onOpenExternal?: (url: string, meta?: MarkdownLinkClickMeta) => void;
 }
 
 const MarkdownLinkActionsContext = createContext<MarkdownLinkActions | null>(null);
@@ -200,7 +205,14 @@ export const MarkdownLink: React.FC<{ href?: string; children?: React.ReactNode 
       onClick={(event) => {
         if (typeof href === "string" && actions?.onOpenExternal) {
           event.preventDefault();
-          actions.onOpenExternal(href);
+          if (event.shiftKey || event.metaKey || event.ctrlKey) {
+            actions.onOpenExternal(href, {
+              shiftKey: event.shiftKey,
+              modifierKey: event.metaKey || event.ctrlKey,
+            });
+          } else {
+            actions.onOpenExternal(href);
+          }
           return;
         }
         handleExternalLinkClick(event);

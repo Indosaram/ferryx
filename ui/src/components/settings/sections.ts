@@ -37,7 +37,7 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupMeta[] = [
   {
     heading: "Agents",
     items: [
-      { id: "chat", label: "Chat", group: "Agents", iconClass: "bg-status-working", sub: "Tool calls, math", keywords: "chat display tool calls math screen reader" },
+      { id: "chat", label: "Chat", group: "Agents", iconClass: "bg-status-working", sub: "Tool calls, math", keywords: "chat display tool calls math screen reader links" },
       { id: "agents", label: "Agents", group: "Agents", iconClass: "bg-primary", sub: "Defaults and installs", keywords: "agents cli codex claude default supervisor usage limit auto-resume reset" },
       { id: "voice", label: "Voice", group: "Agents", iconClass: "bg-status-warning", sub: "Dictation provider", keywords: "voice dictation speech api key realtime" },
     ],
@@ -47,7 +47,7 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupMeta[] = [
     items: [
       { id: "remote", label: "Remote", group: "Connections", iconClass: "bg-status-working", sub: "Machines and sharing", keywords: "remote machine ssh pairing discovered tailscale tunnels cloud desktop" },
       { id: "mcp", label: "MCP Server", group: "Connections", iconClass: "bg-status-success", sub: "Local agent bridge", keywords: "mcp server loopback token bearer claude codex cursor audit" },
-      { id: "browser", label: "Browser", group: "Connections", iconClass: "bg-accent", sub: "Engine and extensions", keywords: "browser engine default extensions passwords sync site" },
+      { id: "browser", label: "Browser", group: "Connections", iconClass: "bg-accent", sub: "Engine and extensions", keywords: "browser engine default extensions passwords sync site link routing localhost" },
       { id: "notifications", label: "Notifications", group: "Connections", iconClass: "bg-destructive", sub: "Sounds and alerts", keywords: "notifications sound volume bell alert" },
     ],
   },

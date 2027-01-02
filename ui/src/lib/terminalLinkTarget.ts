@@ -1,4 +1,4 @@
-import type { TerminalToken } from "./linkRouting";
+import type { LinkDestination, RemoteLocalhostDestination, TerminalToken } from "./linkRouting";
 import { charIndexToGridCol, gridColToCharIndex, resolveTokenAtCol } from "./linkRouting";
 import { terminalWrapsInto, tuiWrapIndent, type WrappedRow } from "./hardWrappedPath";
 import { fileOpenTargetFor } from "./fileOpenTargets";
@@ -18,6 +18,12 @@ export const TERMINAL_FILE_LINK_ACTION_EVENT = "ferryx:terminal-file-link-action
 export interface TerminalLinkOpenOverrides {
   /** Overrides the configured file-link editor for this open. */
   editor?: "system" | "vscode" | "cursor" | "zed";
+  /** Explicit browser target for URL tokens. */
+  urlDestination?: LinkDestination;
+  /** Explicit routing mode for remote loopback URLs. */
+  remoteLocalhostMode?: RemoteLocalhostDestination;
+  /** Skip the secondary URL destination chooser toast when already triggered from an action UI. */
+  skipChooser?: boolean;
 }
 
 export interface TerminalFileLinkActionDetail {
@@ -27,6 +33,10 @@ export interface TerminalFileLinkActionDetail {
   download?: () => Promise<void>;
   /** The path names a file on an SSH/paired host; local-disk actions do not apply. */
   remote?: boolean;
+  /** Set when a URL token is a remote loopback URL belonging to a paired or SSH host. */
+  isRemoteLoopbackUrl?: boolean;
+  remoteOriginKind?: "paired" | "ssh";
+  remoteHostLabel?: string;
 }
 
 export interface TokenFromHyperlinkOptions {
@@ -387,11 +397,9 @@ export function remoteFileFetchErrorMessage(error: unknown): string | null {
     case "remoteFileMissing":
       return "The remote file does not exist or is not a regular file.";
     case "remoteFileTooLarge":
-      if (typeof details.maxBytes === "number") {
-        const mib = Math.round(details.maxBytes / (1024 * 1024));
-        return `Remote files larger than ${mib} MiB cannot be opened.`;
-      }
-      return "The remote file is too large to open.";
+      return typeof details.maxBytes === "number"
+        ? `Remote files larger than ${Math.round(details.maxBytes / (1024 * 1024))} MiB cannot be opened.`
+        : "The remote file is too large to open.";
     case "invalidRemotePath":
       return "This link does not name a valid path on the remote host.";
     case "remoteCwdUnknown":

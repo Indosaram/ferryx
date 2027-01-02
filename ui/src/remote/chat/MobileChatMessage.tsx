@@ -103,8 +103,8 @@ export interface MobileChatMessageProps {
   isTurnFinalReply?: boolean;
   /** Route a markdown file link to the pane's file surface. */
   onOpenFile?: (path: string, line?: number) => void;
-  /** Open an external markdown link in the system browser. */
-  onOpenExternal?: (url: string) => void;
+  /** Open an external markdown link (honors Link Routing on desktop). */
+  onOpenExternal?: (url: string, meta?: { readonly shiftKey?: boolean; readonly modifierKey?: boolean }) => void;
   /** Save/copy image bytes; without these the lightbox falls back to a download anchor. */
   onSaveImage?: (src: string, name?: string) => void;
   onCopyImage?: (src: string) => void;

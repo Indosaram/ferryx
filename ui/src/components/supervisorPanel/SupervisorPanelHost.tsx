@@ -3,6 +3,8 @@ import { Ellipsis, PanelRight, Pause, Play } from 'lucide-react';
 import { useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { SidebarSupervisorVisibilityContext } from '../sidebar/SidebarView';
 import { cn } from '../../lib/cn';
+import { resolveSupervisorLinkOrigin } from '../../lib/linkOrigin';
+import { routeContextualLink, type LinkClickMeta } from '../../lib/linkRouting';
 import { DEFAULT_BOT_ID } from '../../lib/supervisorBots';
 import { setSupervisorDecisions } from '../../lib/supervisorMoodStore';
 
@@ -556,6 +558,26 @@ export function SupervisorPanelHost({
   const sidebarControls = useSupervisorControls(actions, sidebarView?.paused ?? false);
   const sidebarLanes = useLanePause(actions, sidebarControls.feedback);
   const sidebarSecretRequestFor = useDesktopSecretRequest(shownSnapshot, triagePort);
+  const heldHere = !bot?.heldBy && Boolean(hub.hub.role) && !isStandbyRole(hub.hub.role);
+  const handleSupervisorOpenExternal = useCallback(
+    (url: string, meta?: LinkClickMeta) => {
+      // Resolve at click time so live `remoteHostStore` updates (reconnect / pairing) are reflected.
+      const origin = resolveSupervisorLinkOrigin({
+        heldHere,
+        hereId: bot?.hereId ?? null,
+        holderId: bot?.holderId ?? null,
+        holderMachineId,
+        heldByLabel: bot?.heldBy ?? null,
+      });
+      void routeContextualLink(url, {
+        source: 'chat',
+        origin,
+        shiftKey: meta?.shiftKey,
+        modifierKey: meta?.modifierKey,
+      }).catch(() => undefined);
+    },
+    [bot?.heldBy, bot?.hereId, bot?.holderId, heldHere, holderMachineId],
+  );
   if (layout === 'workspace') {
     const standby = standbyCard ? <AdoptableGoalsCard hub={hub.hub} here={here} adoptArchived={adopt} /> : undefined;
     return (
@@ -585,6 +607,7 @@ export function SupervisorPanelHost({
         menuItems={holderShown ? holderMenuItems(hub.hub, lease) : undefined}
         readOnly={readOnly}
         visible={isVisible}
+        onOpenExternal={handleSupervisorOpenExternal}
         chat={chat}
       />
     );
@@ -770,6 +793,7 @@ export function SupervisorPanelHost({
           activeSessionTitle={activeSession?.title ?? null}
           active={isVisible}
           readOnly={false}
+          onOpenExternal={handleSupervisorOpenExternal}
           reconnecting={reconnecting}
           reconnectingError={reconnectingError}
           className="min-h-0 flex-1"
@@ -783,7 +807,7 @@ export function SupervisorPanelHost({
           computerLabel={here}
           activityContent={
             <>
-              {sidebarPrView ? <PrSection view={sidebarPrView} actions={actions} checks={sidebarPrChecks} status={prLane?.status} /> : null}
+              {sidebarPrView ? <PrSection view={sidebarPrView} actions={actions} checks={sidebarPrChecks} status={prLane?.status} onOpenExternal={handleSupervisorOpenExternal} /> : null}
               <section aria-label={SUPERVISOR_COPY.rules} className="flex flex-col gap-2">
                 <div className="flex items-center justify-between px-0.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">
                   <span>{SUPERVISOR_COPY.rules}</span>

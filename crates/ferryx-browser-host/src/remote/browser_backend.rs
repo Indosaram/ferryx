@@ -193,6 +193,9 @@ pub fn typed_ipc_error(
             RemoteBrowserError::InputRefused(explanation)
         }
         "BROWSER_UNAVAILABLE" => RemoteBrowserError::Unavailable(msg.to_string()),
+        "BROWSER_FORBIDDEN" | "BROWSER_CLI_UNAUTHORIZED" => {
+            RemoteBrowserError::Forbidden(msg.to_string())
+        }
         "BROWSER_STALE_IDENTITY" => RemoteBrowserError::StaleIdentity(msg.to_string()),
         "BROWSER_STALE_GENERATION" => RemoteBrowserError::StaleGeneration(msg.to_string()),
         "BROWSER_STALE_REF" => RemoteBrowserError::StaleRef(msg.to_string()),
@@ -2274,6 +2277,11 @@ impl RemoteBrowserBackend for InProcessBrowserServiceBackend {
                 }
                 other => RemoteBrowserError::ExecutionFailed(other.to_string()),
             })?;
+            if state.profile_id.is_private() {
+                return Err(RemoteBrowserError::Forbidden(
+                    "private browser tabs are never accessible remotely".into(),
+                ));
+            }
             let inst_id = self.manager.get_instance_id(browser_id).ok();
             let (_, _, vp_rev) = self.manager.get_geometry(browser_id).map_err(|e| {
                 RemoteBrowserError::ExecutionFailed(format!("viewport revision unavailable: {e}"))
@@ -2301,6 +2309,13 @@ impl RemoteBrowserBackend for InProcessBrowserServiceBackend {
         ctx: BrowserCommandContext,
     ) -> BoxFuture<'_, Result<BrowserCommandResult, RemoteBrowserError>> {
         Box::pin(async move {
+            if let Ok(state) = self.manager.get_state(&ctx.browser_id) {
+                if state.profile_id.is_private() {
+                    return Err(RemoteBrowserError::Forbidden(
+                        "private browser tabs are never accessible remotely".into(),
+                    ));
+                }
+            }
             let executor = self.executor.read().clone();
 
             if let Some(action) = PairedDriverAction::parse(&ctx.command) {
@@ -2623,11 +2638,56 @@ impl RemoteBrowserBackend for InProcessBrowserServiceBackend {
         })
     }
 
+    fn request_help<'a>(
+        &'a self,
+        browser_id: &'a str,
+        _reason: &'a str,
+    ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
+        Box::pin(async move {
+            let state = self.manager.get_state(browser_id).map_err(|e| match e {
+                crate::browser::security::BrowserError::NotFound(id) => {
+                    RemoteBrowserError::NotFound(id)
+                }
+                other => RemoteBrowserError::ExecutionFailed(other.to_string()),
+            })?;
+            if state.profile_id.is_private() {
+                return Err(RemoteBrowserError::Forbidden(
+                    "private browser tabs are never accessible remotely".into(),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn done_handoff<'a>(
+        &'a self,
+        browser_id: &'a str,
+        _cancel: bool,
+    ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
+        Box::pin(async move {
+            if let Ok(state) = self.manager.get_state(browser_id) {
+                if state.profile_id.is_private() {
+                    return Err(RemoteBrowserError::Forbidden(
+                        "private browser tabs are never accessible remotely".into(),
+                    ));
+                }
+            }
+            Ok(())
+        })
+    }
+
     fn subscribe_frames<'a>(
         &'a self,
         browser_id: &'a str,
     ) -> BoxFuture<'a, Result<tokio::sync::broadcast::Receiver<Vec<u8>>, RemoteBrowserError>> {
         Box::pin(async move {
+            if let Ok(state) = self.manager.get_state(browser_id) {
+                if state.profile_id.is_private() {
+                    return Err(RemoteBrowserError::Forbidden(
+                        "private browser tabs are never accessible remotely".into(),
+                    ));
+                }
+            }
             // Receiver only: capture is owned by `subscribe_viewer`. Subscribing here under a
             // random device ID took a real viewer slot that nothing ever released.
             Ok(self.remote_service.subscribe_frames(browser_id))
@@ -2668,6 +2728,12 @@ impl RemoteBrowserBackend for InProcessBrowserServiceBackend {
                 }
                 other => RemoteBrowserError::ExecutionFailed(other.to_string()),
             })?;
+
+            if state.profile_id.is_private() {
+                return Err(RemoteBrowserError::Forbidden(
+                    "private browser tabs are never accessible remotely".into(),
+                ));
+            }
 
             let requested_profile = options.as_ref().map(|opt| {
                 let format = match opt.format {
@@ -2744,10 +2810,20 @@ impl RemoteBrowserBackend for InProcessBrowserServiceBackend {
         subscription_id: &'a str,
         lease_epoch: u64,
     ) -> BoxFuture<'a, Result<(), RemoteBrowserError>> {
-        if self.manager.get_state(browser_id).is_err() {
-            return Box::pin(
-                async move { Err(RemoteBrowserError::NotFound(browser_id.to_string())) },
-            );
+        match self.manager.get_state(browser_id) {
+            Ok(state) if state.profile_id.is_private() => {
+                return Box::pin(async move {
+                    Err(RemoteBrowserError::Forbidden(
+                        "private browser tabs are never accessible remotely".into(),
+                    ))
+                });
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return Box::pin(async move {
+                    Err(RemoteBrowserError::NotFound(browser_id.to_string()))
+                });
+            }
         }
         let res = self.remote_service.driver_broker().claim_with_epoch(
             device_id,
@@ -5175,5 +5251,76 @@ pub mod tests {
             elapsed.as_secs_f64() * 1000.0,
             elapsed.as_secs_f64() * 1000.0 / iters as f64
         );
+    }
+
+    #[tokio::test]
+    async fn in_process_backend_refuses_private_profile_tabs_on_every_direct_operation() {
+        let manager = Arc::new(BrowserManager::new());
+        let broker = Arc::new(crate::browser::remote_driver::RemoteDriverBroker::new());
+        let service = Arc::new(BrowserRemoteService::new(
+            (*manager).clone(),
+            Arc::clone(&broker),
+        ));
+        let backend =
+            InProcessBrowserServiceBackend::new(Arc::clone(&service), Arc::clone(&manager));
+        let state = manager
+            .register_session(crate::browser::model::CreateBrowserRequest {
+                browser_id: Some("b-private-1".into()),
+                workspace_id: Some("ws1".into()),
+                worktree_path: None,
+                url: "https://mail.example.com".into(),
+                profile: Some(crate::browser::model::BrowserProfileId::Private),
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .unwrap();
+        let scope = DesktopScope {
+            workspace_id: String::new(),
+            worktree_slug: String::new(),
+        };
+        assert!(backend.list_sessions(&scope).await.unwrap().is_empty());
+        assert!(matches!(
+            backend.get_state(&state.browser_id, &scope).await,
+            Err(RemoteBrowserError::Forbidden(_))
+        ));
+        assert!(matches!(
+            backend
+                .subscribe_viewer(&state.browser_id, "dev1", "v1", None)
+                .await,
+            Err(RemoteBrowserError::Forbidden(_))
+        ));
+        assert!(matches!(
+            backend
+                .claim_driver(&state.browser_id, "dev1", "conn1", "sub1", 0)
+                .await,
+            Err(RemoteBrowserError::Forbidden(_))
+        ));
+        assert!(matches!(
+            backend
+                .execute_command(BrowserCommandContext {
+                    browser_id: state.browser_id.clone(),
+                    command: "getState".into(),
+                    ..BrowserCommandContext::default()
+                })
+                .await,
+            Err(RemoteBrowserError::Forbidden(_))
+        ));
+        assert!(matches!(
+            backend.subscribe_frames(&state.browser_id).await,
+            Err(RemoteBrowserError::Forbidden(_))
+        ));
+        assert!(matches!(
+            backend.request_help(&state.browser_id, "login").await,
+            Err(RemoteBrowserError::Forbidden(_))
+        ));
+        assert!(matches!(
+            backend.done_handoff(&state.browser_id, false).await,
+            Err(RemoteBrowserError::Forbidden(_))
+        ));
+        assert!(matches!(
+            typed_ipc_error("BROWSER_FORBIDDEN", "private tab", None),
+            RemoteBrowserError::Forbidden(_)
+        ));
     }
 }

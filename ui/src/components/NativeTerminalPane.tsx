@@ -60,8 +60,10 @@ import {
   TERMINAL_DICTATION_PASTE_EVENT,
   type TerminalDictationPasteDetail,
 } from "../lib/useTerminalDictation";
-import { openTerminalToken, routeHttpLink } from "../lib/linkRouting";
+import { openTerminalToken, routeContextualLink, routeHttpLink } from "../lib/linkRouting";
+import { resolveWorkspaceLinkOrigin } from "../lib/linkOrigin";
 import { parseRemoteLoopbackUrl } from "../lib/remoteLoopbackUrl";
+import { parseRemoteLoopbackUrl as parseRemoteLoopbackLink } from "../lib/remoteLoopbackLink";
 import {
   forwardAndOpenRemoteLocalhostUrl,
   getAutoForwardLocalhost,
@@ -1468,6 +1470,11 @@ export function NativeTerminalPane({
             targetSessionId;
           const tabId = container?.closest("[data-tab-id]")?.getAttribute("data-tab-id") ?? null;
           const remoteTarget = resolveRemoteSessionTarget(session);
+          const linkOrigin = resolveWorkspaceLinkOrigin(session?.workspaceId ?? null, targetSessionId, hostId);
+          const isRemoteLoopbackUrl =
+            token.type === "url" &&
+            linkOrigin.kind !== "local" &&
+            parseRemoteLoopbackLink(token.target) !== null;
           const remoteLoopbackForwardAction =
             token.type === "url" && remoteTarget && parseRemoteLoopbackUrl(token.target)
               ? async () => {
@@ -1494,6 +1501,10 @@ export function NativeTerminalPane({
               cwd: session?.cwd || session?.worktreePath,
               sessionId: targetSessionId,
               editor: overrides?.editor ?? loadFileLinkEditor(),
+              origin: linkOrigin,
+              ...(overrides?.urlDestination ? { destination: overrides.urlDestination } : {}),
+              ...(overrides?.remoteLocalhostMode ? { remoteLocalhostMode: overrides.remoteLocalhostMode } : {}),
+              ...(overrides?.skipChooser ? { skipChooser: overrides.skipChooser } : {}),
               ...(remoteLoopbackForwardAction ? { forwardLocalhost: remoteLoopbackForwardAction } : {}),
             };
 
@@ -1526,6 +1537,8 @@ export function NativeTerminalPane({
               remoteLoopbackForwardAction &&
               remoteTarget &&
               !actionShiftKey &&
+              !overrides?.remoteLocalhostMode &&
+              !overrides?.urlDestination &&
               getAutoForwardLocalhost(remoteTarget.hostSettingKey)
             ) {
               await remoteLoopbackForwardAction();
@@ -1574,14 +1587,37 @@ export function NativeTerminalPane({
                       }
                     }
                   : undefined;
+              const openFromPopover = async (
+                actionShiftKey: boolean,
+                overrides?: TerminalLinkOpenOverrides,
+              ) => {
+                await openAction(actionShiftKey, {
+                  ...overrides,
+                  skipChooser: true,
+                  ...(token.type === "url" && actionShiftKey && !overrides?.urlDestination
+                    ? { urlDestination: "external" as const }
+                    : {}),
+                });
+              };
               window.dispatchEvent(
                 new CustomEvent<TerminalFileLinkActionDetail>(TERMINAL_FILE_LINK_ACTION_EVENT, {
                   detail: {
                     token: actionToken,
-                    open: openAction,
+                    open: openFromPopover,
                     ...(remoteDownloadAction ? { download: remoteDownloadAction } : {}),
                     ...(remoteLoopbackForwardAction ? { forwardLocalhost: remoteLoopbackForwardAction } : {}),
                     ...(token.type === "file" && isRemote ? { remote: true } : {}),
+                    ...(isRemoteLoopbackUrl
+                      ? {
+                          isRemoteLoopbackUrl: true,
+                          ...(linkOrigin.kind === "paired" || linkOrigin.kind === "ssh"
+                            ? {
+                                remoteOriginKind: linkOrigin.kind,
+                                remoteHostLabel: linkOrigin.hostLabel,
+                              }
+                            : {}),
+                        }
+                      : {}),
                   },
                 }),
               );
@@ -1595,7 +1631,7 @@ export function NativeTerminalPane({
         toastError(error, "Could not open terminal link.");
       }
     },
-    [session?.cwd, session?.id, session?.workspaceId, session?.worktreePath, targetSessionId, visible],
+    [hostId, session?.cwd, session?.id, session?.workspaceId, session?.worktreePath, targetSessionId, visible],
   );
 
   useEffect(() => {
@@ -4850,24 +4886,76 @@ export function NativeTerminalPane({
               );
             };
           }
-          items.push(
-            { kind: "item", id: "link-open", label: "Open Link", icon: "external" },
-            { kind: "item", id: "link-open-builtin", label: "Open in Built-in Browser" },
-            { kind: "item", id: "link-open-external", label: "Open in External Browser" },
-            { kind: "item", id: "link-copy", label: "Copy Link" },
-            { kind: "separator" },
-          );
-          actions["link-open"] = () => {
-            void openToken(false).catch((error) => toastError(error, "Could not open link"));
-          };
-          actions["link-open-builtin"] = () => {
-            void routeHttpLink(urlTarget, { source: "terminal", destination: "builtin" }).catch((error) =>
-              toastError(error, "Could not open link in built-in browser"),
+          const ctxLinkOrigin = resolveWorkspaceLinkOrigin(session?.workspaceId ?? null, targetSessionId, hostId);
+          const ctxParsedLoopback =
+            ctxLinkOrigin.kind !== "local" ? parseRemoteLoopbackLink(urlTarget) : null;
+          if (ctxParsedLoopback !== null) {
+            if (ctxLinkOrigin.kind === "paired") {
+              items.push({
+                kind: "item",
+                id: "link-open-remote-browser",
+                label: `Open on ${ctxLinkOrigin.hostLabel} (Remote Browser)`,
+              });
+              actions["link-open-remote-browser"] = () => {
+                void routeContextualLink(urlTarget, {
+                  source: "terminal",
+                  origin: ctxLinkOrigin,
+                  remoteLocalhostMode: "remote-browser",
+                  skipChooser: true,
+                }).catch((error) => toastError(error, "Could not open link on remote host"));
+              };
+            }
+            if (!(remoteTarget && parsedLoopback) && (ctxLinkOrigin.kind === "paired" || ctxLinkOrigin.kind === "ssh")) {
+              items.push({
+                kind: "item",
+                id: "link-forward-port",
+                label: "Forward port",
+                icon: "external",
+              });
+              actions["link-forward-port"] = () => {
+                void routeContextualLink(urlTarget, {
+                  source: "terminal",
+                  origin: ctxLinkOrigin,
+                  remoteLocalhostMode: "port-forward",
+                  skipChooser: true,
+                }).catch((error) => toastError(error, "Could not forward remote port"));
+              };
+            }
+            items.push(
+              { kind: "item", id: "link-open", label: "Open Link", icon: "external" },
+              { kind: "item", id: "link-copy", label: "Copy Link" },
+              { kind: "separator" },
             );
-          };
-          actions["link-open-external"] = () => {
-            void routeHttpLink(urlTarget, { source: "terminal", destination: "external" }).catch((error) =>
-              toastError(error, "Could not open link externally"),
+          } else {
+            items.push(
+              { kind: "item", id: "link-open", label: "Open Link", icon: "external" },
+              { kind: "item", id: "link-open-builtin", label: "Open in Built-in Browser" },
+              { kind: "item", id: "link-open-external", label: "Open in External Browser" },
+              { kind: "item", id: "link-copy", label: "Copy Link" },
+              { kind: "separator" },
+            );
+            actions["link-open-builtin"] = () => {
+              void routeHttpLink(urlTarget, { source: "terminal", destination: "builtin" }).catch((error) =>
+                toastError(error, "Could not open link in built-in browser"),
+              );
+            };
+            actions["link-open-external"] = () => {
+              void routeHttpLink(urlTarget, { source: "terminal", destination: "external" }).catch((error) =>
+                toastError(error, "Could not open link externally"),
+              );
+            };
+          }
+          actions["link-open"] = () => {
+            if (ctxParsedLoopback !== null) {
+              void routeContextualLink(urlTarget, {
+                source: "terminal",
+                origin: ctxLinkOrigin,
+                skipChooser: true,
+              }).catch((error) => toastError(error, "Could not open link"));
+              return;
+            }
+            void routeHttpLink(urlTarget, { source: "terminal" }).catch((error) =>
+              toastError(error, "Could not open link"),
             );
           };
           actions["link-copy"] = () => {

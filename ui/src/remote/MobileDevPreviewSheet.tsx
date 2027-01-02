@@ -106,6 +106,13 @@ async function defaultListen(event: string, handler: (payload: unknown) => void)
   return listen(event, (message) => handler(message.payload));
 }
 
+export interface PreviewInitialRequest {
+  readonly id: number;
+  readonly port: number;
+  readonly targetHost: "127.0.0.1" | "::1";
+  readonly autoStart: boolean;
+}
+
 export interface MobileDevPreviewSheetProps {
   readonly open: boolean;
   readonly onClose: () => void;
@@ -113,6 +120,7 @@ export interface MobileDevPreviewSheetProps {
   readonly accessScope: PreviewAccessScope;
   /** Mints a single-use socket ticket for {@link PREVIEW_FORWARD_TARGET}. */
   readonly mintPreviewTicket: () => Promise<string>;
+  readonly initialRequest?: PreviewInitialRequest | null;
   readonly portHints?: readonly number[];
   readonly runtime?: PreviewRuntime;
   readonly invoke?: InvokeFn;
@@ -131,6 +139,7 @@ export function MobileDevPreviewSheet({
   machine,
   accessScope,
   mintPreviewTicket,
+  initialRequest = null,
   portHints = [],
   runtime,
   invoke = defaultInvoke,
@@ -139,17 +148,37 @@ export function MobileDevPreviewSheet({
   const titleId = useId();
   const portId = useId();
   const resolvedRuntime = runtime ?? detectPreviewRuntime();
-  const [port, setPort] = useState<string>(String(portHints[0] ?? DEFAULT_PORT));
+  const [port, setPort] = useState<string>(
+    String(initialRequest?.port ?? portHints[0] ?? DEFAULT_PORT),
+  );
+  const [targetHost, setTargetHost] = useState<"127.0.0.1" | "::1">(
+    initialRequest?.targetHost ?? "127.0.0.1",
+  );
   const [state, setState] = useState<SheetState>({ kind: "idle" });
   const runningSite = useRef<string | null>(null);
+  const startSeqRef = useRef(0);
   const disposedRef = useRef(false);
   const openRef = useRef(open);
   openRef.current = open;
+  const lastAppliedReqIdRef = useRef<number | null>(initialRequest?.id ?? null);
+  const lastAutoStartedReqIdRef = useRef<number | null>(null);
   useOverlayHistory(open, onClose);
   const latest = useRef({ invoke, mintPreviewTicket });
   latest.current = { invoke, mintPreviewTicket };
 
+  useEffect(() => {
+    if (!initialRequest) {
+      if (open) setTargetHost("127.0.0.1");
+      return;
+    }
+    if (lastAppliedReqIdRef.current === initialRequest.id) return;
+    lastAppliedReqIdRef.current = initialRequest.id;
+    setPort(String(initialRequest.port));
+    setTargetHost(initialRequest.targetHost);
+  }, [initialRequest, open]);
+
   const stopRunning = useCallback(async () => {
+    startSeqRef.current += 1;
     const siteId = runningSite.current;
     runningSite.current = null;
     if (siteId) await latest.current.invoke("preview_stop", { siteId }).catch(() => undefined);
@@ -179,6 +208,7 @@ export function MobileDevPreviewSheet({
   useEffect(() => {
     if (!open) {
       void stopRunning();
+      setTargetHost("127.0.0.1");
       setState({ kind: "idle" });
     }
   }, [open, stopRunning]);
@@ -194,17 +224,24 @@ export function MobileDevPreviewSheet({
   const targetPort = Number(port);
   const canStart = machine !== null && isPreviewPort(targetPort) && state.kind !== "starting";
 
-  const start = useCallback(async () => {
-    if (!machine || !isPreviewPort(targetPort)) return;
+  const start = useCallback(async (
+    overridePort?: number,
+    overrideTargetHost?: "127.0.0.1" | "::1",
+  ) => {
+    const resolvedPort = overridePort ?? targetPort;
+    const resolvedHost = overrideTargetHost ?? targetHost;
+    if (!machine || !isPreviewPort(resolvedPort)) return;
     await stopRunning();
+    const seq = ++startSeqRef.current;
     setState({ kind: "starting" });
     try {
       const ticket = await latest.current.mintPreviewTicket();
+      if (disposedRef.current || !openRef.current || startSeqRef.current !== seq) return;
       const raw = await latest.current.invoke("preview_start", {
         request: {
           machineId: machine.machineId,
-          targetHost: "127.0.0.1",
-          targetPort,
+          targetHost: resolvedHost,
+          targetPort: resolvedPort,
           relayOrigin: machine.relayOrigin ?? null,
           sessionId: machine.sessionId,
           enrollmentEpoch: machine.enrollmentEpoch,
@@ -215,8 +252,8 @@ export function MobileDevPreviewSheet({
       });
       const preview = parseStartedPreview(raw);
       const siteId = (raw as { siteId?: unknown } | null)?.siteId;
-      // The sheet closed or unmounted while the site was starting: nothing will ever stop it.
-      if (disposedRef.current || !openRef.current) {
+      // The sheet closed, unmounted, or another start superseded this one: stop the leaked site.
+      if (disposedRef.current || !openRef.current || startSeqRef.current !== seq) {
         if (typeof siteId === "string") await latest.current.invoke("preview_stop", { siteId }).catch(() => undefined);
         return;
       }
@@ -228,9 +265,25 @@ export function MobileDevPreviewSheet({
       runningSite.current = preview.siteId;
       setState({ kind: "running", preview });
     } catch (error) {
-      if (!disposedRef.current) setState({ kind: "failed", code: errorCode(error) });
+      if (!disposedRef.current && startSeqRef.current === seq) setState({ kind: "failed", code: errorCode(error) });
     }
-  }, [machine, stopRunning, targetPort]);
+  }, [machine, stopRunning, targetHost, targetPort]);
+
+  useEffect(() => {
+    if (
+      !open
+      || resolvedRuntime !== "native"
+      || accessScope !== "machine"
+      || !machine
+      || !initialRequest?.autoStart
+      || !isPreviewPort(initialRequest.port)
+      || lastAutoStartedReqIdRef.current === initialRequest.id
+    ) {
+      return;
+    }
+    lastAutoStartedReqIdRef.current = initialRequest.id;
+    void start(initialRequest.port, initialRequest.targetHost);
+  }, [accessScope, initialRequest, machine, open, resolvedRuntime, start]);
 
   const stop = useCallback(async () => {
     await stopRunning();

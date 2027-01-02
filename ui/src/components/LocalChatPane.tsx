@@ -6,7 +6,8 @@ import type { DesktopChatIdentity } from "../lib/desktopChat";
 import { desktopChatIdentity, desktopChatFileStagingTransport, desktopChatIpcTransport } from "../lib/desktopChatIpc";
 import { DESKTOP_CHAT_FILE_CAPABILITY, type DesktopChatFileStaging } from "../lib/desktopChatLane";
 import { openMachineSettings } from "../lib/browserExtensions";
-import { openExternal } from "../lib/externalLinks";
+import { resolveWorkspaceLinkOrigin } from "../lib/linkOrigin";
+import { routeContextualLink, type LinkClickMeta } from "../lib/linkRouting";
 import {
   buildDropToPtyDescriptor,
   buildMidThreadHandoffSummary,
@@ -255,14 +256,20 @@ export function LocalChatPane({
   );
 
   const handleOpenExternal = useCallback(
-    (url: string) => {
+    (url: string, meta?: LinkClickMeta) => {
       if (onOpenExternal) {
-        onOpenExternal(url);
+        onOpenExternal(url, meta);
         return;
       }
-      void openExternal(url);
+      const origin = resolveWorkspaceLinkOrigin(chatSession.workspaceId || null, chatSession.backendSessionId);
+      void routeContextualLink(url, {
+        source: "chat",
+        origin,
+        shiftKey: meta?.shiftKey,
+        modifierKey: meta?.modifierKey,
+      }).catch(() => undefined);
     },
-    [onOpenExternal],
+    [chatSession.backendSessionId, chatSession.workspaceId, onOpenExternal],
   );
 
   if (!identity) return (

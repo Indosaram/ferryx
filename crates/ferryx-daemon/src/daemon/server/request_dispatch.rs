@@ -2592,10 +2592,21 @@ impl DaemonServer {
                             {
                                 return;
                             }
-                            let mut uds_stream = tokio::io::join(reader.into_inner(), write_half);
+                            let mut lease_cancel = forward.lease.cancellation();
+                            let mut uds_stream = tokio::io::join(reader, write_half);
                             let mut ws_stream =
                                 crate::remote::attach_crypto::WebSocketByteStream::new(forward.socket);
-                            let _ = Box::pin(tokio::io::copy_bidirectional(&mut uds_stream, &mut ws_stream)).await;
+                            tokio::select! {
+                                biased;
+                                _ = async {
+                                    while !*lease_cancel.borrow() {
+                                        if lease_cancel.changed().await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                } => {}
+                                _ = Box::pin(tokio::io::copy_bidirectional(&mut uds_stream, &mut ws_stream)) => {}
+                            }
                             drop(forward.lease);
                             return;
                         }

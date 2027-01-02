@@ -39,6 +39,31 @@ pub fn derive_desktop_scope(state: &RemoteGatewayState) -> Option<DesktopScope> 
     })
 }
 
+/// Returns `true` when the authenticated peer is a paired machine with Control permission.
+/// Such peers already see all non-private tabs across workspaces and headless sessions, so
+/// WebSocket attach, command dispatch, and handoff routes authorize against the unscoped
+/// non-private live inventory instead of the desktop's active worktree selection.
+pub fn is_machine_control(device: &DeviceInfo) -> bool {
+    device.access_scope == DeviceAccessScope::Machine
+        && device.permission == DevicePermission::Control
+}
+
+fn unscoped_desktop_scope() -> DesktopScope {
+    DesktopScope {
+        workspace_id: String::new(),
+        worktree_slug: String::new(),
+    }
+}
+
+fn ws_scope_valid(
+    state: &RemoteGatewayState,
+    browser_id: &str,
+    admitted_scope: &Option<DesktopScope>,
+    machine_wide: bool,
+) -> bool {
+    machine_wide || browser_scope_of(state, browser_id) == *admitted_scope
+}
+
 /// The scope a socket or call on `browser_id` is admitted under: a headless tab's own fixed
 /// scope, which no desktop selection changes, and the desktop's published scope for its tabs.
 pub fn browser_scope_of(state: &RemoteGatewayState, browser_id: &str) -> Option<DesktopScope> {
@@ -107,6 +132,24 @@ pub async fn attachment_is_authorized(
     } else {
         Ok(false)
     }
+}
+
+/// Device-aware socket attachment check: paired `Machine + Control` peers authorize against
+/// the full non-private live inventory (desktop across workspaces + Maho + headless), while
+/// Mirror/View devices stay strictly fenced to [`attachment_is_authorized`].
+pub async fn attachment_is_authorized_for_device(
+    state: &RemoteGatewayState,
+    device: &DeviceInfo,
+    browser_id: &str,
+) -> Result<bool, RemoteBrowserError> {
+    if is_machine_control(device) {
+        let sessions = state
+            .browser_backend()
+            .list_sessions(&unscoped_desktop_scope())
+            .await?;
+        return Ok(sessions.iter().any(|s| s.browser_id == browser_id));
+    }
+    attachment_is_authorized(state, browser_id).await
 }
 
 /// Routes a public session summary through the path sanitizer (R4-17).
@@ -255,25 +298,33 @@ pub async fn browser_command(
 ) -> Result<Response, (StatusCode, String)> {
     let device = authenticate_bearer(&state, &headers).await?;
 
-    // A command acts on one browser inside the desktop's published scope, so an absent scope
-    // is refused rather than defaulted: no scope means nothing is shared right now. The browser
-    // must also be in that scope's inventory, as a socket attachment must, so a claim cannot
-    // reach a tab in another workspace or one that does not exist.
-    if derive_desktop_scope(&state).is_none() {
-        return Err((
-            StatusCode::CONFLICT,
-            "BROWSER_NO_ACTIVE_SCOPE: no workspace is shared by the desktop".to_string(),
-        ));
-    }
     if body.browser_id.trim().is_empty() || body.command.trim().is_empty() {
         return Err((
             StatusCode::BAD_REQUEST,
             "BROWSER_INVALID_REQUEST: browserId and command are required".to_string(),
         ));
     }
-    let (_, inventory) = authorized_browser_inventory(&state)
-        .await
-        .map_err(browser_http_error)?;
+
+    let inventory = if is_machine_control(&device) {
+        state
+            .browser_backend()
+            .list_sessions(&unscoped_desktop_scope())
+            .await
+            .map_err(browser_http_error)?
+    } else {
+        // A non-machine or view-only command acts on one browser inside the desktop's published
+        // scope, so an absent scope is refused rather than defaulted.
+        if derive_desktop_scope(&state).is_none() {
+            return Err((
+                StatusCode::CONFLICT,
+                "BROWSER_NO_ACTIVE_SCOPE: no workspace is shared by the desktop".to_string(),
+            ));
+        }
+        authorized_browser_inventory(&state)
+            .await
+            .map_err(browser_http_error)?
+            .1
+    };
     if !inventory
         .iter()
         .any(|session| session.browser_id == body.browser_id)
@@ -688,14 +739,24 @@ pub async fn identify_browser_session(
     headers: HeaderMap,
     Query(_query): Query<BrowserSessionsQuery>,
 ) -> Result<Response, (StatusCode, String)> {
-    let _device = authenticate_bearer(&state, &headers).await?;
+    let device = authenticate_bearer(&state, &headers).await?;
 
-    let (scope, inventory) = match authorized_browser_inventory(&state).await {
-        Ok(result) => result,
-        Err(RemoteBrowserError::Forbidden(_)) => {
-            return Ok(Json(serde_json::json!({ "browser": null })).into_response())
+    let (scope, inventory) = if is_machine_control(&device) {
+        let scope = unscoped_desktop_scope();
+        let inventory = state
+            .browser_backend()
+            .list_sessions(&scope)
+            .await
+            .map_err(browser_http_error)?;
+        (scope, inventory)
+    } else {
+        match authorized_browser_inventory(&state).await {
+            Ok(result) => result,
+            Err(RemoteBrowserError::Forbidden(_)) => {
+                return Ok(Json(serde_json::json!({ "browser": null })).into_response())
+            }
+            Err(e) => return Err(browser_http_error(e)),
         }
-        Err(e) => return Err(browser_http_error(e)),
     };
 
     let identified = match state.browser_backend().identify_session(&scope).await {
@@ -737,8 +798,9 @@ pub async fn ws_browser_handler(
         .map_err(|_| (StatusCode::UNAUTHORIZED, "Invalid or revoked token".into()))?;
 
     // Attachment is validated against the authoritative desktop inventory, not the
-    // browser ID the caller happens to name (R4-3).
-    if !attachment_is_authorized(&state, &browser_id)
+    // browser ID the caller happens to name (R4-3). Paired Machine + Control peers
+    // authorize against the unscoped non-private live inventory.
+    if !attachment_is_authorized_for_device(&state, &device, &browser_id)
         .await
         .map_err(browser_http_error)?
     {
@@ -805,13 +867,26 @@ pub async fn run_browser_ws_session(
 ) {
     let GatewaySocketContext { device, state } = context;
     let connection_id = format!("conn_{}", uuid::Uuid::new_v4());
-    // The scope this socket was admitted under. A later desktop scope change
-    // invalidates the socket rather than silently re-targeting it (R4-4). A headless tab's
-    // scope is its own, so a desktop app attaching never cuts a phone off one.
-    let admitted_scope = browser_scope_of(&state, &browser_id);
+    let machine_wide = is_machine_control(&device);
+    // The scope this socket was admitted under. For Mirror/View devices, a later desktop scope
+    // change invalidates the socket rather than silently re-targeting it (R4-4). Paired
+    // Machine + Control peers have machine-wide access to non-private live tabs, so desktop
+    // worktree switches never disconnect them, while device revocation still terminates live.
+    let admitted_scope = if machine_wide {
+        if state.headless_browser().is_some()
+            && crate::remote::headless_browser_backend::is_headless_browser_id(&browser_id)
+        {
+            Some(crate::remote::headless_browser_backend::headless_scope())
+        } else {
+            Some(unscoped_desktop_scope())
+        }
+    } else {
+        browser_scope_of(&state, &browser_id)
+    };
     let state_scope_checker = Arc::clone(&state);
     let scope_browser_id = browser_id.clone();
     let admitted_scope_val = admitted_scope.clone();
+    let revocation_val = revocation.clone();
     let mut session = BrowserWsSession::new(
         connection_id,
         device.id.clone(),
@@ -821,7 +896,15 @@ pub async fn run_browser_ws_session(
     )
     .with_sharing_registry(admission.sharing_registry())
     .with_scope_validator(Arc::new(move || {
-        browser_scope_of(&state_scope_checker, &scope_browser_id) == admitted_scope_val
+        if *revocation_val.borrow() {
+            return false;
+        }
+        ws_scope_valid(
+            &state_scope_checker,
+            &scope_browser_id,
+            &admitted_scope_val,
+            machine_wide,
+        )
     }));
 
     admission.ensure_connected_remote_service();
@@ -899,13 +982,12 @@ pub async fn run_browser_ws_session(
 
     loop {
         // R4-4: live authorization. Revocation of this device, loss of the desktop
-        // sharing scope, or a scope change all terminate the socket immediately
-        // instead of letting it run on the grant captured at upgrade.
+        // sharing scope, or a scope change (for Mirror/View devices) all terminate the
+        // socket immediately instead of letting it run on the grant captured at upgrade.
         if *revocation.borrow() {
             break;
         }
-        let current_scope = browser_scope_of(&state, &browser_id);
-        if current_scope != admitted_scope {
+        if !ws_scope_valid(&state, &browser_id, &admitted_scope, machine_wide) {
             let revoked_epoch = session.mark_driver_revoked("desktop_scope_changed");
             let _ = server_msg_tx
                 .send(ServerMessage::BrowserDriverRevoked {
@@ -941,9 +1023,8 @@ pub async fn run_browser_ws_session(
                     break;
                 }
             }
-            _ = selection_rx.changed() => {
-                let current_scope = browser_scope_of(&state, &browser_id);
-                if current_scope != admitted_scope {
+            _ = selection_rx.changed(), if !machine_wide => {
+                if !ws_scope_valid(&state, &browser_id, &admitted_scope, machine_wide) {
                     session.cancel_token.cancel();
                     session.abort_all_command_tasks();
                     let revoked_epoch = session.mark_driver_revoked("desktop_scope_changed");
@@ -992,8 +1073,7 @@ pub async fn run_browser_ws_session(
                     None => std::future::pending().await,
                 }
             } => {
-                let current_scope = browser_scope_of(&state, &browser_id);
-                if current_scope != admitted_scope {
+                if !ws_scope_valid(&state, &browser_id, &admitted_scope, machine_wide) {
                     session.cancel_token.cancel();
                     session.abort_all_command_tasks();
                     let revoked_epoch = session.mark_driver_revoked("desktop_scope_changed");
@@ -1063,8 +1143,7 @@ pub async fn run_browser_ws_session(
             }
             ws_msg = ws_stream.next() => {
                 let Some(msg) = ws_msg else { break; };
-                let current_scope = browser_scope_of(&state, &browser_id);
-                if current_scope != admitted_scope {
+                if !ws_scope_valid(&state, &browser_id, &admitted_scope, machine_wide) {
                     session.cancel_token.cancel();
                     session.abort_all_command_tasks();
                     let revoked_epoch = session.mark_driver_revoked("desktop_scope_changed");
@@ -1081,17 +1160,38 @@ pub async fn run_browser_ws_session(
                         if browser_frame_is_client_input(&text) {
                             state.activity_lease.touch();
                         }
+                        enum InlineInterrupt {
+                            None,
+                            Revoked,
+                            ScopeChanged,
+                        }
                         let cancel_token = session.cancel_token.clone();
-                        let (scope_interrupted, dispatch_res) = tokio::select! {
-                            _ = selection_rx.changed() => {
-                                let current_scope = browser_scope_of(&state, &browser_id);
-                                (current_scope != admitted_scope, None)
+                        let (interrupt, dispatch_res) = tokio::select! {
+                            _ = selection_rx.changed(), if !machine_wide => {
+                                let interrupted = if !ws_scope_valid(&state, &browser_id, &admitted_scope, machine_wide) {
+                                    InlineInterrupt::ScopeChanged
+                                } else {
+                                    InlineInterrupt::None
+                                };
+                                (interrupted, None)
                             }
                             _ = revocation.changed() => {
-                                (*revocation.borrow(), None)
+                                let interrupted = if *revocation.borrow() {
+                                    InlineInterrupt::Revoked
+                                } else {
+                                    InlineInterrupt::None
+                                };
+                                (interrupted, None)
                             }
                             _ = cancel_token.cancelled() => {
-                                (true, None)
+                                let interrupted = if *revocation.borrow() {
+                                    InlineInterrupt::Revoked
+                                } else if !ws_scope_valid(&state, &browser_id, &admitted_scope, machine_wide) {
+                                    InlineInterrupt::ScopeChanged
+                                } else {
+                                    InlineInterrupt::Revoked
+                                };
+                                (interrupted, None)
                             }
                             res = session.dispatch_raw_text(
                                 &text,
@@ -1100,26 +1200,38 @@ pub async fn run_browser_ws_session(
                                 &server_msg_tx,
                                 Instant::now(),
                             ) => {
-                                (false, Some(res))
+                                (InlineInterrupt::None, Some(res))
                             }
                         };
 
-                        if scope_interrupted {
-                            session.cancel_token.cancel();
-                            session.abort_all_command_tasks();
-                            let revoked_epoch = session.mark_driver_revoked("desktop_scope_changed");
-                            let _ = server_msg_tx
-                                .send(ServerMessage::BrowserDriverRevoked {
-                                    reason: Some("desktop_scope_changed".into()),
-                                    lease_epoch: revoked_epoch.map(|e| e.to_string()),
-                                })
-                                .await;
-                            break;
+                        match interrupt {
+                            InlineInterrupt::Revoked => {
+                                session.cancel_token.cancel();
+                                session.abort_all_command_tasks();
+                                break;
+                            }
+                            InlineInterrupt::ScopeChanged => {
+                                session.cancel_token.cancel();
+                                session.abort_all_command_tasks();
+                                let revoked_epoch = session.mark_driver_revoked("desktop_scope_changed");
+                                let _ = server_msg_tx
+                                    .send(ServerMessage::BrowserDriverRevoked {
+                                        reason: Some("desktop_scope_changed".into()),
+                                        lease_epoch: revoked_epoch.map(|e| e.to_string()),
+                                    })
+                                    .await;
+                                break;
+                            }
+                            InlineInterrupt::None => {}
                         }
 
-                        // R6-4: Post-await scope revalidation across all paths
-                        let current_scope = browser_scope_of(&state, &browser_id);
-                        if current_scope != admitted_scope {
+                        // R6-4: Post-await revocation and scope revalidation across all paths
+                        if *revocation.borrow() {
+                            session.cancel_token.cancel();
+                            session.abort_all_command_tasks();
+                            break;
+                        }
+                        if !ws_scope_valid(&state, &browser_id, &admitted_scope, machine_wide) {
                             session.cancel_token.cancel();
                             session.abort_all_command_tasks();
                             let revoked_epoch = session.mark_driver_revoked("desktop_scope_changed");

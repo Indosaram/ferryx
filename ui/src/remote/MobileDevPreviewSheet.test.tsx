@@ -185,4 +185,21 @@ describe("MobileDevPreviewSheet in the native companion", () => {
     fireEvent.change(screen.getByLabelText(/Port on the computer/), { target: { value: "0" } });
     expect(screen.getByRole("button", { name: "Start preview" })).toBeDisabled();
   });
+
+  it("auto-starts once machine resolves for initialRequest and forwards IPv6 ::1 targetHost without re-triggering after Stop", async () => {
+    const req = { id: 1, port: 4000, targetHost: "::1" as const, autoStart: true };
+    const { view, props, invoke } = harness({ machine: null, initialRequest: req });
+    expect(invoke).not.toHaveBeenCalled();
+
+    view.rerender(<MobileDevPreviewSheet {...props} machine={MACHINE} initialRequest={req} />);
+    await screen.findByTitle("Dev server preview");
+    expect(invoke).toHaveBeenCalledWith("preview_start", {
+      request: expect.objectContaining({ targetHost: "::1", targetPort: 4000 }),
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Stop" }));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("preview_stop", { siteId: "site-1" }));
+    // Stopping must NOT re-trigger autoStart for the same request id.
+    expect(invoke.mock.calls.filter(([cmd]) => cmd === "preview_start")).toHaveLength(1);
+  });
 });

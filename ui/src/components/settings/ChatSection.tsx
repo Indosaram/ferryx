@@ -12,8 +12,10 @@ import {
   TOOL_CALL_VISIBILITIES,
   type ToolCallVisibility,
 } from "../../lib/paneChatPreferences";
+import { openSettingsSection } from "../../lib/browserExtensions";
+import { useBrowserSettings } from "../../lib/browserSettings";
 import type { AnnounceLevel } from "../../remote/chat/messages/announcer";
-import { SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
+import { MicroButton, SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
 import { usePaneChatPreferences } from "../../lib/usePaneChatPreferences";
 
 /**
@@ -54,6 +56,7 @@ const ANNOUNCE_LEVEL_DESCRIPTION: Record<AnnounceLevel, string> = {
 
 export function ChatSection() {
   const { renderMath } = usePaneChatPreferences();
+  const { settings: browserSettings } = useBrowserSettings();
   const [toolCallVisibility, setToolCallVisibility] = useState<ToolCallVisibility>(() =>
     loadToolCallVisibility(),
   );
@@ -88,6 +91,18 @@ export function ChatSection() {
             checked={renderMath}
             onChange={(event) => saveRenderMath(event.target.checked)}
           />
+        </SettingRow>
+        <SettingRow
+          label="Links in chat"
+          description={`Currently opens in ${browserSettings.linkClickTarget === "external" ? "System browser" : "Built-in browser"}. Managed in Browser > Link Routing.`}
+        >
+          <MicroButton
+            type="button"
+            variant="outline"
+            onClick={() => openSettingsSection("browser", "browser-link-routing")}
+          >
+            Open Link Routing
+          </MicroButton>
         </SettingRow>
       </SettingsGroup>
 

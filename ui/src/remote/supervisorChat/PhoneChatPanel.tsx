@@ -60,6 +60,7 @@ export type PhoneChatPanelProps = {
   readonly menuItems?: readonly MenuItem[];
   /** Optional Activity tab content rendered inside the unified SupervisorSidePanel. */
   readonly activityContent?: ReactNode;
+  readonly onOpenExternal?: (url: string) => void;
 };
 
 type Sheet = "harnesses" | "inspector";
@@ -105,6 +106,7 @@ function PhoneChatView({
   banner,
   menuItems = [],
   activityContent,
+  onOpenExternal,
   routing,
   supervisorSession,
 }: Omit<PhoneChatPanelProps, "chat"> & {
@@ -223,6 +225,7 @@ function PhoneChatView({
           decisionItems={decisionItems}
           readOnly={false}
           active={active}
+          onOpenExternal={onOpenExternal}
           className={fill ? "min-h-0 flex-1" : undefined}
         />
 

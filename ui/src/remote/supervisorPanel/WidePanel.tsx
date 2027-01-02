@@ -54,6 +54,7 @@ export type WidePanelProps = {
   readonly chatThreadId?: string | null;
   /** Project-decision switches and automations of the panel host, shown with the rules. */
   readonly settings?: ReactNode;
+  readonly onOpenExternal?: (url: string) => void;
 };
 
 export function WidePanel({
@@ -68,6 +69,7 @@ export function WidePanel({
   chat,
   chatThreadId,
   settings,
+  onOpenExternal,
 }: WidePanelProps) {
   const view = useMemo(
     () => (state.kind === "ready" ? buildPanelView(state.snapshot, { nowMs: now }) : null),
@@ -192,6 +194,7 @@ export function WidePanel({
           },
         ]}
         activityContent={wideActivityContent}
+        onOpenExternal={onOpenExternal}
         fill
       />
     );

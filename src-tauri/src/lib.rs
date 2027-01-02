@@ -2216,6 +2216,58 @@ fn start_remote_event_bridge<R: tauri::Runtime>(
                                 actor.ingest_remote_event(event.clone());
                             }
                         }
+                        if event.event
+                            == crate::ipc::paired_host::PAIRED_HOST_INVENTORY_CHANGED_EVENT
+                        {
+                            if let Some(forwards) = relay_app
+                                .try_state::<crate::ipc::paired_forward::PairedPortForwards>(
+                            ) {
+                                forwards.reconcile_inventory_payload(&event.payload);
+                            }
+                            let event_type = event
+                                .payload
+                                .get("type")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("")
+                                .trim()
+                                .to_ascii_lowercase();
+                            let host_obj = event
+                                .payload
+                                .get("host")
+                                .and_then(serde_json::Value::as_object);
+                            let unpaired = host_obj
+                                .and_then(|h| h.get("authStatus"))
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|status| status != "paired");
+                            if matches!(
+                                event_type.as_str(),
+                                "remove"
+                                    | "removed"
+                                    | "revoke"
+                                    | "revoked"
+                                    | "forget"
+                                    | "forgotten"
+                            ) || unpaired
+                            {
+                                if let Some(host_id) = event
+                                    .payload
+                                    .get("hostId")
+                                    .and_then(serde_json::Value::as_str)
+                                    .or_else(|| {
+                                        host_obj
+                                            .and_then(|h| h.get("hostId"))
+                                            .and_then(serde_json::Value::as_str)
+                                    })
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    crate::ipc::remote_localhost_forward::reap_host_best_effort(
+                                        crate::ipc::remote_localhost_forward::RemoteForwardHostKind::Paired,
+                                        host_id.to_owned(),
+                                    );
+                                }
+                            }
+                        }
                         crate::ipc::debug::record_webview_emit(&event.event, &event.payload);
                         if let Err(error) = relay_app.emit(event.event.as_str(), event.payload) {
                             tracing::debug!("Failed to relay remote event: {error}");
@@ -2915,6 +2967,9 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         .manage(ipc::remote_localhost_forward::RemoteLocalhostForwardState::new(
             Arc::clone(&daemon_client),
         ))
+        .manage(ipc::paired_forward::PairedPortForwards::new(Arc::clone(
+            &daemon_client,
+        )))
         .manage(daemon_client)
         .manage(remote_manager)
         .manage(workspace_registry)
@@ -3020,6 +3075,9 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         crate::ipc::paired_host::cmd_retry_paired_session,
         crate::ipc::paired_host::cmd_paired_load_history,
         crate::ipc::paired_host::cmd_paired_terminal_reattach,
+        crate::ipc::paired_forward::cmd_paired_forward_start,
+        crate::ipc::paired_forward::cmd_paired_forward_list,
+        crate::ipc::paired_forward::cmd_paired_forward_stop,
         crate::cloud_host::cli::cmd_cloud_host_list,
         crate::cloud_host::cli::cmd_cloud_host_providers,
         crate::cloud_host::cli::cmd_cloud_host_set_secret,
@@ -3413,6 +3471,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         crate::ipc::remote_approval::cmd_vault_remote_approvals_list,
         crate::ipc::remote_approval::cmd_vault_remote_approval_decide,
         cmd_browser_open_external,
+        cmd_browser_open_contact_uri,
         cmd_browser_open_external_scheme,
         cmd_browser_dismiss_new_window_offer,
         cmd_browser_decline_native_popup,
@@ -5068,6 +5127,11 @@ fn handle_run_event<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>, event: 
     }
     if let tauri::RunEvent::Exit = event {
         crate::browser::agent::runtime::release_authority_sync();
+        if let Some(forwards) =
+            app_handle.try_state::<crate::ipc::paired_forward::PairedPortForwards>()
+        {
+            let _ = forwards.stop_all();
+        }
         if let Some(watchdog) = app_handle.try_state::<crate::watchdog::WatchdogHandle>() {
             watchdog.stop();
         }

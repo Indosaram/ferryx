@@ -76,7 +76,6 @@ import {
 } from "./lib/sidebarPersistence";
 import { deduplicateSidebarProjects } from "./components/sidebar/sidebarDedup";
 import { projectDisplayLabel } from "./components/sidebar/sidebarLabels";
-import { openExternal } from "./lib/externalLinks";
 import { registerSplitBrowserForwardOpener } from "./lib/remoteLocalhostForward";
 import { pairedDuplicateMatcher } from "./lib/projectPromotion";
 import { liveSshWorkspaceKey, useSshProjectPromotion } from "./state/sshProjectPromotion";
@@ -97,7 +96,15 @@ import { useBrowserLibrarySync } from "./lib/browserLibrarySync";
 import { listen } from "@tauri-apps/api/event";
 import { CLI_OPEN_FILE_EVENT, parseCliOpenFilePayload } from "./lib/cliOpenFile";
 import { CLI_OPEN_RD_SHARE_EVENT, parseCliOpenRdSharePayload } from "./lib/cliOpenRdShare";
-import { registerBuiltInBrowserLinkOpener, registerWorktreePathOpener } from "./lib/linkRouting";
+import {
+  registerBuiltInBrowserLinkOpener,
+  registerRemoteLocalhostLinkOpener,
+  registerWorktreePathOpener,
+  routeContextualLink,
+  type LinkClickMeta,
+} from "./lib/linkRouting";
+import { resolveWorkspaceLinkOrigin } from "./lib/linkOrigin";
+import { routeRemoteLocalhostLink } from "./lib/remoteLocalhostRouter";
 import {
   adoptCliBrowserSession,
   detachBrowserFromWorktreeSplit,
@@ -109,6 +116,7 @@ import {
 import { browserStore, selectFocusedBrowserId, useBrowserStore } from "./state/browserStore";
 import {
   BROWSER_MODE_SHORTCUT_EVENT,
+  createMahoBrowserTab,
   MahoBrowserMiniPane,
   reopenClosedTabInBrowserMode,
   useMahoBrowserRuntime,
@@ -4411,6 +4419,7 @@ function WorkspaceApp({
   const [whatsNew, setWhatsNew] = useState<WhatsNewEntry | null>(null);
   const [settingsInitialSection, setSettingsInitialSection] = useState<SectionId | undefined>(undefined);
   const [settingsInitialAnchor, setSettingsInitialAnchor] = useState<string | undefined>(undefined);
+  const [settingsNavNonce, setSettingsNavNonce] = useState(0);
   const [settingsRemoteContext, setSettingsRemoteContext] = useState<RemoteContext | undefined>(undefined);
   const [searchLeafId, setSearchLeafId] = useState<string | null>(null);
   // A pane restart that needs the user to pick between resuming its agent and a plain shell.
@@ -6867,6 +6876,7 @@ function WorkspaceApp({
         : undefined;
     setSettingsInitialSection(validSection);
     setSettingsInitialAnchor(anchor);
+    setSettingsNavNonce((n) => n + 1);
     setSettingsRemoteContext(validSection === "remote" ? remoteContext : undefined);
     setIsSettingsOpen(true);
   }, []);
@@ -7656,16 +7666,21 @@ function WorkspaceApp({
   );
 
   const handleOpenChatExternal = useCallback(
-    (url: string) => {
-      if (isNativeRuntime) {
-        void openExternalUrl(url).catch(() => {
-          void openExternal(url);
-        });
-        return;
-      }
-      void openExternal(url);
+    (session: TerminalSession, url: string, meta?: LinkClickMeta) => {
+      const origin = resolveWorkspaceLinkOrigin(
+        session.workspaceId || activeProjectRef.current.workspaceId || null,
+        session.backendSessionId,
+      );
+      void routeContextualLink(url, {
+        source: "chat",
+        origin,
+        shiftKey: meta?.shiftKey,
+        modifierKey: meta?.modifierKey,
+      }).catch((error) => {
+        toastError(error, "Could not open link.");
+      });
     },
-    [isNativeRuntime],
+    [],
   );
 
   useEffect(() => {
@@ -8189,11 +8204,45 @@ function WorkspaceApp({
 
   useEffect(() => {
     return registerBuiltInBrowserLinkOpener((url) => {
-      if (activeRemoteHostRef.current) return;
+      if (activeRemoteHostRef.current) {
+        void openExternalUrl(url).catch(reportRuntimeError);
+        return;
+      }
       dropQueuedSelection();
-      void createBrowserTab(url).catch(reportRuntimeError);
+      if (activityModeRef.current === "browser") {
+        void createMahoBrowserTab(url).catch(reportRuntimeError);
+        return;
+      }
+      if (activityModeRef.current === "worktrees" && activeWorktreeRef.current) {
+        void createBrowserTab(url).catch(reportRuntimeError);
+        return;
+      }
+      selectActivityMode("browser");
+      void createMahoBrowserTab(url).catch(reportRuntimeError);
     });
-  }, [createBrowserTab, dropQueuedSelection, reportRuntimeError]);
+  }, [createBrowserTab, dropQueuedSelection, reportRuntimeError, selectActivityMode]);
+
+  const openRemoteBrowserTabAndFocus = useCallback(
+    (hostId: string, browserId: string, label: string) => {
+      if (projectsRef.current.length === 0 || !activeWorktreeRef.current || activeRemoteHostRef.current) {
+        toast.info("Open a workspace first to view remote browser tabs.");
+        return;
+      }
+      if (activityModeRef.current !== "worktrees") {
+        selectActivityMode("worktrees");
+      }
+      openRemoteBrowserTab(hostId, browserId, label);
+    },
+    [openRemoteBrowserTab, selectActivityMode],
+  );
+
+  useEffect(() => {
+    return registerRemoteLocalhostLinkOpener((request) =>
+      routeRemoteLocalhostLink(request, {
+        openRemoteBrowserTab: openRemoteBrowserTabAndFocus,
+      }),
+    );
+  }, [openRemoteBrowserTabAndFocus]);
 
   useEffect(() => {
     return registerSplitBrowserForwardOpener(({ url, tabId, leafId }) => {
@@ -9973,7 +10022,7 @@ function WorkspaceApp({
             </div>
           }
         >
-          <SettingsDialog open initialSection={settingsInitialSection} initialAnchor={settingsInitialAnchor} onClose={handleCloseSettings}
+          <SettingsDialog open initialSection={settingsInitialSection} initialAnchor={settingsInitialAnchor} navigationNonce={settingsNavNonce} onClose={handleCloseSettings}
             hasActiveWorkspaceBrowser={hasActiveWorkspaceBrowser}
             onOpenSshProject={handleOpenSshProject} onOpenMachineProject={handleOpenMachineProject}
             onOpenRemoteDesktop={handleOpenRemoteDesktop}
@@ -10001,7 +10050,7 @@ function WorkspaceApp({
         </Suspense>
       ) : null}
       {isRemoteBrowserPickerOpen ? (
-        <RemoteBrowserPickerDialog onOpen={openRemoteBrowserTab} onClose={() => setIsRemoteBrowserPickerOpen(false)} />
+        <RemoteBrowserPickerDialog onOpen={openRemoteBrowserTabAndFocus} onClose={() => setIsRemoteBrowserPickerOpen(false)} />
       ) : null}
       <RemoteDesktopConsentDialog />
       <MailOtpBanner

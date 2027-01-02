@@ -589,12 +589,22 @@ export const RemoteBrowserWorkspace: React.FC<RemoteBrowserWorkspaceProps> = ({
   );
 };
 
+export interface PendingRemoteBrowserOpenRequest {
+  readonly id: number;
+  readonly url: string;
+  readonly needsInstall?: boolean;
+}
+
 export interface RemoteBrowserNewTabProps {
   /** Sends one authorized request to the host. */
   request: HostRequest;
   /** Hears every `/api/v1/events` frame of the host until the returned function is called. */
   subscribeEvents: (handler: (frame: unknown) => void) => () => void;
   onOpened: (session: BrowserSessionSummary) => void;
+  /** A pending URL handed off from a localhost link click (optionally jumping to engine install). */
+  pendingOpenRequest?: PendingRemoteBrowserOpenRequest | null;
+  /** Called when the user cancels a pending open/install request so it does not replay on remount. */
+  onDismissPendingOpen?: () => void;
   /** The host's tab list could not be read. A new tab can still be opened. */
   listFailed?: boolean;
   onRefresh?: () => void;
@@ -660,16 +670,25 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
   request,
   subscribeEvents,
   onOpened,
+  pendingOpenRequest = null,
+  onDismissPendingOpen,
   listFailed = false,
   onRefresh,
   onBack,
 }) => {
   const phone = useCoarsePointer();
-  const [address, setAddress] = useState("");
-  const [phase, setPhaseState] = useState<NewTabPhase>({ kind: "form", error: null });
+  const [address, setAddress] = useState(pendingOpenRequest?.url ?? "");
+  const [phase, setPhaseState] = useState<NewTabPhase>(() =>
+    pendingOpenRequest?.needsInstall
+      ? { kind: "needsInstall" }
+      : { kind: "form", error: null },
+  );
   // Read by the events socket and by request continuations, which outlive the render they began in.
   const phaseRef = useRef(phase);
-  const pendingUrlRef = useRef<string | null>(null);
+  const pendingUrlRef = useRef<string | null>(pendingOpenRequest?.url ?? null);
+  const lastAppliedPendingIdRef = useRef<number | null>(
+    pendingOpenRequest?.needsInstall ? pendingOpenRequest.id : null,
+  );
   const mountedRef = useRef(true);
   const setPhase = useCallback((next: NewTabPhase) => {
     phaseRef.current = next;
@@ -709,6 +728,18 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
     if (url) void openTab(url);
     else setPhase({ kind: "form", error: null });
   }, [openTab, setPhase]);
+
+  useEffect(() => {
+    if (!pendingOpenRequest || lastAppliedPendingIdRef.current === pendingOpenRequest.id) return;
+    lastAppliedPendingIdRef.current = pendingOpenRequest.id;
+    setAddress(pendingOpenRequest.url);
+    pendingUrlRef.current = pendingOpenRequest.url;
+    if (pendingOpenRequest.needsInstall) {
+      setPhase({ kind: "needsInstall" });
+    } else {
+      void openTab(pendingOpenRequest.url);
+    }
+  }, [openTab, pendingOpenRequest, setPhase]);
 
   useEffect(
     () =>
@@ -833,7 +864,15 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
           <button type="button" data-testid="remote-browser-engine-install-btn" onClick={() => void install()} className={primaryBtn}>
             Install engine
           </button>
-          <button type="button" onClick={() => setPhase({ kind: "form", error: null })} className={secondaryBtn}>
+          <button
+            type="button"
+            onClick={() => {
+              pendingUrlRef.current = null;
+              onDismissPendingOpen?.();
+              setPhase({ kind: "form", error: null });
+            }}
+            className={secondaryBtn}
+          >
             Cancel
           </button>
         </div>
@@ -894,7 +933,15 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
               Try again
             </button>
           )}
-          <button type="button" onClick={() => setPhase({ kind: "form", error: null })} className={secondaryBtn}>
+          <button
+            type="button"
+            onClick={() => {
+              pendingUrlRef.current = null;
+              onDismissPendingOpen?.();
+              setPhase({ kind: "form", error: null });
+            }}
+            className={secondaryBtn}
+          >
             Back
           </button>
         </div>
@@ -910,7 +957,15 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
           This computer's browser engine can't run tabs without the Ferryx desktop app yet. Open the Ferryx desktop app on your computer instead, and its browser tabs will show up here.
         </p>
         <div className="flex flex-wrap gap-2">
-          <button type="button" onClick={() => setPhase({ kind: "form", error: null })} className={secondaryBtn}>
+          <button
+            type="button"
+            onClick={() => {
+              pendingUrlRef.current = null;
+              onDismissPendingOpen?.();
+              setPhase({ kind: "form", error: null });
+            }}
+            className={secondaryBtn}
+          >
             Back
           </button>
         </div>

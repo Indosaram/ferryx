@@ -94,6 +94,7 @@ export const SYNCED_BROWSER_SETTING_KEYS = [
   "modifierClickTarget",
   "shiftOpensSystemBrowser",
   "showTerminalLinkActions",
+  "remoteLocalhostAction",
   "localhostWorktreeLabels",
   "askWhereToSave",
   "searchSuggestions",

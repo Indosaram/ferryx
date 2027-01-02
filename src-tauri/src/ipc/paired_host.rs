@@ -11,7 +11,7 @@ use crate::{
 use ferryx_foundation::ipc_error::IpcError;
 use std::sync::Arc;
 #[cfg(feature = "desktop")]
-use tauri::{Emitter, State};
+use tauri::{Emitter, Manager, State};
 
 pub use ferryx_paired_host_runtime::service::PAIRED_HOST_INVENTORY_CHANGED_EVENT;
 
@@ -185,6 +185,34 @@ pub fn emit_paired_host_inventory_changed<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     event: &InventoryChangeEvent,
 ) -> tauri::Result<()> {
+    if let Some(forwards) = app.try_state::<crate::ipc::paired_forward::PairedPortForwards>() {
+        forwards.reconcile_inventory_event(event);
+    }
+    let event_type = event.r#type.trim().to_ascii_lowercase();
+    let unpaired = event.host.as_ref().is_some_and(|h| {
+        !matches!(
+            h.auth_status,
+            crate::paired_host::inventory::AuthStatus::Paired
+        )
+    });
+    if matches!(
+        event_type.as_str(),
+        "remove" | "removed" | "revoke" | "revoked" | "forget" | "forgotten"
+    ) || unpaired
+    {
+        if let Some(host_id) = event
+            .host_id
+            .as_deref()
+            .or_else(|| event.host.as_ref().map(|h| h.host_id.as_str()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            crate::ipc::remote_localhost_forward::reap_host_best_effort(
+                crate::ipc::remote_localhost_forward::RemoteForwardHostKind::Paired,
+                host_id.to_owned(),
+            );
+        }
+    }
     app.emit(PAIRED_HOST_INVENTORY_CHANGED_EVENT, event)
 }
 
@@ -486,7 +514,6 @@ pub async fn cmd_daemon_paste_clipboard_image<R: tauri::Runtime>(
     let file_name = format!("{}.{}", uuid::Uuid::new_v4(), image.extension);
 
     if workspace_id.starts_with("daemon:") {
-        use tauri::Manager;
         let data_dir = app
             .path()
             .app_data_dir()
@@ -569,7 +596,6 @@ pub async fn cmd_paired_file_fetch<R: tauri::Runtime>(
     cwd: Option<String>,
     session_id: Option<String>,
 ) -> std::result::Result<crate::ipc::remote_file::RemoteFileFetched, crate::ipc::IpcError> {
-    use tauri::Manager;
     let io = |e: tauri::Error| {
         crate::ipc::IpcError::new(crate::ipc::error::IpcErrorCode::IoError, e.to_string())
     };

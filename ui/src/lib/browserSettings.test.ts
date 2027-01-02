@@ -19,6 +19,7 @@ import {
   supportedBrowserProfiles,
 } from "./browserSettings";
 import { BROWSER_SETTINGS_STORAGE_KEY } from "./storageKeys";
+import { SYNCED_BROWSER_SETTING_KEYS } from "./browserSync";
 
 beforeEach(() => {
   localStorage.clear();
@@ -219,5 +220,34 @@ describe("browser settings", () => {
   it("keeps modifier-clicked links in the built-in browser by default", () => {
     expect(DEFAULT_BROWSER_SETTINGS.modifierClickTarget).toBe("builtin");
     expect(loadBrowserSettings().modifierClickTarget).toBe("builtin");
+  });
+
+  it("synchronizes linkClickTarget and openLinksInBuiltInBrowser in both directions", () => {
+    const ext = saveBrowserSettings({ linkClickTarget: "external" });
+    expect(ext.linkClickTarget).toBe("external");
+    expect(ext.openLinksInBuiltInBrowser).toBe(false);
+
+    const backToBuiltin = saveBrowserSettings({ openLinksInBuiltInBrowser: true });
+    expect(backToBuiltin.linkClickTarget).toBe("builtin");
+    expect(backToBuiltin.openLinksInBuiltInBrowser).toBe(true);
+
+    const legacyExternal = saveBrowserSettings({ openLinksInBuiltInBrowser: false });
+    expect(legacyExternal.linkClickTarget).toBe("external");
+    expect(legacyExternal.openLinksInBuiltInBrowser).toBe(false);
+  });
+
+  it("defaults remoteLocalhostAction to remote-browser, round-trips it, and includes it in browserSync", () => {
+    expect(DEFAULT_BROWSER_SETTINGS.remoteLocalhostAction).toBe("remote-browser");
+    expect(SYNCED_BROWSER_SETTING_KEYS).toContain("remoteLocalhostAction");
+
+    saveBrowserSettings({ remoteLocalhostAction: "port-forward" });
+    expect(loadBrowserSettings().remoteLocalhostAction).toBe("port-forward");
+
+    saveBrowserSettings({ remoteLocalhostAction: "ask" });
+    expect(loadBrowserSettings().remoteLocalhostAction).toBe("ask");
+
+    expect(
+      normalizeBrowserSettings({ remoteLocalhostAction: "invalid" as never }).remoteLocalhostAction,
+    ).toBe("remote-browser");
   });
 });

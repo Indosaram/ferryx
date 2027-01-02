@@ -3822,3 +3822,43 @@ async fn only_a_share_opens_a_remote_desktop_without_a_machine_grant() {
     }
     cleanup(root, relay).await;
 }
+
+#[test]
+fn browser_engine_and_profile_refusals_preserve_typed_codes_and_safe_details() {
+    let error = |code: &str, details: serde_json::Value| m::MachineError {
+        code: code.into(),
+        message: "secret host path /Users/me".into(),
+        retryable: false,
+        request_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
+        details: details.as_object().cloned().unwrap_or_default(),
+    };
+
+    let not_installed = project_remote_error(error(
+        "BROWSER_ENGINE_NOT_INSTALLED",
+        json!({"installable": false, "secret": "leak"}),
+    ));
+    assert_eq!(not_installed.code, "BROWSER_ENGINE_NOT_INSTALLED");
+    assert_eq!(
+        serde_json::to_value(&not_installed.details).unwrap(),
+        json!({"installable": false})
+    );
+
+    let unsupported = project_remote_error(error(
+        "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED",
+        json!({"installedVersion": "155.0", "requiredVersion": "156.2", "secret": "leak"}),
+    ));
+    assert_eq!(unsupported.code, "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED");
+    assert_eq!(
+        serde_json::to_value(&unsupported.details).unwrap(),
+        json!({"installedVersion": "155.0", "requiredVersion": "156.2"})
+    );
+
+    assert_eq!(
+        project_remote_error(error("BROWSER_ENGINE_INSTALL_BUSY", json!({"secret": "x"}))).code,
+        "BROWSER_ENGINE_INSTALL_BUSY"
+    );
+    assert_eq!(
+        project_remote_error(error("BROWSER_PROFILE_IN_USE", json!({"secret": "x"}))).code,
+        "BROWSER_PROFILE_IN_USE"
+    );
+}

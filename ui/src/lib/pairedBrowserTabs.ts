@@ -1,12 +1,15 @@
 import {
   HEADLESS_BROWSER_CAPABILITY,
   isHeadlessBrowserId,
+  normalizeTabUrl,
   type BrowserSessionSummary,
+  type EngineInstallAnswer,
+  type EngineInstallStatus,
   type MachineTabOwner,
   type MachineTabState,
 } from "../remote/headlessBrowserApi";
 import type { HostEndpoint } from "../state/remoteHostStore";
-import { createPairedDaemonProjectAdapter } from "./pairedDaemonProject";
+import { createPairedDaemonProjectAdapter, PairedOperationError } from "./pairedDaemonProject";
 import type { RemoteLiveTabInfo } from "./syncedTabBehavior";
 
 const BROWSER_REMOTE_CAPABILITY = "browserRemoteV1";
@@ -16,6 +19,26 @@ export function codedError(error: unknown): Error {
   if (error instanceof Error) return error;
   const code = (error as { code?: unknown } | null)?.code;
   return Object.assign(new Error(typeof code === "string" ? code : String(error)), { code });
+}
+
+/** Extracts a typed error code from a `PairedOperationError` or plain error envelope. */
+export function readPairedErrorCode(cause: unknown): string | null {
+  if (cause instanceof PairedOperationError) return cause.code;
+  if (cause && typeof cause === "object" && typeof (cause as { code?: unknown }).code === "string") {
+    return (cause as { code: string }).code;
+  }
+  return null;
+}
+
+/** Returns `false` only when the host explicitly marked `details.installable === false`. */
+export function isPairedEngineInstallable(cause: unknown): boolean {
+  if (cause && typeof cause === "object" && "details" in cause) {
+    const details = (cause as { details?: unknown }).details;
+    if (details && typeof details === "object" && (details as { installable?: unknown }).installable === false) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** Normalized per-tab entry from a paired machine carrying `tabId`, `machineId`, `owner`, `state`. */
@@ -64,9 +87,24 @@ export function toPairedMachineTab(host: HostEndpoint, session: BrowserSessionSu
 }
 
 async function negotiated(host: HostEndpoint) {
-  const adapter = createPairedDaemonProjectAdapter({ hostId: host.hostId, generation: host.generation ?? "" });
+  const generation = host.generation?.trim();
+  if (!generation) {
+    throw new PairedOperationError("STALE_HOST_GENERATION");
+  }
+  const adapter = createPairedDaemonProjectAdapter({ hostId: host.hostId, generation });
   const { capabilities } = await adapter.capabilities();
   return { adapter, capabilities };
+}
+
+function canonicalBrowserUrl(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const normalized = normalizeTabUrl(raw);
+  if (!normalized) return null;
+  try {
+    return new URL(normalized).href;
+  } catch {
+    return normalized;
+  }
 }
 
 export async function listPairedBrowserTabs(host: HostEndpoint): Promise<PairedBrowserTabs> {
@@ -137,6 +175,46 @@ export function indexRemoteLiveTabs(
 
 export async function openPairedBrowserTab(host: HostEndpoint, url: string): Promise<BrowserSessionSummary> {
   return (await negotiated(host)).adapter.browserOpen(url);
+}
+
+/**
+ * Opens `url` in the paired host's background browser, reusing an already-live headless tab
+ * on that host when its normalized URL matches exactly. Performs a single capability
+ * negotiation round-trip.
+ */
+export async function openOrReusePairedBrowserTab(
+  host: HostEndpoint,
+  url: string,
+): Promise<BrowserSessionSummary> {
+  const { adapter, capabilities } = await negotiated(host);
+  if (!capabilities.includes(HEADLESS_BROWSER_CAPABILITY)) {
+    throw new PairedOperationError("UNSUPPORTED_CAPABILITY");
+  }
+  const target = normalizeTabUrl(url) || url.trim();
+  const targetKey = canonicalBrowserUrl(target);
+  if (targetKey && capabilities.includes(BROWSER_REMOTE_CAPABILITY)) {
+    try {
+      const existing = await adapter.browserSessions();
+      const match = existing.find((session) => {
+        const isLive = (session.state ?? "live") === "live";
+        const isHeadless = session.owner === "headless" || isHeadlessBrowserId(session.browserId);
+        if (!isLive || !isHeadless) return false;
+        return canonicalBrowserUrl(session.url) === targetKey;
+      });
+      if (match) return match;
+    } catch {
+      // Listing failed transiently; still attempt to open directly.
+    }
+  }
+  return adapter.browserOpen(target);
+}
+
+export async function getPairedBrowserEngineStatus(host: HostEndpoint): Promise<EngineInstallStatus> {
+  return (await negotiated(host)).adapter.browserEngineStatus();
+}
+
+export async function installPairedBrowserEngine(host: HostEndpoint): Promise<EngineInstallAnswer> {
+  return (await negotiated(host)).adapter.browserEngineInstall();
 }
 
 export async function closePairedBrowserTab(host: HostEndpoint, browserId: string): Promise<void> {

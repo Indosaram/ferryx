@@ -676,6 +676,11 @@ pub async fn cmd_browser_open_external(url: String) -> Result<(), IpcError> {
 }
 
 #[tauri::command]
+pub async fn cmd_browser_open_contact_uri(url: String) -> Result<(), IpcError> {
+    ferryx_browser_desktop::ipc_browser::cmd_browser_open_contact_uri(url).await
+}
+
+#[tauri::command]
 pub async fn cmd_browser_answer_challenge(
     manager: State<'_, Arc<BrowserManager>>,
     browser_id: String,
