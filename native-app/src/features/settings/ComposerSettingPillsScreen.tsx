@@ -322,7 +322,13 @@ export function ComposerSettingPillsScreen({
         ) : null}
       </View>
 
-      <Modal visible={isSheetAvailable} animationType="slide" transparent={false} onRequestClose={closeSheet}>
+      <Modal
+        testID="composer-sheet-modal"
+        visible={isSheetAvailable}
+        animationType="slide"
+        transparent={false}
+        onRequestClose={closeSheet}
+      >
         <View style={[styles.modalSurface, { backgroundColor: colors.surface }]}>
           {activeSheet === "access" ? (
             <Sheet title={copy.accessPillLabel} onClose={closeSheet}>

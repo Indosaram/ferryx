@@ -1,4 +1,4 @@
-import { fireEvent, render, waitFor } from "@testing-library/react-native";
+import { act, fireEvent, render, waitFor } from "@testing-library/react-native";
 import type { ReactElement } from "react";
 import * as ReactNative from "react-native";
 import { StyleSheet, Text, View } from "react-native";
@@ -209,10 +209,33 @@ describe("ComposerSettingPillsScreen", () => {
     );
 
     await fireEvent.press(view.getByTestId("composer-model-pill"));
-    expect(view.UNSAFE_getByType(ReactNative.Modal).props.visible).toBe(true);
+    expect(view.getByTestId("composer-sheet-modal").props.visible).toBe(true);
 
     await view.rerender(wrap(<ComposerSettingPillsScreen access={access} />));
-    expect(view.UNSAFE_getByType(ReactNative.Modal).props.visible).toBe(false);
+    expect(view.queryByTestId("composer-sheet-modal")?.props.visible ?? false).toBe(false);
+  });
+
+  it("keeps the modal closed when model becomes available again after being removed while open", async () => {
+    const storage = createMemoryThemeStorage();
+    storage.write({ mode: "light", document: null });
+    const wrap = (ui: ReactElement) => (
+      <SafeAreaProvider initialMetrics={{ frame: { x: 0, y: 0, width: 390, height: 844 }, insets: { top: 47, left: 0, right: 0, bottom: 34 } }}>
+        <ThemeProvider storage={storage}>{ui}</ThemeProvider>
+      </SafeAreaProvider>
+    );
+    const access = { current: "supervised" as const, modes: ["supervised" as const], onChange: jest.fn() };
+    const model = { modelId: null, onSelect: jest.fn() };
+    const view = await render(wrap(<ComposerSettingPillsScreen access={access} model={model} />));
+
+    await fireEvent.press(view.getByTestId("composer-model-pill"));
+    expect(view.getByTestId("composer-sheet-modal").props.visible).toBe(true);
+
+    await view.rerender(wrap(<ComposerSettingPillsScreen access={access} />));
+    expect(view.queryByTestId("composer-sheet-modal")?.props.visible ?? false).toBe(false);
+
+    await view.rerender(wrap(<ComposerSettingPillsScreen access={access} model={model} />));
+    expect(view.queryByTestId("composer-sheet-modal")?.props.visible ?? false).toBe(false);
+    expect(view.getByTestId("composer-model-pill").props.accessibilityState?.expanded).toBe(false);
   });
 
   it("merges uncontrolled favorite toggles made before async favoritesStore.read resolves", async () => {
@@ -758,19 +781,18 @@ describe("SupervisorSettingsScreen", () => {
       });
     });
 
-    const { getByTestId, UNSAFE_queryAllByType } = await renderWithTheme(
+    const { getAllByRole, getByTestId } = await renderWithTheme(
       <SupervisorSettingsScreen fetchLike={fetchLike} />,
     );
     await waitFor(() => expect(getByTestId("project-memory-repo-1")).toBeTruthy());
 
-    const switches = UNSAFE_queryAllByType(ReactNative.Switch);
-    if (switches.length === 2) {
-      fireEvent(switches[0], "valueChange", true);
-      fireEvent(switches[1], "valueChange", true);
-    } else {
-      fireEvent.press(getByTestId("project-memory-repo-1"));
-      fireEvent.press(getByTestId("project-memory-repo-2"));
-    }
+    const switches = getAllByRole("switch");
+    expect(switches).toHaveLength(2);
+    await act(async () => {
+      await fireEvent(switches[0], "valueChange", true);
+      expect(Boolean(switches[1].props.disabled)).toBe(false);
+      await fireEvent(switches[1], "valueChange", true);
+    });
     expect(setCalls).toBe(1);
 
     resolveSet?.({
@@ -780,6 +802,6 @@ describe("SupervisorSettingsScreen", () => {
         { repoIdentity: "repo-2", enabled: false },
       ]),
     });
-    await waitFor(() => expect(getByTestId("project-memory-repo-1")).toBeTruthy());
+    await waitFor(() => expect(getAllByRole("switch")[0].props.value).toBe(true));
   });
 });
