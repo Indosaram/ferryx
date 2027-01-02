@@ -1256,6 +1256,15 @@ describe("a pane whose session the owner gave a new id, in a document from befor
     }).view.map(({ id }) => id)).toEqual(["tab-o"]);
   });
 
+  it("keeps a running pane moved here under its former id, when its new id was shown since the last document", () => {
+    const other = leaf("leaf-o", "other");
+    const base = [at("k", "old"), paneTab("o", other)];
+    const mine = [paneTab("o", split(other, leaf("leaf-k", "old")))];
+    const shownSince: [string, string][] = [["tab-k\0leaf-k", "new"]];
+    const { tabs } = mergeLayouts({ base, seen: base, mine, shownSince, theirs: [at("k", "new"), base[1]] });
+    expect(tabs).toEqual([paneTab("o", split(other, leaf("leaf-k", "new")))]);
+  });
+
   it("stays closed when the owner had put it in a tab itself and renamed it there before this window heard of either", () => {
     const base = [at("k", "old")];
     const theirs = [{ ...byOwner("old"), paneTree: leaf("pane:owner-old", "new") }];
