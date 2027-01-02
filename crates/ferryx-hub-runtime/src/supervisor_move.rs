@@ -127,14 +127,11 @@ struct PairedMovePeer<'a> {
     bot: ferryx_hub::supervisor_home::SupervisorId,
 }
 
-/// The `supervisorId` a request about `bot` carries to `machine`: always, `default` included,
-/// to a `supervisorBotsV1` peer. An older peer only knows `default` and gets no id; any other
-/// bot is refused before anything is sent to it.
-async fn wire_bot(
+/// The capability names `machine` advertises.
+async fn peer_capabilities(
     channel: &dyn SecureChannel,
     machine: &str,
-    bot: &ferryx_hub::supervisor_home::SupervisorId,
-) -> Result<Option<String>, MoveError> {
+) -> Result<Vec<String>, MoveError> {
     let response = channel
         .request(machine, "GET", "/api/v1/capabilities", None, 64 * 1024)
         .await
@@ -143,11 +140,25 @@ async fn wire_bot(
         return Err(peer_refusal(response.status, &response.body));
     }
     let value: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
-    let tells_bots_apart = value["capabilities"].as_array().is_some_and(|names| {
-        names
-            .iter()
-            .any(|name| name == ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY)
-    });
+    Ok(value["capabilities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str().map(str::to_owned))
+        .collect())
+}
+
+/// The `supervisorId` a request about `bot` carries to a peer with `capabilities`: always,
+/// `default` included, to a `supervisorBotsV1` peer. An older peer only knows `default` and gets
+/// no id; any other bot is refused before anything is sent to it.
+fn wire_bot(
+    capabilities: &[String],
+    bot: &ferryx_hub::supervisor_home::SupervisorId,
+) -> Result<Option<String>, MoveError> {
+    let tells_bots_apart = ferryx_agent_control_proto::capability_advertised(
+        capabilities,
+        ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY,
+    );
     match (tells_bots_apart, bot.is_default()) {
         (true, _) => Ok(Some(bot.to_string())),
         (false, true) => Ok(None),
@@ -218,11 +229,23 @@ async fn ask_to_take_over(
         bot: bot.clone(),
     };
     peer.ensure_paired(target).await?;
-    if wire_bot(channel, target, bot).await?.is_none() {
+    let capabilities = peer_capabilities(channel, target).await?;
+    if wire_bot(&capabilities, bot)?.is_none() {
         return Err(MoveError::new(
             409,
             ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD,
             "that machine cannot switch supervisor bots; update it first",
+        ));
+    }
+    // Before that machine asks the holder to stop: it could not open what it would be handed.
+    if !ferryx_agent_control_proto::capability_advertised(
+        &capabilities,
+        ferryx_agent_control_proto::fence::SUPERVISOR_WORK_CORE_CAPABILITY,
+    ) {
+        return Err(MoveError::new(
+            409,
+            ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD,
+            "that machine cannot open this version's supervisor; update it first",
         ));
     }
     let body = json!({ "to": ferryx_hub::agent_control::LOCAL_HOST_ID });
@@ -363,8 +386,14 @@ impl cp::MovePeer for PairedMovePeer<'_> {
     async fn release_to(&self, holder: &str, target: &str) -> Result<Option<String>, MoveError> {
         self.ensure_paired(holder).await?;
         let mut body = json!({ "targetMachineId": target });
-        if let Some(bot) = wire_bot(self.channel, holder, &self.bot).await? {
+        let capabilities = peer_capabilities(self.channel, holder).await?;
+        if let Some(bot) = wire_bot(&capabilities, &self.bot)? {
             body["supervisorId"] = json!(bot);
+        }
+        // An older holder refuses unknown fields, so only one that checks this is told.
+        let work_core = ferryx_agent_control_proto::fence::SUPERVISOR_WORK_CORE_CAPABILITY;
+        if ferryx_agent_control_proto::capability_advertised(&capabilities, work_core) {
+            body["capabilities"] = json!([work_core]);
         }
         let body = serde_json::to_vec(&body).unwrap_or_default();
         let response = self
@@ -385,7 +414,8 @@ impl cp::MovePeer for PairedMovePeer<'_> {
 
     async fn fetch(&self, holder: &str) -> Result<(String, Vec<u8>), MoveError> {
         self.ensure_paired(holder).await?;
-        let path = checkpoint_path(wire_bot(self.channel, holder, &self.bot).await?);
+        let capabilities = peer_capabilities(self.channel, holder).await?;
+        let path = checkpoint_path(wire_bot(&capabilities, &self.bot)?);
         let response = self
             .request(holder, "GET", &path, None, checkpoint_limit())
             .await?;
@@ -2350,6 +2380,7 @@ mod tests {
     /// A machine asked to take a bot: records each request about it.
     struct Taker {
         bots_capable: bool,
+        work_core: bool,
         /// Never answers the move itself.
         silent: bool,
         asked: parking_lot::Mutex<Vec<(String, Value)>>,
@@ -2373,12 +2404,14 @@ mod tests {
                 })
             };
             if path == "/api/v1/capabilities" {
-                let bots = ferryx_agent_control_proto::fence::SUPERVISOR_BOTS_CAPABILITY;
-                let names = if self.bots_capable {
-                    vec![bots]
-                } else {
-                    vec![]
-                };
+                use ferryx_agent_control_proto::fence;
+                let mut names = Vec::new();
+                if self.bots_capable {
+                    names.push(fence::SUPERVISOR_BOTS_CAPABILITY);
+                }
+                if self.work_core {
+                    names.push(fence::SUPERVISOR_WORK_CORE_CAPABILITY);
+                }
                 return answer(json!({ "capabilities": names }));
             }
             let body = serde_json::from_slice(body.unwrap()).unwrap();
@@ -2404,6 +2437,7 @@ mod tests {
         hosts.hosts.lock().push(host("mach-b", AuthStatus::Paired));
         let taker = |bots_capable| Taker {
             bots_capable,
+            work_core: true,
             silent: false,
             asked: Default::default(),
         };
@@ -2446,6 +2480,20 @@ mod tests {
                 ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD
             );
         }
+        // Nor is one that could not open the hub it would be handed.
+        let unconverted = Taker {
+            work_core: false,
+            ..taker(true)
+        };
+        let link = HolderLink::new();
+        let refused =
+            ask_to_take_over(&link, &hosts, &account, &unconverted, &work, "mach-b").await;
+        let refused = refused.unwrap_err();
+        assert_eq!(
+            (refused.status, refused.code.as_str()),
+            (409, ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD)
+        );
+        assert!(unconverted.asked.lock().is_empty());
         // Two machines with one label: the owner must say which.
         hosts.hosts.lock().push(host("mach-c", AuthStatus::Paired));
         let link = HolderLink::new();
@@ -2493,13 +2541,107 @@ mod tests {
         };
         let bot = |id| ferryx_hub::supervisor_home::SupervisorId::parse(id).unwrap();
 
-        let old = wire_bot(&channel, "mach-b", &bot("default")).await;
-        let refused = wire_bot(&channel, "mach-b", &bot("work")).await;
+        let capabilities = peer_capabilities(&channel, "mach-b").await.unwrap();
+        let old = wire_bot(&capabilities, &bot("default"));
+        let refused = wire_bot(&capabilities, &bot("work"));
 
         assert_eq!(old.unwrap(), None);
         assert_eq!(
             refused.unwrap_err().code,
             ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD
+        );
+    }
+
+    /// A holder's release route: a converted one judges the body it is sent, an older one
+    /// refuses any field it does not know.
+    struct ReleasingHolder {
+        work_core: bool,
+    }
+
+    #[async_trait]
+    impl SecureChannel for ReleasingHolder {
+        async fn request(
+            &self,
+            _machine_id: &str,
+            _method: &str,
+            path: &str,
+            body: Option<&[u8]>,
+            _limit: usize,
+        ) -> Result<HttpResponse, ClientError> {
+            let answer = |status: u16, body: Value| {
+                Ok(HttpResponse {
+                    status,
+                    headers: Vec::new(),
+                    body: body.to_string().into_bytes(),
+                })
+            };
+            if path == "/api/v1/capabilities" {
+                let names = if self.work_core {
+                    vec![ferryx_agent_control_proto::fence::SUPERVISOR_WORK_CORE_CAPABILITY]
+                } else {
+                    Vec::new()
+                };
+                return answer(200, json!({ "capabilities": names }));
+            }
+            let body = body.unwrap();
+            let refusal = if self.work_core {
+                serde_json::from_slice::<crate::remote::supervisor_api::ReleaseToBody>(body)
+                    .unwrap()
+                    .target_refusal()
+            } else {
+                let sent: Value = serde_json::from_slice(body).unwrap();
+                assert_eq!(sent, json!({"targetMachineId": "mach-a"}));
+                None
+            };
+            match refusal {
+                Some(refusal) => answer(
+                    refusal.status,
+                    json!({"error": {"code": refusal.code, "message": refusal.message}}),
+                ),
+                None => answer(200, json!({"checkpointId": "final"})),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hub_is_released_only_to_a_target_that_can_open_it() {
+        let (link, hosts) = (HolderLink::new(), FakeHosts::default());
+        hosts
+            .hosts
+            .lock()
+            .push(crate::hub_runtime::holder_link::tests::host(
+                "mach-b",
+                crate::paired_host::inventory::AuthStatus::Paired,
+            ));
+        let account = FakeAccount {
+            session: true,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
+        // This build takes the hub from a converted holder and from an older one.
+        for work_core in [true, false] {
+            let channel = ReleasingHolder { work_core };
+            let peer = PairedMovePeer {
+                link: &link,
+                hosts: &hosts,
+                account: &account,
+                channel: &channel,
+                bot: ferryx_hub::supervisor_home::SupervisorId::default(),
+            };
+
+            let released = cp::MovePeer::release_to(&peer, "mach-b", "mach-a").await;
+
+            assert_eq!(released.unwrap().as_deref(), Some("final"), "{work_core}");
+        }
+
+        // An older target names no capability, and a converted holder keeps the hub.
+        let old = serde_json::from_value::<crate::remote::supervisor_api::ReleaseToBody>(
+            json!({"targetMachineId": "mach-a", "supervisorId": "default"}),
+        )
+        .unwrap();
+        let refused = old.target_refusal().unwrap();
+        assert_eq!(
+            (refused.status, refused.code.as_str()),
+            (409, ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD)
         );
     }
 }

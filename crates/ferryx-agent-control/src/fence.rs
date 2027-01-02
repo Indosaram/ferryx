@@ -34,7 +34,7 @@ use ferryx_agent_control_proto::fence::default_supervisor_id;
 pub use ferryx_agent_control_proto::fence::{
     wire, FenceRefusal, SupervisorFence, STALE_SUPERVISOR_FENCE, SUPERVISOR_BOTS_CAPABILITY,
     SUPERVISOR_FENCE_CAPABILITY, SUPERVISOR_FENCE_UNAVAILABLE, SUPERVISOR_NOT_HOLDER,
-    SUPERVISOR_PEER_TOO_OLD,
+    SUPERVISOR_PEER_TOO_OLD, SUPERVISOR_WORK_CORE_CAPABILITY,
 };
 
 /// The durable per-account maximum, beside the agent-control settings.

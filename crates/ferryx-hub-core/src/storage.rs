@@ -651,6 +651,11 @@ pub fn migrator() -> &'static sqlx::migrate::Migrator {
     &MIGRATOR
 }
 
+/// The newest schema version this build can read.
+pub fn latest_schema_version() -> i64 {
+    migrator().iter().map(|one| one.version).max().unwrap_or(0)
+}
+
 pub async fn migrate(pool: &SqlitePool) -> Result<()> {
     let migrator = migrator();
     // sqlx's SQLite migrator takes no lock (its `lock()` is a no-op): two processes opening a

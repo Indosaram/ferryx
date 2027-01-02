@@ -696,6 +696,7 @@ async fn directory_http_fixture(inject_send_failure: bool) {
             "agentControlConversationGuardV1",
             "supervisorFenceV1",
             "supervisorBotsV1",
+            "supervisorWorkCoreV1",
             "agentControlSpawnV1",
             "agentControlWaitMultiV1",
             "agentControlChildResultV1",

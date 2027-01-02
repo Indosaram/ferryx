@@ -21,7 +21,7 @@ use sqlx::SqlitePool;
 
 pub use crate::archive::{
     CHECKPOINT_MAX_ARCHIVE_BYTES, CHECKPOINT_MAX_BUFFERED_ENTRY_BYTES,
-    CHECKPOINT_MAX_COMPRESSED_BYTES, CHECKPOINT_TOO_LARGE,
+    CHECKPOINT_MAX_COMPRESSED_BYTES, CHECKPOINT_TOO_LARGE, CHECKPOINT_TOO_NEW,
 };
 /// Import refused: the target hub holds a different supervisor.
 pub const SUPERVISOR_IDENTITY_MISMATCH: &str = "SUPERVISOR_IDENTITY_MISMATCH";
@@ -264,6 +264,7 @@ async fn export_staged(
         };
         let manifest = CheckpointManifest {
             format_version: CHECKPOINT_FORMAT_VERSION,
+            schema_version: Some(crate::storage::latest_schema_version()),
             created_at: chrono::Utc::now().to_rfc3339(),
             source_machine_id: request.own_machine_id.clone(),
             supervisor_id,
@@ -1163,6 +1164,7 @@ mod tests {
         let dir = TempDir::new();
         let sample_manifest = CheckpointManifest {
             format_version: CHECKPOINT_FORMAT_VERSION,
+            schema_version: Some(crate::storage::latest_schema_version()),
             created_at: "2026-10-28T00:00:00Z".to_owned(),
             source_machine_id: "mac-a".to_owned(),
             supervisor_id: Some("00000000-0000-0000-0000-000000000001".to_owned()),
@@ -1234,6 +1236,7 @@ mod tests {
         let dir = TempDir::new();
         let sample_manifest = CheckpointManifest {
             format_version: CHECKPOINT_FORMAT_VERSION,
+            schema_version: Some(crate::storage::latest_schema_version()),
             created_at: "2026-10-28T00:00:00Z".to_owned(),
             source_machine_id: "mac-a".to_owned(),
             supervisor_id: Some("00000000-0000-0000-0000-000000000001".to_owned()),

@@ -438,6 +438,59 @@ async fn a_bot_hosted_with_a_stopped_hub_is_deleted_only_after_unhost() {
     leased.delete_elsewhere("work").await.unwrap();
 }
 
+/// A release-to whose target does not say it opens this hub is refused before anything moves.
+#[tokio::test]
+async fn a_release_to_an_older_build_leaves_the_hub_running_and_the_lease_held() {
+    use crate::remote::auth::{DeviceAccessScope, DevicePermission};
+    use tower::ServiceExt;
+    let leased = Leased::start().await;
+    leased.create("work").await;
+    leased.host("work").await.unwrap();
+    let fence = lease_handle().expect("a lease client").current_fence();
+    let state = leased.machine.server.remote_state();
+    let grant = "peer-grant-second-machine";
+    let peer = Some("second-machine".to_owned());
+    state
+        .auth_manager
+        .register_account_machine_capability(
+            grant,
+            DevicePermission::Control,
+            DeviceAccessScope::Machine,
+            None,
+            peer,
+        )
+        .unwrap();
+    let (token, _) = state
+        .auth_manager
+        .exchange_pairing_code_with_installation(grant, "B", Some("second-machine"))
+        .unwrap();
+
+    let request = axum::http::Request::post("/api/v1/supervisor/release-to?supervisorId=work")
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            r#"{"targetMachineId":"second-machine"}"#,
+        ))
+        .unwrap();
+    let router = crate::remote::server::create_remote_router(Arc::clone(state));
+    let response = within("release-to answers", router.oneshot(request))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status().as_u16(), 409);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"]["code"], "SUPERVISOR_PEER_TOO_OLD", "{body}");
+    assert!(leased.relay.released.lock().is_empty());
+    assert_eq!(lease_handle().expect("a lease client").current_fence(), fence);
+    let work = leased.listed("work").await;
+    assert_eq!(work["state"], "held");
+    assert_eq!(work["holder"]["machineId"], "owned-machine");
+    assert!(!stored_stop(&work_database(leased.machine.home.path()), &bot("work")).await);
+}
+
 /// Machine A of the account ("owned-machine") as machine B reaches it over the paired channel once
 /// this process stands in for B: A's checkpoint route answers from A's own store.
 struct FirstMachine {

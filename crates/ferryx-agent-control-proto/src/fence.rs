@@ -19,8 +19,13 @@ pub const SUPERVISOR_FENCE_CAPABILITY: &str = "supervisorFenceV1";
 /// fenced agent-control requests. A peer without it only ever receives `default` fences (D21).
 pub const SUPERVISOR_BOTS_CAPABILITY: &str = "supervisorBotsV1";
 
+/// Advertised by a machine that can open a hub database converted to the work core. A hub is
+/// released or sent only to such a machine.
+pub const SUPERVISOR_WORK_CORE_CAPABILITY: &str = "supervisorWorkCoreV1";
+
 /// Wire code of a fenced request for a bot other than `default` addressed to a peer that does
-/// not advertise [`SUPERVISOR_BOTS_CAPABILITY`]; nothing was sent.
+/// not advertise [`SUPERVISOR_BOTS_CAPABILITY`]; nothing was sent. Also of a hub move refused
+/// because the other machine lacks [`SUPERVISOR_WORK_CORE_CAPABILITY`].
 pub const SUPERVISOR_PEER_TOO_OLD: &str = "SUPERVISOR_PEER_TOO_OLD";
 
 pub fn default_supervisor_id() -> String {

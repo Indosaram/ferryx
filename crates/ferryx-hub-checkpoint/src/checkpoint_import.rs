@@ -26,8 +26,8 @@ use crate::checkpoint::{
     PrivateFileWriter, ARCHIVE_DATABASE, ARCHIVE_ENV, ARCHIVE_MANIFEST, ARCHIVE_MEMORY_BUNDLE,
     ARCHIVE_PROFILE, CHECKPOINT_FORMAT_VERSION, CHECKPOINT_MAX_ARCHIVE_BYTES,
     CHECKPOINT_MAX_BUFFERED_ENTRY_BYTES, CHECKPOINT_MAX_COMPRESSED_BYTES,
-    CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED, HOST_ID_TABLES, LOCAL_HOST_ID, MACHINE_HOST_PREFIX,
-    REMOTE_HOST_UNMAPPED, SUPERVISOR_IDENTITY_MISMATCH, UNMAPPED_HOST_PREFIX,
+    CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED, CHECKPOINT_TOO_NEW, HOST_ID_TABLES, LOCAL_HOST_ID,
+    MACHINE_HOST_PREFIX, REMOTE_HOST_UNMAPPED, SUPERVISOR_IDENTITY_MISMATCH, UNMAPPED_HOST_PREFIX,
 };
 use crate::staged_swap::{
     finish_interrupted_swap, suffixed, swap_in, sync_dir_of, BACKUP_SUFFIX, MERGED_SUFFIX,
@@ -60,6 +60,10 @@ pub enum ImportError {
     ProviderRollbackUnsupported {
         refusal: crate::checkpoint::ProviderRollbackRefusal,
     },
+    #[error(
+        "CHECKPOINT_TOO_NEW: checkpoint schema_version {incoming} is newer than this build's {supported}"
+    )]
+    TooNew { incoming: i64, supported: i64 },
     #[error("checkpoint manifest: {0}")]
     Manifest(String),
     #[error("memory restore: {0}")]
@@ -81,6 +85,7 @@ impl ImportError {
             Self::Checkpoint(error) => error.code(),
             Self::IdentityMismatch { .. } => SUPERVISOR_IDENTITY_MISMATCH,
             Self::ProviderRollbackUnsupported { .. } => CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED,
+            Self::TooNew { .. } => CHECKPOINT_TOO_NEW,
             Self::Manifest(_) => "CHECKPOINT_MANIFEST_INVALID",
             Self::Memory(_) => "CHECKPOINT_MEMORY_RESTORE_FAILED",
             Self::Io(_) | Self::Sql(_) | Self::Hub(_) | Self::Work(_) => "CHECKPOINT_IMPORT_FAILED",
@@ -354,13 +359,22 @@ fn unpack_with_limit(archive: &Path, staging: &Path, limit: u64) -> Result<Unpac
 }
 
 /// The manifest facts this build must accept before anything is staged: its format version,
-/// a uuid supervisor id and a memory agent name that is a single path component.
+/// schema version, a uuid supervisor id and a memory agent name that is a single path component.
 fn validate_manifest(manifest: &CheckpointManifest) -> Result<(), ImportError> {
-    if manifest.format_version != CHECKPOINT_FORMAT_VERSION {
+    if !matches!(manifest.format_version, 1 | CHECKPOINT_FORMAT_VERSION) {
         return Err(invalid(format!(
             "unsupported format_version {}",
             manifest.format_version
         )));
+    }
+    let supported = crate::storage::latest_schema_version();
+    if let Some(incoming) = manifest.schema_version {
+        if incoming > supported {
+            return Err(ImportError::TooNew {
+                incoming,
+                supported,
+            });
+        }
     }
     if manifest
         .supervisor_id
@@ -852,8 +866,9 @@ pub async fn import_kind(
 ) -> Result<ImportOutcome, ImportError> {
     // Gate first: it only reads the archive's manifest, and it must run before the staging
     // directory is created below, so a refusal writes nothing at all.
-    if kind == ImportKind::Restore {
-        if let Some(manifest) = peek(archive).await? {
+    if let Some(manifest) = peek(archive).await? {
+        validate_manifest(&manifest)?;
+        if kind == ImportKind::Restore {
             provider_gate(&manifest)?;
         }
     }
@@ -2761,6 +2776,7 @@ mod tests {
         let root = temp_root("no-db");
         let manifest = CheckpointManifest {
             format_version: CHECKPOINT_FORMAT_VERSION,
+            schema_version: Some(crate::storage::latest_schema_version()),
             created_at: NOW.to_owned(),
             source_machine_id: "machine-a".to_owned(),
             supervisor_id: Some(SUP.to_owned()),
@@ -3172,5 +3188,115 @@ mod tests {
         crate::storage::close_fully(&same_pool).await;
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_version_2_round_trip_records_format_and_schema_version() {
+        let fx = fixture("v2-round-trip", &[("lane-a", G1, "local")], false).await;
+        let manifest = crate::checkpoint::peek_manifest(&fx.archive)
+            .unwrap()
+            .expect("v2 archive carries a manifest");
+        assert_eq!(manifest.format_version, 2);
+        assert_eq!(
+            manifest.schema_version,
+            Some(crate::storage::latest_schema_version())
+        );
+
+        let hub = fx.root.join("hub");
+        let outcome = import(
+            &fx.archive,
+            &hub,
+            "machine-a",
+            &[],
+            options(&fx.root, &hub, 1_800_000_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.supervisor_id.as_deref(), Some(SUP));
+        let pool = open_target(&hub).await;
+        assert_eq!(
+            hub_rows(&pool).await,
+            (vec![SUP.to_owned()], vec![G1.to_owned()])
+        );
+        crate::storage::close_fully(&pool).await;
+        fs::remove_dir_all(&fx.root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_version_1_manifest_without_schema_version_still_imports() {
+        let fx = fixture("v1-import", &[("lane-a", G1, "local")], false).await;
+        let files = read_archive(&fs::read(&fx.archive).unwrap()).unwrap();
+        let mut raw: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&files[ARCHIVE_MANIFEST]).unwrap();
+        raw.insert("format_version".to_owned(), serde_json::json!(1));
+        raw.remove("schema_version");
+        let manifest_bytes = serde_json::to_vec(&raw).unwrap();
+        let mut entries: Vec<(&str, &[u8])> = vec![(ARCHIVE_MANIFEST, manifest_bytes.as_slice())];
+        for (name, data) in &files {
+            if name != ARCHIVE_MANIFEST {
+                entries.push((name.as_str(), data.as_slice()));
+            }
+        }
+        let v1_archive = fx.root.join("v1.tar.zst");
+        fs::write(&v1_archive, build_archive(&entries).unwrap()).unwrap();
+
+        let hub = fx.root.join("hub");
+        preflight(&v1_archive, &hub, ImportKind::Restore)
+            .await
+            .expect("v1 manifest passes preflight");
+        import(
+            &v1_archive,
+            &hub,
+            "machine-a",
+            &[],
+            options(&fx.root, &hub, 1_800_000_000),
+        )
+        .await
+        .expect("v1 manifest imports");
+        let pool = open_target(&hub).await;
+        assert_eq!(
+            hub_rows(&pool).await,
+            (vec![SUP.to_owned()], vec![G1.to_owned()])
+        );
+        crate::storage::close_fully(&pool).await;
+        fs::remove_dir_all(&fx.root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_checkpoint_with_a_newer_schema_version_is_refused_before_anything_is_written() {
+        let fx = fixture("too-new", &[("lane-a", G1, "local")], false).await;
+        let files = read_archive(&fs::read(&fx.archive).unwrap()).unwrap();
+        let mut manifest: CheckpointManifest =
+            serde_json::from_slice(&files[ARCHIVE_MANIFEST]).unwrap();
+        manifest.schema_version = Some(crate::storage::latest_schema_version() + 1);
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let mut entries: Vec<(&str, &[u8])> = vec![(ARCHIVE_MANIFEST, manifest_bytes.as_slice())];
+        for (name, data) in &files {
+            if name != ARCHIVE_MANIFEST {
+                entries.push((name.as_str(), data.as_slice()));
+            }
+        }
+        let newer_archive = fx.root.join("newer.tar.zst");
+        fs::write(&newer_archive, build_archive(&entries).unwrap()).unwrap();
+
+        let hub = fx.root.join("hub");
+        for kind in [ImportKind::Restore, ImportKind::Handoff] {
+            let err = preflight(&newer_archive, &hub, kind).await.unwrap_err();
+            assert_eq!(err.code(), CHECKPOINT_TOO_NEW);
+            let err = import_kind(
+                &newer_archive,
+                &hub,
+                "machine-a",
+                &[],
+                options(&fx.root, &hub, 1_800_000_000),
+                kind,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.code(), CHECKPOINT_TOO_NEW);
+            assert!(!hub.exists(), "refused before creating hub dir");
+            assert!(!hub.join(INCOMING_DB).exists(), "no .incoming written");
+        }
+        fs::remove_dir_all(&fx.root).unwrap();
     }
 }

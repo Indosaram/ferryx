@@ -23,8 +23,10 @@ pub const CHECKPOINT_MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 pub const CHECKPOINT_MAX_BUFFERED_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
 /// Error code surfaced in status when the archive exceeds the budget.
 pub const CHECKPOINT_TOO_LARGE: &str = "CHECKPOINT_TOO_LARGE";
+/// Import refused: the checkpoint's database schema is newer than this build's newest migration.
+pub const CHECKPOINT_TOO_NEW: &str = "CHECKPOINT_TOO_NEW";
 /// Manifest format version.
-pub const CHECKPOINT_FORMAT_VERSION: u32 = 1;
+pub const CHECKPOINT_FORMAT_VERSION: u32 = 2;
 
 pub const ARCHIVE_MANIFEST: &str = "manifest.json";
 pub const ARCHIVE_DATABASE: &str = "hub.sqlite";
@@ -70,6 +72,8 @@ pub enum MemorySource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointManifest {
     pub format_version: u32,
+    #[serde(default)]
+    pub schema_version: Option<i64>,
     pub created_at: String,
     pub source_machine_id: String,
     pub supervisor_id: Option<String>,
@@ -322,11 +326,19 @@ pub fn extract_database_raw(archive: &Path, dest: &Path) -> io::Result<Checkpoin
         manifest.ok_or_else(|| io::Error::other(format!("missing {ARCHIVE_MANIFEST}")))?;
     let manifest: CheckpointManifest =
         serde_json::from_slice(&manifest).map_err(|error| io::Error::other(error.to_string()))?;
-    if manifest.format_version != CHECKPOINT_FORMAT_VERSION {
+    if !matches!(manifest.format_version, 1 | CHECKPOINT_FORMAT_VERSION) {
         return Err(io::Error::other(format!(
             "unsupported format_version {}",
             manifest.format_version
         )));
+    }
+    let supported = crate::storage::latest_schema_version();
+    if let Some(incoming) = manifest.schema_version {
+        if incoming > supported {
+            return Err(io::Error::other(format!(
+                "{CHECKPOINT_TOO_NEW}: checkpoint schema_version {incoming} is newer than this build's {supported}"
+            )));
+        }
     }
     if manifest
         .supervisor_id

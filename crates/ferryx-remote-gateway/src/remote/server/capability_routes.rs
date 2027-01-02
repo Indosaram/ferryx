@@ -155,6 +155,7 @@ pub fn gateway_capability_names(
         capabilities.push(crate::agent_control::AGENT_CONTROL_CONVERSATION_GUARD_CAPABILITY);
         capabilities.push(crate::agent_control::fence::SUPERVISOR_FENCE_CAPABILITY);
         capabilities.push(crate::agent_control::fence::SUPERVISOR_BOTS_CAPABILITY);
+        capabilities.push(crate::agent_control::fence::SUPERVISOR_WORK_CORE_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_SPAWN_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_WAIT_MULTI_CAPABILITY);
         capabilities.push(crate::agent_control::AGENT_CONTROL_CHILD_RESULT_CAPABILITY);

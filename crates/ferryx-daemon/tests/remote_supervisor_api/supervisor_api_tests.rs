@@ -1402,7 +1402,7 @@ async fn the_checkpoint_and_release_routes_refuse_a_device_without_the_agent_con
         .post_to(
             "/api/v1/supervisor/release-to",
             &token,
-            r#"{"targetMachineId":"mach-b"}"#,
+            r#"{"targetMachineId":"mach-b","capabilities":["supervisorWorkCoreV1"]}"#,
         )
         .await;
     assert_eq!(status, 403, "{body}");
@@ -1516,7 +1516,7 @@ async fn a_same_account_machine_peer_reaches_checkpoint_and_release_to_with_agen
         .post_to(
             "/api/v1/supervisor/release-to",
             &token,
-            r#"{"targetMachineId":"mach-standby"}"#,
+            r#"{"targetMachineId":"mach-standby","capabilities":["supervisorWorkCoreV1"]}"#,
         )
         .await;
     assert_eq!(status, 503, "release-to passes the grant check: {body}");
@@ -1563,7 +1563,7 @@ async fn a_phone_device_with_agent_control_off_is_still_forbidden_on_checkpoint_
         .post_to(
             "/api/v1/supervisor/release-to",
             &token,
-            r#"{"targetMachineId":"mach-standby"}"#,
+            r#"{"targetMachineId":"mach-standby","capabilities":["supervisorWorkCoreV1"]}"#,
         )
         .await;
     assert_eq!(status, 403, "release-to: {body}");
@@ -1634,7 +1634,7 @@ async fn a_view_only_or_excluded_machine_peer_is_still_refused() {
         .post_to(
             "/api/v1/supervisor/release-to",
             &token,
-            r#"{"targetMachineId":"mach-standby"}"#,
+            r#"{"targetMachineId":"mach-standby","capabilities":["supervisorWorkCoreV1"]}"#,
         )
         .await;
     assert_eq!(
@@ -2200,7 +2200,7 @@ async fn hosted_bot_enforced_across_device_and_peer_http_routes() {
         ),
         (
             "/api/v1/supervisor/release-to?supervisorId=ops",
-            r#"{"targetMachineId":"mach-b"}"#,
+            r#"{"targetMachineId":"mach-b","capabilities":["supervisorWorkCoreV1"]}"#,
         ),
         (
             "/api/v1/supervisor/decisions/local:s1/answer?supervisorId=ops",
