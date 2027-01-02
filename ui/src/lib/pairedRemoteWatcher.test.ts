@@ -976,7 +976,12 @@ describe("paired panes whose owner restores them", () => {
       };
     };
 
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
     afterEach(() => {
+      vi.useRealTimers();
       native.getTerminalRemoteStatus.mockReset();
     });
 
