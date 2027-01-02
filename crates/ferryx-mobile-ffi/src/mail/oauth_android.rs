@@ -65,14 +65,17 @@ fn command_error(code: String) -> MailCommandError {
 fn google_token(email: &str, rejected: &str, interactive: bool) -> Result<HostToken, String> {
     let scopes = native::google_scopes().map_err(|_| "OAUTH_UNAVAILABLE".to_string())?;
     let interactive = if interactive { "interactive" } else { "" };
-    let access_token = call(&[email, rejected, scopes, interactive], |env, class, arguments| {
-        env.call_static_method(
+    let access_token = call(
+        &[email, rejected, scopes, interactive],
+        |env, class, arguments| {
+            env.call_static_method(
             class,
             "googleToken",
             "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;",
             arguments,
         )
-    })?;
+        },
+    )?;
     let expires_at = chrono::Utc::now() + chrono::Duration::minutes(TOKEN_REUSE_MINUTES);
     Ok(HostToken {
         access_token,

@@ -21,12 +21,7 @@ fn with_id(
 ) -> Result<(), String> {
     crate::push::android::with_app_class(BRIDGE, |env, class, context| {
         let id = env.new_string(id)?;
-        method(
-            env,
-            class,
-            &[JValue::Object(context), JValue::Object(&id)],
-        )?
-        .v()
+        method(env, class, &[JValue::Object(context), JValue::Object(&id)])?.v()
     })?
     .ok_or_else(|| "the notice bridge is missing".to_string())
 }

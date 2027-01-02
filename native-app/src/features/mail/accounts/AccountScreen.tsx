@@ -38,7 +38,7 @@ export function AccountScreen({ navigation, route }: Props) {
   // It may have been removed on the computer, or in another screen.
   if (known && !known.some((one) => one.id === id)) return <EmptyState title={say.gone} />;
   if (error) return <Screen><MailErrorNote lead={say.loadFailed} error={error} action={{ label: strings.mail.retry, onPress: () => setAttempt(attempt + 1) }} /></Screen>;
-  if (!account) return <Loading label={strings.mail.preparing} />;
+  if (!account || account.id !== id) return <Loading label={strings.mail.preparing} />;
   return <AccountForm key={account.id} account={account} onDone={() => navigation.isFocused() && navigation.goBack()} />;
 }
 
@@ -60,6 +60,7 @@ function AccountForm({ account, onDone }: { account: Wire.Account; onDone: () =>
     saved: account.tls_pin_sha256 ? { servers: original, fingerprint: account.tls_pin_sha256 } : undefined,
   });
   const atProvider = account.auth_type.startsWith("oauth2");
+  const exchange = account.protocol === "ews";
   const login = username.trim() || email.trim();
 
   const edit = <T,>(set: (value: T) => void) => (value: T) => {
@@ -153,7 +154,11 @@ function AccountForm({ account, onDone }: { account: Wire.Account; onDone: () =>
             <TextField testID="account-username" label={words.username} help={words.usernameHelp} autoCapitalize="none" autoCorrect={false} value={username} disabled={disabled} onChangeText={edit(setUsername)} />
             <TextField testID="account-password" label={words.password} help={words.keepPassword} secureTextEntry autoCapitalize="none" value={password} disabled={disabled} onChangeText={edit(setPassword)} />
             <TrustPanel trust={trust} />
-            <ServerFields servers={servers} protocol={(account.protocol ?? "imap").toUpperCase()} disabled={disabled} onChange={(change) => edit(setServers)({ ...servers, ...change })} />
+            {exchange ? (
+              <TextField testID="account-server" label={strings.mail.exchange.server} placeholder="mail.example.com" inputMode="url" autoCapitalize="none" autoCorrect={false} value={servers.imapHost} disabled={disabled} onChangeText={(host) => edit(setServers)({ ...servers, imapHost: host, smtpHost: host })} />
+            ) : (
+              <ServerFields servers={servers} protocol={(account.protocol ?? "imap").toUpperCase()} disabled={disabled} onChange={(change) => edit(setServers)({ ...servers, ...change })} />
+            )}
           </>
         )}
         {problem ? <MailErrorNote key={problem.lead} lead={problem.lead} error={problem.error ?? null} /> : null}

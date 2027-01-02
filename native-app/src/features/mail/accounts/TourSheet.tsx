@@ -14,12 +14,9 @@ export function TourSheet({ navigation }: NativeStackScreenProps<MailAccountPara
   const say = strings.mail.tour;
   const step = say.steps[at]!;
   const last = at === say.steps.length - 1;
-  useEffect(
-    () => () => {
-      data.setPreference("mailTourDone", true).catch((error: unknown) => console.warn("[mail] the end of the introduction was not saved", error));
-    },
-    [data],
-  );
+  useEffect(() => {
+    data.setPreference("mailTourDone", true).catch((error: unknown) => console.warn("[mail] the end of the introduction was not saved", error));
+  }, [data]);
   return (
     <Sheet title={step.title} onClose={navigation.goBack}>
       <View testID="mail-tour" style={{ padding: space.l, gap: space.l }}>

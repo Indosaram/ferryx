@@ -63,24 +63,22 @@ export function PhoneMailProvider({ children, enablePush = noPush, phone: givenP
   const [chosen, choose] = useState(PHONE);
 
   const device = useMemo(() => givenDevice ?? (require("../../../../modules/ferryx-mail-background") as typeof import("../../../../modules/ferryx-mail-background")).mailFiles, [givenDevice]);
-  const mail = useMemo(() => {
-    const phone = givenPhone ?? createPhoneMail((require("./native") as typeof import("./native")).phoneMailNative(enablePush), engine.app);
-    return {
-      phone,
-      local: createLocalMail(phone, { get: () => data.session(), subscribe: (listener) => data.subscribe(listener) }),
-      due: createDueMail(phone, clock, strings.mail.due),
-      requests: createMailRequests(phone),
-    };
-  }, [givenPhone, enablePush, engine, data, clock]);
+  const [mail, setMail] = useState<{ phone: PhoneMail; local: LocalMail; due: DueMail; requests: MailRequests } | null>(null);
   useEffect(() => {
-    const look = () => mail.requests.setReady(mail.local.get().state === "ready");
+    const phone = givenPhone ?? createPhoneMail((require("./native") as typeof import("./native")).phoneMailNative(enablePush), engine.app);
+    const local = createLocalMail(phone, { get: () => data.session(), subscribe: (listener) => data.subscribe(listener) });
+    const due = createDueMail(phone, clock, strings.mail.due);
+    const requests = createMailRequests(phone);
+    const look = () => requests.setReady(local.get().state === "ready");
     look();
-    const stop = mail.local.subscribe(look);
+    const stop = local.subscribe(look);
+    setMail({ phone, local, due, requests });
     return () => {
       stop();
-      for (const part of [mail.requests, mail.due, mail.local, mail.phone]) part.dispose();
+      setMail(null);
+      for (const part of [requests, due, local, phone]) part.dispose();
     };
-  }, [mail]);
+  }, [givenPhone, enablePush, engine, data, clock]);
 
   const places = useMemo((): MailPlace[] => [
     { id: PHONE, label: strings.mail.thisPhone, machine: null },
@@ -104,7 +102,7 @@ export function PhoneMailProvider({ children, enablePush = noPush, phone: givenP
     };
   }, [link, place.machine, engine, device, clock]);
 
-  const source: MailSource | null = place.machine === null ? mail.phone : computer;
+  const source: MailSource | null = place.machine === null ? (mail?.phone ?? null) : computer;
   const [store, setStore] = useState<MailStore | null>(null);
   useEffect(() => {
     if (!source) return;
@@ -119,9 +117,10 @@ export function PhoneMailProvider({ children, enablePush = noPush, phone: givenP
   }, [source, engine, device, clock]);
 
   const value = useMemo(
-    (): PhoneMailNow => ({ ...mail, places, place, choose, computer: target && { target, link, mail: computer } }),
+    (): PhoneMailNow | null => (mail ? { ...mail, places, place, choose, computer: target && { target, link, mail: computer } } : null),
     [mail, places, place, target, link, computer],
   );
+  if (!value) return null;
   return (
     <PhoneMailContext.Provider value={value}>
       {/* A store of the place before this one is never shown as this one's. */}
