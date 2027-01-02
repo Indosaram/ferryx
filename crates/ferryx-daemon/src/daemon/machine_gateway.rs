@@ -117,9 +117,12 @@ where
     ))
 }
 
-/// Whether the request waits, up to 25 s, for a document newer than the one its caller holds: a
-/// handover must not wait for that, as it does not on the daemon socket (`LayoutGet`).
+/// Whether the request is a GET long poll waiting up to 25 s for a newer document: a handover
+/// must not wait for that (matching `LayoutGet`), while writes on the same paths stay guarded.
 fn is_document_poll(request: &axum::extract::Request) -> bool {
+    if request.method() != axum::http::Method::GET {
+        return false;
+    }
     matches!(
         request.uri().path(),
         "/api/v1/workspace/layout" | "/api/v1/workspace/view"

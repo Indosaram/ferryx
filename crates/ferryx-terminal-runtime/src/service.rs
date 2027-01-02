@@ -2211,8 +2211,13 @@ mod paste_cancel_tests {
             "the hub published chunks the snapshot does not hold"
         );
 
+        // What the old daemon still wants to say would take a sequence of the new one.
+        assert!(hub.publish(&id, b"late".to_vec()).is_none());
+        assert_eq!(hub.session_next_sequence(&id), Some(snapshot.next_sequence));
+
         drop(export);
         service.pty_manager().resume_paused_readers();
+        assert!(hub.publish(&id, b"served again".to_vec()).is_some());
         service.close_session(&id).await.unwrap();
     }
 

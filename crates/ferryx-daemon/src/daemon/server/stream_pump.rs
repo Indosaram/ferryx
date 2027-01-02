@@ -867,8 +867,11 @@ impl DaemonServer {
                             break;
                         }
                         reset_frame_buf(&mut frame_buf);
-                        last_seen_sequence = Some(chunk.sequence);
-                        continue;
+                        // A lossy replay carries its text in the same chunk as the gap.
+                        if chunk.bytes.is_empty() {
+                            last_seen_sequence = Some(chunk.sequence);
+                            continue;
+                        }
                     }
                     if last_seen_sequence.is_some_and(|last| chunk.sequence <= last) {
                         continue;

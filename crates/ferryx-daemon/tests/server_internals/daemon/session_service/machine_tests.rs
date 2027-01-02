@@ -3217,3 +3217,227 @@ fn agent_thread_title_cache_caches_negative_misses_and_recovers_after_ttl() {
         None
     );
 }
+
+async fn create_managed_worktree_for_fixture(
+    project_dir: PathBuf,
+    ws_id: String,
+    slug: &'static str,
+) -> PathBuf {
+    ferryx_foundation::blocking::run_blocking(move || {
+        crate::worktree::run_git(&project_dir, &["init"]).unwrap();
+        crate::worktree::run_git(&project_dir, &["config", "user.name", "Test"]).unwrap();
+        crate::worktree::run_git(&project_dir, &["config", "user.email", "test@example.com"])
+            .unwrap();
+        std::fs::write(project_dir.join("init.txt"), b"init").unwrap();
+        crate::worktree::run_git(&project_dir, &["add", "init.txt"]).unwrap();
+        crate::worktree::run_git(&project_dir, &["commit", "--no-gpg-sign", "-m", "init"])
+            .unwrap();
+        let manager = crate::worktree::WorktreeManager::new(&project_dir);
+        let path = manager.worktree_path_for(&ws_id, slug).unwrap();
+        manager
+            .create_worktree(crate::worktree::CreateWorktreeOptions::new(
+                &ws_id, slug, &path,
+            ))
+            .unwrap();
+        Ok(std::fs::canonicalize(&path).unwrap())
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn list_overlapping_managed_worktree_spawn_keeps_spawns_worktree() {
+    let (root, owner, mut req) = fixture().await;
+    let service = owner.session_service.clone();
+    let epoch = Epoch(owner.epoch());
+    let ws_id = req.workspace_id.clone();
+    let wt_slug = "fifth";
+    let _wt_path =
+        create_managed_worktree_for_fixture(root.path().join("project"), ws_id.clone(), wt_slug)
+            .await;
+
+    req.worktree = Some(crate::remote::machine_protocol::WorktreeIdentity {
+        ws_id: ws_id.clone(),
+        slug: wt_slug.to_string(),
+    });
+    let expected_request_id = req.request_id.clone();
+    let mut issued = target();
+    issued.daemon_epoch = epoch;
+
+    let (spawn_paused_tx, spawn_paused_rx) = tokio::sync::oneshot::channel::<()>();
+    let (resume_spawn_tx, resume_spawn_rx) = std::sync::mpsc::channel::<()>();
+    let (reconcile_paused_tx, reconcile_paused_rx) = tokio::sync::oneshot::channel::<()>();
+    let (resume_reconcile_tx, resume_reconcile_rx) = std::sync::mpsc::channel::<()>();
+
+    let spawn_paused_tx = Mutex::new(Some(spawn_paused_tx));
+    let resume_spawn_rx = Mutex::new(resume_spawn_rx);
+    let reconcile_paused_tx = Mutex::new(Some(reconcile_paused_tx));
+    let resume_reconcile_rx = Mutex::new(resume_reconcile_rx);
+
+    *service.workspace_service.transaction_probe.write() = Some(Arc::new(move |phase| {
+        if phase == "sessionSpawned" {
+            if let Some(tx) = spawn_paused_tx.lock().take() {
+                let _ = tx.send(());
+                let _ = resume_spawn_rx.lock().recv();
+            }
+        } else if phase == "reconcileBeforeMetadataInsert" {
+            if let Some(tx) = reconcile_paused_tx.lock().take() {
+                let _ = tx.send(());
+                let _ = resume_reconcile_rx.lock().recv();
+            }
+        }
+    }));
+
+    let result = std::panic::AssertUnwindSafe(async {
+        let spawn_service = service.clone();
+        let spawn_task = tokio::spawn(async move {
+            spawn_service
+                .spawn_machine(
+                    req,
+                    "device".into(),
+                    "digest-overlap-wt".into(),
+                    issued,
+                    Instant::now() + Duration::from_secs(15),
+                    Arc::new(|| Ok(())),
+                )
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(10), spawn_paused_rx)
+            .await
+            .expect("spawn pauses between PTY start and metadata insert")
+            .expect("spawn pause channel");
+
+        let list_service = service.clone();
+        let list_task =
+            tokio::spawn(async move { list_service.machine_sessions_routed(epoch).await });
+
+        tokio::time::timeout(Duration::from_secs(10), reconcile_paused_rx)
+            .await
+            .expect("reconcile pauses before metadata insert")
+            .expect("reconcile pause channel");
+
+        let _ = resume_spawn_tx.send(());
+        let session_id = tokio::time::timeout(Duration::from_secs(10), spawn_task)
+            .await
+            .expect("spawn finishes")
+            .expect("spawn task join")
+            .expect("spawn_machine succeeds");
+
+        let _ = resume_reconcile_tx.send(());
+        let overlapping = tokio::time::timeout(Duration::from_secs(10), list_task)
+            .await
+            .expect("overlapping list finishes")
+            .expect("list task join")
+            .expect("machine_sessions_routed succeeds");
+
+        let found_overlap = overlapping
+            .sessions
+            .iter()
+            .find(|s| s.target.session_id == session_id)
+            .expect("spawned session present in overlapping list");
+        assert_eq!(
+            found_overlap.worktree.as_ref().map(|w| w.slug.as_str()),
+            Some(wt_slug)
+        );
+
+        {
+            let metadata = service.session_metadata.read();
+            let meta = metadata
+                .get(&session_id)
+                .expect("spawned session metadata present");
+            assert!(meta.client_request_id.contains(&expected_request_id));
+            assert_eq!(
+                meta.worktree.as_ref().map(|w| w.slug.as_str()),
+                Some(wt_slug)
+            );
+            assert!(meta.machine_session.is_some());
+        }
+
+        let after = service.machine_sessions_routed(epoch).await.unwrap();
+        let found_after = after
+            .sessions
+            .iter()
+            .find(|s| s.target.session_id == session_id)
+            .expect("spawned session present in subsequent list");
+        assert_eq!(found_after.workspace_id, ws_id);
+        assert_eq!(
+            found_after.worktree.as_ref().map(|w| w.slug.as_str()),
+            Some(wt_slug)
+        );
+    })
+    .catch_unwind()
+    .await;
+
+    *service.workspace_service.transaction_probe.write() = None;
+    for id in service.terminal_service.list_sessions() {
+        let _ = service.terminal_service.close_session(&id).await;
+        let _ = service.wait_machine_lifecycle(&id).await;
+    }
+    drop(service);
+    remove_fixture(root, owner).await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[tokio::test]
+async fn adopted_session_in_managed_worktree_gets_its_worktree() {
+    let (root, owner, req) = fixture().await;
+    let service = owner.session_service.clone();
+    let epoch = Epoch(owner.epoch());
+    let ws_id = req.workspace_id.clone();
+    let wt_slug = "adopted-wt";
+    let wt_path =
+        create_managed_worktree_for_fixture(root.path().join("project"), ws_id.clone(), wt_slug)
+            .await;
+
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let mut cmd = portable_pty::CommandBuilder::new(if cfg!(windows) {
+        "cmd.exe"
+    } else {
+        "/bin/sh"
+    });
+    cmd.cwd(&wt_path);
+    let (session_id, _lifecycle_rx) = service
+        .terminal_service
+        .spawn_in_worktree_resolved(session_id, cmd, 80, 24, wt_path.clone(), None, None)
+        .expect("spawn adopted PTY in managed worktree");
+
+    assert!(service.session_metadata.read().get(&session_id).is_none());
+
+    let result = std::panic::AssertUnwindSafe(async {
+        let inventory = service.machine_sessions_routed(epoch).await.unwrap();
+        let found = inventory
+            .sessions
+            .iter()
+            .find(|s| s.target.session_id == session_id)
+            .expect("adopted session present in machine inventory");
+        assert_eq!(found.workspace_id, ws_id);
+        assert_eq!(
+            found.worktree.as_ref().map(|w| w.slug.as_str()),
+            Some(wt_slug)
+        );
+        assert_eq!(found.cwd, ".");
+
+        let metadata = service.session_metadata.read();
+        let meta = metadata
+            .get(&session_id)
+            .expect("adopted session metadata reconciled");
+        assert_eq!(meta.client_request_id, format!("adopted:{session_id}"));
+        assert_eq!(meta.workspace_id, ws_id);
+        assert_eq!(
+            meta.worktree.as_ref().map(|w| w.slug.as_str()),
+            Some(wt_slug)
+        );
+    })
+    .catch_unwind()
+    .await;
+
+    let _ = service.terminal_service.close_session(&session_id).await;
+    drop(service);
+    remove_fixture(root, owner).await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+}

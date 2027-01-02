@@ -434,11 +434,18 @@ impl DaemonServer {
                                     // required: a leftover background child keeps it false for the
                                     // rest of the pane's life, which would suppress the restore in
                                     // exactly the panes that ran a killable program.
-                                    if keyboard_modes
-                                        .entry(id.clone())
-                                        .or_default()
-                                        .observe(observation)
-                                        .is_some()
+                                    // An exported session publishes nothing; the edge waits for
+                                    // the end of the pause, so an aborted handover restores too.
+                                    let exported = server
+                                        .terminal_service
+                                        .get_session(&id)
+                                        .is_some_and(|session| session.is_pause_requested());
+                                    if !exported
+                                        && keyboard_modes
+                                            .entry(id.clone())
+                                            .or_default()
+                                            .observe(observation)
+                                            .is_some()
                                     {
                                         // Publish returns None when the session's hub is
                                         // gone; the retain above already drops dead sessions,

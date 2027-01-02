@@ -1135,6 +1135,9 @@ impl Drop for ResizeFenceGuard {
         {
             self.pending_flag
                 .store(false, std::sync::atomic::Ordering::Release);
+            if hub.exported_for_handover {
+                return;
+            }
             if let Some(committed_seq) = fence.committed_sequence {
                 if let Some((prev_cols, prev_rows)) = fence.previous_size {
                     let is_trailing_empty = hub
@@ -1214,6 +1217,11 @@ pub struct SessionHub {
     pending_resize_flag: Arc<std::sync::atomic::AtomicBool>,
     pending_resize: Option<PendingResizeFence>,
     next_resize_fence_id: u64,
+    /// Set atomically when the session's state is exported for a rolling handover so no
+    /// post-export publish, gap, or resize on the predecessor can advance the sequence space
+    /// past the snapshot the successor continues from. Cleared only if the handover aborts and
+    /// the predecessor resumes the session.
+    exported_for_handover: bool,
 }
 
 /// Releases one native surface's live VT query reply ownership on drop, returning reply duty to
@@ -1262,6 +1270,9 @@ impl SessionHub {
     }
 
     fn materialize_pending_resize(&mut self) -> Option<u64> {
+        if self.exported_for_handover {
+            return None;
+        }
         let fence = self.pending_resize.as_mut()?;
         if let Some(seq) = fence.committed_sequence {
             return Some(seq);
@@ -2214,6 +2225,7 @@ impl TerminalOutputHub {
             pending_resize_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_resize: None,
             next_resize_fence_id: 0,
+            exported_for_handover: false,
         };
         let hub = Arc::new(RwLock::new(hub));
         {
@@ -2236,6 +2248,9 @@ impl TerminalOutputHub {
     pub fn publish_gap(&self, session_id: &str) -> Option<OutputChunk> {
         let session_hub = self.sessions.read().get(session_id).cloned()?;
         let mut hub = session_hub.write();
+        if hub.exported_for_handover {
+            return None;
+        }
         let sequence = hub.buffer.push(GAP_SEAM.to_vec())?.sequence;
         // Retained text coalesces across chunks; output after the seam starts its own record so
         // retention past the gap floor stays addressable by sequence.
@@ -2325,6 +2340,9 @@ impl TerminalOutputHub {
         }?;
 
         let mut hub = session_hub.write();
+        if hub.exported_for_handover {
+            return None;
+        }
         // Synchronize with any in-flight PTY resize fence: materialize the resize marker into
         // `resize_ledger` and `screen` *before* allocating this chunk's sequence number so
         // post-SIGWINCH bytes are never attributed to stale geometry.
@@ -2442,6 +2460,9 @@ impl TerminalOutputHub {
         let gate_guard = gate.lock_owned();
         let fence_id = {
             let mut hub = session_hub.write();
+            if hub.exported_for_handover {
+                return None;
+            }
             hub.next_resize_fence_id = hub.next_resize_fence_id.wrapping_add(1).max(1);
             let id = hub.next_resize_fence_id;
             hub.pending_resize = Some(PendingResizeFence {
@@ -2951,6 +2972,24 @@ impl TerminalOutputHub {
         after_sequence: Option<u64>,
         claim_native_owner: bool,
     ) -> Option<(SessionAttachment, Vec<HistoryRange>, AttachedQueryOwnership)> {
+        self.subscribe_for_owner_inner(
+            session_id,
+            after_sequence,
+            claim_native_owner,
+            false,
+            #[cfg(test)]
+            || {},
+        )
+    }
+
+    fn subscribe_for_owner_inner(
+        &self,
+        session_id: &str,
+        after_sequence: Option<u64>,
+        claim_native_owner: bool,
+        substitute_screen_mirror: bool,
+        #[cfg(test)] before_screen_seed: impl FnOnce(),
+    ) -> Option<(SessionAttachment, Vec<HistoryRange>, AttachedQueryOwnership)> {
         let session_hub = {
             let sessions = self.sessions.read();
             sessions.get(session_id).cloned()
@@ -2963,7 +3002,13 @@ impl TerminalOutputHub {
         // 2. Snapshot within the same critical section. The ledger is rotated into one slice
         // here, on attach, so resizes keep their O(1) ring eviction.
         hub.resize_ledger.make_contiguous();
-        let (history, history_segments, history_start_sequence, history_end_sequence, gap) = hub
+        let (
+            mut history,
+            mut history_segments,
+            history_start_sequence,
+            history_end_sequence,
+            gap,
+        ) = hub
             .buffer
             .snapshot_after_ranges(after_sequence, hub.resize_ledger.as_slices().0);
         let gap = gap.or_else(|| {
@@ -2971,6 +3016,29 @@ impl TerminalOutputHub {
                 after_sequence.is_some_and(|after| after < gap.available_from_sequence - 1)
             })
         });
+        if substitute_screen_mirror {
+            #[cfg(test)]
+            before_screen_seed();
+            // Take the screen seed under the same write lock that created `rx` and read
+            // `history_end_sequence` so no publish can land in both the seed and `rx`.
+            // Lock order matches publish/export/subscribe_machine: `session_hub` -> `hub.screen`.
+            let retained_lost_bytes = hub
+                .buffer
+                .retained_start_sequence()
+                .is_some_and(|seq| seq > 1);
+            let is_full_replay = after_sequence.is_none() || gap.is_some();
+            if is_full_replay && retained_lost_bytes {
+                if let Some(seed) = hub.screen_seed() {
+                    history_segments = vec![HistoryRange {
+                        cols: Some(seed.cols),
+                        rows: Some(seed.rows),
+                        start: 0,
+                        end: seed.bytes.len(),
+                    }];
+                    history = seed.bytes;
+                }
+            }
+        }
         let snapshot = AttachmentSnapshot {
             session_id: session_id.to_string(),
             history_start_sequence,
@@ -3038,31 +3106,30 @@ impl TerminalOutputHub {
         after_sequence: Option<u64>,
         claim_native_owner: bool,
     ) -> Option<(SessionAttachment, Vec<HistoryRange>, AttachedQueryOwnership)> {
-        let session_hub = self.sessions.read().get(session_id).cloned()?;
-        let (mut attachment, mut ranges, query_ownership) = self
-            .subscribe_with_sequence_ranges_for_owner(
-                session_id,
-                after_sequence,
-                claim_native_owner,
-            )?;
-        let hub = session_hub.read();
-        let retained_lost_bytes = hub
-            .buffer
-            .retained_start_sequence()
-            .is_some_and(|seq| seq > 1);
-        let is_full_replay = after_sequence.is_none() || attachment.snapshot.gap.is_some();
-        if is_full_replay && retained_lost_bytes {
-            if let Some(seed) = hub.screen_seed() {
-                ranges = vec![HistoryRange {
-                    cols: Some(seed.cols),
-                    rows: Some(seed.rows),
-                    start: 0,
-                    end: seed.bytes.len(),
-                }];
-                attachment.snapshot.history = seed.bytes;
-            }
-        }
-        drop(hub);
+        self.subscribe_with_screen_mirror_for_owner_inner(
+            session_id,
+            after_sequence,
+            claim_native_owner,
+            #[cfg(test)]
+            || {},
+        )
+    }
+
+    fn subscribe_with_screen_mirror_for_owner_inner(
+        &self,
+        session_id: &str,
+        after_sequence: Option<u64>,
+        claim_native_owner: bool,
+        #[cfg(test)] before_screen_seed: impl FnOnce(),
+    ) -> Option<(SessionAttachment, Vec<HistoryRange>, AttachedQueryOwnership)> {
+        let (mut attachment, ranges, query_ownership) = self.subscribe_for_owner_inner(
+            session_id,
+            after_sequence,
+            claim_native_owner,
+            true,
+            #[cfg(test)]
+            before_screen_seed,
+        )?;
         let ranges = clean_replay(&mut attachment, ranges, after_sequence);
         Some((attachment, ranges, query_ownership))
     }
@@ -3180,6 +3247,35 @@ impl TerminalOutputHub {
     pub fn export_session_state(&self, session_id: &str) -> Option<SessionHubSnapshot> {
         let (snapshot, _log_offset) = self.export_session_state_with_log_offset(session_id)?;
         Some(snapshot)
+    }
+
+    /// Atomically freezes `session_id` on this hub and exports its state for a rolling handover.
+    ///
+    /// Once frozen, no publish, gap, or resize on this predecessor may advance the session's
+    /// sequence space past the snapshot the successor continues from. Call
+    /// [`Self::resume_exported_session`] if the handover aborts and this daemon keeps the session.
+    pub fn export_session_state_for_handover(&self, session_id: &str) -> Option<SessionHubSnapshot> {
+        let session_hub = {
+            let sessions = self.sessions.read();
+            sessions.get(session_id).cloned()
+        }?;
+        let mut hub = session_hub.write();
+        hub.exported_for_handover = true;
+        let mut snapshot = hub.export_state();
+        snapshot.transport_owner = self.transport_owner(session_id);
+        Some(snapshot)
+    }
+
+    /// Unfreezes a session frozen by [`Self::export_session_state_for_handover`] after an aborted
+    /// handover so this daemon can resume publishing and resizing it.
+    pub fn resume_exported_session(&self, session_id: &str) {
+        let session_hub = {
+            let sessions = self.sessions.read();
+            sessions.get(session_id).cloned()
+        };
+        if let Some(session_hub) = session_hub {
+            session_hub.write().exported_for_handover = false;
+        }
     }
 
     /// [`Self::export_session_state`] plus the keeper log offset the state covers (see
@@ -3332,6 +3428,7 @@ impl TerminalOutputHub {
             pending_resize_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_resize: None,
             next_resize_fence_id: 0,
+            exported_for_handover: false,
         };
 
         let hub = Arc::new(RwLock::new(hub));
@@ -7027,6 +7124,112 @@ mod tests {
     }
 
     #[test]
+    fn subscribe_with_screen_mirror_holds_write_lock_across_receiver_and_seed() {
+        let hub = TerminalOutputHub::new_with_retention(
+            1024,
+            retained_history::RetentionBudget::from_text_capacity(1024),
+        );
+        let _output = hub.register_session("mirror-lock");
+        for i in 0..80 {
+            hub.publish(
+                "mirror-lock",
+                format!("evict-line-{i:03}-xxxxxxxxxxxxxxxxxxxx\r\n").into_bytes(),
+            )
+            .expect("publish eviction seed");
+        }
+        let session = hub
+            .sessions
+            .read()
+            .get("mirror-lock")
+            .cloned()
+            .expect("session exists");
+        assert!(
+            session
+                .read()
+                .buffer
+                .retained_start_sequence()
+                .is_some_and(|seq| seq > 1),
+            "retention must have evicted early output so attach uses screen_seed"
+        );
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let hub = &hub;
+        let (published, mut attachment, ranges) = std::thread::scope(|scope| {
+            let publisher = scope.spawn(move || {
+                ready_tx.send(()).expect("signal publisher ready");
+                go_rx.recv().expect("wait for attach hook");
+                hub.publish("mirror-lock", b"CONCURRENT_AFTER_SUBSCRIBE\r\n".to_vec())
+                    .expect("publish concurrent chunk")
+            });
+            ready_rx.recv().expect("wait for publisher thread");
+
+            let (attachment, ranges, _ownership) = hub
+                .subscribe_with_screen_mirror_for_owner_inner("mirror-lock", None, false, move || {
+                    // If the write lock were released between subscribing and reading the screen
+                    // seed, a concurrent publish could slip in here and land in both.
+                    assert!(
+                        session.try_write().is_none(),
+                        "session write lock must remain held until screen_seed is read"
+                    );
+                    go_tx.send(()).expect("release concurrent publisher");
+                })
+                .expect("attach with screen mirror");
+
+            let published = publisher.join().expect("publisher thread");
+            (published, attachment, ranges)
+        });
+
+        let end_seq = attachment
+            .snapshot
+            .history_end_sequence
+            .expect("snapshot end sequence");
+        assert!(
+            published.sequence > end_seq,
+            "concurrent publish ({}) must sequence after snapshot end ({end_seq})",
+            published.sequence
+        );
+        assert!(
+            !attachment
+                .snapshot
+                .history
+                .windows(b"CONCURRENT_AFTER_SUBSCRIBE".len())
+                .any(|w| w == b"CONCURRENT_AFTER_SUBSCRIBE"),
+            "screen seed must not contain a chunk published after the receiver was subscribed"
+        );
+
+        let live = attachment
+            .receiver
+            .try_recv()
+            .expect("concurrent chunk must arrive on live receiver");
+        assert_eq!(live.sequence, published.sequence);
+        assert_eq!(live.bytes.as_ref(), b"CONCURRENT_AFTER_SUBSCRIBE\r\n");
+        assert!(matches!(
+            attachment.receiver.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        let mut client =
+            super::super::screen_mirror::ScreenMirror::new(80, 24).expect("client mirror");
+        for range in &ranges {
+            if let (Some(cols), Some(rows)) = (range.cols, range.rows) {
+                client.resize(cols, rows);
+            }
+            if range.start < range.end {
+                client.feed_replay(&attachment.snapshot.history[range.start..range.end]);
+            }
+        }
+        client.feed(&live.bytes);
+        let screen = client.visible_rows().expect("client rows").into_screen();
+        let occurrences = screen.text.matches("CONCURRENT_AFTER_SUBSCRIBE").count();
+        assert_eq!(
+            occurrences, 1,
+            "concurrent line must appear exactly once, got {occurrences}: {:?}",
+            screen.text
+        );
+    }
+
+    #[test]
     #[ignore = "10WH benchmark"]
     fn bench_10wh_deep_scroll_grid_frame_cache() {
         let hub = TerminalOutputHub::default();
@@ -7106,5 +7309,48 @@ mod tests {
             elapsed_ms,
             elapsed_ms / chunks as f64
         );
+    }
+
+    #[test]
+    fn handover_export_freezes_predecessor_sequences_until_resumed() {
+        let hub = TerminalOutputHub::new(64 * 1024);
+        let mut rx = hub.register_session("handover-freeze");
+        let first = hub
+            .publish("handover-freeze", b"line-348\r\n".to_vec())
+            .expect("first publish");
+        assert_eq!(first.sequence, 1);
+        assert_eq!(rx.try_recv().unwrap().sequence, 1);
+
+        // An in-flight resize fence started before export must also not advance sequences once
+        // the handover snapshot is taken.
+        let in_flight_fence = hub
+            .begin_resize("handover-freeze", 100, 30)
+            .expect("in-flight resize fence");
+        let snapshot = hub
+            .export_session_state_for_handover("handover-freeze")
+            .expect("handover snapshot");
+        assert_eq!(snapshot.next_sequence, 2);
+
+        assert_eq!(in_flight_fence.commit(), None);
+        assert!(hub.begin_resize("handover-freeze", 120, 40).is_none());
+        assert_eq!(hub.record_resize("handover-freeze", 120, 40), None);
+        assert!(hub
+            .publish("handover-freeze", b"\x1b[<8u\x1b[>4;0m".to_vec())
+            .is_none());
+        assert!(hub.publish_gap("handover-freeze").is_none());
+        assert!(rx.try_recv().is_err());
+
+        let after_attempts = hub
+            .export_session_state("handover-freeze")
+            .expect("state after frozen attempts");
+        assert_eq!(after_attempts.next_sequence, 2);
+
+        // Aborted handover: resuming unfreezes the predecessor hub cleanly.
+        hub.resume_exported_session("handover-freeze");
+        let resumed = hub
+            .publish("handover-freeze", b"after-abort\r\n".to_vec())
+            .expect("publish after resume");
+        assert_eq!(resumed.sequence, 2);
+        assert_eq!(rx.try_recv().unwrap().sequence, 2);
     }
 }

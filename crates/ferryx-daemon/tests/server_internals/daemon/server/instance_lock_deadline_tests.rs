@@ -1020,3 +1020,74 @@ async fn test_paired_recovery_outcome_preserves_typed_blocked_reason_on_wire() {
     }
     pump_task.abort();
 }
+
+/// The text of a chunk that also reports a gap is output like any other.
+#[tokio::test]
+async fn a_chunk_with_a_gap_and_text_sends_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Arc::new(DaemonServer::new_with_paths(
+        Some(dir.path().join("config")),
+        Some(dir.path().join("auth")),
+    ));
+    let hub = server.terminal_service.output_hub().clone();
+    let _own = hub.register_session("gap-text");
+    let (chunks, rx) = tokio::sync::broadcast::channel(4);
+    let (client, server_writer) = tokio::io::duplex(32 * 1024);
+    let pump_server = server.clone();
+    let pump_task = tokio::spawn(async move {
+        pump_server
+            .pump_session_stream::<_, tokio::io::Empty>(
+                SequencedStream {
+                    session_id: "gap-text".into(),
+                    rx,
+                    hub,
+                },
+                server_writer,
+                None,
+                None,
+                None,
+                StreamMode {
+                    control_only: false,
+                    binary_output: false,
+                    history_as_segments: false,
+                },
+            )
+            .await;
+    });
+    chunks
+        .send(crate::terminal::output_hub::OutputChunk {
+            sequence: 9,
+            bytes: b"after the gap".to_vec().into(),
+            metrics_read_unix_micros: None,
+            replay_gap: Some(crate::terminal::output_hub::ReplayGap {
+                requested_after_sequence: 2,
+                available_from_sequence: 9,
+            }),
+        })
+        .unwrap();
+
+    let mut lines = BufReader::new(client).lines();
+    let mut frames = Vec::new();
+    for _ in 0..2 {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(3), lines.next_line())
+            .await
+            .expect("a frame in time")
+            .unwrap()
+            .expect("the stream is open");
+        frames.push(line);
+    }
+    assert!(matches!(
+        serde_json::from_str(&frames[0]).unwrap(),
+        DaemonStreamMessage::Gap {
+            available_from_sequence: 9,
+            ..
+        }
+    ));
+    match serde_json::from_str(&frames[1]).unwrap() {
+        DaemonStreamMessage::Output { sequence, data, .. } => {
+            assert_eq!((sequence, data.as_ref()), (9, &b"after the gap"[..]));
+        }
+        other => panic!("expected the text of the chunk, got: {other:?}"),
+    }
+    pump_task.abort();
+}

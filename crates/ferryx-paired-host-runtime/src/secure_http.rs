@@ -213,13 +213,18 @@ fn clear_machine_offline(origin: &str, machine_id: &str) {
         .remove(&offline_gate_key(origin, machine_id));
 }
 
-/// Lets the next dial of `machine_id` reach the relay again. The caller paces itself: the pause
-/// exists so that nothing asks about an offline machine more often than this.
+/// Ends any active dialing pause for `machine_id` without dropping its offline streak, so the next
+/// dial reaches the relay while another refusal still lengthens the pause without a new WARN.
 pub fn forget_offline_pause(machine_id: &str) {
-    MACHINE_OFFLINE_UNTIL
+    let now = std::time::Instant::now();
+    let mut gates = MACHINE_OFFLINE_UNTIL
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .retain(|(_, machine), _| machine != machine_id);
+        .unwrap_or_else(|p| p.into_inner());
+    for ((_, machine), (until, _)) in gates.iter_mut() {
+        if machine == machine_id && *until > now {
+            *until = now;
+        }
+    }
 }
 
 /// The state a long absent machine leaves behind: no open connection to it, and a pause on
@@ -2880,6 +2885,7 @@ mod tests {
         let origin = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let answers_before = *crate::client::RELAY_ANSWERED.borrow();
 
         for _ in 0..4 {
             allocate_past_offline_pause(
@@ -2894,6 +2900,10 @@ mod tests {
             .await
             .unwrap_err();
         }
+        let answers_after = *crate::client::RELAY_ANSWERED.borrow();
+        // Each HTTP response from the relay must bump RELAY_ANSWERED so a paused control
+        // channel wakes up; concurrent tests may also increment the shared counter.
+        assert!(answers_after >= answers_before + 4);
         let now = std::time::Instant::now();
         assert!(offline_gate_active(&origin, "flapping-machine", now));
         assert!(!offline_gate_active(
@@ -2984,6 +2994,35 @@ mod tests {
         assert_eq!(
             record_machine_offline(origin, machine, retry),
             (Duration::from_secs(10), false)
+        );
+        clear_machine_offline(origin, machine);
+    }
+
+    /// Ending an active pause lets the next dial reach the relay without resetting the offline
+    /// streak, so another refusal still doubles the pause and stays quiet.
+    #[test]
+    fn forget_offline_pause_ends_the_pause_without_resetting_the_streak() {
+        let origin = "https://forget-offline-pause.example";
+        let machine = "forget-pause-machine";
+        let t0 = std::time::Instant::now();
+
+        assert_eq!(
+            record_machine_offline(origin, machine, t0),
+            (MACHINE_OFFLINE_INITIAL_PAUSE, true)
+        );
+        let after_first = t0 + MACHINE_OFFLINE_INITIAL_PAUSE + Duration::from_secs(1);
+        assert_eq!(
+            record_machine_offline(origin, machine, after_first),
+            (Duration::from_secs(10), false)
+        );
+        assert!(offline_gate_active(origin, machine, after_first));
+
+        forget_offline_pause(machine);
+        let after_forget = std::time::Instant::now();
+        assert!(!offline_gate_active(origin, machine, after_forget));
+        assert_eq!(
+            record_machine_offline(origin, machine, after_forget),
+            (Duration::from_secs(20), false)
         );
         clear_machine_offline(origin, machine);
     }

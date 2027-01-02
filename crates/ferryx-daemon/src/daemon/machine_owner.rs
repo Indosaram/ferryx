@@ -155,7 +155,9 @@ impl DaemonSessionService {
                 if verified {
                     let score = root.as_os_str().len().saturating_add(1_000_000);
                     if best.as_ref().is_none_or(|(len, _, _)| score > *len) {
-                        best = Some((score, workspace_id.clone(), None));
+                        let worktree =
+                            Self::managed_worktree_for_path(workspace_id, &root, &real_cwd);
+                        best = Some((score, workspace_id.clone(), worktree));
                     }
                     continue;
                 }
@@ -188,7 +190,7 @@ impl DaemonSessionService {
                 continue;
             }
             let registered = self.session_router.workspace_for(&session_id);
-            let (workspace_id, worktree, cwd) = match registered {
+            let (workspace_id, worktree, cwd, register_workspace) = match registered {
                 Some((workspace_id, _ssh_store)) => {
                     let remote = crate::ssh::projects::is_remote(&workspace_id)
                         || workspace_id.starts_with("ssh:")
@@ -202,7 +204,7 @@ impl DaemonSessionService {
                             continue;
                         };
                         let path = std::path::PathBuf::from(details.descriptor.config.project_path);
-                        (workspace_id, None, path)
+                        (workspace_id, None, path, false)
                     } else {
                         let Ok(catalog) = self.workspace_service.catalog() else {
                             continue;
@@ -223,7 +225,7 @@ impl DaemonSessionService {
                         let cwd = actual_cwd.unwrap_or_else(|| repo_root.clone());
                         let worktree =
                             Self::managed_worktree_for_path(&workspace_id, &repo_root, &cwd);
-                        (workspace_id, worktree, cwd)
+                        (workspace_id, worktree, cwd, false)
                     }
                 }
                 None => {
@@ -240,10 +242,7 @@ impl DaemonSessionService {
                     else {
                         continue;
                     };
-                    // Register the mapping so describe/projection agree with this entry.
-                    self.session_router
-                        .register_workspace(&session_id, &workspace_id, None);
-                    (workspace_id, worktree, path)
+                    (workspace_id, worktree, path, true)
                 }
             };
             // Remote/ssh sessions are projected from the remote runtime by
@@ -274,7 +273,30 @@ impl DaemonSessionService {
                 launch_profile: None,
                 pane_name: None,
             };
-            self.session_metadata.write().insert(session_id, meta);
+            #[cfg(feature = "test-support")]
+            {
+                let probe = self.workspace_service.transaction_probe.read().clone();
+                if let Some(probe) = probe {
+                    probe("reconcileBeforeMetadataInsert");
+                }
+            }
+            let mut metadata = self.session_metadata.write();
+            let still_live = self.terminal_service.get_session(&session_id).is_some()
+                || self.terminal_service.remote().details(&session_id).is_some()
+                || self
+                    .terminal_service
+                    .list_sessions()
+                    .iter()
+                    .any(|id| id == &session_id);
+            if metadata.contains_key(&session_id) || !still_live {
+                continue;
+            }
+            if register_workspace && self.session_router.workspace_for(&session_id).is_none() {
+                // Register the mapping so describe/projection agree with this entry.
+                self.session_router
+                    .register_workspace(&session_id, &meta.workspace_id, None);
+            }
+            metadata.insert(session_id, meta);
             added += 1;
         }
         added

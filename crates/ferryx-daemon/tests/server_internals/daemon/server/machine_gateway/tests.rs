@@ -148,8 +148,8 @@ async fn a_refused_admission_answers_service_unavailable() {
     serving.abort();
 }
 
-/// Answers `path` with the number of guards held while its handler ran.
-async fn guards_held_while_serving(path: &str) -> String {
+/// Answers `method` on `path` with the number of guards held while its handler ran.
+async fn guards_held_while_serving(method: &str, path: &str) -> String {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tower::ServiceExt;
     let held = Arc::new(AtomicUsize::new(0));
@@ -163,6 +163,7 @@ async fn guards_held_while_serving(path: &str) -> String {
     let router = axum::Router::new()
         .fallback(move || async move { held.load(Ordering::SeqCst).to_string() });
     let request = axum::http::Request::builder()
+        .method(method)
         .uri(path)
         .body(axum::body::Body::empty())
         .unwrap();
@@ -180,16 +181,35 @@ async fn guards_held_while_serving(path: &str) -> String {
 /// 5 s for the requests that hold a guard.
 #[tokio::test]
 async fn a_parked_document_poll_holds_no_guard() {
-    for (path, guards) in [
+    for (method, path, guards) in [
         (
+            "GET",
             "/api/v1/workspace/layout?workspaceId=ws&afterRevision=3",
             "0",
         ),
-        ("/api/v1/workspace/view?afterRevision=3&workspaceId=ws", "0"),
-        ("/api/v1/workspace/layout?workspaceId=ws", "1"),
-        ("/api/v1/workspace/view?workspaceId=ws", "1"),
-        ("/api/v1/sessions?afterRevision=3", "1"),
+        (
+            "GET",
+            "/api/v1/workspace/view?afterRevision=3&workspaceId=ws",
+            "0",
+        ),
+        ("GET", "/api/v1/workspace/layout?workspaceId=ws", "1"),
+        ("GET", "/api/v1/workspace/view?workspaceId=ws", "1"),
+        ("GET", "/api/v1/sessions?afterRevision=3", "1"),
+        (
+            "PUT",
+            "/api/v1/workspace/layout?workspaceId=ws&afterRevision=3",
+            "1",
+        ),
+        (
+            "PUT",
+            "/api/v1/workspace/view?afterRevision=3&workspaceId=ws",
+            "1",
+        ),
     ] {
-        assert_eq!(guards_held_while_serving(path).await, guards, "{path}");
+        assert_eq!(
+            guards_held_while_serving(method, path).await,
+            guards,
+            "{method} {path}"
+        );
     }
 }
