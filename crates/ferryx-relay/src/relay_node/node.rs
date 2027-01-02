@@ -1094,6 +1094,14 @@ impl AccountGateway for RemoteAccountGateway {
     ) -> Result<SupervisorBotAck, AccountGatewayError> {
         Err(no_answer("a relay node has no supervisor bots"))
     }
+
+    async fn enrolled_machine_owner(
+        &self,
+        _machine_id: String,
+        _public_key: Option<String>,
+    ) -> Result<crate::account_gateway::MachineEnrollment, AccountGatewayError> {
+        Err(no_answer("a relay node has no push alerts"))
+    }
 }
 
 #[cfg(test)]

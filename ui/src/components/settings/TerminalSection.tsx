@@ -42,6 +42,7 @@ export function TerminalSection({
   shell = null,
   scrollback = 50_000,
   scrollbackCompression = true,
+  persistScrollbackAcrossReboots = true,
   source,
   sourcePath,
   onFontFamily,
@@ -50,6 +51,7 @@ export function TerminalSection({
   onShell,
   onScrollback,
   onScrollbackCompression,
+  onPersistScrollbackAcrossReboots,
   onUseImported,
 }: TerminalSectionProps) {
   const [familyDraft, setFamilyDraft] = useState(fontFamily);
@@ -331,6 +333,24 @@ export function TerminalSection({
             id="terminal-scrollback-compression"
             checked={scrollbackCompression}
             onCheckedChange={onScrollbackCompression}
+          />
+        </div>
+        <div className="flex items-center justify-between gap-4 border-b border-border/50 px-4 py-3 last:rounded-b-[9px] last:border-b-0">
+          <div>
+            <Label
+              htmlFor="terminal-persist-scrollback-across-reboots"
+              className="text-[14px] font-medium leading-5 text-foreground cursor-pointer"
+            >
+              Preserve scrollback across restarts
+            </Label>
+            <div className="mt-0.5 text-[13px] text-muted-foreground">
+              Saves a redacted, compressed tail of terminal output so reopened panes restore prior scrollback after a restart or crash.
+            </div>
+          </div>
+          <Switch
+            id="terminal-persist-scrollback-across-reboots"
+            checked={persistScrollbackAcrossReboots}
+            onCheckedChange={onPersistScrollbackAcrossReboots}
           />
         </div>
         <SettingField

@@ -502,23 +502,30 @@ pub fn mux_enabled() -> bool {
     )
 }
 
-pub fn active_path(host_id: &str) -> Option<AttachPath> {
-    let reg = GLOBAL_RELAY_MUXES.lock().unwrap_or_else(|p| p.into_inner());
+pub fn active_path_in_lane(lane: MuxLane, host_id: &str) -> Option<AttachPath> {
+    let reg = lane.registry().lock().unwrap_or_else(|p| p.into_inner());
     reg.live
         .iter()
         .find(|(k, slot)| k.host_id == host_id && slot.entry.client.is_live())
         .map(|(_, slot)| slot.entry.current_path())
 }
 
-/// True when `host_id` currently has a live mux client attached over `AttachPath::Direct`.
+pub fn active_path(host_id: &str) -> Option<AttachPath> {
+    active_path_in_lane(MuxLane::Interactive, host_id)
+}
+
+/// True when `host_id` currently has a live mux client attached over `AttachPath::Direct` on any
+/// lane.
 pub fn is_direct_live(host_id: &str) -> bool {
-    let reg = GLOBAL_RELAY_MUXES.lock().unwrap_or_else(|p| p.into_inner());
-    reg.live.iter().any(|(k, slot)| {
-        let client = &slot.entry.client;
-        k.host_id == host_id
-            && slot.entry.current_path() == AttachPath::Direct
-            && client.is_live()
-            && !client.is_detached()
+    MuxLane::ALL.into_iter().any(|lane| {
+        let reg = lane.registry().lock().unwrap_or_else(|p| p.into_inner());
+        reg.live.iter().any(|(k, slot)| {
+            let client = &slot.entry.client;
+            k.host_id == host_id
+                && slot.entry.current_path() == AttachPath::Direct
+                && client.is_live()
+                && !client.is_detached()
+        })
     })
 }
 

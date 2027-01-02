@@ -20,6 +20,7 @@ import {
   Palette,
   Pin,
   PinOff,
+  Play,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -62,7 +63,8 @@ import {
 import { useShortcutOverrides, useShortcutPreset } from "../lib/shortcutOverrides";
 import type { ActivityMode } from "../lib/sidebarPersistence";
 import { staticTabLabel } from "../lib/tabTitle";
-import { revealPath, type RegisteredProject } from "../lib/tauri";
+import { revealPath, type RegisteredProject, type WorkspaceAction } from "../lib/tauri";
+import { actionCategoryLabel, formatWorkspaceActionCommand } from "../lib/workspaceActions";
 import { isTerminalTab, type Worktree } from "../lib/types";
 import {
   browserStore,
@@ -122,6 +124,8 @@ export type DesktopCommandPaletteProps = {
   onManageDisk?: (project: RegisteredProject) => void;
   onOpenHistory?: (project: RegisteredProject) => void;
   onRemoveProject?: (project: RegisteredProject) => void;
+  workspaceActions?: readonly WorkspaceAction[];
+  onRunWorkspaceAction?: (action: WorkspaceAction) => void;
   onAddTerminalTab?: (shell?: string, worktree?: Worktree) => void;
   onLaunchAgent?: (agent: PaletteAgent) => void;
   onNewChat?: (agent: PaletteAgent) => void;
@@ -296,6 +300,8 @@ export function DesktopCommandPalette({
   onManageDisk,
   onOpenHistory,
   onRemoveProject,
+  workspaceActions = [],
+  onRunWorkspaceAction,
   onAddTerminalTab,
   onLaunchAgent,
   onNewChat,
@@ -1136,6 +1142,36 @@ export function DesktopCommandPalette({
       });
     }
 
+    if (onRunWorkspaceAction && !isRemoteProject(activeProject) && workspaceActions.length > 0) {
+      for (const action of workspaceActions) {
+        const preview = formatWorkspaceActionCommand(action.command, action.args);
+        const subtitle = action.description ? `${action.description} · ${preview}` : preview;
+        list.push({
+          id: `cmd:workspaceAction.${action.id}`,
+          commandId: `workspaceAction.${action.id}`,
+          kind: "command",
+          section: "Workspace Actions",
+          title: action.label,
+          subtitle,
+          aliases: [
+            "action",
+            "workspace action",
+            action.id,
+            action.category,
+            action.command,
+            ...action.args,
+            ...(action.cwdRelative ? [action.cwdRelative] : []),
+          ],
+          icon: Play,
+          badge: { label: actionCategoryLabel(action.category), tone: "muted" },
+          run: () => {
+            if (activityMode !== "worktrees") onSelectActivityMode("worktrees");
+            onRunWorkspaceAction(action);
+          },
+        });
+      }
+    }
+
     if (onManageDisk && !isRemoteProject(activeProject) && activeProject.gitRoot !== null) {
       pushCommand({
         id: "cmd:project.manageDisk",
@@ -1368,6 +1404,7 @@ export function DesktopCommandPalette({
     onOpenTabInSplit,
     onRemoveProject,
     onRenameTab,
+    onRunWorkspaceAction,
     onResetTabAgentState,
     onResetWorktreeAgentState,
     onRestartPane,
@@ -1391,6 +1428,7 @@ export function DesktopCommandPalette({
     shortcutPreset,
     state.layout.tabs,
     state.worktrees,
+    workspaceActions,
   ]);
 
   return (

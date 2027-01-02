@@ -2,6 +2,7 @@
   "name": "ui",
   "private": true,
   "version": "0.1.0",
+  "license": "MIT",
   "type": "module",
   "overrides": {
     "nwsapi": "2.2.24"

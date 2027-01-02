@@ -385,6 +385,27 @@ mod tests {
             &socket_env
         )
         .is_none());
+        // agy fires hooks for subagents and workflow workers too; child conversations must not
+        // overwrite the parent pane's providerSession or state.
+        let mut agy_child: Value = serde_json::from_str(stop).unwrap();
+        agy_child["parentConversationId"] = Value::from("11111111-1111-4111-8111-111111111111");
+        assert!(prepare(
+            "antigravity",
+            "Stop",
+            agy_child.to_string().as_bytes(),
+            &socket_env
+        )
+        .is_none());
+        let mut agy_worker: Value =
+            serde_json::from_str(fixture("antigravity-PreInvocation")).unwrap();
+        agy_worker["rootConversationId"] = Value::from("11111111-1111-4111-8111-111111111111");
+        assert!(prepare(
+            "antigravity",
+            "PreInvocation",
+            agy_worker.to_string().as_bytes(),
+            &socket_env
+        )
+        .is_none());
         // An unparsable payload cannot confirm any of the three, so none of them report.
         for (agent, event) in [("grok", "Notification"), ("antigravity", "Stop")] {
             assert!(

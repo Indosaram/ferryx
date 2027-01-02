@@ -901,3 +901,34 @@ async fn forward_permit_cap_rejects_excess_streams_and_recovers_on_drop() {
         "dropping one active forward frees a permit immediately"
     );
 }
+
+#[test]
+fn match_ssh_hosts_skips_password_auth_and_matches_bracketed_ipv6_origins() {
+    let mut pw_host = sample_host("ssh-pw", "omarchy", "100.91.254.71", Some("indo"));
+    pw_host.auth_method = SshAuthMethod::Password;
+    let key_host = sample_host("ssh-key", "omarchy", "100.91.254.71", Some("indo"));
+    let ipv6_host = sample_host(
+        "ssh-v6",
+        "v6-box",
+        "[FD7A:115C:A1E0:0:0:0:0:1]",
+        Some("indo"),
+    );
+
+    let hosts = vec![pw_host, key_host, ipv6_host];
+
+    // Password-auth hosts cannot succeed under `BatchMode=yes` and must be skipped even when
+    // explicitly referenced.
+    let matched = match_ssh_hosts(&hosts, None, Some("ssh-pw"), "omarchy", &[]);
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].id, "ssh-key");
+
+    // Bracketed and non-compressed IPv6 SSH hostnames match canonical IPv6 published origins.
+    let origins = vec![PublishedOrigin {
+        kind: PublishedOriginKind::Tailscale,
+        origin: "http://[fd7a:115c:a1e0::1]:43821".into(),
+        observed_at: 1,
+    }];
+    let by_v6 = match_ssh_hosts(&hosts, None, None, "Unrelated Name", &origins);
+    assert_eq!(by_v6.len(), 1);
+    assert_eq!(by_v6[0].id, "ssh-v6");
+}

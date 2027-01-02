@@ -8,9 +8,11 @@ use serde_json::{json, Map, Value};
 use crate::apns::ApnsRequest;
 
 const DAY_SECS: u64 = 24 * 60 * 60;
+pub(crate) const SEALED_ALERT_TTL_SECS: u64 = DAY_SECS;
 const REGISTRATION_SECS: u64 = 10 * 60;
 const PULSE_SECS: u64 = 30 * 60;
 const ALERT_TITLE: &str = "Ferryx";
+const SEALED_ALERT_FALLBACK_BODY: &str = "New notification";
 // Alert text is never sent as words: the relay does not know the phone's language, so it names
 // keys the app ships in `Localizable.strings` (iOS) and `mail_strings.xml` (Android).
 const NEW_MAIL_LOC_KEY: &str = "mail_new_body";
@@ -221,5 +223,173 @@ impl MailSignal {
             android["collapse_key"] = json!(key);
         }
         json!({ "token": device_token, "data": data, "android": android })
+    }
+}
+
+impl SealedMailEnvelope {
+    /// The APNs request for an agent sealed alert, matching `sealedPush.*.apns` in
+    /// `contracts/notification-wire-vectors.json`.
+    pub fn apns_alert_request(&self, urgent: bool, expiration: u64) -> ApnsRequest {
+        let is_clear = self.kind == "clear";
+        let mut aps = if is_clear {
+            json!({ "content-available": 1 })
+        } else {
+            let mut aps = json!({
+                "alert": {
+                    "title": ALERT_TITLE,
+                    "body": SEALED_ALERT_FALLBACK_BODY,
+                },
+                "mutable-content": 1,
+            });
+            if urgent {
+                aps["interruption-level"] = json!("time-sensitive");
+            }
+            aps
+        };
+        if !self.structural_key.is_empty() {
+            aps["thread-id"] = json!(self.structural_key);
+        }
+        let payload = json!({
+            "aps": aps,
+            "envelope": self,
+        });
+        ApnsRequest {
+            push_type: if is_clear { "background" } else { "alert" },
+            priority: if is_clear { 5 } else { 10 },
+            expiration,
+            collapse_id: None,
+            body: payload.to_string(),
+        }
+    }
+
+    /// The FCM v1 data message for an agent sealed alert.
+    pub fn fcm_alert_message(&self, device_token: &str, urgent: bool, ttl_secs: u64) -> Value {
+        let text = serde_json::to_string(self)
+            .expect("a sealed envelope of strings and integers serializes");
+        let priority = if urgent && self.kind != "clear" {
+            "HIGH"
+        } else {
+            "NORMAL"
+        };
+        json!({
+            "token": device_token,
+            "data": {
+                "kind": "sealed-envelope",
+                "envelope": text,
+            },
+            "android": {
+                "priority": priority,
+                "ttl": format!("{ttl_secs}s"),
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+mod sealed_alert_tests {
+    use super::*;
+
+    fn alert_envelope() -> SealedMailEnvelope {
+        SealedMailEnvelope {
+            v: 1,
+            grant: "dev-grant-01".into(),
+            id: "notif-0001".into(),
+            kind: "decision".into(),
+            seq: 42,
+            structural_key: "decision:sess-abc:tool_approval".into(),
+            nonce: "AAECAwQFBgcICQoL".into(),
+            ct: "MbjVKG3m4CJDMnfFb2LR".into(),
+        }
+    }
+
+    fn clear_envelope() -> SealedMailEnvelope {
+        SealedMailEnvelope {
+            v: 1,
+            grant: "dev-grant-01".into(),
+            id: "notif-0002".into(),
+            kind: "clear".into(),
+            seq: 43,
+            structural_key: "decision:sess-abc:tool_approval".into(),
+            nonce: "AQIDBAUGBwgJCgsM".into(),
+            ct: "UPTmkFNgh2Hqle2ghoXSj6_R_FMz69-KKgXXtDtcR7cu".into(),
+        }
+    }
+
+    #[test]
+    fn sealed_alert_apns_matches_wire_vectors() {
+        let env = alert_envelope();
+        let req = env.apns_alert_request(true, 1_700_000_000);
+        assert_eq!(req.push_type, "alert");
+        assert_eq!(req.priority, 10);
+        assert_eq!(req.collapse_id, None);
+        assert_eq!(
+            serde_json::from_str::<Value>(&req.body).unwrap(),
+            json!({
+                "aps": {
+                    "alert": { "title": "Ferryx", "body": "New notification" },
+                    "mutable-content": 1,
+                    "interruption-level": "time-sensitive",
+                    "thread-id": "decision:sess-abc:tool_approval"
+                },
+                "envelope": {
+                    "v": 1,
+                    "grant": "dev-grant-01",
+                    "id": "notif-0001",
+                    "kind": "decision",
+                    "seq": 42,
+                    "structural_key": "decision:sess-abc:tool_approval",
+                    "nonce": "AAECAwQFBgcICQoL",
+                    "ct": "MbjVKG3m4CJDMnfFb2LR"
+                }
+            })
+        );
+
+        let passive = env.apns_alert_request(false, 1_700_000_000);
+        let passive_json: Value = serde_json::from_str(&passive.body).unwrap();
+        assert!(passive_json["aps"].get("interruption-level").is_none());
+
+        let clear = clear_envelope();
+        let clear_req = clear.apns_alert_request(false, 1_700_000_000);
+        assert_eq!(clear_req.push_type, "background");
+        assert_eq!(clear_req.priority, 5);
+        assert_eq!(
+            serde_json::from_str::<Value>(&clear_req.body).unwrap(),
+            json!({
+                "aps": {
+                    "content-available": 1,
+                    "thread-id": "decision:sess-abc:tool_approval"
+                },
+                "envelope": {
+                    "v": 1,
+                    "grant": "dev-grant-01",
+                    "id": "notif-0002",
+                    "kind": "clear",
+                    "seq": 43,
+                    "structural_key": "decision:sess-abc:tool_approval",
+                    "nonce": "AQIDBAUGBwgJCgsM",
+                    "ct": "UPTmkFNgh2Hqle2ghoXSj6_R_FMz69-KKgXXtDtcR7cu"
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn sealed_alert_fcm_is_data_message_with_priority_from_urgency() {
+        let env = alert_envelope();
+        let high = env.fcm_alert_message("fcm-tok", true, 3600);
+        assert_eq!(high["token"], "fcm-tok");
+        assert_eq!(high["android"]["priority"], "HIGH");
+        assert_eq!(high["android"]["ttl"], "3600s");
+        assert!(high.get("notification").is_none());
+        assert_eq!(high["data"]["kind"], "sealed-envelope");
+        let parsed: SealedMailEnvelope =
+            serde_json::from_str(high["data"]["envelope"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed, env);
+
+        let normal = env.fcm_alert_message("fcm-tok", false, 3600);
+        assert_eq!(normal["android"]["priority"], "NORMAL");
+
+        let clear = clear_envelope().fcm_alert_message("fcm-tok", true, 3600);
+        assert_eq!(clear["android"]["priority"], "NORMAL");
     }
 }

@@ -1,8 +1,10 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { attachLiveVoicePort, type LiveVoicePort } from "../../lib/liveVoiceClient";
 import { createSupervisorChatClient } from "../../lib/supervisorChat";
 import { createFakeChatTransport } from "../../lib/supervisorChatFake";
+import type { VoiceCallPort, VoiceCallStatus } from "../../lib/voiceCall";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { PanelEvent, PanelSnapshot, PrLane } from "../../lib/supervisorPanel/contract";
 import { emptyPanelSnapshot } from "../../lib/supervisorPanel/emptySnapshot";
@@ -349,6 +351,165 @@ describe("SupervisorPanelHost", () => {
     } finally {
       act(() => setSupervisorSnapshotForTest(EMPTY_SNAPSHOT));
       resetLastUnifiedSupervisorForTest();
+    }
+  });
+
+  it("forwards activeSession context through sidebar SupervisorChatSurface into Live Voice startSession", async () => {
+    const voiceStatus: VoiceCallStatus = {
+      available: true,
+      reason: null,
+      sttSource: "apple_speech",
+      speakAvailable: true,
+      speakReason: null,
+      sttModel: "apple-speech",
+      ttsModel: "tts-1",
+      ttsVoice: "alloy",
+      sampleRate: 16_000,
+      channels: 1,
+      maxUtteranceMs: 30_000,
+      minSpeechMs: 400,
+      silenceMs: 700,
+    };
+    const channel = {
+      sendTypedText: vi.fn(async () => true),
+      bargeIn: vi.fn(async () => undefined),
+      cutPlayback: vi.fn(),
+      setMuted: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+    };
+    const livePort: LiveVoicePort = {
+      capabilities: vi.fn(async () => ({
+        available: true,
+        defaultProvider: "openai" as const,
+        providers: [],
+        settings: { provider: "auto" as const, voice: null, model: null },
+      })),
+      startSession: vi.fn(async () => ({
+        sessionId: "sup-live-ctx",
+        provider: "openai" as const,
+        transport: "pcm_ws" as const,
+        model: "gpt-realtime",
+        voice: "marin",
+        sampleRateInHz: 16_000,
+        sampleRateOutHz: 24_000,
+        threadId: null,
+        pendingDecisionCount: 0,
+      })),
+      stopSession: vi.fn(async () => undefined),
+      openAudioChannel: vi.fn(async () => channel),
+    };
+    const voicePort: VoiceCallPort = attachLiveVoicePort(
+      {
+        status: vi.fn(async () => voiceStatus),
+        record: vi.fn(async () => "WAV"),
+        stopRecording: vi.fn(),
+        transcribe: vi.fn(async () => ""),
+        speak: vi.fn(async () => ({ audioBase64: "", mimeType: "audio/wav", characters: 0, durationMs: 0 })),
+        play: vi.fn(async () => undefined),
+        stopPlayback: vi.fn(),
+      },
+      livePort,
+    );
+
+    renderHost(panelSnapshotFixture, {}, {
+      layout: "sidebar",
+      chatClient: createSupervisorChatClient(createFakeChatTransport()),
+      voicePort,
+      activeSession: { sessionRef: "local:sess-88", title: "Local STT work" },
+    });
+
+    const talkButton = await screen.findByTestId("voice-conversation-button");
+    await waitFor(() => expect(livePort.capabilities).toHaveBeenCalled());
+    await act(async () => {
+      fireEvent.click(talkButton);
+    });
+
+    await waitFor(() => expect(livePort.startSession).toHaveBeenCalledOnce());
+    expect(livePort.startSession).toHaveBeenCalledWith({
+      includePendingDecisions: true,
+      activeSessionRef: "local:sess-88",
+      activeSessionTitle: "Local STT work",
+    });
+  });
+
+  it("attaches desktopLiveVoicePort in desktop Tauri runtime and sends activeSession to cmd_voice_live_start", async () => {
+    const scope = window as unknown as { __TAURI_INTERNALS__?: { invoke: ReturnType<typeof vi.fn> } };
+    const originalInternals = scope.__TAURI_INTERNALS__;
+    const mockInvoke = vi.fn(async (cmd: string) => {
+      if (cmd === "cmd_voice_call_status") {
+        return {
+          available: true,
+          reason: null,
+          sttSource: "apple_speech",
+          speakAvailable: true,
+          speakReason: null,
+          sttModel: "apple-speech",
+          ttsModel: "tts-1",
+          ttsVoice: "alloy",
+          sampleRate: 16_000,
+          channels: 1,
+          maxUtteranceMs: 30_000,
+          minSpeechMs: 400,
+          silenceMs: 700,
+        };
+      }
+      if (cmd === "cmd_voice_live_capabilities") {
+        return {
+          available: true,
+          defaultProvider: "openai",
+          providers: [],
+          settings: { provider: "auto", voice: null, model: null },
+        };
+      }
+      if (cmd === "cmd_voice_live_start") {
+        return {
+          sessionId: "desktop-live-1",
+          provider: "openai",
+          transport: "pcm_ws",
+          model: "gpt-realtime",
+          voice: "marin",
+          sampleRateInHz: 16_000,
+          sampleRateOutHz: 24_000,
+          threadId: null,
+          pendingDecisionCount: 0,
+        };
+      }
+      if (cmd === "cmd_voice_live_stop") return true;
+      return undefined;
+    });
+    scope.__TAURI_INTERNALS__ = { invoke: mockInvoke };
+    try {
+      renderHost(panelSnapshotFixture, {}, {
+        layout: "sidebar",
+        chatClient: createSupervisorChatClient(createFakeChatTransport()),
+        activeSession: { sessionRef: "local:sess-desktop", title: "Desktop tab" },
+      });
+
+      const talkButton = await screen.findByTestId("voice-conversation-button");
+      await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("cmd_voice_live_capabilities", {}, undefined));
+      await act(async () => {
+        fireEvent.click(talkButton);
+      });
+
+      await waitFor(() =>
+        expect(mockInvoke).toHaveBeenCalledWith(
+          "cmd_voice_live_start",
+          {
+            request: {
+              includePendingDecisions: true,
+              activeSessionRef: "local:sess-desktop",
+              activeSessionTitle: "Desktop tab",
+            },
+          },
+          undefined,
+        ),
+      );
+    } finally {
+      if (originalInternals === undefined) {
+        delete scope.__TAURI_INTERNALS__;
+      } else {
+        scope.__TAURI_INTERNALS__ = originalInternals;
+      }
     }
   });
 });

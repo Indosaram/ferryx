@@ -112,4 +112,54 @@ describe("browser chrome theme contract", () => {
     expect(pageMatch).not.toBeNull();
     expect(pageMatch![1]).toMatch(/border-radius\s*:\s*0\s*;/);
   });
+
+  it("preserves keyboard focus rings and Windows forced-colors outlines across Maho surfaces", () => {
+    const sidebarCss = readSource("./browser/maho/surfaces/sidebar.css");
+    const canvasCss = readSource("./browser/maho/surfaces/canvas.css");
+    const overlaysCss = readSource("./browser/maho/surfaces/overlays.css");
+    const libraryCss = readSource("./browser/maho/surfaces/library.css");
+    const miniCss = readSource("./browser/maho/surfaces/mini-media.css");
+
+    // Broad button:focus { outline: none } must stay scoped to :not(:focus-visible) so nested
+    // controls (Agent Tasks, Agents group, error dismiss, Library actions) keep keyboard focus.
+    expect(sidebarCss).not.toMatch(/\.maho-sidebar\s+button:focus\s*,/);
+    expect(libraryCss).not.toMatch(/\[data-maho-library="true"\]\s+button:focus\s*,/);
+
+    // Selected icon picker button must not clear the keyboard :focus-visible ring.
+    const pressedIconMatch =
+      /\.maho-create-space-pane__icons\s+button\[aria-pressed="true"\]\s*\{([\s\S]*?)\}/.exec(sidebarCss);
+    expect(pressedIconMatch).not.toBeNull();
+    expect(pressedIconMatch![1]).not.toMatch(/outline\s*:\s*none/);
+
+    // Input/search focus rings must keep a transparent outline for Windows forced-colors mode.
+    const forcedColorRules: ReadonlyArray<[string, string, RegExp]> = [
+      ["sidebar space rename input", sidebarCss, /\.maho-space-header__input:focus\s*\{([\s\S]*?)\}/],
+      ["sidebar create-space name", sidebarCss, /\.maho-create-space-pane__name:focus-within\s*\{([\s\S]*?)\}/],
+      ["command bar search row", overlaysCss, /\.maho-command-search-row:focus-within\s*\{([\s\S]*?)\}/],
+      ["library search", libraryCss, /\.maho-library-search:focus-within\s*\{([\s\S]*?)\}/],
+      ["library input", libraryCss, /\.maho-library-input:focus\s*\{([\s\S]*?)\}/],
+      ["mini address bar", miniCss, /\.maho-mini-integrated:focus-within\s*\{([\s\S]*?)\}/],
+    ];
+    for (const [label, css, pattern] of forcedColorRules) {
+      const match = pattern.exec(css);
+      expect(match, `${label} rule must exist`).not.toBeNull();
+      expect(match![1], `${label} must keep a transparent outline for forced-colors`).toMatch(
+        /outline\s*:\s*1\.5px\s+solid\s+transparent/,
+      );
+    }
+
+    // Menu item focus-visible must render a ring rather than relying on background fill alone.
+    const moreItemFocus = /\.maho-contents-header__more-item:focus-visible\s*\{([\s\S]*?)\}/.exec(canvasCss);
+    expect(moreItemFocus).not.toBeNull();
+    expect(moreItemFocus![1]).toMatch(/outline\s*:\s*1\.5px\s+solid\s+var\(--ring\)/);
+  });
+
+  it("keeps Library favicon sizing, archive list reset, and tab drag-grip hover rules intact", () => {
+    const mahoCss = readSource("./browser/maho/maho.css");
+    const libraryCss = readSource("./browser/maho/surfaces/library.css");
+
+    expect(libraryCss).toMatch(/\.maho-library-tile\s+img\s*\{[\s\S]*?width\s*:\s*16px/);
+    expect(libraryCss).toMatch(/\.maho-library-section__list\s*\{[\s\S]*?list-style\s*:\s*none/);
+    expect(mahoCss).toMatch(/\.maho-tab-row:hover\s+\.maho-tab-row__grip/);
+  });
 });

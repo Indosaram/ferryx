@@ -11,6 +11,7 @@ import {
 } from "../../lib/tauri";
 
 import { AlertText, MicroButton, SettingField, SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
+import { MobileAppInstallCard } from "./remote/MobileAppInstallCard";
 import {
   applyRelayUrl, refreshStatus, revokeDevice, setAutoTrustDisabled,
   setDevicePermission, switchToLocalNetwork, toggleRemoteAccess,
@@ -636,6 +637,8 @@ export function RemoteAccessSection({
           </div>
         </div>
       </SettingsGroup>
+
+      <MobileAppInstallCard />
 
       <AgentControlCard devices={devices} />
     </section>

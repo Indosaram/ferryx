@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -29,12 +29,12 @@ use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
+use super::windows_helpers::{make_console, pipe_name, with_git_tools};
+pub(super) use super::windows_helpers::{resolve_real_program, shell_env};
 use super::{autonomy_rules, Installed, GUARD_DIR_NAME, NOT_FOUND_EXIT_CODE};
 
 /// The file of a guard folder that names the control socket its shims ask.
 const CONTROL_FILE: &str = ".control";
-/// What a program name can end in, in the order cmd.exe tries them.
-const EXTENSIONS: &[&str] = &["com", "exe", "bat", "cmd"];
 /// How long a shim waits for a free instance of the pipe.
 const BUSY_WAIT: Duration = Duration::from_secs(10);
 /// Installs replace files one at a time.
@@ -65,22 +65,6 @@ pub fn wrapper_exit_code() -> Option<i32> {
     Some(super::run(args))
 }
 
-/// The first `program` on `path` outside every guard folder.
-pub(super) fn resolve_real_program(program: &str, path: &OsString) -> Option<PathBuf> {
-    std::env::split_paths(path)
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .filter(|dir| {
-            dir.file_name()
-                .is_none_or(|name| !name.eq_ignore_ascii_case(GUARD_DIR_NAME))
-        })
-        .flat_map(|dir| {
-            EXTENSIONS
-                .iter()
-                .map(move |extension| dir.join(format!("{program}.{extension}")))
-        })
-        .find(|candidate| candidate.is_file())
-}
-
 /// Runs the real program on this process's console and returns its exit status. Ctrl+C reaches
 /// the program; the shim stays to report how it ended.
 pub(super) fn wait_for(real: &Path, args: &[OsString]) -> std::io::Result<i32> {
@@ -93,43 +77,6 @@ pub(super) fn wait_for(real: &Path, args: &[OsString]) -> std::io::Result<i32> {
     }
     let status = std::process::Command::new(real).args(args).status()?;
     Ok(status.code().unwrap_or(NOT_FOUND_EXIT_CODE))
-}
-
-/// Exported bash functions for every shimmed program. Git's `bash.exe` and every login shell put
-/// Git's own folders in front of `PATH`, and a function is found before any of them.
-pub(super) fn shell_env(installed: &Installed) -> Vec<(String, String)> {
-    let dir = installed.dir.to_string_lossy().replace('\\', "/");
-    let dir = dir.replace('\'', "'\\''");
-    installed
-        .programs
-        .iter()
-        .map(|name| {
-            (
-                format!("BASH_FUNC_{name}%%"),
-                format!("() {{ '{dir}/{name}.exe' \"$@\"; }}"),
-            )
-        })
-        .collect()
-}
-
-/// Puts `exe` in the console subsystem. A shim copied from the desktop app would otherwise be a
-/// window program, which shells do not wait for.
-fn make_console(exe: &mut [u8]) -> std::io::Result<()> {
-    const WINDOW: [u8; 2] = [2, 0];
-    const CONSOLE: [u8; 2] = [3, 0];
-    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidData, "not a PE executable");
-    let header = exe.get(0x3c..0x40).ok_or_else(invalid)?;
-    let header = u32::from_le_bytes(header.try_into().map_err(|_| invalid())?) as usize;
-    if exe.get(header..header + 4) != Some(b"PE\0\0".as_slice()) {
-        return Err(invalid());
-    }
-    // The signature and the file header are 24 bytes; Subsystem is 68 into the optional header.
-    let at = header + 24 + 68;
-    let subsystem = exe.get_mut(at..at + 2).ok_or_else(invalid)?;
-    if *subsystem == WINDOW {
-        subsystem.copy_from_slice(&CONSOLE);
-    }
-    Ok(())
 }
 
 fn stamp(file: &Path) -> std::io::Result<(u64, u128)> {
@@ -156,21 +103,6 @@ fn remove_if_present(file: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
-}
-
-/// `search_path` and behind it the tools Git Bash brings: its own `rm` and `rmdir` are on no
-/// `PATH` outside it, and must be shimmed all the same.
-fn with_git_tools(search_path: &OsString) -> std::io::Result<OsString> {
-    let tools = std::env::split_paths(search_path)
-        .filter(|dir| dir.join("git.exe").is_file())
-        .flat_map(|dir| {
-            dir.ancestors()
-                .map(|root| root.join("usr").join("bin"))
-                .collect::<Vec<_>>()
-        })
-        .find(|tools| tools.is_dir());
-    std::env::join_paths(std::env::split_paths(search_path).chain(tools))
-        .map_err(std::io::Error::other)
 }
 
 /// Writes a shim for every guarded program that `search_path` or Git Bash holds.
@@ -256,12 +188,6 @@ fn discard_replaced(dir: &Path, master_name: &str) -> std::io::Result<()> {
         }
     }
     Ok(())
-}
-
-/// The pipe that stands for the control socket at `socket`.
-fn pipe_name(socket: &Path) -> String {
-    let digest = crate::archive::sha256_hex(&socket.to_string_lossy().to_lowercase());
-    format!(r"\\.\pipe\ferryx-hub-control-{}", &digest[..32])
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -428,7 +354,7 @@ pub(super) fn answers(socket: &Path) -> std::io::Result<()> {
 }
 
 /// Sends one control line and reads the line that answers it, within `wait`.
-pub(super) fn exchange(socket: &Path, line: &str, wait: Duration) -> std::io::Result<String> {
+pub fn exchange(socket: &Path, line: &str, wait: Duration) -> std::io::Result<String> {
     let mut pipe = connect(socket)?;
     pipe.write_all(line.as_bytes())?;
     let (sender, answered) = std::sync::mpsc::channel();

@@ -2661,6 +2661,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
             }
             // Seeds every window's refresh rate and follows stationary monitor mode switches.
             crate::ipc::display_refresh::install_platform_refresh_observer(app.handle());
+            crate::ipc::apple_speech::install_platform_speech_backend();
             // Bridge-kind changes happen outside any webview callback (Windows upgrades from
             // the async CDP leak probe), so the manager publishes them as browser_state_changed.
             crate::ipc::browser::install_browser_state_emitter(
@@ -2916,6 +2917,9 @@ pub fn create_app_with_options<R: tauri::Runtime>(
             )) as Arc<dyn crate::ipc::browser::DaemonReclaimTransport>,
         )
         .manage(DemoModeState(demo_mode))
+        .manage(ipc::remote_localhost_forward::RemoteLocalhostForwardState::new(
+            Arc::clone(&daemon_client),
+        ))
         .manage(daemon_client)
         .manage(remote_manager)
         .manage(workspace_registry)
@@ -3183,6 +3187,9 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         ipc::ssh_tunnel::cmd_ssh_tunnel_specs_reset,
         ipc::ssh_tunnel::cmd_ssh_tunnel_forget_host,
         ipc::ssh_tunnel::cmd_ssh_tunnel_specs_save,
+        ipc::remote_localhost_forward::cmd_remote_localhost_forward_open,
+        ipc::remote_localhost_forward::cmd_remote_localhost_forward_list,
+        ipc::remote_localhost_forward::cmd_remote_localhost_forward_stop,
         ipc::paired_host::cmd_daemon_paste_clipboard_image,
         ipc::paired_host::cmd_paired_file_fetch,
         ipc::paired_host::cmd_paired_session_owner,
@@ -3204,12 +3211,14 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_detect_external_worktree_configs,
         cmd_worktree_settings_get,
         cmd_worktree_settings_set,
+        cmd_workspace_actions_list,
         cmd_worktree_create,
         cmd_worktree_delete,
         cmd_worktree_delete_destructive,
         cmd_worktree_delete_preview,
         cmd_worktree_status,
         ipc::github_issue::cmd_github_issue_preview,
+        ipc::github_issue::cmd_tracker_issue_preview,
         ipc::github_pr::cmd_github_pr_view,
         cmd_worktree_disk_scan_start,
         cmd_worktree_disk_scan_cancel,
@@ -3308,6 +3317,12 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_browser_inject_element_picker,
         cmd_browser_remove_element_picker,
         cmd_browser_finish_element_pick,
+        cmd_browser_pick_element_start,
+        cmd_browser_pick_element_cancel,
+        cmd_browser_pick_element_finish,
+        cmd_browser_pick_element_at_point,
+        cmd_browser_external_chrome_list_targets,
+        cmd_browser_external_chrome_check_auth_wall,
         ipc::design_feedback::cmd_design_feedback_deliver,
         ipc::agent_history::cmd_agent_history_search,
         ipc::agent_history::cmd_agent_history_read,
@@ -3568,6 +3583,11 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                 | "cmd_voice_call_speak"
                 | "cmd_voice_call_key_state"
                 | "cmd_voice_call_set_key"
+                | "cmd_voice_stt_local_status"
+                | "cmd_voice_stt_set_settings"
+                | "cmd_voice_stt_request_apple_permission"
+                | "cmd_voice_stt_download_whisper_model"
+                | "cmd_voice_stt_remove_whisper_model"
                 | "cmd_voice_live_capabilities"
                 | "cmd_voice_live_key_states"
                 | "cmd_voice_live_set_provider_key"
@@ -3581,6 +3601,11 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                 crate::ipc::voice_call::cmd_voice_call_set_key,
                 crate::ipc::voice_call::cmd_voice_call_transcribe,
                 crate::ipc::voice_call::cmd_voice_call_speak,
+                crate::ipc::voice_call::cmd_voice_stt_local_status,
+                crate::ipc::voice_call::cmd_voice_stt_set_settings,
+                crate::ipc::voice_call::cmd_voice_stt_request_apple_permission,
+                crate::ipc::voice_call::cmd_voice_stt_download_whisper_model,
+                crate::ipc::voice_call::cmd_voice_stt_remove_whisper_model,
                 crate::ipc::voice_call::cmd_voice_live_capabilities,
                 crate::ipc::voice_call::cmd_voice_live_key_states,
                 crate::ipc::voice_call::cmd_voice_live_set_provider_key,

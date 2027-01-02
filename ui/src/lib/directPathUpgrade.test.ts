@@ -13,7 +13,7 @@ import {
 } from "../remote/accountSession";
 import { createNoisePrimitives } from "../remote/noisePrimitives";
 import { RemoteTerminal } from "../remote/RemoteTerminal";
-import { WEBRTC_OFFER_PATH } from "../remote/webrtcCarrier";
+import { DirectPathError, WEBRTC_OFFER_PATH } from "../remote/webrtcCarrier";
 import { FakeDirectHost, fakePeerFactory, httpJson, type FakePeerConnection } from "../remote/__fixtures__/fakeDirectHost";
 import { remoteHostStore } from "../state/remoteHostStore";
 import { RemoteApp } from "../remote/RemoteApp";
@@ -1032,6 +1032,76 @@ describe("WebRTC direct upgrade", () => {
       new AbortController().signal,
     );
     expect(origins).toEqual([{ kind: "lan", origin: "http://192.168.1.20:8080", observedAt: 1 }]);
+  });
+
+  it("closes the direct link when closed resolves so peer resources are released", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    let resolveClosed!: (reason: string) => void;
+    const close = vi.fn();
+    const link: DirectLink = {
+      transport: fakeRelay(null).transport,
+      openWebSocket: vi.fn(),
+      closed: new Promise<string>((resolve) => {
+        resolveClosed = resolve;
+      }),
+      close,
+    };
+    const switches: (DirectLink | null)[] = [];
+    const controller = createDirectUpgradeController({
+      machineId: MACHINE_ID,
+      webRtcAvailable: () => true,
+      readCapabilities: async () => ({ webRtc: true, stunServers: STUN }),
+      openDirect: vi.fn(async () => link),
+      onSwitch: (next) => switches.push(next),
+    });
+
+    controller.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controller.link).toBe(link);
+    expect(close).not.toHaveBeenCalled();
+
+    // Simulate a mux-side close resolving `opened.closed` while the peer connection is still open.
+    resolveClosed("channel_closed");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controller.link).toBeNull();
+    expect(switches).toEqual([link, null]);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(controller.stats()).toMatchObject({ route: "relay", reason: "channel_closed" });
+    controller.dispose();
+  });
+
+  it("resets retry backoff when direct path is disabled and re-enabled", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    let enabled = true;
+    const openDirect = vi.fn(async () => {
+      throw new DirectPathError("ice_failed", "ice failed");
+    });
+    const controller = createDirectUpgradeController({
+      machineId: MACHINE_ID,
+      enabled: () => enabled,
+      webRtcAvailable: () => true,
+      readCapabilities: async () => ({ webRtc: true, stunServers: STUN }),
+      openDirect,
+    });
+
+    controller.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controller.stats().reason).toBe("ice_failed");
+    expect(controller.stats().nextRetryAtMs).toBe(Date.now() + DIRECT_RETRY_INITIAL_MS);
+
+    // Second failure doubles the backoff to 2x initial.
+    await vi.advanceTimersByTimeAsync(DIRECT_RETRY_INITIAL_MS);
+    expect(controller.stats().nextRetryAtMs).toBe(Date.now() + DIRECT_RETRY_INITIAL_MS * 2);
+
+    // User toggles Relay -> Auto: backoff resets back to the initial interval.
+    enabled = false;
+    controller.refresh();
+    expect(controller.stats().reason).toBe("disabled");
+    enabled = true;
+    controller.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controller.stats().nextRetryAtMs).toBe(Date.now() + DIRECT_RETRY_INITIAL_MS);
+    controller.dispose();
   });
 });
 

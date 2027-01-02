@@ -170,6 +170,7 @@ impl DaemonSessionService {
                 reason: None,
             },
             notice,
+            preloaded_scrollback: None,
             account_id,
         };
         let options = SpawnOptions {

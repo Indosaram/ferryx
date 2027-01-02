@@ -1,5 +1,6 @@
 import type { PaneDirection, PaneNode } from "../state/paneTree";
 import type { BrowserScrollPosition } from "./browserHistory";
+import type { PaneExecutionMode } from "./paneExecutionMode";
 import type { HostPlatform } from "./platform";
 
 export interface SplitIdentity {
@@ -423,6 +424,8 @@ export type TerminalSession = {
   agentSessionId?: string | null;
   /** Authoritative provider session reference. Never minted by Ferryx. */
   providerSession?: AgentProviderSession | null;
+  /** Optional pane execution mode metadata; absent or `{ mode: "pty" }` means PTY-first default. */
+  executionMode?: PaneExecutionMode;
   /** Transient reconnect lifecycle state (idle | validating | spawning | binding | failed). Never persisted. */
   reconnectLifecycle?: ReconnectLifecycle;
   /** Transient structured error when reconnect fails. Never persisted. */
@@ -1254,6 +1257,8 @@ export interface PersistedTerminalSession {
   agentSessionId?: string | null;
   /** Authoritative provider session reference. Never minted by Ferryx. */
   providerSession?: AgentProviderSession | null;
+  /** Optional pane execution mode metadata; absent or `{ mode: "pty" }` means PTY-first default. */
+  executionMode?: PaneExecutionMode;
   /** Saved by builds that adopted the supervisor's panes; such a pane is dropped on restore (`isHubPane`). */
   rolePane?: unknown;
   /** The owner's session id behind a paired proxy. */

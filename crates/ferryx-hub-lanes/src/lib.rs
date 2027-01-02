@@ -12,5 +12,6 @@ pub mod lane_settle;
 pub mod lanes;
 pub mod paired_lane;
 pub mod ports;
+pub mod pr_watch;
 pub mod sessions;
 pub mod supervisor;

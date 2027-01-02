@@ -14,6 +14,7 @@ import {
 } from "./browserSettings";
 import { getBrowserScroll, type BrowserScrollPosition } from "./browserHistory";
 import { normalizeSessionId, providerSessionKeyForAgent } from "./agentResume";
+import { normalizePaneExecutionMode } from "./paneExecutionMode";
 import { isAbsoluteTerminalCwd } from "./terminalCwd";
 import { isPairedProxySessionId } from "./remoteProject";
 import type { RecoveryAuthorityEvidence } from "./tauri";
@@ -98,7 +99,9 @@ export function sessionPersistenceKey(sessions: Record<string, TerminalSession>)
       const intentKey = intent === undefined ? "null" : JSON.stringify(intent);
       const attachTuple = session.attachTuple;
       const attachKey = attachTuple == null ? "null" : JSON.stringify(attachTuple);
-      tail = `${session.recoveryState?.phase === "startFailed" ? session.recoveryState.reason : ""}:${session.backendSessionId ?? ""}:${session.lastBackendSessionId ?? ""}:${session.daemonEpoch ?? ""}:${session.incarnation ?? ""}:${getSessionProcessState(session)}:${session.lifecycle}:${session.agentType ?? ""}:${session.providerSession?.key ?? ""}:${session.providerSession?.id ?? ""}:${session.providerSession?.launcher ?? ""}:${session.providerSession?.transcriptPath ?? ""}:${session.ownerSessionId ?? ""}:${intentKey}:${attachKey}`;
+      const executionModeKey =
+        session.executionMode?.mode === "structured" ? `:${JSON.stringify(session.executionMode)}` : "";
+      tail = `${session.recoveryState?.phase === "startFailed" ? session.recoveryState.reason : ""}:${session.backendSessionId ?? ""}:${session.lastBackendSessionId ?? ""}:${session.daemonEpoch ?? ""}:${session.incarnation ?? ""}:${getSessionProcessState(session)}:${session.lifecycle}:${session.agentType ?? ""}:${session.providerSession?.key ?? ""}:${session.providerSession?.id ?? ""}:${session.providerSession?.launcher ?? ""}:${session.providerSession?.transcriptPath ?? ""}:${session.ownerSessionId ?? ""}:${intentKey}:${attachKey}${executionModeKey}`;
       sessionPersistenceValueCache.set(session, tail);
     }
     if (!first) result += ",";
@@ -574,6 +577,7 @@ export function serializeWorkspaceState(
       ...(sess.ownerSessionId ? { ownerSessionId: sess.ownerSessionId } : {}),
       ...(sess.recoveryState?.phase === "startFailed" ? { startFailure: sess.recoveryState.reason } : {}),
       ...(sess.continuity?.reason === OWNER_ENDED_REASON ? { continuity: sess.continuity } : {}),
+      ...(sess.executionMode?.mode === "structured" ? { executionMode: sess.executionMode } : {}),
       recentScrollback: getSessionRecentScrollback(id),
       createdAt,
       incarnation: sess.incarnation ?? null,
@@ -1053,6 +1057,9 @@ export function deserializeWorkspaceState(
       agentType: migratedAgentType,
       agentSessionId,
       providerSession: restoredProviderSession,
+      ...(normalizePaneExecutionMode(sess.executionMode)
+        ? { executionMode: normalizePaneExecutionMode(sess.executionMode) }
+        : {}),
       ...(isPairedSession && sess.ownerSessionId ? { ownerSessionId: sess.ownerSessionId } : {}),
       ...(!isSshSession && !isPairedSession && persistedBackendSessionId && liveSessionMap.get(persistedBackendSessionId)?.continuity
         ? { continuity: liveSessionMap.get(persistedBackendSessionId)!.continuity }

@@ -14,6 +14,12 @@ import {
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { copyTextToClipboard } from "../lib/clipboard";
+import {
+  detectIssueUrl,
+  ISSUE_TRACKER_PROVIDER_META,
+  ISSUE_TRACKER_PROVIDERS,
+  type DetectedIssueReference,
+} from "../lib/issueTracker";
 import { resolveSshHostToPairedHost } from "../lib/machineGroups";
 import { remoteHostStore } from "../state/remoteHostStore";
 import { createPairedWorktreeActions, pairedActionPlainError } from "../lib/pairedWorktreeActions";
@@ -25,11 +31,14 @@ import {
   isTauriRuntime,
   listProjectRefs,
   previewGitHubIssue,
+  previewTrackerIssue,
   registerProject,
   setWorktreeSettings,
   type GitHubIssuePreview,
+  type IssueTrackerProviderKind,
   type ProjectRefs,
   type RegisteredProject,
+  type TrackerIssuePreview,
   type WorktreeSettings,
 } from "../lib/tauri";
 import type { Worktree } from "../lib/types";
@@ -73,14 +82,65 @@ function projectRegistrationError(cause: unknown, lead: string): PlainError {
   return plainError(cause, lead);
 }
 
-function issuePreviewError(cause: unknown): PlainError {
-  if (readErrorCode(cause) === "CLI_EXECUTABLE_NOT_FOUND") {
+type IssuePreview = {
+  provider: IssueTrackerProviderKind;
+  key: string;
+  title: string;
+  url: string;
+  body: string;
+  bodyTruncated: boolean;
+  state: string;
+  labels: string[];
+  assignee: string | null;
+  suggestedSlug: string;
+};
+
+function fromGitHubIssuePreview(preview: GitHubIssuePreview): IssuePreview {
+  return {
+    provider: "github",
+    key: `#${preview.number}`,
+    title: preview.title,
+    url: preview.url,
+    body: preview.body,
+    bodyTruncated: preview.bodyTruncated,
+    state: "",
+    labels: [],
+    assignee: null,
+    suggestedSlug: preview.suggestedSlug,
+  };
+}
+
+function fromTrackerIssuePreview(preview: TrackerIssuePreview): IssuePreview {
+  return {
+    provider: preview.provider,
+    key: preview.key,
+    title: preview.title,
+    url: preview.url,
+    body: preview.body,
+    bodyTruncated: preview.bodyTruncated,
+    state: preview.state,
+    labels: preview.labels,
+    assignee: preview.assignee,
+    suggestedSlug: preview.suggestedBranchSlug,
+  };
+}
+
+function issuePreviewError(cause: unknown, provider: IssueTrackerProviderKind): PlainError {
+  const code = readErrorCode(cause);
+  if (provider === "github" && code === "CLI_EXECUTABLE_NOT_FOUND") {
     return {
       text: "GitHub CLI (gh) wasn't found. Install it and run `gh auth login`.",
       detail: errorDetail(cause),
     };
   }
-  return plainError(cause, "Couldn't read that GitHub issue.");
+  const label = ISSUE_TRACKER_PROVIDER_META[provider].label;
+  if (provider !== "github" && code === "UNAUTHORIZED") {
+    return {
+      text: `Couldn't authenticate with ${label}. Check your ferryx-vault item or tracker secret.`,
+      detail: errorDetail(cause),
+    };
+  }
+  return plainError(cause, `Couldn't read that ${label} issue.`);
 }
 
 function worktreeCreateError(cause: unknown, isPaired: boolean): PlainError {
@@ -109,8 +169,8 @@ function worktreeCreateError(cause: unknown, isPaired: boolean): PlainError {
 
 /// The text a user copies out of an issue preview and pastes into the new pane
 /// themselves. Ferryx never sends it anywhere on its own.
-function issueContextText(issue: GitHubIssuePreview): string {
-  const lines = [`Issue #${issue.number}: ${issue.title}`, issue.url];
+function issueContextText(issue: IssuePreview): string {
+  const lines = [`Issue ${issue.key}: ${issue.title}`, issue.url];
   const body = issue.body.trim();
   if (body) lines.push("", body);
   return `${lines.join("\n")}\n`;
@@ -954,8 +1014,10 @@ export function AddWorktreeDialog({
   const [loadingBranches, setLoadingBranches] = useState(!isRemote && isGitBacked);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<PlainError | string | null>(null);
+  const [issueProvider, setIssueProvider] = useState<IssueTrackerProviderKind>("github");
   const [issueRef, setIssueRef] = useState("");
-  const [issue, setIssue] = useState<GitHubIssuePreview | null>(null);
+  const [detectedIssue, setDetectedIssue] = useState<DetectedIssueReference | null>(null);
+  const [issue, setIssue] = useState<IssuePreview | null>(null);
   const [loadingIssue, setLoadingIssue] = useState(false);
   const [issueError, setIssueError] = useState<PlainError | string | null>(null);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
@@ -1029,9 +1091,41 @@ export function AddWorktreeDialog({
     };
   }, [project.workspaceId, isGitBacked, isRemote]);
 
+  const providerMeta = ISSUE_TRACKER_PROVIDER_META[issueProvider];
+
+  const handleIssueRefChange = (value: string) => {
+    setIssueRef(value);
+    const detected = detectIssueUrl(value);
+    setDetectedIssue(detected);
+    if (detected && detected.provider !== issueProvider) {
+      setIssueProvider(detected.provider);
+    }
+    // Editing the reference retires any preview still in flight.
+    issueRequestId.current += 1;
+    setLoadingIssue(false);
+    setIssue(null);
+    setIssueError(null);
+    setCopyState("idle");
+  };
+
+  const handleIssueProviderChange = (next: IssueTrackerProviderKind) => {
+    setIssueProvider(next);
+    setDetectedIssue(detectIssueUrl(issueRef));
+    issueRequestId.current += 1;
+    setLoadingIssue(false);
+    setIssue(null);
+    setIssueError(null);
+    setCopyState("idle");
+  };
+
   const loadIssue = async () => {
     const trimmed = issueRef.trim();
     if (!trimmed || loadingIssue) return;
+    const detected = detectIssueUrl(trimmed);
+    const effectiveProvider = detected?.provider ?? issueProvider;
+    if (effectiveProvider !== issueProvider) {
+      setIssueProvider(effectiveProvider);
+    }
     // Only the newest request may publish: an earlier one resolving late would
     // otherwise preview - and pre-fill the slug from - a different issue than
     // the reference now in the field.
@@ -1041,14 +1135,25 @@ export function AddWorktreeDialog({
     setIssueError(null);
     setCopyState("idle");
     try {
-      const preview = await previewGitHubIssue({ workspaceId: project.workspaceId, issueRef: trimmed });
+      const loaded =
+        effectiveProvider === "github"
+          ? fromGitHubIssuePreview(
+              await previewGitHubIssue({ workspaceId: project.workspaceId, issueRef: trimmed }),
+            )
+          : fromTrackerIssuePreview(
+              await previewTrackerIssue({
+                workspaceId: project.workspaceId,
+                provider: effectiveProvider,
+                issueRef: trimmed,
+              }),
+            );
       if (issueRequestId.current !== requestId) return;
-      setIssue(preview);
-      setSlug(preview.suggestedSlug);
+      setIssue(loaded);
+      setSlug(loaded.suggestedSlug);
     } catch (cause) {
       if (issueRequestId.current !== requestId) return;
       setIssue(null);
-      setIssueError(issuePreviewError(cause));
+      setIssueError(issuePreviewError(cause, effectiveProvider));
     } finally {
       if (issueRequestId.current === requestId) setLoadingIssue(false);
     }
@@ -1221,32 +1326,52 @@ export function AddWorktreeDialog({
                 </label>
               ) : null}
               {supportsIssueIntake ? (
-                <div className="space-y-2 rounded-md border border-border/60 p-2" aria-label="GitHub issue intake">
+                <div className="space-y-2 rounded-md border border-border/60 p-2" aria-label="Issue tracker intake">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-muted-foreground">
+                      {providerMeta.inputLabel} (optional)
+                    </span>
+                    <select
+                      aria-label="Issue tracker provider"
+                      className="h-6 rounded border border-input bg-background px-1.5 text-[11px] text-foreground outline-none focus:border-ring"
+                      value={issueProvider}
+                      disabled={loadingIssue || submitting}
+                      onChange={(event) =>
+                        handleIssueProviderChange(event.target.value as IssueTrackerProviderKind)
+                      }
+                    >
+                      {ISSUE_TRACKER_PROVIDERS.map((provider) => (
+                        <option key={provider} value={provider}>
+                          {ISSUE_TRACKER_PROVIDER_META[provider].label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                   <label className="block space-y-1 text-[11px] text-muted-foreground">
-                    <span>GitHub issue (optional)</span>
+                    <span className="sr-only">{providerMeta.inputLabel}</span>
                     <input
-                      aria-label="GitHub issue"
+                      aria-label={providerMeta.inputLabel}
                       className={fieldClass}
                       value={issueRef}
                       disabled={loadingIssue || submitting}
-                      placeholder="12 or https://github.com/owner/repo/issues/12"
+                      placeholder={providerMeta.placeholder}
                       onKeyDown={(event) => {
                         if (event.key === "Enter") {
                           event.preventDefault();
                           void loadIssue();
                         }
                       }}
-                      onChange={(event) => {
-                        setIssueRef(event.target.value);
-                        // Editing the reference retires any preview still in flight.
-                        issueRequestId.current += 1;
-                        setLoadingIssue(false);
-                        setIssue(null);
-                        setIssueError(null);
-                        setCopyState("idle");
-                      }}
+                      onChange={(event) => handleIssueRefChange(event.target.value)}
                     />
                   </label>
+                  {detectedIssue ? (
+                    <p
+                      data-testid="detected-issue-ref"
+                      className="text-[10px] text-muted-foreground"
+                    >
+                      Detected {ISSUE_TRACKER_PROVIDER_META[detectedIssue.provider].label} · {detectedIssue.key}
+                    </p>
+                  ) : null}
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
@@ -1283,6 +1408,18 @@ export function AddWorktreeDialog({
                   {issue ? (
                     <div className="space-y-1" aria-label="Issue preview">
                       <p className="selectable text-[11px] font-medium text-foreground">{issue.title}</p>
+                      {(issue.state || issue.labels.length > 0) ? (
+                        <div className="flex flex-wrap items-center gap-1 text-[10px] text-muted-foreground">
+                          {issue.state ? (
+                            <span className="rounded bg-muted px-1.5 py-0.5">{issue.state}</span>
+                          ) : null}
+                          {issue.labels.map((label) => (
+                            <span key={label} className="rounded border border-border/60 px-1.5 py-0.5">
+                              {label}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
                       <p className="selectable break-all font-mono text-[10px] text-muted-foreground">{issue.url}</p>
                       <pre className="selectable max-h-24 overflow-auto whitespace-pre-wrap break-words rounded bg-muted/40 p-1.5 font-mono text-[10px] text-muted-foreground">
                         {issue.body || "No description."}
@@ -1314,7 +1451,7 @@ export function AddWorktreeDialog({
               disabled={submitting || (!isRemote && loadingBranches) || !slug.trim()}
               className="h-7 rounded-md bg-primary px-3 text-xs font-medium text-primary-foreground disabled:opacity-45"
             >
-              Create Worktree{issue ? ` from Issue #${issue.number}` : ""}
+              Create Worktree{issue ? ` from Issue ${issue.key}` : ""}
             </button>
           ) : null}
         </div>

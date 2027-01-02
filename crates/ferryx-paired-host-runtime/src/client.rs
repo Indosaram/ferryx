@@ -2209,7 +2209,7 @@ impl MachineClient {
             _ = cancelled.changed() => Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
             result = async {
                 if prefer_direct_mux {
-                    let _ = super::secure_http::promote_mux_to_direct(&target).await;
+                    let _ = super::secure_http::promote_mux_to_direct_for_path(&target, &path).await;
                 }
                 super::secure_http::open_secure_websocket_with_path(&target, &path, rd_share, config)
                     .await

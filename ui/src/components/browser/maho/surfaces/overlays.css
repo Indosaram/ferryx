@@ -79,6 +79,8 @@ div.maho-switcher-backdrop {
 }
 
 .maho-command-backdrop .maho-command-search-row:focus-within {
+  outline: 1.5px solid transparent;
+  outline-offset: -1.5px;
   border-color: var(--ring);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--ring) 25%, transparent);
 }

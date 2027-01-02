@@ -10,7 +10,8 @@ pub use ferryx_daemon::daemon::{
     owner_admission, parent_notice, perf_counters, pid1_init, proxy, reaper, rescue,
     resource_usage, rollback, runtime_stage, session_lifecycle, session_service, sidebar_snapshot,
     split_journal, supervisor, supervisor_peer, supervisor_peer_win, supervisor_windows,
-    tunnel_dispatch, update_pending, workload_window, workspace_service, MachineServices,
+    tunnel_dispatch, turn_checkpoint, update_pending, workload_window, workspace_service,
+    MachineServices,
 };
 #[cfg(unix)]
 pub use ferryx_daemon::daemon::{

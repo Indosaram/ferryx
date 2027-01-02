@@ -921,6 +921,9 @@ pub fn reply_warnings(reply: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+#[cfg(any(unix, windows))]
+const CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Writes one control line and reads the reply. The daemon process is not signaled.
 #[cfg(unix)]
 pub async fn send_control(path: &std::path::Path, op: ControlOp) -> Result<String> {
@@ -934,12 +937,63 @@ pub async fn send_control(path: &std::path::Path, op: ControlOp) -> Result<Strin
         .map_err(|error| HubError::message(error.to_string()))?;
     let mut reader = tokio::io::BufReader::new(stream);
     let mut response = String::new();
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        reader.read_line(&mut response),
-    )
-    .await
-    .map_err(|_| HubError::message("hub control timed out"))?
-    .map_err(|error| HubError::message(error.to_string()))?;
+    tokio::time::timeout(CONTROL_TIMEOUT, reader.read_line(&mut response))
+        .await
+        .map_err(|_| HubError::message("hub control timed out"))?
+        .map_err(|error| HubError::message(error.to_string()))?;
     Ok(response)
+}
+
+/// Writes one control line over the current user's Windows control named pipe and reads the reply.
+/// The daemon process is not signaled.
+#[cfg(windows)]
+pub async fn send_control(path: &std::path::Path, op: ControlOp) -> Result<String> {
+    let path = path.to_path_buf();
+    let line = control_line(op);
+    crate::running_bot::spawn_blocking(move || {
+        crate::supervisor::command_guard::windows::exchange(&path, &line, CONTROL_TIMEOUT)
+    })
+    .await
+    .map_err(|error| HubError::message(format!("hub control task failed: {error}")))?
+    .map_err(|error| {
+        if error.kind() == std::io::ErrorKind::TimedOut {
+            HubError::message("hub control timed out")
+        } else {
+            HubError::message(error.to_string())
+        }
+    })
+}
+
+#[cfg(all(test, windows))]
+mod windows_control_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn send_control_round_trips_over_windows_control_pipe() {
+        let dir =
+            std::env::temp_dir().join(format!("hub-win-control-{}", uuid::Uuid::new_v4().simple()));
+        let socket = dir.join("control.sock");
+        let pipe = crate::supervisor::command_guard::windows::ControlPipe::new(&socket).unwrap();
+        let mut server = pipe.instance(true).unwrap();
+        let server_task = crate::running_bot::spawn(async move {
+            server.connect().await.unwrap();
+            let mut reader = tokio::io::BufReader::new(server);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let mut stream = reader.into_inner();
+            stream
+                .write_all(b"{\"status\":\"ok\",\"op\":\"status\",\"running\":true}\n")
+                .await
+                .unwrap();
+            let mut eof = [0u8; 1];
+            let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut eof).await;
+            line
+        });
+
+        let reply = send_control(&socket, ControlOp::Status).await.unwrap();
+        assert!(reply_ok(&reply), "{reply}");
+        let received = server_task.await.unwrap();
+        assert_eq!(received.trim(), "{\"op\":\"status\"}");
+    }
 }

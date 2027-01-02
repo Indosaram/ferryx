@@ -109,6 +109,7 @@ pub fn run_shared_command(args: &[String]) -> Option<i32> {
     let code = match args.get(1)?.as_str() {
         "ask" => super::ask::run_ask_cli(args),
         super::why::WHY_SUBCOMMAND => super::why::run_why_cli(args),
+        "worktree" => super::worktree::run_worktree_cli(args),
         super::run_window::RUN_SUBCOMMAND => super::run_window::run_window_cli(args),
         "hub" => crate::hub_runtime::run_hub_cli(args),
         #[cfg(feature = "hub")]

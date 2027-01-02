@@ -1,6 +1,6 @@
 ---
 title: Pricing & Plans
-description: Transparent pricing for Ferryx managed relay and remote terminal access. Local use and self-hosted relays remain perpetually free.
+description: Pricing for Ferryx's hosted managed relay network. The desktop app, CLI, mobile app, and self-hosted relay are MIT open source for any company size.
 ---
 
 import pricingData from '../../../data/pricing.json';
@@ -27,12 +27,8 @@ Our commercial hosted relay network allows connecting remote machines, accessing
 **Only the Free plan is available today, covering up to {pricingData.plans.free.machine_limit} registered machines.** Paid checkout is not open yet: Pro and Team are coming soon, the machine limits below are final, but their prices are planned. Business and Enterprise are not priced yet; see [Business and Enterprise](#4-business-and-enterprise) below.
 :::
 
-:::caution[Company Use]
-Ferryx is free for individuals, education, open-source work, non-profits, and companies with fewer than 50 employees and contractors and less than USD 5M in annual revenue. Larger companies need the Team plan or higher to use Ferryx for work, starting 90 days after the Team plan opens; until then, work use stays free. See the [license](https://github.com/Indosaram/ferryx/blob/main/LICENSE) and the [license FAQ](/docs/license/) for common cases.
-:::
-
-:::tip[Local and Self-Hosted are Perpetually Free]
-**Local terminal multiplexing and self-hosted relays are free under the Ferryx License, a source-available license.** Running Ferryx locally on your machine or hosting your own relay instance (`FERRYX_DEPLOYMENT_MODE=selfhost`) requires no account, no subscription, and enforces no machine limits.
+:::tip[MIT Open Source — Free for Every Company Size]
+**The Ferryx desktop app, headless CLI, mobile app, and self-hosted relay are open source under the OSI-approved [MIT License](https://github.com/Indosaram/ferryx/blob/main/LICENSE).** Individuals and organizations of any size can run Ferryx locally or host their own relay (`FERRYX_DEPLOYMENT_MODE=selfhost`) free of charge, with no company-size cap, no account, and no machine limits. Paid plans below cover only the **official hosted managed relay network**, pooled cloud machine capacity, and enterprise support/SSO. See the [license FAQ](/docs/license/) and [trademark policy](https://github.com/Indosaram/ferryx/blob/main/TRADEMARK.md).
 :::
 
 ---
@@ -77,7 +73,7 @@ Ferryx is free for individuals, education, open-source work, non-profits, and co
 - **Minimum Seats:** {pricingData.plans.team.min_seats} seats.
 - **Pooled Machine Capacity:** Each seat contributes {pricingData.plans.team.hosts_per_seat} machines to an organization-wide pool (e.g., a 5-seat team shares 50 connected machines across all members).
 - **Team Host Expansion:** Additional host packs (+{pricingData.plans.team.extra_host_pack.hosts} machines), planned at {formatPrice(pricingData.plans.team.extra_host_pack.annual, ' / year')} per pack.
-- **Management:** Organization owner and admin roles, centralized member invitations, and shared license enforcement.
+- **Management:** Organization owner and admin roles, centralized member invitations, and shared team capacity management for the official hosted relay.
 
 ### 4. Business and Enterprise
 - **Business (waitlist):** {pricingData.plans.business.description} Minimum {pricingData.plans.business.min_seats} seats.

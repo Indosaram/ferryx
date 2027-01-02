@@ -636,6 +636,22 @@ function isWireU64(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
+/** Additive lightweight `inputAck` frame carrying a monotonic `inputSeq` (older clients ignore it). */
+export type SimpleInputAckMessage = {
+  readonly type: "inputAck";
+  readonly inputSeq: number;
+};
+
+/** Parses an additive lightweight `{"type":"inputAck","inputSeq":N}` frame, ignoring unknown fields. */
+export function parseSimpleInputAck(value: unknown): SimpleInputAckMessage | null {
+  if (typeof value !== "object" || value === null) return null;
+  const frame = value as Record<string, unknown>;
+  if (frame.type === "inputAck" && isWireU64(frame.inputSeq) && frame.inputSeq >= 1) {
+    return { type: "inputAck", inputSeq: frame.inputSeq };
+  }
+  return null;
+}
+
 /** Parses an untrusted control frame as `inputAck` / `inputReset`; anything else is `null`. */
 export function parseInputControlMessage(value: unknown): InputAckMessage | InputResetMessage | null {
   if (typeof value !== "object" || value === null) return null;

@@ -63,7 +63,7 @@ Any other command still runs in a pane: a test runner, a migration script, or an
 
 ## How this fits Ferryx today
 
-Ferryx is a source-available desktop terminal under the Ferryx License, free for individuals and small companies, written in Rust on Tauri v2 with a headless daemon. Comparisons on this site stick to licensing, architecture, and workflow facts rather than unmeasured performance claims.
+Ferryx is an open-source desktop terminal under the MIT License, free for individuals and companies of any size, written in Rust on Tauri v2 with a headless daemon. Comparisons on this site stick to licensing, architecture, and workflow facts rather than unmeasured performance claims.
 
 Ferryx ships calendar-versioned releases for macOS (arm64 DMG), Windows (x64 installer), and Linux (AppImage and .deb). The desktop shell, daemon, and optional `ferryx-cli` headless binary are described with sources on the [product facts](/docs/facts/) page. If you are new to the workspace model, start with the [introduction](/docs/introduction/); if you want the mechanical details of sessions and replay, read [technical architecture](/docs/architecture/).
 
@@ -81,11 +81,11 @@ Editorial policy: unmeasured numbers go stale and mislead. Claims here map to so
 
 ### Is Ferryx open source or source-available?
 
-Source-available under the Ferryx License, which is not an OSI license. It is free for individuals, education, open-source work, non-profits, and companies under 50 people and USD 5M revenue; larger companies need a Team subscription for work use. Releases before the change remain under SUL-1.0.
+Open source under the OSI-approved MIT License, free for individuals and companies of any size (including self-hosting `ferryx-relay`). Trademarks and official hosted service branding (`ferryx.dev` / `relay.ferryx.dev`) are covered separately by `TRADEMARK.md`. Earlier releases shipped under the Ferryx License 1.0 or SUL-1.0 remain under their original release license.
 
 ### Which tool should I pick?
 
-Write down your constraints first. If you need OSI copyleft, a tool with AGPL/MIT client code may fit better than source-available Ferryx; if you need daemon-owned sessions and worktree isolation today, evaluate Ferryx against that checklist.
+Write down your constraints first. If you need copyleft terms, an AGPL-licensed client may fit better than MIT-licensed Ferryx; if you need daemon-owned sessions and worktree isolation today, evaluate Ferryx against that checklist.
 
 ## Limits and non-goals
 

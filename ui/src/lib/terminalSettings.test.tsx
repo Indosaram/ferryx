@@ -25,6 +25,7 @@ vi.mock("./tauri", () => ({
 import {
   DEFAULT_TERMINAL_SETTINGS,
   TERMINAL_BACKGROUND_STORAGE_KEY,
+  TERMINAL_PERSIST_SCROLLBACK_STORAGE_KEY,
   TERMINAL_SETTINGS_STORAGE_KEY,
   applyCachedTerminalBackground,
   fetchCachedNativePreferences,
@@ -165,6 +166,7 @@ describe("terminal settings", () => {
       shell: null,
       scrollback: null,
       scrollbackCompression: null,
+      persistScrollbackAcrossReboots: null,
     });
 
     act(() => result.current.updateSettings({ fontSize: 17 }));
@@ -176,6 +178,7 @@ describe("terminal settings", () => {
         shell: null,
         scrollback: null,
         scrollbackCompression: null,
+        persistScrollbackAcrossReboots: null,
       }),
     );
 
@@ -188,6 +191,7 @@ describe("terminal settings", () => {
         shell: "pwsh",
         scrollback: null,
         scrollbackCompression: null,
+        persistScrollbackAcrossReboots: null,
       }),
     );
 
@@ -372,6 +376,44 @@ describe("terminal settings", () => {
     await waitFor(() =>
       expect(native.applyTerminalOverrides).toHaveBeenLastCalledWith(
         expect.objectContaining({ scrollbackCompression: false }),
+      ),
+    );
+  });
+
+  it("resolves, persists under ferryx.terminal.persistScrollbackAcrossReboots, and pushes reboot scrollback preservation", async () => {
+    expect(TERMINAL_PERSIST_SCROLLBACK_STORAGE_KEY).toBe("ferryx.terminal.persistScrollbackAcrossReboots");
+    expect(DEFAULT_TERMINAL_SETTINGS.persistScrollbackAcrossReboots).toBeNull();
+    expect(resolveTerminalSettings(DEFAULT_TERMINAL_SETTINGS, ghosttyPreferences).persistScrollbackAcrossReboots).toBe(true);
+    expect(
+      resolveTerminalSettings(DEFAULT_TERMINAL_SETTINGS, {
+        ...ghosttyPreferences,
+        persistScrollbackAcrossReboots: false,
+      }).persistScrollbackAcrossReboots,
+    ).toBe(false);
+
+    localStorage.setItem(TERMINAL_PERSIST_SCROLLBACK_STORAGE_KEY, "false");
+    expect(loadTerminalSettings().persistScrollbackAcrossReboots).toBe(false);
+
+    localStorage.clear();
+    const { result } = renderHook(() => useTerminalSettings());
+    await waitFor(() => expect(native.applyTerminalOverrides).toHaveBeenCalled());
+
+    act(() => result.current.updateSettings({ persistScrollbackAcrossReboots: false }));
+
+    expect(result.current.settings.persistScrollbackAcrossReboots).toBe(false);
+    expect(localStorage.getItem(TERMINAL_PERSIST_SCROLLBACK_STORAGE_KEY)).toBe("false");
+    await waitFor(() =>
+      expect(native.applyTerminalOverrides).toHaveBeenLastCalledWith(
+        expect.objectContaining({ persistScrollbackAcrossReboots: false }),
+      ),
+    );
+
+    act(() => result.current.updateSettings({ persistScrollbackAcrossReboots: true }));
+    expect(result.current.settings.persistScrollbackAcrossReboots).toBe(true);
+    expect(localStorage.getItem(TERMINAL_PERSIST_SCROLLBACK_STORAGE_KEY)).toBe("true");
+    await waitFor(() =>
+      expect(native.applyTerminalOverrides).toHaveBeenLastCalledWith(
+        expect.objectContaining({ persistScrollbackAcrossReboots: true }),
       ),
     );
   });

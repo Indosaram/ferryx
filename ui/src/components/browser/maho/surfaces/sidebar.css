@@ -38,8 +38,8 @@ aside.maho-sidebar,
 
 /* ---- Focus-visible hygiene ---------------------------------------------- */
 
-.maho-sidebar button:focus,
-.maho-sidebar select:focus {
+.maho-sidebar button:focus:not(:focus-visible),
+.maho-sidebar select:focus:not(:focus-visible) {
   outline: none;
 }
 
@@ -56,7 +56,9 @@ aside.maho-sidebar,
 .maho-sidebar .maho-favorite-tile__action:focus-visible,
 .maho-sidebar .maho-tab-row__main:focus-visible,
 .maho-sidebar .maho-action-row > button:focus-visible,
-.maho-sidebar .maho-sync-status:focus-visible {
+.maho-sidebar .maho-sync-status:focus-visible,
+.maho-sidebar .maho-agent-tabs button:focus-visible,
+.maho-sidebar .maho-registry-error__dismiss:focus-visible {
   outline: 1.5px solid var(--ring);
   outline-offset: -1.5px;
 }
@@ -364,7 +366,8 @@ aside.maho-sidebar,
 }
 
 .maho-sidebar .maho-space-header__input:focus {
-  outline: none;
+  outline: 1.5px solid transparent;
+  outline-offset: -1.5px;
   border-color: var(--ring);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--ring) 25%, transparent);
 }
@@ -726,7 +729,6 @@ aside.maho-sidebar,
 }
 
 .maho-sidebar .maho-create-space-pane__icons button[aria-pressed="true"] {
-  outline: none;
   background-color: var(--accent);
   border-color: var(--ring);
   color: var(--accent-foreground, var(--foreground));
@@ -803,6 +805,8 @@ aside.maho-sidebar,
 }
 
 .maho-sidebar .maho-create-space-pane__name:focus-within {
+  outline: 1.5px solid transparent;
+  outline-offset: -1.5px;
   border-color: var(--ring);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--ring) 25%, transparent);
 }

@@ -6,10 +6,9 @@
 //! [`ferryx_notify::MuteStore`], [`ferryx_notify::AlertLoudness`], and at-most-once episode
 //! claims apply identically across every path.
 
-use crate::apns::{ApnsPayload, ApnsSubscription, SharedApns};
 use crate::push::{
     attention_notification, decision_notification, AgentStateNotification, AlertLoudness,
-    FinishedMode, PushKind, PushService, PushStore, SendOutcome,
+    FinishedMode, PreparedPush, PushKind, PushService, PushStore, PushSubscription, SendOutcome,
 };
 use ferryx_hub_proto::supervisor::panel_contract::SessionRef;
 use ferryx_hub_proto::supervisor::push_policy::{
@@ -69,7 +68,7 @@ fn from_notify_loudness(loudness: NotifyLoudness) -> AlertLoudness {
     }
 }
 
-fn to_notify_prefs(sub: &ApnsSubscription) -> MobilePushPrefs {
+fn to_notify_prefs(sub: &PushSubscription) -> MobilePushPrefs {
     MobilePushPrefs {
         needs_input: sub.needs_input,
         finished_mode: match sub.finished_mode {
@@ -84,10 +83,6 @@ fn to_notify_prefs(sub: &ApnsSubscription) -> MobilePushPrefs {
             error: sub.loudness.error.map(to_notify_loudness),
         },
     }
-}
-
-fn apns_alert_key(token: &str) -> String {
-    format!("apns:{token}")
 }
 
 pub fn is_local_host_id(host_id: &str) -> bool {
@@ -118,12 +113,10 @@ pub fn session_matches(candidate: &str, ack_target: &str) -> bool {
     }
 }
 
-enum OutboundApnsJob {
+enum OutboundPushJob {
     Send {
         state: Arc<dyn PushGatewayView>,
-        sender: SharedApns,
-        sub: ApnsSubscription,
-        payload: ApnsPayload,
+        prepared: PreparedPush,
         log_context: &'static str,
         done: Option<oneshot::Sender<SendOutcome>>,
     },
@@ -195,7 +188,7 @@ enum PushCommand {
     },
     SendTestPush {
         state: Weak<dyn PushGatewayView>,
-        sub: ApnsSubscription,
+        sub: PushSubscription,
         notification: AgentStateNotification,
         reply: oneshot::Sender<Result<oneshot::Receiver<SendOutcome>, SendOutcome>>,
     },
@@ -232,7 +225,7 @@ struct PushActorInner {
     members_by_structural_key: HashMap<String, BTreeMap<String, BTreeSet<String>>>,
     alert_last_sent: HashMap<String, Instant>,
     alert_held: HashMap<String, Vec<HeldBatchAlert>>,
-    outbound_queues: HashMap<String, mpsc::UnboundedSender<OutboundApnsJob>>,
+    outbound_queues: HashMap<String, mpsc::UnboundedSender<OutboundPushJob>>,
     chat_dispatch_seq: u64,
     goal_dispatch_seq: u64,
 }
@@ -263,7 +256,7 @@ impl PushActorInner {
         &mut self,
         state: &Arc<dyn PushGatewayView>,
         device_id: &str,
-        job: OutboundApnsJob,
+        job: OutboundPushJob,
     ) {
         let job = if let Some(tx) = self.outbound_queues.get(device_id) {
             match tx.send(job) {
@@ -280,24 +273,19 @@ impl PushActorInner {
             self.outbound_queues
                 .retain(|id, tx| !tx.is_closed() && state.live_device(id).is_some());
         }
-        let (tx, mut rx) = mpsc::unbounded_channel::<OutboundApnsJob>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<OutboundPushJob>();
         let _ = tx.send(job);
         self.outbound_queues.insert(device_id.to_string(), tx);
         tokio::spawn(async move {
             while let Some(job) = rx.recv().await {
                 match job {
-                    OutboundApnsJob::Send {
+                    OutboundPushJob::Send {
                         state,
-                        sender,
-                        sub,
-                        payload,
+                        prepared,
                         log_context,
                         done,
                     } => {
-                        let outcome = state
-                            .push_service()
-                            .dispatch_apns_payload(&sender, &sub, &payload)
-                            .await;
+                        let outcome = state.push_service().dispatch_prepared_push(&prepared).await;
                         if let SendOutcome::Failed(ref error) = outcome {
                             tracing::warn!("{log_context} failed: {error}");
                         }
@@ -306,7 +294,7 @@ impl PushActorInner {
                         }
                     }
                     #[cfg(any(test, feature = "test-support"))]
-                    OutboundApnsJob::Barrier(done) => {
+                    OutboundPushJob::Barrier(done) => {
                         let _ = done.send(());
                     }
                 }
@@ -319,7 +307,7 @@ impl PushActorInner {
         let mut barriers = Vec::with_capacity(self.outbound_queues.len());
         self.outbound_queues.retain(|_, tx| {
             let (done_tx, done_rx) = oneshot::channel();
-            if tx.send(OutboundApnsJob::Barrier(done_tx)).is_ok() {
+            if tx.send(OutboundPushJob::Barrier(done_tx)).is_ok() {
                 barriers.push(done_rx);
                 true
             } else {
@@ -517,7 +505,7 @@ impl PushActorInner {
         kind: NotifyPushKind,
         episode_id: &str,
         muted: bool,
-        sub: &ApnsSubscription,
+        sub: &PushSubscription,
         desktop_presence: DesktopPresenceSummary,
         turn_duration_ms: Option<u64>,
         now: Instant,
@@ -542,7 +530,7 @@ impl PushActorInner {
         kind: NotifyPushKind,
         episode_id: &str,
         muted: bool,
-        sub: &ApnsSubscription,
+        sub: &PushSubscription,
         desktop_presence: DesktopPresenceSummary,
         turn_duration_ms: Option<u64>,
         now: Instant,
@@ -924,11 +912,11 @@ impl PushActor {
     }
 
     /// Routes an explicit test push through the serialized actor and per-device FIFO outbound
-    /// queue so `seal_seq` allocation and APNs delivery stay strictly ordered with alerts/clears.
+    /// queue so `seal_seq` allocation and push delivery stay strictly ordered with alerts/clears.
     pub async fn send_test_push(
         &self,
         state: &Arc<dyn PushGatewayView>,
-        sub: ApnsSubscription,
+        sub: PushSubscription,
         notification: AgentStateNotification,
     ) -> SendOutcome {
         self.ensure_started();
@@ -1246,12 +1234,13 @@ async fn handle_dispatch_decision(
     now: Instant,
     track_completion: bool,
 ) -> DispatchAck {
-    let Some(sender) = state.push_service().apns().await else {
+    let apns_sender = state.push_service().apns().await;
+    if apns_sender.is_none() && state.push_service().relay().is_none() {
         return DispatchAck {
             enqueued: 0,
             completions: Vec::new(),
         };
-    };
+    }
     let visible: Vec<(&String, bool)> = session_refs
         .iter()
         .map(|session_ref| (session_ref, state.ref_is_machine_owned(session_ref)))
@@ -1259,7 +1248,7 @@ async fn handle_dispatch_decision(
     let desktop_presence = state.desktop_presence_summary(now);
 
     let mut targets = Vec::new();
-    for sub in state.push_service().store.list_apns() {
+    for sub in state.push_service().store.list_subscriptions() {
         let Some(device) = state.live_device(&sub.device_id) else {
             continue;
         };
@@ -1312,10 +1301,10 @@ async fn handle_dispatch_decision(
         };
         match state
             .push_service()
-            .prepare_apns_payload_with_options(&sub, &notification, loudness, &skey)
+            .prepare_push_payload(apns_sender.as_ref(), &sub, &notification, loudness, &skey)
             .await
         {
-            Ok(payload) => {
+            Ok(prepared) => {
                 inner.record_delivered(&refs, &skey, &sub.device_id);
                 let done = if track_completion {
                     let (done_tx, done_rx) = oneshot::channel();
@@ -1328,11 +1317,9 @@ async fn handle_dispatch_decision(
                 inner.enqueue_outbound(
                     state,
                     &device_id,
-                    OutboundApnsJob::Send {
+                    OutboundPushJob::Send {
                         state: Arc::clone(state),
-                        sender: Arc::clone(&sender),
-                        sub,
-                        payload,
+                        prepared,
                         log_context: "phone push",
                         done,
                     },
@@ -1358,12 +1345,13 @@ async fn handle_dispatch_attention(
     track_completion: bool,
     weak_tx: &mpsc::WeakUnboundedSender<PushCommand>,
 ) -> DispatchAck {
-    let Some(sender) = state.push_service().apns().await else {
+    let apns_sender = state.push_service().apns().await;
+    if apns_sender.is_none() && state.push_service().relay().is_none() {
         return DispatchAck {
             enqueued: 0,
             completions: Vec::new(),
         };
-    };
+    }
     let push_kind = PushKind::from_alert_kind(edge.kind);
     let notify_kind = match push_kind {
         PushKind::Decision => NotifyPushKind::Decision,
@@ -1384,7 +1372,7 @@ async fn handle_dispatch_attention(
     let mut apns_now = Vec::new();
     let mut flushes = Vec::new();
 
-    for sub in state.push_service().store.list_apns() {
+    for sub in state.push_service().store.list_subscriptions() {
         let Some(device) = state.live_device(&sub.device_id) else {
             continue;
         };
@@ -1403,7 +1391,7 @@ async fn handle_dispatch_attention(
             false,
         ) {
             MobileDeliveryDecision::EmitMobilePush { loudness } => {
-                let key = apns_alert_key(&sub.token);
+                let key = sub.alert_key();
                 let held_seq = state.current_foreground_visit_seq();
                 match inner.alert_window(&key, held_template(), held_seq, now) {
                     WindowVerdict::Send => {
@@ -1466,10 +1454,10 @@ async fn handle_dispatch_attention(
         );
         match state
             .push_service()
-            .prepare_apns_payload_with_options(&sub, &notification, loudness, &skey)
+            .prepare_push_payload(apns_sender.as_ref(), &sub, &notification, loudness, &skey)
             .await
         {
-            Ok(payload) => {
+            Ok(prepared) => {
                 inner.record_delivered(&refs, &skey, &sub.device_id);
                 let done = if track_completion {
                     let (done_tx, done_rx) = oneshot::channel();
@@ -1482,11 +1470,9 @@ async fn handle_dispatch_attention(
                 inner.enqueue_outbound(
                     state,
                     &device_id,
-                    OutboundApnsJob::Send {
+                    OutboundPushJob::Send {
                         state: Arc::clone(state),
-                        sender: Arc::clone(&sender),
-                        sub,
-                        payload,
+                        prepared,
                         log_context: "attention push",
                         done,
                     },
@@ -1522,9 +1508,9 @@ async fn handle_flush_alert_batch(
     let Some(sub) = state
         .push_service()
         .store
-        .list_apns()
+        .list_subscriptions()
         .into_iter()
-        .find(|sub| apns_alert_key(&sub.token) == key)
+        .find(|sub| sub.alert_key() == key)
     else {
         return empty();
     };
@@ -1535,9 +1521,10 @@ async fn handle_flush_alert_batch(
     let desktop_presence = state.desktop_presence_summary(now);
     let prefs = to_notify_prefs(&sub);
 
-    let Some(sender) = state.push_service().apns().await else {
+    let apns_sender = state.push_service().apns().await;
+    if apns_sender.is_none() && state.push_service().relay().is_none() {
         return empty();
-    };
+    }
 
     let mut enqueued = 0;
     let mut completions = Vec::new();
@@ -1608,10 +1595,10 @@ async fn handle_flush_alert_batch(
         };
         match state
             .push_service()
-            .prepare_apns_payload_with_options(&sub, &notification, loudness, &skey)
+            .prepare_push_payload(apns_sender.as_ref(), &sub, &notification, loudness, &skey)
             .await
         {
-            Ok(payload) => {
+            Ok(prepared) => {
                 inner.record_delivered(&refs, &skey, &sub.device_id);
                 let done = if track_completion {
                     let (done_tx, done_rx) = oneshot::channel();
@@ -1624,11 +1611,9 @@ async fn handle_flush_alert_batch(
                 inner.enqueue_outbound(
                     state,
                     &device_id,
-                    OutboundApnsJob::Send {
+                    OutboundPushJob::Send {
                         state: Arc::clone(state),
-                        sender: Arc::clone(&sender),
-                        sub: sub.clone(),
-                        payload,
+                        prepared,
                         log_context: "attention push",
                         done,
                     },
@@ -1655,12 +1640,13 @@ async fn handle_dispatch_goal_report(
     now: Instant,
     track_completion: bool,
 ) -> DispatchAck {
-    let Some(sender) = state.push_service().apns().await else {
+    let apns_sender = state.push_service().apns().await;
+    if apns_sender.is_none() && state.push_service().relay().is_none() {
         return DispatchAck {
             enqueued: 0,
             completions: Vec::new(),
         };
-    };
+    }
     inner.goal_dispatch_seq = inner.goal_dispatch_seq.saturating_add(1);
     let episode_id = format!(
         "goal:{goal_id}:{goal_state_label}:{}",
@@ -1681,7 +1667,7 @@ async fn handle_dispatch_goal_report(
     let goal_key = goal_id.to_string();
     let mut enqueued = 0;
     let mut completions = Vec::new();
-    for sub in state.push_service().store.list_apns() {
+    for sub in state.push_service().store.list_subscriptions() {
         let Some(device) = state.live_device(&sub.device_id) else {
             continue;
         };
@@ -1701,7 +1687,8 @@ async fn handle_dispatch_goal_report(
             MobileDeliveryDecision::EmitMobilePush { loudness } => {
                 match state
                     .push_service()
-                    .prepare_apns_payload_with_options(
+                    .prepare_push_payload(
+                        apns_sender.as_ref(),
                         &sub,
                         &notification,
                         from_notify_loudness(loudness),
@@ -1709,7 +1696,7 @@ async fn handle_dispatch_goal_report(
                     )
                     .await
                 {
-                    Ok(payload) => {
+                    Ok(prepared) => {
                         inner.record_delivered(
                             std::slice::from_ref(&goal_key),
                             &skey,
@@ -1726,11 +1713,9 @@ async fn handle_dispatch_goal_report(
                         inner.enqueue_outbound(
                             state,
                             &device_id,
-                            OutboundApnsJob::Send {
+                            OutboundPushJob::Send {
                                 state: Arc::clone(state),
-                                sender: Arc::clone(&sender),
-                                sub,
-                                payload,
+                                prepared,
                                 log_context: "goal report push",
                                 done,
                             },
@@ -1798,16 +1783,17 @@ async fn dispatch_subject_notice(
     now: Instant,
     track_completion: bool,
 ) -> DispatchAck {
-    let Some(sender) = state.push_service().apns().await else {
+    let apns_sender = state.push_service().apns().await;
+    if apns_sender.is_none() && state.push_service().relay().is_none() {
         return DispatchAck {
             enqueued: 0,
             completions: Vec::new(),
         };
-    };
+    }
     let desktop_presence = state.desktop_presence_summary(now);
     let mut enqueued = 0;
     let mut completions = Vec::new();
-    for sub in state.push_service().store.list_apns() {
+    for sub in state.push_service().store.list_subscriptions() {
         let Some(device) = state.live_device(&sub.device_id) else {
             continue;
         };
@@ -1827,7 +1813,8 @@ async fn dispatch_subject_notice(
             MobileDeliveryDecision::EmitMobilePush { loudness } => {
                 match state
                     .push_service()
-                    .prepare_apns_payload_with_options(
+                    .prepare_push_payload(
+                        apns_sender.as_ref(),
                         &sub,
                         &notice.notification,
                         from_notify_loudness(loudness),
@@ -1835,7 +1822,7 @@ async fn dispatch_subject_notice(
                     )
                     .await
                 {
-                    Ok(payload) => {
+                    Ok(prepared) => {
                         inner.record_delivered(
                             std::slice::from_ref(&notice.notification.agent_id),
                             &notice.skey,
@@ -1852,11 +1839,9 @@ async fn dispatch_subject_notice(
                         inner.enqueue_outbound(
                             state,
                             &device_id,
-                            OutboundApnsJob::Send {
+                            OutboundPushJob::Send {
                                 state: Arc::clone(state),
-                                sender: Arc::clone(&sender),
-                                sub,
-                                payload,
+                                prepared,
                                 log_context: notice.log_context,
                                 done,
                             },
@@ -1882,23 +1867,19 @@ async fn dispatch_subject_notice(
 async fn handle_send_test_push(
     inner: &mut PushActorInner,
     state: &Arc<dyn PushGatewayView>,
-    sub: ApnsSubscription,
+    sub: PushSubscription,
     notification: &AgentStateNotification,
 ) -> Result<oneshot::Receiver<SendOutcome>, SendOutcome> {
-    let Some(sender) = state.push_service().apns().await else {
-        return Err(SendOutcome::Failed(
-            "APNs is not configured on this computer, so the test alert was not sent".into(),
-        ));
-    };
+    let apns_sender = state.push_service().apns().await;
     let loudness = notification.loudness(&sub.loudness);
     let skey = ferryx_remote_core::push_seal::structural_key(
         &notification.state,
         &notification.agent_id,
         &notification.state,
     );
-    let payload = state
+    let prepared = state
         .push_service()
-        .prepare_apns_payload_with_options(&sub, notification, loudness, &skey)
+        .prepare_push_payload(apns_sender.as_ref(), &sub, notification, loudness, &skey)
         .await
         .map_err(SendOutcome::Failed)?;
     let (done_tx, done_rx) = oneshot::channel();
@@ -1906,11 +1887,9 @@ async fn handle_send_test_push(
     inner.enqueue_outbound(
         state,
         &device_id,
-        OutboundApnsJob::Send {
+        OutboundPushJob::Send {
             state: Arc::clone(state),
-            sender,
-            sub,
-            payload,
+            prepared,
             log_context: "test push",
             done: Some(done_tx),
         },
@@ -1932,9 +1911,10 @@ async fn handle_acknowledge_session(
     if targets.is_empty() {
         return 0;
     }
-    let Some(sender) = state.push_service().apns().await else {
+    let apns_sender = state.push_service().apns().await;
+    if apns_sender.is_none() && state.push_service().relay().is_none() {
         return 0;
-    };
+    }
     let mut enqueued = 0;
     for (skey, device_ids) in targets {
         for device_id in device_ids {
@@ -1947,21 +1927,23 @@ async fn handle_acknowledge_session(
             {
                 continue;
             }
-            for sub in state.push_service().store.apns_for_device(&device_id) {
+            for sub in state
+                .push_service()
+                .store
+                .subscriptions_for_device(&device_id)
+            {
                 match state
                     .push_service()
-                    .prepare_clear_apns_payload(&sub, &skey)
+                    .prepare_clear_payload(apns_sender.as_ref(), &sub, &skey)
                     .await
                 {
-                    Ok(Some(payload)) => {
+                    Ok(Some(prepared)) => {
                         inner.enqueue_outbound(
                             state,
                             &device_id,
-                            OutboundApnsJob::Send {
+                            OutboundPushJob::Send {
                                 state: Arc::clone(state),
-                                sender: Arc::clone(&sender),
-                                sub,
-                                payload,
+                                prepared,
                                 log_context: "clear push withdrawal",
                                 done: None,
                             },
@@ -1977,4 +1959,205 @@ async fn handle_acknowledge_session(
         }
     }
     enqueued
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::push::{
+        RelayPushError, RelayPushOutcome, RelayPushPlatform, RelayPushRequest, RelayPushSender,
+    };
+
+    struct MockGateway {
+        push: Arc<PushService>,
+    }
+
+    #[async_trait::async_trait]
+    impl PushGatewayView for MockGateway {
+        fn push_service(&self) -> &Arc<PushService> {
+            &self.push
+        }
+        fn live_device(&self, _device_id: &str) -> Option<DeviceInfo> {
+            None
+        }
+        fn device_sees_session(&self, _device: &DeviceInfo, _machine_owned: bool) -> bool {
+            true
+        }
+        fn mobile_device_presence(&self, _device_id: &str, _now: Instant) -> MobileDevicePresence {
+            MobileDevicePresence::default()
+        }
+        fn desktop_presence_summary(&self, _now: Instant) -> DesktopPresenceSummary {
+            DesktopPresenceSummary::default()
+        }
+        fn ref_is_machine_owned(&self, _session_ref: &str) -> bool {
+            true
+        }
+        async fn push_labels(&self, _backend_session_id: &str) -> (String, Option<String>) {
+            ("agent".into(), None)
+        }
+        async fn attention_labels(&self, _refs: &[String]) -> (String, Option<String>) {
+            ("agent".into(), None)
+        }
+        fn current_foreground_visit_seq(&self) -> u64 {
+            0
+        }
+        fn device_visited_foreground_since(&self, _device_id: &str, _since_seq: u64) -> bool {
+            false
+        }
+        fn cancel_held_decision_matching(&self, _session_ref_or_id: &str) {}
+    }
+
+    struct MockRelay {
+        seen: Mutex<Vec<RelayPushRequest>>,
+        responses: Mutex<VecDeque<Result<RelayPushOutcome, RelayPushError>>>,
+        first_started: Mutex<Option<oneshot::Sender<()>>>,
+        first_release: tokio::sync::Mutex<Option<oneshot::Receiver<()>>>,
+    }
+
+    impl MockRelay {
+        fn new(responses: Vec<Result<RelayPushOutcome, RelayPushError>>) -> Self {
+            Self {
+                seen: Mutex::new(Vec::new()),
+                responses: Mutex::new(responses.into()),
+                first_started: Mutex::new(None),
+                first_release: tokio::sync::Mutex::new(None),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RelayPushSender for MockRelay {
+        async fn send_push(
+            &self,
+            request: RelayPushRequest,
+        ) -> Result<RelayPushOutcome, RelayPushError> {
+            self.seen.lock().push(request);
+            let started = self.first_started.lock().take();
+            if let Some(tx) = started {
+                let _ = tx.send(());
+                if let Some(rx) = self.first_release.lock().await.take() {
+                    let _ = rx.await;
+                }
+            }
+            self.responses
+                .lock()
+                .pop_front()
+                .unwrap_or(Ok(RelayPushOutcome::Delivered))
+        }
+    }
+
+    fn test_notif(state: &str) -> AgentStateNotification {
+        AgentStateNotification {
+            agent_id: "s1".into(),
+            agent_name: "claude".into(),
+            worktree: None,
+            state: state.into(),
+            title: "Alert".into(),
+            body: "Body".into(),
+            url: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn unsealable_relay_alerts_never_leave_and_dead_tokens_are_removed_only_on_gone() {
+        let push = Arc::new(PushService::new(None));
+        push.install_no_apns_for_test();
+        let relay = Arc::new(MockRelay::new(vec![
+            Err(RelayPushError::Unsupported),
+            Ok(RelayPushOutcome::Gone),
+        ]));
+        push.set_relay_push(Some(relay.clone()));
+        push.store
+            .subscribe_fcm("dev-1", "fcm-tok-1", true)
+            .unwrap();
+        let state: Arc<dyn PushGatewayView> = Arc::new(MockGateway {
+            push: Arc::clone(&push),
+        });
+        let actor = PushActor::new(std::iter::empty());
+        let sub = push.store.subscriptions_for_device("dev-1").remove(0);
+
+        // No seal key => refused locally, nothing sent to relay, token kept.
+        let outcome = actor
+            .send_test_push(&state, sub.clone(), test_notif("test"))
+            .await;
+        assert!(matches!(outcome, SendOutcome::Failed(_)));
+        assert!(relay.seen.lock().is_empty());
+        assert_eq!(push.store.fcm_for_device("dev-1").len(), 1);
+
+        // Add seal key: typed relay error keeps token; Gone removes it.
+        let key_b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [7u8; 32]);
+        push.store
+            .set_device_seal_key("dev-1", Some(key_b64))
+            .unwrap();
+
+        let outcome = actor
+            .send_test_push(&state, sub.clone(), test_notif("test"))
+            .await;
+        assert!(matches!(outcome, SendOutcome::Failed(_)));
+        assert_eq!(push.store.fcm_for_device("dev-1").len(), 1);
+
+        let outcome = actor.send_test_push(&state, sub, test_notif("test")).await;
+        assert_eq!(outcome, SendOutcome::Gone);
+        assert!(push.store.fcm_for_device("dev-1").is_empty());
+        assert_eq!(relay.seen.lock().len(), 2);
+        assert_eq!(relay.seen.lock()[0].platform, RelayPushPlatform::Fcm);
+    }
+
+    #[tokio::test]
+    async fn per_device_fifo_order_holds_across_concurrent_relay_sends() {
+        let push = Arc::new(PushService::new(None));
+        push.install_no_apns_for_test();
+        let relay = Arc::new(MockRelay::new(vec![
+            Ok(RelayPushOutcome::Delivered),
+            Ok(RelayPushOutcome::Delivered),
+        ]));
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *relay.first_started.lock() = Some(started_tx);
+        *relay.first_release.lock().await = Some(release_rx);
+        push.set_relay_push(Some(relay.clone()));
+
+        let key_b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [9u8; 32]);
+        push.store
+            .subscribe_fcm_with_options("dev-order", "fcm-ord", true, None, Some(Some(key_b64)))
+            .unwrap();
+        let state: Arc<dyn PushGatewayView> = Arc::new(MockGateway {
+            push: Arc::clone(&push),
+        });
+        let actor = Arc::new(PushActor::new(std::iter::empty()));
+        let sub = push.store.subscriptions_for_device("dev-order").remove(0);
+
+        let first = tokio::spawn({
+            let actor = Arc::clone(&actor);
+            let state = Arc::clone(&state);
+            let sub = sub.clone();
+            async move {
+                actor
+                    .send_test_push(&state, sub, test_notif("decision"))
+                    .await
+            }
+        });
+        started_rx.await.unwrap();
+        let second = tokio::spawn({
+            let actor = Arc::clone(&actor);
+            let state = Arc::clone(&state);
+            async move {
+                actor
+                    .send_test_push(&state, sub, test_notif("finished"))
+                    .await
+            }
+        });
+        // While first is blocked in flight, second must not have reached the relay yet.
+        assert_eq!(relay.seen.lock().len(), 1);
+        release_tx.send(()).unwrap();
+        assert_eq!(first.await.unwrap(), SendOutcome::Delivered);
+        assert_eq!(second.await.unwrap(), SendOutcome::Delivered);
+
+        let seen = relay.seen.lock();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].envelope["seq"], 1);
+        assert_eq!(seen[1].envelope["seq"], 2);
+    }
 }

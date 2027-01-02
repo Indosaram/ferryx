@@ -61,6 +61,8 @@ pub struct RestoreSpawn {
     pub continuity: PaneContinuity,
     /// What the pane's history says before the new program writes anything.
     pub notice: Option<String>,
+    /// Optional persisted scrollback tail loaded from disk to preload before live output.
+    pub preloaded_scrollback: Option<ferryx_terminal::scrollback_store::ScrollbackSnapshot>,
     /// The agent account a resumed conversation runs under.
     pub account_id: Option<String>,
 }
@@ -1447,12 +1449,15 @@ impl DaemonSessionService {
     /// the lost pane was closed meanwhile.
     pub async fn handle_restore_spawn(
         &self,
-        restore: RestoreSpawn,
+        mut restore: RestoreSpawn,
         client_request_id: &str,
         workspace_id: &str,
         options: crate::daemon::session_service::SpawnOptions,
         startup: Option<TerminalStartup>,
     ) -> Result<String, crate::daemon::session_service::SpawnError> {
+        if restore.preloaded_scrollback.is_none() && self.scrollback_persistence_enabled() {
+            restore.preloaded_scrollback = self.load_restored_scrollback(&restore).await;
+        }
         let session_id = restore.session_id.clone();
         crate::daemon::session_service::RESTORE_SPAWN
             .scope(

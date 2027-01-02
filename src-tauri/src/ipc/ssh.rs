@@ -140,7 +140,15 @@ pub async fn cmd_ssh_update_host<R: Runtime>(
     host: SshHost,
 ) -> Result<Vec<SshHost>, IpcError> {
     let path = get_ssh_store_path(&app)?;
-    run_blocking(move || update_host_in_store(&path, host)).await
+    let reap_disabled = (host.disabled == Some(true)).then(|| host.id.clone());
+    let result = run_blocking(move || update_host_in_store(&path, host)).await?;
+    if let Some(host_id) = reap_disabled {
+        crate::ipc::remote_localhost_forward::reap_host_best_effort(
+            crate::ipc::remote_localhost_forward::RemoteForwardHostKind::Ssh,
+            host_id,
+        );
+    }
+    Ok(result)
 }
 
 #[cfg(feature = "desktop")]
@@ -150,7 +158,13 @@ pub async fn cmd_ssh_delete_host<R: Runtime>(
     id: String,
 ) -> Result<Vec<SshHost>, IpcError> {
     let path = get_ssh_store_path(&app)?;
-    run_blocking(move || delete_host_in_store(&path, &id)).await
+    let reap_id = id.clone();
+    let result = run_blocking(move || delete_host_in_store(&path, &id)).await?;
+    crate::ipc::remote_localhost_forward::reap_host_best_effort(
+        crate::ipc::remote_localhost_forward::RemoteForwardHostKind::Ssh,
+        reap_id,
+    );
+    Ok(result)
 }
 
 #[cfg(feature = "desktop")]

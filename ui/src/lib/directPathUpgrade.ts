@@ -879,8 +879,10 @@ export function createDirectUpgradeController(options: DirectUpgradeOptions): Di
     void opened.closed.then((reason) => {
       if (disposed || link !== opened) return;
       link = null;
-      // Traffic goes back to the relay first; the stats and the retry follow.
+      // Traffic goes back to the relay first; tear down the link (so a mux-side close also
+      // releases the underlying RTCPeerConnection/DataChannel), then record stats and retry.
       options.onSwitch?.(null);
+      opened.close();
       fail(gen, reason);
     });
   };
@@ -937,6 +939,7 @@ export function createDirectUpgradeController(options: DirectUpgradeOptions): Di
       if (disposed || !started) return;
       if (options.enabled?.() ?? true) {
         if (stats.reason !== "disabled") return;
+        retryDelayMs = DIRECT_RETRY_INITIAL_MS;
         generation += 1;
         void begin(generation);
         return;

@@ -9,6 +9,7 @@ pub mod agent_integration;
 #[cfg(feature = "desktop")]
 pub mod agent_prompt;
 pub mod agents;
+pub mod apple_speech;
 #[cfg(feature = "desktop")]
 pub mod browser;
 pub mod browser_cli;
@@ -120,6 +121,8 @@ pub mod remote_desktop_surface;
 #[cfg(feature = "desktop")]
 pub mod remote_drop;
 pub mod remote_file;
+#[cfg(feature = "desktop")]
+pub mod remote_localhost_forward;
 #[cfg(feature = "desktop")]
 pub mod session;
 pub mod ssh;

@@ -505,6 +505,18 @@ fn initial_reason(mode: SendMode, now_ms: u64) -> QueueReason {
     }
 }
 
+/// Outcome of queueing an automated usage-limit resume prompt through [`SendQueueStore`].
+#[derive(Clone, PartialEq, Eq)]
+pub enum AutoResumeEnqueueResult {
+    /// Queued (or idempotently replayed under the same deterministic `request_id`).
+    Enqueued(QueuedSend),
+    /// Human or foreign input arrived in `session_id` after `paused_at_seq`; nothing was queued.
+    CancelledByHumanInput {
+        session_id: String,
+        paused_at_seq: u64,
+    },
+}
+
 /// The send queue over the companion store's `pending_sends`. Clone it freely.
 #[derive(Clone)]
 pub struct SendQueueStore {
@@ -542,6 +554,35 @@ impl SendQueueStore {
             })
             .map(|item| item.item_id)
             .collect())
+    }
+
+    /// Queues an idempotent usage-limit auto-resume prompt only when the pane's
+    /// [`crate::fence::HumanInputFence`] still holds (no human or foreign input arrived after
+    /// `paused_at_seq`). Replaying the same deterministic `request_id` returns the existing row.
+    pub fn enqueue_auto_resume(
+        &self,
+        bus: &AgentEventBus,
+        fence: &crate::fence::HumanInputFence,
+        request_id: String,
+        text: String,
+        wake_epoch: u64,
+        now_ms: u64,
+    ) -> Result<AutoResumeEnqueueResult, SendQueueError> {
+        if fence.check(bus, &request_id).is_err() {
+            return Ok(AutoResumeEnqueueResult::CancelledByHumanInput {
+                session_id: fence.session_id.clone(),
+                paused_at_seq: fence.paused_at_seq,
+            });
+        }
+        let payload = ScheduledSendPayload {
+            request_id,
+            session_id: fence.session_id.clone(),
+            text,
+            mode: SendMode::AfterTurn,
+            expected_conversation_id: None,
+        };
+        let row = self.enqueue(&payload, None, wake_epoch, now_ms)?;
+        Ok(AutoResumeEnqueueResult::Enqueued(row))
     }
 
     /// Queues the person's message, sent by `submitted_by_device_id` (`None` for the owner). A
@@ -3877,5 +3918,65 @@ mod tests {
         ] {
             assert!(written.get(field).is_none(), "{field}");
         }
+    }
+
+    #[test]
+    fn auto_resume_enqueue_is_idempotent_and_cancelled_by_human_input() {
+        let fx = Fixture::at(&clock());
+        let queue = fx.worker.store().clone();
+        let fence = crate::fence::HumanInputFence::capture(&fx.bus, SESSION);
+        let req_id = format!("auto-resume:{SESSION}:1000:{}", fence.paused_at_seq);
+
+        let first = queue
+            .enqueue_auto_resume(
+                &fx.bus,
+                &fence,
+                req_id.clone(),
+                "Continue where you left off.".into(),
+                0,
+                20,
+            )
+            .unwrap();
+        let row1 = match first {
+            AutoResumeEnqueueResult::Enqueued(row) => row,
+            AutoResumeEnqueueResult::CancelledByHumanInput { .. } => {
+                panic!("expected enqueue to succeed when no human input occurred")
+            }
+        };
+        // Replaying the same pause epoch's request_id returns the exact same row.
+        let second = queue
+            .enqueue_auto_resume(
+                &fx.bus,
+                &fence,
+                req_id.clone(),
+                "Continue where you left off.".into(),
+                0,
+                21,
+            )
+            .unwrap();
+        assert!(matches!(
+            second,
+            AutoResumeEnqueueResult::Enqueued(ref row) if row.request_id == row1.request_id
+        ));
+
+        // Once the user types in the pane, a fresh auto-resume epoch under the old fence cancels.
+        fx.bus.note_input(SESSION, None);
+        let cancelled = queue
+            .enqueue_auto_resume(
+                &fx.bus,
+                &fence,
+                format!("auto-resume:{SESSION}:2000:{}", fence.paused_at_seq),
+                "Continue where you left off.".into(),
+                0,
+                30,
+            )
+            .unwrap();
+        assert!(matches!(
+            cancelled,
+            AutoResumeEnqueueResult::CancelledByHumanInput {
+                ref session_id,
+                paused_at_seq,
+            } if session_id == SESSION && paused_at_seq == fence.paused_at_seq
+        ));
     }
 }

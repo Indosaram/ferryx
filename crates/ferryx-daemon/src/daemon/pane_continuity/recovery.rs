@@ -1003,6 +1003,7 @@ fn queue_restore(claims: &Arc<SpawnClaims>, record: PaneRecord) -> QueuedRestore
             attempts: record.attempts,
             continuity: record.continuity.clone(),
             notice: None,
+            preloaded_scrollback: None,
             account_id: None,
         },
         record,

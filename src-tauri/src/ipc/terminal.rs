@@ -1649,6 +1649,7 @@ pub async fn cmd_terminal_close(
     remove_panes: Option<bool>,
 ) -> Result<(), IpcError> {
     invalidate_cached_cwd(&session_id);
+    crate::ipc::remote_localhost_forward::reap_session_best_effort(session_id.clone());
     if remove_panes == Some(true) {
         daemon_client.close_terminal_everywhere(&session_id).await
     } else {

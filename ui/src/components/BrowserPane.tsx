@@ -60,6 +60,7 @@ import {
   usePersistentToastPadding,
 } from "../lib/nativeTerminalVisibility";
 import { BrowserToolbar, type BrowserPaneDragHandleProps } from "./BrowserToolbar";
+import type { DesignElementContextChip } from "../lib/designModeContext";
 import { BrowserEngineChromeTools } from "./browser/BrowserEngineChromeTools";
 import { BrowserBookmarkBar } from "./BrowserBookmarkBar";
 import { BrowserLibraryPanel, type BrowserLibraryOpenRequest, type BrowserLibraryView } from "./BrowserLibraryPanel";
@@ -109,6 +110,8 @@ interface BrowserPaneProps {
   paneDragHandle?: BrowserPaneDragHandleProps;
   /** Optional "Ask Agent" action for the unified Aside-style top bar. */
   onAskAgent?: () => void;
+  /** Optional callback invoked when "Inspect for Agent" captures an element context chip. */
+  onInspectElementPicked?: (chip: DesignElementContextChip) => void;
 }
 
 type BrowserStateChangedPayload = {
@@ -264,6 +267,7 @@ export function BrowserPane({
   layoutKey,
   paneDragHandle,
   onAskAgent,
+  onInspectElementPicked,
 }: BrowserPaneProps) {
   const paneRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -1447,6 +1451,7 @@ export function BrowserPane({
             ownsChords={ownsChords}
             paneDragHandle={paneDragHandle}
             onAskAgent={onAskAgent}
+            onInspectElementPicked={onInspectElementPicked}
             extraMoreControls={(
               <BrowserTranslateToggle open={translateOpen} onToggle={() => setTranslateOpen((open) => !open)} />
             )}

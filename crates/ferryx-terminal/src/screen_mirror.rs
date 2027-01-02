@@ -20,6 +20,7 @@ use crate::program_status::{ProgramStatusRecords, ProgramStatusSummary};
 use crate::program_status_ingest::{
     apply_event, next_revision, ProgramStatusChange, ProgramStatusIngest,
 };
+use crate::rich_blocks::{RichBlock, RichBlockStore};
 use ferryx_native_vt::bell::DesktopNotificationEvent;
 use ferryx_native_vt::{
     CompressionScheduler, CompressionStep, NativeTerminal, NativeTerminalError, TerminalEngine,
@@ -64,6 +65,10 @@ pub struct ScreenMirror {
     /// Whether live `feed` calls capture general VT query replies (DSR/CPR, DA, DECRQM, etc.)
     /// when no native terminal surface owns query replies for the session.
     vt_query_replies_enabled: bool,
+    /// Bounded OSC 7502 rich blocks retained for this terminal session.
+    rich_blocks: RichBlockStore,
+    /// Suppresses OSC 7502 ingestion during replay/seed feeds.
+    rich_blocks_muted: bool,
 }
 
 /// Terminal alerts (BEL + OSC 9/777 desktop notifications) drained from [`ScreenMirror`].
@@ -352,6 +357,8 @@ impl ScreenMirror {
             published_summary: None,
             program_status_revision: 0,
             vt_query_replies_enabled: false,
+            rich_blocks: RichBlockStore::new(),
+            rich_blocks_muted: false,
         })
     }
 
@@ -408,6 +415,9 @@ impl ScreenMirror {
                 tracing::warn!(%error, "screen mirror title update failed");
             }
         }
+        if !self.rich_blocks_muted {
+            self.rich_blocks.feed_bytes(bytes);
+        }
         self.mark_activity();
     }
 
@@ -420,7 +430,9 @@ impl ScreenMirror {
         self.terminal.set_bell_and_notify_muted(true);
         self.terminal.set_program_status_reply_capture(false);
         self.terminal.set_vt_query_reply_capture(false);
+        self.rich_blocks_muted = true;
         self.feed(bytes);
+        self.rich_blocks_muted = false;
         self.terminal.discard_bell_and_notifications();
         self.terminal.set_bell_and_notify_muted(false);
         self.terminal.set_program_status_muted(false);
@@ -428,6 +440,21 @@ impl ScreenMirror {
             .set_program_status_reply_capture(self.program_status.is_some());
         self.terminal
             .set_vt_query_reply_capture(self.vt_query_replies_enabled);
+    }
+
+    /// Snapshot of bounded OSC 7502 rich blocks retained by this mirror, oldest update first.
+    pub fn rich_blocks(&self) -> Vec<RichBlock> {
+        self.rich_blocks.blocks()
+    }
+
+    /// Monotonic revision bumped on every OSC 7502 rich block upsert or clear.
+    pub fn rich_blocks_revision(&self) -> u64 {
+        self.rich_blocks.revision()
+    }
+
+    /// Clears all retained OSC 7502 rich blocks for this mirror.
+    pub fn clear_rich_blocks(&mut self) {
+        self.rich_blocks.clear();
     }
 
     /// Drains BEL counts and OSC 9/777 desktop notifications captured since the last call.
@@ -1581,5 +1608,25 @@ mod tests {
         assert_eq!(after.bell_count, 1);
         assert_eq!(after.notifications.len(), 1);
         assert_eq!(after.notifications[0].body, "After seed");
+    }
+
+    #[test]
+    fn screen_mirror_captures_osc_7502_rich_blocks_live_and_mutes_during_replay() {
+        let mut mirror = ScreenMirror::new(80, 24).expect("screen mirror");
+        let seq = b"\x1b]7502;{\"id\":\"card1\",\"kind\":\"status_card\",\"title\":\"Tests\",\"status\":\"success\",\"summary\":\"42 passed\"}\x1b\\";
+
+        mirror.feed_replay(seq);
+        assert!(mirror.rich_blocks().is_empty());
+        assert_eq!(mirror.rich_blocks_revision(), 0);
+
+        mirror.feed(seq);
+        let blocks = mirror.rich_blocks();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].id, "card1");
+        assert_eq!(blocks[0].title.as_deref(), Some("Tests"));
+        assert!(mirror.rich_blocks_revision() > 0);
+
+        mirror.clear_rich_blocks();
+        assert!(mirror.rich_blocks().is_empty());
     }
 }

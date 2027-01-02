@@ -88,8 +88,10 @@ function inspectRolesOnElement(element: Element): ThemeColorRole[] {
       push("toolbar");
     }
     if (
-      (cur.classList.contains("maho-row") || cur.classList.contains("maho-favorite-tile"))
-      && cur.getAttribute("data-selected") === "true"
+      ((cur.classList.contains("maho-row") || cur.classList.contains("maho-favorite-tile"))
+        && cur.getAttribute("data-selected") === "true")
+      || (cur.classList.contains("maho-library-rail__item")
+        && cur.getAttribute("aria-selected") === "true")
     ) {
       push("sidebarRowSelected");
     }
@@ -98,6 +100,7 @@ function inspectRolesOnElement(element: Element): ThemeColorRole[] {
       || cur.classList.contains("maho-switcher-panel")
       || cur.classList.contains("maho-mini-card")
       || cur.classList.contains("maho-space-popover")
+      || cur.getAttribute("data-maho-library-overlay") === "true"
     ) {
       push("surfaceOverlay");
     }
@@ -108,7 +111,12 @@ function inspectRolesOnElement(element: Element): ThemeColorRole[] {
     ) {
       push("surfaceRaised");
     }
-    if (cur.classList.contains("maho-drawer") || cur.classList.contains("maho-sidebar")) {
+    if (
+      cur.classList.contains("maho-drawer")
+      || cur.classList.contains("maho-sidebar")
+      || (cur.getAttribute("data-maho-library") === "true"
+        && cur.getAttribute("data-maho-library-overlay") !== "true")
+    ) {
       push("sidebar");
     }
     if (cur.classList.contains("maho-canvas__empty") || cur.classList.contains("maho-canvas")) {

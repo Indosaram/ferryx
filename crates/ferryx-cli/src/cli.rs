@@ -33,6 +33,7 @@ pub use ferryx_hub_runtime::cli::{
 };
 pub mod theme;
 pub mod why;
+pub mod worktree;
 
 pub const MCP_SUBCOMMAND: &str = "mcp";
 

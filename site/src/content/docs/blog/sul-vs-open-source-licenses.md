@@ -1,19 +1,19 @@
 ---
 title: "SUL (source-available), MIT, AGPL: Terminal Licenses Explained"
-description: "What the Ferryx License, Warp AGPL client, and classic OSS licenses mean for commercial use and contributions. Claims map to Ferryx docs and cited sources only."
+description: "What MIT (Ferryx), Warp's AGPL client, and source-available SUL licenses mean for commercial use and contributions, mapped to primary docs."
 ---
 
-**SUL (source-available), MIT, AGPL: Terminal Licenses Explained.** What the Ferryx License, Warp AGPL client, and classic OSS licenses mean for commercial use and contributions. Claims map to Ferryx docs and cited sources only.
+**SUL (source-available), MIT, AGPL: Terminal Licenses Explained.** What MIT (Ferryx), Warp's AGPL client, and source-available SUL licenses mean for commercial use and contributions. Claims map to Ferryx docs and cited sources only.
 
 ![SUL source-available vs open-source licenses cover](/images/blog/sul-vs-open-source-licenses/cover.png)
 
 ## License types in plain language
 
-Choosing a terminal for agent-heavy work is less about ANSI rendering and more about process lifetime, isolation, licensing, and remote access. Different tools optimise for different constraints; an honest comparison states what each does well and where the other wins. In the specific case of “SUL (source-available), MIT, AGPL: Terminal Licenses Explained”, the Ferryx angle is straightforward: what ferryx sul-1.0, warp agpl client, and classic oss licenses mean for commercial use and contributions. claims map to ferryx docs and cited sources only. Teams evaluating this often arrive from a shared-checkout pain story or from tooling that treats the terminal as a disposable window. Ferryx takes the opposite stance—sessions are daemon-owned, isolation is a first-class action, and everything you need to verify sits behind documented surfaces.
+Choosing a terminal for agent-heavy work is less about ANSI rendering and more about process lifetime, isolation, licensing, and remote access. Different tools optimise for different constraints; an honest comparison states what each does well and where the other wins. In the specific case of “SUL (source-available), MIT, AGPL: Terminal Licenses Explained”, the Ferryx angle is straightforward: Ferryx now ships under the permissive OSI-approved MIT License (after earlier source-available SUL-1.0 and Ferryx License 1.0 releases), while comparing against copyleft AGPL and source-available terms using primary docs and cited sources only. Teams evaluating this often arrive from a shared-checkout pain story or from tooling that treats the terminal as a disposable window. Ferryx takes the opposite stance—sessions are daemon-owned, isolation is a first-class action, and everything you need to verify sits behind documented surfaces.
 
 ## Ferryx license terms
 
-Ferryx is a source-available desktop terminal under the Ferryx License, free for individuals and small companies, written in Rust on Tauri v2 with a headless daemon. Comparisons on this site stick to licensing, architecture, and workflow facts rather than unmeasured performance claims. Applied to “sul vs agpl terminal license”, that context matters because the failure modes people search for are almost always failures of ownership or visibility rather than of raw rendering. When the process outlives the window, when the buffer can prove what it missed, and when each agent's files live in a jailed worktree, the same task that used to require three clones and a spreadsheet becomes a pane layout you can read at a glance.
+Ferryx is an open-source desktop terminal under the MIT License, free for individuals and companies of any size, written in Rust on Tauri v2 with a headless daemon. Comparisons on this site stick to licensing, architecture, and workflow facts rather than unmeasured performance claims. Applied to “sul vs agpl terminal license”, that context matters because the failure modes people search for are almost always failures of ownership or visibility rather than of raw rendering. When the process outlives the window, when the buffer can prove what it missed, and when each agent's files live in a jailed worktree, the same task that used to require three clones and a spreadsheet becomes a pane layout you can read at a glance.
 
 ## Practical steps
 
@@ -48,11 +48,11 @@ Editorial policy: unmeasured numbers go stale and mislead. Claims here map to so
 
 ### Is Ferryx open source or source-available?
 
-Source-available under the Ferryx License, which is not an OSI license. It is free for individuals, education, open-source work, non-profits, and companies under 50 people and USD 5M revenue; larger companies need a Team subscription for work use. Releases before the change remain under SUL-1.0.
+Open source under the OSI-approved MIT License, free for individuals and companies of any size (including self-hosting `ferryx-relay`). Trademarks and official hosted service branding (`ferryx.dev` / `relay.ferryx.dev`) are covered separately by `TRADEMARK.md`. Earlier releases shipped under the Ferryx License 1.0 or SUL-1.0 remain under their original release license.
 
 ### Which tool should I pick?
 
-Write down your constraints first. If you need OSI copyleft, a tool with AGPL/MIT client code may fit better than source-available Ferryx; if you need daemon-owned sessions and worktree isolation today, evaluate Ferryx against that checklist.
+Write down your constraints first. If you need copyleft terms, an AGPL-licensed client may fit better than MIT-licensed Ferryx; if you need daemon-owned sessions, worktree isolation, and permissive MIT licensing today, evaluate Ferryx against that checklist.
 
 ## Limits and non-goals
 

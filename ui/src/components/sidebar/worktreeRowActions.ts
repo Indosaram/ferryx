@@ -4,6 +4,7 @@ import type { LaneLifecycleAction } from "../../state/workspaceStore";
 export type WorktreeRowActionId =
   | "open"
   | "reveal"
+  | "checkpoints"
   | "copy-path"
   | "copy-branch"
   | "reset-agent-state"
@@ -29,6 +30,7 @@ export type BuildWorktreeRowActionsInput = {
   readonly isDisabled: boolean;
   readonly hasBranch: boolean;
   readonly canResetAgentState: boolean;
+  readonly canCheckpoints?: boolean;
   readonly canLaneAction: boolean;
   readonly laneState?: LaneLifecycleState | null;
   readonly canDelete: boolean;
@@ -89,6 +91,14 @@ export function buildWorktreeRowActions(input: BuildWorktreeRowActionsInput): Wo
       label: input.revealLabel ?? "Reveal in File Manager",
       enabled: !input.isRemote && !input.isDisabled,
       icon: "reveal",
+    });
+  }
+
+  if (input.canCheckpoints) {
+    entries.push({
+      id: "checkpoints",
+      label: "Checkpoints…",
+      enabled: !input.isRemote && !input.isPaired && !input.isDisabled,
     });
   }
 

@@ -176,6 +176,7 @@ pub async fn ws_terminal_handler(
                     render_grid,
                     requested_geometry,
                     input_ack,
+                    simple_input_ack: false,
                     resized: Arc::clone(&resized),
                 },
             ),
@@ -197,7 +198,83 @@ pub struct TerminalSocketOptions {
     /// Sequenced input (`inputAckV1`): whether the client asked for it (`inputAck=1`) until the
     /// socket's handshake, and from then on whether the socket advertised it.
     pub input_ack: bool,
+    /// Fallback monotonic `{"type":"inputAck","inputSeq":N}` confirmation for raw binary input
+    /// when the client asked for `inputAck=1` on a local PTY that could not bind `inputAckV1`.
+    pub simple_input_ack: bool,
     pub resized: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Additive, backward-compatible client input envelope carrying a monotonic `inputSeq` for
+/// instant delivery verification (`{"type":"input","data":"\r","inputSeq":1}`).
+/// Unknown fields are ignored so older and newer peers interoperate gracefully.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InputDeliveryEnvelope {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub data: String,
+    pub input_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
+}
+
+/// Additive, backward-compatible server acknowledgement confirming that input sequence `inputSeq`
+/// was written to the PTY (`{"type":"inputAck","inputSeq":1}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SimpleInputAck {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub input_seq: u64,
+}
+
+/// Parses an additive client input delivery envelope (`type == "input"` and `inputSeq >= 1`).
+pub fn parse_input_delivery_envelope(text: &str) -> Option<InputDeliveryEnvelope> {
+    let envelope: InputDeliveryEnvelope = serde_json::from_str(text).ok()?;
+    if envelope.kind != "input" || envelope.input_seq == 0 {
+        return None;
+    }
+    Some(envelope)
+}
+
+/// Encodes an additive server `inputAck` frame carrying a monotonic `inputSeq`.
+pub fn simple_input_ack_message(input_seq: u64) -> Message {
+    Message::Text(
+        serde_json::to_string(&SimpleInputAck {
+            kind: "inputAck".to_owned(),
+            input_seq,
+        })
+        .expect("simple input ack serializes")
+        .into(),
+    )
+}
+
+/// Writes one additive [`InputDeliveryEnvelope`] to `backend` and returns its
+/// [`simple_input_ack_message`] ONLY when the PTY write succeeds.
+pub async fn write_simple_input_envelope(
+    backend: &Arc<dyn RemoteSessionBackend>,
+    session_id: &str,
+    envelope: &InputDeliveryEnvelope,
+    can_control: bool,
+    is_ssh: bool,
+    is_outage: bool,
+) -> Option<Message> {
+    if !can_control || is_outage || envelope.input_seq == 0 {
+        return None;
+    }
+    if is_ssh {
+        let generation = envelope.generation.as_deref()?.parse::<u64>().ok()?;
+        backend
+            .write_generation(session_id, generation, envelope.data.as_bytes())
+            .await
+            .ok()?;
+    } else {
+        backend
+            .write_input(session_id, envelope.data.as_bytes())
+            .await
+            .ok()?;
+    }
+    Some(simple_input_ack_message(envelope.input_seq))
 }
 
 pub async fn handle_terminal_socket(
@@ -211,8 +288,9 @@ pub async fn handle_terminal_socket(
     let TerminalSocketOptions {
         render_grid,
         requested_geometry,
-        input_ack,
+        input_ack: input_ack_requested,
         resized,
+        ..
     } = options;
     let recovery_state = Arc::new(parking_lot::RwLock::new(None));
     let mut recovery = match state.session_backend.recovery(&session_id).await {
@@ -238,7 +316,7 @@ pub async fn handle_terminal_socket(
         }
         *recovery_state.write() = Some(status.clone());
         if socket
-            .send(terminal_status_message(status, input_ack))
+            .send(terminal_status_message(status, input_ack_requested))
             .await
             .is_err()
         {
@@ -247,7 +325,7 @@ pub async fn handle_terminal_socket(
     }
     // A local PTY has no recovery generation; a client that asked for sequenced input gets a
     // `remoteStatus` binding it to the PTY's incarnation instead.
-    let pty_incarnation = if input_ack && !is_ssh {
+    let pty_incarnation = if input_ack_requested && !is_ssh {
         live_pty_incarnation(&state, &session_id)
     } else {
         None
@@ -255,10 +333,14 @@ pub async fn handle_terminal_socket(
     // An SSH session fences sequenced input on its recovery generation instead, so it keeps the
     // client's request and advertises `inputAckV1` on every `remoteStatus`.
     let input_ack = if is_ssh {
-        input_ack
+        input_ack_requested
     } else {
         pty_incarnation.is_some()
     };
+    // When a client asked for `inputAck=1` on a local PTY that has no incarnation for full
+    // `inputAckV1`, emit lightweight monotonic `{"type":"inputAck","inputSeq":N}` acks after
+    // raw binary writes succeed so instant Enter verification still works.
+    let simple_input_ack = input_ack_requested && !input_ack && !is_ssh;
     if let Some(pty_incarnation) = pty_incarnation {
         if socket
             .send(local_input_status_message(&pty_incarnation))
@@ -280,6 +362,7 @@ pub async fn handle_terminal_socket(
                 render_grid,
                 requested_geometry,
                 input_ack,
+                simple_input_ack,
                 resized,
             },
         )
@@ -372,6 +455,7 @@ pub async fn handle_terminal_socket(
     let read_state = Arc::clone(&state);
 
     let mut recv_task = std::pin::pin!(async move {
+        let mut binary_input_seq: u64 = 0;
         while let Some(Ok(msg)) = receiver.next().await {
             match msg {
                 Message::Binary(bytes) => {
@@ -394,12 +478,25 @@ pub async fn handle_terminal_socket(
                             &session_id_clone,
                             &bytes,
                         );
-                        let _ = session_backend.write_input(&session_id_clone, &bytes).await;
+                        let write_ok = session_backend
+                            .write_input(&session_id_clone, &bytes)
+                            .await
+                            .is_ok();
                         // A chat submit right behind these keys waits for the pane to read them.
                         reference_chat_runtime().input.note_raw_input(
                             &session_id_clone,
                             reference_input::SystemReferenceClock.now_ms(),
                         );
+                        if simple_input_ack && write_ok {
+                            binary_input_seq = binary_input_seq.saturating_add(1);
+                            if input_answer_tx
+                                .send(simple_input_ack_message(binary_input_seq))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
                     }
                 }
                 Message::Text(text) => {
@@ -533,6 +630,57 @@ pub async fn handle_terminal_socket(
                             | ClientControlMessage::Search { .. }
                             | ClientControlMessage::SearchJump { .. } => {}
                         }
+                    } else if let Some(envelope) = parse_input_delivery_envelope(&text) {
+                        let is_outage = recv_recovery_state.read().as_ref().is_some_and(|status| {
+                            matches!(
+                                status.state,
+                                crate::terminal::remote::RemoteConnectionState::Reconnecting
+                                    | crate::terminal::remote::RemoteConnectionState::Disconnected
+                                    | crate::terminal::remote::RemoteConnectionState::Expired
+                            )
+                        });
+                        if can_control && !is_outage {
+                            let bytes = envelope.data.as_bytes();
+                            let valid_target = !is_ssh
+                                || envelope
+                                    .generation
+                                    .as_deref()
+                                    .is_some_and(|g| g.parse::<u64>().is_ok());
+                            if valid_target {
+                                note_remote_input(&read_state, bytes);
+                                agent_control_service::note_raw_write(
+                                    &input_marks,
+                                    &session_id_clone,
+                                    bytes,
+                                );
+                                if !is_ssh {
+                                    agent_control_service::note_human_keystrokes_bytes(
+                                        &session_id_clone,
+                                        bytes,
+                                    );
+                                }
+                            }
+                            let ack = write_simple_input_envelope(
+                                &session_backend,
+                                &session_id_clone,
+                                &envelope,
+                                can_control,
+                                is_ssh,
+                                is_outage,
+                            )
+                            .await;
+                            if !is_ssh && ack.is_some() {
+                                reference_chat_runtime().input.note_raw_input(
+                                    &session_id_clone,
+                                    reference_input::SystemReferenceClock.now_ms(),
+                                );
+                            }
+                            if let Some(ack) = ack {
+                                if input_answer_tx.send(ack).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
                 Message::Close(_) => break,
@@ -621,5 +769,248 @@ pub async fn ssh_control(
             false
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::remote::backend::RemoteSessionDetails;
+    use futures_util::future::BoxFuture;
+
+    #[derive(Default)]
+    struct StubSessionBackend {
+        local_writes: parking_lot::Mutex<Vec<(String, Vec<u8>)>>,
+        ssh_writes: parking_lot::Mutex<Vec<(String, u64, Vec<u8>)>>,
+        fail_writes: std::sync::atomic::AtomicBool,
+    }
+
+    impl RemoteSessionBackend for StubSessionBackend {
+        fn list_sessions(&self) -> BoxFuture<'_, Vec<String>> {
+            Box::pin(async { vec!["sess-1".into()] })
+        }
+
+        fn describe_session<'a>(
+            &'a self,
+            session_id: &'a str,
+        ) -> BoxFuture<'a, Result<RemoteSessionDetails, String>> {
+            let id = session_id.to_owned();
+            Box::pin(async move {
+                Ok(RemoteSessionDetails {
+                    session_id: id,
+                    running: true,
+                    ..Default::default()
+                })
+            })
+        }
+
+        fn attach_with_sequence<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _after_sequence: Option<u64>,
+        ) -> BoxFuture<'a, Result<SessionAttachment, String>> {
+            Box::pin(async { Err("unused in unit test".into()) })
+        }
+
+        fn write_input<'a>(
+            &'a self,
+            session_id: &'a str,
+            data: &'a [u8],
+        ) -> BoxFuture<'a, Result<(), String>> {
+            let fail = self.fail_writes.load(std::sync::atomic::Ordering::Acquire);
+            if !fail {
+                self.local_writes
+                    .lock()
+                    .push((session_id.to_owned(), data.to_vec()));
+            }
+            Box::pin(async move {
+                if fail {
+                    Err("pty closed".into())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
+        fn write_generation<'a>(
+            &'a self,
+            session_id: &'a str,
+            generation: u64,
+            data: &'a [u8],
+        ) -> BoxFuture<'a, Result<(), String>> {
+            let fail = self.fail_writes.load(std::sync::atomic::Ordering::Acquire);
+            if !fail {
+                self.ssh_writes
+                    .lock()
+                    .push((session_id.to_owned(), generation, data.to_vec()));
+            }
+            Box::pin(async move {
+                if fail {
+                    Err("ssh disconnected".into())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+
+        fn resize<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _cols: u16,
+            _rows: u16,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn signal<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _signal: TerminalSignal,
+        ) -> BoxFuture<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[test]
+    fn parse_input_delivery_envelope_ignores_unknown_fields_and_rejects_zero_seq() {
+        let parsed = parse_input_delivery_envelope(
+            r#"{"type":"input","data":"\r","inputSeq":7,"futureFlag":true,"clientVersion":"2.0"}"#,
+        )
+        .expect("valid additive envelope");
+        assert_eq!(parsed.kind, "input");
+        assert_eq!(parsed.data, "\r");
+        assert_eq!(parsed.input_seq, 7);
+        assert_eq!(parsed.generation, None);
+
+        let ssh = parse_input_delivery_envelope(
+            r#"{"type":"input","data":"ls\r","inputSeq":8,"generation":"42"}"#,
+        )
+        .expect("valid ssh additive envelope");
+        assert_eq!(ssh.generation.as_deref(), Some("42"));
+
+        assert!(
+            parse_input_delivery_envelope(r#"{"type":"input","data":"\r","inputSeq":0}"#).is_none()
+        );
+        assert!(
+            parse_input_delivery_envelope(r#"{"type":"ping","data":"","inputSeq":1}"#).is_none()
+        );
+        assert!(parse_input_delivery_envelope(r#"{"type":"input","data":"\r"}"#).is_none());
+    }
+
+    #[test]
+    fn simple_input_ack_message_encodes_monotonic_camel_case_envelope() {
+        let Message::Text(text) = simple_input_ack_message(19) else {
+            panic!("expected text frame");
+        };
+        let decoded: serde_json::Value = serde_json::from_str(&text).expect("valid json");
+        assert_eq!(
+            decoded,
+            serde_json::json!({
+                "type": "inputAck",
+                "inputSeq": 19,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn write_simple_input_envelope_acks_monotonic_local_writes_and_suppresses_failures() {
+        let stub = Arc::new(StubSessionBackend::default());
+        let backend: Arc<dyn RemoteSessionBackend> = stub.clone();
+
+        for (seq, payload) in [(1u64, "echo ok"), (2u64, "\r")] {
+            let env = InputDeliveryEnvelope {
+                kind: "input".into(),
+                data: payload.into(),
+                input_seq: seq,
+                generation: None,
+            };
+            let msg = write_simple_input_envelope(&backend, "sess-1", &env, true, false, false)
+                .await
+                .expect("ack returned on successful write");
+            let Message::Text(text) = msg else {
+                panic!("expected text ack");
+            };
+            let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                json,
+                serde_json::json!({"type": "inputAck", "inputSeq": seq})
+            );
+        }
+        assert_eq!(
+            *stub.local_writes.lock(),
+            vec![
+                ("sess-1".to_owned(), b"echo ok".to_vec()),
+                ("sess-1".to_owned(), b"\r".to_vec()),
+            ]
+        );
+
+        // View-only device must neither write nor ack.
+        let view_only = InputDeliveryEnvelope {
+            kind: "input".into(),
+            data: "\r".into(),
+            input_seq: 3,
+            generation: None,
+        };
+        assert!(
+            write_simple_input_envelope(&backend, "sess-1", &view_only, false, false, false)
+                .await
+                .is_none()
+        );
+        // Outage must neither write nor ack.
+        assert!(
+            write_simple_input_envelope(&backend, "sess-1", &view_only, true, false, true)
+                .await
+                .is_none()
+        );
+        assert_eq!(stub.local_writes.lock().len(), 2);
+
+        // Failed PTY write must never emit a false ack.
+        stub.fail_writes
+            .store(true, std::sync::atomic::Ordering::Release);
+        assert!(
+            write_simple_input_envelope(&backend, "sess-1", &view_only, true, false, false)
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn write_simple_input_envelope_enforces_ssh_generation_fencing() {
+        let stub = Arc::new(StubSessionBackend::default());
+        let backend: Arc<dyn RemoteSessionBackend> = stub.clone();
+
+        // Missing or invalid generation on SSH is rejected without writing or acking.
+        let missing_gen = InputDeliveryEnvelope {
+            kind: "input".into(),
+            data: "\r".into(),
+            input_seq: 1,
+            generation: None,
+        };
+        assert!(
+            write_simple_input_envelope(&backend, "ssh-1", &missing_gen, true, true, false)
+                .await
+                .is_none()
+        );
+        assert!(stub.ssh_writes.lock().is_empty());
+
+        // Explicit numeric generation succeeds and returns matching inputAck.
+        let valid_ssh = InputDeliveryEnvelope {
+            kind: "input".into(),
+            data: "\r".into(),
+            input_seq: 2,
+            generation: Some("9".into()),
+        };
+        let msg = write_simple_input_envelope(&backend, "ssh-1", &valid_ssh, true, true, false)
+            .await
+            .expect("ssh ack");
+        let Message::Text(text) = msg else {
+            panic!("expected text ack");
+        };
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json, serde_json::json!({"type": "inputAck", "inputSeq": 2}));
+        assert_eq!(
+            *stub.ssh_writes.lock(),
+            vec![("ssh-1".to_owned(), 9, b"\r".to_vec())]
+        );
     }
 }

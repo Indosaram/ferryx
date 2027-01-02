@@ -62,6 +62,10 @@ pub const LEGACY_BRANCH_PREFIXES: [&str; 1] = ["orca"];
 pub const LEGACY_SLUG_DIR_PREFIX: &str = "wt-";
 /// File name of the backend-side worktree settings, inside the Ferryx data directory.
 pub const SETTINGS_FILE_NAME: &str = "worktree-settings.json";
+/// Canonical settings key for automatic per-turn checkpoints on managed worktrees.
+pub const AUTO_TURN_CHECKPOINTS_KEY: &str = "ferryx.worktree.autoTurnCheckpoints";
+/// Environment override for automatic per-turn checkpoints (`0`/`false`/`off` or `1`/`true`/`on`).
+pub const AUTO_TURN_CHECKPOINTS_ENV: &str = "FERRYX_WORKTREE_AUTO_TURN_CHECKPOINTS";
 const MAX_PREFIX_LEN: usize = 31;
 
 /// Every managed worktree directory name, current first.
@@ -192,6 +196,9 @@ pub fn layout_for_repo(settings: Option<&Path>, repo_root: &Path) -> WorktreeLay
 pub struct WorktreeSettings {
     #[serde(default)]
     pub version: u32,
+    /// Global default for `ferryx.worktree.autoTurnCheckpoints` (defaults to `true` when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_turn_checkpoints: Option<bool>,
     /// Keyed by the canonical repository root.
     #[serde(default)]
     pub repos: BTreeMap<String, RepoWorktreeSettings>,
@@ -205,11 +212,16 @@ pub struct RepoWorktreeSettings {
     /// Typed into the first shell of every new worktree of this repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_command: Option<String>,
+    /// Per-repository override for automatic per-turn checkpoints (`None` inherits global default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_turn_checkpoints: Option<bool>,
 }
 
 impl RepoWorktreeSettings {
     fn is_empty(&self) -> bool {
-        self.branch_prefix.is_none() && self.setup_command.is_none()
+        self.branch_prefix.is_none()
+            && self.setup_command.is_none()
+            && self.auto_turn_checkpoints.is_none()
     }
 }
 
@@ -287,6 +299,64 @@ pub fn configured_setup_command(settings: Option<&Path>, repo_root: &Path) -> Op
         .filter(|command| validate_setup_command(command).is_ok())
 }
 
+fn parse_bool_override(raw: &std::ffi::OsStr) -> Option<bool> {
+    match raw.to_string_lossy().trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Resolves `ferryx.worktree.autoTurnCheckpoints` for `repo_root` with an injectable env lookup.
+/// Precedence: env override -> repo setting -> global setting -> default `true`.
+pub fn configured_auto_turn_checkpoints_with_env(
+    settings: Option<&Path>,
+    repo_root: &Path,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> bool {
+    if let Some(value) = env(AUTO_TURN_CHECKPOINTS_ENV).and_then(|v| parse_bool_override(&v)) {
+        return value;
+    }
+    let Some(path) = settings else {
+        return true;
+    };
+    let loaded = load_settings(path);
+    if let Some(repo_setting) = loaded
+        .repos
+        .get(&repo_key(repo_root))
+        .and_then(|repo| repo.auto_turn_checkpoints)
+    {
+        return repo_setting;
+    }
+    loaded.auto_turn_checkpoints.unwrap_or(true)
+}
+
+/// Whether automatic per-turn checkpoints are enabled for `repo_root` (defaults to `true`).
+pub fn configured_auto_turn_checkpoints(settings: Option<&Path>, repo_root: &Path) -> bool {
+    configured_auto_turn_checkpoints_with_env(settings, repo_root, |key| std::env::var_os(key))
+}
+
+/// Stores (or clears, with `None`) the per-repository auto-turn checkpoint setting.
+pub fn write_repo_auto_turn_checkpoints(
+    path: &Path,
+    repo_root: &Path,
+    enabled: Option<bool>,
+) -> std::io::Result<()> {
+    update_repo_settings(path, repo_root, |repo| {
+        repo.auto_turn_checkpoints = enabled;
+    })
+}
+
+/// Stores (or clears, with `None`) the global default auto-turn checkpoint setting.
+pub fn write_global_auto_turn_checkpoints(
+    path: &Path,
+    enabled: Option<bool>,
+) -> std::io::Result<()> {
+    update_settings(path, |settings| {
+        settings.auto_turn_checkpoints = enabled;
+    })
+}
+
 /// Stores (or clears, with `None`) the prefix for `repo_root`. Validate before calling.
 pub fn write_configured_prefix(
     path: &Path,
@@ -312,23 +382,32 @@ pub fn write_repo_settings(
     })
 }
 
-/// Locked read-modify-write of one repository's settings; an emptied entry is removed.
-fn update_repo_settings(
+/// Stores prefix, setup command, and optionally updates `auto_turn_checkpoints` in one locked write.
+/// When `auto_turn_checkpoints` is `None`, the existing per-repo value is preserved.
+pub fn write_repo_settings_full(
     path: &Path,
     repo_root: &Path,
-    update: impl FnOnce(&mut RepoWorktreeSettings),
+    prefix: Option<&str>,
+    setup_command: Option<&str>,
+    auto_turn_checkpoints: Option<bool>,
 ) -> std::io::Result<()> {
+    update_repo_settings(path, repo_root, |repo| {
+        repo.branch_prefix = prefix.map(str::to_string);
+        repo.setup_command = setup_command.map(|command| command.trim().to_string());
+        if let Some(enabled) = auto_turn_checkpoints {
+            repo.auto_turn_checkpoints = Some(enabled);
+        }
+    })
+}
+
+/// Locked read-modify-write of the settings file.
+fn update_settings(path: &Path, update: impl FnOnce(&mut WorktreeSettings)) -> std::io::Result<()> {
     let _write_guard = SETTINGS_WRITE_LOCK
         .lock()
         .unwrap_or_else(|poison| poison.into_inner());
     let mut settings = load_settings(path);
     settings.version = 1;
-    let key = repo_key(repo_root);
-    let mut repo = settings.repos.remove(&key).unwrap_or_default();
-    update(&mut repo);
-    if !repo.is_empty() {
-        settings.repos.insert(key, repo);
-    }
+    update(&mut settings);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -343,6 +422,22 @@ fn update_repo_settings(
     // Publish after rename; readers that raced this write retain an older generation.
     SETTINGS_WRITE_GEN.fetch_add(1, Ordering::Release);
     Ok(())
+}
+
+/// Locked read-modify-write of one repository's settings; an emptied entry is removed.
+fn update_repo_settings(
+    path: &Path,
+    repo_root: &Path,
+    update: impl FnOnce(&mut RepoWorktreeSettings),
+) -> std::io::Result<()> {
+    let key = repo_key(repo_root);
+    update_settings(path, |settings| {
+        let mut repo = settings.repos.remove(&key).unwrap_or_default();
+        update(&mut repo);
+        if !repo.is_empty() {
+            settings.repos.insert(key, repo);
+        }
+    })
 }
 
 static SETTINGS_WRITE_LOCK: Mutex<()> = Mutex::new(());
@@ -930,5 +1025,62 @@ mod tests {
             Some("feat")
         );
         assert_eq!(slug_from_worktree_path("/r/plain").as_deref(), None);
+    }
+
+    #[test]
+    fn auto_turn_checkpoints_default_true_and_honor_repo_global_and_env_overrides() {
+        let dir = SettingsDir::new();
+        let path = dir.settings_path();
+        let repo_a = dir.0.join("repo-a");
+        let repo_b = dir.0.join("repo-b");
+        let no_env = |_: &str| None;
+
+        // Default is true when settings file is absent.
+        assert!(configured_auto_turn_checkpoints_with_env(
+            Some(&path),
+            &repo_a,
+            no_env
+        ));
+        assert!(configured_auto_turn_checkpoints_with_env(
+            None, &repo_a, no_env
+        ));
+
+        // Global false disables both repos unless overridden per-repo.
+        write_global_auto_turn_checkpoints(&path, Some(false)).unwrap();
+        assert!(!configured_auto_turn_checkpoints_with_env(
+            Some(&path),
+            &repo_a,
+            no_env
+        ));
+        assert!(!configured_auto_turn_checkpoints_with_env(
+            Some(&path),
+            &repo_b,
+            no_env
+        ));
+
+        // Repo-level true overrides global false.
+        write_repo_auto_turn_checkpoints(&path, &repo_a, Some(true)).unwrap();
+        assert!(configured_auto_turn_checkpoints_with_env(
+            Some(&path),
+            &repo_a,
+            no_env
+        ));
+        assert!(!configured_auto_turn_checkpoints_with_env(
+            Some(&path),
+            &repo_b,
+            no_env
+        ));
+
+        // Env override takes precedence over both.
+        assert!(!configured_auto_turn_checkpoints_with_env(
+            Some(&path),
+            &repo_a,
+            |key| (key == AUTO_TURN_CHECKPOINTS_ENV).then(|| "false".into())
+        ));
+        assert!(configured_auto_turn_checkpoints_with_env(
+            Some(&path),
+            &repo_b,
+            |key| (key == AUTO_TURN_CHECKPOINTS_ENV).then(|| "1".into())
+        ));
     }
 }

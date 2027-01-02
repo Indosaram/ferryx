@@ -139,6 +139,22 @@ export type GitHubIssuePreview = {
   suggestedSlug: string;
 };
 
+export type IssueTrackerProviderKind = "github" | "linear" | "gitlab" | "jira";
+
+export type TrackerIssuePreview = {
+  provider: IssueTrackerProviderKind;
+  id: string;
+  key: string;
+  title: string;
+  body: string;
+  bodyTruncated: boolean;
+  url: string;
+  state: string;
+  labels: string[];
+  assignee: string | null;
+  suggestedBranchSlug: string;
+};
+
 /**
  * Whether the signed-in GitHub CLI account has starred Ferryx.
  * `starred: null` means the question could not be answered (no CLI, no login, network); the star
@@ -187,6 +203,7 @@ export type TerminalPreferences = {
   defaultShell?: string | null;
   scrollback?: number;
   scrollbackCompression?: boolean;
+  persistScrollbackAcrossReboots?: boolean;
 };
 
 type WorktreeStatusRequest = {
@@ -448,6 +465,33 @@ export async function previewGitHubIssue(request: {
   });
 }
 
+/// Reads one issue from any configured issue tracker provider (GitHub, Linear, GitLab, Jira).
+/// Credentials are resolved strictly via ferryx-vault or Ferryx's owner-only secret store on the
+/// host. The result is inert preview data: Ferryx never executes or submits issue text.
+export async function previewTrackerIssue(request: {
+  workspaceId: string;
+  provider: IssueTrackerProviderKind;
+  issueRef: string;
+  connectionId?: string | null;
+}) {
+  const payload: {
+    workspaceId: string;
+    provider: IssueTrackerProviderKind;
+    issueRef: string;
+    connectionId?: string;
+  } = {
+    workspaceId: request.workspaceId,
+    provider: request.provider,
+    issueRef: request.issueRef,
+  };
+  if (request.connectionId) {
+    payload.connectionId = request.connectionId;
+  }
+  return invokeCommand<TrackerIssuePreview>("cmd_tracker_issue_preview", {
+    request: payload,
+  });
+}
+
 /// Asks the authenticated GitHub CLI whether this account already starred Ferryx.
 /// A `starred: null` answer means "could not tell", never "not starred".
 export async function getGitHubStarStatus(): Promise<GitHubStarStatus> {
@@ -504,6 +548,7 @@ export async function getTerminalPreferences(remote?: RemotePreferenceTarget): P
       defaultShell: null,
       scrollback: 50_000,
       scrollbackCompression: true,
+      persistScrollbackAcrossReboots: true,
     };
   }
   return invokeCommand<TerminalPreferences>("cmd_terminal_preferences");
@@ -516,6 +561,7 @@ export type TerminalOverrides = {
   shell?: string | null;
   scrollback?: number | null;
   scrollbackCompression?: boolean | null;
+  persistScrollbackAcrossReboots?: boolean | null;
 };
 
 export type TerminalOverridesRequest = TerminalOverrides;
@@ -530,6 +576,7 @@ export async function applyTerminalOverrides(
       shell: overrides.shell ?? null,
       scrollback: overrides.scrollback ?? null,
       scrollbackCompression: overrides.scrollbackCompression ?? null,
+      persistScrollbackAcrossReboots: overrides.persistScrollbackAcrossReboots ?? null,
     },
   });
 }
@@ -628,6 +675,8 @@ export type WorktreeSettings = {
   configuredPrefix: string | null;
   /** Typed into the first shell of every new worktree of this repository. */
   setupCommand: string | null;
+  /** Whether automatic turn-boundary checkpoints are enabled (`ferryx.worktree.autoTurnCheckpoints`). */
+  autoTurnCheckpoints?: boolean;
 };
 
 export async function getWorktreeSettings(workspaceId: string) {
@@ -642,8 +691,114 @@ export async function setWorktreeSettings(request: {
   workspaceId: string;
   branchPrefix: string | null;
   setupCommand: string | null;
+  autoTurnCheckpoints?: boolean | null;
 }) {
   return invokeCommand<WorktreeSettings>("cmd_worktree_settings_set", { request });
+}
+
+/** One GC-safe anchored worktree checkpoint under `refs/ferryx/checkpoints/`. */
+export type WorktreeCheckpoint = {
+  id: string;
+  refName: string;
+  commitOid: string;
+  treeOid: string;
+  parentOid: string | null;
+  label: string;
+  createdMs: number;
+  worktreePath: string;
+};
+
+/** Result of restoring a checkpoint, including the pre-restore safety snapshot (`auto-pre-restore:<id>`). */
+export type WorktreeCheckpointRestoreResult = WorktreeCheckpoint & {
+  safetyCheckpoint: WorktreeCheckpoint;
+};
+
+export type WorktreeCheckpointCreateRequest = {
+  workspaceId: string;
+  worktree: WorktreeIdentity;
+  label?: string | null;
+};
+
+export type WorktreeCheckpointListRequest = {
+  workspaceId: string;
+  worktree: WorktreeIdentity;
+};
+
+export type WorktreeCheckpointRefRequest = {
+  workspaceId: string;
+  worktree: WorktreeIdentity;
+  refName: string;
+};
+
+export async function createWorktreeCheckpoint(
+  request: WorktreeCheckpointCreateRequest,
+): Promise<WorktreeCheckpoint> {
+  return invokeCommand<WorktreeCheckpoint>("cmd_worktree_checkpoint_create", {
+    request: {
+      workspaceId: request.workspaceId,
+      worktree: request.worktree,
+      label: request.label ?? null,
+    },
+  });
+}
+
+export async function listWorktreeCheckpoints(
+  request: WorktreeCheckpointListRequest,
+): Promise<WorktreeCheckpoint[]> {
+  if (!isTauri()) return [];
+  return invokeCommand<WorktreeCheckpoint[]>("cmd_worktree_checkpoint_list", { request });
+}
+
+export async function restoreWorktreeCheckpoint(
+  request: WorktreeCheckpointRefRequest,
+): Promise<WorktreeCheckpointRestoreResult> {
+  return invokeCommand<WorktreeCheckpointRestoreResult>("cmd_worktree_checkpoint_restore", {
+    request,
+  });
+}
+
+export async function deleteWorktreeCheckpoint(
+  request: WorktreeCheckpointRefRequest,
+): Promise<void> {
+  await invokeCommand<void>("cmd_worktree_checkpoint_delete", { request });
+}
+
+export type WorkspaceActionCategory = "setup" | "dev" | "test" | "lint" | "custom";
+
+export type WorkspaceAction = {
+  readonly id: string;
+  readonly label: string;
+  readonly description?: string | null;
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly cwdRelative?: string | null;
+  readonly confirm: boolean;
+  readonly category: WorkspaceActionCategory;
+};
+
+export type WorkspaceActionsManifest = {
+  readonly version: number;
+  readonly actions: readonly WorkspaceAction[];
+  readonly sourcePath?: string | null;
+  readonly rootPath: string;
+  readonly digest?: string | null;
+};
+
+/**
+ * Reads validated declarative workspace actions from `.ferryx/actions.json` via the backend
+ * `cmd_workspace_actions_list` command. Read-only: actions are never executed here.
+ */
+export async function listWorkspaceActions(
+  workspaceId: string,
+  worktreePath?: string | null,
+): Promise<WorkspaceActionsManifest> {
+  if (!isTauri()) {
+    return { version: 1, actions: [], rootPath: "", sourcePath: null, digest: null };
+  }
+  return invokeCommand<WorkspaceActionsManifest>("cmd_workspace_actions_list", {
+    workspaceId,
+    worktreePath: worktreePath ?? null,
+  });
 }
 
 export async function createWorktree(request: {
@@ -2909,4 +3064,63 @@ export async function browserRemoteReclaim(): Promise<number> {
 export async function browserRemoteRevoke(): Promise<number> {
   if (!isTauri()) return 0;
   return invokeCommand<number>("cmd_browser_remote_revoke");
+}
+
+export type RemoteForwardHostKind = "ssh" | "paired";
+
+export interface RemoteLocalhostForwardOpenRequest {
+  hostKind?: RemoteForwardHostKind;
+  hostId?: string | null;
+  workspaceId?: string | null;
+  url: string;
+  sessionId: string;
+}
+
+export interface RemoteLocalhostForwardInfo {
+  forwardId: string;
+  hostKind: RemoteForwardHostKind;
+  hostId: string;
+  remoteHost: string;
+  remotePort: number;
+  localHost: string;
+  localPort: number;
+  localUrl: string;
+  originalUrl?: string | null;
+  state: "listening" | "reconnecting" | "failed" | "stopped" | string;
+  ephemeral: boolean;
+  ownerSessionIds: string[];
+  reused: boolean;
+}
+
+export async function openRemoteLocalhostForward(
+  request: RemoteLocalhostForwardOpenRequest,
+): Promise<RemoteLocalhostForwardInfo> {
+  if (!isTauri()) {
+    throw new Error("Remote localhost port forwarding is available only in the desktop app.");
+  }
+  return invokeCommand<RemoteLocalhostForwardInfo>("cmd_remote_localhost_forward_open", {
+    request,
+  });
+}
+
+export async function listRemoteLocalhostForwards(options?: {
+  hostId?: string | null;
+  sessionId?: string | null;
+}): Promise<RemoteLocalhostForwardInfo[]> {
+  if (!isTauri()) return [];
+  return invokeCommand<RemoteLocalhostForwardInfo[]>("cmd_remote_localhost_forward_list", {
+    hostId: options?.hostId ?? null,
+    sessionId: options?.sessionId ?? null,
+  });
+}
+
+export async function stopRemoteLocalhostForward(
+  forwardId: string,
+  hostKind?: RemoteForwardHostKind | null,
+): Promise<boolean> {
+  if (!isTauri()) return false;
+  return invokeCommand<boolean>("cmd_remote_localhost_forward_stop", {
+    forwardId,
+    hostKind: hostKind ?? null,
+  });
 }

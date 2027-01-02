@@ -182,7 +182,7 @@ impl ApnsTokenCache {
 }
 
 /// Where the app's signing put it: a development build's token is only valid on the sandbox.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ApnsEnvironment {
     #[default]

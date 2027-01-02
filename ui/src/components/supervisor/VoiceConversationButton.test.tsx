@@ -253,4 +253,60 @@ describe("VoiceConversationButton", () => {
     expect(screen.getByTestId("supervisor-reconnecting").textContent).toContain("Reconnecting…");
     expect(screen.queryByTestId("voice-conversation-error")).toBeNull();
   });
+
+  it("forwards activeSessionRef and activeSessionTitle to Live Voice startSession", async () => {
+    const channel: LiveVoiceAudioChannel = {
+      sendTypedText: vi.fn(async () => true),
+      bargeIn: vi.fn(async () => undefined),
+      cutPlayback: vi.fn(),
+      setMuted: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+    };
+    const livePort: LiveVoicePort = {
+      capabilities: vi.fn(async (): Promise<LiveVoiceCapabilities> => ({
+        available: true,
+        defaultProvider: "openai",
+        providers: [],
+        settings: { provider: "auto", voice: null, model: null },
+      })),
+      startSession: vi.fn(async (): Promise<LiveVoiceSessionStartResponse> => ({
+        sessionId: "chat-live-ctx",
+        provider: "openai",
+        transport: "pcm_ws",
+        model: "gpt-realtime",
+        voice: "marin",
+        sampleRateInHz: 16_000,
+        sampleRateOutHz: 24_000,
+        threadId: "thread-11",
+        pendingDecisionCount: 0,
+      })),
+      stopSession: vi.fn(async () => undefined),
+      openAudioChannel: vi.fn(async () => channel),
+    };
+
+    render(
+      <VoiceConversationButton
+        port={port()}
+        livePort={livePort}
+        threadId="thread-11"
+        activeSessionRef="local:sess-7"
+        activeSessionTitle="Refactor STT"
+        status={status}
+        host={{ send: vi.fn() }}
+      />,
+    );
+
+    await act(async () => undefined);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("voice-conversation-button"));
+    });
+
+    await waitFor(() => expect(livePort.startSession).toHaveBeenCalledOnce());
+    expect(livePort.startSession).toHaveBeenCalledWith({
+      includePendingDecisions: true,
+      threadId: "thread-11",
+      activeSessionRef: "local:sess-7",
+      activeSessionTitle: "Refactor STT",
+    });
+  });
 });

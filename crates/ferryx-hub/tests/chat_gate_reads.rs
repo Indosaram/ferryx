@@ -121,6 +121,7 @@ fn only_a_confirmed_token_of_the_active_bot_posts() {
                 owner_route: None,
                 cron_deliver: None,
                 account_quota: None,
+                tracker_registry: None,
             };
             let session = SessionKey::new("slack", None::<String>, "C1", None::<String>, "cron");
 

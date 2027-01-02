@@ -1,6 +1,6 @@
 ---
 title: Ferryx product facts
-description: "Sourced Ferryx reference facts: Ferryx License, platform packages, shipped agent status manifests, managed worktree paths, and PTY daemon replay behaviour."
+description: "Sourced Ferryx reference facts: MIT License, platform packages, shipped agent status manifests, managed worktree paths, and PTY daemon replay behaviour."
 ---
 
 A single reference page of concrete, checkable facts about Ferryx. Every row names the file in
@@ -21,18 +21,18 @@ pseudoterminals so sessions outlive the window.
 | :--- | :--- | :--- |
 | Project name | Ferryx | `src-tauri/tauri.conf.json` (`productName`) |
 | Bundle identifier | `com.ferryx.app` | `src-tauri/tauri.conf.json` |
-| License | Ferryx License 1.0, source-available; free for individuals, education, open-source work, non-profits, and companies under 50 people and USD 5M revenue | [`LICENSE`](https://github.com/Indosaram/ferryx/blob/main/LICENSE) |
+| License | MIT License (OSI open source); trademarks governed separately by `TRADEMARK.md` | [`LICENSE`](https://github.com/Indosaram/ferryx/blob/main/LICENSE), [`TRADEMARK.md`](https://github.com/Indosaram/ferryx/blob/main/TRADEMARK.md) |
 | Current release | Calendar-versioned (`vYYYY.MM.DD.N`); see the latest published release and its notes | [Releases](https://github.com/Indosaram/ferryx/releases/latest) |
 | Source repository | `github.com/Indosaram/ferryx` | GitHub |
-| Price | Free to download; larger companies need a Team subscription for work use ([pricing](/docs/pricing/)) | [Releases](https://github.com/Indosaram/ferryx/releases/latest) |
+| Price | Free and open source under MIT for any individual or organization; optional hosted managed relay plans ([pricing](/docs/pricing/)) | [Releases](https://github.com/Indosaram/ferryx/releases/latest) |
 
-The Ferryx License is not an OSI open-source license. Use and modification are free for personal
-use, education, open-source work, non-profits, and companies with fewer than 50 employees and
-contractors and less than USD 5M in annual revenue. Larger companies need a Team subscription to
-use Ferryx for work, after a transition period that ends 90 days after the Team plan opens.
-Self-hosted relays are free for everyone. Distribution must be free of charge and for
-non-commercial purposes, with the required notices preserved. Releases published before the
-change remain under the Sustainable Use License (SUL-1.0). Read the license for its full terms.
+Ferryx is open source under the [MIT License](https://github.com/Indosaram/ferryx/blob/main/LICENSE)
+(with a separate [`TRADEMARK.md`](https://github.com/Indosaram/ferryx/blob/main/TRADEMARK.md) policy
+covering the Ferryx name, logo, and hosted service branding). Use, modification, and redistribution
+of the desktop app, CLI, mobile app, and self-hosted `ferryx-relay` are free for individuals and
+companies of any size. Optional paid subscriptions apply only to the official managed relay service
+(`relay.ferryx.dev`). Earlier releases published prior to the MIT transition remain under the license
+they shipped with (Ferryx License 1.0 or SUL-1.0); see the [license FAQ](/docs/license/).
 
 ## Platforms and packages
 
@@ -42,7 +42,8 @@ change remain under the Sustainable Use License (SUL-1.0). Read the license for 
 | Windows | [Microsoft Store](https://apps.microsoft.com/detail/9NLHQL5JNLM4) (`winget install --source msstore 9NLHQL5JNLM4`), signed with automatic updates; or `Ferryx_x64-setup.exe` direct installer (not code-signed) | Windows 10/11 x64 with WebView2 |
 | Linux | AppImage (x86_64) | glibc 2.31+, WebKitGTK 4.0/4.1 with GTK 3 |
 | Linux | Debian/Ubuntu `.deb` (x86_64) | glibc 2.31+, WebKitGTK 4.0/4.1 with GTK 3 |
-| Linux headless | `ferryx-cli` single binary, PTY daemon and CLI (x86_64) | No GUI or WebKit dependency |
+| Linux headless | `ferryx-cli` single binary, PTY daemon and CLI (x86_64 and arm64) | No GUI or WebKit dependency |
+| Mobile (iOS & Android) | Tauri v2 companion (`com.ferryx.mobile`), build from source; App Store & Google Play release pending | Connects to a Ferryx desktop/host over relay or direct QUIC (`mobile/README.md`) |
 
 On Windows, the [Microsoft Store listing](https://apps.microsoft.com/detail/9NLHQL5JNLM4) (product ID `9NLHQL5JNLM4`, or `winget install --source msstore 9NLHQL5JNLM4`) is the signed channel and updates automatically through the Store. The `Ferryx_x64-setup.exe` in each GitHub release is the secondary direct installer (not code-signed, self-updating), while `Ferryx_x64.msix` is the unsigned Store-ingestion package rather than a sideloading installer.
 
@@ -54,7 +55,7 @@ curl -fsSL https://relay.ferryx.dev/install.sh | bash
 ```
 
 Local release assembly stages `ferryx-cli` beside the Linux AppImage and `.deb` (and, on macOS,
-as a universal binary), so the installer has a current artifact to fetch; it falls back to the
+as an arm64 binary), so the installer has a current artifact to fetch; it falls back to the
 GitHub release asset if the relay has no local copy. `cargo build --manifest-path src-tauri/Cargo.toml --release --bin ferryx-cli`
 remains available for building from source.
 
@@ -79,7 +80,9 @@ Detection drives the pane status indicator, notifications, and the macOS Dock at
 | :--- | :--- | :--- |
 | Managed worktree path | `.ferryx-worktrees/<workspace-id>/<slug>` inside the repository | `crates/ferryx-foundation/src/worktree_naming.rs` |
 | Branch naming | `<prefix>/<workspace-id>/<slug>`; the prefix defaults to `ferryx` and is set per repository. A repository that already has `.orca-worktrees` (the older location, instead of `.ferryx-worktrees`) keeps the `orca` prefix and that directory unless you set a prefix | `crates/ferryx-foundation/src/worktree_naming.rs` |
-| Path safety | Managed worktree paths are jailed to the repository root | `src-tauri/src/worktree/` |
+| Path safety | Managed worktree paths are jailed to the repository root | `crates/ferryx-worktree/` |
+| Worktree checkpoints | GC-safe anchored worktree checkpoints under `refs/ferryx/checkpoints/*` via a temporary index (backend + IPC implemented; UI wiring pending) | `crates/ferryx-worktree/src/checkpoint.rs`, `src-tauri/src/ipc/worktree_custody.rs` |
+| Diff & Git client | No built-in diff viewer or Git commit/push UI on desktop (removed after v2026.1214.3) or mobile (removed 2026-12-29); read-only PR/CI badges and unified file previews remain | `crates/ferryx-remote-gateway/src/remote/server/git_routes.rs`, `crates/ferryx-file-preview/` |
 
 The application manages worktree creation, naming, and removal using these conventions.
 
@@ -102,20 +105,26 @@ remains alive. Stopping the daemon or rebooting its host can end live PTYs.
 | :--- | :--- | :--- |
 | Gateway | Authenticated Axum WebSocket server | `src-tauri/src/remote/` |
 | Pairing | Account sign-in (email magic link); machines join with an enrollment code issued from the signed-in desktop | `src-tauri/src/remote/` |
-| Mobile terminal | Custom DOM grid, no xterm.js dependency | `ui/src/remote/` |
+| Mobile client | Tauri v2 iOS/Android companion (`com.ferryx.mobile`) with structured chat, interactive approval cards, custom DOM terminal grid (no xterm.js), native APNs/FCM + E2E Sealed Push, iOS Live Activities, CarPlay, Android Auto, and biometrics; standalone web remote client retired (2026-12-24); store publication pending | `mobile/`, `crates/ferryx-push/`, `ui/src/remote/` |
+| Notifications & presence | Presence- and screen-capture-aware arbitration (`DesktopPresenceMap`, `CaptureGuard`), per-category push kinds & loudness, desktop-focus suppression, cross-device unread-mark clear, and macOS/Linux banner withdrawal | `crates/ferryx-notify/` |
 | Off-LAN access | Configurable outbound relay tunnel; no inbound SSH port or public IP required | `src-tauri/src/remote/` |
-| Paired machine path | Relay first; a live session upgrades to a direct QUIC path (UDP, IPv4) when both sides trust each other, and falls back to the relay on loss | `src-tauri/src/paired_host/`, `src-tauri/src/terminal/paired_runtime.rs` |
+| Paired machine path | Relay first; a live session upgrades to a direct QUIC path (UDP, IPv4) when both sides trust each other and RTT metrics warrant it, falling back to the relay on loss | `crates/ferryx-paired-host/`, `crates/ferryx-remote-direct/` |
 | Relay encryption | Relay traffic is end-to-end encrypted with `Noise_IK_25519_ChaChaPoly_BLAKE2s`, and the relay refuses plaintext by default. Machines saved by an old PIN pairing have no attach key and must be added again with the account ([security](/docs/security/)) | `src-tauri/src/remote/attach_crypto.rs`, `src-tauri/src/remote/relay_server.rs` |
 | Direct path | End-to-end encrypted between the two machines; the relay only carries the signed offer and answer. The account service is part of the trust root unless you pin keys manually ([security](/docs/security/#the-relay-host-is-part-of-the-trust-root)) | `src-tauri/src/paired_host/` |
 
 A terminal exposed over a network is a shell on your machine. Keep remote access off unless you need
 it, and prefer a trusted network path.
 
-## Supervisor chat
+## Supervisor, vault, remote desktop, and cloud hosts
 
 | Fact | Value | Source |
 | :--- | :--- | :--- |
-| Telegram | Optional owner chat for the supervisor over the Telegram Bot API with long polling (no webhook or public endpoint). Off until a bot token (`ferryx hub telegram set-token`, stored in `~/.ferryx/hub/secrets/`, never in the hub database) and the owner's numeric user id are set; only that user's private chat is handled. Can be the home platform for owner notices and approvals ([setup](/docs/guide/#telegram)) | `crates/ferryx-hub/src/chat/telegram.rs`, `src-tauri/src/hub_runtime.rs` |
+| Supervisor channels | Optional owner chat and autonomous oversight across Slack, Discord, Telegram (long polling, no public webhook), in-app chat, and voice (incl. CarPlay / Android Auto) | `crates/ferryx-hub-chat/`, `crates/ferryx-hub-voice/`, `crates/ferryx-hub-runtime/` |
+| Supervisor agent host | Cross-platform hidden daemon PTY panes (`PaneHost`) with one-shot structured judgment runs and platform-native command guards across macOS, Linux, and Windows | `crates/ferryx-hub-supervisor/src/supervisor/` |
+| Agent Vault | Daemon-hosted `keyferryx` secret broker (`ferryx-cli vault`, `ferryx-vault` MCP) with zero-read secret injection, 1Password/Bitwarden backends, headless browser login fill, and Touch ID / Windows Hello / polkit / phone biometric approval | `crates/ferryx-vault/`, `docs/vault/AGENT_VAULT.md` |
+| Remote desktop & computer use | Cross-platform P2P desktop streaming (`ferryx-rd`, FFmpeg 9) plus agent GUI automation (`ferryx-cli rd`, `ferryx-rd` MCP) with exclusive single-driver leases and human handoff on local and paired hosts | `crates/ferryx-rd/`, `src-tauri/resources/agent-skills/ferryx-computer-use/SKILL.md` |
+| Multi-account quota routing | Named Claude/Codex account homes with bounded 5h/7d quota probes and owner-listed automatic fallback routing | `crates/ferryx-agent-accounts/` |
+| Cloud hosts | `ferryx-cli cloud` provisions disposable Linux sandboxes across 6 providers (`daytona`, `freestyle`, `codespaces`, `instabox`, `e2b`, `blaxel`) with a zero-secret-on-box HTTP credential proxy | `crates/ferryx-cloud-host/`, `docs/cloud-hosts.md` |
 
 ## Rendering and architecture
 
@@ -123,8 +132,8 @@ it, and prefer a trusted network path.
 | :--- | :--- | :--- |
 | Terminal parser | `libghostty-vt` via FFI | `crates/ferryx-native-vt/src/sys/ffi.rs` |
 | Desktop renderer | WGPU native child surfaces (Metal, Vulkan, DX12) | `crates/ferryx-native-terminal/src/renderer/` |
-| Application shell | Tauri v2 with the OS webview; no Electron or bundled Chromium | `src-tauri/tauri.conf.json` |
-| Embedded browser | Native WebView split-tabs beside terminal panes | `ui/src/components/browser/` |
+| Application shell | Tauri v2 with the OS webview for desktop UI chrome; no Electron | `src-tauri/tauri.conf.json` |
+| Embedded browser | On-demand provisioned Chromium (CEF) browser tabs beside terminal panes, with managed profiles, extensions, Maho browser chat, and `ferryx-browser` MCP/CLI agent control | `crates/ferryx-browser-engine/`, `crates/ferryx-browser-host/`, `ui/src/components/browser/` |
 | UI | React 18 with a hook-based workspace store and binary pane split trees | `ui/src/state/` |
 
 ## What is not claimed
