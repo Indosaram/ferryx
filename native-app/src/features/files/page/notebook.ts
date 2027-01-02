@@ -73,5 +73,5 @@ export function openNotebook(text: string, root: HTMLElement): View {
   }
   openLinksInApp(cells);
   send({ on: "outline", headings });
-  return { find: search.find, jump: ({ id }) => document.getElementById(id)?.scrollIntoView({ block: "start" }) };
+  return { find: search.find, jump: ({ id }) => Array.from(cells.querySelectorAll("[id]")).find((el) => el.id === id)?.scrollIntoView({ block: "start" }) };
 }

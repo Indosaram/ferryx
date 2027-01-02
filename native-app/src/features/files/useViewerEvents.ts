@@ -52,10 +52,12 @@ export async function answerPage(ports: EventPorts, event: PageEvent): Promise<v
     case "link":
       return openLink(ports, event.href);
     case "asset": {
-      const answer = await ports.readAsset(event.chain, ports.signal()).then(
+      const signal = ports.signal();
+      const answer = await ports.readAsset(event.chain, signal).then(
         ({ bytes, mediaType }) => ({ base64: toBase64(bytes), mediaType }),
         (error: unknown) => ({ error: error instanceof Error ? error.message : String(error) }),
       );
+      if (signal.aborted) return;
       return run({ do: "asset", id: event.id, asset: answer });
     }
     case "copy":

@@ -72,7 +72,25 @@ test("without a connection there is nothing to start", async () => {
   await open(undefined, false);
   expect(screen.getByTestId("preview-no-machine")).toBeOnTheScreen();
   await fireEvent.press(screen.getByTestId("preview-start"));
+  await fireEvent(screen.getByTestId("preview-port"), "submitEditing");
+  expect(screen.queryByTestId("preview-cancel")).toBeNull();
   expect(mockCore.startPreview).not.toHaveBeenCalled();
+});
+
+test("a rejected external link logs a warning and resets the prompt", async () => {
+  const alert = jest.spyOn(Alert, "alert").mockImplementation(() => {});
+  jest.spyOn(Linking, "openURL").mockRejectedValueOnce(new Error("no app"));
+  const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+  await open();
+  await fireEvent.press(screen.getByTestId("preview-start"));
+  await screen.findByTestId("preview-frame");
+  const allowed = (url: string) => webViews[0]!.props.onShouldStartLoadWithRequest!({ url, isTopFrame: true } as never);
+  expect(allowed("https://example.com/")).toBe(false);
+  alert.mock.calls[0]![2]![1]!.onPress!();
+  await waitFor(() => expect(warn).toHaveBeenCalledWith("no app opens this link", expect.any(Error)));
+  expect(allowed("https://example.com/")).toBe(false);
+  expect(alert).toHaveBeenCalledTimes(2);
+  warn.mockRestore();
 });
 
 test("Stop ends the preview and its proxy", async () => {

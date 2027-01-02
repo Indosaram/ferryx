@@ -114,7 +114,7 @@ function code(node: Hast): HTMLElement {
 
 function image(src: string, alt: string): HTMLElement {
   const picture = h("img", { alt });
-  const holder = button(`${words().expandImage}${alt && `: ${alt}`}`, "picture", () => openLightbox(picture.src, alt), picture);
+  const holder = button(`${words().expandImage}${alt && `: ${alt}`}`, "picture", () => { if (picture.src) openLightbox(picture.src, alt); }, picture);
   const fail = (reason: string) => holder.replaceWith(h("span", { class: "note", role: "note" }, `${words().imageFailed} ${alt || src}${reason && ` (${reason})`}`));
   const { kind } = classifyAssetReference(src);
   picture.addEventListener("error", () => fail(""));
@@ -137,5 +137,5 @@ export function openMarkdown(text: string, root: HTMLElement): View {
   const headings = drawMarkdown(text, article, new Map());
   openLinksInApp(article);
   send({ on: "outline", headings });
-  return { find: finder(article).find, jump: ({ id }) => document.getElementById(id)?.scrollIntoView({ block: "start" }) };
+  return { find: finder(article).find, jump: ({ id }) => Array.from(article.querySelectorAll("[id]")).find((el) => el.id === id)?.scrollIntoView({ block: "start" }) };
 }

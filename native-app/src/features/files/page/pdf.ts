@@ -44,8 +44,13 @@ async function open(document: PDFDocumentProxy, root: HTMLElement): Promise<View
   const drawn = new Map<PdfPage, Promise<void>>();
   const fitting = () => (root.clientWidth - 2 * GAP) / size.width;
   const draw = (page: PdfPage): Promise<void> => {
-    const drawing = drawn.get(page) ?? page.draw(fitting() * zoom, turn);
+    const existing = drawn.get(page);
+    if (existing) return existing;
+    const drawing = page.draw(fitting() * zoom, turn);
     drawn.set(page, drawing);
+    void drawing.catch(() => {
+      if (drawn.get(page) === drawing) drawn.delete(page);
+    });
     return drawing;
   };
 
@@ -56,14 +61,14 @@ async function open(document: PDFDocumentProxy, root: HTMLElement): Promise<View
   /** Lays all pages out for a new size and keeps the place the person was reading. */
   const layout = () => {
     const before = pages[current - 1]?.element.getBoundingClientRect();
-    const into = before ? -before.top / before.height : 0;
+    const into = before && before.height > 0 ? -before.top / before.height : 0;
     const scale = fitting() * zoom;
     for (const page of pages) {
       page.clear();
       page.resize(size.width * scale, size.height * scale);
     }
     drawn.clear();
-    for (const page of near) void draw(page);
+    for (const page of near) void draw(page).catch(() => {});
     const now = pages[current - 1]?.element;
     if (now) scrollTo({ top: now.offsetTop + into * now.offsetHeight });
     finder.remark();
@@ -87,7 +92,7 @@ async function open(document: PDFDocumentProxy, root: HTMLElement): Promise<View
       if (!page) continue;
       if (isIntersecting) {
         near.add(page);
-        void draw(page);
+        void draw(page).catch(() => {});
       } else if (near.delete(page)) {
         drawn.delete(page);
         page.clear();

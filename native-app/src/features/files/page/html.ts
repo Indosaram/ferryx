@@ -13,6 +13,8 @@ export function prepareHtml(source: string): View {
     return { mediaType: asset.mediaType, bytes: fromBase64(asset.base64) };
   });
   const inlined = hasLocalHtmlAssets(source) ? inlineHtmlAssets(source, loader) : Promise.resolve({ html: source, skipped: [] });
-  void inlined.then(({ html, skipped }) => send({ on: "html", html, skipped }));
+  void inlined
+    .then(({ html, skipped }) => send({ on: "html", html, skipped }))
+    .catch((error: unknown) => send({ on: "failed", what: "file", detail: String(error) }));
   return {};
 }
