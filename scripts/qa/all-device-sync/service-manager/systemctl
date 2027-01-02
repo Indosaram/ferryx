@@ -14,8 +14,8 @@ const pidFile = path.join(state, `${unit}.pid`);
 const isRunning = () => {
   if (!existsSync(pidFile)) return false;
   try {
-    process.kill(Number(readFileSync(pidFile, 'utf8')), 0);
-    return true;
+    // The state follows the name in parentheses. One that ended may wait for a parent that never asks.
+    return readFileSync(`/proc/${readFileSync(pidFile, 'utf8')}/stat`, 'utf8').split(') ').at(-1)[0] !== 'Z';
   } catch {
     return false;
   }
