@@ -3,31 +3,38 @@
 # repositories and deliver it. Linux build hosts only.
 #
 # Usage: scripts/qa/supervisor-delivery-e2e.sh [--keep] [scenario...]
-# Scenarios (default: all): local push pr pr-red overlap review refused backlog restart
+# Scenarios (default: all): local push pr pr-red overlap review refused backlog restart slack crash limits upgrade rollback
 #
 # Environment:
 #   FERRYX_E2E_CLI        ferryx-cli built with the hub, as a debug build in this checkout:
 #                           cargo build --manifest-path src-tauri/Cargo.toml --bin ferryx-cli \
 #                             --no-default-features --features cli-full
+#   PARENT_CLI            parent commit's ferryx-cli build (required for upgrade and rollback)
 #   FERRYX_E2E_AGENT_DIR  mhc agent folder with a login (auth.json). It is copied into the run and
 #                         removed on exit. A refreshed OAuth token is not copied back, so use a
 #                         login made for this run.
 #   FERRYX_E2E_MHC        the mhc program (default: mhc on PATH)
 #   FERRYX_E2E_ROOT       where runs are made (default: ~/.cache/fxde; keep it short, sockets)
 #   FERRYX_E2E_TIMEOUT    seconds one wait may take (default: 900)
+#   SLACK_MOCK_PY         python3 with aiohttp for mock-slack.py (default: /tmp/slackmock-venv/bin/python or python3)
 #
 # Exit: 0 every chosen scenario passed; 1 one failed; 2 usage; 3 not run (a prerequisite, such as
 # the agent login, is missing). `pr` scenarios use a stub `gh` over a local bare origin and never
 # contact GitHub.
 set -euo pipefail
 
-ALL_SCENARIOS=(local push pr pr-red overlap review refused backlog restart)
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+ASSERT_GOALS="$SCRIPT_DIR/work-core/assert-goals.py"
+MOCK_SLACK="$SCRIPT_DIR/slack/mock-slack.py"
+
+ALL_SCENARIOS=(local push pr pr-red overlap review refused backlog restart slack crash limits upgrade rollback)
 KEEP=0
 SCENARIOS=()
 for arg in "$@"; do
   case "$arg" in
     --keep) KEEP=1 ;;
-    local | push | pr | pr-red | overlap | review | refused | backlog | restart) SCENARIOS+=("$arg") ;;
+    local | push | pr | pr-red | overlap | review | refused | backlog | restart | slack | crash | limits | upgrade | rollback)
+      SCENARIOS+=("$arg") ;;
     *) echo "usage: $0 [--keep] [${ALL_SCENARIOS[*]}]" >&2; exit 2 ;;
   esac
 done
@@ -232,16 +239,18 @@ trap finish_run EXIT
 trap 'exit 130' INT TERM HUP
 
 
+EXTRA_ENV=()
 isolated() {
   env -i \
     PATH="$S/bin:/usr/local/bin:/usr/bin:/bin" HOME="$S/home" SHELL=/bin/sh LANG=C.UTF-8 \
     TMPDIR="$S/tmp" FERRYX_E2E_RUN="$MARK" GIT_CONFIG_NOSYSTEM=1 \
     FERRYX_RUNTIME_DIR="$S/run" FERRYX_DATA_DIR="$S/data" FERRYX_SESSION_DIR="$S/sessions" \
     FERRYX_ACCOUNT_DATA_DIR="$S/account" FERRYX_ENROLL_DEVICE_KEY=0 \
-    FERRYX_HUB_MHC_BIN="$MHC" MAHO_CODING_AGENT_DIR="$S/home/.omo/agent" \
+    FERRYX_HUB_MHC_BIN="$S/bin/mhc-wrap" MAHO_CODING_AGENT_DIR="$S/home/.omo/agent" \
     FERRYX_HUB_EXTRA_PATH="$S/bin" FERRYX_HUB_TRACKER_ADDR="127.0.0.1:$PORT" \
     FERRYX_HUB_WORKSPACE=e2e FERRYX_HUB_OWNER_LANGUAGE=en FERRYX_HUB_OWNER_TIMEZONE=UTC \
     OMON_LANE_AUTO_WORKTREE=1 \
+    "${EXTRA_ENV[@]}" \
     "$@"
 }
 
@@ -336,6 +345,12 @@ new_machine() {
   done
   cp "$ROOT/gh.py" "$S/bin/gh"
   chmod 755 "$S/bin/gh"
+  cat >"$S/bin/mhc-wrap" <<WRAP
+#!/usr/bin/env bash
+printf '{"request_id":"%s","args":%s}\n' "\${FERRYX_REQUEST_ID:-}" "\$(python3 -c 'import json,sys;print(json.dumps(sys.argv[1:]))' "\$@")" >>"$S/evidence/agent.log"
+exec "$MHC" "\$@"
+WRAP
+  chmod 755 "$S/bin/mhc-wrap"
   echo pass >"$S/ci-bucket"
   PORT="$(helper port)"
   printf '[user]\n\tname = Ferryx E2E\n\temail = e2e@example.invalid\n[init]\n\tdefaultBranch = main\n' >"$S/home/.gitconfig"
@@ -663,7 +678,257 @@ scenario_restart() {
   owner_told "merged into main"
 }
 
+assert_work_core() {
+  local extra=("$@")
+  python3 "$ASSERT_GOALS" \
+    --db "$(hub_db)" \
+    --agent-log "$S/evidence/agent.log" \
+    "${extra[@]}" || fail "assert-goals.py failed"
+}
+
+slack_python() {
+  if [ -n "${SLACK_MOCK_PY:-}" ] && [ -x "${SLACK_MOCK_PY}" ]; then
+    echo "$SLACK_MOCK_PY"
+  elif [ -x /tmp/slackmock-venv/bin/python ]; then
+    echo /tmp/slackmock-venv/bin/python
+  else
+    command -v python3
+  fi
+}
+
+slack_inject() {
+  local port="$1" body="$2"
+  python3 - "$port" "$body" <<'PY'
+import sys, urllib.request
+req = urllib.request.Request(
+    f"http://127.0.0.1:{sys.argv[1]}/inject",
+    data=sys.argv[2].encode(),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=15) as resp:
+    resp.read()
+PY
+}
+
+# Request through mock-slack.py, answer one question in its thread, verify one result posted.
+scenario_slack() {
+  local py slack_port slack_log thread_ts
+  py="$(slack_python)"
+  "$py" -c 'import aiohttp' 2>/dev/null || not_run "aiohttp is not available for mock-slack.py"
+  [ -f "$MOCK_SLACK" ] || not_run "missing $MOCK_SLACK"
+
+  kill_owned TERM
+  slack_port="$(helper port)"
+  slack_log="$S/evidence/mock-slack.jsonl"
+  : >"$slack_log"
+  printf 'xapp-1-E2E-MOCK' >"$S/slack-app.token"
+  printf 'xoxb-E2E-MOCK' >"$S/slack-bot.token"
+
+  isolated setsid "$py" "$MOCK_SLACK" "$slack_port" "$slack_log" </dev/null >>"$S/evidence/mock-slack.out" 2>&1 &
+  EXTRA_ENV=(
+    "SLACK_APP_TOKEN_FILE=$S/slack-app.token"
+    "SLACK_BOT_TOKEN_FILE=$S/slack-bot.token"
+    "FERRYX_HUB_SLACK_OWNER=UOWNER"
+    "SLACK_CHANNEL=CMOCK"
+    "SLACK_HOME_CHANNEL=CHOME"
+    "FERRYX_HUB_SLACK_API=http://127.0.0.1:$slack_port/api"
+    "FERRYX_HUB_QUIET_HOURS=off"
+  )
+  start_daemon
+  helper register "$S/run/daemon.sock" "$(cd "$S/ws" && pwd -P)"
+  wait_for "slack ws connected" 60 grep -q '"ws.connected"' "$slack_log"
+
+  thread_ts="1700000000.0001"
+  slack_inject "$slack_port" \
+    "{\"type\":\"events_api\",\"payload\":{\"event\":{\"type\":\"message\",\"channel\":\"CMOCK\",\"user\":\"UOWNER\",\"text\":\"In demo: $WORK\",\"ts\":\"$thread_ts\"}}}"
+
+  wait_for "slack goal created" 120 bash -c "test \"\$(python3 '$ROOT/helper.py' q '$(hub_db)' 'SELECT COUNT(*) FROM supervisor_goals')\" -ge 1"
+  GOAL="$(db "SELECT goal_id FROM supervisor_goals ORDER BY rowid DESC LIMIT 1")"
+
+  # Wait for either a delivery approval question or a worker question in Slack, then answer in thread.
+  wait_for "slack question or delivery" "$TIMEOUT" grep -q '"chat.postMessage"' "$slack_log"
+  if [ "$(delivery state 2>/dev/null || true)" = "asking" ]; then
+    slack_inject "$slack_port" \
+      "{\"type\":\"events_api\",\"payload\":{\"event\":{\"type\":\"message\",\"channel\":\"CMOCK\",\"user\":\"UOWNER\",\"thread_ts\":\"$thread_ts\",\"text\":\"deliver yes $GOAL\",\"ts\":\"1700000001.0002\"}}}"
+    wait_delivery delivered
+  else
+    slack_inject "$slack_port" \
+      "{\"type\":\"events_api\",\"payload\":{\"event\":{\"type\":\"message\",\"channel\":\"CMOCK\",\"user\":\"UOWNER\",\"thread_ts\":\"$thread_ts\",\"text\":\"yes, proceed and deliver\",\"ts\":\"1700000001.0002\"}}}"
+    wait_delivery delivered
+  fi
+  assert_work_core --slack-log "$slack_log"
+}
+
+# Kill the hub process at named commit points via FERRYX_WORK_CRASH_AT / FERRYX_WORK_CRASH_ONCE.
+scenario_crash() {
+  local all_cmds=(
+    admit claim started not_sent send_unknown steer steered run_ended
+    check_passed check_failed finish open_block close_block correct retry
+    resolve_send cancel pause resume asked answer
+  )
+  local reached_points=(
+    "admit:committed"
+    "claim:before-effect"
+    "claim:committed"
+    "started:committed"
+    "run_ended:committed"
+    "check_passed:committed"
+    "finish:committed"
+  )
+  local killed_log="$S/evidence/killed.log"
+  local pt marker base
+  : >"$killed_log"
+
+  command_owner "allow merge" "Rule saved"
+  for pt in "${reached_points[@]}"; do
+    kill_owned TERM
+    marker="$S/crash-once-${pt//:/-}"
+    rm -f "$marker"
+    EXTRA_ENV=(
+      "FERRYX_WORK_CRASH_AT=$pt"
+      "FERRYX_WORK_CRASH_ONCE=$marker"
+    )
+    start_daemon
+    helper register "$S/run/daemon.sock" "$(cd "$S/ws" && pwd -P)"
+    base="$(tip)"
+    TITLE="Crash $pt"
+    submit "$WORK"
+    # Wait for the crash marker to appear (or the goal to finish if the point was already past).
+    local deadline=$((SECONDS + TIMEOUT))
+    until [ -e "$marker" ] || [ "$(delivery state 2>/dev/null || true)" = "delivered" ]; do
+      [ "$SECONDS" -lt "$deadline" ] || fail "crash point $pt neither fired nor delivered"
+      sleep 1
+    done
+    if [ -e "$marker" ]; then
+      echo "$pt" >>"$killed_log"
+      kill_owned TERM
+      EXTRA_ENV=()
+      start_daemon
+      helper register "$S/run/daemon.sock" "$(cd "$S/ws" && pwd -P)"
+    fi
+    wait_delivery delivered
+    # Reset greeting.txt for the next crash iteration.
+    echo 'hi' >"$REPO/greeting.txt"
+    isolated git -C "$REPO" add greeting.txt
+    isolated git -C "$REPO" commit -qm "reset after $pt"
+    FIXTURE="$(isolated git -C "$REPO" rev-parse HEAD)"
+  done
+
+  echo "unreached_commands_covered_by_unit_tests: not_sent, send_unknown, steer, steered, check_failed, open_block, close_block, correct, retry, resolve_send, cancel, pause, resume, asked, answer" >>"$S/evidence/crash-coverage.txt"
+  assert_work_core --killed-log "$killed_log"
+}
+
+# Shortened limits via FERRYX_WORK_LIMITS_MS: missing host and unanswered event open blocks with notices.
+scenario_limits() {
+  kill_owned TERM
+  EXTRA_ENV=("FERRYX_WORK_LIMITS_MS=2000")
+  start_daemon
+  helper register "$S/run/daemon.sock" "$(cd "$S/ws" && pwd -P)"
+
+  isolated "$CLI" supervisor setup --owner qa-owner --project ghost --repo-identity qa:ghost \
+    --host missing-host --git-common-dir "$REPO/.git" --json >"$S/evidence/setup-ghost.json" || true
+
+  TITLE="Missing host limit"
+  helper submit "$TITLE" "Run on missing-host: $WORK" check.sh >"$S/evidence/submit-limits.json"
+  isolated "$CLI" supervisor request --json - <"$S/evidence/submit-limits.json" >"$S/evidence/submit-limits-reply.json" ||
+    fail "limits submit refused"
+  wait_for "limits goal" 60 has_goal "$TITLE"
+  GOAL="$(goal_id "$TITLE")"
+
+  wait_for "open work_block with outbox notice" 120 bash -c \
+    "test \"\$(python3 '$ROOT/helper.py' q '$(hub_db)' \"SELECT COUNT(*) FROM work_blocks b JOIN work_outbox o ON o.notice_key = b.notice_key WHERE b.goal_id = '$GOAL' AND b.closed_at_ms IS NULL\")\" -ge 1"
+  assert_work_core
+}
+
+# Start parent commit build, leave work in 5 states, verify HUB_UPGRADE_PENDING from new CLI, then upgrade.
+scenario_upgrade() {
+  [ -n "${PARENT_CLI:-}" ] && [ -x "${PARENT_CLI}" ] ||
+    not_run "PARENT_CLI must name the parent commit's ferryx-cli"
+
+  kill_owned TERM
+  rm -rf "$S/home/.ferryx"
+  isolated "$PARENT_CLI" supervisor setup --owner qa-owner --project demo --repo-identity qa:demo \
+    --host local --git-common-dir "$REPO/.git" --json >"$S/evidence/parent-setup.json" ||
+    fail "parent supervisor setup refused"
+
+  isolated setsid "$PARENT_CLI" --daemon </dev/null >>"$S/evidence/parent-daemon.log" 2>&1 &
+  DAEMON_PID=$!
+  wait_for "parent daemon socket" 90 helper ready "$S/run/daemon.sock"
+  wait_for "parent hub start" 90 isolated "$PARENT_CLI" hub start
+  helper register "$S/run/daemon.sock" "$(cd "$S/ws" && pwd -P)"
+
+  # Leave work in five states in the parent hub database.
+  python3 - "$(hub_db)" <<'PY'
+import sqlite3, sys, time
+db = sqlite3.connect(sys.argv[1], timeout=30)
+now = int(time.time() * 1000)
+states = [
+    ("upg-ready", "ready"),
+    ("upg-running", "running"),
+    ("upg-awaiting", "awaiting_owner"),
+    ("upg-completed", "completed"),
+    ("upg-cancelled", "cancelled"),
+]
+for gid, st in states:
+    lkey = f"lane:{gid}"
+    db.execute(
+        "INSERT OR IGNORE INTO lanes(key, title, status, created_at_ms, updated_at_ms) VALUES (?, ?, 'open', ?, ?)",
+        (lkey, gid, now, now),
+    )
+    db.execute(
+        "INSERT OR IGNORE INTO supervisor_goals(goal_id, lane_key, run_state, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?)",
+        (gid, lkey, st, now, now),
+    )
+db.commit()
+PY
+
+  # New CLI beside still-running old hub must report HUB_UPGRADE_PENDING and leave old hub unharmed.
+  local mcp_out show_out
+  mcp_out="$(printf '%s\n' \
+    '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"supervisor_goal_show","arguments":{"goalId":"upg-ready"}}}' \
+    | isolated timeout 30 "$CLI" mcp 2>&1 || true)"
+  [[ "$mcp_out" == *"HUB_UPGRADE_PENDING"* ]] || fail "new CLI mcp did not report HUB_UPGRADE_PENDING: $mcp_out"
+
+  show_out="$(isolated "$CLI" supervisor goal show upg-ready --json 2>&1 || true)"
+  [[ "$show_out" == *"HUB_UPGRADE_PENDING"* ]] || fail "new CLI goal show did not report HUB_UPGRADE_PENDING: $show_out"
+  daemon_alive || fail "old hub daemon was harmed by new CLI"
+
+  # Start new hub first while old hub is still running, then stop old hub while new hub waits.
+  local old_pid="$DAEMON_PID"
+  isolated setsid "$CLI" --daemon </dev/null >>"$S/evidence/new-daemon.log" 2>&1 &
+  local new_pid=$!
+  sleep 2
+  kill -TERM "$old_pid" 2>/dev/null || true
+  DAEMON_PID="$new_pid"
+  wait_for "new daemon socket" 90 helper ready "$S/run/daemon.sock"
+  wait_for "new hub start" 90 isolated "$CLI" hub start
+  [ -f "$(hub_db).before-work-core" ] || fail "upgrade did not create .before-work-core backup"
+  assert_work_core
+}
+
+# Upgrade then restore .before-work-core with the parent build.
+scenario_rollback() {
+  [ -n "${PARENT_CLI:-}" ] && [ -x "${PARENT_CLI}" ] ||
+    not_run "PARENT_CLI must name the parent commit's ferryx-cli"
+
+  scenario_upgrade
+  kill_owned TERM
+  [ -f "$(hub_db).before-work-core" ] || fail "missing .before-work-core backup for rollback"
+  rm -f "$(hub_db)-wal" "$(hub_db)-shm"
+  cp "$(hub_db).before-work-core" "$(hub_db)"
+
+  isolated setsid "$PARENT_CLI" --daemon </dev/null >>"$S/evidence/rollback-daemon.log" 2>&1 &
+  DAEMON_PID=$!
+  wait_for "rollback daemon socket" 90 helper ready "$S/run/daemon.sock"
+  wait_for "rollback hub start" 90 isolated "$PARENT_CLI" hub start
+  [ "$(db "SELECT COUNT(*) FROM supervisor_goals WHERE goal_id LIKE 'upg-%'")" -eq 5 ] ||
+    fail "restored parent hub database lost upgraded goals"
+}
+
 FAILED=()
+NOT_RUN_LIST=()
 for NAME in "${SCENARIOS[@]}"; do
   echo "=== $NAME ==="
   # A subshell per scenario: its exit trap stops its daemon, and one failure does not end the run.
@@ -680,12 +945,24 @@ for NAME in "${SCENARIOS[@]}"; do
   set -e
   if [ "$status" -eq 0 ]; then
     echo "PASS $NAME"
+  elif [ "$status" -eq 3 ]; then
+    echo "NOT RUN $NAME"
+    NOT_RUN_LIST+=("$NAME")
   else
     [ "$status" -ne 130 ] || exit 130
     echo "FAIL $NAME (exit $status)"
     FAILED+=("$NAME")
   fi
 done
+
+if [ "${#FAILED[@]}" -gt 0 ]; then
+  echo "failed: ${FAILED[*]}" >&2
+  exit 1
+fi
+if [ "${#NOT_RUN_LIST[@]}" -gt 0 ]; then
+  echo "not run: ${NOT_RUN_LIST[*]}" >&2
+  exit 3
+fi
 
 if [ "${#FAILED[@]}" -gt 0 ]; then
   echo "failed: ${FAILED[*]}" >&2
