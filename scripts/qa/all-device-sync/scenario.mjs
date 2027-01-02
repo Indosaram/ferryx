@@ -506,7 +506,7 @@ export async function scenario({ cluster, plan, options, report }) {
    * person: pressing without a pause only meets the relay's limit of attachments. A phone that
    * shows neither a line nor a card for longer than `blankLimitMs` leaves its person without a word.
    */
-  const READING_MS = 1_500;
+  const READING_MS = Number(options.pace);
   const contend = async (step, { leafId, sessionId }, isOver, blankLimitMs = 15_000) => Promise.all(clients.filter((client) => client.name !== 'desktop-a').map(async (client) => {
     if (client instanceof Phone) await client.openSession(sessionId);
     const row = { step, client: client.name, presses: 0, longestBlankMs: 0, longestUnreadyMs: 0 };
@@ -533,6 +533,7 @@ export async function scenario({ cluster, plan, options, report }) {
           isNoted = true;
           report.failures.push(`${step}: ${client.name} shows neither a line nor a card for ${now - blankSince} ms: ${JSON.stringify(shows)}`);
           log(`FAIL ${report.failures.at(-1)}`);
+          log(`${client.name} holds ${JSON.stringify(await client.terminalInternals().catch(String))}`);
           await client.dump(`error-blank-${step.replaceAll(' ', '-')}`);
         }
       }

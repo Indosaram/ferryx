@@ -647,6 +647,30 @@ export class Phone extends Session {
   }
 
   /** Shows one session of the open worktree as a terminal. */
+  /** What the terminal's component holds, for a page that says "Live" and draws nothing: its refs and states by position. */
+  terminalInternals() {
+    return this.run(`
+      const node = document.querySelector('[data-testid="remote-terminal-grid"]');
+      let fiber = node && node[Object.keys(node).find((key) => key.startsWith("__reactFiber"))];
+      const brief = (value) => {
+        if (value === null || typeof value !== "object") return typeof value === "function" ? "function" : typeof value === "string" ? value.slice(0, 60) : value;
+        if (value instanceof Node) return value.nodeName;
+        if ("readyState" in value) return { readyState: value.readyState, onmessage: Boolean(value.onmessage), onclose: Boolean(value.onclose), onopen: Boolean(value.onopen) };
+        if (Array.isArray(value.lines)) return { grid: value.lines.length, cols: value.cols, rows: value.rows, text: value.lines.filter((line) => line.runs?.some((run) => run.text?.trim())).length };
+        return Object.keys(value).slice(0, 8).join();
+      };
+      for (; fiber; fiber = fiber.return) {
+        const held = [];
+        for (let hook = fiber.memoizedState, at = 0; hook && typeof hook === "object" && "next" in hook; hook = hook.next, at += 1) {
+          const value = hook.memoizedState;
+          if (hook.queue) held.push([at, "state", brief(value)]);
+          else if (value && typeof value === "object" && !Array.isArray(value) && "current" in value) held.push([at, "ref", brief(value.current)]);
+        }
+        if (held.length > 20) return { held: held.filter(([, , value]) => value !== null && value !== false && value !== 0 && value !== "function" && value !== undefined), hidden: document.hidden };
+      }
+      return null;`);
+  }
+
   async openSession(sessionId) {
     const { value: row } = await this.until(`session ${sessionId} listed`, async () => (await this.sessions()).find((candidate) => candidate.sessionId === sessionId));
     await this.click(`[data-testid="session-switcher-tab-${row.id}"]`);
