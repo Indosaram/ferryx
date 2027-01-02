@@ -258,7 +258,10 @@ async fn a_commit_is_not_asked_again_late_or_after_an_immediate_refusal() {
             || in_time,
         )
         .await;
-        assert!(matches!(answer, Ok(DaemonResponse::HandoverRejected { .. })));
+        assert!(matches!(
+            answer,
+            Ok(DaemonResponse::HandoverRejected { .. })
+        ));
         assert_eq!(asked.get(), 1);
     }
 }

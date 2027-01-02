@@ -2473,9 +2473,7 @@ async fn poll_fd_readable(fd: std::os::unix::io::RawFd, timeout: std::time::Dura
             if remaining.is_zero() {
                 return false;
             }
-            let timeout_ms = remaining
-                .as_millis()
-                .min(libc::c_int::MAX as u128) as libc::c_int;
+            let timeout_ms = remaining.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
             let mut pending = libc::pollfd {
                 fd,
                 events: libc::POLLIN,
@@ -2537,19 +2535,29 @@ async fn run_serve_loop_handover_hold_scenario(
     std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::create_dir_all(root.join("data")).unwrap();
 
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let repo_dir = repo.to_string_lossy().into_owned();
+
     let pred = Arc::new(DaemonServer::new_with_paths(
         Some(root.join("config")),
         Some(root.join("auth")),
     ));
+    pred.handle_register_workspace("ws-hold", &repo_dir)
+        .expect("register ws-hold");
     pred.handover_manager.set_retirement_action(|| {});
     let (pred_ready_tx, pred_ready_rx) = tokio::sync::oneshot::channel();
     let pred_task = tokio::spawn(
         Arc::clone(&pred).run_server_with_handover_and_readiness(None, Some(pred_ready_tx)),
     );
-    tokio::time::timeout(std::time::Duration::from_secs(30), pred_ready_rx)
+    if tokio::time::timeout(std::time::Duration::from_secs(30), pred_ready_rx)
         .await
         .expect("predecessor readiness timed out")
-        .expect("predecessor ended before readiness");
+        .is_err()
+    {
+        let outcome = pred_task.await;
+        panic!("predecessor ended before readiness: {outcome:?}");
+    }
 
     let spawn_resp = data_exchange(
         &pred,
@@ -2557,7 +2565,7 @@ async fn run_serve_loop_handover_hold_scenario(
             client_request_id: "hold-spawn".into(),
             workspace_id: "ws-hold".into(),
             worktree: None,
-            cwd: Some(root.to_string_lossy().into_owned()),
+            cwd: Some(repo_dir),
             cols: 80,
             rows: 24,
             shell: Some("/bin/sh".into()),
@@ -2620,10 +2628,10 @@ async fn run_serve_loop_handover_hold_scenario(
         Some(root.join("auth")),
     ));
     let (succ_ready_tx, succ_ready_rx) = tokio::sync::oneshot::channel();
-    let succ_task = tokio::spawn(Arc::clone(&succ).run_server_with_handover_and_readiness(
-        Some(legacy_socket_path),
-        Some(succ_ready_tx),
-    ));
+    let succ_task = tokio::spawn(
+        Arc::clone(&succ)
+            .run_server_with_handover_and_readiness(Some(legacy_socket_path), Some(succ_ready_tx)),
+    );
 
     tokio::task::spawn_blocking(move || {
         committing_rx.recv_timeout(std::time::Duration::from_secs(30))
@@ -2678,10 +2686,14 @@ async fn run_serve_loop_handover_hold_scenario(
 
     // Release the in-flight guard so CommitHandover finishes immediately.
     drop(hold_commit);
-    tokio::time::timeout(std::time::Duration::from_secs(30), succ_ready_rx)
+    if tokio::time::timeout(std::time::Duration::from_secs(30), succ_ready_rx)
         .await
         .expect("successor readiness timed out")
-        .expect("successor ended before readiness");
+        .is_err()
+    {
+        let outcome = succ_task.await;
+        panic!("successor ended before readiness: {outcome:?}");
+    }
 
     assert!(
         wait_hub_contains(
@@ -2765,6 +2777,8 @@ fn serve_loop_handover_holds_reader_until_commit_and_delivers_output_once() {
         .env(HOLD_HANDOVER_CHILD_ROOT, root.path())
         .env("FERRYX_RUNTIME_DIR", root.path().join("runtime"))
         .env("FERRYX_DATA_DIR", root.path().join("data"))
+        .env("FERRYX_HANDOVER_V5", "1")
+        .env_remove("FERRYX_LEGACY_RUNTIME_DIR")
         .env("HOME", root.path())
         .output()
         .expect("run serve_loop handover hold scenario");
@@ -2810,6 +2824,8 @@ fn serve_loop_handover_drop_reply_after_record_resumes_readers_after_recovery() 
         .env(DROP_REPLY_HOLD_CHILD_ROOT, root.path())
         .env("FERRYX_RUNTIME_DIR", root.path().join("runtime"))
         .env("FERRYX_DATA_DIR", root.path().join("data"))
+        .env("FERRYX_HANDOVER_V5", "1")
+        .env_remove("FERRYX_LEGACY_RUNTIME_DIR")
         .env("HOME", root.path())
         .output()
         .expect("run serve_loop DropReplyAfterRecord scenario");
