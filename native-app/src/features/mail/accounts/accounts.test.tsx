@@ -3,6 +3,7 @@ import { Alert, type AlertButton } from "react-native";
 
 import { deferred } from "../../../connection/testing/fakes";
 import { strings } from "../../../strings";
+import { Menu } from "../../../ui";
 import { computer, openComputer, openPhone, SIGNED_IN } from "../../testing/phone";
 import { MailError } from "../data";
 import { account, fakePhoneMail } from "../data/testing";
@@ -365,4 +366,51 @@ test("another computer's mail replaces this phone's, over its own connection", a
   await phone.header(say.addAccount);
   await press("provider-gmail");
   expect(screen.getByText(say.oauthStep.onComputer("Gmail", "attic"))).toBeTruthy();
+});
+
+const menuLabels = (testID: string): string[] => {
+  const menu = screen.UNSAFE_getAllByType(Menu).find((one) => one.findAllByProps({ testID }).length > 0);
+  const actions = (menu?.props.actions ?? []) as readonly { label: string }[];
+  return actions.map((action) => action.label);
+};
+
+test("POP3 accounts do not offer None as incoming encryption", async () => {
+  const pop3 = { ...full("p"), protocol: "pop3", imap_port: 995 } as Account;
+  const mail = fakePhoneMail({ ListAccounts: () => [account("p")], GetAccount: () => pop3 });
+  const phone = await openMail(mail);
+  await press("mail-account-p");
+  await phone.settled();
+  expect(menuLabels("imap-encryption")).toEqual([say.credentials.encryptions.Tls, say.credentials.encryptions.StartTls]);
+  expect(menuLabels("smtp-encryption")).toContain(say.credentials.encryptions.None);
+  await act(async () => phone.back());
+  await phone.header(say.addAccount);
+  await press("provider-other");
+  expect(menuLabels("imap-encryption")).toContain(say.credentials.encryptions.None);
+  await press("protocol-pop3");
+  expect(menuLabels("imap-encryption")).toEqual([say.credentials.encryptions.Tls, say.credentials.encryptions.StartTls]);
+  expect(menuLabels("smtp-encryption")).toContain(say.credentials.encryptions.None);
+});
+
+test("an Exchange account shows one server field and saves it to both hosts", async () => {
+  const ews = {
+    ...full("e"),
+    protocol: "ews",
+    imap_host: "[https://mail.corp.example/ews](https://mail.corp.example/ews)",
+    imap_port: 443,
+    imap_encryption: "Tls",
+    smtp_host: "[https://mail.corp.example/ews](https://mail.corp.example/ews)",
+    smtp_port: 443,
+    smtp_encryption: "Tls",
+  } as Account;
+  const mail = fakePhoneMail({ ListAccounts: () => [account("e")], GetAccount: () => ews, UpdateAccount: () => ews });
+  const phone = await openMail(mail);
+  await press("mail-account-e");
+  await phone.settled();
+  expect(screen.getByTestId("account-server").props.value).toBe("[https://mail.corp.example/ews](https://mail.corp.example/ews)");
+  expect(screen.queryByTestId("imap-host")).toBeNull();
+  expect(screen.queryByTestId("smtp-host")).toBeNull();
+  await type("account-server", "[https://mail2.corp.example/ews](https://mail2.corp.example/ews)");
+  await press("account-save");
+  await phone.settled();
+  expect(mail.called("UpdateAccount")).toEqual([[{ id: "e", imap_host: "[https://mail2.corp.example/ews](https://mail2.corp.example/ews)", smtp_host: "[https://mail2.corp.example/ews](https://mail2.corp.example/ews)" }]]);
 });
