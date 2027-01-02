@@ -2,8 +2,7 @@ import { act, render } from "@testing-library/react-native";
 
 import { useAlertTaps } from "./useAlertTaps";
 
-let resolveTap: ((tap: { url: string; grant: string } | null) => void) | null = null;
-const remove = jest.fn();
+let mockResolveTap: ((tap: { url: string; grant: string } | null) => void) | null = null;
 
 jest.mock("@react-navigation/native", () => ({
   StackActions: { popTo: (name: string) => ({ type: "POP_TO", payload: { name } }) },
@@ -13,9 +12,9 @@ jest.mock("../../../modules/ferryx-push", () => ({
   push: {
     takeTap: () =>
       new Promise<{ url: string; grant: string } | null>((resolve) => {
-        resolveTap = resolve;
+        mockResolveTap = resolve;
       }),
-    addListener: () => ({ remove }),
+    addListener: () => ({ remove: jest.fn() }),
   },
 }));
 jest.mock("../account/AccountProvider", () => ({
@@ -35,7 +34,7 @@ it("ignores a pending tap that resolves after unmount", async () => {
   const { unmount } = await render(<Harness openMail={openMail} />);
   await unmount();
   await act(async () => {
-    resolveTap?.({ url: "ferryx-mail-attention", grant: "" });
+    mockResolveTap?.({ url: "ferryx-mail-attention", grant: "" });
     await Promise.resolve();
   });
   expect(openMail).not.toHaveBeenCalled();
