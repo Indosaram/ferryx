@@ -21,7 +21,7 @@
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  color: var(--maho-space-muted-foreground, var(--muted-foreground));
+  color: var(--muted-foreground);
   opacity: 0.85;
 }
 

@@ -63,7 +63,6 @@ import {
 import {
   browserStore,
   type BrowserStore,
-  DEFAULT_SPACE_COLOR,
   DEFAULT_SPACE_NAME,
   useBrowserStore,
   type BrowserSpace,
@@ -128,7 +127,6 @@ export type MahoCommandBarResult = {
   profileId?: string;
   /** Present for open tabs: the Space badge. */
   spaceName?: string;
-  spaceColor?: string;
   favorite: boolean;
   faviconUrl?: string;
   commandId?: string;
@@ -433,7 +431,6 @@ export function buildMahoCommandBarResults(input: MahoCommandBarInput): MahoComm
       browserId: tab.browserId,
       ...(tab.private ? { profileId: PRIVATE_BROWSER_PROFILE.id } : {}),
       spaceName: space?.name ?? DEFAULT_SPACE_NAME,
-      spaceColor: space?.color ?? DEFAULT_SPACE_COLOR,
       favorite,
       faviconUrl: tab.faviconUrl,
       isSearch: false,
@@ -1104,11 +1101,6 @@ export function MahoCommandBar({
                     <span className="maho-command-switch-tab">
                       {row.spaceName ? (
                         <span className="maho-command-space-pill" title={row.spaceName}>
-                          <span
-                            className="maho-command-space-dot"
-                            style={row.spaceColor ? { backgroundColor: row.spaceColor } : undefined}
-                            aria-hidden="true"
-                          />
                           <span className="maho-command-space-name">{row.spaceName}</span>
                         </span>
                       ) : null}

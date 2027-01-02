@@ -340,7 +340,6 @@ function LibrarySpaces({ store, onOpenTab }: { store: BrowserStore; onOpenTab?: 
               <span
                 className="maho-library-space-badge"
                 aria-hidden="true"
-                style={{ "--maho-space-card-tint": space.color } as CSSProperties}
               >
                 {isSpaceIdentityIcon(space.icon) ? (
                   <MahoSpaceIdentity icon={space.icon} />

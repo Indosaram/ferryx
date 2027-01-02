@@ -225,6 +225,7 @@ export function MahoContentsHeader({
       className="maho-contents-header"
       role="toolbar"
       aria-label="Page"
+      data-maho-toolbar=""
       data-testid="maho-contents-header"
       data-active={active ? "true" : "false"}
       data-engine-chrome={engineDrawsChrome ? "true" : "false"}
@@ -389,6 +390,7 @@ export function MahoContentsHeader({
               ref={moreMenuRef}
               role="dialog"
               aria-label="Page tools"
+              data-slot="menu-popup"
               data-testid="maho-contents-header-more-menu"
               data-native-terminal-occlusion="rect"
               tabIndex={-1}

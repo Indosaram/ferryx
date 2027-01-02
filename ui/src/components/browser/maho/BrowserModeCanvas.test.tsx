@@ -196,7 +196,7 @@ describe("BrowserModeCanvas chrome", () => {
     expect(screen.getByTestId("vault-bar")).toHaveAttribute("data-browser-id", "github");
   });
 
-  it("paints the canvas with the Space palette so the rail and the page frame share one surface", () => {
+  it("inherits live Ferryx theme tokens on the canvas without inline Space palette overrides", () => {
     const store = makeStore();
     addTab(store, "github");
     store.touch("github");
@@ -206,7 +206,8 @@ describe("BrowserModeCanvas chrome", () => {
     const section = screen.getByTestId("browser-mode-canvas");
     expect(section).toHaveAttribute("data-maho-space", store.getState().activeSpaceId);
     expect(section).toHaveAttribute("data-maho-scheme", "light");
-    expect(section.style.getPropertyValue("--maho-space-surface")).toMatch(/^#[0-9a-f]{6}$/);
+    expect(section.style.getPropertyValue("--maho-space-surface")).toBe("");
+    expect(section.getAttribute("style")).toBeNull();
   });
 
   it("routes the contents header to the pane's tab", () => {

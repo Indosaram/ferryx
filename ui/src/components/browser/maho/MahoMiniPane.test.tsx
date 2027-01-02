@@ -327,16 +327,16 @@ describe("MahoMiniPane", () => {
     expect(onCopyUrl).toHaveBeenCalledWith("https://example.com/docs");
   });
 
-  it("tints the card with the light Space palette in the light scheme", () => {
+  it("inherits live Ferryx theme tokens on the Mini Pane card without inline Space palette overrides", () => {
     const store = makeStore();
     seed(store, "mini-1");
     store.setMini("mini-1");
     const { rerender } = render(<MahoMiniPane {...paneProps(store)} scheme="light" />);
-    const lightSurface = screen.getByTestId("maho-mini-pane").style.getPropertyValue("--maho-space-surface");
+    const card = screen.getByTestId("maho-mini-pane");
+    expect(card).toHaveAttribute("data-slot", "popover-popup");
+    expect(card.style.getPropertyValue("--maho-space-surface")).toBe("");
     rerender(<MahoMiniPane {...paneProps(store)} scheme="dark" />);
-    const darkSurface = screen.getByTestId("maho-mini-pane").style.getPropertyValue("--maho-space-surface");
-    expect(lightSurface).not.toBe("");
-    expect(lightSurface).not.toBe(darkSurface);
+    expect(card.style.getPropertyValue("--maho-space-surface")).toBe("");
   });
 
   it("renders nothing without a mini slot", () => {

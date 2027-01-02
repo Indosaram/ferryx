@@ -33,8 +33,6 @@ import {
   mahoDragId,
   parseMahoDragId,
 } from "./mahoBrowserTabActions";
-import { DEFAULT_SPACE_PRESET_ID, SPACE_PRESETS, deriveSpacePalette } from "./mahoSpacePalette";
-import { resolveMahoThemeBase } from "./mahoThemeBase";
 import { resetAppearanceSettings, saveAppearanceSettings } from "../../../lib/appearanceSettings";
 
 const toastMocks = vi.hoisted(() => ({
@@ -122,18 +120,18 @@ beforeEach(() => {
 });
 
 describe("Space creation and switching", () => {
-  it("creates a Space from the footer and activates it", () => {
+  it("creates a Space from the footer without a browser-local theme picker and activates it", () => {
     const store = makeStore();
     sidebar(store);
 
     fireEvent.click(screen.getByRole("button", { name: "Create Space" }));
+    expect(screen.queryByRole("group", { name: "Space color" })).toBeNull();
+    expect(screen.queryByText("Choose a Theme")).toBeNull();
     fireEvent.change(screen.getByRole("textbox", { name: "Space name" }), { target: { value: "Work" } });
-    fireEvent.click(within(screen.getByRole("group", { name: "Space color" })).getByRole("button", { name: "Rose" }));
     fireEvent.click(screen.getByRole("button", { name: "Create" }));
 
     const work = Object.values(store.getState().spaces).find((space) => space.name === "Work");
     expect(work).toBeDefined();
-    expect(work?.color).toBe(SPACE_PRESETS.find((preset) => preset.id === "rose")?.hex);
     expect(store.getState().activeSpaceId).toBe(work?.id);
   });
 
@@ -152,7 +150,7 @@ describe("Space creation and switching", () => {
     expect(screen.getByRole("button", { name: "Switch to Space Studio" })).toHaveAttribute("data-has-icon", "true");
   });
 
-  it("submits the footer Create Space pane as one createSpace call with name, color and icon", () => {
+  it("submits the footer Create Space pane as one createSpace call with name, icon and profile", () => {
     const store = makeStore();
     const createSpace = vi.spyOn(store, "createSpace");
     sidebar(store);
@@ -165,14 +163,12 @@ describe("Space creation and switching", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Space name" }), { target: { value: "Studio" } });
     fireEvent.click(screen.getByRole("button", { name: "Choose space icon" }));
     fireEvent.click(screen.getByRole("button", { name: "Palette" }));
-    fireEvent.click(within(screen.getByRole("group", { name: "Space color" })).getByRole("button", { name: "Rose" }));
     fireEvent.click(screen.getByRole("button", { name: /^Create$/ }));
 
     expect(createSpace).toHaveBeenCalledTimes(1);
     expect(createSpace.mock.calls[0][0]).toEqual({
       name: "Studio",
       icon: "Palette",
-      color: SPACE_PRESETS.find((preset) => preset.id === "rose")?.hex,
       profileId: expect.any(String),
     });
     expect(screen.queryByRole("dialog", { name: "Create Space" })).toBeNull();
@@ -189,9 +185,9 @@ describe("Space creation and switching", () => {
     expect(Object.keys(store.getState().spaces)).toHaveLength(1);
   });
 
-  it("switches Spaces from the Space Dots and repaints the palette attributes", () => {
+  it("switches Spaces from the Space Dots without injecting browser-local palette overrides", () => {
     const store = makeStore();
-    const created = store.createSpace({ name: "Work", color: SPACE_PRESETS[6].hex });
+    const created = store.createSpace({ name: "Work" });
     expect(created.ok).toBe(true);
     if (!created.ok) return;
 
@@ -207,51 +203,42 @@ describe("Space creation and switching", () => {
     expect(rail().getAttribute("data-maho-space")).toBe(created.value.id);
     expect(rail().getAttribute("aria-label")).toContain("Work");
 
-    const palette = deriveSpacePalette(created.value.color, "dark");
-    expect(rail().style.getPropertyValue("--maho-space-surface")).toBe(palette.surface);
-    expect(rail().style.getPropertyValue("--maho-space-foreground")).toBe(palette.foreground);
-    expect(rail().style.getPropertyValue("--maho-space-gradient")).toContain(palette.gradientFrom);
+    expect(rail().style.getPropertyValue("--maho-space-surface")).toBe("");
+    expect(rail().style.getPropertyValue("--maho-space-foreground")).toBe("");
+    expect(rail().style.getPropertyValue("--maho-space-gradient")).toBe("");
   });
 
-  it("repaints live when the active t3code theme changes", () => {
+  it("inherits live Ferryx theme tokens without setting inline --maho-space-* overrides", () => {
     const store = makeStore();
     try {
       const { container } = sidebar(store);
       const rail = () => container.querySelector("aside.maho-sidebar") as HTMLElement;
-      const beforeSurface = rail().style.getPropertyValue("--maho-space-surface");
 
       act(() => {
         saveAppearanceSettings({ activeCustomThemeId: "grove" });
       });
 
-      const space = store.getState().spaces[DEFAULT_SPACE_ID];
-      const expected = deriveSpacePalette(
-        space.color,
-        "dark",
-        resolveMahoThemeBase({ theme: "charcoal", customThemes: [], activeCustomThemeId: "grove" }, "dark"),
-      );
-      expect(rail().style.getPropertyValue("--maho-space-surface")).toBe(expected.surface);
-      expect(rail().style.getPropertyValue("--maho-space-surface")).not.toBe(beforeSurface);
+      expect(rail().style.getPropertyValue("--maho-space-surface")).toBe("");
+      expect(rail().style.getPropertyValue("--maho-space-accent")).toBe("");
     } finally {
       resetAppearanceSettings();
     }
   });
 
-  it("renames and recolors the active Space from the header popover", () => {
+  it("renames and updates the icon of the active Space from the header popover without a color picker", () => {
     const store = makeStore();
     sidebar(store);
 
     fireEvent.click(screen.getByRole("button", { name: "Edit Space" }));
+    expect(screen.queryByRole("group", { name: "Space color" })).toBeNull();
     const nameInput = screen.getByRole("textbox", { name: "Space name" });
     fireEvent.change(nameInput, { target: { value: "Studio" } });
     fireEvent.submit(nameInput.closest("form") as HTMLFormElement);
     expect(store.getState().spaces[DEFAULT_SPACE_ID].name).toBe("Studio");
 
     fireEvent.click(screen.getByRole("button", { name: "Edit Space" }));
-    fireEvent.click(within(screen.getByRole("group", { name: "Space color" })).getByRole("button", { name: "Sky" }));
-    expect(store.getState().spaces[DEFAULT_SPACE_ID].color).toBe(
-      SPACE_PRESETS.find((preset) => preset.id === DEFAULT_SPACE_PRESET_ID)?.hex,
-    );
+    fireEvent.click(screen.getByRole("button", { name: "Code" }));
+    expect(store.getState().spaces[DEFAULT_SPACE_ID].icon).toBe("Code");
   });
 });
 

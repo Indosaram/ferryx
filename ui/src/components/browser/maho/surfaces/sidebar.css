@@ -1,44 +1,19 @@
 /* Surface 1: Maho Sidebar & Spaces Chrome.
  *
- * Layered after `maho.css` to refine typography, spacing, hairline contrast,
- * interaction states, focus-visible hygiene, and Create Space geometry without
- * mutating `maho.css` token fallbacks or leaking outside `.maho-sidebar`.
+ * Layered after `maho.css` to align Browser mode's sidebar with Ferryx's
+ * Worktree and Remote Desktop sidebars. Consumes live `:root` semantic theme
+ * tokens exclusively — no browser-local palette overrides, no glass blur,
+ * and no bevelled highlights.
  */
 
-/* ---- Typography & derived hairline tokens ------------------------------- */
+/* ---- Typography & scrolling --------------------------------------------- */
 
 aside.maho-sidebar,
 .maho-sidebar[data-maho-space] {
-  font-family:
-    "Geist",
-    ui-sans-serif,
-    system-ui,
-    -apple-system,
-    BlinkMacSystemFont,
-    "Segoe UI",
-    sans-serif;
+  font-family: inherit;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
-
-  --maho-sidebar-hairline: color-mix(in srgb, var(--maho-space-outline) 22%, transparent);
-  --maho-sidebar-hairline-subtle: color-mix(in srgb, var(--maho-space-outline) 14%, transparent);
-  --maho-sidebar-hairline-strong: color-mix(in srgb, var(--maho-space-outline) 34%, transparent);
-  --maho-sidebar-field-bg: color-mix(in srgb, var(--maho-space-row-active) 76%, transparent);
-  --maho-sidebar-inner-highlight: color-mix(in srgb, var(--maho-space-foreground) 7%, transparent);
-  --maho-sidebar-row-shadow: 0 1px 2px rgb(0 0 0 / 16%);
-  --maho-sidebar-elevated-shadow: 0 12px 32px rgb(0 0 0 / 34%), 0 2px 6px rgb(0 0 0 / 20%);
-}
-
-aside.maho-sidebar[data-maho-scheme="light"],
-.maho-sidebar[data-maho-space][data-maho-scheme="light"] {
-  --maho-sidebar-hairline: color-mix(in srgb, var(--maho-space-outline) 26%, transparent);
-  --maho-sidebar-hairline-subtle: color-mix(in srgb, var(--maho-space-outline) 16%, transparent);
-  --maho-sidebar-hairline-strong: color-mix(in srgb, var(--maho-space-outline) 38%, transparent);
-  --maho-sidebar-field-bg: color-mix(in srgb, var(--card) 62%, var(--maho-space-surface));
-  --maho-sidebar-inner-highlight: rgb(255 255 255 / 68%);
-  --maho-sidebar-row-shadow: 0 1px 2px rgb(15 23 42 / 7%);
-  --maho-sidebar-elevated-shadow: 0 12px 28px rgb(15 23 42 / 14%), 0 2px 6px rgb(15 23 42 / 8%);
 }
 
 .maho-sidebar button,
@@ -58,7 +33,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-width: thin;
-  scrollbar-color: color-mix(in srgb, var(--maho-space-outline) 24%, transparent) transparent;
+  scrollbar-color: color-mix(in srgb, var(--worktree-sidebar-border, var(--border)) 70%, transparent) transparent;
 }
 
 /* ---- Focus-visible hygiene ---------------------------------------------- */
@@ -75,23 +50,14 @@ aside.maho-sidebar[data-maho-scheme="light"],
 .maho-sidebar .maho-favorites__dismiss:focus-visible,
 .maho-sidebar .maho-footer__control:focus-visible,
 .maho-sidebar .maho-space-dot:focus-visible,
-.maho-sidebar .maho-create-space-pane button:not(.maho-space-colors__swatch):focus-visible,
+.maho-sidebar .maho-create-space-pane button:focus-visible,
 .maho-sidebar .maho-create-space-pane select:focus-visible,
-.maho-sidebar .maho-space-popover button:not(.maho-space-colors__swatch):focus-visible {
-  outline: 1.5px solid transparent;
-  outline-offset: -1.5px;
-  box-shadow: inset 0 0 0 1.5px var(--maho-space-accent);
-}
-
-.maho-sidebar .maho-space-colors__swatch:focus-visible {
-  outline: 1.5px solid var(--maho-space-accent);
-  outline-offset: 2px;
-}
-
+.maho-sidebar .maho-space-popover button:focus-visible,
 .maho-sidebar .maho-favorite-tile__action:focus-visible,
 .maho-sidebar .maho-tab-row__main:focus-visible,
-.maho-sidebar .maho-action-row > button:focus-visible {
-  outline: 1.5px solid var(--maho-space-accent);
+.maho-sidebar .maho-action-row > button:focus-visible,
+.maho-sidebar .maho-sync-status:focus-visible {
+  outline: 1.5px solid var(--ring);
   outline-offset: -1.5px;
 }
 
@@ -99,7 +65,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 .maho-sidebar .maho-favorite-tile__beside:focus-visible,
 .maho-sidebar .maho-favorite-tile__grip:focus-visible,
 .maho-sidebar .maho-tab-row__grip:focus-visible {
-  outline: 1.5px solid var(--maho-space-accent);
+  outline: 1.5px solid var(--ring);
   outline-offset: -1px;
 }
 
@@ -122,14 +88,11 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar .maho-top-bar__button {
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
-  color: var(--maho-space-muted-foreground);
-  transition:
-    background-color 130ms ease,
-    color 130ms ease,
-    transform 110ms ease;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  color: var(--muted-foreground);
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 .maho-sidebar .maho-top-bar__button svg {
@@ -138,31 +101,27 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar .maho-top-bar__button:hover:not(:disabled) {
-  background-color: var(--maho-space-surface-hover);
-  color: var(--maho-space-foreground);
-}
-
-.maho-sidebar .maho-top-bar__button:active:not(:disabled) {
-  transform: scale(0.94);
+  background-color: color-mix(in srgb, var(--worktree-sidebar-accent, var(--accent)) 60%, transparent);
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-top-bar__button[aria-pressed="true"] {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 18%, transparent);
-  color: var(--maho-space-accent);
+  background-color: var(--worktree-sidebar-accent, var(--accent));
+  color: var(--foreground);
 }
 
 /* ---- Favorites grid ----------------------------------------------------- */
 
 .maho-sidebar .maho-favorites {
   gap: 6px;
-  padding: 2px 0 2px;
-  border-radius: var(--maho-section-radius);
-  transition: background-color 140ms ease;
+  padding: 2px 0;
+  border-radius: var(--radius);
+  transition: background-color 120ms ease;
 }
 
 .maho-sidebar .maho-favorites[data-over="true"]:not([data-empty="true"]) {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 10%, var(--maho-space-surface-hover));
-  outline: 1.5px dashed color-mix(in srgb, var(--maho-space-accent) 55%, transparent);
+  background-color: color-mix(in srgb, var(--worktree-sidebar-accent, var(--accent)) 60%, transparent);
+  outline: 1.5px dashed var(--ring);
   outline-offset: 2px;
 }
 
@@ -180,98 +139,47 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar .maho-favorite-tile {
-  background-color: var(--maho-space-surface-hover);
-  border: 1px solid color-mix(in srgb, var(--maho-space-outline) 16%, transparent);
-  box-shadow: inset 0 1px 0 var(--maho-sidebar-inner-highlight);
-  color: var(--maho-space-muted-foreground);
-  transition:
-    background-color 140ms ease,
-    border-color 140ms ease,
-    color 140ms ease,
-    box-shadow 140ms ease;
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-favorite-tile {
-  background-color: color-mix(in srgb, var(--card) 28%, var(--maho-space-surface-hover));
-  border-color: color-mix(in srgb, var(--maho-space-outline) 16%, transparent);
+  border-radius: var(--radius);
+  background-color: var(--panel, var(--card));
+  border: 1px solid var(--border);
+  color: var(--muted-foreground);
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
 .maho-sidebar .maho-favorite-tile:hover {
-  background-color: var(--maho-space-row-selected);
-  border-color: color-mix(in srgb, var(--maho-space-outline) 28%, transparent);
-  color: var(--maho-space-foreground);
-  box-shadow: inset 0 1px 0 var(--maho-sidebar-inner-highlight), var(--maho-sidebar-row-shadow);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-favorite-tile:hover {
-  background-color: color-mix(in srgb, var(--card) 52%, var(--maho-space-surface-hover));
-  border-color: color-mix(in srgb, var(--maho-space-outline) 22%, transparent);
+  background-color: color-mix(in srgb, var(--worktree-sidebar-accent, var(--accent)) 60%, transparent);
+  border-color: color-mix(in srgb, var(--foreground) 14%, var(--border));
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-favorite-tile[data-selected="true"] {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 16%, var(--maho-space-row-active));
-  border-color: color-mix(in srgb, var(--maho-space-accent) 65%, transparent);
-  color: var(--maho-space-foreground);
-  box-shadow:
-    inset 0 0 0 1px color-mix(in srgb, var(--maho-space-accent) 22%, transparent),
-    var(--maho-sidebar-row-shadow);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-favorite-tile[data-selected="true"] {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 12%, color-mix(in srgb, var(--card) 68%, var(--maho-space-surface)));
-  border-color: color-mix(in srgb, var(--maho-space-accent) 52%, transparent);
+  background-color: var(--worktree-sidebar-accent, var(--accent));
+  border-color: color-mix(in srgb, var(--foreground) 18%, var(--border));
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-favorite-tile[data-selected="true"]:hover {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 22%, var(--maho-space-row-active));
-  border-color: color-mix(in srgb, var(--maho-space-accent) 78%, transparent);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-favorite-tile[data-selected="true"]:hover {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 16%, color-mix(in srgb, var(--card) 74%, var(--maho-space-surface)));
-  border-color: color-mix(in srgb, var(--maho-space-accent) 64%, transparent);
+  background-color: color-mix(in srgb, var(--worktree-sidebar-accent, var(--accent)) 85%, var(--foreground) 8%);
 }
 
 .maho-sidebar .maho-favorite-tile__action {
   border-radius: inherit;
-  transition: color 140ms ease;
+  transition: color 120ms ease;
 }
 
 .maho-sidebar .maho-favorite-tile__glyph[data-monogram="true"] {
   width: 28px;
   height: 28px;
-  border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--maho-space-outline) 18%, transparent);
-  background-color: color-mix(in srgb, var(--maho-space-row-active) 88%, var(--maho-space-surface));
-  box-shadow: inset 0 1px 0 var(--maho-sidebar-inner-highlight);
-  color: var(--maho-space-foreground);
-  transition:
-    transform 140ms ease,
-    border-color 140ms ease,
-    background-color 140ms ease;
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-favorite-tile__glyph[data-monogram="true"] {
-  background-color: color-mix(in srgb, var(--card) 76%, var(--maho-space-surface));
-  border-color: color-mix(in srgb, var(--maho-space-outline) 18%, transparent);
-  box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 80%),
-    0 1px 2px rgb(15 23 42 / 7%);
-}
-
-.maho-sidebar .maho-favorite-tile:hover .maho-favorite-tile__glyph[data-monogram="true"] {
-  transform: scale(1.04);
-  border-color: color-mix(in srgb, var(--maho-space-outline) 28%, transparent);
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background-color: var(--muted);
+  color: var(--foreground);
+  transition: border-color 120ms ease, background-color 120ms ease;
 }
 
 .maho-sidebar .maho-favorite-tile[data-selected="true"] .maho-favorite-tile__glyph[data-monogram="true"] {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 22%, var(--maho-space-surface));
-  border-color: color-mix(in srgb, var(--maho-space-accent) 44%, transparent);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-favorite-tile[data-selected="true"] .maho-favorite-tile__glyph[data-monogram="true"] {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 14%, var(--card));
-  border-color: color-mix(in srgb, var(--maho-space-accent) 42%, transparent);
+  background-color: var(--background);
+  border-color: color-mix(in srgb, var(--foreground) 16%, var(--border));
 }
 
 .maho-sidebar .maho-favorite-tile__monogram {
@@ -284,18 +192,13 @@ aside.maho-sidebar[data-maho-scheme="light"],
 .maho-sidebar .maho-favorite-tile__glyph svg {
   width: 17px;
   height: 17px;
-  transition: transform 140ms ease;
-}
-
-.maho-sidebar .maho-favorite-tile:hover .maho-favorite-tile__glyph svg {
-  transform: scale(1.05);
 }
 
 .maho-sidebar .maho-favorite-tile__grip {
   top: 4px;
   left: 4px;
   border-radius: 5px;
-  transition: opacity 150ms ease, color 150ms ease;
+  transition: opacity 120ms ease, color 120ms ease;
 }
 
 .maho-sidebar .maho-favorite-tile__unpin,
@@ -303,16 +206,12 @@ aside.maho-sidebar[data-maho-scheme="light"],
   top: 4px;
   width: 18px;
   height: 18px;
-  border-radius: 6px;
-  background-color: color-mix(in srgb, var(--maho-space-surface) 84%, transparent);
-  border: 1px solid var(--maho-sidebar-hairline-subtle);
-  color: var(--maho-space-muted-foreground);
+  border-radius: 5px;
+  background-color: var(--worktree-sidebar, var(--sidebar));
+  border: 1px solid var(--border);
+  color: var(--muted-foreground);
   opacity: 0;
-  transition:
-    opacity 150ms ease,
-    background-color 150ms ease,
-    color 150ms ease,
-    border-color 150ms ease;
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
 }
 
 .maho-sidebar .maho-favorite-tile__unpin {
@@ -332,9 +231,8 @@ aside.maho-sidebar[data-maho-scheme="light"],
 
 .maho-sidebar .maho-favorite-tile__unpin:hover,
 .maho-sidebar .maho-favorite-tile__beside:hover {
-  background-color: var(--maho-space-surface);
-  border-color: var(--maho-sidebar-hairline);
-  color: var(--maho-space-foreground);
+  background-color: var(--muted);
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-favorite-tile__error {
@@ -345,7 +243,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
   width: 16px;
   height: 16px;
   border-radius: 9999px;
-  background-color: color-mix(in srgb, var(--destructive) 16%, var(--maho-space-surface));
+  background-color: color-mix(in srgb, var(--destructive) 16%, var(--worktree-sidebar, var(--sidebar)));
   border: 1px solid color-mix(in srgb, var(--destructive) 36%, transparent);
   color: var(--destructive);
 }
@@ -357,22 +255,18 @@ aside.maho-sidebar[data-maho-scheme="light"],
 
 .maho-sidebar .maho-favorites__empty {
   height: auto;
-  min-height: 98px;
+  min-height: 92px;
   padding: 14px 16px;
-  border-radius: 14px;
-  background-color: color-mix(in srgb, var(--maho-space-surface-hover) 62%, transparent);
-  border: 1px dashed color-mix(in srgb, var(--maho-space-outline) 26%, transparent);
-  transition: border-color 150ms ease, background-color 150ms ease;
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-favorites__empty {
-  border-color: color-mix(in srgb, var(--maho-space-outline) 34%, transparent);
+  border-radius: var(--radius);
+  background-color: color-mix(in srgb, var(--panel, var(--card)) 45%, transparent);
+  border: 1px dashed var(--border);
+  transition: border-color 120ms ease, background-color 120ms ease;
 }
 
 .maho-sidebar .maho-favorites[data-over="true"] .maho-favorites__empty {
   border-style: solid;
-  border-color: color-mix(in srgb, var(--maho-space-accent) 60%, transparent);
-  background-color: color-mix(in srgb, var(--maho-space-accent) 10%, var(--maho-space-surface-hover));
+  border-color: var(--ring);
+  background-color: color-mix(in srgb, var(--worktree-sidebar-accent, var(--accent)) 60%, transparent);
 }
 
 .maho-sidebar .maho-favorites__empty strong {
@@ -380,14 +274,14 @@ aside.maho-sidebar[data-maho-scheme="light"],
   font-size: 12.5px;
   font-weight: 600;
   letter-spacing: -0.01em;
-  color: var(--maho-space-foreground);
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-favorites__empty p {
   margin: 4px 0 0;
   font-size: 11px;
   line-height: 1.45;
-  color: var(--maho-space-muted-foreground);
+  color: var(--muted-foreground);
 }
 
 .maho-sidebar .maho-favorites__empty-badge {
@@ -395,38 +289,45 @@ aside.maho-sidebar[data-maho-scheme="light"],
   margin: 0 auto 8px;
   width: 26px;
   height: 26px;
-  border: 1px solid var(--maho-sidebar-hairline);
-  background-color: var(--maho-space-surface);
-  color: var(--maho-space-muted-foreground);
-  box-shadow: 0 1px 3px rgb(0 0 0 / 12%);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-favorites__empty-badge {
-  box-shadow: 0 2px 6px rgb(15 23 42 / 8%);
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background-color: var(--background);
+  color: var(--muted-foreground);
 }
 
 .maho-sidebar .maho-favorites__dismiss {
   border-radius: 6px;
-  color: var(--maho-space-muted-foreground);
-  transition: background-color 130ms ease, color 130ms ease;
+  color: var(--muted-foreground);
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 .maho-sidebar .maho-favorites__dismiss:hover {
-  background-color: var(--maho-space-surface-hover);
-  color: var(--maho-space-foreground);
+  background-color: color-mix(in srgb, var(--worktree-sidebar-accent, var(--accent)) 60%, transparent);
+  color: var(--foreground);
 }
 
 /* ---- Space header & edit popover ---------------------------------------- */
 
 .maho-sidebar .maho-space-header {
-  padding: 4px 10px 4px 11px;
-  gap: 7px;
+  padding: 4px 8px;
+  gap: 8px;
 }
 
-.maho-sidebar .maho-space-header > .maho-space-identity {
-  width: 15px;
-  height: 15px;
-  color: var(--maho-space-muted-foreground);
+.maho-sidebar .maho-space-header__badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  background-color: var(--muted);
+  color: var(--foreground);
+}
+
+.maho-sidebar .maho-space-header__badge > .maho-space-identity {
+  width: 13px;
+  height: 13px;
 }
 
 .maho-sidebar .maho-space-header__name {
@@ -434,51 +335,38 @@ aside.maho-sidebar[data-maho-scheme="light"],
   font-weight: 600;
   letter-spacing: -0.01em;
   line-height: 1.3;
-  color: var(--maho-space-foreground);
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-space-header > .maho-row__action {
   width: 24px;
   height: 24px;
   border-radius: 6px;
-  transition:
-    opacity 140ms ease,
-    background-color 140ms ease,
-    color 140ms ease;
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
 }
 
-.maho-sidebar .maho-space-header > .maho-row__action[aria-expanded="true"] {
-  opacity: 1;
-  background-color: var(--maho-space-surface-hover);
-  color: var(--maho-space-foreground);
-}
-
+.maho-sidebar .maho-space-header > .maho-row__action[aria-expanded="true"],
 .maho-sidebar .maho-space-header > .maho-row__action:hover {
-  background-color: var(--maho-space-surface-hover);
-  color: var(--maho-space-foreground);
+  opacity: 1;
+  background-color: color-mix(in srgb, var(--worktree-sidebar-accent, var(--accent)) 60%, transparent);
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-space-header__input {
   height: 26px;
   padding: 0 8px;
-  border-radius: 7px;
-  border: 1px solid var(--maho-sidebar-hairline);
-  background-color: color-mix(in srgb, var(--maho-space-surface) 88%, transparent);
-  color: var(--maho-space-foreground);
+  border-radius: 6px;
+  border: 1px solid var(--input, var(--border));
+  background-color: var(--background);
+  color: var(--foreground);
   font-size: 12px;
-  transition: border-color 130ms ease, box-shadow 130ms ease;
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-space-header__input {
-  background-color: color-mix(in srgb, var(--card) 78%, var(--maho-space-surface));
-  border-color: color-mix(in srgb, var(--maho-space-outline) 24%, transparent);
+  transition: border-color 120ms ease, box-shadow 120ms ease;
 }
 
 .maho-sidebar .maho-space-header__input:focus {
-  outline: 1.5px solid transparent;
-  outline-offset: -1.5px;
-  border-color: color-mix(in srgb, var(--maho-space-accent) 75%, transparent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--maho-space-accent) 22%, transparent);
+  outline: none;
+  border-color: var(--ring);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ring) 25%, transparent);
 }
 
 .maho-sidebar .maho-space-popover {
@@ -488,30 +376,24 @@ aside.maho-sidebar[data-maho-scheme="light"],
   z-index: 12;
   gap: 8px;
   padding: 10px;
-  border-radius: 12px;
-  border: 1px solid var(--maho-sidebar-hairline);
-  background-color: color-mix(in srgb, var(--maho-space-surface) 92%, transparent);
-  -webkit-backdrop-filter: blur(18px) saturate(135%);
-  backdrop-filter: blur(18px) saturate(135%);
-  box-shadow: var(--maho-sidebar-elevated-shadow);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-space-popover {
-  background-color: color-mix(in srgb, var(--card) 74%, var(--maho-space-surface));
-  border-color: color-mix(in srgb, var(--maho-space-outline) 22%, transparent);
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background-color: var(--popover);
+  color: var(--popover-foreground, var(--foreground));
+  box-shadow: 0 12px 32px rgb(0 0 0 / 28%);
 }
 
 .maho-sidebar .maho-space-popover__label {
   font-size: 11px;
   font-weight: 500;
   letter-spacing: 0.01em;
-  color: var(--maho-space-muted-foreground);
+  color: var(--muted-foreground);
 }
 
 /* ---- Pinned, Folders, Today & Tab Rows ---------------------------------- */
 
 .maho-sidebar .maho-pinned .maho-section-header {
-  transition: opacity 140ms ease;
+  transition: opacity 120ms ease;
 }
 
 .maho-sidebar .maho-pinned__body,
@@ -524,48 +406,24 @@ aside.maho-sidebar[data-maho-scheme="light"],
 .maho-sidebar .maho-pinned__body[data-over="true"],
 .maho-sidebar .maho-folder[data-over="true"],
 .maho-sidebar .maho-today[data-over="true"] {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 10%, var(--maho-space-surface-hover));
-  outline: 1.5px dashed color-mix(in srgb, var(--maho-space-accent) 55%, transparent);
+  background-color: color-mix(in srgb, var(--worktree-sidebar-accent, var(--accent)) 60%, transparent);
+  outline: 1.5px dashed var(--ring);
   outline-offset: -1px;
 }
 
 .maho-sidebar .maho-row {
-  border: 1px solid transparent;
-  border-radius: 8px;
-  color: var(--maho-space-foreground);
-  transition:
-    background-color 120ms ease,
-    border-color 120ms ease,
-    color 120ms ease;
+  border-radius: 6px;
+  color: var(--worktree-sidebar-foreground, var(--foreground));
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 .maho-sidebar .maho-row:hover {
-  background-color: var(--maho-space-surface-hover);
+  background-color: color-mix(in srgb, var(--worktree-sidebar-accent, var(--accent)) 60%, transparent);
 }
 
 .maho-sidebar .maho-row[data-selected="true"] {
-  background-color: var(--maho-space-row-active);
-  border-color: color-mix(in srgb, var(--maho-space-outline) 18%, transparent);
-  box-shadow: inset 0 1px 0 var(--maho-sidebar-inner-highlight), var(--maho-sidebar-row-shadow);
-  color: var(--maho-space-foreground);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-row[data-selected="true"] {
-  background-color: color-mix(in srgb, var(--card) 62%, var(--maho-space-row-active));
-  border-color: color-mix(in srgb, var(--maho-space-outline) 14%, transparent);
-  box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 72%),
-    0 1px 2px rgb(15 23 42 / 7%);
-}
-
-.maho-sidebar .maho-row[data-selected="true"]:hover {
-  background-color: color-mix(in srgb, var(--maho-space-row-active) 90%, var(--maho-space-foreground) 6%);
-  border-color: color-mix(in srgb, var(--maho-space-outline) 26%, transparent);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-row[data-selected="true"]:hover {
-  background-color: color-mix(in srgb, var(--card) 72%, var(--maho-space-row-active));
-  border-color: color-mix(in srgb, var(--maho-space-outline) 20%, transparent);
+  background-color: var(--worktree-sidebar-accent, var(--accent));
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-row[data-selected="true"] .maho-tab-row__title {
@@ -580,7 +438,6 @@ aside.maho-sidebar[data-maho-scheme="light"],
   gap: 9px;
   padding-right: 6px;
   border-radius: 6px;
-  transition: padding-right 140ms ease;
 }
 
 .maho-sidebar .maho-tab-row .maho-tab-row__title,
@@ -603,13 +460,13 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar .maho-tab-row__icon {
-  color: var(--maho-space-muted-foreground);
+  color: var(--muted-foreground);
   transition: color 120ms ease;
 }
 
 .maho-sidebar .maho-tab-row:hover .maho-tab-row__icon,
 .maho-sidebar .maho-tab-row[data-selected="true"] .maho-tab-row__icon {
-  color: var(--maho-space-foreground);
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-tab-row[data-suspended="true"] .maho-tab-row__main {
@@ -617,35 +474,15 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar .maho-tab-row[data-error] {
-  background-color: color-mix(in srgb, var(--destructive) 6%, transparent);
+  background-color: color-mix(in srgb, var(--destructive) 8%, transparent);
 }
 
 .maho-sidebar .maho-tab-row[data-error]:hover {
-  background-color: color-mix(in srgb, var(--destructive) 11%, transparent);
+  background-color: color-mix(in srgb, var(--destructive) 12%, transparent);
 }
 
 .maho-sidebar .maho-tab-row[data-error][data-selected="true"] {
-  background-color: color-mix(in srgb, var(--destructive) 12%, var(--maho-space-row-active));
-  border-color: color-mix(in srgb, var(--destructive) 36%, transparent);
-  box-shadow: inset 0 1px 0 var(--maho-sidebar-inner-highlight), var(--maho-sidebar-row-shadow);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-tab-row[data-error] {
-  background-color: color-mix(in srgb, var(--destructive) 7%, rgb(255 255 255 / 38%));
-  border-color: color-mix(in srgb, var(--destructive) 16%, transparent);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-tab-row[data-error]:hover {
-  background-color: color-mix(in srgb, var(--destructive) 11%, rgb(255 255 255 / 48%));
-  border-color: color-mix(in srgb, var(--destructive) 22%, transparent);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-tab-row[data-error][data-selected="true"] {
-  background-color: color-mix(in srgb, var(--destructive) 8%, color-mix(in srgb, var(--card) 62%, var(--maho-space-row-active)));
-  border-color: color-mix(in srgb, var(--destructive) 28%, transparent);
-  box-shadow:
-    inset 0 1px 0 rgb(255 255 255 / 72%),
-    0 1px 2px rgb(15 23 42 / 7%);
+  background-color: color-mix(in srgb, var(--destructive) 14%, var(--worktree-sidebar-accent, var(--accent)));
 }
 
 .maho-sidebar .maho-tab-row__error {
@@ -654,14 +491,8 @@ aside.maho-sidebar[data-maho-scheme="light"],
   width: 20px;
   height: 20px;
   border-radius: 6px;
-  background-color: color-mix(in srgb, var(--destructive) 14%, transparent);
-  border: 1px solid color-mix(in srgb, var(--destructive) 28%, transparent);
+  background-color: color-mix(in srgb, var(--destructive) 12%, transparent);
   color: var(--destructive);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-tab-row__error {
-  background-color: color-mix(in srgb, var(--destructive) 10%, rgb(255 255 255 / 64%));
-  border-color: color-mix(in srgb, var(--destructive) 26%, transparent);
 }
 
 .maho-sidebar .maho-tab-row__error svg {
@@ -676,24 +507,21 @@ aside.maho-sidebar[data-maho-scheme="light"],
 
 .maho-sidebar .maho-row__action {
   border-radius: 6px;
-  color: var(--maho-space-muted-foreground);
-  transition:
-    opacity 130ms ease,
-    background-color 130ms ease,
-    color 130ms ease;
+  color: var(--muted-foreground);
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
 }
 
 .maho-sidebar .maho-row__action:hover {
-  background-color: color-mix(in srgb, var(--maho-space-surface) 76%, transparent);
-  color: var(--maho-space-foreground);
+  background-color: var(--surface-hover, var(--muted));
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-worktree-tag {
   padding: 1.5px 6px;
   border-radius: 9999px;
-  border: 1px solid var(--maho-sidebar-hairline);
-  background-color: color-mix(in srgb, var(--maho-space-surface) 46%, transparent);
-  color: var(--maho-space-muted-foreground);
+  border: 1px solid var(--border);
+  background-color: var(--muted);
+  color: var(--muted-foreground);
   font-size: 10px;
   font-weight: 500;
   letter-spacing: 0.01em;
@@ -701,13 +529,8 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar .maho-row[data-selected="true"] .maho-worktree-tag {
-  background-color: color-mix(in srgb, var(--maho-space-surface) 60%, transparent);
-  color: var(--maho-space-foreground);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-row[data-selected="true"] .maho-worktree-tag {
-  background-color: color-mix(in srgb, var(--maho-space-surface) 74%, transparent);
-  border-color: color-mix(in srgb, var(--maho-space-outline) 18%, transparent);
+  background-color: var(--background);
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-folder__row {
@@ -716,12 +539,12 @@ aside.maho-sidebar[data-maho-scheme="light"],
 
 .maho-sidebar .maho-folder__toggle {
   border-radius: 5px;
-  color: var(--maho-space-muted-foreground);
+  color: var(--muted-foreground);
   transition: color 120ms ease;
 }
 
 .maho-sidebar .maho-folder__row:hover .maho-folder__toggle {
-  color: var(--maho-space-foreground);
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-folder__name {
@@ -732,7 +555,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 .maho-sidebar .maho-folder__tabs {
   margin-inline-start: 15px;
   padding-inline-start: 9px;
-  border-inline-start: 1px solid var(--maho-sidebar-hairline-subtle);
+  border-inline-start: 1px solid var(--worktree-sidebar-border, var(--border));
 }
 
 /* ---- Separator & Action row --------------------------------------------- */
@@ -742,7 +565,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar .maho-sidebar__separator::after {
-  background: var(--maho-sidebar-hairline);
+  background: var(--worktree-sidebar-border, var(--border));
 }
 
 .maho-sidebar .maho-action-row {
@@ -756,17 +579,13 @@ aside.maho-sidebar[data-maho-scheme="light"],
   padding: 0 6px;
   gap: 5px;
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: 6px;
   background: transparent;
-  color: var(--maho-space-muted-foreground);
+  color: var(--muted-foreground);
   font-size: 12px;
   font-weight: 500;
   white-space: nowrap;
-  transition:
-    background-color 130ms ease,
-    border-color 130ms ease,
-    color 130ms ease,
-    opacity 130ms ease;
+  transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
 }
 
 .maho-sidebar .maho-action-row > button svg {
@@ -777,31 +596,20 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar .maho-action-row > button:hover:not(:disabled) {
-  background-color: var(--maho-space-surface-hover);
-  color: var(--maho-space-foreground);
+  background-color: color-mix(in srgb, var(--worktree-sidebar-accent, var(--accent)) 60%, transparent);
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-action-row > button.maho-action-row__primary {
   flex: 1.18 1 0;
-  color: var(--maho-space-foreground);
-  background-color: color-mix(in srgb, var(--maho-space-surface-hover) 62%, transparent);
-  border-color: transparent;
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-action-row > button.maho-action-row__primary {
-  background-color: color-mix(in srgb, var(--card) 42%, var(--maho-space-surface));
-  border-color: color-mix(in srgb, var(--maho-space-outline) 14%, transparent);
+  color: var(--foreground);
+  background-color: var(--panel, var(--card));
+  border-color: var(--border);
 }
 
 .maho-sidebar .maho-action-row > button.maho-action-row__primary:hover:not(:disabled) {
-  background-color: var(--maho-space-row-active);
-  border-color: transparent;
-  color: var(--maho-space-foreground);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-action-row > button.maho-action-row__primary:hover:not(:disabled) {
-  background-color: color-mix(in srgb, var(--card) 66%, var(--maho-space-surface));
-  border-color: color-mix(in srgb, var(--maho-space-outline) 20%, transparent);
+  background-color: var(--worktree-sidebar-accent, var(--accent));
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-action-row > button:disabled {
@@ -812,13 +620,14 @@ aside.maho-sidebar[data-maho-scheme="light"],
   width: 1px;
   height: 14px;
   flex: 0 0 1px;
-  background: var(--maho-sidebar-hairline);
+  background: var(--worktree-sidebar-border, var(--border));
 }
 
 /* ---- Footer & Space dots ------------------------------------------------ */
 
 .maho-sidebar .maho-footer {
-  padding: 2px 4px;
+  border-top: 1px solid var(--worktree-sidebar-border, var(--border));
+  padding: 6px 4px 2px;
   gap: 4px;
 }
 
@@ -827,50 +636,21 @@ aside.maho-sidebar[data-maho-scheme="light"],
   width: 28px;
   height: 28px;
   border: 1px solid transparent;
-  border-radius: 8px;
-  color: var(--maho-space-muted-foreground);
-  transition:
-    background-color 130ms ease,
-    border-color 130ms ease,
-    color 130ms ease,
-    transform 110ms ease;
+  border-radius: 6px;
+  color: var(--muted-foreground);
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
 .maho-sidebar .maho-footer__control:hover {
-  background-color: var(--maho-space-surface-hover);
-  color: var(--maho-space-foreground);
-}
-
-.maho-sidebar .maho-footer__control:active {
-  transform: scale(0.94);
+  background-color: color-mix(in srgb, var(--worktree-sidebar-accent, var(--accent)) 60%, transparent);
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-footer__control[aria-pressed="true"],
 .maho-sidebar .maho-footer__control[aria-expanded="true"] {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 20%, var(--maho-space-row-active));
-  border-color: color-mix(in srgb, var(--maho-space-accent) 46%, transparent);
-  color: var(--maho-space-foreground);
-}
-
-.maho-sidebar .maho-footer__control[aria-pressed="true"]:hover,
-.maho-sidebar .maho-footer__control[aria-expanded="true"]:hover {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 26%, var(--maho-space-row-active));
-  border-color: color-mix(in srgb, var(--maho-space-accent) 58%, transparent);
-  color: var(--maho-space-foreground);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-footer__control[aria-pressed="true"],
-.maho-sidebar[data-maho-scheme="light"] .maho-footer__control[aria-expanded="true"] {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 16%, var(--card));
-  border-color: color-mix(in srgb, var(--maho-space-accent) 44%, transparent);
-  color: var(--maho-space-foreground);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-footer__control[aria-pressed="true"]:hover,
-.maho-sidebar[data-maho-scheme="light"] .maho-footer__control[aria-expanded="true"]:hover {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 22%, var(--card));
-  border-color: color-mix(in srgb, var(--maho-space-accent) 56%, transparent);
-  color: var(--maho-space-foreground);
+  background-color: var(--worktree-sidebar-accent, var(--accent));
+  border-color: var(--border);
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-footer__dots {
@@ -882,17 +662,17 @@ aside.maho-sidebar[data-maho-scheme="light"],
   width: 22px;
   height: 22px;
   border-radius: 9999px;
-  color: var(--maho-space-muted-foreground);
-  transition: background-color 140ms ease, color 140ms ease;
+  color: var(--muted-foreground);
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 .maho-sidebar .maho-space-dot:hover {
-  background-color: color-mix(in srgb, var(--maho-space-surface-hover) 72%, transparent);
-  color: var(--maho-space-foreground);
+  background-color: color-mix(in srgb, var(--worktree-sidebar-accent, var(--accent)) 60%, transparent);
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-space-dot[data-active="true"] {
-  color: var(--maho-space-foreground);
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-space-dot > .maho-space-identity {
@@ -900,75 +680,16 @@ aside.maho-sidebar[data-maho-scheme="light"],
   height: 14px;
 }
 
-/* ---- Space color swatches & identity icon picker ------------------------ */
-
-.maho-sidebar .maho-space-colors {
-  clear: both;
-  display: grid;
-  grid-template-columns: repeat(9, minmax(0, 1fr));
-  justify-items: center;
-  align-items: center;
-  gap: 4px;
-  padding: 3px 2px;
-}
-
-.maho-sidebar .maho-create-space-pane .maho-space-colors {
-  gap: 4px;
-}
-
-.maho-sidebar .maho-space-colors__swatch,
-.maho-sidebar .maho-create-space-pane .maho-space-colors__swatch {
-  width: 20px;
-  height: 20px;
-  padding: 0;
-  border: 0;
-  border-radius: 9999px;
-  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 20%);
-  cursor: pointer;
-  transition: transform 130ms ease, box-shadow 130ms ease;
-}
-
-.maho-sidebar .maho-space-popover .maho-space-colors__swatch {
-  width: 18px;
-  height: 18px;
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-space-colors__swatch,
-.maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane .maho-space-colors__swatch {
-  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 14%);
-}
-
-.maho-sidebar .maho-space-colors__swatch:hover {
-  transform: scale(1.1);
-}
-
-.maho-sidebar .maho-space-colors__swatch[aria-pressed="true"] {
-  border-color: transparent;
-  box-shadow:
-    0 0 0 1.5px var(--maho-space-surface),
-    0 0 0 3px var(--maho-space-foreground);
-  transform: scale(1.06);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-space-colors__swatch[aria-pressed="true"] {
-  box-shadow:
-    0 0 0 1.5px color-mix(in srgb, var(--card) 80%, var(--maho-space-surface)),
-    0 0 0 3px var(--maho-space-foreground);
-}
+/* ---- Space identity icon picker ----------------------------------------- */
 
 .maho-sidebar .maho-create-space-pane__icons {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 6px;
   padding: 8px;
-  border: 1px solid var(--maho-sidebar-hairline-subtle);
-  border-radius: 11px;
-  background-color: color-mix(in srgb, var(--maho-sidebar-field-bg) 76%, transparent);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane__icons {
-  border-color: color-mix(in srgb, var(--maho-space-outline) 18%, transparent);
-  background-color: var(--maho-sidebar-field-bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background-color: var(--panel, var(--card));
 }
 
 .maho-sidebar .maho-space-popover .maho-create-space-pane__icons {
@@ -983,21 +704,13 @@ aside.maho-sidebar[data-maho-scheme="light"],
   justify-content: center;
   min-height: 30px;
   border: 1px solid transparent;
-  border-radius: 7px;
-  background-color: color-mix(in srgb, var(--maho-space-surface-hover) 68%, transparent);
-  color: var(--maho-space-muted-foreground);
+  border-radius: 6px;
+  background-color: var(--muted);
+  color: var(--muted-foreground);
   font-size: 11.5px;
   font-weight: 500;
   cursor: pointer;
-  transition:
-    background-color 130ms ease,
-    border-color 130ms ease,
-    color 130ms ease;
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane__icons button {
-  background-color: color-mix(in srgb, var(--maho-space-surface) 64%, transparent);
-  border-color: color-mix(in srgb, var(--maho-space-outline) 12%, transparent);
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
 /* Place "None" as a compact full-width pill header so the 12 icons form a symmetric 4x3 grid. */
@@ -1008,27 +721,15 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar .maho-create-space-pane__icons button:hover {
-  background-color: var(--maho-space-row-active);
-  color: var(--maho-space-foreground);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane__icons button:hover {
-  background-color: color-mix(in srgb, var(--maho-space-surface-hover) 80%, var(--card));
-  border-color: color-mix(in srgb, var(--maho-space-outline) 24%, transparent);
-  color: var(--maho-space-foreground);
+  background-color: var(--surface-hover, var(--accent));
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-create-space-pane__icons button[aria-pressed="true"] {
   outline: none;
-  background-color: color-mix(in srgb, var(--maho-space-accent) 18%, var(--maho-space-row-active));
-  border-color: color-mix(in srgb, var(--maho-space-accent) 65%, transparent);
-  color: var(--maho-space-foreground);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane__icons button[aria-pressed="true"] {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 16%, var(--card));
-  border-color: color-mix(in srgb, var(--maho-space-accent) 72%, transparent);
-  color: var(--maho-space-foreground);
+  background-color: var(--accent);
+  border-color: var(--ring);
+  color: var(--accent-foreground, var(--foreground));
 }
 
 .maho-sidebar .maho-create-space-pane__icons .maho-space-identity {
@@ -1040,79 +741,70 @@ aside.maho-sidebar[data-maho-scheme="light"],
 
 .maho-sidebar .maho-create-space-pane {
   gap: 10px;
-  padding: 18px 20px 18px;
-  background-color: var(--maho-space-surface);
-  background-image: var(--maho-space-gradient);
-  background-size: var(--maho-gradient-span) var(--maho-gradient-span);
-  background-repeat: no-repeat;
-  color: var(--maho-space-foreground);
+  padding: 18px 16px;
+  background-color: var(--worktree-sidebar, var(--sidebar));
+  color: var(--worktree-sidebar-foreground, var(--foreground));
 }
 
-/* Match `.maho-drawer`'s fixed viewport gradient so there is no titlebar seam above the pane,
-   and keep Create Space clear of macOS window traffic lights at the top edge. */
 .maho-drawer .maho-sidebar .maho-create-space-pane {
   padding-top: calc(18px + var(--maho-traffic-light-top-clearance, 0px));
-  background-size: 100vw 100vh;
-  background-attachment: fixed;
 }
 
-.maho-sidebar .maho-create-space-pane__hero {
-  min-height: 76px;
-  margin-top: 6px;
-  color: var(--maho-space-accent);
+.maho-sidebar .maho-create-space-pane__badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  margin: 4px auto 2px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background-color: var(--panel, var(--card));
+  color: var(--foreground);
 }
 
-.maho-sidebar .maho-create-space-pane__hero svg {
-  width: 48px;
-  height: 48px;
-  stroke-width: 1.5;
+.maho-sidebar .maho-create-space-pane__badge > .maho-space-identity {
+  width: 18px;
+  height: 18px;
 }
 
 .maho-sidebar .maho-create-space-pane h2 {
   margin: 0;
-  font-size: 20px;
+  font-size: 15px;
   font-weight: 600;
-  letter-spacing: -0.02em;
-  line-height: 1.25;
+  letter-spacing: -0.015em;
+  line-height: 1.3;
   text-align: center;
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-create-space-pane > p {
   max-width: 224px;
-  margin: 0 auto 10px;
+  margin: 0 auto 8px;
   font-size: 12px;
   line-height: 1.45;
   text-align: center;
   text-wrap: balance;
-  color: var(--maho-space-muted-foreground);
+  color: var(--muted-foreground);
 }
 
 .maho-sidebar .maho-create-space-pane__name,
 .maho-sidebar .maho-create-space-pane__profile {
-  border: 1px solid var(--maho-sidebar-hairline-subtle);
-  border-radius: 11px;
-  background-color: var(--maho-sidebar-field-bg);
-  transition:
-    border-color 140ms ease,
-    box-shadow 140ms ease,
-    background-color 140ms ease;
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane__name,
-.maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane__profile {
-  border-color: color-mix(in srgb, var(--maho-space-outline) 18%, transparent);
-  box-shadow: 0 1px 2px rgb(15 23 42 / 4%);
+  border: 1px solid var(--input, var(--border));
+  border-radius: 6px;
+  background-color: var(--background);
+  transition: border-color 120ms ease, box-shadow 120ms ease;
 }
 
 .maho-sidebar .maho-create-space-pane__name {
-  min-height: 40px;
-  padding: 0 10px 0 8px;
+  min-height: 36px;
+  padding: 0 10px 0 6px;
   gap: 8px;
 }
 
 .maho-sidebar .maho-create-space-pane__name:focus-within {
-  border-color: color-mix(in srgb, var(--maho-space-accent) 70%, transparent);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--maho-space-accent) 20%, transparent);
+  border-color: var(--ring);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ring) 25%, transparent);
 }
 
 .maho-sidebar .maho-create-space-pane__name button {
@@ -1120,55 +812,43 @@ aside.maho-sidebar[data-maho-scheme="light"],
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  width: 26px;
-  height: 26px;
-  border: 1px solid transparent;
-  border-radius: 7px;
-  background-color: color-mix(in srgb, var(--maho-space-surface-hover) 72%, transparent);
-  color: var(--maho-space-muted-foreground);
+  width: 24px;
+  height: 24px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background-color: var(--muted);
+  color: var(--muted-foreground);
   cursor: pointer;
-  transition: background-color 130ms ease, border-color 130ms ease, color 130ms ease;
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane__name button {
-  background-color: color-mix(in srgb, var(--maho-space-surface) 76%, transparent);
-  border-color: color-mix(in srgb, var(--maho-space-outline) 16%, transparent);
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 .maho-sidebar .maho-create-space-pane__name button:hover,
 .maho-sidebar .maho-create-space-pane__name button[aria-expanded="true"] {
-  background-color: var(--maho-space-row-active);
-  color: var(--maho-space-foreground);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane__name button:hover,
-.maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane__name button[aria-expanded="true"] {
-  background-color: color-mix(in srgb, var(--maho-space-accent) 14%, var(--card));
-  border-color: color-mix(in srgb, var(--maho-space-accent) 44%, transparent);
-  color: var(--maho-space-foreground);
+  background-color: var(--accent);
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-create-space-pane__name button svg {
-  width: 15px;
-  height: 15px;
+  width: 14px;
+  height: 14px;
 }
 
 .maho-sidebar .maho-create-space-pane__name input {
   font-size: 13px;
-  color: var(--maho-space-foreground);
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-create-space-pane__name input::placeholder {
-  color: var(--maho-space-muted-foreground);
+  color: var(--muted-foreground);
   opacity: 0.85;
 }
 
 .maho-sidebar .maho-create-space-pane__profile {
-  min-height: 40px;
-  padding: 0 8px 0 12px;
+  min-height: 36px;
+  padding: 0 6px 0 10px;
   font-size: 12px;
   font-weight: 500;
-  color: var(--maho-space-muted-foreground);
+  color: var(--muted-foreground);
 }
 
 .maho-sidebar .maho-create-space-pane__select-wrap {
@@ -1183,12 +863,12 @@ aside.maho-sidebar[data-maho-scheme="light"],
   width: 100%;
   min-width: 0;
   max-width: 100%;
-  height: 28px;
-  padding: 0 26px 0 10px;
-  border: 1px solid var(--maho-sidebar-hairline);
-  border-radius: 7px;
-  background-color: color-mix(in srgb, var(--maho-space-surface) 65%, transparent);
-  color: var(--maho-space-foreground);
+  height: 26px;
+  padding: 0 24px 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background-color: var(--panel, var(--card));
+  color: var(--foreground);
   font-size: 12px;
   font-weight: 500;
   line-height: 1;
@@ -1197,69 +877,25 @@ aside.maho-sidebar[data-maho-scheme="light"],
   -webkit-appearance: none;
   appearance: none;
   cursor: pointer;
-  transition: border-color 130ms ease, background-color 130ms ease;
+  transition: border-color 120ms ease, background-color 120ms ease;
 }
 
 .maho-sidebar .maho-create-space-pane select option {
-  background-color: var(--maho-space-surface);
-  color: var(--maho-space-foreground);
+  background-color: var(--popover);
+  color: var(--popover-foreground, var(--foreground));
 }
 
 .maho-sidebar .maho-create-space-pane select:hover {
-  border-color: var(--maho-sidebar-hairline-strong);
-  background-color: var(--maho-space-surface-hover);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane select {
-  background-color: color-mix(in srgb, var(--card) 82%, var(--maho-space-surface));
-  border-color: color-mix(in srgb, var(--maho-space-outline) 24%, transparent);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane select:not(:focus-visible) {
-  box-shadow: 0 1px 2px rgb(15 23 42 / 5%);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane select:hover {
-  background-color: var(--card);
-  border-color: color-mix(in srgb, var(--maho-space-outline) 36%, transparent);
+  background-color: var(--surface-hover, var(--muted));
 }
 
 .maho-sidebar .maho-create-space-pane__select-chevron {
   position: absolute;
-  right: 8px;
+  right: 7px;
   width: 13px;
   height: 13px;
-  color: var(--maho-space-muted-foreground);
+  color: var(--muted-foreground);
   pointer-events: none;
-  transition: color 130ms ease;
-}
-
-.maho-sidebar .maho-create-space-pane__select-wrap:hover .maho-create-space-pane__select-chevron {
-  color: var(--maho-space-foreground);
-}
-
-.maho-sidebar .maho-create-space-pane fieldset {
-  margin: 0;
-  border: 1px solid var(--maho-sidebar-hairline-subtle);
-  border-radius: 11px;
-  padding: 10px 10px 12px;
-  background-color: var(--maho-sidebar-field-bg);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane fieldset {
-  border-color: color-mix(in srgb, var(--maho-space-outline) 18%, transparent);
-  box-shadow: 0 1px 2px rgb(15 23 42 / 4%);
-}
-
-.maho-sidebar .maho-create-space-pane legend {
-  float: left;
-  width: 100%;
-  margin: 0 0 8px;
-  padding: 0 2px;
-  font-size: 11px;
-  font-weight: 500;
-  letter-spacing: 0.01em;
-  color: var(--maho-space-muted-foreground);
 }
 
 .maho-sidebar .maho-create-space-pane__bottom {
@@ -1269,71 +905,45 @@ aside.maho-sidebar[data-maho-scheme="light"],
 
 .maho-sidebar .maho-create-space-pane__bottom > button {
   min-height: 34px;
-  border-radius: 9px;
+  border-radius: 6px;
   font-size: 12.5px;
   font-weight: 500;
-  color: var(--maho-space-muted-foreground);
+  color: var(--muted-foreground);
   background: transparent;
   cursor: pointer;
-  transition:
-    background-color 130ms ease,
-    border-color 130ms ease,
-    color 130ms ease,
-    transform 110ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
 .maho-sidebar .maho-create-space-pane__bottom > button[type="button"]:hover {
-  background-color: var(--maho-space-surface-hover);
-  color: var(--maho-space-foreground);
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane__bottom > button[type="button"]:hover {
-  background-color: color-mix(in srgb, var(--card) 48%, var(--maho-space-surface-hover));
+  background-color: color-mix(in srgb, var(--worktree-sidebar-accent, var(--accent)) 60%, transparent);
+  color: var(--foreground);
 }
 
 .maho-sidebar .maho-create-space-pane__bottom > button[type="submit"] {
-  min-height: 40px;
-  border-radius: 10px;
+  min-height: 36px;
+  border-radius: 6px;
   border: 1px solid transparent;
-  background-color: var(--maho-space-foreground);
-  color: var(--maho-space-surface);
+  background-color: var(--primary);
+  color: var(--primary-foreground);
   font-size: 13px;
-  font-weight: 600;
-  letter-spacing: -0.005em;
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane__bottom > button[type="submit"] {
-  color: color-mix(in srgb, var(--card) 88%, var(--maho-space-surface));
+  font-weight: 500;
 }
 
 .maho-sidebar .maho-create-space-pane__bottom > button[type="submit"]:hover:not(:disabled) {
-  background-color: color-mix(in srgb, var(--maho-space-foreground) 90%, var(--maho-space-accent) 10%);
-}
-
-.maho-sidebar .maho-create-space-pane__bottom > button[type="submit"]:active:not(:disabled) {
-  transform: scale(0.985);
+  opacity: 0.92;
 }
 
 .maho-sidebar .maho-create-space-pane__bottom > button[type="submit"]:disabled {
-  opacity: 1;
-  background-color: color-mix(in srgb, var(--maho-space-surface-hover) 85%, transparent);
-  border-color: var(--maho-sidebar-hairline);
-  color: var(--maho-space-muted-foreground);
+  opacity: 0.45;
   cursor: not-allowed;
-}
-
-.maho-sidebar[data-maho-scheme="light"] .maho-create-space-pane__bottom > button[type="submit"]:disabled {
-  background-color: color-mix(in srgb, var(--card) 42%, var(--maho-space-surface-hover));
-  border-color: color-mix(in srgb, var(--maho-space-outline) 22%, transparent);
-  color: var(--maho-space-muted-foreground);
 }
 
 .maho-sidebar .maho-create-space-pane [role="alert"] {
   margin: 0 0 4px;
   padding: 6px 10px;
-  border-radius: 8px;
+  border-radius: 6px;
   border: 1px solid color-mix(in srgb, var(--destructive) 30%, transparent);
-  background-color: color-mix(in srgb, var(--destructive) 12%, transparent);
+  background-color: color-mix(in srgb, var(--destructive) 10%, transparent);
   color: var(--destructive);
   font-size: 11.5px;
   text-align: center;
@@ -1351,31 +961,25 @@ aside.maho-sidebar[data-maho-scheme="light"],
   gap: 6px;
   width: 100%;
   padding: 5px 8px;
-  border-radius: 8px;
-  border: 1px solid var(--maho-sidebar-hairline);
-  background-color: color-mix(in srgb, var(--maho-space-surface-hover) 82%, transparent);
-  color: var(--maho-space-foreground);
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background-color: var(--panel, var(--card));
+  color: var(--foreground);
   font-size: 11.5px;
   line-height: 1.25;
   text-align: left;
   cursor: pointer;
-  transition: background-color 130ms ease, border-color 130ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease;
 }
 
 .maho-sidebar .maho-sync-status:hover {
-  background-color: var(--maho-space-row-selected);
-  border-color: var(--maho-sidebar-hairline-strong);
-}
-
-.maho-sidebar .maho-sync-status:focus-visible {
-  outline: 1.5px solid var(--maho-space-accent);
-  outline-offset: -1.5px;
+  background-color: var(--surface-hover, var(--accent));
 }
 
 .maho-sidebar .maho-sync-status__icon {
   display: inline-flex;
   flex-shrink: 0;
-  color: var(--maho-space-accent);
+  color: var(--primary);
 }
 
 .maho-sidebar .maho-sync-status__icon svg {
@@ -1394,7 +998,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 
 .maho-sidebar .maho-sync-status__action {
   flex-shrink: 0;
-  color: var(--maho-space-muted-foreground);
+  color: var(--muted-foreground);
   font-size: 11px;
 }
 
@@ -1404,9 +1008,9 @@ aside.maho-sidebar[data-maho-scheme="light"],
   gap: 6px;
   margin: 4px 8px 2px;
   padding: 5px 8px;
-  border-radius: 8px;
+  border-radius: 6px;
   border: 1px solid color-mix(in srgb, var(--destructive) 32%, transparent);
-  background-color: color-mix(in srgb, var(--destructive) 12%, transparent);
+  background-color: color-mix(in srgb, var(--destructive) 10%, transparent);
   color: var(--destructive);
   font-size: 11.5px;
   line-height: 1.3;
@@ -1449,7 +1053,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  color: var(--maho-space-muted-foreground);
+  color: var(--muted-foreground);
 }
 
 .maho-sidebar .maho-agent-tabs__list {
@@ -1466,8 +1070,8 @@ aside.maho-sidebar[data-maho-scheme="light"],
   align-items: center;
   width: 100%;
   padding: 5px 8px;
-  border-radius: 7px;
-  color: var(--maho-space-foreground);
+  border-radius: 6px;
+  color: var(--worktree-sidebar-foreground, var(--foreground));
   font-size: 12.5px;
   text-align: left;
   cursor: pointer;
@@ -1475,7 +1079,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar .maho-agent-tabs__item:hover {
-  background-color: var(--maho-space-surface-hover);
+  background-color: color-mix(in srgb, var(--worktree-sidebar-accent, var(--accent)) 60%, transparent);
 }
 
 .maho-sidebar .maho-tab-row__remote-closed {
@@ -1483,7 +1087,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
   padding: 1px 6px;
   border-radius: 9999px;
   border: 1px solid color-mix(in srgb, var(--destructive) 36%, transparent);
-  background-color: color-mix(in srgb, var(--destructive) 12%, transparent);
+  background-color: color-mix(in srgb, var(--destructive) 10%, transparent);
   color: var(--destructive);
   font-size: 10.5px;
   font-weight: 500;
@@ -1492,7 +1096,7 @@ aside.maho-sidebar[data-maho-scheme="light"],
 }
 
 .maho-sidebar .maho-tab-row__live-view {
-  color: var(--maho-space-accent);
+  color: var(--primary);
 }
 
 /* ---- Reduced motion ----------------------------------------------------- */
@@ -1502,15 +1106,5 @@ aside.maho-sidebar[data-maho-scheme="light"],
   .maho-sidebar * {
     transition-duration: 0s !important;
     animation-duration: 0s !important;
-  }
-
-  .maho-sidebar .maho-top-bar__button:active:not(:disabled),
-  .maho-sidebar .maho-footer__control:active,
-  .maho-sidebar .maho-favorite-tile:hover .maho-favorite-tile__glyph svg,
-  .maho-sidebar .maho-favorite-tile:hover .maho-favorite-tile__glyph[data-monogram="true"],
-  .maho-sidebar .maho-space-colors__swatch:hover,
-  .maho-sidebar .maho-space-colors__swatch[aria-pressed="true"],
-  .maho-sidebar .maho-create-space-pane__bottom > button[type="submit"]:active:not(:disabled) {
-    transform: none;
   }
 }
