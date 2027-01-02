@@ -6,6 +6,7 @@ import { Alert, StyleSheet, View } from "react-native";
 import { useAccounts, useMailStore, type Wire } from "../data";
 import { Button, ErrorNote, Loading, Row, RowGroup, Screen, Sheet, space, SwitchRow, Text, TextField } from "../../../ui";
 import { isPotentialIdnHomograph } from "./message";
+import { Avatar } from "./MessageCard";
 import { useNotices } from "./Notices";
 import type { ReaderParams } from "./params";
 import { usePorts } from "./ports";
@@ -69,9 +70,12 @@ export function AddressSheet({ navigation, route: { params } }: Props<"MailAddre
   const { compose, search } = ports;
   return (
     <Sheet title={name ?? say.title} onClose={() => navigation.goBack()}>
-      <Text testID="mail-address" selectable color="textSecondary" style={styles.inset}>
-        {address}
-      </Text>
+      <View style={styles.person}>
+        <Avatar name={name ?? address} />
+        <Text testID="mail-address" selectable color="textSecondary" style={styles.grow}>
+          {address}
+        </Text>
+      </View>
       {isPotentialIdnHomograph(address) ? <ErrorNote message={readerWords.header.lookalikeDetail} /> : null}
       <RowGroup>
         <Row icon="copy" title={say.copy} onPress={() => void Clipboard.setStringAsync(address).then(() => leave(() => notices.say(say.copied)))} />
@@ -199,5 +203,7 @@ export function DelegateSheet({ navigation, route: { params } }: Props<"MailDele
 
 const styles = StyleSheet.create({
   inset: { paddingHorizontal: space.l, paddingBottom: space.s },
+  person: { flexDirection: "row", alignItems: "center", gap: space.m, paddingHorizontal: space.l, paddingBottom: space.s },
+  grow: { flex: 1 },
   form: { gap: space.l },
 });

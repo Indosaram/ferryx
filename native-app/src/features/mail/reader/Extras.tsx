@@ -128,6 +128,7 @@ export function PrivateNote({ emailId }: { emailId: string }) {
       await source.call("SetEmailNote", emailId, body);
       stored.current = body;
       setUnsaved(false);
+      if (body.trim() === "") setState("closed");
     } catch {
       setUnsaved(true);
     }

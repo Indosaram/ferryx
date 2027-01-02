@@ -49,7 +49,7 @@ function moved(config: ToolbarConfig, id: ActionId, to: Place): ToolbarConfig {
 }
 
 /** The buttons of the open message, where the thumb is. A long press moves or hides one. */
-export function Toolbar({ handlers }: { handlers: Handlers }) {
+export function Toolbar({ handlers, more: others }: { handlers: Handlers; /** Only in the menu. */ more: readonly MenuAction[] }) {
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
@@ -109,7 +109,7 @@ export function Toolbar({ handlers }: { handlers: Handlers }) {
           </Menu>
         );
       })}
-      <MenuButton testID="mail-more" label={say.more} actions={[...more, customize]} />
+      <MenuButton testID="mail-more" label={say.more} actions={[...more, ...others, customize]} />
     </View>
   );
 }

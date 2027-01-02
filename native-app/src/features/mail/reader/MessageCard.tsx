@@ -65,7 +65,7 @@ export function MessageCard({ summary, expanded, chosen = false, onToggle, child
   );
 }
 
-function Avatar({ name }: { name: string }) {
+export function Avatar({ name }: { name: string }) {
   const { colors } = useTheme();
   const [first = "?"] = name.trim();
   return (

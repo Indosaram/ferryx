@@ -74,10 +74,10 @@ export function Conversation({ detail, refreshing, onRefresh }: { detail: Wire.E
           icon="assistant"
           label={ai.menu}
           actions={[
-            { label: ai.summarize, onSelect: () => void assistant.summarize() },
-            ...(assistant.draft ? [{ label: ai.draft, onSelect: () => void assistant.draft?.() }] : []),
-            { label: ai.classify, onSelect: () => void assistant.classify() },
-            ...(translation.available ? [{ label: ai.translate, onSelect: () => void translation.start() }] : []),
+            { label: ai.summarize, disabled: assistant.working.has("summary"), onSelect: () => void assistant.summarize() },
+            ...(assistant.draft ? [{ label: ai.draft, disabled: assistant.working.has("draft"), onSelect: () => void assistant.draft?.() }] : []),
+            { label: ai.classify, disabled: assistant.working.has("category"), onSelect: () => void assistant.classify() },
+            ...(translation.available ? [{ label: ai.translate, disabled: translation.working, onSelect: () => void translation.start() }] : []),
           ]}
         />
       </View>
@@ -150,7 +150,7 @@ export function Conversation({ detail, refreshing, onRefresh }: { detail: Wire.E
         )}
         <QuickReplyOf email={email} onCompose={compose && ((body) => void compose({ kind: "reply", email, all: false, body }))} />
       </KeyboardAwareScrollView>
-      <Toolbar handlers={handlers} />
+      <Toolbar handlers={handlers} more={[{ label: say.actions.markUnread, icon: "mail", onSelect: actions.markUnread }]} />
     </View>
   );
 }

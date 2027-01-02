@@ -296,6 +296,30 @@ describe("the buttons", () => {
   });
 });
 
+describe("a conversation that is muted or kept unread", () => {
+  const choose = async (label: string) => {
+    await press(screen.getByTestId("mail-more"));
+    await press(screen.getByText(label));
+  };
+  test("is muted and unmuted with a word, and a failure says so", async () => {
+    let fails = false;
+    const { called } = await open([full(1)], { answers: { IsThreadMuted: () => true, MuteThread: () => (fails ? Promise.reject(new Error("x")) : null) } });
+    await choose("Unmute conversation");
+    expect(called("UnmuteThread")).toEqual([["a", "<m1@example.com>"]]);
+    expect(screen.getByText("Conversation unmuted")).toBeTruthy();
+    fails = true;
+    await choose("Mute conversation");
+    expect(screen.getByText("The conversation could not be muted or unmuted.")).toBeTruthy();
+  });
+
+  test("is marked unread and closed", async () => {
+    const { called, navigation } = await open([full(1)]);
+    await choose("Mark as unread");
+    expect(called("MarkUnread")).toEqual([["m1"]]);
+    expect(navigation.getCurrentRoute()?.name).toBe("Before");
+  });
+});
+
 describe("attachments", () => {
   test("a file is downloaded when it is opened, and not before", async () => {
     const { called, handed } = await open([full(1)], { attachments: [pdf()], answers: { DownloadAttachment: () => "token-1" } });

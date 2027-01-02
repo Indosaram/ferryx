@@ -119,6 +119,11 @@ export function useMessageActions(email: Wire.Email, { pinned: pinnedBefore, onL
     pinned,
     archive: () => void archive(),
     remove,
+    /** Closes the message, which would be marked read again otherwise. */
+    markUnread() {
+      attempt(store.change({ ids: [id], read: false }, () => source.call("MarkUnread", id)), say.errors.unread);
+      onLeave();
+    },
     pin: () => attempt(pin(), say.errors.pin),
     mute: messageId ? () => attempt(mute(), say.errors.mute) : undefined,
     print: () => attempt(print(), say.errors.print),
