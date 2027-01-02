@@ -2,8 +2,11 @@
 import mermaid from "mermaid";
 
 type Document = { content: { text: string }; look: { scheme: "light" | "dark"; fontSize: number; colors: Record<string, string> } };
-declare const window: { ReactNativeWebView: { postMessage(message: string): void } };
-declare const document: { getElementById(id: string): { textContent: string | null; innerHTML: string } | null };
+declare global {
+  interface Window {
+    ReactNativeWebView: { postMessage(message: string): void };
+  }
+}
 
 const { content, look } = JSON.parse(document.getElementById("document")!.textContent!) as Document;
 const { colors } = look;

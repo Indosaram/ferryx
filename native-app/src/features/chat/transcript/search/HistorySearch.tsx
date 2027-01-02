@@ -198,7 +198,7 @@ function Conversation({ requests, canRead, hit, onSession }: Pick<HistorySearchP
               <Markdown text={item.text} />
             </View>
           )}
-          ListFooterComponent={read.next ? <View style={styles.more}><Button testID="history-read-more" label={say.more} busy={read.state === "loading"} onPress={() => void load(read, null)} /></View> : null}
+          ListFooterComponent={read.next ? <View style={styles.more}><Button testID="history-read-more" label={say.more} busy={read.state === "loading"} onPress={() => void load(read, null)} /></View> : undefined}
         />
       ) : null}
       <View style={[styles.bar, { borderTopColor: colors.border, paddingBottom: bottom + space.m }]}>

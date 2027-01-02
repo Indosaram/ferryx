@@ -45,7 +45,7 @@ export function stageApp(computer: PairedComputer) {
 function Screens() {
   return (
     <NavigationContainer ref={navigation} theme={navigationTheme(useTheme())}>
-      <RootStack />
+      <RootStack notices={[]} />
     </NavigationContainer>
   );
 }
