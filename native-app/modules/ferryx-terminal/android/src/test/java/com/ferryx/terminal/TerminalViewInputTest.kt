@@ -61,6 +61,8 @@ class TerminalViewInputTest {
     view.emitInput = { events += "input:${it["data"]}" }
     view.emitPaste = { events += "paste:${it["text"]}" }
     view.emitGeometry = {}
+    view.emitScroll = {}
+    view.emitSwipe = {}
     view.keyboardLanguage = { language }
     view.deviceLanguages = { listOf("en-US") }
     for (code in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z) plain[code] = 'a'.code + code - KeyEvent.KEYCODE_A
@@ -490,8 +492,8 @@ class TerminalViewInputTest {
     view.emitTap = { events += "tap:${it["text"]}@${it["offset"]}" }
     show()
     val cell = view.boundsOf(0)
-    touch(MotionEvent.ACTION_DOWN, 1f, cell.exactCenterY(), 0)
-    touch(MotionEvent.ACTION_UP, 1f, cell.exactCenterY(), 20)
+    touch(MotionEvent.ACTION_DOWN, 0f, cell.exactCenterY(), 0)
+    touch(MotionEvent.ACTION_UP, 0f, cell.exactCenterY(), 20)
     assertEvents("modes:true,false", "tap:see a.b/c@0")
   }
 
@@ -538,13 +540,14 @@ class TerminalViewInputTest {
 
   @Test
   fun anotherSessionStartsAtItsFirstColumn() {
-    show(40)
-    touch(MotionEvent.ACTION_DOWN, 35f, 500f, 0)
-    touch(MotionEvent.ACTION_MOVE, 5f, 500f, 50)
-    touch(MotionEvent.ACTION_UP, 5f, 500f, 400)
+    // A letter is one pixel wide here.
+    show(6)
+    touch(MotionEvent.ACTION_DOWN, 100f, 500f, 0)
+    touch(MotionEvent.ACTION_MOVE, 60f, 500f, 50)
+    touch(MotionEvent.ACTION_UP, 60f, 500f, 400)
     assertNotEquals(0, view.cellAt(0f, 0f)?.column)
     view.reset()
-    show(40)
+    show(6)
     assertEquals(0, view.cellAt(0f, 0f)?.column)
   }
 
