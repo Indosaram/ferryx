@@ -972,7 +972,7 @@ scenario_limits() {
 }
 
 table_exists() { [ -n "$(db "SELECT 1 FROM sqlite_master WHERE name = '$1'")" ]; }
-process_gone() { ! kill -0 "$1" 2>/dev/null; }
+process_gone() { ! kill -0 "$@" 2>/dev/null; }
 
 # Start parent commit build, leave work in 5 states, verify HUB_UPGRADE_PENDING from new CLI, then upgrade.
 scenario_upgrade() {
@@ -1025,33 +1025,41 @@ for lane, status, run_state in states:
 db.commit()
 PY
   # New CLI beside still-running old hub must report HUB_UPGRADE_PENDING and leave old hub unharmed.
-  local mcp_out show_out
+  local mcp_out assistant_out show_out
   mcp_out="$(printf '%s\n' \
     '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
     '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lane_goal_show","arguments":{"key":"upg-ready"}}}' \
     | isolated timeout 30 "$CLI" mcp 2>&1 || true)"
   [[ "$mcp_out" == *"HUB_UPGRADE_PENDING"* ]] || fail "new CLI mcp did not report HUB_UPGRADE_PENDING: $mcp_out"
 
+  # `supervisor assistant` opens the database itself; `goal show` asks the daemon, so the old hub
+  # answers it from its own tables.
+  assistant_out="$(isolated "$CLI" supervisor assistant --json 2>&1 || true)"
+  [[ "$assistant_out" == *"HUB_UPGRADE_PENDING"* ]] ||
+    fail "new CLI assistant did not report HUB_UPGRADE_PENDING: $assistant_out"
   show_out="$(isolated "$CLI" supervisor goal show upg-ready --json 2>&1 || true)"
-  [[ "$show_out" == *"HUB_UPGRADE_PENDING"* ]] || fail "new CLI goal show did not report HUB_UPGRADE_PENDING: $show_out"
+  [[ "$show_out" == *'"ok":true'* && "$show_out" == *upg-ready* ]] ||
+    fail "the old hub did not answer the new CLI's goal show: $show_out"
   daemon_alive || fail "old hub daemon was harmed by new CLI"
 
-  # The new hub starts first, beside the old one: its own daemon socket (so nothing is handed
-  # over), the same HOME and so the same database and hub control socket.
-  local old_pid="$DAEMON_PID"
-  mkdir -p "$S/run-new"
-  chmod 700 "$S/run-new"
-  EXTRA_ENV=("FERRYX_RUNTIME_DIR=$S/run-new")
+  # The new hub starts first, beside the old one: its own daemon socket and data folder (one
+  # daemon owns each, so nothing is handed over), the same HOME and so the same database and hub control socket.
+  # $DAEMON_PID is the shell that launched the daemon, so the old side is every process of the run.
+  local old_pids
+  read -ra old_pids <<<"$(owned_pids | tr '\n' ' ')"
+  mkdir -p "$S/run-new" "$S/data-new"
+  chmod 700 "$S/run-new" "$S/data-new"
+  EXTRA_ENV=("FERRYX_RUNTIME_DIR=$S/run-new" "FERRYX_DATA_DIR=$S/data-new")
   isolated setsid "$CLI" --daemon </dev/null >>"$S/evidence/new-daemon.log" 2>&1 &
   DAEMON_PID=$!
   wait_for "the new hub to wait for the old one" 90 grep -rqF \
     "HUB_UPGRADE_PENDING: another hub still serves the control socket" \
-    "$S/evidence/new-daemon.log" "$S/data"
-  kill -0 "$old_pid" 2>/dev/null || fail "the old hub daemon ended while the new one waited"
+    "$S/evidence/new-daemon.log" "$S/data-new"
+  helper ready "$S/run/daemon.sock" || fail "the old hub daemon ended while the new one waited"
   ! table_exists work_blocks || fail "the database was converted under the old hub"
 
-  kill -TERM "$old_pid" || fail "the old daemon could not be stopped"
-  wait_for "the old daemon to end" 60 process_gone "$old_pid"
+  kill -TERM "${old_pids[@]}" 2>/dev/null || true
+  wait_for "the old daemon to end" 60 process_gone "${old_pids[@]}"
   wait_for "the upgrade backup" 90 test -f "$(hub_db).before-work-core"
   wait_for "the converted database" 90 table_exists work_blocks
   wait_for "new hub start" 90 isolated "$CLI" hub start
@@ -1068,8 +1076,13 @@ scenario_rollback() {
   rm -f "$(hub_db)-wal" "$(hub_db)-shm"
   cp "$(hub_db).before-work-core" "$(hub_db)"
 
-  # Read through the parent build before its hub runs, so nothing has moved the goals yet.
-  local lane id stored shown count=0
+  # The stored states are read before the parent hub runs; its `goal show` needs the daemon.
+  local lane id stored shown restored count=0
+  restored="$(db "SELECT lane_key, goal_id, run_state FROM supervisor_goals WHERE lane_key LIKE 'upg-%'")"
+  isolated setsid "$PARENT_CLI" --daemon </dev/null >>"$S/evidence/rollback-daemon.log" 2>&1 &
+  DAEMON_PID=$!
+  wait_for "rollback daemon socket" 90 helper ready "$S/run/daemon.sock"
+  wait_for "rollback hub start" 90 isolated "$PARENT_CLI" hub start
   while IFS='|' read -r lane id stored; do
     shown="$(isolated "$PARENT_CLI" supervisor goal show "$lane" --json)" ||
       fail "the parent build cannot show the restored goal $lane"
@@ -1089,13 +1102,8 @@ def states(value):
 sys.exit(0 if sys.argv[1] in states(json.load(sys.stdin)) else 1)' "$stored" ||
       fail "the parent build does not show $lane as $stored: $shown"
     count=$((count + 1))
-  done < <(db "SELECT lane_key, goal_id, run_state FROM supervisor_goals WHERE lane_key LIKE 'upg-%'")
+  done <<<"$restored"
   [ "$count" -eq 5 ] || fail "restored parent hub database holds $count of the 5 upgraded goals"
-
-  isolated setsid "$PARENT_CLI" --daemon </dev/null >>"$S/evidence/rollback-daemon.log" 2>&1 &
-  DAEMON_PID=$!
-  wait_for "rollback daemon socket" 90 helper ready "$S/run/daemon.sock"
-  wait_for "rollback hub start" 90 isolated "$PARENT_CLI" hub start
 }
 
 # The debug-only settings must not exist in a release build. The debug build holding them is what
