@@ -600,6 +600,7 @@ impl SendQueueStore {
             text,
             mode: SendMode::AfterTurn,
             expected_conversation_id: None,
+            receipt: false,
         };
         let row = self.enqueue(&payload, None, wake_epoch, now_ms)?;
         Ok(AutoResumeEnqueueResult::Enqueued(row))

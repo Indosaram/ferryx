@@ -33,9 +33,7 @@ pub use side_run::{end_side_run, open_side_run};
 pub use write::stop_owed;
 
 use self::cascade::Run;
-use crate::{
-    Attempt, BlockKind, BlockRef, Command, Effect, NotSentReason, Refusal, RequestId, Work,
-};
+use crate::{Attempt, BlockKind, BlockRef, Command, NotSentReason, Refusal, RequestId, Work};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -166,7 +164,7 @@ pub(crate) async fn write_effects(
     conn: &mut SqliteConnection,
     context: &Context<'_>,
     next: &Work,
-    effects: &[Effect],
+    effects: &[crate::Effect],
 ) -> Result<(), StoreError> {
     for effect in effects {
         write::effect(conn, context, next, effect).await?;

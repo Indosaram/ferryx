@@ -1,7 +1,7 @@
 //! Per-project delivery mode and commit-bound delivery records for finished supervisor goals.
 
 use serde::{Deserialize, Serialize};
-use sqlx::{SqliteConnection, SqlitePool};
+use sqlx::SqlitePool;
 
 use crate::error::{HubError, Result};
 use crate::storage::now_rfc3339;
@@ -269,7 +269,7 @@ pub(crate) async fn remove_mode(pool: &SqlitePool, project_id: &str) -> Result<b
 /// A delivery that waits, without the completion that stores one.
 #[cfg(any(test, feature = "test-support"))]
 pub async fn insert_delivery_in(
-    conn: &mut SqliteConnection,
+    conn: &mut sqlx::SqliteConnection,
     goal_id: &str,
     mode: Mode,
     head: &str,
