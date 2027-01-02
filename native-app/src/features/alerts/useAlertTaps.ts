@@ -1,4 +1,4 @@
-import { type NavigationProp, useNavigation } from "@react-navigation/native";
+import { type NavigationProp, StackActions, useNavigation } from "@react-navigation/native";
 import { useEffect, useState } from "react";
 
 import { push } from "../../../modules/ferryx-push";
@@ -42,6 +42,6 @@ export function useAlertTaps(openMail?: (url: string) => void): void {
     if (!machine && sender !== undefined && read !== "done") return;
     setWaiting(null);
     if (machine) navigation.navigate("Machine", { machine: machine.key, alert: waiting.link });
-    else navigation.navigate("Machines");
+    else navigation.dispatch(StackActions.popTo("Machines"));
   }, [waiting, machines, read, data, navigation]);
 }

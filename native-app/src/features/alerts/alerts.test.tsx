@@ -2,7 +2,7 @@ import { act, fireEvent, screen } from "@testing-library/react-native";
 import { Alert } from "react-native";
 
 import type { ResponseLike } from "../../connection/types";
-import { answer, computer, openComputer, openPhone, openRow, PAIRED, type PhoneOptions, SIGNED_IN } from "../testing/phone";
+import { answer, computer, layOut, openComputer, openPhone, openRow, PAIRED, type PhoneOptions, SIGNED_IN } from "../testing/phone";
 import { phonePush } from "./testing/fakePush";
 
 const HOST = "https://relay.ferryx.dev/host/attic";
@@ -32,6 +32,7 @@ async function phoneWith(routes: Routes = {}, options: PhoneOptions = {}) {
 
 async function settingsOf(routes?: Routes, options?: PhoneOptions) {
   const phone = await phoneWith(routes, options);
+  await layOut("machines");
   await openRow("machine-account:studio");
   await phone.settled();
   await press("open-alerts");

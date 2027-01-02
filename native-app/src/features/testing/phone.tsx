@@ -148,7 +148,7 @@ export async function openPhone({ stored = {}, computers = [], service: given, o
     },
     settled: () => act(settle),
     /** The screen in front. */
-    current: () => navigation.getCurrentRoute(),
+    current: () => navigation.getCurrentRoute() as { name: string; params?: object } | undefined,
   };
 }
 
