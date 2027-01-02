@@ -173,7 +173,7 @@ internal class TouchTracker(private val actions: TouchActions) {
       }
       Mode.PINCH -> actions.scaleEnded()
       Mode.SELECT, Mode.HANDLE -> actions.selectionEnded()
-      Mode.NONE, Mode.PAN, Mode.TWO -> Unit
+      Mode.NONE, Mode.SYSTEM, Mode.PAN, Mode.TWO -> Unit
     }
   }
 

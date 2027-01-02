@@ -116,4 +116,8 @@ final class TerminalFixturesTests: XCTestCase {
 
 private extension Screen {
   var text: [String] { lines.map(\.text) }
+
+  func testALongTextIsNoCorrectionAndTakesNoTable() {
+    XCTAssertFalse(corrects(String(repeating: "a", count: 20_000), String(repeating: "b", count: 40_000)))
+  }
 }

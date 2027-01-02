@@ -48,6 +48,11 @@ class TerminalFixturesTest {
   }
 
   @Test
+  fun aLongTextIsNoCorrectionAndTakesNoTable() {
+    assertEquals(false, corrects("a".repeat(100_000), "b".repeat(200_000)))
+  }
+
+  @Test
   fun aComposingLatinWordIsNotHeldBack() {
     assertEquals(5, openWhileComposing("ls -l", 3, "en_US"))
     assertEquals(5, openWhileComposing("ls -l", 3, null))

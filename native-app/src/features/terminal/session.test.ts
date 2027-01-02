@@ -217,6 +217,23 @@ describe("what was typed", () => {
     expect(t.session.view().sending).toBe(false);
   });
 
+  test("after the computer starts its numbering over, it is done when the new text is", async () => {
+    const t = await terminal(PAIRED);
+    await t.attach();
+    t.session.send("a");
+    await settle();
+    t.session.send("b");
+    await settle();
+    t.say({ type: "inputAck", clientInstanceId: "phone", ptyIncarnation: "p1", inputEpoch: 1, acceptedSeq: 2, committedSeq: 2 });
+    t.say({ type: "inputReset", ptyIncarnation: "p1", nextEpoch: 2, reason: "restart" });
+    t.session.send("c");
+    await settle();
+    const { inputSeq } = t.sent("remoteWrite").at(-1)!;
+    expect(inputSeq).toBe(1);
+    t.say({ type: "inputAck", clientInstanceId: "phone", ptyIncarnation: "p1", inputEpoch: 2, acceptedSeq: 1, committedSeq: 1 });
+    expect(t.session.view().sending).toBe(false);
+  });
+
   test("what may have reached the program is shown, never sent again", async () => {
     const t = await terminal(PAIRED);
     await t.attach();

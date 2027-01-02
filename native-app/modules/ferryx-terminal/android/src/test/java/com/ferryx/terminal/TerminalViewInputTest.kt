@@ -32,6 +32,8 @@ import org.robolectric.annotation.Config
 import java.time.Duration
 import kotlin.coroutines.CoroutineContext
 
+private const val SECOND_DOWN = MotionEvent.ACTION_POINTER_DOWN or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+private const val SECOND_UP = MotionEvent.ACTION_POINTER_UP or (1 shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
 private const val CTRL = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
 private const val ALT = KeyEvent.META_ALT_ON or KeyEvent.META_ALT_LEFT_ON
 private const val ALT_GR = KeyEvent.META_ALT_ON or KeyEvent.META_ALT_RIGHT_ON
@@ -458,13 +460,22 @@ class TerminalViewInputTest {
     assertNull(view.screen)
   }
 
-  private fun show() {
-    view.layout(0, 0, 1000, 1000)
+  private fun show(width: Int = 1000) {
+    view.layout(0, 0, width, 1000)
     view.decoding = Dispatchers.Unconfined
     val frame = """{"type":"grid","cols":12,"rows":2,"cursor":{"x":0,"y":0,"visible":true,"blinking":false,"wideTail":false,"visualStyle":"block"},"bracketedPaste":true,
       "lines":[{"index":0,"runs":[{"text":"see a.b/c","fg":null,"bg":null,"attrs":0,"cells":9}]}]}"""
     CoroutineScope(Dispatchers.Unconfined).async(start = CoroutineStart.UNDISPATCHED) { view.applyFrame(frame) }
     assertNotNull(view.screen)
+  }
+
+  /** Fingers next to each other, at these distances from the left. */
+  private fun fingers(action: Int, at: Long, vararg x: Float) {
+    val properties = Array(x.size) { MotionEvent.PointerProperties().apply { id = it } }
+    val places = Array(x.size) { index -> MotionEvent.PointerCoords().apply { this.x = x[index]; y = 200f } }
+    val event = MotionEvent.obtain(0, at, action, x.size, properties, places, 0, 0, 1f, 1f, 0, 0, 0, 0)
+    view.dispatchTouchEvent(event)
+    event.recycle()
   }
 
   private fun touch(action: Int, x: Float, y: Float, at: Long) {
@@ -507,6 +518,34 @@ class TerminalViewInputTest {
     view.layout(0, 0, 1000, 1000)
     view.layout(0, 0, 1000, low)
     assertEquals(before, view.boundsOf(1))
+  }
+
+  @Test
+  fun aTextSizeThatArrivesDuringAPinchDoesNotUndoIt() {
+    view.emitFontSize = { events += "size:${it["size"]},${it["done"]}" }
+    view.setFontSize(14f)
+    show()
+    fingers(MotionEvent.ACTION_DOWN, 0, 400f)
+    fingers(SECOND_DOWN, 1, 400f, 600f)
+    fingers(MotionEvent.ACTION_MOVE, 2, 300f, 700f)
+    fingers(MotionEvent.ACTION_MOVE, 3, 250f, 750f)
+    view.setFontSize(14f)
+    fingers(SECOND_UP, 4, 250f, 750f)
+    val (before, after) = events.takeLast(2)
+    assertTrue("$events", before.endsWith("false") && after.endsWith("true"))
+    assertEquals(before.substringBefore(","), after.substringBefore(","))
+  }
+
+  @Test
+  fun anotherSessionStartsAtItsFirstColumn() {
+    show(40)
+    touch(MotionEvent.ACTION_DOWN, 35f, 500f, 0)
+    touch(MotionEvent.ACTION_MOVE, 5f, 500f, 50)
+    touch(MotionEvent.ACTION_UP, 5f, 500f, 400)
+    assertNotEquals(0, view.cellAt(0f, 0f)?.column)
+    view.reset()
+    show(40)
+    assertEquals(0, view.cellAt(0f, 0f)?.column)
   }
 
   @Test
