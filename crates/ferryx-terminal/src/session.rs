@@ -1505,8 +1505,11 @@ impl PtySession {
         };
         // A reactor-driven reader parks on its wake socket, not on the condvar, so the resume is
         // also announced there - after the flag, so the woken reader reads the cleared flag.
-        #[cfg(unix)]
         if resumed {
+            if let Some(hub) = self.output_hub() {
+                hub.resume_exported_session(&self.id);
+            }
+            #[cfg(unix)]
             if let Some(wake) = self.relinquish_wake.as_ref().or(self.reader_wake.as_ref()) {
                 match std::io::Write::write_all(&mut &*wake, &[1]) {
                     Ok(()) => {}
@@ -2596,7 +2599,7 @@ impl PtySession {
         let worktree_path = self.worktree_path();
         let state = self.state();
 
-        let hub_snapshot = hub.and_then(|h| h.export_session_state(&self.id));
+        let hub_snapshot = hub.and_then(|h| h.export_session_state_for_handover(&self.id));
 
         Ok(PtySessionExport {
             session_id: self.id.clone(),

@@ -1135,6 +1135,9 @@ impl Drop for ResizeFenceGuard {
         {
             self.pending_flag
                 .store(false, std::sync::atomic::Ordering::Release);
+            if hub.exported_for_handover {
+                return;
+            }
             if let Some(committed_seq) = fence.committed_sequence {
                 if let Some((prev_cols, prev_rows)) = fence.previous_size {
                     let is_trailing_empty = hub
@@ -1214,6 +1217,11 @@ pub struct SessionHub {
     pending_resize_flag: Arc<std::sync::atomic::AtomicBool>,
     pending_resize: Option<PendingResizeFence>,
     next_resize_fence_id: u64,
+    /// Set atomically when the session's state is exported for a rolling handover so no
+    /// post-export publish, gap, or resize on the predecessor can advance the sequence space
+    /// past the snapshot the successor continues from. Cleared only if the handover aborts and
+    /// the predecessor resumes the session.
+    exported_for_handover: bool,
 }
 
 /// Releases one native surface's live VT query reply ownership on drop, returning reply duty to
@@ -1262,6 +1270,9 @@ impl SessionHub {
     }
 
     fn materialize_pending_resize(&mut self) -> Option<u64> {
+        if self.exported_for_handover {
+            return None;
+        }
         let fence = self.pending_resize.as_mut()?;
         if let Some(seq) = fence.committed_sequence {
             return Some(seq);
@@ -2214,6 +2225,7 @@ impl TerminalOutputHub {
             pending_resize_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_resize: None,
             next_resize_fence_id: 0,
+            exported_for_handover: false,
         };
         let hub = Arc::new(RwLock::new(hub));
         {
@@ -2236,6 +2248,9 @@ impl TerminalOutputHub {
     pub fn publish_gap(&self, session_id: &str) -> Option<OutputChunk> {
         let session_hub = self.sessions.read().get(session_id).cloned()?;
         let mut hub = session_hub.write();
+        if hub.exported_for_handover {
+            return None;
+        }
         let sequence = hub.buffer.push(GAP_SEAM.to_vec())?.sequence;
         // Retained text coalesces across chunks; output after the seam starts its own record so
         // retention past the gap floor stays addressable by sequence.
@@ -2325,6 +2340,9 @@ impl TerminalOutputHub {
         }?;
 
         let mut hub = session_hub.write();
+        if hub.exported_for_handover {
+            return None;
+        }
         // Synchronize with any in-flight PTY resize fence: materialize the resize marker into
         // `resize_ledger` and `screen` *before* allocating this chunk's sequence number so
         // post-SIGWINCH bytes are never attributed to stale geometry.
@@ -2442,6 +2460,9 @@ impl TerminalOutputHub {
         let gate_guard = gate.lock_owned();
         let fence_id = {
             let mut hub = session_hub.write();
+            if hub.exported_for_handover {
+                return None;
+            }
             hub.next_resize_fence_id = hub.next_resize_fence_id.wrapping_add(1).max(1);
             let id = hub.next_resize_fence_id;
             hub.pending_resize = Some(PendingResizeFence {
@@ -3182,6 +3203,35 @@ impl TerminalOutputHub {
         Some(snapshot)
     }
 
+    /// Atomically freezes `session_id` on this hub and exports its state for a rolling handover.
+    ///
+    /// Once frozen, no publish, gap, or resize on this predecessor may advance the session's
+    /// sequence space past the snapshot the successor continues from. Call
+    /// [`Self::resume_exported_session`] if the handover aborts and this daemon keeps the session.
+    pub fn export_session_state_for_handover(&self, session_id: &str) -> Option<SessionHubSnapshot> {
+        let session_hub = {
+            let sessions = self.sessions.read();
+            sessions.get(session_id).cloned()
+        }?;
+        let mut hub = session_hub.write();
+        hub.exported_for_handover = true;
+        let mut snapshot = hub.export_state();
+        snapshot.transport_owner = self.transport_owner(session_id);
+        Some(snapshot)
+    }
+
+    /// Unfreezes a session frozen by [`Self::export_session_state_for_handover`] after an aborted
+    /// handover so this daemon can resume publishing and resizing it.
+    pub fn resume_exported_session(&self, session_id: &str) {
+        let session_hub = {
+            let sessions = self.sessions.read();
+            sessions.get(session_id).cloned()
+        };
+        if let Some(session_hub) = session_hub {
+            session_hub.write().exported_for_handover = false;
+        }
+    }
+
     /// [`Self::export_session_state`] plus the keeper log offset the state covers (see
     /// [`SessionHub::log_offset`]), both read under the same `SessionHub` lock so the state and the
     /// offset are one atomic observation.
@@ -3332,6 +3382,7 @@ impl TerminalOutputHub {
             pending_resize_flag: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_resize: None,
             next_resize_fence_id: 0,
+            exported_for_handover: false,
         };
 
         let hub = Arc::new(RwLock::new(hub));
@@ -7106,5 +7157,48 @@ mod tests {
             elapsed_ms,
             elapsed_ms / chunks as f64
         );
+    }
+
+    #[test]
+    fn handover_export_freezes_predecessor_sequences_until_resumed() {
+        let hub = TerminalOutputHub::new(64 * 1024);
+        let mut rx = hub.register_session("handover-freeze");
+        let first = hub
+            .publish("handover-freeze", b"line-348\r\n".to_vec())
+            .expect("first publish");
+        assert_eq!(first.sequence, 1);
+        assert_eq!(rx.try_recv().unwrap().sequence, 1);
+
+        // An in-flight resize fence started before export must also not advance sequences once
+        // the handover snapshot is taken.
+        let in_flight_fence = hub
+            .begin_resize("handover-freeze", 100, 30)
+            .expect("in-flight resize fence");
+        let snapshot = hub
+            .export_session_state_for_handover("handover-freeze")
+            .expect("handover snapshot");
+        assert_eq!(snapshot.next_sequence, 2);
+
+        assert_eq!(in_flight_fence.commit(), None);
+        assert!(hub.begin_resize("handover-freeze", 120, 40).is_none());
+        assert_eq!(hub.record_resize("handover-freeze", 120, 40), None);
+        assert!(hub
+            .publish("handover-freeze", b"\x1b[<8u\x1b[>4;0m".to_vec())
+            .is_none());
+        assert!(hub.publish_gap("handover-freeze").is_none());
+        assert!(rx.try_recv().is_err());
+
+        let after_attempts = hub
+            .export_session_state("handover-freeze")
+            .expect("state after frozen attempts");
+        assert_eq!(after_attempts.next_sequence, 2);
+
+        // Aborted handover: resuming unfreezes the predecessor hub cleanly.
+        hub.resume_exported_session("handover-freeze");
+        let resumed = hub
+            .publish("handover-freeze", b"after-abort\r\n".to_vec())
+            .expect("publish after resume");
+        assert_eq!(resumed.sequence, 2);
+        assert_eq!(rx.try_recv().unwrap().sequence, 2);
     }
 }

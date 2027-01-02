@@ -4222,6 +4222,99 @@ mod pane_liveness_native_binding_tests {
         state.teardown();
     }
 
+    #[tokio::test]
+    async fn handover_rebind_rebuild_resets_cursor_above_successor_end() {
+        let state = super::NativeTerminalSurfaceHostState::default();
+        let old = tuple();
+        state
+            .attach_test_session_for_liveness(&old.backend_session_id, 7, None)
+            .unwrap();
+        let token = state
+            .begin_replay_request_with_tuple(&old.backend_session_id, Some(old.clone()))
+            .unwrap();
+        let (offer, _first) = resident_offer(
+            &old.backend_session_id,
+            7,
+            1,
+            12,
+            b"line-347\r\nline-348\r\n",
+        );
+        state
+            .attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::test::MockRuntime>>(
+                &old.backend_session_id,
+                offer,
+                None,
+                None,
+                Some(token),
+            )
+            .unwrap();
+
+        // Same-incarnation handover rebind where the viewer's cursor (12) is ahead of the
+        // successor's exported end (10). The daemon reports a gap so the host classifies the
+        // attach as Rebuild; the cursor must adopt the successor's end (10) so subsequent live
+        // chunks 11 and 12 are not silently dropped by `feed_output_batch`.
+        let mut new = old.clone();
+        new.daemon_epoch = "8".into();
+        new.attempt_generation += 1;
+        let token = state
+            .begin_replay_request_with_tuple(&new.backend_session_id, Some(new.clone()))
+            .unwrap();
+        assert_eq!(token.last_sequence, Some(12));
+        assert!(token.continues_pty_lifetime());
+        let (mut offer, _second) = resident_offer(
+            &new.backend_session_id,
+            8,
+            1,
+            10,
+            b"line-347\r\nline-348\r\n",
+        );
+        offer.gap = Some(ferryx_terminal::ReplayGap {
+            requested_after_sequence: 12,
+            available_from_sequence: 1,
+        });
+        state
+            .attach_daemon_attachment_with_client_and_token::<tauri::AppHandle<tauri::test::MockRuntime>>(
+                &new.backend_session_id,
+                offer,
+                None,
+                None,
+                Some(token),
+            )
+            .unwrap();
+
+        let handle = state.test_session(&new.backend_session_id);
+        {
+            let mut session = handle.lock();
+            assert_eq!(
+                session.last_sequence,
+                Some(10),
+                "rebuild on same-incarnation handover must adopt the successor's end sequence"
+            );
+            let applied = super::feed_output_batch(
+                &mut session,
+                &new.backend_session_id,
+                &[
+                    (11, bytes::Bytes::from_static(b"line-349\r\n")),
+                    (12, bytes::Bytes::from_static(b"line-350\r\n")),
+                ],
+            );
+            assert_eq!(applied, Some(12));
+            assert_eq!(session.last_sequence, Some(12));
+            session.publish_frame();
+        }
+
+        let rows = visible_text(&state, &new.backend_session_id);
+        assert!(
+            rows.iter().any(|row| row.contains("line-349")),
+            "line-349 must not be dropped after handover rebuild: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.contains("line-350")),
+            "line-350 must not be dropped after handover rebuild: {rows:?}"
+        );
+        state.teardown();
+    }
+
     /// Attaches a paired pane at epoch 7, rebinds it with the same incarnation at `epoch`, and
     /// returns the visible rows and the cursor afterwards.
     async fn paired_rebind(
@@ -5752,10 +5845,12 @@ impl NativeTerminalSurfaceHostState {
                     redraw_dims = Some(session.terminal.dimensions()?);
                 }
                 // Sequences only order within one epoch, and a stale snapshot may end below what
-                // the grid already applied; neither may rewind the replay cursor. A new epoch
-                // discards the old cursor outright, including when it carries no end of its own:
-                // keeping a number from a retired counter would fence out the new epoch's output.
-                session.last_sequence = if lifetime_changed {
+                // the grid already applied; neither may rewind the replay cursor during a delta
+                // or no-op attach. A new epoch or a Rebuild verdict (including a gap/resync where
+                // the viewer's cursor sat above the successor's exported end) adopts the offer's
+                // end outright, including when it carries no end of its own: keeping a higher
+                // cursor would cause `feed_output_batch` to drop the daemon's next chunks.
+                session.last_sequence = if lifetime_changed || verdict == ReplayVerdict::Rebuild {
                     attachment.end_sequence
                 } else {
                     match (session.last_sequence, attachment.end_sequence) {
@@ -6423,7 +6518,9 @@ impl NativeTerminalSurfaceHostState {
                                     let _ = sess.terminal.feed_str("\x1b[?2004h");
                                     sess.bracketed_paste_seen = true;
                                 }
-                                if let Some(end) = end_sequence {
+                                if verdict == ReplayVerdict::Rebuild {
+                                    sess.last_sequence = end_sequence;
+                                } else if let Some(end) = end_sequence {
                                     sess.last_sequence =
                                         Some(sess.last_sequence.map_or(end, |last| last.max(end)));
                                 }
