@@ -92,6 +92,8 @@ export const WORKTREE_DISK_UNUSED_DAYS_KEY = "ferryx.worktree-disk.unused-days";
 export const FILE_OPEN_TARGETS_STORAGE_KEY = "ferryx.fileOpen.targets";
 /** General > "Advanced features": shows the browser, DAG, supervisor and their settings. */
 export const ADVANCED_FEATURES_STORAGE_KEY = "ferryx.ui.advancedFeatures";
+/** Agents > Usage: auto-resume paused panes on provider usage-limit reset ("true" | "false", default false). */
+export const AGENTS_AUTO_RESUME_ON_LIMIT_RESET_STORAGE_KEY = "ferryx.agents.autoResumeOnLimitReset";
 /** General > "Reveal new worktrees in the sidebar": "true" or "false", absent means on. */
 export const SIDEBAR_REVEAL_ON_WORKTREE_CREATE_STORAGE_KEY = "ferryx.sidebar.revealOnWorktreeCreate";
 /** General > "Show worktrees in the sidebar": "true" lists every worktree; absent or "false" hides them. */

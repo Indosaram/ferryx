@@ -48,6 +48,9 @@ pub const RUN_QUEUED: &str = "RUN_QUEUED";
 pub use super::RUN_HELD;
 /// A run failed; the cause follows the code.
 pub const RUN_FAILED: &str = "RUN_FAILED";
+/// A run paused because its provider hit a usage/rate limit; transitions `RateLimited -> Ready`
+/// on quota reset, early quota recovery, or owner-approved fallback handoff.
+pub const RUN_RATE_LIMITED: &str = "RUN_RATE_LIMITED";
 /// The harness is waiting for an answer ([`RunQueue::answer`]).
 pub const RUN_NEEDS_ANSWER: &str = "RUN_NEEDS_ANSWER";
 /// A run left by an earlier process could not be confirmed stopped.
@@ -78,7 +81,141 @@ pub(crate) async fn failed_for_good(
     let paired = detail.is_some_and(|detail| {
         detail.starts_with(PAIRED_HOST_UNREACHABLE) || detail.starts_with(PAIRED_SETTLE_UNOBSERVED)
     });
-    Ok(!paired && !super::launch_retry_pending(pool, &goal.goal_id, detail).await?)
+    let rate_limited = detail.is_some_and(|detail| detail.starts_with(RUN_RATE_LIMITED));
+    Ok(!paired
+        && !rate_limited
+        && !super::launch_retry_pending(pool, &goal.goal_id, detail).await?)
+}
+
+/// Lifecycle state of a rate-limited supervisor run in [`RunQueue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateLimitRunState {
+    /// Paused on a provider usage limit or rate limit, awaiting quota reset or fallback handoff.
+    RateLimited,
+    /// Quota reset observed (or fallback selected); run transitioned back to Ready.
+    Ready,
+    /// Cancelled before reset due to owner hold, revision change, or manual dismissal.
+    Cancelled,
+}
+
+/// Durable metadata persisted in `hub_meta` (`supervisor.rate_limited.<goal_id>`) for a
+/// supervisor goal paused on a provider usage/rate limit.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateLimitedRunRecord {
+    pub goal_id: String,
+    pub run_id: String,
+    pub harness_id: String,
+    pub account_id: String,
+    pub state: RateLimitRunState,
+    pub detected_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_reset_at_ms: Option<i64>,
+    pub reason: String,
+    /// Goal revision captured when entering `RateLimited`: an owner pause/cancel/correction
+    /// bumps the revision and prevents automatic reset-resume from overriding the owner.
+    pub goal_revision: i64,
+}
+
+/// Outcome of attempting to transition a rate-limited run from `RateLimited` to `Ready`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RateLimitTransition {
+    TransitionedToReady {
+        goal_id: String,
+        from: RateLimitRunState,
+        to: RateLimitRunState,
+        harness_id: String,
+        account_id: String,
+    },
+    StillWaiting {
+        goal_id: String,
+        expected_reset_at_ms: Option<i64>,
+    },
+    CancelledByOwnerOrRevision {
+        goal_id: String,
+    },
+    NotRateLimited {
+        goal_id: String,
+    },
+}
+
+const RATE_LIMITED_KEY_PREFIX: &str = "supervisor.rate_limited.";
+
+fn rate_limited_key(goal_id: &str) -> String {
+    format!("{RATE_LIMITED_KEY_PREFIX}{goal_id}")
+}
+
+/// Returns `true` when a worker turn failure represents a recoverable provider usage/rate limit
+/// (and NOT an overage billing refusal, which must stay fenced).
+pub fn is_rate_limit_failure(code: &str, message: &str) -> bool {
+    let signal = serde_json::json!({ "type": "provider_overage", "message": message });
+    if crate::spend_guard::is_overage_signal(&signal) {
+        return false;
+    }
+    let code_upper = code.trim().to_ascii_uppercase();
+    if matches!(
+        code_upper.as_str(),
+        "QUOTA_EXCEEDED"
+            | "RATE_LIMITED"
+            | "RATE_LIMIT_EXCEEDED"
+            | "USAGE_LIMIT_REACHED"
+            | "TURN_RESULT_QUOTA_EXCEEDED"
+    ) {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    [
+        "hit your limit",
+        "hit your usage limit",
+        "usage limit reached",
+        "usage limit exceeded",
+        "usage_limit_reached",
+        "rate limit reached",
+        "rate limit exceeded",
+        "rate_limit_exceeded",
+        "rate_limit_error",
+        "too many requests",
+        "http 429",
+        "status 429",
+        "api error: 429",
+        "quota exceeded",
+        "quota exhausted",
+        "resource_exhausted",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Extracts an optional epoch-ms or ISO-8601 reset timestamp from a failure message.
+fn parse_reset_at_ms(message: &str) -> Option<i64> {
+    static EPOCH_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)(?:["']?(?:resets?_?at|resets?At(?:Ms)?)["']?\s*[:=]\s*|\bresets?\s+at\s+)(\d{10,13})\b"#,
+        )
+        .expect("valid epoch regex")
+    });
+    if let Some(caps) = EPOCH_RE.captures(message) {
+        if let Ok(raw) = caps[1].parse::<i64>() {
+            return Some(if raw < 1_000_000_000_000 {
+                raw.saturating_mul(1_000)
+            } else {
+                raw
+            });
+        }
+    }
+    static ISO_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b",
+        )
+        .expect("valid iso regex")
+    });
+    if let Some(m) = ISO_RE.find(message) {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(m.as_str()) {
+            return Some(dt.timestamp_millis());
+        }
+    }
+    None
 }
 
 /// Names the harness (and account, `''` for none) a goal asks to run on, inside the caller's
@@ -307,6 +444,11 @@ enum Outcome {
     /// With the harness's final response.
     Succeeded(String),
     Failed(String),
+    /// Provider hit a usage/rate limit: pause in `RateLimited` without spending a failure retry.
+    RateLimited {
+        cause: String,
+        expected_reset_at_ms: Option<i64>,
+    },
     Stopped(String),
     /// The start or the result is not known: the goal is held, never run again by itself.
     Uncertain(String),
@@ -1172,7 +1314,15 @@ impl RunQueue {
                 if let Err(error) = observed.await {
                     tracing::warn!(%error, run_id = %run.run_id, "a failed run was not read for a spend signal");
                 }
-                Outcome::Failed(format!("{code}: {message}"))
+                let cause = format!("{code}: {message}");
+                if is_rate_limit_failure(&code, &message) {
+                    Outcome::RateLimited {
+                        expected_reset_at_ms: parse_reset_at_ms(&message),
+                        cause,
+                    }
+                } else {
+                    Outcome::Failed(cause)
+                }
             }
             pane::Ended::Settled(TurnOutcome::Stopped) => {
                 Outcome::Stopped("the run was stopped".into())
@@ -1462,6 +1612,19 @@ impl RunQueue {
                 self.fail(run_id, goal_id, &dispatch.request_id, &cause)
                     .await
             }
+            Outcome::RateLimited {
+                cause,
+                expected_reset_at_ms,
+            } => {
+                self.pause_rate_limited(
+                    run_id,
+                    goal_id,
+                    &dispatch.request_id,
+                    &cause,
+                    expected_reset_at_ms,
+                )
+                .await
+            }
             Outcome::Stopped(why) => {
                 self.interrupt(run_id, goal_id, &dispatch.request_id, &why)
                     .await
@@ -1471,6 +1634,266 @@ impl RunQueue {
                     .await
             }
         }
+    }
+
+    /// Records a run paused on a provider usage/rate limit (`RateLimitRunState::RateLimited`)
+    /// without consuming the goal's failure-retry budget. The goal stays `Degraded` with
+    /// [`RUN_RATE_LIMITED`] detail until [`Self::resume_rate_limited`] transitions it cleanly
+    /// back to `Ready` on reset, early quota recovery, or fallback handoff.
+    pub async fn pause_rate_limited(
+        &self,
+        run_id: &str,
+        goal_id: &str,
+        request_id: &str,
+        cause: &str,
+        expected_reset_at_ms: Option<i64>,
+    ) -> Result<(), SupervisorError> {
+        let detail = format!("{RUN_RATE_LIMITED}: {cause}");
+        let detected_at_ms = chrono::Utc::now().timestamp_millis();
+        let (harness_id, account_id): (String, String) = sqlx::query_as(
+            "SELECT harness_id, account_id FROM supervisor_goal_runs WHERE run_id = ?",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .unwrap_or_default();
+
+        let mut tx = self.pool.begin_write().await?;
+        end_run(&mut tx, run_id, "stopped", Some(&detail)).await?;
+        let goal = require_goal(&mut tx, goal_id).await?;
+        release_dispatch(&mut tx, goal_id, request_id).await?;
+        let mut paused_revision = goal.revision;
+        if matches!(goal.run_state, RunState::Dispatching | RunState::Running) {
+            let degraded = transition_goal_in(
+                &mut tx,
+                &self.runtime,
+                goal_id,
+                goal.revision,
+                goal.run_state,
+                RunState::Degraded,
+                Some(&detail),
+            )
+            .await?;
+            paused_revision = degraded.revision;
+        }
+        let record = RateLimitedRunRecord {
+            goal_id: goal_id.to_owned(),
+            run_id: run_id.to_owned(),
+            harness_id: if harness_id.is_empty() {
+                harness_id
+            } else {
+                pane_agent(&harness_id)
+            },
+            account_id,
+            state: RateLimitRunState::RateLimited,
+            detected_at_ms,
+            expected_reset_at_ms,
+            reason: cause.to_owned(),
+            goal_revision: paused_revision,
+        };
+        let encoded = serde_json::to_string(&record)
+            .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+        sqlx::query(
+            "INSERT INTO hub_meta(key, value) VALUES(?, ?)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(rate_limited_key(goal_id))
+        .bind(encoded)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Reads the durable [`RateLimitedRunRecord`] for `goal_id`, if any.
+    pub async fn rate_limited_record(
+        &self,
+        goal_id: &str,
+    ) -> Result<Option<RateLimitedRunRecord>, SupervisorError> {
+        let raw: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+            .bind(rate_limited_key(goal_id))
+            .fetch_optional(&self.pool)
+            .await?;
+        raw.map(|text| {
+            serde_json::from_str::<RateLimitedRunRecord>(&text)
+                .map_err(|error| SupervisorError::Storage(error.to_string()))
+        })
+        .transpose()
+    }
+
+    /// Explicitly cancels a rate-limited pause record (e.g. on user dismissal or manual typing).
+    pub async fn cancel_rate_limited(&self, goal_id: &str) -> Result<bool, SupervisorError> {
+        let mut tx = self.pool.begin_write().await?;
+        let raw: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+            .bind(rate_limited_key(goal_id))
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(text) = raw else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        let mut record: RateLimitedRunRecord = serde_json::from_str(&text)
+            .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+        if record.state != RateLimitRunState::RateLimited {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        record.state = RateLimitRunState::Cancelled;
+        let encoded = serde_json::to_string(&record)
+            .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+        sqlx::query("UPDATE hub_meta SET value = ? WHERE key = ?")
+            .bind(encoded)
+            .bind(rate_limited_key(goal_id))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Transitions a paused supervisor run from `RateLimited -> Ready` when its reset window
+    /// arrives (`now_ms >= expected_reset_at_ms`), an early fresh quota probe shows recovery
+    /// (`early_quota_recovered = true`), or an owner-approved `fallback_account` is supplied.
+    ///
+    /// If the owner paused, cancelled, or corrected the goal in the meantime (revision changed
+    /// or state moved out of `Degraded` / `RUN_RATE_LIMITED`), marks the record `Cancelled` and
+    /// leaves the goal untouched.
+    pub async fn resume_rate_limited(
+        &self,
+        goal_id: &str,
+        now_ms: i64,
+        early_quota_recovered: bool,
+        fallback_account: Option<&str>,
+    ) -> Result<RateLimitTransition, SupervisorError> {
+        let mut tx = self.pool.begin_write().await?;
+        let raw: Option<String> = sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
+            .bind(rate_limited_key(goal_id))
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(text) = raw else {
+            tx.commit().await?;
+            return Ok(RateLimitTransition::NotRateLimited {
+                goal_id: goal_id.to_owned(),
+            });
+        };
+        let mut record: RateLimitedRunRecord = serde_json::from_str(&text)
+            .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+        if record.state != RateLimitRunState::RateLimited {
+            tx.commit().await?;
+            return Ok(RateLimitTransition::NotRateLimited {
+                goal_id: goal_id.to_owned(),
+            });
+        }
+
+        let goal = require_goal(&mut tx, goal_id).await?;
+        let still_rate_limited = goal.run_state == RunState::Degraded
+            && goal.revision == record.goal_revision
+            && goal
+                .state_detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with(RUN_RATE_LIMITED));
+        if !still_rate_limited {
+            record.state = RateLimitRunState::Cancelled;
+            let encoded = serde_json::to_string(&record)
+                .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+            sqlx::query("UPDATE hub_meta SET value = ? WHERE key = ?")
+                .bind(encoded)
+                .bind(rate_limited_key(goal_id))
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            return Ok(RateLimitTransition::CancelledByOwnerOrRevision {
+                goal_id: goal_id.to_owned(),
+            });
+        }
+
+        let reset_due = record
+            .expected_reset_at_ms
+            .is_some_and(|reset_at| now_ms >= reset_at);
+        if !early_quota_recovered && fallback_account.is_none() && !reset_due {
+            tx.commit().await?;
+            return Ok(RateLimitTransition::StillWaiting {
+                goal_id: goal_id.to_owned(),
+                expected_reset_at_ms: record.expected_reset_at_ms,
+            });
+        }
+
+        let target_account = fallback_account
+            .map(str::to_owned)
+            .unwrap_or_else(|| record.account_id.clone());
+        if let Some(account) = fallback_account {
+            if !record.harness_id.is_empty() {
+                request_harness(&mut tx, goal_id, &record.harness_id, account).await?;
+            }
+        }
+        // Clear the lane's quota_blocked bit inside the same transaction so the ready run can start.
+        sqlx::query("UPDATE lanes SET quota_blocked = 0 WHERE key = ?")
+            .bind(&goal.lane_key)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "UPDATE spend_guard_sessions SET quota_blocked = 0, notice_count = 0
+              WHERE session_key = (SELECT lead_session_key FROM lanes WHERE key = ?)
+                AND NOT EXISTS(SELECT 1 FROM lanes l
+                     WHERE l.lead_session_key = spend_guard_sessions.session_key
+                       AND l.quota_blocked = 1)",
+        )
+        .bind(&goal.lane_key)
+        .execute(&mut *tx)
+        .await?;
+
+        self.requeue(&mut tx, goal_id, goal.revision).await?;
+        record.state = RateLimitRunState::Ready;
+        record.account_id = target_account.clone();
+        let encoded = serde_json::to_string(&record)
+            .map_err(|error| SupervisorError::Storage(error.to_string()))?;
+        sqlx::query("UPDATE hub_meta SET value = ? WHERE key = ?")
+            .bind(encoded)
+            .bind(rate_limited_key(goal_id))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        self.runtime.changes().announce(goal_id);
+        self.runtime.poke_wakes();
+        self.runtime.poke_dispatcher();
+
+        Ok(RateLimitTransition::TransitionedToReady {
+            goal_id: goal_id.to_owned(),
+            from: RateLimitRunState::RateLimited,
+            to: RateLimitRunState::Ready,
+            harness_id: record.harness_id,
+            account_id: target_account,
+        })
+    }
+
+    /// Sweeps every `RateLimited` supervisor run whose `expected_reset_at_ms <= now_ms` and
+    /// transitions due runs cleanly from `RateLimited -> Ready`.
+    pub async fn resume_due_rate_limited(
+        &self,
+        now_ms: i64,
+    ) -> Result<Vec<RateLimitTransition>, SupervisorError> {
+        let keys: Vec<String> =
+            sqlx::query_scalar("SELECT key FROM hub_meta WHERE key LIKE ? ORDER BY key")
+                .bind(format!("{RATE_LIMITED_KEY_PREFIX}%"))
+                .fetch_all(&self.pool)
+                .await?;
+        let mut transitions = Vec::new();
+        for key in keys {
+            let Some(goal_id) = key.strip_prefix(RATE_LIMITED_KEY_PREFIX) else {
+                continue;
+            };
+            let transition = self
+                .resume_rate_limited(goal_id, now_ms, false, None)
+                .await?;
+            if matches!(
+                transition,
+                RateLimitTransition::TransitionedToReady { .. }
+                    | RateLimitTransition::CancelledByOwnerOrRevision { .. }
+            ) {
+                transitions.push(transition);
+            }
+        }
+        Ok(transitions)
     }
 
     /// A run whose start or result is not known. It is not a failed attempt and is never started
@@ -2263,5 +2686,244 @@ mod tests {
 
         let bare = told("not_located");
         assert!(!bare.contains("not_located"), "{bare}");
+    }
+
+    #[test]
+    fn rate_limit_classifier_recognizes_provider_limits_and_excludes_overage() {
+        assert!(is_rate_limit_failure("QUOTA_EXCEEDED", "limit hit"));
+        assert!(is_rate_limit_failure(
+            "PROVIDER_ERROR",
+            "You've hit your limit · resets 5pm (UTC)"
+        ));
+        assert!(is_rate_limit_failure(
+            "PROVIDER_ERROR",
+            "You've hit your usage limit. Try again in 2h."
+        ));
+        assert!(is_rate_limit_failure(
+            "HTTP_ERROR",
+            "API Error: 429 rate_limit_error"
+        ));
+        assert!(!is_rate_limit_failure("E_BOOM", "compilation failed"));
+        // Overage billing must keep fencing the harness, never auto-resume.
+        assert!(!is_rate_limit_failure(
+            "PROVIDER_ERROR",
+            "Account entered overage billing; pay as you go active"
+        ));
+    }
+
+    async fn seed_running_goal(
+        pool: &SqlitePool,
+        runtime: &Arc<SupervisorRuntime>,
+        goal_id: &str,
+        run_id: &str,
+        request_id: &str,
+    ) {
+        let now = now_rfc3339();
+        sqlx::query("PRAGMA foreign_keys = OFF")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO lanes(key, title, cwd, status, quota_blocked, created_at, updated_at)
+             VALUES(?, 'Test Lane', '/tmp', 'active', 1, ?, ?)",
+        )
+        .bind(format!("lane-{goal_id}"))
+        .bind(&now)
+        .bind(&now)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key, owner_principal, run_state, revision, created_at, updated_at)
+             VALUES(?, 'default', 'proj-1', ?, 'owner-1', 'running', 1, ?, ?)",
+        )
+        .bind(goal_id)
+        .bind(format!("lane-{goal_id}"))
+        .bind(&now)
+        .bind(&now)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO supervisor_execution_bindings(goal_id, kind, host_id, provider_session_id, run_id, generation, updated_at)
+             VALUES(?, 'pty', 'local', 'sess-1', ?, 1, ?)",
+        )
+        .bind(goal_id)
+        .bind(run_id)
+        .bind(&now)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO supervisor_dispatches(request_id, goal_id, goal_revision, generation, instruction, state, run_id, provider_session_id, created_at, updated_at)
+             VALUES(?, ?, 1, 1, 'Continue work', 'started', ?, 'sess-1', ?, ?)",
+        )
+        .bind(request_id)
+        .bind(goal_id)
+        .bind(run_id)
+        .bind(&now)
+        .bind(&now)
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, account_id, state, created_at)
+             VALUES(?, ?, 1, 'codex', 'codex-a', 'running', ?)",
+        )
+        .bind(run_id)
+        .bind(goal_id)
+        .bind(&now)
+        .execute(pool)
+        .await
+        .unwrap();
+        let _ = runtime;
+    }
+
+    #[tokio::test]
+    async fn rate_limited_run_transitions_cleanly_to_ready_on_reset_or_early_recovery() {
+        let pool = crate::storage::memory().await.unwrap();
+        let runtime = Arc::new(SupervisorRuntime::of_test_thread());
+        let queue = RunQueue::new(pool.clone(), Arc::clone(&runtime));
+        let goal_id = "11111111-1111-1111-1111-111111111111";
+        seed_running_goal(&pool, &runtime, goal_id, "run-1", "req-1").await;
+
+        let reset_at = 1_800_000_000_000i64;
+        queue
+            .pause_rate_limited(
+                "run-1",
+                goal_id,
+                "req-1",
+                "QUOTA_EXCEEDED: usage limit reached",
+                Some(reset_at),
+            )
+            .await
+            .unwrap();
+
+        let goal = goal_of(&pool, goal_id).await.unwrap().unwrap();
+        assert_eq!(goal.run_state, RunState::Degraded);
+        assert!(goal
+            .state_detail
+            .as_deref()
+            .unwrap()
+            .starts_with(RUN_RATE_LIMITED));
+        assert!(
+            !failed_for_good(&pool, &goal).await.unwrap(),
+            "rate-limited goals are resumable, not failed for good"
+        );
+        let rec = queue.rate_limited_record(goal_id).await.unwrap().unwrap();
+        assert_eq!(rec.state, RateLimitRunState::RateLimited);
+        assert_eq!(rec.expected_reset_at_ms, Some(reset_at));
+
+        // Before reset time without early recovery -> still waiting.
+        assert_eq!(
+            queue
+                .resume_rate_limited(goal_id, reset_at - 1, false, None)
+                .await
+                .unwrap(),
+            RateLimitTransition::StillWaiting {
+                goal_id: goal_id.into(),
+                expected_reset_at_ms: Some(reset_at),
+            }
+        );
+
+        // At reset time -> transitions cleanly RateLimited -> Ready and lifts lane quota_blocked!
+        let transitioned = queue.resume_due_rate_limited(reset_at).await.unwrap();
+        assert_eq!(
+            transitioned,
+            vec![RateLimitTransition::TransitionedToReady {
+                goal_id: goal_id.into(),
+                from: RateLimitRunState::RateLimited,
+                to: RateLimitRunState::Ready,
+                harness_id: "codex".into(),
+                account_id: "codex-a".into(),
+            }]
+        );
+        let resumed_goal = goal_of(&pool, goal_id).await.unwrap().unwrap();
+        assert_eq!(resumed_goal.run_state, RunState::Ready);
+        assert!(!crate::spend_guard::lane_quota_blocked(&pool, &format!("lane-{goal_id}")).await);
+        let ready_dispatches: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM supervisor_dispatches WHERE goal_id = ? AND state = 'ready'",
+        )
+        .bind(goal_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(ready_dispatches, 1);
+
+        // Second sweep is a no-op (idempotent).
+        assert!(queue
+            .resume_due_rate_limited(reset_at + 5_000)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn rate_limited_run_supports_early_recovery_fallback_account_and_owner_cancel() {
+        let pool = crate::storage::memory().await.unwrap();
+        let runtime = Arc::new(SupervisorRuntime::of_test_thread());
+        let queue = RunQueue::new(pool.clone(), Arc::clone(&runtime));
+
+        // Case 1: Fallback account handoff before reset time queues the new account.
+        let g1 = "22222222-2222-2222-2222-222222222222";
+        seed_running_goal(&pool, &runtime, g1, "run-fb", "req-fb").await;
+        queue
+            .pause_rate_limited("run-fb", g1, "req-fb", "429", Some(1_900_000_000_000))
+            .await
+            .unwrap();
+        let moved = queue
+            .resume_rate_limited(g1, 1_800_000_000_000, false, Some("codex-backup"))
+            .await
+            .unwrap();
+        assert_eq!(
+            moved,
+            RateLimitTransition::TransitionedToReady {
+                goal_id: g1.into(),
+                from: RateLimitRunState::RateLimited,
+                to: RateLimitRunState::Ready,
+                harness_id: "codex".into(),
+                account_id: "codex-backup".into(),
+            }
+        );
+        let queued_account: String = sqlx::query_scalar(
+            "SELECT account_id FROM supervisor_goal_runs WHERE goal_id = ? AND state = 'queued'",
+        )
+        .bind(g1)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(queued_account, "codex-backup");
+
+        // Case 2: Owner pauses goal before reset -> revision bumps -> auto-resume cancels cleanly.
+        let g2 = "33333333-3333-3333-3333-333333333333";
+        seed_running_goal(&pool, &runtime, g2, "run-own", "req-own").await;
+        queue
+            .pause_rate_limited("run-own", g2, "req-own", "429", Some(1_800_000_000_000))
+            .await
+            .unwrap();
+        let degraded = goal_of(&pool, g2).await.unwrap().unwrap();
+        super::transition_goal(
+            &pool,
+            &runtime,
+            g2,
+            degraded.revision,
+            RunState::Degraded,
+            RunState::Paused,
+            Some("owner paused"),
+        )
+        .await
+        .unwrap();
+        let cancelled = queue
+            .resume_rate_limited(g2, 1_900_000_000_000, true, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            cancelled,
+            RateLimitTransition::CancelledByOwnerOrRevision { goal_id: g2.into() }
+        );
+        assert_eq!(
+            goal_of(&pool, g2).await.unwrap().unwrap().run_state,
+            RunState::Paused
+        );
     }
 }

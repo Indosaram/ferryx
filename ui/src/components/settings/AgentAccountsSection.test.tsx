@@ -9,10 +9,12 @@ import type {
   QuotaStatus,
   UpsertAccountRequest,
 } from "../../lib/agentAccounts";
+import { AGENTS_AUTO_RESUME_ON_LIMIT_RESET_STORAGE_KEY } from "../../lib/storageKeys";
 import { AgentAccountsSection } from "./AgentAccountsSection";
 
 afterEach(() => {
   cleanup();
+  localStorage.clear();
 });
 
 const NOW = 1_700_000_000_000;
@@ -200,5 +202,23 @@ describe("AgentAccountsSection", () => {
     expect(alert.querySelector("span")).not.toHaveTextContent("ACCOUNT_NOT_FOUND");
     expect(within(alert).getByTestId("error-detail")).toHaveTextContent("ACCOUNT_NOT_FOUND");
     expect(alert).not.toHaveTextContent("/Users");
+  });
+
+  it("defaults auto-resume on usage-limit reset to off and persists under ferryx.agents.autoResumeOnLimitReset", async () => {
+    const api = fakeApi(view);
+    render(<AgentAccountsSection api={api} now={() => NOW} />);
+    await screen.findAllByTestId("agent-account-profile");
+
+    const toggle = screen.getByRole("switch", { name: "Auto-resume on usage-limit reset" });
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(localStorage.getItem(AGENTS_AUTO_RESUME_ON_LIMIT_RESET_STORAGE_KEY)).toBeNull();
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+    expect(localStorage.getItem(AGENTS_AUTO_RESUME_ON_LIMIT_RESET_STORAGE_KEY)).toBe("true");
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(localStorage.getItem(AGENTS_AUTO_RESUME_ON_LIMIT_RESET_STORAGE_KEY)).toBe("false");
   });
 });
