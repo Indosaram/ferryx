@@ -959,6 +959,7 @@ describe("non-Tauri runtime", () => {
 
 describe("window close guards", () => {
   beforeEach(() => {
+    isTauri.mockReturnValue(true);
     closeRequestedHandler = null;
     onCloseRequested.mockClear();
     windowUnlisten.mockClear();

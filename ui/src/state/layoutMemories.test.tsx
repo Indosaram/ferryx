@@ -177,6 +177,7 @@ afterEach(() => {
 
 /** A run that showed `tabs` and lost its owner after that. */
 async function offlineWith(tabs: SharedTab[]) {
+  owner.online = true;
   owner.write(tabs);
   const app = await start(null);
   expect(app.tabs()).toEqual(expect.arrayContaining(idsOf(tabs.filter((tab) => tab.kind !== "whiteboard"))));

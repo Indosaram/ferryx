@@ -635,8 +635,7 @@ export function mergeClosedWindowEdits(
     const entry = entryOf(document);
     if (!entry?.loop || entry.loop.handOver) continue;
     const hereMemory = currentOf(entry);
-    const hasKnownMemory = Boolean(hereMemory && (hereMemory.known !== null || isKnown(entry)));
-    if (hasKnownMemory) continue;
+    if (hereMemory && hereMemory.known !== null) continue;
     if (entry.loop.isAwaitingRead?.() !== false) {
       return { waiting: true };
     }
