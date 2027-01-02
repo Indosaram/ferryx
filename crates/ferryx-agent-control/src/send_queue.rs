@@ -309,6 +309,17 @@ fn valid_request_id(request_id: &str) -> bool {
     !request_id.trim().is_empty() && request_id.len() <= 200
 }
 
+/// How a send-now row ends that the agent could not take at once.
+fn declined_now(reason: QueueReason) -> SendStatus {
+    SendStatus::Failed {
+        code: reason.wire().into(),
+        message: format!(
+            "the agent cannot take this message now ({}); nothing was typed",
+            reason.wire()
+        ),
+    }
+}
+
 fn interrupted_dispatch() -> SendStatus {
     SendStatus::Unknown {
         code: ferryx_hub_proto::agent_control::OPERATION_OUTCOME_UNKNOWN.into(),
@@ -662,13 +673,7 @@ impl SendQueueStore {
                 SendStatus::Queued { reason } if row.mode == SendMode::Now => *reason,
                 _ => return false,
             };
-            row.status = SendStatus::Failed {
-                code: reason.wire().into(),
-                message: format!(
-                    "the agent cannot take this message now ({}); nothing was typed",
-                    reason.wire()
-                ),
-            };
+            row.status = declined_now(reason);
             declined = true;
             true
         })?;
@@ -841,6 +846,10 @@ impl SendQueueStore {
             }
             row.status = match outcome {
                 DispatchOutcome::Delivered(receipt) => SendStatus::Sent { receipt },
+                // It never waits: left queued, another drain could type it after the refusal.
+                DispatchOutcome::NotReady(reason) if row.mode == SendMode::Now => {
+                    declined_now(reason)
+                }
                 DispatchOutcome::NotReady(reason) => {
                     row.last_reason = Some(reason);
                     SendStatus::Queued { reason }

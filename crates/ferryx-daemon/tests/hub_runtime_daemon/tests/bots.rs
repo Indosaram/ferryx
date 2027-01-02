@@ -466,6 +466,7 @@ async fn a_release_to_an_older_build_leaves_the_hub_running_and_the_lease_held()
         .unwrap();
 
     let request = axum::http::Request::post("/api/v1/supervisor/release-to?supervisorId=work")
+        .header("host", "127.0.0.1")
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "application/json")
         .body(axum::body::Body::from(
