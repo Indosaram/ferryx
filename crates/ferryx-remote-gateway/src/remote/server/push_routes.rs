@@ -191,7 +191,8 @@ pub struct SessionMuteRequest {
 }
 
 /// Mutes or unmutes phone push for one session (`<hostId>:<sessionId>`); the panel still lists
-/// it. Muting changes what every paired phone receives, so only a Control device may do it.
+/// it. Muting changes what every paired phone receives, so only a Control device may do it, and
+/// only for a session its grant covers.
 pub async fn push_session_mute(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -200,6 +201,17 @@ pub async fn push_session_mute(
     let device = authenticate_bearer(&state, &headers).await?;
     if device.permission != DevicePermission::Control {
         return Err((StatusCode::FORBIDDEN, "Control permission required".into()));
+    }
+    if !state
+        .session_ref_granted(&device, &payload.session_ref)
+        .await
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            crate::remote::device_grants::GrantRefusal::SessionNotGranted
+                .code()
+                .into(),
+        ));
     }
     state
         .set_session_push_muted(&payload.session_ref, payload.muted)

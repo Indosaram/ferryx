@@ -149,6 +149,10 @@ fn paired_device(state: &RemoteGatewayState) -> String {
         .auth_manager
         .exchange_pairing_code(&code, "Phone")
         .unwrap();
+    // A Mirror phone receives pushes only for what the owner granted it.
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .unwrap();
     device.id
 }
 
@@ -479,15 +483,19 @@ async fn any_one_client_showing_the_panel_is_enough_and_a_stale_report_is_not() 
     subscribed_phone(&state, &mock);
     let now = Instant::now();
 
-    state.panel_presence.report("phone", true, now);
-    state.panel_presence.report("tablet", true, now);
-    state.panel_presence.report("phone", false, now);
+    let phone = paired_device(&state);
+    let tablet = paired_device(&state);
+    state.panel_presence.report(&phone, true, now);
+    state.panel_presence.report(&tablet, true, now);
+    state.panel_presence.report(&phone, false, now);
     assert!(state.panel_shown(now), "the tablet still shows the panel");
     assert!(state
         .panel_presence
-        .shown(now + PANEL_PRESENCE_STALE - Duration::from_secs(1)));
+        .shown(now + PANEL_PRESENCE_STALE - Duration::from_secs(1), |_| true));
     assert!(
-        !state.panel_presence.shown(now + PANEL_PRESENCE_STALE),
+        !state
+            .panel_presence
+            .shown(now + PANEL_PRESENCE_STALE, |_| true),
         "a silent client stops counting"
     );
 

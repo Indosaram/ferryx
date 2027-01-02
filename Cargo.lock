@@ -5494,6 +5494,7 @@ dependencies = [
  "hyper-util",
  "if-addrs",
  "image",
+ "jwt-simple",
  "keyferryx-core",
  "libc",
  "notify",

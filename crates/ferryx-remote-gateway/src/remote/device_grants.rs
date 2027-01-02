@@ -77,6 +77,15 @@ impl DeviceGrant {
             .any(|id| id == workspace_id || (!remote_backed && id == ALL_LOCAL_WORKSPACES))
     }
 
+    /// Whether nothing local is held back from the holder.
+    pub fn covers_every_local_pane(&self) -> bool {
+        self.allowed_sessions.is_none()
+            && self
+                .allowed_workspaces
+                .iter()
+                .any(|id| id == ALL_LOCAL_WORKSPACES)
+    }
+
     /// Whether this grant admits `session` inside `workspace`. `remote_backed`
     /// says the session is an SSH-backed or paired-backed pane.
     pub fn admits(

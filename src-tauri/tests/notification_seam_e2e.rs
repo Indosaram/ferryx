@@ -208,6 +208,12 @@ fn register_sealed_apns_device_with_scope(
     scope: DeviceAccessScope,
 ) -> String {
     let dev_id = pair_device_with_scope(state, name, scope);
+    // A Mirror phone receives pushes only for what the owner granted it.
+    if scope == DeviceAccessScope::Mirror {
+        state
+            .approve_device_grant(&dev_id, Vec::new(), Vec::new())
+            .expect("grant mirror phone");
+    }
     state
         .push
         .store

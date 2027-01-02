@@ -578,7 +578,7 @@ pub async fn published_session_is_registry_live(
 /// The workspace a session belongs to, named as the session list names it, so that a
 /// workspace grant covers exactly what the list shows under it: an SSH pane belongs to its
 /// project, a local pane to the workspace holding its directory, and any other to "default".
-pub async fn session_workspace(state: &Arc<RemoteGatewayState>, session_id: &str) -> String {
+pub async fn session_workspace(state: &RemoteGatewayState, session_id: &str) -> String {
     if let Some(project) = state
         .terminal_service
         .remote()

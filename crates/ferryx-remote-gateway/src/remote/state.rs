@@ -1799,6 +1799,48 @@ impl RemoteGatewayState {
         self.admit_device_selection(&device.id, Some(&requested))
     }
 
+    /// [`Self::admit_session`] for the session a push or mute names, without recording a grant
+    /// request.
+    pub async fn session_ref_granted(
+        &self,
+        device: &crate::remote::auth::DeviceInfo,
+        session_ref: &str,
+    ) -> bool {
+        use ferryx_hub_proto::supervisor::panel_contract::SessionRef;
+        if !self.grant_scoped(device) {
+            return true;
+        }
+        let parsed = SessionRef::parse(session_ref).ok();
+        let session_id = parsed
+            .as_ref()
+            .map_or(session_ref, |parsed| parsed.backend_session_id());
+        let session_id = crate::worktree::parse_host_scoped_session_id(session_id)
+            .map_or(session_id, |(_, raw)| raw);
+        // A `://` host is a paired machine even when no pane for it is open here.
+        let remote_backed = self.is_remote_backed(session_id)
+            || parsed
+                .as_ref()
+                .is_some_and(|parsed| parsed.host_id().contains("://"));
+        let workspace = crate::remote::server::session_workspace(self, session_id).await;
+        self.device_grants
+            .session_exposed_to(&device.id, &workspace, session_id, remote_backed)
+    }
+
+    /// Whether this device showing the panel speaks for the whole host: it must be able to see
+    /// every pane the host-wide hold would silence.
+    fn panel_speaks_for_host(&self, device_id: &str) -> bool {
+        use crate::remote::auth::DeviceAccessScope;
+        self.auth_manager
+            .live_device(device_id)
+            .is_some_and(|device| match device.access_scope {
+                DeviceAccessScope::Machine => !self.grant_scoped(&device),
+                DeviceAccessScope::Mirror => self
+                    .device_grants
+                    .grant_for(device_id)
+                    .is_some_and(|grant| grant.covers_every_local_pane()),
+            })
+    }
+
     /// Admission gate (todo 9) against the selection a socket binds to. A refusal
     /// is remembered so the owner sees what the device asked for.
     pub fn admit_device_selection(
@@ -2175,9 +2217,12 @@ impl RemoteGatewayState {
     }
 
     /// Whether any client shows the panel: the focused desktop window, or a paired client whose
-    /// panel is in the foreground.
+    /// panel is in the foreground. A client the owner has limited does not count.
     pub fn panel_shown(&self, now: std::time::Instant) -> bool {
-        self.desktop_window_focus_suppresses_push() || self.panel_presence.shown(now)
+        self.desktop_window_focus_suppresses_push()
+            || self
+                .panel_presence
+                .shown(now, |device_id| self.panel_speaks_for_host(device_id))
     }
 
     /// A paired client reports whether it shows the panel (sent on show, hide and a heartbeat).
