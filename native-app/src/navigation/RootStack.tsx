@@ -5,6 +5,7 @@ import { usePhoneData, useSignedIn } from "../features/account/AccountProvider";
 import { type AccountParams, useAccountScreens, useSignInScreens } from "../features/account/screens";
 import { type BrowserParams, useBrowserScreens } from "../features/browser/screens";
 import { Composer } from "../features/chat/composer";
+import { OpenTerminalProvider } from "../features/chat/controls/openTerminal";
 import { ChatPane } from "../features/chat/transcript/ChatPane";
 import { type FilesParams, useFileScreens } from "../features/files/screens";
 import { type PreviewParams, usePreviewScreens } from "../features/preview/screens";
@@ -33,7 +34,11 @@ export type RootStackParamList = GalleryParams & AccountParams & MachineParams &
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
-const Chat = (props: SessionContentProps) => <ChatPane {...props} composer={Composer} />;
+const Chat = (props: SessionContentProps) => (
+  <OpenTerminalProvider value={props.onSwitch ?? null}>
+    <ChatPane {...props} composer={Composer} />
+  </OpenTerminalProvider>
+);
 /** What shows an open session. */
 const SESSION: WorktreeScreensOptions = { contents: { chat: Chat, terminal: SessionTerminal } };
 

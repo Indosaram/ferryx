@@ -15,6 +15,8 @@ jest.mock("../../connection/ConnectionProvider", () => ({
   useEngine: () => ({ app: {} }),
 }));
 
+jest.mock("../alerts/AlertsProvider", () => ({ useAlerts: () => ({ leaveAccount: async () => undefined }) }));
+
 jest.mock("./signIn", () => ({
   createSignIn: () => mockSignIn,
 }));

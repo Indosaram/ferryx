@@ -15,8 +15,13 @@ export type SessionContentProps = {
   /** The connection that is open to the computer; it stays the same while the session is shown. */
   readonly link: Link;
   readonly computer: Computer;
+  /** Shows the same agent the other way: its terminal from the chat, its chat from the terminal. */
+  readonly onSwitch?: () => void;
 };
 export type SessionContents = { readonly [Kind in "terminal" | "chat"]?: ComponentType<SessionContentProps> };
 
-/** A chat where the session is an agent and its screen is there; the terminal shows every session. */
-export const contentOf = ({ terminal, chat }: SessionContents, session: SessionEntry): ComponentType<SessionContentProps> | undefined => (isAgentSession(session) ? (chat ?? terminal) : terminal);
+/** Whether a session can be shown both ways. */
+export const canSwitch = ({ terminal, chat }: SessionContents, session: SessionEntry): boolean => Boolean(terminal && chat) && isAgentSession(session);
+
+/** A chat where the session is an agent, unless its terminal is asked for; the terminal shows every session. */
+export const contentOf = ({ terminal, chat }: SessionContents, session: SessionEntry, asTerminal: boolean): ComponentType<SessionContentProps> | undefined => (isAgentSession(session) && !(asTerminal && terminal) ? (chat ?? terminal) : terminal);

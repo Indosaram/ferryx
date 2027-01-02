@@ -32,7 +32,7 @@ export function UndoSendToast({
   const insets = useSafeAreaInsets();
   const largeText = useWindowDimensions().fontScale >= LARGE_TEXT;
 
-  const clampedSeconds = Math.max(1, Math.round(delaySeconds));
+  const clampedSeconds = Math.max(0, Math.round(delaySeconds));
   const [remaining, setRemaining] = useState(clampedSeconds);
   const [cancelled, setCancelled] = useState(false);
   const [undoing, setUndoing] = useState(false);
@@ -59,7 +59,7 @@ export function UndoSendToast({
   }, []);
 
   useEffect(() => {
-    const nextClamped = Math.max(1, Math.round(delaySeconds));
+    const nextClamped = Math.max(0, Math.round(delaySeconds));
     deadlineRef.current = nowMsRef.current() + nextClamped * 1000;
     completedRef.current = false;
     cancelledRef.current = false;
@@ -67,7 +67,7 @@ export function UndoSendToast({
     setCancelled(false);
     setUndoing(false);
     setUndoError(null);
-    setRemaining(nextClamped);
+    syncRemaining();
 
     const interval = setInterval(syncRemaining, TICK_MS);
     const appStateSub = AppState.addEventListener("change", (state) => {
@@ -107,7 +107,7 @@ export function UndoSendToast({
     return null;
   }
 
-  const progressFraction = Math.max(0, Math.min(1, remaining / clampedSeconds));
+  const progressFraction = Math.max(0, Math.min(1, remaining / Math.max(1, clampedSeconds)));
   const bottomOffset = Math.max(BASE_BOTTOM_PX, insets.bottom + space.m) + offsetIndex * STACK_STEP_PX;
 
   return (

@@ -61,7 +61,7 @@ test("a request lies over the app, says who wants what, and is approved with bio
   expect(screen.getByText("An agent on attic requests Stripe live")).toBeTruthy();
   for (const text of [say.computer("studio"), say.purpose.http("Authorization"), say.reason("deploy"), "api.stripe.com", "machine:m-1/ferryx:claude"]) expect(screen.getByText(text)).toBeTruthy();
   // The screen below is still there.
-  expect(screen.getByTestId("machines")).toBeTruthy();
+  expect(screen.getByTestId("home")).toBeTruthy();
   await press("vault-approve");
   await phone.settled();
   expect(secure.signApproval).toHaveBeenCalledWith(expect.objectContaining({ approval: wire(HTTP), hostLabel: "studio", ttlSeconds: 900, interpreterApproved: false, grant: undefined }));

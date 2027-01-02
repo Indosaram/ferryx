@@ -344,7 +344,7 @@ describe("UndoSendToast", () => {
     jest.useRealTimers();
   });
 
-  it("guards Undo against double-taps, accepts optional deps, and completes when deadline expires", async () => {
+  it("guards Undo against double-taps, and completes when deadline expires", async () => {
     let currentMs = 1_000_000;
     const onUndo = jest.fn<void, []>();
     const onComplete = jest.fn<void, []>();
@@ -353,7 +353,6 @@ describe("UndoSendToast", () => {
       <UndoSendToast
         delaySeconds={2}
         offline={false}
-        deps={{}}
         onUndo={onUndo}
         onComplete={onComplete}
         nowMs={() => currentMs}

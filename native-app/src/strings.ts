@@ -562,6 +562,8 @@ export const strings = {
   sessions: {
     title: "Sessions",
     terminal: "Terminal",
+    showTerminal: "Show terminal",
+    showChat: "Show chat",
     status: { working: "Working", waiting: "Needs you", done: "Done", failed: "Failed" },
     now: "now",
     minutes: (count: number) => `${count}m`,

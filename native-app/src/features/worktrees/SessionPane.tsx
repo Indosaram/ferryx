@@ -1,5 +1,5 @@
 import { useIsFocused, useNavigation } from "@react-navigation/native";
-import { useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { StyleSheet, View } from "react-native";
 
 import { useConnection } from "../../connection/ConnectionProvider";
@@ -14,7 +14,7 @@ import { Continuity } from "./Continuity";
 import { type Found, titlesOf } from "./places";
 import type { WorktreeNavigation } from "./screens";
 import { SessionBar } from "./SessionBar";
-import { contentOf, type SessionContents } from "./sessionContent";
+import { canSwitch, contentOf, type SessionContents } from "./sessionContent";
 import { InlineHeader, NativeHeader } from "./SessionHeader";
 import { SessionOverview } from "./SessionOverview";
 import type { LayoutWriter } from "./sharedLayout";
@@ -42,6 +42,9 @@ export function SessionPane(props: SessionPaneProps) {
   const { fleet } = useWorktrees();
   useViewed(open, useIsFocused());
   useRemembered(open);
+  // Stays while the person goes from one session to the next.
+  const [asTerminal, setAsTerminal] = useState(false);
+  const onSwitch = useCallback(() => setAsTerminal((now) => !now), []);
   const say = strings.sessions;
   const leave = { label: say.openWorktrees, onPress: onLeave };
   if (open.kind === "gone") return <EmptyState title={say.ended} message={say.gone} action={leave} />;
@@ -50,7 +53,7 @@ export function SessionPane(props: SessionPaneProps) {
     <View style={styles.fill}>
       <Strip machine={machine} target={machine.target} />
       {open.kind === "open" ? (
-        <Shown {...props} found={open} machineTarget={machine.target} />
+        <Shown {...props} found={open} machineTarget={machine.target} asTerminal={asTerminal} onSwitch={onSwitch} />
       ) : (
         <>
           <Loading label={say.opening} inline={open.slow} />
@@ -79,7 +82,7 @@ function Strip({ machine, target }: { machine: Machine; target: Target }) {
   return <ConnectionStrip link={useConnection(target)} target={target} onSignIn={() => void onSignIn()} />;
 }
 
-function Shown({ found: { place, session }, machineTarget, target: shown, contents = {}, layout, header, onTarget, onLeave }: SessionPaneProps & { found: Found; machineTarget: Target }) {
+function Shown({ found: { place, session }, machineTarget, target: shown, contents = {}, layout, header, onTarget, onLeave, asTerminal, onSwitch }: SessionPaneProps & { found: Found; machineTarget: Target; asTerminal: boolean; onSwitch: () => void }) {
   const navigation = useNavigation<WorktreeNavigation>();
   const { fleet } = useWorktrees();
   const link = useConnection(machineTarget);
@@ -95,14 +98,15 @@ function Shown({ found: { place, session }, machineTarget, target: shown, conten
     if (replaced) onTarget(target);
   }, [replaced, session.sessionId]);
   const computer = fleet.computer(machine);
-  const Content = contentOf(contents, session);
+  const Content = contentOf(contents, session, asTerminal);
+  const switches = canSwitch(contents, session);
   const Header = header === "native" ? NativeHeader : InlineHeader;
   return (
     <>
-      <Header title={title} menu={menu} onAll={onAll} />
+      <Header title={title} menu={menu} onAll={onAll} shown={switches ? (asTerminal ? "terminal" : "chat") : undefined} onSwitch={onSwitch} />
       <SessionBar place={place} session={session} title={title} onSelect={(next) => onTarget(targetOf(place, next, titlesOf(place).get(next.sessionId)))} onAll={onAll} />
       <Continuity key={`${machine}:${session.sessionId}`} place={place} session={session} onRestored={onTarget} />
-      {Content && link && computer ? <Content key={session.sessionId} target={target} session={session} place={place} link={link} computer={computer} /> : <SessionOverview place={place} session={session} title={title} />}
+      {Content && link && computer ? <Content key={session.sessionId} target={target} session={session} place={place} link={link} computer={computer} onSwitch={switches ? onSwitch : undefined} /> : <SessionOverview place={place} session={session} title={title} />}
     </>
   );
 }

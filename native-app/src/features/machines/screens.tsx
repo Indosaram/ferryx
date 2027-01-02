@@ -7,7 +7,6 @@ import { useSignedIn } from "../account/AccountProvider";
 import type { AccountParams } from "../account/screens";
 import type { JoinRequest } from "../account/service";
 import { AlertsScreen } from "../alerts/AlertsScreen";
-import type { AlertLink } from "../alerts/link";
 import { AddComputerScreen } from "./AddComputerScreen";
 import { ApproveComputerSheet } from "./ApproveComputerSheet";
 import { ConnectionDetailsScreen } from "./ConnectionDetailsScreen";
@@ -18,8 +17,7 @@ import { MachineToolsScreen } from "./MachineToolsScreen";
 /** A computer is named by `Machine.key` of the roster: `navigation.navigate("Machine", { machine: key })` opens it. */
 export type MachineParams = Pick<AccountParams, "Account"> & {
   Machines: undefined;
-  /** `alert` is what a tapped alert is about, for the content of the computer to open. */
-  Machine: { machine: string; alert?: AlertLink };
+  Machine: { machine: string };
   /** Without a computer: the choice of one. */
   Alerts: { machine: string } | undefined;
   MachineTools: { machine: string };

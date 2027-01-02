@@ -19,16 +19,19 @@ import { useTheme } from "./theme/ThemeProvider";
 export function Menu({ actions, onLongPress = false, children }: MenuProps) {
   const { colors, scheme } = useTheme();
   const [state, setState] = useState<"unused" | "open" | "closed">("unused");
+  const [opened, setOpened] = useState(0);
   const open = () => {
     if (onLongPress) haptic("commit");
     setState("open");
+    setOpened((times) => times + 1);
   };
   const close = () => setState("closed");
   return (
     <View>
       {children(open)}
       {state === "unused" ? null : (
-        <Host colorScheme={scheme} pointerEvents="none" style={StyleSheet.absoluteFill}>
+        // A popup that was closed does not open a second time, so every opening gets a new one.
+        <Host key={opened} colorScheme={scheme} pointerEvents="none" style={StyleSheet.absoluteFill}>
           <Box modifiers={[fillMaxSize()]}>
             <DropdownMenuPopup
               expanded={state === "open"}

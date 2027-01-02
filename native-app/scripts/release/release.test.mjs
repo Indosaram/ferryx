@@ -172,7 +172,7 @@ describe("a crash QA build", () => {
         encoding: "utf8",
         env: { ...process.env, FERRYX_CRASH_QA: "1", FERRYX_APP_VARIANT: "release" },
       });
-      expect([build.status, build.stderr]).toEqual([2, expect.stringContaining("crash QA is not for the release variant")]);
+      expect([build.status, build.stderr]).toEqual([2, expect.stringContaining("crash and push QA are not for the release variant")]);
     }
   });
 });

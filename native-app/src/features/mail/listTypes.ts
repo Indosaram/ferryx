@@ -174,8 +174,6 @@ export interface UndoSendToastProps {
   readonly sendingLabel?: string;
   readonly undoLabel?: string;
   readonly offlineLabel?: string;
-  /** Optional external dependencies container accepted by sibling mail feature callers. */
-  readonly deps?: unknown;
   /** Injectable clock for deterministic testing. */
   readonly nowMs?: () => number;
   readonly testID?: string;

@@ -39,7 +39,7 @@ function makeRoster() {
   });
   let resolveEntitlement: (value: Entitlement) => void = () => {};
   const entitlement = jest.fn(() => new Promise<Entitlement>((resolve) => { resolveEntitlement = resolve; }));
-  const roster = createRoster({ engine, data, service: { computers, entitlement }, refused: () => false, clock });
+  const roster = createRoster({ engine, data, service: { computers, entitlement }, refused: () => false, clock, leaveAlerts: async () => undefined });
   return {
     roster,
     computers,

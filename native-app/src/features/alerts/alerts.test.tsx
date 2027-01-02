@@ -2,6 +2,7 @@ import { act, fireEvent, screen } from "@testing-library/react-native";
 import { Alert } from "react-native";
 
 import type { ResponseLike } from "../../connection/types";
+import { strings } from "../../strings";
 import { answer, computer, layOut, openComputer, openPhone, openRow, PAIRED, type PhoneOptions, SIGNED_IN } from "../testing/phone";
 import { muteSession } from "./alerts";
 import { phonePush } from "./testing/fakePush";
@@ -34,6 +35,7 @@ async function phoneWith(routes: Routes = {}, options: PhoneOptions = {}) {
 
 async function settingsOf(routes?: Routes, options?: PhoneOptions) {
   const phone = await phoneWith(routes, options);
+  await phone.header(strings.home.computers);
   await layOut("machines");
   await openRow("machine-account:studio");
   await phone.settled();
@@ -278,10 +280,10 @@ it("mutes the alerts about one session", async () => {
 describe("a tapped alert", () => {
   const TAP = { url: "/?panel=decision&session=mac%3As1", grant: "grant-1" };
 
-  it("opens its computer with what it is about, also when it started the app", async () => {
+  it("opens the session it is about, also when it started the app", async () => {
     phonePush.tap = TAP;
     const { current } = await phoneWith({}, { stored: { ...SIGNED_IN, ...ON } });
-    expect(current()).toMatchObject({ name: "Machine", params: { machine: "account:studio", alert: { panel: "decision", sessionRef: "mac:s1" } } });
+    expect(current()).toMatchObject({ name: "Session", params: { machine: "account:studio", sessionId: "s1" } });
   });
 
   it("stays where it is for a link that no computer writes, and lists the computers for a stranger's", async () => {

@@ -288,11 +288,10 @@ describe("UndoSendToast", () => {
         offline={false}
         onUndo={onUndo}
         onComplete={onComplete}
-        deps={baseDeps()}
       />,
     );
 
-    const btn = view.getByTestId("undo-send-button");
+    const btn = view.getByTestId("undo-send-toast-undo");
     await fireEvent.press(btn);
     await fireEvent.press(btn);
 
@@ -308,7 +307,6 @@ describe("UndoSendToast", () => {
         offline={false}
         onUndo={jest.fn()}
         onComplete={onCompleteImmediate}
-        deps={baseDeps()}
       />,
     );
     expect(onCompleteImmediate).toHaveBeenCalledTimes(1);
@@ -321,13 +319,13 @@ describe("UndoSendToast", () => {
         offline={true}
         onUndo={jest.fn()}
         onComplete={onComplete}
-        deps={{ ...baseDeps(), now: () => clock }}
+        nowMs={() => clock}
       />,
     );
 
     clock += 3100;
     await act(async () => {
-      jest.advanceTimersByTime(300);
+      jest.advanceTimersByTime(1000);
     });
     expect(onComplete).toHaveBeenCalledTimes(1);
   });

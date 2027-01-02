@@ -14,7 +14,7 @@ import type { TerminalHost } from "./Terminal";
 
 jest.mock("expo-haptics", () => ({ ...jest.requireActual("expo-haptics"), selectionAsync: jest.fn(async () => undefined) }));
 
-/** What the screens of todo 15 and 16 will offer the terminal. */
+/** Takes the place of what the screens around it offer the terminal. */
 let mockHost: TerminalHost = {};
 jest.mock("./SessionTerminal", () => {
   const { SessionTerminal } = jest.requireActual("./SessionTerminal");
@@ -41,6 +41,9 @@ async function opened({ routes = {}, sessions = [agent("one"), agent("two")], at
   };
   await openRow("session:one");
   await screen.findByTestId("session");
+  // An agent opens in its chat.
+  await phone.header(strings.sessions.showTerminal);
+  await phone.settled();
   const socket = () => sockets.at(-1)!;
   const sent = (type: string) => socket().sent.map((text) => (text.startsWith("{") ? JSON.parse(text) : { type: "write", data: text })).filter((message) => message.type === type);
   const written = () => sent("write").map(({ data }) => data).join("");
@@ -452,6 +455,22 @@ describe("the screens around it", () => {
     await t.say({ type: "exit", target: { sessionId: "one", daemonEpoch: "7" }, exit: { code: 0 } });
     await fireEvent.press(screen.getByText(say.ended.backToChat));
     expect(onBackToChat).toHaveBeenCalledTimes(1);
+  });
+
+  it("the header goes to the chat of the agent and back to its terminal", async () => {
+    const t = await opened();
+    await t.phone.header(strings.sessions.showChat);
+    await t.phone.settled();
+    expect(screen.queryByTestId("terminal")).toBeNull();
+    await t.phone.header(strings.sessions.showTerminal);
+    await t.phone.settled();
+    expect(screen.getByTestId("terminal")).toBeTruthy();
+  });
+
+  it("the questions of an agent that waits are answered in its chat", async () => {
+    await opened({ sessions: [agent("one", { activityState: "waiting" })] });
+    await fireEvent.press(screen.getByText(say.questions(1)));
+    expect(screen.queryByTestId("terminal")).toBeNull();
   });
 
   it("a file under the finger is opened at its line", async () => {
