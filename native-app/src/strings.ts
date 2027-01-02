@@ -506,7 +506,6 @@ export const strings = {
     copy: "Copy",
     copied: "Copied",
     copyFailed: "Couldn't copy that.",
-    share: "Share",
     close: "Close",
     retry: "Try again",
     problem: {
@@ -618,13 +617,9 @@ export const strings = {
       unavailable: "This computer can't send images. Update Ferryx on it.",
       save: "Save or share",
       copy: "Copy image",
-      actions: "Image actions",
-      fit: "Fit to screen",
-      zoomIn: "Zoom in",
-      zoomOut: "Zoom out",
+      actions: "Hold for more actions",
       shareFailed: "Couldn't share the image.",
     },
-    link: { refused: "This link can't be opened from the phone.", loopback: "This address is on your computer. Open it in Preview." },
     menu: {
       title: "Chat options",
       find: "Find in chat",
@@ -636,14 +631,6 @@ export const strings = {
       math: "Draw formulas",
     },
     pullRequest: (number: number) => `Pull request #${number}`,
-    find: {
-      label: "Find in chat",
-      none: "No matches",
-      count: (index: number, count: number) => `${index} of ${count}`,
-      next: "Next match",
-      previous: "Previous match",
-      close: "Close find",
-    },
     announce: {
       started: "The agent is working.",
       waiting: "The agent needs your answer.",

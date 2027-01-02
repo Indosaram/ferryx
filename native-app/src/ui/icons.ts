@@ -32,6 +32,7 @@ export const icons = {
   forward: { ios: "arrow.right", android: "\ue5c8" },
   fullscreen: { ios: "arrow.up.backward.and.arrow.down.forward", android: "\ue5d0" },
   globe: { ios: "globe", android: "\ue80b" },
+  image: { ios: "photo", android: "\ue3f4" },
   keyboard: { ios: "keyboard", android: "\ue312" },
   link: { ios: "link", android: "\ue157" },
   lock: { ios: "lock", android: "\ue897" },

@@ -5,7 +5,7 @@ import type { HostImage } from "./requests";
 import type { ImageRef, PayloadRef, PayloadResult } from "./shared";
 
 export type Picture = { readonly ref: ImageRef; readonly preview: HostImage | null };
-export type MessageText = { readonly entry: string; readonly text: string; readonly mine: boolean };
+export type MessageText = { readonly entry: string; readonly text: string };
 
 export interface ChatActions {
   /** Without it the computer serves no more than what the history carries. */
@@ -14,11 +14,16 @@ export interface ChatActions {
   readonly loadImage: ((ref: ImageRef, original: boolean) => Promise<HostImage>) | null;
   openLink(href: string): void;
   openPicture(picture: Picture): void;
-  pictureActions(picture: Picture): void;
-  messageActions(message: MessageText): void;
-  quote(message: MessageText): void;
+  sharePicture(picture: Picture): void;
+  copyPicture(picture: Picture): void;
+  /** Shows the message so that a part of it can be selected, copied and quoted. */
+  selectText(message: MessageText): void;
+  /** Null while nothing can be written. */
+  readonly quote: ((message: MessageText) => void) | null;
   copy(text: string): Promise<boolean>;
   toggleWork(entry: string): void;
+  /** What was opened or closed by hand, by its key: a row that scrolls away is not there to remember it. */
+  readonly folds: Map<string, boolean>;
 }
 
 export interface ChatLook {
@@ -38,6 +43,20 @@ export function useActions(): ChatActions {
   return actions;
 }
 export const useChatLook = (): ChatLook => useContext(LookContext);
+
+/** Open or closed: as the person left it, and until then as `automatic` says. */
+export function useFold(key: string, automatic: boolean): readonly [open: boolean, toggle: () => void] {
+  const { folds } = useActions();
+  const [own, setOwn] = useState(folds.get(key));
+  const open = own ?? automatic;
+  return [
+    open,
+    () => {
+      folds.set(key, !open);
+      setOwn(!open);
+    },
+  ];
+}
 
 const COPIED_MS = 1_600;
 
