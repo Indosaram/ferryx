@@ -3,14 +3,26 @@ package com.ferryx.terminal
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentProvider
+import android.content.ContentValues
 import android.content.Context
+import android.database.Cursor
+import android.net.Uri
 import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.view.ActionMode
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputContentInfo
+import android.widget.FrameLayout
+import android.widget.PopupMenu
 import expo.modules.kotlin.AppContext
+import io.mockk.every
 import io.mockk.mockk
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
@@ -18,9 +30,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.CoroutineScope
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -29,6 +43,8 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowContentResolver
+import java.io.File
 import java.time.Duration
 import kotlin.coroutines.CoroutineContext
 
@@ -565,5 +581,132 @@ class TerminalViewInputTest {
     key(KeyEvent.KEYCODE_C, CTRL or SHIFT)
     assertEquals("see", clipboard.primaryClip?.getItemAt(0)?.text?.toString())
     assertEvents()
+  }
+
+  @Test
+  fun replacingAnEmojiSharingAHighSurrogateSendsTheWholeReplacement() {
+    val sink = InputSink()
+    assertEquals("\uD83D\uDE00", sink.update("\uD83D\uDE00", 2))
+    assertEquals("\u007F\uD83D\uDE01", sink.update("\uD83D\uDE01", 2))
+  }
+
+  @Test
+  fun chordsUseTheActiveLatinLayoutAndFallBackForNonAscii() {
+    // AZERTY: physical Z is W, physical Q is A, physical 2 is é.
+    plain[KeyEvent.KEYCODE_Z] = 'w'.code
+    plain[KeyEvent.KEYCODE_Q] = 'a'.code
+    plain[KeyEvent.KEYCODE_2] = 'é'.code
+    key(KeyEvent.KEYCODE_Z, CTRL)
+    key(KeyEvent.KEYCODE_Q, ALT)
+    key(KeyEvent.KEYCODE_2, CTRL)
+    assertEvents("input:\u0017", "input:\u001Ba", "input:\u0000")
+  }
+
+  @Test
+  fun backspaceAtOffsetZeroOfNonEmptyFieldSendsDeleteToProgram() {
+    keyboard.commitText("abc", 1)
+    assertEvents("input:abc")
+    keyboard.setSelection(0, 0)
+    keyboard.deleteSurroundingText(1, 0)
+    assertEvents("input:\u007F")
+    keyboard.commitText("abc", 1)
+    assertEvents("input:abc")
+    keyboard.setSelection(0, 0)
+    keyboard.deleteSurroundingTextInCodePoints(1, 0)
+    assertEvents("input:\u007F")
+  }
+
+  @Test
+  fun restrictedContentUrisDoNotCrashPasteOrCommitContent() {
+    val authority = "restricted.terminal.test"
+    ShadowContentResolver.registerProviderInternal(authority, object : ContentProvider() {
+      override fun onCreate() = true
+      override fun getType(uri: Uri): String = throw SecurityException("denied")
+      override fun query(uri: Uri, p: Array<out String>?, s: String?, a: Array<out String>?, o: String?): Cursor? = null
+      override fun insert(uri: Uri, v: ContentValues?): Uri? = null
+      override fun delete(uri: Uri, s: String?, a: Array<out String>?) = 0
+      override fun update(uri: Uri, v: ContentValues?, s: String?, a: Array<out String>?) = 0
+    })
+    val uri = Uri.parse("content://$authority/image.png")
+    val clipboard = view.context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    clipboard.setPrimaryClip(ClipData.newRawUri("", uri))
+    view.pasteClipboard()
+    assertEvents("paste:$uri")
+
+    val content = mockk<InputContentInfo>(relaxed = true)
+    every { content.requestPermission() } throws SecurityException("denied")
+    assertFalse(keyboard.commitContent(content, InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION, null))
+  }
+
+  @Test
+  fun selectAllDoesNotOpenMenuAfterReset() {
+    var started = 0
+    var lastCallback: ActionMode.Callback? = null
+    var lastMode: ActionMode? = null
+    var lastMenu: android.view.Menu? = null
+    val host = object : FrameLayout(view.context) {
+      override fun startActionModeForChild(originalView: View, callback: ActionMode.Callback, type: Int): ActionMode {
+        started++
+        lastCallback = callback
+        val mode = mockk<ActionMode>(relaxed = true)
+        val menu = PopupMenu(context, this).menu
+        callback.onCreateActionMode(mode, menu)
+        lastMode = mode
+        lastMenu = menu
+        return mode
+      }
+    }
+    (view.parent as ViewGroup).removeView(view)
+    host.addView(view)
+    (view.context as Activity).setContentView(host)
+    show()
+    val row = view.boundsOf(0)
+    touch(MotionEvent.ACTION_DOWN, 1f, row.exactCenterY(), 0)
+    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(LONG_PRESS_MS + 10))
+    touch(MotionEvent.ACTION_UP, 1f, row.exactCenterY(), LONG_PRESS_MS + 20)
+    assertEquals(1, started)
+    val selectAllTitle = view.context.getText(android.R.string.selectAll)
+    val selectAll = (0 until lastMenu!!.size()).map { lastMenu!!.getItem(it) }.first { it.title == selectAllTitle }
+    lastCallback!!.onActionItemClicked(lastMode, selectAll)
+    view.reset()
+    shadowOf(Looper.getMainLooper()).idle()
+    assertEquals(1, started)
+  }
+
+  @Test
+  fun asciiWithEmojiPresentationIsNotSplitAsAscii() {
+    view.decoding = Dispatchers.Unconfined
+    val frame = """{"type":"grid","cols":4,"rows":1,"cursor":{"x":0,"y":0,"visible":true,"blinking":false,"wideTail":false,"visualStyle":"block"},
+      "lines":[{"index":0,"runs":[{"text":"1\uFE0F","fg":null,"bg":null,"attrs":0,"cells":2}]}]}"""
+    CoroutineScope(Dispatchers.Unconfined).async(start = CoroutineStart.UNDISPATCHED) { view.applyFrame(frame) }
+    val line = view.screen!!.lines[0]
+    assertEquals(0, line.offsetAt(1))
+    assertEquals(0..1, line.columnsAt(0))
+    assertEquals("1\uFE0F", line.textBetween(1, 1))
+  }
+
+  @Test
+  fun pastedImagesValidatesRangeAndHandlesEvictedCacheFile() {
+    val source = File.createTempFile("paste-test", ".png", view.context.cacheDir).apply { writeBytes(byteArrayOf(1, 2, 3)) }
+    val authority = "image.terminal.test"
+    ShadowContentResolver.registerProviderInternal(authority, object : ContentProvider() {
+      override fun onCreate() = true
+      override fun getType(uri: Uri) = "image/png"
+      override fun openFile(uri: Uri, mode: String) = ParcelFileDescriptor.open(source, ParcelFileDescriptor.MODE_READ_ONLY)
+      override fun query(uri: Uri, p: Array<out String>?, s: String?, a: Array<out String>?, o: String?): Cursor? = null
+      override fun insert(uri: Uri, v: ContentValues?): Uri? = null
+      override fun delete(uri: Uri, s: String?, a: Array<out String>?) = 0
+      override fun update(uri: Uri, v: ContentValues?, s: String?, a: Array<out String>?) = 0
+    })
+    try {
+      val kept = PastedImages.keep(view.context, Uri.parse("content://$authority/pic.png"))!!
+      assertThrows(IllegalArgumentException::class.java) { PastedImages.read(kept.token, -1, 1) }
+      assertThrows(IllegalArgumentException::class.java) { PastedImages.read(kept.token, 0, -1) }
+      assertTrue(File(File(view.context.cacheDir, "terminal-pastes"), kept.token).delete())
+      assertThrows(ImageGoneException::class.java) { PastedImages.read(kept.token, 0, 3) }
+    } finally {
+      PastedImages.clear(view.context)
+      source.delete()
+    }
   }
 }

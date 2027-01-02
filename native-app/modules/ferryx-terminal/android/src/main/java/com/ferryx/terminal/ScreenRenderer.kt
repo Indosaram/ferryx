@@ -183,7 +183,7 @@ internal class ScreenRenderer(private val symbols: Typeface? = null) {
   private fun drawSpan(canvas: Canvas, span: Span) {
     val left = (span.column * cellWidth).toFloat()
     val first = span.text[0]
-    if (first < '\u007F' && span.text.length == span.cells) {
+    if (span.text.length == span.cells && span.text.all { it < '\u007F' }) {
       if (span.text.isBlank()) return
       text.textScaleX = letterScale
       canvas.drawText(span.text, left, baseline, text)

@@ -27,6 +27,7 @@ enum PastedImages {
   }
 
   static func read(_ token: String, offset: Int, length: Int) throws -> String {
+    guard offset >= 0, length >= 0 else { throw CocoaError(.fileReadUnknown) }
     let file = try FileHandle(forReadingFrom: url(token))
     defer { try? file.close() }
     try file.seek(toOffset: UInt64(offset))

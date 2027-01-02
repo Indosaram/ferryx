@@ -84,6 +84,7 @@ internal class InputSink {
 
   private fun advance(line: String, settled: Int): String {
     var kept = sent.commonPrefixWith(line).length
+    if (kept > 0 && Character.isHighSurrogate(sent[kept - 1])) kept--
     // A backspace removes a letter together with its accents, so a changed accent takes its letter along.
     while (kept in 1..<sent.length && isZeroWidth(sent.codePointAt(kept))) kept = sent.offsetByCodePoints(kept, -1)
     val output = StringBuilder()

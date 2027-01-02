@@ -55,7 +55,7 @@ internal fun Line.textBetween(first: Int, last: Int): String = buildString {
 }
 
 /** A stretch of ASCII has one character in each cell. */
-private val Span.isLetters get() = text.length == cells && text[0] < '\u007F'
+private val Span.isLetters get() = text.length == cells && text.all { it < '\u007F' }
 
 /** A line of the program, which may fill several rows. Frames leave out blanks at the end of a row; here they count. */
 internal class LogicalLine(private val screen: Screen, row: Int) {

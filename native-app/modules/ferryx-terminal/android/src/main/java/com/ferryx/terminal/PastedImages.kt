@@ -6,6 +6,7 @@ import android.net.Uri
 import android.util.Base64
 import expo.modules.kotlin.exception.CodedException
 import java.io.File
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.RandomAccessFile
 import java.util.UUID
@@ -35,7 +36,7 @@ internal object PastedImages {
   /** Copies the picture at [uri], which the app may lose its access to. Null if it is none or cannot be read. */
   fun keep(context: Context, uri: Uri): Kept? {
     val resolver: ContentResolver = context.contentResolver
-    val type = resolver.getType(uri)?.takeIf { it in IMAGE_TYPES } ?: return null
+    val type = try { resolver.getType(uri) } catch (_: SecurityException) { null }?.takeIf { it in IMAGE_TYPES } ?: return null
     val token = UUID.randomUUID().toString()
     val file = File(directory(context).apply { mkdirs() }, token)
     try {
@@ -64,12 +65,18 @@ internal object PastedImages {
   }
 
   fun read(token: String, offset: Long, length: Int): String {
+    if (offset < 0 || length < 0) throw IllegalArgumentException("Invalid range")
     val file = files[token] ?: throw ImageGoneException()
-    return RandomAccessFile(file, "r").use {
-      val bytes = ByteArray(minOf(length.toLong(), maxOf(0, it.length() - offset)).toInt())
-      it.seek(offset)
-      it.readFully(bytes)
-      Base64.encodeToString(bytes, Base64.NO_WRAP)
+    return try {
+      RandomAccessFile(file, "r").use {
+        val bytes = ByteArray(minOf(length.toLong(), maxOf(0, it.length() - offset)).toInt())
+        it.seek(offset)
+        it.readFully(bytes)
+        Base64.encodeToString(bytes, Base64.NO_WRAP)
+      }
+    } catch (_: FileNotFoundException) {
+      files.remove(token)
+      throw ImageGoneException()
     }
   }
 

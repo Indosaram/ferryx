@@ -340,6 +340,7 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
     .minByOrNull { it.second }?.first
 
   private fun showSelectionMenu() {
+    if (selection == null || !isAttachedToWindow) return
     menu.show(
       listOf(
         MenuAction(context.getText(android.R.string.copy)) { copySelection() },
@@ -695,7 +696,8 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     val item = clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0) ?: return false
     val uri = item.uri
-    if (uri != null && context.contentResolver.getType(uri) in IMAGE_TYPES) {
+    val type = if (uri != null) try { context.contentResolver.getType(uri) } catch (_: SecurityException) { null } else null
+    if (uri != null && type in IMAGE_TYPES) {
       pasteImage(uri)
       return true
     }
@@ -750,28 +752,30 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
   private fun chord(keyCode: Int, event: KeyEvent): Boolean {
     val ctrl = event.isCtrlPressed
     if (ctrl && event.isAltPressed) return false
+    val unicode = unicodeOf(event, event.metaState and (KeyEvent.META_CTRL_MASK or KeyEvent.META_ALT_MASK).inv())
     val char = when {
+      unicode in 0x20..0x7E -> unicode.toChar()
       // Letters and digits come from the key, so that they stay Latin on a Korean or Russian layout.
       // What Shift makes of a digit is the layout's to say.
       keyCode in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_Z -> 'a' + (keyCode - KeyEvent.KEYCODE_A)
       keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 && !event.isShiftPressed -> '0' + (keyCode - KeyEvent.KEYCODE_0)
-      else -> unicodeOf(event, event.metaState and (KeyEvent.META_CTRL_MASK or KeyEvent.META_ALT_MASK).inv())
-        .takeIf { it in 0x20..0x7E }?.toChar() ?: return false
+      else -> return false
     }
     if (!ctrl) {
       press(metaSequence(if (event.isShiftPressed) char.uppercaseChar() else char))
       return true
     }
+    val lower = char.lowercaseChar()
     // Ctrl+V pastes and Ctrl+Shift+C is left for copying, as in the web client.
-    if (char == 'v') {
+    if (lower == 'v') {
       pasteClipboard()
       return true
     }
-    if (char == 'c' && event.isShiftPressed) {
+    if (lower == 'c' && event.isShiftPressed) {
       copySelection()
       return true
     }
-    press(controlCharacter(char) ?: return false)
+    press(controlCharacter(lower) ?: return false)
     return true
   }
 

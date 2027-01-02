@@ -24,7 +24,13 @@ internal class TerminalInputConnection(private val view: TerminalView) : BaseInp
   /** A picture from the keyboard, or from its clipboard. */
   @RequiresApi(Build.VERSION_CODES.N_MR1)
   override fun commitContent(content: InputContentInfo, flags: Int, options: Bundle?): Boolean {
-    if (flags and INPUT_CONTENT_GRANT_READ_URI_PERMISSION != 0) content.requestPermission()
+    if (flags and INPUT_CONTENT_GRANT_READ_URI_PERMISSION != 0) {
+      try {
+        content.requestPermission()
+      } catch (_: Exception) {
+        return false
+      }
+    }
     view.pasteImage(content.contentUri) { content.releasePermission() }
     return true
   }
@@ -93,12 +99,20 @@ internal class TerminalInputConnection(private val view: TerminalView) : BaseInp
 
   override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
     forget()
-    return if (view.field.isEmpty()) deleteForProgram(beforeLength) else super.deleteSurroundingText(beforeLength, afterLength)
+    return if (view.field.isEmpty() || (Selection.getSelectionEnd(view.field) <= 0 && afterLength == 0)) {
+      deleteForProgram(beforeLength)
+    } else {
+      super.deleteSurroundingText(beforeLength, afterLength)
+    }
   }
 
   override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
     forget()
-    return if (view.field.isEmpty()) deleteForProgram(beforeLength) else super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+    return if (view.field.isEmpty() || (Selection.getSelectionEnd(view.field) <= 0 && afterLength == 0)) {
+      deleteForProgram(beforeLength)
+    } else {
+      super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+    }
   }
 
   /** With nothing of the keyboard's own left to delete, a backspace is for the program. */

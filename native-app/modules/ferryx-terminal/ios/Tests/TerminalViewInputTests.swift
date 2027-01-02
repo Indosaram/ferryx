@@ -585,4 +585,11 @@ final class TerminalViewInputTests: XCTestCase {
     show()
     XCTAssertEqual(view.accessibilityElements?.compactMap { ($0 as? UIAccessibilityElement)?.accessibilityLabel }, ["ab c"])
   }
+
+  func testPastedImagesRejectsNegativeRange() throws {
+    let kept = try PastedImages.keep(Data([1, 2, 3]), mimeType: "image/png")
+    defer { PastedImages.discard(kept.token) }
+    XCTAssertThrowsError(try PastedImages.read(kept.token, offset: -1, length: 1))
+    XCTAssertThrowsError(try PastedImages.read(kept.token, offset: 0, length: -1))
+  }
 }
