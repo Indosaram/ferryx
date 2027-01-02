@@ -174,7 +174,7 @@ public final class TerminalView: ExpoView, UITextInput {
   var menuLabels: [String: String] = [:]
 
   /// How much of the screen is out of view above.
-  private var hidden: CGFloat { screen.map { viewport.top($0, height: bounds.height, cellHeight: renderer.cellHeight) } ?? 0 }
+  private var scrolledOff: CGFloat { screen.map { viewport.top($0, height: bounds.height, cellHeight: renderer.cellHeight) } ?? 0 }
 
   /// Applies a `grid` or `gridDiff` frame. Resolves with the time it was drawn, on the clock of `now`,
   /// or with nil if the terminal is out of sight.
@@ -197,7 +197,7 @@ public final class TerminalView: ExpoView, UITextInput {
 
   private func show(_ frame: GridFrame, _ promise: Promise) {
     let previous = screen
-    let before = hidden
+    let before = scrolledOff
     let next = Screen(after: previous, frame)
     // A selection stands for its text. Output that changes it must not be copied in its place.
     if let range = marks.selection, previous?.text(in: range) != next.text(in: range) { select(nil) }
@@ -206,11 +206,11 @@ public final class TerminalView: ExpoView, UITextInput {
     if previous?.bracketedPaste != next.bracketedPaste || previous?.search != next.search {
       onModes(["bracketedPaste": next.bracketedPaste, "search": next.search])
     }
-    let hidden = hidden
-    let partial = frame.isDiff && previous.map { $0.rows == next.rows && $0.cols == next.cols } == true && before == hidden
+    let scrolledOff = scrolledOff
+    let partial = frame.isDiff && previous.map { $0.rows == next.rows && $0.cols == next.cols } == true && before == scrolledOff
     if partial {
       renderer.invalidate(rows: frame.lines.map(\.row))
-      for row in frame.lines.map(\.row) + [previous!.cursor.row, next.cursor.row] { setNeedsDisplay(rect(ofRow: row, hidden: hidden)) }
+      for row in frame.lines.map(\.row) + [previous!.cursor.row, next.cursor.row] { setNeedsDisplay(rect(ofRow: row, scrolledOff: scrolledOff)) }
     } else {
       renderer.invalidateAll()
       setNeedsDisplay()
@@ -238,9 +238,9 @@ public final class TerminalView: ExpoView, UITextInput {
   }
 
   private func abandon(upTo number: Int) {
-    let hidden = undrawn.filter { $0.number <= number }
+    let scrolledOff = undrawn.filter { $0.number <= number }
     undrawn.removeAll { $0.number <= number }
-    hidden.forEach { $0.promise.resolve(nil as Double?) }
+    scrolledOff.forEach { $0.promise.resolve(nil as Double?) }
   }
 
   @objc private func enteredBackground() {
@@ -261,8 +261,8 @@ public final class TerminalView: ExpoView, UITextInput {
   }
 
   /// The row with its neighbours, whose tall letters may reach into it.
-  private func rect(ofRow row: Int, hidden: CGFloat) -> CGRect {
-    CGRect(x: 0, y: CGFloat(row - 1) * renderer.cellHeight - hidden, width: bounds.width, height: renderer.cellHeight * 3)
+  private func rect(ofRow row: Int, scrolledOff: CGFloat) -> CGRect {
+    CGRect(x: 0, y: CGFloat(row - 1) * renderer.cellHeight - scrolledOff, width: bounds.width, height: renderer.cellHeight * 3)
   }
 
   /// Forgets the screen, for a terminal that now shows another session.
@@ -281,7 +281,7 @@ public final class TerminalView: ExpoView, UITextInput {
   public override func draw(_ rect: CGRect) {
     guard let context = UIGraphicsGetCurrentContext() else { return }
     renderer.draw(
-      context, dirty: rect, origin: CGPoint(x: viewport.left, y: hidden), screen: screen, marks: marks, pending: sink.pending, cursorShown: cursorShown
+      context, dirty: rect, origin: CGPoint(x: viewport.left, y: scrolledOff), screen: screen, marks: marks, pending: sink.pending, cursorShown: cursorShown
     )
     for handle in Handle.allCases { draw(handle, context) }
     guard !undrawn.isEmpty else { return }
@@ -337,7 +337,7 @@ public final class TerminalView: ExpoView, UITextInput {
     blink = Timer.scheduledTimer(withTimeInterval: blinkSeconds, repeats: true) { [weak self] _ in
       guard let self, let screen = self.screen else { return }
       self.cursorShown.toggle()
-      self.setNeedsDisplay(self.rect(ofRow: screen.cursor.row, hidden: self.hidden))
+      self.setNeedsDisplay(self.rect(ofRow: screen.cursor.row, scrolledOff: self.hidden))
     }
   }
 
@@ -356,13 +356,13 @@ public final class TerminalView: ExpoView, UITextInput {
   private func cell(x: CGFloat, y: CGFloat) -> Cell? {
     guard let screen else { return nil }
     return Cell(
-      row: min(max(Int((y + hidden) / renderer.cellHeight), 0), screen.lines.count - 1),
+      row: min(max(Int((y + scrolledOff) / renderer.cellHeight), 0), screen.lines.count - 1),
       column: min(max(Int((x + viewport.left) / renderer.cellWidth), 0), screen.cols - 1)
     )
   }
 
   fileprivate func bounds(ofRow row: Int) -> CGRect {
-    CGRect(x: 0, y: CGFloat(row) * renderer.cellHeight - hidden, width: bounds.width, height: renderer.cellHeight).intersection(bounds)
+    CGRect(x: 0, y: CGFloat(row) * renderer.cellHeight - scrolledOff, width: bounds.width, height: renderer.cellHeight).intersection(bounds)
   }
 
   /// Where the round part of a handle is: below the edge of the selection that it moves.
@@ -370,7 +370,7 @@ public final class TerminalView: ExpoView, UITextInput {
     guard let screen, let range = marks.selection else { return nil }
     let row = handle == .start ? range.start.row : range.end.row
     let column = handle == .start ? range.start.column : min(range.end.column, screen.cols - 1) + 1
-    return CGPoint(x: CGFloat(column) * renderer.cellWidth - viewport.left, y: CGFloat(row + 1) * renderer.cellHeight - hidden + handleRadius)
+    return CGPoint(x: CGFloat(column) * renderer.cellWidth - viewport.left, y: CGFloat(row + 1) * renderer.cellHeight - scrolledOff + handleRadius)
   }
 
   private func draw(_ handle: Handle, _ context: CGContext) {
@@ -485,7 +485,7 @@ public final class TerminalView: ExpoView, UITextInput {
     recognizer.setTranslation(.zero, in: self)
   }
 
-  /// Moves what is hidden into view first, then asks the host for other rows.
+  /// Moves what is scrolledOff into view first, then asks the host for other rows.
   private func scroll(_ distance: CGFloat) {
     guard let screen else { return }
     let rest = viewport.dragDown(distance, screen, height: bounds.height, cellHeight: renderer.cellHeight)
@@ -635,7 +635,7 @@ public final class TerminalView: ExpoView, UITextInput {
 
   private func redrawCursorRow() {
     guard let screen else { return setNeedsDisplay() }
-    setNeedsDisplay(CGRect(x: 0, y: CGFloat(screen.cursor.row) * renderer.cellHeight - hidden - renderer.cellHeight, width: bounds.width, height: renderer.cellHeight * 3))
+    setNeedsDisplay(CGRect(x: 0, y: CGFloat(screen.cursor.row) * renderer.cellHeight - scrolledOff - renderer.cellHeight, width: bounds.width, height: renderer.cellHeight * 3))
   }
 
   private func replace(_ range: NSRange, with text: String) {
@@ -801,7 +801,7 @@ public final class TerminalView: ExpoView, UITextInput {
   /// Where the keyboard puts its own popups: at the terminal's cursor.
   private var cursorRect: CGRect {
     guard let screen else { return CGRect(x: 0, y: 0, width: 1, height: renderer.cellHeight) }
-    return CGRect(x: CGFloat(screen.cursor.column) * renderer.cellWidth - viewport.left, y: CGFloat(screen.cursor.row) * renderer.cellHeight - hidden, width: 1, height: renderer.cellHeight)
+    return CGRect(x: CGFloat(screen.cursor.column) * renderer.cellWidth - viewport.left, y: CGFloat(screen.cursor.row) * renderer.cellHeight - scrolledOff, width: 1, height: renderer.cellHeight)
   }
 
   public func firstRect(for range: UITextRange) -> CGRect { cursorRect }
