@@ -1509,7 +1509,7 @@ async fn a_take_back_gives_the_terminal_the_size_of_the_desktop_that_took_it() {
         .terminal_service()
         .write_input(
             &session,
-            b"trap 'echo SIZE:$(stty size | tr \" \" x)' WINCH; echo AR''MED; while :; do sleep 0.1; done\r",
+            b"sh -c 'say() { echo SIZE:$(stty size | tr \" \" x); }; trap say WINCH; echo AR\"\"MED; while :; do sleep 0.1; done'\r",
         )
         .unwrap();
 
