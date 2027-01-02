@@ -100,6 +100,13 @@ exclude = [
     "src-tauri/tests/pty-input-native",
 ]
 
+# tauri-runtime-wry 2.11.4 as published, but for `DispatcherMainThreadContext::window_target`, which
+# is in an `Arc`. Published versions up to 2.12.5 clone tao's `Rc` on any thread with every app,
+# window and webview handle: lost counts freed it while in use and corrupted the heap. A tauri
+# upgrade needs the same change again until upstream has it.
+[patch.crates-io]
+tauri-runtime-wry = { path = "src-tauri/vendor/tauri-runtime-wry" }
+
 [profile.release]
 lto = "thin"
 # Parallel LLVM codegen across 16 CGUs while ThinLTO still optimizes across units.
