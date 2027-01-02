@@ -112,13 +112,26 @@ async fn goal_of_ledger(pool: &SqlitePool, run_state: &str) {
     .unwrap();
     sqlx::query(
         "INSERT INTO supervisor_execution_bindings(goal_id, kind, host_id, generation, updated_at)
-         SELECT goal_id, 'pty', 'local', 1, 'now' FROM supervisor_goals
-          WHERE lane_key = 'ledger'",
+         SELECT g.goal_id, 'pty', COALESCE(l.host_id, 'local'), 1, 'now'
+           FROM supervisor_goals g JOIN lanes l ON l.key = g.lane_key
+          WHERE g.lane_key = 'ledger'",
     )
     .execute(pool)
     .await
     .unwrap();
     put_ledger(pool, run_state).await;
+    // The goal runs in the lane's own pane.
+    for table in ["supervisor_execution_bindings", "supervisor_dispatches"] {
+        sqlx::query(&format!(
+            "UPDATE {table} SET provider_session_id = (SELECT omo_thread_id FROM lanes
+                      WHERE key = 'ledger')
+              WHERE provider_session_id IS NOT NULL
+                AND goal_id = (SELECT goal_id FROM supervisor_goals WHERE lane_key = 'ledger')"
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
 }
 
 /// Puts the goal of `ledger` where `run_state` shows it.

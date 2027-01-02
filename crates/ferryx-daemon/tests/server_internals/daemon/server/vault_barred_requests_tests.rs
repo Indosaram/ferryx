@@ -72,6 +72,7 @@ fn a_vault_off_pane_reaches_only_its_own_pane_and_its_children_never_another_per
             text: "hi".into(),
             request_id: None,
             expected_conversation_id: None,
+            receipt: false,
         }),
         control(Op::Deliver {
             session_id: "channel-b".into(),

@@ -255,7 +255,7 @@ async fn a_paused_lane_is_left_parked() {
     let report = reconcile_open_lanes(
         &pool,
         &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
-        &FakeProbe::with_alive(&["s1"]),
+        &FakeProbe::with_alive(&["testkit-session"]),
         None,
     )
     .await
