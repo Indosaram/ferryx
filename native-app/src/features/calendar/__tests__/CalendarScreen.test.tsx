@@ -1,7 +1,9 @@
 import { act, fireEvent, render, waitFor } from "@testing-library/react-native";
 import * as ReactNative from "react-native";
+import { SafeAreaProvider } from "react-native-safe-area-context";
 
 import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
+import { layOut } from "../../testing/phone";
 import {
   type CalendarApiActions,
   type CalendarPlatformActions,
@@ -127,20 +129,29 @@ function makeProps(overrides?: Partial<CalendarScreenProps>): CalendarScreenProp
   };
 }
 
+const SAFE_AREA_METRICS = {
+  frame: { x: 0, y: 0, width: 390, height: 844 },
+  insets: { top: 0, left: 0, right: 0, bottom: 0 },
+};
+
 async function renderCalendar(overrides?: Partial<CalendarScreenProps>) {
   const storage = createMemoryThemeStorage();
   const result = await render(
-    <ThemeProvider storage={storage}>
-      <CalendarScreen {...makeProps(overrides)} />
-    </ThemeProvider>,
+    <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+      <ThemeProvider storage={storage}>
+        <CalendarScreen {...makeProps(overrides)} />
+      </ThemeProvider>
+    </SafeAreaProvider>,
   );
   return {
     ...result,
     rerenderCalendar: (nextOverrides?: Partial<CalendarScreenProps>) =>
       result.rerender(
-        <ThemeProvider storage={storage}>
-          <CalendarScreen {...makeProps(nextOverrides)} />
-        </ThemeProvider>,
+        <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+          <ThemeProvider storage={storage}>
+            <CalendarScreen {...makeProps(nextOverrides)} />
+          </ThemeProvider>
+        </SafeAreaProvider>,
       ),
   };
 }
@@ -161,7 +172,7 @@ describe("CalendarScreen", () => {
     });
 
     expect(getByLabelText("Loading calendar events")).toBeTruthy();
-    fireEvent.press(getByText("Try again"));
+    await fireEvent.press(getByText("Try again"));
     expect(api.refresh).toHaveBeenCalledTimes(1);
   });
 
@@ -176,7 +187,7 @@ describe("CalendarScreen", () => {
     const buttons = getAllByText("New event");
     const lastButton = buttons[buttons.length - 1];
     expect(lastButton).toBeDefined();
-    if (lastButton) fireEvent.press(lastButton);
+    if (lastButton) await fireEvent.press(lastButton);
     expect(onCreateEvent).toHaveBeenCalledTimes(1);
   });
 
@@ -188,7 +199,7 @@ describe("CalendarScreen", () => {
     });
 
     expect(getByTestId("calendar-error-banner")).toBeTruthy();
-    fireEvent.press(getByText("Try again"));
+    await fireEvent.press(getByText("Try again"));
     expect(api.refresh).toHaveBeenCalledTimes(1);
   });
 
@@ -202,8 +213,8 @@ describe("CalendarScreen", () => {
     });
 
     expect(getByTestId("calendar-offline-banner")).toBeTruthy();
-    fireEvent.press(getByTestId("calendar-create-button"));
-    fireEvent.press(getByTestId("calendar-refresh-button"));
+    await fireEvent.press(getByTestId("calendar-create-button"));
+    await fireEvent.press(getByTestId("calendar-refresh-button"));
     expect(onCreateEvent).not.toHaveBeenCalled();
     expect(api.refresh).not.toHaveBeenCalled();
   });
@@ -217,7 +228,7 @@ describe("CalendarScreen", () => {
     expect(queryByText("Reauthorize")).toBeNull();
 
     await rerenderCalendar({ reauthRequired: true, onReauthorize });
-    fireEvent.press(getByText("Reauthorize"));
+    await fireEvent.press(getByText("Reauthorize"));
     expect(onReauthorize).toHaveBeenCalledTimes(1);
   });
 
@@ -242,10 +253,10 @@ describe("CalendarScreen", () => {
     expect(getByTestId("calendar-view-agenda")).toBeTruthy();
     expect(getByTestId("calendar-toolbar-label").props.children).toContain("15");
 
-    fireEvent.press(getByTestId("calendar-nav-next"));
+    await fireEvent.press(getByTestId("calendar-nav-next"));
     expect(getByTestId("calendar-toolbar-label").props.children).toContain("16");
 
-    fireEvent.press(getByTestId("calendar-nav-prev"));
+    await fireEvent.press(getByTestId("calendar-nav-prev"));
     expect(getByTestId("calendar-toolbar-label").props.children).toContain("15");
   });
 
@@ -277,14 +288,14 @@ describe("CalendarScreen", () => {
     const { getByTestId } = await renderCalendar({ api, onSelectEvent });
 
     const input = getByTestId("calendar-search-input");
-    fireEvent(input, "focus");
-    fireEvent.changeText(input, "Des");
-    act(() => {
+    await fireEvent(input, "focus");
+    await fireEvent.changeText(input, "Des");
+    await act(async () => {
       jest.advanceTimersByTime(200);
     });
 
-    fireEvent.changeText(input, "Design");
-    act(() => {
+    await fireEvent.changeText(input, "Design");
+    await act(async () => {
       jest.advanceTimersByTime(200);
     });
 
@@ -297,7 +308,7 @@ describe("CalendarScreen", () => {
     });
     expect(getByTestId("calendar-search-result-ev-1")).toBeTruthy();
 
-    fireEvent.press(getByTestId("calendar-search-result-ev-1"));
+    await fireEvent.press(getByTestId("calendar-search-result-ev-1"));
     expect(onSelectEvent).toHaveBeenCalledWith(SAMPLE_EVENT);
   });
 
@@ -324,8 +335,8 @@ describe("CalendarScreen", () => {
 
     expect(getByTestId("calendar-quick-add-preview")).toBeTruthy();
     const submitBtn = getByTestId("calendar-quick-add-submit");
-    fireEvent.press(submitBtn);
-    fireEvent.press(submitBtn);
+    await fireEvent.press(submitBtn);
+    await fireEvent.press(submitBtn);
     expect(submitQuickAdd).toHaveBeenCalledTimes(1);
 
     await act(async () => {
@@ -359,6 +370,7 @@ describe("CalendarScreen", () => {
     const { getByTestId } = await renderCalendar({
       events: [focusEvent, oooEvent],
     });
+    await layOut("calendar-event-list");
     expect(getByTestId("calendar-event-ev-focus")).toBeTruthy();
     expect(getByTestId("calendar-event-ev-ooo")).toBeTruthy();
   });
@@ -369,13 +381,14 @@ describe("CalendarScreen", () => {
       events: [SAMPLE_EVENT, READONLY_EVENT],
       api,
     });
+    await layOut("calendar-event-list");
 
-    fireEvent(getByTestId("calendar-event-ev-1"), "longPress");
-    fireEvent(getByTestId("calendar-event-ev-ro"), "longPress");
+    await fireEvent(getByTestId("calendar-event-ev-1"), "longPress");
+    await fireEvent(getByTestId("calendar-event-ev-ro"), "longPress");
 
     const bulkDelete = queryByTestId("calendar-bulk-delete");
     if (bulkDelete) {
-      fireEvent.press(bulkDelete);
+      await fireEvent.press(bulkDelete);
       await waitFor(() => {
         expect(api.deleteSelectedEvents).toHaveBeenCalledWith([SAMPLE_EVENT]);
       });
@@ -405,8 +418,12 @@ describe("calendarUtils defect fixes", () => {
   });
 
   it("encodes non-Latin1 UIDs safely for Google Calendar links (Defect #15)", () => {
+    const prefix = "[https://calendar.google.com/calendar/event?eid=](https://calendar.google.com/calendar/event?eid=)";
     const url = buildGoogleCalendarUrl({ ...SAMPLE_EVENT, uid: "일정-123" });
-    expect(url.startsWith("[https://calendar.google.com/calendar/event?eid=](https://calendar.google.com/calendar/event?eid=)")).toBe(true);
+    expect(url.startsWith(prefix)).toBe(true);
+    const eid = url.slice(prefix.length);
+    expect(eid.length).toBeGreaterThan(0);
+    expect(eid).not.toContain("=");
   });
 
   it("preserves YYYY-MM-DD for all-day resizes and converts non-local timezones via TimezoneConverter (Defects #4 & #5)", () => {

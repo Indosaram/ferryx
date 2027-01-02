@@ -481,6 +481,7 @@ describe("calendar controller: debounce, guards, mutations, ICS & offline queue"
 
     const p1 = controller.changeEventCalendar(ev, "cal-2");
     const p2 = controller.changeEventCalendar(ev, "cal-2");
+    await flushMicrotasks();
     expect(updateMock).toHaveBeenCalledTimes(1);
 
     finishUpdate?.();
