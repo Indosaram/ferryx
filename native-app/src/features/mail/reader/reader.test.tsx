@@ -1,0 +1,507 @@
+// The reader over a mail source of the test and a fake of the two web views.
+import { createNavigationContainerRef, NavigationContainer } from "@react-navigation/native";
+import { createNativeStackNavigator } from "@react-navigation/native-stack";
+import { act, fireEvent, render, screen, within } from "@testing-library/react-native";
+import * as Clipboard from "expo-clipboard";
+import { Alert, Linking } from "react-native";
+import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-context";
+
+import { fakeNetwork, manualClock, settle } from "../../../connection/testing/fakes";
+import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
+import { MailError, MailStoreProvider, type Wire } from "../data";
+import { createMailStore } from "../data/store";
+import { account, fakeMailSource, folder, message } from "../data/testing";
+import { UNDO_MS } from "./Notices";
+import { MailNoticeProvider, type ReaderParams, type ReaderPorts, ReaderPortsProvider, useReaderScreens } from "./screens";
+
+type Body = { kind: string; html: string; blockImages?: boolean; translation?: string[]; isDark?: boolean };
+const mockOffline = jest.fn<Promise<unknown>, [Body]>();
+const mockPrint = jest.fn<Promise<void>, [string, string]>();
+const mockTranslate = jest.fn<Promise<{ segments: string[]; from: string }>, [string[], string, string]>();
+const mockPlatform = { translates: false };
+
+jest.mock("expo", () => {
+  const actual = jest.requireActual("expo");
+  return {
+    ...actual,
+    requireNativeModule: (name: string) =>
+      name === "FerryxMailWebview"
+        ? {
+            async run(input: string) {
+              const { id, body } = JSON.parse(input);
+              return JSON.stringify({ id, body: await mockOffline(body) });
+            },
+            print: (...args: [string, string]) => mockPrint(...args),
+            translate: (...args: [string[], string, string]) => mockTranslate(...args),
+            get translates() {
+              return mockPlatform.translates;
+            },
+          }
+        : actual.requireNativeModule(name),
+    requireNativeView: () => "MessageView",
+  };
+});
+jest.mock("expo-clipboard", () => ({ setStringAsync: jest.fn(async () => true) }));
+
+const full = (number: number, more: Partial<Wire.Email> = {}): Wire.Email => ({
+  ...message(number, { is_read: true }), in_reply_to: null, to_addresses: "me@example.com", cc_addresses: null, bcc_addresses: null, body_text: `Plain ${number}`, body_html: null,
+  raw_size: 1, created_at: "", mdn_requested: null, ...more,
+});
+const pdf = (more: Partial<Wire.Attachment> = {}): Wire.Attachment => ({ id: "f1", part_id: "2", email_id: "m1", filename: "plan.pdf", mime_type: "application/pdf", size: 2048, content_id: null, ...more });
+
+type Answers = NonNullable<Parameters<typeof fakeMailSource>[0]>;
+const Stack = createNativeStackNavigator<ReaderParams & { Before: undefined }>();
+
+async function open(mails: Wire.Email[], { answers = {}, attachments = [], ports = {} }: { answers?: Answers; attachments?: Wire.Attachment[]; ports?: ReaderPorts } = {}) {
+  const fake = fakeMailSource({
+    ListAccounts: () => [account("a", { email: "me@example.com" })],
+    GetEmail: (id) => ({ email: mails.find((mail) => mail.id === id) as Wire.Email, attachments }),
+    ListThread: () => mails,
+    ListFolders: () => [folder("a-archive", "a", "Archive")],
+    ListEmailLabels: () => [],
+    ListLabels: () => [],
+    SearchContacts: () => [],
+    IsThreadMuted: () => false,
+    ...answers,
+  });
+  const store = createMailStore(fake.source, { clock: manualClock(), network: fakeNetwork() });
+  const navigation = createNavigationContainerRef<ReaderParams & { Before: undefined }>();
+  function Screens() {
+    const reader = useReaderScreens();
+    return (
+      <Stack.Navigator>
+        <Stack.Screen name="Before">{() => null}</Stack.Screen>
+        {reader}
+      </Stack.Navigator>
+    );
+  }
+  const view = await render(
+    <SafeAreaProvider initialMetrics={initialWindowMetrics}>
+      <ThemeProvider storage={createMemoryThemeStorage()}>
+        <MailStoreProvider store={store}>
+          <MailNoticeProvider>
+            <ReaderPortsProvider value={ports}>
+              <NavigationContainer ref={navigation}>
+                <Screens />
+              </NavigationContainer>
+            </ReaderPortsProvider>
+          </MailNoticeProvider>
+        </MailStoreProvider>
+      </ThemeProvider>
+    </SafeAreaProvider>,
+  );
+  await act(async () => {
+    navigation.navigate("MailMessage", { emailId: mails[0]?.id ?? "m1" });
+    await settle();
+  });
+  return { ...fake, navigation, view };
+}
+const press = async (target: Parameters<typeof fireEvent.press>[0]) => {
+  await fireEvent.press(target);
+  await act(settle);
+};
+const pageOf = () => screen.getByTestId("mail-html-body").props.page as { id: string; html: string; pictures: boolean };
+
+/** Answers the dialogs of the system with the button of this name. */
+const answerDialogs = (...names: string[]) =>
+  jest.spyOn(Alert, "alert").mockImplementation((_title, _message, buttons) => {
+    const name = names.shift();
+    buttons?.find(({ text }) => text === name)?.onPress?.();
+  });
+
+beforeEach(() => {
+  jest.clearAllMocks();
+  mockPlatform.translates = false;
+  mockOffline.mockImplementation(async ({ kind, html, blockImages }) =>
+    kind === "body" ? { html: `<safe>${html}`, blockedCount: blockImages ? 2 : 0, trackersBlocked: 1, trackerDomains: ["t.example"] } : kind === "segments" ? { segments: ["Hallo"] } : { html: "<print>" },
+  );
+  mockPrint.mockResolvedValue(undefined);
+});
+afterEach(() => {
+  jest.useRealTimers();
+  jest.restoreAllMocks();
+});
+
+describe("the text of a message", () => {
+  test("HTML is shown only after it was made safe, with pictures blocked until they are allowed", async () => {
+    await open([full(1, { body_html: "<p>raw</p>" })]);
+    expect(mockOffline).toHaveBeenCalledWith(expect.objectContaining({ kind: "body", html: "<p>raw</p>", blockImages: true, blockTrackers: true }));
+    expect(pageOf()).toEqual({ id: "m1", html: "<safe><p>raw</p>", pictures: false });
+    expect(screen.getByText("1 tracker blocked: t.example")).toBeTruthy();
+    await press(screen.getByTestId("mail-show-pictures"));
+    expect(mockOffline).toHaveBeenLastCalledWith(expect.objectContaining({ blockImages: false }));
+    expect(pageOf().pictures).toBe(true);
+  });
+
+  test("a message that cannot be made safe is shown as plain text, never raw", async () => {
+    mockOffline.mockRejectedValue(new Error("timeout"));
+    await open([full(1, { body_html: "<p>raw</p>" })]);
+    expect(screen.queryByTestId("mail-html-body")).toBeNull();
+    expect(screen.getByText("Plain 1")).toBeTruthy();
+    expect(screen.getByText(/could not be shown safely/)).toBeTruthy();
+  });
+
+  test("the view grows with its page, and news of another message changes nothing", async () => {
+    await open([full(1, { body_html: "<p>raw</p>" })]);
+    const view = () => screen.getByTestId("mail-html-body");
+    await fireEvent(view(), "height", { nativeEvent: { id: "m9", height: 900 } });
+    expect(view()).toHaveStyle({ height: 100 });
+    await fireEvent(view(), "height", { nativeEvent: { id: "m1", height: 700 } });
+    expect(view()).toHaveStyle({ height: 700 });
+    await fireEvent(view(), "height", { nativeEvent: { id: "m1", height: 90_000 } });
+    expect(view()).toHaveStyle({ height: 50_000 });
+    await fireEvent(view(), "failed", { nativeEvent: { id: "m1" } });
+    expect(screen.getByText("Plain 1")).toBeTruthy();
+  });
+
+  test("a tapped link opens only when it is secure", async () => {
+    const openURL = jest.spyOn(Linking, "openURL").mockResolvedValue(true);
+    const compose = jest.fn();
+    await open([full(1, { body_html: "<p>raw</p>" })], { ports: { compose } });
+    const tap = async (url: string) => {
+      await fireEvent(screen.getByTestId("mail-html-body"), "link", { nativeEvent: { id: "m1", url } });
+      await act(settle);
+    };
+    await tap("http://example.com/x");
+    expect(openURL).not.toHaveBeenCalled();
+    await press(screen.getByText("Copy link"));
+    expect(Clipboard.setStringAsync).toHaveBeenCalledWith("http://example.com/x");
+    await tap("javascript:alert(1)");
+    await tap("file:///etc/hosts");
+    expect(openURL).not.toHaveBeenCalled();
+    await tap("https://example.com/x");
+    expect(openURL).toHaveBeenCalledWith("https://example.com/x");
+    await tap("mailto:ada@example.com");
+    expect(compose).toHaveBeenCalledWith({ kind: "new", accountId: "a", to: "ada@example.com" });
+  });
+
+  test("a message without HTML shows its text, or the snippet", async () => {
+    await open([full(1, { body_text: null, snippet: "Only this" })]);
+    expect(screen.getByTestId("mail-plain-body")).toHaveTextContent("Only this");
+    expect(mockOffline).not.toHaveBeenCalled();
+  });
+});
+
+describe("a conversation", () => {
+  test("shows all messages oldest first and reads another one when it is opened", async () => {
+    const mails = [full(3), full(1), full(2)];
+    const { called } = await open(mails);
+    expect(screen.getAllByTestId(/^mail-message-/).map(({ props }) => props.testID)).toEqual(["mail-message-m1", "mail-message-m2", "mail-message-m3"]);
+    expect(screen.queryByText("Plain 1")).toBeNull();
+    await press(screen.getByTestId("mail-message-m1"));
+    expect(screen.getByText("Plain 1")).toBeTruthy();
+    expect(called("GetEmail")).toContainEqual(["m1"]);
+    await press(screen.getByTestId("mail-message-m1"));
+    expect(screen.queryByText("Plain 1")).toBeNull();
+  });
+
+  test("offers the older unread messages and opens them together", async () => {
+    await open([full(9), ...[1, 2, 3, 4, 5, 6, 7].map((number) => full(number, { is_read: false }))]);
+    expect(screen.queryByText("Plain 1")).toBeNull();
+    await press(screen.getByText("Open 2 older unread messages"));
+    expect(screen.getByText("Plain 1")).toBeTruthy();
+    expect(screen.queryByTestId("mail-open-older")).toBeNull();
+  });
+
+  test("keeps the open message when the others cannot be loaded", async () => {
+    await open([full(1)], { answers: { ListThread: () => Promise.reject(new Error("offline")) } });
+    expect(screen.getByText("Plain 1")).toBeTruthy();
+    expect(screen.getByText(/other messages of this conversation/)).toBeTruthy();
+  });
+
+  test("a failed message can be tried again, and a lost sign-in says so", async () => {
+    let error: Error | null = new MailError("IO", "disk");
+    const answers: Answers = { GetEmail: () => (error ? Promise.reject(error) : Promise.resolve({ email: full(1), attachments: [] })) };
+    await open([full(1)], { answers });
+    expect(screen.queryByText("disk")).toBeNull();
+    error = null;
+    await press(screen.getByText("Try again"));
+    expect(screen.getByText("Plain 1")).toBeTruthy();
+  });
+
+  test("names the account that has to sign in again", async () => {
+    const signIn = jest.fn();
+    await open([full(1)], { ports: { signIn }, answers: { GetEmail: () => Promise.reject(new MailError("MAIL_AUTH_REQUIRED", "x")) } });
+    expect(screen.getByText(/me@example.com has to be connected again/)).toBeTruthy();
+    await press(screen.getByText("Sign in again"));
+    expect(signIn).toHaveBeenCalledWith("a");
+  });
+});
+
+describe("the buttons", () => {
+  test("an archived message leaves at once and is moved only when the undo is over", async () => {
+    const { called, navigation } = await open([full(1)]);
+    jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate", "queueMicrotask"] });
+    await press(screen.getByTestId("mail-action-archive"));
+    expect(navigation.getCurrentRoute()?.name).toBe("Before");
+    expect(called("MoveEmail")).toEqual([]);
+    await act(async () => void jest.advanceTimersByTime(UNDO_MS));
+    await act(settle);
+    expect(called("MoveEmail")).toEqual([["m1", "a-archive"]]);
+  });
+
+  test("an undone delete deletes nothing", async () => {
+    const { called } = await open([full(1)]);
+    jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate", "queueMicrotask"] });
+    await press(screen.getByTestId("mail-action-delete"));
+    await press(screen.getByText("Undo"));
+    await act(async () => void jest.advanceTimersByTime(UNDO_MS * 2));
+    await act(settle);
+    expect(called("DeleteEmail")).toEqual([]);
+  });
+
+  test("without a trash folder it asks before it deletes for good", async () => {
+    const alert = answerDialogs("Delete for good");
+    const { called } = await open([full(1)], { answers: { DeleteEmail: () => Promise.reject(new MailError("MAIL_NO_TRASH", "x")) } });
+    jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate", "queueMicrotask"] });
+    await press(screen.getByTestId("mail-action-delete"));
+    await act(async () => void jest.advanceTimersByTime(UNDO_MS));
+    await act(settle);
+    expect(alert).toHaveBeenCalledTimes(1);
+    expect(called("PermanentDeleteEmail")).toEqual([["m1"]]);
+  });
+
+  test("an action that nobody carries out is not offered", async () => {
+    await open([full(1)]);
+    expect(screen.queryByTestId("mail-action-reply")).toBeNull();
+    expect(screen.queryByTestId("mail-action-forward")).toBeNull();
+    expect(screen.getByTestId("mail-action-star")).toBeTruthy();
+  });
+
+  test("a failed composer and a failed star say so", async () => {
+    const compose = jest.fn(() => Promise.reject(new Error("x")));
+    await open([full(1)], { ports: { compose }, answers: { ToggleStar: () => Promise.reject(new Error("x")) } });
+    await press(screen.getByTestId("mail-action-reply"));
+    expect(compose).toHaveBeenCalledWith(expect.objectContaining({ kind: "reply", all: false }));
+    expect(screen.getByText("The reply could not be started.")).toBeTruthy();
+    await press(screen.getByTestId("mail-action-star"));
+    expect(screen.getByText("The star could not be changed.")).toBeTruthy();
+  });
+
+  test("the order of the buttons is the one of the settings", async () => {
+    await open([full(1)], { answers: { GetAppSetting: (key) => (key === "toolbar_config" ? JSON.stringify({ primary: ["delete", "print", "pop-out", "nonsense"], overflow: [] }) : null) } });
+    expect(screen.getAllByTestId(/^mail-action-/).map(({ props }) => props.testID)).toEqual(["mail-action-delete", "mail-action-print"]);
+    await press(screen.getByTestId("mail-action-print"));
+    expect(mockOffline).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "print", subject: "Subject 1" }));
+    expect(mockPrint).toHaveBeenCalledWith("<print>", "Subject 1");
+  });
+
+  test("another part of mail hears what is open until it closes", async () => {
+    const closed = jest.fn();
+    const opened = jest.fn(() => closed);
+    const { view } = await open([full(1)], { ports: { opened } });
+    expect(opened).toHaveBeenCalledWith(expect.objectContaining({ id: "m1" }));
+    await view.unmount();
+    expect(closed).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("attachments", () => {
+  test("a file is downloaded when it is opened, and not before", async () => {
+    const { called, handed } = await open([full(1)], { attachments: [pdf()], answers: { DownloadAttachment: () => "token-1" } });
+    expect(screen.getByText("1 attachment")).toBeTruthy();
+    expect(called("DownloadAttachment")).toEqual([]);
+    await press(screen.getByText("Open"));
+    expect(called("DownloadAttachment")).toEqual([["a", 1, "a-inbox", "2", "plan.pdf"]]);
+    expect(handed).toEqual([["token-1", "open", "plan.pdf"]]);
+  });
+
+  test("a dangerous file is opened only after a yes", async () => {
+    answerDialogs("Cancel", "Open anyway");
+    const { called } = await open([full(1)], { attachments: [pdf({ filename: "report.exe.pdf" })], answers: { DownloadAttachment: () => "t" } });
+    await press(screen.getByText("Open"));
+    expect(called("DownloadAttachment")).toEqual([]);
+    await press(screen.getByText("Open"));
+    expect(called("DownloadAttachment")).toHaveLength(1);
+  });
+
+  test("a refused type can be saved instead, without a second download", async () => {
+    answerDialogs("Save");
+    const { source, called } = await open([full(1)], { attachments: [pdf()], answers: { DownloadAttachment: () => "t" } });
+    const handOff = jest.spyOn(source, "handOff").mockImplementation(async (_token, action) => {
+      if (action === "open") throw new MailError("MAIL_ATTACHMENT_BLOCKED", "x", { saveInstead: true });
+      return true;
+    });
+    await press(screen.getByText("Open"));
+    expect(handOff).toHaveBeenLastCalledWith("t", "save", "plan.pdf");
+    expect(called("DownloadAttachment")).toHaveLength(1);
+    expect(screen.getByText("Saved plan.pdf")).toBeTruthy();
+  });
+
+  test("a failed save says so and claims nothing", async () => {
+    await open([full(1)], { attachments: [pdf()], answers: { DownloadAttachment: () => Promise.reject(new Error("x")) } });
+    await press(screen.getByLabelText("Save plan.pdf"));
+    expect(screen.getByText("The attachment could not be saved.")).toBeTruthy();
+    expect(screen.queryByText(/^Saved/)).toBeNull();
+  });
+
+  test("a picture is fetched on a tap", async () => {
+    await open([full(1)], { attachments: [pdf({ filename: "cat.png", mime_type: "image/png" })], answers: { DownloadAttachment: () => "t" } });
+    await press(screen.getByText("Show picture"));
+    expect(screen.getByLabelText("cat.png")).toHaveProp("source", { uri: "data:image/png;base64,AQID" });
+  });
+});
+
+describe("protected messages", () => {
+  const CIPHER = "-----BEGIN PGP MESSAGE-----";
+  test("asks for the passphrase, tries again and shows the text in place of the body", async () => {
+    const { called } = await open([full(1, { body_text: CIPHER, body_html: "<p>raw</p>" })], {
+      answers: {
+        DecryptEmailPgp({ passphrase }) {
+          if (passphrase === undefined) throw new MailError("MAIL_PGP_PASSPHRASE_REQUIRED", "x");
+          if (passphrase !== "right") throw new MailError("MAIL_PGP_PASSPHRASE_INCORRECT", "x");
+          return { plaintext: "the secret" } as never;
+        },
+      },
+    });
+    expect(called("DecryptEmailPgp")).toEqual([]);
+    await press(screen.getByTestId("mail-decrypt-pgp"));
+    const submit = async (text: string) => {
+      await fireEvent.changeText(screen.getByTestId("mail-passphrase"), text);
+      await press(screen.getByText("Decrypt"));
+    };
+    await submit("wrong");
+    expect(screen.getByText("This passphrase does not open your key.")).toBeTruthy();
+    await submit("right");
+    expect(screen.getByTestId("mail-plain-body")).toHaveTextContent("the secret");
+    expect(screen.queryByTestId("mail-html-body")).toBeNull();
+  });
+
+  test.each([
+    [{ valid: true, trusted: true, signer_matches_from: true, signer_email: "ada@example.com" }, "Signed by ada@example.com"],
+    [{ valid: true, trusted: true, signer_matches_from: false, signer_email: "eve@example.com" }, "Signed by eve@example.com, who is not the sender"],
+    [{ valid: true, trusted: false }, /nobody you trust/],
+    [{ valid: false }, "The signature is not valid."],
+  ])("an S/MIME signature %#", async (answer, words) => {
+    await open([full(1, { body_text: "multipart/signed" })], { answers: { VerifyEmailSmime: () => answer as never } });
+    await press(screen.getByTestId("mail-verify-smime"));
+    expect(screen.getByText(words)).toBeTruthy();
+  });
+});
+
+describe("around the message", () => {
+  test("a quick reply stays in its conversation, and a failed one keeps its text", async () => {
+    let fails = true;
+    const { called } = await open([full(1, { to_addresses: "me@example.com, ada@example.com" })], {
+      answers: {
+        GetReplyContext: () => ({ original_message_id: "<m1@example.com>", original_references: "<m0>" }) as Wire.ReplyContext,
+        SendEmail: () => (fails ? Promise.reject(new Error("x")) : ({ status: "sent" } as never)),
+      },
+    });
+    await press(screen.getByTestId("mail-quick-reply"));
+    await fireEvent.changeText(screen.getByTestId("mail-quick-reply-text"), "On my way");
+    await press(screen.getByLabelText("Reply all"));
+    expect(screen.getByTestId("mail-quick-reply-text")).toHaveProp("value", "On my way");
+    fails = false;
+    await press(screen.getByLabelText("Reply all"));
+    expect(called("SendEmail").at(-1)).toEqual([
+      { account_id: "a", to: ["sender@example.com", "ada@example.com"], subject: "Re: Subject 1", body_text: "On my way", in_reply_to: "<m1@example.com>", references: "<m0> <m1@example.com>" },
+    ]);
+    expect(screen.getByText("Reply sent")).toBeTruthy();
+    expect(screen.getByText("Quick reply")).toBeTruthy();
+  });
+
+  test("a read receipt is sent only on a tap", async () => {
+    const { called } = await open([full(1, { mdn_requested: "sender@example.com" })]);
+    expect(called("SendMdnReceipt")).toEqual([]);
+    await press(screen.getByText("Send receipt"));
+    expect(called("SendMdnReceipt")).toEqual([[{ emailId: "m1", accountId: "a" }]]);
+    expect(screen.queryByTestId("mail-receipt")).toBeNull();
+  });
+
+  test("a note is saved when its field is left, and an unchanged one is not", async () => {
+    const { called } = await open([full(1)], { answers: { GetEmailNote: () => ({ body: "call back", updated_at: "" }) } });
+    await fireEvent(screen.getByTestId("mail-note"), "blur");
+    await act(settle);
+    expect(called("SetEmailNote")).toEqual([]);
+    await fireEvent.changeText(screen.getByTestId("mail-note"), "call Tuesday");
+    await fireEvent(screen.getByTestId("mail-note"), "blur");
+    await act(settle);
+    expect(called("SetEmailNote")).toEqual([["m1", "call Tuesday"]]);
+  });
+
+  test("AI answers only when asked, and its settings are one tap away", async () => {
+    const assistantSettings = jest.fn();
+    const { called } = await open([full(1)], { ports: { assistantSettings, compose: jest.fn() }, answers: { GetReplyDraft: () => Promise.reject(new MailError("MAIL_AI_NOT_CONFIGURED", "raw")) } });
+    expect(called("GetReplyDraft")).toEqual([]);
+    await press(screen.getByTestId("mail-action-reply-ai"));
+    expect(screen.queryByText("raw")).toBeNull();
+    await press(screen.getByText("Open AI settings"));
+    expect(assistantSettings).toHaveBeenCalledTimes(1);
+  });
+
+  test("a language that is always translated is translated on the phone, where the phone can", async () => {
+    mockPlatform.translates = true;
+    mockTranslate.mockResolvedValue({ segments: ["Hello"], from: "ko" });
+    await open([full(1, { body_text: "안녕하세요 반갑습니다 여러분", body_html: "<p>안녕</p>" })], {
+      answers: { GetAppSetting: (key) => (key === "translation_config" ? JSON.stringify({ alwaysTranslateFrom: ["ko"], defaultTargetLang: "en" }) : null) },
+    });
+    expect(mockTranslate).toHaveBeenCalledWith(["Hallo"], "ko", "en");
+    expect(mockOffline).toHaveBeenLastCalledWith(expect.objectContaining({ kind: "body", translation: ["Hello"] }));
+    await press(screen.getByLabelText("Close the translation"));
+    expect(mockOffline).toHaveBeenLastCalledWith(expect.not.objectContaining({ translation: ["Hello"] }));
+  });
+});
+
+describe("the sheets", () => {
+  const go = async (navigation: Awaited<ReturnType<typeof open>>["navigation"], to: () => void) =>
+    act(async () => {
+      expect(navigation.isReady()).toBe(true);
+      to();
+      await settle();
+    });
+
+  test("a sender is blocked after a yes and the time to undo", async () => {
+    answerDialogs("Block sender");
+    const { called, navigation } = await open([full(1)]);
+    await go(navigation, () => navigation.navigate("MailAddress", { accountId: "a", address: "sender@example.com" }));
+    jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate", "queueMicrotask"] });
+    await press(screen.getByTestId("mail-block"));
+    expect(called("BlockSender")).toEqual([]);
+    await act(async () => void jest.advanceTimersByTime(UNDO_MS));
+    await act(settle);
+    expect(called("BlockSender")).toEqual([["a", "sender@example.com", true]]);
+  });
+
+  test("a priority that is not saved jumps back", async () => {
+    const contact = { id: "c1", email: "Sender@example.com", is_vip: false } as Wire.Contact;
+    const { navigation } = await open([full(1)], { answers: { SearchContacts: () => [contact], ToggleVip: () => Promise.reject(new Error("x")) } });
+    await go(navigation, () => navigation.navigate("MailAddress", { accountId: "a", address: "sender@example.com" }));
+    await press(screen.getByTestId("mail-vip"));
+    expect(screen.getByTestId("mail-vip")).toHaveAccessibilityState({ checked: false });
+    expect(screen.getByText("The priority could not be changed.")).toBeTruthy();
+  });
+
+  test("a label is found by its name and added", async () => {
+    const labels = ["Work", "Family"].map((name) => ({ id: name, account_id: "a", name, color: "#f00", created_at: "" }));
+    const { called, navigation } = await open([full(1)], { answers: { ListLabels: () => labels } });
+    await go(navigation, () => navigation.navigate("MailLabels", { emailId: "m1", accountId: "a" }));
+    await fireEvent.changeText(screen.getByTestId("mail-label-filter"), "FAM");
+    expect(screen.queryByText("Work")).toBeNull();
+    await press(screen.getByText("Family"));
+    expect(called("AddLabelToEmail")).toEqual([["m1", "Family"]]);
+    expect(navigation.getCurrentRoute()?.name).toBe("MailMessage");
+  });
+
+  test("a message is delegated to one address, and a failure keeps what was typed", async () => {
+    let fails = true;
+    const { called, navigation } = await open([full(1)], { answers: { DelegateEmail: () => (fails ? Promise.reject(new Error("x")) : null) } });
+    await go(navigation, () => navigation.navigate("MailDelegate", { emailId: "m1", accountId: "a" }));
+    await fireEvent.changeText(screen.getByTestId("mail-delegate-to"), "ada");
+    await press(screen.getByTestId("mail-delegate-send"));
+    expect(called("DelegateEmail")).toEqual([]);
+    await fireEvent.changeText(screen.getByTestId("mail-delegate-to"), "ada@example.com");
+    await press(screen.getByTestId("mail-delegate-send"));
+    expect(screen.getByTestId("mail-delegate-to")).toHaveProp("value", "ada@example.com");
+    fails = false;
+    await press(screen.getByTestId("mail-delegate-send"));
+    expect(called("DelegateEmail").at(-1)).toEqual([{ emailId: "m1", accountId: "a", delegateTo: "ada@example.com", note: "" }]);
+    expect(navigation.getCurrentRoute()?.name).toBe("MailMessage");
+  });
+
+  test("the sheet of the buttons lists every button of a phone once", async () => {
+    const { navigation } = await open([full(1)]);
+    await go(navigation, () => navigation.navigate("MailToolbar"));
+    expect(within(screen.getByTestId("mail-toolbar-sheet")).getAllByTestId(/^mail-place-/)).toHaveLength(12);
+  });
+});

@@ -61,8 +61,7 @@ import { useEmailSecurity } from "../../hooks/useEmailSecurity";
 import { useQuickReply } from "../../hooks/useQuickReply";
 import { UNDO_WINDOW_MS } from "../../hooks/useDeferredCommits";
 import { detectLanguage, isPotentialIdnHomograph } from "../../utils/languageDetect";
-import { sanitizeEmailHtml } from "../../utils/sanitizeHtml";
-import { blockExternalResources } from "../../utils/trackerBlocker";
+import { buildPrintHtml } from "@ferryx/mail-html/printHtml";
 import { mailIntlLocale } from "../ui/utils";
 import { getMailTransport } from "../../../shellTransport";
 
@@ -190,66 +189,17 @@ function showQwenHtmlHintOnce(toast: (type: "info", message: string) => void): v
 }
 
 export function generatePrintHtml(email: Email, bodyHtml: string | null): string {
-  const safeHtml = (s: string | null) =>
-    (s ?? "")
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;")
-      .replace(/'/g, "&#39;");
-
-  const dateStr = new Date(email.date).toLocaleString(mailIntlLocale());
-  const bodyContent = bodyHtml
-    ? blockExternalResources(sanitizeEmailHtml(bodyHtml), {
-        blockImages: true,
-        blockTrackers: true,
-      }).html
-    : `<pre style="white-space:pre-wrap;font-family:inherit;">${safeHtml(email.body_text ?? email.snippet)}</pre>`;
-
-  return `<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob: cid:; style-src 'unsafe-inline'">
-  <title>${safeHtml(email.subject)}</title>
-  <style>
-    * { box-sizing: border-box; }
-    body {
-      margin: 0; padding: 24px 32px;
-      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
-      font-size: 14px; line-height: 1.6; color: #1a1a1a;
-      background: #fff;
-    }
-    .email-header { margin-bottom: 24px; border-bottom: 2px solid #e5e7eb; padding-bottom: 16px; }
-    .email-subject { font-size: 20px; font-weight: 600; margin: 0 0 12px 0; color: #111; }
-    .header-table { width: 100%; border-collapse: collapse; }
-    .header-table td { padding: 3px 0; vertical-align: top; }
-    .header-label { font-weight: 600; color: #555; width: 60px; padding-right: 12px; }
-    .header-value { color: #333; }
-    .email-body { margin-top: 16px; }
-    .email-body img { max-width: 100%; height: auto; }
-    .email-body a { color: #2563eb; }
-    @media print {
-      body { padding: 0; }
-      @page { margin: 1.5cm; }
-      .email-body { page-break-inside: auto; }
-      p, li, tr { page-break-inside: avoid; }
-    }
-  </style>
-</head>
-<body>
-  <div class="email-header">
-    <h1 class="email-subject">${safeHtml(email.subject)}</h1>
-    <table class="header-table">
-      <tr><td class="header-label">${safeHtml(i18next.t("email.printFrom"))}</td><td class="header-value">${safeHtml(email.from_name ? `${email.from_name} <${email.from_address}>` : email.from_address)}</td></tr>
-      <tr><td class="header-label">${safeHtml(i18next.t("email.printTo"))}</td><td class="header-value">${safeHtml(email.to_addresses)}</td></tr>
-      ${email.cc_addresses ? `<tr><td class="header-label">${safeHtml(i18next.t("email.printCc"))}</td><td class="header-value">${safeHtml(email.cc_addresses)}</td></tr>` : ""}
-      <tr><td class="header-label">${safeHtml(i18next.t("email.printDate"))}</td><td class="header-value">${safeHtml(dateStr)}</td></tr>
-    </table>
-  </div>
-  <div class="email-body">${bodyContent}</div>
-<!--maho-tt-pipeline-->
-</html>`;
+  return buildPrintHtml({
+    subject: email.subject,
+    fields: [
+      [i18next.t("email.printFrom"), email.from_name ? `${email.from_name} <${email.from_address}>` : email.from_address],
+      [i18next.t("email.printTo"), email.to_addresses],
+      ...(email.cc_addresses ? [[i18next.t("email.printCc"), email.cc_addresses] as const] : []),
+      [i18next.t("email.printDate"), new Date(email.date).toLocaleString(mailIntlLocale())],
+    ],
+    html: bodyHtml,
+    text: email.body_text ?? email.snippet,
+  });
 }
 
 interface EmailContentProps {

@@ -4,13 +4,19 @@ import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import { usePhoneData, useSignedIn } from "../features/account/AccountProvider";
 import { type AccountParams, useAccountScreens, useSignInScreens } from "../features/account/screens";
 import { type MachineParams, useMachineScreens } from "../features/machines/screens";
+import { ReaderCheckScreen } from "../features/mail/reader/check/ReaderCheckScreen";
 import { internalBuild } from "../internalBuild";
 import { BuildInfoScreen } from "../screens/BuildInfoScreen";
 import { strings } from "../strings";
 import { Row, RowGroup, useStackOptions } from "../ui";
 import { type GalleryParams, useGalleryScreens } from "../ui/gallery/screens";
 
-export type RootStackParamList = GalleryParams & AccountParams & MachineParams;
+export type RootStackParamList = GalleryParams &
+  AccountParams &
+  MachineParams & {
+    /** Internal builds only. */
+    MailReaderCheck: undefined;
+  };
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
@@ -50,6 +56,7 @@ function useInternalScreens() {
   return (
     <>
       <Stack.Screen name="BuildInfo" component={BuildInfoScreen} options={{ title: strings.account.buildInfo }} />
+      <Stack.Screen name="MailReaderCheck" component={ReaderCheckScreen} options={{ headerShown: false }} />
       {gallery}
     </>
   );

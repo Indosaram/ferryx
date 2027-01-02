@@ -41,7 +41,7 @@ function versionCode(): number {
 function build(): string {
   const git = (...args: string[]) => execFileSync("git", args, { cwd: __dirname, stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
   try {
-    const dirty = git("status", "--porcelain", "--", ".", "../packages/remote-core/src") !== "";
+    const dirty = git("status", "--porcelain", "--", ".", "../packages/remote-core/src", "../packages/mail-html/src") !== "";
     return `${version} ${git("rev-parse", "--short=9", "HEAD")}${dirty ? "+dirty" : ""}`;
   } catch {
     return `${version} unknown`;
@@ -108,6 +108,7 @@ export default function config(): ExpoConfig {
       "./plugins/predictive-back",
       "./plugins/network-security",
       "./modules/ferryx-core/plugin.js",
+      "./modules/ferryx-mail-webview/plugin.js",
       // Lets the button navigation bar take the app's theme instead of the system's.
       ["expo-navigation-bar", { enforceContrast: false }],
       // Only scans codes, without sound. `false` for a text would take it out of the Info.plist.

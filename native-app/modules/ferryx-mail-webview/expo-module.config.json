@@ -1,0 +1,9 @@
+{
+  "platforms": ["android", "ios"],
+  "android": {
+    "modules": ["com.ferryx.mail.FerryxMailWebviewModule"]
+  },
+  "ios": {
+    "modules": ["FerryxMailWebviewModule"]
+  }
+}
