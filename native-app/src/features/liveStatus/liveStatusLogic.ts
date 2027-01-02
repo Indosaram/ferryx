@@ -253,11 +253,12 @@ export function useLiveStopwatch(
 
 export function formatDurationCompact(ms: number, live: boolean): string {
   const safe = Math.max(0, ms);
-  // CHECK: Original code checked `safe < 1000` before `Math.round(safe)`, formatting 999.5..999.9ms
-  // as `"1000ms"` instead of `"1.0s"`. Checking `rounded < 1000` fixes that boundary.
-  const rounded = Math.round(safe);
-  if (!live && rounded < 1000) {
-    return `${rounded}ms`;
+  if (!live && safe < 1000) {
+    const rounded = Math.round(safe);
+    if (rounded < 1000) {
+      return `${rounded}ms`;
+    }
+    return "1.0s";
   }
   if (safe < 60_000) {
     return `${(Math.floor(safe / 100) / 10).toFixed(1)}s`;

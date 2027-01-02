@@ -101,6 +101,10 @@ describe("deepLinkLogic", () => {
       kind: "file",
       target: { path: "src/app.ts", line: 42 },
     });
+    expect(classifyMarkdownHref("src/app.ts#L10")).toEqual({
+      kind: "file",
+      target: { path: "src/app.ts", line: 10 },
+    });
     expect(classifyMarkdownHref(".한글설정:7")).toEqual({
       kind: "file",
       target: { path: ".한글설정", line: 7 },

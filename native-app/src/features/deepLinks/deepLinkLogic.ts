@@ -152,7 +152,9 @@ export function withFocusedRowFirst<Row extends { readonly sessionRef: string }>
   if (focusedSessionRef === null) return rows;
   const at = rows.findIndex((row) => row.sessionRef === focusedSessionRef);
   if (at <= 0) return rows;
-  return [rows[at], ...rows.slice(0, at), ...rows.slice(at + 1)];
+  const target = rows[at];
+  if (target === undefined) return rows;
+  return [target, ...rows.slice(0, at), ...rows.slice(at + 1)];
 }
 
 export interface UseDecisionDeepLinkOptions {
@@ -318,7 +320,8 @@ function decodePercentTolerant(value: string): string {
   }
 }
 
-function parseLineNumber(raw: string): number | undefined {
+function parseLineNumber(raw: string | undefined): number | undefined {
+  if (raw === undefined) return undefined;
   const parsed = Number(raw);
   if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_LINE_U32) return undefined;
   return parsed;

@@ -1,6 +1,9 @@
-import { act, fireEvent, render } from "@testing-library/react-native";
+import { act, fireEvent, render, within } from "@testing-library/react-native";
+import type { ReactElement } from "react";
 import * as ReactNative from "react-native";
+import { SafeAreaProvider } from "react-native-safe-area-context";
 
+import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
 import {
   buildSidebarLiveSignals,
   formatDurationCompact,
@@ -10,6 +13,19 @@ import {
 } from "../liveStatusLogic";
 import { LiveStatusScreen } from "../LiveStatusScreen";
 import type { LiveStatusScreenProps, SidebarLiveDeps } from "../types";
+
+const INITIAL_METRICS = {
+  frame: { x: 0, y: 0, width: 390, height: 844 },
+  insets: { top: 47, right: 0, bottom: 34, left: 0 },
+};
+
+function renderScreen(ui: ReactElement) {
+  return render(
+    <SafeAreaProvider initialMetrics={INITIAL_METRICS}>
+      <ThemeProvider storage={createMemoryThemeStorage()}>{ui}</ThemeProvider>
+    </SafeAreaProvider>,
+  );
+}
 
 function makeDeps(overrides: Partial<SidebarLiveDeps> = {}): SidebarLiveDeps {
   return {
@@ -93,6 +109,8 @@ describe("liveStatusLogic", () => {
   it("formats compact durations accurately including 999.6ms boundary", () => {
     expect(formatDurationCompact(-50, false)).toBe("0ms");
     expect(formatDurationCompact(340, false)).toBe("340ms");
+    expect(formatDurationCompact(999.4, false)).toBe("999ms");
+    expect(formatDurationCompact(999.5, false)).toBe("1.0s");
     expect(formatDurationCompact(999.6, false)).toBe("1.0s");
     expect(formatDurationCompact(400, true)).toBe("0.4s");
     expect(formatDurationCompact(12_340, true)).toBe("12.3s");
@@ -139,8 +157,8 @@ describe("LiveStatusScreen", () => {
     jest.restoreAllMocks();
   });
 
-  it("renders loading state with accessible progressbar label", () => {
-    const { getByLabelText } = render(
+  it("renders loading state with accessible progressbar label", async () => {
+    const { getByLabelText } = await renderScreen(
       <LiveStatusScreen
         {...makeProps({ status: "loading", model: { projects: [] }, panes: [] })}
       />,
@@ -148,21 +166,21 @@ describe("LiveStatusScreen", () => {
     expect(getByLabelText("Loading live status")).toBeTruthy();
   });
 
-  it("renders empty state and triggers retry", () => {
+  it("renders empty state and triggers retry", async () => {
     const onRetry = jest.fn();
-    const { getByText, getByLabelText } = render(
+    const { getByText, getByLabelText } = await renderScreen(
       <LiveStatusScreen
         {...makeProps({ model: { projects: [] }, panes: [], onRetry })}
       />,
     );
     expect(getByText("No active worktrees")).toBeTruthy();
-    fireEvent.press(getByLabelText("Refresh"));
+    await fireEvent.press(getByLabelText("Refresh"));
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
-  it("renders error state with retry action", () => {
+  it("renders error state with retry action", async () => {
     const onRetry = jest.fn();
-    const { getByText, getByLabelText } = render(
+    const { getByText, getByLabelText } = await renderScreen(
       <LiveStatusScreen
         {...makeProps({
           status: "error",
@@ -174,33 +192,33 @@ describe("LiveStatusScreen", () => {
       />,
     );
     expect(getByText("Daemon unreachable.")).toBeTruthy();
-    fireEvent.press(getByLabelText("Try again"));
+    await fireEvent.press(getByLabelText("Try again"));
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
 
-  it("renders offline state and marks worktrees offline", () => {
-    const { getByText, getAllByText } = render(
+  it("renders offline state and marks worktrees offline", async () => {
+    const { getByText, getAllByText } = await renderScreen(
       <LiveStatusScreen {...makeProps({ online: false })} />,
     );
     expect(getByText(/You are offline/)).toBeTruthy();
     expect(getAllByText("Offline").length).toBeGreaterThan(0);
   });
 
-  it("renders cleanly at largest text fontScale", () => {
+  it("renders cleanly at largest text fontScale", async () => {
     jest.spyOn(ReactNative, "useWindowDimensions").mockReturnValue({
       width: 375,
       height: 812,
       scale: 2,
       fontScale: 2.5,
     });
-    const { getByTestId } = render(<LiveStatusScreen {...makeProps()} />);
+    const { getByTestId } = await renderScreen(<LiveStatusScreen {...makeProps()} />);
     expect(getByTestId("worktree-row-daemon:host-1-/repo/app")).toBeTruthy();
   });
 
-  it("ticks live stopwatch every 100ms and updates LIFO active pane on press", () => {
+  it("ticks live stopwatch every 100ms and updates LIFO active pane on press", async () => {
     let clock = 2_000;
     const onSelectPane = jest.fn();
-    const { getByTestId, getByText } = render(
+    const { getByTestId } = await renderScreen(
       <LiveStatusScreen
         {...makeProps({
           deps: makeDeps({ now: () => clock }),
@@ -209,16 +227,16 @@ describe("LiveStatusScreen", () => {
       />,
     );
 
-    expect(getByText("1.0s")).toBeTruthy();
-    act(() => {
+    expect(within(getByTestId("pane-row-pane-1")).getByText("1.0s")).toBeTruthy();
+    await act(() => {
       clock = 2_300;
       jest.advanceTimersByTime(STOPWATCH_TICK_MS);
     });
-    expect(getByText("1.3s")).toBeTruthy();
+    expect(within(getByTestId("pane-row-pane-1")).getByText("1.3s")).toBeTruthy();
 
     // pane-2 mounted last so it starts active; pressing pane-1 promotes pane-1 to active.
     expect(getByTestId("pane-row-pane-2").props.accessibilityState?.checked).toBe(true);
-    fireEvent.press(getByTestId("pane-row-pane-1"));
+    await fireEvent.press(getByTestId("pane-row-pane-1"));
     expect(onSelectPane).toHaveBeenCalledWith("pane-1");
     expect(getByTestId("pane-row-pane-1").props.accessibilityState?.checked).toBe(true);
   });
