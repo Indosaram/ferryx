@@ -1630,11 +1630,7 @@ impl PtySession {
     /// shutdown. Only a paused reader is touched, and it exits without reading.
     pub fn release_paused_reader(&self) {
         let _park = self.reader_park.0.lock();
-        #[cfg(unix)]
-        let relinquishing = self.relinquish_wake.is_some();
-        #[cfg(not(unix))]
-        let relinquishing = false;
-        if !relinquishing && !self.pause_requested.load(Ordering::Acquire) {
+        if !self.is_relinquished() && !self.pause_requested.load(Ordering::Acquire) {
             return;
         }
         self.pause_released.store(true, Ordering::Release);
@@ -2488,9 +2484,11 @@ impl PtySession {
         // Unix: a reader waiting in poll on a PTY whose slave a background job holds open would
         // otherwise never see the flag.
         #[cfg(unix)]
-        if let Some(wake) = &self.reader_wake {
-            if let Err(error) = std::io::Write::write_all(&mut &*wake, &[1]) {
-                tracing::warn!(%error, "failed to wake PTY reader");
+        if let Some(wake) = self.relinquish_wake.as_ref().or(self.reader_wake.as_ref()) {
+            match std::io::Write::write_all(&mut &*wake, &[1]) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => tracing::warn!(%error, "failed to wake PTY reader"),
             }
         }
     }

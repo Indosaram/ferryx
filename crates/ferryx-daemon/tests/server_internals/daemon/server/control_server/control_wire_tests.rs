@@ -2458,3 +2458,366 @@ async fn only_this_daemons_own_process_starts_a_role_pane() {
         let _ = server.terminal_service.close_session(&session).await;
     }
 }
+
+#[cfg(unix)]
+const HOLD_HANDOVER_CHILD_ROOT: &str = "FERRYX_HOLD_HANDOVER_CHILD_ROOT";
+#[cfg(unix)]
+const DROP_REPLY_HOLD_CHILD_ROOT: &str = "FERRYX_DROP_REPLY_HOLD_CHILD_ROOT";
+
+#[cfg(unix)]
+async fn poll_fd_readable(fd: std::os::unix::io::RawFd, timeout: std::time::Duration) -> bool {
+    tokio::task::spawn_blocking(move || {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let timeout_ms = remaining
+                .as_millis()
+                .min(libc::c_int::MAX as u128) as libc::c_int;
+            let mut pending = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pending, 1, timeout_ms) };
+            if ready > 0 {
+                return (pending.revents & libc::POLLIN) != 0;
+            }
+            if ready < 0
+                && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                return false;
+            }
+        }
+    })
+    .await
+    .expect("poll fd readability")
+}
+
+#[cfg(unix)]
+async fn wait_hub_contains(
+    seen: &mut Vec<u8>,
+    rx: &mut tokio::sync::broadcast::Receiver<crate::terminal::output_hub::OutputChunk>,
+    marker: &str,
+    timeout: std::time::Duration,
+) -> bool {
+    if String::from_utf8_lossy(seen).contains(marker) {
+        return true;
+    }
+    tokio::time::timeout(timeout, async {
+        loop {
+            match rx.recv().await {
+                Ok(chunk) => {
+                    seen.extend_from_slice(&chunk.bytes);
+                    if String::from_utf8_lossy(seen).contains(marker) {
+                        return true;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
+#[cfg(unix)]
+async fn run_serve_loop_handover_hold_scenario(
+    root: PathBuf,
+    fault: Option<crate::daemon::handover::CommitFault>,
+) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let runtime_dir = get_runtime_dir();
+    assert_eq!(runtime_dir, root.join("runtime"));
+    std::fs::create_dir_all(&runtime_dir).unwrap();
+    std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::create_dir_all(root.join("data")).unwrap();
+
+    let pred = Arc::new(DaemonServer::new_with_paths(
+        Some(root.join("config")),
+        Some(root.join("auth")),
+    ));
+    pred.handover_manager.set_retirement_action(|| {});
+    let (pred_ready_tx, pred_ready_rx) = tokio::sync::oneshot::channel();
+    let pred_task = tokio::spawn(
+        Arc::clone(&pred).run_server_with_handover_and_readiness(None, Some(pred_ready_tx)),
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(30), pred_ready_rx)
+        .await
+        .expect("predecessor readiness timed out")
+        .expect("predecessor ended before readiness");
+
+    let spawn_resp = data_exchange(
+        &pred,
+        DaemonRequest::Spawn {
+            client_request_id: "hold-spawn".into(),
+            workspace_id: "ws-hold".into(),
+            worktree: None,
+            cwd: Some(root.to_string_lossy().into_owned()),
+            cols: 80,
+            rows: 24,
+            shell: Some("/bin/sh".into()),
+            startup: None,
+            local_split: None,
+            session_id: None,
+        },
+    )
+    .await;
+    let session_id = match spawn_resp {
+        DaemonResponse::SpawnOk { session_id, .. } => session_id,
+        other => panic!("Spawn failed: {other:?}"),
+    };
+
+    // Turn off tty echo before starting `cat` so each line written during/after the hold is
+    // printed exactly once by the child, never doubled by the tty line discipline.
+    let (mut pred_seen, mut pred_rx) = pred
+        .terminal_service
+        .output_hub()
+        .observe_for_test(&session_id)
+        .expect("predecessor hub has session");
+    pred.terminal_service
+        .pty_manager()
+        .write_input(
+            &session_id,
+            b"stty -echo; printf 'HANDOVER_%s\\n' 'READY'; exec cat\n",
+        )
+        .expect("start no-echo cat");
+    assert!(
+        wait_hub_contains(
+            &mut pred_seen,
+            &mut pred_rx,
+            "HANDOVER_READY",
+            std::time::Duration::from_secs(15),
+        )
+        .await,
+        "child never announced HANDOVER_READY: {}",
+        String::from_utf8_lossy(&pred_seen)
+    );
+
+    let legacy_socket_path = match data_exchange(&pred, DaemonRequest::PrepareHandover).await {
+        DaemonResponse::PrepareHandoverOk {
+            legacy_socket_path, ..
+        } => PathBuf::from(legacy_socket_path),
+        other => panic!("PrepareHandover failed: {other:?}"),
+    };
+
+    // Hold CommitHandover inside `wait_in_flight_drained` right after the successor has adopted
+    // the transferred PTYs and asked to commit, so we can print during the real pre-commit hold.
+    let hold_commit = pred
+        .handover_manager
+        .retain_request_for("hold-test", Arc::clone(&pred.terminal_service))
+        .expect("retain commit hold");
+    let (committing_tx, committing_rx) = std::sync::mpsc::channel();
+    pred.handover_manager.notify_when_committing(committing_tx);
+    pred.handover_manager.inject_commit_fault(fault);
+
+    let succ = Arc::new(DaemonServer::new_with_paths(
+        Some(root.join("config")),
+        Some(root.join("auth")),
+    ));
+    let (succ_ready_tx, succ_ready_rx) = tokio::sync::oneshot::channel();
+    let succ_task = tokio::spawn(Arc::clone(&succ).run_server_with_handover_and_readiness(
+        Some(legacy_socket_path),
+        Some(succ_ready_tx),
+    ));
+
+    tokio::task::spawn_blocking(move || {
+        committing_rx.recv_timeout(std::time::Duration::from_secs(30))
+    })
+    .await
+    .expect("wait for committing hook")
+    .expect("predecessor never entered Committing");
+
+    let adopted = succ
+        .terminal_service
+        .pty_manager()
+        .get_session(&session_id)
+        .expect("successor must have adopted the session before CommitHandover");
+    assert!(
+        adopted.is_pause_requested(),
+        "serve_loop must adopt transferred sessions with the reader held"
+    );
+    let parked = {
+        let adopted = Arc::clone(&adopted);
+        tokio::task::spawn_blocking(move || {
+            adopted.await_reader_parked(std::time::Duration::from_secs(10))
+        })
+        .await
+        .expect("wait for adopted reader to park")
+    };
+    assert!(parked, "adopted reader must be parked during the hold");
+
+    succ.terminal_service
+        .pty_manager()
+        .write_input(&session_id, b"DURING_HOLD_ONCE\n")
+        .expect("write during hold");
+    let master_fd = adopted.raw_master_fd().expect("adopted master fd");
+    assert!(
+        poll_fd_readable(master_fd, std::time::Duration::from_secs(10)).await,
+        "output printed during the hold must be readable on the master"
+    );
+    assert!(
+        adopted.is_reader_paused(),
+        "adopted reader must remain parked while output waits before commit"
+    );
+
+    let (mut succ_seen, mut succ_rx) = succ
+        .terminal_service
+        .output_hub()
+        .observe_for_test(&session_id)
+        .expect("successor hub has adopted session");
+    assert!(
+        !String::from_utf8_lossy(&succ_seen).contains("DURING_HOLD_ONCE"),
+        "successor must not publish output before commit: {}",
+        String::from_utf8_lossy(&succ_seen)
+    );
+
+    // Release the in-flight guard so CommitHandover finishes immediately.
+    drop(hold_commit);
+    tokio::time::timeout(std::time::Duration::from_secs(30), succ_ready_rx)
+        .await
+        .expect("successor readiness timed out")
+        .expect("successor ended before readiness");
+
+    assert!(
+        wait_hub_contains(
+            &mut succ_seen,
+            &mut succ_rx,
+            "DURING_HOLD_ONCE",
+            std::time::Duration::from_secs(15),
+        )
+        .await,
+        "successor must resume paused readers after commit and deliver held output: {}",
+        String::from_utf8_lossy(&succ_seen)
+    );
+
+    succ.terminal_service
+        .pty_manager()
+        .write_input(&session_id, b"AFTER_COMMIT_OK\n")
+        .expect("write after commit");
+    assert!(
+        wait_hub_contains(
+            &mut succ_seen,
+            &mut succ_rx,
+            "AFTER_COMMIT_OK",
+            std::time::Duration::from_secs(15),
+        )
+        .await,
+        "terminals must continue producing output after commit: {}",
+        String::from_utf8_lossy(&succ_seen)
+    );
+
+    let (final_history, _) = succ
+        .terminal_service
+        .output_hub()
+        .observe_for_test(&session_id)
+        .expect("successor hub retains session");
+    let final_text = String::from_utf8_lossy(&final_history);
+    assert_eq!(
+        final_text.matches("DURING_HOLD_ONCE").count(),
+        1,
+        "held output must be delivered exactly once after commit: {final_text:?}"
+    );
+    assert_eq!(
+        final_text.matches("AFTER_COMMIT_OK").count(),
+        1,
+        "post-commit output must be delivered once: {final_text:?}"
+    );
+
+    let _ = succ.terminal_service.close_session(&session_id).await;
+    succ_task.abort();
+    pred_task.abort();
+}
+
+/// Real serve_loop handover: output printed during the pre-commit hold stays unread while the
+/// adopted reader is parked, and every byte appears once after CommitHandoverOk resumes readers.
+/// Fails if serve_loop.rs drops `adopt_transferred_session_held` or the Ok-path
+/// `resume_paused_readers` call.
+#[cfg(unix)]
+#[test]
+fn serve_loop_handover_holds_reader_until_commit_and_delivers_output_once() {
+    if let Some(root) = std::env::var_os(HOLD_HANDOVER_CHILD_ROOT) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(run_serve_loop_handover_hold_scenario(
+            PathBuf::from(root),
+            None,
+        ));
+        return;
+    }
+    let root = tempfile::Builder::new()
+        .prefix("fx-hold-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "daemon::server::control_server::control_wire_tests::serve_loop_handover_holds_reader_until_commit_and_delivers_output_once",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(HOLD_HANDOVER_CHILD_ROOT, root.path())
+        .env("FERRYX_RUNTIME_DIR", root.path().join("runtime"))
+        .env("FERRYX_DATA_DIR", root.path().join("data"))
+        .env("HOME", root.path())
+        .output()
+        .expect("run serve_loop handover hold scenario");
+    assert!(
+        output.status.success(),
+        "serve_loop handover hold scenario failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+}
+
+/// Real serve_loop handover with DropReplyAfterRecord: the predecessor records Retired and drops
+/// the CommitHandoverOk reply, the successor recovers ownership from the decision record, resumes
+/// paused readers, delivers held output once, and terminals go on afterwards.
+/// Fails if serve_loop.rs drops `adopt_transferred_session_held` or the recovered-decision
+/// `resume_paused_readers` call.
+#[cfg(unix)]
+#[test]
+fn serve_loop_handover_drop_reply_after_record_resumes_readers_after_recovery() {
+    if let Some(root) = std::env::var_os(DROP_REPLY_HOLD_CHILD_ROOT) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(run_serve_loop_handover_hold_scenario(
+            PathBuf::from(root),
+            Some(crate::daemon::handover::CommitFault::DropReplyAfterRecord),
+        ));
+        return;
+    }
+    let root = tempfile::Builder::new()
+        .prefix("fx-drop-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "daemon::server::control_server::control_wire_tests::serve_loop_handover_drop_reply_after_record_resumes_readers_after_recovery",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(DROP_REPLY_HOLD_CHILD_ROOT, root.path())
+        .env("FERRYX_RUNTIME_DIR", root.path().join("runtime"))
+        .env("FERRYX_DATA_DIR", root.path().join("data"))
+        .env("HOME", root.path())
+        .output()
+        .expect("run serve_loop DropReplyAfterRecord scenario");
+    assert!(
+        output.status.success(),
+        "serve_loop DropReplyAfterRecord scenario failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+}
