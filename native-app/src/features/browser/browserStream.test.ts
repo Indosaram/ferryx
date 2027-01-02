@@ -99,4 +99,15 @@ describe("deadlines", () => {
     await jest.advanceTimersByTimeAsync(11_000);
     expect(now().status).toBe("closed");
   });
+
+  test("heartbeats pause while the app is hidden and resume when it returns", async () => {
+    const { browser, stream } = await streaming();
+    stream.setVisible(false);
+    await jest.advanceTimersByTimeAsync(11_000);
+    expect(browser.sent("browserHeartbeat")).toHaveLength(0);
+    stream.setVisible(true);
+    await jest.advanceTimersByTimeAsync(5_000);
+    expect(browser.sent("browserHeartbeat")).toHaveLength(1);
+    stream.stop();
+  });
 });

@@ -1,4 +1,5 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react-native";
+import { StyleSheet } from "react-native";
 import { State } from "react-native-gesture-handler";
 import { fireGestureHandler, getByGestureTestId } from "react-native-gesture-handler/jest-utils";
 import { useKeyboardState } from "react-native-keyboard-controller";
@@ -14,6 +15,12 @@ test("the tabs of the worktree are listed, and the picture is acknowledged when 
   expect(browser.sent("browserFrameAck")).toEqual([]);
   await fireEvent(screen.getByTestId("page-picture-1"), "load");
   expect(browser.sent("browserFrameAck")).toHaveLength(1);
+});
+
+test("the page controls stay above the system bar, also once the keyboard was open", async () => {
+  await live();
+  // The library sets the bottom padding of its own view to the height of the keyboard, which is 0 without one.
+  expect(StyleSheet.flatten(screen.getByTestId("browser-body").props.style).paddingBottom).toBeGreaterThan(0);
 });
 
 test("a tap takes control by itself and clicks where the finger is", async () => {
@@ -44,6 +51,21 @@ test("a drag scrolls the page the way the finger moves it", async () => {
     ]),
   );
   await waitFor(() => expect(browser.commandsSent()[0]?.command).toBe("scroll"));
+  const way = browser.commandsSent().reduce((sum, { deltaY }) => sum + Number(deltaY), 0);
+  expect(way).toBeCloseTo(100);
+});
+
+test("a drag that starts in the margin beside the page still scrolls the page", async () => {
+  const { browser } = await live();
+  await act(async () =>
+    fireGestureHandler(getByGestureTestId("page-drag"), [
+      { state: State.BEGAN, x: 200, y: 700, translationX: 0, translationY: 0 },
+      { state: State.ACTIVE, x: 200, y: 700, translationX: 0, translationY: 0 },
+      { x: 200, y: 650, translationX: 0, translationY: -50 },
+      { state: State.END, x: 200, y: 650, translationX: 0, translationY: -50, velocityX: 0, velocityY: 0 },
+    ]),
+  );
+  await waitFor(() => expect(browser.commandsSent()[0]).toMatchObject({ command: "scroll", u: 0.5, v: 0.5 }));
   const way = browser.commandsSent().reduce((sum, { deltaY }) => sum + Number(deltaY), 0);
   expect(way).toBeCloseTo(100);
 });

@@ -55,7 +55,7 @@ export function PageSurface({ frame, title, fit, onZoomed, onShown, onTap, onScr
 
   const latest = useRef({ frame, size, onTap, onScrollStart, onScroll, onZoomed });
   latest.current = { frame, size, onTap, onScrollStart, onScroll, onZoomed };
-  const [calls] = useState(() => {
+  const [{ tap: onTapRN, scroll: onScrollRN, scrollStart: onScrollStartRN, zoomed: onZoomedRN }] = useState(() => {
     const pictureNow = () => {
       const { frame: seen, size: area } = latest.current;
       if (!seen || area.width <= 0 || area.height <= 0) return null;
@@ -72,8 +72,9 @@ export function PageSurface({ frame, title, fit, onZoomed, onShown, onTap, onScr
       },
       scroll(x: number, y: number, dx: number, dy: number, at: Zoom) {
         const now = pictureNow();
-        const point = now && pagePoint({ x, y }, at, now.picture);
-        if (point) latest.current.onScroll(point, scrollDelta({ x: dx, y: dy }, at, now.picture, now.seen));
+        if (!now) return;
+        const point = pagePoint({ x, y }, at, now.picture) ?? { u: 0.5, v: 0.5 };
+        latest.current.onScroll(point, scrollDelta({ x: dx, y: dy }, at, now.picture, now.seen));
       },
       scrollStart: () => latest.current.onScrollStart(),
       zoomed: (on: boolean) => latest.current.onZoomed(on),
@@ -83,7 +84,7 @@ export function PageSurface({ frame, title, fit, onZoomed, onShown, onTap, onScr
   useAnimatedReaction(
     () => zoom.value.scale > 1,
     (on, before) => {
-      if (on !== before) scheduleOnRN(calls.zoomed, on);
+      if (on !== before) scheduleOnRN(onZoomedRN, on);
     },
   );
   /** Moves the zoomed view first, and scrolls the page by what is left of the way. */
@@ -91,7 +92,7 @@ export function PageSurface({ frame, title, fit, onZoomed, onShown, onTap, onScr
     "worklet";
     const { zoom: next, left } = panned(zoom.value, dx, dy, size);
     zoom.value = next;
-    if (left.x !== 0 || left.y !== 0) scheduleOnRN(calls.scroll, finger.value.x, finger.value.y, left.x, left.y, next);
+    if (left.x !== 0 || left.y !== 0) scheduleOnRN(onScrollRN, finger.value.x, finger.value.y, left.x, left.y, next);
   };
   useAnimatedReaction(
     () => ({ x: flingX.value, y: flingY.value }),
@@ -116,7 +117,7 @@ export function PageSurface({ frame, title, fit, onZoomed, onShown, onTap, onScr
       halt();
       finger.value = { x: event.x, y: event.y };
     })
-    .onStart(() => scheduleOnRN(calls.scrollStart))
+    .onStart(() => scheduleOnRN(onScrollStartRN))
     .onChange((event) => travel(event.changeX, event.changeY))
     .onEnd((event, success) => {
       if (!success) return;
@@ -137,7 +138,7 @@ export function PageSurface({ frame, title, fit, onZoomed, onShown, onTap, onScr
     .withTestId("page-tap")
     .maxDistance(SLOP)
     .onEnd((event, success) => {
-      if (success) scheduleOnRN(calls.tap, event.x, event.y, zoom.value);
+      if (success) scheduleOnRN(onTapRN, event.x, event.y, zoom.value);
     });
 
   const moved = useAnimatedStyle(() => ({
@@ -145,8 +146,8 @@ export function PageSurface({ frame, title, fit, onZoomed, onShown, onTap, onScr
     transform: [{ translateX: zoom.value.x }, { translateY: zoom.value.y }, { scale: zoom.value.scale }],
   }));
   const scrollBy = (share: number) => {
-    calls.scrollStart();
-    calls.scroll(size.width / 2, size.height / 2, 0, size.height * share, NO_ZOOM);
+    onScrollStartRN();
+    onScrollRN(size.width / 2, size.height / 2, 0, size.height * share, NO_ZOOM);
   };
   return (
     <GestureDetector gesture={Gesture.Simultaneous(pinch, drag, tap)}>

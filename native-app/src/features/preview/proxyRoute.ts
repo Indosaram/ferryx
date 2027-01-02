@@ -27,12 +27,13 @@ const isRecord = (value: unknown): value is Record<string, unknown> => typeof va
 const word = (value: unknown): string | undefined => (typeof value === "string" && value !== "" ? value : typeof value === "number" ? String(value) : undefined);
 const unavailable = (why: string) => new ConnectionError("MEDIA_ROUTE_UNAVAILABLE", why);
 
-async function json(ports: ProxyPorts, url: string, init: RequestInit, signal: AbortSignal | undefined): Promise<unknown> {
+async function json(ports: ProxyPorts, url: string, init: RequestInit, ...signals: (AbortSignal | undefined)[]): Promise<unknown> {
   const abort = new AbortController();
   const stop = () => abort.abort();
   const timer = setTimeout(stop, TIMEOUT_MS);
-  if (signal?.aborted) stop();
-  signal?.addEventListener("abort", stop, { once: true });
+  const active = signals.filter((item): item is AbortSignal => item !== undefined);
+  if (active.some((item) => item.aborted)) stop();
+  for (const item of active) item.addEventListener("abort", stop, { once: true });
   try {
     // The bearer must never follow an answer to another address.
     const response = await ports.fetch(url, { ...init, redirect: "error", signal: abort.signal });
@@ -42,7 +43,7 @@ async function json(ports: ProxyPorts, url: string, init: RequestInit, signal: A
     throw new ConnectionError((isRecord(error) && word(error.code)) || "ALLOCATE_SESSION_FAILED", `HTTP ${response.status}`, response.status);
   } finally {
     clearTimeout(timer);
-    signal?.removeEventListener("abort", stop);
+    for (const item of active) item.removeEventListener("abort", stop);
   }
 }
 
@@ -65,7 +66,8 @@ const dial = (ports: ProxyPorts, { relayOrigin, machineId, bearer, path, route, 
         ports,
         `${origin}${path}`,
         { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${bearer}` }, body: JSON.stringify({ machineId }) },
-        attempt ?? signal,
+        attempt,
+        signal,
       );
       const sessionId = isRecord(answer) ? word(answer.sessionId) : undefined;
       if (!sessionId) throw new ConnectionError("ALLOCATE_SESSION_FAILED", "the relay gave no session");

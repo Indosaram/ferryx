@@ -4,6 +4,10 @@ const SIDE = 616;
 /** With 8 pixels on each side, a page of 300 by 400 points fits the screen at twice its size. */
 const mockWords = ["a needle here", "nothing", "needle needle"];
 const mockReference = { num: 7, gen: 0 };
+let mockRenderCalls = 0;
+let mockRenderError: Error | null = null;
+let onIntersect: IntersectionObserverCallback | null = null;
+let openedScroll: unknown;
 
 jest.mock("pdf-worker", () => "", { virtual: true });
 jest.mock("pdf-files", () => ({}), { virtual: true });
@@ -11,7 +15,12 @@ jest.mock("pdfjs-dist/legacy/build/pdf.mjs", () => {
   const page = (number: number) => ({
     rotate: 0,
     getViewport: ({ scale, rotation }: { scale: number; rotation: number }) => (rotation % 180 === 0 ? { width: 300 * scale, height: 400 * scale } : { width: 400 * scale, height: 300 * scale }),
-    render: () => ({ promise: Promise.resolve(), cancel() {} }),
+    render: () => {
+      mockRenderCalls += 1;
+      const error = mockRenderError;
+      mockRenderError = null;
+      return { promise: error ? Promise.reject(error) : Promise.resolve(), cancel() {} };
+    },
     streamTextContent: () => mockWords[number - 1],
     getTextContent: async () => ({ items: [{ str: mockWords[number - 1] }] }),
   });
@@ -55,7 +64,13 @@ beforeEach(async () => {
   const high = (element: HTMLElement) => Number.parseFloat(element.style.height) || 0;
   Object.defineProperty(HTMLElement.prototype, "offsetHeight", { configurable: true, get(this: HTMLElement) { return high(this); } });
   Object.defineProperty(HTMLElement.prototype, "offsetTop", { configurable: true, get(this: HTMLElement) { return (Number(this.dataset.page) - 1) * high(this); } });
-  window.IntersectionObserver = class { observe() {} } as unknown as typeof IntersectionObserver;
+  mockRenderCalls = 0;
+  window.IntersectionObserver = class {
+    constructor(callback: IntersectionObserverCallback) {
+      onIntersect = callback;
+    }
+    observe() {}
+  } as unknown as typeof IntersectionObserver;
   window.scrollTo = scrolled as typeof window.scrollTo;
   URL.createObjectURL = () => "blob:worker";
   const script = document.createElement("script");
@@ -67,6 +82,7 @@ beforeEach(async () => {
   const outlined = told("outline");
   jest.requireActual("./pdf");
   await outlined;
+  openedScroll = scrolled.mock.calls.at(-1)?.[0];
   scrolled.mockClear();
 });
 
@@ -114,4 +130,19 @@ test("the search of a PDF steps through the matches of all pages and around", as
   expect(await find(1)).toMatchObject({ count: 3, index: 3 });
   expect(await find(1)).toMatchObject({ count: 3, index: 1 });
   expect(await find(-1)).toMatchObject({ count: 3, index: 3 });
+});
+
+test("opening a PDF scrolls to the top instead of dividing by zero height", () => {
+  expect(openedScroll).toEqual({ top: 0 });
+});
+
+test("a failed PDF page draw is evicted so a later draw retries", async () => {
+  mockRenderError = new Error("transient");
+  const entry = { target: box(1), isIntersecting: true } as IntersectionObserverEntry;
+  onIntersect!([entry], {} as IntersectionObserver);
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  expect(mockRenderCalls).toBe(1);
+  onIntersect!([entry], {} as IntersectionObserver);
+  for (let i = 0; i < 6; i++) await Promise.resolve();
+  expect(mockRenderCalls).toBe(2);
 });

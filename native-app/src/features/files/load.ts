@@ -103,6 +103,7 @@ async function loadStream(ports: LoadPorts, request: FileRequest, { signal, onPr
   const outcome = await openWorktreeFileStream(sender(ports.send, WORKTREE_FILE_STREAM_OPEN_ROUTE), request, { signal });
   if (!outcome.ok) return outcome.unsupported ? null : { kind: "failed", failure: failureOf(outcome.response) };
   const { stream } = outcome;
+  if (stream.kind === "asset") return { kind: "large", stream };
   const opened = (source: PageSource, origin: string | null, close: () => Promise<void>): Outcome => {
     const document = binaryDocument(stream.kind, nameOf(stream.relPath), source);
     return document ? { kind: "opened", file: { path: stream.relPath, line: null, document, origin, size: stream.size, stream, close } } : { kind: "large", stream };
@@ -118,8 +119,12 @@ async function loadStream(ports: LoadPorts, request: FileRequest, { signal, onPr
     console.warn("no loopback stream for this file", error);
   }
   if (stream.size > INLINE_BYTES) return { kind: "large", stream };
-  const bytes = await readStream(ports.send, stream, { signal, onProgress });
-  await closeStream(ports.send, stream);
+  let bytes: Uint8Array | null;
+  try {
+    bytes = await readStream(ports.send, stream, { signal, onProgress });
+  } finally {
+    await closeStream(ports.send, stream);
+  }
   if (!bytes) return { kind: "failed", failure: broken("the stream ended early") };
   return opened({ base64: toBase64(bytes), mediaType: stream.mediaType }, null, nothing);
 }

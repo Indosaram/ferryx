@@ -61,10 +61,10 @@ export function mark(ranges: readonly Range[], current: Range | undefined): void
   if (typeof Highlight === "function" && "highlights" in CSS) {
     CSS.highlights.set("match", new Highlight(...ranges));
     CSS.highlights.set("current-match", current ? new Highlight(current) : new Highlight());
-  } else if (current) {
+  } else {
     const selection = getSelection();
     selection?.removeAllRanges();
-    selection?.addRange(current);
+    if (current) selection?.addRange(current);
   }
 }
 

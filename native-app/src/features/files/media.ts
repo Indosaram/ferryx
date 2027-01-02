@@ -28,8 +28,11 @@ export async function openMedia({ send, proxyRoute }: Pick<Computer, "send" | "p
   const route = await proxyRoute(signal);
   const { streamId, url } = await core.startMediaStream(route, stream.streamToken, { signal });
   const close = async () => {
-    await core.stopMediaStream(streamId);
-    await closeStream(send, stream);
+    try {
+      await core.stopMediaStream(streamId);
+    } finally {
+      await closeStream(send, stream);
+    }
   };
   if (signal.aborted) {
     await close();

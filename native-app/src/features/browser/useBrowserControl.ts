@@ -15,26 +15,54 @@ export function useBrowserStream(live: Live | null, browserId: string, open: Ope
   const [attempt, setAttempt] = useState(0);
   const stream = useRef<Stream | null>(null);
   const closed = useRef(false);
-  closed.current = state.status === "closed";
+  const hidden = useRef(false);
+  const resumed = useRef(false);
+  const frameAtResume = useRef<Frame | null>(null);
+  const lastFrame = useRef<Frame | null>(null);
+  const again = useRef(() => setAttempt((count) => count + 1)).current;
 
   // A new connection to the computer opens the picture again by itself.
   useEffect(() => {
+    closed.current = false;
+    resumed.current = false;
     setState(OPENING);
     if (!live) return;
-    const mine = open(live, browserId, (next) => stream.current === mine && setState(next));
+    const mine = open(live, browserId, (next) => {
+      if (stream.current !== mine) return;
+      closed.current = next.status === "closed";
+      lastFrame.current = next.frame;
+      if (next.frame && next.frame !== frameAtResume.current) resumed.current = false;
+      setState(next);
+      if (next.status === "closed" && resumed.current) {
+        resumed.current = false;
+        again();
+      }
+    });
     stream.current = mine;
     mine.setVisible(AppState.currentState !== "background");
     return () => {
       stream.current = null;
       mine.stop();
     };
-  }, [live, browserId, open, attempt]);
-  const again = useRef(() => setAttempt((count) => count + 1)).current;
+  }, [live, browserId, open, attempt, again]);
   useEffect(() => {
     const watch = AppState.addEventListener("change", (next) => {
       if (next === "inactive") return;
-      stream.current?.setVisible(next === "active");
-      if (next === "active" && closed.current) again();
+      const active = next === "active";
+      if (!active) {
+        hidden.current = true;
+        resumed.current = false;
+      }
+      stream.current?.setVisible(active);
+      if (active) {
+        const returning = hidden.current;
+        hidden.current = false;
+        if (closed.current) again();
+        else if (returning) {
+          resumed.current = true;
+          frameAtResume.current = lastFrame.current;
+        }
+      }
     });
     return () => watch.remove();
   }, [again]);
@@ -92,6 +120,8 @@ export function useBrowserControl(state: StreamState, browserId: string): Contro
 
   // After Release only something the person does takes control again, not what was still on its way.
   const released = useRef(false);
+  const claimed = useRef(false);
+  if (driver.driverState !== "claiming") claimed.current = false;
 
   const calls = useMemo(() => {
     const fail = (error: unknown) => {
@@ -99,10 +129,32 @@ export function useBrowserControl(state: StreamState, browserId: string): Contro
       if (codeOf(error) !== "BROWSER_DRIVER_BUSY") setRefused(refusalOf(error));
     };
     const supports = (command: string) => now.current.hello?.supportedCommands.includes(command) ?? false;
+    let claiming: Promise<void> | null = null;
+    const startClaim = () => {
+      if (!claiming) {
+        const current = now.current.driver
+          .claim()
+          .then(() => {
+            if (!released.current) claimed.current = true;
+          })
+          .finally(() => {
+            if (claiming === current) claiming = null;
+          });
+        claiming = current;
+      }
+      return claiming;
+    };
     const ready = async () => {
-      const { driverState, claim } = now.current.driver;
-      if (driverState === "viewing") await claim();
-      return driverState === "viewing" || driverState === "driving";
+      if (claiming) {
+        await claiming;
+        return !released.current;
+      }
+      const { driverState } = now.current.driver;
+      if (driverState === "viewing") {
+        await startClaim();
+        return !released.current;
+      }
+      return driverState === "driving" || (driverState === "claiming" && claimed.current);
     };
     const mean = () => void (released.current = false);
     const queue = createRemoteInputQueue(async (input) => {
@@ -126,10 +178,11 @@ export function useBrowserControl(state: StreamState, browserId: string): Contro
       claim: () => {
         mean();
         setRefused(null);
-        now.current.driver.claim().catch(fail);
+        startClaim().catch(fail);
       },
       release: () => {
         released.current = true;
+        claimed.current = false;
         now.current.driver.release().catch(fail);
       },
       navigate: (url: string) => run((to) => to.navigate(url)),

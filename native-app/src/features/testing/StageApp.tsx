@@ -7,9 +7,9 @@ import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-c
 
 import { ConnectionProvider } from "../../connection/ConnectionProvider";
 import type { PairedComputer, PhoneAccess, Target } from "../../connection/types";
-import { RootStack } from "../../navigation/RootStack";
 import { createMemoryThemeStorage, navigationTheme, type ThemeMode, ThemeProvider, useTheme } from "../../ui";
 import { useComputer } from "../preview/computer";
+import { ComputerStack } from "./ComputerStack";
 import { memoryHosts } from "./memoryHosts";
 
 // The app for checks on a simulator, in builds made with EXPO_PUBLIC_FERRYX_STAGE: one computer, given at build
@@ -45,7 +45,7 @@ export function stageApp(computer: PairedComputer) {
 function Screens() {
   return (
     <NavigationContainer ref={navigation} theme={navigationTheme(useTheme())}>
-      <RootStack notices={[]} />
+      <ComputerStack />
     </NavigationContainer>
   );
 }

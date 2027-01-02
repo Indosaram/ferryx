@@ -12,7 +12,8 @@ const SCREENS: readonly string[] = ["FileViewer", "FileOutline", "FilePage", "Fi
 export function useCloseFiles({ computer, place }: Pick<FileTarget, "computer" | "place">): void {
   const navigation = useNavigation();
   const { key: mine } = useRoute();
-  const target = JSON.stringify([{ ...computer, name: "" }, place]);
+  const identity = computer.kind === "account" ? ["account", computer.machineId] : ["paired", computer.computer.hostId, computer.computer.machineId];
+  const target = JSON.stringify([identity, place]);
   const before = useRef(target);
   useEffect(() => {
     if (before.current === target) return;

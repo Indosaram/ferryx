@@ -2,6 +2,13 @@ import { SESSION } from "../../connection/testing/fakes";
 import type { PairedComputer } from "../../connection/types";
 import { proxyRouteTo } from "./proxyRoute";
 
+const mockReference = jest.requireActual<typeof import("./reference")>("./reference");
+let mockDialRelay: typeof mockReference.dialRelay | null = null;
+jest.mock("./reference", () => ({
+  ...jest.requireActual<typeof import("./reference")>("./reference"),
+  dialRelay: (...args: Parameters<typeof mockReference.dialRelay>) => (mockDialRelay ?? mockReference.dialRelay)(...args),
+}));
+
 const MACHINE = { machineId: "m", attachPublicKey: "key-m", enrollmentEpoch: 3 };
 const signal = new AbortController().signal;
 
@@ -63,4 +70,27 @@ test("a pairing without a key is refused before anything is sent", async () => {
   const { calls, ports } = service([]);
   await expect(proxyRouteTo(ports, { kind: "paired", computer: { ...PAIRED, attachPublicKey: undefined } as PairedComputer, name: "Mac" }, "relay", signal)).rejects.toMatchObject({ code: "REPAIR_REQUIRED" });
   expect(calls).toEqual([]);
+});
+
+test("aborting the caller signal cancels relay allocation even when dialRelay passes an attempt signal", async () => {
+  const caller = new AbortController();
+  const attempt = new AbortController();
+  let fetchSignal: AbortSignal | null | undefined;
+  const fetch = jest.fn(async (_url: string, init: RequestInit = {}) => {
+    fetchSignal = init.signal;
+    caller.abort();
+    return new Response(JSON.stringify({ sessionId: "session-9" }));
+  });
+  mockDialRelay = (async (options) => {
+    const answer = await options.allocate(options.relayOrigin, attempt.signal);
+    return options.open(options.relayOrigin, answer.sessionId);
+  }) as typeof mockReference.dialRelay;
+  try {
+    await expect(
+      proxyRouteTo({ fetch: fetch as unknown as typeof globalThis.fetch, session: () => SESSION }, { kind: "paired", computer: PAIRED, name: "Mac" }, "relay", caller.signal),
+    ).rejects.toThrow();
+    expect(fetchSignal?.aborted).toBe(true);
+  } finally {
+    mockDialRelay = null;
+  }
 });

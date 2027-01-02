@@ -55,8 +55,23 @@ export function useComputer(target: Target): Computer {
 
   const calls = useMemo(() => {
     /** The link exists from the first effect on; a request made before waits for it. */
-    const linked = () => (holder.current.link ? Promise.resolve(holder.current.link) : new Promise<Link>((resolve) => void waiting.add(resolve)));
-    const open = async (signal?: AbortSignal) => connected(await linked(), signal);
+    const linked = (signal?: AbortSignal) => {
+      if (signal?.aborted) return Promise.reject(signal.reason ?? new Error("aborted"));
+      if (holder.current.link) return Promise.resolve(holder.current.link);
+      return new Promise<Link>((resolve, reject) => {
+        const finish = (link: Link) => {
+          signal?.removeEventListener("abort", abandon);
+          resolve(link);
+        };
+        const abandon = () => {
+          waiting.delete(finish);
+          reject(signal?.reason ?? new Error("aborted"));
+        };
+        waiting.add(finish);
+        signal?.addEventListener("abort", abandon, { once: true });
+      });
+    };
+    const open = async (signal?: AbortSignal) => connected(await linked(signal), signal);
     return {
       send: (async (path, init) => (await open(init?.signal)).fetch(path, init)) satisfies Send,
       async proxyRoute(signal: AbortSignal) {

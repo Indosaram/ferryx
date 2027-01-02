@@ -26,6 +26,18 @@ test("a foreign page runs in a frame without this page's origin", () => {
   expect(html).not.toContain('<p title="x">');
 });
 
+test("a foreign page blocks network and loopback requests in both shell and srcdoc", () => {
+  const html = strangerHtml("<!doctype html><html><head></head><body><p>hi</p></body></html>");
+  const shellPolicy = /Content-Security-Policy" content="([^"]*)"/.exec(html)?.[1] ?? "";
+  expect(shellPolicy).toContain("default-src 'none'");
+  expect(shellPolicy).toContain("connect-src 'none'");
+  const rawSrcdoc = /srcdoc="([^"]*)"/.exec(html)?.[1] ?? "";
+  const srcdoc = rawSrcdoc.replace(/&quot;/g, '"').replace(/&amp;/g, "&");
+  expect(srcdoc.startsWith('<!doctype html><meta http-equiv="Content-Security-Policy"')).toBe(true);
+  expect(srcdoc).toContain("connect-src 'none'");
+  expect(srcdoc).toContain("img-src data: blob:");
+});
+
 test.each([
   ["not json", null],
   ['{"on":"link"}', null],

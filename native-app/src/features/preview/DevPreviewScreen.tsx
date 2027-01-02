@@ -45,7 +45,7 @@ export function DevPreviewScreen({ route, navigation, core = rustPreviews }: Dev
     setState({ kind: "idle" });
   };
   const start = () => {
-    if (!valid) return;
+    if (!valid || !computer.live) return;
     site.current?.stop();
     const mine = openSite(computer, core(), number);
     site.current = mine;
@@ -123,7 +123,7 @@ function RunningSite({ site, port, onStop, onRestart }: RunningSiteProps) {
     const end = () => void (asking.current = false);
     Alert.alert(strings.files.openLink(new URL(target.url).host), say.leaves, [
       { text: say.cancel, style: "cancel", onPress: end },
-      { text: strings.files.open, onPress: () => void Linking.openURL(target.url).finally(end) },
+      { text: strings.files.open, onPress: () => void Linking.openURL(target.url).catch((error: unknown) => console.warn("no app opens this link", error)).finally(end) },
     ], { onDismiss: end });
   };
   return (
