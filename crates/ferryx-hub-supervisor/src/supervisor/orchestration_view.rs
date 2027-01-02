@@ -842,7 +842,9 @@ mod tests {
                 now_ms: chrono::Utc::now().timestamp_millis(),
                 delivery: None,
             };
-            store::apply(pool, &context, goal_id, command).await.unwrap();
+            store::apply(pool, &context, goal_id, command)
+                .await
+                .unwrap();
             crate::supervisor::work_apply::load(pool, goal_id)
                 .await
                 .unwrap()
@@ -886,7 +888,10 @@ mod tests {
 
         let reasons = uncertain_reasons(&pool).await.unwrap();
 
-        assert_eq!(reasons[goal_id], unconfirmed_correction_words(goal_id, true));
+        assert_eq!(
+            reasons[goal_id],
+            unconfirmed_correction_words(goal_id, true)
+        );
     }
 
     #[tokio::test]

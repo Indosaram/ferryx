@@ -106,13 +106,9 @@ async fn a_claim_closes_only_after_the_window_and_live_checks() {
     let repo = repo();
     let case = lane(&pool, "lane-a", &repo, "file marker").await;
 
-    let claim = claim_done(
-        &pool,
-        case.claim("marker exists", Some("yes")),
-        at(T0),
-    )
-    .await
-    .unwrap();
+    let claim = claim_done(&pool, case.claim("marker exists", Some("yes")), at(T0))
+        .await
+        .unwrap();
     assert_eq!(claim.close_at, at("2026-11-27T10:05:00Z"));
     assert!(claim.announced);
     assert_eq!(
@@ -156,13 +152,9 @@ async fn unsent_commits_turn_a_claim_into_an_objection() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let repo = repo();
     let case = lane(&pool, "lane-a", &repo, "file marker").await;
-    claim_done(
-        &pool,
-        case.claim("marker exists", None),
-        at(T0),
-    )
-    .await
-    .unwrap();
+    claim_done(&pool, case.claim("marker exists", None), at(T0))
+        .await
+        .unwrap();
     // A commit the lane never pushed, made after the claim.
     std::fs::write(repo.0.join("later.txt"), "work").unwrap();
     git(&repo.0, &["add", "later.txt"]);
@@ -231,13 +223,9 @@ async fn a_lead_objection_in_the_window_returns_not_done() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let repo = repo();
     let case = lane(&pool, "lane-a", &repo, "file marker").await;
-    claim_done(
-        &pool,
-        case.claim("marker exists", None),
-        at(T0),
-    )
-    .await
-    .unwrap();
+    claim_done(&pool, case.claim("marker exists", None), at(T0))
+        .await
+        .unwrap();
 
     assert!(object_claim(
         &pool,
@@ -280,13 +268,9 @@ async fn a_crash_after_close_intent_resumes_the_same_close() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let repo = repo();
     let case = lane(&pool, "lane-a", &repo, "file marker").await;
-    claim_done(
-        &pool,
-        case.claim("marker exists", None),
-        at(T0),
-    )
-    .await
-    .unwrap();
+    claim_done(&pool, case.claim("marker exists", None), at(T0))
+        .await
+        .unwrap();
     // The close was decided and recorded, then the process died before the status write.
     record_close_intent(&pool, "lane-a", "done claim", at("2026-11-27T10:05:00Z"))
         .await
@@ -322,13 +306,9 @@ async fn a_settled_claim_is_announced_once_and_records_its_deadline() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let repo = repo();
     let case = lane(&pool, "lane-a", &repo, "file marker").await;
-    claim_done(
-        &pool,
-        case.claim("marker exists", None),
-        at(T0),
-    )
-    .await
-    .unwrap();
+    claim_done(&pool, case.claim("marker exists", None), at(T0))
+        .await
+        .unwrap();
     let again = claim_done(
         &pool,
         case.claim("marker exists", None),
@@ -378,13 +358,9 @@ async fn an_undelivered_message_objection_names_the_message() {
     .execute(&pool)
     .await
     .unwrap();
-    claim_done(
-        &pool,
-        case.claim("marker exists", None),
-        at(T0),
-    )
-    .await
-    .unwrap();
+    claim_done(&pool, case.claim("marker exists", None), at(T0))
+        .await
+        .unwrap();
 
     let settled = settle_claim(
         &pool,

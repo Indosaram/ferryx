@@ -52,4 +52,3 @@ async fn a_cron_fix_lane_keeps_its_rerun_settlement() {
             .is_none()
     );
 }
-

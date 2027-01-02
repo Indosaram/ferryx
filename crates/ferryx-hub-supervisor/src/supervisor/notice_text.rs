@@ -7,7 +7,9 @@ use ferryx_hub_work::{
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
-use super::goal_report::{plain_reason, settled_body, uncertain_words, unconfirmed_correction_words};
+use super::goal_report::{
+    plain_reason, settled_body, uncertain_words, unconfirmed_correction_words,
+};
 use super::memory_import::looks_like_secret;
 use super::{work_apply, RunState, SupervisorError};
 use crate::locale::text;

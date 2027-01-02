@@ -1156,7 +1156,10 @@ mod tests {
         use ferryx_hub_work::{testkit, BlockKind, Phase};
         let pool = crate::storage::memory().await.unwrap();
         let goal_id = testkit::admit(&pool, "paused-send").await.unwrap().goal_id;
-        let blocks = [(BlockKind::UnknownSend, None), (BlockKind::OwnerPause, None)];
+        let blocks = [
+            (BlockKind::UnknownSend, None),
+            (BlockKind::OwnerPause, None),
+        ];
         testkit::put(&pool, &goal_id, Phase::Sending, &blocks)
             .await
             .unwrap();

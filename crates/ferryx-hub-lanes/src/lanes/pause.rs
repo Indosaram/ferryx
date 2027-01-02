@@ -10,8 +10,8 @@ use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::error::{HubError, Result};
 use crate::lanes::oversight::CEILING_HOLD;
-use crate::supervisor::announce_work;
 use crate::storage::{now_rfc3339, WriteTx};
+use crate::supervisor::announce_work;
 
 /// The keys of every paused lane: its goal has an open pause block.
 pub const PAUSED_LANES: &str =

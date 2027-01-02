@@ -1454,10 +1454,12 @@ async fn a_send_in_flight_at_the_upgrade_is_asked_about_and_not_typed_again() {
     accepted.dispatches = vec![("accepted", 3)];
     let old = old_states::old_database(&path).await;
     old_states::fill(&old, &[claimed, accepted]).await;
-    sqlx::query("UPDATE supervisor_dispatches SET claimed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')")
-        .execute(&old)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE supervisor_dispatches SET claimed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')",
+    )
+    .execute(&old)
+    .await
+    .unwrap();
     ferryx_hub::storage::close_fully(&old).await;
     let pool = ferryx_hub::storage::connect_for_hub(&path).await.unwrap();
     let pane = Arc::new(Pane::default());

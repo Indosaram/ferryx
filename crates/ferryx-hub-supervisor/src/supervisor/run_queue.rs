@@ -1556,19 +1556,18 @@ impl RunQueue {
             generation: claimed.generation,
             run_id: run.run_id.clone(),
         };
-        let (request_id, instruction) =
-            match self.steer_text(&goal_id, &run.goal.lane_key).await {
-                Ok(prepared) => prepared,
-                // Recorded as steered but nothing was typed: the next run carries the correction.
-                Err(error) => {
-                    tracing::warn!(%error, %goal_id, "a correction was not read; the run is restarted");
-                    work_apply::steer_refused(&self.pool, &self.runtime, &goal_id, attempt)
-                        .await
-                        .map_err(work_apply::store_error)?;
-                    stop_worker(pane).await;
-                    return Ok(true);
-                }
-            };
+        let (request_id, instruction) = match self.steer_text(&goal_id, &run.goal.lane_key).await {
+            Ok(prepared) => prepared,
+            // Recorded as steered but nothing was typed: the next run carries the correction.
+            Err(error) => {
+                tracing::warn!(%error, %goal_id, "a correction was not read; the run is restarted");
+                work_apply::steer_refused(&self.pool, &self.runtime, &goal_id, attempt)
+                    .await
+                    .map_err(work_apply::store_error)?;
+                stop_worker(pane).await;
+                return Ok(true);
+            }
+        };
         let text = super::admission::for_hub_run(&instruction);
         // Revoked since the record: nothing is typed, as for a refusal of the pane.
         let revoked = self

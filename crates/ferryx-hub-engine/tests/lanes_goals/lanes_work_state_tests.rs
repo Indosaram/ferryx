@@ -445,7 +445,11 @@ async fn a_lane_at_its_ceiling_is_paused_once_and_goes_on_in_its_phase() {
     assert_eq!(rig.count("SELECT COUNT(*) FROM work_outbox").await, 1);
     assert_eq!(rig.count("SELECT COUNT(*) FROM lane_pauses").await, 0);
 
-    assert!(pause::resume(&rig.pool, &SupervisorRuntime::of_test_thread(), &lane).await.unwrap());
+    assert!(
+        pause::resume(&rig.pool, &SupervisorRuntime::of_test_thread(), &lane)
+            .await
+            .unwrap()
+    );
     let released = rig.work(&goal).await;
     assert_eq!(
         (released.phase, released.run_state()),
@@ -478,9 +482,11 @@ async fn open_blocks_hold_a_runs_clocks() {
     // Pause, minutes 10 to 30.
     assert!(goal_rig.pause(&lane).await);
     goal_rig.minutes(10, 29).await;
-    assert!(pause::resume(&goal_rig.pool, &SupervisorRuntime::of_test_thread(), &lane)
-        .await
-        .unwrap());
+    assert!(
+        pause::resume(&goal_rig.pool, &SupervisorRuntime::of_test_thread(), &lane)
+            .await
+            .unwrap()
+    );
     goal_rig.minutes(30, 49).await;
     // Host lost, minutes 50 to 70.
     goal_rig
@@ -549,7 +555,11 @@ async fn a_pane_that_dies_under_the_owners_pause_ends_its_run_and_starts_nothing
     .await;
     assert_eq!(rig.work(&goal).await.phase, Phase::Queued);
     assert_eq!(rig.runnable().await, 0);
-    assert!(pause::resume(&rig.pool, &SupervisorRuntime::of_test_thread(), &lane).await.unwrap());
+    assert!(
+        pause::resume(&rig.pool, &SupervisorRuntime::of_test_thread(), &lane)
+            .await
+            .unwrap()
+    );
     assert_eq!(rig.runnable().await, 1);
 }
 
@@ -591,9 +601,14 @@ async fn a_lane_that_failed_before_the_conversion_follows_its_goal() {
 
     rig.minutes(0, 10).await;
     assert_eq!(rig.sent(), vec![format!("remind {lane}")]);
-    reconcile_open_lanes(&rig.pool, &SupervisorRuntime::of_test_thread(), &Probe::new(false), None)
-        .await
-        .unwrap();
+    reconcile_open_lanes(
+        &rig.pool,
+        &SupervisorRuntime::of_test_thread(),
+        &Probe::new(false),
+        None,
+    )
+    .await
+    .unwrap();
 
     let ended = rig.work(&goal).await;
     assert!(ended.run.is_none());
@@ -804,7 +819,11 @@ async fn a_second_ceiling_after_a_resume_holds_again_and_its_stopped_run_waits()
     let rig = Rig::new(Backend::MhcPane, AgentState::Working).await;
     let (goal, lane) = rig.running().await;
     rig.minutes(0, DEFAULT_WALL_MINUTES).await;
-    assert!(pause::resume(&rig.pool, &SupervisorRuntime::of_test_thread(), &lane).await.unwrap());
+    assert!(
+        pause::resume(&rig.pool, &SupervisorRuntime::of_test_thread(), &lane)
+            .await
+            .unwrap()
+    );
 
     // The continued run has its whole time again.
     rig.minutes(DEFAULT_WALL_MINUTES + 1, 2 * DEFAULT_WALL_MINUTES)
@@ -839,7 +858,11 @@ async fn a_second_ceiling_after_a_resume_holds_again_and_its_stopped_run_waits()
     .await;
     assert_eq!(rig.work(&goal).await.phase, Phase::Queued);
     assert_eq!(rig.runnable().await, 0);
-    assert!(pause::resume(&rig.pool, &SupervisorRuntime::of_test_thread(), &lane).await.unwrap());
+    assert!(
+        pause::resume(&rig.pool, &SupervisorRuntime::of_test_thread(), &lane)
+            .await
+            .unwrap()
+    );
     assert_eq!(rig.runnable().await, 1);
 }
 
@@ -857,7 +880,11 @@ async fn continuing_past_a_spent_token_ceiling_keeps_the_time_ceiling() {
         .unwrap();
     rig.minutes(0, 0).await;
     assert!(rig.work(&goal).await.has_block(BlockKind::CeilingPause));
-    assert!(pause::resume(&rig.pool, &SupervisorRuntime::of_test_thread(), &lane).await.unwrap());
+    assert!(
+        pause::resume(&rig.pool, &SupervisorRuntime::of_test_thread(), &lane)
+            .await
+            .unwrap()
+    );
 
     rig.minutes(1, 60).await;
     assert!(!rig.work(&goal).await.has_pause());
@@ -911,13 +938,21 @@ async fn a_spent_limit_is_granted_once_more(spend_tokens: i64, spend_cost: i64) 
     spend(20).await.unwrap();
     rig.minutes(0, 0).await;
     assert!(rig.work(&goal).await.has_block(BlockKind::CeilingPause));
-    assert!(pause::resume(&rig.pool, &SupervisorRuntime::of_test_thread(), &lane).await.unwrap());
+    assert!(
+        pause::resume(&rig.pool, &SupervisorRuntime::of_test_thread(), &lane)
+            .await
+            .unwrap()
+    );
     rig.minutes(1, 1).await;
     assert_eq!(limits(1).await, (30, 1000));
 
     // A resume of the owner's own pause grants nothing.
     assert!(rig.pause(&lane).await);
-    assert!(pause::resume(&rig.pool, &SupervisorRuntime::of_test_thread(), &lane).await.unwrap());
+    assert!(
+        pause::resume(&rig.pool, &SupervisorRuntime::of_test_thread(), &lane)
+            .await
+            .unwrap()
+    );
     rig.minutes(2, 2).await;
     assert_eq!(limits(2).await, (30, 1000));
 
@@ -929,7 +964,11 @@ async fn a_spent_limit_is_granted_once_more(spend_tokens: i64, spend_cost: i64) 
     assert!(rig.work(&goal).await.has_block(BlockKind::CeilingPause));
 
     // The second resume gives the use so far plus the original allowance, not a doubled one.
-    assert!(pause::resume(&rig.pool, &SupervisorRuntime::of_test_thread(), &lane).await.unwrap());
+    assert!(
+        pause::resume(&rig.pool, &SupervisorRuntime::of_test_thread(), &lane)
+            .await
+            .unwrap()
+    );
     rig.minutes(5, 5).await;
     assert_eq!(limits(5).await, (42, 1000));
     spend(10).await.unwrap();

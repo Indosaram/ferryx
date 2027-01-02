@@ -512,7 +512,9 @@ impl Oversight {
 
     async fn has_goal(&self, lane: &str) -> Result<bool> {
         let mut conn = self.pool.acquire().await?;
-        Ok(crate::lanes::pause::goal_of(&mut conn, lane).await?.is_some())
+        Ok(crate::lanes::pause::goal_of(&mut conn, lane)
+            .await?
+            .is_some())
     }
 
     /// Applies `set` to the lane's row for `run`; `false` when the run moved on.

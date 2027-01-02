@@ -364,7 +364,10 @@ pub(crate) fn uncertain_words(goal_id: &str) -> String {
 /// The same for a correction typed into a run that was working. `running` says it still is.
 pub(super) fn unconfirmed_correction_words(goal_id: &str, running: bool) -> String {
     let (korean, english) = if running {
-        ("작업자는 계속 실행 중입니다.", "The worker is still running.")
+        (
+            "작업자는 계속 실행 중입니다.",
+            "The worker is still running.",
+        )
     } else {
         (
             "작업자는 끝났고, 결과는 답을 받은 뒤 확인합니다.",

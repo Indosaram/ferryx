@@ -1896,10 +1896,7 @@ mod tests {
             "arguments":{"key":"ledger"}}});
         let refused = dispatch(&context, &drive).await;
         let refused_text = refused.to_string();
-        assert!(
-            refused_text.contains("LEGACY_LANE_HISTORICAL"),
-            "{refused}"
-        );
+        assert!(refused_text.contains("LEGACY_LANE_HISTORICAL"), "{refused}");
         assert!(
             refused_text.contains("ferryx-cli supervisor goal"),
             "{refused}"

@@ -4,7 +4,9 @@ use sqlx::SqliteConnection;
 
 use super::super::codec::{self, int};
 use super::super::StoreError;
-use crate::{project_run_state, Binding, Block, BlockKind, BlockRef, Evidence, Notice, Phase, Work};
+use crate::{
+    project_run_state, Binding, Block, BlockKind, BlockRef, Evidence, Notice, Phase, Work,
+};
 
 /// Stamps a goal a command changed.
 pub(in crate::store) async fn touched(
