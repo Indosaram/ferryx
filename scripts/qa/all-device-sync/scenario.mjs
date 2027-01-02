@@ -247,10 +247,11 @@ export async function scenario({ cluster, plan, options, report }) {
   const keys = ['main', ...SLUGS.map((slug) => `wt:${slug}`)];
   const documents = async () => Object.fromEntries(await Promise.all(keys.map(async (key) => [key, await document(key)])));
 
-  /** An old owner's document has no field for a name: a name desktop B gave is then B's alone, and has to stay there. */
+  /** An old owner's document has no field for a name: a name a desktop gave is then its own alone, and has to stay there. */
   const namesOfB = new Map();
-  const tabsFor = async (client, key) => documentTabs(await document(key)).map((tab) => (options['old-machine'] === 'a' && client.machine?.role === 'b'
-    ? { ...tab, givenName: tab.givenName ?? namesOfB.get(tab.id) ?? null } : tab));
+  const namesOfA = new Map();
+  const tabsFor = async (client, key) => documentTabs(await document(key)).map((tab) => (options['old-machine'] === 'a' && client instanceof Desktop && !client.old
+    ? { ...tab, givenName: tab.givenName ?? (client.machine.role === 'a' ? namesOfA : namesOfB).get(tab.id) ?? null } : tab));
   /** What a worktree that is not on screen will show: the app's own saved list. */
   const hiddenDifferences = async (client, key) => {
     const expected = await tabsFor(client, key);
@@ -597,6 +598,7 @@ export async function scenario({ cluster, plan, options, report }) {
     since = desktopA.tappedAt;
     await compare('gate: desktop A opens a tab', since, (docs) => docs.main.tabs.some((tab) => tab.id === first));
     await desktopA.renameTab(first, 'alpha');
+    namesOfA.set(first, 'alpha');
     since = desktopA.tappedAt;
     await compare('gate: desktop A names a tab', Date.now(), isNamed(desktopA, 'main', first, 'alpha'));
     await compareContent('gate', 'main');
@@ -634,13 +636,13 @@ export async function scenario({ cluster, plan, options, report }) {
       await Promise.all([desktopA, desktopB, phone1, phone2].map((client) => open(client, 'main')));
       const [tab] = (await document('main')).tabs;
       const [{ leafId, backendSessionId: sessionId }] = leavesOf(tab.paneTree);
-      const print = async (script) => {
-        const answer = await a.daemonRpc({ type: 'write', sessionId, data: Buffer.from(`${script}\r`).toString('base64') });
-        if (answer.type !== 'writeOk') throw new Error(`write to ${sessionId}: ${JSON.stringify(answer)}`);
+      const print = async (script, id = sessionId) => {
+        const answer = await a.daemonRpc({ type: 'write', sessionId: id, data: Buffer.from(`${script}\r`).toString('base64') });
+        if (answer.type !== 'writeOk') throw new Error(`write to ${id}: ${JSON.stringify(answer)}`);
       };
       const lines = { tab: tab.id, leafId, sessionId };
-      const ownerHas = async (word) => waitUntil(async () => {
-        const { data, history } = await a.daemonRpc({ type: 'attach', sessionId });
+      const ownerHas = async (word, id = sessionId) => waitUntil(async () => {
+        const { data, history } = await a.daemonRpc({ type: 'attach', sessionId: id });
         return Buffer.from(history ?? data ?? '', 'base64').includes(word);
       }, { timeoutMs: 120_000, label: `${word} at the owner` });
       for (const [label, count] of options.until === 'outages' ? [['small', 400], ['large', 30_000]] : []) {
@@ -658,6 +660,25 @@ export async function scenario({ cluster, plan, options, report }) {
       // The daemon hands over while the session prints, each time to another successor.
       const sessionsOf = async () => (await a.daemonRpc({ type: 'listSessions' })).sessions.toSorted();
       const before = await sessionsOf();
+      // An old daemon starts a shell of no project for the first phone that reads it. Its directory
+      // is moved into the project: that must not make it one of the project's.
+      const described = await Promise.all(before.map((id) => a.daemonRpc({ type: 'describeSession', sessionId: id })));
+      const ownerless = described.map(({ session }) => session).filter((session) => !session.workspaceId).map((session) => session.sessionId);
+      if (options['old-machine'] === 'a' && ownerless.length === 0) report.failures.push('the old daemon started no shell of no project: this run does not cover one');
+      for (const id of ownerless) await print(`cd '${a.project}'`, id);
+      const checkOwnerless = async (round) => {
+        for (const id of ownerless) {
+          // The word is not in the command, which the shell shows as well.
+          await print(`echo "alive-$((${round} + 1000))-${'${PWD##*/}'}"`, id);
+          await ownerHas(`alive-${round + 1000}-${path.basename(a.project)}`, id);
+          const { session } = await a.daemonRpc({ type: 'describeSession', sessionId: id });
+          if (session.workspaceId) report.failures.push(`handover ${round}: the shell ${id} of no project now belongs to ${session.workspaceId}`);
+          for (const [key, { tabs }] of Object.entries(await documents())) {
+            if (JSON.stringify(tabs).includes(id)) report.failures.push(`handover ${round}: the shell ${id} of no project got a tab in ${key}`);
+          }
+        }
+        log(`handover ${round}: ${ownerless.length} shells of no project are alive`);
+      };
       // A daemon refuses to hand over to the generation it runs, which is the hash of its program:
       // each round is an upgrade to a program that has one byte more, which no one reads.
       const programs = new Map(plan.successors.map(({ name, cli }) => {
@@ -686,8 +707,10 @@ export async function scenario({ cluster, plan, options, report }) {
         await compareLines(`after handover ${round}`, 'main', { ...lines, label: `handover${round}`, count: 600, since: `start${round}-50-line` });
         const after = await sessionsOf();
         if (JSON.stringify(after) !== JSON.stringify(before)) report.failures.push(`handover ${round}: sessions ${JSON.stringify(before)} became ${JSON.stringify(after)}`);
+        await checkOwnerless(round);
       }
       await compareContent('after the handovers', 'main');
+      await checkOwnerless(Number(options.rounds));
       return;
     }
     if (options.until === 'takeovers') {
