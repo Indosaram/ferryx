@@ -23,8 +23,9 @@ import { BuildInfoScreen } from "../screens/BuildInfoScreen";
 import { strings } from "../strings";
 import { Row, RowGroup, useStackOptions } from "../ui";
 import { type GalleryParams, useGalleryScreens } from "../ui/gallery/screens";
+import { useVaultScreens, type VaultParams } from "../vault/screens";
 
-export type RootStackParamList = GalleryParams & AccountParams & MachineParams & HomeParams & FilesParams & PreviewParams & BrowserParams & ChatSheetParams & TerminalParams & MailAccountParams & {
+export type RootStackParamList = GalleryParams & AccountParams & MachineParams & HomeParams & FilesParams & PreviewParams & BrowserParams & ChatSheetParams & TerminalParams & MailAccountParams & VaultParams & {
   /** Internal builds only. */
   MailReaderCheck: undefined;
 };
@@ -50,6 +51,7 @@ export function RootStack({ notices }: { notices: readonly string[] }) {
   const browser = useBrowserScreens();
   const chat = useChatSheets();
   const terminal = useTerminalScreens();
+  const vault = useVaultScreens();
   const internal = useInternalScreens();
   return (
     <Stack.Navigator screenOptions={useStackOptions()}>
@@ -66,6 +68,7 @@ export function RootStack({ notices }: { notices: readonly string[] }) {
         {mail}
         {signedIn ? account : null}
         {terminal}
+        {vault}
         {internal}
       </Stack.Group>
     </Stack.Navigator>
@@ -118,6 +121,7 @@ function WithoutAccount() {
       {paired > 0 ? (
         <Row testID="paired-computers" icon="computer" title={say.signIn.pairedComputers} detail={say.signIn.pairedDetail(paired)} opens onPress={() => navigation.navigate("Home")} />
       ) : null}
+      {paired > 0 ? <Row testID="open-secrets" icon="lock" title={strings.vault.secrets.title} opens onPress={() => navigation.navigate("Secrets")} /> : null}
       {internalBuild() ? <Row testID="open-build-info" icon="settings" title={say.buildInfo} opens onPress={() => navigation.navigate("BuildInfo")} /> : null}
     </RowGroup>
   );

@@ -18,6 +18,8 @@ export type AccountParams = {
   DeleteAccount: undefined;
   /** Internal builds only. */
   BuildInfo: undefined;
+  /** See src/vault. */
+  Secrets: undefined;
 };
 
 /** Screens of other features that the account opens. Each row is there once its feature is (plan todos 10 and 21). */

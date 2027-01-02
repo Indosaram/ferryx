@@ -16,6 +16,7 @@ import { StartScreen } from "./start/StartScreen";
 import { usePhoneKey } from "./start/usePhoneKey";
 import { PhoneProvider, usePhoneStart } from "./start/usePhoneStart";
 import { createMemoryThemeStorage, navigationTheme, ThemeProvider, useTheme } from "./ui";
+import { VaultProvider } from "./vault/VaultProvider";
 
 /** Until the phone's own theme can be read. */
 const startThemes = createMemoryThemeStorage();
@@ -38,7 +39,9 @@ export function App() {
                       <PhoneMailProvider>
                         <WorktreesProvider>
                           <Navigation>
-                            <RootStack notices={phone.notices} />
+                            <VaultProvider>
+                              <RootStack notices={phone.notices} />
+                            </VaultProvider>
                           </Navigation>
                         </WorktreesProvider>
                       </PhoneMailProvider>

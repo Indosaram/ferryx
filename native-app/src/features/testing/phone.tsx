@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { CommonActions, createNavigationContainerRef, NavigationContainer } from "@react-navigation/native";
 import type { NativeStackNavigationOptions } from "@react-navigation/native-stack";
 import { act, fireEvent, render, screen } from "@testing-library/react-native";
-import type { ReactNode } from "react";
+import type { ReactElement, ReactNode } from "react";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { SafeAreaProvider, initialWindowMetrics } from "react-native-safe-area-context";
 
@@ -85,6 +85,8 @@ export type PhoneOptions = {
   lastSession?: ContinuityPointer | null;
   /** The mail of this phone. Without it the app runs as if it had no mail engine. */
   mail?: PhoneMail;
+  /** What the app has around its screens, where a test is about it. */
+  around?: (screens: ReactElement) => ReactElement;
 };
 
 function WithMail({ phone, clock, children }: { phone?: PhoneMail; clock: Clock; children: ReactNode }) {
@@ -93,7 +95,7 @@ function WithMail({ phone, clock, children }: { phone?: PhoneMail; clock: Clock;
 const SILENT = { handOffBytes: async () => true, playNewMailSound() {} };
 
 /** The app behind its start, as it is once the stored state was read. */
-export async function openPhone({ stored = {}, computers = [], service: given, open = async () => openComputer().connection, notices = [], lastSession = null, mail }: PhoneOptions = {}) {
+export async function openPhone({ stored = {}, computers = [], service: given, open = async () => openComputer().connection, notices = [], lastSession = null, mail, around = (screens) => screens }: PhoneOptions = {}) {
   const kept = new Map(Object.entries({ "ferryx.remote.installation-id": "phone-1", ...stored }));
   const storage = new UpgradeStorage(
     {
@@ -137,7 +139,7 @@ export async function openPhone({ stored = {}, computers = [], service: given, o
                 <WithMail phone={mail} clock={clock}>
                   <WorktreesProvider clock={clock}>
                     <NavigationContainer ref={navigation}>
-                      <RootStack notices={notices} />
+                      {around(<RootStack notices={notices} />)}
                     </NavigationContainer>
                   </WorktreesProvider>
                 </WithMail>

@@ -1,0 +1,30 @@
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'com.ferryx.secure'
+version = '1.0.0'
+
+// The Keystore side of the secret store is the file the published app ships, so that both read the
+// same keys and blobs. Rust calls it by name (crates/ferryx-mobile-ffi/src/biometric/android.rs).
+def bridge = tasks.register('copySecretBridge', Sync) {
+  from(rootProject.file('../../mobile/android-templates')) { include 'BiometricSecretBridge.kt' }
+  into layout.buildDirectory.dir('secret-bridge/com/ferryx/mobile')
+}
+
+android {
+  namespace "com.ferryx.secure"
+  defaultConfig {
+    versionCode 1
+    versionName '1.0.0'
+    consumerProguardFiles 'consumer-rules.pro'
+  }
+  sourceSets.main.java.srcDir layout.buildDirectory.dir('secret-bridge').get().asFile
+}
+
+tasks.named('preBuild') { dependsOn bridge }
+
+dependencies {
+  implementation 'androidx.biometric:biometric:1.1.0'
+}

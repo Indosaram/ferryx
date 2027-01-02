@@ -23,6 +23,7 @@ export function AccountSheet({ navigation, entries }: NativeStackScreenProps<Acc
           </RowGroup>
           <RowGroup>
             <Row testID="open-theme" icon="palette" title={say.theme} value={say.themeMode[mode]} opens onPress={() => navigation.navigate("Appearance")} />
+            <Row testID="open-secrets" icon="lock" title={strings.vault.secrets.title} opens onPress={() => navigation.navigate("Secrets")} />
             {entries.phoneAlerts ? <Row testID="open-alerts" icon="notifications" title={say.phoneAlerts} opens onPress={entries.phoneAlerts} /> : null}
             {entries.addMail ? <Row testID="add-mail" icon="mail" title={say.addMail} opens onPress={entries.addMail} /> : null}
             {internalBuild() ? <Row testID="open-build-info" icon="settings" title={say.buildInfo} opens onPress={() => navigation.navigate("BuildInfo")} /> : null}

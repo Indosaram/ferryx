@@ -29,6 +29,7 @@ test("the iPhone's camera is for scanning codes, Android's stays closed, and not
   expect(android?.blockedPermissions).toContain("android.permission.CAMERA");
   expect(android?.blockedPermissions).toContain("android.permission.RECORD_AUDIO");
   expect(ios?.infoPlist?.NSCameraUsageDescription).toMatch(/scan/);
+  expect(ios?.infoPlist?.NSFaceIDUsageDescription).toMatch(/vault/);
 });
 
 test("the camera plugin leaves both texts in the Info.plist; iOS ends an app that asks without one", async () => {
