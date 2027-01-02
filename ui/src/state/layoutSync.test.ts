@@ -1254,6 +1254,29 @@ describe("a pane whose session the owner gave a new id, in a document from befor
       base: others, seen: others, mine: [paneTab("o", leaf("leaf-o", "other-new"))], shownSince, theirs: [...theirs, others[2]],
     }).view.map(({ id }) => id)).toEqual(["tab-o"]);
   });
+
+  it("stays closed when the owner had put it in a tab itself and renamed it there before this window heard of either", () => {
+    const base = [at("k", "old")];
+    const theirs = [{ ...byOwner("old"), paneTree: leaf("pane:owner-old", "new") }];
+    expect(mergeLayouts({ base, seen: base, mine: [], theirs }).view).toEqual([]);
+  });
+});
+
+describe("a browser pane moved to another tab and back while the put is on its way", () => {
+  const browser: SharedPane = { type: "leaf", leafId: "leaf-web", backendSessionId: "", paneKind: "browser", browserId: "b1", url: "https://a.test/" };
+  const before = [paneTab("a", split(pane("a"), browser)), paneTab("b")];
+  const moved = [paneTab("a"), paneTab("b", split(pane("b"), browser))];
+  const placesOf = (tabs: SharedTab[]) => tabs.filter((tab) => JSON.stringify(tab.paneTree).includes("leaf-web")).map(({ id }) => id);
+
+  it("is back in the tab it came from", () => {
+    expect(placesOf(mergeLayouts({ base: before, seen: moved, offered: [moved], mine: before, theirs: moved }).tabs)).toEqual(["tab-a"]);
+  });
+
+  it("stays closed when another window closed it, and where another window moved it", () => {
+    const closed = [paneTab("a"), paneTab("b")];
+    expect(placesOf(mergeLayouts({ base: before, seen: before, mine: before, theirs: closed }).tabs)).toEqual([]);
+    expect(placesOf(mergeLayouts({ base: before, seen: before, mine: before, theirs: moved }).tabs)).toEqual(["tab-b"]);
+  });
 });
 
 describe("edits of two windows in one document", () => {

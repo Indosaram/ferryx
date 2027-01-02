@@ -2024,8 +2024,10 @@ export function mergeLayouts({
   const mineLeafIds = new Set([...mineLeaves.values()].map((leaf) => leaf.leafId));
   const hadSessions = sessionsOf(hadLeaves.values());
   const closedLeafIds = new Set([...hadLeaves.values()]
-    .filter((leaf) => closedSessions.has(sessionOf(leaf)) && !theirSessions.has(sessionOf(leaf)) && !mineLeafIds.has(leaf.leafId) && !SHARED_LEAF_IDS.has(leaf.leafId))
-    .map((leaf) => leaf.leafId));
+    .filter((leaf) => closedSessions.has(sessionOf(leaf)) && !theirSessions.has(sessionOf(leaf)))
+    // Also where the owner puts that session, under whatever id it has now.
+    .flatMap((leaf) => [...(SHARED_LEAF_IDS.has(leaf.leafId) ? [] : [leaf.leafId]), `${OWNER_PANE_PREFIX}${sessionOf(leaf)}`])
+    .filter((id) => !mineLeafIds.has(id)));
   // One that is still here was not closed, whatever id the document has for it: its session can have had
   // another place before, and the owner gave it a new id since.
   const closedHere = (key: string, leaf: SharedLeaf) => !mineLeaves.has(key)
@@ -2058,7 +2060,8 @@ export function mergeLayouts({
     .map(([key, leaf]) => [key, pick(key, leaf)] as const));
   const stayingSessions = sessionsOf(staying.values());
   // The owner gave the pane other ids than this window has heard of: only the pane's own is left.
-  const stayingLeafIds = new Set([...staying.values()].filter((leaf) => sessionOf(leaf) && !SHARED_LEAF_IDS.has(leaf.leafId)).map((leaf) => leaf.leafId));
+  const stayingLeafIds = new Set([...staying.values()].filter((leaf) => (leaf.paneKind || sessionOf(leaf)) && !SHARED_LEAF_IDS.has(leaf.leafId)).map((leaf) => leaf.leafId));
+  const theirLeafIds = new Set([...theirLeaves.values()].filter((leaf) => !SHARED_LEAF_IDS.has(leaf.leafId)).map((leaf) => leaf.leafId));
   /** One that the last document had in another tab was put back by a window, though it is just where the owner puts it. */
   const isGivingWay = (key: string, leaf: SharedLeaf) => isOwnerPlaced(key, leaf) && !(baseSessions.has(sessionOf(leaf)) && !baseLeaves.has(key));
   /** Sessions that a leaf a window placed shows. */
@@ -2073,7 +2076,9 @@ export function mergeLayouts({
     // Not moved here since the last document, and gone from its place in this one: another window closed
     // or moved it, unless that is where this window's own put moved it before it came back here.
     if (known && (nameless(leaf) || stayingSessions.has(sessionOf(leaf)) || stayingLeafIds.has(leaf.leafId)
-      || (sessionOf(leaf) === sessionOf(known) && !theirSessions.has(sessionOf(leaf))))) continue;
+      // A browser or file pane has no session: its leaf id says whether the document still has it.
+      || (leaf.paneKind ? !theirLeafIds.has(leaf.leafId)
+        : sessionOf(leaf) === sessionOf(known) && !theirSessions.has(sessionOf(leaf))))) continue;
     if (nameless(leaf)) held.add(key);
     else if (leaf.paneKind) added.add(key);
     else {
