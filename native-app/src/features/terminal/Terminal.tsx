@@ -69,6 +69,7 @@ export function Terminal({ link, target, onCustomizeKeys, onNeighbour, onBackToC
   const [notice, setNotice] = useNotice();
   const [uploading, setUploading] = useState(false);
   const [writing, setWriting] = useState(false);
+  useEffect(() => { if (!line) setWriting(false); }, [line]);
   const [dock, setDock] = useState<"keys" | "all" | "mini">("keys");
   const [room, setRoom] = useState({ width: 0, height: 0 });
   const [hasScreen, setHasScreen] = useState(false);
@@ -137,7 +138,7 @@ export function Terminal({ link, target, onCustomizeKeys, onNeighbour, onBackToC
   };
   const onTap = ({ text, offset }: { text: string; offset: number }) => {
     const found = linkAt(text, offset);
-    if (found?.type === "url") return void Linking.openURL(found.target).catch(() => setNotice(say.linkFailed));
+    if (found?.type === "url" && isHttpUrl(found.target)) return void Linking.openURL(found.target).catch(() => setNotice(say.linkFailed));
     if (found?.type === "file" && onOpenFile) return onOpenFile(found.path, found.line, found.col);
     showKeyboard();
   };
@@ -278,6 +279,15 @@ function useNotice() {
     return () => clearTimeout(timer);
   }, [notice]);
   return [notice?.text ?? null, useCallback((text: string) => setNotice({ text }), [])] as const;
+}
+
+function isHttpUrl(target: string): boolean {
+  try {
+    const { protocol } = new URL(target);
+    return protocol === "http:" || protocol === "https:";
+  } catch {
+    return false;
+  }
 }
 
 const styles = StyleSheet.create({

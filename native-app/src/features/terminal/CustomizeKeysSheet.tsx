@@ -30,9 +30,7 @@ export function CustomizeKeysSheet({ navigation }: NativeStackScreenProps<Termin
     const checked = validateCustomKeyInput(label, sequence);
     if (!checked.ok) return setError(checked.error);
     setError(undefined);
-    setLabel("");
-    setSequence("");
-    void change((now) => addFavoriteKey(now, checked.entry));
+    void save((now) => addFavoriteKey(now, checked.entry)).then((ok) => { setLost(!ok); if (ok) { setLabel(""); setSequence(""); } });
   };
   return (
     <Sheet title={say.title} onClose={navigation.goBack} scrolls>

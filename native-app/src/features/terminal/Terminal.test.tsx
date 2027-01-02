@@ -9,6 +9,7 @@ import { openRow } from "../testing/phone";
 import { agent, studioPhone } from "../worktrees/screenTesting";
 import { answer, session } from "../worktrees/testing";
 import { SYMBOL_KEYS } from "./keys";
+import * as links from "./links";
 import type { TerminalHost } from "./Terminal";
 
 jest.mock("expo-haptics", () => ({ ...jest.requireActual("expo-haptics"), selectionAsync: jest.fn(async () => undefined) }));
@@ -415,6 +416,15 @@ describe("the keys a person chose", () => {
     await t.phone.settled();
     expect(t.written()).toBe("\u0013");
   });
+
+  it("keeps the entered key when saving fails", async () => {
+    const t = await customizing();
+    jest.spyOn(t.phone.data, "setPreference").mockRejectedValueOnce(new Error("disk full"));
+    await t.add("save", "Ctrl+S");
+    screen.getByText(edit.notSaved);
+    expect(screen.getByLabelText(edit.keyLabel).props.value).toBe("save");
+    expect(screen.getByLabelText(edit.sequence).props.value).toBe("Ctrl+S");
+  });
 });
 
 describe("the screens around it", () => {
@@ -539,6 +549,18 @@ describe("a whole line", () => {
     await fireEvent(screen.getByTestId("line-keys"), "accessibilityAction");
     await fireEvent(screen.getByTestId("line-keys"), "accessibilityAction");
     expect(field().props.value).toBe("a\n\nd");
+  });
+
+  it("resets the compact dock when line mode is turned off while focused", async () => {
+    const t = await opened();
+    await tap(dock.line);
+    await fireEvent(screen.getByLabelText(say.line.label), "focus");
+    expect(screen.queryByLabelText(dock.up)).toBeNull();
+    await tap(dock.line);
+    await t.phone.settled();
+    await tap(dock.line);
+    await t.phone.settled();
+    key(dock.up);
   });
 });
 
