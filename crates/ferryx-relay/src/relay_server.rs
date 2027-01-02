@@ -829,11 +829,12 @@ impl RelayState {
         audience: impl Into<String>,
     ) -> std::io::Result<Self> {
         let state = Self::with_key_store(machine_tokens, Some(path.as_ref().to_path_buf()))?;
+        let push_alerts = state.push_alert_service();
         let keys = state.inner.machine_public_keys.lock().clone();
         Ok(Self {
             paired_tokens: Arc::clone(&state.paired_tokens),
             inner: Arc::new(RelayInner {
-                push_alerts: Mutex::new(state.inner.push_alerts.lock().clone()),
+                push_alerts: Mutex::new(push_alerts),
                 control_audience: audience.into(),
                 machine_tokens: state.inner.machine_tokens.clone(),
                 control_channels: Mutex::new(HashMap::new()),
@@ -12734,7 +12735,6 @@ pub(crate) mod tests {
         let second = answers.recv().await.unwrap();
         assert_eq!(second.request_id, "slow");
         assert_eq!(second.outcome, PushAlertOutcome::Delivered);
-        state.close_push_alert_channel(1);
     }
 
     /// A v1 lease frame from an old daemon (no `supervisorId`) leases bot `default`, exactly as
