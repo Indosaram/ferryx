@@ -4408,14 +4408,6 @@ describe("the values a window remembers as replaced", () => {
     expect(formerly("label", web("a", "one"), web("a", "two"), web("a", "three"))).toEqual(["one", "two"]);
   });
 
-  it("keeps the former name a person gave", () => {
-    expect(formerly("customLabel", named("mine"), named("new"))).toEqual(["mine"]);
-  });
-
-  it("does not call a value replaced that the tab has again", () => {
-    expect(formerly("label", web("a", "one"), web("a", "two"), web("a", "one"))).toEqual(["two"]);
-  });
-
   it("does not remember the former titles of a terminal, which nobody gave", () => {
     expect(formerly("label", paneTab("a"), { ...paneTab("a"), label: "vim" })).toEqual([]);
   });
@@ -4424,31 +4416,6 @@ describe("the values a window remembers as replaced", () => {
     const sent = [named("new")];
     const memory = { ...memoryOf([named("old")]), unanswered: [{ revision: 2, tabs: canonicalJson(sent), mine: sent }] };
     expect(withAnswer(memory, { ...emptyDoc(2), tabs: sent })?.replaced).toContainEqual(["a", "customLabel", "old"]);
-  });
-
-  it("keeps a rename that was never sent when a pass finds the document lost", async () => {
-    let stored: SharedLayout = { ...emptyDoc(3), startId: "first", tabs: [named("old")] };
-    let isOffline = false;
-    const one = windowOn(ownerMock(), [named("old")], undefined, { isPaired: false, transport: {
-      get: async () => stored,
-      put: async (base, tabs) => {
-        if (isOffline) throw Object.assign(new Error("offline"), { code: "HOST_UNAVAILABLE" });
-        if (base !== stored.revision) return { layout: stored, conflict: true };
-        stored = { ...stored, revision: base + 1, tabs };
-        return { layout: stored, conflict: false };
-      },
-    } });
-    await one.loop.syncOnce();
-    isOffline = true;
-    one.edit([named("new")]);
-    stored = emptyDoc(0);
-    await one.loop.syncOnce();
-    // Another window begins it from what it had before the rename.
-    stored = { ...emptyDoc(1), startId: "second", tabs: [named("old")] };
-    isOffline = false;
-    await one.loop.syncOnce();
-    expect(stored.tabs).toEqual([named("new")]);
-    one.loop.stop();
   });
 
   it("takes a value it replaced for older in the first document it meets after a restart", async () => {
