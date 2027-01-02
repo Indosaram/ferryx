@@ -94,19 +94,49 @@ function checkPermissions(names) {
   if (wrong.length > 0) throw new Error(`ferryx-core: app permissions: ${wrong.join(", ")}`);
 }
 
-/** Google's libraries create their registrars by name, which R8 does not see. Reads the map of what it kept. */
+const NO_ARG_INIT = /\bvoid <init>\(\).* -> <init>$/;
+const WORKER_INIT = /\bvoid <init>\(android\.content\.Context,\s*androidx\.work\.WorkerParameters\).* -> <init>$/;
+const NON_STARTUP_INITIALIZERS = new Set([
+  "androidx.startup.Initializer",
+  "androidx.startup.AppInitializer",
+  "androidx.lifecycle.viewmodel.ViewModelInitializer",
+]);
+
+function requiredConstructor(className) {
+  if (className.includes("$")) return null;
+  if (/^com\.google\.(?:mlkit|firebase)\..*Registrar$/.test(className) && className !== "com.google.firebase.components.ComponentRegistrar") {
+    return NO_ARG_INIT;
+  }
+  if (/Database_Impl$/.test(className)) return NO_ARG_INIT;
+  if (/^(?:androidx|com\.ferryx)\..*Initializer$/.test(className) && !NON_STARTUP_INITIALIZERS.has(className)) {
+    return NO_ARG_INIT;
+  }
+  if (/^(?:androidx\.work|com\.ferryx)\..*Worker$/.test(className)) return WORKER_INIT;
+  return null;
+}
+
+/**
+ * Libraries and AndroidX create registrars, Room databases, startup initializers and WorkManager
+ * workers by name, which R8 does not see. Reads the map of what it kept.
+ */
 function checkRegistrars(mapping) {
-  let registrar = null;
+  let current = null;
+  let pattern = null;
   const constructors = new Map();
-  for (const line of mapping.split("\n")) {
+  for (const rawLine of mapping.split("\n")) {
+    const line = rawLine.replace(/\r$/, "");
     if (/^\S.* -> .*:$/.test(line)) {
       const name = line.slice(0, line.indexOf(" -> "));
-      registrar = /^com\.google\.mlkit\..*Registrar$/.test(name) ? name : null;
-      if (registrar) constructors.set(registrar, false);
-    } else if (registrar && /\bvoid <init>\(\).* -> <init>$/.test(line)) constructors.set(registrar, true);
+      pattern = requiredConstructor(name);
+      current = pattern ? name : null;
+      if (current && !constructors.has(current)) constructors.set(current, false);
+    } else if (current && pattern.test(line)) {
+      constructors.set(current, true);
+    }
   }
   if (constructors.size === 0) throw new Error("no registrar of ML Kit in the map");
-  for (const [name, kept] of constructors) if (!kept) throw new Error(`${name} lost its constructor`);
+  const missing = [...constructors].filter(([, kept]) => !kept).map(([name]) => name);
+  if (missing.length > 0) throw new Error(`${missing.join(", ")} lost its constructor`);
 }
 
 const webrtcRoot = () => require("node:path").dirname(require.resolve("react-native-webrtc/package.json"));
