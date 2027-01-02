@@ -162,6 +162,21 @@ class ScreenFixturesTest {
   }
 
   @Test
+  fun aGapBeforeTextIsNoLetter() {
+    val cursor = """"cursor":{"x":0,"y":0,"visible":true,"blinking":false,"wideTail":false,"visualStyle":"block"}"""
+    val runs = """[{"text":"","fg":null,"bg":null,"attrs":0,"cells":2},{"text":"ab","fg":null,"bg":null,"attrs":0,"cells":2}]"""
+    val screen = Screen.after(null, decodeFrame("""{"type":"grid","cols":6,"rows":1,$cursor,"lines":[{"index":0,"runs":$runs}]}"""))
+    assertEquals(listOf(null, null, 0, 1), List(4) { screen.lines[0].offsetAt(it) })
+    assertEquals(null, screen.wordAt(Cell(0, 0)))
+  }
+
+  @Test
+  fun aMatchOnManyEqualRowsIsMarkedOnceOnEach() {
+    val marks = Marks(matches = List(3) { Match(it, "error", 0, 4) })
+    assertEquals(1, marks.matches["error"]?.size)
+  }
+
+  @Test
   fun aWideScreenMovesSideways() {
     val viewport = Viewport()
     assertEquals(listOf(true, false), listOf(viewport.pansSideways(tall(0), 60, 10), viewport.pansSideways(tall(0), 100, 10)))

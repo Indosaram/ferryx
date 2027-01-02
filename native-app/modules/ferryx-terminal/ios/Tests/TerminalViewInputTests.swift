@@ -424,6 +424,31 @@ final class TerminalViewInputTests: XCTestCase {
     return String(String.UnicodeScalarView(line))
   }
 
+  func testAnotherKeyboardDoesNotSendUnconvertedText() {
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 200, height: 100))
+    window.addSubview(view)
+    window.makeKeyAndVisible()
+    XCTAssertTrue(view.becomeFirstResponder())
+    language = "ja-JP"
+    mark("nihon")
+    language = "en-US"
+    NotificationCenter.default.post(name: UITextInputMode.currentInputModeDidChangeNotification, object: nil)
+    view.insertText("a")
+    assertEvents(["input:a"])
+  }
+
+  func testSelectionsAndPlacesOutsideTheTextAreMovedIntoIt() {
+    language = "ko-KR"
+    mark("한")
+    view.setMarkedText(nil, selectedRange: NSRange(location: NSNotFound, length: 0))
+    view.setMarkedText("글", selectedRange: NSRange(location: 9, length: 9))
+    let end = view.endOfDocument
+    view.reset()
+    XCTAssertEqual(view.characterRange(byExtending: end, in: .right).flatMap(view.text(in:)), "")
+    view.insertText("a")
+    assertEvents(["input:a"])
+  }
+
   func testLosingFocusKeepsWhatALatinKeyboardMarks() {
     language = "fr-FR"
     mark("caf")

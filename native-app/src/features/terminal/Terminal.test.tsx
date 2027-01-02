@@ -349,6 +349,14 @@ describe("the keys a person chose", () => {
     expect(t.stored()).toEqual(["Ctrl+L"]);
   });
 
+  it("keep every one of two quick changes", async () => {
+    const t = await customizing();
+    const [one, two] = ["Ctrl+L", "Ctrl+R"].map((name) => screen.getByText(name));
+    await Promise.all([fireEvent.press(one!), fireEvent.press(two!)]);
+    await t.phone.settled();
+    expect(t.stored()).toEqual(["Ctrl+L", "Ctrl+R"]);
+  });
+
   it("change places", async () => {
     const t = await customizing();
     await t.add("save", "Ctrl+S");

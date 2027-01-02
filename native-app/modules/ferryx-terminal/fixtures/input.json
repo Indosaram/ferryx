@@ -109,5 +109,12 @@
     "steps": [
       {"text":"a\u00a0","open":2,"send":"a ","pending":""}
     ]
+  },
+  {
+    "name": "an emoji that becomes another one is replaced as a whole",
+    "steps": [
+      {"text":"😀","open":2,"send":"😀","pending":""},
+      {"text":"😁","open":2,"send":"\u007f😁","pending":""}
+    ]
   }
 ]

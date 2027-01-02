@@ -19,5 +19,7 @@
   {"name":"a mouse or a pen selects by dragging","precise":true,"steps":[["down",50,50,0],["move",10,[90,50]],["up",90,50,20]],"actions":[["selectionStarted",50,50],["selectionMoved",90,50],["selectionEnded"]]},
   {"name":"a mouse or a pen taps too","precise":true,"steps":[["down",50,50,0],["up",50,50,20]],"actions":[["tapped",50,50]]},
   {"name":"a touch that the system takes ends what it did and taps nothing","steps":[["down",100,100,0],["cancel"]],"actions":[]},
-  {"name":"a pinch that the system takes keeps its size","steps":[["down",100,100,0],["join",[100,100],[200,100]],["move",10,[75,100],[225,100]],["cancel"]],"actions":[["dragStarted"],["scaled",1],["scaleEnded"]]}
+  {"name":"a pinch that the system takes keeps its size","steps":[["down",100,100,0],["join",[100,100],[200,100]],["move",10,[75,100],[225,100]],["cancel"]],"actions":[["dragStarted"],["scaled",1],["scaleEnded"]]},
+  {"name":"a second finger does not take back what the system got","steps":[["down",20,100,0],["move",10,[60,100]],["join",[60,100],[200,100]],["move",20,[60,160],[200,160]],["up",60,160,30]],"actions":[]},
+  {"name":"one more finger on a scrolling screen does not make it jump","steps":[["down",100,100,0],["join",[100,100],[200,100]],["move",10,[100,130],[200,130]],["move",120,[100,130],[200,130]],["join",[100,130],[200,130],[150,700]],["move",130,[100,130],[200,130],[150,700]],["move",140,[100,130],[200,130],[150,700]],["up",100,130,150]],"actions":[["dragStarted"]]}
 ]

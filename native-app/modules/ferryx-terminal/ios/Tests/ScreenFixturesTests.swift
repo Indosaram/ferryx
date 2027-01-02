@@ -146,6 +146,19 @@ final class ScreenFixturesTests: XCTestCase {
     XCTAssertEqual(viewport.top(try tall(29), height: 100, cellHeight: 10), 200)
   }
 
+  func testAGapBeforeTextIsNoLetter() throws {
+    let runs = [["text": "", "fg": NSNull(), "bg": NSNull(), "attrs": 0, "cells": 2], ["text": "ab", "fg": NSNull(), "bg": NSNull(), "attrs": 0, "cells": 2]]
+    let cursor: [String: Any] = ["x": 0, "y": 0, "visible": true, "blinking": false, "wideTail": false, "visualStyle": "block"]
+    let screen = try screen([["type": "grid", "cols": 6, "rows": 1, "cursor": cursor, "lines": [["index": 0, "runs": runs]]]])
+    XCTAssertEqual((0..<4).map { screen.lines[0].offset(at: $0) }, [nil, nil, 0, 1])
+  }
+
+  func testAMatchOnManyEqualRowsIsMarkedOnceOnEach() {
+    var marks = Marks()
+    marks.set(matches: (0..<3).map { Match(row: $0, text: "error", first: 0, last: 4) }, current: nil)
+    XCTAssertEqual(marks.matches["error"]?.count, 1)
+  }
+
   func testAWideScreenMovesSideways() throws {
     var viewport = Viewport()
     let screen = try tall(0)
