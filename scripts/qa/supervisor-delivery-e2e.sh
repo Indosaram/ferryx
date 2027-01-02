@@ -1019,9 +1019,6 @@ for lane, status, run_state in states:
     )
 db.commit()
 PY
-  local ready
-  ready="$(db "SELECT goal_id FROM supervisor_goals WHERE lane_key = 'upg-ready'")"
-
   # New CLI beside still-running old hub must report HUB_UPGRADE_PENDING and leave old hub unharmed.
   local mcp_out show_out
   mcp_out="$(printf '%s\n' \
