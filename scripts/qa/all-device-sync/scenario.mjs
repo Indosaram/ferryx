@@ -444,7 +444,9 @@ export async function scenario({ cluster, plan, options, report }) {
           await paired.selectTab(tab.id);
           if (phone) {
             await phone.openSession(backendSessionId);
-            await phone.until('the prompt on the phone', async () => !(await phone.takeOver()) && (await phone.screenText()).includes('#'), CONTENT_LIMIT_MS);
+            // A phone that was taken from says so on a card, over the lines it had.
+            await phone.until('the prompt on the phone', async () => !(await phone.takeOver()) && (await phone.count('[data-testid^="remote-terminal-outcome"]')) === 0
+              && (await phone.screenText()).includes('#'), CONTENT_LIMIT_MS);
             await paired.until('the terminal taken back from the phone', () => paired.takeOver(leafId), CONTENT_LIMIT_MS);
           }
           // The shell draws its prompt again once the take-over changed the size, and nothing announces it.
