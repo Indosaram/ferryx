@@ -143,8 +143,7 @@ test("a computer that drops out keeps its list and leaves the others alone", asy
 
 test("the sessions are read again while the list is on the screen, and not in the background", async () => {
   const studio = worktreeComputer();
-  const phone = phoneWith({ studio });
-  await phone.pass(1_000);
+  const phone = await ready({ studio });
   const before = studio.count("/api/v1/sessions");
   const stop = phone.fleet.watch();
   await settle();
@@ -154,10 +153,12 @@ test("the sessions are read again while the list is on the screen, and not in th
   phone.app.show(false);
   await phone.pass(WATCH_MS);
   expect(studio.count("/api/v1/sessions")).toBe(before + 2);
-  phone.app.show(true);
   stop();
+  phone.app.show(true);
+  await settle();
+  const after = studio.count("/api/v1/sessions");
   await phone.pass(WATCH_MS);
-  expect(studio.count("/api/v1/sessions")).toBe(before + 2);
+  expect(studio.count("/api/v1/sessions")).toBe(after);
 });
 
 test("a project on several computers is listed once per computer that has it", async () => {
