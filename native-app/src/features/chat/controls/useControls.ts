@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 
 import { strings } from "../../../strings";
 import { haptic } from "../../../ui";
@@ -15,8 +15,17 @@ export function useControls(current: () => ChatLane, { composer }: TranscriptFac
   const inFlight = useRef(false);
   /** Was sent without an answer: the same value is not sent again, because some agents switch back. */
   const unsure = useRef<string | null>(null);
-  /** Chosen here, while the agent asks for it in a list of its own. */
-  const [wanted, setWanted] = useState<string | null>(null);
+  const ask = useRef(prompting);
+  ask.current = prompting;
+
+  /** Some agents change it only in a list they show themselves. When that is open, its entry is the choice. */
+  const inOwnList = useCallback(async (name: string): Promise<Notice> => {
+    const { asked, answer } = ask.current;
+    const index = asked?.prompt.options.findIndex(({ label }) => label.trim().toLowerCase() === name.toLowerCase()) ?? -1;
+    if (!asked || index < 0) return { text: say.picker, problem: true };
+    const problem = await answer(asked, { optionIndex: index });
+    return problem ? { text: problem, problem: true } : { text: say.applied(name), problem: false };
+  }, [say]);
 
   const change = useCallback((control: Control, valueId: string) => {
     if (inFlight.current) return;
@@ -27,24 +36,13 @@ export function useControls(current: () => ChatLane, { composer }: TranscriptFac
     haptic("select");
     setPending(name);
     onNotice({ text: say.applying(name), problem: false });
-    void applyControl(current(), control, valueId).then((status) => {
+    void applyControl(current(), control, valueId).then(async (status) => {
       inFlight.current = false;
       setPending(null);
       unsure.current = status === "unknown" ? key : null;
-      if (status === "picker") setWanted(name);
-      onNotice({ text: { applied: say.applied, rejected: say.rejected, unknown: say.unknown, picker: () => say.picker }[status](name), problem: status === "rejected" || status === "unknown" });
+      onNotice(status === "picker" ? await inOwnList(name) : { text: { applied: say.applied, rejected: say.rejected, unknown: say.unknown }[status](name), problem: status !== "applied" });
     });
-  }, [current, onNotice, say]);
-
-  // The agent's own list has the same name in it: that is the choice the person already made.
-  const { asked, answer } = prompting;
-  useEffect(() => {
-    if (wanted === null || asked === null) return;
-    setWanted(null);
-    const index = asked.prompt.options.findIndex(({ label }) => label.trim().toLowerCase() === wanted.toLowerCase());
-    if (index < 0 || asked.prompt.kind !== "menu") return;
-    void answer(asked, { optionIndex: index }).then((problem) => onNotice(problem ? { text: problem, problem: true } : { text: say.applied(wanted), problem: false }));
-  }, [wanted, asked, answer, onNotice, say]);
+  }, [current, onNotice, say, inOwnList]);
 
   const { access } = controls;
   const nextAccess = useCallback(() => {

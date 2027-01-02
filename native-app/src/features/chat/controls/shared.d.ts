@@ -80,16 +80,5 @@ export declare function buildRemoteSessionCreateRequest(args: {
 export declare function agentDisplayNameForType(agentType: string): string | null;
 export declare const TERMINAL_CONTINUE_V1: string;
 export type ContinueMode = "fork" | "resume";
-/** The fields of the desktop app's session that the rule reads. */
-export interface ContinuationSession {
-  readonly id: string;
-  readonly workspaceId: string;
-  readonly agentType: string | null;
-  readonly lifecycle: string;
-  readonly backendSessionId: string | null;
-  readonly providerSession: unknown;
-}
-export declare function getContinuationAffordance(
-  session: ContinuationSession,
-  context: { readonly sessions: readonly ContinuationSession[]; readonly remoteOwner: true; readonly terminalContinueV1: boolean; readonly activityState?: string },
-): { readonly availableModes: readonly ContinueMode[]; startup(mode: ContinueMode): Startup | null };
+/** Null where the agent cannot, or where the conversation has no name. */
+export declare function buildAgentContinueStartup(agentType: string, providerSession: unknown, mode: ContinueMode): Startup | null;

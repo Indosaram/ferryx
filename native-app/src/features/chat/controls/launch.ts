@@ -9,8 +9,7 @@ import type { Computer } from "../../worktrees/computer";
 import type { SessionRef } from "../../worktrees/sessionActions";
 import type { SessionEntry, WorktreeNode } from "../../worktrees/shared";
 import {
-  agentDisplayNameForType, buildRemoteSessionCreateRequest, buildSessionAgentLaunchStartup, type ContinuationSession, type ContinueMode,
-  getContinuationAffordance, type PermissionMode, type Startup, TERMINAL_CONTINUE_V1,
+  agentDisplayNameForType, buildAgentContinueStartup, buildRemoteSessionCreateRequest, buildSessionAgentLaunchStartup, type ContinueMode, type PermissionMode, type Startup, TERMINAL_CONTINUE_V1,
 } from "./shared";
 
 export type Launched =
@@ -66,26 +65,21 @@ export async function startChat(where: Where, options: ChatOptions): Promise<Lau
   });
 }
 
-type Kept = SessionEntry & { readonly providerSession?: unknown };
-
-const asContinuation = ({ sessionId, agentType, activityState, running, providerSession }: Kept, workspaceId: string): ContinuationSession => ({
-  id: sessionId, workspaceId, agentType, backendSessionId: running ? sessionId : null, providerSession: providerSession ?? null,
-  lifecycle: running ? (activityState === "working" ? "working" : "idle") : "exited",
-});
+type Conversation = Pick<SessionEntry, "agentType" | "running" | "activityState"> & { readonly providerSession?: unknown };
+export type Continuing = { readonly mode: ContinueMode; readonly startup: Startup };
 
 /** How this conversation can go on in a session of its own. Empty where its computer or agent cannot. */
-export function continuationOf(session: Kept, others: readonly SessionEntry[], workspaceId: string, capabilities: readonly string[]) {
-  return getContinuationAffordance(asContinuation(session, workspaceId), {
-    sessions: others.map((other) => asContinuation(other, workspaceId)),
-    remoteOwner: true,
-    terminalContinueV1: capabilities.includes(TERMINAL_CONTINUE_V1),
-    ...(session.activityState ? { activityState: session.activityState } : {}),
+export function continuationsOf({ agentType, running, activityState, providerSession }: Conversation, capabilities: readonly string[]): readonly Continuing[] {
+  if (!agentType || !capabilities.includes(TERMINAL_CONTINUE_V1) || (running && activityState === "working")) return [];
+  // Only a copy may run beside the session that has the conversation now.
+  const modes: readonly ContinueMode[] = running ? ["fork"] : ["resume", "fork"];
+  return modes.flatMap((mode) => {
+    const startup = buildAgentContinueStartup(agentType, providerSession, mode);
+    return startup ? [{ mode, startup }] : [];
   });
 }
 
-export function continueChat(where: Where, affordance: ReturnType<typeof continuationOf>, mode: ContinueMode): Promise<Launched> {
+export function continueChat(where: Where, { startup }: Continuing): Promise<Launched> {
   const say = strings.chatWriting.continueChat;
-  const startup = affordance.startup(mode);
-  if (!startup) return Promise.resolve({ state: "failed", message: say.failed });
   return create(where, startup, { unknown: say.unknown, refused: (code) => (code === "AGENT_SESSION_CONFLICT" ? strings.sessions.restoreFailed.conflict : say.failed) });
 }

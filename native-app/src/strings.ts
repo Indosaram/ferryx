@@ -865,7 +865,7 @@ export const strings = {
       applied: (name: string) => `Changed to ${name}`,
       rejected: (name: string) => `Your computer did not change to ${name}.`,
       unknown: (name: string) => `Your computer did not confirm the change to ${name}. Look at the terminal before you try it again.`,
-      picker: "The agent shows its own list now. Choose there.",
+      picker: "This agent changes that only in its own list. Open its terminal to choose.",
       none: "This agent offers no settings here.",
       newChat: "New chat",
       newChatDetail: "Choose the agent, model and access of a new chat",

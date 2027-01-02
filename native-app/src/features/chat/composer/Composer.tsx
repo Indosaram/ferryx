@@ -1,6 +1,6 @@
 import { useNavigation } from "@react-navigation/native";
-import { useEffect, useRef, useState } from "react";
-import { type NativeSyntheticEvent, StyleSheet, TextInput, type TextInputContentSizeChangeEventData, View } from "react-native";
+import { type ComponentRef, useEffect, useRef, useState } from "react";
+import { StyleSheet, TextInput, type TextInputContentSizeChangeEvent, View } from "react-native";
 import { useKeyboardState } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -32,7 +32,7 @@ export function Composer(props: ComposerProps) {
   /** The chat as a whole makes room for the keyboard. */
   const typing = useKeyboardState((keyboard) => keyboard.isVisible);
   const { data } = useAccount();
-  const input = useRef<TextInput>(null);
+  const input = useRef<ComponentRef<typeof TextInput>>(null);
   const shelf = useRef<ShelfHandle>(null);
   const card = useRef<PromptCardHandle>(null);
   const [writing, setWriting] = useState(false);
@@ -64,7 +64,7 @@ export function Composer(props: ComposerProps) {
     if (agent) rememberModels(data, agent, models);
   }, [data, agent, models]);
 
-  const newChat = (withDraft: boolean) => navigation.navigate("NewChat", { machine: lane.machine, session: lane.session.sessionId, ...(withDraft ? { chat: key } : {}) });
+  const newChat = () => navigation.navigate("NewChat", { machine: lane.machine, session: lane.session.sessionId, chat: key });
   const settings = () => navigation.navigate("ChatSettings", { chat: key });
   const savedDrafts = () => navigation.navigate("SavedDrafts", { chat: key });
 
@@ -113,10 +113,10 @@ export function Composer(props: ComposerProps) {
   ];
 
   const name = (agent && agentDisplayNameForType(agent)) ?? agent ?? "";
-  const notice = box.notice?.offer === "newChat" ? { ...box.notice, action: { label: say.refusals.startWithIt, onPress: () => newChat(true) } } : box.notice;
+  const notice = box.notice?.offer === "newChat" ? { ...box.notice, action: { label: say.refusals.startWithIt, onPress: () => newChat() } } : box.notice;
 
   return (
-          <View style={[styles.place, { backgroundColor: colors.background, borderColor: colors.border, paddingBottom: typing ? 0 : bottom }]}>
+          <View style={[styles.place, { backgroundColor: colors.surface, borderColor: colors.border, paddingBottom: typing ? 0 : bottom }]}>
         <View style={styles.width}>
           <Shelf ref={shelf} items={decisions} />
           <Continuation lane={lane} />
@@ -138,7 +138,7 @@ export function Composer(props: ComposerProps) {
               selection={draft.move}
               onChangeText={box.type}
               onSelectionChange={({ nativeEvent }) => draft.onSelection(nativeEvent.selection)}
-              onContentSizeChange={({ nativeEvent }: NativeSyntheticEvent<TextInputContentSizeChangeEventData>) => setHeight(nativeEvent.contentSize.height)}
+              onContentSizeChange={({ nativeEvent }: TextInputContentSizeChangeEvent) => setHeight(nativeEvent.contentSize.height)}
               onFocus={() => setWriting(true)}
               onBlur={() => setWriting(false)}
               // Return writes a new line, so it also never sends a syllable that is still being composed.

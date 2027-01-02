@@ -4,12 +4,11 @@ import { strings } from "../../../strings";
 import { haptic, Row, RowGroup } from "../../../ui";
 import { useWorktreeActions } from "../../worktrees/useWorktreeActions";
 import type { ChatLane } from "../transcript/contract";
-import { continuationOf, continueChat } from "./launch";
-import type { ContinueMode } from "./shared";
+import { type Continuing, continuationsOf, continueChat } from "./launch";
 import { useWhere } from "./useWhere";
 
-/** Offers the conversation in a session of its own. `before` closes the sheet it is in. */
-export function Continuation({ lane, modes = ["resume"], before }: { lane: ChatLane; modes?: readonly ContinueMode[]; before?: () => void }) {
+/** Offers the conversation in a session of its own. `before` closes the sheet it is in; without it, this stands above the message box. */
+export function Continuation({ lane, before }: { lane: ChatLane; before?: () => void }) {
   const { machine, session, capabilities } = lane;
   const at = useWhere(machine, { session: session.sessionId });
   const { show } = useWorktreeActions();
@@ -19,16 +18,16 @@ export function Continuation({ lane, modes = ["resume"], before }: { lane: ChatL
   const say = strings.chatWriting.continueChat;
   const entry = at?.place.sessions.find(({ sessionId }) => sessionId === session.sessionId);
   if (!at || !entry) return null;
-  const affordance = continuationOf({ ...entry, providerSession: session.providerSession }, at.place.sessions, at.place.node.workspaceId, capabilities);
-  const offered = affordance.availableModes.filter((mode) => modes.includes(mode));
-  if (offered.length === 0) return null;
-  const go = async (mode: ContinueMode) => {
+  const offered = continuationsOf({ ...entry, providerSession: session.providerSession }, capabilities);
+  // A copy of a chat that runs is offered in its settings only.
+  if (offered.length === 0 || (!before && entry.running)) return null;
+  const go = async (chosen: Continuing) => {
     if (once.current || !at.where) return;
     once.current = true;
     haptic("commit");
     setBusy(true);
     setProblem(null);
-    const result = await continueChat(at.where, affordance, mode);
+    const result = await continueChat(at.where, chosen);
     setBusy(false);
     // Without an answer a second one could run beside it: the sessions tell.
     once.current = result.state === "unknown";
@@ -38,7 +37,7 @@ export function Continuation({ lane, modes = ["resume"], before }: { lane: ChatL
   };
   return (
     <RowGroup title={say.title} footer={problem ?? undefined}>
-      {offered.map((mode) => <Row key={mode} testID={`continue-${mode}`} icon="branch" title={say[mode]} disabled={busy || !at.where || problem === say.unknown} onPress={() => void go(mode)} />)}
+      {offered.map((chosen) => <Row key={chosen.mode} testID={`continue-${chosen.mode}`} icon="branch" title={say[chosen.mode]} disabled={busy || !at.where || problem === say.unknown} onPress={() => void go(chosen)} />)}
     </RowGroup>
   );
 }

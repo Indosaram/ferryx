@@ -70,7 +70,7 @@ export function App({ live, screen, params }: { live: LiveConnection | null; scr
         <ThemeProvider storage={createMemoryThemeStorage()}>
           <ConnectionProvider access={fakeAccess().port} hosts={memoryHosts()} engine={engineFor(live)}>
             <NavigationContainer ref={goTo} initialState={{ index: 1, routes: [{ name: "Home" }, { name: screen, params }] }}>
-              <RootStack />
+              <RootStack notices={[]} />
             </NavigationContainer>
           </ConnectionProvider>
         </ThemeProvider>

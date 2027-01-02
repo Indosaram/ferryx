@@ -66,7 +66,7 @@ function Settings({ desk: { lane, controls: { model, effort, access, others }, c
         <Row testID="new-chat-options" icon="chat" title={say.newChat} detail={say.newChatDetail} opens onPress={() => go("NewChat")} />
         <Row testID="chat-display-open" icon="settings" title={say.preferences} opens onPress={() => go("ChatDisplay")} />
       </RowGroup>
-      <Continuation lane={lane} modes={["resume", "fork"]} before={navigation.goBack} />
+      <Continuation lane={lane} before={navigation.goBack} />
     </>
   );
 }

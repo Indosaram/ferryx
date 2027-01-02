@@ -1,6 +1,6 @@
 // What a message box needs of the phone: the system's own pickers for photos, files and a new picture,
 // and the keys of a real keyboard. The pickers ask for no permission to the photo library or storage.
-import { type NativeModule, requireNativeModule } from "expo";
+import { requireNativeModule } from "expo";
 
 export type PickSource = "photos" | "files" | "camera";
 /** A copy in the app's cache. */
@@ -8,7 +8,7 @@ export type Picked = { readonly uri: string; readonly name: string; readonly typ
 /** One press on a real keyboard. Keys of the keyboard on the screen never come here. */
 export type KeyPress = { readonly key: string; readonly command: boolean; readonly shift: boolean; readonly alt: boolean };
 
-type Native = NativeModule<{ onKey: (press: KeyPress) => void }> & { pick(source: PickSource): Promise<Picked[]> };
+type Native = { pick(source: PickSource): Promise<Picked[]>; addListener(event: "onKey", listener: (press: KeyPress) => void): { remove(): void } };
 
 let native: Native | null = null;
 const module = () => (native ??= requireNativeModule<Native>("FerryxComposer"));
