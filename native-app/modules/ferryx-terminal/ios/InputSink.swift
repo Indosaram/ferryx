@@ -31,7 +31,7 @@ func corrects(_ composing: String, _ committed: String) -> Bool {
   // A short word must be equal: a command must not run by accident.
   if min(first.unicodeScalars.count, second.unicodeScalars.count) < 3 { return false }
   let allowed = max(1, a.count / 3)
-  return editDistance(a, b) <= allowed
+  return abs(a.count - b.count) <= allowed && editDistance(a, b) <= allowed
 }
 
 /// Insertions, deletions, replacements and swaps of neighbours that turn `a` into `b`.

@@ -29,6 +29,8 @@ import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -139,8 +141,8 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
 
   /** In density-independent pixels, like every size in React Native. */
   fun setFontSize(size: Float) {
-    fontSize = size
     if (pinchedFrom != null) return
+    fontSize = size
     applyFontSize(size)
   }
 
@@ -214,8 +216,8 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
     generation++
     stopFling()
     select(null)
-    viewport.follow()
     screen = null
+    viewport.fit(screen, width, height, renderer.cellWidth, renderer.cellHeight)
     clearField()
     // Also a keyboard that composed nothing remembers the other session's text until it starts over.
     keyboard.restartInput(this)
@@ -343,8 +345,11 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
         MenuAction(context.getText(android.R.string.copy)) { copySelection() },
         MenuAction(context.getText(android.R.string.paste)) { pasteClipboard() },
         MenuAction(context.getText(android.R.string.selectAll)) {
-          screen?.let { select(it.all()) }
-          post { showSelectionMenu() }
+          // This menu takes its selection along when it closes, right after this.
+          post {
+            screen?.let { select(it.all()) }
+            showSelectionMenu()
+          }
         }
       ),
       anchor = {
@@ -705,9 +710,11 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
     // What was typed before goes first, as with any paste.
     endComposition()
     background.launch {
-      val kept = withContext(Dispatchers.IO) { PastedImages.keep(context, uri) }
+      // Finished even if the view goes away meanwhile: nobody else could return the permission or delete the copy.
+      val kept = withContext(NonCancellable) { withContext(Dispatchers.IO) { PastedImages.keep(context, uri) } }
       done()
-      emitPasteImage(if (kept == null) emptyMap() else mapOf("token" to kept.token, "mimeType" to kept.mimeType, "size" to kept.size.toDouble()))
+      if (!isActive) kept?.let { PastedImages.discard(it.token) }
+      else emitPasteImage(if (kept == null) emptyMap() else mapOf("token" to kept.token, "mimeType" to kept.mimeType, "size" to kept.size.toDouble()))
     }
   }
 

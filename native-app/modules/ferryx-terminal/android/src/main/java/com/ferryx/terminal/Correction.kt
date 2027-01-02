@@ -1,6 +1,7 @@
 package com.ferryx.terminal
 
 import java.text.Normalizer
+import kotlin.math.abs
 
 /**
  * Whether `committed` plausibly is `composing` corrected: the same but for case, or few edits away for
@@ -19,7 +20,7 @@ internal fun corrects(composing: String, committed: String): Boolean {
   // A short word must be equal: a command must not run by accident.
   if (minOf(first.codePointCount(0, first.length), second.codePointCount(0, second.length)) < 3) return false
   val allowed = maxOf(1, a.size / 3)
-  return editDistance(a, b) <= allowed
+  return abs(a.size - b.size) <= allowed && editDistance(a, b) <= allowed
 }
 
 /** Insertions, deletions, replacements and swaps of neighbours that turn `a` into `b`. */

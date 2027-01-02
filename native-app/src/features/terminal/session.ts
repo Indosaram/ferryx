@@ -124,6 +124,8 @@ export function createTerminalSession(link: Link, target: TerminalTarget, handle
       return resize();
     }
     const control = parseInputControlMessage(message);
+    // What follows is numbered from the start.
+    if (control?.type === "inputReset") sentSeq = 0;
     if (control) set({ sending: control.type === "inputAck" && control.committedSeq < sentSeq });
   }
 

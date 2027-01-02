@@ -272,8 +272,8 @@ public final class TerminalView: ExpoView, UITextInput {
     generation += 1
     stopFling()
     select(nil)
-    viewport.follow()
     screen = nil
+    viewport.fit(screen, in: bounds.size, cellWidth: renderer.cellWidth, cellHeight: renderer.cellHeight)
     stopRepeating()
     renderer.invalidateAll()
     clearField()
