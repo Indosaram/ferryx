@@ -7,5 +7,6 @@ mod wiring;
 pub use ferryx_hub_chat::*;
 pub use ferryx_hub_ops::{
     control, cron_exec, cron_pin, cron_remediate, inbox, inbox_cards, inbox_watch, schedule,
+    trackers,
 };
 pub use wiring::install;

@@ -33,6 +33,7 @@ import {
   getWorktreeStatus,
   listProjectRefs,
   previewGitHubIssue,
+  previewTrackerIssue,
   listTerminalInventory,
   listTerminalSessions,
   onNativeTerminalScrollbar,
@@ -595,6 +596,39 @@ describe("Tauri IPC wrapper contract", () => {
 
     expect(core.invoke).toHaveBeenCalledWith("cmd_github_issue_preview", {
       request: { workspaceId: "workspace-main", issueRef: "#12" },
+    });
+  });
+
+  it("previews an external tracker issue through cmd_tracker_issue_preview", async () => {
+    const issue = {
+      provider: "linear" as const,
+      id: "lin-1",
+      key: "ENG-123",
+      title: "Fix auth",
+      url: "https://linear.app/acme/issue/ENG-123/fix-auth",
+      body: "Token refresh race",
+      bodyTruncated: false,
+      state: "In Progress",
+      labels: ["bug"],
+      assignee: "Ada",
+      suggestedBranchSlug: "lin-eng-123-fix-auth",
+    };
+    core.invoke.mockResolvedValue(issue);
+
+    await expect(
+      previewTrackerIssue({
+        workspaceId: "workspace-main",
+        provider: "linear",
+        issueRef: "ENG-123",
+      }),
+    ).resolves.toEqual(issue);
+
+    expect(core.invoke).toHaveBeenCalledWith("cmd_tracker_issue_preview", {
+      request: {
+        workspaceId: "workspace-main",
+        provider: "linear",
+        issueRef: "ENG-123",
+      },
     });
   });
 

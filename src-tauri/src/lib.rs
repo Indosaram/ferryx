@@ -3211,6 +3211,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_worktree_delete_preview,
         cmd_worktree_status,
         ipc::github_issue::cmd_github_issue_preview,
+        ipc::github_issue::cmd_tracker_issue_preview,
         ipc::github_pr::cmd_github_pr_view,
         cmd_worktree_disk_scan_start,
         cmd_worktree_disk_scan_cancel,

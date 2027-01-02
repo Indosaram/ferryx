@@ -139,6 +139,22 @@ export type GitHubIssuePreview = {
   suggestedSlug: string;
 };
 
+export type IssueTrackerProviderKind = "github" | "linear" | "gitlab" | "jira";
+
+export type TrackerIssuePreview = {
+  provider: IssueTrackerProviderKind;
+  id: string;
+  key: string;
+  title: string;
+  body: string;
+  bodyTruncated: boolean;
+  url: string;
+  state: string;
+  labels: string[];
+  assignee: string | null;
+  suggestedBranchSlug: string;
+};
+
 /**
  * Whether the signed-in GitHub CLI account has starred Ferryx.
  * `starred: null` means the question could not be answered (no CLI, no login, network); the star
@@ -445,6 +461,33 @@ export async function previewGitHubIssue(request: {
 }) {
   return invokeCommand<GitHubIssuePreview>("cmd_github_issue_preview", {
     request: { workspaceId: request.workspaceId, issueRef: request.issueRef },
+  });
+}
+
+/// Reads one issue from any configured issue tracker provider (GitHub, Linear, GitLab, Jira).
+/// Credentials are resolved strictly via ferryx-vault or Ferryx's owner-only secret store on the
+/// host. The result is inert preview data: Ferryx never executes or submits issue text.
+export async function previewTrackerIssue(request: {
+  workspaceId: string;
+  provider: IssueTrackerProviderKind;
+  issueRef: string;
+  connectionId?: string | null;
+}) {
+  const payload: {
+    workspaceId: string;
+    provider: IssueTrackerProviderKind;
+    issueRef: string;
+    connectionId?: string;
+  } = {
+    workspaceId: request.workspaceId,
+    provider: request.provider,
+    issueRef: request.issueRef,
+  };
+  if (request.connectionId) {
+    payload.connectionId = request.connectionId;
+  }
+  return invokeCommand<TrackerIssuePreview>("cmd_tracker_issue_preview", {
+    request: payload,
   });
 }
 
