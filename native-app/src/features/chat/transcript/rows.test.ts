@@ -91,7 +91,7 @@ it("formulas go to their page only when they are drawn", () => {
 
 it("a table is written for other apps", () => {
   const [section] = sectionsOf('| a | b |\n| --- | --- |\n| x, "y" | **1** |\n| <i> |', false);
-  const table = (section as { node: never }).node;
+  const table = (section as unknown as { node: never }).node;
   expect(writeTable(table, "csv")).toBe('a,b\n"x, ""y""",1\n<i>,');
   expect(writeTable(table, "markdown")).toBe('| a | b |\n| --- | --- |\n| x, "y" | 1 |\n| <i> |  |');
   expect(writeTable(table, "html")).toContain("<td>&lt;i&gt;</td>");

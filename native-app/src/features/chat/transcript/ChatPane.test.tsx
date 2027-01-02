@@ -69,7 +69,7 @@ describe("opening", () => {
   });
 
   it("names where the chat works and opens its pull request", async () => {
-    const opened = jest.spyOn(Linking, "openURL").mockResolvedValue(true);
+    const opened = jest.spyOn(Linking, "openURL").mockResolvedValue(undefined);
     const { studio, phone } = await openChat([said("u1", "hi")]);
     expect(screen.getByTestId("branch-chip")).toHaveTextContent("ferryx/app/login");
     const [project] = studio.has.projects;
@@ -331,7 +331,7 @@ describe("markdown", () => {
   });
 
   it("links to files open the file at its line, others leave the app, and strange ones are refused", async () => {
-    const opened = jest.spyOn(Linking, "openURL").mockResolvedValue(true);
+    const opened = jest.spyOn(Linking, "openURL").mockResolvedValue(undefined);
     const { phone } = await answer("[code](src/a.ts:12) [site](https://a.test/) [bad](javascript:alert)");
     await pressInList(screen.getByText("site"));
     expect(opened).toHaveBeenCalledWith("https://a.test/");

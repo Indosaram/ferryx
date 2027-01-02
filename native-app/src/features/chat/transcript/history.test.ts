@@ -14,7 +14,7 @@ function open(turns: readonly object[], more: Parameters<typeof chatWorld>[1] = 
   const connection = {
     fetch: async (path: string) => {
       if (path === "/api/v1/sessions") return { status: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify({ sessions: [{ sessionId: "one", providerSession: { id: "p1" } }] })) };
-      return (await chat.routes[`GET ${path}`]!(undefined as never)) ?? { status: 404, headers: {}, body: new TextEncoder().encode('{"code":"NOT_FOUND"}') };
+      return (await chat.routes[`GET ${path}`]!()) ?? { status: 404, headers: {}, body: new TextEncoder().encode('{"code":"NOT_FOUND"}') };
     },
   } as unknown as LiveConnection;
   const history = createChatHistory({

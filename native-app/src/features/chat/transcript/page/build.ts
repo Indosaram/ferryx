@@ -11,15 +11,14 @@ const app = path.resolve(here, "../../../../..");
  * own; together they would take several times the room of these. One of them shows its source.
  */
 const KINDS = /^(flowDiagram|sequenceDiagram|stateDiagram|stateDiagram-v2|classDiagram|classDiagram-v2|erDiagram|ganttDiagram|pieDiagram|gitGraphDiagram|timeline-definition|dagre)-/;
-const LAZY = /^\.\/chunks\/mermaid\.[a-z.]+\/([^/]+)\.mjs$/;
 
 const onlyTheseKinds: Bun.BunPlugin = {
   name: "only-these-kinds",
   setup(build) {
-    build.onResolve({ filter: /^\.\// }, ({ path: name, kind }) => {
-      const chunk = LAZY.exec(name)?.[1];
-      return kind === "dynamic-import" && chunk && !KINDS.test(chunk) ? { path: name, namespace: "left-out" } : undefined;
-    });
+    // Mermaid and its parser load each kind, layout and grammar on its own.
+    build.onResolve({ filter: /./ }, ({ path: name, kind, importer }) =>
+      kind === "dynamic-import" && /node_modules\/(mermaid|@mermaid-js)\//.test(importer) && !KINDS.test(path.basename(name)) ? { path: name, namespace: "left-out" } : undefined,
+    );
     // Formulas in a diagram and hand-drawn looks.
     build.onResolve({ filter: /^katex$/ }, ({ path: name }) => ({ path: name, namespace: "left-out" }));
     build.onLoad({ filter: /./, namespace: "left-out" }, () => ({ contents: "throw new Error('This kind of diagram is not part of the app')", loader: "js" }));
