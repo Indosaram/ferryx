@@ -3,6 +3,7 @@ import { createContext, type ReactNode, useContext, useEffect, useState, useSync
 import { useEngine } from "../../connection/ConnectionProvider";
 import type { Clock } from "../../connection/types";
 import { phoneClock, useAccount } from "../account/AccountProvider";
+import { useAlerts } from "../alerts/AlertsProvider";
 import type { Machine } from "./machine";
 import { createRoster, type Roster, type RosterState } from "./roster";
 
@@ -12,12 +13,13 @@ const RosterContext = createContext<Roster | null>(null);
 export function MachinesProvider({ children, clock = phoneClock }: { children: ReactNode; /** Only tests give one. */ clock?: Clock }) {
   const engine = useEngine();
   const { data, service, refused } = useAccount();
+  const { leave } = useAlerts();
   const [roster, setRoster] = useState<Roster | null>(null);
   useEffect(() => {
-    const mine = createRoster({ engine, data, service, refused, clock });
+    const mine = createRoster({ engine, data, service, refused, clock, leaveAlerts: leave });
     setRoster(mine);
     return mine.dispose;
-  }, [engine, data, service, refused, clock]);
+  }, [engine, data, service, refused, clock, leave]);
   return roster && <RosterContext.Provider value={roster}>{children}</RosterContext.Provider>;
 }
 

@@ -35,6 +35,7 @@ export function MachineScreen({ navigation, route, Content = MachineOverview }: 
     if (!machine) return;
     const menu = [
       { label: say.tools, icon: "computer", onSelect: () => navigation.navigate("MachineTools", { machine: machine.key }) },
+      { label: strings.alerts.title, icon: "notifications", onSelect: () => navigation.navigate("Alerts", { machine: machine.key }) },
       { label: say.details, icon: "link", onSelect: () => navigation.navigate("ConnectionDetails", { machine: machine.key }) },
       ...(machine.listed === null ? [{ label: say.remove, icon: "delete", destructive: true, onSelect: () => askRemove(machine, roster.forget, navigation.goBack) } as const] : []),
     ] as const;
@@ -95,6 +96,7 @@ function MachineOverview({ machine, target }: { machine: Machine; target: Target
       </RowGroup>
       <RowGroup>
         <Row testID="open-tools" icon="settings" title={say.tools} opens onPress={() => navigation.navigate("MachineTools", { machine: machine.key })} />
+        <Row testID="open-alerts" icon="notifications" title={strings.alerts.title} opens onPress={() => navigation.navigate("Alerts", { machine: machine.key })} />
         <Row testID="open-details" icon="link" title={say.details} opens onPress={() => navigation.navigate("ConnectionDetails", { machine: machine.key })} />
       </RowGroup>
     </Screen>

@@ -1,0 +1,1 @@
+../../../../mobile/ios-templates/extensions/shared/SealedPush.swift

@@ -3,6 +3,7 @@ import { createNativeStackNavigator } from "@react-navigation/native-stack";
 
 import { usePhoneData, useSignedIn } from "../features/account/AccountProvider";
 import { type AccountParams, useAccountScreens, useSignInScreens } from "../features/account/screens";
+import { useAlertTaps } from "../features/alerts/useAlertTaps";
 import { type MachineParams, useMachineScreens } from "../features/machines/screens";
 import { internalBuild } from "../internalBuild";
 import { BuildInfoScreen } from "../screens/BuildInfoScreen";
@@ -19,8 +20,10 @@ export function RootStack({ notices }: { notices: readonly string[] }) {
   const signedIn = useSignedIn();
   const signIn = useSignInScreens(notices, <WithoutAccount />);
   const machines = useMachineScreens({ notices });
-  const account = useAccountScreens();
+  const navigation = useNavigation<NavigationProp<RootStackParamList>>();
+  const account = useAccountScreens({ phoneAlerts: () => navigation.navigate("Alerts") });
   const internal = useInternalScreens();
+  useAlertTaps();
   return (
     <Stack.Navigator screenOptions={useStackOptions()}>
       {/* Another key closes every screen of the account that is gone. */}

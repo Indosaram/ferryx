@@ -64,6 +64,13 @@ const HOST_TOKEN_PREFIX = "ferryx_remote_token_";
 const ROUTE_PREFIX = "ferryx.remote.directCandidates.";
 const OLD_ROUTE_PREFIX = "ferryx_remote_direct_candidates_";
 const DIRECT_PATH_KEY = "ferryx.remote.directPath";
+const ALERTS_PREFIX = "ferryx.remote.phoneAlerts.";
+const ALERT_GRANT_PREFIX = "ferryx.remote.pushGrant.";
+const ALERT_CHOICES_PREFIX = "ferryx.remote.phoneAlertPrefs.";
+/** The token a computer sends to. The previous app did not keep it. */
+const ALERT_TOKEN_PREFIX = "ferryx.remote.pushToken.";
+const ALERT_PREFIXES = [ALERTS_PREFIX, ALERT_GRANT_PREFIX, ALERT_CHOICES_PREFIX, ALERT_TOKEN_PREFIX] as const;
+const NOTIFICATIONS_KEY = "ferryx.settings.notifications:v1";
 const INSTALLATION_KEYS = ["ferryx.remote.installation-id", "rorca.remote.installation-id", "orca.remote.installation-id"] as const;
 const ATTACH_KEY = "idb:ferryx.account/ferryx.account.attachKey";
 const PRIORITY = { lan: 30, tailscale: 20 } as const;
@@ -101,6 +108,19 @@ export type Preferences = { [Name in keyof typeof PREFERENCES]: ReturnType<(type
 
 type Row = Record<string, unknown>;
 type Inventory = { activeHostId: string | null; rows: Map<string, Row> };
+
+export type AlertKind = "decision" | "finished" | "error";
+export type Loudness = "passive" | "active" | "timeSensitive";
+/** What a computer alerts this phone about, in the words of its API. */
+export type AlertChoices = {
+  phoneNeedsInput: boolean;
+  phoneFinishedMode: "off" | "longTurns" | "everyTurn";
+  phoneErrorEnabled: boolean;
+  /** Null is the loudness the computer chooses. */
+  phoneLoudness: Record<AlertKind, Loudness | null>;
+};
+/** `grant` is the computer's name for this phone as a receiver; `token` is where it sends to. */
+export type AlertRegistration = { on: boolean; grant: string | null; token: string | null };
 
 export type PhoneDataOptions = {
   deviceName: string;
@@ -182,7 +202,7 @@ export class PhoneData {
 
   /** The user signs out: unsent texts go too. */
   async signOut(): Promise<void> {
-    await Promise.all([this.change({ ...this.withoutSession(), ...this.withoutDrafts() }), this.signOutCar()]);
+    await Promise.all([this.change({ ...this.withoutSession(), ...this.withoutDrafts(), ...this.withoutAccountAlerts() }), this.signOutCar()]);
   }
 
   /** The service ended the session. Unsent texts stay, which the user did not ask to lose. */
@@ -254,7 +274,7 @@ export class PhoneData {
     return this.changeHosts((inventory) => {
       inventory.rows.delete(hostId);
       if (inventory.activeHostId === hostId) inventory.activeHostId = null;
-    }, { [HOST_TOKEN_PREFIX + hostId]: null, [ROUTE_PREFIX + hostId]: null, [OLD_ROUTE_PREFIX + hostId]: null });
+    }, gone([HOST_TOKEN_PREFIX, ROUTE_PREFIX, OLD_ROUTE_PREFIX, ...ALERT_PREFIXES].map((prefix) => prefix + hostId)));
   }
 
   setActiveHost(hostId: string | null): Promise<void> {
@@ -321,6 +341,48 @@ export class PhoneData {
     return this.change({ [codec.key]: codec.write(value) });
   }
 
+  /** The computers this phone was registered with for alerts. Those of the account go by their machine id. */
+  alertHosts(): string[] {
+    return [...new Set([ALERTS_PREFIX, ALERT_GRANT_PREFIX].flatMap((prefix) => this.storage.keys(prefix).map((key) => key.slice(prefix.length))))];
+  }
+
+  alerts(hostId: string): AlertRegistration {
+    return {
+      on: this.storage.get(ALERTS_PREFIX + hostId) !== null,
+      grant: this.storage.get(ALERT_GRANT_PREFIX + hostId)?.trim() || null,
+      token: this.storage.get(ALERT_TOKEN_PREFIX + hostId),
+    };
+  }
+
+  setAlerts(hostId: string, { on, grant, token }: AlertRegistration): Promise<void> {
+    return this.change({ [ALERTS_PREFIX + hostId]: on ? "1" : null, [ALERT_GRANT_PREFIX + hostId]: grant, [ALERT_TOKEN_PREFIX + hostId]: token });
+  }
+
+  alertChoices(hostId: string): AlertChoices {
+    const stored = recordOf(parse(this.storage.get(ALERT_CHOICES_PREFIX + hostId)));
+    const loudness = recordOf(stored?.phoneLoudness);
+    const mode = stored?.phoneFinishedMode;
+    return {
+      phoneNeedsInput: stored?.phoneNeedsInput !== false,
+      phoneFinishedMode: mode === "off" || mode === "everyTurn" ? mode : "longTurns",
+      phoneErrorEnabled: stored?.phoneErrorEnabled !== false,
+      phoneLoudness: { decision: loudnessOf(loudness?.decision), finished: loudnessOf(loudness?.finished), error: loudnessOf(loudness?.error) },
+    };
+  }
+
+  setAlertChoices(hostId: string, choices: AlertChoices): Promise<void> {
+    return this.change({ [ALERT_CHOICES_PREFIX + hostId]: JSON.stringify(choices) });
+  }
+
+  /** No computer puts words into alerts while this is on. */
+  privacySilence(): boolean {
+    return recordOf(parse(this.storage.get(NOTIFICATIONS_KEY)))?.privacySilence === true;
+  }
+
+  setPrivacySilence(on: boolean): Promise<void> {
+    return this.change({ [NOTIFICATIONS_KEY]: JSON.stringify({ ...recordOf(parse(this.storage.get(NOTIFICATIONS_KEY))), privacySilence: on }) });
+  }
+
   draft(target: DraftTarget): Draft {
     const stored = recordOf(parse(this.storage.get(draftKey(target))));
     return { text: textOf(stored?.text) ?? "", attachments: listOf(stored?.attachments) };
@@ -362,6 +424,12 @@ export class PhoneData {
 
   private withoutDrafts(): Record<string, null> {
     return gone([STASH_KEY, DRAFT_OWNER_KEY, ...DRAFT_PREFIXES.flatMap((prefix) => this.storage.keys(prefix))]);
+  }
+
+  /** A computer that was paired without the account keeps alerting this phone. */
+  private withoutAccountAlerts(): Record<string, null> {
+    const paired = this.inventory().rows;
+    return gone(ALERT_PREFIXES.flatMap((prefix) => this.storage.keys(prefix).filter((key) => !paired.has(key.slice(prefix.length)))));
   }
 
   private async change(changes: Record<string, string | null>, stored?: () => void): Promise<void> {
@@ -482,6 +550,8 @@ const warn = (what: string) => (error: unknown) => console.warn(`${what} could n
 const textOf = (value: unknown): string | null => (typeof value === "string" && value !== "" ? value : null);
 const listOf = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 const recordOf = (value: unknown): Row | null => (value && typeof value === "object" && !Array.isArray(value) ? (value as Row) : null);
+
+const loudnessOf = (value: unknown): Loudness | null => (value === "passive" || value === "active" || value === "timeSensitive" ? value : null);
 
 function parse(stored: string | null): unknown {
   try {

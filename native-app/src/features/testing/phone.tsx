@@ -19,6 +19,7 @@ import { RootStack } from "../../navigation/RootStack";
 import { createMemoryThemeStorage, ThemeProvider } from "../../ui";
 import { AccountProvider } from "../account/AccountProvider";
 import type { AccountComputer, AccountService } from "../account/service";
+import { AlertsProvider } from "../alerts/AlertsProvider";
 import { MachinesProvider } from "../machines/MachinesProvider";
 
 export const RELAY = "https://relay.ferryx.dev";
@@ -115,13 +116,15 @@ export async function openPhone({ stored = {}, computers = [], service: given, o
     <SafeAreaProvider initialMetrics={initialWindowMetrics}>
       <ThemeProvider storage={createMemoryThemeStorage()}>
         <ConnectionProvider access={data} hosts={data} engine={engine}>
-          <AccountProvider data={data} service={service} clock={clock}>
-            <MachinesProvider clock={clock}>
-              <NavigationContainer ref={navigation}>
-                <RootStack notices={notices} />
-              </NavigationContainer>
-            </MachinesProvider>
-          </AccountProvider>
+          <AlertsProvider data={data} clock={clock}>
+            <AccountProvider data={data} service={service} clock={clock}>
+              <MachinesProvider clock={clock}>
+                <NavigationContainer ref={navigation}>
+                  <RootStack notices={notices} />
+                </NavigationContainer>
+              </MachinesProvider>
+            </AccountProvider>
+          </AlertsProvider>
         </ConnectionProvider>
       </ThemeProvider>
     </SafeAreaProvider>,
@@ -144,6 +147,8 @@ export async function openPhone({ stored = {}, computers = [], service: given, o
       });
     },
     settled: () => act(settle),
+    /** The screen in front. */
+    current: () => navigation.getCurrentRoute(),
   };
 }
 

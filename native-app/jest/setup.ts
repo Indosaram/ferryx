@@ -3,6 +3,7 @@ jest.mock("expo-network", () => ({
   addNetworkStateListener: () => ({ remove() {} }),
   getNetworkStateAsync: async () => ({ type: "WIFI", isConnected: true }),
 }));
+jest.mock("../modules/ferryx-push", () => jest.requireActual("../src/features/alerts/testing/fakePush"));
 jest.mock("react-native-worklets", () => jest.requireActual("react-native-worklets/src/mock"));
 // The provider draws nothing until the native side reports the window's insets, so give it some. The
 // library itself stays real: a screen that reads the insets with no provider above it fails here too.
