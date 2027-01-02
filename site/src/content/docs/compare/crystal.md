@@ -3,7 +3,7 @@ title: "Ferryx vs Crystal (Nimbalyst): Parallel Agent Worktrees"
 description: Ferryx and Nimbalyst, formerly Crystal, both run coding agents in parallel git worktrees. Compare the desktop architectures before choosing one.
 ---
 
-[Nimbalyst](https://github.com/stravu/crystal), formerly called Crystal, is the closest peer to Ferryx in concept: a desktop app that runs multiple coding agents in parallel git worktrees. Its repository describes the project as "Run multiple Codex and Claude Code AI sessions in parallel git worktrees. Test, compare approaches & manage AI-assisted development workflows in one desktop app." [Ferryx](https://github.com/Indosaram/ferryx) sits in the same space: a source-available (Ferryx License) desktop terminal that also keeps parallel agent work in git worktrees. The overlap is real, and the differences are architectural. Those differences decide which tool fits your setup.
+[Nimbalyst](https://github.com/stravu/crystal), formerly called Crystal, is the closest peer to Ferryx in concept: a desktop app that runs multiple coding agents in parallel git worktrees. Its repository describes the project as "Run multiple Codex and Claude Code AI sessions in parallel git worktrees. Test, compare approaches & manage AI-assisted development workflows in one desktop app." [Ferryx](https://github.com/Indosaram/ferryx) sits in the same space: an MIT-licensed open-source desktop terminal that also keeps parallel agent work in git worktrees. The overlap is real, and the differences are architectural. Those differences decide which tool fits your setup.
 
 One naming note before the details: the project was renamed from Crystal to Nimbalyst. Both names point to the same repository, so this page uses both.
 
@@ -27,18 +27,18 @@ Nimbalyst, per its repository description, runs multiple Codex and Claude Code s
 
 ## Capabilities at a glance
 
-- As of September 2026, the repository had 3,115 GitHub stars. The project is MIT licensed (Ferryx, by contrast, is source-available under the Ferryx License) and its primary language is TypeScript.
+- As of 2027-01-02, the repository has 3,135 GitHub stars with its latest release [`v0.3.5`](https://github.com/stravu/crystal/releases/tag/v0.3.5) and last repository push on 2026-02-26 (roughly ten months without commits). The project is MIT licensed (Ferryx is also MIT licensed) and its primary language is TypeScript.
 - Its core workflow, per the repository description: run multiple Codex and Claude Code AI sessions in parallel git worktrees, test and compare approaches, and manage AI-assisted development in one desktop app.
 - A rename from Crystal to Nimbalyst means both names refer to the same project.
-- As of September 2026, Ferryx is early software on calendar-versioned releases and ships as a macOS arm64 DMG, an x64 Windows installer, and Linux AppImage and .deb packages.
-- Terminal parsing goes through libghostty-vt and rendering through WGPU on a native child surface, with no Electron.
-- The headless PTY daemon keeps agent processes alive across GUI closes and reloads and replays missed output on reconnect.
-- Embedded browser tabs on native WebViews split beside terminal panes.
-- An authenticated mobile remote client renders the terminal with a custom DOM grid and doesn't depend on xterm.js.
+- As of 2027-01-02, Ferryx (`v2026.1229.1`) ships calendar-versioned releases as a macOS arm64 DMG, a Windows x64 Microsoft Store package and installer, and Linux AppImage and `.deb` packages.
+- Terminal parsing goes through `libghostty-vt` and rendering through WGPU on a native child surface, with no Electron.
+- The headless PTY daemon keeps agent processes alive across GUI closes, reloads, and daemon upgrades, and replays missed output on reconnect.
+- Embedded browser tabs use on-demand Chromium (CEF) split beside terminal panes, with `ferryx-browser` MCP/CLI control.
+- A Tauri v2 mobile companion app (`com.ferryx.mobile`, store release pending) pairs over an end-to-end encrypted relay or direct QUIC with native push and a custom DOM terminal grid.
 
 ## When Crystal (Nimbalyst) is the better choice
 
-Nimbalyst is the more established project in exactly this niche, with a larger community: 3,115 GitHub stars as of September 2026. If you want a tool that more users have already exercised, that's a practical reason. It also explicitly supports Codex and Claude Code sessions, which matters when those are the agents you run day to day. Check [the repository](https://github.com/stravu/crystal) before deciding, since both projects change quickly.
+Nimbalyst has an established MIT-licensed codebase and larger star count (3,135 as of 2027-01-02), though its public repository has had no commits since February 2026 (`v0.3.5`). Check [the repository](https://github.com/stravu/crystal) before relying on it for active maintenance (both projects are MIT-licensed).
 
 ## Where to get Ferryx
 

@@ -9,7 +9,7 @@ If you came here looking for Ghostty, you'll find it at [ghostty.org](https://gh
 
 ## What Ghostty is
 
-Ghostty describes itself as "a fast, feature-rich, and cross-platform terminal emulator that uses platform-native UI and GPU acceleration." It's MIT licensed and written in Zig; Ferryx, by contrast, is source-available under the Ferryx License. The repository had 60,989 GitHub stars as of September 2026; counts and feature sets change over time, so treat that number as a snapshot. What it does show is that a substantial community has formed around the project.
+Ghostty describes itself as "a fast, feature-rich, and cross-platform terminal emulator that uses platform-native UI and GPU acceleration." It's MIT licensed and written in Zig; Ferryx is also MIT licensed. The repository had 60,989 GitHub stars as of September 2026; counts and feature sets change over time, so treat that number as a snapshot. What it does show is that a substantial community has formed around the project.
 
 ## How Ferryx uses libghostty-vt
 
@@ -19,7 +19,7 @@ Ferryx is a separate desktop application for running coding agents in parallel. 
 - Rendering: Ferryx's own WGPU pipeline, drawn on a native child surface.
 - Process ownership: a headless Rust PTY daemon owns the pseudoterminals, so closing or reloading the GUI doesn't kill running agent processes. Output is buffered in a ring buffer with monotonic sequence numbers, so a reconnect replays what was missed.
 - Agent isolation: git worktrees, with each managed worktree in `.ferryx-worktrees/<workspace-id>/<slug>` on a branch named `ferryx/<workspace-id>/<slug>`.
-- Around the terminal: embedded browser tabs on native WebViews, splittable beside terminal panes, plus an authenticated mobile remote client that renders the terminal with a custom DOM grid.
+- Around the terminal: on-demand Chromium (CEF) browser tabs splittable beside terminal panes, plus a Tauri v2 mobile companion (`com.ferryx.mobile`, store release pending) that pairs over an end-to-end encrypted relay or direct QUIC.
 
 So the relationship is one library, used for parsing, embedded in an application that isn't a terminal emulator in the traditional sense. Ferryx is independent. It isn't maintained by the Ghostty team, doesn't speak for them, and shouldn't be read as their product.
 
@@ -39,6 +39,6 @@ A caveat belongs here: Ferryx is early software, with a narrow scope. It doesn't
 
 ## Credit
 
-Ferryx's terminal parsing rests on the Ghostty project's work through libghostty-vt. That's a real debt, worth stating plainly: thank you to the Ghostty maintainers and contributors for building it and releasing it under the MIT license. Ghostty ships under MIT; Ferryx ships under the source-available Ferryx License. If this page sends you to Ghostty instead of Ferryx, that's a good outcome, not a failure of the page.
+Ferryx's terminal parsing rests on the Ghostty project's work through libghostty-vt. That's a real debt, worth stating plainly: thank you to the Ghostty maintainers and contributors for building it and releasing it under the MIT license. Ghostty ships under MIT; Ferryx also ships under the MIT License. If this page sends you to Ghostty instead of Ferryx, that's a good outcome, not a failure of the page.
 
 Project links: [ghostty.org](https://ghostty.org/), [github.com/ghostty-org/ghostty](https://github.com/ghostty-org/ghostty), and Ferryx at [github.com/Indosaram/ferryx](https://github.com/Indosaram/ferryx).
