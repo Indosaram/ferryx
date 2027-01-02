@@ -23,9 +23,10 @@ use ferryx_hub::supervisor::wakes::{
 };
 use ferryx_hub::supervisor::{
     add_wait, admit_request, attach_session, bind_project_host, create_project, ensure_identity,
-    goal_of, ready_dispatches, record_wait_event, waits_of, AdmitRequest, ExecutionKind,
-    ExecutionTarget, RunState, WaitOutcome, WaitState, WaitTarget, WakeCause, DEFAULT_TURN_LIMIT,
+    goal_of, record_wait_event, waits_of, AdmitRequest, ExecutionKind, ExecutionTarget, RunState,
+    WaitOutcome, WaitState, WaitTarget, WakeCause, DEFAULT_TURN_LIMIT,
 };
+use ferryx_hub_work::testkit::ready_dispatches;
 
 const OWNER: &str = "slack:T1:U-owner";
 const STRANGER: &str = "slack:T1:U-stranger";

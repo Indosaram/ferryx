@@ -473,7 +473,7 @@ mod tests {
         owner_commands::handle(&pool, &resend).await.unwrap();
         tick(&pool, &rt).await.unwrap();
         assert_eq!(goal_state(&pool, &goal_id).await, "ready");
-        let resent = crate::supervisor::ready_dispatches(&pool, 1).await.unwrap();
+        let resent = testkit::ready_dispatches(&pool, 1).await.unwrap();
         assert_eq!(resent[0].goal_id, goal_id);
 
         owner_commands::handle(&pool, &format!("cancel goal {goal_id}"))
@@ -516,7 +516,7 @@ mod tests {
     }
 
     async fn claim_ready(pool: &SqlitePool, rt: &SupervisorRuntime) -> crate::supervisor::Dispatch {
-        let dispatch = crate::supervisor::ready_dispatches(pool, 1)
+        let dispatch = testkit::ready_dispatches(pool, 1)
             .await
             .unwrap()
             .remove(0);

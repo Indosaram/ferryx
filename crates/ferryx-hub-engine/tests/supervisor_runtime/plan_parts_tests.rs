@@ -13,9 +13,9 @@ use ferryx_hub_engine::supervisor::plan_parts::{parse_parts, parts_of, PlanRefus
 use ferryx_hub_engine::supervisor::request::cancel_goal;
 use ferryx_hub_engine::supervisor::wakes::{StateHandler, WakeScheduler};
 use ferryx_hub_engine::supervisor::{
-    bind_project_host, create_project, ensure_identity, goal_of, ready_dispatches, RunState,
-    SupervisorRuntime,
+    bind_project_host, create_project, ensure_identity, goal_of, RunState, SupervisorRuntime,
 };
+use ferryx_hub_work::testkit::ready_dispatches;
 
 const OWNER: &str = "slack:T1:U-owner";
 const BODY: &str = "Fix the parser, the docs and the icon.";

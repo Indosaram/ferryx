@@ -17,6 +17,33 @@ use ferryx_hub_work::testkit;
 
 const T0: i64 = 1_800_000_000_000;
 
+/// Starts a new run of `lane` with the ceilings set at open: a fresh quiet clock and evidence set.
+pub(super) async fn start_run(
+    pool: &SqlitePool,
+    lane: &str,
+    ceilings: Ceilings,
+    now_ms: i64,
+) -> sqlx::Result<i64> {
+    let run: i64 = sqlx::query_scalar(
+        "INSERT INTO lane_oversight(lane_key, run, run_started_at_ms, last_progress_at_ms, wall_ceiling_min, token_ceiling, cost_ceiling_micros)
+         VALUES(?, 1, ?, ?, ?, ?, ?)
+         ON CONFLICT(lane_key) DO UPDATE SET run = run + 1, run_started_at_ms = excluded.run_started_at_ms,
+             last_progress_at_ms = excluded.last_progress_at_ms, reminders_sent = 0, stall_alerted = 0,
+             ceiling_reported = 0, waiting_on_owner = 0, ended = 0, deadline_at_ms = NULL, clocks_stopped_at_ms = NULL,
+             stuck_alerted = 0, fingerprint = NULL, fingerprint_at_ms = NULL,
+             wall_ceiling_min = excluded.wall_ceiling_min, token_ceiling = excluded.token_ceiling,
+             cost_ceiling_micros = excluded.cost_ceiling_micros, token_allowance = NULL,
+             cost_allowance_micros = NULL
+         RETURNING run",
+    )
+    .bind(lane).bind(now_ms).bind(now_ms)
+    .bind(ceilings.wall_minutes).bind(ceilings.tokens).bind(ceilings.cost_micros)
+    .fetch_one(pool)
+    .await?;
+    poke();
+    Ok(run)
+}
+
 struct FakeClock(AtomicI64);
 
 impl ferryx_hub_engine::clock::Clock for FakeClock {

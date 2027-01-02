@@ -54,8 +54,7 @@ async fn rule(split: &Split, action: Action, decision: Decision) {
 async fn queue(split: &Split, goal_id: &str, mode: Mode) -> String {
     split.complete(goal_id).await;
     let head = git(&split.tree_of(goal_id).await, &["rev-parse", "HEAD"]);
-    let mut conn = split.pool.acquire().await.unwrap();
-    goal_delivery::insert_delivery_in(&mut conn, goal_id, mode, &head)
+    ferryx_hub_work::testkit::queue_delivery(&split.pool, goal_id, mode.as_str(), &head)
         .await
         .unwrap();
     head

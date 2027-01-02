@@ -896,6 +896,15 @@ fn v1_resend_stops_a_worker_that_may_have_been_typed_to() {
     assert!(stops_and_revokes(&resent), "{:?}", resent.effects);
 
     let lost = running();
+    let ended = change(&lost, run_end(&lost, unknown()));
+    assert!(
+        ended
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::Explain { detail, .. } if detail == "PTY_RUN_LOST")),
+        "{:?}",
+        ended.effects
+    );
     let lost = go(&lost, run_end(&lost, unknown()));
     let resent = change(&lost, resolve(&lost, SendResolution::Resend));
     assert!(stops_and_revokes(&resent), "{:?}", resent.effects);

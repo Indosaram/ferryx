@@ -7,9 +7,11 @@ use ferryx_hub_core::goals::contract::RequirementSpec;
 use ferryx_hub_core::goals::types::GoalMode;
 use ferryx_hub_core::storage::WriteTx;
 use ferryx_hub_core::supervisor::delivery::Revocations;
-use ferryx_hub_core::supervisor::{AdmitRequest, ChannelProvider, ExecutionKind, ExecutionTarget};
+use ferryx_hub_core::supervisor::{
+    AdmitRequest, ChannelProvider, Dispatch, ExecutionKind, ExecutionTarget,
+};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
-use sqlx::SqlitePool;
+use sqlx::{Row, SqlitePool};
 use uuid::Uuid;
 
 use crate::store::{admit_in, load, write_effects, Context, NewGoal, StoreError};
@@ -20,6 +22,77 @@ use crate::{
 
 /// The last migration of a build without the work core.
 const BEFORE_WORK_CORE: i64 = 979;
+
+/// The unsent instructions of goals that are ready for them, oldest first.
+///
+/// # Errors
+/// Storage errors, and a stored state this build does not know.
+pub async fn ready_dispatches(pool: &SqlitePool, limit: u32) -> Result<Vec<Dispatch>, StoreError> {
+    let rows = sqlx::query(
+        "SELECT d.* FROM supervisor_dispatches d JOIN supervisor_goals g ON g.goal_id = d.goal_id
+          WHERE d.state = 'ready' AND g.run_state = 'ready'
+            AND g.request_revision = d.goal_revision
+            AND NOT EXISTS(
+              SELECT 1 FROM supervisor_dispatches sent
+                JOIN supervisor_execution_bindings b
+                  ON b.goal_id = sent.goal_id AND b.generation = sent.generation
+               WHERE sent.goal_id = d.goal_id
+                 AND (sent.state IN ('claimed','accepted','started')
+                      OR (sent.state = 'uncertain' AND sent.owner_resolved_at IS NULL)))
+          ORDER BY d.created_at, d.id LIMIT ?",
+    )
+    .bind(i64::from(limit))
+    .fetch_all(pool)
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok(Dispatch {
+                id: row.try_get("id")?,
+                goal_id: row.try_get("goal_id")?,
+                goal_revision: row.try_get("goal_revision")?,
+                ordinal: row.try_get("ordinal")?,
+                request_id: row.try_get("request_id")?,
+                generation: row.try_get("generation")?,
+                instruction: row.try_get("instruction")?,
+                state: row.try_get::<String, _>("state")?.parse()?,
+                run_id: row.try_get("run_id")?,
+                provider_session_id: row.try_get("provider_session_id")?,
+                uncertain_code: row.try_get("uncertain_code")?,
+                claimed_at: row.try_get("claimed_at")?,
+                accepted_at: row.try_get("accepted_at")?,
+                started_at: row.try_get("started_at")?,
+                settled_at: row.try_get("settled_at")?,
+                uncertain_at: row.try_get("uncertain_at")?,
+                owner_resolved_at: row.try_get("owner_resolved_at")?,
+                created_at: row.try_get("created_at")?,
+            })
+        })
+        .collect()
+}
+
+/// Stores a delivery that waits, without the completion that stores one.
+///
+/// # Errors
+/// Storage errors.
+pub async fn queue_delivery(
+    pool: &SqlitePool,
+    goal_id: &str,
+    mode: &str,
+    head: &str,
+) -> Result<(), sqlx::Error> {
+    let now = ferryx_hub_core::storage::now_rfc3339();
+    sqlx::query(
+        "INSERT INTO supervisor_deliveries(goal_id, mode, state, head, created_at, updated_at)
+         VALUES(?1, ?2, 'pending', ?3, ?4, ?4) ON CONFLICT(goal_id) DO NOTHING",
+    )
+    .bind(goal_id)
+    .bind(mode)
+    .bind(head)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
 
 /// Creates the database at `path` as a build without the work core leaves it, on one connection.
 ///

@@ -108,6 +108,7 @@ pub(super) fn ended(
                 });
             }
             tx.open(BlockKind::UnknownSend, None);
+            tx.explain(BlockKind::UnknownSend, None, code);
         }
     }
     Ok(())

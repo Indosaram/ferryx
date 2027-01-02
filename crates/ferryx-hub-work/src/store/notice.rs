@@ -18,6 +18,9 @@ pub enum Acceptance {
     SpokenByParent,
     /// The backlog waiting on the goal reports the failure.
     SpokenByBacklog,
+    /// The hub retries the setup by itself and says so; the owner was asked at the first failure
+    /// and is asked again after the last retry.
+    SpokenByRetry,
     /// The block it was about is closed, so there is nothing left to say.
     Settled,
 }
@@ -29,6 +32,7 @@ impl Acceptance {
             Self::Muted => "muted",
             Self::SpokenByParent => "spoken_by_parent",
             Self::SpokenByBacklog => "spoken_by_backlog",
+            Self::SpokenByRetry => "spoken_by_retry",
             Self::Settled => "settled",
         }
     }

@@ -16,7 +16,7 @@ use super::backlog::{self, BacklogItem, State};
 use super::core_agent::{self, CoreChoice, CoreSettings, CoreStatus, SupervisorCore};
 use super::delivery_report;
 use super::goal_delivery::{self, Mode};
-use super::goal_report::{uncertain_words, unconfirmed_correction};
+use super::goal_report::uncertain_reason;
 use super::orchestration::HarnessInfo;
 use super::usage_limits::{self, Scope};
 use super::{owner_commands, SupervisorError, SupervisorRuntime};
@@ -567,8 +567,7 @@ async fn uncertain_reasons(pool: &SqlitePool) -> Result<HashMap<String, String>>
     let mut reasons = HashMap::with_capacity(goals.len());
     for goal_id in goals {
         let work = super::work_apply::load(pool, &goal_id).await?;
-        let words =
-            unconfirmed_correction(&goal_id, &work).unwrap_or_else(|| uncertain_words(&goal_id));
+        let (words, _) = uncertain_reason(&goal_id, &work);
         reasons.insert(goal_id, words);
     }
     Ok(reasons)

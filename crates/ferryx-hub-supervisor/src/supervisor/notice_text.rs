@@ -5,7 +5,7 @@ use ferryx_hub_work::{Block, BlockKind, BlockRef, Dependency, NoticeKind, OwnerA
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
-use super::goal_report::{plain_reason, settled_body, uncertain_words, unconfirmed_correction};
+use super::goal_report::{plain_reason, settled_body, uncertain_reason, uncertain_words};
 use super::memory_import::looks_like_secret;
 use super::{work_apply, RunState, SupervisorError};
 use crate::locale::text;
@@ -94,11 +94,12 @@ pub(super) async fn build(
             }
             if block.kind == BlockKind::UnknownSend {
                 let work = work_apply::load(pool, &notice.goal_id).await?;
-                if let Some(words) = unconfirmed_correction(&notice.goal_id, &work) {
-                    if let Some((headline, _)) = told.body.split_once('\n') {
-                        told.body = without_secrets(&format!("{headline}\n{words}"));
-                    }
-                }
+                let (words, complete) = uncertain_reason(&notice.goal_id, &work);
+                let headline = told.body.lines().next().unwrap_or_default();
+                let reason = Some(plain_reason(&detail))
+                    .filter(|reason| !complete && !reason.trim().is_empty())
+                    .map_or_else(String::new, |reason| format!("{reason}\n"));
+                told.body = without_secrets(&format!("{headline}\n{reason}{words}"));
             }
             Ok(Some(told))
         }
@@ -553,6 +554,23 @@ mod tests {
                     }
                 }
             });
+        }
+    }
+
+    /// A worker that started is never told as one that may not have started.
+    #[tokio::test]
+    async fn an_unknown_end_is_not_told_as_an_unconfirmed_start() {
+        use ferryx_hub_work::{testkit, Phase};
+        let pool = crate::storage::memory().await.unwrap();
+        for (phase, started) in [(Phase::Sending, false), (Phase::Running, true)] {
+            let goal = testkit::admit(&pool, phase.as_str()).await.unwrap().goal_id;
+            let work = testkit::put(&pool, &goal, phase, &[(BlockKind::UnknownSend, None)])
+                .await
+                .unwrap();
+            let (told, _) = crate::locale::with(OwnerLocale::english_utc(), || {
+                uncertain_reason(&goal, &work)
+            });
+            assert_eq!(told.starts_with("The worker started"), started, "{told}");
         }
     }
 

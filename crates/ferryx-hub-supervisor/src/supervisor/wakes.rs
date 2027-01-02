@@ -360,9 +360,9 @@ async fn pending_wait_kinds(
 
 /// The worker is busy with the goal: a dispatch in flight on the current generation, or an
 /// unsent intent the dispatcher will claim. The dispatcher claims only from a `ready` goal at
-/// the intent's revision (see [`super::ready_dispatches`]); an intent queued in any other
-/// state (a correction enqueued while the run still goes) waits for the goal to reach `ready`
-/// and does not make it busy, or a settled run would never move the goal on.
+/// the intent's revision; an intent queued in any other state (a correction enqueued while the run
+/// still goes) waits for the goal to reach `ready` and does not make it busy, or a settled run
+/// would never move the goal on.
 async fn goal_busy(pool: &SqlitePool, goal_id: &str) -> Result<bool, SupervisorError> {
     let mut conn = pool.acquire().await?;
     if in_flight_dispatch(&mut conn, goal_id).await?.is_some() {

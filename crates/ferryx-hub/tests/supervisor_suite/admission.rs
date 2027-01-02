@@ -6,6 +6,7 @@
 use crate::work::claim_dispatch;
 use crate::work::{complete, start, succeed};
 use ferryx_hub_work::limits::{MAX_SEND_REFUSALS, SEND_REFUSAL_BACKOFF_MS};
+use ferryx_hub_work::testkit::ready_dispatches;
 use ferryx_hub_work::{store, Command};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,9 +38,9 @@ use ferryx_hub::supervisor::dispatcher::{
 };
 use ferryx_hub::supervisor::{
     admit_request, admit_request_with, bind_project_host, create_project, ensure_identity,
-    execution_binding_of, goal_of, identity_of, ready_dispatches, refuse_legacy_goal_action,
-    supervisor_owns_lane, AdmitRequest, AdmitTerms, ChannelProvider, ExecutionKind,
-    ExecutionTarget, LegacyGoalRead, RunState, DEFAULT_TURN_LIMIT, SUPERVISOR_OWNED,
+    execution_binding_of, goal_of, identity_of, refuse_legacy_goal_action, supervisor_owns_lane,
+    AdmitRequest, AdmitTerms, ChannelProvider, ExecutionKind, ExecutionTarget, LegacyGoalRead,
+    RunState, DEFAULT_TURN_LIMIT, SUPERVISOR_OWNED,
 };
 
 const OWNER: &str = "slack:T1:U-owner";

@@ -362,9 +362,29 @@ pub(crate) fn uncertain_words(goal_id: &str) -> String {
     )
 }
 
+/// The same for a worker that did start, and whose end the hub could not read.
+fn unread_end_words(goal_id: &str) -> String {
+    crate::locale::text(
+        &format!("작업자가 시작했지만 어떻게 끝났는지 확인하지 못했습니다. 일부를 이미 했거나 아직 실행 중일 수 있으니 먼저 확인해 주세요. 그다음 다시 보내려면 '작업 다시 보내기 {goal_id}', 그만두려면 '작업 취소 {goal_id}'라고만 보내 주세요."),
+        &format!("The worker started, but how it ended could not be read. It may have done part of the work or may still be running, so check that first. Then send just 'resend goal {goal_id}' to send it again, or 'cancel goal {goal_id}' to give it up."),
+    )
+}
+
+/// Why `work` waits in `delivery_uncertain`, in the words for what it waits on, and whether they
+/// name the reason by themselves.
+pub(super) fn uncertain_reason(goal_id: &str, work: &Work) -> (String, bool) {
+    if let Some(words) = unconfirmed_correction(goal_id, work) {
+        (words, true)
+    } else if work.phase == Phase::Running {
+        (unread_end_words(goal_id), false)
+    } else {
+        (uncertain_words(goal_id), false)
+    }
+}
+
 /// [`unconfirmed_correction_words`] when what `work` waits for is a correction typed into a live
 /// run: only such a send has texts before it.
-pub(super) fn unconfirmed_correction(goal_id: &str, work: &Work) -> Option<String> {
+fn unconfirmed_correction(goal_id: &str, work: &Work) -> Option<String> {
     let steered = work.attempt().is_some_and(|attempt| {
         attempt.state == DispatchState::Uncertain && !attempt.earlier.is_empty()
     });

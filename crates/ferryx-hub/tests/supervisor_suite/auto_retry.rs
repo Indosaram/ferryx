@@ -261,7 +261,8 @@ async fn a_config_hold_is_shown_waiting_on_setup_and_is_still_retried() {
         "a held launch is never shown running: {line}"
     );
 
-    // The sweep retries it until the limit; each new hold is told once, never as a failed run.
+    // The sweep retries it until the limit. The owner hears of the first hold and of the one no
+    // retry follows, never of a failed run.
     for attempt in 1..=AUTO_RETRY_LIMIT {
         assert_eq!(
             dispatcher.retry_config_failures().await.len(),
@@ -273,7 +274,7 @@ async fn a_config_hold_is_shown_waiting_on_setup_and_is_still_retried() {
         let reports = reports_of(&pool, &goal_id).await;
         assert_eq!(
             reports.len(),
-            usize::try_from(attempt).unwrap() + 1,
+            if attempt == AUTO_RETRY_LIMIT { 2 } else { 1 },
             "attempt {attempt}: {reports:?}"
         );
         assert!(

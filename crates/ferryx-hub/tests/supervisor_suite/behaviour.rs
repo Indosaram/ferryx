@@ -990,7 +990,7 @@ async fn s17_a_system_submit_with_push_waits_for_the_owner() {
         "{held:?}"
     );
     assert!(
-        ferryx_hub::supervisor::ready_dispatches(&pool, 10)
+        ferryx_hub_work::testkit::ready_dispatches(&pool, 10)
             .await
             .unwrap()
             .is_empty(),

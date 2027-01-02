@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ferryx_hub_work::limits::SETUP_MISSING_MAX_RETRIES;
 use ferryx_hub_work::store::{self, Acceptance, DueNotice, Subject};
 use ferryx_hub_work::{BlockKind, NoticeKind};
 use sqlx::SqlitePool;
@@ -192,6 +193,12 @@ async fn spoken_by_other(
             if parent_asks_the_same(pool, notice).await? =>
         {
             Some(Acceptance::SpokenByParent)
+        }
+        NoticeKind::Block(BlockKind::SetupMissing)
+            if (1..SETUP_MISSING_MAX_RETRIES)
+                .contains(&super::work_apply::load(pool, goal_id).await?.setup_retries) =>
+        {
+            Some(Acceptance::SpokenByRetry)
         }
         _ => None,
     })

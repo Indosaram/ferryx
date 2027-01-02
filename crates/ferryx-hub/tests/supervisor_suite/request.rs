@@ -19,10 +19,10 @@ use ferryx_hub::supervisor::request::{
 use ferryx_hub::supervisor::wakes::{StateHandler, WakeScheduler};
 use ferryx_hub::supervisor::{
     admit_request, admit_request_with, attach_session, bind_project_host, create_project,
-    ensure_identity, execution_binding_of, goal_of, ready_dispatches, waits_of, AdmitRequest,
-    AdmitTerms, ChannelProvider, ExecutionKind, ExecutionTarget, RunState, WaitState,
-    DEFAULT_TURN_LIMIT,
+    ensure_identity, execution_binding_of, goal_of, waits_of, AdmitRequest, AdmitTerms,
+    ChannelProvider, ExecutionKind, ExecutionTarget, RunState, WaitState, DEFAULT_TURN_LIMIT,
 };
+use ferryx_hub_work::testkit::ready_dispatches;
 use ferryx_hub_work::{
     store, testkit, Attempt, BlockKind, BlockRef, Command, NotSentReason, Phase, Refusal,
     RunFailure, RunOutcome,

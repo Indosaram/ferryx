@@ -266,31 +266,6 @@ pub(crate) async fn remove_mode(pool: &SqlitePool, project_id: &str) -> Result<b
     Ok(removed.rows_affected() > 0)
 }
 
-/// A delivery that waits, without the completion that stores one.
-#[cfg(any(test, feature = "test-support"))]
-pub async fn insert_delivery_in(
-    conn: &mut sqlx::SqliteConnection,
-    goal_id: &str,
-    mode: Mode,
-    head: &str,
-) -> Result<()> {
-    let now = now_rfc3339();
-    sqlx::query(
-        "INSERT INTO supervisor_deliveries(
-             goal_id, mode, state, head, created_at, updated_at
-         ) VALUES(?, ?, 'pending', ?, ?, ?)
-         ON CONFLICT(goal_id) DO NOTHING",
-    )
-    .bind(goal_id)
-    .bind(mode.as_str())
-    .bind(head)
-    .bind(&now)
-    .bind(&now)
-    .execute(conn)
-    .await?;
-    Ok(())
-}
-
 pub async fn get_delivery(pool: &SqlitePool, goal_id: &str) -> Result<Option<DeliveryRecord>> {
     let sql = format!("SELECT {DELIVERY_COLUMNS} FROM supervisor_deliveries WHERE goal_id = ?");
     let row: Option<DeliveryRow> = sqlx::query_as(&sql)
@@ -432,11 +407,9 @@ mod tests {
         let pool = crate::storage::memory().await.unwrap();
         let goal_id = insert_goal(&pool).await;
 
-        let mut conn = pool.acquire().await.unwrap();
-        insert_delivery_in(&mut conn, &goal_id, Mode::Local, "abc123")
+        ferryx_hub_work::testkit::queue_delivery(&pool, &goal_id, "local", "abc123")
             .await
             .unwrap();
-        drop(conn);
 
         let open = list_open_deliveries(&pool).await.unwrap();
         assert_eq!(open.len(), 1);

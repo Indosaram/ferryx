@@ -46,8 +46,9 @@ use ferryx_hub::supervisor::receipts::{record_pty_settle, PtySettle};
 use ferryx_hub::supervisor::wakes::WakeScheduler;
 use ferryx_hub::supervisor::{
     bind_project_host, create_project, ensure_identity, execution_binding_of, goal_of,
-    ready_dispatches, RunState,
+    RunState,
 };
+use ferryx_hub_work::testkit::ready_dispatches;
 
 const OWNER: &str = "slack:T1:U-owner";
 pub(super) const HOST: &str = "host-a";

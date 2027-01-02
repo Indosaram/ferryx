@@ -124,36 +124,6 @@ pub async fn ensure_run_in(
         .await
 }
 
-/// Starts a new run of `lane` with the ceilings set at open: a fresh quiet clock and evidence set.
-#[cfg(any(test, feature = "test-support"))]
-pub async fn start_run(
-    pool: &SqlitePool,
-    lane: &str,
-    ceilings: Ceilings,
-    now_ms: i64,
-) -> Result<i64> {
-    let mut tx = pool.begin_write().await?;
-    let run: i64 = sqlx::query_scalar(
-        "INSERT INTO lane_oversight(lane_key, run, run_started_at_ms, last_progress_at_ms, wall_ceiling_min, token_ceiling, cost_ceiling_micros)
-         VALUES(?, 1, ?, ?, ?, ?, ?)
-         ON CONFLICT(lane_key) DO UPDATE SET run = run + 1, run_started_at_ms = excluded.run_started_at_ms,
-             last_progress_at_ms = excluded.last_progress_at_ms, reminders_sent = 0, stall_alerted = 0,
-             ceiling_reported = 0, waiting_on_owner = 0, ended = 0, deadline_at_ms = NULL, clocks_stopped_at_ms = NULL,
-             stuck_alerted = 0, fingerprint = NULL, fingerprint_at_ms = NULL,
-             wall_ceiling_min = excluded.wall_ceiling_min, token_ceiling = excluded.token_ceiling,
-             cost_ceiling_micros = excluded.cost_ceiling_micros, token_allowance = NULL,
-             cost_allowance_micros = NULL
-         RETURNING run",
-    )
-    .bind(lane).bind(now_ms).bind(now_ms)
-    .bind(ceilings.wall_minutes).bind(ceilings.tokens).bind(ceilings.cost_micros)
-    .fetch_one(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    super::poke();
-    Ok(run)
-}
-
 /// Applies a report: new evidence restarts the quiet clock and re-arms reminders and the stall
 /// alert; `waiting` marks the lane as waiting on the owner until the next report; `stopped` and
 /// `finished` end oversight of the run. Recomputes the lane's one deadline. Returns the run's

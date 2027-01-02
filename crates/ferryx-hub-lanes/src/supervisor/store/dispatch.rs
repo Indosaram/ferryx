@@ -61,33 +61,6 @@ pub async fn dispatches_of(
     rows.into_iter().map(dispatch_from_row).collect()
 }
 
-/// Unsent intents whose goal is `ready` at the intent's revision and has no dispatch in flight,
-/// oldest first: exactly the intents a claim would accept.
-#[cfg(any(test, feature = "test-support"))]
-pub async fn ready_dispatches(
-    pool: &SqlitePool,
-    limit: u32,
-) -> Result<Vec<Dispatch>, SupervisorError> {
-    let sql = format!(
-        "SELECT {DISPATCH_COLUMNS} FROM supervisor_dispatches
-         WHERE state = 'ready' AND EXISTS(
-            SELECT 1 FROM supervisor_goals g
-            WHERE g.goal_id = supervisor_dispatches.goal_id AND g.run_state = 'ready'
-              AND g.request_revision = supervisor_dispatches.goal_revision)
-           AND NOT EXISTS(
-            SELECT 1 FROM supervisor_dispatches d
-            JOIN supervisor_execution_bindings b
-              ON b.goal_id = d.goal_id AND b.generation = d.generation
-            WHERE d.goal_id = supervisor_dispatches.goal_id AND {IN_FLIGHT})
-         ORDER BY created_at, id LIMIT ?"
-    );
-    let rows: Vec<DispatchRow> = sqlx::query_as(&sql)
-        .bind(i64::from(limit))
-        .fetch_all(pool)
-        .await?;
-    rows.into_iter().map(dispatch_from_row).collect()
-}
-
 /// The claimed dispatch `request_id`, its goal, and why the claim may no longer be sent (an
 /// owner hold, correction or generation change landed after it), or `None` while it may.
 pub async fn claim_moved(
