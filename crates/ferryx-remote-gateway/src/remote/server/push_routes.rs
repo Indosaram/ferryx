@@ -264,7 +264,7 @@ pub async fn push_test(
     use crate::remote::push::{AgentStateNotification, SendOutcome};
     let device = authenticate_bearer(&state, &headers).await?;
     let targets = state.push.store.subscriptions_for_device(&device.id);
-    if apns_targets.is_empty() || state.auth_manager.live_device(&device.id).is_none() {
+    if targets.is_empty() || state.auth_manager.live_device(&device.id).is_none() {
         return Err((
             StatusCode::NOT_FOUND,
             "No push subscription for this device".into(),
@@ -302,20 +302,14 @@ pub async fn push_test(
         .filter(|o| **o == SendOutcome::Delivered)
         .count();
     let removed = outcomes.iter().filter(|o| **o == SendOutcome::Gone).count();
-    if delivered == 0 {
+    if delivered == 0 && removed < outcomes.len() {
         let reason = outcomes
             .iter()
             .find_map(|outcome| match outcome {
                 SendOutcome::Failed(reason) => Some(reason.clone()),
                 _ => None,
             })
-            .unwrap_or_else(|| {
-                if removed > 0 {
-                    "Push token was rejected by the push service and removed".into()
-                } else {
-                    "No test alert was delivered".into()
-                }
-            });
+            .unwrap_or_default();
         return Err((StatusCode::BAD_GATEWAY, reason));
     }
     Ok(Json(PushTestResponse {
