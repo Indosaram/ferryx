@@ -902,7 +902,6 @@ export const strings = {
     send: "Send",
     sendQueued: "Send after this turn",
     sendNow: "Send into this turn",
-    whenTitle: "When to send",
     later: "After this turn",
     now: "Now",
     hold: "Keep on this phone",

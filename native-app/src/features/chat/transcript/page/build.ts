@@ -15,8 +15,9 @@ const KINDS = /^(flowDiagram|sequenceDiagram|stateDiagram|stateDiagram-v2|classD
 const onlyTheseKinds: Bun.BunPlugin = {
   name: "only-these-kinds",
   setup(build) {
-    // Mermaid and its parser load each kind, layout and grammar on its own.
-    build.onResolve({ filter: /./ }, ({ path: name, kind, importer }) =>
+    // Mermaid and its parser load each kind, layout and grammar on its own. The filter names their files
+    // alone: Bun 1.4 leaves out parts of a package that are needed when a plugin looks at all imports.
+    build.onResolve({ filter: /\/chunks\/|-[A-Z0-9]{8}\.mjs$/ }, ({ path: name, kind, importer }) =>
       kind === "dynamic-import" && /node_modules\/(mermaid|@mermaid-js)\//.test(importer) && !KINDS.test(path.basename(name)) ? { path: name, namespace: "left-out" } : undefined,
     );
     // Formulas in a diagram and hand-drawn looks.
