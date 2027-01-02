@@ -307,7 +307,7 @@ export function buildGoogleCalendarUrl(uid: string | undefined, calendarId: stri
   const calId = (calendarId ?? "").trim();
   if (!externalId || !calId) return GOOGLE_CALENDAR_FALLBACK_URL;
   const encoded = encodeUtf8Base64(`${externalId} ${calId}`).replace(/=/g, "");
-  return `https://calendar.google.com/calendar/event?eid=${encoded}`;
+  return `https://calendar.google.com/calendar/event?eid=${encodeURIComponent(encoded)}`;
 }
 
 export function truncateDescription(

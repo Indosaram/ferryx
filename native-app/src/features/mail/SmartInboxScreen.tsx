@@ -195,6 +195,8 @@ export function SmartInboxScreen({
     ...DEFAULT_COLLAPSED,
     ...initialCollapsed,
   }));
+  const collapsedRef = useRef(collapsed);
+  collapsedRef.current = collapsed;
   const [archivingSections, setArchivingSections] = useState<ReadonlySet<SmartSectionKey>>(() => new Set());
   const archivingRef = useRef<Set<SmartSectionKey>>(new Set());
 
@@ -224,11 +226,13 @@ export function SmartInboxScreen({
 
   const toggleSection = useCallback(
     (key: SmartSectionKey) => {
-      setCollapsed((prev) => {
-        const next: CollapsedSectionMap = { ...prev, [key]: !prev[key] };
-        onCollapsedChange?.(next);
-        return next;
-      });
+      const next: CollapsedSectionMap = {
+        ...collapsedRef.current,
+        [key]: !collapsedRef.current[key],
+      };
+      collapsedRef.current = next;
+      setCollapsed(next);
+      onCollapsedChange?.(next);
     },
     [onCollapsedChange],
   );

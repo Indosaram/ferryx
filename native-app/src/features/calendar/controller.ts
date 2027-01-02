@@ -131,6 +131,7 @@ export function createCalendarController(ports: CalendarControllerPorts): Calend
   let cancelSearchTimer: () => void = () => {};
   let cancelQueueTimer: () => void = () => {};
   let latestSearchQuery = "";
+  let reloadSeq = 0;
   let flushingQueue = false;
   let disposed = false;
 
@@ -200,8 +201,11 @@ export function createCalendarController(ports: CalendarControllerPorts): Calend
     errorToastKey: string,
     errorFallback: ToastFallback,
   ): Promise<"sent" | "queued" | "failed"> {
-    if (!state.isOnline) {
+    if (!state.isOnline || state.offlineQueue.length > 0) {
       dispatch({ type: "ENQUEUE_OFFLINE_MUTATION", mutation });
+      if (state.isOnline) {
+        void flushOfflineQueue();
+      }
       return "queued";
     }
 
@@ -219,22 +223,25 @@ export function createCalendarController(ports: CalendarControllerPorts): Calend
   }
 
   async function reloadEvents(): Promise<void> {
+    const seq = ++reloadSeq;
     const accId = effectiveAccountId();
     dispatch({ type: "SET_LOADING", loading: true });
     try {
       const raw = await ports.transport.fetchEvents(accId);
-      if (disposed) return;
+      if (disposed || seq !== reloadSeq) return;
       const { events } = parseCalendarEventsResponse(raw);
       dispatch({ type: "SET_EVENTS", events });
     } catch (error) {
-      if (!disposed) {
+      if (!disposed && seq === reloadSeq) {
         handleTransportError(error, "calendar.loadFailed", {
           en: "Couldn't load calendar events.",
           ko: "캘린더 일정을 불러오지 못했습니다.",
         });
       }
     } finally {
-      dispatch({ type: "SET_LOADING", loading: false });
+      if (seq === reloadSeq) {
+        dispatch({ type: "SET_LOADING", loading: false });
+      }
     }
   }
 
@@ -467,34 +474,42 @@ export function createCalendarController(ports: CalendarControllerPorts): Calend
       const { writable } = getWritableSelectedEvents(state.selectedEventIds, state.events, readOnlyIds);
       if (writable.length === 0) return;
 
-      const results = await Promise.all(
-        writable.map((event) => {
-          const idempotencyKey = ports.ids.nextId();
-          const payload: UpdateCalendarEventInput = {
-            event_id: event.id,
-            summary: event.summary,
-            description: event.description,
-            location: event.location,
-            dtstart: event.dtstart,
-            dtend: event.dtend,
-            all_day: event.all_day,
-            time_zone: event.all_day ? undefined : (event.time_zone ?? state.preferences.selectedTimezone),
-            target_calendar_id: targetCalendarId,
-            idempotency_key: idempotencyKey,
-          };
-          return sendOrQueue(
+      const results: Array<"sent" | "queued" | "failed"> = [];
+      let cancelledAny = false;
+      for (const event of writable) {
+        const resolved = await resolveScope(event, "edit");
+        if (!resolved) {
+          cancelledAny = true;
+          continue;
+        }
+        const idempotencyKey = ports.ids.nextId();
+        const payload: UpdateCalendarEventInput = {
+          event_id: event.id,
+          summary: event.summary,
+          description: event.description,
+          location: event.location,
+          dtstart: event.dtstart,
+          dtend: event.dtend,
+          all_day: event.all_day,
+          time_zone: event.all_day ? undefined : (event.time_zone ?? state.preferences.selectedTimezone),
+          edit_scope: resolved.scope,
+          target_calendar_id: targetCalendarId,
+          idempotency_key: idempotencyKey,
+        };
+        results.push(
+          await sendOrQueue(
             { kind: "update", idempotencyKey, enqueuedAt: ports.clock.now(), attempts: 0, payload },
             "calendar.bulkMoveFailed",
             { en: "Couldn't move the selected events.", ko: "선택한 일정을 이동하지 못했습니다." },
-          );
-        }),
-      );
+          ),
+        );
+      }
 
       if (results.some((r) => r === "sent")) {
         ports.effects.toast("success", "calendar.eventsMoved");
         await reloadEvents();
       }
-      if (results.every((r) => r !== "failed")) {
+      if (results.length > 0 && !cancelledAny && results.every((r) => r !== "failed")) {
         dispatch({ type: "CLEAR_SELECTION" });
       }
     });
@@ -536,27 +551,35 @@ export function createCalendarController(ports: CalendarControllerPorts): Calend
       const { writable } = getWritableSelectedEvents(state.selectedEventIds, state.events, readOnlyIds);
       if (writable.length === 0) return;
 
-      const results = await Promise.all(
-        writable.map((event) => {
-          const idempotencyKey = ports.ids.nextId();
-          const payload: DeleteCalendarEventInput = {
-            event_id: event.id,
-            account_id: event.account_id,
-            idempotency_key: idempotencyKey,
-          };
-          return sendOrQueue(
+      const results: Array<"sent" | "queued" | "failed"> = [];
+      let cancelledAny = false;
+      for (const event of writable) {
+        const resolved = await resolveScope(event, "delete");
+        if (!resolved) {
+          cancelledAny = true;
+          continue;
+        }
+        const idempotencyKey = ports.ids.nextId();
+        const payload: DeleteCalendarEventInput = {
+          event_id: event.id,
+          account_id: event.account_id,
+          edit_scope: resolved.scope,
+          idempotency_key: idempotencyKey,
+        };
+        results.push(
+          await sendOrQueue(
             { kind: "delete", idempotencyKey, enqueuedAt: ports.clock.now(), attempts: 0, payload },
             "calendar.bulkDeleteFailed",
             { en: "Couldn't delete the selected events.", ko: "선택한 일정을 삭제하지 못했습니다." },
-          );
-        }),
-      );
+          ),
+        );
+      }
 
       if (results.some((r) => r === "sent")) {
         ports.effects.toast("success", "calendar.eventsDeleted");
         await reloadEvents();
       }
-      if (results.every((r) => r !== "failed")) {
+      if (results.length > 0 && !cancelledAny && results.every((r) => r !== "failed")) {
         dispatch({ type: "CLEAR_SELECTION" });
       }
     });

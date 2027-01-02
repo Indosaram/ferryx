@@ -35,10 +35,13 @@ export function UndoSendToast({
   const clampedSeconds = Math.max(1, Math.round(delaySeconds));
   const [remaining, setRemaining] = useState(clampedSeconds);
   const [cancelled, setCancelled] = useState(false);
+  const [undoing, setUndoing] = useState(false);
+  const [undoError, setUndoError] = useState<string | null>(null);
 
   const deadlineRef = useRef(nowMs() + clampedSeconds * 1000);
   const cancelledRef = useRef(false);
   const completedRef = useRef(false);
+  const undoingRef = useRef(false);
   const onCompleteRef = useRef(onComplete);
   onCompleteRef.current = onComplete;
   const nowMsRef = useRef(nowMs);
@@ -60,7 +63,10 @@ export function UndoSendToast({
     deadlineRef.current = nowMsRef.current() + nextClamped * 1000;
     completedRef.current = false;
     cancelledRef.current = false;
+    undoingRef.current = false;
     setCancelled(false);
+    setUndoing(false);
+    setUndoError(null);
     setRemaining(nextClamped);
 
     const interval = setInterval(syncRemaining, TICK_MS);
@@ -76,14 +82,28 @@ export function UndoSendToast({
     };
   }, [delaySeconds, syncRemaining]);
 
-  const handleUndo = useCallback(() => {
-    if (cancelledRef.current || completedRef.current) return;
-    cancelledRef.current = true;
-    setCancelled(true);
-    void onUndo();
+  const handleUndo = useCallback(async () => {
+    if (cancelledRef.current || completedRef.current || undoingRef.current) return;
+    undoingRef.current = true;
+    setUndoing(true);
+    setUndoError(null);
+    try {
+      const result: unknown = await onUndo();
+      if (result === "tooLate") {
+        setUndoError("Too late to cancel.");
+        return;
+      }
+      cancelledRef.current = true;
+      setCancelled(true);
+    } catch {
+      setUndoError("Couldn't cancel send.");
+    } finally {
+      undoingRef.current = false;
+      setUndoing(false);
+    }
   }, [onUndo]);
 
-  if (cancelled || remaining <= 0) {
+  if (cancelled || (remaining <= 0 && !undoError)) {
     return null;
   }
 
@@ -119,14 +139,16 @@ export function UndoSendToast({
               {sendingLabel}
             </Text>
             {offline ? <Status kind="offline" label={offlineLabel} /> : null}
+            {undoError ? <Status kind="failed" label={undoError} /> : null}
           </View>
         </View>
         <Button
           testID={`${testID}-undo`}
           kind="plain"
           label={undoLabel}
-          disabled={offline}
-          onPress={handleUndo}
+          busy={undoing}
+          disabled={offline || undoing}
+          onPress={() => void handleUndo()}
         />
       </View>
       <View style={[styles.progressTrack, { backgroundColor: colors.control }]}>

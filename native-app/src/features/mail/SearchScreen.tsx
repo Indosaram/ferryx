@@ -54,7 +54,7 @@ export function getSearchWordContext(query: string, cursorPos: number): {
   const rest = query.slice(clamped);
 
   // Preserve multi-word `in:` folder arguments up to the caret.
-  const inMatch = /(^|\s)(in:(?:"[^"]*|[^\s]+(?:\s+[^\s:]+)*))$/.exec(before);
+  const inMatch = /(^|\s)(in:(?:"[^"]*|[^\s"][^\s]*(?:\s+[^\s:"]+)*))$/.exec(before);
   const token = inMatch?.[2];
   if (token !== undefined) {
     const start = before.length - token.length;
@@ -291,6 +291,7 @@ export function SearchScreen({
             }}
             onSelectionChange={(event) => setCursorPos(event.nativeEvent.selection.start)}
             onFocus={() => setFocused(true)}
+            onBlur={() => setFocused(false)}
             returnKeyType="search"
             autoCapitalize="none"
             autoCorrect={false}
@@ -372,7 +373,10 @@ export function SearchScreen({
               title={email.subject}
               detail={email.snippet}
               value={email.receivedAtLabel}
-              onPress={() => onPressResult(email)}
+              onPress={() => {
+                setFocused(false);
+                onPressResult(email);
+              }}
               opens
             />
           )}

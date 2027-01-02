@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { cloneElement, isValidElement, useCallback, useEffect, useRef, useState } from "react";
 import {
   type AccessibilityActionEvent,
   Animated,
@@ -19,6 +19,11 @@ const THRESHOLD_PX = 80;
 const MAX_OFFSET_PX = 160;
 const SUPPRESS_TAP_MS = 250;
 const RESET_DURATION_MS = 200;
+
+interface AccessibilityActionChildProps {
+  readonly accessibilityActions?: ReadonlyArray<{ readonly name: string; readonly label?: string }>;
+  readonly onAccessibilityAction?: (event: AccessibilityActionEvent) => void;
+}
 
 /**
  * Horizontal swipe action wrapper for mail rows.
@@ -158,12 +163,29 @@ export function SwipeableRow({
     }
   };
 
+  const canAttachToChild = isValidElement<AccessibilityActionChildProps>(children);
+  const renderedChildren = canAttachToChild
+    ? cloneElement(children, {
+        accessibilityActions: children.props.accessibilityActions
+          ? [...children.props.accessibilityActions, ...accessibilityActions]
+          : accessibilityActions,
+        onAccessibilityAction: (event: AccessibilityActionEvent) => {
+          const actionName = event.nativeEvent.actionName;
+          if (actionName === "swipeLeft" || actionName === "swipeRight") {
+            handleAccessibilityAction(event);
+          } else {
+            children.props.onAccessibilityAction?.(event);
+          }
+        },
+      })
+    : children;
+
   return (
     <View
       testID={testID}
       style={styles.container}
-      accessibilityActions={accessibilityActions}
-      onAccessibilityAction={handleAccessibilityAction}
+      accessibilityActions={canAttachToChild ? undefined : accessibilityActions}
+      onAccessibilityAction={canAttachToChild ? undefined : handleAccessibilityAction}
     >
       {onSwipeRight && activeOffset > 0 ? (
         <View
@@ -232,7 +254,7 @@ export function SwipeableRow({
         pointerEvents={suppressTap ? "none" : "auto"}
         style={{ transform: [{ translateX }] }}
       >
-        {children}
+        {renderedChildren}
       </Animated.View>
     </View>
   );

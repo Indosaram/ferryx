@@ -1,4 +1,4 @@
-import { act, fireEvent, render, waitFor } from "@testing-library/react-native";
+import { act, fireEvent, render, waitFor, within } from "@testing-library/react-native";
 import * as ReactNative from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 
@@ -377,22 +377,21 @@ describe("CalendarScreen", () => {
 
   it("filters read-only events on bulk delete (Defect #6 fix)", async () => {
     const api = makeApi();
-    const { getByTestId, queryByTestId } = await renderCalendar({
+    const { getByTestId, getByText } = await renderCalendar({
       events: [SAMPLE_EVENT, READONLY_EVENT],
       api,
     });
     await layOut("calendar-event-list");
 
-    await fireEvent(getByTestId("calendar-event-ev-1"), "longPress");
-    await fireEvent(getByTestId("calendar-event-ev-ro"), "longPress");
+    await fireEvent.press(getByTestId("calendar-event-menu-ev-1"));
+    await fireEvent.press(getByText("Select"));
+    await fireEvent.press(getByTestId("calendar-event-menu-ev-ro"));
+    await fireEvent.press(getByText("Select"));
 
-    const bulkDelete = queryByTestId("calendar-bulk-delete");
-    if (bulkDelete) {
-      await fireEvent.press(bulkDelete);
-      await waitFor(() => {
-        expect(api.deleteSelectedEvents).toHaveBeenCalledWith([SAMPLE_EVENT]);
-      });
-    }
+    await fireEvent.press(getByTestId("calendar-bulk-delete"));
+    await waitFor(() => {
+      expect(api.deleteSelectedEvents).toHaveBeenCalledWith([SAMPLE_EVENT]);
+    });
 
     expect(filterWritableEvents([SAMPLE_EVENT, READONLY_EVENT], new Set(["cal-ro"]))).toEqual([
       SAMPLE_EVENT,
@@ -401,6 +400,117 @@ describe("CalendarScreen", () => {
       SAMPLE_EVENT.description,
     );
     expect(buildMoveCalendarPayload(SAMPLE_EVENT, "cal-2", "UTC").dtend).toBe(SAMPLE_EVENT.dtend);
+  });
+
+  it("keeps search results mounted on input blur so tapping a result opens it", async () => {
+    jest.useFakeTimers();
+    const api = makeApi({
+      searchCalendarEvents: jest.fn(async () => [SAMPLE_EVENT]),
+    });
+    const onSelectEvent = jest.fn();
+    const { getByTestId } = await renderCalendar({ api, onSelectEvent });
+
+    const input = getByTestId("calendar-search-input");
+    await fireEvent(input, "focus");
+    await fireEvent.changeText(input, "Design");
+    await act(async () => {
+      jest.advanceTimersByTime(200);
+    });
+
+    await waitFor(() => {
+      expect(getByTestId("calendar-search-result-ev-1")).toBeTruthy();
+    });
+
+    await fireEvent(input, "blur");
+    await fireEvent.press(getByTestId("calendar-search-result-ev-1"));
+    expect(onSelectEvent).toHaveBeenCalledWith(SAMPLE_EVENT);
+  });
+
+  it("renders event MenuButton as a sibling of Touch for screen-reader reachability", async () => {
+    const { getByTestId } = await renderCalendar({ events: [SAMPLE_EVENT] });
+    await layOut("calendar-event-list");
+
+    const eventTouch = getByTestId("calendar-event-ev-1");
+    expect(getByTestId("calendar-event-menu-ev-1")).toBeTruthy();
+    expect(within(eventTouch).queryByTestId("calendar-event-menu-ev-1")).toBeNull();
+  });
+
+  it("prompts recurring scope sequentially on move and skips success toast when cancelled", async () => {
+    const recurringA: CalendarEvent = {
+      ...SAMPLE_EVENT,
+      id: "ev-rec-1",
+      summary: "Standup A",
+      recurrence_rule: "FREQ=DAILY",
+    };
+    const recurringB: CalendarEvent = {
+      ...SAMPLE_EVENT,
+      id: "ev-rec-2",
+      summary: "Standup B",
+      recurrence_rule: "FREQ=WEEKLY",
+    };
+    const api = makeApi();
+    const platform = makePlatform();
+    let resolveFirstScope: ((scope: "single" | null) => void) | undefined;
+    const requestRecurringScope = jest
+      .fn<Promise<"single" | null>, [CalendarEvent, "edit" | "delete"]>()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirstScope = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(null);
+
+    const { getByTestId, getByText } = await renderCalendar({
+      events: [recurringA, recurringB],
+      api,
+      platform,
+      requestRecurringScope,
+    });
+    await layOut("calendar-event-list");
+
+    await fireEvent.press(getByTestId("calendar-event-menu-ev-rec-1"));
+    await fireEvent.press(getByText("Select"));
+    await fireEvent.press(getByTestId("calendar-event-menu-ev-rec-2"));
+    await fireEvent.press(getByText("Select"));
+
+    await fireEvent.press(getByTestId("calendar-bulk-move"));
+    await fireEvent.press(getByTestId("calendar-move-target-cal-2"));
+
+    expect(requestRecurringScope).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveFirstScope?.(null);
+    });
+
+    await waitFor(() => {
+      expect(requestRecurringScope).toHaveBeenCalledTimes(2);
+    });
+    expect(api.updateCalendarEvent).not.toHaveBeenCalled();
+    expect(api.reloadEvents).not.toHaveBeenCalled();
+    expect(platform.showToast).not.toHaveBeenCalledWith("success", expect.any(String));
+  });
+
+  it("shows an error toast when single ICS export rejects", async () => {
+    const api = makeApi({
+      exportSingleIcs: jest.fn(async () => {
+        throw new Error("export failed");
+      }),
+    });
+    const platform = makePlatform();
+    const { getByTestId, getByText } = await renderCalendar({
+      events: [SAMPLE_EVENT],
+      api,
+      platform,
+    });
+    await layOut("calendar-event-list");
+
+    await fireEvent.press(getByTestId("calendar-event-menu-ev-1"));
+    await fireEvent.press(getByText("Export ICS"));
+
+    await waitFor(() => {
+      expect(platform.showToast).toHaveBeenCalledWith("error", "Couldn't export the event.");
+    });
   });
 });
 

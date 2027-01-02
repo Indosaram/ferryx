@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Modal,
+  ScrollView,
   StyleSheet,
   TextInput,
   useWindowDimensions,
@@ -434,6 +435,21 @@ export function CalendarScreen({
     [mutatingEventId, isOffline, readOnlyCalendarIds, api, platform, language],
   );
 
+  const handleExportSingle = useCallback(
+    async (event: CalendarEvent) => {
+      if (isOffline) return;
+      try {
+        await api.exportSingleIcs(event);
+      } catch {
+        platform.showToast(
+          "error",
+          tr(language, "Couldn't export the event.", "일정을 내보내지 못했습니다."),
+        );
+      }
+    },
+    [isOffline, api, platform, language],
+  );
+
   const handleDeleteSingle = useCallback(
     async (event: CalendarEvent) => {
       if (mutatingEventId !== null || isOffline || isReadOnlyEvent(event, readOnlyCalendarIds)) {
@@ -549,21 +565,23 @@ export function CalendarScreen({
       }
       setBulkBusy(true);
       try {
-        await Promise.all(
-          writable.map(async (ev) => {
-            const resolved = await resolveScope(ev, "edit");
-            if (!resolved) return;
-            await api.updateCalendarEvent(
-              buildMoveCalendarPayload(ev, targetCalendarId, selectedTimezone, resolved.scope),
-            );
-          }),
-        );
-        platform.showToast(
-          "success",
-          tr(language, "Moved to selected calendar.", "선택한 캘린더로 이동했습니다."),
-        );
-        await api.reloadEvents();
-        setSelectedEventIds([]);
+        let movedCount = 0;
+        for (const ev of writable) {
+          const resolved = await resolveScope(ev, "edit");
+          if (!resolved) continue;
+          await api.updateCalendarEvent(
+            buildMoveCalendarPayload(ev, targetCalendarId, selectedTimezone, resolved.scope),
+          );
+          movedCount += 1;
+        }
+        if (movedCount > 0) {
+          platform.showToast(
+            "success",
+            tr(language, "Moved to selected calendar.", "선택한 캘린더로 이동했습니다."),
+          );
+          await api.reloadEvents();
+          setSelectedEventIds([]);
+        }
         setMoveTargetEvents(null);
       } catch {
         platform.showToast(
@@ -680,7 +698,7 @@ export function CalendarScreen({
             {
               label: tr(language, "Export ICS", "ICS 내보내기"),
               disabled: isOffline,
-              onSelect: () => void api.exportSingleIcs(ev),
+              onSelect: () => void handleExportSingle(ev),
             },
             ...(ev.uid
               ? [
@@ -721,38 +739,40 @@ export function CalendarScreen({
         >
           <Menu actions={menuActions} onLongPress>
             {(openMenu) => (
-              <Touch
-                testID={`calendar-event-${ev.id}`}
-                accessibilityRole="button"
-                accessibilityLabel={`${item.title}, ${detailParts.join(", ")}`}
-                accessibilityState={{ selected }}
-                onPress={() => onSelectEvent(ev)}
-                onLongPress={openMenu ?? (() => toggleEventSelection(ev.id))}
-                style={styles.eventTouch}
-              >
-                <View style={styles.eventContent}>
-                  <Text
-                    variant="headline"
-                    style={[styles.eventTitle, { color: colors.textColor }]}
-                  >
-                    {item.title}
-                  </Text>
-                  <Text variant="caption" style={{ color: colors.textColor }}>
-                    {rangeText}
-                    {ev.location ? ` · ${ev.location}` : ""}
-                  </Text>
-                  {badges.length > 0 ? (
-                    <Text variant="caption" style={[styles.eventBadges, { color: colors.textColor }]}>
-                      {badges.join(" · ")}
+              <View style={styles.eventRow}>
+                <Touch
+                  testID={`calendar-event-${ev.id}`}
+                  accessibilityRole="button"
+                  accessibilityLabel={`${item.title}, ${detailParts.join(", ")}`}
+                  accessibilityState={{ selected }}
+                  onPress={() => onSelectEvent(ev)}
+                  onLongPress={openMenu ?? (() => toggleEventSelection(ev.id))}
+                  style={styles.eventTouch}
+                >
+                  <View style={styles.eventContent}>
+                    <Text
+                      variant="headline"
+                      style={[styles.eventTitle, { color: colors.textColor }]}
+                    >
+                      {item.title}
                     </Text>
-                  ) : null}
-                </View>
+                    <Text variant="caption" style={{ color: colors.textColor }}>
+                      {rangeText}
+                      {ev.location ? ` · ${ev.location}` : ""}
+                    </Text>
+                    {badges.length > 0 ? (
+                      <Text variant="caption" style={[styles.eventBadges, { color: colors.textColor }]}>
+                        {badges.join(" · ")}
+                      </Text>
+                    ) : null}
+                  </View>
+                </Touch>
                 <MenuButton
                   testID={`calendar-event-menu-${ev.id}`}
                   label={tr(language, `Actions for ${item.title}`, `${item.title} 작업`)}
                   actions={menuActions}
                 />
-              </Touch>
+              </View>
             )}
           </Menu>
         </View>
@@ -775,7 +795,7 @@ export function CalendarScreen({
       onEditEvent,
       mutatingEventId,
       handleDuplicate,
-      api,
+      handleExportSingle,
       handleOpenInGoogleCalendar,
       handleDeleteSingle,
       handleExportSelected,
@@ -951,7 +971,6 @@ export function CalendarScreen({
           value={searchQuery}
           onChangeText={handleSearchChange}
           onFocus={() => setSearchFocused(true)}
-          onBlur={() => setSearchFocused(false)}
           onSubmitEditing={() => {
             if (searchResults.length === 1 && searchResults[0]) {
               openSearchResult(searchResults[0]);
@@ -980,33 +999,35 @@ export function CalendarScreen({
               { backgroundColor: themeColors.raised, borderColor: themeColors.border },
             ]}
           >
-            {searching ? (
-              <Loading
-                inline
-                label={tr(language, "Searching events", "일정 검색 중")}
-              />
-            ) : searchError ? (
-              <ErrorNote message={searchError} />
-            ) : searchResults.length === 0 ? (
-              <Text variant="secondary" color="textSecondary" style={styles.noResults}>
-                {tr(language, "No matching events", "일치하는 일정이 없습니다")}
-              </Text>
-            ) : (
-              searchResults.map((ev) => (
-                <Row
-                  key={ev.id}
-                  testID={`calendar-search-result-${ev.id}`}
-                  title={ev.summary || untitledLabel}
-                  detail={[
-                    formatEventRange(ev, selectedTimezone, language),
-                    ev.location,
-                  ]
-                    .filter(Boolean)
-                    .join(" · ")}
-                  onPress={() => openSearchResult(ev)}
+            <ScrollView keyboardShouldPersistTaps="handled">
+              {searching ? (
+                <Loading
+                  inline
+                  label={tr(language, "Searching events", "일정 검색 중")}
                 />
-              ))
-            )}
+              ) : searchError ? (
+                <ErrorNote message={searchError} />
+              ) : searchResults.length === 0 ? (
+                <Text variant="secondary" color="textSecondary" style={styles.noResults}>
+                  {tr(language, "No matching events", "일치하는 일정이 없습니다")}
+                </Text>
+              ) : (
+                searchResults.map((ev) => (
+                  <Row
+                    key={ev.id}
+                    testID={`calendar-search-result-${ev.id}`}
+                    title={ev.summary || untitledLabel}
+                    detail={[
+                      formatEventRange(ev, selectedTimezone, language),
+                      ev.location,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                    onPress={() => openSearchResult(ev)}
+                  />
+                ))
+              )}
+            </ScrollView>
           </View>
         ) : null}
       </View>
@@ -1419,12 +1440,16 @@ const styles = StyleSheet.create({
     overflow: "hidden",
   },
   readOnlyEvent: { opacity: 0.8 },
-  eventTouch: {
+  eventRow: {
     flexDirection: "row",
     alignItems: "center",
+    paddingRight: 8,
+    gap: 8,
+  },
+  eventTouch: {
+    flex: 1,
     paddingHorizontal: 12,
     paddingVertical: 10,
-    gap: 8,
   },
   eventContent: { flex: 1, gap: 3 },
   eventTitle: { fontSize: 15 },

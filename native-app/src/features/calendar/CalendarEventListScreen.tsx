@@ -184,6 +184,10 @@ export function CalendarEventListScreen({
   }, [accountId, copy.loadError, listCalendarEvents]);
 
   useEffect(() => {
+    setEvents([]);
+  }, [accountId]);
+
+  useEffect(() => {
     void fetchEvents();
   }, [fetchEvents]);
 
@@ -290,6 +294,13 @@ export function CalendarEventListScreen({
           action={onReauthorize ? { label: copy.reauthAction, onPress: onReauthorize } : undefined}
         />
       ) : null}
+
+      {loadError && events.length > 0 ? (
+        <ErrorNote
+          message={loadError}
+          action={{ label: copy.retry, onPress: () => void fetchEvents() }}
+        />
+      ) : null}
     </View>
   );
 
@@ -324,7 +335,7 @@ export function CalendarEventListScreen({
       empty={
         <EmptyState
           title={copy.emptyTitle}
-          action={{ label: copy.createEvent, onPress: onCreateEvent }}
+          action={offline ? undefined : { label: copy.createEvent, onPress: onCreateEvent }}
         />
       }
       onRefresh={syncGoogleCalendar ? () => void handleSync() : () => void fetchEvents()}

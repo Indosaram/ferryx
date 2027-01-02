@@ -34,7 +34,7 @@ export function OnboardingAccountsList({
       setDeletingIds(new Set(deletingRef.current));
       try {
         await onDeleteAccount(account);
-      } finally {
+      } catch { /* parent reports deletion failure via error prop */ } finally {
         deletingRef.current.delete(account.id);
         setDeletingIds(new Set(deletingRef.current));
       }
