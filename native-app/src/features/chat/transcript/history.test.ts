@@ -152,7 +152,7 @@ it("nothing is asked for while the app is not seen", async () => {
 it("a computer without an owner gives the older kind of history", async () => {
   const { history } = open([], {
     capabilities: { referenceOwnerId: undefined },
-    routes: { "/api/v1/agent-history/one": () => ({ status: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify({ items: [{ ordinal: 1, role: "user", text: "hello" }, { ordinal: 2, role: "assistant", text: "hi there" }], nextCursor: null, partial: false, warnings: [] })) }) },
+    routes: { "/api/v1/agent-history/one": () => ({ status: 200, headers: {}, body: new TextEncoder().encode(JSON.stringify({ items: [{ ordinal: 1, role: "user", text: "hello" }, { ordinal: 2, role: "assistant", text: "hi there" }], sessionId: "one", nextCursor: null, partial: false, warnings: [] })) }) },
   });
   await settle();
   await settle();
