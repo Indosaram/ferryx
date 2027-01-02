@@ -349,7 +349,7 @@ pub fn which_with_pathext(name: &str, path: &OsStr, pathext: Option<&OsStr>) -> 
         }
         extensions.iter().find_map(|extension| {
             let lower = extension.to_ascii_lowercase();
-            let mut try_ext = |ext: &str| {
+            let try_ext = |ext: &str| {
                 let mut candidate = base.as_os_str().to_owned();
                 candidate.push(ext);
                 let path = PathBuf::from(candidate);

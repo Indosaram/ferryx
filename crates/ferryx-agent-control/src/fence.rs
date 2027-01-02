@@ -419,8 +419,14 @@ pub enum HumanInputFenceError {
         paused_at_seq: u64,
         current_seq: u64,
     },
-    #[error(transparent)]
-    SupervisorFence(#[from] FenceRefusal),
+    #[error("{}", .0.message())]
+    SupervisorFence(FenceRefusal),
+}
+
+impl From<FenceRefusal> for HumanInputFenceError {
+    fn from(refusal: FenceRefusal) -> Self {
+        Self::SupervisorFence(refusal)
+    }
 }
 
 impl HumanInputFenceError {
