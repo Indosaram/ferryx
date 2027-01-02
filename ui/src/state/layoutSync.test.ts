@@ -17,6 +17,7 @@ import { captureLayoutRecords, withLayoutRecords } from "./layoutMemories";
 import {
   applySharedLayout,
   applySharedLayoutToState,
+  canonicalJson,
   createLayoutSyncLoop,
   decodeSharedLayout,
   ownerLayoutSessions,
@@ -34,6 +35,8 @@ import {
   unshownSharedTabs,
   wireWorktreeKey,
   worktreePathDigest,
+  withAnswer,
+  withMine,
   withShown,
   withUnshownTabs,
   type LayoutSyncLoop,
@@ -4543,5 +4546,56 @@ describe("readAgain", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("the values a window remembers as replaced", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  const named = (customLabel: string): SharedTab => ({ ...web("a"), customLabel });
+  const memoryOf = (tabs: SharedTab[]): LayoutSyncMemory => ({
+    known: { ...emptyDoc(1), tabs }, seen: null, unanswered: [], mine: tabs, doubted: new Set(), named: new Set(),
+  });
+  /** What the replaced `field` of the tabs was, after the edits that made `edits` of `first`, one by one. */
+  const formerly = (field: string, first: SharedTab, ...edits: SharedTab[]) => edits
+    .reduce((memory, tab) => withMine(memory, [tab]), memoryOf([first]))
+    .replaced?.filter(([, name]) => name === field).map(([, , value]) => value) ?? [];
+
+  it("keeps more than the last former value of a tab", () => {
+    expect(formerly("label", web("a", "one"), web("a", "two"), web("a", "three"))).toEqual(["one", "two"]);
+  });
+
+  it("does not remember the former titles of a terminal, which nobody gave", () => {
+    expect(formerly("label", paneTab("a"), { ...paneTab("a"), label: "vim" })).toEqual([]);
+  });
+
+  it("remembers what a put whose answer was lost replaced", () => {
+    const sent = [named("new")];
+    const memory = { ...memoryOf([named("old")]), unanswered: [{ revision: 2, tabs: canonicalJson(sent), mine: sent }] };
+    expect(withAnswer(memory, { ...emptyDoc(2), tabs: sent })?.replaced).toContainEqual(["a", "customLabel", "old"]);
+  });
+
+  it("takes a value it replaced for older in the first document it meets after a restart", async () => {
+    // An older daemon names no start, so the first document continues the empty one read before it.
+    let stored: SharedLayout = { ...emptyDoc(1), tabs: [named("between")] };
+    const one = windowOn(ownerMock(), [named("new")], undefined, {
+      isPaired: false,
+      resume: {
+        known: emptyDoc(0), seen: [named("first")], unanswered: [], mine: [named("new")], doubted: new Set(), named: new Set(),
+        replaced: [["a", "customLabel", "first"], ["a", "customLabel", "between"]],
+      },
+      transport: {
+        get: async () => stored,
+        put: async (base, tabs) => {
+          if (base !== stored.revision) return { layout: stored, conflict: true };
+          stored = { ...stored, revision: base + 1, tabs };
+          return { layout: stored, conflict: false };
+        },
+      },
+    });
+    await one.loop.syncOnce();
+    expect(stored.tabs).toEqual([named("new")]);
+    one.loop.stop();
   });
 });

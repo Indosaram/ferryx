@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { Phone } from './clients.mjs';
+import { Desktop, Phone } from './clients.mjs';
 
 const ELEMENT = 'element-6066-11e4-a52e-4f735466cecf';
 const WORKTREE = { workspaceId: 'machine-a', slug: 'main', path: '/repo' };
@@ -130,5 +130,22 @@ describe('Phone.home', () => {
     await expect(phone.home(120)).rejects.toThrow('deadline 120ms: phone-2: home');
     expect(state.backClicks).toBeGreaterThanOrEqual(1);
     expect(state.screen).toBe('session');
+  });
+});
+
+describe('Desktop.dragTab', () => {
+  test('presses on the tab, moves past the drag threshold and lets go on the target', async () => {
+    const calls = [];
+    const desktop = new Desktop('desktop-a', 'session-1', async (method, route, body) => {
+      calls.push({ route, body });
+      return route === '/execute/sync' ? { from: { x: 10, y: 5 }, to: { x: 200, y: 90 } } : null;
+    }, '/tmp');
+
+    await desktop.dragTab('t1', '[data-testid="pane-leaf"]', 0.93);
+
+    expect(calls[0].body.args).toEqual(['[role="tab"][data-tab-dnd-id="t1"]', '[data-testid="pane-leaf"]', 0.93]);
+    const [{ actions }] = calls[1].body.actions;
+    expect(actions.map(({ type, x, y }) => (type === 'pointerMove' ? [x, y] : type))).toEqual([[10, 5], 'pointerDown', [34, 5], [200, 90], [201, 90], 'pointerUp']);
+    expect(desktop.tappedAt).toBeGreaterThan(0);
   });
 });

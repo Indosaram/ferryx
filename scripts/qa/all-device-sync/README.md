@@ -26,7 +26,7 @@ FERRYX_BUILD_RAM_FLOOR_GB=16 scripts/build-remote.sh --os linux --ref <branch> a
 | `--build DIR` | Keeps the built programs there and uses what an earlier run left, if it was built from the same commit's sources. Without it each run builds this checkout |
 | `--old-machine a\|b` | That machine runs the build from before the change (`OLD_COMMIT` in `run.mjs`) |
 | `--new-app` | Only the daemon of that machine is old; its app is this checkout's |
-| `--until STAGE` | `phones`, `gate`, `paired`, `takeovers`, `outages`, `handover`; without it all seven steps |
+| `--until STAGE` | `phones`, `gate`, `paired`, `takeovers`, `outages`, `handover`; without it all ten steps |
 | `--rounds N` | Repetitions of `phones`, `takeovers` and `handover` (10) |
 | `--successors LIST` | Builds (`new`, `old`, comma separated) that machine A's daemon hands over to, one a round and from the first again; by default the build that machine runs |
 | `--cut b` | Fault: desktop B loses its link before step 1. The run must end with exactly that one failure |
@@ -37,12 +37,16 @@ FERRYX_BUILD_RAM_FLOOR_GB=16 scripts/build-remote.sh --os linux --ref <branch> a
 - **Lists.** Each desktop's tabs and each phone's sessions: same entries, same order, the name a person
   gave, and for a terminal nobody named the automatic name of its tab. The number behind a repeated
   name is compared for given names only, because a phone lists each pane of a split tab by itself.
-  The limit is 2 s on the owner's desktop and 5 s everywhere else.
+  The limit is 2 s on the owner's desktop and 5 s everywhere else. A desktop also marks the pinned tabs.
+  Steps 8 to 10 move a pane to another tab, reorder the tabs and pin one, each by both desktops; a
+  phone only lists the sessions.
 - **Work.** Every tab and session a document ever held stays in a document, and the session runs,
   until the run closes it. No session is in two panes.
 - **Content.** A word printed in each session shows on every client that lists it, for a desktop also
   in the pixels of the X screen. `outages` and `handover` compare numbered lines instead: none
   missing without a notice, none twice.
+- **Prompt.** After each content comparison, a phone takes each terminal and desktop B takes it
+  back; the whole last prompt line on B is then the one desktop A shows.
 - **Return.** Desktop A no longer calls machine B offline 25 s after its link is back.
 - **Isolation.** No connection leaves the host, and no process or directory of the run remains.
 
@@ -52,7 +56,7 @@ The plan promises that no tab or session is lost, and that the newer machine, an
 newer owner, agree with the documents once the window regains focus and 60 s passed since its last
 full pass. The run focuses each window anew every 5 s and waits up to 90 s for that. What the old
 desktop shows, and what phones of an old owner list, is written to `information` in the report and
-fails nothing; what such a phone does list it must also show.
+fails nothing; what such a phone does list it must also show. Steps 8 to 10 are not played.
 
 ## Files
 
