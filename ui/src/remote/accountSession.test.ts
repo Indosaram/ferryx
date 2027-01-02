@@ -1111,6 +1111,117 @@ describe("accountSession client module", () => {
     expect(openTunnelSpy).not.toHaveBeenCalled();
   });
 
+  it("replays an early close after buffered frames when the tunnel closes before the caller attaches onclose", async () => {
+    globalThis.fetch = vi.fn().mockImplementation((input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith("/api/v1/attach/session")) {
+        return Promise.resolve(new Response(JSON.stringify({ sessionId: "sess-early-close" }), { status: 200 }));
+      }
+      return Promise.resolve(new Response("OK", { status: 200 }));
+    });
+
+    const attachedPayload = JSON.stringify({
+      type: "attached",
+      target: { machineId: "mach-1", sessionId: "sess-1", daemonEpoch: "1" },
+      generation: "1",
+    });
+    const incoming: Uint8Array[] = [];
+    let pendingRead: ((chunk: Uint8Array) => void) | null = null;
+    let streamEnded = false;
+    let upgraded = false;
+    const stream: attachTunnelModule.TunnelByteStream = {
+      async write(bytes: Uint8Array): Promise<void> {
+        if (upgraded) return;
+        upgraded = true;
+        const reqText = new TextDecoder().decode(bytes);
+        const secKey = reqText.match(/Sec-WebSocket-Key:\s*([^\r\n]+)/i)![1].trim();
+        const digest = await crypto.subtle.digest(
+          "SHA-1",
+          new TextEncoder().encode(secKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"),
+        );
+        let binary = "";
+        for (const byte of new Uint8Array(digest)) binary += String.fromCharCode(byte);
+        const head = new TextEncoder().encode(
+          `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${btoa(binary)}\r\n\r\n`,
+        );
+        const body = new TextEncoder().encode(attachedPayload);
+        const frameHeader = body.length < 126
+          ? new Uint8Array([0x81, body.length])
+          : new Uint8Array([0x81, 126, (body.length >> 8) & 0xff, body.length & 0xff]);
+        const chunk = new Uint8Array(head.length + frameHeader.length + body.length);
+        chunk.set(head, 0);
+        chunk.set(frameHeader, head.length);
+        chunk.set(body, head.length + frameHeader.length);
+        streamEnded = true;
+        if (pendingRead) {
+          const resolveRead = pendingRead;
+          pendingRead = null;
+          resolveRead(chunk);
+        } else {
+          incoming.push(chunk);
+        }
+      },
+      async read(): Promise<Uint8Array> {
+        if (incoming.length > 0) return incoming.shift()!;
+        if (streamEnded) return new Uint8Array(0);
+        return new Promise<Uint8Array>((resolve) => {
+          pendingRead = resolve;
+        });
+      },
+      close(): void {
+        streamEnded = true;
+        if (pendingRead) {
+          const resolveRead = pendingRead;
+          pendingRead = null;
+          resolveRead(new Uint8Array(0));
+        }
+      },
+    };
+
+    const tunnelCloseSpy = vi.fn();
+    vi.spyOn(attachTunnelModule, "openAccountTunnel").mockResolvedValue({
+      transport: attachTunnelModule.createTunnelTransport(stream),
+      close: tunnelCloseSpy,
+    });
+
+    const machine: AccountMachineView = {
+      machineRecordId: "rec-1",
+      machineId: "mach-1",
+      displayName: "My Laptop",
+      publicKey: "pub-key-1",
+      attachPublicKey: "attach-pub-key-1",
+      relayOrigin: origin,
+      platform: "macos",
+      online: true,
+      enrollmentEpoch: "1",
+      lastSeenAt: 123456789,
+    };
+
+    const ws = await openAccountWebSocket({
+      relayUrl: origin,
+      accountSessionToken: sessionToken,
+      machine,
+      deviceToken: "device-bearer-token-live",
+      pathAndQuery: "/api/v1/terminal/sess-1?daemonEpoch=1&render=grid",
+      attachKey: { publicKey: "k1", privateKey: "k2" },
+    });
+
+    const events: string[] = [];
+    const closed = new Promise<number>((resolve) => {
+      ws.onclose = (event) => {
+        events.push(`close:${event.code}`);
+        resolve(event.code);
+      };
+    });
+    ws.onmessage = (event) => {
+      events.push(String(event.data));
+    };
+
+    expect(await closed).toBe(1006);
+    expect(events).toEqual([attachedPayload, "close:1006"]);
+    expect(tunnelCloseSpy).toHaveBeenCalledTimes(1);
+  });
+
   describe("account origin configuration", () => {
     beforeEach(() => {
       clearStoredAccountOrigin();
