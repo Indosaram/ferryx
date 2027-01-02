@@ -62,6 +62,7 @@ function paneTab(tab: RemoteTerminalTabInfo, active: boolean, contextLabel: stri
     active,
     option: null,
     pane: tab,
+    ...(tab.givenName ? { givenName: tab.givenName } : {}),
     ...(tab.tabLabel ? { tabLabel: tab.tabLabel } : {}),
   };
 }

@@ -72,4 +72,10 @@ describe("sessionLabel", () => {
       { title: null },
     ])).toEqual(["fix tests", "Claude Code", "Claude Code (2)", "zsh · app", "Terminal"]);
   });
+
+  it("prefers the tab's automatic name to the foreground program, but not to the session's title or agent", () => {
+    expect(sessionLabel({ title: null, tabLabel: "Build", foreground: { name: "zsh", shell: true }, cwd: "/srv/app" })).toBe("Build");
+    expect(sessionLabel({ title: null, agentType: "claude", tabLabel: "Build" })).toBe("Claude Code");
+    expect(sessionLabel({ title: "deploy api", tabLabel: "Build" })).toBe("deploy api");
+  });
 });

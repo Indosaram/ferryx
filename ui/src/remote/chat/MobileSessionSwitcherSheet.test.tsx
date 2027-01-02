@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { RemoteTerminalTabInfo } from "../../lib/tauri";
-import { MobileSessionSwitcherSheet } from "./MobileSessionSwitcherSheet";
+import { MobileSessionSwitcherSheet, sessionRowLabels } from "./MobileSessionSwitcherSheet";
 
 beforeEach(cleanup);
 afterEach(cleanup);
@@ -32,6 +32,12 @@ const sampleTabs: RemoteTerminalTabInfo[] = [
     worktreeSlug: "main",
   },
 ];
+
+describe("sessionRowLabels", () => {
+  it("names a pane without a name of its own by its tab", () => {
+    expect(sessionRowLabels([{ label: "Terminal", tabLabel: "Build" }])).toEqual(["Build"]);
+  });
+});
 
 describe("MobileSessionSwitcherSheet", () => {
   it("renders closed when open is false", () => {

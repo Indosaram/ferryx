@@ -146,4 +146,12 @@ describe("stripTabs", () => {
     expect(tabs.map((entry) => entry.label)).toEqual(["Maho", "Terminal", "Maho (2)"]);
     expect(tabs[2]?.ariaLabel).toBe("Maho (2)");
   });
+
+  it("keeps the names a pane brings along when no shared layout was read", () => {
+    const orphanPanes: RemoteTerminalTabInfo[] = [
+      { id: "leaf-1", label: "Terminal", tabLabel: "Build", sessionId: "s-1" },
+      { id: "leaf-2", label: "~/logs", givenName: "~/logs", sessionId: "s-2" },
+    ];
+    expect(stripTabs({ projects: [], orphanPanes }, null, context).map((entry) => entry.label)).toEqual(["Build", "~/logs"]);
+  });
 });
