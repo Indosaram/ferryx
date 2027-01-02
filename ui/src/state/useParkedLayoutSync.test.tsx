@@ -2177,3 +2177,98 @@ it("renders the window for a change of the open project only", async () => {
   expect(await rendersFor(local, "x", "wt:feat")).toBe(10);
   expect(app.labels("y", Y.repoRoot)).toEqual(["l9"]);
 });
+
+it("follows a parked SSH project on direct and workspace-wide change announcements under 5 s", async () => {
+  const S: RegisteredProject = {
+    workspaceId: "ssh:box-a:/srv/s",
+    repoRoot: "/srv/s",
+    target: { kind: "ssh", hostId: "box-a" },
+  };
+  const S_FEATURE = featureOf(S.repoRoot);
+  local.write([web("a")], S.workspaceId, "main");
+  local.write([web("f")], S.workspaceId, "wt:feat");
+  const app = await openWindow({ projects: [X, S] });
+  await advance(10_000);
+  expect(app.tabs(S.workspaceId, S.repoRoot)).toEqual(["a"]);
+  expect(app.tabs(S.workspaceId, S_FEATURE)).toEqual(["f"]);
+
+  local.announces = false;
+  local.write([web("a"), web("b")], S.workspaceId, "main");
+  act(() => emit("workspace_layout_changed", { workspaceId: S.workspaceId, worktreeKey: "main", revision: "2" }));
+  await advance(2_000);
+  expect(app.tabs(S.workspaceId, S.repoRoot)).toEqual(["a", "b"]);
+
+  // A workspace-wide announcement (`worktreeKey: null`, e.g. from an `ext:` remap or host
+  // reconnect) wakes every parked worktree of that SSH project without waiting for focus.
+  local.write([web("f"), web("g")], S.workspaceId, "wt:feat");
+  act(() => emit("workspace_layout_changed", { workspaceId: S.workspaceId, worktreeKey: null, revision: "2" }));
+  await advance(2_000);
+  expect(app.tabs(S.workspaceId, S_FEATURE)).toEqual(["f", "g"]);
+});
+
+it("reads fresh after a stream-break reconnect instead of waiting for long-poll timeout, for paired and SSH projects", async () => {
+  hosts[HOST_A].write([web("before")], "p", "main");
+  const app = await openWindow({ open: P, projects: [P] });
+  await advance(2_000);
+  expect(app.tabs(P.workspaceId, P.repoRoot)).toEqual(["before"]);
+
+  // The paired owner restarts and lands on the same revision with a new start id; the parked
+  // long-poll stays blocked until the stream-break announcement breaks it and reads fresh.
+  hosts[HOST_A].documents.set("p/main", {
+    workspaceId: "p",
+    worktreeKey: "main",
+    revision: 1,
+    startId: "start-restarted",
+    tabs: [web("after-restart")],
+  });
+  act(() => hosts[HOST_A].announce({ workspaceId: null }));
+  await advance(2_000);
+  expect(app.tabs(P.workspaceId, P.repoRoot)).toEqual(["after-restart"]);
+  app.quit();
+
+  // Same for an SSH project whose linked host reconnects (announced with workspaceId, null, 0).
+  const S: RegisteredProject = {
+    workspaceId: "ssh:box-a:/srv/s",
+    repoRoot: "/srv/s",
+    target: { kind: "ssh", hostId: "box-a" },
+  };
+  local.write([web("ssh-before")], S.workspaceId, "main");
+  const sshApp = await openWindow({ open: S, projects: [S] });
+  await advance(2_000);
+  expect(sshApp.tabs(S.workspaceId, S.repoRoot)).toEqual(["ssh-before"]);
+
+  local.documents.set(`${S.workspaceId}/main`, {
+    workspaceId: S.workspaceId,
+    worktreeKey: "main",
+    revision: 1,
+    startId: "ssh-start-restarted",
+    tabs: [web("ssh-after-restart")],
+  });
+  act(() => emit("workspace_layout_changed", { workspaceId: S.workspaceId, worktreeKey: null, revision: "0" }));
+  await advance(2_000);
+  expect(sshApp.tabs(S.workspaceId, S.repoRoot)).toEqual(["ssh-after-restart"]);
+});
+
+it("does not call readAgain on non-reconnect workspace-wide announcements for the shown worktree", async () => {
+  const S: RegisteredProject = {
+    workspaceId: "ssh:box-a:/srv/s",
+    repoRoot: "/srv/s",
+    target: { kind: "ssh", hostId: "box-a" },
+  };
+  local.write([web("a")], S.workspaceId, "main");
+  const app = await openWindow({ open: S, projects: [S] });
+  await advance(2_000);
+  expect(app.tabs(S.workspaceId, S.repoRoot)).toEqual(["a"]);
+
+  const readsBefore = local.reads.filter((key) => key === `${S.workspaceId}/main`).length;
+  // A non-zero revision workspace-wide announcement is a normal edit, not a reconnect; the shown
+  // worktree keeps its parked long-poll instead of triggering a fresh read.
+  act(() => emit("workspace_layout_changed", { workspaceId: S.workspaceId, worktreeKey: null, revision: "2" }));
+  await advance(1_500);
+  expect(local.reads.filter((key) => key === `${S.workspaceId}/main`).length).toBe(readsBefore);
+
+  // A reconnect announcement (revision 0) does trigger a fresh read.
+  act(() => emit("workspace_layout_changed", { workspaceId: S.workspaceId, worktreeKey: null, revision: "0" }));
+  await advance(1_500);
+  expect(local.reads.filter((key) => key === `${S.workspaceId}/main`).length).toBeGreaterThan(readsBefore);
+});

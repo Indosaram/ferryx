@@ -484,7 +484,9 @@ impl DaemonServer {
                         });
                     }));
                     let desktop = self.remote_event_tx.clone();
+                    let session_service = Arc::clone(&self.session_service);
                     watcher.set_layout_sink(Arc::new(move |host_id, change| {
+                        session_service.announce_ssh_layout_change(host_id, change.as_ref());
                         let payload = match change {
                             Some(change) => serde_json::json!({
                                 "hostId": host_id,

@@ -4408,3 +4408,135 @@ describe("the panes shown since the last document", () => {
     expect([shown[0]![1], shown.at(-1)![1]]).toEqual(["44", "299"]);
   });
 });
+
+describe("readAgain", () => {
+  const browserTab = (id: string): SharedTab => ({
+    id, kind: "browser", label: id, pinned: false, paneTree: null,
+    content: { paneKind: "browser", url: `https://${id}.test/` },
+  });
+
+  it("never drops an in-flight fresh read so steady 300 ms events with 400 ms reads still show the new tab", async () => {
+    vi.useFakeTimers();
+    try {
+      let stored: SharedLayout = { ...emptyDoc(1), tabs: [browserTab("initial")] };
+      let local: SharedTab[] = [];
+      const applied: SharedLayout[] = [];
+      const loop = createLayoutSyncLoop({
+        isPaired: false,
+        transport: {
+          get: async (after) => {
+            if (after === null) {
+              return await new Promise<SharedLayout>((resolve) => {
+                setTimeout(() => resolve(stored), 400);
+              });
+            }
+            return await new Promise<SharedLayout>(() => {});
+          },
+          put: async (base, tabs) => ({ layout: { ...emptyDoc(base + 1), tabs }, conflict: false }),
+        },
+        readLocal: () => local,
+        applyRemote: (doc) => {
+          local = doc.tabs;
+          applied.push(doc);
+        },
+      });
+      void loop.start();
+      await vi.advanceTimersByTimeAsync(400);
+      expect(applied.at(-1)?.tabs.map((t) => t.id)).toEqual(["initial"]);
+
+      stored = { ...emptyDoc(2), tabs: [browserTab("initial"), browserTab("steady")] };
+      // Steady 300 ms events while each fresh read takes 400 ms: the fresh read must finish and show.
+      loop.readAgain();
+      await vi.advanceTimersByTimeAsync(300);
+      loop.readAgain();
+      await vi.advanceTimersByTimeAsync(150);
+      expect(applied.at(-1)?.tabs.map((t) => t.id)).toEqual(["initial", "steady"]);
+      loop.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a restart notice received while adopt() awaits so the next read is fresh", async () => {
+    let stored: SharedLayout = { ...emptyDoc(1), startId: "s1", tabs: [browserTab("before")] };
+    let local: SharedTab[] = [];
+    const adoptStarted = deferred<void>();
+    const adoptRelease = deferred<void>();
+    const secondRead = deferred<number | null>();
+    const showedRestarted = deferred<SharedLayout>();
+    let gets = 0;
+    let applies = 0;
+    const loop = createLayoutSyncLoop({
+      isPaired: false,
+      transport: {
+        get: async (after) => {
+          gets += 1;
+          if (gets === 2) secondRead.resolve(after);
+          if (after === null) return stored;
+          return await new Promise<SharedLayout>(() => {});
+        },
+        put: async (base, tabs) => ({ layout: { ...emptyDoc(base + 1), tabs }, conflict: false }),
+      },
+      readLocal: () => local,
+      applyRemote: async (doc) => {
+        applies += 1;
+        if (applies === 1) {
+          adoptStarted.resolve();
+          await adoptRelease.promise;
+        }
+        local = doc.tabs;
+        if (doc.tabs.some((t) => t.id === "restarted")) showedRestarted.resolve(doc);
+      },
+    });
+    void loop.start();
+    await adoptStarted.promise;
+    // The stream reconnects while adopt() is still awaiting; adopt() finishing must not clear it.
+    stored = { ...emptyDoc(1), startId: "s2", tabs: [browserTab("restarted")] };
+    loop.readAgain();
+    adoptRelease.resolve();
+    expect(await secondRead.promise).toBeNull();
+    const shown = await showedRestarted.promise;
+    expect(shown.tabs.map((t) => t.id)).toEqual(["restarted"]);
+    loop.stop();
+  });
+
+  it("retries a fresh read after a failed or empty fresh read following readAgain", async () => {
+    vi.useFakeTimers();
+    try {
+      let stored: SharedLayout = { ...emptyDoc(1), startId: "s1", tabs: [browserTab("before")] };
+      let local: SharedTab[] = [];
+      const afters: Array<number | null> = [];
+      const adoptStarted = deferred<void>();
+      const adoptRelease = deferred<void>();
+      const loop = createLayoutSyncLoop({
+        isPaired: false,
+        transport: {
+          get: async (after) => {
+            afters.push(after);
+            if (afters.length === 1) return stored;
+            if (afters.length === 2) throw new Error("transient");
+            if (afters.length === 3) return null;
+            return after === null ? stored : await new Promise<SharedLayout>(() => {});
+          },
+          put: async (base, tabs) => ({ layout: { ...emptyDoc(base + 1), tabs }, conflict: false }),
+        },
+        readLocal: () => local,
+        applyRemote: async (doc) => {
+          if (local.length === 0) { adoptStarted.resolve(); await adoptRelease.promise; }
+          local = doc.tabs;
+        },
+      });
+      void loop.start();
+      await adoptStarted.promise;
+      stored = { ...emptyDoc(1), startId: "s2", tabs: [browserTab("restarted")] };
+      loop.readAgain();
+      adoptRelease.resolve();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(afters.slice(0, 4)).toEqual([null, null, null, null]);
+      expect(local.map((t) => t.id)).toEqual(["restarted"]);
+      loop.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

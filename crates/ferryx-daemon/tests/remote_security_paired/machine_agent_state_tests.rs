@@ -6601,3 +6601,151 @@ async fn a_write_before_an_ssh_project_is_off_its_list_does_not_undo_the_removal
     assert!(late.is_err());
     fixture.close().await;
 }
+
+/// A linked SSH target's layout announcements are translated onto `remote_event_tx` for the
+/// desktop's `ssh:` project: `main` passes through, a target-owned `wt:<slug>` becomes the
+/// `ext:<digest>` of its path, and a desktop-owned worktree translates back to `wt:<slug>`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn linked_ssh_target_layout_announcements_reach_desktop_remote_events() {
+    async fn next_remote_event(
+        events: &mut tokio::sync::broadcast::Receiver<crate::daemon::protocol::DaemonRemoteEvent>,
+        expected_event: &str,
+        expected_payload: serde_json::Value,
+    ) -> anyhow::Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Ok(event)
+                        if event.event == expected_event && event.payload == expected_payload =>
+                    {
+                        return Ok(());
+                    }
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        anyhow::bail!("remote_event_tx closed before {expected_event}");
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("timed out waiting for {expected_event}: {expected_payload}")
+        })?
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let workspace = ssh_target_project(root.path());
+    let fixture = Fixture::new(root.path()).await.unwrap();
+    let (desktop, ssh_id) = ssh_desktop(&fixture, &root.path().join("viewer"), &workspace);
+    let desktop = Arc::new(desktop);
+    let outcome = async {
+        let host = fixture.pair().await?;
+        let remote_id = register_workspace(&fixture.host_state, &workspace).await?;
+        fixture
+            .paired_service
+            .adopt_verified_ssh_link(host.host_id.clone(), host.generation, SSH_HOST.into())
+            .await
+            .map_err(|error| anyhow::anyhow!("link: {}", error.code))?;
+
+        let platform = if cfg!(windows) {
+            crate::ssh::runtime::RemotePlatform::Windows
+        } else {
+            crate::ssh::runtime::RemotePlatform::Posix
+        };
+        let repo_root = workspace.to_string_lossy();
+        let repo_root = repo_root.strip_prefix(r"\\?\").unwrap_or(&repo_root);
+        let target_wt_path =
+            crate::ssh::worktree::remote_worktree_path(platform, repo_root, &remote_id, "feat");
+        let expected_target_wt =
+            ferryx_foundation::worktree_naming::worktree_layout_key(&target_wt_path, &ssh_id);
+        assert!(expected_target_wt.starts_with("ext:"));
+
+        let sessions = desktop.session_service();
+        let main_read = sessions
+            .read_layout(&ssh_id, Some("main"))
+            .await
+            .expect("linked main");
+        assert_eq!(main_read.revision, 0);
+        let own_read = sessions
+            .read_layout(&ssh_id, Some("wt:feat"))
+            .await
+            .expect("linked desktop worktree");
+        assert_eq!(own_read.revision, 0);
+        let target_wt_read = sessions
+            .read_layout(&ssh_id, Some(&expected_target_wt))
+            .await
+            .expect("linked target worktree");
+        assert_eq!(target_wt_read.revision, 0);
+
+        let mut events = sessions.remote_event_tx.subscribe();
+        desktop.start_paired_fleet();
+        next_remote_event(
+            &mut events,
+            crate::paired_host::fleet_watcher::PAIRED_WORKSPACE_LAYOUT_CHANGED_EVENT,
+            serde_json::json!({ "hostId": host.host_id, "workspaceId": null }),
+        )
+        .await?;
+
+        let named = |id: &str| {
+            let mut tabs = one_leaf("");
+            tabs[0].id = id.into();
+            tabs
+        };
+        let target = fixture.host.session_service();
+
+        let main_put = target
+            .put_layout_for(&remote_id, Some("main"), 0, named("main-tab"))
+            .await
+            .map_err(|error| anyhow::anyhow!("target main put: {error:?}"))?;
+        next_remote_event(
+            &mut events,
+            "workspace_layout_changed",
+            serde_json::json!({
+                "workspaceId": ssh_id,
+                "worktreeKey": "main",
+                "revision": main_put.revision.to_string(),
+            }),
+        )
+        .await?;
+
+        let target_wt_put = target
+            .put_layout_for(&remote_id, Some("wt:feat"), 0, named("target-wt"))
+            .await
+            .map_err(|error| anyhow::anyhow!("target wt put: {error:?}"))?;
+        next_remote_event(
+            &mut events,
+            "workspace_layout_changed",
+            serde_json::json!({
+                "workspaceId": ssh_id,
+                "worktreeKey": expected_target_wt,
+                "revision": target_wt_put.revision.to_string(),
+            }),
+        )
+        .await?;
+
+        let desktop_wt_wire = ssh_worktree_digest(&workspace, &ssh_id, "feat");
+        let desktop_wt_put = target
+            .put_layout_for(&remote_id, Some(&desktop_wt_wire), 0, named("desktop-wt"))
+            .await
+            .map_err(|error| anyhow::anyhow!("desktop wt put: {error:?}"))?;
+        next_remote_event(
+            &mut events,
+            "workspace_layout_changed",
+            serde_json::json!({
+                "workspaceId": ssh_id,
+                "worktreeKey": "wt:feat",
+                "revision": desktop_wt_put.revision.to_string(),
+            }),
+        )
+        .await?;
+
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    if let Some(fleet) = desktop.paired_fleet() {
+        fleet.stop();
+    }
+    fixture.close().await;
+    outcome.unwrap();
+}
