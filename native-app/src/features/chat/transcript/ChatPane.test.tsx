@@ -222,13 +222,13 @@ describe("work", () => {
     await openChat(turn([tool("bash", { input: "x", output: "start", outputPayload: { ref: "p", byteLength: 2048, digest: "d", truncated: true } }), words("between"), tool("bash", { input: "y", outputRef: "gone" })]), {
       routes: { "/api/v1/reference-chat/one/payload": (query) => answer(query.get("ref") === "p" ? { status: "truncated", kind: "output", body: "start middle", byteLength: 2048, digest: "d", cap: 1024, truncated: true } : { error: { code: "NOT_FOUND" } }, query.get("ref") === "p" ? 200 : 404) },
     });
-    await press("tool-row");
+    await pressInList(screen.getByLabelText("Ran bash x"));
     seen(say.tool.whole("2 KB"));
     await press("load-output");
     await act(async () => undefined);
     seen("start middle");
     seen(say.tool.truncated("1 KB"));
-    await press("tool-row", 1);
+    await pressInList(screen.getByLabelText("Ran bash y"));
     seen(say.tool.load);
     await press("load-output");
     await act(async () => undefined);
