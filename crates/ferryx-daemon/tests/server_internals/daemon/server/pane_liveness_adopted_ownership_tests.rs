@@ -206,3 +206,52 @@ fn pane_liveness_relinquished_sessions_lose_their_installed_ownership() {
     assert!(!remaining.contains_key("session-a"));
     assert!(remaining.contains_key("session-b"));
 }
+
+/// An older predecessor refuses a commit after it waited 5 s for the open requests, and opens its
+/// gate again. A device's poll stays open for 25 s, so only a successor that asks on gets through.
+#[tokio::test(start_paused = true)]
+async fn a_commit_outlasts_the_open_polls_of_an_older_predecessor() {
+    let polls_end = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
+    let ask = || async move {
+        let refusal = tokio::time::Instant::now() + ferryx_daemon_client::daemon::handover::COMMIT_DRAIN_DEADLINE;
+        tokio::time::sleep_until(polls_end.min(refusal)).await;
+        Ok(if polls_end <= refusal {
+            DaemonResponse::CommitHandoverOk
+        } else {
+            DaemonResponse::HandoverRejected {
+                reason: format!("{}: in-flight requests", crate::daemon::handover::HANDOVER_BUSY),
+            }
+        })
+    };
+    let expires = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let answer = ask_to_commit(ask, || tokio::time::Instant::now() < expires).await;
+    assert!(matches!(answer, Ok(DaemonResponse::CommitHandoverOk)), "{answer:?}");
+}
+
+/// Past its expiry a handover request never commits, and a refusal the predecessor gives at once
+/// is not one that waiting solves.
+#[tokio::test(start_paused = true)]
+async fn a_commit_is_not_asked_again_late_or_after_an_immediate_refusal() {
+    for (waits, in_time) in [
+        (
+            ferryx_daemon_client::daemon::handover::COMMIT_DRAIN_DEADLINE,
+            false,
+        ),
+        (std::time::Duration::ZERO, true),
+    ] {
+        let asked = std::cell::Cell::new(0);
+        let answer = ask_to_commit(
+            || async {
+                asked.set(asked.get() + 1);
+                tokio::time::sleep(waits).await;
+                Ok(DaemonResponse::HandoverRejected {
+                    reason: crate::daemon::handover::HANDOVER_BUSY.into(),
+                })
+            },
+            || in_time,
+        )
+        .await;
+        assert!(matches!(answer, Ok(DaemonResponse::HandoverRejected { .. })));
+        assert_eq!(asked.get(), 1);
+    }
+}

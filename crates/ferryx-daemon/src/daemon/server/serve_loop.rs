@@ -696,7 +696,7 @@ impl DaemonServer {
                         let output_rx = match self
                             .terminal_service
                             .pty_manager()
-                            .adopt_transferred_session(master, snapshot)
+                            .adopt_transferred_session_held(master, snapshot)
                         {
                             Ok(output_rx) => output_rx,
                             Err(error) => {
@@ -834,13 +834,26 @@ impl DaemonServer {
                     #[cfg(feature = "local-split-qa")]
                     crate::daemon::qa_producers::note_authority_stage("commit-sent", &self.handover_manager).await;
                     let commit_started_at = tokio::time::Instant::now();
-                    let commit_resp = legacy_peer
-                        .send_request(&DaemonRequest::CommitHandover {
-                            legacy_socket_path: None,
-                        })
-                        .await
-                        .inspect_err(|_| commit_reply_lost = true)
-                        .map_err(|e| format!("CommitHandover request failed: {e}"))?;
+                    let commit = DaemonRequest::CommitHandover {
+                        legacy_socket_path: None,
+                    };
+                    let commit_resp = ask_to_commit(
+                        || legacy_peer.send_request(&commit),
+                        || {
+                            handover_expires_at.is_some_and(|expires| {
+                                crate::daemon::handover_request::pre_commit_remaining(
+                                    expires,
+                                    crate::daemon::owner_admission::unix_now_ms(),
+                                )
+                                .is_ok_and(|left| {
+                                    left >= crate::daemon::handover::COMMIT_DRAIN_DEADLINE
+                                })
+                            })
+                        },
+                    )
+                    .await
+                    .inspect_err(|_| commit_reply_lost = true)
+                    .map_err(|e| format!("CommitHandover request failed: {e}"))?;
                     if !matches!(commit_resp, DaemonResponse::CommitHandoverOk) {
                         // HandoverRejected has no code field on the frozen wire; its reason starts
                         // with the HANDOVER_BUSY token, the predecessor's typed retry contract
@@ -867,6 +880,7 @@ impl DaemonServer {
 
                 match transfer_outcome {
                     Ok((offered, accepted, restorable, commit_latency_ms)) => {
+                        self.terminal_service.pty_manager().resume_paused_readers();
                         if let Some(authority) = received_authority.take() {
                             self.install_committed_authority(
                                 authority,
@@ -950,6 +964,7 @@ impl DaemonServer {
                                 == crate::daemon::handover::CommitResolution::Owner
                             {
                                 tracing::info!(target: crate::daemon::logging::HANDOVER_TARGET, "Recovered committed handover from recorded transaction decision");
+                                self.terminal_service.pty_manager().resume_paused_readers();
                                 if let Some(authority) = received_authority.take() {
                                     self.install_committed_authority(
                                         authority,

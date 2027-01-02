@@ -185,6 +185,37 @@ impl DaemonServer {
     }
 }
 
+/// Asks the predecessor to commit, and asks again at once while it refuses only because requests
+/// were still in flight after its [`COMMIT_DRAIN_DEADLINE`](crate::daemon::handover::COMMIT_DRAIN_DEADLINE).
+///
+/// An older predecessor counts the polls of its paired devices among them, which stay open for up
+/// to 25 s and are opened again right after. It admits none while it waits, so asked without a
+/// pause it runs out of them; asked some time later it finds new ones, and is never updated.
+/// `in_time` tells whether the handover request still stands for one more wait.
+#[cfg(any(unix, feature = "test-support"))]
+pub async fn ask_to_commit<Fut>(
+    mut ask: impl FnMut() -> Fut,
+    in_time: impl Fn() -> bool,
+) -> Result<DaemonResponse, String>
+where
+    Fut: std::future::Future<Output = Result<DaemonResponse, String>>,
+{
+    loop {
+        let asked_at = tokio::time::Instant::now();
+        let answer = ask().await?;
+        let waited_in_vain = asked_at.elapsed() >= crate::daemon::handover::COMMIT_DRAIN_DEADLINE
+            && matches!(&answer, DaemonResponse::HandoverRejected { reason }
+                if crate::daemon::handover::is_spawn_gate_busy(reason));
+        if !waited_in_vain || !in_time() {
+            return Ok(answer);
+        }
+        tracing::info!(
+            target: crate::daemon::logging::HANDOVER_TARGET,
+            "The predecessor still serves requests; asking it to commit again"
+        );
+    }
+}
+
 /// The predecessor's decision after a CommitHandover that failed. When its answer was lost, the
 /// predecessor may still be draining or writing the decision, and reading "no decision" then
 /// would make this candidate abort a commit that is about to land: both daemons would then give

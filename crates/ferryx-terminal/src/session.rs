@@ -2676,6 +2676,7 @@ impl PtySession {
     pub fn adopt_from_transfer(
         master: std::os::fd::OwnedFd,
         snapshot: PtySessionSnapshot,
+        reader_held: bool,
     ) -> Result<(Self, mpsc::Receiver<Vec<u8>>), PtyError> {
         use std::os::fd::{AsFd, AsRawFd, FromRawFd};
 
@@ -2755,7 +2756,7 @@ impl PtySession {
         let reader_finished_notify = Arc::new(tokio::sync::Notify::new());
         let reader_stop_requested = Arc::new(AtomicBool::new(false));
         let last_output_at = Arc::new(AtomicU64::new(0));
-        let pause_requested = Arc::new(AtomicBool::new(false));
+        let pause_requested = Arc::new(AtomicBool::new(reader_held));
         let reader_paused = Arc::new(AtomicBool::new(false));
         let pause_released = Arc::new(AtomicBool::new(false));
         let reader_park = Arc::new((Mutex::new(()), parking_lot::Condvar::new()));
