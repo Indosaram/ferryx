@@ -9061,7 +9061,7 @@ impl DaemonSessionService {
                         (None, Ok(())) if pane_records.awaits_tab(&session_id) => {
                             announce_pane(&session_id);
                         }
-                        (None, Ok(())) => {}
+                        (_, Ok(())) => {}
                     }
                 }
             }

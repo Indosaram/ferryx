@@ -1225,13 +1225,11 @@ mod tests {
             generation: None,
         };
         let session = "sess-simple-fence";
-        let write = |device, admitted| {
-            write_simple_input_envelope(
-                &backend, session, &env, device, true, false, false, admitted,
-            )
+        let write = |device| {
+            write_simple_input_envelope(&backend, session, &env, device, true, false, false, || ())
         };
 
-        write(&holder, || ())
+        write(&holder)
             .await
             .expect("the first writer holds input");
         let mut noted = false;
@@ -1256,7 +1254,7 @@ mod tests {
             crate::remote::input_fence::INPUT_HELD_MESSAGE
         );
         assert!(!noted);
-        write(&holder, || ()).await.expect("the holder still types");
+        write(&holder).await.expect("the holder still types");
         assert_eq!(stub.local_writes.lock().len(), 2);
     }
 

@@ -2004,7 +2004,11 @@ mod tests {
         fn live_device(&self, _device_id: &str) -> Option<DeviceInfo> {
             None
         }
-        async fn device_sees_session(&self, _device: &DeviceInfo, _session_ref: &str) -> bool {
+        async fn device_sees_session(
+            self: Arc<Self>,
+            _device: &DeviceInfo,
+            _session_ref: &str,
+        ) -> bool {
             true
         }
         fn grant_scoped(&self, _device: &DeviceInfo) -> bool {
