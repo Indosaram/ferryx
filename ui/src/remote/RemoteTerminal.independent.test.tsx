@@ -1,7 +1,9 @@
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { openAccountWebSocket, type AccountMachineView } from "./accountSession";
+import * as attachTunnelModule from "./attachTunnel";
 import { RemoteTerminal } from "./RemoteTerminal";
 
 class MockWebSocket {
@@ -263,6 +265,127 @@ describe("Task 7 Independent Verification — Terminal Wake and Recovery Invalid
     // Synchronous onclose on ws1 during close() must NOT invoke parent fallback or schedule extra retries
     expect(onTransportFailure).not.toHaveBeenCalled();
     expect(sockets).toHaveLength(2);
+  });
+
+  it("does not stay Live with an empty grid when openAccountWebSocket delivers attached followed by an immediate EOF before initSocket", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockImplementation((input: RequestInfo | URL) => {
+        const url = typeof input === "string" ? input : input.toString();
+        if (url.endsWith("/api/v1/attach/session")) {
+          return Promise.resolve(new Response(JSON.stringify({ sessionId: "sess-early-eof" }), { status: 200 }));
+        }
+        return Promise.resolve(new Response("OK", { status: 200 }));
+      }),
+    );
+
+    const attachedPayload = attachedFrame("1", "1");
+    const tunnelCloseSpy = vi.fn();
+    vi.spyOn(attachTunnelModule, "openAccountTunnel").mockImplementation(async () => {
+      const incoming: Uint8Array[] = [];
+      let pendingRead: ((chunk: Uint8Array) => void) | null = null;
+      let streamEnded = false;
+      let upgraded = false;
+      const stream: attachTunnelModule.TunnelByteStream = {
+        async write(bytes: Uint8Array): Promise<void> {
+          if (upgraded) return;
+          upgraded = true;
+          const reqText = new TextDecoder().decode(bytes);
+          const secKey = reqText.match(/Sec-WebSocket-Key:\s*([^\r\n]+)/i)![1].trim();
+          const digest = await crypto.subtle.digest(
+            "SHA-1",
+            new TextEncoder().encode(secKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"),
+          );
+          let binary = "";
+          for (const byte of new Uint8Array(digest)) binary += String.fromCharCode(byte);
+          const head = new TextEncoder().encode(
+            `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${btoa(binary)}\r\n\r\n`,
+          );
+          const body = new TextEncoder().encode(attachedPayload);
+          const frameHeader = body.length < 126
+            ? new Uint8Array([0x81, body.length])
+            : new Uint8Array([0x81, 126, (body.length >> 8) & 0xff, body.length & 0xff]);
+          const chunk = new Uint8Array(head.length + frameHeader.length + body.length);
+          chunk.set(head, 0);
+          chunk.set(frameHeader, head.length);
+          chunk.set(body, head.length + frameHeader.length);
+          streamEnded = true;
+          if (pendingRead) {
+            const resolveRead = pendingRead;
+            pendingRead = null;
+            resolveRead(chunk);
+          } else {
+            incoming.push(chunk);
+          }
+        },
+        async read(): Promise<Uint8Array> {
+          if (incoming.length > 0) return incoming.shift()!;
+          if (streamEnded) return new Uint8Array(0);
+          return new Promise<Uint8Array>((resolve) => {
+            pendingRead = resolve;
+          });
+        },
+        close(): void {
+          streamEnded = true;
+          if (pendingRead) {
+            const resolveRead = pendingRead;
+            pendingRead = null;
+            resolveRead(new Uint8Array(0));
+          }
+        },
+      };
+      return {
+        transport: attachTunnelModule.createTunnelTransport(stream),
+        close: tunnelCloseSpy,
+      };
+    });
+
+    const machine: AccountMachineView = {
+      machineRecordId: "rec-1",
+      machineId: "mach-1",
+      displayName: "My Laptop",
+      publicKey: "pub-key-1",
+      attachPublicKey: "attach-pub-key-1",
+      relayOrigin: "https://relay.example.com",
+      platform: "macos",
+      online: true,
+      enrollmentEpoch: "1",
+      lastSeenAt: 123456789,
+    };
+
+    const onSocketLifecycle = vi.fn();
+    let dialCount = 0;
+    const createWebSocket = vi.fn((pathAndQuery: string) => {
+      dialCount += 1;
+      if (dialCount === 1) {
+        return openAccountWebSocket({
+          relayUrl: "https://relay.example.com",
+          accountSessionToken: "account-session-token",
+          machine,
+          deviceToken: "device-bearer-token",
+          pathAndQuery,
+          attachKey: { publicKey: "k1", privateKey: "k2" },
+        });
+      }
+      return new MockWebSocket("mock://redial");
+    });
+
+    render(
+      <RemoteTerminal
+        sessionId="session-independent-1"
+        token="token-unused"
+        isAccountSession={true}
+        daemonEpoch="1"
+        createWebSocket={createWebSocket}
+        onSocketLifecycle={onSocketLifecycle}
+      />
+    );
+
+    await waitFor(() => {
+      expect(onSocketLifecycle).toHaveBeenCalledWith("session-independent-1", "closed");
+    });
+    expect(connectionStatus()).not.toHaveTextContent("Live");
+    expect(tunnelCloseSpy).toHaveBeenCalledTimes(1);
   });
 });
 

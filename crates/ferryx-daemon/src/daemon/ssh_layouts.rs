@@ -148,9 +148,10 @@ impl SshDocuments {
             .get(workspace_id)
             .is_some_and(|link| link.host_id != host_id || link.generation != generation);
         if link_changed {
-            self.workspaces.retain(|(entry_host, entry_gen, ssh_ws), _| {
-                ssh_ws != workspace_id || (entry_host == host_id && *entry_gen == generation)
-            });
+            self.workspaces
+                .retain(|(entry_host, entry_gen, ssh_ws), _| {
+                    ssh_ws != workspace_id || (entry_host == host_id && *entry_gen == generation)
+                });
             self.wire_worktree_keys.remove(workspace_id);
         }
         self.workspace_links.insert(
@@ -2017,7 +2018,13 @@ mod tests {
             ("host-a".to_owned(), 1, ssh_ws.to_owned()),
             "remote-ws-1".to_owned(),
         );
-        documents.link_workspace(unmapped_ws, "host-a", 1, "/srv/unmapped", RemotePlatform::Posix);
+        documents.link_workspace(
+            unmapped_ws,
+            "host-a",
+            1,
+            "/srv/unmapped",
+            RemotePlatform::Posix,
+        );
         documents.link_workspace(other_ws, "host-b", 1, "/srv/repo", RemotePlatform::Posix);
         documents.workspaces.insert(
             ("host-b".to_owned(), 1, other_ws.to_owned()),
