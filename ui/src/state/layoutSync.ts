@@ -1974,9 +1974,10 @@ export function mergeLayouts({
   // A document from before a restart still has the earlier id, in a tab where another window put the pane.
   // Without this the pane would look closed here, or as two.
   const elsewhere = new Set([...theirLeaves].flatMap(([key, leaf]) => (mineLeaves.has(key) || !leaf.backendSessionId ? [] : [leaf.backendSessionId])));
+  // One known here to have been renamed is the older: a newer id, as shown here since, is not renamed back to it.
   for (const [key, leaf] of elsewhere.size > 0 ? mineLeaves : []) {
     const id = leaf.backendSessionId;
-    if (leaf.paneKind || nameless(leaf) || theirIds.has(id)) continue;
+    if (leaf.paneKind || nameless(leaf) || theirIds.has(id) || renamed.has(id)) continue;
     for (const [place, before] of earlier) {
       if (isSamePane(place, key) && elsewhere.has(before) && !renamed.has(before) && isFormer(before)) renamed.set(before, id);
     }
