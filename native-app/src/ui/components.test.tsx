@@ -108,9 +108,10 @@ test("an iPhone sheet too tall for the room above the keyboard scrolls its field
   );
   const body = () => screen.getByTestId("sheet-body");
   const laidOut = async (height: number) => fireEvent(body().parent!, "layout", { nativeEvent: { layout: { x: 0, y: 0, width: 390, height } } });
-  await laidOut(300);
+  const screenHeight = Dimensions.get("window").height;
+  await laidOut(screenHeight * 0.4);
   expect(body()).toHaveProp("automaticallyAdjustKeyboardInsets", false);
-  await laidOut(520);
+  await laidOut(screenHeight * 0.6);
   expect(body()).toHaveProp("automaticallyAdjustKeyboardInsets", true);
 });
 
