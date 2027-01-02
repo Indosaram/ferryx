@@ -1681,6 +1681,27 @@ fn truncate_str_to_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// Resolves initial macOS input geometry at connection start so a display
+/// resolution, scale, or origin change while idle does not misalign pointer
+/// events until the first topology poll.
+#[cfg(any(target_os = "macos", test))]
+fn resolve_initial_mac_display<FById, FMain>(
+    output_name: Option<&str>,
+    fallback: DisplayInfo,
+    probe_by_id: FById,
+    probe_main: FMain,
+) -> DisplayInfo
+where
+    FById: FnOnce(u32) -> Option<DisplayInfo>,
+    FMain: FnOnce() -> Option<DisplayInfo>,
+{
+    output_name
+        .and_then(|id| id.parse::<u32>().ok())
+        .and_then(probe_by_id)
+        .or_else(probe_main)
+        .unwrap_or(fallback)
+}
+
 /// Enumerates host displays for HostDisplayList control messages.
 pub fn host_displays(config: &HostConfig) -> Vec<HostDisplay> {
     #[cfg(all(target_os = "macos", not(test)))]
@@ -4644,6 +4665,20 @@ impl HostServer {
         self.withheld_capabilities = capabilities;
     }
 
+    #[cfg(all(target_os = "macos", not(test)))]
+    fn probe_initial_mac_display(&self) -> DisplayInfo {
+        #[cfg(feature = "testing")]
+        if self.synthetic.is_some() {
+            return self.config.display;
+        }
+        resolve_initial_mac_display(
+            self.config.output_name.as_deref(),
+            self.config.display,
+            |id| ScreenCapture::display_info_for(id).ok(),
+            || ScreenCapture::display_info().ok(),
+        )
+    }
+
     #[cfg(target_os = "macos")]
     fn default_media_source(
         config: &HostConfig,
@@ -5313,7 +5348,7 @@ impl HostServer {
         let mut sender_peer: Option<Arc<Mutex<SocketAddr>>> = None;
         let mut input_order = ferryx_rd_proto::InputOrder::default();
         let mut media_receiver: Option<Receiver<MediaEvent>> = None;
-        #[cfg(not(all(target_os = "linux", test)))]
+        #[cfg(not(any(all(target_os = "macos", not(test)), all(target_os = "linux", test))))]
         let display = self.config.display;
         #[cfg(all(target_os = "linux", not(test)))]
         let output_name = self.config.output_name.clone();
@@ -5322,6 +5357,8 @@ impl HostServer {
         // `config.display` is probed once when the host binds, so a resolution change
         // since then would map every pointer event into a stale rectangle. Read the
         // live output per connection and keep the bind-time geometry as the fallback.
+        #[cfg(all(target_os = "macos", not(test)))]
+        let display = self.probe_initial_mac_display();
         #[cfg(target_os = "windows")]
         let live_target = self.media_source.output_target();
         let create_input = move || -> Result<PlatformInput, SessionError> {
@@ -5416,7 +5453,7 @@ impl HostServer {
         #[cfg(target_os = "macos")]
         let mut mac_deferred = DeferredMacChanges::default();
         #[cfg(target_os = "macos")]
-        let mut mac_input_display = self.config.display;
+        let mut mac_input_display = display;
         let mut topology_check = Instant::now() + Duration::from_secs(2);
         let mut sleep_guard = None;
         let mut clipboard_sync = false;
@@ -15854,6 +15891,75 @@ mod tests {
         let white = vec![255_u8; stride * h as usize];
         let frame = bgra_to_nv12_persistent(w, h, &white, stride, &[], &mut persistent).unwrap();
         assert!(frame[..(w * h) as usize].iter().all(|&y| y == 255));
+    }
+
+    #[test]
+    fn mac_initial_display_resolution_prefers_live_probe_and_falls_back_cleanly() {
+        let stale = DisplayInfo {
+            desktop_x: 0,
+            desktop_y: 0,
+            logical_width: 1440,
+            logical_height: 900,
+            pixel_width: 2880,
+            pixel_height: 1800,
+            scale_factor_milli: 2_000,
+        };
+        let live_main = DisplayInfo {
+            desktop_x: 0,
+            desktop_y: 0,
+            logical_width: 1728,
+            logical_height: 1117,
+            pixel_width: 3456,
+            pixel_height: 2234,
+            scale_factor_milli: 2_000,
+        };
+        let live_secondary = DisplayInfo {
+            desktop_x: 1728,
+            desktop_y: -120,
+            logical_width: 2560,
+            logical_height: 1440,
+            pixel_width: 5120,
+            pixel_height: 2880,
+            scale_factor_milli: 2_000,
+        };
+
+        // 1. Default config (output_name = None) reads live main display instead of stale bind-time config.
+        let resolved = resolve_initial_mac_display(
+            None,
+            stale,
+            |_| panic!("id probe must not run when output_name is None"),
+            || Some(live_main),
+        );
+        assert_eq!(resolved, live_main);
+
+        // 2. Numeric output_name probes that specific display first without calling main probe.
+        let resolved = resolve_initial_mac_display(
+            Some("42"),
+            stale,
+            |id| {
+                assert_eq!(id, 42);
+                Some(live_secondary)
+            },
+            || panic!("main probe must not run when configured display ID resolves"),
+        );
+        assert_eq!(resolved, live_secondary);
+
+        // 3. Missing configured display ID falls back to live main display.
+        let resolved = resolve_initial_mac_display(Some("42"), stale, |_| None, || Some(live_main));
+        assert_eq!(resolved, live_main);
+
+        // 4. Non-numeric output_name falls back to live main display.
+        let resolved = resolve_initial_mac_display(
+            Some("main"),
+            stale,
+            |_| panic!("id probe must not run for non-numeric output_name"),
+            || Some(live_main),
+        );
+        assert_eq!(resolved, live_main);
+
+        // 5. When all live probes fail (e.g. headless/asleep), bind-time fallback is preserved.
+        let resolved = resolve_initial_mac_display(Some("42"), stale, |_| None, || None);
+        assert_eq!(resolved, stale);
     }
 
     #[test]
