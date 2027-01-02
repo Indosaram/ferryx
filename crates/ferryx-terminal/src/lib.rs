@@ -17,6 +17,7 @@ pub mod protocol_dto;
 pub mod pty;
 #[cfg(all(feature = "local-split-qa", feature = "native-terminal"))]
 pub mod qa_liveness;
+pub mod rich_blocks;
 pub use ferryx_terminal_types::remote_status_key;
 pub mod screen_mirror;
 pub mod scrollback_budget;

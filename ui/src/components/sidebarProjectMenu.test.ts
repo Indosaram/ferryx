@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { NativeMenuEntry } from "../lib/contextMenu";
-import type { RegisteredProject } from "../lib/tauri";
+import type { RegisteredProject, WorkspaceAction } from "../lib/tauri";
 
 const menuMock = vi.hoisted(() => ({
   openContextMenu: vi.fn(
@@ -40,6 +40,25 @@ function sampleProject(overrides: Partial<RegisteredProject> = {}): RegisteredPr
     ...overrides,
   } as unknown as RegisteredProject;
 }
+
+const sampleActions: WorkspaceAction[] = [
+  {
+    id: "dev",
+    label: "Start Dev",
+    command: "bun",
+    args: ["run", "dev"],
+    confirm: true,
+    category: "dev",
+  },
+  {
+    id: "custom-one",
+    label: "Custom Task",
+    command: "make",
+    args: [],
+    confirm: true,
+    category: "custom",
+  },
+];
 
 afterEach(() => {
   menuMock.openContextMenu.mockClear();
@@ -85,5 +104,50 @@ describe("openProjectMenu workspace group handoff entry", () => {
         entry.kind === "item" && entry.id === "handoff-workspace-group",
     );
     expect(handoffItem?.enabled).toBe(false);
+  });
+});
+
+describe("openProjectMenu workspace actions submenu", () => {
+  it("adds a Workspace Actions submenu for local projects and dispatches the chosen action", () => {
+    const onRunWorkspaceAction = vi.fn();
+    openProjectMenu(
+      sampleProject(),
+      { x: 10, y: 20 },
+      { workspaceActions: sampleActions, onRunWorkspaceAction },
+      new AbortController().signal,
+    );
+
+    expect(menuMock.openContextMenu).toHaveBeenCalledTimes(1);
+    const [, items, , onSelect] = menuMock.openContextMenu.mock.calls[0];
+
+    const submenu = items.find((entry) => entry.kind === "submenu" && entry.label === "Workspace Actions");
+    expect(submenu).toBeDefined();
+    if (submenu && submenu.kind === "submenu") {
+      expect(submenu.items).toEqual([
+        { kind: "item", id: "workspace-action:dev", label: "Start Dev (Dev)" },
+        { kind: "item", id: "workspace-action:custom-one", label: "Custom Task" },
+      ]);
+    }
+
+    onSelect("workspace-action:dev");
+    expect(onRunWorkspaceAction).toHaveBeenCalledWith(sampleActions[0]);
+  });
+
+  it("omits Workspace Actions submenu for remote projects", () => {
+    const onRunWorkspaceAction = vi.fn();
+    openProjectMenu(
+      sampleProject({
+        workspaceId: "ssh:host:ws",
+        repoRoot: "/srv/ferryx",
+        gitRoot: "/srv/ferryx",
+        target: { kind: "ssh", hostId: "devbox" },
+      }),
+      { x: 10, y: 20 },
+      { workspaceActions: sampleActions, onRunWorkspaceAction },
+      new AbortController().signal,
+    );
+
+    const items = menuMock.openContextMenu.mock.calls[0][1];
+    expect(items.some((entry) => entry.kind === "submenu" && entry.label === "Workspace Actions")).toBe(false);
   });
 });

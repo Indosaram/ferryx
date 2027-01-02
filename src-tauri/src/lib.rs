@@ -3205,6 +3205,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         cmd_detect_external_worktree_configs,
         cmd_worktree_settings_get,
         cmd_worktree_settings_set,
+        cmd_workspace_actions_list,
         cmd_worktree_create,
         cmd_worktree_delete,
         cmd_worktree_delete_destructive,

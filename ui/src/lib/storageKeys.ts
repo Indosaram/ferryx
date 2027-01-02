@@ -360,6 +360,8 @@ export const EXTERNAL_WORKTREE_PROMPTED_STORAGE_KEY = "ferryx.worktrees.external
 export const EXTERNAL_WORKTREE_PROMPT_MUTED_STORAGE_KEY = "ferryx.worktrees.externalPromptMuted";
 /** Whether automatic turn-boundary checkpoints are enabled for managed git worktrees ("true" | "false", default true). */
 export const WORKTREE_AUTO_TURN_CHECKPOINTS_STORAGE_KEY = "ferryx.worktree.autoTurnCheckpoints";
+/** Approved `.ferryx/actions.json` manifest digests keyed by canonical workspace root. */
+export const WORKSPACE_ACTIONS_TRUSTED_REPOS_STORAGE_KEY = "ferryx.workspaceActions.trustedRepos:v1";
 /** Supervisor setup next-action kinds whose banner the user dismissed ("Not now"). */
 export const SUPERVISOR_SETUP_BANNER_DISMISSED_STORAGE_KEY = "ferryx.supervisor.setupBannerDismissed";
 export const RD_HOST_MACS_STORAGE_KEY = "ferryx.rd.hostMacs";

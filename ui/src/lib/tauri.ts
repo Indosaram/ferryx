@@ -762,6 +762,44 @@ export async function deleteWorktreeCheckpoint(
   await invokeCommand<void>("cmd_worktree_checkpoint_delete", { request });
 }
 
+export type WorkspaceActionCategory = "setup" | "dev" | "test" | "lint" | "custom";
+
+export type WorkspaceAction = {
+  readonly id: string;
+  readonly label: string;
+  readonly description?: string | null;
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly cwdRelative?: string | null;
+  readonly confirm: boolean;
+  readonly category: WorkspaceActionCategory;
+};
+
+export type WorkspaceActionsManifest = {
+  readonly version: number;
+  readonly actions: readonly WorkspaceAction[];
+  readonly sourcePath?: string | null;
+  readonly rootPath: string;
+  readonly digest?: string | null;
+};
+
+/**
+ * Reads validated declarative workspace actions from `.ferryx/actions.json` via the backend
+ * `cmd_workspace_actions_list` command. Read-only: actions are never executed here.
+ */
+export async function listWorkspaceActions(
+  workspaceId: string,
+  worktreePath?: string | null,
+): Promise<WorkspaceActionsManifest> {
+  if (!isTauri()) {
+    return { version: 1, actions: [], rootPath: "", sourcePath: null, digest: null };
+  }
+  return invokeCommand<WorkspaceActionsManifest>("cmd_workspace_actions_list", {
+    workspaceId,
+    worktreePath: worktreePath ?? null,
+  });
+}
+
 export async function createWorktree(request: {
   workspaceId: string;
   worktree: WorktreeIdentity;

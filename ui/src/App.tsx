@@ -33,6 +33,7 @@ import { MailPane } from "./components/MailPane";
 import { DesktopCommandPalette } from "./components/DesktopCommandPalette";
 import { RemoteBrowserPickerDialog } from "./components/RemoteBrowserPickerDialog";
 import { RestartPaneDialog } from "./components/RestartPaneDialog";
+import { WorkspaceActionConfirmDialog } from "./components/WorkspaceActionConfirmDialog";
 import { agentDisplayNameForType } from "./lib/agentTitle";
 import { TERMINAL_COPY_MODE_EVENT, type TerminalCopyModeEventDetail } from "./components/TerminalCopyMode";
 import { RemoteBrowserSharingIndicator } from "./components/RemoteBrowserSharingIndicator";
@@ -284,13 +285,23 @@ import {
   bootTrace,
   browserRemoteReclaim,
   discoverDagWatchRoots,
+  listWorkspaceActions,
   type AgentDetection,
   type FocusedTerminalPayload,
   type RegisteredProject,
   type RemoteSelectionRequestedPayload,
   type SpawnTerminalRequest,
   type HotkeyRegistrationStatus,
+  type WorkspaceAction as ProjectWorkspaceAction,
+  type WorkspaceActionsManifest,
 } from "./lib/tauri";
+import {
+  isWorkspaceActionRepoTrusted,
+  requiresWorkspaceActionConfirmation,
+  resolveWorkspaceActionCwd,
+  trustWorkspaceActionRepo,
+  workspaceActionStartup,
+} from "./lib/workspaceActions";
 import * as tauriApi from "./lib/tauri";
 import { dagRemoteWatchTargets, useDagWatchLifecycle } from "./lib/useDagWatchLifecycle";
 import { getCachedSshHosts, useSshHosts } from "./lib/sshHosts";
@@ -4504,6 +4515,17 @@ function WorkspaceApp({
   const deleteOwnerProject = projects.find((p) => p.workspaceId === deleteOwnerId);
   const [diskManageProject, setDiskManageProject] = useState<RegisteredProject | null>(null);
   const [historyProject, setHistoryProject] = useState<RegisteredProject | null>(null);
+  const [workspaceActionManifestsByProject, setWorkspaceActionManifestsByProject] = useState<
+    Record<string, WorkspaceActionsManifest>
+  >({});
+  const [activeWorktreeActionsManifest, setActiveWorktreeActionsManifest] =
+    useState<WorkspaceActionsManifest | null>(null);
+  const [pendingWorkspaceAction, setPendingWorkspaceAction] = useState<{
+    project: RegisteredProject;
+    worktree: Worktree;
+    manifest: WorkspaceActionsManifest;
+    action: ProjectWorkspaceAction;
+  } | null>(null);
   const attention = useAttentionStore();
 
   useOwnerPaneMarks({
@@ -5554,6 +5576,148 @@ function WorkspaceApp({
       await launchAgentInWorktree(targetWorktree, agent, { accountId });
     },
     [dropQueuedSelection, launchAgentInWorktree, refuseTerminalOpen],
+  );
+
+  // Read-only discovery of `.ferryx/actions.json` manifests for local projects (never auto-runs).
+  useEffect(() => {
+    if (!isNativeRuntime) return;
+    let cancelled = false;
+    const localProjects = projects.filter(
+      (project) =>
+        !isRemoteProject(project) &&
+        !isAccountPlaceholderWorkspaceId(project.workspaceId) &&
+        project.workspaceId.length > 0,
+    );
+    void Promise.all(
+      localProjects.map(async (project) => {
+        try {
+          const manifest = await listWorkspaceActions(project.workspaceId);
+          return [project.workspaceId, manifest] as const;
+        } catch {
+          return null;
+        }
+      }),
+    ).then((entries) => {
+      if (cancelled) return;
+      const next: Record<string, WorkspaceActionsManifest> = {};
+      for (const entry of entries) {
+        if (entry) next[entry[0]] = entry[1];
+      }
+      setWorkspaceActionManifestsByProject(next);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isNativeRuntime, projects]);
+
+  useEffect(() => {
+    if (!isNativeRuntime || isRemoteProject(activeProject) || isAccountPlaceholderWorkspaceId(activeProject.workspaceId)) {
+      setActiveWorktreeActionsManifest(null);
+      return;
+    }
+    let cancelled = false;
+    const wtPath = activeWorktree?.path ?? null;
+    void listWorkspaceActions(activeProject.workspaceId, wtPath)
+      .then((manifest) => {
+        if (!cancelled) setActiveWorktreeActionsManifest(manifest);
+      })
+      .catch(() => {
+        if (!cancelled) setActiveWorktreeActionsManifest(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProject, activeWorktree?.path, isNativeRuntime]);
+
+  const workspaceActionsByProject = useMemo(() => {
+    const map: Record<string, readonly ProjectWorkspaceAction[]> = {};
+    for (const [workspaceId, manifest] of Object.entries(workspaceActionManifestsByProject)) {
+      if (manifest.actions.length > 0) map[workspaceId] = manifest.actions;
+    }
+    if (activeWorktreeActionsManifest && activeWorktreeActionsManifest.actions.length > 0) {
+      map[activeProject.workspaceId] = activeWorktreeActionsManifest.actions;
+    }
+    return map;
+  }, [activeProject.workspaceId, activeWorktreeActionsManifest, workspaceActionManifestsByProject]);
+
+  const activeWorkspaceActionsManifest =
+    activeWorktreeActionsManifest ?? workspaceActionManifestsByProject[activeProject.workspaceId] ?? null;
+  const activeWorkspaceActions = activeWorkspaceActionsManifest?.actions ?? [];
+
+  const executeWorkspaceAction = useCallback(
+    async (
+      project: RegisteredProject,
+      worktree: Worktree,
+      manifest: WorkspaceActionsManifest,
+      action: ProjectWorkspaceAction,
+    ) => {
+      if (activeRemoteHostRef.current) {
+        refuseTerminalOpen("remote-host-active", "Terminal was not opened because a remote host is active.");
+        return;
+      }
+      if (isRemoteProject(project)) {
+        toast.warning("Workspace actions are only supported for local workspaces.");
+        return;
+      }
+      if (activeProjectRef.current.workspaceId !== project.workspaceId) {
+        toast.warning("Switched away from the target project before the action ran. Try again.");
+        return;
+      }
+      let resolvedCwd: string;
+      try {
+        resolvedCwd = resolveWorkspaceActionCwd(manifest.rootPath || worktree.path, action.cwdRelative);
+      } catch (error) {
+        toastError(error, "Refused workspace action: invalid working directory.");
+        return;
+      }
+      if (activityModeRef.current !== "worktrees") {
+        selectActivityMode("worktrees");
+      }
+      dropQueuedSelection();
+      try {
+        await openTab(worktree, action.label, undefined, undefined, "terminal", {
+          cwd: resolvedCwd,
+          startup: workspaceActionStartup(action),
+        });
+      } catch (error) {
+        reportRuntimeError(error);
+      }
+    },
+    [dropQueuedSelection, openTab, refuseTerminalOpen, reportRuntimeError, selectActivityMode],
+  );
+
+  const handleRequestWorkspaceAction = useCallback(
+    (project: RegisteredProject, action: ProjectWorkspaceAction) => {
+      if (isRemoteProject(project)) return;
+      const isActive = project.workspaceId === activeProjectRef.current.workspaceId;
+      const manifest =
+        (isActive ? activeWorktreeActionsManifest : null) ??
+        workspaceActionManifestsByProject[project.workspaceId] ??
+        { version: 1, actions: [action], rootPath: project.repoRoot, sourcePath: null, digest: null };
+      const targetWorktree = isActive
+        ? activeWorktreeRef.current ?? stateRef.current.worktrees[0] ?? projectRootWorktree(project)
+        : projectRootWorktree(project);
+
+      if (!isActive) {
+        handleSelectProject(project);
+        // Always confirm when switching projects so the target workspace mounts before launch.
+        setPendingWorkspaceAction({ project, worktree: targetWorktree, manifest, action });
+        return;
+      }
+      if (requiresWorkspaceActionConfirmation(action, manifest)) {
+        setPendingWorkspaceAction({ project, worktree: targetWorktree, manifest, action });
+        return;
+      }
+      void executeWorkspaceAction(project, targetWorktree, manifest, action);
+    },
+    [activeWorktreeActionsManifest, executeWorkspaceAction, handleSelectProject, workspaceActionManifestsByProject],
+  );
+
+  const handleRequestActiveWorkspaceAction = useCallback(
+    (action: ProjectWorkspaceAction) => {
+      handleRequestWorkspaceAction(activeProjectRef.current, action);
+    },
+    [handleRequestWorkspaceAction],
   );
 
   // New chats may start in any project's view; whether a pane shows chat is decided per pane:
@@ -9284,6 +9448,8 @@ function WorkspaceApp({
           onResetAgentState={handleResetWorktreeAgentState}
           onManageDisk={setDiskManageProject}
           onOpenHistory={setHistoryProject}
+          workspaceActionsByProject={workspaceActionsByProject}
+          onRunWorkspaceAction={handleRequestWorkspaceAction}
           onOpenSettings={handleOpenSettings}
           contextChip={workspaceContextChip}
           onFocusSupervisorSession={handleFocusSupervisorSession}
@@ -9593,6 +9759,8 @@ function WorkspaceApp({
             onManageDisk={setDiskManageProject}
             onOpenHistory={setHistoryProject}
             onRemoveProject={setPendingProjectRemove}
+            workspaceActions={activeWorkspaceActions}
+            onRunWorkspaceAction={handleRequestActiveWorkspaceAction}
             onAddTerminalTab={handleAddTerminalTab}
             onLaunchAgent={handleLaunchAgent}
             onNewChat={chatLaunchAvailable ? handleNewChat : undefined}
@@ -9880,6 +10048,26 @@ function WorkspaceApp({
           activeAgentCount={pendingClose.runningAgentCount}
           onCancel={handleCancelTabClose}
           onConfirm={handleConfirmTabClose}
+        />
+      ) : null}
+      {pendingWorkspaceAction ? (
+        <WorkspaceActionConfirmDialog
+          action={pendingWorkspaceAction.action}
+          manifest={pendingWorkspaceAction.manifest}
+          projectLabel={projectDisplayLabel(pendingWorkspaceAction.project, null, false)}
+          repoTrusted={isWorkspaceActionRepoTrusted(
+            pendingWorkspaceAction.manifest.rootPath,
+            pendingWorkspaceAction.manifest.digest,
+          )}
+          onCancel={() => setPendingWorkspaceAction(null)}
+          onConfirm={({ trustManifest }) => {
+            const target = pendingWorkspaceAction;
+            setPendingWorkspaceAction(null);
+            if (trustManifest && target.manifest.digest) {
+              trustWorkspaceActionRepo(target.manifest.rootPath, target.manifest.digest);
+            }
+            void executeWorkspaceAction(target.project, target.worktree, target.manifest, target.action);
+          }}
         />
       ) : null}
       {diskManageProject ? (

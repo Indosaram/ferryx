@@ -78,7 +78,7 @@ import {
   SIDEBAR_WIDTH_STORAGE_KEY,
   SIDEBAR_WORKTREE_ORDER_STORAGE_KEY,
 } from "../lib/storageKeys";
-import { resetAgentState, type RegisteredProject } from "../lib/tauri";
+import { resetAgentState, type RegisteredProject, type WorkspaceAction } from "../lib/tauri";
 import { getWorkspaceSnapshot, setWorkspaceSnapshot } from "../state/workspaceSnapshotCache";
 import type { ActiveAgent, DirtyState, Worktree } from "../lib/types";
 import { worktreeIdentity, type WorktreeIdentity } from "../lib/types";
@@ -198,6 +198,8 @@ type SidebarProps = {
   onResetAgentState?: (worktree: Worktree) => void;
   onManageDisk?: (project: RegisteredProject) => void;
   onOpenHistory?: (project: RegisteredProject) => void;
+  workspaceActionsByProject?: Readonly<Record<string, readonly WorkspaceAction[]>>;
+  onRunWorkspaceAction?: (project: RegisteredProject, action: WorkspaceAction) => void;
   onOpenCommandPalette?: () => void;
   /** A remote context deep-links Settings > Remote to one machine (paired status slot). */
   onOpenSettings?: (section?: SectionId, remoteContext?: RemoteContext) => void;
@@ -305,6 +307,8 @@ export function Sidebar({
   onResetAgentState,
   onManageDisk,
   onOpenHistory,
+  workspaceActionsByProject,
+  onRunWorkspaceAction,
   onOpenSettings,
   onOpenResources,
   onToggle,
@@ -779,6 +783,11 @@ export function Sidebar({
         onManageDisk: onManageDisk ? () => onManageDisk(project) : undefined,
         onOpenHistory: onOpenHistory && isLocal ? () => onOpenHistory(project) : undefined,
         onRemoveProject: onRemoveProject ? () => onRemoveProject(project) : undefined,
+        workspaceActions: isLocal ? workspaceActionsByProject?.[project.workspaceId] : undefined,
+        onRunWorkspaceAction:
+          isLocal && onRunWorkspaceAction
+            ? (action) => onRunWorkspaceAction(project, action)
+            : undefined,
       }, controller.signal);
     };
     return {
