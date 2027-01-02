@@ -71,6 +71,8 @@ export type MovedProject = {
   unknown: boolean;
   /** With `unknown`: it is the open project, whose own tabs have to be restored first. */
   unread?: boolean;
+  /** With `unknown`: its layout sync loop has not read the document yet. */
+  awaitingRead?: boolean;
   /** Set when the list has only the twin it was folded into; the caller lists it again. */
   folded?: RegisteredProject;
 };
@@ -187,7 +189,7 @@ export async function moveClosedWindowPanes(
       closedSessions: closedPlain.sessions,
       closedActivity: saved.activityBySessionId,
     });
-    if (merged?.waiting) return { changed: false, named, unknown: true };
+    if (merged?.waiting) return { changed: false, named, unknown: true, awaitingRead: true };
     if (merged) {
       const endedBackends = new Set(
         [...left]

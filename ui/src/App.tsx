@@ -6789,7 +6789,8 @@ function WorkspaceApp({
   const takenRequestRef = useRef(0);
   const takingOverRef = useRef(false);
   const takeoverWaitingRef = useRef(false);
-  const readDuringTakeoverRef = useRef(false);
+  const waitsForLayoutReadRef = useRef(new Set<string>());
+  const readDuringTakeoverRef = useRef(new Set<string>());
   /** Projects of a waiting file (`label/workspaceId`) whose panes/edits were taken over already. */
   const takenProjectsRef = useRef(new Map<string, MovedProject>());
   /** The open project whose own tabs a waiting file needs restored first. */
@@ -6816,9 +6817,9 @@ function WorkspaceApp({
     window.addEventListener("focus", retryTakeover);
     window.addEventListener("ferryx:window-focused", retryTakeover);
     const unsubscribe = remoteHostStore.subscribe(retryTakeover);
-    const unsubscribeLayoutRead = onLayoutRead(() => {
-      if (takingOverRef.current) readDuringTakeoverRef.current = true;
-      retryTakeover();
+    const unsubscribeLayoutRead = onLayoutRead(({ workspaceId }) => {
+      if (takingOverRef.current) readDuringTakeoverRef.current.add(workspaceId);
+      if (waitsForLayoutReadRef.current.delete(workspaceId)) retryTakeover();
     });
     return () => {
       disposed = true;
@@ -6845,7 +6846,8 @@ function WorkspaceApp({
     takingOverRef.current = true;
     takenRequestRef.current = takeoverRequest;
     takeoverWaitingRef.current = false;
-    readDuringTakeoverRef.current = false;
+    waitsForLayoutReadRef.current.clear();
+    readDuringTakeoverRef.current.clear();
     const orphaned = orphanedSessionIdsRef.current.splice(0);
     const named = new Set<string>();
     const wait = (label: string | null, error?: unknown) => {
@@ -6884,6 +6886,7 @@ function WorkspaceApp({
         );
         if (moved.unknown) {
           if (moved.unread) waitsForRestoreRef.current = workspaceId;
+          if (moved.awaitingRead) waitsForLayoutReadRef.current.add(workspaceId);
           wait(label);
           return false;
         }
@@ -6943,8 +6946,10 @@ function WorkspaceApp({
         }
         takingOverRef.current = false;
         setTakeoverDone((done) => done + 1);
-        if (takeoverWaitingRef.current && readDuringTakeoverRef.current) {
-          readDuringTakeoverRef.current = false;
+        const readNow = [...waitsForLayoutReadRef.current].some((id) => readDuringTakeoverRef.current.has(id));
+        readDuringTakeoverRef.current.clear();
+        if (takeoverWaitingRef.current && readNow) {
+          waitsForLayoutReadRef.current.clear();
           setTakeoverRequest((request) => request + 1);
         }
       });

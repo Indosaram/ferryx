@@ -142,10 +142,12 @@ vi.mock("./state/pairedProjectWorktrees", async (importOriginal) => ({
   }],
 }));
 
-vi.mock("./lib/sshHosts", async (importOriginal) => ({
-  ...await importOriginal<typeof import("./lib/sshHosts")>(),
-  useSshHosts: () => ({ hosts: [], loading: false, error: null, refresh: async () => [] }),
-}));
+vi.mock("./lib/sshHosts", async (importOriginal) => {
+  // One value for every render, as the real hook holds its list in state: a list made per render
+  // runs each effect that reads it after every render, and the app then renders without end.
+  const none = { hosts: [], loading: false, error: null, refresh: async () => [] };
+  return { ...await importOriginal<typeof import("./lib/sshHosts")>(), useSshHosts: () => none };
+});
 
 vi.mock("./lib/pairedHostInventory", async (importOriginal) => ({
   ...await importOriginal<typeof import("./lib/pairedHostInventory")>(),
@@ -1723,9 +1725,10 @@ describe("App paired recovery boundary", () => {
       invoke.mockRestore();
     }
 
-    // Then: the restored session is asked for first, and the press displaces its holder once.
+    // Then: the app reads who holds the restored session as soon as the pane has its proxy, so the press
+    // is carried there without a request that would only be refused, and displaces its holder once.
     expect(native.retryPairedSession.mock.calls.map(([request]) => [request.backendSessionId, request.takeover ?? false])).toEqual([
-      ["paired-proxy-123", false], ["paired-proxy-123", true], ["paired-proxy-456", false], ["paired-proxy-456", true],
+      ["paired-proxy-123", false], ["paired-proxy-123", true], ["paired-proxy-456", true],
     ]);
     expect(storeObservation.state?.sessions["paired-session"]).toMatchObject({ backendSessionId: "paired-proxy-456" });
     expect(native.spawnTerminal).not.toHaveBeenCalled();

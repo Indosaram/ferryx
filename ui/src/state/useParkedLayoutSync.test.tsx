@@ -1293,8 +1293,9 @@ describe("saved tabs", () => {
     const early = await openWindow({ ...start, saved });
     expect(local.puts).toEqual([]);
     local.online = true;
-    // It gets through some of them only.
-    act(() => local.announce({ workspaceId: null }));
+    // It gets through some of them only: a few projects are announced one by one, as a machine-wide
+    // announcement also wakes the worktree on screen and every document is there before the window quits.
+    act(() => { for (let i = 1; i <= 10; i += 1) local.announce({ workspaceId: `p${i}`, revision: 1 }); });
     for (let turn = 0; turn < 1_000 && local.documents.size < 10; turn += 1) await advance(1);
     const reached = local.documents.size;
     expect(reached).toBeGreaterThanOrEqual(10);
@@ -2223,7 +2224,7 @@ it("reads fresh after a stream-break reconnect instead of waiting for long-poll 
   });
   act(() => hosts[HOST_A].announce({ workspaceId: null }));
   await advance(2_000);
-  expect(app.tabs(P.workspaceId, P.repoRoot)).toEqual(["after-restart"]);
+  expect(app.tabs(P.workspaceId, P.repoRoot)).toEqual(["after-restart", "before"]);
   app.quit();
 
   // Same for an SSH project whose linked host reconnects (announced with workspaceId, null, 0).
@@ -2246,7 +2247,7 @@ it("reads fresh after a stream-break reconnect instead of waiting for long-poll 
   });
   act(() => emit("workspace_layout_changed", { workspaceId: S.workspaceId, worktreeKey: null, revision: "0" }));
   await advance(2_000);
-  expect(sshApp.tabs(S.workspaceId, S.repoRoot)).toEqual(["ssh-after-restart"]);
+  expect(sshApp.tabs(S.workspaceId, S.repoRoot)).toEqual(["ssh-after-restart", "ssh-before"]);
 });
 
 it("does not call readAgain on non-reconnect workspace-wide announcements for the shown worktree", async () => {

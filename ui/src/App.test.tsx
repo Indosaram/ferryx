@@ -4613,6 +4613,11 @@ describe("App project workspace flow", () => {
       native.registerProject.mockImplementation(async ({ workspaceId, repoPath }: { workspaceId: string; repoPath: string }) => ({ workspaceId, repoRoot: repoPath }));
       native.listWorktrees.mockResolvedValue([main]);
       let document = { workspaceId: "parked", worktreeKey: "main", revision: 1, tabs: [tab("a")] };
+      const listeners = new Set<Parameters<typeof import("./lib/tauri").onWorkspaceLayoutChanged>[0]>();
+      native.onWorkspaceLayoutChanged.mockImplementation(async (listener) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      });
       native.layoutGet.mockImplementation(async (workspaceId, _after, worktreeKey) => {
         if (workspaceId !== "parked" || worktreeKey !== "main") throw new Error("no document");
         return document as never;
@@ -4624,8 +4629,8 @@ describe("App project workspace flow", () => {
         parkedIds,
         write: (...ids: string[]) => act(() => {
           document = { ...document, revision: document.revision + 1, tabs: ids.map(tab) };
-          const [announce] = native.onWorkspaceLayoutChanged.mock.lastCall!;
-          announce({ hostId: null, workspaceId: "parked", worktreeKey: "main", revision: document.revision });
+          // The event reaches everyone who listens, the open project's loop too.
+          for (const announce of listeners) announce({ hostId: null, workspaceId: "parked", worktreeKey: "main", revision: document.revision });
         }),
       };
     }
@@ -4633,6 +4638,7 @@ describe("App project workspace flow", () => {
     afterEach(() => {
       native.layoutGet.mockReset().mockRejectedValue(new Error("no document"));
       native.listWorktrees.mockReset().mockResolvedValue([]);
+      native.onWorkspaceLayoutChanged.mockReset().mockImplementation(async () => () => undefined);
       clearWorkspaceSnapshot("parked");
       native.isPrimaryWindow.mockReturnValue(true);
     });
@@ -4748,8 +4754,8 @@ describe("App project workspace flow", () => {
   });
 
   it("does not list state in registerWindowCloseGuard effect dependencies", () => {
-    const appSource = readFileSync(resolve(import.meta.dirname ?? ".", "App.tsx"), "utf-8");
-    const match = appSource.match(/registerWindowCloseGuard[\s\S]*?\},[\s\S]*?\[([\s\S]*?)\]\);/);
+    const hookSource = readFileSync(resolve(import.meta.dirname ?? ".", "lib/useWindowCloseGuard.ts"), "utf-8");
+    const match = hookSource.match(/useEffect\(\(\) => registerWindowCloseGuard\([\s\S]*?, \[([\s\S]*?)\]\);/);
     expect(match).toBeTruthy();
     const deps = match ? match[1] : "";
     expect(deps).not.toMatch(/\bstate\b/);
@@ -4867,8 +4873,11 @@ describe("App project workspace flow", () => {
     try {
       const file = closedWindowFile({ default: "kept" });
       const waiting = [{ label: "ws-removed", closedNow: false, askOwners: false }];
-      claim.mockResolvedValueOnce(waiting).mockResolvedValueOnce(waiting);
-      load.mockResolvedValueOnce(file).mockResolvedValueOnce(file);
+      // The file is there until it is discarded: a takeover may run any number of times until then.
+      let isDiscarded = false;
+      claim.mockImplementation(async () => (isDiscarded ? [] : waiting));
+      load.mockImplementation(async () => file);
+      discard.mockImplementation(async (_label: string, kept?: string[]) => { if (!kept) isDiscarded = true; });
       native.saveSession.mockRejectedValue(new Error("disk full"));
       render(<App />);
       await waitFor(() => expect(warn).toHaveBeenCalledWith("window-takeover-waiting", "ws-removed", expect.anything()));
@@ -4897,14 +4906,16 @@ describe("App project workspace flow", () => {
       native.listTerminalSessions.mockResolvedValue([{ sessionId: "kept", worktreePath: "/repo/main", running: true }]);
       const file = closedWindowFile({ default: "kept", removed: "kept-elsewhere" });
       const left = [{ label: "ws-left", closedNow: false, askOwners: true }];
-      claim.mockResolvedValueOnce(left).mockResolvedValueOnce(left);
-      load.mockResolvedValueOnce(file).mockResolvedValueOnce(file);
+      let isDiscarded = false;
+      claim.mockImplementation(async () => (isDiscarded ? [] : left));
+      load.mockImplementation(async () => file);
+      discard.mockImplementation(async (_label: string, kept?: string[]) => { if (!kept) isDiscarded = true; });
       native.saveSession.mockRejectedValue(new Error("disk full"));
       render(<App />);
       await waitFor(() => expect(warn).toHaveBeenCalledWith("window-takeover-waiting", "ws-left", expect.anything()));
       // Only the removed project leaves the file; the unsaved one stays in it.
       await waitFor(() => expect(discard).toHaveBeenCalled());
-      expect(discard.mock.calls).toEqual([["ws-left", ["default"]]]);
+      for (const call of discard.mock.calls) expect(call).toEqual(["ws-left", ["default"]]);
       discard.mockClear();
 
       native.saveSession.mockReset();
