@@ -11,11 +11,11 @@ function daemonQueueReasons(): string[] {
   const sendQueue = readFileSync(resolve(crate, "send_queue.rs"), "utf8");
   const delivery = readFileSync(resolve(crate, "delivery.rs"), "utf8");
   const body = sendQueue.slice(sendQueue.indexOf("pub fn wire(self)"));
-  const arms = body.slice(0, body.indexOf("\n    }\n")).matchAll(/Self::\w+ => (?:"([A-Z_]+)"|delivery::([A-Z_]+))/g);
+  const arms = body.slice(0, body.indexOf("\n    }\n")).matchAll(/Self::\w+ => (?:"([A-Z_]+)"|(?:delivery::)?([A-Z_]+))/g);
   return [...arms].map(([, literal, constant]) => {
     if (literal) return literal;
-    const value = new RegExp(`pub const ${constant}: &str = "([A-Z_]+)";`).exec(delivery)?.[1];
-    if (!value) throw new Error(`delivery::${constant} not found`);
+    const value = new RegExp(`pub const ${constant}: &str = "([A-Z_]+)";`).exec(sendQueue + delivery)?.[1];
+    if (!value) throw new Error(`${constant} not found`);
     return value;
   });
 }
