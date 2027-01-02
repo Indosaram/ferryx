@@ -377,8 +377,13 @@ fn probe_login_shell_path(shell: &str) -> Option<OsString> {
         "printf %s \"$PATH\""
     };
     let mut command = ferryx_foundation::util::no_window_command(shell);
+    // Nushell rejects combined `-lc` ("Unknown flag -lc"), whereas POSIX shells and fish accept `-lc`.
+    if shell_name == "nu" {
+        command.args(["-l", "-c", script]);
+    } else {
+        command.args(["-lc", script]);
+    }
     command
-        .args(["-l", "-c", script])
         .env("PROMPT_EOL_MARK", "")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

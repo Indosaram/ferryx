@@ -521,8 +521,6 @@ impl ClientAreaOrigin {
     }
 }
 
-/// Computes the GTK3 client-area origin `(x, y)` inside the toplevel window's surface, accounting
-/// for Wayland client-side decorations (CSD drop-shadow margins and HeaderBar).
 thread_local! {
     static WAYLAND_ORIGIN_HANDLERS: std::cell::RefCell<
         std::collections::HashMap<
@@ -551,6 +549,8 @@ fn disconnect_wayland_origin_token(token: u64) {
     }
 }
 
+/// Computes the GTK3 client-area origin `(x, y)` inside the toplevel window's surface, accounting
+/// for Wayland client-side decorations (CSD drop-shadow margins and HeaderBar).
 fn wayland_gtk_client_area_origin<R: Runtime>(
     window: &Window<R>,
     live_origin: &Arc<std::sync::atomic::AtomicU64>,
@@ -1057,6 +1057,7 @@ mod tests {
             child_absence: None,
             client_area_origin: ClientAreaOrigin::default(),
             live_wayland_origin: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            disconnect_wayland_origin: Mutex::new(None),
             visibility: Mutex::new(ChildSurfaceVisibility::default()),
             geometry_latch: GeometryLatch::default(),
             wayland_geometry_latch: GeometryLatch::default(),

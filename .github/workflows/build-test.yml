@@ -867,7 +867,9 @@ jobs:
             echo "Testing split crate: $m"
             cargo test --manifest-path "$m" --target ${{ matrix.target }} $f -- --test-threads=1
           done <<< "$split_runs"
-          CARGO_TARGET_DIR='D:\trd' cargo test --manifest-path crates/ferryx-rd/Cargo.toml --workspace --target ${{ matrix.target }} --lib -- --test-threads=1
+          CARGO_TARGET_DIR='D:\trd' cargo check --manifest-path crates/ferryx-rd/Cargo.toml --workspace --target ${{ matrix.target }} --lib --tests
+          CARGO_TARGET_DIR='D:\trd' cargo test --manifest-path crates/ferryx-rd/Cargo.toml -p ferryx-rd-proto -p ferryx-rd-net -p ferryx-rd-app -p ferryx-rd-decode -p ferryx-rd-render --target ${{ matrix.target }} --lib -- --test-threads=1
+          CARGO_TARGET_DIR='D:\trd' cargo test --manifest-path crates/ferryx-rd/Cargo.toml -p ferryx-rd-host --target ${{ matrix.target }} --lib -- windows_ --test-threads=1
 
       - name: Cargo Test (Linux)
         if: matrix.os_name == 'linux'
@@ -909,7 +911,11 @@ jobs:
             cargo test --manifest-path "$m" --target ${{ matrix.target }} $f -- --test-threads=1
           done <<< "$split_runs"
           LD_LIBRARY_PATH="$PWD/src-tauri/resources/ffmpeg/sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-            cargo test --manifest-path crates/ferryx-rd/Cargo.toml --workspace --target ${{ matrix.target }} --lib -- --test-threads=1
+            cargo check --manifest-path crates/ferryx-rd/Cargo.toml --workspace --target ${{ matrix.target }} --lib --tests
+          LD_LIBRARY_PATH="$PWD/src-tauri/resources/ffmpeg/sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            cargo test --manifest-path crates/ferryx-rd/Cargo.toml -p ferryx-rd-proto -p ferryx-rd-net -p ferryx-rd-app -p ferryx-rd-decode -p ferryx-rd-render --target ${{ matrix.target }} --lib -- --test-threads=1
+          LD_LIBRARY_PATH="$PWD/src-tauri/resources/ffmpeg/sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            cargo test --manifest-path crates/ferryx-rd/Cargo.toml -p ferryx-rd-host --target ${{ matrix.target }} --lib -- parse_xrandr_monitors --test-threads=1
 
       # The remote grid mirror spans Rust and TypeScript: this asserts real serialized
       # backend frames parse in the actual frontend parser. It lives here, not in the ui

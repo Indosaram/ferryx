@@ -515,7 +515,8 @@ pub async fn read(
             let derived = manager
                 .worktree_path_for(&identity.ws_id, &identity.slug)
                 .map_err(domain)?;
-            let norm_path = ferryx_foundation::util::normalize_process_cwd(&derived);
+            let path = derived.as_path();
+            let norm_path = ferryx_foundation::util::normalize_process_cwd(path);
             let norm_root = ferryx_foundation::util::normalize_process_cwd(manager.repo_root());
             // Unlike DELETE, metadata can describe an absent checkout. Walk only
             // the derived managed path and reject symlinks before following any

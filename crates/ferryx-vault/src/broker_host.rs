@@ -3024,13 +3024,12 @@ mod tests {
             Some("UNAUTHORIZED")
         );
 
-        // 2. Rejected `hello` (valid token, invalid capability) must NOT authenticate the stream.
+        // 2. Rejected `hello` (wrong transport_token) must NOT authenticate the stream.
         let bad_hello = envelope(
             "2a",
             "hello",
             serde_json::json!({
-                "capability": "not-a-valid-capability",
-                "transport_token": agent_token_from(&runtime),
+                "transport_token": "wrong-token",
             }),
         );
         write_half
@@ -3040,9 +3039,10 @@ mod tests {
         line.clear();
         reader.read_line(&mut line).await.unwrap();
         let r2a: Reply = serde_json::from_str(&line).unwrap();
-        assert!(
-            r2a.error.is_some(),
-            "invalid capability hello must fail: {r2a:?}"
+        assert_eq!(
+            r2a.error.as_ref().map(|e| e.code.as_str()),
+            Some("UNAUTHORIZED"),
+            "wrong transport_token hello must fail: {r2a:?}"
         );
 
         let still_unauth = envelope("2b", "status", serde_json::json!({}));
