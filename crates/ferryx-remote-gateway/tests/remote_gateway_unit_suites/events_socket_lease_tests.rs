@@ -282,7 +282,8 @@ async fn the_events_socket_tells_a_device_only_what_its_grant_covers() {
         .exchange_pairing_code(&pin, "grant-phone")
         .unwrap();
     let gateway = MemoryGateway::start(Arc::clone(&state));
-    let marker = r#"{"event":"marker","payload":{}}"#;
+    // Names the granted session: a frame naming none is withheld from a narrow grant.
+    let marker = r#"{"event":"marker","payload":{"sessionId":"session-shared"}}"#;
     let publish = || {
         state.set_active_selection(desktop_selection());
         state.emit_event(marker.into());
@@ -310,4 +311,48 @@ async fn the_events_socket_tells_a_device_only_what_its_grant_covers() {
     let mut revoked = open_events(&gateway, &token).await;
     publish();
     assert_silent(&mut revoked).await;
+}
+
+/// A frame that names no session speaks for the whole host. The owner's supervisor chat never
+/// reaches a Mirror device, and any other host event only one whose grant holds nothing back.
+#[tokio::test(start_paused = true)]
+async fn a_mirror_device_is_not_sent_the_supervisor_chat_or_host_events_outside_its_grant() {
+    let state = Arc::new(RemoteGatewayState::new(
+        Arc::new(crate::terminal::TerminalService::default()),
+        crate::worktree::WorkspaceRegistry::new(),
+    ));
+    let gateway = MemoryGateway::start(Arc::clone(&state));
+    let pair = |name: &str, workspaces: Vec<String>, sessions: Vec<String>| {
+        let pin = state
+            .auth_manager
+            .issue_mirror_test_grant(DevicePermission::Control);
+        let (token, device) = state
+            .auth_manager
+            .exchange_pairing_code(&pin, name)
+            .unwrap();
+        state
+            .approve_device_grant(&device.id, workspaces, sessions)
+            .unwrap();
+        token
+    };
+    let narrow = pair("narrow-phone", Vec::new(), vec!["session-shared".into()]);
+    let full = pair("full-phone", vec!["*".into()], Vec::new());
+    let mut narrow = open_events(&gateway, &narrow).await;
+    let mut full = open_events(&gateway, &full).await;
+
+    state.emit_desktop_event(
+        ferryx_hub_proto::supervisor_chat::SUPERVISOR_CHAT_EVENT,
+        serde_json::json!({ "kind": "turnUser", "content": "PROBE-SECRET" }),
+    );
+    state.emit_desktop_event("hostWideProbe", serde_json::json!({}));
+    state.emit_desktop_event(
+        "marker",
+        serde_json::json!({ "sessionId": "session-shared" }),
+    );
+
+    let frames = frames_until_marker(&mut narrow).await;
+    assert!(frames.is_empty(), "{frames:?}");
+    let frames = frames_until_marker(&mut full).await;
+    assert_eq!(frames.len(), 1, "{frames:?}");
+    assert!(frames[0].contains("hostWideProbe"), "{frames:?}");
 }

@@ -264,3 +264,92 @@ async fn machine_events_begin_with_authoritative_snapshot() {
         std::panic::resume_unwind(panic);
     }
 }
+
+/// The owner's supervisor chat reaches an unrestricted Machine device's events socket and no
+/// Mirror device's, even one granted a session.
+#[cfg(feature = "hub")]
+#[tokio::test]
+async fn supervisor_chat_reaches_a_machine_device_and_no_mirror_device() {
+    if supervisor::run(
+        module_path!(),
+        "supervisor_chat_reaches_a_machine_device_and_no_mirror_device",
+    )
+    .await
+    {
+        return;
+    }
+    let (root, owner) = tokio::task::spawn_blocking(|| {
+        let root = tempfile::tempdir().unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        std::fs::write(root.path().join("auth"), json!({"devices":{"owner":{"id":"owner","name":"owner","permission":"control","accessScope":"machine","createdAt":now,"lastSeenAt":now},"mirror":{"id":"mirror","name":"mirror","permission":"control","accessScope":"mirror","createdAt":now,"lastSeenAt":now}},"tokens":{"fixture-token":"owner","mirror-token":"mirror"}}).to_string()).unwrap();
+        let owner = DaemonServer::new_with_paths(Some(root.path().join("config")), Some(root.path().join("auth")));
+        (root, owner)
+    })
+    .await
+    .unwrap();
+    let state = owner.remote_state().clone();
+    state
+        .approve_device_grant("mirror", Vec::new(), vec!["session-shared".into()])
+        .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = create_remote_router(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let mut sockets = Vec::new();
+    for token in ["fixture-token", "mirror-token"] {
+        let response = client
+            .post(format!("http://{addr}/api/v1/socket-ticket"))
+            .bearer_auth(token)
+            .header("content-type", "application/json")
+            .body(json!({"target":"/api/v1/events"}).to_string())
+            .send()
+            .await
+            .unwrap();
+        let ticket: Value = serde_json::from_str(&response.text().await.unwrap()).unwrap();
+        let url = format!(
+            "ws://{addr}/api/v1/events?ticket={}",
+            ticket["ticket"].as_str().unwrap()
+        );
+        sockets.push(tokio_tungstenite::connect_async(url).await.unwrap().0);
+    }
+    let [machine, mirror] = &mut sockets[..] else {
+        unreachable!("two sockets were opened");
+    };
+    // The snapshot boundary means the Machine socket has subscribed to the panel channel.
+    next_kind(machine, "inventoryInvalidated").await;
+
+    ferryx_hub_runtime::hub_runtime::chat_events::publish(
+        &state,
+        &ferryx_hub::supervisor_chat::ops::ChatEvent::TurnError {
+            thread_id: "thread".into(),
+            parent_thread_id: None,
+            turn_id: None,
+            request_id: None,
+            error: "PROBE-SECRET".into(),
+            created_at: "2027-01-02T00:00:00Z".into(),
+        },
+    );
+    let chat = next_kind(machine, "supervisorChat").await;
+    assert_eq!(chat["payload"]["error"], "PROBE-SECRET");
+    state.emit_desktop_event("fixtureBarrier", json!({"sessionId":"session-shared"}));
+    let first = tokio::time::timeout(Duration::from_secs(5), mirror.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let first: Value = serde_json::from_str(first.to_text().unwrap()).unwrap();
+    assert_eq!(first["event"], "fixtureBarrier", "{first}");
+
+    server.abort();
+    drop(sockets);
+    drop(owner);
+    drop(state);
+    tokio::task::spawn_blocking(move || root.close().unwrap())
+        .await
+        .unwrap();
+}

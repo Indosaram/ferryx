@@ -129,7 +129,8 @@ pub async fn mirror_session_exposed(
 }
 
 /// The one device an events socket serves. It learns only what its grant covers: a device that
-/// was never approved, or whose grant was revoked, is sent nothing.
+/// was never approved, or whose grant was revoked, is sent nothing. Every device here is a Mirror
+/// device (Machine devices are served by `machine_events`).
 pub struct DeviceView {
     pub state: Arc<RemoteGatewayState>,
     pub device: crate::remote::auth::DeviceInfo,
@@ -143,6 +144,18 @@ impl DeviceView {
             .device_grants
             .grant_for(&self.device.id)
             .is_some()
+    }
+
+    /// Whether a frame that names no session may reach this device. Such a frame speaks for the
+    /// whole host, so the grant must hold nothing of it back. The owner's supervisor chat never
+    /// does: a Mirror device is refused it on every other surface too.
+    fn hears_host_event(&self, event: Option<&str>) -> bool {
+        event != Some(ferryx_hub_proto::supervisor_chat::SUPERVISOR_CHAT_EVENT)
+            && self
+                .state
+                .device_grants
+                .grant_for(&self.device.id)
+                .is_some_and(|grant| grant.covers_every_local_pane())
     }
 
     fn selection_frame(&self) -> Option<String> {
@@ -177,13 +190,14 @@ impl DeviceView {
             return None;
         }
         let Ok(message) = serde_json::from_str::<serde_json::Value>(&frame) else {
-            return Some(frame);
+            return self.hears_host_event(None).then_some(frame);
         };
         if message["event"] != REMOTE_ACTIVE_SELECTION_CHANGED_EVENT {
-            return match message["payload"]["sessionId"].as_str() {
-                Some(session_id) if !self.sees_session(session_id).await => None,
-                _ => Some(frame),
+            let seen = match message["payload"]["sessionId"].as_str() {
+                Some(session_id) => self.sees_session(session_id).await,
+                None => self.hears_host_event(message["event"].as_str()),
             };
+            return seen.then_some(frame);
         }
         if self.state.device_selection(&self.device.id).is_some() {
             return self.selection_frame();
@@ -225,7 +239,8 @@ pub async fn handle_events_socket(
             return;
         }
     }
-    for handoff in pending_handoffs.into_iter().filter(|_| view.granted()) {
+    let hears_handoffs = view.hears_host_event(Some(BROWSER_HANDOFF_CHANGED_EVENT));
+    for handoff in pending_handoffs.into_iter().filter(|_| hears_handoffs) {
         let snapshot = serde_json::to_string(&RemoteEventMessage {
             event: BROWSER_HANDOFF_CHANGED_EVENT.to_string(),
             payload: serde_json::to_value(handoff).unwrap_or(serde_json::Value::Null),
