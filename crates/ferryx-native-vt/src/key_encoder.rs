@@ -124,6 +124,11 @@ pub fn encode_key_event_with_option_as_alt(
         );
     }
 
+    // Keep the UTF-8 stack buffer alive past `event_guard`'s drop and both
+    // `ghostty_key_encoder_encode` calls because `ghostty_key_event_set_utf8`
+    // stores a non-owning pointer to it.
+    let mut char_buf = [0u8; 4];
+
     let mut event_raw: GhosttyKeyEvent = std::ptr::null_mut();
     // SAFETY: Category: Foreign Resource Allocation. Creates new key event.
     let res = unsafe { ghostty_key_event_new(std::ptr::null(), &mut event_raw) };
@@ -156,7 +161,6 @@ pub fn encode_key_event_with_option_as_alt(
             ghostty_key_event_set_utf8(event_guard.0.as_ptr(), text.as_ptr(), text.len());
         } else if let KeyCode::Character(c) = event.key {
             if !event.modifiers.ctrl && !event.modifiers.super_key {
-                let mut char_buf = [0u8; 4];
                 let encoded = c.encode_utf8(&mut char_buf);
                 validate_utf8_for_key_event(encoded)?;
                 ghostty_key_event_set_utf8(event_guard.0.as_ptr(), encoded.as_ptr(), encoded.len());
@@ -213,5 +217,54 @@ pub fn encode_key_event_with_option_as_alt(
     } else {
         NativeTerminalError::from_c_result(res, "ghostty_key_encoder_encode")?;
         Ok(Vec::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::engine::TerminalEngine;
+    use crate::key::{KeyAction, KeyCode, KeyEvent, KeyModifiers};
+    use crate::NativeTerminal;
+
+    #[test]
+    fn encodes_keys_with_ascii_korean_and_long_text() {
+        let term = NativeTerminal::new(80, 24).expect("create terminal");
+
+        let ascii_char = KeyEvent::new(KeyCode::Character('a'), KeyAction::Press);
+        let bytes = term.encode_key(&ascii_char).expect("encode ASCII char");
+        assert_eq!(bytes, b"a");
+
+        let ascii_text = KeyEvent {
+            key: KeyCode::Unidentified,
+            action: KeyAction::Press,
+            modifiers: KeyModifiers::default(),
+            utf8: Some("hello".to_string()),
+        };
+        let bytes = term.encode_key(&ascii_text).expect("encode ASCII text");
+        assert_eq!(bytes, b"hello");
+
+        let korean_char = KeyEvent::new(KeyCode::Character('한'), KeyAction::Press);
+        let bytes = term.encode_key(&korean_char).expect("encode Korean char");
+        assert_eq!(bytes, "한".as_bytes());
+
+        let korean_text = KeyEvent {
+            key: KeyCode::Unidentified,
+            action: KeyAction::Press,
+            modifiers: KeyModifiers::default(),
+            utf8: Some("안녕하세요".to_string()),
+        };
+        let bytes = term.encode_key(&korean_text).expect("encode Korean text");
+        assert_eq!(bytes, "안녕하세요".as_bytes());
+
+        let long_str = "ferryx-key-".repeat(20);
+        assert!(long_str.len() > 128);
+        let long_text = KeyEvent {
+            key: KeyCode::Unidentified,
+            action: KeyAction::Press,
+            modifiers: KeyModifiers::default(),
+            utf8: Some(long_str.clone()),
+        };
+        let bytes = term.encode_key(&long_text).expect("encode long text");
+        assert_eq!(bytes, long_str.as_bytes());
     }
 }
