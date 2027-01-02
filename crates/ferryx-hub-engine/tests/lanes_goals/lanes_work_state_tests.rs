@@ -527,8 +527,6 @@ async fn a_pane_that_dies_under_the_owners_pause_ends_its_run_and_starts_nothing
     assert!(ended.has_block(BlockKind::OwnerPause));
     assert!(ended.has_block(BlockKind::UnknownSend));
     assert_eq!(rig.lane_status(&lane).await, "blocked");
-    let mut conn = rig.pool.acquire().await.unwrap();
-    drop(conn);
     // A second pass finds the end recorded and reports nothing again.
     let again = reconcile_open_lanes(
         &rig.pool,
