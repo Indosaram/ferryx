@@ -678,6 +678,8 @@ fn write_private_and_swap(
 ) -> Result<(), PairingStoreError> {
     use std::io::Write;
     let result = (|| -> io::Result<()> {
+        // Restrict ACL/mode before writing secret bytes so no plaintext exists with inherited ACLs.
+        set_private_permissions(temporary_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -1478,11 +1480,17 @@ fn set_private_permissions(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
-        let principal = current_windows_sid_principal()
-            .or_else(|| std::env::var("USERNAME").ok().filter(|u| !u.is_empty()))
-            .ok_or_else(|| io::Error::other("could not resolve current Windows user for ACL"))?;
+        let principal = current_windows_sid_principal().ok_or_else(|| {
+            io::Error::other("could not resolve current Windows user SID for ACL")
+        })?;
         let grant = format!("{principal}:(F)");
-        let status = std::process::Command::new("icacls")
+        let icacls = std::env::var_os("SystemRoot")
+            .filter(|root| !root.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("System32")
+            .join("icacls.exe");
+        let status = std::process::Command::new(icacls)
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .arg(path)
             .args(["/inheritance:r", "/grant:r", &grant])
@@ -1567,24 +1575,30 @@ fn current_windows_sid_principal() -> Option<String> {
             &mut needed,
         );
     }
-    if needed == 0 {
+    let min_size = std::mem::size_of::<SidAndAttributes>();
+    if (needed as usize) < min_size {
         return None;
     }
-    let mut buf = vec![0u8; needed as usize];
+    let word_size = std::mem::size_of::<usize>();
+    let mut buf = vec![0usize; (needed as usize).div_ceil(word_size)];
+    let buf_bytes = u32::try_from(buf.len().checked_mul(word_size)?).ok()?;
+    let mut written = 0u32;
     if unsafe {
         GetTokenInformation(
             token,
             TOKEN_USER_CLASS,
             buf.as_mut_ptr().cast(),
-            needed,
-            &mut needed,
+            buf_bytes,
+            &mut written,
         )
     } == 0
+        || (written as usize) < min_size
     {
         return None;
     }
-    // SAFETY: `GetTokenInformation(TokenUser)` initializes a `TOKEN_USER` whose first field is `SidAndAttributes`.
-    let sid = unsafe { (*(buf.as_ptr().cast::<SidAndAttributes>())).sid };
+    // SAFETY: `buf` is `usize`-aligned (satisfying `SidAndAttributes` alignment) and `GetTokenInformation`
+    // initialized at least `size_of::<SidAndAttributes>()` bytes of `TOKEN_USER`.
+    let sid = unsafe { (*buf.as_ptr().cast::<SidAndAttributes>()).sid };
     if sid.is_null() {
         return None;
     }

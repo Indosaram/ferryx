@@ -537,17 +537,32 @@ echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 
 test("suiteMatchesOs honours #[cfg(...)] attributes on mod declarations in integration.rs", () => {
   const integrationRs = `
+pub(crate) mod support {
+    #[allow(dead_code, unused_imports)]
+    pub mod paired_daemon_fixture;
+}
 #[cfg(windows)]
 mod q4_windows_paths;
-#[cfg(target_os = "macos")]
+#[cfg(all(
+    feature = "native-terminal",
+    target_os = "macos",
+))]
 mod keeper_adopt_real_launchd;
+#[cfg(unix)]
+mod paired_daemon_fixture;
 mod portable_suite;
 `;
   const plainSrc = () => "fn test_without_inner_cfg() {}\n";
+  const innerWindowsSrc = () => "#[cfg(windows)]\nfn helper() {}\n";
   expect(suiteMatchesOs("q4_windows_paths", integrationRs, plainSrc, "win32")).toBe(true);
   expect(suiteMatchesOs("q4_windows_paths", integrationRs, plainSrc, "darwin")).toBe(false);
+  expect(suiteMatchesOs("q4_windows_paths", integrationRs, plainSrc, "linux")).toBe(false);
   expect(suiteMatchesOs("keeper_adopt_real_launchd", integrationRs, plainSrc, "darwin")).toBe(true);
   expect(suiteMatchesOs("keeper_adopt_real_launchd", integrationRs, plainSrc, "win32")).toBe(false);
+  // Top-level `#[cfg(unix)] mod paired_daemon_fixture;` must not match indented `support::paired_daemon_fixture`
+  // and must exclude Windows even if the suite source mentions `#[cfg(windows)]`.
+  expect(suiteMatchesOs("paired_daemon_fixture", integrationRs, innerWindowsSrc, "win32")).toBe(false);
+  expect(suiteMatchesOs("paired_daemon_fixture", integrationRs, innerWindowsSrc, "linux")).toBe(true);
   expect(suiteMatchesOs("portable_suite", integrationRs, plainSrc, "linux")).toBe(true);
   expect(suiteMatchesOs("portable_suite", integrationRs, plainSrc, "win32")).toBe(false);
 });

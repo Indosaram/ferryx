@@ -384,15 +384,33 @@ export const defaultTauriMailTransport: MailTransport = {
     const options = reauthorizeAccountId ? { reauthorize_account_id: reauthorizeAccountId } : {};
     const started = await tauriCallMail("OAuthLoopbackSignIn", [provider, JSON.stringify(options)]);
     if (!started.ok) return { ok: false, errorJson: started.resultJson, state: "" };
+    let parsed: { state?: string; auth_url?: string };
     try {
-      const parsed = JSON.parse(started.resultJson) as { state?: string; auth_url?: string };
-      if (!parsed.auth_url || !parsed.state) {
-        return { ok: false, errorJson: "OAuth start returned no URL", state: "" };
-      }
+      parsed = JSON.parse(started.resultJson) as { state?: string; auth_url?: string };
+    } catch {
+      return { ok: false, errorJson: "OAuth start returned invalid response", state: "" };
+    }
+    if (!parsed.auth_url || !parsed.state) {
+      return { ok: false, errorJson: "OAuth start returned no URL", state: "" };
+    }
+    let validOAuthUrl = false;
+    try {
+      const url = new URL(parsed.auth_url);
+      const loopbackHost = url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "[::1]";
+      validOAuthUrl = url.protocol === "https:" || (url.protocol === "http:" && loopbackHost);
+    } catch {
+      validOAuthUrl = false;
+    }
+    if (!validOAuthUrl) {
+      await tauriCallMail("OAuthCancel", [parsed.state]).catch(() => undefined);
+      return { ok: false, errorJson: "OAuth start returned a disallowed URL scheme", state: "" };
+    }
+    try {
       await invoke("cmd_browser_open_external", { url: parsed.auth_url });
       return { ok: true, errorJson: "", state: parsed.state };
-    } catch {
-      return { ok: false, errorJson: "OAuth start returned no URL", state: "" };
+    } catch (error) {
+      await tauriCallMail("OAuthCancel", [parsed.state]).catch(() => undefined);
+      return { ok: false, errorJson: toIpcError(error).message, state: "" };
     }
   },
   async cancelOAuth(state: string) {

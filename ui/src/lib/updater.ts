@@ -115,13 +115,30 @@ export function registerWindowCloseGuard(listener: CloseGuardListener): () => vo
   };
 }
 
-export async function flushCloseGuards(): Promise<void> {
-  for (const listener of closeGuardListeners) {
-    try {
-      await listener();
-    } catch (e) {
-      console.error("Window close guard execution failed:", e);
+export async function flushCloseGuards(timeoutMs?: number): Promise<void> {
+  const run = async () => {
+    for (const listener of [...closeGuardListeners]) {
+      try {
+        await listener();
+      } catch (e) {
+        console.error("Window close guard execution failed:", e);
+      }
     }
+  };
+  if (timeoutMs === undefined) {
+    await run();
+    return;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      run(),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
 
@@ -399,9 +416,10 @@ async function installStagedUpdate(): Promise<boolean> {
   setStatus({ state: "downloading", version, releaseNotes, downloadProgress: 1, installing: true });
   try {
     // On Windows, Tauri's passive NSIS installer terminates the running app inside
-    // `cmd_updater_install` before `relaunchApp()` runs, so flush close guards first.
+    // `cmd_updater_install` before `relaunchApp()` runs, so flush close guards first with a
+    // bounded timeout so a stuck persistence IPC cannot wedge update installation.
     if (isWindowsHost()) {
-      await flushCloseGuards();
+      await flushCloseGuards(2500);
     }
     await invoke("cmd_updater_install");
   } catch (error) {

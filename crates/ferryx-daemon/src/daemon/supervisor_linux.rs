@@ -918,7 +918,8 @@ pub(crate) fn start(name: &str) -> Result<(), String> {
 }
 
 /// [`register_generation_with`] for the real user manager. Never `--now`, `start`, or `restart`:
-/// a running daemon keeps its process and PTYs.
+/// a running daemon keeps its process and PTYs. Syncs the unit's secret env file so rolled-back
+/// or newly enabled generations retain `FERRYX_MACHINE_TOKEN` / hub tokens.
 #[cfg(target_os = "linux")]
 pub(crate) fn register_for_login(
     base: &str,
@@ -928,17 +929,35 @@ pub(crate) fn register_for_login(
 ) -> Result<bool, String> {
     let vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     let content = render_unit(executable, &vars)?;
+    if let Err(error) = sync_secret_env(name, &vars) {
+        tracing::warn!(%error, unit = %name, "Could not update the daemon secret env file");
+    }
     register_generation_with(&UserSystemctl, base, name, path, &content)
 }
 
 /// `disable --now` and delete every generation unit of `base` in `unit_dir` as well as the legacy
-/// `<base>.service` unit file; missing units are success.
+/// `<base>.service` unit file; missing units are success. Even on partial failure, still reloads
+/// systemd for any removed units and reports both what was removed and any errors encountered.
 pub fn uninstall_all_with(
     systemctl: &dyn Systemctl,
     unit_dir: &Path,
     base: &str,
 ) -> Result<Vec<String>, String> {
+    let (removed, errors) = uninstall_all_best_effort(systemctl, unit_dir, base);
+    if errors.is_empty() {
+        Ok(removed)
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
+fn uninstall_all_best_effort(
+    systemctl: &dyn Systemctl,
+    unit_dir: &Path,
+    base: &str,
+) -> (Vec<String>, Vec<String>) {
     let mut removed = Vec::new();
+    let mut errors = Vec::new();
     let mut units: Vec<(String, PathBuf)> = generation_units_in(unit_dir, base);
     let legacy_path = unit_dir.join(format!("{base}.service"));
     if legacy_path.exists() || units.is_empty() {
@@ -948,18 +967,24 @@ pub fn uninstall_all_with(
         let unit = format!("{name}.service");
         if let Err(error) = systemctl.run(&["disable", "--now", &unit]) {
             if path.exists() {
-                return Err(error);
+                errors.push(error);
+                continue;
             }
         }
         match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("Failed to remove the systemd user unit: {error}")),
+            Ok(()) => removed.push(name),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => removed.push(name),
+            Err(error) => {
+                errors.push(format!("Failed to remove the systemd user unit: {error}"));
+            }
         }
-        removed.push(name);
     }
-    systemctl.run(&["daemon-reload"])?;
-    Ok(removed)
+    if !removed.is_empty() || errors.is_empty() {
+        if let Err(error) = systemctl.run(&["daemon-reload"]) {
+            errors.push(error);
+        }
+    }
+    (removed, errors)
 }
 
 /// `disable --now` and delete all generation units of `base` plus the legacy base unit.
@@ -968,10 +993,17 @@ pub(crate) fn uninstall(name: &str, path: &Path) -> Result<(), String> {
     let unit_dir = path
         .parent()
         .ok_or_else(|| format!("Invalid systemd unit path: {}", path.display()))?;
-    for removed in uninstall_all_with(&UserSystemctl, unit_dir, name)? {
-        remove_secret_env(&removed)?;
+    let (removed, mut errors) = uninstall_all_best_effort(&UserSystemctl, unit_dir, name);
+    for unit in removed {
+        if let Err(error) = remove_secret_env(&unit) {
+            errors.push(error);
+        }
     }
-    Ok(())
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 /// Migrates the legacy single unit `name` (`ferryx-daemon`, or the QA base) at `path` for the

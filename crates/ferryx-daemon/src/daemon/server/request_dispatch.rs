@@ -3095,7 +3095,14 @@ impl DaemonServer {
                         Err(error) => Some(format!("Agent integration setting task failed: {error}")),
                     };
                     match failure {
-                        None => DaemonResponse::AgentIntegrationOk { enabled },
+                        None => {
+                            if enabled {
+                                self.spawn_git_guard_staging();
+                            } else {
+                                self.session_service.clear_git_guard_staging();
+                            }
+                            DaemonResponse::AgentIntegrationOk { enabled }
+                        }
                         Some(message) => DaemonResponse::Error {
                             message,
                             code: Some(crate::daemon::protocol::AGENT_INTEGRATION_ERROR_CODE.into()),

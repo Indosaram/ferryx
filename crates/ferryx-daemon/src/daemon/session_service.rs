@@ -1538,6 +1538,10 @@ impl DaemonSessionService {
         *self.git_guard_staging.write() = Some(staged);
     }
 
+    pub(super) fn clear_git_guard_staging(&self) {
+        *self.git_guard_staging.write() = None;
+    }
+
     /// Releases a terminal's observed agent state, on the legacy peer that still owns it when
     /// there is one. A pane the supervisor's hub launched is left as it is, whoever asks.
     pub(super) async fn reset_agent_state(
@@ -7369,21 +7373,23 @@ impl DaemonSessionService {
         if pane_options.account_id.is_some() && pane_options.resolved_account_home.is_none() {
             return Err(SpawnError::Other("ACCOUNT_HOME_UNRESOLVED".into()));
         }
-        if let Some(staged) = self.git_guard_staging.read().clone() {
-            if pane_options.guard_snapshot_path.is_none() {
-                pane_options.guard_snapshot_path = staged.guard_snapshot_path;
-            }
-            if pane_options.git_shim_dir.is_none() {
-                pane_options.git_shim_dir = staged.git_shim_dir;
-            }
-            if pane_options.real_git_path.is_none() {
-                pane_options.real_git_path = staged.real_git_path;
-            }
-            if pane_options.git_hooks_dir.is_none() {
-                pane_options.git_hooks_dir = staged.git_hooks_dir;
-            }
-            if pane_options.attribution_bin.is_none() {
-                pane_options.attribution_bin = staged.attribution_bin;
+        if self.terminal_service.agent_integration_enabled() {
+            if let Some(staged) = self.git_guard_staging.read().clone() {
+                if pane_options.guard_snapshot_path.is_none() {
+                    pane_options.guard_snapshot_path = staged.guard_snapshot_path;
+                }
+                if pane_options.git_shim_dir.is_none() {
+                    pane_options.git_shim_dir = staged.git_shim_dir;
+                }
+                if pane_options.real_git_path.is_none() {
+                    pane_options.real_git_path = staged.real_git_path;
+                }
+                if pane_options.git_hooks_dir.is_none() {
+                    pane_options.git_hooks_dir = staged.git_hooks_dir;
+                }
+                if pane_options.attribution_bin.is_none() {
+                    pane_options.attribution_bin = staged.attribution_bin;
+                }
             }
         }
         let SpawnOptions {
@@ -8002,10 +8008,15 @@ impl DaemonSessionService {
                             return Err("SESSION_EXPIRED".to_string().into());
                         }
                         let pid = parent.pid().ok_or("SESSION_EXPIRED".to_string())?;
+                        #[cfg(windows)]
                         let resolved = terminal_service
                             .output_hub()
                             .session_pwd(parent_id)
                             .or_else(|| ferryx_foundation::util::process_cwd(pid))
+                            .ok_or("CWD_UNAVAILABLE".to_string())?;
+                        #[cfg(not(windows))]
+                        let resolved = ferryx_foundation::util::process_cwd(pid)
+                            .or_else(|| terminal_service.output_hub().session_pwd(parent_id))
                             .ok_or("CWD_UNAVAILABLE".to_string())?;
                         Some(
                             resolved

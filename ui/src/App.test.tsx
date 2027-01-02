@@ -1132,7 +1132,7 @@ describe("App project workspace flow", () => {
       }
     });
 
-    async function mountCloseAction(route: "Ctrl+W" | "native menu") {
+    async function mountCloseAction(route: "Ctrl+Shift+W" | "native menu") {
       // Subscribe before mounting to the actual production menu registration, not a timer tick.
       let registered!: (handler: () => void) => void;
       const ready = new Promise<() => void>((resolve) => { registered = resolve; });
@@ -1154,7 +1154,7 @@ describe("App project workspace flow", () => {
           if (route === "native menu") act(() => { handler(); });
           else {
             const event = new KeyboardEvent("keydown", {
-              key: "w", code: "KeyW", ctrlKey: true, metaKey: false, bubbles: true, cancelable: true,
+              key: "w", code: "KeyW", ctrlKey: true, shiftKey: true, metaKey: false, bubbles: true, cancelable: true,
             });
             act(() => { window.dispatchEvent(event); });
             expect(event.defaultPrevented).toBe(true);
@@ -1183,7 +1183,7 @@ describe("App project workspace flow", () => {
       };
     }
 
-    describe.each(["Ctrl+W", "native menu"] as const)("%s", (route) => {
+    describe.each(["Ctrl+Shift+W", "native menu"] as const)("%s", (route) => {
       it.each([true, false].flatMap((tagged) => [true, false].flatMap((pinned) =>
         [true, false].map((split) => ({ tagged, pinned, split })),
       )))("targets only the focused pane: tagged=$tagged pinned=$pinned split=$split", async ({ tagged, pinned, split }) => {

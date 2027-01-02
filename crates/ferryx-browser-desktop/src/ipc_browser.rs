@@ -5538,16 +5538,34 @@ pub async fn cmd_browser_engine_install_bundled<R: tauri::Runtime>(
     let inactive = engine_inactive_reason(&app);
     Ok(engine_install::mark_inactive(status, inactive))
 }
-/// Removes every installed engine; stops running engine processes first so locked executables
-/// on Windows do not fail directory removal with a sharing violation.
+/// Removes every installed engine; closes open Chromium tabs, stops running/exiting engine
+/// processes, and releases desktop profile locks first so locked executables on Windows do not
+/// fail directory removal with a sharing violation.
 pub async fn cmd_browser_engine_remove<R: tauri::Runtime>(
     app: AppHandle<R>,
 ) -> Result<crate::browser::engine_install::EngineStatus, IpcError> {
     use crate::browser::engine_install;
     let _guard = ENGINE_PROVISION_LOCK.lock().await;
+    if let Some(manager) = app.try_state::<Arc<BrowserManager>>() {
+        let chromium_tabs: Vec<String> = manager
+            .list_sessions()
+            .into_iter()
+            .filter(|session| session.engine == crate::browser::BrowserEngine::Chromium)
+            .map(|session| session.browser_id)
+            .collect();
+        for browser_id in chromium_tabs {
+            let _ = close_browser_session(&app, manager.inner(), &browser_id, None).await;
+        }
+    }
     let data_dir = engine_data_dir(&app)?;
     ferryx_foundation::blocking::run_blocking(move || {
-        crate::browser::cef_engine::stop_all_engines(std::time::Duration::from_secs(3));
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        let _ops = DESKTOP_PROFILE_LOCK_OPS.lock();
+        #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+        {
+            crate::browser::cef_engine::stop_all_engines(std::time::Duration::from_secs(3));
+            DESKTOP_PROFILE_LOCKS.lock().clear();
+        }
         engine_install::remove_all(&data_dir).map_err(engine_install_error)?;
         Ok(engine_install::status(&data_dir, ENGINE_EXECUTABLE))
     })

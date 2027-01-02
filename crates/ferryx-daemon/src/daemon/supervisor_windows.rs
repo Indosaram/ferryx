@@ -1129,6 +1129,12 @@ pub mod platform {
         register_staged_for_login(env, &staged)
     }
 
+    /// Registers a rolled-back generation for the next logon without garbage-collecting or
+    /// pruning newer generations so the user can roll forward again later.
+    pub fn register_staged_for_rollback(env: Env<'_>, staged: &StagedRuntime) -> Result<bool> {
+        register_for_login_with(env, staged, &mut SystemScheduler)
+    }
+
     /// [`register_for_login`] for an already staged generation (the running daemon's own).
     pub fn register_staged_for_login(env: Env<'_>, staged: &StagedRuntime) -> Result<bool> {
         let changed = register_for_login_with(env, staged, &mut SystemScheduler)?;

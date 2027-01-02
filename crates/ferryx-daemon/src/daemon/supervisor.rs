@@ -983,11 +983,7 @@ pub mod backend {
 
     /// The Store owns an MSIX install's lifecycle, so it never gets a task.
     pub fn install_supported() -> bool {
-        #[cfg(feature = "desktop-host")]
-        let managed_externally = windows_store_managed_externally();
-        #[cfg(not(feature = "desktop-host"))]
-        let managed_externally = false;
-        task::supported_for_install(managed_externally)
+        task::supported_for_install(windows_store_managed_externally())
     }
 
     /// The Task Scheduler is part of every supported Windows install.
@@ -1140,6 +1136,18 @@ pub mod backend {
         register_unit_for_login(&base, &name, &path, &staged.executable)
     }
 
+    /// Registers a rolled-back generation for login without retiring, garbage-collecting, or
+    /// pruning newer generations so the user can roll forward again later.
+    pub fn register_staged_for_rollback(
+        env: Env<'_>,
+        staged: &runtime_stage::StagedRuntime,
+    ) -> Result<bool> {
+        let (base, base_path) = unit(env)?;
+        let name = supervisor_linux::generation_unit_name(&base, &staged.key)?;
+        let path = base_path.with_file_name(format!("{name}.service"));
+        supervisor_linux::register_for_login(&base, &name, &path, &staged.executable)
+    }
+
     fn register_unit_for_login(base: &str, name: &str, path: &Path, staged: &Path) -> Result<bool> {
         let rewritten = supervisor_linux::register_for_login(base, name, path, staged)?;
         if let Some(unit_dir) = path.parent() {
@@ -1175,14 +1183,38 @@ pub mod backend {
         supervisor_linux::migrate_legacy_unit(&name, &path, *owner == OwnerState::Absent)
     }
 
+    fn generation_sort_key(base: &str, name: &str) -> (Vec<u64>, String) {
+        let key = name.strip_prefix(&format!("{base}-")).unwrap_or(name);
+        let version_part = key.split('-').next().unwrap_or("");
+        let nums: Vec<u64> = version_part
+            .split('.')
+            .filter_map(|part| part.parse::<u64>().ok())
+            .collect();
+        (nums, name.to_string())
+    }
+
     pub fn reload(env: Env<'_>) -> Result<()> {
         let (base, path) = unit(env)?;
         let target = path
             .parent()
             .and_then(|dir| {
-                supervisor_linux::generation_units_in(dir, &base)
-                    .into_iter()
-                    .last()
+                let units = supervisor_linux::generation_units_in(dir, &base);
+                if units.is_empty() {
+                    return None;
+                }
+                let wants_dir = dir.join("default.target.wants");
+                let enabled: Vec<_> = units
+                    .iter()
+                    .filter(|(name, _)| {
+                        std::fs::symlink_metadata(wants_dir.join(format!("{name}.service"))).is_ok()
+                    })
+                    .cloned()
+                    .collect();
+                let pool = if enabled.is_empty() { units } else { enabled };
+                pool.into_iter()
+                    .max_by(|(a, _), (b, _)| {
+                        generation_sort_key(&base, a).cmp(&generation_sort_key(&base, b))
+                    })
                     .map(|(name, _)| name)
             })
             .unwrap_or(base);

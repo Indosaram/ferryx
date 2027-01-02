@@ -593,27 +593,35 @@ export function quoteShellPath(
         : !path.startsWith("/") && (looksWindowsPath || isWindowsHost()));
 
   if (isWindowsTarget) {
+    // Strip CR/LF so pasted Windows paths can never break out of quoting and execute a second line.
+    const clean = path.replace(/[\r\n]+/g, "");
+    // Double trailing backslashes before a closing `"` so Win32 `CommandLineToArgvW` / MSVCRT
+    // does not interpret `\"` as an escaped quote.
+    const escapeDoubleQuoted = (value: string) =>
+      `"${value.replace(/"/g, '""').replace(/\\+$/, (slashes) => slashes + slashes)}"`;
+
     if (options?.shellKind === "cmd") {
-      if (/[\s"&|<>^()%!]/.test(path)) {
-        return `"${path.replace(/"/g, '""')}"`;
+      if (/[\s"&|<>^()%!,;=]/.test(clean)) {
+        return escapeDoubleQuoted(clean);
       }
-      return path;
+      return clean;
     }
-    if (options?.shellKind === "powershell" || /[$`]/.test(path)) {
-      if (/[\s'"$`!*?[\]();&|<>#]/.test(path)) {
-        return `'${path.replace(/'/g, "''")}'`;
+    if (options?.shellKind === "powershell") {
+      if (/[\s'"$`!*?[\]();&|<>#,{}@]/.test(clean)) {
+        return `'${clean.replace(/'/g, "''")}'`;
       }
-      return path;
+      return clean;
     }
-    // Without `$` or backticks, double-quoting works cleanly in both PowerShell and cmd.exe
-    // while keeping unquoted simple paths (`C:\Users\dev\a.png`) intact.
-    if (/[\s'"&|<>^()%!;]/.test(path)) {
-      return `"${path.replace(/"/g, '""')}"`;
+    // When the target Windows shell is unknown, always double-quote (never single-quote, which
+    // `cmd.exe` ignores and splits on `&`/`|`/`>`/spaces) whenever any cmd or PowerShell
+    // metacharacter is present.
+    if (/[\s'"&|<>^()%!,;=*?[\]{}@#$`]/.test(clean)) {
+      return escapeDoubleQuoted(clean);
     }
-    return path;
+    return clean;
   }
 
-  if (/[\s'"\\$`!*?[\]();&|<>]/.test(path)) {
+  if (/[\s'"\\$`!*?[\]();&|<>\r\n]/.test(path)) {
     return `'${path.replace(/'/g, `'\\''`)}'`;
   }
   return path;

@@ -70,31 +70,47 @@ impl Session {
         ])
     }
 
+    fn uncached_proxy<'a>(
+        &'a self,
+        path: &'a str,
+        iface: &'a str,
+    ) -> Result<Proxy<'a>, KeystoreError> {
+        zbus::blocking::proxy::Builder::<Proxy<'_>>::new(&self.connection)
+            .destination(DEST)
+            .map_err(failed)?
+            .path(path)
+            .map_err(failed)?
+            .interface(iface)
+            .map_err(failed)?
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .map_err(failed)
+    }
+
     /// Ensures the default Secret Service collection is unlocked before searching or storing.
     /// Never silently treats a locked keyring as empty (which would risk overwriting or
     /// quarantining encrypted stores).
     fn ensure_default_collection_unlocked(&self) -> Result<(), KeystoreError> {
-        let collection = self.proxy(DEFAULT_COLLECTION, COLLECTION_IFACE)?;
-        let locked: bool = match collection.get_property("Locked") {
-            Ok(value) => value,
-            // Some minimal providers do not expose the default alias until an item is created;
-            // SearchItems still reports locked items below.
-            Err(_) => return Ok(()),
-        };
+        let service = self.proxy(SERVICE_PATH, SERVICE_IFACE)?;
+        let canonical: OwnedObjectPath =
+            service.call("ReadAlias", &("default",)).map_err(failed)?;
+        if canonical.as_str() == NO_PROMPT {
+            // No default collection alias exists yet; SearchItems/CreateItem handle creation.
+            return Ok(());
+        }
+        // Disable zbus property caching so re-checking `Locked` after `Unlock` reads live state.
+        let collection = self.uncached_proxy(canonical.as_str(), COLLECTION_IFACE)?;
+        let locked: bool = collection.get_property("Locked").map_err(failed)?;
         if !locked {
             return Ok(());
         }
-        let service = self.proxy(SERVICE_PATH, SERVICE_IFACE)?;
-        let default_path = OwnedObjectPath::try_from(DEFAULT_COLLECTION).map_err(|e| {
-            KeystoreError::Failed(format!("invalid default collection object path: {e}"))
-        })?;
         let (_unlocked, prompt): (Vec<OwnedObjectPath>, OwnedObjectPath) = service
-            .call("Unlock", &(vec![default_path],))
+            .call("Unlock", &(vec![canonical.clone()],))
             .map_err(failed)?;
         if prompt.as_str() != NO_PROMPT {
             self.prompt(&prompt)?;
         }
-        let still_locked: bool = collection.get_property("Locked").unwrap_or(true);
+        let still_locked: bool = collection.get_property("Locked").map_err(failed)?;
         if still_locked {
             return Err(KeystoreError::Failed(
                 "the Secret Service keyring is locked; unlock it to access the vault key".into(),

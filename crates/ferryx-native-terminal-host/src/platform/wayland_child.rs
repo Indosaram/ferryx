@@ -47,7 +47,7 @@ unsafe impl<const N: usize> Sync for SyncTypes<N> {}
 struct SyncMessages<const N: usize>([WlMessage; N]);
 unsafe impl<const N: usize> Sync for SyncMessages<N> {}
 
-static NO_TYPES: SyncTypes<2> = SyncTypes([std::ptr::null(); 2]);
+static NO_TYPES: SyncTypes<4> = SyncTypes([std::ptr::null(); 4]);
 static VIEWPORTER_GET_TYPES: SyncTypes<2> =
     SyncTypes([&raw const WP_VIEWPORT.0, &raw const wl_surface_interface]);
 static VIEWPORTER_REQUESTS: SyncMessages<2> = SyncMessages([
@@ -148,6 +148,7 @@ const WL_SUBCOMPOSITOR_GET_SUBSURFACE: u32 = 1;
 const WL_SUBSURFACE_DESTROY: u32 = 0;
 const WL_SUBSURFACE_SET_POSITION: u32 = 1;
 const WL_SUBSURFACE_SET_DESYNC: u32 = 5;
+const WP_VIEWPORTER_DESTROY: u32 = 0;
 const WP_VIEWPORTER_GET_VIEWPORT: u32 = 1;
 const WP_VIEWPORT_DESTROY: u32 = 0;
 const WP_VIEWPORT_SET_DESTINATION: u32 = 2;
@@ -293,7 +294,13 @@ fn bind_globals(
                 wl_proxy_destroy(globals.subcompositor);
             }
             if !globals.viewporter.is_null() {
-                wl_proxy_destroy(globals.viewporter);
+                wl_proxy_marshal_flags(
+                    globals.viewporter,
+                    WP_VIEWPORTER_DESTROY,
+                    std::ptr::null(),
+                    wl_proxy_get_version(globals.viewporter),
+                    MARSHAL_FLAG_DESTROY,
+                );
             }
         }
         return None;
@@ -354,8 +361,18 @@ impl WaylandChild {
         let Some(surface) = NonNull::new(surface) else {
             // SAFETY: releasing the globals and queue on the failure path.
             unsafe {
+                if !viewporter.is_null() {
+                    wl_proxy_marshal_flags(
+                        viewporter,
+                        WP_VIEWPORTER_DESTROY,
+                        std::ptr::null(),
+                        wl_proxy_get_version(viewporter),
+                        MARSHAL_FLAG_DESTROY,
+                    );
+                }
                 wl_proxy_destroy(subcompositor);
                 wl_proxy_destroy(compositor);
+                wl_display_flush(display);
                 wl_event_queue_destroy(queue);
             }
             return None;
@@ -417,8 +434,18 @@ impl WaylandChild {
                     wl_proxy_get_version(surface.as_ptr()),
                     MARSHAL_FLAG_DESTROY,
                 );
+                if !viewporter.is_null() {
+                    wl_proxy_marshal_flags(
+                        viewporter,
+                        WP_VIEWPORTER_DESTROY,
+                        std::ptr::null(),
+                        wl_proxy_get_version(viewporter),
+                        MARSHAL_FLAG_DESTROY,
+                    );
+                }
                 wl_proxy_destroy(subcompositor);
                 wl_proxy_destroy(compositor);
+                wl_display_flush(display);
                 wl_event_queue_destroy(queue);
             }
             return None;
@@ -587,7 +614,13 @@ impl Drop for WaylandChild {
                 MARSHAL_FLAG_DESTROY,
             );
             if !self.viewporter.is_null() {
-                wl_proxy_destroy(self.viewporter);
+                wl_proxy_marshal_flags(
+                    self.viewporter,
+                    WP_VIEWPORTER_DESTROY,
+                    std::ptr::null(),
+                    wl_proxy_get_version(self.viewporter),
+                    MARSHAL_FLAG_DESTROY,
+                );
             }
             wl_proxy_destroy(self.subcompositor);
             wl_proxy_destroy(self.compositor);

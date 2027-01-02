@@ -167,9 +167,12 @@ fn platform_bundle_fallback_candidates() -> Vec<(&'static Path, &'static str)> {
 // The daemon resolves it at boot through `prewarm_search_paths`, and a spawn waits for that
 // value at most 2 s through `await_search_paths`; both run it on a blocking worker, so a spawn
 // never makes a tokio worker wait on the login shell.
+#[cfg_attr(not(unix), allow(dead_code))]
 const LOGIN_PATH_CACHE_VERSION: u32 = 1;
+#[cfg_attr(not(unix), allow(dead_code))]
 const LOGIN_PATH_CACHE_FILE_NAME: &str = "login_path_cache.v1.json";
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct ProfileFileStamp {
     exists: bool,
@@ -178,6 +181,7 @@ struct ProfileFileStamp {
     size: Option<u64>,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct LoginPathCacheEntry {
     version: u32,
@@ -186,6 +190,7 @@ struct LoginPathCacheEntry {
     path: String,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn stamp_profile_path(path: &Path) -> ProfileFileStamp {
     match std::fs::metadata(path) {
         Ok(meta) => {
@@ -212,6 +217,7 @@ fn stamp_profile_path(path: &Path) -> ProfileFileStamp {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn collect_profile_stamps(watched_paths: &[PathBuf]) -> Vec<(String, ProfileFileStamp)> {
     watched_paths
         .iter()
@@ -224,6 +230,7 @@ fn collect_profile_stamps(watched_paths: &[PathBuf]) -> Vec<(String, ProfileFile
         .collect()
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn watched_login_profile_paths(home: Option<&Path>, zdotdir: Option<&Path>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(home) = home {
@@ -259,10 +266,12 @@ fn watched_login_profile_paths(home: Option<&Path>, zdotdir: Option<&Path>) -> V
     paths
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn default_login_path_cache_path(home: Option<&Path>) -> Option<PathBuf> {
     home.map(|h| h.join(".ferryx").join(LOGIN_PATH_CACHE_FILE_NAME))
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn read_valid_login_path_cache(
     cache_path: &Path,
     shell: &str,
@@ -280,6 +289,7 @@ fn read_valid_login_path_cache(
     Some(OsString::from(entry.path))
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn write_login_path_cache(
     cache_path: &Path,
     shell: &str,
@@ -307,6 +317,7 @@ fn write_login_path_cache(
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn resolve_login_shell_path_with_cache<F>(
     shell: &str,
     cache_path: Option<&Path>,
@@ -329,6 +340,7 @@ where
     Some(resolved)
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn login_shell_path() -> Option<OsString> {
     let shell = env::var("SHELL").ok().filter(|s| !s.trim().is_empty())?;
     let home = ferryx_foundation::runtime_paths::home_dir();
@@ -345,6 +357,7 @@ fn login_shell_path() -> Option<OsString> {
     )
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn probe_login_shell_path(shell: &str) -> Option<OsString> {
     // 2 s: a healthy non-interactive login shell resolves PATH in tens-to-hundreds
     // of ms, this OnceLock runs at most once per process, and the caller's
@@ -365,7 +378,7 @@ fn probe_login_shell_path(shell: &str) -> Option<OsString> {
     };
     let mut command = ferryx_foundation::util::no_window_command(shell);
     command
-        .args(["-lc", script])
+        .args(["-l", "-c", script])
         .env("PROMPT_EOL_MARK", "")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -446,6 +459,7 @@ fn without_controlling_terminal(command: &mut std::process::Command) {
 
 /// Windows consoles have no foreground process group for a child to take.
 #[cfg(not(unix))]
+#[allow(dead_code)]
 fn without_controlling_terminal(_command: &mut std::process::Command) {}
 
 pub fn resolve_binary(name: &str, search_paths: &[PathBuf]) -> Option<PathBuf> {

@@ -406,9 +406,43 @@ fn io_error(error: anyhow::Error) -> std::io::Error {
     std::io::Error::new(kind, error.to_string())
 }
 
+/// Wraps a Windows `.cmd`/`.bat` shim invocation in `powershell.exe -EncodedCommand` so
+/// paths containing spaces, parentheses (`Program Files (x86)`), or `cmd.exe` metacharacters
+/// (`&`, `|`, `<`, `>`, `^`, `%`) never break or inject commands through `ArgvQuote`.
+#[cfg(any(windows, test))]
+fn wrap_windows_batch_shim(full: &Path, args: &[OsString]) -> (OsString, Vec<OsString>) {
+    let ps_quote = |value: &str| format!("'{}'", value.replace('\'', "''"));
+    let mut script = format!("& {}", ps_quote(&full.to_string_lossy()));
+    for arg in args {
+        script.push(' ');
+        script.push_str(&ps_quote(&arg.to_string_lossy()));
+    }
+    let encoded = ferryx_foundation::util::powershell_encoded_command(&script);
+    let powershell = std::env::var_os("SystemRoot")
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from)
+        .map(|root| {
+            root.join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .filter(|candidate| candidate.is_file())
+        .map(PathBuf::into_os_string)
+        .unwrap_or_else(|| OsString::from("powershell.exe"));
+    (
+        powershell,
+        vec![
+            OsString::from("-NoProfile"),
+            OsString::from("-NonInteractive"),
+            OsString::from("-EncodedCommand"),
+            OsString::from(encoded),
+        ],
+    )
+}
+
 /// Resolves the Claude executable on Windows, supporting native `claude.exe` as well as npm
-/// global shims (`claude.cmd` / `claude.bat`) which `CreateProcessW` cannot launch directly
-/// without `cmd.exe /d /c`.
+/// global shims (`claude.cmd` / `claude.bat`) which `CreateProcessW` cannot launch directly.
 #[cfg(any(windows, test))]
 fn resolve_windows_claude_in_paths(
     program: &OsString,
@@ -446,11 +480,12 @@ fn resolve_windows_claude_in_paths(
             .unwrap_or_default()
     };
 
-    for name in &candidate_names {
-        let candidate_name = Path::new(name)
-            .file_name()
-            .unwrap_or_else(|| std::ffi::OsStr::new(name));
-        for dir in &dirs {
+    // Preserve Windows PATH directory precedence: check `.exe > .cmd > .bat` within each dir.
+    for dir in &dirs {
+        for name in &candidate_names {
+            let candidate_name = Path::new(name)
+                .file_name()
+                .unwrap_or_else(|| std::ffi::OsStr::new(name));
             let full = dir.join(candidate_name);
             if full.is_file() {
                 let is_batch = full
@@ -460,12 +495,7 @@ fn resolve_windows_claude_in_paths(
                         ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
                     });
                 if is_batch {
-                    let mut wrapped = Vec::with_capacity(args.len() + 3);
-                    wrapped.push(OsString::from("/d"));
-                    wrapped.push(OsString::from("/c"));
-                    wrapped.push(full.into_os_string());
-                    wrapped.extend(args.iter().cloned());
-                    return Some((OsString::from("cmd.exe"), wrapped));
+                    return Some(wrap_windows_batch_shim(&full, args));
                 }
                 return Some((full.into_os_string(), args.to_vec()));
             }
@@ -767,26 +797,48 @@ mod tests {
 
     #[test]
     fn resolve_windows_claude_prefers_exe_and_wraps_cmd_shims() {
-        let dir = tempfile::tempdir().unwrap();
-        let cmd_shim = dir.path().join("claude.cmd");
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let cmd_shim = dir1.path().join("claude.cmd");
         std::fs::write(&cmd_shim, "@echo off\r\n").unwrap();
-        let path_var = std::env::join_paths([dir.path()]).unwrap();
-        let args = vec![OsString::from("--settings"), OsString::from("probe.json")];
+        let later_exe = dir2.path().join("claude.exe");
+        std::fs::write(&later_exe, b"MZ").unwrap();
+        let path_var = std::env::join_paths([dir1.path(), dir2.path()]).unwrap();
+        let args = vec![
+            OsString::from("--settings"),
+            OsString::from("a & b's probe.json"),
+        ];
 
+        // Earlier PATH dir's `.cmd` wins over a later PATH dir's `.exe`.
         let (prog, resolved_args) =
             resolve_windows_claude_in_paths(&OsString::from("claude.exe"), &args, Some(&path_var))
                 .expect("should resolve claude.cmd shim");
-        assert_eq!(prog, OsString::from("cmd.exe"));
-        assert_eq!(resolved_args[0], OsString::from("/d"));
-        assert_eq!(resolved_args[1], OsString::from("/c"));
-        assert_eq!(resolved_args[2], cmd_shim.into_os_string());
-        assert_eq!(&resolved_args[3..], args.as_slice());
+        assert!(
+            prog.to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with("powershell.exe"),
+            "unexpected wrapper program: {prog:?}"
+        );
+        assert_eq!(resolved_args[0], OsString::from("-NoProfile"));
+        assert_eq!(resolved_args[1], OsString::from("-NonInteractive"));
+        assert_eq!(resolved_args[2], OsString::from("-EncodedCommand"));
+        let expected_script = format!(
+            "& '{}' '--settings' 'a & b''s probe.json'",
+            cmd_shim.to_string_lossy().replace('\'', "''")
+        );
+        assert_eq!(
+            resolved_args[3],
+            OsString::from(ferryx_foundation::util::powershell_encoded_command(
+                &expected_script
+            ))
+        );
 
-        let exe = dir.path().join("claude.exe");
+        // Within the same PATH dir, `.exe` takes precedence over `.cmd`.
+        let exe = dir1.path().join("claude.exe");
         std::fs::write(&exe, b"MZ").unwrap();
         let (prog, resolved_args) =
             resolve_windows_claude_in_paths(&OsString::from("claude.exe"), &args, Some(&path_var))
-                .expect("should prefer claude.exe over claude.cmd");
+                .expect("should prefer claude.exe over claude.cmd in same dir");
         assert_eq!(prog, exe.into_os_string());
         assert_eq!(resolved_args, args);
     }

@@ -77,24 +77,41 @@ impl<'a> Iterator for ComponentIter<'a> {
     }
 }
 
-fn strip_windows_verbatim_str(path: &str) -> (&str, bool) {
+fn is_windows_drive_prefix(bytes: &[u8]) -> bool {
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+enum VerbatimPrefix<'a> {
+    None(&'a str),
+    Unc(&'a str),
+    Drive(&'a str),
+    Invalid,
+}
+
+fn strip_windows_verbatim_str(path: &str) -> VerbatimPrefix<'_> {
     if let Some(rest) = path.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
-            return (&rest[4..], true);
+        if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"))
+        {
+            return VerbatimPrefix::Unc(&rest[4..]);
         }
-        return (rest, false);
+        if is_windows_drive_prefix(rest.as_bytes()) {
+            return VerbatimPrefix::Drive(rest);
+        }
+        return VerbatimPrefix::Invalid;
     }
     if let Some(rest) = path.strip_prefix(r"\\.\") {
-        let bytes = rest.as_bytes();
-        if bytes.len() >= 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && matches!(bytes[2], b'\\' | b'/')
-        {
-            return (rest, false);
+        if is_windows_drive_prefix(rest.as_bytes()) {
+            return VerbatimPrefix::Drive(rest);
         }
+        return VerbatimPrefix::Invalid;
     }
-    (path, false)
+    VerbatimPrefix::None(path)
 }
 
 fn split_unc_rest(rest: &str) -> Result<(PathPrefix<'_>, &str), JailError> {
@@ -113,7 +130,7 @@ fn split_unc_rest(rest: &str) -> Result<(PathPrefix<'_>, &str), JailError> {
         if has_control_char(server) || has_control_char(share) {
             return Err(JailError::ControlCharacter);
         }
-        if server == "." || share == "." {
+        if server == "." || share == "." || server == "?" || share == "?" {
             return Err(JailError::NotAbsolute);
         }
         let prefix_len = server.len() + 1 + share.len();
@@ -131,10 +148,18 @@ fn split_prefix_and_rest(path: &str) -> Result<(PathPrefix<'_>, &str), JailError
     if path.is_empty() {
         return Err(JailError::EmptyPath);
     }
-    let (effective, is_verbatim_unc) = strip_windows_verbatim_str(path);
-    if is_verbatim_unc {
-        return split_unc_rest(effective);
-    }
+    let effective = match strip_windows_verbatim_str(path) {
+        VerbatimPrefix::Invalid => return Err(JailError::NotAbsolute),
+        VerbatimPrefix::Unc(rest) => return split_unc_rest(rest),
+        VerbatimPrefix::Drive(rest) => {
+            let bytes = rest.as_bytes();
+            return Ok((
+                PathPrefix::WindowsDrive(bytes[0].to_ascii_uppercase()),
+                &rest[3..],
+            ));
+        }
+        VerbatimPrefix::None(raw) => raw,
+    };
     let bytes = effective.as_bytes();
     if bytes.is_empty() {
         return Err(JailError::NotAbsolute);
@@ -142,11 +167,7 @@ fn split_prefix_and_rest(path: &str) -> Result<(PathPrefix<'_>, &str), JailError
     if bytes[0] == b'/' {
         return Ok((PathPrefix::PosixRoot, &effective[1..]));
     }
-    if bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/')
-    {
+    if is_windows_drive_prefix(bytes) {
         return Ok((
             PathPrefix::WindowsDrive(bytes[0].to_ascii_uppercase()),
             &effective[3..],
@@ -450,6 +471,23 @@ mod tests {
         assert_eq!(
             is_within_root(r"\\?\C:\Repo", r"\\?\C:\Repo-evil\sub"),
             Ok(false)
+        );
+        // Verbatim prefix must not smuggle POSIX roots, nested device prefixes, or split UTF-8.
+        assert_eq!(
+            is_within_root("/repo", r"\\?\/repo/sub"),
+            Err(JailError::NotAbsolute)
+        );
+        assert_eq!(
+            validate_lexical_components(r"\\?\\\?\C:\outside"),
+            Err(JailError::NotAbsolute)
+        );
+        assert_eq!(
+            validate_lexical_components(r"\\?\ab한"),
+            Err(JailError::NotAbsolute)
+        );
+        assert_eq!(
+            validate_lexical_components(r"\\?\share\file"),
+            Err(JailError::NotAbsolute)
         );
     }
 }

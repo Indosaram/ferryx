@@ -247,7 +247,7 @@ fn windows_waiter_sender(
             std::thread::Builder::new()
                 .name("ferryx-notify-win-click".into())
                 .spawn(move || {
-                    ensure_windows_com_initialized();
+                    let _com = init_windows_com();
                     let runtime = match tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -373,17 +373,35 @@ fn build_windows_toast_xml(
 }
 
 #[cfg(target_os = "windows")]
-fn ensure_windows_com_initialized() {
+struct WindowsComGuard(bool);
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            #[link(name = "ole32")]
+            unsafe extern "system" {
+                fn CoUninitialize();
+            }
+            // SAFETY: balances a successful `CoInitializeEx` (`S_OK` or `S_FALSE`) on this thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn init_windows_com() -> WindowsComGuard {
     #[link(name = "ole32")]
     unsafe extern "system" {
         fn CoInitializeEx(pv_reserved: *mut core::ffi::c_void, dw_co_init: u32) -> i32;
     }
     const COINIT_MULTITHREADED: u32 = 0x0;
-    // SAFETY: Calling CoInitializeEx(MTA) is idempotent on worker threads; RPC_E_CHANGED_MODE
-    // indicates the thread already initialized an apartment and is safe to ignore.
-    unsafe {
-        let _ = CoInitializeEx(core::ptr::null_mut(), COINIT_MULTITHREADED);
-    }
+    // SAFETY: Calling CoInitializeEx(MTA) is safe on worker threads; S_OK (0) and S_FALSE (1)
+    // require a matching `CoUninitialize`, while `RPC_E_CHANGED_MODE` does not.
+    let hr = unsafe { CoInitializeEx(core::ptr::null_mut(), COINIT_MULTITHREADED) };
+    WindowsComGuard(hr == 0 || hr == 1)
 }
 
 #[cfg(target_os = "windows")]
@@ -391,7 +409,7 @@ fn remove_windows_toast_from_history(tag: &str, app_id: Option<&str>) {
     use windows::core::HSTRING;
     use windows::UI::Notifications::ToastNotificationManager;
 
-    ensure_windows_com_initialized();
+    let _com = init_windows_com();
     let Ok(history) = ToastNotificationManager::History() else {
         return;
     };
@@ -575,8 +593,8 @@ pub(super) fn submit_notification(
             .summary(&content.title)
             .body(&content.body)
             .appname("Ferryx")
-            .icon("com.ferryx.app")
-            .hint(notify_rust::Hint::DesktopEntry("com.ferryx.app".into()));
+            .icon("ferryx")
+            .hint(notify_rust::Hint::DesktopEntry("Ferryx".into()));
 
         let policy = sound_policy(content.sound, NotificationPlatform::current());
         if policy.suppress {
@@ -658,7 +676,7 @@ pub(super) fn submit_notification(
             ToastNotificationManager,
         };
 
-        ensure_windows_com_initialized();
+        let _com = init_windows_com();
 
         let env_aumid = std::env::var("FERRYX_AUMID").ok();
         let pfn = current_windows_package_family_name();

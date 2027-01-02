@@ -323,12 +323,9 @@ pub async fn cmd_browser_drop_paths<R: Runtime>(
                 session.engine,
                 x - bounds.x,
                 y - bounds.y,
-                bounds.x,
-                bounds.y,
             ))
         });
-    let Some((browser_id, webview_label, engine, local_x, local_y, origin_x, origin_y)) = target
-    else {
+    let Some((browser_id, webview_label, engine, local_x, local_y)) = target else {
         return Ok(false);
     };
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]

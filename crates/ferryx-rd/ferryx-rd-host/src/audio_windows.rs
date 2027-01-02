@@ -22,14 +22,36 @@ mod imp {
             }
         }
     }
+    use std::time::{Duration, Instant};
     use windows::Win32::Media::Audio::{
         eMultimedia, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
         MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
         AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
     };
     use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_MULTITHREADED,
     };
+
+    /// RAII guard balancing `CoInitializeEx` with `CoUninitialize` only when this call
+    /// initialized the apartment (`S_OK` or `S_FALSE`).
+    struct ComGuard(bool);
+    impl ComGuard {
+        fn init_mta() -> Self {
+            // SAFETY: initializing COM MTA for the current worker thread.
+            let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            // S_OK (0) or S_FALSE (1) both increment the thread COM init refcount.
+            Self(hr.0 == 0 || hr.0 == 1)
+        }
+    }
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                // SAFETY: matches a successful `CoInitializeEx` on this thread.
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
 
     /// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT.
     const IEEE_FLOAT_SUBFORMAT: GUID = GUID::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
@@ -41,6 +63,8 @@ mod imp {
         windows::core::HRESULT(0x8889_0004_u32 as i32);
     const AUDCLNT_E_SERVICE_NOT_RUNNING: windows::core::HRESULT =
         windows::core::HRESULT(0x8889_0010_u32 as i32);
+    const INITIAL_REOPEN_BACKOFF: Duration = Duration::from_millis(250);
+    const MAX_REOPEN_BACKOFF: Duration = Duration::from_secs(5);
 
     fn is_endpoint_invalidated(error: &windows::core::Error) -> bool {
         matches!(
@@ -49,23 +73,36 @@ mod imp {
         )
     }
 
-    pub struct WindowsAudioCapture {
+    struct ActiveCapture {
         audio_client: IAudioClient,
         capture_client: IAudioCaptureClient,
         source: SourceAudioFormat,
         event: CaptureEvent,
     }
 
+    impl Drop for ActiveCapture {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = self.audio_client.Stop();
+            }
+        }
+    }
+
+    pub struct WindowsAudioCapture {
+        // Declared before `_com` so COM interfaces drop before `CoUninitialize`.
+        active: Option<ActiveCapture>,
+        next_retry_at: Option<Instant>,
+        retry_backoff: Duration,
+        logged_reopen_error: bool,
+        _com: ComGuard,
+    }
+
     // SAFETY: COM interface pointers; used from the owning worker thread only.
     unsafe impl Send for WindowsAudioCapture {}
 
     impl WindowsAudioCapture {
-        /// Initializes loopback capture on the default render endpoint.
-        pub fn new() -> Result<Self, String> {
+        fn open_active() -> Result<ActiveCapture, String> {
             unsafe {
-                // The audio worker owns its thread; initialize COM for it.
-                // Already-initialized threads (any apartment) are fine here.
-                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 let enumerator: IMMDeviceEnumerator =
                     CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                         .map_err(|error| format!("MMDeviceEnumerator: {error}"))?;
@@ -113,7 +150,7 @@ mod imp {
                 audio_client
                     .Start()
                     .map_err(|error| format!("capture start: {error}"))?;
-                Ok(Self {
+                Ok(ActiveCapture {
                     audio_client,
                     capture_client,
                     source,
@@ -122,89 +159,136 @@ mod imp {
             }
         }
 
+        /// Initializes loopback capture on the default render endpoint.
+        pub fn new() -> Result<Self, String> {
+            let com = ComGuard::init_mta();
+            let active = Self::open_active()?;
+            Ok(Self {
+                active: Some(active),
+                next_retry_at: None,
+                retry_backoff: INITIAL_REOPEN_BACKOFF,
+                logged_reopen_error: false,
+                _com: com,
+            })
+        }
+
+        fn try_reopen(&mut self) {
+            match Self::open_active() {
+                Ok(fresh) => {
+                    self.active = Some(fresh);
+                    self.next_retry_at = None;
+                    self.retry_backoff = INITIAL_REOPEN_BACKOFF;
+                    self.logged_reopen_error = false;
+                }
+                Err(error) => {
+                    if !self.logged_reopen_error {
+                        tracing::warn!(%error, "failed to reopen WASAPI default render endpoint; backing off");
+                        self.logged_reopen_error = true;
+                    }
+                    self.next_retry_at = Some(Instant::now() + self.retry_backoff);
+                    self.retry_backoff = (self.retry_backoff * 2).min(MAX_REOPEN_BACKOFF);
+                }
+            }
+        }
+
         /// Drains every queued loopback packet, returning wire-format f32 LE
         /// stereo bytes. Empty when the endpoint produced nothing (silence).
         pub fn poll(&mut self) -> Vec<u8> {
-            // Bounded for cancellation during silence; packet readiness, not a timer,
-            // drives normal capture. Existing callers retain the poll API.
-            if unsafe { WaitForSingleObject(self.event.0, 100) } == WAIT_FAILED {
-                tracing::warn!("WASAPI readiness wait failed");
-                return Vec::new();
+            if self.active.is_none() {
+                let now = Instant::now();
+                if let Some(retry_at) = self.next_retry_at {
+                    if now < retry_at {
+                        std::thread::sleep((retry_at - now).min(Duration::from_millis(100)));
+                        return Vec::new();
+                    }
+                }
+                self.try_reopen();
+                if self.active.is_none() {
+                    return Vec::new();
+                }
             }
-            let mut raw = Vec::new();
-            let mut needs_reopen = false;
-            loop {
-                let packet_bytes = match unsafe { self.capture_client.GetNextPacketSize() } {
-                    Ok(frames) => frames,
-                    Err(error) => {
+
+            let (converted, invalidated) = {
+                let active = self.active.as_ref().expect("active capture");
+                // Bounded for cancellation during silence; packet readiness, not a timer,
+                // drives normal capture. Existing callers retain the poll API.
+                if unsafe { WaitForSingleObject(active.event.0, 100) } == WAIT_FAILED {
+                    tracing::warn!("WASAPI readiness wait failed");
+                    return Vec::new();
+                }
+                let mut raw = Vec::new();
+                let mut needs_reopen = false;
+                loop {
+                    let packet_bytes = match unsafe { active.capture_client.GetNextPacketSize() } {
+                        Ok(frames) => frames,
+                        Err(error) => {
+                            if is_endpoint_invalidated(&error) {
+                                tracing::info!(%error, "WASAPI default render endpoint invalidated; reopening");
+                                needs_reopen = true;
+                            } else {
+                                tracing::debug!("audio packet size failed: {error}");
+                            }
+                            break;
+                        }
+                    };
+                    if packet_bytes == 0 {
+                        break;
+                    }
+                    let mut data: *mut u8 = std::ptr::null_mut();
+                    let mut frames = 0_u32;
+                    let mut flags = 0_u32;
+                    if let Err(error) = unsafe {
+                        active.capture_client.GetBuffer(
+                            &mut data,
+                            &mut frames,
+                            &mut flags,
+                            None,
+                            None,
+                        )
+                    } {
                         if is_endpoint_invalidated(&error) {
-                            tracing::info!(%error, "WASAPI default render endpoint invalidated; reopening");
+                            tracing::info!(%error, "WASAPI endpoint invalidated during GetBuffer; reopening");
                             needs_reopen = true;
                         } else {
-                            tracing::debug!("audio packet size failed: {error}");
+                            tracing::debug!("audio GetBuffer failed: {error}");
                         }
                         break;
                     }
+                    let frame_bytes =
+                        active.source.channels * if active.source.is_float { 4 } else { 2 };
+                    if flags & AUDCLNT_BUFFERFLAGS_SILENT != 0 {
+                        // Buffer contents are undefined while the flag is set.
+                        raw.resize(raw.len() + frames as usize * frame_bytes, 0);
+                    } else if !data.is_null() {
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(data, frames as usize * frame_bytes)
+                        };
+                        raw.extend_from_slice(slice);
+                    }
+                    if let Err(error) = unsafe { active.capture_client.ReleaseBuffer(frames) } {
+                        if is_endpoint_invalidated(&error) {
+                            tracing::info!(%error, "WASAPI endpoint invalidated during ReleaseBuffer; reopening");
+                            needs_reopen = true;
+                        } else {
+                            tracing::debug!("audio ReleaseBuffer failed: {error}");
+                        }
+                        break;
+                    }
+                }
+                let converted = if raw.is_empty() {
+                    Vec::new()
+                } else {
+                    convert_to_wire_audio(&raw, &active.source)
                 };
-                if packet_bytes == 0 {
-                    break;
-                }
-                let mut data: *mut u8 = std::ptr::null_mut();
-                let mut frames = 0_u32;
-                let mut flags = 0_u32;
-                if let Err(error) = unsafe {
-                    self.capture_client
-                        .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
-                } {
-                    if is_endpoint_invalidated(&error) {
-                        tracing::info!(%error, "WASAPI endpoint invalidated during GetBuffer; reopening");
-                        needs_reopen = true;
-                    } else {
-                        tracing::debug!("audio GetBuffer failed: {error}");
-                    }
-                    break;
-                }
-                let frame_bytes = self.source.channels * if self.source.is_float { 4 } else { 2 };
-                if flags & AUDCLNT_BUFFERFLAGS_SILENT != 0 {
-                    // Buffer contents are undefined while the flag is set.
-                    raw.resize(raw.len() + frames as usize * frame_bytes, 0);
-                } else if !data.is_null() {
-                    let slice =
-                        unsafe { std::slice::from_raw_parts(data, frames as usize * frame_bytes) };
-                    raw.extend_from_slice(slice);
-                }
-                if let Err(error) = unsafe { self.capture_client.ReleaseBuffer(frames) } {
-                    if is_endpoint_invalidated(&error) {
-                        tracing::info!(%error, "WASAPI endpoint invalidated during ReleaseBuffer; reopening");
-                        needs_reopen = true;
-                    } else {
-                        tracing::debug!("audio ReleaseBuffer failed: {error}");
-                    }
-                    break;
-                }
-            }
-            let converted = if raw.is_empty() {
-                Vec::new()
-            } else {
-                convert_to_wire_audio(&raw, &self.source)
+                (converted, needs_reopen)
             };
-            if needs_reopen {
-                match Self::new() {
-                    Ok(fresh) => *self = fresh,
-                    Err(error) => {
-                        tracing::warn!(%error, "failed to reopen WASAPI default render endpoint");
-                    }
-                }
+
+            if invalidated {
+                // Drop the invalidated endpoint immediately so we never spin against it.
+                self.active = None;
+                self.try_reopen();
             }
             converted
-        }
-    }
-
-    impl Drop for WindowsAudioCapture {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = self.audio_client.Stop();
-            }
         }
     }
 

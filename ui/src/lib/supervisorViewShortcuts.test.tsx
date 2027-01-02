@@ -19,7 +19,7 @@ it("closes only the view on close tab and keeps every chord off the tab behind i
   const handlers = supervisorViewHandlers(behind, closeView);
   renderHook(() => useShortcuts(handlers, { isMac: false, isTauriRuntime: true }));
 
-  fireEvent.keyDown(window, { key: "w", code: "KeyW", ctrlKey: true });
+  fireEvent.keyDown(window, { key: "w", code: "KeyW", ctrlKey: true, shiftKey: true });
   expect(closeView).toHaveBeenCalledTimes(1);
   expect(behind["tab.close"]).not.toHaveBeenCalled();
 

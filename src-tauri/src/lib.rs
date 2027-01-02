@@ -1582,23 +1582,35 @@ pub(crate) fn configure_app_window<R: tauri::Runtime>(
 }
 
 #[cfg(feature = "desktop")]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn is_app_owned_webview_origin(uri: &str) -> bool {
-    uri.starts_with("tauri://")
-        || uri.starts_with("http://tauri.localhost")
-        || uri.starts_with("https://tauri.localhost")
-        || uri.starts_with("http://127.0.0.1")
-        || uri.starts_with("http://localhost")
+    let Ok(parsed) = url::Url::parse(uri) else {
+        return false;
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    match (parsed.scheme(), host, parsed.port()) {
+        ("tauri", "localhost", None) => true,
+        ("http" | "https", "tauri.localhost", None) => true,
+        #[cfg(debug_assertions)]
+        ("http", "127.0.0.1" | "localhost", _) => true,
+        _ => false,
+    }
 }
 
 /// WebKitGTK silently denies `navigator.mediaDevices.getUserMedia` unless a `permission-request`
-/// handler explicitly allows it. Grant microphone access strictly to the app shell's own origins
-/// so Linux desktop Hub Voice Call and Live Voice work on both X11 and Wayland.
+/// handler explicitly allows it. Grant microphone-only access strictly to the app shell's own
+/// origins so Linux desktop Hub Voice Call and Live Voice work on both X11 and Wayland without
+/// silently granting camera or display capture.
 #[cfg(feature = "desktop")]
 #[cfg(target_os = "linux")]
 fn install_linux_webview_media_permissions<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
     let installed = window.with_webview(|platform| {
-        use webkit2gtk::glib::object::Cast;
+        use webkit2gtk::glib::object::{Cast, ObjectType};
         use webkit2gtk::{
             PermissionRequestExt, UserMediaPermissionRequest, UserMediaPermissionRequestExt,
             WebViewExt,
@@ -1610,7 +1622,13 @@ fn install_linux_webview_media_permissions<R: tauri::Runtime>(window: &tauri::We
                 let Some(media) = request.downcast_ref::<UserMediaPermissionRequest>() else {
                     return false;
                 };
-                if !media.is_for_audio_device() {
+                // SAFETY: `media` is a live WebKitUserMediaPermissionRequest for the call duration.
+                let is_display = unsafe {
+                    webkit2gtk::ffi::webkit_user_media_permission_is_for_display_device(
+                        media.as_ptr(),
+                    ) != 0
+                };
+                if !media.is_for_audio_device() || media.is_for_video_device() || is_display {
                     return false;
                 }
                 let uri = view.uri().map(|u| u.to_string()).unwrap_or_default();
@@ -2461,7 +2479,7 @@ fn build_isolated_main_window<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::
     };
     let builder = tauri::WebviewWindowBuilder::from_config(app, &config)?;
     #[cfg(not(target_os = "macos"))]
-    let builder = builder.data_directory(data_dir);
+    let builder = builder.transparent(false).data_directory(data_dir);
     #[cfg(target_os = "macos")]
     let builder =
         builder.data_store_identifier(crate::browser::data_paths::data_store_identifier(&data_dir));
@@ -5393,5 +5411,25 @@ mod quit_path_tests {
         );
         fake.assert_reachable_and_never_shut_down(&client).await;
         fake.task.abort();
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn app_owned_webview_origin_rejects_lookalike_hosts_and_userinfo() {
+        assert!(is_app_owned_webview_origin("tauri://localhost/"));
+        assert!(is_app_owned_webview_origin("tauri://localhost/index.html"));
+        assert!(is_app_owned_webview_origin("http://tauri.localhost/"));
+        assert!(is_app_owned_webview_origin("https://tauri.localhost/app"));
+
+        assert!(!is_app_owned_webview_origin("http://localhost.evil.com/"));
+        assert!(!is_app_owned_webview_origin("http://127.0.0.1.evil.com/"));
+        assert!(!is_app_owned_webview_origin(
+            "http://tauri.localhost.evil.com/"
+        ));
+        assert!(!is_app_owned_webview_origin("http://localhost@evil.com/"));
+        assert!(!is_app_owned_webview_origin("http://tauri.localhost:8080/"));
+        assert!(!is_app_owned_webview_origin("tauri://evil.com/"));
+        assert!(!is_app_owned_webview_origin("https://example.com/"));
+        assert!(!is_app_owned_webview_origin("not-a-url"));
     }
 }

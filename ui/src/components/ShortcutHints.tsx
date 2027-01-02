@@ -184,9 +184,7 @@ export function ShortcutHints(props: ShortcutHintsProps) {
   return createPortal(
     <div
       data-shortcut-hints
-      data-native-browser-occlusion={hints.length > 0 ? "rect" : undefined}
-      data-native-terminal-nonmac-occluder={hints.length > 0 ? "rect" : undefined}
-      aria-hidden="true"
+      role="presentation"
       className="pointer-events-none fixed inset-0 z-50"
     >
       {hints.map((hint, index) => (
@@ -194,6 +192,8 @@ export function ShortcutHints(props: ShortcutHintsProps) {
           key={`${hint.action}:${index}`}
           data-shortcut-hint={hint.action}
           data-shortcut-target={hint.target}
+          data-native-browser-occlusion="rect"
+          data-native-terminal-nonmac-occluder="rect"
           className="absolute truncate rounded border border-ring bg-popover px-1.5 py-0.5 text-center font-mono text-[11px] font-semibold leading-4 text-popover-foreground shadow-sm"
           style={{ left: hint.left, top: hint.top, width: hint.width }}
         >{hint.label}</kbd>

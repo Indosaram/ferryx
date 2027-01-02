@@ -131,7 +131,8 @@ fn chromium_subdir(info: &ChromiumBrowserInfo) -> Option<&'static str> {
             BrowserType::Brave => "BraveSoftware/Brave-Browser/User Data",
             BrowserType::Edge => "Microsoft/Edge/User Data",
             BrowserType::Vivaldi => "Vivaldi/User Data",
-            BrowserType::Opera => "Opera Software/Opera Stable",
+            // Opera Stable profiles live under Roaming (%APPDATA%), handled in
+            // `detect_windows_roaming_chromium_browsers` (LocalAppData only holds cache).
             _ => return None,
         })
     }
@@ -362,6 +363,12 @@ fn detect_chromium_browser_at(
             }
         };
 
+        if results
+            .iter()
+            .any(|existing| existing.profile_path == profile_dir)
+        {
+            continue;
+        }
         results.push(DetectedBrowser {
             browser_type: info.browser_type,
             display_name,

@@ -339,9 +339,13 @@ fn default_chords(consumer: NativeConsumer, id: &str, platform: KeyPlatform) -> 
         BracketLeft, BracketRight, Comma, Digit, Equal, Letter, Minus, PageDown, PageUp, Tab,
     };
     let p = |key, shift| primary_chord(platform, key, shift);
+    let pa = |key, shift| Chord {
+        alt: true,
+        ..p(key, shift)
+    };
+    let mac = platform == KeyPlatform::Mac;
     let browser = consumer == NativeConsumer::BrowserGuest;
     if let Some(digit) = select_digit(id, "workspace.select") {
-        let mac = platform == KeyPlatform::Mac;
         return vec![Chord {
             key: Digit(digit),
             ctrl: false,
@@ -355,7 +359,6 @@ fn default_chords(consumer: NativeConsumer, id: &str, platform: KeyPlatform) -> 
     }
     if let Some(digit) = select_digit(id, "activity.mode") {
         if (1..=5).contains(&digit) {
-            let mac = platform == KeyPlatform::Mac;
             return vec![Chord {
                 key: Digit(digit),
                 ctrl: true,
@@ -367,13 +370,15 @@ fn default_chords(consumer: NativeConsumer, id: &str, platform: KeyPlatform) -> 
     }
     match id {
         "tab.newBrowser" if browser => vec![p(Letter('t'), false)],
-        "tab.newTerminal" if !browser => vec![p(Letter('t'), false)],
-        "tab.close" => vec![p(Letter('w'), false)],
-        "commandPalette.open" => vec![p(Letter('k'), false)],
-        "sidebar.left.toggle" => vec![p(Letter('b'), false)],
+        "tab.newTerminal" if !browser => vec![p(Letter('t'), !mac)],
+        "tab.close" => vec![p(Letter('w'), !mac)],
+        "commandPalette.open" if mac => vec![p(Letter('k'), false)],
+        "commandPalette.open" => vec![p(Letter('p'), true), p(Letter('k'), true)],
+        "sidebar.left.toggle" => vec![p(Letter('b'), !mac)],
         "settings.toggle" => vec![p(Comma, false)],
-        "terminal.splitRight" => vec![p(Letter('d'), false)],
-        "terminal.splitDown" => vec![p(Letter('d'), true)],
+        "terminal.splitRight" => vec![p(Letter('d'), !mac)],
+        "terminal.splitDown" if mac => vec![p(Letter('d'), true)],
+        "terminal.splitDown" => vec![pa(Letter('d'), true)],
         // Mod+= and Mod+Shift+= (the "+" glyph on US layouts).
         "browser.zoomIn" if browser => vec![p(Equal, false), p(Equal, true)],
         "browser.zoomOut" if browser => vec![p(Minus, false)],
@@ -383,14 +388,12 @@ fn default_chords(consumer: NativeConsumer, id: &str, platform: KeyPlatform) -> 
         "browser.bookmarkPage" if browser => vec![p(Letter('d'), false)],
         "browser.print" if browser => vec![p(Letter('p'), false)],
         // Mod+Alt+R: Mod+Shift+R is already the hard reload.
-        "browser.readerMode" if browser => vec![Chord {
-            alt: true,
-            ..p(Letter('r'), false)
-        }],
+        "browser.readerMode" if browser => vec![pa(Letter('r'), false)],
         "browser.showHistory" if browser => vec![p(Letter('h'), true)],
         "browser.pickElement" if browser => vec![p(Letter('e'), true)],
         "browser.searchSuggestions" if browser => vec![p(Letter('l'), true)],
-        "tab.reopenClosed" if browser => vec![p(Letter('t'), true)],
+        "tab.reopenClosed" if browser && mac => vec![p(Letter('t'), true)],
+        "tab.reopenClosed" if browser => vec![pa(Letter('t'), true)],
         // The legacy guest table ignored Shift on Ctrl+PageUp/PageDown.
         "tab.next" if browser => vec![
             p(BracketRight, true),
@@ -637,13 +640,20 @@ fn legacy_chord_to_action(chord: Chord, platform: KeyPlatform) -> Option<&'stati
     if primary && alt && !shift && key == KeyId::Letter('r') {
         return Some("reader-toggle");
     }
+    if primary && alt && shift && !mac {
+        match key {
+            KeyId::Letter('d') => return Some("split-down"),
+            KeyId::Letter('t') => return Some("tab-reopen-closed"),
+            _ => {}
+        }
+    }
     if primary && !alt {
         let action = if !shift {
             match key {
                 KeyId::Letter('t') => Some("tab-new-browser"),
-                KeyId::Letter('w') => Some("tab-close"),
-                KeyId::Letter('k') => Some("command-palette"),
-                KeyId::Letter('b') => Some("sidebar-toggle"),
+                KeyId::Letter('w') if mac => Some("tab-close"),
+                KeyId::Letter('k') if mac => Some("command-palette"),
+                KeyId::Letter('b') if mac => Some("sidebar-toggle"),
                 KeyId::Comma => Some("settings-toggle"),
                 KeyId::Letter('d') => Some("bookmark-page"),
                 KeyId::Equal => Some("zoom-in"),
@@ -656,8 +666,12 @@ fn legacy_chord_to_action(chord: Chord, platform: KeyPlatform) -> Option<&'stati
             }
         } else {
             match key {
-                KeyId::Letter('t') => Some("tab-reopen-closed"),
-                KeyId::Letter('d') => Some("split-down"),
+                KeyId::Letter('w') if !mac => Some("tab-close"),
+                KeyId::Letter('p') | KeyId::Letter('k') if !mac => Some("command-palette"),
+                KeyId::Letter('b') if !mac => Some("sidebar-toggle"),
+                KeyId::Letter('d') if !mac => Some("split-right"),
+                KeyId::Letter('t') if mac => Some("tab-reopen-closed"),
+                KeyId::Letter('d') if mac => Some("split-down"),
                 KeyId::Letter('h') => Some("show-history"),
                 KeyId::Letter('e') => Some("pick-element"),
                 KeyId::Letter('l') => Some("search-suggestions"),
@@ -842,12 +856,9 @@ mod tests {
     }
 
     #[test]
-    fn primary_chords_map_identically_on_every_platform() {
-        let table: [(KeyId, bool, &str); 20] = [
+    fn primary_chords_map_per_platform_defaults() {
+        let shared: [(KeyId, bool, &str); 14] = [
             (KeyId::Letter('t'), false, "tab-new-browser"),
-            (KeyId::Letter('w'), false, "tab-close"),
-            (KeyId::Letter('k'), false, "command-palette"),
-            (KeyId::Letter('b'), false, "sidebar-toggle"),
             (KeyId::Comma, false, "settings-toggle"),
             (KeyId::Letter('d'), false, "bookmark-page"),
             (KeyId::Equal, false, "zoom-in"),
@@ -856,23 +867,104 @@ mod tests {
             (KeyId::Letter('l'), false, "focus-address"),
             (KeyId::Letter('f'), false, "find"),
             (KeyId::Letter('p'), false, "print"),
-            (KeyId::Letter('t'), true, "tab-reopen-closed"),
-            (KeyId::Letter('d'), true, "split-down"),
             (KeyId::Letter('h'), true, "show-history"),
             (KeyId::Letter('e'), true, "pick-element"),
             (KeyId::Letter('l'), true, "search-suggestions"),
             (KeyId::Equal, true, "zoom-in"),
             (KeyId::BracketRight, true, "tab-cycle-next"),
-            (KeyId::BracketLeft, true, "tab-cycle-previous"),
         ];
         for platform in PLATFORMS {
-            for (key, shift, action) in table {
+            for (key, shift, action) in shared {
                 assert_eq!(
                     chord_to_action(primary(platform, key, shift), platform),
                     Some(action),
                     "{platform:?} {key:?} shift={shift}"
                 );
             }
+            assert_eq!(
+                chord_to_action(primary(platform, KeyId::BracketLeft, true), platform),
+                Some("tab-cycle-previous")
+            );
+        }
+        // macOS keeps Cmd+W/K/B and Cmd+Shift+T/D.
+        assert_eq!(
+            chord_to_action(
+                primary(KeyPlatform::Mac, KeyId::Letter('w'), false),
+                KeyPlatform::Mac
+            ),
+            Some("tab-close")
+        );
+        assert_eq!(
+            chord_to_action(
+                primary(KeyPlatform::Mac, KeyId::Letter('k'), false),
+                KeyPlatform::Mac
+            ),
+            Some("command-palette")
+        );
+        assert_eq!(
+            chord_to_action(
+                primary(KeyPlatform::Mac, KeyId::Letter('b'), false),
+                KeyPlatform::Mac
+            ),
+            Some("sidebar-toggle")
+        );
+        assert_eq!(
+            chord_to_action(
+                primary(KeyPlatform::Mac, KeyId::Letter('t'), true),
+                KeyPlatform::Mac
+            ),
+            Some("tab-reopen-closed")
+        );
+        assert_eq!(
+            chord_to_action(
+                primary(KeyPlatform::Mac, KeyId::Letter('d'), true),
+                KeyPlatform::Mac
+            ),
+            Some("split-down")
+        );
+        // Windows/Linux use Ctrl+Shift+W/P/K/B/D and Ctrl+Alt+Shift+T/D so bare Ctrl+W/K/B
+        // stay free for editors and shell readline.
+        for platform in [KeyPlatform::Windows, KeyPlatform::Linux] {
+            assert_eq!(
+                chord_to_action(primary(platform, KeyId::Letter('w'), false), platform),
+                None
+            );
+            assert_eq!(
+                chord_to_action(primary(platform, KeyId::Letter('k'), false), platform),
+                None
+            );
+            assert_eq!(
+                chord_to_action(primary(platform, KeyId::Letter('b'), false), platform),
+                None
+            );
+            assert_eq!(
+                chord_to_action(primary(platform, KeyId::Letter('w'), true), platform),
+                Some("tab-close")
+            );
+            assert_eq!(
+                chord_to_action(primary(platform, KeyId::Letter('p'), true), platform),
+                Some("command-palette")
+            );
+            assert_eq!(
+                chord_to_action(primary(platform, KeyId::Letter('k'), true), platform),
+                Some("command-palette")
+            );
+            assert_eq!(
+                chord_to_action(primary(platform, KeyId::Letter('b'), true), platform),
+                Some("sidebar-toggle")
+            );
+            assert_eq!(
+                chord_to_action(primary(platform, KeyId::Letter('d'), true), platform),
+                Some("split-right")
+            );
+            assert_eq!(
+                chord_to_action(chord(KeyId::Letter('d'), true, false, true, true), platform),
+                Some("split-down")
+            );
+            assert_eq!(
+                chord_to_action(chord(KeyId::Letter('t'), true, false, true, true), platform),
+                Some("tab-reopen-closed")
+            );
         }
     }
 
@@ -1315,7 +1407,7 @@ mod tests {
             assert_eq!(
                 chord_to_action_in(
                     Some(&table),
-                    primary(platform, KeyId::Letter('w'), false),
+                    primary(platform, KeyId::Letter('w'), platform != KeyPlatform::Mac),
                     platform
                 ),
                 None
@@ -1385,7 +1477,7 @@ mod tests {
             assert_eq!(
                 chord_to_action_in(
                     Some(&table),
-                    primary(platform, KeyId::Letter('w'), false),
+                    primary(platform, KeyId::Letter('w'), platform != KeyPlatform::Mac),
                     platform
                 ),
                 None

@@ -876,7 +876,20 @@ fn read_gtk_clipboard_content() -> Option<(NativeTerminalClipboardContent, Vec<S
 
 #[cfg(target_os = "linux")]
 fn write_gtk_clipboard_text(text: &str) -> bool {
+    use gtk::prelude::*;
     if text.is_empty() || !gtk::is_initialized_main_thread() {
+        return false;
+    }
+    // On Wayland, GDK silently drops selection writes when no GTK window has focus (e.g. remote
+    // clipboard sync while unfocused); return false so `wl-copy` handles the write instead.
+    let is_wayland = gtk::gdk::Display::default().is_some_and(|d| d.backend().is_wayland());
+    if is_wayland
+        && !gtk::Window::list_toplevels().into_iter().any(|widget| {
+            widget
+                .downcast_ref::<gtk::Window>()
+                .is_some_and(|win| win.is_active())
+        })
+    {
         return false;
     }
     let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);

@@ -576,6 +576,15 @@ describe("shortcut registry", () => {
     terminal.dispatchEvent(koreanCtrlW);
     expect(koreanCtrlW.defaultPrevented).toBe(false);
 
+    // On French AZERTY / Dvorak, `,` sits on physical KeyM / KeyW; Ctrl+, (`settings.toggle`)
+    // must NOT be mistaken for a bare Ctrl+letter and yielded to the terminal.
+    const settingsHandler = vi.fn();
+    renderHook(() => useShortcuts({ "settings.toggle": settingsHandler }, { isMac: false }));
+    const azertyCtrlComma = new KeyboardEvent("keydown", { key: ",", code: "KeyM", ctrlKey: true, cancelable: true, bubbles: true });
+    terminal.dispatchEvent(azertyCtrlComma);
+    expect(settingsHandler).toHaveBeenCalledOnce();
+    expect(azertyCtrlComma.defaultPrevented).toBe(true);
+
     terminalHost.remove();
   });
 
@@ -1215,6 +1224,17 @@ describe("macOS platform detection", () => {
     expect(formatBindingAccelerator({ key: ",", mod: true }, true)).toBe("CmdOrCtrl+Comma");
     expect(formatBindingAccelerator({ key: " ", mod: true, shift: true }, true)).toBe("CmdOrCtrl+Shift+Space");
     expect(formatBindingAccelerator({ key: "" }, true)).toBeUndefined();
+  });
+
+  it("has zero chord collisions on non-Mac web preset (tab.newTerminal vs tab.reopenClosed)", () => {
+    const groups = buildShortcutHelpGroups(SHORTCUTS, false, true);
+    const items = groups.flatMap((g) => g.shortcuts);
+    const newTerminal = items.find((i) => i.id === "tab.newTerminal");
+    const reopenClosed = items.find((i) => i.id === "tab.reopenClosed");
+    expect(newTerminal?.conflict).toBe(false);
+    expect(reopenClosed?.conflict).toBe(false);
+    expect(newTerminal?.label).not.toBe(reopenClosed?.label);
+    expect(items.filter((i) => i.conflict)).toEqual([]);
   });
 });
 

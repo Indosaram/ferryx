@@ -83,6 +83,11 @@ describe("modifier-held shortcut targets", () => {
     expect(hints().map((hint) => hint.textContent)).toContain(shortcutLabel("tab.newTerminal", true));
     expect(document.activeElement).toBe(sink);
     expect(hints().filter((hint) => hint.dataset.shortcutHint === "tab.newTerminal")).toHaveLength(1);
+    for (const badge of hints()) {
+      expect(badge.getAttribute("data-native-browser-occlusion")).toBe("rect");
+      expect(badge.getAttribute("data-native-terminal-nonmac-occluder")).toBe("rect");
+      expect(badge.closest('[aria-hidden="true"]')).toBeNull();
+    }
   });
 
   it("does not flash for a quick shortcut and still executes it once", () => {

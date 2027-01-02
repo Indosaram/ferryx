@@ -19,6 +19,7 @@ import * as shortcutsModule from "../lib/shortcuts";
 import {
   NativeTerminalPane,
   dragDropPositionToLogical,
+  quoteShellPath,
   resetNativeTerminalPaneForTest,
   setNativeTerminalWheelCoalescingForTest,
   snapBoundsToDevicePixels,
@@ -9906,6 +9907,19 @@ describe("NativeTerminalPane keyboard copy mode", () => {
     expect(commandCalls("cmd_native_terminal_select")).toEqual([]);
     // The committed text is not PTY input either while copy mode owns the keyboard.
     expect(commandCalls("cmd_native_terminal_send_input")).toEqual([]);
+  });
+});
+
+describe("quoteShellPath cross-platform quoting", () => {
+  it("quotes Windows metacharacters safely without cmd.exe single-quote injection or trailing-slash escape", () => {
+    expect(quoteShellPath("C:\\Users\\dev\\a.png", { isWindowsTarget: true })).toBe("C:\\Users\\dev\\a.png");
+    expect(quoteShellPath("C:\\Program Files\\", { isWindowsTarget: true })).toBe("\"C:\\Program Files\\\\\"");
+    expect(quoteShellPath("C:\\dir\\$foo & calc.exe", { isWindowsTarget: true })).toBe("\"C:\\dir\\$foo & calc.exe\"");
+    expect(quoteShellPath("C:\\Users\\dev\\img[1].png", { isWindowsTarget: true })).toBe("\"C:\\Users\\dev\\img[1].png\"");
+    expect(quoteShellPath("C:\\Users\\dev\\a,b.png", { isWindowsTarget: true })).toBe("\"C:\\Users\\dev\\a,b.png\"");
+    expect(quoteShellPath("C:\\dir\\a\r\ncalc.exe", { isWindowsTarget: true })).toBe("C:\\dir\\acalc.exe");
+    expect(quoteShellPath("C:\\dir\\$foo's.png", { shellKind: "powershell" })).toBe("'C:\\dir\\$foo''s.png'");
+    expect(quoteShellPath("/tmp/a b's.png", { shellKind: "posix" })).toBe("'/tmp/a b'\\''s.png'");
   });
 });
 

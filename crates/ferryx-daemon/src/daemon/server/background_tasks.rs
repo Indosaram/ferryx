@@ -168,13 +168,17 @@ impl DaemonServer {
             let staged =
                 crate::daemon::agent_extension::stage_git_guard(&setting, data_dir, runtime_dir)
                     .await;
-            tracing::info!(
-                hooks = staged.git_hooks_dir.is_some(),
-                shim = staged.git_shim_dir.is_some(),
-                snapshot = staged.guard_snapshot_path.is_some(),
-                "Git guard staged"
-            );
-            sessions.set_git_guard_staging(staged);
+            if setting.enabled() {
+                tracing::info!(
+                    hooks = staged.git_hooks_dir.is_some(),
+                    shim = staged.git_shim_dir.is_some(),
+                    snapshot = staged.guard_snapshot_path.is_some(),
+                    "Git guard staged"
+                );
+                sessions.set_git_guard_staging(staged);
+            } else {
+                sessions.clear_git_guard_staging();
+            }
         }));
     }
 

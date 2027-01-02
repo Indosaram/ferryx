@@ -478,52 +478,112 @@ fn read_clipboard_image_from(tools: &[(&str, &[&str])]) -> Option<ClipboardImage
 }
 
 #[cfg(target_os = "linux")]
-fn read_gtk_clipboard_image() -> Option<ClipboardImage> {
+enum GtkClipboardImageRead {
+    Image(ClipboardImage),
+    NoImage,
+    Unavailable,
+}
+
+#[cfg(target_os = "linux")]
+fn gtk_wayland_lacks_active_window() -> bool {
+    use gtk::prelude::*;
+    let is_wayland =
+        gtk::gdk::Display::default().is_some_and(|display| display.backend().is_wayland());
+    if !is_wayland {
+        return false;
+    }
+    !gtk::Window::list_toplevels().into_iter().any(|widget| {
+        widget
+            .downcast_ref::<gtk::Window>()
+            .is_some_and(|win| win.is_active())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_gtk_clipboard_image() -> GtkClipboardImageRead {
     if !gtk::is_initialized_main_thread() {
-        return None;
+        return GtkClipboardImageRead::Unavailable;
     }
     let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
-    for (mime, extension) in [
-        ("image/png", "png"),
-        ("image/jpeg", "jpg"),
-        ("image/webp", "webp"),
-        ("image/gif", "gif"),
-    ] {
+    let Some(targets) = clipboard.wait_for_targets() else {
+        // On Wayland without focus or an empty/unreachable selection, let CLI fallback try.
+        return GtkClipboardImageRead::Unavailable;
+    };
+    let target_names: Vec<String> = targets.iter().map(|a| a.name().to_string()).collect();
+    for mime in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
+        if !target_names.iter().any(|t| t == mime) {
+            continue;
+        }
         let atom = gtk::gdk::Atom::intern(mime);
         if let Some(selection) = clipboard.wait_for_contents(&atom) {
             let bytes = selection.data();
             if let Some(sniffed) = sniff_image_extension(&bytes) {
                 if let Some(image) = ClipboardImage::new(bytes, sniffed) {
-                    return Some(image);
-                }
-            } else if let Some(image) = ClipboardImage::new(bytes, extension) {
-                if sniff_image_extension(&image.bytes).is_some() {
-                    return Some(image);
+                    return GtkClipboardImageRead::Image(image);
                 }
             }
         }
     }
-    None
+    GtkClipboardImageRead::NoImage
 }
 
 #[cfg(target_os = "linux")]
-fn write_gtk_clipboard_image_png(png: &[u8]) -> Result<(), String> {
-    use gtk::gdk_pixbuf::prelude::PixbufLoaderExt;
+struct DecodedRgbaImage {
+    width: i32,
+    height: i32,
+    rgba: Vec<u8>,
+}
 
+#[cfg(target_os = "linux")]
+fn decode_png_rgba_off_thread(png: &[u8]) -> Result<DecodedRgbaImage, String> {
+    if sniff_image_extension(png) != Some("png") {
+        return Err("clipboard image payload is not a PNG".to_owned());
+    }
+    let decoded = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+        .map_err(|err| format!("failed to decode PNG clipboard image: {err}"))?;
+    let rgba = decoded.to_rgba8();
+    let width = i32::try_from(rgba.width())
+        .map_err(|_| "clipboard image width exceeds i32::MAX".to_owned())?;
+    let height = i32::try_from(rgba.height())
+        .map_err(|_| "clipboard image height exceeds i32::MAX".to_owned())?;
+    let byte_len = (rgba.width() as usize)
+        .checked_mul(rgba.height() as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "clipboard image dimensions overflow".to_owned())?;
+    if width <= 0 || height <= 0 || byte_len > MAX_DECODED_CLIPBOARD_PIXELS_BYTES {
+        return Err("clipboard image dimensions exceed limit".to_owned());
+    }
+    Ok(DecodedRgbaImage {
+        width,
+        height,
+        rgba: rgba.into_raw(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn write_gtk_clipboard_rgba(decoded: DecodedRgbaImage) -> Result<(), String> {
     if !gtk::is_initialized_main_thread() {
         return Err("GTK main thread is not initialized".to_owned());
     }
-    let loader = gtk::gdk_pixbuf::PixbufLoader::with_type("png")
-        .map_err(|err| format!("GTK PNG pixbuf loader unavailable: {err}"))?;
-    loader
-        .write(png)
-        .map_err(|err| format!("GTK failed to decode PNG clipboard image: {err}"))?;
-    loader
-        .close()
-        .map_err(|err| format!("GTK failed to finalize PNG clipboard image: {err}"))?;
-    let pixbuf = loader
-        .pixbuf()
-        .ok_or_else(|| "GTK pixbuf loader produced no image".to_owned())?;
+    // On Wayland, GDK silently drops selection writes when no GTK window holds focus; decline so
+    // the caller falls back to `wl-copy`.
+    if gtk_wayland_lacks_active_window() {
+        return Err("Wayland GTK window is not active; fall back to wl-copy".to_owned());
+    }
+    let rowstride = decoded
+        .width
+        .checked_mul(4)
+        .ok_or_else(|| "clipboard image rowstride overflow".to_owned())?;
+    let bytes = gtk::glib::Bytes::from_owned(decoded.rgba);
+    let pixbuf = gtk::gdk_pixbuf::Pixbuf::from_bytes(
+        &bytes,
+        gtk::gdk_pixbuf::Colorspace::Rgb,
+        true,
+        8,
+        decoded.width,
+        decoded.height,
+        rowstride,
+    );
     let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
     clipboard.set_image(&pixbuf);
     clipboard.store();
@@ -571,8 +631,10 @@ pub async fn read_clipboard_image_for_app<R: tauri::Runtime>(
             })
             .is_ok()
         {
-            if let Ok(Some(image)) = receiver.await {
-                return Ok(Some(image));
+            match receiver.await {
+                Ok(GtkClipboardImageRead::Image(image)) => return Ok(Some(image)),
+                Ok(GtkClipboardImageRead::NoImage) => return Ok(None),
+                Ok(GtkClipboardImageRead::Unavailable) | Err(_) => {}
             }
         }
         ferryx_foundation::task::spawn_blocking(read_clipboard_image)
@@ -780,16 +842,25 @@ pub async fn write_clipboard_image_png_for_app<R: tauri::Runtime>(
     }
     #[cfg(target_os = "linux")]
     {
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        let png_for_gtk = png.clone();
-        if app
-            .run_on_main_thread(move || {
-                let _ = sender.send(write_gtk_clipboard_image_png(&png_for_gtk));
-            })
-            .is_ok()
-        {
-            if let Ok(Ok(())) = receiver.await {
-                return Ok(());
+        let (decoded, png) = ferryx_foundation::task::spawn_blocking(move || {
+            let decoded = decode_png_rgba_off_thread(&png);
+            (decoded, png)
+        })
+        .await
+        .map_err(|error| {
+            IpcError::internal(format!("blocking clipboard image decode failed: {error}"))
+        })?;
+        if let Ok(decoded) = decoded {
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            if app
+                .run_on_main_thread(move || {
+                    let _ = sender.send(write_gtk_clipboard_rgba(decoded));
+                })
+                .is_ok()
+            {
+                if let Ok(Ok(())) = receiver.await {
+                    return Ok(());
+                }
             }
         }
         ferryx_foundation::task::spawn_blocking(move || write_clipboard_image_png(&png))
@@ -811,6 +882,10 @@ pub async fn write_clipboard_image_png_for_app<R: tauri::Runtime>(
     }
 }
 
+/// Maximum decoded RGBA/DIB pixel buffer size (64 MiB) so malformed PNG headers with huge
+/// dimensions cannot trigger OOM or truncate `biSizeImage`.
+const MAX_DECODED_CLIPBOARD_PIXELS_BYTES: usize = 64 * 1024 * 1024;
+
 /// Encodes a PNG image as a packed 32-bit bottom-up `BI_RGB` Windows `CF_DIB` payload.
 pub fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
     let decoded = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
@@ -823,14 +898,19 @@ pub fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
     let image_size = (width as usize)
         .checked_mul(height as usize)?
         .checked_mul(4)?;
-    let mut dib = Vec::with_capacity(BITMAP_INFO_HEADER_BYTES + image_size);
+    if image_size > MAX_DECODED_CLIPBOARD_PIXELS_BYTES {
+        return None;
+    }
+    let image_size_u32 = u32::try_from(image_size).ok()?;
+    let total_size = BITMAP_INFO_HEADER_BYTES.checked_add(image_size)?;
+    let mut dib = Vec::with_capacity(total_size);
     dib.extend_from_slice(&(BITMAP_INFO_HEADER_BYTES as u32).to_le_bytes()); // biSize
     dib.extend_from_slice(&(width as i32).to_le_bytes()); // biWidth
     dib.extend_from_slice(&(height as i32).to_le_bytes()); // biHeight (positive = bottom-up)
     dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
     dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
     dib.extend_from_slice(&BI_RGB.to_le_bytes()); // biCompression
-    dib.extend_from_slice(&(image_size as u32).to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&image_size_u32.to_le_bytes()); // biSizeImage
     dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
     dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
     dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed

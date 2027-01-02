@@ -119,32 +119,65 @@ export function osOnly(source, platform) {
   return !gate || new RegExp(`#!?\\[cfg(_attr)?\\((?![^\\]]*\\b(not|any)\\()[^\\]]*${gate}`).test(source);
 }
 
-// Extracts the contiguous `#![...]` / `#[...]` attribute lines immediately preceding `mod <name>;`
-// in `src-tauri/tests/integration.rs`, so module-level `#[cfg(windows)]` / `#[cfg(target_os = "macos")]`
-// gates on consolidated suites (e.g. `q4_windows_paths`) are honoured by `osOnly`.
+// Extracts the contiguous `#[...]` attribute blocks (including multi-line attributes) immediately
+// preceding top-level `mod <name>;` in `src-tauri/tests/integration.rs`, so module-level
+// `#[cfg(windows)]` / `#[cfg(target_os = "macos")]` / `#[cfg(unix)]` gates on consolidated suites
+// are honoured without matching indented declarations inside `mod support { ... }`.
 export function integrationModuleAttrs(integrationRsText, name) {
   if (!integrationRsText) return "";
   const lines = integrationRsText.split(/\r?\n/);
-  const modRe = new RegExp(`^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?mod\\s+${name}\\s*;`);
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const modRe = new RegExp(`^(?:pub(?:\\([^)]*\\))?\\s+)?mod\\s+${escaped}\\s*;`);
   const idx = lines.findIndex(l => modRe.test(l));
   if (idx <= 0) return "";
   const attrs = [];
+  let bracketDepth = 0;
   for (let i = idx - 1; i >= 0; i--) {
     const trimmed = lines[i].trim();
-    if (trimmed.startsWith("#[")) {
-      attrs.unshift(trimmed);
-    } else if (trimmed === "" || trimmed.startsWith("//")) {
-      continue;
-    } else {
+    if (bracketDepth === 0) {
+      if (trimmed === "" || trimmed.startsWith("//")) continue;
+      if (!trimmed.endsWith("]")) break;
+    }
+    attrs.unshift(trimmed);
+    for (const ch of trimmed) {
+      if (ch === "]") bracketDepth++;
+      else if (ch === "[") bracketDepth--;
+    }
+    if (bracketDepth === 0 && !trimmed.startsWith("#[")) {
+      // Not a valid attribute line; stop and drop it.
+      attrs.shift();
+      break;
+    }
+    if (bracketDepth < 0) {
+      attrs.length = 0;
       break;
     }
   }
   return attrs.join("\n");
 }
 
+function moduleAttrsExcludeOs(attrs, platform) {
+  if (!attrs) return false;
+  const flat = attrs.replace(/\s+/g, " ");
+  const hasPos = (re) => new RegExp(`#\\[cfg\\((?![^\\]]*\\b(not|any)\\()[^\\]]*${re}`).test(flat);
+  if (platform === "win32") {
+    return hasPos('(?:\\bunix\\b|target_os\\s*=\\s*"(?:macos|linux)")');
+  }
+  if (platform === "darwin") {
+    return hasPos('(?:\\bwindows\\b|target_os\\s*=\\s*"(?:windows|linux)")');
+  }
+  if (platform === "linux") {
+    return hasPos('(?:\\bwindows\\b|target_os\\s*=\\s*"(?:windows|macos)")');
+  }
+  return false;
+}
+
 export function suiteMatchesOs(name, integrationRsText, readSource, platform) {
   const attrs = integrationModuleAttrs(integrationRsText, name);
-  if (attrs && osOnly(attrs, platform)) return true;
+  if (attrs) {
+    if (moduleAttrsExcludeOs(attrs, platform)) return false;
+    if (osOnly(attrs, platform)) return true;
+  }
   const src = readSource(name);
   return src !== null ? osOnly(src, platform) : true;
 }

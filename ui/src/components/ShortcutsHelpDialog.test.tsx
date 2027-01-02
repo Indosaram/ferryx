@@ -62,7 +62,7 @@ describe("ShortcutsHelpDialog", () => {
   });
 
   it("marks a user override and the commands whose chords collide", () => {
-    const overrides: ShortcutOverrides = { "help.showShortcuts": { key: "t", mod: true } };
+    const overrides: ShortcutOverrides = { "help.showShortcuts": { key: "t", mod: true, shift: true } };
     renderDialog({ overrides });
 
     expect(row("help.showShortcuts").textContent).toContain("Custom");

@@ -186,27 +186,43 @@ impl DaemonServer {
         if self.session_router.is_local_session(session_id) {
             match self.handle_describe_session(session_id) {
                 DaemonResponse::DescribeSessionOk { mut session, .. } => {
+                    let pid = self
+                        .terminal_service
+                        .get_session(session_id)
+                        .and_then(|s| s.pid());
                     let osc_cwd = self
                         .terminal_service
                         .output_hub()
                         .session_pwd(session_id)
                         .map(|path| path.to_string_lossy().into_owned());
-                    if osc_cwd.is_some() {
-                        session.cwd = osc_cwd;
-                    } else if let Some(pid) = self
-                        .terminal_service
-                        .get_session(session_id)
-                        .and_then(|s| s.pid())
-                    {
-                        session.cwd =
-                            ferryx_foundation::blocking::run_blocking::<Option<PathBuf>, _>(
-                                move || Ok(ferryx_foundation::util::process_cwd(pid)),
-                            )
-                            .await
-                            .ok()
-                            .flatten()
-                            .map(|path| path.to_string_lossy().into_owned());
-                    }
+                    #[cfg(windows)]
+                    let resolved = if osc_cwd.is_some() {
+                        osc_cwd
+                    } else if let Some(pid) = pid {
+                        ferryx_foundation::blocking::run_blocking::<Option<PathBuf>, _>(move || {
+                            Ok(ferryx_foundation::util::process_cwd(pid))
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|path| path.to_string_lossy().into_owned())
+                    } else {
+                        None
+                    };
+                    #[cfg(not(windows))]
+                    let resolved = if let Some(pid) = pid {
+                        ferryx_foundation::blocking::run_blocking::<Option<PathBuf>, _>(move || {
+                            Ok(ferryx_foundation::util::process_cwd(pid))
+                        })
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|path| path.to_string_lossy().into_owned())
+                        .or(osc_cwd)
+                    } else {
+                        osc_cwd
+                    };
+                    session.cwd = resolved;
                     if let Some(ref mut auth) = session.recovery_authority {
                         auth.daemon_epoch = Some(self.epoch.to_string());
                     }

@@ -155,23 +155,46 @@ pub fn resolve_launcher_status(
 
 /// Resolves the stable executable path to symlink for the CLI launcher.
 /// On Linux AppImage installs, `$APPIMAGE` holds the stable host file path whereas
-/// `std::env::current_exe()` points inside the ephemeral `/tmp/.mount_*` FUSE mount.
-pub fn active_executable_from(appimage: Option<&std::ffi::OsStr>, current_exe: PathBuf) -> PathBuf {
-    let candidate = appimage
-        .filter(|path| !path.is_empty())
+/// `std::env::current_exe()` points inside the ephemeral `/tmp/.mount_*` `$APPDIR` mount.
+/// Only prefer `$APPIMAGE` when `current_exe` actually runs from inside `$APPDIR` and
+/// `$APPIMAGE` points to an existing absolute file (ignoring inherited env from another AppImage).
+pub fn active_executable_from(
+    appimage: Option<&std::ffi::OsStr>,
+    appdir: Option<&std::ffi::OsStr>,
+    current_exe: PathBuf,
+) -> PathBuf {
+    let canonical_current = std::fs::canonicalize(&current_exe).unwrap_or(current_exe);
+    let inside_appdir = appdir
+        .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
-        .unwrap_or(current_exe);
-    std::fs::canonicalize(&candidate).unwrap_or(candidate)
+        .is_some_and(|dir| {
+            let canonical_dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+            canonical_current.starts_with(&canonical_dir)
+        });
+    if inside_appdir {
+        if let Some(appimage_path) = appimage
+            .filter(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute() && path.is_file())
+        {
+            return std::fs::canonicalize(&appimage_path).unwrap_or(appimage_path);
+        }
+    }
+    canonical_current
 }
 
 pub fn get_canonical_active_executable() -> Result<PathBuf, CliInstallError> {
     let current =
         std::env::current_exe().map_err(|e| CliInstallError::ExecutableNotFound(e.to_string()))?;
     #[cfg(target_os = "linux")]
-    let appimage = std::env::var_os("APPIMAGE");
+    let (appimage, appdir) = (std::env::var_os("APPIMAGE"), std::env::var_os("APPDIR"));
     #[cfg(not(target_os = "linux"))]
-    let appimage: Option<std::ffi::OsString> = None;
-    Ok(active_executable_from(appimage.as_deref(), current))
+    let (appimage, appdir): (Option<std::ffi::OsString>, Option<std::ffi::OsString>) = (None, None);
+    Ok(active_executable_from(
+        appimage.as_deref(),
+        appdir.as_deref(),
+        current,
+    ))
 }
 
 pub fn check_launcher_status(launcher_path: &Path, active_exe: Option<&Path>) -> CliLauncherStatus {
@@ -642,18 +665,59 @@ mod tests {
     }
 
     #[test]
-    fn test_active_executable_from_prefers_appimage_env_when_non_empty() {
-        let mount_exe = PathBuf::from("/tmp/.mount_Ferryx123/usr/bin/ferryx");
-        let appimage = std::ffi::OsStr::new("/home/user/Applications/Ferryx.AppImage");
+    fn test_active_executable_from_prefers_appimage_env_only_inside_appdir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let appdir = dir.path().join("mount_Ferryx");
+        let mount_bin_dir = appdir.join("usr").join("bin");
+        std::fs::create_dir_all(&mount_bin_dir).expect("create mount bin dir");
+        let mount_exe = mount_bin_dir.join("ferryx");
+        std::fs::write(&mount_exe, b"elf").expect("write mount exe");
+
+        let appimage_file = dir.path().join("Ferryx.AppImage");
+        std::fs::write(&appimage_file, b"appimage").expect("write appimage");
+
+        let native_exe = dir.path().join("native-ferryx");
+        std::fs::write(&native_exe, b"native").expect("write native exe");
+
+        let expected_appimage =
+            std::fs::canonicalize(&appimage_file).unwrap_or(appimage_file.clone());
+        let expected_mount = std::fs::canonicalize(&mount_exe).unwrap_or(mount_exe.clone());
+        let expected_native = std::fs::canonicalize(&native_exe).unwrap_or(native_exe.clone());
+
         assert_eq!(
-            active_executable_from(Some(appimage), mount_exe.clone()),
-            PathBuf::from("/home/user/Applications/Ferryx.AppImage")
+            active_executable_from(
+                Some(appimage_file.as_os_str()),
+                Some(appdir.as_os_str()),
+                mount_exe.clone()
+            ),
+            expected_appimage
+        );
+        // Native binary launched from another AppImage must ignore inherited APPIMAGE/APPDIR.
+        assert_eq!(
+            active_executable_from(
+                Some(appimage_file.as_os_str()),
+                Some(appdir.as_os_str()),
+                native_exe
+            ),
+            expected_native
+        );
+        // Missing APPDIR or empty APPIMAGE falls back to current_exe.
+        assert_eq!(
+            active_executable_from(Some(appimage_file.as_os_str()), None, mount_exe.clone()),
+            expected_mount
         );
         assert_eq!(
-            active_executable_from(Some(std::ffi::OsStr::new("")), mount_exe.clone()),
-            mount_exe
+            active_executable_from(
+                Some(std::ffi::OsStr::new("")),
+                Some(appdir.as_os_str()),
+                mount_exe.clone()
+            ),
+            expected_mount
         );
-        assert_eq!(active_executable_from(None, mount_exe.clone()), mount_exe);
+        assert_eq!(
+            active_executable_from(None, None, mount_exe),
+            expected_mount
+        );
     }
 
     #[test]

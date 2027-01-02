@@ -99,15 +99,18 @@ fn validate_utf8_for_key_event(text: &str) -> Result<(), NativeTerminalError> {
 /// libghostty-vt's legacy encoder emits nothing (e.g. when `utf8` is omitted
 /// under non-Kitty mode). Never runs when libghostty-vt already produced bytes
 /// (such as Kitty keyboard protocol CSI-u sequences).
-fn legacy_ctrl_punctuation_fallback(event: &KeyEvent) -> Option<Vec<u8>> {
+fn legacy_ctrl_punctuation_fallback(event: &KeyEvent, option_as_alt: bool) -> Option<Vec<u8>> {
     if !matches!(event.action, KeyAction::Press | KeyAction::Repeat)
         || !event.modifiers.ctrl
         || event.modifiers.super_key
+        || event.utf8.is_some()
     {
         return None;
     }
-    let KeyCode::Character(ch) = event.key else {
-        return None;
+    let ch = match event.key {
+        KeyCode::Character(ch) => ch,
+        KeyCode::Space => ' ',
+        _ => return None,
     };
     let ctrl_byte = match ch {
         '@' | '2' | ' ' => 0x00,
@@ -115,11 +118,12 @@ fn legacy_ctrl_punctuation_fallback(event: &KeyEvent) -> Option<Vec<u8>> {
         '\\' | '|' => 0x1C,
         ']' | '}' => 0x1D,
         '^' | '6' => 0x1E,
-        '_' | '/' | '?' => 0x1F,
+        '_' | '/' => 0x1F,
+        '?' => 0x7F,
         _ => return None,
     };
     let mut out = Vec::with_capacity(2);
-    if event.modifiers.alt {
+    if event.modifiers.alt && (!cfg!(target_os = "macos") || option_as_alt) {
         out.push(0x1B);
     }
     out.push(ctrl_byte);
@@ -193,15 +197,19 @@ pub fn encode_key_event_with_option_as_alt(
         ghostty_key_event_set_mods(event_guard.0.as_ptr(), raw_mods);
 
         if let KeyCode::Character(c) = event.key {
-            let unshifted = match c {
-                '@' => '2',
-                '^' => '6',
-                '_' => '-',
-                '?' => '/',
-                '{' => '[',
-                '}' => ']',
-                '|' => '\\',
-                _ => c,
+            let unshifted = if event.modifiers.shift {
+                match c {
+                    '@' => '2',
+                    '^' => '6',
+                    '_' => '-',
+                    '?' => '/',
+                    '{' => '[',
+                    '}' => ']',
+                    '|' => '\\',
+                    _ => c,
+                }
+            } else {
+                c
             };
             ghostty_key_event_set_unshifted_codepoint(event_guard.0.as_ptr(), unshifted as u32);
         }
@@ -241,7 +249,7 @@ pub fn encode_key_event_with_option_as_alt(
             ));
         }
         if written == 0 {
-            if let Some(fallback) = legacy_ctrl_punctuation_fallback(event) {
+            if let Some(fallback) = legacy_ctrl_punctuation_fallback(event, option_as_alt) {
                 return Ok(fallback);
             }
         }

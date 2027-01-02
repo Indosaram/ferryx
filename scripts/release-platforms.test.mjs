@@ -1484,6 +1484,11 @@ fi
       "#!/usr/bin/env bash\nprintf '%s\\n' './usr/lib/Ferryx/ffmpeg/libavcodec.so.63' './usr/lib/Ferryx/ffmpeg-legal/build-receipt.txt' './usr/lib/Ferryx/legal/THIRD_PARTY_NOTICES.md' './usr/lib/Ferryx/legal/abseil-cpp-20240722.0-LICENSE.txt'\n",
     );
     chmodSync(join(binDir, "dpkg-deb"), 0o755);
+    writeFileSync(
+      join(binDir, "rpm"),
+      "#!/usr/bin/env bash\nprintf '%s\\n' '/usr/lib/Ferryx/ffmpeg/libavcodec.so.63' '/usr/lib/Ferryx/ffmpeg-legal/build-receipt.txt' '/usr/lib/Ferryx/legal/THIRD_PARTY_NOTICES.md' '/usr/lib/Ferryx/legal/abseil-cpp-20240722.0-LICENSE.txt'\n",
+    );
+    chmodSync(join(binDir, "rpm"), 0o755);
 
     // Mock objdump and readelf: the glibc RD CLI links C runtime + PipeWire, while the static
     // musl CLIs (ferryx-cli-linux-amd64-headless, ferryx-cli-linux-arm64) have 0 NEEDED and no INTERP.

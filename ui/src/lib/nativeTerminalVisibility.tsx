@@ -53,6 +53,7 @@ const NON_MAC_TERMINAL_RECT_OCCLUDER_SELECTOR = '[data-native-terminal-nonmac-oc
 
 const BROWSER_ONLY_RECT_OCCLUDER_SELECTOR = [
   '[data-native-browser-occlusion="rect"]',
+  NON_MAC_TERMINAL_RECT_OCCLUDER_SELECTOR,
   // Dismissed toasts set data-removed="true" and stop masking immediately so the page returns at exit start.
   '[data-sonner-toast]:not([data-removed="true"]):not([data-visible="false"])',
   POPPER_MENU_SELECTOR,
@@ -108,6 +109,7 @@ const SURFACE_IDENTITY_ATTRIBUTES = new Set([
   "data-native-terminal-input-owner",
   "data-native-terminal-wheel-owner",
   "data-native-browser-occlusion",
+  "data-native-terminal-nonmac-occluder",
 ]);
 
 type OcclusionRect = Readonly<{ left: number; top: number; right: number; bottom: number; element: Element }>;
@@ -523,6 +525,7 @@ function couldBeScannedSurface(el: Element): boolean {
     el.hasAttribute("data-native-terminal-input-owner") ||
     el.hasAttribute("data-native-terminal-wheel-owner") ||
     el.hasAttribute("data-native-browser-occlusion") ||
+    el.hasAttribute("data-native-terminal-nonmac-occluder") ||
     el.hasAttribute("data-sonner-toast")
   );
 }
@@ -581,7 +584,8 @@ function subscribeOverlayState(subscriber: OverlaySubscriber): () => void {
         "role", "data-slot", "data-native-terminal-yield", "data-native-terminal-keep-visible",
         "data-native-terminal-force-yield", "data-native-terminal-input-owner",
         "data-native-terminal-wheel-owner", "data-native-terminal-occlusion",
-        "data-native-browser-occlusion", "data-removed", "data-visible", "data-state",
+        "data-native-browser-occlusion", "data-native-terminal-nonmac-occluder",
+        "data-removed", "data-visible", "data-state",
         "aria-hidden", "hidden",
       ],
     });
@@ -687,11 +691,14 @@ export function useNativeSurfaceOwnerOccluded(): boolean {
 function useOcclusionMeasure<T extends boolean | string>(
   target: RefObject<Element | null>,
   measure: (occluders: readonly Occluder[], target: Element | null, readBox?: BoxReader) => T,
+  disabled = false,
 ): T {
-  const [measured, setMeasured] = useState<T>(() => measure((currentOverlayState ?? getOverlayState()).occluders, null));
+  const [measured, setMeasured] = useState<T>(() =>
+    disabled ? measure([], null) : measure((currentOverlayState ?? getOverlayState()).occluders, null),
+  );
 
   useEffect(() => {
-    if (typeof document === "undefined" || typeof MutationObserver === "undefined") {
+    if (disabled || typeof document === "undefined" || typeof MutationObserver === "undefined") {
       return;
     }
 
@@ -768,9 +775,9 @@ function useOcclusionMeasure<T extends boolean | string>(
       targetMoveCleanup = null;
       unsubscribe();
     };
-  }, [measure, target]);
+  }, [disabled, measure, target]);
 
-  return measured;
+  return disabled ? measure([], null) : measured;
 }
 
 /**
@@ -813,7 +820,7 @@ function nonMacTerminalOverlayOccludesTarget(
  * WebView so this always returns false.
  */
 export function useNonMacTerminalOverlayOccluded(target: RefObject<Element | null>): boolean {
-  return useOcclusionMeasure(target, nonMacTerminalOverlayOccludesTarget);
+  return useOcclusionMeasure(target, nonMacTerminalOverlayOccludesTarget, isMacShortcutPlatform());
 }
 
 /**

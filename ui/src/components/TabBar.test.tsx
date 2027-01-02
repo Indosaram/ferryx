@@ -9,7 +9,7 @@ import type { AgentAccountProfile } from "../lib/agentAccounts";
 import { saveBrowserSettings, setChromiumEngineAvailable } from "../lib/browserSettings";
 import { clearSleepingSessions } from "../lib/sessionLifecycle";
 import { saveShortcutOverrides } from "../lib/shortcutOverrides";
-import { formatBindingLabel, isMacShortcutPlatform } from "../lib/shortcuts";
+import { formatBindingLabel, isMacShortcutPlatform, shortcutAccelerator } from "../lib/shortcuts";
 import type { SystemPermissionsStatus, WorkspaceTab } from "../lib/types";
 import { TabBar } from "./TabBar";
 import { SortableTab } from "./tab-dnd/SortableTab";
@@ -776,13 +776,13 @@ describe("TabBar", () => {
       id: "new-terminal",
       label: "New Terminal",
       icon: "terminal",
-      shortcut: "CmdOrCtrl+T",
+      shortcut: shortcutAccelerator("tab.newTerminal", isMacShortcutPlatform()),
     }));
     expect(menuItem("new-browser")).toEqual(expect.objectContaining({
       id: "new-browser",
       label: "New Browser Tab",
       icon: "browser",
-      shortcut: "CmdOrCtrl+Shift+B",
+      shortcut: shortcutAccelerator("tab.newBrowser", isMacShortcutPlatform()),
     }));
     expect(menuItem("agent:maho")).toEqual(expect.objectContaining({ icon: "agent:maho" }));
     expect(menuItem("agent:my-custom-cli")).toEqual(expect.objectContaining({ icon: "terminal" }));

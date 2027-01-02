@@ -523,16 +523,44 @@ impl ClientAreaOrigin {
 
 /// Computes the GTK3 client-area origin `(x, y)` inside the toplevel window's surface, accounting
 /// for Wayland client-side decorations (CSD drop-shadow margins and HeaderBar).
+thread_local! {
+    static WAYLAND_ORIGIN_HANDLERS: std::cell::RefCell<
+        std::collections::HashMap<
+            u64,
+            (
+                gtk::glib::WeakRef<gtk::ApplicationWindow>,
+                gtk::glib::SignalHandlerId,
+            ),
+        >,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+static NEXT_WAYLAND_ORIGIN_TOKEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn disconnect_wayland_origin_token(token: u64) {
+    use gtk::prelude::*;
+    if !gtk::is_initialized_main_thread() {
+        return;
+    }
+    let entry = WAYLAND_ORIGIN_HANDLERS.with(|map| map.borrow_mut().remove(&token));
+    if let Some((weak_win, handler_id)) = entry {
+        if let Some(win) = weak_win.upgrade() {
+            win.disconnect(handler_id);
+        }
+    }
+}
+
 fn wayland_gtk_client_area_origin<R: Runtime>(
     window: &Window<R>,
     live_origin: &Arc<std::sync::atomic::AtomicU64>,
-) -> ClientAreaOrigin {
+) -> Option<Box<dyn FnOnce() + Send>> {
     use gtk::prelude::*;
     if !gtk::is_initialized_main_thread() {
-        return ClientAreaOrigin::default();
+        return None;
     }
     let Ok(gtk_window) = window.gtk_window() else {
-        return ClientAreaOrigin::default();
+        return None;
     };
     let read_origin = |win: &gtk::ApplicationWindow| -> ClientAreaOrigin {
         win.child()
@@ -543,11 +571,25 @@ fn wayland_gtk_client_area_origin<R: Runtime>(
     let initial = read_origin(&gtk_window);
     live_origin.store(initial.pack(), std::sync::atomic::Ordering::Relaxed);
     let slot = Arc::clone(live_origin);
-    gtk_window.connect_size_allocate(move |win, _alloc| {
+    let handler_id = gtk_window.connect_size_allocate(move |win, _alloc| {
         let updated = read_origin(win);
         slot.store(updated.pack(), std::sync::atomic::Ordering::Relaxed);
     });
-    initial
+    let token = NEXT_WAYLAND_ORIGIN_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    WAYLAND_ORIGIN_HANDLERS.with(|map| {
+        map.borrow_mut()
+            .insert(token, (gtk_window.downgrade(), handler_id));
+    });
+    let win_for_drop = window.clone();
+    Some(Box::new(move || {
+        if gtk::is_initialized_main_thread() {
+            disconnect_wayland_origin_token(token);
+        } else {
+            let _ = win_for_drop.run_on_main_thread(move || {
+                disconnect_wayland_origin_token(token);
+            });
+        }
+    }))
 }
 
 /// Linux native child compositor target.
@@ -557,6 +599,7 @@ pub struct LinuxCompositorTarget {
     child_absence: Option<LinuxChildSurfaceAbsence>,
     client_area_origin: ClientAreaOrigin,
     live_wayland_origin: Arc<std::sync::atomic::AtomicU64>,
+    disconnect_wayland_origin: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     visibility: Mutex<ChildSurfaceVisibility>,
     geometry_latch: GeometryLatch,
     wayland_geometry_latch: GeometryLatch<(WaylandSubsurfaceGeometry, i32, i32, i32, i32)>,
@@ -610,6 +653,7 @@ impl LinuxCompositorTarget {
         let mut child_absence = None;
         let mut client_area_origin = ClientAreaOrigin::default();
         let live_wayland_origin = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut disconnect_wayland_origin: Option<Box<dyn FnOnce() + Send>> = None;
         let child = match (&window_inner, &display_inner) {
             (
                 LinuxWindowHandleInner::Xlib { window: parent, .. },
@@ -633,8 +677,6 @@ impl LinuxCompositorTarget {
                     child_absence = Some(LinuxChildSurfaceAbsence::WaylandSubsurfaceDisabledByEnv);
                     None
                 } else {
-                    client_area_origin =
-                        wayland_gtk_client_area_origin(window, &live_wayland_origin);
                     let commit_win = window.clone();
                     let commit_parent: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                         use gtk::prelude::WidgetExt as _;
@@ -646,7 +688,11 @@ impl LinuxCompositorTarget {
                         });
                     });
                     match WaylandChild::create(display.as_ptr(), *surface, Some(commit_parent)) {
-                        Some(child) => Some(LinuxChild::Wayland(child)),
+                        Some(child) => {
+                            disconnect_wayland_origin =
+                                wayland_gtk_client_area_origin(window, &live_wayland_origin);
+                            Some(LinuxChild::Wayland(child))
+                        }
                         None => {
                             child_absence =
                                 Some(LinuxChildSurfaceAbsence::WaylandSubcompositorUnavailable);
@@ -697,6 +743,7 @@ impl LinuxCompositorTarget {
             child_absence,
             client_area_origin,
             live_wayland_origin,
+            disconnect_wayland_origin: Mutex::new(disconnect_wayland_origin),
             visibility: Mutex::new(ChildSurfaceVisibility::default()),
             geometry_latch: GeometryLatch::default(),
             wayland_geometry_latch: GeometryLatch::default(),
@@ -779,8 +826,9 @@ impl LinuxCompositorTarget {
                 );
                 let applied_x = origin.apply_x(geometry.position_x);
                 let applied_y = origin.apply(geometry.position_y);
-                let logical_w = (bounds.width.round() as i32).max(1);
-                let logical_h = (bounds.height.round() as i32).max(1);
+                let scale_u32 = geometry.buffer_scale.max(1) as u32;
+                let logical_w = ((geometry.physical_width / scale_u32) as i32).max(1);
+                let logical_h = ((geometry.physical_height / scale_u32) as i32).max(1);
                 // Identical geometry must not reach the compositor: a repeated
                 // wl_subsurface.set_position plus commit is a per-frame relayout for a
                 // subsurface that is already exactly where it belongs.
@@ -910,6 +958,11 @@ impl LinuxCompositorTarget {
 
 impl Drop for LinuxCompositorTarget {
     fn drop(&mut self) {
+        if let Ok(mut disconnect) = self.disconnect_wayland_origin.lock() {
+            if let Some(cleanup) = disconnect.take() {
+                cleanup();
+            }
+        }
         if let Ok(mut visibility) = self.visibility.lock() {
             visibility.mark_detached();
         }

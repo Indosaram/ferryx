@@ -2053,7 +2053,12 @@ mod loopback {
                 .params
                 .get("transport_token")
                 .and_then(serde_json::Value::as_str)
-                == Some(token)
+                .is_some_and(|presented| {
+                    ferryx_foundation::util::constant_time_eq(
+                        presented.as_bytes(),
+                        token.as_bytes(),
+                    )
+                })
     }
 }
 
@@ -3019,12 +3024,46 @@ mod tests {
             Some("UNAUTHORIZED")
         );
 
-        // 2. Valid `hello` with transport_token authenticates the TCP stream.
+        // 2. Rejected `hello` (valid token, invalid capability) must NOT authenticate the stream.
+        let bad_hello = envelope(
+            "2a",
+            "hello",
+            serde_json::json!({
+                "capability": "not-a-valid-capability",
+                "transport_token": agent_token_from(&runtime),
+            }),
+        );
+        write_half
+            .write_all(format!("{bad_hello}\n").as_bytes())
+            .await
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let r2a: Reply = serde_json::from_str(&line).unwrap();
+        assert!(
+            r2a.error.is_some(),
+            "invalid capability hello must fail: {r2a:?}"
+        );
+
+        let still_unauth = envelope("2b", "status", serde_json::json!({}));
+        write_half
+            .write_all(format!("{still_unauth}\n").as_bytes())
+            .await
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let r2b: Reply = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            r2b.error.as_ref().map(|e| e.code.as_str()),
+            Some("UNAUTHORIZED"),
+            "failed hello must not authenticate loopback stream: {r2b:?}"
+        );
+
+        // 3. Valid `hello` with transport_token authenticates the TCP stream.
         let hello = envelope(
             "2",
             "hello",
             serde_json::json!({
-                "principal": "pane-test",
                 "transport_token": agent_token_from(&runtime),
             }),
         );
@@ -3037,19 +3076,18 @@ mod tests {
         let r2: Reply = serde_json::from_str(&line).unwrap();
         assert!(r2.error.is_none(), "hello should succeed: {r2:?}");
 
-        // 3. Subsequent non-`hello` calls on the same stream must NOT be rejected with UNAUTHORIZED.
-        let list_req = envelope("3", "list", serde_json::json!({}));
+        // 4. Subsequent non-`hello` calls on the same stream succeed without re-sending token.
+        let status_req = envelope("3", "status", serde_json::json!({}));
         write_half
-            .write_all(format!("{list_req}\n").as_bytes())
+            .write_all(format!("{status_req}\n").as_bytes())
             .await
             .unwrap();
         line.clear();
         reader.read_line(&mut line).await.unwrap();
         let r3: Reply = serde_json::from_str(&line).unwrap();
-        assert_ne!(
-            r3.error.as_ref().map(|e| e.code.as_str()),
-            Some("UNAUTHORIZED"),
-            "authenticated loopback connection must dispatch follow-up requests: {r3:?}"
+        assert!(
+            r3.error.is_none(),
+            "authenticated loopback connection must succeed on follow-up requests: {r3:?}"
         );
 
         drop(write_half);

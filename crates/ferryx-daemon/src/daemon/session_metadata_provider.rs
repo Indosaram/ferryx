@@ -322,10 +322,19 @@ impl DaemonSessionService {
             provider_session: provider.clone(),
             profile: None,
         };
+        // Keep kernel `process_cwd(pid)` authoritative on Unix so untrusted PTY output (OSC 7)
+        // cannot spoof `/` or introduce symlink mismatches against `canonicalize(transcript_cwd)`.
+        // On Windows (where PEB CWD stays frozen at spawn), fall back to a canonicalized existing
+        // OSC PWD directory when available.
+        #[cfg(unix)]
+        let cwd = ferryx_foundation::util::process_cwd(pid).ok_or("CWD_UNAVAILABLE")?;
+        #[cfg(not(unix))]
         let cwd = self
             .terminal_service
             .output_hub()
             .session_pwd(&target.session_id)
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .filter(|p| p.is_dir())
             .or_else(|| ferryx_foundation::util::process_cwd(pid))
             .ok_or("CWD_UNAVAILABLE")?;
         if agent == "omo" {

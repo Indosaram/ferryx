@@ -756,19 +756,21 @@ impl HwMft {
                     self.scheduler.on_stream_change();
                     // SAFETY: Re-query output type on dynamic stream format change.
                     let available_type = unsafe { self.transform.GetOutputAvailableType(0, 0)? };
-                    unsafe {
-                        self.transform.SetOutputType(0, &available_type, 0)?;
-                    }
                     // Dynamic stream changes reset MFT codec properties on some GPU drivers;
-                    // re-apply low-latency/bitrate/scenario controls and request a fresh IDR.
+                    // re-apply low-latency/bitrate/scenario controls BEFORE `SetOutputType` so
+                    // Media Foundation honours them, then refresh cached SPS/PPS parameter sets.
                     if let Some(api) = &self.codec_api {
                         apply_codec_properties(api, self.config);
-                        let _ = apply_bitrate_properties(api, self.config.bitrate);
                         let scenario_val = VARIANT::from(eAVScenarioInfo_DisplayRemoting.0 as u32);
                         unsafe {
                             let _ = api.SetValue(&CODECAPI_AVScenarioInfo, &scenario_val);
                         }
                     }
+                    unsafe {
+                        self.transform.SetOutputType(0, &available_type, 0)?;
+                    }
+                    self.parameter_sets =
+                        media_type_parameter_sets(&available_type, self.config.preferred_codec);
                     self.force_keyframe = true;
                     return Ok(None);
                 }

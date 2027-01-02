@@ -449,11 +449,13 @@ fn hydrate_from_resolved(
 
     let mut copier = Copier {
         primary: &primary,
+        dest: &dest,
         options,
         report,
         cow_files: 0,
         fallback_files: 0,
         budget: options.max_entries.saturating_sub(walk.visited),
+        active_ancestors: HashSet::new(),
     };
     for rel in &walk.matches {
         if copier.report.truncated {
@@ -793,11 +795,13 @@ impl From<io::Error> for NodeError {
 
 struct Copier<'a> {
     primary: &'a Path,
+    dest: &'a Path,
     options: &'a HydrateOptions<'a>,
     report: HydrationReport,
     cow_files: usize,
     fallback_files: usize,
     budget: usize,
+    active_ancestors: HashSet<PathBuf>,
 }
 
 impl Copier<'_> {
@@ -894,46 +898,69 @@ impl Copier<'_> {
             return self.copy_symlink(source, target, created);
         }
         if file_type.is_dir() {
-            match fs::symlink_metadata(target) {
-                Ok(existing) if existing.is_dir() => {}
-                Ok(_) => return Err(not_a_directory(target).into()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    if platform::SUPPORTS_DIR_CLONE && self.options.allow_cow {
-                        if let Some((regular_files, symlinks)) =
-                            self.inspect_dir_for_atomic_clone(source)?
-                        {
-                            match platform::clone_dir(source, target) {
-                                Ok(()) => {
-                                    created.push((target.to_path_buf(), true));
-                                    let total = regular_files + symlinks;
-                                    self.budget -= total;
-                                    self.report.copied_entries += total;
-                                    self.cow_files += regular_files;
-                                    return Ok(());
+            let canonical_dir = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+            if !self.active_ancestors.insert(canonical_dir.clone()) {
+                self.report.rejected.push(HydrationIssue {
+                    path: self.display(source),
+                    reason: "directory cycle detected during hydration".into(),
+                });
+                return Ok(());
+            }
+            let dir_result = (|| -> Result<(), NodeError> {
+                match fs::symlink_metadata(target) {
+                    Ok(existing) if existing.is_dir() => {}
+                    Ok(_) => return Err(not_a_directory(target).into()),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        if platform::SUPPORTS_DIR_CLONE && self.options.allow_cow {
+                            if let Some((regular_files, symlinks)) =
+                                self.inspect_dir_for_atomic_clone(source)?
+                            {
+                                match platform::clone_dir(source, target) {
+                                    Ok(()) => {
+                                        created.push((target.to_path_buf(), true));
+                                        let total = regular_files + symlinks;
+                                        self.budget -= total;
+                                        self.report.copied_entries += total;
+                                        self.cow_files += regular_files;
+                                        return Ok(());
+                                    }
+                                    Err(error)
+                                        if platform::is_cow_unsupported(&error)
+                                            || error.kind() == io::ErrorKind::AlreadyExists => {}
+                                    Err(error) => return Err(error.into()),
                                 }
-                                Err(error)
-                                    if platform::is_cow_unsupported(&error)
-                                        || error.kind() == io::ErrorKind::AlreadyExists => {}
-                                Err(error) => return Err(error.into()),
                             }
                         }
+                        fs::create_dir(target)?;
+                        created.push((target.to_path_buf(), false));
                     }
-                    fs::create_dir(target)?;
-                    created.push((target.to_path_buf(), false));
+                    Err(error) => return Err(error.into()),
                 }
-                Err(error) => return Err(error.into()),
-            }
-            let mut children: Vec<fs::DirEntry> =
-                fs::read_dir(source)?.collect::<Result<_, _>>()?;
-            children.sort_by_key(fs::DirEntry::file_name);
-            for child in children {
-                let name = child.file_name();
-                if name.eq_ignore_ascii_case(".git") {
-                    continue;
+                let at_primary_root =
+                    ferryx_foundation::util::paths_equivalent(source, self.primary);
+                let mut children: Vec<fs::DirEntry> =
+                    fs::read_dir(source)?.collect::<Result<_, _>>()?;
+                children.sort_by_key(fs::DirEntry::file_name);
+                for child in children {
+                    let name = child.file_name();
+                    if name.eq_ignore_ascii_case(".git") {
+                        continue;
+                    }
+                    let child_source = source.join(&name);
+                    if at_primary_root
+                        && (name
+                            .to_str()
+                            .is_some_and(ferryx_foundation::worktree_naming::is_worktree_dir)
+                            || ferryx_foundation::util::paths_equivalent(&child_source, self.dest))
+                    {
+                        continue;
+                    }
+                    self.copy_node(&child_source, &target.join(&name), created)?;
                 }
-                self.copy_node(&source.join(&name), &target.join(&name), created)?;
-            }
-            return Ok(());
+                Ok(())
+            })();
+            self.active_ancestors.remove(&canonical_dir);
+            return dir_result;
         }
         if !file_type.is_file() {
             self.report.rejected.push(HydrationIssue {
@@ -1071,9 +1098,24 @@ impl Copier<'_> {
                         fs::copy(resolved, target)?;
                         created.push((target.to_path_buf(), false));
                         self.report.copied_entries += 1;
+                        self.fallback_files += 1;
                         return Ok(());
                     }
                     if resolved.is_dir() {
+                        // Refund the single symlink slot; `copy_node` charges per copied descendant.
+                        self.budget += 1;
+                        if self.active_ancestors.contains(resolved)
+                            || ferryx_foundation::util::paths_equivalent(resolved, self.primary)
+                            || ferryx_foundation::util::paths_equivalent(resolved, self.dest)
+                            || self.dest.starts_with(resolved)
+                        {
+                            self.report.rejected.push(HydrationIssue {
+                                path: self.display(source),
+                                reason: "symlink directory target is an ancestor or worktree root"
+                                    .into(),
+                            });
+                            return Ok(());
+                        }
                         return self.copy_node(resolved, target, created);
                     }
                 }

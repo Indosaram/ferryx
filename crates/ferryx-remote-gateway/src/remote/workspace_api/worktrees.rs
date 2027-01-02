@@ -275,7 +275,9 @@ pub fn target(
         .worktree_path_for(workspace, &id.slug)
         .map_err(domain)?;
     let canonical = manager.canonical_allowed_path(&path).map_err(domain)?;
-    if canonical != path || canonical == manager.repo_root() {
+    if !ferryx_foundation::util::paths_equivalent(&canonical, &path)
+        || ferryx_foundation::util::paths_equivalent(&canonical, manager.repo_root())
+    {
         return Err("INVALID_WORKTREE".into());
     }
     rows(workspace, manager)?
@@ -314,7 +316,11 @@ fn rows_digest(rows: &[Worktree], manager: &WorktreeManager) -> Result<String, S
     for row in rows {
         if row.managed && row.prunable.is_none() {
             let path = std::path::Path::new(&row.path);
-            if manager.canonical_allowed_path(path).ok().as_deref() == Some(path) {
+            if manager
+                .canonical_allowed_path(path)
+                .ok()
+                .is_some_and(|resolved| ferryx_foundation::util::paths_equivalent(&resolved, path))
+            {
                 observed.push((row.path.clone(), manager.check_dirty(path).map_err(domain)?));
             }
         }
@@ -506,8 +512,10 @@ pub async fn read(
             self::identity(&query.workspace_id, &identity)?;
             let row = rows(&query.workspace_id, &manager)?.into_iter()
                 .find(|row| row.identity.as_ref() == Some(&identity)).ok_or("WORKTREE_NOT_FOUND")?;
-            let path = std::path::Path::new(&row.path);
-            let norm_path = ferryx_foundation::util::normalize_process_cwd(path);
+            let derived = manager
+                .worktree_path_for(&identity.ws_id, &identity.slug)
+                .map_err(domain)?;
+            let norm_path = ferryx_foundation::util::normalize_process_cwd(&derived);
             let norm_root = ferryx_foundation::util::normalize_process_cwd(manager.repo_root());
             // Unlike DELETE, metadata can describe an absent checkout. Walk only
             // the derived managed path and reject symlinks before following any

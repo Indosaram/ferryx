@@ -121,6 +121,7 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     title: "New terminal tab",
     group: "Tabs",
     binding: { key: "t", mod: true, nonMac: { shift: true } },
+    webBinding: { key: "t", alt: true, shift: true },
     source: "original",
   },
   {
@@ -1505,7 +1506,7 @@ export function shouldYieldControlLetterToTerminal(
   if (!event.ctrlKey || event.metaKey || event.altKey) return false;
   if (preset === "terminal-first" && isTerminalFirstControlChord(event)) return true;
   if (event.shiftKey) return false;
-  return /^[a-zA-Z]$/.test(event.key) || /^Key[A-Z]$/.test(event.code);
+  return /^[a-zA-Z]$/.test(event.key) || (isLayoutTransparent(event.key) && /^Key[A-Z]$/.test(event.code));
 }
 
 /** Ctrl+digit, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+PageUp/PageDown; the caller already checked Ctrl. */

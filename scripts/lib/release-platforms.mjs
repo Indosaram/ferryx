@@ -1170,10 +1170,15 @@ grep 'usr/lib/Ferryx/ffmpeg/libavcodec\\.so\\.' <<<"$deb_listing" >/dev/null
 grep 'usr/lib/Ferryx/ffmpeg-legal/build-receipt\\.txt' <<<"$deb_listing" >/dev/null
 ${LEGAL_NOTICES.map((name) => `grep -F 'usr/lib/Ferryx/legal/${name}' <<<"$deb_listing" >/dev/null\n`).join("")}if command -v rpm >/dev/null 2>&1; then
   rpm_listing="$(rpm -qpl "${"${rpms[0]}"}")"
-  grep 'usr/lib/Ferryx/ffmpeg/libavcodec\\.so\\.' <<<"$rpm_listing" >/dev/null
-  grep 'usr/lib/Ferryx/ffmpeg-legal/build-receipt\\.txt' <<<"$rpm_listing" >/dev/null
+elif command -v bsdtar >/dev/null 2>&1; then
+  rpm_listing="$(bsdtar -tf "${"${rpms[0]}"}")"
+else
+  echo "ERROR: neither rpm nor bsdtar found to verify RPM bundle contents" >&2
+  exit 1
 fi
-`;
+grep 'usr/lib/Ferryx/ffmpeg/libavcodec\\.so\\.' <<<"$rpm_listing" >/dev/null
+grep 'usr/lib/Ferryx/ffmpeg-legal/build-receipt\\.txt' <<<"$rpm_listing" >/dev/null
+${LEGAL_NOTICES.map((name) => `grep -F 'usr/lib/Ferryx/legal/${name}' <<<"$rpm_listing" >/dev/null\n`).join("")}`;
   return `set -euo pipefail
 umask 077
 ${pathPrefix}workspace=${quoteSh(workspaceDir)}
@@ -1481,8 +1486,33 @@ bun (Join-Path $sourceDir 'scripts/stage-ffmpeg.mjs') --target x86_64-pc-windows
 bun (Join-Path $sourceDir 'scripts/stage-ffmpeg.mjs') --target x86_64-pc-windows-msvc --check; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $ffmpegPayload = Join-Path $sourceDir '${FFMPEG_PAYLOAD_REL}/x86_64-pc-windows-msvc'
 $env:FFMPEG_DIR = Join-Path $ffmpegPayload 'sdk'
+function Invoke-FerryxSign {
+  param([Parameter(Mandatory = $true)][string]$Target)
+  if ($env:FERRYX_WIN_SIGN_COMMAND) {
+    $quoted = if ($env:FERRYX_WIN_SIGN_COMMAND.Contains('"{file}"') -or $env:FERRYX_WIN_SIGN_COMMAND.Contains("'{file}'")) { $Target } else { '"' + $Target + '"' }
+    $cmd = $env:FERRYX_WIN_SIGN_COMMAND.Replace('{file}', $quoted)
+    & cmd.exe /d /c $cmd; if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed for $Target" }
+  } elseif ($env:FERRYX_WIN_SIGN_THUMBPRINT) {
+    $signtool = (Get-Command signtool.exe -ErrorAction SilentlyContinue).Source
+    if (-not $signtool) { throw 'FERRYX_WIN_SIGN_THUMBPRINT set but signtool.exe not found' }
+    $tsUrl = if ($env:FERRYX_WIN_SIGN_TIMESTAMP_URL) { $env:FERRYX_WIN_SIGN_TIMESTAMP_URL } else { 'http://timestamp.digicert.com' }
+    & $signtool sign /fd SHA256 /sha1 $env:FERRYX_WIN_SIGN_THUMBPRINT /tr $tsUrl /td SHA256 $Target
+    if ($LASTEXITCODE -ne 0) { throw "signtool failed for $Target" }
+  }
+}
 $nsisConfig = Get-Content -LiteralPath (Join-Path $ffmpegPayload 'tauri.ffmpeg.conf.json') -Raw | ConvertFrom-Json
 $nsisConfig | Add-Member -NotePropertyName build -NotePropertyValue ([PSCustomObject]@{ beforeBuildCommand = '' }) -Force
+if ($env:FERRYX_WIN_SIGN_COMMAND -or $env:FERRYX_WIN_SIGN_THUMBPRINT) {
+  if (-not $nsisConfig.bundle) { $nsisConfig | Add-Member -NotePropertyName bundle -NotePropertyValue ([PSCustomObject]@{}) -Force }
+  if (-not $nsisConfig.bundle.windows) { $nsisConfig.bundle | Add-Member -NotePropertyName windows -NotePropertyValue ([PSCustomObject]@{}) -Force }
+  if ($env:FERRYX_WIN_SIGN_COMMAND) {
+    $nsisConfig.bundle.windows | Add-Member -NotePropertyName signCommand -NotePropertyValue ($env:FERRYX_WIN_SIGN_COMMAND.Replace('{file}', '%1')) -Force
+  } elseif ($env:FERRYX_WIN_SIGN_THUMBPRINT) {
+    $nsisConfig.bundle.windows | Add-Member -NotePropertyName certificateThumbprint -NotePropertyValue $env:FERRYX_WIN_SIGN_THUMBPRINT -Force
+    $nsisConfig.bundle.windows | Add-Member -NotePropertyName digestAlgorithm -NotePropertyValue 'sha256' -Force
+    $nsisConfig.bundle.windows | Add-Member -NotePropertyName timestampUrl -NotePropertyValue (if ($env:FERRYX_WIN_SIGN_TIMESTAMP_URL) { $env:FERRYX_WIN_SIGN_TIMESTAMP_URL } else { 'http://timestamp.digicert.com' }) -Force
+  }
+}
 $nsisConfigPath = Join-Path $workspace 'tauri.nsis.ffmpeg.conf.json'
 [System.IO.File]::WriteAllText($nsisConfigPath, ($nsisConfig | ConvertTo-Json -Depth 10))
 # The FerryxMic driver ships only from the verified Microsoft-signed package; without one the
@@ -1570,6 +1600,8 @@ if ($rdClient.Count -ne 1) { throw "Expected exactly one ferryx-rd-client.exe, f
 $rdStageDir = Join-Path $workspace 'rd-client-zip'
 if (Test-Path $rdStageDir) { throw 'Remote output collision' }
 New-Item -ItemType Directory -Path $rdStageDir | Out-Null
+# Sign binaries before packing into zip / MSIX / NSIS so installed binaries carry signatures.
+Invoke-FerryxSign -Target $rdClient[0].FullName
 Copy-Item -LiteralPath $rdClient[0].FullName -Destination (Join-Path $rdStageDir 'ferryx-rd-client.exe')
 $rdRuntimeDir = Join-Path $ffmpegPayload 'runtime'
 if (-not (Test-Path $rdRuntimeDir)) { throw "FFmpeg payload runtime directory is missing: $rdRuntimeDir" }
@@ -1592,31 +1624,18 @@ $rdMissing = @($rdStaged | Where-Object { $rdEntries -notcontains $_ })
 if ($rdMissing.Count -gt 0) { throw "The RD client zip is missing: $($rdMissing -join ', ')" }
 if ($rdEntries.Count -ne $rdStaged.Count) { throw "The RD client zip carries $($rdEntries.Count) entries, expected $($rdStaged.Count)" }
 if ((Get-Item -LiteralPath $rdZip).Length -le 0) { throw 'The RD client zip is empty' }
+Invoke-FerryxSign -Target $executables[0].FullName
 & (Join-Path $sourceDir 'scripts/build-msix.ps1') -ExePath $executables[0].FullName -Version ${quotePowerShell(plan.msixVersion)} -OutputDir $outDir -SkipSigning -FfmpegPayloadDir $ffmpegPayload
 if ($LASTEXITCODE -ne $null -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 ${nsisBuild}${headlessCli}Pop-Location
 $msix = @(Get-ChildItem -Path $outDir -Filter '*.msix' -File)
 if ($msix.Count -ne 1 -or $msix[0].Length -le 0) { throw 'Expected exactly one non-empty MSIX' }
 if ($msix[0].Name -ne 'Ferryx_x64.msix') { Move-Item $msix[0].FullName (Join-Path $outDir 'Ferryx_x64.msix') }
-# Optional Authenticode signing hook (FERRYX_WIN_SIGN_COMMAND or FERRYX_WIN_SIGN_THUMBPRINT).
-# No-op when unconfigured; fails closed on any non-zero exit when configured.
-$signTargets = @($executables[0].FullName, (Join-Path $outDir 'ferryx-cli-windows-amd64.exe'))
+# Sign standalone CLI and NSIS setup artifacts after bundling (MSIX and RD client were signed above;
+# NSIS inner ferryx.exe was also signed via $nsisConfig when configured).
+Invoke-FerryxSign -Target (Join-Path $outDir 'ferryx-cli-windows-amd64.exe')
 if (Test-Path -LiteralPath (Join-Path $outDir 'Ferryx_x64-setup.exe')) {
-  $signTargets += (Join-Path $outDir 'Ferryx_x64-setup.exe')
-}
-if ($env:FERRYX_WIN_SIGN_COMMAND) {
-  foreach ($target in $signTargets) {
-    $cmd = $env:FERRYX_WIN_SIGN_COMMAND.Replace('{file}', $target)
-    & cmd.exe /d /c $cmd; if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed for $target" }
-  }
-} elseif ($env:FERRYX_WIN_SIGN_THUMBPRINT) {
-  $signtool = (Get-Command signtool.exe -ErrorAction SilentlyContinue).Source
-  if (-not $signtool) { throw 'FERRYX_WIN_SIGN_THUMBPRINT set but signtool.exe not found' }
-  $tsUrl = if ($env:FERRYX_WIN_SIGN_TIMESTAMP_URL) { $env:FERRYX_WIN_SIGN_TIMESTAMP_URL } else { 'http://timestamp.digicert.com' }
-  foreach ($target in $signTargets) {
-    & $signtool sign /fd SHA256 /sha1 $env:FERRYX_WIN_SIGN_THUMBPRINT /tr $tsUrl /td SHA256 $target
-    if ($LASTEXITCODE -ne 0) { throw "signtool failed for $target" }
-  }
+  Invoke-FerryxSign -Target (Join-Path $outDir 'Ferryx_x64-setup.exe')
 }
 $versions = [ordered]@{ node = ((node --version) -replace '^v',''); bun = (bun --version); zig = (zig version); rust = ((rustc --version) -split ' ')[1] }
 Write-Output '---BUILD_RESULT---'

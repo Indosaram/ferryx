@@ -32,18 +32,84 @@ pub(crate) fn json_string(value: &str) -> String {
     out
 }
 
-/// Maximum single-file payload size inlined into a synthetic `DataTransfer` (32 MiB) so a large
-/// drop cannot exhaust memory or block the UI thread indefinitely.
-const MAX_INLINE_DROP_FILE_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum aggregate payload size inlined into a synthetic `DataTransfer` across all dropped
+/// files (32 MiB) so a large or multi-file drop cannot exhaust memory.
+const MAX_INLINE_DROP_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Formats a local filesystem path as a valid `file://` URI on both POSIX and Windows.
+/// Formats a local filesystem path as a valid percent-encoded `file://` URI on POSIX and Windows
+/// (including Windows UNC paths `\\server\share\file` -> `file://server/share/file`).
 fn path_to_file_uri(path: &str) -> String {
-    let normalized = path.replace('\\', "/");
-    if normalized.starts_with('/') {
-        format!("file://{normalized}")
-    } else {
-        format!("file:///{normalized}")
+    if let Ok(url) = url::Url::from_file_path(path) {
+        return url.into();
     }
+    // Cross-platform fallback (e.g. Windows paths formatted in unit tests on Unix, or relative paths).
+    let normalized = path.replace('\\', "/");
+    let encode_segment = |segment: &str| {
+        let mut out = String::with_capacity(segment.len());
+        for byte in segment.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b':' => {
+                    out.push(byte as char);
+                }
+                other => out.push_str(&format!("%{other:02X}")),
+            }
+        }
+        out
+    };
+    if let Some(unc) = normalized.strip_prefix("//") {
+        let encoded: String = unc
+            .split('/')
+            .map(encode_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        format!("file://{encoded}")
+    } else if let Some(abs) = normalized.strip_prefix('/') {
+        let encoded: String = abs
+            .split('/')
+            .map(encode_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        format!("file:///{encoded}")
+    } else {
+        let encoded: String = normalized
+            .split('/')
+            .map(encode_segment)
+            .collect::<Vec<_>>()
+            .join("/");
+        format!("file:///{encoded}")
+    }
+}
+
+fn read_bounded_file(path: &str, remaining: &mut u64) -> Vec<u8> {
+    use std::io::Read as _;
+    if *remaining == 0 {
+        return Vec::new();
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > *remaining {
+        return Vec::new();
+    }
+    let limit = *remaining;
+    let mut raw = Vec::new();
+    // Read up to `limit + 1` bytes so a concurrent writer expanding the file past the cap
+    // cannot bypass the aggregate budget (TOCTOU-safe).
+    if file
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    if (raw.len() as u64) > limit {
+        return Vec::new();
+    }
+    *remaining = remaining.saturating_sub(raw.len() as u64);
+    raw
 }
 
 /// Builds the script that replays a file drop inside a system-webview tab.
@@ -54,6 +120,7 @@ fn path_to_file_uri(path: &str) -> String {
 pub(crate) fn file_drop_script(paths: &[String], point: (f64, f64)) -> String {
     // The page is given the file's real bytes, not an empty placeholder: a handler that reads
     // `files[0].size` or the contents must see what the file manager actually dropped.
+    let mut remaining_budget = MAX_INLINE_DROP_TOTAL_BYTES;
     let files: Vec<String> = paths
         .iter()
         .map(|path| {
@@ -61,12 +128,7 @@ pub(crate) fn file_drop_script(paths: &[String], point: (f64, f64)) -> String {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.clone());
-            let raw = match std::fs::metadata(path) {
-                Ok(meta) if meta.is_file() && meta.len() <= MAX_INLINE_DROP_FILE_BYTES => {
-                    std::fs::read(path).unwrap_or_default()
-                }
-                _ => Vec::new(),
-            };
+            let raw = read_bounded_file(path, &mut remaining_budget);
             let bytes = base64::engine::general_purpose::STANDARD.encode(raw);
             format!(
                 "{{ name: {}, bytes: {} }}",
@@ -105,7 +167,7 @@ pub(crate) fn file_drop_script(paths: &[String], point: (f64, f64)) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_drop_script, json_string};
+    use super::{file_drop_script, json_string, path_to_file_uri, read_bounded_file};
 
     #[test]
     fn the_drop_script_carries_the_file_bytes_and_its_name() {
@@ -129,5 +191,38 @@ mod tests {
         assert_eq!(json_string("a\"b"), "\"a\\\"b\"");
         assert_eq!(json_string("a\\b"), "\"a\\\\b\"");
         assert_eq!(json_string("a\u{1}b"), "\"a\\u0001b\"");
+    }
+
+    #[test]
+    fn path_to_file_uri_percent_encodes_special_chars_and_handles_unc() {
+        assert_eq!(
+            path_to_file_uri("/tmp/my file #1?100%.txt"),
+            "file:///tmp/my%20file%20%231%3F100%25.txt"
+        );
+        assert_eq!(
+            path_to_file_uri(r"\\fileserver\share\my #doc.pdf"),
+            "file://fileserver/share/my%20%23doc.pdf"
+        );
+    }
+
+    #[test]
+    fn read_bounded_file_enforces_aggregate_budget() {
+        let dir = std::env::temp_dir().join("ferryx-drop-budget-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.bin");
+        let b = dir.join("b.bin");
+        std::fs::write(&a, b"123456").unwrap();
+        std::fs::write(&b, b"abcdef").unwrap();
+        let mut remaining = 10u64;
+        assert_eq!(
+            read_bounded_file(&a.to_string_lossy(), &mut remaining),
+            b"123456"
+        );
+        assert_eq!(remaining, 4);
+        assert!(
+            read_bounded_file(&b.to_string_lossy(), &mut remaining).is_empty(),
+            "second file exceeding remaining aggregate budget must not be read"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -157,16 +157,14 @@ impl<R: tauri::Runtime> WebviewRecoveryTarget for LiveWebview<'_, R> {
 /// Drops the native terminal viewers held by app window `label`; a guest `browser-*` webview holds
 /// none, and a reload must never take a session away from another window.
 #[cfg(feature = "desktop")]
-fn detach_window_viewers<R: tauri::Runtime>(
-    webview: &tauri::Webview<R>,
+pub(super) fn detach_window_viewers<R: tauri::Runtime>(
+    manager: &impl tauri::Manager<R>,
     label: &str,
 ) -> Vec<String> {
-    use tauri::Manager;
-
     if !crate::window_registry::is_app_window_label(label) {
         return Vec::new();
     }
-    match webview
+    match manager
         .try_state::<crate::native_terminal::surface_host::NativeTerminalSurfaceHostState>()
     {
         Some(surfaces) => surfaces.forget_window_viewers(label),

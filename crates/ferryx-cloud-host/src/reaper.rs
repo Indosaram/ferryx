@@ -506,11 +506,11 @@ mod systemd {
         format!("{REAPER_LABEL}.service")
     }
 
-    fn quote_systemd_exec_arg(raw: &str) -> String {
+    fn quote_systemd_exec_path(raw: &str) -> String {
         let needs_quote = raw.is_empty()
             || raw
                 .chars()
-                .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\' | '%' | '$' | ';'));
+                .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\' | '%' | ';'));
         if !needs_quote {
             return raw.to_owned();
         }
@@ -521,7 +521,10 @@ mod systemd {
                 '\\' => out.push_str("\\\\"),
                 '"' => out.push_str("\\\""),
                 '%' => out.push_str("%%"),
-                '$' => out.push_str("$$"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\0' => {}
                 other => out.push(other),
             }
         }
@@ -538,7 +541,7 @@ mod systemd {
 
     /// A `Type=oneshot` service: reconcile exits when the sweep is done, so nothing lingers.
     pub(super) fn render_service(config: &ReaperConfig) -> String {
-        let executable = quote_systemd_exec_arg(&config.executable.to_string_lossy());
+        let executable = quote_systemd_exec_path(&config.executable.to_string_lossy());
         format!(
             "[Unit]\nDescription=Ferryx cloud host reaper\n\n[Service]\nType=oneshot\nExecStart={} {}\n",
             executable,
@@ -834,6 +837,16 @@ mod tests {
         spaced.executable = PathBuf::from("/opt/My Ferryx/100%/ferryx-cli");
         assert!(systemd::render_service(&spaced)
             .contains("ExecStart=\"/opt/My Ferryx/100%%/ferryx-cli\" cloud reconcile"));
+
+        let mut dollar = config();
+        dollar.executable = PathBuf::from("/opt/foo$bar/ferryx-cli");
+        assert!(systemd::render_service(&dollar)
+            .contains("ExecStart=/opt/foo$bar/ferryx-cli cloud reconcile"));
+
+        let mut newline = config();
+        newline.executable = PathBuf::from("/opt/bad\nExecStart=/bin/evil");
+        let rendered = systemd::render_service(&newline);
+        assert!(rendered.contains(r#"ExecStart="/opt/bad\nExecStart=/bin/evil" cloud reconcile"#));
     }
 
     #[test]

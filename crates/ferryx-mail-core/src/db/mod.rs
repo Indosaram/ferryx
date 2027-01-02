@@ -363,17 +363,25 @@ fn vfs_uri_for(raw_path: &str, vfs: &str) -> String {
     // Strip Windows verbatim prefixes (`\\?\UNC\server\share\...` and `\\?\C:\...`)
     // before converting separators and percent-encoding `?`; otherwise `\\?\C:\...`
     // turns into `file://%3f/C:/...`, which SQLite rejects.
-    let normalized = if let Some(unc) = raw_path
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| raw_path.strip_prefix(r"\\?\unc\"))
-    {
-        format!("//{}", unc.replace('\\', "/"))
-    } else if let Some(stripped) = raw_path.strip_prefix(r"\\?\") {
-        stripped.replace('\\', "/")
+    let normalized = if let Some(rest) = raw_path.strip_prefix(r"\\?\") {
+        if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"))
+        {
+            format!("//{}", rest[4..].replace('\\', "/"))
+        } else {
+            rest.replace('\\', "/")
+        }
     } else {
         raw_path.replace('\\', "/")
     };
-    let path = if normalized.as_bytes().get(1) == Some(&b':') {
+    // Bundled SQLite is compiled without `SQLITE_ALLOW_URI_AUTHORITY`, so UNC paths
+    // (`//server/share/...`) must carry an empty authority (`file:////server/share/...`)
+    // rather than `file://server/share/...` (which fails with "invalid uri authority").
+    let path = if normalized.starts_with("//") {
+        format!("//{normalized}")
+    } else if normalized.as_bytes().get(1) == Some(&b':') {
         format!("/{normalized}")
     } else {
         normalized
@@ -871,7 +879,15 @@ mod tests {
         );
         assert_eq!(
             super::vfs_uri_for(r"\\?\UNC\fileserver\share\mail.db", "win32"),
-            "file://fileserver/share/mail.db?vfs=win32"
+            "file:////fileserver/share/mail.db?vfs=win32"
+        );
+        assert_eq!(
+            super::vfs_uri_for(r"\\?\Unc\fileserver\share\mail.db", "win32"),
+            "file:////fileserver/share/mail.db?vfs=win32"
+        );
+        assert_eq!(
+            super::vfs_uri_for(r"\\fileserver\share\mail.db", "win32"),
+            "file:////fileserver/share/mail.db?vfs=win32"
         );
     }
 

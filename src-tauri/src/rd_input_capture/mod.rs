@@ -246,10 +246,10 @@ pub fn should_capture_windows_key(
             if ctrl && !alt {
                 return true;
             }
-            if alt && !ctrl && matches!(vk, 0x0D | 0x1B | 0x20 | 0x25 | 0x27 | 0x73) {
+            if alt && !ctrl && matches!(vk, 0x0D | 0x1B | 0x20 | 0x25 | 0x27) {
                 return true;
             }
-            matches!(vk, 0x2C | 0x70..=0x87)
+            !(ctrl && alt) && matches!(vk, 0x2C | 0x70..=0x87)
         }
     }
 }

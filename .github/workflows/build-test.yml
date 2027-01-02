@@ -836,6 +836,9 @@ jobs:
         if: matrix.os_name == 'windows'
         shell: bash
         run: |
+          if [ -d "/c/Strawberry/perl/bin" ]; then
+            export PATH="/c/Strawberry/perl/bin:$PATH"
+          fi
           cargo test --manifest-path src-tauri/Cargo.toml \
             --target ${{ matrix.target }} \
             --lib \
@@ -849,7 +852,7 @@ jobs:
             echo "Testing split crate: $m"
             cargo test --manifest-path "$m" --target ${{ matrix.target }} $f -- --test-threads=1
           done <<< "$split_runs"
-          cargo test --manifest-path crates/ferryx-rd/Cargo.toml --workspace --target ${{ matrix.target }} --lib -- --test-threads=1
+          CARGO_TARGET_DIR='D:\trd' cargo test --manifest-path crates/ferryx-rd/Cargo.toml --workspace --target ${{ matrix.target }} --lib -- --test-threads=1
 
       - name: Cargo Test (Linux)
         if: matrix.os_name == 'linux'
@@ -890,7 +893,8 @@ jobs:
             echo "Testing split crate: $m"
             cargo test --manifest-path "$m" --target ${{ matrix.target }} $f -- --test-threads=1
           done <<< "$split_runs"
-          cargo test --manifest-path crates/ferryx-rd/Cargo.toml --workspace --target ${{ matrix.target }} --lib -- --test-threads=1
+          LD_LIBRARY_PATH="$PWD/src-tauri/resources/ffmpeg/sdk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            cargo test --manifest-path crates/ferryx-rd/Cargo.toml --workspace --target ${{ matrix.target }} --lib -- --test-threads=1
 
       # The remote grid mirror spans Rust and TypeScript: this asserts real serialized
       # backend frames parse in the actual frontend parser. It lives here, not in the ui

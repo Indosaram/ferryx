@@ -313,6 +313,7 @@ function writeRun(tmp, key) {
     "darwin/ferryx-cli-darwin-arm64.tar.gz": "mac cli bundle",
     "linux/Ferryx_2026.908.1_amd64.AppImage": "appimage",
     "linux/Ferryx_2026.908.1_amd64.deb": "deb",
+    "linux/Ferryx_2026.908.1_amd64.rpm": "rpm",
     "linux/ferryx-cli-linux-amd64": "linux cli",
     "linux/ferryx-cli-linux-amd64.tar.gz": "linux cli bundle",
     "linux/ferryx-cli-linux-amd64-headless": "linux cli headless",
@@ -343,6 +344,7 @@ function writeRun(tmp, key) {
   write("omaki", [
     art("appimage", "linux/Ferryx_2026.908.1_amd64.AppImage", true, ["linux-x86_64"]),
     art("deb", "linux/Ferryx_2026.908.1_amd64.deb", false),
+    art("rpm", "linux/Ferryx_2026.908.1_amd64.rpm", false),
     art("cli-linux-amd64", "linux/ferryx-cli-linux-amd64", false),
     art("cli-bundle-linux-amd64", "linux/ferryx-cli-linux-amd64.tar.gz", false),
     art("cli-linux-amd64-headless", "linux/ferryx-cli-linux-amd64-headless", false),

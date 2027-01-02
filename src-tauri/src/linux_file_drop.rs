@@ -45,11 +45,6 @@ pub fn install<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Re
         gdk::DragAction::COPY,
     );
 
-    // Accept local file drags anywhere over the window: browser tabs consume drops over their
-    // bounds, and drops elsewhere are forwarded to the webview as `ferryx://file-drop` (matching
-    // `macos_file_drop.rs`) so native terminal panes receive them on both X11 and Wayland.
-    gtk_window.connect_drag_motion(move |_widget, _context, _x, _y, _time| true);
-
     let drop_handle = app_handle.clone();
     gtk_window.connect_drag_data_received(
         move |widget, _context, x, y, selection, _info, _time| {
@@ -202,8 +197,14 @@ fn deliver_to_system_tab<R: tauri::Runtime>(
         return;
     };
     let browser_id = browser_id.to_string();
-    let script = file_drop_script(paths, point);
+    let paths = paths.to_vec();
     tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+        let Ok(script) =
+            ferryx_foundation::blocking::run_blocking(move || Ok(file_drop_script(&paths, point)))
+                .await
+        else {
+            return;
+        };
         if let Err(error) = crate::ipc::browser::eval_webview(webview, script).await {
             tracing::warn!(browser_id, %error, "the page refused a file drop");
         }

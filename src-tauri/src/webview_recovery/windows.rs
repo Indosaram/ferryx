@@ -19,26 +19,37 @@ pub(super) fn watch<R: tauri::Runtime>(webview: &tauri::Webview<R>) {
             };
             let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
             unsafe { args.ProcessFailedKind(&mut kind) }?;
-            if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
-                || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
-            {
-                tracing::warn!(label = %label, kind = kind.0, "app page's process died");
-                let app_for_main = app.clone();
-                let label_for_main = label.clone();
-                let scheduled = app.run_on_main_thread(move || {
-                    if let Some(webview) = app_for_main.get_webview(&label_for_main) {
-                        let _ = super::handle_web_content_process_terminated(
-                            &webview,
-                            super::shared_crash_guard(),
-                            std::time::Instant::now(),
-                        );
-                    } else {
-                        super::end_page(&app_for_main, &label_for_main);
+            if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED {
+                tracing::warn!(label = %label, kind = kind.0, "app page's browser process died");
+                // The entire WebView2 browser process is gone so `Reload()` cannot recover it;
+                // end page-owned streams/RD sessions and drop stale native terminal viewers.
+                super::end_page(&app, &label);
+                super::detach_window_viewers(&app, &label);
+            } else if kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED {
+                tracing::warn!(label = %label, kind = kind.0, "app page's render process died");
+                // Hop off the synchronous WebView2 ProcessFailed callback stack before calling
+                // `Reload()`, because `tauri-runtime-wry`'s `run_on_main_thread` executes inline
+                // when already on the UI thread and WebView2 forbids re-entrant `Reload()`.
+                let app_for_task = app.clone();
+                let label_for_task = label.clone();
+                tauri::async_runtime::spawn(async move {
+                    let app_for_main = app_for_task.clone();
+                    let label_for_main = label_for_task.clone();
+                    let scheduled = app_for_task.run_on_main_thread(move || {
+                        if let Some(webview) = app_for_main.get_webview(&label_for_main) {
+                            let _ = super::handle_web_content_process_terminated(
+                                &webview,
+                                super::shared_crash_guard(),
+                                std::time::Instant::now(),
+                            );
+                        } else {
+                            super::end_page(&app_for_main, &label_for_main);
+                        }
+                    });
+                    if scheduled.is_err() {
+                        super::end_page(&app_for_task, &label_for_task);
                     }
                 });
-                if scheduled.is_err() {
-                    super::end_page(&app, &label);
-                }
             }
             Ok(())
         }));

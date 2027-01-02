@@ -387,10 +387,14 @@ struct Presenter {
     attached: Option<(u32, u32)>,
     /// The pane in logical pixels: x, y, width, height (including CSD origin).
     geometry: Option<(i32, i32, i32, i32)>,
+    /// Last logical bounds supplied by `place`, before adding CSD origin.
+    logical_bounds: Option<(i32, i32, i32, i32)>,
     /// Live GTK3 CSD client-area origin `(x << 32 | y)` inside the parent `wl_surface`.
     client_area_origin: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Schedules a GTK toplevel redraw so `wl_subsurface.set_position` commits on the parent.
     commit_parent: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// Disconnects the per-presenter GTK `size-allocate` hook on destroy.
+    disconnect_csd_hook: Option<Box<dyn FnOnce() + Send>>,
     /// A frame was not shown (hidden, no geometry yet, a new buffer): the next one shown is
     /// damaged everywhere, since the engine's damage is relative to the frame before it.
     full_damage: bool,
@@ -614,8 +618,10 @@ fn create_presenter(globals: &Globals, parent: *mut c_void) -> Option<Presenter>
             visible: false,
             attached: None,
             geometry: None,
+            logical_bounds: None,
             client_area_origin: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             commit_parent: None,
+            disconnect_csd_hook: None,
             full_damage: true,
         })
     }
@@ -655,6 +661,9 @@ fn destroy_buffers(buffers: Buffers) {
 }
 
 fn destroy_presenter(display: *mut c_void, mut presenter: Presenter) {
+    if let Some(disconnect) = presenter.disconnect_csd_hook.take() {
+        disconnect();
+    }
     if let Some(buffers) = presenter.buffers.take() {
         destroy_buffers(buffers);
     }
@@ -715,7 +724,7 @@ pub fn attach<R: tauri::Runtime>(
     let Some(mut presenter) = create_presenter(globals, parent) else {
         return Err(OffscreenUnavailable::NoSubcompositor);
     };
-    attach_gtk_csd_hooks(window, &mut presenter);
+    attach_gtk_csd_hooks(browser_id, window, &mut presenter);
     // A buffer announced before this subsurface existed.
     if let Some(announced) = announced.get(browser_id) {
         make_buffers(globals, &mut presenter, browser_id, announced);
@@ -980,22 +989,40 @@ pub fn place(browser_id: &str, bounds: &LogicalRect) {
     let Some(presenter) = state.presenters.get_mut(browser_id) else {
         return;
     };
+    let raw_bounds = (
+        bounds.x.round() as i32,
+        bounds.y.round() as i32,
+        (bounds.width.round() as i32).max(1),
+        (bounds.height.round() as i32).max(1),
+    );
+    presenter.logical_bounds = Some(raw_bounds);
+    let commit_parent = apply_presenter_geometry(display, presenter);
+    drop(state);
+    if let Some(commit_parent) = commit_parent {
+        commit_parent();
+    }
+}
+
+fn apply_presenter_geometry(
+    display: *mut c_void,
+    presenter: &mut Presenter,
+) -> Option<std::sync::Arc<dyn Fn() + Send + Sync>> {
+    let (bx, by, bw, bh) = presenter.logical_bounds?;
     let packed = presenter
         .client_area_origin
         .load(std::sync::atomic::Ordering::Relaxed);
     let origin_x = (packed >> 32) as u32 as i32;
     let origin_y = packed as u32 as i32;
     let geometry = (
-        (bounds.x.round() as i32).saturating_add(origin_x),
-        (bounds.y.round() as i32).saturating_add(origin_y),
-        (bounds.width.round() as i32).max(1),
-        (bounds.height.round() as i32).max(1),
+        bx.saturating_add(origin_x),
+        by.saturating_add(origin_y),
+        bw,
+        bh,
     );
     if presenter.geometry == Some(geometry) {
-        return;
+        return None;
     }
     presenter.geometry = Some(geometry);
-    let commit_parent = presenter.commit_parent.clone();
     // SAFETY: this presenter's live proxies. The position applies at GTK's next commit of the
     // window; the destination with this surface's next commit.
     unsafe {
@@ -1028,13 +1055,53 @@ pub fn place(browser_id: &str, bounds: &LogicalRect) {
         }
         wl_display_flush(display);
     }
-    drop(state);
-    if let Some(commit_parent) = commit_parent {
-        commit_parent();
+    presenter.commit_parent.clone()
+}
+
+fn reapply_origin_for_tab(browser_id: &str) -> bool {
+    let mut state = STATE.lock();
+    let Some(Ok(globals)) = state.globals.as_ref() else {
+        return false;
+    };
+    let display = globals.display;
+    let Some(presenter) = state.presenters.get_mut(browser_id) else {
+        return false;
+    };
+    apply_presenter_geometry(display, presenter).is_some()
+}
+
+thread_local! {
+    static CSD_ORIGIN_HANDLERS: std::cell::RefCell<
+        HashMap<
+            u64,
+            (
+                gtk::glib::WeakRef<gtk::ApplicationWindow>,
+                gtk::glib::SignalHandlerId,
+            ),
+        >,
+    > = std::cell::RefCell::new(HashMap::new());
+}
+
+static NEXT_CSD_HOOK_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn disconnect_csd_hook_token(token: u64) {
+    use gtk::prelude::*;
+    if !gtk::is_initialized_main_thread() {
+        return;
+    }
+    let entry = CSD_ORIGIN_HANDLERS.with(|map| map.borrow_mut().remove(&token));
+    if let Some((weak_win, handler_id)) = entry {
+        if let Some(win) = weak_win.upgrade() {
+            win.disconnect(handler_id);
+        }
     }
 }
 
-fn attach_gtk_csd_hooks<R: tauri::Runtime>(window: &tauri::Window<R>, presenter: &mut Presenter) {
+fn attach_gtk_csd_hooks<R: tauri::Runtime>(
+    browser_id: &str,
+    window: &tauri::Window<R>,
+    presenter: &mut Presenter,
+) {
     use gtk::prelude::*;
     let origin_slot = std::sync::Arc::clone(&presenter.client_area_origin);
     let read_origin = |win: &gtk::ApplicationWindow| -> u64 {
@@ -1045,16 +1112,47 @@ fn attach_gtk_csd_hooks<R: tauri::Runtime>(window: &tauri::Window<R>, presenter:
             .unwrap_or((0, 0));
         ((x as u32 as u64) << 32) | (y as u32 as u64)
     };
+    let token = NEXT_CSD_HOOK_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancelled_for_setup = std::sync::Arc::clone(&cancelled);
+    let tab_id = browser_id.to_string();
     let hook_win = window.clone();
     let _ = window.run_on_main_thread(move || {
+        if cancelled_for_setup.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         if let Ok(gtk_win) = hook_win.gtk_window() {
-            origin_slot.store(read_origin(&gtk_win), std::sync::atomic::Ordering::Relaxed);
+            let initial = read_origin(&gtk_win);
+            origin_slot.store(initial, std::sync::atomic::Ordering::Relaxed);
+            if reapply_origin_for_tab(&tab_id) {
+                gtk_win.queue_draw();
+            }
             let slot = std::sync::Arc::clone(&origin_slot);
-            gtk_win.connect_size_allocate(move |win, _alloc| {
-                slot.store(read_origin(win), std::sync::atomic::Ordering::Relaxed);
+            let resize_tab_id = tab_id.clone();
+            let handler_id = gtk_win.connect_size_allocate(move |win, _alloc| {
+                let updated = read_origin(win);
+                let prev = slot.swap(updated, std::sync::atomic::Ordering::Relaxed);
+                if prev != updated && reapply_origin_for_tab(&resize_tab_id) {
+                    win.queue_draw();
+                }
+            });
+            CSD_ORIGIN_HANDLERS.with(|map| {
+                map.borrow_mut()
+                    .insert(token, (gtk_win.downgrade(), handler_id));
             });
         }
     });
+    let drop_win = window.clone();
+    presenter.disconnect_csd_hook = Some(Box::new(move || {
+        cancelled.store(true, std::sync::atomic::Ordering::Release);
+        if gtk::is_initialized_main_thread() {
+            disconnect_csd_hook_token(token);
+        } else {
+            let _ = drop_win.run_on_main_thread(move || {
+                disconnect_csd_hook_token(token);
+            });
+        }
+    }));
     let commit_win = window.clone();
     presenter.commit_parent = Some(std::sync::Arc::new(move || {
         let target = commit_win.clone();

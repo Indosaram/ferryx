@@ -47,7 +47,11 @@ pub fn normalize_process_cwd(path: &std::path::Path) -> std::path::PathBuf {
     };
 
     if let Some(rest) = path_str.strip_prefix(r"\\?\") {
-        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+        if rest
+            .as_bytes()
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"))
+        {
             return std::path::PathBuf::from(format!(r"\\{}", &rest[4..]));
         }
 
@@ -78,14 +82,37 @@ pub fn paths_equivalent(a: &std::path::Path, b: &std::path::Path) -> bool {
             || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
     };
     let normalize_text = |s: &str, fold_case: bool| -> String {
-        let mut out = s.replace('\\', "/");
-        while out.len() > 1 && out.ends_with('/') {
-            // Preserve `C:/` drive root.
-            if out.len() == 3 && out.as_bytes()[1] == b':' {
-                break;
+        let unified = if fold_case {
+            s.replace('\\', "/")
+        } else {
+            s.to_owned()
+        };
+        let (prefix, rest) = if fold_case && unified.starts_with("//") {
+            ("//", &unified[2..])
+        } else if unified.starts_with('/') {
+            ("/", &unified[1..])
+        } else if fold_case
+            && unified.len() >= 2
+            && unified.as_bytes()[0].is_ascii_alphabetic()
+            && unified.as_bytes()[1] == b':'
+        {
+            if unified.as_bytes().get(2) == Some(&b'/') {
+                (&unified[..3], &unified[3..])
+            } else {
+                (&unified[..2], &unified[2..])
             }
-            out.pop();
+        } else {
+            ("", unified.as_str())
+        };
+        let mut segments = Vec::new();
+        for seg in rest.split('/') {
+            if seg.is_empty() || seg == "." {
+                continue;
+            }
+            segments.push(seg);
         }
+        let mut out = String::from(prefix);
+        out.push_str(&segments.join("/"));
         if fold_case {
             out.to_ascii_lowercase()
         } else {
@@ -1428,5 +1455,18 @@ mod tests {
             Path::new("/home/dev/repo"),
             Path::new("/home/dev/repo/")
         ));
+        assert!(paths_equivalent(
+            Path::new("/home//dev/./repo"),
+            Path::new("/home/dev/repo")
+        ));
+        #[cfg(not(windows))]
+        assert!(!paths_equivalent(
+            Path::new(r"/home/dev/a\b"),
+            Path::new("/home/dev/a/b")
+        ));
+        assert_eq!(
+            normalize_process_cwd(Path::new(r"\\?\ab한")),
+            PathBuf::from(r"\\?\ab한")
+        );
     }
 }

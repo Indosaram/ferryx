@@ -157,8 +157,9 @@ impl LibraryState {
             entry.last_used = tick;
             if entry.last_pixel_size != pixel_size {
                 // SAFETY: `entry.face` is a live FT_Face owned by this LibraryState.
-                unsafe {
-                    FT_Set_Pixel_Sizes(entry.face, 0, pixel_size);
+                let set_status = unsafe { FT_Set_Pixel_Sizes(entry.face, 0, pixel_size) };
+                if set_status != 0 {
+                    return None;
                 }
                 entry.last_pixel_size = pixel_size;
             }
@@ -173,8 +174,12 @@ impl LibraryState {
             return None;
         }
         // SAFETY: `face` was just created by `FT_New_Face`.
-        unsafe {
-            FT_Set_Pixel_Sizes(face, 0, pixel_size);
+        let set_status = unsafe { FT_Set_Pixel_Sizes(face, 0, pixel_size) };
+        if set_status != 0 {
+            unsafe {
+                FT_Done_Face(face);
+            }
+            return None;
         }
 
         if self.faces.len() >= MAX_CACHED_FT_FACES {
@@ -399,14 +404,21 @@ fn resolve_font_path(
     italic: bool,
     require_family_match: bool,
 ) -> Option<ResolvedFace> {
+    // Fontconfig has no built-in "ui-monospace" generic alias on most Linux distros and would
+    // otherwise resolve it to proportional sans-serif; map it to "monospace".
+    let effective_family = if family.eq_ignore_ascii_case("ui-monospace") {
+        "monospace"
+    } else {
+        family
+    };
     let weight = if bold { "bold" } else { "regular" };
     let slant = if italic { "italic" } else { "roman" };
     let query = match ch {
         Some(c) => format!(
-            "{family}:charset={:x}:weight={weight}:slant={slant}",
+            "{effective_family}:charset={:x}:weight={weight}:slant={slant}",
             c as u32
         ),
-        None => format!("{family}:weight={weight}:slant={slant}"),
+        None => format!("{effective_family}:weight={weight}:slant={slant}"),
     };
     let name = CString::new(query).ok()?;
     let file_key = CString::new("file").ok()?;
@@ -486,14 +498,19 @@ pub fn measure_cell_metrics(family: &str, font_size: f32) -> Option<(f32, f32)> 
     if primary_faces.is_empty() {
         return None;
     }
-    // Sample at a larger pixel size to reduce integer pixel rounding before scaling back to
-    // the requested fractional physical pixel size.
+    // Sample scalable faces at a larger pixel size to reduce integer rounding; fall back to
+    // exact `font_size` for bitmap-only fonts (e.g. PCF/BDF/Terminus) that lack a 4x strike.
     let sample_px: c_uint = (font_size * 4.0).round().clamp(16.0, 256.0) as c_uint;
+    let exact_px: c_uint = font_size.round().clamp(1.0, 256.0) as c_uint;
     let Ok(mut guard) = library.lock() else {
         return None;
     };
     for resolved in &primary_faces {
-        let Some(face) = guard.get_or_open_face(resolved, sample_px) else {
+        let (face, measured_px) = if let Some(face) = guard.get_or_open_face(resolved, sample_px) {
+            (face, sample_px)
+        } else if let Some(face) = guard.get_or_open_face(resolved, exact_px) {
+            (face, exact_px)
+        } else {
             continue;
         };
         // SAFETY: `face` is owned by `guard` for the duration of this lock.
@@ -511,7 +528,7 @@ pub fn measure_cell_metrics(family: &str, font_size: f32) -> Option<(f32, f32)> 
             if slot.is_null() {
                 continue;
             }
-            let scale = font_size / (sample_px as f32);
+            let scale = font_size / (measured_px as f32);
             let advance_px = if (*slot).linear_hori_advance > 0 {
                 ((*slot).linear_hori_advance as f32 / 65536.0) * scale
             } else if (*slot).advance_x > 0 {

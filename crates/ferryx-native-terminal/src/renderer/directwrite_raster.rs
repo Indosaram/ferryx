@@ -789,10 +789,10 @@ pub fn rasterize_to_alpha_buffer(
 }
 
 /// Measures real monospace cell advance (`'M'`) and line height (`tmHeight + tmExternalLeading`)
-/// in physical pixels for the first installed **requested** family in `family_stack` at
-/// `font_size` pixels. Never falls through to proportional CJK fallback faces (e.g. `Malgun
-/// Gothic`) for primary grid pitch, and measures the exact `font_size` HFONT used by rasterization
-/// so hinted cell height matches what `TextOutW` draws.
+/// in physical pixels for the first installed **requested** family (or monospace fallback
+/// `Consolas` / `Cascadia Mono`) in `family_stack` at `font_size` pixels. Never falls through to
+/// proportional CJK fallback faces (e.g. `Malgun Gothic`) for primary grid pitch, and samples at
+/// 4x to reduce integer rounding before scaling back to `font_size`.
 pub fn measure_cell_metrics(family_stack: &str, font_size: f32) -> Option<(f32, f32)> {
     if !font_size.is_finite() || font_size <= 0.0 {
         return None;
@@ -810,7 +810,8 @@ pub fn measure_cell_metrics(family_stack: &str, font_size: f32) -> Option<(f32, 
         if cleaned.is_empty() {
             continue;
         }
-        if cleaned.eq_ignore_ascii_case("monospace") {
+        if cleaned.eq_ignore_ascii_case("monospace") || cleaned.eq_ignore_ascii_case("ui-monospace")
+        {
             for mono in ["Consolas", "Cascadia Mono"] {
                 if !requested.iter().any(|s| s.eq_ignore_ascii_case(mono)) {
                     requested.push(mono);
@@ -818,6 +819,11 @@ pub fn measure_cell_metrics(family_stack: &str, font_size: f32) -> Option<(f32, 
             }
         } else if !requested.iter().any(|s| s.eq_ignore_ascii_case(cleaned)) {
             requested.push(cleaned);
+        }
+    }
+    for mono in ["Consolas", "Cascadia Mono"] {
+        if !requested.iter().any(|s| s.eq_ignore_ascii_case(mono)) {
+            requested.push(mono);
         }
     }
     // SAFETY: `guard` serializes all GDI calls on `guard.dc` and restores `old_font`.

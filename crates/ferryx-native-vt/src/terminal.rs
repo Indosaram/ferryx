@@ -262,45 +262,67 @@ impl NativeTerminal {
     }
 
     /// Parses a raw OSC 7 (`file://host/path`) or OSC 9;9 (`C:\path` / `/path`) PWD report into
-    /// a host filesystem path, decoding percent-escapes and normalizing Windows drive URIs.
+    /// a host filesystem path, decoding percent-escapes, rejecting foreign `file://` host
+    /// authorities (e.g. SSH/container sessions), and accepting only native-OS absolute paths.
     pub fn parse_osc_pwd(raw: &str) -> Option<std::path::PathBuf> {
+        Self::parse_osc_pwd_for_host(raw, local_machine_hostname(), cfg!(windows))
+    }
+
+    pub fn parse_osc_pwd_for_host(
+        raw: &str,
+        local_hostname: Option<&str>,
+        windows_host: bool,
+    ) -> Option<std::path::PathBuf> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return None;
         }
-        let body = if let Some(rest) = trimmed.strip_prefix("file://") {
+        let body = if trimmed
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file://"))
+        {
+            let rest = &trimmed[7..];
             let slash = rest.find('/')?;
+            let host_part = &rest[..slash];
+            if !osc_pwd_host_is_local(host_part, local_hostname) {
+                return None;
+            }
             let path_part = &rest[slash..];
             percent_decode_utf8(path_part)?
         } else {
             trimmed.to_string()
         };
         let bytes = body.as_bytes();
-        // `file://host/C:/Users/foo` -> `C:\Users\foo`
+        // `file://host/C:/Users/foo` -> `C:\Users\foo` (Windows only)
         if bytes.len() >= 3
             && bytes[0] == b'/'
             && bytes[1].is_ascii_alphabetic()
             && bytes[2] == b':'
             && (bytes.len() == 3 || bytes[3] == b'/' || bytes[3] == b'\\')
         {
+            if !windows_host {
+                return None;
+            }
             let drive_path = &body[1..];
-            return Some(std::path::PathBuf::from(if cfg!(windows) {
-                drive_path.replace('/', "\\")
-            } else {
-                drive_path.to_string()
-            }));
+            return Some(std::path::PathBuf::from(drive_path.replace('/', "\\")));
         }
-        // Bare Windows drive path (`C:\Users\foo` or `C:/Users/foo`) or UNC (`\\server\share`)
-        if (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
-            || body.starts_with(r"\\")
-        {
-            return Some(std::path::PathBuf::from(if cfg!(windows) {
-                body.replace('/', "\\")
-            } else {
-                body
-            }));
+        // Bare Windows drive path (`C:\Users\foo`, `C:/Users/foo`, `C:`) or UNC (`\\server\share`)
+        let is_drive_abs = bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes.len() == 2 || bytes[2] == b'/' || bytes[2] == b'\\');
+        let is_unc = body.starts_with(r"\\");
+        if is_drive_abs || is_unc {
+            if !windows_host {
+                return None;
+            }
+            return Some(std::path::PathBuf::from(body.replace('/', "\\")));
         }
         if body.starts_with('/') {
+            if windows_host {
+                return None;
+            }
             return Some(std::path::PathBuf::from(body));
         }
         None
@@ -1096,6 +1118,59 @@ impl TerminalEngine for NativeTerminal {
             alternate_image_bytes: raw.alternate_image_bytes,
         })
     }
+}
+
+fn local_machine_hostname() -> Option<&'static str> {
+    static HOSTNAME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    HOSTNAME
+        .get_or_init(|| {
+            #[cfg(unix)]
+            {
+                unsafe extern "C" {
+                    fn gethostname(name: *mut std::ffi::c_char, len: usize) -> std::ffi::c_int;
+                }
+                let mut buf = [0u8; 256];
+                // SAFETY: `buf` is a 256-byte writable buffer; we NUL-terminate defensively.
+                if unsafe { gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } == 0 {
+                    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len() - 1);
+                    if let Ok(name) = std::str::from_utf8(&buf[..end]) {
+                        let trimmed = name.trim();
+                        if !trimmed.is_empty() {
+                            return Some(trimmed.to_owned());
+                        }
+                    }
+                }
+            }
+            #[cfg(windows)]
+            {
+                if let Ok(name) = std::env::var("COMPUTERNAME") {
+                    let trimmed = name.trim();
+                    if !trimmed.is_empty() {
+                        return Some(trimmed.to_owned());
+                    }
+                }
+            }
+            std::env::var("HOSTNAME")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .as_deref()
+}
+
+fn osc_pwd_host_is_local(host_part: &str, local_hostname: Option<&str>) -> bool {
+    if host_part.is_empty() || host_part.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let Some(local) = local_hostname.filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    if host_part.eq_ignore_ascii_case(local) {
+        return true;
+    }
+    let host_short = host_part.split('.').next().unwrap_or("");
+    let local_short = local.split('.').next().unwrap_or("");
+    !host_short.is_empty() && host_short.eq_ignore_ascii_case(local_short)
 }
 
 fn percent_decode_utf8(input: &str) -> Option<String> {
@@ -2954,29 +3029,63 @@ mod tests {
         let mut term = NativeTerminal::new(80, 24).expect("create NativeTerminal");
         assert_eq!(term.pwd().unwrap(), None);
 
-        term.feed_str("\x1b]7;file://host/Users/dev/my%20repo\x07")
+        term.feed_str("\x1b]7;file://localhost/Users/dev/my%20repo\x07")
             .unwrap();
         let raw_osc7 = term.pwd().unwrap().expect("OSC 7 pwd");
         assert_eq!(
-            NativeTerminal::parse_osc_pwd(&raw_osc7),
+            NativeTerminal::parse_osc_pwd_for_host(&raw_osc7, Some("devbox"), false),
             Some(std::path::PathBuf::from("/Users/dev/my repo"))
+        );
+        // Foreign SSH/container host authorities must be rejected so remote shells never spoof CWD.
+        assert_eq!(
+            NativeTerminal::parse_osc_pwd_for_host(
+                "file://remote-host/home/alice/repo",
+                Some("devbox"),
+                false
+            ),
+            None
+        );
+        // Local hostname (case-insensitive, short or FQDN) and case-insensitive scheme are accepted.
+        assert_eq!(
+            NativeTerminal::parse_osc_pwd_for_host(
+                "FILE://DEVBOX.local/Users/dev/repo",
+                Some("devbox"),
+                false
+            ),
+            Some(std::path::PathBuf::from("/Users/dev/repo"))
         );
 
         term.feed_str("\x1b]9;9;C:\\Users\\Dev\\Project\x07")
             .unwrap();
         let raw_osc9 = term.pwd().unwrap().expect("OSC 9;9 pwd");
         assert_eq!(
-            NativeTerminal::parse_osc_pwd(&raw_osc9),
+            NativeTerminal::parse_osc_pwd_for_host(&raw_osc9, Some("WINBOX"), true),
             Some(std::path::PathBuf::from(r"C:\Users\Dev\Project"))
         );
-
+        // Non-native paths and drive-relative paths (`C:foo`) are rejected.
         assert_eq!(
-            NativeTerminal::parse_osc_pwd("file://WINBOX/C:/Users/My%20Name/repo"),
-            Some(std::path::PathBuf::from(if cfg!(windows) {
-                r"C:\Users\My Name\repo"
-            } else {
-                "C:/Users/My Name/repo"
-            }))
+            NativeTerminal::parse_osc_pwd_for_host(&raw_osc9, Some("devbox"), false),
+            None
+        );
+        assert_eq!(
+            NativeTerminal::parse_osc_pwd_for_host("C:relative", Some("WINBOX"), true),
+            None
+        );
+        assert_eq!(
+            NativeTerminal::parse_osc_pwd_for_host(
+                "file://WINBOX/home/wsl/repo",
+                Some("WINBOX"),
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            NativeTerminal::parse_osc_pwd_for_host(
+                "file://WINBOX/C:/Users/My%20Name/repo",
+                Some("WINBOX"),
+                true
+            ),
+            Some(std::path::PathBuf::from(r"C:\Users\My Name\repo"))
         );
     }
 
@@ -2985,19 +3094,21 @@ mod tests {
         use crate::key::{KeyAction, KeyCode, KeyEvent, KeyModifiers};
 
         let mut term = NativeTerminal::new(80, 24).expect("create NativeTerminal");
-        let cases: &[(char, bool, &[u8])] = &[
-            ('[', false, &[0x1b]),
-            ('\\', false, &[0x1c]),
-            (']', false, &[0x1d]),
-            ('^', true, &[0x1e]),
-            ('_', true, &[0x1f]),
-            ('/', false, &[0x1f]),
-            ('@', true, &[0x00]),
+        let cases: &[(KeyCode, bool, &[u8])] = &[
+            (KeyCode::Character('['), false, &[0x1b]),
+            (KeyCode::Character('\\'), false, &[0x1c]),
+            (KeyCode::Character(']'), false, &[0x1d]),
+            (KeyCode::Character('^'), true, &[0x1e]),
+            (KeyCode::Character('_'), true, &[0x1f]),
+            (KeyCode::Character('/'), false, &[0x1f]),
+            (KeyCode::Character('?'), true, &[0x7f]),
+            (KeyCode::Character('@'), true, &[0x00]),
+            (KeyCode::Space, false, &[0x00]),
         ];
-        for &(ch, shift, expected) in cases {
+        for &(key, shift, expected) in cases {
             let encoded = term
                 .encode_key(&KeyEvent {
-                    key: KeyCode::Character(ch),
+                    key,
                     action: KeyAction::Press,
                     modifiers: KeyModifiers {
                         ctrl: true,
@@ -3009,7 +3120,7 @@ mod tests {
                 .expect("encode ctrl chord");
             assert_eq!(
                 encoded, expected,
-                "Ctrl+{ch} (shift={shift}) must encode control byte {expected:?}"
+                "Ctrl+{key:?} (shift={shift}) must encode control byte {expected:?}"
             );
         }
     }

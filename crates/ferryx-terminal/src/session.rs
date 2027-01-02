@@ -48,6 +48,21 @@ pub mod windows_suspend {
         sz_exe_file: [u16; 260],
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    impl FileTime {
+        fn as_u64(self) -> u64 {
+            ((self.high as u64) << 32) | (self.low as u64)
+        }
+    }
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> HANDLE;
@@ -55,6 +70,13 @@ pub mod windows_suspend {
         fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> HANDLE;
         fn Process32FirstW(h_snapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
         fn Process32NextW(h_snapshot: HANDLE, lppe: *mut ProcessEntry32W) -> i32;
+        fn GetProcessTimes(
+            process: HANDLE,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
     }
 
     #[link(name = "ntdll")]
@@ -63,12 +85,40 @@ pub mod windows_suspend {
         fn NtResumeProcess(process: HANDLE) -> i32;
     }
 
-    /// Collects `root_pid` and all live descendant PIDs in BFS order so suspension freezes
-    /// child agents running inside the shell rather than only the shell itself.
-    fn collect_process_tree(root_pid: u32) -> Vec<u32> {
+    static SUSPENDED_TREES: std::sync::LazyLock<parking_lot::Mutex<HashMap<u32, Vec<(u32, u64)>>>> =
+        std::sync::LazyLock::new(|| parking_lot::Mutex::new(HashMap::new()));
+
+    fn process_creation_time_handle(handle: HANDLE) -> Option<u64> {
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        if unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } == 0
+        {
+            return None;
+        }
+        Some(creation.as_u64())
+    }
+
+    fn process_creation_time(pid: u32) -> Option<u64> {
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let created = process_creation_time_handle(handle);
+        unsafe {
+            CloseHandle(handle);
+        }
+        created
+    }
+
+    /// Collects live descendant `(pid, creation_time)` pairs of `root_pid` in BFS order, verifying
+    /// `child_creation_time >= parent_creation_time` on every edge so PID reuse by an unrelated
+    /// process whose parent exited can never match our tree.
+    fn collect_descendant_tree(root_pid: u32, root_created: u64) -> Vec<(u32, u64)> {
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
-            return vec![root_pid];
+            return Vec::new();
         }
         let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
@@ -87,25 +137,33 @@ pub mod windows_suspend {
             CloseHandle(snapshot);
         }
         let mut ordered = Vec::new();
-        let mut queue = VecDeque::from([root_pid]);
-        while let Some(pid) = queue.pop_front() {
-            if ordered.contains(&pid) {
-                continue;
-            }
-            ordered.push(pid);
-            if let Some(kids) = children.get(&pid) {
+        let mut seen = std::collections::HashSet::from([root_pid]);
+        let mut queue = VecDeque::from([(root_pid, root_created)]);
+        while let Some((parent_pid, parent_created)) = queue.pop_front() {
+            if let Some(kids) = children.get(&parent_pid) {
                 for &kid in kids {
-                    queue.push_back(kid);
+                    if !seen.insert(kid) {
+                        continue;
+                    }
+                    let Some(kid_created) = process_creation_time(kid) else {
+                        continue;
+                    };
+                    // Reject orphaned processes referencing a recycled PID older than the parent.
+                    if kid_created < parent_created {
+                        continue;
+                    }
+                    ordered.push((kid, kid_created));
+                    queue.push_back((kid, kid_created));
                 }
             }
         }
         ordered
     }
 
-    fn suspend_single(pid: u32) -> Result<(), String> {
+    fn suspend_single(pid: u32, expected_created: Option<u64>) -> Result<u64, String> {
         let handle = unsafe {
             OpenProcess(
-                PROCESS_SUSPEND_RESUME | PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION,
+                PROCESS_SUSPEND_RESUME | PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
                 0,
                 pid,
             )
@@ -115,6 +173,15 @@ pub mod windows_suspend {
                 "OpenProcess failed: {}",
                 std::io::Error::last_os_error()
             ));
+        }
+        let actual_created = process_creation_time_handle(handle);
+        if let Some(expected) = expected_created {
+            if actual_created != Some(expected) {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Err("PID reused before suspend".to_string());
+            }
         }
         let status = unsafe { NtSuspendProcess(handle) };
         if status < 0 {
@@ -127,16 +194,30 @@ pub mod windows_suspend {
             K32EmptyWorkingSet(handle);
             CloseHandle(handle);
         }
-        Ok(())
+        Ok(actual_created.unwrap_or(0))
     }
 
-    fn resume_single(pid: u32) -> Result<(), String> {
-        let handle = unsafe { OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid) };
+    fn resume_single(pid: u32, expected_created: Option<u64>) -> Result<(), String> {
+        let handle = unsafe {
+            OpenProcess(
+                PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            )
+        };
         if handle.is_null() {
             return Err(format!(
                 "OpenProcess failed: {}",
                 std::io::Error::last_os_error()
             ));
+        }
+        if let Some(expected) = expected_created {
+            if process_creation_time_handle(handle) != Some(expected) {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Ok(());
+            }
         }
         let status = unsafe { NtResumeProcess(handle) };
         unsafe {
@@ -149,22 +230,37 @@ pub mod windows_suspend {
     }
 
     pub fn suspend_process(pid: u32) -> Result<(), String> {
-        let tree = collect_process_tree(pid);
-        // Suspend root first so it cannot fork more children, then suspend descendants.
-        suspend_single(pid)?;
-        for &child in tree.iter().skip(1) {
-            let _ = suspend_single(child);
+        // Suspend root first so it cannot fork more children before we snapshot its descendants.
+        let root_created = suspend_single(pid, None)?;
+        let descendants = if root_created > 0 {
+            collect_descendant_tree(pid, root_created)
+        } else {
+            Vec::new()
+        };
+        let mut suspended = Vec::with_capacity(descendants.len());
+        for (child, child_created) in descendants {
+            if suspend_single(child, Some(child_created)).is_ok() {
+                suspended.push((child, child_created));
+            }
         }
+        SUSPENDED_TREES.lock().insert(pid, suspended);
         Ok(())
     }
 
     pub fn resume_process(pid: u32) -> Result<(), String> {
-        let tree = collect_process_tree(pid);
-        // Resume descendants first, then the root shell.
-        for &child in tree.iter().skip(1).rev() {
-            let _ = resume_single(child);
+        let recorded = SUSPENDED_TREES.lock().remove(&pid);
+        if let Some(descendants) = recorded {
+            // Resume the exact descendants we froze, verifying creation times against PID reuse.
+            for (child, child_created) in descendants.into_iter().rev() {
+                let _ = resume_single(child, Some(child_created));
+            }
+        } else if let Some(root_created) = process_creation_time(pid) {
+            let descendants = collect_descendant_tree(pid, root_created);
+            for (child, child_created) in descendants.into_iter().rev() {
+                let _ = resume_single(child, Some(child_created));
+            }
         }
-        resume_single(pid)
+        resume_single(pid, None)
     }
 }
 

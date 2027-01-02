@@ -953,6 +953,10 @@ fn restart_engine(
     if !delay.is_zero() {
         std::thread::sleep(delay);
     }
+    // If `stop_all_engines` cleared `RESTARTING` during backoff, abort instead of respawning.
+    if !RESTARTING.lock().contains(profile) {
+        return;
+    }
     let mut failed = Vec::new();
     for orphan in tabs {
         let reopened = reopen(profile, &orphan, || {
@@ -1040,11 +1044,14 @@ pub fn stop_profile_engine(profile: &str, timeout: Duration) {
     wait_profile_engine_exited(profile, timeout);
 }
 
-/// Stops every running Chromium engine process across all profiles so on-disk engine binaries
-/// can be cleanly removed or replaced (notably on Windows where live `.exe`/`.dll` files lock
-/// their directory against `remove_dir_all`). Blocking: run through `run_blocking`.
+/// Stops every running or exiting Chromium engine process across all profiles and cancels any
+/// pending crash-restarts so on-disk engine binaries can be cleanly removed or replaced (notably
+/// on Windows where live `.exe`/`.dll` files lock their directory against `remove_dir_all`).
+/// Blocking: run through `run_blocking`.
 pub fn stop_all_engines(timeout: Duration) {
-    let profiles: Vec<String> = ENGINES.lock().keys().cloned().collect();
+    RESTARTING.lock().clear();
+    let mut profiles: HashSet<String> = ENGINES.lock().keys().cloned().collect();
+    profiles.extend(EXITING.lock().keys().cloned());
     for profile in profiles {
         stop_profile_engine(&profile, timeout);
     }

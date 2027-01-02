@@ -476,8 +476,9 @@ pub fn run_rollback(
         let (key, _dir, executable) = find_staged_generation(version, &runtime_root)?;
         let staged = crate::daemon::runtime_stage::StagedRuntime { key, executable };
         let env = |key: &str| std::env::var_os(key);
-        let changed = crate::daemon::supervisor::backend::register_staged_for_login(&env, &staged)
-            .map_err(|detail| RollbackRefusal::Io { detail })?;
+        let changed =
+            crate::daemon::supervisor::backend::register_staged_for_rollback(&env, &staged)
+                .map_err(|detail| RollbackRefusal::Io { detail })?;
         Ok((decision, changed))
     }
 
@@ -491,8 +492,9 @@ pub fn run_rollback(
         let (key, _dir, executable) = find_staged_generation(version, &runtime_root)?;
         let staged = crate::daemon::runtime_stage::StagedRuntime { key, executable };
         let env = |key: &str| std::env::var_os(key);
-        let changed = crate::daemon::supervisor_windows::register_staged_for_login(&env, &staged)
-            .map_err(|detail| RollbackRefusal::Io { detail })?;
+        let changed =
+            crate::daemon::supervisor_windows::register_staged_for_rollback(&env, &staged)
+                .map_err(|detail| RollbackRefusal::Io { detail })?;
         Ok((decision, changed))
     }
 

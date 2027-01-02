@@ -67,11 +67,16 @@ impl MetadataOwner {
             .get_session(&target.session_id)
             .ok_or("SESSION_EXPIRED")?;
         let pid = pty.pid().ok_or("SESSION_EXPIRED")?;
+        #[cfg(windows)]
         let cwd = self
             .terminals
             .output_hub()
             .session_pwd(&target.session_id)
             .or_else(|| ferryx_foundation::util::process_cwd(pid))
+            .ok_or("CWD_UNAVAILABLE")?;
+        #[cfg(not(windows))]
+        let cwd = ferryx_foundation::util::process_cwd(pid)
+            .or_else(|| self.terminals.output_hub().session_pwd(&target.session_id))
             .ok_or("CWD_UNAVAILABLE")?;
         let cwd_text = cwd.to_str().ok_or("INVALID_PATH")?;
         // Almost every wake changes nothing. Find that out without the workspace gate, which every

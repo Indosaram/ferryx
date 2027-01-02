@@ -1079,10 +1079,19 @@ pub fn sftp_local_path(home: &Path, raw: &str) -> PathBuf {
     #[cfg(windows)]
     let raw = {
         let bytes = raw.as_bytes();
-        if bytes.len() == 3 && bytes[0] == b'/' && bytes[2] == b':' {
+        if bytes.len() == 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+        {
             raw_owned = format!("{}/", &raw[1..]);
             raw_owned.as_str()
-        } else if bytes.len() >= 3 && bytes[0] == b'/' && bytes[2] == b':' {
+        } else if bytes.len() >= 4
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+            && matches!(bytes[3], b'/' | b'\\')
+        {
             &raw[1..]
         } else {
             raw
@@ -1443,6 +1452,28 @@ impl russh_sftp::server::Handler for SftpFs {
         linkpath: String,
         targetpath: String,
     ) -> Result<Status, Self::Error> {
+        #[cfg(windows)]
+        let target = {
+            let bytes = linkpath.as_bytes();
+            let normalized = if bytes.len() == 3
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+            {
+                format!(r"{}\", &linkpath[1..])
+            } else if bytes.len() >= 4
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+                && matches!(bytes[3], b'/' | b'\\')
+            {
+                linkpath[1..].replace('/', "\\")
+            } else {
+                linkpath.replace('/', "\\")
+            };
+            PathBuf::from(normalized)
+        };
+        #[cfg(not(windows))]
         let target = PathBuf::from(&linkpath);
         let link = self.path(&targetpath);
         ferryx_foundation::task::spawn_blocking(move || {

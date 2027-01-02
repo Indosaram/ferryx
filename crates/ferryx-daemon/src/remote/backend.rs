@@ -67,26 +67,34 @@ impl RemoteSessionBackend for crate::daemon::session_service::DaemonSessionServi
         })
     }
     fn live_cwd<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Option<PathBuf>> {
-        // Prefer shell-reported OSC 7 / OSC 9;9 PWD from the single daemon ScreenMirror
-        // (essential on Windows pwsh/WSL where PEB CurrentDirectory stays frozen at spawn),
-        // falling back to OS process CWD inspection.
+        // On Windows (where PEB CurrentDirectory stays frozen at spawn for pwsh/WSL), prefer
+        // shell-reported OSC 7 / OSC 9;9 PWD from the single daemon ScreenMirror; on Unix keep
+        // kernel `process_cwd(pid)` authoritative so untrusted PTY output cannot spoof CWD.
         let osc_cwd = self
             .router()
             .screen_hub(id)
             .and_then(|hub| hub.session_pwd(id));
         let pid = self.machine_pty(id).and_then(|session| session.pid());
         Box::pin(async move {
+            #[cfg(windows)]
             if let Some(cwd) = osc_cwd {
                 return Some(crate::daemon::session_service::normalize_process_cwd(&cwd));
             }
-            let pid = pid?;
-            ferryx_foundation::blocking::run_blocking(move || {
-                Ok(ferryx_foundation::util::process_cwd(pid))
-            })
-            .await
-            .ok()
-            .flatten()
-            .map(|cwd| crate::daemon::session_service::normalize_process_cwd(&cwd))
+            let os_cwd = if let Some(pid) = pid {
+                ferryx_foundation::blocking::run_blocking(move || {
+                    Ok(ferryx_foundation::util::process_cwd(pid))
+                })
+                .await
+                .ok()
+                .flatten()
+            } else {
+                None
+            };
+            #[cfg(not(windows))]
+            let chosen = os_cwd.or(osc_cwd);
+            #[cfg(windows)]
+            let chosen = os_cwd;
+            chosen.map(|cwd| crate::daemon::session_service::normalize_process_cwd(&cwd))
         })
     }
     fn pty_incarnation(&self, id: &str) -> Option<String> {
