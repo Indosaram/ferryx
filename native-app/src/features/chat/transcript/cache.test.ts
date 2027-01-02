@@ -11,8 +11,10 @@ const page = (text: string, count = 1) => ({ source: "claude-transcript", availa
 
 function keys() {
   let key: string | null = null;
+  let session: { token: string } | null = { token: "t" };
   const listeners = new Set<() => void>();
   return {
+    session: () => session,
     chatKey: () => key,
     async setChatKey(next: string) {
       key = next;
@@ -20,7 +22,7 @@ function keys() {
     },
     subscribe: (listener: () => void) => (listeners.add(listener), () => void listeners.delete(listener)),
     signOut() {
-      key = null;
+      key = session = null;
       for (const listener of listeners) listener();
     },
   };
@@ -84,4 +86,24 @@ it("keeps 60 chats and the end of a long one", async () => {
   cache.keep("long", { page: page("y".repeat(400_000), 6), seen: null });
   await cache.flush();
   expect((await cache.read("long"))!.page.turns.map(({ id }) => id)).toEqual(["t3", "t4", "t5"]);
+});
+
+it("nothing of an account is written once it signed out, also by what was under way", async () => {
+  const phone = keys();
+  const cache = createChatCache(phone, manualClock());
+  cache.keep("one", { page: page("a"), seen: null });
+  const first = cache.flush();
+  phone.signOut();
+  await first;
+  expect(phone.chatKey()).toBeNull();
+  expect(disk.size).toBe(0);
+});
+
+it("chats that are kept together for the first time are all readable", async () => {
+  const phone = keys();
+  const cache = createChatCache(phone, manualClock());
+  cache.keep("one", { page: page("a"), seen: "t0" });
+  cache.keep("two", { page: page("b"), seen: "t0" });
+  await cache.flush();
+  for (const name of ["one", "two"]) await expect(cache.read(name)).resolves.toMatchObject({ seen: "t0" });
 });

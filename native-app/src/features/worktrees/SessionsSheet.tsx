@@ -50,6 +50,7 @@ export function SessionsSheet({ navigation, route: { params } }: NativeStackScre
                       title={title}
                       detail={session.agentType ? nameOf(session.agentType) : say.terminal}
                       value={ageOf(session, now)}
+                      selected={session.sessionId === params.current || undefined}
                       status={statusOfSession(session) ?? undefined}
                       menu={[{ label: say.close, icon: "close", destructive: true, onSelect: () => actions.close(place, session, title) }]}
                       onPress={leave(() => actions.openSession(place, session, title))}

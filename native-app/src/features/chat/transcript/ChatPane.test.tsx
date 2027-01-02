@@ -362,10 +362,11 @@ describe("markdown", () => {
     const opened = jest.spyOn(Linking, "openURL").mockResolvedValue(undefined);
     // A press event of the test library needs a responder, which a text inside another text does not show.
     const follow = (text: string) => act(async () => screen.getByText(text).props.onPress());
-    const { phone } = await answerWith("[code](src/a.ts:12) [site](https://a.test/) [bad](javascript:alert)");
+    const { phone } = await answerWith("[code](src/a.ts:12) [site](https://a.test/) [bad](javascript:alert) [call](tel:110)");
     await follow("site");
     expect(opened).toHaveBeenCalledWith("https://a.test/");
     await follow("bad");
+    await follow("call");
     expect(opened).toHaveBeenCalledTimes(1);
     await follow("code");
     expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "FileViewer", params: { path: "src/a.ts", line: 12, place: { sessionId: "one" } } });
@@ -385,7 +386,7 @@ describe("pictures", () => {
     await fireEvent.press(screen.getByTestId("picture-share"));
     await act(async () => undefined);
     expect(mockPicture).toHaveBeenCalledWith(PICTURE);
-    expect(mockShared).toHaveBeenCalledWith(expect.stringMatching(/ferryx-image\.png$/));
+    expect(mockShared).toHaveBeenCalledWith(expect.stringMatching(/ferryx-image-\d+\.png$/));
     await fireEvent(screen.getByTestId("picture-viewer"), "keyDown", { nativeEvent: { key: "Escape" } });
     expect(screen.queryByTestId("picture-viewer")).toBeNull();
   });
@@ -404,7 +405,26 @@ describe("pictures", () => {
   });
 });
 
+describe("sharing", () => {
+  it("a picture that another app still reads stays when the next one is shared", async () => {
+    const { phone } = await openChat([answered("a1", [{ kind: "image", mediaType: "image/png", ref: "i1" }])]);
+    await phone.choose("image-i1", say.image.save);
+    await act(async () => undefined);
+    await phone.choose("image-i1", say.image.save);
+    await act(async () => undefined);
+    expect(mockShared).toHaveBeenCalledTimes(2);
+    for (const [uri] of mockShared.mock.calls) expect(disk.has(uri)).toBe(true);
+  });
+});
+
 describe("reading", () => {
+  it("find knows a Korean word however its syllables were written", async () => {
+    await openChat([said("u1", "한글 파일".normalize("NFD"))]);
+    await fireEvent(screen.getByTestId("session"), "keyDown", { nativeEvent: { key: "f", ctrlKey: true } });
+    await fireEvent.changeText(screen.getByTestId("find-input"), "파일");
+    expect(screen.getByTestId("find-count")).toHaveTextContent("1 of 1");
+  });
+
   const scroll = (y: number) => fireEvent.scroll(screen.getByTestId("transcript"), { nativeEvent: { contentOffset: { x: 0, y }, contentSize: { width: 390, height: 3_000 }, layoutMeasurement: { width: 390, height: 700 } } });
 
   it("away from the end a button goes there, and new messages are named on it", async () => {
@@ -543,6 +563,19 @@ describe("the history of all agents", () => {
     await fireEvent.press(screen.getByTestId("history-back"));
     expect(screen.queryByTestId("history-conversation")).toBeNull();
     screen.getByTestId("history-hit");
+  });
+
+  it("a computer that names the same place again and again is not read for ever", async () => {
+    let asked = 0;
+    await search({ routes: {
+      [SEARCH]: () => page([hit("gone")]),
+      [READ]: () => ((asked += 1) > 20 ? json({}, 500) : json({ items: [{ id: `m${asked}`, role: "user", text: "around" }], nextCursor: "y" })),
+    } });
+    await run();
+    await press("history-hit");
+    for (let turn = 0; turn < 30; turn += 1) await act(async () => undefined);
+    seen("around");
+    expect(asked).toBeLessThan(4);
   });
 
   it("goes to the session that holds the conversation, or says that it is closed", async () => {

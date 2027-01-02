@@ -108,7 +108,7 @@ export function fakeFiles() {
       return disk.has(this.uri);
     }
     get modificationTime() {
-      return [...disk.keys()].indexOf(this.uri);
+      return Date.now() + [...disk.keys()].indexOf(this.uri);
     }
     bytes = async () => disk.get(this.uri)!;
     write(content: Uint8Array | string) {

@@ -682,13 +682,14 @@ describe("phone home session ownership", () => {
       entry("in-app", { cwd: "/home/u/code/app/src" }),
       entry("in-home", { workspaceId: "ws-home", cwd: "/home/u/notes" }),
       entry("in-feat", { worktreeSlug: "feat", cwd: "/home/u/code/app/.ferryx-worktrees/ws-app/feat/ui" }),
-      // A host reports a pane's cwd relative to its worktree: only the workspace places it.
+      // A host reports a cwd inside the workspace relative to it: only the workspace places it.
       entry("relative", { cwd: "." }),
+      entry("relative-feat", { cwd: ".ferryx-worktrees/ws-app/feat/ui" }),
       entry("exited", { cwd: "/home/u/code/app", running: false }),
     ], model.projects.flatMap((project) => project.worktrees));
     expect(owned.get(app.key)?.map((e) => e.sessionId)).toEqual(["in-app", "relative"]);
     expect(owned.get(home.key)?.map((e) => e.sessionId)).toEqual(["in-home"]);
-    expect(owned.get(feat.key)?.map((e) => e.sessionId)).toEqual(["in-feat"]);
+    expect(owned.get(feat.key)?.map((e) => e.sessionId)).toEqual(["in-feat", "relative-feat"]);
   });
 
   it("lists for the open worktree the sessions its home row counts, whichever workspace reported them", () => {

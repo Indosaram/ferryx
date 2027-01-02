@@ -1,5 +1,5 @@
-import { type ReactNode, useState } from "react";
-import { Platform, ScrollView, StyleSheet, useWindowDimensions, View } from "react-native";
+import { type ReactNode, useEffect, useState } from "react";
+import { Keyboard, Platform, ScrollView, StyleSheet, useWindowDimensions, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { IconButton } from "./Button";
@@ -26,7 +26,13 @@ export function Sheet({ title, onClose, scrolls = false, children }: SheetProps)
   const ios = Platform.OS === "ios";
   const [room, setRoom] = useState(0);
   const [needed, setNeeded] = useState(0);
+  const [outer, setOuter] = useState(0);
+  const keyboard = useAndroidKeyboard();
   const tall = room > 0 && needed > room + 1;
+  const most = height - insets.top - (ios ? 0 : space.l);
+  // Android lifts a sheet above the keyboard only as far as the top of the screen. The rest of it stays covered.
+  const covered = keyboard > 0 ? Math.max(0, outer + keyboard + insets.bottom - most) : 0;
+  const end = ios && tall ? 0 : bottomPadding(insets.bottom);
   // One native view: the iOS sheet fits a scrolling body below it only when the two are its direct children.
   const head = (
     <View collapsable={false}>
@@ -52,7 +58,9 @@ export function Sheet({ title, onClose, scrolls = false, children }: SheetProps)
     // Kept as a view: the iPhone sheet stretches a scrolling body it finds right below it to the screen's edge.
     <View
       collapsable={false}
-      style={{ maxHeight: height - insets.top - (ios ? 0 : space.l), paddingBottom: ios && tall ? 0 : bottomPadding(insets.bottom) }}
+      // The sheet keeps its height while the body gives way: the field being typed in scrolls into what is left.
+      style={{ maxHeight: most, height: covered > 0 ? outer : undefined, paddingBottom: Math.max(end, covered) }}
+      onLayout={({ nativeEvent }) => setOuter(nativeEvent.layout.height)}
     >
       {head}
       <ScrollView
@@ -71,6 +79,21 @@ export function Sheet({ title, onClose, scrolls = false, children }: SheetProps)
       </ScrollView>
     </View>
   );
+}
+
+/** The height of Android's keyboard. The iPhone's scrolling body follows the keyboard by itself. */
+function useAndroidKeyboard(): number {
+  const [height, setHeight] = useState(0);
+  useEffect(() => {
+    if (Platform.OS !== "android") return;
+    const shown = Keyboard.addListener("keyboardDidShow", ({ endCoordinates }) => setHeight(endCoordinates.height));
+    const hidden = Keyboard.addListener("keyboardDidHide", () => setHeight(0));
+    return () => {
+      shown.remove();
+      hidden.remove();
+    };
+  }, []);
+  return height;
 }
 
 /** The iPhone sheet already ends above the home indicator: padding for it again leaves an empty band. */

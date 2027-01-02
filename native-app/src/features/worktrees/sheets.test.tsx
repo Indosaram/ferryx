@@ -159,6 +159,8 @@ describe("the sessions of a worktree", () => {
     screen.getByText(strings.sessions.position(2, 3));
     jest.spyOn(Alert, "alert").mockImplementation((_title, _message, buttons) => buttons?.find(({ style }) => style === "destructive")?.onPress?.());
     await fireEvent.press(screen.getByTestId("session-switcher"));
+    expect(await screen.findByTestId("open:sh")).toBeChecked();
+    expect(screen.getByTestId("open:one")).not.toBeChecked();
     await phone.choose("open:two", strings.sessions.close);
     expect(studio.count("/api/v1/sessions/two", "DELETE")).toBe(1);
     expect(screen.queryByTestId("open:two")).toBeNull();

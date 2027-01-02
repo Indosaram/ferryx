@@ -87,7 +87,8 @@ function Shown({ found: { place, session }, machineTarget, target: shown, conten
   const target = targetOf(place, session, title);
   const menu = useSessionMenu({ place, session, title, layout, onClosed: onLeave });
   const [machine, worktree] = [place.section.key, place.node.key];
-  const onAll = useMemo(() => () => navigation.navigate("Sessions", { machine, worktree }), [navigation, machine, worktree]);
+  const { sessionId } = session;
+  const onAll = useMemo(() => () => navigation.navigate("Sessions", { machine, worktree, current: sessionId }), [navigation, machine, worktree, sessionId]);
   // The computer runs the session under a new name: follow it there.
   const replaced = shown.sessionId !== session.sessionId;
   useEffect(() => {

@@ -47,9 +47,9 @@ const failed = (part: Part): boolean =>
   part.kind === "tool" ? toolStatus(part) === "failed" : part.kind === "taskResult" ? part.tasks.some(({ status }) => status === "failed") : part.kind === "notice" && part.source === AGENT_FAILURE_SOURCE;
 const runs = (part: Part): boolean => (part.kind === "tool" ? part.status === "running" : part.kind === "taskResult" && part.tasks.some(({ status }) => status === "running"));
 
-/** Errors are shown in every mode. `zen` leaves of an answer that is not the last of its turn only those. */
+/** Errors and plans are shown in every mode. `zen` leaves of an answer that is not the last of its turn only those. */
 function kept(part: Part, mode: ToolCallVisibility, between: boolean): boolean {
-  if (mode === "all" || failed(part)) return true;
+  if (mode === "all" || failed(part) || planOf(part) !== null) return true;
   if (mode === "zen" && (between || part.kind === "thinking")) return false;
   if (part.kind !== "tool" && part.kind !== "taskResult") return true;
   return mode === "hide-successful" && runs(part);

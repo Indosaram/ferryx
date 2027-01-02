@@ -24,7 +24,7 @@ export const Markdown = memo(function Markdown({ text, live = false, quiet = fal
   const { drawsMath } = useChatLook();
   return (
     <View style={styles.blocks}>
-      {sectionsOf(text, drawsMath && !live).map((section, index) =>
+      {sectionsOf(text, drawsMath && !live, !live).map((section, index) =>
         section.kind === "math" ? <MathBlock key={index} text={section.text} /> : <Block key={index} node={section.node} live={live} quiet={quiet} />,
       )}
     </View>
@@ -55,7 +55,7 @@ function Block({ node, live, quiet }: BlockProps): ReactNode {
     case "blockquote":
       return <View style={[styles.quote, { borderLeftColor: colors.border }]}>{node.children.map((child, index) => <Block key={index} node={child} live={live} quiet />)}</View>;
     case "code":
-      return node.lang?.toLowerCase() === "mermaid" && !live ? <MermaidBlock source={node.value} /> : <CodeBlock code={node.value} language={node.lang} />;
+      return node.lang?.toLowerCase() === "mermaid" && !live ? <MermaidBlock key={node.value} source={node.value} /> : <CodeBlock code={node.value} language={node.lang} />;
     case "table":
       return <TableBlock table={node} />;
     case "thematicBreak":

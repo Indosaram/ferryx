@@ -25,7 +25,7 @@ import { jumpTo, takeJump } from "./jumps";
 import { documentLink } from "./links";
 import { OptionsSheet } from "./OptionsSheet";
 import { Divider } from "./parts/RowView";
-import { matchesIn } from "./parts/Marked";
+import { matchesIn, soughtIn } from "./parts/Marked";
 import { copyPicture, sharePicture } from "./pictures";
 import { PictureViewer } from "./PictureViewer";
 import type { HostImage } from "./requests";
@@ -179,7 +179,7 @@ export function ChatPane({ composer: Composer, ...props }: SessionContentProps &
             {find ? (
               <FindBar
                 found={{ count: matches.length, index: matches.length > 0 ? at + 1 : 0, more: false }}
-                onFind={(text, step) => setFind(step === 0 ? { text: text.toLowerCase(), index: -1 } : { text: text.toLowerCase(), index: at + step })}
+                onFind={(text, step) => setFind(step === 0 ? { text: soughtIn(text), index: -1 } : { text: soughtIn(text), index: at + step })}
                 onClose={closeFind}
               />
             ) : null}
