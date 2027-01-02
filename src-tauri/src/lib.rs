@@ -2911,6 +2911,9 @@ pub fn create_app_with_options<R: tauri::Runtime>(
             )) as Arc<dyn crate::ipc::browser::DaemonReclaimTransport>,
         )
         .manage(DemoModeState(demo_mode))
+        .manage(ipc::remote_localhost_forward::RemoteLocalhostForwardState::new(
+            Arc::clone(&daemon_client),
+        ))
         .manage(daemon_client)
         .manage(remote_manager)
         .manage(workspace_registry)
@@ -3178,6 +3181,9 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         ipc::ssh_tunnel::cmd_ssh_tunnel_specs_reset,
         ipc::ssh_tunnel::cmd_ssh_tunnel_forget_host,
         ipc::ssh_tunnel::cmd_ssh_tunnel_specs_save,
+        ipc::remote_localhost_forward::cmd_remote_localhost_forward_open,
+        ipc::remote_localhost_forward::cmd_remote_localhost_forward_list,
+        ipc::remote_localhost_forward::cmd_remote_localhost_forward_stop,
         ipc::paired_host::cmd_daemon_paste_clipboard_image,
         ipc::paired_host::cmd_paired_file_fetch,
         ipc::paired_host::cmd_paired_session_owner,

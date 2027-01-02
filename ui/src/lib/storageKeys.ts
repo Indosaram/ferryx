@@ -75,6 +75,8 @@ export const MOBILE_KEY_DOCK_CONFIG_STORAGE_KEY = "ferryx.mobile.keyDockConfig:v
 export const REMOTE_DIRECT_PATH_STORAGE_KEY = "ferryx.remote.directPath";
 /** Remote terminal "Keep screen on" (Screen Wake Lock) preference: "true" or "false". */
 export const REMOTE_KEEP_SCREEN_ON_STORAGE_KEY = "ferryx.remote.keepScreenOn";
+/** Per-host opt-in to auto-forward clicked remote localhost URLs into a split local CEF browser tab. */
+export const REMOTE_AUTO_FORWARD_LOCALHOST_STORAGE_KEY = "ferryx.remote.autoForwardLocalhost";
 export const RD_STATS_OVERLAY_STORAGE_KEY = "ferryx.rd.statsOverlay";
 export const RD_PLAYOUT_MODE_STORAGE_KEY = "ferryx.rd.playoutMode";
 export const RD_SCALE_MODE_STORAGE_KEY = "ferryx.rd.scaleMode";

@@ -2916,3 +2916,62 @@ export async function browserRemoteRevoke(): Promise<number> {
   if (!isTauri()) return 0;
   return invokeCommand<number>("cmd_browser_remote_revoke");
 }
+
+export type RemoteForwardHostKind = "ssh" | "paired";
+
+export interface RemoteLocalhostForwardOpenRequest {
+  hostKind?: RemoteForwardHostKind;
+  hostId?: string | null;
+  workspaceId?: string | null;
+  url: string;
+  sessionId: string;
+}
+
+export interface RemoteLocalhostForwardInfo {
+  forwardId: string;
+  hostKind: RemoteForwardHostKind;
+  hostId: string;
+  remoteHost: string;
+  remotePort: number;
+  localHost: string;
+  localPort: number;
+  localUrl: string;
+  originalUrl?: string | null;
+  state: "listening" | "reconnecting" | "failed" | "stopped" | string;
+  ephemeral: boolean;
+  ownerSessionIds: string[];
+  reused: boolean;
+}
+
+export async function openRemoteLocalhostForward(
+  request: RemoteLocalhostForwardOpenRequest,
+): Promise<RemoteLocalhostForwardInfo> {
+  if (!isTauri()) {
+    throw new Error("Remote localhost port forwarding is available only in the desktop app.");
+  }
+  return invokeCommand<RemoteLocalhostForwardInfo>("cmd_remote_localhost_forward_open", {
+    request,
+  });
+}
+
+export async function listRemoteLocalhostForwards(options?: {
+  hostId?: string | null;
+  sessionId?: string | null;
+}): Promise<RemoteLocalhostForwardInfo[]> {
+  if (!isTauri()) return [];
+  return invokeCommand<RemoteLocalhostForwardInfo[]>("cmd_remote_localhost_forward_list", {
+    hostId: options?.hostId ?? null,
+    sessionId: options?.sessionId ?? null,
+  });
+}
+
+export async function stopRemoteLocalhostForward(
+  forwardId: string,
+  hostKind?: RemoteForwardHostKind | null,
+): Promise<boolean> {
+  if (!isTauri()) return false;
+  return invokeCommand<boolean>("cmd_remote_localhost_forward_stop", {
+    forwardId,
+    hostKind: hostKind ?? null,
+  });
+}

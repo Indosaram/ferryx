@@ -43,6 +43,13 @@ import { defaultContentForTab, focusedPaneSessionId, getTabPaneLayout, normalize
 import { paneBroadcastStore, usePaneBroadcastSelection } from "../state/paneBroadcast";
 import { computeTerminalTabDisplay, type TerminalTabDisplay } from "../state/tabDisplay";
 import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
+import {
+  openForwardedUrlInSplitBrowser,
+  remoteLocalhostForwardStore,
+  stopAndClearRemoteLocalhostForward,
+  usePaneLocalhostForwards,
+} from "../lib/remoteLocalhostForward";
+import { RemoteLocalhostForwardChips } from "./RemoteLocalhostForwardChip";
 import { isOpenElsewhere, paneHolder } from "../lib/recoveryReasonCopy";
 import { isLaunchableChatAgent } from "../lib/chatLaunchTypes";
 import { toast } from "./ui/sonner";
@@ -2166,7 +2173,18 @@ const PaneLeafView = React.memo(function PaneLeafView({
   // Browser and file panes merge the pane drag handle and pane controls into their single
   // unified top header instead of stacking a separate 20px strip above their own toolbar.
   const usesUnifiedPaneHeader = content.kind === "browser" || content.kind === "file";
-  const hasPermanentToolbar = content.kind !== "terminal" && !usesUnifiedPaneHeader;
+  const terminalForwardSessionKeys = React.useMemo(() => {
+    if (content.kind !== "terminal" || !session) return [];
+    const keys = [session.id];
+    if (session.backendSessionId && session.backendSessionId !== session.id) {
+      keys.push(session.backendSessionId);
+    }
+    return keys;
+  }, [content.kind, session]);
+  const visibleLocalhostForwards = usePaneLocalhostForwards(leafId, terminalForwardSessionKeys);
+  const hasPermanentToolbar =
+    (content.kind !== "terminal" && !usesUnifiedPaneHeader) ||
+    (content.kind === "terminal" && visibleLocalhostForwards.length > 0);
   const toolbarInset = hasPermanentToolbar ? PANE_TOOLBAR_PX : 0;
   const continuation = content.kind === "terminal"
     ? getContinuationAffordance(session, {
@@ -2502,7 +2520,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
               }
             }}
           >
-          <div className="flex items-center gap-0.5">
+          <div className="flex min-w-0 items-center gap-0.5">
           {content.kind === "terminal" ? (
             <IconButton
               label="Copy Debug Info"
@@ -2569,8 +2587,30 @@ const PaneLeafView = React.memo(function PaneLeafView({
               <RotateCcw className="size-3" />
             </IconButton>
           ) : null}
+          {content.kind === "terminal" && visibleLocalhostForwards.length > 0 ? (
+            <RemoteLocalhostForwardChips
+              forwards={visibleLocalhostForwards}
+              onOpenUrl={(forward) => {
+                void openForwardedUrlInSplitBrowser({
+                  url: forward.localUrl,
+                  tabId: tab.id,
+                  leafId,
+                }).catch((error: unknown) => {
+                  toast.error(plainError(error, "Could not open forwarded URL in browser.").text);
+                });
+              }}
+              onStop={async (forward) => {
+                try {
+                  await stopAndClearRemoteLocalhostForward(forward);
+                } catch (error) {
+                  toast.error(plainError(error, "Could not stop port forward.").text);
+                }
+              }}
+              onDismiss={(forwardId) => remoteLocalhostForwardStore.dismiss(leafId, forwardId)}
+            />
+          ) : null}
         </div>
-        <div className="ml-auto flex items-center gap-0.5">
+        <div className="ml-auto flex shrink-0 items-center gap-0.5">
           {onTogglePaneExpanded && !isOnlyLeaf ? (
             <IconButton
               label={isExpanded ? "Restore split view" : "Maximize pane"}

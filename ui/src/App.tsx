@@ -66,6 +66,7 @@ import {
 import { deduplicateSidebarProjects } from "./components/sidebar/sidebarDedup";
 import { projectDisplayLabel } from "./components/sidebar/sidebarLabels";
 import { openExternal } from "./lib/externalLinks";
+import { registerSplitBrowserForwardOpener } from "./lib/remoteLocalhostForward";
 import { pairedDuplicateMatcher } from "./lib/projectPromotion";
 import { liveSshWorkspaceKey, useSshProjectPromotion } from "./state/sshProjectPromotion";
 import { Button } from "./components/ui/button";
@@ -7953,6 +7954,18 @@ function WorkspaceApp({
       void createBrowserTab(url).catch(reportRuntimeError);
     });
   }, [createBrowserTab, dropQueuedSelection, reportRuntimeError]);
+
+  useEffect(() => {
+    return registerSplitBrowserForwardOpener(({ url, tabId, leafId }) => {
+      if (activeRemoteHostRef.current) return;
+      dropQueuedSelection();
+      if (tabId && leafId) {
+        void openBrowserPane(tabId, leafId, "horizontal", { url }).catch(reportRuntimeError);
+        return;
+      }
+      void createBrowserTab(url).catch(reportRuntimeError);
+    });
+  }, [createBrowserTab, dropQueuedSelection, openBrowserPane, reportRuntimeError]);
 
   useEffect(() => {
     return registerWorktreePathOpener((path) => {

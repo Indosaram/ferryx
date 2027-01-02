@@ -5,6 +5,7 @@
 //! while still holding the flock, release both locks, THEN await post-wait watches.
 //! Draining is a property of a generation, including generations of retained failed
 //! entries. It reserves its port until wait has completed, regardless of caller.
+use super::ephemeral::{validate_ephemeral_loopback_target, EphemeralTunnelView};
 use super::runtime_records::{RuntimeRecords, SweepOutcome};
 use super::{
     argv::{self, ConfigSource},
@@ -15,7 +16,7 @@ use crate::{password, SshHost};
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use serde::Serialize;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     future::Future,
     io,
     net::{Ipv4Addr, SocketAddr},
@@ -373,8 +374,32 @@ pub struct TunnelEntry {
     pub log: VecDeque<TunnelTransition>,
     state: watch::Sender<TunnelState>,
     spec: TunnelSpec,
+    pub ephemeral: bool,
+    pub owner_sessions: HashSet<String>,
 }
 impl TunnelEntry {
+    fn ephemeral_view(&self, reused: bool) -> EphemeralTunnelView {
+        let mut owner_session_ids: Vec<String> = self.owner_sessions.iter().cloned().collect();
+        owner_session_ids.sort();
+        EphemeralTunnelView {
+            runtime_id: self
+                .view
+                .runtime_id
+                .clone()
+                .unwrap_or_else(|| TunnelRuntimeId(String::new())),
+            host_id: self.view.host_id.clone(),
+            remote_host: self.view.remote_host.clone(),
+            remote_port: self.view.remote_port,
+            local_port: self.view.local_port,
+            state: self.view.state,
+            ephemeral: self.ephemeral,
+            owner_session_ids,
+            since: self.view.since,
+            failure: self.view.failure,
+            failure_piece: self.view.failure_piece.clone(),
+            reused,
+        }
+    }
     fn transition(
         &mut self,
         to: TunnelState,
@@ -615,6 +640,8 @@ impl TunnelRegistry {
                         log: VecDeque::new(),
                         state: tx,
                         spec: spec.clone(),
+                        ephemeral: false,
+                        owner_sessions: HashSet::new(),
                     };
                     if occupied {
                         entry.transition(
@@ -693,12 +720,379 @@ impl TunnelRegistry {
             }
         }
     }
+    /// Opens (or deduplicates) an ephemeral session-bound loopback forward on
+    /// `127.0.0.1:<free_port>` for `(host.id, remote_port)`. Never persisted to
+    /// `ssh_tunnels.json`, deduplicated per `(host_id, remote_port)`, and auto-reaped
+    /// when all owning sessions end or the host disconnects/invalidates.
+    pub async fn start_ephemeral(
+        &self,
+        host: &SshHost,
+        remote_host: &str,
+        remote_port: u16,
+        owner_session_id: impl Into<String>,
+    ) -> Result<EphemeralTunnelView, IpcError> {
+        let canonical_remote = validate_ephemeral_loopback_target(remote_host, remote_port)?;
+        let owner_session_id = owner_session_id.into();
+        let owner_session_id = owner_session_id.trim().to_owned();
+        if owner_session_id.is_empty() {
+            return Err(IpcError::new(
+                IpcErrorCode::InvalidArgument,
+                "sessionId must be non-empty",
+            )
+            .with_details(serde_json::json!({ "field": "sessionId" })));
+        }
+        if self.core.state.lock().unwrap().closed {
+            return Err(closed_error());
+        }
+
+        // Fast-path deduplication per (host_id, remote_port) across sessions.
+        let existing_wait: Option<(TunnelRuntimeId, watch::Receiver<TunnelState>)> = {
+            let mut state = self.core.state.lock().unwrap();
+            if state.closed {
+                return Err(closed_error());
+            }
+            if let Some((existing_id, entry)) = state.entries.iter_mut().find(|(_, e)| {
+                e.ephemeral
+                    && e.view.host_id == host.id
+                    && e.view.remote_port == remote_port
+                    && e.view.state != TunnelState::Failed
+            }) {
+                entry.owner_sessions.insert(owner_session_id.clone());
+                if entry.view.state != TunnelState::Reconnecting || entry.view.failure.is_some() {
+                    return Ok(entry.ephemeral_view(true));
+                }
+                Some((existing_id.clone(), entry.state.subscribe()))
+            } else {
+                None
+            }
+        };
+
+        if let Some((existing_id, mut rx)) = existing_wait {
+            let _ = timeout(START_DEADLINE, async {
+                loop {
+                    {
+                        let state = self.core.state.lock().unwrap();
+                        let Some(entry) = state.entries.get(&existing_id) else {
+                            return;
+                        };
+                        if entry.view.state != TunnelState::Reconnecting
+                            || entry.view.failure.is_some()
+                        {
+                            return;
+                        }
+                    }
+                    if rx.changed().await.is_err() {
+                        return;
+                    }
+                }
+            })
+            .await;
+            let state = self.core.state.lock().unwrap();
+            if let Some(entry) = state.entries.get(&existing_id) {
+                return Ok(entry.ephemeral_view(true));
+            }
+        }
+
+        let spec = TunnelSpec {
+            id: TunnelSpecId(uuid::Uuid::new_v4().to_string()),
+            label: format!("localhost:{remote_port}"),
+            local_port: None,
+            remote_host: canonical_remote.to_owned(),
+            remote_port,
+            enabled: true,
+        };
+        validate_spec(&spec)?;
+
+        if let Err(error) = ensure_empty_config(&self.core.runtime_dir) {
+            if error.code == IpcErrorCode::IoError {
+                return Err(error);
+            }
+        }
+
+        let mut port = allocate_port().map_err(|_| io_error("port_allocation_failed"))?;
+        let id = TunnelRuntimeId(uuid::Uuid::new_v4().to_string());
+        let mut state_rx;
+        loop {
+            let pending = {
+                let mut state = self.core.state.lock().unwrap();
+                if state.closed {
+                    return Err(closed_error());
+                }
+                state.draining.retain(|g| g.exit.borrow().is_none());
+
+                // Re-check deduplication in case a concurrent caller inserted an active
+                // ephemeral forward while we were allocating or draining.
+                if let Some(entry) = state.entries.values_mut().find(|e| {
+                    e.ephemeral
+                        && e.view.host_id == host.id
+                        && e.view.remote_port == remote_port
+                        && e.view.state != TunnelState::Failed
+                }) {
+                    entry.owner_sessions.insert(owner_session_id.clone());
+                    return Ok(entry.ephemeral_view(true));
+                }
+
+                // Clean out any previous failed ephemeral entry for the same target.
+                let stale_failed: Vec<TunnelRuntimeId> = state
+                    .entries
+                    .iter()
+                    .filter(|(_, e)| {
+                        e.ephemeral
+                            && e.view.host_id == host.id
+                            && e.view.remote_port == remote_port
+                            && e.view.state == TunnelState::Failed
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for stale_id in stale_failed {
+                    if let Some(old) = state.entries.remove(&stale_id) {
+                        old.child.cancel.send_replace(true);
+                        if let Some(g) = &old.child.current {
+                            if g.exit.borrow().is_none() {
+                                g.request_kill();
+                                state.draining.push(g.clone());
+                            }
+                        }
+                    }
+                }
+
+                let draining: Vec<_> = state
+                    .draining
+                    .iter()
+                    .filter(|g| g.local_port == port)
+                    .cloned()
+                    .collect();
+                if !draining.is_empty() {
+                    draining
+                } else {
+                    if state
+                        .entries
+                        .values()
+                        .any(|e| e.view.local_port == port && e.view.state != TunnelState::Failed)
+                    {
+                        port = allocate_port().map_err(|_| io_error("port_allocation_failed"))?;
+                    }
+                    let occupied = state
+                        .entries
+                        .values()
+                        .any(|e| e.view.local_port == port && e.view.state != TunnelState::Failed);
+                    let (cancel, _) = watch::channel(false);
+                    let (tx, rx) = watch::channel(TunnelState::Reconnecting);
+                    state_rx = rx;
+                    let mut owners = HashSet::new();
+                    owners.insert(owner_session_id.clone());
+                    let mut entry = TunnelEntry {
+                        view: TunnelView {
+                            spec_id: spec.id.clone(),
+                            runtime_id: Some(id.clone()),
+                            label: spec.label.clone(),
+                            host_id: host.id.clone(),
+                            local_port: port,
+                            remote_host: spec.remote_host.clone(),
+                            remote_port: spec.remote_port,
+                            state: TunnelState::Reconnecting,
+                            since: Some(now()),
+                            attempt: 0,
+                            failure: None,
+                            failure_piece: None,
+                        },
+                        child: ChildGuard {
+                            cancel,
+                            current: None,
+                        },
+                        lease: TunnelLease::new(self.core.active.clone(), self.core.live.clone()),
+                        log: VecDeque::new(),
+                        state: tx,
+                        spec: spec.clone(),
+                        ephemeral: true,
+                        owner_sessions: owners,
+                    };
+                    if occupied {
+                        entry.transition(
+                            TunnelState::Failed,
+                            Some(TunnelFailureCode::PortInUse),
+                            None,
+                            self.core.clock.now_unix_ms(),
+                        );
+                        return Ok(entry.ephemeral_view(false));
+                    }
+                    state.entries.insert(id.clone(), entry);
+                    break;
+                }
+            };
+            wait_generations(pending).await?;
+        }
+
+        let cancel = {
+            let state = self.core.state.lock().unwrap();
+            if state.closed {
+                return Err(closed_error());
+            }
+            state
+                .entries
+                .get(&id)
+                .ok_or_else(|| IpcError::internal("Tunnel start was cancelled"))?
+                .child
+                .cancel
+                .subscribe()
+        };
+        let weak = Arc::downgrade(&self.core);
+        let task_id = id.clone();
+        let host = host.clone();
+        tokio::runtime::Handle::try_current()
+            .map_err(|_| IpcError::internal("Tunnel start requires a runtime"))?
+            .spawn(ferryx_foundation::task::boxed(async move {
+                run_entry(weak, task_id, host, cancel).await;
+            }));
+
+        let outcome = timeout(START_DEADLINE, async {
+            loop {
+                {
+                    let state = self.core.state.lock().unwrap();
+                    let entry = state
+                        .entries
+                        .get(&id)
+                        .ok_or_else(|| IpcError::internal("Tunnel start was cancelled"))?;
+                    if entry.view.state != TunnelState::Reconnecting || entry.view.failure.is_some()
+                    {
+                        return Ok::<_, IpcError>(entry.ephemeral_view(false));
+                    }
+                }
+                state_rx
+                    .changed()
+                    .await
+                    .map_err(|_| IpcError::internal("Tunnel start was cancelled"))?;
+            }
+        })
+        .await;
+
+        match outcome {
+            Ok(Ok(view)) => {
+                if view.state == TunnelState::Failed {
+                    // Do not retain dead ephemeral entries in memory.
+                    let _ = self.stop(&id).await;
+                }
+                Ok(view)
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => {
+                let mut state = self.core.state.lock().unwrap();
+                let entry = state
+                    .entries
+                    .get_mut(&id)
+                    .ok_or_else(|| IpcError::internal("Tunnel start was cancelled"))?;
+                entry.transition(
+                    TunnelState::Reconnecting,
+                    Some(TunnelFailureCode::HostUnreachable),
+                    None,
+                    self.core.clock.now_unix_ms(),
+                );
+                Ok(entry.ephemeral_view(false))
+            }
+        }
+    }
+
+    /// Lists live ephemeral session-bound forwards, optionally filtered by host and/or session.
+    pub fn list_ephemeral(
+        &self,
+        host_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Vec<EphemeralTunnelView> {
+        let state = self.core.state.lock().unwrap();
+        let mut views: Vec<EphemeralTunnelView> = state
+            .entries
+            .values()
+            .filter(|e| e.ephemeral && e.view.state != TunnelState::Failed)
+            .filter(|e| host_id.is_none_or(|h| e.view.host_id == h))
+            .filter(|e| session_id.is_none_or(|s| e.owner_sessions.contains(s)))
+            .map(|e| e.ephemeral_view(false))
+            .collect();
+        views.sort_by(|a, b| {
+            (&a.host_id, a.remote_port, &a.runtime_id.0).cmp(&(
+                &b.host_id,
+                b.remote_port,
+                &b.runtime_id.0,
+            ))
+        });
+        views
+    }
+
+    /// Detaches `session_id` from all ephemeral forwards it owns and reaps every ephemeral
+    /// forward with no remaining owning sessions. Saved/manual tunnels are untouched.
+    pub async fn reap_session(&self, session_id: &str) -> Result<Vec<TunnelRuntimeId>, IpcError> {
+        let (reaped, pending) = {
+            let mut state = self.core.state.lock().unwrap();
+            let mut doomed = Vec::new();
+            for (id, entry) in state.entries.iter_mut() {
+                if entry.ephemeral
+                    && entry.owner_sessions.remove(session_id)
+                    && entry.owner_sessions.is_empty()
+                {
+                    doomed.push(id.clone());
+                }
+            }
+            let mut pending = Vec::new();
+            for id in &doomed {
+                if let Some(entry) = state.entries.remove(id) {
+                    entry.child.cancel.send_replace(true);
+                    if let Some(g) = &entry.child.current {
+                        if g.exit.borrow().is_none() {
+                            g.request_kill();
+                            state.draining.push(g.clone());
+                            pending.push(g.clone());
+                        }
+                    }
+                }
+            }
+            doomed.sort_by(|a, b| a.0.cmp(&b.0));
+            (doomed, pending)
+        };
+        wait_generations(pending).await?;
+        Ok(reaped)
+    }
+
+    /// Stops and removes all ephemeral forwards targeting `host_id` (e.g., on host
+    /// disconnect or deletion). Saved/manual tunnels are untouched.
+    pub async fn reap_host(&self, host_id: &str) -> Result<Vec<TunnelRuntimeId>, IpcError> {
+        let (reaped, pending) = {
+            let mut state = self.core.state.lock().unwrap();
+            let mut doomed: Vec<TunnelRuntimeId> = state
+                .entries
+                .iter()
+                .filter(|(_, e)| e.ephemeral && e.view.host_id == host_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            let mut pending = Vec::new();
+            for id in &doomed {
+                if let Some(entry) = state.entries.remove(id) {
+                    entry.child.cancel.send_replace(true);
+                    if let Some(g) = &entry.child.current {
+                        if g.exit.borrow().is_none() {
+                            g.request_kill();
+                            state.draining.push(g.clone());
+                            pending.push(g.clone());
+                        }
+                    }
+                }
+            }
+            doomed.sort_by(|a, b| a.0.cmp(&b.0));
+            (doomed, pending)
+        };
+        wait_generations(pending).await?;
+        Ok(reaped)
+    }
+
     pub fn list(
         &self,
         saved: &HashMap<String, Vec<TunnelSpec>>,
     ) -> Result<Vec<TunnelView>, IpcError> {
         let state = self.core.state.lock().unwrap();
-        let mut result: Vec<_> = state.entries.values().map(|e| e.view.clone()).collect();
+        let mut result: Vec<_> = state
+            .entries
+            .values()
+            .filter(|e| !e.ephemeral)
+            .map(|e| e.view.clone())
+            .collect();
         for (host, specs) in saved {
             for spec in specs {
                 if !result
@@ -763,10 +1157,27 @@ impl TunnelRegistry {
     pub fn invalidate_host(&self, host_id: &str) -> Vec<Generation> {
         let mut state = self.core.state.lock().unwrap();
         let mut generations = Vec::new();
+        let ephemeral_ids: Vec<TunnelRuntimeId> = state
+            .entries
+            .iter()
+            .filter(|(_, e)| e.ephemeral && e.view.host_id == host_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in ephemeral_ids {
+            if let Some(entry) = state.entries.remove(&id) {
+                entry.child.cancel.send_replace(true);
+                if let Some(g) = &entry.child.current {
+                    if g.exit.borrow().is_none() {
+                        g.request_kill();
+                        generations.push(g.clone());
+                    }
+                }
+            }
+        }
         for entry in state
             .entries
             .values_mut()
-            .filter(|e| e.view.host_id == host_id)
+            .filter(|e| !e.ephemeral && e.view.host_id == host_id)
         {
             entry.child.cancel.send_replace(true);
             if let Some(g) = &entry.child.current {
@@ -2106,5 +2517,110 @@ mod tests {
         assert_eq!(error.details.unwrap()["reason"], "empty_config_unwritable");
         let error = ensure_empty_config(&dir.path().join("space path")).unwrap_err();
         assert_eq!(error.details.unwrap()["piece"], "config_path");
+    }
+
+    #[tokio::test]
+    async fn ephemeral_forwards_deduplicate_per_host_and_port_and_reap_by_session_and_host() {
+        let _port_guard = PORT_TEST_LOCK.lock().await;
+        let (fake, _) = Scripted::new(vec![Attempt::Listen, Attempt::Listen, Attempt::Listen]);
+        let (registry, _dir) = make_registry(fake.clone());
+        let h1 = host();
+        let h2 = host();
+
+        // Start a non-ephemeral saved tunnel on h1 to prove ephemeral reaps never disturb it.
+        let saved_port = allocate_port().unwrap();
+        let saved_view = registry
+            .start(&h1, spec(Some(saved_port)), true)
+            .await
+            .unwrap();
+        assert_eq!(saved_view.state, TunnelState::Listening);
+
+        // Open ephemeral forward on (h1, 3000) for session-a.
+        let first = registry
+            .start_ephemeral(&h1, "localhost", 3000, "session-a")
+            .await
+            .unwrap();
+        assert!(first.ephemeral);
+        assert!(!first.reused);
+        assert_eq!(first.state, TunnelState::Listening);
+        assert_eq!(first.remote_host, "127.0.0.1");
+        assert_eq!(first.remote_port, 3000);
+        assert!(first.local_port > 0);
+        assert_eq!(first.owner_session_ids, vec!["session-a".to_string()]);
+
+        // Ephemeral entries must not appear in saved/ad-hoc `list()`.
+        let non_ephemeral_list = registry.list(&HashMap::new()).unwrap();
+        assert_eq!(non_ephemeral_list.len(), 1);
+        assert_eq!(non_ephemeral_list[0].runtime_id, saved_view.runtime_id);
+
+        // Second open for the same (h1, 3000) from session-b deduplicates without spawning a new child.
+        let calls_before_dedup = fake.calls.load(Ordering::SeqCst);
+        let dedup = registry
+            .start_ephemeral(&h1, "127.0.0.1", 3000, "session-b")
+            .await
+            .unwrap();
+        assert!(dedup.reused);
+        assert_eq!(dedup.runtime_id, first.runtime_id);
+        assert_eq!(dedup.local_port, first.local_port);
+        assert_eq!(
+            dedup.owner_session_ids,
+            vec!["session-a".to_string(), "session-b".to_string()]
+        );
+        assert_eq!(fake.calls.load(Ordering::SeqCst), calls_before_dedup);
+
+        // Reaping session-a detaches it but keeps the tunnel alive for session-b.
+        let reaped_a = registry.reap_session("session-a").await.unwrap();
+        assert!(reaped_a.is_empty());
+        let listed = registry.list_ephemeral(Some(&h1.id), None);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].owner_session_ids, vec!["session-b".to_string()]);
+
+        // Reaping session-b removes the last owner and kills the ephemeral tunnel child,
+        // while leaving the saved tunnel untouched.
+        let reaped_b = registry.reap_session("session-b").await.unwrap();
+        assert_eq!(reaped_b, vec![first.runtime_id.clone()]);
+        assert!(registry.list_ephemeral(None, None).is_empty());
+        assert_eq!(registry.list(&HashMap::new()).unwrap().len(), 1);
+
+        // Open an ephemeral forward on h2 and verify reap_host removes it cleanly.
+        let on_h2 = registry
+            .start_ephemeral(&h2, "[::1]", 5173, "session-c")
+            .await
+            .unwrap();
+        assert_eq!(on_h2.remote_host, "::1");
+        assert_eq!(on_h2.state, TunnelState::Listening);
+        let reaped_h2 = registry.reap_host(&h2.id).await.unwrap();
+        assert_eq!(reaped_h2, vec![on_h2.runtime_id]);
+        assert!(registry.list_ephemeral(Some(&h2.id), None).is_empty());
+
+        registry.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ephemeral_forward_rejects_non_loopback_hosts_and_invalid_session() {
+        let _port_guard = PORT_TEST_LOCK.lock().await;
+        let (fake, _) = Scripted::new(vec![]);
+        let (registry, _dir) = make_registry(fake.clone());
+        let h = host();
+
+        assert!(registry
+            .start_ephemeral(&h, "localhost.evil.com", 3000, "sess-1")
+            .await
+            .is_err());
+        assert!(registry
+            .start_ephemeral(&h, "127.0.0.1@evil.com", 3000, "sess-1")
+            .await
+            .is_err());
+        assert!(registry
+            .start_ephemeral(&h, "127.0.0.1", 0, "sess-1")
+            .await
+            .is_err());
+        assert!(registry
+            .start_ephemeral(&h, "127.0.0.1", 3000, "   ")
+            .await
+            .is_err());
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 0);
+
+        registry.shutdown().await.unwrap();
     }
 }
