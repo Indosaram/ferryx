@@ -249,6 +249,9 @@ kill_owned() {
 
 finish_scenario() {
   kill_owned TERM
+  # The workers' conversations tell why one failed; the rest of the folder holds the login.
+  [ ! -d "$S/home/.omo/agent/sessions" ] ||
+    mv "$S/home/.omo/agent/sessions" "$S/evidence/transcripts"
   rm -rf "$S/home/.omo/agent"
 }
 
