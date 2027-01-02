@@ -248,6 +248,7 @@ describe("terminal settings", () => {
         shell: null,
         scrollback: null,
         scrollbackCompression: null,
+        persistScrollbackAcrossReboots: null,
         scrollOnOutput: false,
         cursorStyle: "bar",
         cursorBlink: true,
