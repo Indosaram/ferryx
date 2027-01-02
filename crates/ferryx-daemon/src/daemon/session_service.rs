@@ -7983,10 +7983,10 @@ impl DaemonSessionService {
                 drop(catalog_gate.take());
 
                 let cwd = if let Some(machine) = &machine {
-                    if let Some(parent) = &machine.request.inherit_from_session_id {
+                    if let Some(parent_id) = &machine.request.inherit_from_session_id {
                         let record = workspace_service
                             .journal
-                            .session(parent)?
+                            .session(parent_id)?
                             .ok_or("SESSION_NOT_FOUND".to_string())?;
                         if record.session.target.daemon_epoch != machine.target.daemon_epoch
                             || record.session.target.machine_id != machine.target.machine_id
@@ -7996,7 +7996,7 @@ impl DaemonSessionService {
                             return Err("PARENT_SESSION_MISMATCH".to_string().into());
                         }
                         let parent = terminal_service
-                            .get_session(parent)
+                            .get_session(parent_id)
                             .ok_or("SESSION_EXPIRED".to_string())?;
                         if !matches!(parent.state(), PtySessionState::Running) {
                             return Err("SESSION_EXPIRED".to_string().into());
@@ -8004,7 +8004,7 @@ impl DaemonSessionService {
                         let pid = parent.pid().ok_or("SESSION_EXPIRED".to_string())?;
                         let resolved = terminal_service
                             .output_hub()
-                            .session_pwd(parent.session_id())
+                            .session_pwd(parent_id)
                             .or_else(|| ferryx_foundation::util::process_cwd(pid))
                             .ok_or("CWD_UNAVAILABLE".to_string())?;
                         Some(

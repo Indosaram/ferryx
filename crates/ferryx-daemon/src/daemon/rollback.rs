@@ -473,12 +473,8 @@ pub fn run_rollback(
                 detail: "cannot determine the daemon runtime directory".to_string(),
             }
         })?;
-        let (key, dir, executable) = find_staged_generation(version, &runtime_root)?;
-        let staged = crate::daemon::runtime_stage::StagedRuntime {
-            key,
-            dir,
-            executable,
-        };
+        let (key, _dir, executable) = find_staged_generation(version, &runtime_root)?;
+        let staged = crate::daemon::runtime_stage::StagedRuntime { key, executable };
         let env = |key: &str| std::env::var_os(key);
         let changed = crate::daemon::supervisor::backend::register_staged_for_login(&env, &staged)
             .map_err(|detail| RollbackRefusal::Io { detail })?;
@@ -492,12 +488,8 @@ pub fn run_rollback(
                 detail: "cannot determine the daemon runtime directory".to_string(),
             }
         })?;
-        let (key, dir, executable) = find_staged_generation(version, &runtime_root)?;
-        let staged = crate::daemon::runtime_stage::StagedRuntime {
-            key,
-            dir,
-            executable,
-        };
+        let (key, _dir, executable) = find_staged_generation(version, &runtime_root)?;
+        let staged = crate::daemon::runtime_stage::StagedRuntime { key, executable };
         let env = |key: &str| std::env::var_os(key);
         let changed = crate::daemon::supervisor_windows::register_staged_for_login(&env, &staged)
             .map_err(|detail| RollbackRefusal::Io { detail })?;
