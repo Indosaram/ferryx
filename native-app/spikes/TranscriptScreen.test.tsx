@@ -1,4 +1,4 @@
-import { act, create, type ReactTestRenderer } from "react-test-renderer";
+import { act, render } from "@testing-library/react-native";
 
 import { TranscriptScreen } from "./TranscriptScreen";
 import { type Row } from "./transcript";
@@ -30,16 +30,13 @@ jest.mock("@legendapp/list/react-native", () => ({
   },
 }));
 
-test("scrolling back to the end pages newer rows in and resumes streaming when onEndReached does not fire", () => {
+test("scrolling back to the end pages newer rows in and resumes streaming when onEndReached does not fire", async () => {
   jest.useFakeTimers();
-  let renderer: ReactTestRenderer | undefined;
   try {
-    act(() => {
-      renderer = create(<TranscriptScreen />);
-    });
+    await render(<TranscriptScreen />);
 
     const scrollTo = (y: number) =>
-      act(() => {
+      act(async () => {
         mockListProps!.onScroll!({
           nativeEvent: {
             contentOffset: { y },
@@ -49,30 +46,25 @@ test("scrolling back to the end pages newer rows in and resumes streaming when o
         });
       });
 
-    scrollTo(0);
-    act(() => {
+    await scrollTo(0);
+    await act(async () => {
       jest.advanceTimersByTime(110_000);
     });
 
     expect(mockListProps!.data).toHaveLength(LIMIT);
     expect(Number(mockListProps!.data.at(-1)!.id)).toBeLessThan(newestAt(2_200) - 1);
 
-    scrollTo(199_200);
+    await scrollTo(199_200);
 
     expect(Number(mockListProps!.data.at(-1)!.id)).toBe(newestAt(2_200));
     expect(mockListProps!.data.length).toBeLessThanOrEqual(RETAINED);
 
-    act(() => {
+    await act(async () => {
       jest.advanceTimersByTime(TICKS_PER_ROW * 50);
     });
 
     expect(Number(mockListProps!.data.at(-1)!.id)).toBe(newestAt(2_200 + TICKS_PER_ROW));
   } finally {
-    if (renderer) {
-      act(() => {
-        renderer!.unmount();
-      });
-    }
     jest.useRealTimers();
   }
 });
