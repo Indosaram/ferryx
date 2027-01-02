@@ -2727,6 +2727,8 @@ export function createLayoutSyncLoop({
   // Whether the owner answered since it was last out of reach. Nothing is sent before: a put that
   // never got there cannot be told later from the same edit made by another device.
   let isReached = resume === undefined;
+  // Whether the owner refused a read for good (neither out of reach nor a passing failure).
+  let isRefused = false;
   // Ends the wait for the answer of a long poll, which an owner out of reach may never give.
   let readAgain: (() => void) | null = null;
   // A pending back-off after an empty poll. Its timer is separate from the publish debounce so a
@@ -2744,7 +2746,7 @@ export function createLayoutSyncLoop({
   function healthy(source: "document" | "sessions" | "apply" = "document") {
     failing.delete(source);
   }
-  const isAwaitingRead = () => known === null && (!isReached || !failing.has("document"));
+  const isAwaitingRead = () => known === null && !isRefused;
 
   function later(run: () => void, delayMs: number): Wait {
     return mode === "pass" ? {} : { timer: setTimeout(run, delayMs) };
@@ -3532,11 +3534,10 @@ export function createLayoutSyncLoop({
     } catch (error) {
       readAgain = null;
       const wasAwaiting = isAwaitingRead();
-      const wasReached = isReached;
-      isReached = !isOwnerUnreached(error);
-      if (!wasReached && isReached) unread = true;
+      if (isOwnerUnreached(error)) isReached = false;
+      else if (!PASSING_FAILURES.has((error as { code?: unknown } | null)?.code)) isRefused = true;
       if (!stopped) {
-        if (wasAwaiting && isReached) failing.delete("document");
+        if (wasAwaiting && isRefused) failing.delete("document");
         fail(error);
       }
       missedPanes = true;
@@ -3544,6 +3545,7 @@ export function createLayoutSyncLoop({
     }
     const isBack = !isReached;
     isReached = true;
+    isRefused = false;
     retryNames(missedPanes);
     if (missedPanes) {
       missedPanes = false;
