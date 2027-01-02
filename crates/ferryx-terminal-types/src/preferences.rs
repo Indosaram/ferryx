@@ -142,6 +142,8 @@ pub fn native_scrollback_floor_bytes() -> usize {
 
 /// Same key and default as Ghostty 1.4 `scrollback-compression`.
 pub const DEFAULT_SCROLLBACK_COMPRESSION: bool = true;
+/// Persist redacted, compressed scrollback tails across daemon restarts and host reboots.
+pub const DEFAULT_PERSIST_SCROLLBACK_ACROSS_REBOOTS: bool = true;
 
 fn default_scrollback() -> usize {
     DEFAULT_SCROLLBACK_LINES
@@ -149,6 +151,10 @@ fn default_scrollback() -> usize {
 
 fn default_scrollback_compression() -> bool {
     DEFAULT_SCROLLBACK_COMPRESSION
+}
+
+fn default_persist_scrollback_across_reboots() -> bool {
+    DEFAULT_PERSIST_SCROLLBACK_ACROSS_REBOOTS
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,6 +318,9 @@ pub struct TerminalPreferences {
     /// Compress idle scrollback in memory (Ghostty `scrollback-compression`).
     #[serde(default = "default_scrollback_compression")]
     pub scrollback_compression: bool,
+    /// Persist redacted, compressed terminal scrollback tails across restarts and reboots.
+    #[serde(default = "default_persist_scrollback_across_reboots")]
+    pub persist_scrollback_across_reboots: bool,
 }
 
 impl TerminalPreferences {
@@ -328,6 +337,7 @@ impl TerminalPreferences {
             default_shell: None,
             scrollback: DEFAULT_SCROLLBACK_LINES,
             scrollback_compression: DEFAULT_SCROLLBACK_COMPRESSION,
+            persist_scrollback_across_reboots: DEFAULT_PERSIST_SCROLLBACK_ACROSS_REBOOTS,
         }
     }
 
@@ -415,6 +425,7 @@ impl TerminalPreferences {
             scrollback_compression: config
                 .scrollback_compression
                 .unwrap_or(DEFAULT_SCROLLBACK_COMPRESSION),
+            persist_scrollback_across_reboots: DEFAULT_PERSIST_SCROLLBACK_ACROSS_REBOOTS,
         }
     }
 }
@@ -1033,6 +1044,7 @@ pub struct TerminalPreferenceOverrides {
     pub shell: Option<String>,
     pub scrollback: Option<usize>,
     pub scrollback_compression: Option<bool>,
+    pub persist_scrollback_across_reboots: Option<bool>,
 }
 
 struct PreferenceCache {
@@ -1095,6 +1107,9 @@ pub fn apply_terminal_preference_overrides(
     }
     if let Some(compression) = overrides.scrollback_compression {
         effective.scrollback_compression = compression;
+    }
+    if let Some(persist) = overrides.persist_scrollback_across_reboots {
+        effective.persist_scrollback_across_reboots = persist;
     }
     effective
 }
@@ -1899,5 +1914,32 @@ mod saved_preferences_tests {
         value.as_object_mut().unwrap().remove("scrollback");
         let restored: TerminalPreferences = serde_json::from_value(value).unwrap();
         assert_eq!(restored.scrollback, DEFAULT_SCROLLBACK_LINES);
+    }
+
+    #[test]
+    fn persist_scrollback_across_reboots_defaults_on_and_honors_override() {
+        let defaults = TerminalPreferences::defaults(TerminalPreferencesStatus::Absent, None);
+        assert!(defaults.persist_scrollback_across_reboots);
+
+        let disabled = apply_terminal_preference_overrides(
+            &defaults,
+            &TerminalPreferenceOverrides {
+                persist_scrollback_across_reboots: Some(false),
+                ..Default::default()
+            },
+        );
+        assert!(!disabled.persist_scrollback_across_reboots);
+
+        let mut value = serde_json::to_value(&defaults).unwrap();
+        assert_eq!(
+            value["persistScrollbackAcrossReboots"],
+            serde_json::json!(true)
+        );
+        value
+            .as_object_mut()
+            .unwrap()
+            .remove("persistScrollbackAcrossReboots");
+        let restored: TerminalPreferences = serde_json::from_value(value).unwrap();
+        assert!(restored.persist_scrollback_across_reboots);
     }
 }

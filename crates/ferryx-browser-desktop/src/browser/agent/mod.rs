@@ -6,13 +6,13 @@ pub use ferryx_browser::browser::agent::grants;
 pub use ferryx_browser::browser::agent::limits;
 pub use ferryx_browser::browser::agent::observe;
 pub use ferryx_browser_host::browser::agent::authority;
-#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub use ferryx_browser_host::browser::agent::cdp;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub use ferryx_browser_host::browser::agent::cdp_automation;
 #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
 pub use ferryx_browser_host::browser::agent::cef_backend;
 pub use ferryx_browser_host::browser::agent::client;
+pub use ferryx_browser_host::browser::agent::external_chrome;
 #[cfg(all(
     any(test, feature = "test-support"),
     any(target_os = "windows", target_os = "macos", target_os = "linux")

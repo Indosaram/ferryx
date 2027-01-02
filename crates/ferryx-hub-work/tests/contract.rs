@@ -771,6 +771,25 @@ fn a_refused_send_backs_off_and_claim_respects_it() {
 }
 
 #[test]
+fn a_run_a_provider_limit_stopped_waits_for_the_reset_and_counts_as_no_failed_try() {
+    let w = running();
+    let limited = RunOutcome::Limited {
+        failure: failure(),
+        retry_at_ms: NOW + 90_000,
+    };
+    let w = go(&w, run_end(&w, limited));
+    assert_eq!((w.phase, w.refusals), (Phase::Queued, 0));
+    assert!(w.blocks.is_empty());
+    let claim = || Command::Claim {
+        run_id: "r2".to_owned(),
+        harness_id: "omo".to_owned(),
+        account_id: String::new(),
+    };
+    assert_eq!(at(&w, claim(), NOW + 89_999), Err(Refusal::Blocked));
+    assert!(at(&w, claim(), NOW + 90_000).is_ok());
+}
+
+#[test]
 fn an_interrupted_run_closes_the_open_steer_question() {
     let w = steering();
     let w = go(&w, steer_unknown(&w));

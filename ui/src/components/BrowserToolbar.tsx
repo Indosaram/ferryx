@@ -9,6 +9,7 @@ import {
   ZoomOut,
   History as HistoryIcon,
   Bug,
+  Crosshair,
   MousePointer2,
   Star,
   Printer,
@@ -22,17 +23,28 @@ import {
 } from "lucide-react";
 import {
   BROWSER_SHORTCUT_EVENT,
+  cancelBrowserElementPick,
+  finishBrowserDesignElementPick,
   focusAppWebview,
   getBrowserEngineStatus,
+  onBrowserElementPicked,
   onBrowserShortcutRequested,
   openBrowserDevtools,
   openExternalUrl,
+  startBrowserElementPick,
   type BrowserEngineStatus,
   type BrowserReloadOptions,
   type BrowserShortcutAction,
   type BrowserShortcutDomEvent,
   type DesignFeedbackTarget,
 } from "../lib/browserTauri";
+import {
+  createDesignElementChip,
+  dispatchDesignElementContext,
+  formatElementChipLabel,
+  formatElementDimensions,
+  type DesignElementContextChip,
+} from "../lib/designModeContext";
 import { plainBrowserError } from "../lib/browserErrorText";
 import type { PlainError } from "../lib/userFacingError";
 import { ErrorNote } from "./ui/ErrorNote";
@@ -189,6 +201,8 @@ interface BrowserToolbarProps {
   paneDragHandle?: BrowserPaneDragHandleProps;
   /** Optional "Ask Agent" action rendered as the Aside-style right-hand pill button. */
   onAskAgent?: () => void;
+  /** Optional callback invoked when "Inspect for Agent" captures a structured element chip. */
+  onInspectElementPicked?: (chip: DesignElementContextChip) => void;
   /** Extra inline controls placed inside the expanded More row (e.g., Translate, Engine switcher). */
   extraMoreControls?: ReactNode;
 }
@@ -208,6 +222,7 @@ export function BrowserToolbar({
   ownsChords = ALWAYS_OWNS_CHORDS,
   paneDragHandle,
   onAskAgent,
+  onInspectElementPicked,
   extraMoreControls,
 }: BrowserToolbarProps) {
   const inputRef = useRef<HTMLInputElement>(null);
@@ -278,6 +293,94 @@ export function BrowserToolbar({
       else setActionErrorState((current) => (current?.action.startsWith("Element pick") ? null : current));
     },
   });
+  const [inspectingForAgent, setInspectingForAgent] = useState(false);
+  const [pickedElementChip, setPickedElementChip] = useState<DesignElementContextChip | null>(null);
+  const onInspectElementPickedRef = useRef(onInspectElementPicked);
+  onInspectElementPickedRef.current = onInspectElementPicked;
+  const inspectBrowserIdRef = useRef(tab.browserId);
+  inspectBrowserIdRef.current = tab.browserId;
+  const inspectMountedRef = useRef(true);
+  useEffect(() => {
+    inspectMountedRef.current = true;
+    return () => {
+      inspectMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setInspectingForAgent(false);
+    setPickedElementChip(null);
+  }, [tab.browserId]);
+
+  const cancelInspectForAgent = useCallback(() => {
+    setInspectingForAgent(false);
+    const seq = beginToolbarAction();
+    void cancelBrowserElementPick(tab.browserId)
+      .then(() => succeedToolbarAction("Inspect for Agent", seq))
+      .catch((error: unknown) => failToolbarAction("Inspect for Agent", error, seq));
+  }, [beginToolbarAction, failToolbarAction, succeedToolbarAction, tab.browserId]);
+
+  const toggleInspectForAgent = useCallback(() => {
+    const next = !inspectingForAgent;
+    const seq = beginToolbarAction();
+    setInspectingForAgent(next);
+    const request = next
+      ? startBrowserElementPick(tab.browserId)
+      : cancelBrowserElementPick(tab.browserId);
+    void request
+      .then(() => succeedToolbarAction("Inspect for Agent", seq))
+      .catch((error: unknown) => {
+        setInspectingForAgent(!next);
+        failToolbarAction("Inspect for Agent", error, seq);
+      });
+  }, [beginToolbarAction, failToolbarAction, inspectingForAgent, succeedToolbarAction, tab.browserId]);
+
+  useEffect(() => {
+    if (!inspectingForAgent) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    const targetBrowserId = tab.browserId;
+
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      cancelInspectForAgent();
+    };
+    document.addEventListener("keydown", handleEscape);
+
+    void onBrowserElementPicked((payload) => {
+      if (disposed || payload.browserId !== targetBrowserId) return;
+      setInspectingForAgent(false);
+      const seq = beginToolbarAction();
+      void finishBrowserDesignElementPick(targetBrowserId)
+        .then((picked) => {
+          if (!inspectMountedRef.current || inspectBrowserIdRef.current !== targetBrowserId) return;
+          const chip = createDesignElementChip(targetBrowserId, picked);
+          setPickedElementChip(chip);
+          dispatchDesignElementContext(chip);
+          onInspectElementPickedRef.current?.(chip);
+          succeedToolbarAction("Inspect for Agent", seq);
+        })
+        .catch((error: unknown) => {
+          if (inspectMountedRef.current && inspectBrowserIdRef.current === targetBrowserId) {
+            failToolbarAction("Inspect for Agent", error, seq);
+          }
+        });
+    })
+      .then((cleanup) => {
+        if (disposed) cleanup();
+        else unlisten = cleanup;
+      })
+      .catch((error: unknown) => {
+        if (!disposed) failToolbarAction("Inspect for Agent listener", error);
+      });
+
+    return () => {
+      disposed = true;
+      document.removeEventListener("keydown", handleEscape);
+      unlisten?.();
+    };
+  }, [beginToolbarAction, cancelInspectForAgent, failToolbarAction, inspectingForAgent, succeedToolbarAction, tab.browserId]);
   const navigation = useBrowserTabNavigation(tab.browserId, Boolean(tab.canGoBack), Boolean(tab.canGoForward));
 
   // The toolbar measures its own width (not the window's): panes can be split narrower than the
@@ -1042,6 +1145,26 @@ export function BrowserToolbar({
             testId="browser-toolbar-vault"
             onClick={() => openSettingsSection("browser", "browser-passwords")}
           />
+          <button
+            type="button"
+            disabled={!pick.supported}
+            aria-label="Inspect for Agent"
+            aria-pressed={inspectingForAgent}
+            data-testid="browser-toolbar-inspect-agent"
+            title={
+              pick.supported
+                ? inspectingForAgent
+                  ? "Inspecting element for agent — click an element or press Esc to cancel"
+                  : "Inspect element for agent (Esc to cancel)"
+                : "Element inspection is unavailable for this tab"
+            }
+            onClick={toggleInspectForAgent}
+            className={`${TOOLBAR_ICON_BUTTON} ${
+              inspectingForAgent ? "bg-primary/15 text-primary ring-1 ring-primary/40 hover:bg-primary/20 hover:text-primary" : ""
+            }`}
+          >
+            <Crosshair className="size-3.5" />
+          </button>
           <div ref={extensionsTriggerRef} className="inline-flex shrink-0 items-center">
             <ToolbarButton
               icon={Puzzle}
@@ -1193,6 +1316,67 @@ export function BrowserToolbar({
               <button type="button" onClick={() => openSettingsSection("browser", "browser-engine")} className={TOOLBAR_ROW_BUTTON}>Install engine</button>
             </>
           )}
+        </div>
+      ) : null}
+
+      {inspectingForAgent ? (
+        <div
+          role="status"
+          data-testid="browser-inspect-agent-banner"
+          className="flex items-center justify-between gap-2 border-t border-primary/30 bg-primary/10 px-3 py-1 text-[11px] text-foreground"
+        >
+          <span className="inline-flex min-w-0 items-center gap-1.5">
+            <Crosshair className="size-3.5 shrink-0 text-primary" aria-hidden="true" />
+            <span className="truncate">Inspect for Agent: click an element on the page, or press Esc to cancel.</span>
+          </span>
+          <button
+            type="button"
+            onClick={cancelInspectForAgent}
+            className="shrink-0 rounded border border-border bg-background px-2 py-0.5 text-[11px] font-medium hover:bg-muted"
+          >
+            Cancel
+          </button>
+        </div>
+      ) : null}
+
+      {pickedElementChip ? (
+        <div
+          data-testid="browser-picked-element-chip"
+          className="flex items-center gap-2 border-t border-border/70 bg-muted/40 px-3 py-1 text-[11px]"
+        >
+          {pickedElementChip.payload.screenshotPngBase64 ? (
+            <img
+              alt="Picked element preview"
+              src={`data:image/png;base64,${pickedElementChip.payload.screenshotPngBase64}`}
+              className="h-6 w-8 shrink-0 rounded border border-border object-cover"
+            />
+          ) : null}
+          <span className="inline-flex min-w-0 flex-1 items-center gap-1.5">
+            <span className="shrink-0 rounded bg-primary/15 px-1.5 py-0.5 font-mono text-[10px] font-medium text-primary">
+              &lt;{pickedElementChip.payload.tagName}&gt;
+            </span>
+            <span className="truncate font-mono text-[11px] text-foreground" title={pickedElementChip.payload.selector}>
+              {formatElementChipLabel(pickedElementChip.payload)}
+            </span>
+            <span className="shrink-0 text-[10px] text-muted-foreground">
+              {formatElementDimensions(pickedElementChip.payload)}
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() => dispatchDesignElementContext(pickedElementChip)}
+            className="shrink-0 rounded border border-border bg-background px-2 py-0.5 text-[10px] font-medium hover:bg-muted"
+          >
+            Send to Agent
+          </button>
+          <button
+            type="button"
+            aria-label="Dismiss picked element"
+            onClick={() => setPickedElementChip(null)}
+            className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-muted hover:text-foreground"
+          >
+            <X className="size-3" aria-hidden="true" />
+          </button>
         </div>
       ) : null}
 

@@ -22,18 +22,36 @@ const MARKER: &str = "__FERRYX_HUB_PATH__=";
 
 static CHILD_PATH: OnceLock<OsString> = OnceLock::new();
 
+/// Resolves the owner's home directory from `HOME`, falling back to `USERPROFILE` on Windows.
+fn resolve_home_dir() -> Option<PathBuf> {
+    resolve_home_dir_from(|key| crate::hub_env::var_os(key))
+}
+
+fn resolve_home_dir_from(lookup: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"]
+        .into_iter()
+        .find_map(|key| lookup(key).filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+}
+
 /// Resolves the child PATH now (blocking up to [`LOGIN_SHELL_TIMEOUT`]) and returns it.
 /// Later calls return the first result.
 pub fn init() -> &'static OsString {
     CHILD_PATH.get_or_init(|| {
-        let home = crate::hub_env::var_os("HOME").map(PathBuf::from);
-        let shell = crate::hub_env::var_os("SHELL")
-            .filter(|shell| !shell.is_empty())
-            .unwrap_or_else(|| OsString::from(default_shell()));
-        let login = login_shell_path(Path::new(&shell), LOGIN_SHELL_TIMEOUT);
-        if login.is_none() {
-            tracing::warn!(shell = %Path::new(&shell).display(), "login shell PATH was not read; using the current PATH plus the well-known tool directories");
-        }
+        let home = resolve_home_dir();
+        #[cfg(windows)]
+        let login: Option<OsString> = None;
+        #[cfg(not(windows))]
+        let login = {
+            let shell = crate::hub_env::var_os("SHELL")
+                .filter(|shell| !shell.is_empty())
+                .unwrap_or_else(|| OsString::from(default_shell()));
+            let login = login_shell_path(Path::new(&shell), LOGIN_SHELL_TIMEOUT);
+            if login.is_none() {
+                tracing::warn!(shell = %Path::new(&shell).display(), "login shell PATH was not read; using the current PATH plus the well-known tool directories");
+            }
+            login
+        };
         let extra = crate::hub_env::var_os("FERRYX_HUB_EXTRA_PATH")
             .or_else(|| crate::hub_env::var_os("OMON_EXTRA_PATH"))
             .or_else(|| crate::hub_env::var_os("EXTRA_PATH"));
@@ -239,22 +257,32 @@ pub fn std_command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
-/// The program a hub child runs: on unix a bare name is resolved on `path` here instead of by the
-/// child. std spawns with `posix_spawn` only when the program needs no PATH search under a
+/// The program a hub child runs: a bare name is resolved on `path` here instead of by the child.
+///
+/// On unix, std spawns with `posix_spawn` only when the program needs no PATH search under a
 /// changed PATH; a command that sets PATH and names a bare program falls back to `fork` +
 /// `execvp`. On macOS that `fork` of the multi-threaded daemon runs libSystem's atfork child
 /// handlers, and on 2026-12-15 one faulted in `xpc_atfork_child`, std's SIGSEGV handler faulted
 /// again with the signal masked, and the child spun forever without exec while holding every
-/// daemon listener (the remote gateway, hub HTTP and the daemon lock). A name found nowhere on
-/// `path` stays bare, so the spawn still fails with `NotFound`.
+/// daemon listener (the remote gateway, hub HTTP and the daemon lock).
+///
+/// On Windows, `CreateProcessW` searches the parent's `PATH` rather than the child's overridden
+/// `PATH`, and npm-installed CLIs ship as `.cmd` shims, so bare names must also be resolved
+/// against `path` with `PATHEXT` before spawning. A name found nowhere on `path` stays bare, so
+/// the spawn still fails with `NotFound`.
 fn spawn_program(program: &OsStr, path: &OsStr) -> OsString {
-    if cfg!(unix) {
-        if let Some(resolved) = program
-            .to_str()
-            .filter(|name| !name.contains('/'))
-            .and_then(|name| which_in(name, path))
-        {
-            return resolved.into_os_string();
+    spawn_program_with_pathext(program, path, platform_pathext().as_deref())
+}
+
+fn spawn_program_with_pathext(program: &OsStr, path: &OsStr, pathext: Option<&OsStr>) -> OsString {
+    if let Some(name) = program.to_str() {
+        let bare = !Path::new(name).is_absolute()
+            && !name.contains('/')
+            && (pathext.is_none() || !name.contains('\\'));
+        if bare {
+            if let Some(resolved) = which_with_pathext(name, path, pathext) {
+                return resolved.into_os_string();
+            }
         }
     }
     program.to_owned()
@@ -319,14 +347,16 @@ pub fn which_with_pathext(name: &str, path: &OsStr, pathext: Option<&OsStr>) -> 
         if base.extension().is_some() && base.is_file() {
             return Some(base.to_path_buf());
         }
-        extensions
-            .iter()
-            .map(|extension| {
+        extensions.iter().find_map(|extension| {
+            let lower = extension.to_ascii_lowercase();
+            let try_ext = |ext: &str| {
                 let mut candidate = base.as_os_str().to_owned();
-                candidate.push(extension);
-                PathBuf::from(candidate)
-            })
-            .find(|candidate| candidate.is_file())
+                candidate.push(ext);
+                let path = PathBuf::from(candidate);
+                path.is_file().then_some(path)
+            };
+            try_ext(&lower).or_else(|| (lower != *extension).then(|| try_ext(extension)).flatten())
+        })
     };
     let named = Path::new(name);
     if named.is_absolute() || name.contains('/') || name.contains('\\') {
@@ -367,6 +397,7 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
+#[cfg(not(windows))]
 fn default_shell() -> &'static str {
     if cfg!(target_os = "macos") {
         "/bin/zsh"
@@ -375,25 +406,71 @@ fn default_shell() -> &'static str {
     }
 }
 
+/// Well-known Windows tool directories appended after the current PATH (bun, npm global shims,
+/// cargo, user local bin, Git for Windows, WinGet links).
+pub fn windows_fallback_dirs(
+    home: Option<&Path>,
+    appdata: Option<&Path>,
+    local_appdata: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let mut push = |dir: PathBuf| {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(home) = home {
+        push(home.join(".bun").join("bin"));
+    }
+    if let Some(appdata) = appdata {
+        push(appdata.join("npm"));
+    }
+    if let Some(home) = home {
+        push(home.join(".cargo").join("bin"));
+        push(home.join(".local").join("bin"));
+    }
+    if let Some(local_appdata) = local_appdata {
+        push(local_appdata.join("Programs").join("Git").join("cmd"));
+        push(local_appdata.join("Microsoft").join("WinGet").join("Links"));
+    }
+    dirs
+}
+
 /// Well-known tool directories appended after the login and current PATH, in omo's order
 /// (bun first, as in its plist), then cargo.
 pub fn fallback_dirs(home: Option<&Path>) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(home) = home {
-        dirs.push(home.join(".bun/bin"));
+    #[cfg(windows)]
+    {
+        if home.is_none() {
+            return Vec::new();
+        }
+        let appdata = crate::hub_env::var_os("APPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        let local_appdata = crate::hub_env::var_os("LOCALAPPDATA")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        return windows_fallback_dirs(home, appdata.as_deref(), local_appdata.as_deref());
     }
-    dirs.push(PathBuf::from("/opt/homebrew/bin"));
-    dirs.push(PathBuf::from("/usr/local/bin"));
-    if let Some(home) = home {
-        dirs.push(home.join(".cargo/bin"));
-        dirs.push(home.join(".local/bin"));
+    #[cfg(not(windows))]
+    {
+        let mut dirs = Vec::new();
+        if let Some(home) = home {
+            dirs.push(home.join(".bun/bin"));
+        }
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        if let Some(home) = home {
+            dirs.push(home.join(".cargo/bin"));
+            dirs.push(home.join(".local/bin"));
+        }
+        dirs.extend(
+            ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+                .into_iter()
+                .map(PathBuf::from),
+        );
+        dirs
     }
-    dirs.extend(
-        ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-            .into_iter()
-            .map(PathBuf::from),
-    );
-    dirs
 }
 
 /// The CLI the hub's own children call back into (`ferryx-cli hub cron run-now`).
@@ -733,5 +810,106 @@ mod tests {
             spawn_program(OsStr::new("./ferryx-spawn-probe"), &path),
             OsString::from("./ferryx-spawn-probe")
         );
+    }
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_home_dir_falls_back_to_userprofile_when_home_is_absent_or_empty() {
+        let userprofile = PathBuf::from(r"C:\Users\Alice");
+        assert_eq!(
+            resolve_home_dir_from(|key| match key {
+                "USERPROFILE" => Some(userprofile.as_os_str().to_owned()),
+                _ => None,
+            }),
+            Some(userprofile.clone())
+        );
+        assert_eq!(
+            resolve_home_dir_from(|key| match key {
+                "HOME" => Some(OsString::new()),
+                "USERPROFILE" => Some(userprofile.as_os_str().to_owned()),
+                _ => None,
+            }),
+            Some(userprofile)
+        );
+        assert_eq!(
+            resolve_home_dir_from(|key| match key {
+                "HOME" => Some(OsString::from("/Users/alice")),
+                "USERPROFILE" => Some(OsString::from(r"C:\Users\Alice")),
+                _ => None,
+            }),
+            Some(PathBuf::from("/Users/alice"))
+        );
+        assert_eq!(resolve_home_dir_from(|_| None), None);
+    }
+
+    #[test]
+    fn windows_fallback_dirs_include_bun_npm_cargo_local_git_and_winget_without_posix_roots() {
+        let home = Path::new("/win/Users/Alice");
+        let appdata = Path::new("/win/Users/Alice/AppData/Roaming");
+        let local_appdata = Path::new("/win/Users/Alice/AppData/Local");
+        let dirs = windows_fallback_dirs(Some(home), Some(appdata), Some(local_appdata));
+        assert_eq!(
+            dirs,
+            vec![
+                home.join(".bun").join("bin"),
+                appdata.join("npm"),
+                home.join(".cargo").join("bin"),
+                home.join(".local").join("bin"),
+                local_appdata.join("Programs").join("Git").join("cmd"),
+                local_appdata.join("Microsoft").join("WinGet").join("Links"),
+            ]
+        );
+        assert!(!dirs.iter().any(|dir| dir == Path::new("/opt/homebrew/bin")));
+        assert!(!dirs.iter().any(|dir| dir == Path::new("/usr/bin")));
+    }
+
+    #[test]
+    fn spawn_program_with_pathext_resolves_bare_windows_shims_and_leaves_paths_alone() {
+        let root = std::env::temp_dir().join(format!(
+            "ferryx-spawn-pathext-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let npm = root.join("npm");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&npm).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let claude_cmd = npm.join("claude.cmd");
+        let mhc_exe = bin.join("mhc.exe");
+        let mhc_cmd = bin.join("mhc.cmd");
+        std::fs::write(&claude_cmd, b"@echo off\r\n").unwrap();
+        std::fs::write(&mhc_exe, b"").unwrap();
+        std::fs::write(&mhc_cmd, b"@echo off\r\n").unwrap();
+
+        let path = std::env::join_paths([&npm, &bin]).unwrap();
+        let pathext = OsStr::new(".COM;.EXE;.BAT;.CMD");
+
+        assert_eq!(
+            spawn_program_with_pathext(OsStr::new("claude"), &path, Some(pathext)),
+            claude_cmd.clone().into_os_string()
+        );
+        assert_eq!(
+            spawn_program_with_pathext(OsStr::new("claude.cmd"), &path, Some(pathext)),
+            claude_cmd.into_os_string()
+        );
+        // .EXE precedes .CMD per PATHEXT order.
+        assert_eq!(
+            spawn_program_with_pathext(OsStr::new("mhc"), &path, Some(pathext)),
+            mhc_exe.into_os_string()
+        );
+        // Missing programs stay bare so spawn surfaces NotFound.
+        assert_eq!(
+            spawn_program_with_pathext(OsStr::new("missing-cli"), &path, Some(pathext)),
+            OsString::from("missing-cli")
+        );
+        // Relative paths with path separators are kept verbatim.
+        assert_eq!(
+            spawn_program_with_pathext(OsStr::new(r".\claude"), &path, Some(pathext)),
+            OsString::from(r".\claude")
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

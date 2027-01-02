@@ -165,6 +165,15 @@ impl OneShot for InstalledHarnesses {
                 ))
             })?;
         let mut command = crate::child_env::command(&program);
+        // Run in an isolated process group / hidden window so timeout or cancellation kills
+        // the entire child tree (including npm `.cmd` -> `node.exe` grandchildren on Windows).
+        #[cfg(unix)]
+        command.process_group(0);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
         command
             .args(mode.args(judgment.model))
             .current_dir(judgment.cwd)
@@ -178,6 +187,9 @@ impl OneShot for InstalledHarnesses {
             let mut child = command
                 .spawn()
                 .map_err(|error| failed("the harness did not start", error))?;
+            // Declared after `child` so dropping `run` on timeout or cancellation terminates
+            // the whole process tree before `child`'s own `kill_on_drop` runs.
+            let mut tree_guard = OneShotProcessGuard::attach(&child);
             let mut stdin = child
                 .stdin
                 .take()
@@ -201,6 +213,7 @@ impl OneShot for InstalledHarnesses {
                 .wait()
                 .await
                 .map_err(|error| failed("the harness run was lost", error))?;
+            tree_guard.finish();
             read_out.map_err(|error| failed("the harness answer was not read", error))?;
             // Error output is only a reason; a run whose stdin closed early is read as it ended.
             if let Err(error) = read_err {
@@ -241,6 +254,138 @@ fn failed(note: &str, error: impl std::fmt::Display) -> RunFailure {
         note: note.to_owned(),
         message: format!("{note}: {error}"),
         usage: TokenUsage::default(),
+    }
+}
+
+/// Owns process-tree cleanup for one tools-off judgment subprocess.
+///
+/// On Unix, wraps [`crate::child_env::ProcessTree`] (`killpg` on the child's process group).
+/// On Windows, assigns the child to an anonymous Job Object configured with
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so `TerminateJobObject` + handle close kills `cmd.exe`
+/// and every grandchild (`node.exe`, etc.) synchronously, falling back to `ProcessTree`'s
+/// `taskkill /T /F` if job creation or assignment fails.
+struct OneShotProcessGuard {
+    tree: crate::child_env::ProcessTree,
+    #[cfg(windows)]
+    job: Option<OneShotJobObject>,
+}
+
+impl OneShotProcessGuard {
+    fn attach(child: &tokio::process::Child) -> Self {
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut tree = crate::child_env::ProcessTree::arm(child);
+        #[cfg(windows)]
+        let job = {
+            let assigned = OneShotJobObject::create_kill_on_close().and_then(|job| {
+                let raw = child.raw_handle()?;
+                job.assign_process(raw as windows_sys::Win32::Foundation::HANDLE)
+                    .then_some(job)
+            });
+            if assigned.is_some() {
+                // Job Object handles tree teardown synchronously; no `taskkill` fallback needed.
+                tree.disarm();
+            }
+            assigned
+        };
+        Self {
+            tree,
+            #[cfg(windows)]
+            job,
+        }
+    }
+
+    fn finish(&mut self) {
+        self.tree.disarm();
+        #[cfg(windows)]
+        {
+            let _ = self.job.take();
+        }
+    }
+}
+
+impl Drop for OneShotProcessGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            job.terminate();
+            drop(job);
+        }
+    }
+}
+
+#[cfg(windows)]
+struct OneShotJobObject(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: A Windows Job Object kernel handle is process-wide and safe to transfer/close across threads.
+#[cfg(windows)]
+unsafe impl Send for OneShotJobObject {}
+#[cfg(windows)]
+unsafe impl Sync for OneShotJobObject {}
+
+#[cfg(windows)]
+impl OneShotJobObject {
+    fn create_kill_on_close() -> Option<Self> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        // SAFETY: Null security attributes and null name create a private anonymous job object.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return None;
+        }
+        // SAFETY: Plain C struct; all-zero is valid before setting LimitFlags.
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `handle` is valid and `info` lives across the call with matching byte length.
+        let ok = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                std::ptr::from_ref(&info).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: `handle` was created above and is not owned elsewhere.
+            unsafe {
+                CloseHandle(handle);
+            }
+            return None;
+        }
+        Some(Self(handle))
+    }
+
+    fn assign_process(&self, process: windows_sys::Win32::Foundation::HANDLE) -> bool {
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        if process.is_null() {
+            return false;
+        }
+        // SAFETY: Both handles are valid kernel handles owned by this process.
+        unsafe { AssignProcessToJobObject(self.0, process) != 0 }
+    }
+
+    fn terminate(&self) {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        // SAFETY: `self.0` is a valid job handle; exit code 1 terminates every process in the job.
+        unsafe {
+            TerminateJobObject(self.0, 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OneShotJobObject {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is owned exclusively by this struct and closed once here.
+            unsafe {
+                CloseHandle(self.0);
+            }
+            self.0 = std::ptr::null_mut();
+        }
     }
 }
 
@@ -433,5 +578,253 @@ mod tests {
             })
             .await;
         assert!(matches!(ran, Err(RunFailure::Unavailable(_))), "{ran:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn installed_harnesses_delivers_prompt_on_stdin_not_argv_and_parses_answer() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("one-shot-stdin-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let argv_file = dir.join("argv.txt");
+        let stub = dir.join("fake-claude");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprompt=$(cat)\nprintf '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"%s\",\"usage\":{{\"input_tokens\":3,\"output_tokens\":2}}}}\\n' \"$prompt\"\n",
+            argv_file.display()
+        );
+        std::fs::write(&stub, script).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pool = crate::storage::memory().await.unwrap();
+        super::super::core_agent::set_owner_bin(
+            &pool,
+            "claude",
+            Some(stub.to_string_lossy().into_owned()),
+        )
+        .await
+        .unwrap();
+
+        let secret_prompt = "prompt-must-stay-on-stdin-only";
+        let answer = InstalledHarnesses::new(pool)
+            .run(Judgment {
+                harness: "claude",
+                model: None,
+                prompt: secret_prompt,
+                cwd: dir.to_str().unwrap(),
+                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(5),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(answer.text, secret_prompt);
+        assert_eq!(answer.usage.total, Some(5));
+        let argv_seen = std::fs::read_to_string(&argv_file).unwrap();
+        assert!(
+            !argv_seen.contains(secret_prompt),
+            "prompt leaked into CLI args: {argv_seen}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_or_timing_out_a_one_shot_run_kills_its_whole_process_tree() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("one-shot-tree-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+        let stub = dir.join("hanging-mhc");
+        let script = format!(
+            "#!/bin/sh\nsleep 60 &\necho $! > '{0}.tmp'\nmv '{0}.tmp' '{0}'\nwait\n",
+            pid_file.display()
+        );
+        std::fs::write(&stub, script).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pool = crate::storage::memory().await.unwrap();
+        super::super::core_agent::set_owner_bin(
+            &pool,
+            "mhc",
+            Some(stub.to_string_lossy().into_owned()),
+        )
+        .await
+        .unwrap();
+
+        let cwd = dir.to_string_lossy().into_owned();
+        let handle = crate::running_bot::spawn({
+            let pool = pool.clone();
+            let cwd = cwd.clone();
+            async move {
+                InstalledHarnesses::new(pool)
+                    .run(Judgment {
+                        harness: "mhc",
+                        model: None,
+                        prompt: "hang",
+                        cwd: &cwd,
+                        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+                    })
+                    .await
+            }
+        });
+
+        let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let grandchild_pid: u32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "stub did not record grandchild pid"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        assert!(crate::process::process_alive(grandchild_pid));
+
+        // Dropping/aborting the task must drop OneShotProcessGuard and kill the entire group.
+        handle.abort();
+        let _ = handle.await;
+
+        let kill_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while crate::process::process_alive(grandchild_pid) {
+            assert!(
+                tokio::time::Instant::now() < kill_deadline,
+                "grandchild process {grandchild_pid} survived one-shot cancellation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        // Also verify deadline timeout returns RunFailure::TimedOut.
+        let timed_out = InstalledHarnesses::new(pool)
+            .run(Judgment {
+                harness: "mhc",
+                model: None,
+                prompt: "hang",
+                cwd: &cwd,
+                deadline: tokio::time::Instant::now() + std::time::Duration::from_millis(250),
+            })
+            .await;
+        assert_eq!(timed_out, Err(RunFailure::TimedOut));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_cmd_shim_receives_prompt_via_stdin_without_cmd_metachar_expansion() {
+        let dir = std::env::temp_dir().join(format!(
+            "one-shot-win-stdin-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stub = dir.join("fake-claude.cmd");
+        let script = "@echo off\r\npowershell -NoProfile -NonInteractive -Command \"$p = [Console]::In.ReadToEnd(); $o = @{ type='result'; subtype='success'; is_error=$false; result=$p; usage=@{ input_tokens=3; output_tokens=2 } } | ConvertTo-Json -Compress; Write-Output $o\"\r\n";
+        std::fs::write(&stub, script).unwrap();
+
+        let pool = crate::storage::memory().await.unwrap();
+        super::super::core_agent::set_owner_bin(
+            &pool,
+            "claude",
+            Some(stub.to_string_lossy().into_owned()),
+        )
+        .await
+        .unwrap();
+
+        let prompt = "keep & | %PATH% ^ literal on stdin";
+        let answer = InstalledHarnesses::new(pool)
+            .run(Judgment {
+                harness: "claude",
+                model: None,
+                prompt,
+                cwd: dir.to_str().unwrap(),
+                deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(15),
+            })
+            .await
+            .unwrap();
+        assert_eq!(answer.text, prompt);
+        assert_eq!(answer.usage.total, Some(5));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_cancelling_one_shot_cmd_shim_terminates_grandchild_via_job_object() {
+        let dir = std::env::temp_dir().join(format!(
+            "one-shot-win-tree-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid_file = dir.join("grandchild.pid");
+        let tmp_file = dir.join("grandchild.pid.tmp");
+        let stub = dir.join("hanging-mhc.cmd");
+        let script = format!(
+            "@echo off\r\npowershell -NoProfile -NonInteractive -Command \"$p = Start-Process -FilePath powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60' -PassThru -WindowStyle Hidden; Set-Content -Path '{}' -Value $p.Id; Move-Item -Force '{}' '{}'; Start-Sleep -Seconds 60\"\r\n",
+            tmp_file.display(),
+            tmp_file.display(),
+            pid_file.display(),
+        );
+        std::fs::write(&stub, script).unwrap();
+
+        let pool = crate::storage::memory().await.unwrap();
+        super::super::core_agent::set_owner_bin(
+            &pool,
+            "mhc",
+            Some(stub.to_string_lossy().into_owned()),
+        )
+        .await
+        .unwrap();
+
+        let cwd = dir.to_string_lossy().into_owned();
+        let handle = crate::running_bot::spawn({
+            let pool = pool.clone();
+            let cwd = cwd.clone();
+            async move {
+                InstalledHarnesses::new(pool)
+                    .run(Judgment {
+                        harness: "mhc",
+                        model: None,
+                        prompt: "hang",
+                        cwd: &cwd,
+                        deadline: tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+                    })
+                    .await
+            }
+        });
+
+        let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        let grandchild_pid: u32 = loop {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    break pid;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "stub did not record grandchild pid"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        assert!(crate::process::process_alive(grandchild_pid));
+
+        handle.abort();
+        let _ = handle.await;
+
+        let kill_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while crate::process::process_alive(grandchild_pid) {
+            assert!(
+                tokio::time::Instant::now() < kill_deadline,
+                "grandchild process {grandchild_pid} survived Windows one-shot cancellation"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

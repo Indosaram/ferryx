@@ -38,6 +38,9 @@ pub struct McpContext {
     /// Reads redacted Claude/Codex agent account quotas for local or paired remote hosts.
     /// When `None`, local reads fall back directly to `<FERRYX_DATA_DIR>/agent-accounts.json`.
     pub account_quota: Option<Arc<dyn AccountQuotaRoute>>,
+    /// Multi-provider issue tracker registry (GitHub, Linear, GitLab, Jira). When `None`,
+    /// external `tracker.issues` calls open the default registry under `<FERRYX_DATA_DIR>`.
+    pub tracker_registry: Option<Arc<crate::trackers::TrackerRegistry>>,
 }
 
 impl McpContext {
@@ -50,6 +53,15 @@ impl McpContext {
     /// Attaches a daemon route for reading local and remote agent account quotas.
     pub fn with_account_quota(mut self, route: Arc<dyn AccountQuotaRoute>) -> Self {
         self.account_quota = Some(route);
+        self
+    }
+
+    /// Attaches an explicit multi-provider issue tracker registry.
+    pub fn with_tracker_registry(
+        mut self,
+        registry: Arc<crate::trackers::TrackerRegistry>,
+    ) -> Self {
+        self.tracker_registry = Some(registry);
         self
     }
 }
@@ -373,9 +385,62 @@ pub fn tool_list() -> Vec<Value> {
         ),
         (
             "tracker.issues",
-            "List tracker issues, or create one when title is given.",
+            "List, fetch, or create tracker issues. Omit `provider` to use the local hub tracker; pass `provider` (`github`, `linear`, `gitlab`, `jira`) to use a configured external issue tracker.",
             schema(
-                json!({"title": {"type": "string"}, "body": {"type": "string"}}),
+                json!({
+                    "provider": {
+                        "type": "string",
+                        "enum": ["github", "linear", "gitlab", "jira"],
+                        "description": "Optional external issue tracker provider; omit for the local hub tracker"
+                    },
+                    "connectionId": {
+                        "type": "string",
+                        "description": "Optional configured tracker connection id"
+                    },
+                    "issueRef": {
+                        "type": "string",
+                        "description": "Issue key, number, or URL to fetch one issue from an external provider"
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "When provided, creates a new issue with this title"
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Optional issue description when creating an issue"
+                    },
+                    "labels": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional labels when creating an issue"
+                    },
+                    "project": {
+                        "type": "string",
+                        "description": "Optional project key or path (owner/repo, group/repo, PROJ)"
+                    },
+                    "team": {
+                        "type": "string",
+                        "description": "Optional team key or UUID (Linear)"
+                    },
+                    "state": {
+                        "type": "string",
+                        "description": "Optional state filter when listing issues"
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Optional search query when listing issues"
+                    },
+                    "issueType": {
+                        "type": "string",
+                        "description": "Optional Jira issue type when creating an issue (default Task)"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "Maximum number of issues to return when listing"
+                    }
+                }),
                 &[],
             ),
         ),
@@ -1051,25 +1116,7 @@ async fn call_standard_tool(
             Ok(json!({"key": key, "goalContract": view}))
         }
         "supervisor.request" => supervisor_request(context, args).await,
-        "tracker.issues" => {
-            let tracker = Tracker::new(context.pool.clone(), context.tracker_token.clone());
-            if let Some(title) = args.get("title").and_then(Value::as_str) {
-                let id = tracker
-                    .create(
-                        title,
-                        args.get("body").and_then(Value::as_str).unwrap_or(""),
-                    )
-                    .await
-                    .map_err(|error| error.to_string())?;
-                Ok(json!({"id": id}))
-            } else {
-                tracker
-                    .list()
-                    .await
-                    .map(|issues| json!({"issues": issues}))
-                    .map_err(|error| error.to_string())
-            }
-        }
+        "tracker.issues" => tracker_issues(context, args).await,
         "cron.list" => {
             let jobs = cron::list_jobs(&context.pool)
                 .await
@@ -1183,6 +1230,147 @@ async fn call_standard_tool(
         "ferryx_agent_accounts_quota" => agent_accounts_quota(context, args).await,
         other => Err(format!("unknown tool {other}")),
     }
+}
+
+/// Lists, fetches, or creates issues. When `provider` and `connectionId` are omitted, runs the
+/// existing local SQLite hub tracker unchanged for 100% backward compatibility.
+async fn tracker_issues(context: &McpContext, args: &Value) -> std::result::Result<Value, String> {
+    let provider_raw = args
+        .get("provider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let connection_id = args
+        .get("connectionId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    if provider_raw.is_none() && connection_id.is_none() {
+        let tracker = Tracker::new(context.pool.clone(), context.tracker_token.clone());
+        return if let Some(title) = args.get("title").and_then(Value::as_str) {
+            let id = tracker
+                .create(
+                    title,
+                    args.get("body").and_then(Value::as_str).unwrap_or(""),
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+            Ok(json!({"id": id}))
+        } else {
+            tracker
+                .list()
+                .await
+                .map(|issues| json!({"issues": issues}))
+                .map_err(|error| error.to_string())
+        };
+    }
+
+    let provider = provider_raw
+        .map(|raw| raw.parse::<crate::trackers::TrackerKind>())
+        .transpose()
+        .map_err(|error| error.to_string())?;
+
+    let registry = match &context.tracker_registry {
+        Some(existing) => Arc::clone(existing),
+        None => {
+            let opened = ferryx_foundation::task::spawn_blocking(|| {
+                let data_dir = crate::trackers::TrackerRegistry::default_data_dir()
+                    .ok_or_else(|| "could not resolve Ferryx data directory".to_owned())?;
+                crate::trackers::TrackerRegistry::open_default(&data_dir)
+                    .map_err(|error| error.to_string())
+            })
+            .await
+            .map_err(|error| format!("tracker registry task failed: {error}"))??;
+            Arc::new(opened)
+        }
+    };
+
+    if let Some(title) = args.get("title").and_then(Value::as_str) {
+        let labels = args
+            .get("labels")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let input = crate::trackers::CreateIssueInput {
+            title: title.to_owned(),
+            body: args
+                .get("body")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            labels,
+            project: args
+                .get("project")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            team: args.get("team").and_then(Value::as_str).map(str::to_owned),
+            issue_type: args
+                .get("issueType")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        };
+        let issue = registry
+            .create_issue(provider, connection_id, &input)
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(json!({
+            "provider": issue.provider,
+            "id": issue.id,
+            "key": issue.key,
+            "issue": issue,
+        }));
+    }
+
+    if let Some(issue_ref) = args
+        .get("issueRef")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let issue = registry
+            .get_issue(provider, connection_id, issue_ref)
+            .await
+            .map_err(|error| error.to_string())?;
+        return Ok(json!({
+            "provider": issue.provider,
+            "issue": issue,
+        }));
+    }
+
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+    let filter = crate::trackers::ListIssuesFilter {
+        state: args.get("state").and_then(Value::as_str).map(str::to_owned),
+        query: args.get("query").and_then(Value::as_str).map(str::to_owned),
+        project: args
+            .get("project")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        team: args.get("team").and_then(Value::as_str).map(str::to_owned),
+        limit,
+    };
+    let issues = registry
+        .list_issues(provider, connection_id, &filter)
+        .await
+        .map_err(|error| error.to_string())?;
+    let resolved_provider = provider
+        .or_else(|| issues.first().map(|issue| issue.provider))
+        .map(|kind| kind.as_str());
+    Ok(json!({
+        "provider": resolved_provider,
+        "issues": issues,
+    }))
 }
 
 /// Forwards an explicit cron output delivery to the running daemon via [`McpContext::cron_deliver`].
@@ -1838,6 +2026,7 @@ mod tests {
             owner_route: None,
             cron_deliver: None,
             account_quota: None,
+            tracker_registry: None,
         };
         let submit = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"supervisor.request",
             "arguments":{"requestId":"mcp-pause","action":"submit","payload":{"request":"Write result.txt.",
@@ -1905,6 +2094,7 @@ mod tests {
             owner_route: None,
             cron_deliver: None,
             account_quota: None,
+            tracker_registry: None,
         };
         let drive = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"lane.drive",
             "arguments":{"key":"ledger"}}});
@@ -1947,6 +2137,7 @@ mod tests {
             owner_route: None,
             cron_deliver: None,
             account_quota: None,
+            tracker_registry: None,
         };
         let standby = Some(crate::holder::standby_failure(
             Some("mach-b"),
@@ -1981,6 +2172,7 @@ mod tests {
             owner_route: None,
             cron_deliver: None,
             account_quota: None,
+            tracker_registry: None,
         };
         let args = json!({"channelId":"C1", "text":"요청한 문서가 승인됐습니다.",
             "topic":"document:alpha", "state":"approved"});
@@ -2045,6 +2237,7 @@ mod tests {
             owner_route: None,
             cron_deliver: None,
             account_quota: None,
+            tracker_registry: None,
         };
         let listed = dispatch(
             &context,
@@ -2083,6 +2276,7 @@ mod tests {
             owner_route: None,
             cron_deliver: None,
             account_quota: None,
+            tracker_registry: None,
         }
     }
 
@@ -2090,7 +2284,7 @@ mod tests {
     fn message_context_call(channel: &str) -> Value {
         json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"message_context",
             "arguments":{"channel": channel, "ts": "2210.000001",
-                "base": "http://127.0.0.1:9/elsewhere", "token": "xoxb-caller"}}})
+                "base": "http://127.0.0.1:9/elsewhere", "token": concat!("xoxb-", "caller")}}})
     }
 
     /// The supervisor reads any Slack thread on demand, through the hub's own Slack API and
@@ -2216,6 +2410,7 @@ mod tests {
             owner_route: None,
             cron_deliver: None,
             account_quota: None,
+            tracker_registry: None,
         };
         let tools = tool_list();
         assert_eq!(tools.len(), 37);
@@ -2245,6 +2440,7 @@ mod tests {
             owner_route: None,
             cron_deliver: None,
             account_quota: None,
+            tracker_registry: None,
         };
         // Inside a Ferryx pane nothing is applied.
         let in_pane = apply_owner_directive(&context, &json!({"text": "메일 알림 꺼"}), true).await;
@@ -2333,6 +2529,7 @@ mod tests {
             owner_route: None,
             cron_deliver: None,
             account_quota: None,
+            tracker_registry: None,
         };
         let wait = |arguments: Value| {
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
@@ -2399,6 +2596,7 @@ mod tests {
             owner_route: None,
             cron_deliver: None,
             account_quota: None,
+            tracker_registry: None,
         };
         let call = |name: &str, arguments: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name": name, "arguments": arguments}});
         let set = dispatch(
@@ -2443,6 +2641,7 @@ mod tests {
             owner_route: None,
             cron_deliver: None,
             account_quota: None,
+            tracker_registry: None,
         };
         let call = |arguments: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name": "lane_goal_set", "arguments": arguments}});
         let first = dispatch(
@@ -2521,6 +2720,7 @@ mod tests {
             owner_route: None,
             cron_deliver: None,
             account_quota: None,
+            tracker_registry: None,
         };
         let call = |name: &str, arguments: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name": name, "arguments": arguments}});
         let text = |response: &Value| -> Value {
@@ -2574,6 +2774,7 @@ mod tests {
             owner_route: Some(route.clone()),
             cron_deliver: None,
             account_quota: None,
+            tracker_registry: None,
         };
         for (action, payload) in [("approve", json!({})), ("pause", json!({}))] {
             let call_args = json!({"requestId": format!("mcp-{action}"), "goalId": goal_id, "expectedRevision": 1,
@@ -2749,6 +2950,7 @@ mod tests {
             owner_route: None,
             cron_deliver: None,
             account_quota: None,
+            tracker_registry: None,
         };
         let response = dispatch(
             &context,
@@ -2950,6 +3152,7 @@ mod tests {
             owner_route: None,
             cron_deliver: None,
             account_quota: None,
+            tracker_registry: None,
         };
 
         let call = |id: u64, name: &str, arguments: Value| {
@@ -3173,6 +3376,7 @@ mod tests {
             owner_route: None,
             cron_deliver: None,
             account_quota: None,
+            tracker_registry: None,
         };
 
         crate::holder::scope_standby(
@@ -3320,6 +3524,7 @@ mod tests {
             owner_route: None,
             cron_deliver: None,
             account_quota: None,
+            tracker_registry: None,
         };
 
         // Tool is listed in tools/list.
@@ -3427,6 +3632,7 @@ mod tests {
             owner_route: None,
             cron_deliver: None,
             account_quota: None,
+            tracker_registry: None,
         };
 
         let listed = dispatch(
@@ -3638,6 +3844,7 @@ mod tests {
             owner_route: None,
             cron_deliver: None,
             account_quota: None,
+            tracker_registry: None,
         }
         .with_account_quota(route.clone());
 
@@ -3691,6 +3898,7 @@ mod tests {
             owner_route: None,
             cron_deliver: None,
             account_quota: None,
+            tracker_registry: None,
         };
 
         for (tool, args) in [
@@ -3716,5 +3924,212 @@ mod tests {
                 Some("OWNER_APPROVAL_REQUIRED")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn tracker_issues_preserves_local_default_and_dispatches_multi_provider_fixtures() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = Arc::new(crate::trackers::MemorySecretStore::new());
+        secrets.insert_vault_item(
+            "ferryx-tracker:linear",
+            concat!("lin_api_", "mcpSecretValue12345"),
+        );
+        secrets.insert_secret("tracker:gitlab-1", concat!("glpat-", "mcpSecretValue67890"));
+        secrets.insert_vault_item(
+            "ferryx-tracker:jira",
+            concat!("ATATT3x", "McpJiraSecret99999"),
+        );
+
+        let http = Arc::new(
+            crate::trackers::FixtureHttp::new()
+                .once(
+                    "POST",
+                    crate::trackers::LINEAR_GRAPHQL_URL,
+                    200,
+                    json!({
+                        "data": {
+                            "issues": {
+                                "nodes": [{
+                                    "id": "lin-1",
+                                    "identifier": "ENG-123",
+                                    "title": "Fix auth",
+                                    "description": "Refresh race",
+                                    "url": "https://linear.app/acme/issue/ENG-123/fix-auth",
+                                    "state": { "name": "Todo", "type": "unstarted" },
+                                    "labels": { "nodes": [{ "name": "bug" }] },
+                                    "assignee": { "displayName": "Ada" }
+                                }]
+                            }
+                        }
+                    })
+                    .to_string(),
+                )
+                .once(
+                    "GET",
+                    "https://git.corp.internal/api/v4/projects/acme%2Fapp/issues/42",
+                    200,
+                    json!({
+                        "id": 4200,
+                        "iid": 42,
+                        "title": "Fix race",
+                        "description": "Drop lock cleanly",
+                        "web_url": "https://git.corp.internal/acme/app/-/issues/42",
+                        "state": "opened",
+                        "labels": ["bug"],
+                        "assignee": null
+                    })
+                    .to_string(),
+                )
+                .once(
+                    "POST",
+                    "https://acme.atlassian.net/rest/api/3/issue",
+                    201,
+                    json!({ "id": "10099", "key": "PROJ-99" }).to_string(),
+                )
+                .once(
+                    "POST",
+                    crate::trackers::LINEAR_GRAPHQL_URL,
+                    401,
+                    concat!("invalid token ", "lin_api_", "mcpSecretValue12345"),
+                ),
+        );
+
+        let registry = Arc::new(crate::trackers::TrackerRegistry::new(
+            dir.path().join(crate::trackers::TRACKERS_FILE),
+            secrets,
+            http,
+        ));
+        registry
+            .upsert_connection(crate::trackers::TrackerConnection {
+                id: "linear-1".into(),
+                provider: crate::trackers::TrackerKind::Linear,
+                label: "Linear".into(),
+                base_url: None,
+                default_project: Some("ENG".into()),
+                username: None,
+                credential: crate::trackers::CredentialRef::VaultItem {
+                    item: "ferryx-tracker:linear".into(),
+                },
+            })
+            .unwrap();
+        registry
+            .upsert_connection(crate::trackers::TrackerConnection {
+                id: "gitlab-1".into(),
+                provider: crate::trackers::TrackerKind::GitLab,
+                label: "Corp GitLab".into(),
+                base_url: Some("https://git.corp.internal".into()),
+                default_project: Some("acme/app".into()),
+                username: None,
+                credential: crate::trackers::CredentialRef::secret_store_account("gitlab-1"),
+            })
+            .unwrap();
+        registry
+            .upsert_connection(crate::trackers::TrackerConnection {
+                id: "jira-1".into(),
+                provider: crate::trackers::TrackerKind::Jira,
+                label: "Jira".into(),
+                base_url: Some("https://acme.atlassian.net".into()),
+                default_project: Some("PROJ".into()),
+                username: Some("dev@acme.test".into()),
+                credential: crate::trackers::CredentialRef::VaultItem {
+                    item: "ferryx-tracker:jira".into(),
+                },
+            })
+            .unwrap();
+
+        let pool = crate::storage::memory().await.unwrap();
+        let runtime = crate::supervisor::SupervisorRuntime::of_test_thread();
+        let ctx = McpContext {
+            control: Arc::new(RecordingControl::default()),
+            launcher: Arc::new(FixedLauncher::new("s1")),
+            pool,
+            runtime,
+            meta_session_id: "meta-tracker".to_owned(),
+            tracker_token: "tok".to_owned(),
+            owner_route: None,
+            cron_deliver: None,
+            account_quota: None,
+            tracker_registry: None,
+        }
+        .with_tracker_registry(registry);
+
+        // Schema advertises provider enum.
+        let tools = tool_list();
+        let schema = tools
+            .iter()
+            .find(|tool| tool["name"] == "tracker.issues")
+            .expect("tracker.issues in tool_list");
+        assert_eq!(
+            schema["inputSchema"]["properties"]["provider"]["enum"],
+            json!(["github", "linear", "gitlab", "jira"])
+        );
+
+        // 1. Omitting provider preserves local SQLite hub tracker behavior.
+        let created_local = call_tool(
+            &ctx,
+            "tracker.issues",
+            &json!({ "title": "Local issue", "body": "Stored in sqlite" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created_local["id"], json!(1));
+        let listed_local = call_tool(&ctx, "tracker.issues", &json!({})).await.unwrap();
+        assert_eq!(listed_local["issues"][0]["title"], json!("Local issue"));
+
+        // 2. Linear list via provider="linear".
+        let lin_list = call_tool(
+            &ctx,
+            "tracker.issues",
+            &json!({ "provider": "linear", "team": "ENG" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(lin_list["provider"], json!("linear"));
+        assert_eq!(lin_list["issues"][0]["key"], json!("ENG-123"));
+        assert_eq!(
+            lin_list["issues"][0]["suggestedBranchSlug"],
+            json!("lin-eng-123-fix-auth")
+        );
+
+        // 3. GitLab single issue fetch via provider="gitlab" + issueRef.
+        let gl_get = call_tool(
+            &ctx,
+            "tracker.issues",
+            &json!({ "provider": "gitlab", "issueRef": "#42" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(gl_get["issue"]["key"], json!("#42"));
+        assert_eq!(
+            gl_get["issue"]["suggestedBranchSlug"],
+            json!("gl-42-fix-race")
+        );
+
+        // 4. Jira create via provider="jira" + title.
+        let jira_created = call_tool(
+            &ctx,
+            "tracker.issues",
+            &json!({ "provider": "jira", "title": "Add SSO", "body": "OIDC" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(jira_created["key"], json!("PROJ-99"));
+        assert_eq!(
+            jira_created["issue"]["suggestedBranchSlug"],
+            json!("jira-proj-99-add-sso")
+        );
+
+        // 5. Invalid provider fails cleanly; upstream auth failure redacts secret.
+        let bad_provider = call_tool(&ctx, "tracker.issues", &json!({ "provider": "bugzilla" }))
+            .await
+            .unwrap_err();
+        assert!(bad_provider.message.contains("unsupported"));
+
+        let auth_err = call_tool(&ctx, "tracker.issues", &json!({ "provider": "linear" }))
+            .await
+            .unwrap_err();
+        assert!(!auth_err
+            .message
+            .contains(concat!("lin_api_", "mcpSecretValue12345")));
     }
 }

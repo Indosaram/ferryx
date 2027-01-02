@@ -1,5 +1,6 @@
 //! Wire types and validation shared by tunnel storage, protocol and runtime ownership.
 pub mod argv;
+pub mod ephemeral;
 mod failure;
 // `registry` names `runtime_records`, and every one of its callers
 // (`daemon::tunnel_dispatch`, `daemon::tunnel_forwarding`) is unix-only. Leaving

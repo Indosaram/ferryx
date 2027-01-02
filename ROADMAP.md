@@ -9,7 +9,8 @@ work is recorded in the [changelog](CHANGELOG.md).
 
 - **Honest public claims.** Site, README, and docs match shipped code: supported agents come from
   the detection manifests, Gemini CLI is not supported (Antigravity `agy` is), QR pairing is not
-  offered, and copy describes Ferryx as source-available under the [Ferryx License](LICENSE).
+  offered, and copy describes Ferryx as open source under the [MIT License](LICENSE) (with
+  trademarks and official hosted service branding covered separately by [TRADEMARK.md](TRADEMARK.md)).
 - **Secure defaults.** Relay web sessions end-to-end encrypted through the existing encrypted
   tunnel, agent control off for new installs with a visible toggle, per-source persisted PIN
   failure budgets, and a least-privilege release CSP and CORS allowlist.
@@ -43,7 +44,7 @@ work is recorded in the [changelog](CHANGELOG.md).
 - **Paid plans.** The Free plan covers 3 machines; paid checkout stays closed until the owner opens
   it.
 - **More maintainers.** Ferryx has one maintainer today. Contributions are welcome under the
-  [contributing guide](CONTRIBUTING.md) and the [CLA](CLA.md).
+  [contributing guide](CONTRIBUTING.md) and the [MIT License](LICENSE).
 
 ## Not planned
 

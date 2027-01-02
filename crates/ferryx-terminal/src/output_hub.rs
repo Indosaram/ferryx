@@ -2369,6 +2369,71 @@ impl TerminalOutputHub {
         Some((chunk, ingest.replies))
     }
 
+    /// Returns the session's current text-only retained scrollback reconstruction along with its
+    /// sequence revision so callers can skip persisting unchanged sessions.
+    pub fn scrollback_snapshot_bytes(&self, session_id: &str) -> Option<(Vec<u8>, u64)> {
+        let session_hub = self.sessions.read().get(session_id).cloned()?;
+        let hub = session_hub.read();
+        if hub.buffer.retained.text_bytes() == 0 && hub.buffer.retained.pending().bytes.is_empty() {
+            return None;
+        }
+        let bytes = hub.buffer.retained.replay_text();
+        if bytes.is_empty() {
+            return None;
+        }
+        Some((bytes, hub.buffer.end_sequence().unwrap_or(0)))
+    }
+
+    /// Preloads persisted scrollback bytes into `RetainedHistory`, `BoundedBuffer`, and
+    /// `ScreenMirror`, followed by a clean dim ANSI restart separator, before the fresh process
+    /// begins writing. Feeds the mirror muted so historical BEL / OSC 9·777 alerts, OSC 7501
+    /// program status updates, and VT queries are never re-fired on restore.
+    pub fn preload_scrollback(
+        &self,
+        session_id: &str,
+        bytes: &[u8],
+        saved_at_unix_ms: u64,
+    ) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+        let (cleaned, _) = retained_history::clean_replay_bytes(
+            bytes,
+            retained_history::ReplayCleanup::Full { head_evicted: true },
+        );
+        if cleaned.is_empty() {
+            return false;
+        }
+        let separator = crate::scrollback_store::format_restored_separator(saved_at_unix_ms);
+        let needs_sgr_reset = !cleaned.ends_with(b"\x1b[0m");
+        let mut payload = Vec::with_capacity(
+            cleaned.len() + if needs_sgr_reset { 4 } else { 0 } + separator.len(),
+        );
+        payload.extend_from_slice(&cleaned);
+        if needs_sgr_reset {
+            payload.extend_from_slice(b"\x1b[0m");
+        }
+        payload.extend_from_slice(separator.as_bytes());
+
+        let Some(session_hub) = self.sessions.read().get(session_id).cloned() else {
+            return false;
+        };
+        let retained = {
+            let mut hub = session_hub.write();
+            let chunk_cap = (hub.buffer.capacity() / 2).clamp(1, 32 * 1024);
+            for slice in payload.chunks(chunk_cap) {
+                hub.buffer.push(slice.to_vec());
+            }
+            hub.buffer.retained.seal();
+            if let Some(screen) = hub.screen.as_ref() {
+                screen.lock().feed_replay(&payload);
+            }
+            hub.buffer.retained.retained_bytes()
+        };
+        self.account_retained_history(session_id, retained);
+        true
+    }
+
     pub fn record_initial_size(&self, session_id: &str, cols: u16, rows: u16) {
         let session_hub = {
             let sessions = self.sessions.read();

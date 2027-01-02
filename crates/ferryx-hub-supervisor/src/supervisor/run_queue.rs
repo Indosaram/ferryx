@@ -52,6 +52,12 @@ pub const RUN_QUEUED: &str = "RUN_QUEUED";
 pub use super::RUN_HELD;
 /// A run failed; the cause follows the code.
 pub const RUN_FAILED: &str = "RUN_FAILED";
+/// A run its provider's usage or rate limit stopped; it runs again once the limit resets.
+const RUN_RATE_LIMITED: &str = "RUN_RATE_LIMITED";
+/// The next try of a run stopped by a limit that names no reset time.
+const RATE_LIMIT_RETRY_MS: i64 = 30 * 60 * 1000;
+/// No provider limit lasts longer than a week, whatever reset time its message names.
+const RATE_LIMIT_LONGEST_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 /// The harness is waiting for an answer ([`RunQueue::answer`]).
 pub const RUN_NEEDS_ANSWER: &str = "RUN_NEEDS_ANSWER";
 /// A run left by an earlier process could not be confirmed stopped.
@@ -199,12 +205,104 @@ type Claimed = (
 const RESULT_UNREAD: &str = "RUN_RESULT_UNREAD";
 const RESULT_UNREAD_LIMIT_MS: i64 = 10 * 60 * 1000;
 
+/// Returns `true` when a worker turn failure represents a recoverable provider usage/rate limit
+/// (and NOT an overage billing refusal, which must stay fenced).
+fn is_rate_limit_failure(code: &str, message: &str) -> bool {
+    let signal = serde_json::json!({ "type": "provider_overage", "message": message });
+    if crate::spend_guard::is_overage_signal(&signal) {
+        return false;
+    }
+    let code_upper = code.trim().to_ascii_uppercase();
+    if matches!(
+        code_upper.as_str(),
+        "QUOTA_EXCEEDED"
+            | "RATE_LIMITED"
+            | "RATE_LIMIT_EXCEEDED"
+            | "USAGE_LIMIT_REACHED"
+            | "TURN_RESULT_QUOTA_EXCEEDED"
+    ) {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    [
+        "hit your limit",
+        "hit your usage limit",
+        "usage limit reached",
+        "usage limit exceeded",
+        "usage_limit_reached",
+        "rate limit reached",
+        "rate limit exceeded",
+        "rate_limit_exceeded",
+        "rate_limit_error",
+        "too many requests",
+        "http 429",
+        "status 429",
+        "api error: 429",
+        "quota exceeded",
+        "quota exhausted",
+        "resource_exhausted",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Extracts an optional epoch-ms or ISO-8601 reset timestamp from a failure message.
+fn parse_reset_at_ms(message: &str) -> Option<i64> {
+    static EPOCH_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)(?:["']?(?:resets?_?at|resets?At(?:Ms)?)["']?\s*[:=]\s*|\bresets?\s+at\s+)(\d{10,13})\b"#,
+        )
+        .expect("valid epoch regex")
+    });
+    if let Some(caps) = EPOCH_RE.captures(message) {
+        if let Ok(raw) = caps[1].parse::<i64>() {
+            return Some(if raw < 1_000_000_000_000 {
+                raw.saturating_mul(1_000)
+            } else {
+                raw
+            });
+        }
+    }
+    static ISO_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\b",
+        )
+        .expect("valid iso regex")
+    });
+    if let Some(m) = ISO_RE.find(message) {
+        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(m.as_str()) {
+            return Some(dt.timestamp_millis());
+        }
+    }
+    None
+}
+
+/// A failed turn: one a provider limit stopped is no failed try.
+fn failure(code: &str, message: &str) -> Outcome {
+    let cause = format!("{code}: {message}");
+    if is_rate_limit_failure(code, message) {
+        Outcome::RateLimited {
+            cause,
+            reset_at_ms: parse_reset_at_ms(message),
+        }
+    } else {
+        Outcome::Failed(cause)
+    }
+}
+
+/// When a run a limit stopped is tried again.
+fn rate_limit_retry_at(reset_at_ms: Option<i64>, now_ms: i64) -> i64 {
+    reset_at_ms.map_or(now_ms + RATE_LIMIT_RETRY_MS, |at| {
+        at.clamp(now_ms, now_ms + RATE_LIMIT_LONGEST_MS)
+    })
+}
+
 /// The end of run `run_id` that `outcome` records; `None` while its turn goes on.
 fn end_of(run_id: &str, outcome: TurnOutcome) -> Option<Outcome> {
     Some(match outcome {
         TurnOutcome::Running => return None,
         TurnOutcome::Finished { text, .. } => Outcome::Succeeded(text),
-        TurnOutcome::Failed { code, message } => Outcome::Failed(format!("{code}: {message}")),
+        TurnOutcome::Failed { code, message } => failure(&code, &message),
         TurnOutcome::Stopped => Outcome::Stopped("the run was stopped".into()),
         TurnOutcome::PaneGone => Outcome::Failed(format!(
             "{}: the pane of run {run_id} closed before its turn ended",
@@ -419,6 +517,12 @@ enum Outcome {
     /// With the harness's final response.
     Succeeded(String),
     Failed(String),
+    /// A usage or rate limit of the provider stopped it: it waits for the reset and counts as no
+    /// failed try.
+    RateLimited {
+        cause: String,
+        reset_at_ms: Option<i64>,
+    },
     Stopped(String),
     /// The start or the result is not known: the goal is held, never run again by itself.
     Uncertain(String),
@@ -1306,7 +1410,7 @@ impl RunQueue {
                 if let Err(error) = observed.await {
                     tracing::warn!(%error, run_id = %run.run_id, "a failed run was not read for a spend signal");
                 }
-                Outcome::Failed(format!("{code}: {message}"))
+                failure(&code, &message)
             }
             pane::Ended::Settled(TurnOutcome::Stopped) => {
                 Outcome::Stopped("the run was stopped".into())
@@ -1683,6 +1787,13 @@ impl RunQueue {
                     failure: code_only(failure),
                 }
             }
+            Outcome::RateLimited { cause, reset_at_ms } => RunOutcome::Limited {
+                failure: code_only(format!("{RUN_RATE_LIMITED}: {cause}")),
+                retry_at_ms: rate_limit_retry_at(
+                    reset_at_ms,
+                    chrono::Utc::now().timestamp_millis(),
+                ),
+            },
             Outcome::Stopped(why) => RunOutcome::Interrupted {
                 failure: code_only(why),
             },
@@ -1719,7 +1830,7 @@ impl RunQueue {
         .await?;
         let (reason, failure, block) = match outcome {
             // Refused before the first byte; the next attempt may use another agent.
-            Outcome::Failed(cause) => {
+            Outcome::Failed(cause) | Outcome::RateLimited { cause, .. } => {
                 let (failure, none_left) = self.failure_of(&run_id, goal_id, &cause).await?;
                 if none_left && pane::refused_agent(&cause) {
                     // No agent can be launched as things are set up: no try is counted, and no
@@ -2690,6 +2801,42 @@ mod receipt;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_limit_classifier_recognizes_provider_limits_and_excludes_overage() {
+        assert!(is_rate_limit_failure("QUOTA_EXCEEDED", "limit hit"));
+        assert!(is_rate_limit_failure(
+            "PROVIDER_ERROR",
+            "You've hit your limit · resets 5pm (UTC)"
+        ));
+        assert!(is_rate_limit_failure(
+            "PROVIDER_ERROR",
+            "You've hit your usage limit. Try again in 2h."
+        ));
+        assert!(is_rate_limit_failure(
+            "HTTP_ERROR",
+            "API Error: 429 rate_limit_error"
+        ));
+        assert!(!is_rate_limit_failure("E_BOOM", "compilation failed"));
+        // Overage billing must keep fencing the harness, never auto-resume.
+        assert!(!is_rate_limit_failure(
+            "PROVIDER_ERROR",
+            "Account entered overage billing; pay as you go active"
+        ));
+    }
+
+    #[test]
+    fn a_limited_run_waits_for_the_reset_it_names_and_never_longer_than_a_limit_lasts() {
+        let now = 1_800_000_000_000;
+        let named = parse_reset_at_ms("usage limit reached, resets at 1800003600");
+        assert_eq!(rate_limit_retry_at(named, now), now + 3_600_000);
+        assert_eq!(rate_limit_retry_at(None, now), now + RATE_LIMIT_RETRY_MS);
+        assert_eq!(rate_limit_retry_at(Some(now - 1), now), now);
+        assert_eq!(
+            rate_limit_retry_at(Some(i64::MAX), now),
+            now + RATE_LIMIT_LONGEST_MS
+        );
+    }
 
     #[test]
     fn write_scopes_overlap_by_path_prefix() {

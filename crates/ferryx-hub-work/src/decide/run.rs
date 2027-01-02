@@ -43,7 +43,9 @@ pub(super) fn ended(
             response: Some(response.clone()),
         },
         RunOutcome::Failed { failure, .. } => RunEnd::Failed(failure.clone()),
-        RunOutcome::Interrupted { failure } => RunEnd::Interrupted(Some(failure.clone())),
+        RunOutcome::Interrupted { failure } | RunOutcome::Limited { failure, .. } => {
+            RunEnd::Interrupted(Some(failure.clone()))
+        }
         RunOutcome::Unknown { .. } => RunEnd::Unknown,
     };
     tx.close_live_question();
@@ -94,6 +96,10 @@ pub(super) fn ended(
             }
         }
         RunOutcome::Interrupted { .. } => requeue_after_end(tx, &attempt.run_id)?,
+        RunOutcome::Limited { retry_at_ms, .. } => {
+            requeue_after_end(tx, &attempt.run_id)?;
+            tx.emit(Effect::RetryNotBefore(Some(*retry_at_ms)));
+        }
         RunOutcome::Unknown { code } => {
             if let Some(d) = current.filter(|d| d.state != DispatchState::Uncertain) {
                 tx.emit(Effect::SetDispatch {

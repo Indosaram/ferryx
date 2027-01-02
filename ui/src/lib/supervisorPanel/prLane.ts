@@ -203,3 +203,25 @@ export function buildPrLaneView(
 export function noWorktreeMessage(pr: Pick<PullRequest, "headRefName" | "number">): string {
   return `No worktree is on ${pr.headRefName}, so PR #${pr.number} has nowhere to go. Check that branch out first.`;
 }
+
+/** Per-PR auto-wake watch state displayed by `PrSection`. */
+export interface PrWatchState {
+  readonly watched: boolean;
+  readonly lastEventContext?: string | null;
+}
+
+/** Canonical watch key for one PR (`owner/repo#number`). */
+export function prWatchKey(pr: Pick<PullRequestRowView, "repo" | "number">): string {
+  return `${pr.repo}#${pr.number}`;
+}
+
+/** Resolves a PR's watch state from a map keyed by `owner/repo#number` or stringified PR number. */
+export function resolvePrWatchState(
+  row: Pick<PullRequestRowView, "repo" | "number">,
+  watchedPrs?: Readonly<Record<string, boolean | PrWatchState>>,
+): PrWatchState | null {
+  if (!watchedPrs) return null;
+  const entry = watchedPrs[prWatchKey(row)] ?? watchedPrs[String(row.number)];
+  if (entry === undefined) return null;
+  return typeof entry === "boolean" ? { watched: entry } : entry;
+}

@@ -1062,6 +1062,8 @@ pub fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::SupervisorBots { .. } => "supervisorBots",
         DaemonRequest::GetAgentIntegration => "getAgentIntegration",
         DaemonRequest::SetAgentIntegration { .. } => "setAgentIntegration",
+        DaemonRequest::GetScrollbackPersistence => "getScrollbackPersistence",
+        DaemonRequest::SetScrollbackPersistence { .. } => "setScrollbackPersistence",
         DaemonRequest::GetAgentGuard => "getAgentGuard",
         DaemonRequest::SetAgentGuard { .. } => "setAgentGuard",
         DaemonRequest::SupervisorDispatch { .. } => "supervisorDispatch",

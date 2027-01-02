@@ -517,6 +517,11 @@ pub enum RunOutcome {
     Interrupted {
         failure: RunFailure,
     },
+    /// A limit of the provider stopped it: no failed try, and no new one before `retry_at_ms`.
+    Limited {
+        failure: RunFailure,
+        retry_at_ms: i64,
+    },
     /// Nobody can observe the run any more.
     Unknown {
         code: String,

@@ -47,6 +47,7 @@
 pub mod pane;
 #[cfg(windows)]
 pub mod windows;
+mod windows_helpers;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;

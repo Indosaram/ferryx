@@ -121,6 +121,8 @@ pub mod remote_desktop_surface;
 pub mod remote_drop;
 pub mod remote_file;
 #[cfg(feature = "desktop")]
+pub mod remote_localhost_forward;
+#[cfg(feature = "desktop")]
 pub mod session;
 pub mod ssh;
 pub mod ssh_tunnel;

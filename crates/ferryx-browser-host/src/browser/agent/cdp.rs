@@ -1,9 +1,13 @@
-//! Chrome DevTools Protocol requests and answers for Chromium (CEF) engine tabs.
+//! Chrome DevTools Protocol requests and answers for Chromium (CEF) engine tabs and
+//! opt-in loopback external Chrome sessions.
 //!
-//! The engine runs each call through CEF's in-process DevTools message API (no port), so
-//! this module only builds request params and reads results (pure, unit tested); the calls
-//! themselves live in `browser::cef_engine`. Built where the engine exists (macOS, Windows).
+//! Pure request builders and response parsers live here (unit tested on every target OS);
+//! in-process CEF calls live in `browser::cef_engine` and opt-in loopback external Chrome
+//! calls live in `browser::agent::external_chrome`.
 
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::browser::BrowserError;
@@ -290,6 +294,626 @@ pub(crate) fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+// ---------------------------------------------------------------------------------------------
+// Design-Mode Element Picker (pure CDP helpers + bounded payload parsing + clip screenshot)
+// ---------------------------------------------------------------------------------------------
+
+/// Maximum UTF-8 bytes kept for a picked element's `outerHtml`.
+pub const MAX_PICKED_OUTER_HTML_BYTES: usize = 8 * 1024;
+/// Maximum UTF-8 bytes kept for a picked element's CSS selector.
+pub const MAX_PICKED_SELECTOR_BYTES: usize = 512;
+/// Maximum UTF-8 bytes kept for any single computed style property name.
+pub const MAX_PICKED_STYLE_KEY_BYTES: usize = 64;
+/// Maximum UTF-8 bytes kept for any single computed style property value.
+pub const MAX_PICKED_STYLE_VALUE_BYTES: usize = 256;
+/// Maximum number of computed style entries kept in [`PickedElementPayload`].
+pub const MAX_PICKED_STYLE_PROPS: usize = 40;
+/// Maximum UTF-8 bytes kept for `pageUrl`.
+pub const MAX_PICKED_URL_BYTES: usize = 2048;
+/// Maximum UTF-8 bytes kept for `pageTitle`.
+pub const MAX_PICKED_TITLE_BYTES: usize = 512;
+/// Maximum clip dimension in CSS pixels accepted by [`clip_screenshot_params`].
+pub const MAX_CLIP_DIMENSION: f64 = 16_384.0;
+
+/// Key layout, typography, and color computed style properties captured during design-mode pick.
+pub const PICKED_COMPUTED_STYLE_PROPS: &[&str] = &[
+    // Layout & box model
+    "display",
+    "position",
+    "box-sizing",
+    "width",
+    "height",
+    "margin",
+    "padding",
+    "gap",
+    "flex-direction",
+    "justify-content",
+    "align-items",
+    "grid-template-columns",
+    "overflow",
+    "z-index",
+    // Typography
+    "font-family",
+    "font-size",
+    "font-weight",
+    "line-height",
+    "letter-spacing",
+    "text-align",
+    "text-decoration",
+    // Color & surface
+    "color",
+    "background-color",
+    "border",
+    "border-radius",
+    "box-shadow",
+    "opacity",
+];
+
+/// Viewport-relative CSS pixel bounding rectangle of a picked element.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickedBoundingRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Structured, size-bounded design-mode element payload captured through CDP.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickedElementPayload {
+    pub selector: String,
+    pub tag_name: String,
+    pub outer_html: String,
+    #[serde(default)]
+    pub outer_html_truncated: bool,
+    pub computed_styles: BTreeMap<String, String>,
+    pub bounding_rect: PickedBoundingRect,
+    pub page_url: String,
+    pub page_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_pixel_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_png_base64: Option<String>,
+}
+
+/// Truncates `text` to at most `max_bytes` on a valid UTF-8 character boundary.
+/// Returns `(truncated_string, was_truncated)`.
+fn cap_utf8_bytes(text: &str, max_bytes: usize) -> (String, bool) {
+    if text.len() <= max_bytes {
+        return (text.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (text[..end].to_string(), true)
+}
+
+/// Flattens ASCII control characters (except spaces) out of single-line metadata strings.
+fn sanitize_single_line(text: &str, max_bytes: usize) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    cap_utf8_bytes(&collapsed, max_bytes).0
+}
+
+fn style_props_js_array() -> String {
+    serde_json::to_string(PICKED_COMPUTED_STYLE_PROPS).unwrap_or_else(|_| "[]".into())
+}
+
+/// Shared JS helper body (pure expression returning a function `(el) => payload`) that extracts
+/// a selector, bounded `outerHtml`, curated `computedStyles`, `boundingRect`, `pageUrl`, and
+/// `pageTitle` for one DOM element.
+fn element_extract_helper_js() -> String {
+    let props = style_props_js_array();
+    format!(
+        r#"const MAX_HTML = {MAX_PICKED_OUTER_HTML_BYTES};
+  const STYLE_PROPS = {props};
+  const escIdent = (s) => {{
+    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') return CSS.escape(s);
+    return String(s).replace(/([^a-zA-Z0-9_-])/g, '\\$1');
+  }};
+  const buildSelector = (el) => {{
+    if (!el || el.nodeType !== 1) return '';
+    if (el.id) {{
+      const byId = '#' + escIdent(el.id);
+      try {{
+        if (typeof document.querySelectorAll === 'function' && document.querySelectorAll(byId).length === 1) {{
+          return byId;
+        }}
+      }} catch (_) {{}}
+    }}
+    const parts = [];
+    let cur = el;
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 6) {{
+      const tag = String(cur.tagName || '').toLowerCase();
+      if (!tag) break;
+      if (cur.id) {{
+        parts.unshift(tag + '#' + escIdent(cur.id));
+        break;
+      }}
+      let seg = tag;
+      if (cur.classList && cur.classList.length > 0) {{
+        const classes = [];
+        for (let i = 0; i < cur.classList.length && classes.length < 2; i++) {{
+          const cls = String(cur.classList[i] || '').trim();
+          if (cls && cls.length <= 40) classes.push('.' + escIdent(cls));
+        }}
+        seg += classes.join('');
+      }}
+      const parent = cur.parentElement;
+      if (parent && parent.children) {{
+        let sameTagIndex = 0;
+        let sameTagTotal = 0;
+        for (let i = 0; i < parent.children.length; i++) {{
+          const sib = parent.children[i];
+          if (sib.tagName === cur.tagName) {{
+            sameTagTotal++;
+            if (sib === cur) sameTagIndex = sameTagTotal;
+          }}
+        }}
+        if (sameTagTotal > 1 && sameTagIndex > 0) {{
+          seg += ':nth-of-type(' + sameTagIndex + ')';
+        }}
+      }}
+      parts.unshift(seg);
+      if (tag === 'body' || tag === 'html') break;
+      cur = parent;
+      depth++;
+    }}
+    return parts.join(' > ').slice(0, {MAX_PICKED_SELECTOR_BYTES});
+  }};
+  const extractElement = (target) => {{
+    const rect = target.getBoundingClientRect();
+    const rawHtml = String(target.outerHTML || '');
+    const truncated = rawHtml.length > MAX_HTML;
+    const outerHtml = truncated ? rawHtml.slice(0, MAX_HTML) : rawHtml;
+    const cs = typeof getComputedStyle === 'function' ? getComputedStyle(target) : null;
+    const computedStyles = {{}};
+    if (cs) {{
+      for (let i = 0; i < STYLE_PROPS.length; i++) {{
+        const prop = STYLE_PROPS[i];
+        const val = typeof cs.getPropertyValue === 'function' ? cs.getPropertyValue(prop) : cs[prop];
+        const trimmed = val ? String(val).trim() : '';
+        if (trimmed && trimmed !== 'none' && trimmed !== 'normal' && trimmed !== 'auto' && trimmed !== '0px' && trimmed !== 'rgba(0, 0, 0, 0)') {{
+          computedStyles[prop] = trimmed.slice(0, {MAX_PICKED_STYLE_VALUE_BYTES});
+        }} else if (trimmed && (prop === 'display' || prop === 'position' || prop === 'color' || prop === 'font-size' || prop === 'font-family')) {{
+          computedStyles[prop] = trimmed.slice(0, {MAX_PICKED_STYLE_VALUE_BYTES});
+        }}
+      }}
+    }}
+    const boundingRect = {{
+      x: Number.isFinite(rect.x) ? rect.x : 0,
+      y: Number.isFinite(rect.y) ? rect.y : 0,
+      width: Number.isFinite(rect.width) ? rect.width : 0,
+      height: Number.isFinite(rect.height) ? rect.height : 0,
+    }};
+    const selector = buildSelector(target) || String(target.tagName || 'div').toLowerCase();
+    const tagName = String(target.tagName || '').toLowerCase();
+    const pageUrl = typeof location !== 'undefined' && location && location.href ? String(location.href) : '';
+    const pageTitle = typeof document !== 'undefined' && typeof document.title === 'string' ? document.title : '';
+    return {{
+      selector,
+      tagName,
+      outerHtml,
+      outerHTML: outerHtml,
+      outerHtmlTruncated: truncated,
+      computedStyles,
+      css: cs && typeof cs.cssText === 'string' ? cs.cssText.slice(0, MAX_HTML) : '',
+      boundingRect,
+      rect: boundingRect,
+      pageUrl,
+      pageTitle,
+      devicePixelRatio: (typeof devicePixelRatio === 'number' && Number.isFinite(devicePixelRatio) && devicePixelRatio > 0) ? devicePixelRatio : 1,
+    }};
+  }};"#
+    )
+}
+
+/// Pure CDP script that installs an interactive Design-Mode element picker overlay with a
+/// clear visual highlight box, floating selector/dimension badge, and Escape-to-cancel.
+///
+/// When `token` is provided (trusted isolated world), clicking posts `{ v: 1, kind: 'pickReady', token }`
+/// through `globalThis.__ferryxWorld.post` and stores the serialized payload on `api.picker.pick`.
+pub fn element_picker_arm_script(token: Option<&str>) -> String {
+    let extract_js = element_extract_helper_js();
+    let token_literal = match token {
+        Some(tok) => serde_json::to_string(tok).unwrap_or_else(|_| "null".into()),
+        None => "null".to_string(),
+    };
+    format!(
+        r#"(() => {{
+  const api = globalThis.__ferryxWorld || (globalThis.__ferryxWorld = {{}});
+  const previous = api.picker;
+  if (previous && previous.armed && typeof previous.disarm === 'function') previous.disarm();
+  {extract_js}
+  let overlay = null;
+  let badge = null;
+  const outlined = {{ el: null, outline: '' }};
+  const restoreOutline = () => {{
+    if (outlined.el && outlined.el.style) outlined.el.style.outline = outlined.outline;
+    outlined.el = null;
+  }};
+  const removeOverlay = () => {{
+    if (overlay && overlay.parentNode) overlay.parentNode.removeChild(overlay);
+    if (badge && badge.parentNode) badge.parentNode.removeChild(badge);
+    overlay = null;
+    badge = null;
+  }};
+  const ensureOverlay = () => {{
+    if (overlay || typeof document.createElement !== 'function') return;
+    const host = document.body || document.documentElement;
+    if (!host || typeof host.appendChild !== 'function') return;
+    overlay = document.createElement('div');
+    overlay.setAttribute('data-ferryx-design-picker', 'overlay');
+    overlay.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483646;border:2px solid #4c8dff;background:rgba(76,141,255,0.14);border-radius:3px;box-sizing:border-box;transition:all 40ms ease-out;display:none;';
+    badge = document.createElement('div');
+    badge.setAttribute('data-ferryx-design-picker', 'badge');
+    badge.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;background:#111827;color:#f9fafb;font:600 11px/1.3 ui-monospace,SFMono-Regular,Menlo,monospace;padding:2px 6px;border-radius:4px;box-shadow:0 2px 8px rgba(0,0,0,0.35);white-space:nowrap;display:none;';
+    host.appendChild(overlay);
+    host.appendChild(badge);
+  }};
+  const highlight = (target) => {{
+    if (!target || target === overlay || target === badge) return;
+    if (outlined.el && outlined.el !== target) restoreOutline();
+    if (target.style) {{
+      outlined.outline = target.style.outline || '';
+      outlined.el = target;
+      target.style.outline = '2px solid #4c8dff';
+    }}
+    ensureOverlay();
+    if (overlay && badge && typeof target.getBoundingClientRect === 'function') {{
+      const r = target.getBoundingClientRect();
+      overlay.style.display = 'block';
+      overlay.style.left = r.left + 'px';
+      overlay.style.top = r.top + 'px';
+      overlay.style.width = Math.max(0, r.width) + 'px';
+      overlay.style.height = Math.max(0, r.height) + 'px';
+      const label = buildSelector(target).slice(0, 48) + '  ' + Math.round(r.width) + 'x' + Math.round(r.height) + '  (Esc to cancel)';
+      badge.textContent = label;
+      badge.style.display = 'block';
+      badge.style.left = Math.max(4, Math.min(r.left, (typeof innerWidth === 'number' ? innerWidth : 1200) - 240)) + 'px';
+      badge.style.top = (r.top >= 24 ? r.top - 22 : r.bottom + 4) + 'px';
+    }}
+  }};
+  const state = {{ armed: true, token: {token_literal}, pick: null, target: null, cancelled: false }};
+  const armedAt = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : 0;
+  let pressed = false;
+  const onOver = (event) => {{
+    if (event.isTrusted !== true) return;
+    highlight(event.target);
+  }};
+  const onOut = (event) => {{
+    if (outlined.el === event.target) restoreOutline();
+  }};
+  const onDown = (event) => {{
+    if (event.isTrusted === true && event.button === 0 && (event.timeStamp === undefined || event.timeStamp >= armedAt)) {{
+      pressed = true;
+    }}
+  }};
+  const onKeyDown = (event) => {{
+    if (event.key === 'Escape') {{
+      event.preventDefault();
+      event.stopPropagation();
+      state.cancelled = true;
+      state.disarm();
+    }}
+  }};
+  const detach = () => {{
+    document.removeEventListener('mouseover', onOver, true);
+    document.removeEventListener('mouseout', onOut, true);
+    document.removeEventListener('mousedown', onDown, true);
+    document.removeEventListener('click', onClick, true);
+    document.removeEventListener('keydown', onKeyDown, true);
+    restoreOutline();
+    removeOverlay();
+  }};
+  const onClick = (event) => {{
+    if (event.isTrusted !== true || !pressed) return;
+    pressed = false;
+    event.preventDefault();
+    event.stopPropagation();
+    const target = event.target;
+    if (!target || target.nodeType !== 1) return;
+    state.target = target;
+    state.pick = JSON.stringify(extractElement(target));
+    if (state.token && typeof api.post === 'function') {{
+      if (api.post({{ v: 1, kind: 'pickReady', token: state.token }})) {{
+        detach();
+        state.armed = false;
+      }}
+    }} else {{
+      detach();
+      state.armed = false;
+    }}
+  }};
+  state.disarm = () => {{
+    detach();
+    state.armed = false;
+    state.pick = null;
+    state.target = null;
+  }};
+  document.addEventListener('mouseover', onOver, true);
+  document.addEventListener('mouseout', onOut, true);
+  document.addEventListener('mousedown', onDown, true);
+  document.addEventListener('click', onClick, true);
+  document.addEventListener('keydown', onKeyDown, true);
+  api.picker = state;
+  return 'armed';
+}})()"#
+    )
+}
+
+/// Pure CDP script installing the interactive Design-Mode element picker (no binding token).
+pub fn element_picker_script() -> String {
+    element_picker_arm_script(None)
+}
+
+/// Pure CDP script tearing down any active Design-Mode element picker overlay and listeners.
+pub fn element_picker_cancel_script() -> &'static str {
+    r#"(() => {
+  const api = globalThis.__ferryxWorld;
+  const picker = api ? api.picker : null;
+  if (picker && typeof picker.disarm === 'function') picker.disarm();
+  if (api) api.picker = null;
+  if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
+    document.querySelectorAll('[data-ferryx-design-picker]').forEach((node) => {
+      if (node.parentNode) node.parentNode.removeChild(node);
+    });
+  }
+  return 'cancelled';
+})()"#
+}
+
+/// Pure CDP script that inspects the DOM element at viewport coordinates `(x, y)` immediately
+/// and returns the serialized JSON payload for [`parse_picked_element_payload`].
+pub fn element_at_point_script(x: f64, y: f64) -> Result<String, BrowserError> {
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+        return Err(BrowserError::AutomationFailed(
+            "element pick coordinates must be finite and non-negative".into(),
+        ));
+    }
+    let extract_js = element_extract_helper_js();
+    Ok(format!(
+        r#"(() => {{
+  {extract_js}
+  const target = document.elementFromPoint({x}, {y});
+  if (!target || target.nodeType !== 1) return null;
+  return JSON.stringify(extractElement(target));
+}})()"#
+    ))
+}
+
+/// Parses and strictly bounds a picked element payload returned by [`element_picker_script`],
+/// [`element_picker_arm_script`], or [`element_at_point_script`] (as raw JSON or double-encoded
+/// `Runtime.evaluate` string output).
+pub fn parse_picked_element_payload(raw: &str) -> Result<PickedElementPayload, BrowserError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "null" || trimmed == "undefined" {
+        return Err(BrowserError::AutomationFailed(
+            "no element was picked".into(),
+        ));
+    }
+    let value: Value = serde_json::from_str(trimmed)
+        .map_err(|e| BrowserError::AutomationFailed(format!("invalid picked element JSON: {e}")))?;
+    let object = match value {
+        Value::String(inner) => {
+            let inner_trimmed = inner.trim();
+            if inner_trimmed.is_empty() || inner_trimmed == "null" {
+                return Err(BrowserError::AutomationFailed(
+                    "no element was picked".into(),
+                ));
+            }
+            serde_json::from_str::<Value>(inner_trimmed).map_err(|e| {
+                BrowserError::AutomationFailed(format!("invalid nested picked element JSON: {e}"))
+            })?
+        }
+        other => other,
+    };
+    let map = object.as_object().ok_or_else(|| {
+        BrowserError::AutomationFailed("picked element payload must be a JSON object".into())
+    })?;
+
+    let raw_outer_html = map
+        .get("outerHtml")
+        .or_else(|| map.get("outerHTML"))
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            BrowserError::AutomationFailed("picked element payload missing outerHtml".into())
+        })?;
+
+    let (outer_html, was_capped_here) = cap_utf8_bytes(raw_outer_html, MAX_PICKED_OUTER_HTML_BYTES);
+    let reported_truncated = map
+        .get("outerHtmlTruncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let outer_html_truncated = was_capped_here || reported_truncated;
+
+    let inferred_tag = outer_html
+        .trim_start()
+        .strip_prefix('<')
+        .map(|rest| {
+            let end = rest
+                .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                .unwrap_or(rest.len());
+            rest[..end].to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+
+    let raw_tag = map
+        .get("tagName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or(inferred_tag);
+    if raw_tag.is_empty() {
+        return Err(BrowserError::AutomationFailed(
+            "picked element payload missing tagName".into(),
+        ));
+    }
+    let tag_name = sanitize_single_line(&raw_tag, 64);
+
+    let raw_selector = map
+        .get("selector")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&tag_name);
+    let selector = sanitize_single_line(raw_selector, MAX_PICKED_SELECTOR_BYTES);
+
+    let rect_val = map
+        .get("boundingRect")
+        .or_else(|| map.get("rect"))
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            BrowserError::AutomationFailed("picked element payload missing boundingRect".into())
+        })?;
+    let read_finite = |key: &str| -> Result<f64, BrowserError> {
+        let num = rect_val.get(key).and_then(Value::as_f64).ok_or_else(|| {
+            BrowserError::AutomationFailed(format!("boundingRect missing numeric '{key}'"))
+        })?;
+        if !num.is_finite() {
+            return Err(BrowserError::AutomationFailed(format!(
+                "boundingRect '{key}' is not finite"
+            )));
+        }
+        Ok(num)
+    };
+    let bounding_rect = PickedBoundingRect {
+        x: read_finite("x")?,
+        y: read_finite("y")?,
+        width: read_finite("width")?,
+        height: read_finite("height")?,
+    };
+    if bounding_rect.width < 0.0 || bounding_rect.height < 0.0 {
+        return Err(BrowserError::AutomationFailed(
+            "boundingRect dimensions cannot be negative".into(),
+        ));
+    }
+
+    let mut computed_styles = BTreeMap::new();
+    if let Some(styles_obj) = map.get("computedStyles").and_then(Value::as_object) {
+        for (raw_key, raw_val) in styles_obj {
+            if computed_styles.len() >= MAX_PICKED_STYLE_PROPS {
+                break;
+            }
+            let Some(val_str) = raw_val.as_str() else {
+                continue;
+            };
+            let key = sanitize_single_line(raw_key, MAX_PICKED_STYLE_KEY_BYTES);
+            let val = sanitize_single_line(val_str, MAX_PICKED_STYLE_VALUE_BYTES);
+            if !key.is_empty() && !val.is_empty() {
+                computed_styles.insert(key, val);
+            }
+        }
+    }
+
+    let page_url = map
+        .get("pageUrl")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_single_line(s, MAX_PICKED_URL_BYTES))
+        .unwrap_or_default();
+    let page_title = map
+        .get("pageTitle")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_single_line(s, MAX_PICKED_TITLE_BYTES))
+        .unwrap_or_default();
+    let device_pixel_ratio = map
+        .get("devicePixelRatio")
+        .and_then(Value::as_f64)
+        .filter(|dpr| dpr.is_finite() && *dpr > 0.0 && *dpr <= 8.0);
+    let element_ref = map
+        .get("elementRef")
+        .and_then(Value::as_str)
+        .map(|s| sanitize_single_line(s, 128))
+        .filter(|s| !s.is_empty());
+    let screenshot_png_base64 = map
+        .get("screenshotPngBase64")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    Ok(PickedElementPayload {
+        selector,
+        tag_name,
+        outer_html,
+        outer_html_truncated,
+        computed_styles,
+        bounding_rect,
+        page_url,
+        page_title,
+        device_pixel_ratio,
+        element_ref,
+        screenshot_png_base64,
+    })
+}
+
+/// `Page.captureScreenshot` params for a cropped PNG covering `rect` at `scale = 1.0`.
+///
+/// Clamps a partially off-screen negative origin `(x < 0 or y < 0)` into the viewport while
+/// reducing the clipped width/height to the visible portion, and refuses empty or non-finite
+/// rects.
+pub fn clip_screenshot_params(rect: &PickedBoundingRect) -> Result<Value, BrowserError> {
+    clip_screenshot_params_with_scale(rect, 1.0)
+}
+
+/// [`clip_screenshot_params`] with an explicit CDP `Viewport.scale` clamped to `0.25..=4.0`.
+pub fn clip_screenshot_params_with_scale(
+    rect: &PickedBoundingRect,
+    scale: f64,
+) -> Result<Value, BrowserError> {
+    if !rect.x.is_finite()
+        || !rect.y.is_finite()
+        || !rect.width.is_finite()
+        || !rect.height.is_finite()
+    {
+        return Err(BrowserError::AutomationFailed(
+            "screenshot clip rect must contain finite numbers".into(),
+        ));
+    }
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return Err(BrowserError::AutomationFailed(
+            "screenshot clip rect must have positive width and height".into(),
+        ));
+    }
+    let clamped_x = rect.x.max(0.0);
+    let clamped_y = rect.y.max(0.0);
+    let right = rect.x + rect.width;
+    let bottom = rect.y + rect.height;
+    let visible_width = (right - clamped_x).min(MAX_CLIP_DIMENSION);
+    let visible_height = (bottom - clamped_y).min(MAX_CLIP_DIMENSION);
+    if visible_width <= 0.0 || visible_height <= 0.0 {
+        return Err(BrowserError::AutomationFailed(
+            "screenshot clip rect is completely outside the viewport".into(),
+        ));
+    }
+    let clamped_scale = if scale.is_finite() {
+        scale.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
+    Ok(json!({
+        "format": "png",
+        "fromSurface": true,
+        "clip": {
+            "x": clamped_x,
+            "y": clamped_y,
+            "width": visible_width,
+            "height": visible_height,
+            "scale": clamped_scale,
+        }
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,5 +1058,187 @@ mod tests {
         assert_eq!(screenshot_jpeg_params(70)["quality"], 70);
         assert_eq!(screenshot_jpeg_params(70)["optimizeForSpeed"], true);
         assert_eq!(screenshot_jpeg_params(150)["quality"], 100);
+    }
+
+    #[test]
+    fn element_picker_scripts_include_highlight_esc_cancel_and_fields() {
+        let script = element_picker_script();
+        assert!(script.contains("data-ferryx-design-picker"));
+        assert!(script.contains("Escape"));
+        assert!(script.contains("isTrusted"));
+        assert!(script.contains("computedStyles"));
+        assert!(script.contains("boundingRect"));
+        assert!(script.contains("pageUrl"));
+        assert!(script.contains("pageTitle"));
+        assert!(script.contains("removeEventListener"));
+
+        let armed = element_picker_arm_script(Some("tok-abc"));
+        assert!(armed.contains("\"tok-abc\""));
+        assert!(armed.contains("pickReady"));
+
+        let cancel = element_picker_cancel_script();
+        assert!(cancel.contains("picker.disarm"));
+        assert!(cancel.contains("data-ferryx-design-picker"));
+
+        let at_point = element_at_point_script(42.5, 100.0).unwrap();
+        assert!(at_point.contains("document.elementFromPoint(42.5, 100)"));
+        assert!(element_at_point_script(-1.0, 10.0).is_err());
+        assert!(element_at_point_script(f64::NAN, 10.0).is_err());
+    }
+
+    #[test]
+    fn parse_picked_element_payload_reads_fields_and_unwraps_double_encoded_json() {
+        let inner = json!({
+            "selector": "main > button.primary",
+            "tagName": "BUTTON",
+            "outerHtml": "<button class=\"primary\">Save</button>",
+            "computedStyles": {
+                "display": "inline-flex",
+                "color": "rgb(255, 255, 255)",
+                "font-size": "14px"
+            },
+            "boundingRect": { "x": 12.5, "y": 40.0, "width": 120.0, "height": 36.0 },
+            "pageUrl": "https://app.example.com/settings",
+            "pageTitle": "Settings — Example",
+            "devicePixelRatio": 2.0,
+            "elementRef": "d1.42"
+        });
+        // As returned directly from cdp::evaluate_result for a JSON.stringify(...) expression.
+        let double_encoded = serde_json::to_string(&inner.to_string()).unwrap();
+        let parsed = parse_picked_element_payload(&double_encoded).unwrap();
+        assert_eq!(parsed.selector, "main > button.primary");
+        assert_eq!(parsed.tag_name, "button");
+        assert_eq!(parsed.outer_html, "<button class=\"primary\">Save</button>");
+        assert!(!parsed.outer_html_truncated);
+        assert_eq!(
+            parsed.computed_styles.get("display").map(String::as_str),
+            Some("inline-flex")
+        );
+        assert_eq!(
+            parsed.computed_styles.get("font-size").map(String::as_str),
+            Some("14px")
+        );
+        assert_eq!(
+            parsed.bounding_rect,
+            PickedBoundingRect {
+                x: 12.5,
+                y: 40.0,
+                width: 120.0,
+                height: 36.0
+            }
+        );
+        assert_eq!(parsed.page_url, "https://app.example.com/settings");
+        assert_eq!(parsed.page_title, "Settings — Example");
+        assert_eq!(parsed.device_pixel_ratio, Some(2.0));
+        assert_eq!(parsed.element_ref.as_deref(), Some("d1.42"));
+    }
+
+    #[test]
+    fn parse_picked_element_payload_enforces_html_style_and_metadata_size_caps() {
+        // Multi-byte UTF-8 HTML exceeding MAX_PICKED_OUTER_HTML_BYTES must cap cleanly on a char boundary.
+        let huge_html = format!("<div>{}</div>", "한".repeat(MAX_PICKED_OUTER_HTML_BYTES));
+        let mut styles = serde_json::Map::new();
+        for idx in 0..(MAX_PICKED_STYLE_PROPS + 15) {
+            styles.insert(
+                format!("prop-{idx:02}"),
+                Value::String(format!(
+                    "{}\n\t{}",
+                    "x".repeat(MAX_PICKED_STYLE_VALUE_BYTES + 40),
+                    "tail"
+                )),
+            );
+        }
+        let raw = json!({
+            "selector": format!("div.{}", "a".repeat(MAX_PICKED_SELECTOR_BYTES + 100)),
+            "tagName": "DIV",
+            "outerHtml": huge_html,
+            "computedStyles": styles,
+            "boundingRect": { "x": 0.0, "y": 0.0, "width": 200.0, "height": 100.0 },
+            "pageUrl": format!("https://example.com/{}", "p".repeat(MAX_PICKED_URL_BYTES + 100)),
+            "pageTitle": format!("Title\r\n{}", "t".repeat(MAX_PICKED_TITLE_BYTES + 100)),
+        })
+        .to_string();
+
+        let parsed = parse_picked_element_payload(&raw).unwrap();
+        assert!(parsed.outer_html_truncated);
+        assert!(parsed.outer_html.len() <= MAX_PICKED_OUTER_HTML_BYTES);
+        assert!(parsed.selector.len() <= MAX_PICKED_SELECTOR_BYTES);
+        assert_eq!(parsed.computed_styles.len(), MAX_PICKED_STYLE_PROPS);
+        for (k, v) in &parsed.computed_styles {
+            assert!(k.len() <= MAX_PICKED_STYLE_KEY_BYTES);
+            assert!(v.len() <= MAX_PICKED_STYLE_VALUE_BYTES);
+            assert!(!v.contains('\n') && !v.contains('\t'));
+        }
+        assert!(parsed.page_url.len() <= MAX_PICKED_URL_BYTES);
+        assert!(parsed.page_title.len() <= MAX_PICKED_TITLE_BYTES);
+        assert!(!parsed.page_title.contains('\r') && !parsed.page_title.contains('\n'));
+    }
+
+    #[test]
+    fn parse_picked_element_payload_rejects_empty_and_malformed_inputs() {
+        assert!(parse_picked_element_payload("").is_err());
+        assert!(parse_picked_element_payload("null").is_err());
+        assert!(parse_picked_element_payload("undefined").is_err());
+        assert!(parse_picked_element_payload("{}").is_err());
+        assert!(parse_picked_element_payload(r#"{"outerHtml":"<div></div>"}"#).is_err());
+        assert!(parse_picked_element_payload(
+            r#"{"outerHtml":"<div></div>","boundingRect":{"x":0,"y":0,"width":-5,"height":10}}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn clip_screenshot_params_builds_valid_clip_and_clamps_partially_offscreen_rects() {
+        let normal = PickedBoundingRect {
+            x: 16.0,
+            y: 24.0,
+            width: 300.0,
+            height: 120.0,
+        };
+        let params = clip_screenshot_params(&normal).unwrap();
+        assert_eq!(params["format"], "png");
+        assert_eq!(params["fromSurface"], true);
+        assert_eq!(params["clip"]["x"], 16.0);
+        assert_eq!(params["clip"]["y"], 24.0);
+        assert_eq!(params["clip"]["width"], 300.0);
+        assert_eq!(params["clip"]["height"], 120.0);
+        assert_eq!(params["clip"]["scale"], 1.0);
+
+        // Partially offscreen top-left clamps origin to 0 and shrinks width/height to visible area.
+        let partial = PickedBoundingRect {
+            x: -10.0,
+            y: -20.0,
+            width: 50.0,
+            height: 45.0,
+        };
+        let clamped = clip_screenshot_params_with_scale(&partial, 2.0).unwrap();
+        assert_eq!(clamped["clip"]["x"], 0.0);
+        assert_eq!(clamped["clip"]["y"], 0.0);
+        assert_eq!(clamped["clip"]["width"], 40.0);
+        assert_eq!(clamped["clip"]["height"], 25.0);
+        assert_eq!(clamped["clip"]["scale"], 2.0);
+
+        // Completely offscreen, zero-sized, or NaN rects are rejected.
+        assert!(clip_screenshot_params(&PickedBoundingRect {
+            x: -100.0,
+            y: 0.0,
+            width: 50.0,
+            height: 50.0,
+        })
+        .is_err());
+        assert!(clip_screenshot_params(&PickedBoundingRect {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 20.0,
+        })
+        .is_err());
+        assert!(clip_screenshot_params(&PickedBoundingRect {
+            x: f64::NAN,
+            y: 0.0,
+            width: 20.0,
+            height: 20.0,
+        })
+        .is_err());
     }
 }

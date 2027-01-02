@@ -1,8 +1,9 @@
 import { useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Copy, Download, ExternalLink, FileText, FolderOpen, Globe, X } from "lucide-react";
+import { Cable, Copy, Download, ExternalLink, FileText, FolderOpen, Globe, X } from "lucide-react";
 
 import { copyTextToClipboard } from "../lib/clipboard";
+import { OPEN_VIA_LOCAL_PORT_FORWARD_LABEL } from "../lib/remoteLocalhostForward";
 import { revealPath } from "../lib/tauri";
 import { toastError } from "../lib/toastError";
 import { errorDetail } from "../lib/userFacingError";
@@ -36,6 +37,8 @@ export interface TerminalFileLinkActionDetail {
   open: (shiftKey: boolean, overrides?: TerminalLinkOpenOverrides) => Promise<void>;
   /** Downloads a remote file directly to Downloads with no size limit. */
   download?: () => Promise<void>;
+  /** Opens a remote localhost URL via ephemeral local port forward into a split CEF tab. */
+  forwardLocalhost?: () => Promise<void>;
   /** The file lives on an SSH/paired host: hide actions that act on the local disk. */
   remote?: boolean;
 }
@@ -239,6 +242,23 @@ export function TerminalFileLinkActions() {
                   </>
                 ) : (
                   <>
+                    {detail.forwardLocalhost ? (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        aria-label={OPEN_VIA_LOCAL_PORT_FORWARD_LABEL}
+                        onClick={() => {
+                          toast.dismiss(t);
+                          void detail.forwardLocalhost?.().catch((error) =>
+                            toastError(error, "Could not open local port forward."),
+                          );
+                        }}
+                        className="flex h-8 items-center gap-1.5 rounded-md border border-primary/50 bg-primary/10 px-2.5 text-[11px] font-medium text-foreground hover:bg-primary/20"
+                      >
+                        <Cable className="size-3.5" />
+                        {OPEN_VIA_LOCAL_PORT_FORWARD_LABEL}
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       role="menuitem"

@@ -1,15 +1,15 @@
 ---
 title: Ferryx vs Wave Terminal
-description: Wave Terminal is open source and Ferryx is source-available; both are desktop tools built around terminals, optimized for different jobs. A factual comparison.
+description: Wave Terminal is Apache-2.0 and Ferryx is MIT; both are open-source desktop tools built around terminals, optimized for different jobs. A factual comparison.
 ---
 
-Wave Terminal is an open source desktop application and Ferryx is a source-available one (Ferryx License); both put terminals next to other panels. The similarity ends about there. They're built for different jobs: Wave is one powerful workspace terminal that sees your files, while Ferryx is a home for many coding agents running in parallel, each isolated in its own git worktree.
+Wave Terminal is an open source desktop application and Ferryx is also MIT-licensed open source; both put terminals next to other panels. The similarity ends about there. They're built for different jobs: Wave is one powerful workspace terminal that sees your files, while Ferryx is a home for many coding agents running in parallel, each isolated in its own git worktree.
 
 This page sticks to verifiable facts: license, language, documented features, and architecture. No benchmark numbers, because we haven't run any, and the project doesn't publish unmeasured third-party comparisons.
 
 ## The basics
 
-- License: Wave Terminal is Apache-2.0. Ferryx uses the Ferryx License, a source-available license; its source is public and free for individuals and small companies.
+- License: Wave Terminal is Apache-2.0. Ferryx is open source under the MIT License (with trademarks governed separately by `TRADEMARK.md`).
 - Implementation: Wave is written in Go. Ferryx is built with Rust and Tauri v2, contains no Electron, and renders through WGPU on a native child surface.
 - Platforms: Wave runs on macOS, Linux, and Windows. Ferryx ships a macOS arm64 DMG, an x64 Windows installer, and Linux AppImage and .deb packages.
 - Maturity: Wave is an established project with a large user base. Ferryx is early software.
@@ -17,7 +17,7 @@ This page sticks to verifiable facts: license, language, documented features, an
 
 ## What Wave Terminal does
 
-Wave describes itself as "The open source, AI-native terminal that sees your entire workspace" and as "an open-source terminal with superpowers, integrating file previews, file editing, AI, web browsing, and workspace organization." Ferryx, for comparison, is source-available under the Ferryx License.
+Wave describes itself as "The open source, AI-native terminal that sees your entire workspace" and as "an open-source terminal with superpowers, integrating file previews, file editing, AI, web browsing, and workspace organization." Ferryx is also open source, under the MIT License.
 
 Its documented capabilities include:
 
@@ -36,8 +36,8 @@ Ferryx is designed around running multiple coding agents in parallel, each isola
 - A headless Rust PTY daemon owns the pseudoterminals. Closing or reloading the GUI doesn't kill running agent processes.
 - Output is buffered in a ring buffer with monotonic sequence numbers, so a reconnect replays what you missed.
 - Terminal parsing runs through libghostty-vt, with GPU rendering via WGPU on a native child surface.
-- Embedded browser tabs use native WebViews and can be split beside terminal panes.
-- An authenticated mobile remote client renders the terminal with a custom DOM grid, with no xterm.js dependency.
+- Embedded browser tabs use on-demand Chromium (CEF) and can be split beside terminal panes, with `ferryx-browser` MCP/CLI control.
+- A Tauri v2 mobile companion app (`com.ferryx.mobile`, store release pending) pairs over an end-to-end encrypted relay or direct QUIC and renders terminals with a custom DOM grid (no xterm.js).
 
 The [technical architecture](/docs/architecture/) page goes deeper on the internals.
 
@@ -59,4 +59,4 @@ The differences come down to architecture and scope, not to one tool being bette
 
 ## The short version
 
-If you want a mature workspace terminal with SSH, remote file editing, and dashboards, Wave Terminal is the stronger choice today. But if your daily loop is several coding agents running in parallel across git worktrees, with processes that survive GUI restarts, that's the job Ferryx is built for, though it's still early software. Wave Terminal is open source and Ferryx is source-available under the Ferryx License; both are worth a look, and the links above lead to each one.
+If you want a mature workspace terminal with SSH, remote file editing, and dashboards, Wave Terminal is the stronger choice today. But if your daily loop is several coding agents running in parallel across git worktrees, with processes that survive GUI restarts, that's the job Ferryx is built for, though it's still early software. Wave Terminal is Apache-2.0 and Ferryx is MIT; both are worth a look, and the links above lead to each one.

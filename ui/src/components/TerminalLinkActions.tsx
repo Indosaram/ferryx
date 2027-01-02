@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { ExternalLink, Globe, X } from "lucide-react";
+import { Cable, ExternalLink, Globe, X } from "lucide-react";
 
 import { saveBrowserSettings } from "../lib/browserSettings";
 import {
@@ -7,6 +7,8 @@ import {
   TERMINAL_LINK_ACTION_EVENT,
   type TerminalLinkActionRequest,
 } from "../lib/linkRouting";
+import { OPEN_VIA_LOCAL_PORT_FORWARD_LABEL } from "../lib/remoteLocalhostForward";
+import { toastError } from "../lib/toastError";
 import { toast } from "./ui/sonner";
 
 export function TerminalLinkActions() {
@@ -70,7 +72,22 @@ export function TerminalLinkActions() {
               <div className="mt-1 text-[10px] text-muted-foreground">
                 Change later in Settings &gt; Browser &gt; Link Routing.
               </div>
-              <div className="mt-3 flex justify-end gap-2">
+              <div className="mt-3 flex flex-wrap justify-end gap-2">
+                {detail.forwardLocalhost ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      toast.dismiss(t);
+                      void detail.forwardLocalhost?.().catch((error) =>
+                        toastError(error, "Could not open local port forward."),
+                      );
+                    }}
+                    className="flex h-8 items-center gap-1.5 rounded-md border border-primary/50 bg-primary/10 px-2.5 text-[11px] font-medium text-foreground hover:bg-primary/20"
+                  >
+                    <Cable className="size-3.5" />
+                    {OPEN_VIA_LOCAL_PORT_FORWARD_LABEL}
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   onClick={() => void open("external")}

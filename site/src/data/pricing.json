@@ -12,7 +12,7 @@
       "annual_num": 0,
       "machine_limit": 3,
       "extra_host_pack": null,
-      "description": "Every local feature, plus remote access to up to 3 registered machines through the managed relay. Local terminal multiplexing and self-hosted relays stay free under the Ferryx License, a source-available license."
+      "description": "Every local feature, plus remote access to up to 3 registered machines through the managed relay. The desktop app, CLI, mobile app, and self-hosted relay are open source under the MIT License for individuals and companies of any size."
     },
     "pro": {
       "name": "Pro",

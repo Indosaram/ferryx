@@ -23,7 +23,7 @@ import {
 import { MobileSheet } from "./chat/MobileSheet";
 import { EDGE_SWIPE_START_MAX_X } from "./home/useEdgeSwipeBack";
 import { sha256 } from "@noble/hashes/sha2.js";
-import { parseInputControlMessage, type InputAckMessage, type InputResetMessage } from "../lib/terminalProtocol";
+import { parseInputControlMessage, parseSimpleInputAck, type InputAckMessage, type InputResetMessage } from "../lib/terminalProtocol";
 import type { TransportPreference } from "../lib/directPathUpgrade";
 import type { HostEndpoint } from "../state/remoteHostStore";
 import { redactError, redactErrorText } from "./redactUrl";
@@ -252,6 +252,16 @@ const MAX_UNACKED_INPUT_FRAMES = 1_024;
 const INPUT_ACK_CAPABILITY = "inputAckV1";
 /** `inputAck=1` asks a gateway terminal socket for sequenced input; a host without it ignores it. */
 const INPUT_ACK_QUERY_VALUE = "1";
+/** Tight ack expectation window after sending Enter or a submit sequence (single-shot, never polling). */
+export const ENTER_DELIVERY_ACK_TIMEOUT_MS = 250;
+export const ENTER_DELIVERY_WARNING_TEXT = "Typed input may not have arrived";
+
+/** True when `text` carries a submit sequence (Enter / CR / LF) outside a bracketed paste. */
+export function isSubmitInputPayload(text: string): boolean {
+  if (text.length === 0) return false;
+  if (text.startsWith("\x1b[200~") && text.endsWith("\x1b[201~")) return false;
+  return text.includes("\r") || text.includes("\n");
+}
 
 export type AttachRoute = { readonly kind: "direct" | "relay"; readonly origin: string };
 
@@ -1239,6 +1249,82 @@ export function RemoteTerminal({
   const inputAckActiveRef = useRef(false);
   const [heldUnknownInput, setHeldUnknownInput] = useState<string | null>(null);
   const [inputAckBackpressure, setInputAckBackpressure] = useState(false);
+  // Instant Enter delivery verification: single-shot 250ms expectation armed only on Enter/submit,
+  // settled immediately on matching `inputAck` or post-send PTY output delta (never polling).
+  const simpleInputSeqRef = useRef(0);
+  const pendingEnterDeliveryRef = useRef<{
+    readonly seq: number;
+    readonly mode: "sequenced" | "simple";
+    timer: ReturnType<typeof setTimeout> | null;
+  } | null>(null);
+  const unconfirmedEnterSeqRef = useRef<{
+    readonly seq: number;
+    readonly mode: "sequenced" | "simple";
+  } | null>(null);
+  const [enterDeliveryWarning, setEnterDeliveryWarning] = useState(false);
+
+  const clearPendingEnterDelivery = useCallback(() => {
+    const pending = pendingEnterDeliveryRef.current;
+    if (pending?.timer !== null && pending?.timer !== undefined) {
+      clearTimeout(pending.timer);
+    }
+    pendingEnterDeliveryRef.current = null;
+  }, []);
+
+  const settleEnterDelivery = useCallback((mode?: "sequenced" | "simple", confirmedSeq?: number) => {
+    const pending = pendingEnterDeliveryRef.current;
+    if (pending !== null) {
+      const matchesPending =
+        mode === undefined ||
+        (pending.mode === mode && (confirmedSeq === undefined || confirmedSeq >= pending.seq));
+      if (matchesPending) {
+        if (pending.timer !== null) clearTimeout(pending.timer);
+        pendingEnterDeliveryRef.current = null;
+        unconfirmedEnterSeqRef.current = null;
+        setEnterDeliveryWarning(false);
+        return;
+      }
+    }
+    const unconfirmed = unconfirmedEnterSeqRef.current;
+    if (
+      unconfirmed !== null &&
+      (mode === undefined ||
+        (unconfirmed.mode === mode && (confirmedSeq === undefined || confirmedSeq >= unconfirmed.seq)))
+    ) {
+      unconfirmedEnterSeqRef.current = null;
+      setEnterDeliveryWarning(false);
+    }
+  }, []);
+
+  const failPendingEnterDelivery = useCallback(() => {
+    const pending = pendingEnterDeliveryRef.current;
+    if (pending === null) return;
+    if (pending.timer !== null) clearTimeout(pending.timer);
+    pendingEnterDeliveryRef.current = null;
+    unconfirmedEnterSeqRef.current = { seq: pending.seq, mode: pending.mode };
+    setEnterDeliveryWarning(true);
+  }, []);
+
+  const armEnterDelivery = useCallback((seq: number, mode: "sequenced" | "simple") => {
+    clearPendingEnterDelivery();
+    unconfirmedEnterSeqRef.current = null;
+    setEnterDeliveryWarning(false);
+    const entry: {
+      readonly seq: number;
+      readonly mode: "sequenced" | "simple";
+      timer: ReturnType<typeof setTimeout> | null;
+    } = { seq, mode, timer: null };
+    entry.timer = setTimeout(() => {
+      if (pendingEnterDeliveryRef.current !== entry) return;
+      pendingEnterDeliveryRef.current = null;
+      unconfirmedEnterSeqRef.current = { seq: entry.seq, mode: entry.mode };
+      setEnterDeliveryWarning(true);
+    }, ENTER_DELIVERY_ACK_TIMEOUT_MS);
+    pendingEnterDeliveryRef.current = entry;
+  }, [clearPendingEnterDelivery]);
+
+  useEffect(() => clearPendingEnterDelivery, [clearPendingEnterDelivery]);
+
   const { settings, refreshNativePreferences } = useTerminalSettings(
     isTauriRuntime() ? undefined : { baseUrl: transportUrl, token },
   );
@@ -1261,16 +1347,16 @@ export function RemoteTerminal({
     }
   }, []);
 
-  const sendPayload = useCallback((payload: OutboundPayload) => {
+  const sendPayload = useCallback((payload: OutboundPayload): boolean => {
     const byteLength = typeof payload === "string"
       ? new TextEncoder().encode(payload).byteLength
       : payload.byteLength;
-    if (byteLength === 0) return;
+    if (byteLength === 0) return false;
 
     const socket = socketRef.current;
     if (socket && socket.readyState === WebSocket.OPEN && outboundBufferRef.current.length === 0) {
       socket.send(payload);
-      return;
+      return true;
     }
 
     if (outboundBytesRef.current + byteLength > MAX_OUTBOUND_BUFFER_BYTES) {
@@ -1279,12 +1365,13 @@ export function RemoteTerminal({
       setInputOverflow(true);
       onInputOverflow?.(byteLength);
       onInputDrop?.(byteLength);
-      return;
+      return false;
     }
 
     outboundBufferRef.current.push({ data: payload, byteLength });
     outboundBytesRef.current += byteLength;
     setPendingInputBytes(outboundBytesRef.current);
+    return true;
   }, [onInputDrop, onInputOverflow]);
 
   const holdDroppedInput = useCallback((text: string, byteLength: number) => {
@@ -1308,18 +1395,19 @@ export function RemoteTerminal({
     setHeldUnknownInput((prev) => (prev ?? "") + text);
   }, []);
 
-  const sendSequencedInput = useCallback((generation: string, stream: SequencedInputStream, data: string) => {
+  const sendSequencedInput = useCallback((generation: string, stream: SequencedInputStream, data: string): number | null => {
     const byteLength = utf8ByteLength(data);
     if (stream.unacked.length >= MAX_UNACKED_INPUT_FRAMES || stream.unackedBytes + byteLength > MAX_UNACKED_INPUT_BYTES) {
       setInputAckBackpressure(true);
       holdDroppedInput(data, byteLength);
-      return;
+      return null;
     }
     const frame: UnackedInputFrame = { inputSeq: stream.nextSeq, data, payloadSha256: payloadSha256Hex(data), byteLength };
     stream.nextSeq += 1;
     stream.unacked.push(frame);
     stream.unackedBytes += byteLength;
     sendPayload(sequencedWriteFrame(generation, clientInstanceIdRef.current, stream, frame));
+    return frame.inputSeq;
   }, [holdDroppedInput, sendPayload]);
 
   // True while the user has panned the clipped viewport above the cursor under an open keyboard;
@@ -1337,18 +1425,31 @@ export function RemoteTerminal({
       return;
     }
     localScrollPinnedRef.current = false;
+    const text = typeof payload === "string" ? payload : new TextDecoder().decode(payload);
     if (generationRef.current !== null) {
-      const data = typeof payload === "string" ? payload : new TextDecoder().decode(payload);
       const stream = inputStreamRef.current;
       if (inputAckActiveRef.current && stream !== null) {
-        sendSequencedInput(generationRef.current, stream, data);
+        const seq = sendSequencedInput(generationRef.current, stream, text);
+        if (seq !== null && isSubmitInputPayload(text)) {
+          armEnterDelivery(seq, "sequenced");
+        }
         return;
       }
-      sendPayload(JSON.stringify({ type: "remoteWrite", generation: generationRef.current, data }));
+      if (sendPayload(JSON.stringify({ type: "remoteWrite", generation: generationRef.current, data: text }))) {
+        simpleInputSeqRef.current += 1;
+        if (isSubmitInputPayload(text)) {
+          armEnterDelivery(simpleInputSeqRef.current, "simple");
+        }
+      }
       return;
     }
-    sendPayload(payload);
-  }, [holdDroppedInput, sendPayload, sendSequencedInput]);
+    if (sendPayload(payload)) {
+      simpleInputSeqRef.current += 1;
+      if (isSubmitInputPayload(text)) {
+        armEnterDelivery(simpleInputSeqRef.current, "simple");
+      }
+    }
+  }, [armEnterDelivery, holdDroppedInput, sendPayload, sendSequencedInput]);
 
   /** Applies an `inputAck` / `inputReset` from the host to the sequenced-input stream. */
   const applyInputControl = useCallback((control: InputAckMessage | InputResetMessage) => {
@@ -1368,8 +1469,14 @@ export function RemoteTerminal({
         stream.unackedBytes = stream.unacked.reduce((total, frame) => total + frame.byteLength, 0);
         setInputAckBackpressure(false);
       }
+      if (control.committedSeq > 0) {
+        settleEnterDelivery("sequenced", control.committedSeq);
+      }
       return;
     }
+    clearPendingEnterDelivery();
+    unconfirmedEnterSeqRef.current = null;
+    setEnterDeliveryWarning(false);
     const pending = stream?.unacked ?? [];
     if (normalizeInputResetReason(control.reason) === "writeOutcomeUnknown") {
       holdUnknownInput(pending);
@@ -1380,7 +1487,7 @@ export function RemoteTerminal({
     }
     inputStreamRef.current = newInputStream(control.ptyIncarnation, control.nextEpoch);
     setInputAckBackpressure(false);
-  }, [holdDroppedInput, holdUnknownInput]);
+  }, [clearPendingEnterDelivery, holdDroppedInput, holdUnknownInput, settleEnterDelivery]);
 
   /** Binds sequenced input to a socket's `remoteStatus`; an intact stream replays its frames verbatim. */
   const negotiateSequencedInput = useCallback((frame: Record<string, unknown>, generation: string) => {
@@ -1399,10 +1506,15 @@ export function RemoteTerminal({
       return;
     }
     // Another PTY incarnation or epoch: whether the unacknowledged bytes were written is unknown.
-    if (stream !== null) holdUnknownInput(stream.unacked);
+    if (stream !== null) {
+      clearPendingEnterDelivery();
+      unconfirmedEnterSeqRef.current = null;
+      setEnterDeliveryWarning(false);
+      holdUnknownInput(stream.unacked);
+    }
     inputStreamRef.current = newInputStream(handshake.ptyIncarnation, handshake.inputEpoch ?? stream?.inputEpoch ?? 1);
     setInputAckBackpressure(false);
-  }, [holdUnknownInput, sendPayload]);
+  }, [clearPendingEnterDelivery, holdUnknownInput, sendPayload]);
 
   /* Machine controls queue until the `attached` boundary names the generation: resize is
      re-driven by that boundary, while an interrupt or scroll typed in the gap is held
@@ -1632,7 +1744,10 @@ export function RemoteTerminal({
     setDroppedInputBytes(0);
     setHeldDroppedInput("");
     setDockModifiers(NO_DOCK_MODIFIERS);
-  }, [sessionId, activeTabId, stopMomentumScroll]);
+    clearPendingEnterDelivery();
+    unconfirmedEnterSeqRef.current = null;
+    setEnterDeliveryWarning(false);
+  }, [sessionId, activeTabId, stopMomentumScroll, clearPendingEnterDelivery]);
 
   useLayoutEffect(() => {
     // The sequenced-input stream belongs to one PTY session; another session starts its own.
@@ -1992,6 +2107,7 @@ export function RemoteTerminal({
 
     const handleDialFailure = (error: unknown, attemptSeq: number) => {
       if (disposed || attemptSeq !== dialSequence || outcomeGatesRetry) return;
+      failPendingEnterDelivery();
       cancelAttemptObservation();
       pendingCompletion = false;
       identityConfirmed = false;
@@ -2168,6 +2284,7 @@ export function RemoteTerminal({
       const route = attemptRoutes[routeIndex];
       const handshakeBudgetMs = routeIndex < attemptRoutes.length - 1 ? NON_FINAL_ROUTE_BUDGET_MS : HANDSHAKE_TIMEOUT_MS;
       inputAckActiveRef.current = false;
+      simpleInputSeqRef.current = 0;
       if (automatic) {
         reconnectAttempts += 1;
       }
@@ -2346,13 +2463,16 @@ export function RemoteTerminal({
                 const gridFrame = parseGridFrame(wireFrame.payload);
                 if (gridFrame) {
                   presentationSequence += 1;
-                  if (!isTerminalReadyRef.current) {
+                  const wasReady = isTerminalReadyRef.current;
+                  if (!wasReady) {
                     clearHandshakeTimer();
                     isTerminalReadyRef.current = true;
                     backoffAttempt = 0;
                     reconnectAttempts = 0;
                     setConnected(true);
                     flushOutboundBuffer();
+                  } else if (wireFrame.kind === "output") {
+                    settleEnterDelivery();
                   }
                   enqueueGridUpdate((current) => applyGridFrame(current, gridFrame), gridFrame.type === "gridDiff");
                   return;
@@ -2379,6 +2499,11 @@ export function RemoteTerminal({
               const inputControl = parseInputControlMessage(parsed);
               if (inputControl !== null) {
                 applyInputControl(inputControl);
+                return;
+              }
+              const simpleInputAck = parseSimpleInputAck(parsed);
+              if (simpleInputAck !== null) {
+                settleEnterDelivery("simple", simpleInputAck.inputSeq);
                 return;
               }
               if (parsed?.type === "agent_state") {
@@ -2432,6 +2557,7 @@ export function RemoteTerminal({
                   dialEpochRef.current === sequence
                 ) {
                   const code = (parsed.exit as { code?: unknown } | undefined)?.code;
+                  settleEnterDelivery();
                   latestValidatedOutcome = {
                     type: "terminalOutcome",
                     target: { sessionId, backendSessionId: sessionId, daemonEpoch: exitEpoch ?? "" },
@@ -2559,10 +2685,11 @@ export function RemoteTerminal({
           const frame = parseGridFrame(data);
           if (!frame) return;
           presentationSequence += 1;
+          const wasReady = isTerminalReadyRef.current;
 
           // Legacy gateway sockets use the first valid full grid snapshot received on the
           // current request-bound socket as their presentation-ready boundary.
-          if (!machineTransport && !isTerminalReadyRef.current && frame.type === "grid") {
+          if (!machineTransport && !wasReady && frame.type === "grid") {
             clearHandshakeTimer();
             if (!machineTransport) {
               identityConfirmed = true;
@@ -2575,6 +2702,8 @@ export function RemoteTerminal({
               acknowledgeOutcome(socket, null);
             }
             flushOutboundBuffer();
+          } else if (wasReady) {
+            settleEnterDelivery();
           }
           enqueueGridUpdate((current) => applyGridFrame(current, frame), frame.type === "gridDiff");
         };
@@ -3960,6 +4089,30 @@ export function RemoteTerminal({
               <span>Some output was skipped</span>
             </span>
           ) : null}
+        </div>
+      ) : null}
+      {enterDeliveryWarning ? (
+        <div
+          data-testid="remote-terminal-enter-delivery-warning"
+          data-delivery-state="unconfirmed"
+          role="alert"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-chat-border bg-chat-surface px-2.5 py-1.5 text-xs text-status-warning"
+        >
+          <span className="flex items-center gap-1.5">
+            <span className="size-1.5 shrink-0 rounded-full bg-current" aria-hidden="true" />
+            <span>{ENTER_DELIVERY_WARNING_TEXT}</span>
+          </span>
+          <button
+            type="button"
+            data-testid="remote-terminal-dismiss-enter-warning"
+            onClick={() => {
+              unconfirmedEnterSeqRef.current = null;
+              setEnterDeliveryWarning(false);
+            }}
+            className="rounded px-1.5 py-0.5 [@media(pointer:coarse)]:min-h-11 [@media(pointer:coarse)]:px-3 text-chat-foreground-secondary transition-colors hover:text-chat-foreground"
+          >
+            Dismiss
+          </button>
         </div>
       ) : null}
       {heldUnknownInput !== null ? (

@@ -24,6 +24,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 chrono-tz = "0.10"
 cron = "0.15"
 ferryx-calendar = { path = "../ferryx-calendar" }
+ferryx-foundation = { path = "../ferryx-foundation" }
 ferryx-hub-proto = { path = "../ferryx-hub-proto" }
 ferryx-hub-work = { path = "../ferryx-hub-work" }
 libc = "0.2"

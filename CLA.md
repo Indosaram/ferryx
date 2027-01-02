@@ -1,5 +1,13 @@
 # Ferryx Contributor License Agreement
 
+> **Notice (MIT License Transition):** Ferryx has transitioned to the OSI-approved
+> [MIT License](LICENSE). Going forward, contributions are accepted under standard
+> **MIT inbound = outbound** terms (matching GitHub's default contribution terms) and signing a
+> separate CLA is no longer required. The historical CLA 1.0 text below is retained here so
+> existing links and records from earlier releases remain intact.
+
+## Historical CLA (Version 1.0 — Superseded)
+
 Version 1.0
 
 Thank you for contributing to Ferryx. This agreement says what rights you give the maintainer of

@@ -3,6 +3,7 @@
 //! re-exports these modules.
 
 mod client_error;
+pub mod desktop_localhost_forward;
 pub mod direct;
 pub mod direct_connect;
 pub mod direct_metrics;

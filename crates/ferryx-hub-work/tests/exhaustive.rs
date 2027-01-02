@@ -363,7 +363,9 @@ fn follow(sim: &Sim, command: &Command, change: &Change) -> Sim {
                 next.given = 0;
                 next.live.retain(|r| *r != attempt.run_id);
             }
-            RunOutcome::Failed { .. } | RunOutcome::Interrupted { .. } => {
+            RunOutcome::Failed { .. }
+            | RunOutcome::Interrupted { .. }
+            | RunOutcome::Limited { .. } => {
                 next.live.retain(|r| *r != attempt.run_id);
             }
         },
@@ -775,7 +777,9 @@ fn broken_step(
         Command::NotSent { .. }
             | Command::SteerRefused { .. }
             | Command::RunEnded {
-                outcome: RunOutcome::Failed { .. } | RunOutcome::Interrupted { .. },
+                outcome: RunOutcome::Failed { .. }
+                    | RunOutcome::Interrupted { .. }
+                    | RunOutcome::Limited { .. },
                 ..
             }
             | Command::ResolveSend {
@@ -1052,6 +1056,10 @@ fn run_results(scope: &Scope, attempt: &Attempt) -> Vec<Command> {
             failure: failure(),
         },
         RunOutcome::Interrupted { failure: failure() },
+        RunOutcome::Limited {
+            failure: failure(),
+            retry_at_ms: NOW + 1,
+        },
         RunOutcome::Unknown {
             code: "PTY_RUN_LOST".to_owned(),
         },

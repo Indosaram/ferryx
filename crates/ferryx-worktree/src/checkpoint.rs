@@ -24,6 +24,13 @@ use super::temp_index::{is_tree_oid, TempIndex};
 
 /// Namespace every checkpoint ref lives under.
 pub const CHECKPOINT_REF_PREFIX: &str = "refs/ferryx/checkpoints/";
+/// Label prefix for automatic turn-boundary checkpoints. Only checkpoints with this prefix are
+/// subject to automatic retention pruning.
+pub const AUTO_TURN_LABEL_PREFIX: &str = "turn:";
+/// Label prefix for automatic safety snapshots captured immediately before a checkpoint restore.
+pub const AUTO_PRE_RESTORE_LABEL_PREFIX: &str = "auto-pre-restore:";
+/// Default maximum number of automatic turn checkpoints retained per worktree.
+pub const DEFAULT_AUTO_CHECKPOINT_MAX_KEEP: usize = 30;
 /// Upper bound for a sanitized checkpoint label, in characters.
 pub const MAX_LABEL_CHARS: usize = 120;
 
@@ -51,47 +58,99 @@ pub struct WorktreeCheckpoint {
     pub worktree_path: String,
 }
 
-/// Captures `worktree_path` (which must be the top level of a git checkout) into a new anchored
-/// checkpoint. The real index is never written.
-pub fn create_checkpoint(
-    worktree_path: &Path,
-    label: &str,
-    now_ms: u64,
-) -> Result<WorktreeCheckpoint, WorktreeError> {
-    let root = checkout_root(worktree_path)?;
-    let worktree_key = worktree_key(&root)?;
-    let label = sanitize_label(label);
+/// Result of restoring a worktree checkpoint, paired with the automatic pre-restore safety
+/// checkpoint captured before the working tree was modified.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreCheckpointResult {
+    /// The checkpoint whose tree was restored onto the checkout.
+    #[serde(flatten)]
+    pub restored: WorktreeCheckpoint,
+    /// Automatic pre-restore safety snapshot (`auto-pre-restore:<id>`) allowing the restore itself
+    /// to be undone.
+    pub safety_checkpoint: WorktreeCheckpoint,
+}
 
+/// Returns true when `label` identifies an automatic per-turn checkpoint (`turn:...`).
+pub fn is_auto_turn_checkpoint_label(label: &str) -> bool {
+    label.starts_with(AUTO_TURN_LABEL_PREFIX)
+}
+
+/// Returns true when `label` identifies an automatic pre-restore safety checkpoint.
+pub fn is_auto_pre_restore_checkpoint_label(label: &str) -> bool {
+    label.starts_with(AUTO_PRE_RESTORE_LABEL_PREFIX)
+}
+
+/// Normalizes a turn label under [`AUTO_TURN_LABEL_PREFIX`] while redacting secrets/control chars.
+pub fn format_auto_turn_label(turn_label: &str) -> String {
+    let trimmed = turn_label.trim();
+    let suffix_raw = trimmed
+        .strip_prefix(AUTO_TURN_LABEL_PREFIX)
+        .unwrap_or(trimmed)
+        .trim();
+    let sanitized = if suffix_raw.is_empty() {
+        "auto".to_string()
+    } else {
+        sanitize_label(suffix_raw)
+    };
+    let max_suffix = MAX_LABEL_CHARS.saturating_sub(AUTO_TURN_LABEL_PREFIX.chars().count());
+    let bounded: String = sanitized.chars().take(max_suffix).collect();
+    let final_suffix = bounded.trim();
+    if final_suffix.is_empty() {
+        format!("{AUTO_TURN_LABEL_PREFIX}auto")
+    } else {
+        format!("{AUTO_TURN_LABEL_PREFIX}{final_suffix}")
+    }
+}
+
+fn system_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| {
+            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+        })
+}
+
+fn snapshot_working_tree(root: &Path) -> Result<(String, Option<String>), WorktreeError> {
     let index = TempIndex::new().map_err(|error| ipc_to_worktree("temporary index", error))?;
-    let parent = head_commit(&root)?;
-    if index.seed_from_git_index(&root) {
+    let parent = head_commit(root)?;
+    if index.seed_from_git_index(root) {
         // Warm stat-cache path: `add -A` only hashes files whose stat metadata differs from the
         // copied `.git/index`. Fall back to `read-tree HEAD` if the copied index cannot be used
         // (for example, split-index repositories).
-        if index_run(&index, &root, &["add", "-A", "--", "."]).is_err() {
+        if index_run(&index, root, &["add", "-A", "--", "."]).is_err() {
             let _ = std::fs::remove_file(&index.path);
             if parent.is_some() {
-                index_run(&index, &root, &["read-tree", "HEAD"])?;
+                index_run(&index, root, &["read-tree", "HEAD"])?;
             }
-            index_run(&index, &root, &["add", "-A", "--", "."])?;
+            index_run(&index, root, &["add", "-A", "--", "."])?;
         }
     } else {
         if parent.is_some() {
             // Tracked files that also match `.gitignore` stay in the snapshot only when the index
             // starts from HEAD; `add -A` then records every modification and deletion.
-            index_run(&index, &root, &["read-tree", "HEAD"])?;
+            index_run(&index, root, &["read-tree", "HEAD"])?;
         }
-        index_run(&index, &root, &["add", "-A", "--", "."])?;
+        index_run(&index, root, &["add", "-A", "--", "."])?;
     }
-    let tree_oid = index_run(&index, &root, &["write-tree"])?
-        .trim()
-        .to_string();
+    let tree_oid = index_run(&index, root, &["write-tree"])?.trim().to_string();
     if !is_tree_oid(&tree_oid) {
         return Err(WorktreeError::ParseError(
             "git write-tree did not return a tree id".into(),
         ));
     }
+    Ok((tree_oid, parent))
+}
 
+fn commit_and_anchor_tree(
+    root: &Path,
+    worktree_key: &str,
+    tree_oid: String,
+    parent: Option<String>,
+    label: String,
+    now_ms: u64,
+) -> Result<WorktreeCheckpoint, WorktreeError> {
+    let index = TempIndex::new().map_err(|error| ipc_to_worktree("temporary index", error))?;
     let subject = format!("{SUBJECT_PREFIX}{label}");
     let trailers = format!("{WORKTREE_TRAILER}{worktree_key}\n{CREATED_TRAILER}{now_ms}");
     let identity_name = format!("user.name={CHECKPOINT_IDENT_NAME}");
@@ -109,7 +168,7 @@ pub fn create_checkpoint(
         args.extend(["-p", parent]);
     }
     args.extend(["-m", subject.as_str(), "-m", trailers.as_str()]);
-    let commit_oid = index_run(&index, &root, &args)?.trim().to_string();
+    let commit_oid = index_run(&index, root, &args)?.trim().to_string();
     if !is_tree_oid(&commit_oid) {
         return Err(WorktreeError::ParseError(
             "git commit-tree did not return a commit id".into(),
@@ -122,7 +181,7 @@ pub fn create_checkpoint(
     // An all-zero old value makes the update fail instead of overwriting an existing ref.
     let must_not_exist = "0".repeat(commit_oid.len());
     run_git(
-        &root,
+        root,
         &[
             "update-ref",
             "-m",
@@ -141,8 +200,116 @@ pub fn create_checkpoint(
         parent_oid: parent,
         label,
         created_ms: now_ms,
-        worktree_path: worktree_key,
+        worktree_path: worktree_key.to_string(),
     })
+}
+
+/// Captures `worktree_path` (which must be the top level of a git checkout) into a new anchored
+/// checkpoint. The real index is never written.
+pub fn create_checkpoint(
+    worktree_path: &Path,
+    label: &str,
+    now_ms: u64,
+) -> Result<WorktreeCheckpoint, WorktreeError> {
+    let root = checkout_root(worktree_path)?;
+    let worktree_key = worktree_key(&root)?;
+    let label = sanitize_label(label);
+    let (tree_oid, parent) = snapshot_working_tree(&root)?;
+    commit_and_anchor_tree(&root, &worktree_key, tree_oid, parent, label, now_ms)
+}
+
+/// Captures an automatic per-turn checkpoint for `worktree_path` using [`AUTO_TURN_LABEL_PREFIX`],
+/// pruning older automatic turn checkpoints beyond [`DEFAULT_AUTO_CHECKPOINT_MAX_KEEP`].
+///
+/// Skips cleanly (`Ok(None)`) when:
+/// - `worktree_path` is not an existing git worktree checkout root, or
+/// - the current working tree OID already matches the most recent checkpoint for this worktree
+///   (deduplicating repeated clean or unchanged turns without creating redundant refs).
+///
+/// The first turn on a clean checkout (`HEAD`) is still captured once so that the turn can be
+/// rewound after the agent edits files; subsequent unchanged turns on `HEAD` deduplicate cleanly.
+pub fn create_auto_turn_checkpoint(
+    worktree_path: &Path,
+    turn_label: &str,
+    now_ms: u64,
+) -> Result<Option<WorktreeCheckpoint>, WorktreeError> {
+    create_auto_turn_checkpoint_with_retention(
+        worktree_path,
+        turn_label,
+        now_ms,
+        DEFAULT_AUTO_CHECKPOINT_MAX_KEEP,
+    )
+}
+
+/// [`create_auto_turn_checkpoint`] with an explicit retention limit `max_keep`.
+pub fn create_auto_turn_checkpoint_with_retention(
+    worktree_path: &Path,
+    turn_label: &str,
+    now_ms: u64,
+    max_keep: usize,
+) -> Result<Option<WorktreeCheckpoint>, WorktreeError> {
+    let root = match checkout_root(worktree_path) {
+        Ok(root) => root,
+        Err(
+            WorktreeError::NotAGitRepository { .. }
+            | WorktreeError::WorktreeNotFound { .. }
+            | WorktreeError::PathOutsideWorkspace { .. }
+            | WorktreeError::InvalidPath { .. },
+        ) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if max_keep == 0 {
+        let _ = prune_auto_checkpoints(&root, 0)?;
+        return Ok(None);
+    }
+    let key = worktree_key(&root)?;
+    let (tree_oid, parent) = snapshot_working_tree(&root)?;
+    let existing = list_checkpoints(&root, Some(&root))?;
+    if existing
+        .first()
+        .is_some_and(|latest| latest.tree_oid == tree_oid)
+    {
+        return Ok(None);
+    }
+    let label = format_auto_turn_label(turn_label);
+    let created = commit_and_anchor_tree(&root, &key, tree_oid, parent, label, now_ms)?;
+    let _ = prune_auto_checkpoints(&root, max_keep)?;
+    Ok(Some(created))
+}
+
+/// Prunes older automatic turn checkpoints (`turn:...`) for `worktree_path`, keeping the newest
+/// `max_keep`. User-created checkpoints and `auto-pre-restore:` safety snapshots are never deleted.
+/// Returns the checkpoints that were deleted, or an empty list if `worktree_path` is not a git
+/// worktree.
+pub fn prune_auto_checkpoints(
+    worktree_path: &Path,
+    max_keep: usize,
+) -> Result<Vec<WorktreeCheckpoint>, WorktreeError> {
+    let root = match checkout_root(worktree_path) {
+        Ok(root) => root,
+        Err(
+            WorktreeError::NotAGitRepository { .. }
+            | WorktreeError::WorktreeNotFound { .. }
+            | WorktreeError::PathOutsideWorkspace { .. }
+            | WorktreeError::InvalidPath { .. },
+        ) => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let checkpoints = list_checkpoints(&root, Some(&root))?;
+    let mut kept = 0usize;
+    let mut pruned = Vec::new();
+    for checkpoint in checkpoints {
+        if !is_auto_turn_checkpoint_label(&checkpoint.label) {
+            continue;
+        }
+        if kept < max_keep {
+            kept += 1;
+            continue;
+        }
+        delete_checkpoint(&root, &checkpoint.ref_name)?;
+        pruned.push(checkpoint);
+    }
+    Ok(pruned)
 }
 
 /// Lists the repository's checkpoints, newest first. With `worktree_path`, only checkpoints taken
@@ -180,14 +347,17 @@ pub fn list_checkpoints(
     Ok(checkpoints)
 }
 
-/// Puts `worktree_path` back to the checkpoint's tree: files the checkpoint has are restored
-/// byte-for-byte, non-ignored files it does not have are deleted. Ignored files, `.git` and the
-/// real index are left exactly as they were. Only refs under [`CHECKPOINT_REF_PREFIX`] that were
-/// taken from this same checkout are accepted.
-pub fn restore_checkpoint(
+/// Puts `worktree_path` back to the checkpoint's tree after automatically capturing a pre-restore
+/// safety checkpoint (`auto-pre-restore:<id>`) so the restore itself is always reversible.
+///
+/// Files the checkpoint has are restored byte-for-byte, non-ignored files it does not have are
+/// deleted. Ignored files, `.git` and the real index are left exactly as they were. Only refs
+/// under [`CHECKPOINT_REF_PREFIX`] that were taken from this same checkout are accepted.
+pub fn restore_checkpoint_with_safety(
     worktree_path: &Path,
     ref_name: &str,
-) -> Result<WorktreeCheckpoint, WorktreeError> {
+    now_ms: u64,
+) -> Result<RestoreCheckpointResult, WorktreeError> {
     validate_checkpoint_ref(ref_name)?;
     let root = checkout_root(worktree_path)?;
     let key = worktree_key(&root)?;
@@ -204,12 +374,33 @@ pub fn restore_checkpoint(
         )));
     }
 
+    // Capture a pre-restore safety snapshot before touching any file on disk.
+    // `checkpoint.id` was validated by `validate_checkpoint_ref` (digits + `-` + 8 hex),
+    // so building the exact label directly avoids PIN redaction mangling 6-digit substrings.
+    let (pre_tree_oid, pre_parent) = snapshot_working_tree(&root)?;
+    let safety_label = format!("{AUTO_PRE_RESTORE_LABEL_PREFIX}{}", checkpoint.id);
+    let safety_checkpoint =
+        commit_and_anchor_tree(&root, &key, pre_tree_oid, pre_parent, safety_label, now_ms)?;
+
     let index = TempIndex::new().map_err(|error| ipc_to_worktree("temporary index", error))?;
     if !try_selective_restore(&index, &root, &tree_oid)? {
         let _ = std::fs::remove_file(&index.path);
         full_restore(&index, &root, &tree_oid)?;
     }
-    Ok(checkpoint)
+    Ok(RestoreCheckpointResult {
+        restored: checkpoint,
+        safety_checkpoint,
+    })
+}
+
+/// Convenience wrapper around [`restore_checkpoint_with_safety`] using the system clock and
+/// returning the restored checkpoint metadata.
+pub fn restore_checkpoint(
+    worktree_path: &Path,
+    ref_name: &str,
+) -> Result<WorktreeCheckpoint, WorktreeError> {
+    restore_checkpoint_with_safety(worktree_path, ref_name, system_now_ms())
+        .map(|result| result.restored)
 }
 
 fn load_checkpoint_ref(root: &Path, ref_name: &str) -> Result<WorktreeCheckpoint, WorktreeError> {
@@ -1049,5 +1240,158 @@ mod tests {
         println!(
             "10WH_BENCH checkpoint_files=2000 create_ms={create_ms:.2} restore_ms={restore_ms:.2}"
         );
+    }
+
+    #[test]
+    fn restore_captures_reversible_pre_restore_safety_checkpoint() {
+        let (_temp, manager) = setup_test_repo();
+        let root = manager.repo_root().to_path_buf();
+        fs::write(root.join("README.md"), "# before restore\n").unwrap();
+        let target = create_checkpoint(&root, "stable-v1", 100_000).unwrap();
+
+        fs::write(root.join("README.md"), "# dirty uncommitted work\n").unwrap();
+        fs::write(root.join("unsaved.txt"), "do not lose me\n").unwrap();
+
+        let outcome =
+            restore_checkpoint_with_safety(&root, &target.ref_name, 1_765_000_000_500).unwrap();
+        assert_eq!(outcome.restored.ref_name, target.ref_name);
+        assert_eq!(
+            outcome.safety_checkpoint.label,
+            format!("{AUTO_PRE_RESTORE_LABEL_PREFIX}{}", target.id),
+            "6-digit timestamp in target id must not be redacted"
+        );
+        assert!(is_auto_pre_restore_checkpoint_label(
+            &outcome.safety_checkpoint.label
+        ));
+        assert_eq!(
+            fs::read_to_string(root.join("README.md")).unwrap(),
+            "# before restore\n"
+        );
+        assert!(!root.join("unsaved.txt").exists());
+
+        // Restoring the safety snapshot recovers the exact pre-restore checkout state.
+        let undone = restore_checkpoint_with_safety(
+            &root,
+            &outcome.safety_checkpoint.ref_name,
+            1_765_000_000_600,
+        )
+        .unwrap();
+        assert_eq!(
+            undone.safety_checkpoint.label,
+            format!(
+                "{AUTO_PRE_RESTORE_LABEL_PREFIX}{}",
+                outcome.safety_checkpoint.id
+            )
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("README.md")).unwrap(),
+            "# dirty uncommitted work\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("unsaved.txt")).unwrap(),
+            "do not lose me\n"
+        );
+    }
+
+    #[test]
+    fn auto_turn_checkpoint_deduplicates_clean_and_dirty_trees_and_skips_non_git() {
+        // Non-git directory skips cleanly with Ok(None).
+        let plain = tempfile::TempDir::new().unwrap();
+        assert_eq!(
+            create_auto_turn_checkpoint(plain.path(), "claude", 10).unwrap(),
+            None
+        );
+        assert!(prune_auto_checkpoints(plain.path(), 5).unwrap().is_empty());
+
+        let (_temp, manager) = setup_test_repo();
+        let root = manager.repo_root().to_path_buf();
+
+        // First turn on clean checkout (HEAD) captures the baseline tree once so Turn 1 is rewindable.
+        let first = create_auto_turn_checkpoint(&root, "claude", 100)
+            .unwrap()
+            .expect("first turn checkpoint should be created");
+        assert_eq!(first.label, "turn:claude");
+        assert!(is_auto_turn_checkpoint_label(&first.label));
+
+        // Second turn with working tree still matching HEAD and previous checkpoint skips (dedup).
+        assert_eq!(
+            create_auto_turn_checkpoint(&root, "claude", 200).unwrap(),
+            None
+        );
+
+        // Mutating the tree allows the next turn to capture a new checkpoint.
+        fs::write(root.join("README.md"), "# turn 2 edit\n").unwrap();
+        let second = create_auto_turn_checkpoint(&root, "turn:codex", 300)
+            .unwrap()
+            .expect("dirty working tree should create a new turn checkpoint");
+        assert_eq!(second.label, "turn:codex");
+        assert_ne!(second.tree_oid, first.tree_oid);
+
+        // Unchanged dirty tree deduplicates cleanly.
+        assert_eq!(
+            create_auto_turn_checkpoint(&root, "codex", 400).unwrap(),
+            None
+        );
+
+        // Only two checkpoints exist in total.
+        assert_eq!(list_checkpoints(&root, Some(&root)).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn prune_auto_checkpoints_cleans_only_old_turn_snapshots_and_preserves_user_and_safety_labels()
+    {
+        let (_temp, manager) = setup_test_repo();
+        let root = manager.repo_root().to_path_buf();
+
+        // User-created manual checkpoint #1.
+        fs::write(root.join("README.md"), "manual-1\n").unwrap();
+        let manual_old = create_checkpoint(&root, "milestone-1", 10).unwrap();
+
+        // Create 5 distinct auto-turn checkpoints (using retention larger than 5 first).
+        let mut turn_cps = Vec::new();
+        for i in 1..=5u64 {
+            fs::write(root.join("README.md"), format!("turn-state-{i}\n")).unwrap();
+            let cp = create_auto_turn_checkpoint_with_retention(
+                &root,
+                &format!("agent-{i}"),
+                100 + i,
+                10,
+            )
+            .unwrap()
+            .expect("each distinct tree creates a turn checkpoint");
+            turn_cps.push(cp);
+        }
+
+        // User-created manual checkpoint #2.
+        fs::write(root.join("README.md"), "manual-2\n").unwrap();
+        let manual_new = create_checkpoint(&root, "before-merge", 200).unwrap();
+
+        // Trigger a restore to create an auto-pre-restore safety checkpoint.
+        let restore_outcome =
+            restore_checkpoint_with_safety(&root, &manual_old.ref_name, 300).unwrap();
+
+        // Prune automatic turn checkpoints keeping only the newest 2.
+        let pruned = prune_auto_checkpoints(&root, 2).unwrap();
+        assert_eq!(pruned.len(), 3);
+        let pruned_refs: HashSet<String> = pruned.iter().map(|cp| cp.ref_name.clone()).collect();
+        for old_turn in &turn_cps[..3] {
+            assert!(
+                pruned_refs.contains(&old_turn.ref_name),
+                "expected old turn checkpoint {} to be pruned",
+                old_turn.label
+            );
+        }
+
+        let remaining = list_checkpoints(&root, Some(&root)).unwrap();
+        let remaining_refs: HashSet<String> =
+            remaining.iter().map(|cp| cp.ref_name.clone()).collect();
+        // Both manual checkpoints AND the pre-restore safety checkpoint MUST survive.
+        assert!(remaining_refs.contains(&manual_old.ref_name));
+        assert!(remaining_refs.contains(&manual_new.ref_name));
+        assert!(remaining_refs.contains(&restore_outcome.safety_checkpoint.ref_name));
+        // The newest 2 auto-turn checkpoints MUST survive.
+        assert!(remaining_refs.contains(&turn_cps[3].ref_name));
+        assert!(remaining_refs.contains(&turn_cps[4].ref_name));
+        assert_eq!(remaining.len(), 5);
     }
 }

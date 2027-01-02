@@ -2,7 +2,11 @@ import { DEFAULT_TERMINAL_FONT_STACK } from "./tauri";
 import type { RemotePreferenceTarget } from "./remoteClient";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { getMigratedItem, TERMINAL_SETTINGS_STORAGE_KEY } from "./storageKeys";
+import {
+  getMigratedItem,
+  TERMINAL_PERSIST_SCROLLBACK_STORAGE_KEY,
+  TERMINAL_SETTINGS_STORAGE_KEY,
+} from "./storageKeys";
 import {
   applyTerminalOverrides,
   getTerminalPreferences,
@@ -19,6 +23,8 @@ export type TerminalSettings = {
   scrollback: number;
   /** Local override for idle scrollback compression; `null` follows Ghostty (default on). */
   scrollbackCompression: boolean | null;
+  /** Local override for persisting redacted scrollback tails across restarts; `null` follows daemon default (on). */
+  persistScrollbackAcrossReboots: boolean | null;
   shell: string | null;
   rightClickAction: TerminalRightClickAction;
 };
@@ -31,6 +37,7 @@ export type EffectiveTerminalSettings = {
   fontSize: number;
   scrollback: number;
   scrollbackCompression: boolean;
+  persistScrollbackAcrossReboots: boolean;
   cursorStyle: "bar" | "block" | "underline";
   theme: TerminalThemeColors;
   fontFamilySource: TerminalSettingSource;
@@ -40,7 +47,7 @@ export type EffectiveTerminalSettings = {
 
 export type ResolvedTerminalSettings = EffectiveTerminalSettings;
 
-export { TERMINAL_SETTINGS_STORAGE_KEY };
+export { TERMINAL_PERSIST_SCROLLBACK_STORAGE_KEY, TERMINAL_SETTINGS_STORAGE_KEY };
 export const TERMINAL_BACKGROUND_STORAGE_KEY = "ferryx.terminal.background";
 export const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = {
   fontFamily: null,
@@ -48,6 +55,7 @@ export const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = {
   fontSize: null,
   scrollback: 50_000,
   scrollbackCompression: null,
+  persistScrollbackAcrossReboots: null,
   shell: null,
   rightClickAction: "context-menu",
 };
@@ -102,26 +110,51 @@ export const FALLBACK_PREFERENCES: TerminalPreferences = {
   defaultShell: null,
   scrollback: 50_000,
   scrollbackCompression: true,
+  persistScrollbackAcrossReboots: true,
 };
+
+function parseStoredBooleanKey(raw: string | null): boolean | null {
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  return null;
+}
 
 export function loadTerminalSettings(storage: Pick<Storage, "getItem" | "setItem"> | null = browserStorage()): TerminalSettings {
   if (!storage) return DEFAULT_TERMINAL_SETTINGS;
+  const dedicatedPersist = parseStoredBooleanKey(
+    (() => {
+      try {
+        return storage.getItem(TERMINAL_PERSIST_SCROLLBACK_STORAGE_KEY);
+      } catch {
+        return null;
+      }
+    })(),
+  );
   try {
     const raw = getMigratedItem(TERMINAL_SETTINGS_STORAGE_KEY, storage);
-    if (!raw) return DEFAULT_TERMINAL_SETTINGS;
+    if (!raw) {
+      return dedicatedPersist === null
+        ? DEFAULT_TERMINAL_SETTINGS
+        : { ...DEFAULT_TERMINAL_SETTINGS, persistScrollbackAcrossReboots: dedicatedPersist };
+    }
     const stored = JSON.parse(raw) as Partial<TerminalSettings> & { version?: unknown };
     if (stored.version !== TERMINAL_SETTINGS_VERSION && stored.scrollback === LEGACY_DEFAULT_SCROLLBACK) {
       delete stored.scrollback;
     }
+    if (dedicatedPersist !== null) {
+      stored.persistScrollbackAcrossReboots = dedicatedPersist;
+    }
     return normalizeTerminalSettings(stored);
   } catch {
-    return DEFAULT_TERMINAL_SETTINGS;
+    return dedicatedPersist === null
+      ? DEFAULT_TERMINAL_SETTINGS
+      : { ...DEFAULT_TERMINAL_SETTINGS, persistScrollbackAcrossReboots: dedicatedPersist };
   }
 }
 
 export function saveTerminalSettings(
   next: Partial<TerminalSettings>,
-  storage: Pick<Storage, "setItem"> | null = browserStorage(),
+  storage: (Pick<Storage, "setItem"> & Partial<Pick<Storage, "removeItem">>) | null = browserStorage(),
 ): TerminalSettings {
   const normalized = normalizeTerminalSettings(next);
   try {
@@ -129,6 +162,14 @@ export function saveTerminalSettings(
       TERMINAL_SETTINGS_STORAGE_KEY,
       JSON.stringify({ ...normalized, version: TERMINAL_SETTINGS_VERSION }),
     );
+    if (typeof normalized.persistScrollbackAcrossReboots === "boolean") {
+      storage?.setItem(
+        TERMINAL_PERSIST_SCROLLBACK_STORAGE_KEY,
+        String(normalized.persistScrollbackAcrossReboots),
+      );
+    } else {
+      storage?.removeItem?.(TERMINAL_PERSIST_SCROLLBACK_STORAGE_KEY);
+    }
   } catch {
   }
   if (typeof window !== "undefined") {
@@ -195,6 +236,9 @@ export function resolveTerminalSettings(
     scrollbackCompression: typeof local.scrollbackCompression === "boolean"
       ? local.scrollbackCompression
       : nativePreferences.scrollbackCompression ?? true,
+    persistScrollbackAcrossReboots: typeof local.persistScrollbackAcrossReboots === "boolean"
+      ? local.persistScrollbackAcrossReboots
+      : nativePreferences.persistScrollbackAcrossReboots ?? true,
     cursorStyle,
     theme: nativePreferences.theme ?? DEFAULT_TERMINAL_THEME,
     fontFamilySource: localFontFamily ? "local" : ghosttyImported ? "ghostty" : "fallback",
@@ -222,6 +266,7 @@ async function syncNativeOverrides(settings: TerminalSettings): Promise<void> {
     // The default is "unset": let the native side keep Ghostty's own scrollback-limit.
     scrollback: settings.scrollback === DEFAULT_TERMINAL_SETTINGS.scrollback ? null : settings.scrollback,
     scrollbackCompression: settings.scrollbackCompression,
+    persistScrollbackAcrossReboots: settings.persistScrollbackAcrossReboots,
   };
   const serialized = JSON.stringify(payload);
   if (pushedOverrides === serialized) return;
@@ -287,7 +332,12 @@ export function useTerminalSettings(remote?: RemotePreferenceTarget) {
       if (detail) setLocalSettings(normalizeTerminalSettings(detail));
     };
     const handleStorage = (event: StorageEvent) => {
-      if (event.key === TERMINAL_SETTINGS_STORAGE_KEY) setLocalSettings(loadTerminalSettings());
+      if (
+        event.key === TERMINAL_SETTINGS_STORAGE_KEY ||
+        event.key === TERMINAL_PERSIST_SCROLLBACK_STORAGE_KEY
+      ) {
+        setLocalSettings(loadTerminalSettings());
+      }
     };
     window.addEventListener(TERMINAL_SETTINGS_EVENT, handleSettings);
     window.addEventListener("storage", handleStorage);
@@ -333,6 +383,9 @@ function normalizeTerminalSettings(settings: Partial<TerminalSettings>): Termina
       : null,
     scrollback: clampInteger(settings.scrollback, DEFAULT_TERMINAL_SETTINGS.scrollback, SCROLLBACK_MIN, SCROLLBACK_MAX),
     scrollbackCompression: typeof settings.scrollbackCompression === "boolean" ? settings.scrollbackCompression : null,
+    persistScrollbackAcrossReboots: typeof settings.persistScrollbackAcrossReboots === "boolean"
+      ? settings.persistScrollbackAcrossReboots
+      : null,
     shell: normalizeOptionalString(settings.shell),
     rightClickAction: normalizeRightClickAction(settings.rightClickAction),
   };

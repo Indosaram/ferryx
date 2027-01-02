@@ -26,6 +26,7 @@ export interface TerminalSectionProps {
   shell?: string | null;
   scrollback?: number;
   scrollbackCompression?: boolean;
+  persistScrollbackAcrossReboots?: boolean;
   source: string;
   sourcePath: string | null;
   onFontFamily: (fontFamily: string) => void;
@@ -34,6 +35,7 @@ export interface TerminalSectionProps {
   onShell?: (shell: string | null) => void;
   onScrollback?: (scrollback: number) => void;
   onScrollbackCompression?: (enabled: boolean) => void;
+  onPersistScrollbackAcrossReboots?: (enabled: boolean) => void;
   onUseImported: () => void;
 }
 

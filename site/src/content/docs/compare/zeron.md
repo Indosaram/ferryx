@@ -1,40 +1,40 @@
 ---
 title: "Ferryx vs Zeron: Two Native Control Planes for Coding Agents"
-description: Zeron is an MIT-licensed native Rust control plane for coding agents with optional multi-device sync. Compare it with Ferryx on architecture, sync and worktrees.
+description: Zeron is an MIT-licensed native Rust control plane for coding agents with optional multi-device sync. Compare it with Ferryx on architecture and worktrees.
 draft: false
 ---
 
-[Zeron](https://github.com/zeronsh/zeron) is a native control plane for Claude Code, Codex, Cursor, Devin and other coding agents. Its desktop app is built on zgx, native Rust with a hot-reloading Luau UI, it runs locally by default, and signing in adds multi-device sync. It is MIT-licensed. [Ferryx](https://github.com/Indosaram/ferryx) is a source-available desktop terminal workspace where each agent runs in a terminal pane, optionally in its own git worktree. Neither bundles Chromium.
+[Zeron](https://github.com/zeronsh/zeron) is an MIT-licensed native control plane for Claude Code, Codex, Cursor, Devin, and other coding agents. Its desktop app is built on `zgx` — native Rust with a hot-reloading Luau UI and embedded Ghostty — runs locally by default with no account required, and adds multi-device sync when you sign in. [Ferryx](https://github.com/Indosaram/ferryx) is an MIT-licensed desktop terminal workspace in Rust on Tauri v2 where each agent runs in a native `libghostty-vt`/WGPU terminal pane, optionally in a managed git worktree.
 
-Facts as of 2026-12-08: checked on 2026-12-08 against the Zeron [README](https://github.com/zeronsh/zeron), its [ARCHITECTURE.md](https://github.com/zeronsh/zeron/blob/main/ARCHITECTURE.md) and release [v0.3.27](https://github.com/zeronsh/zeron/releases/tag/v0.3.27) (2026-12-08). Ferryx facts are from [v2026.1203.1](https://github.com/Indosaram/ferryx/releases/latest) and the [product facts](/docs/facts/) page. Anything marked "not stated by the project" was not found in the project's own site, repository or release notes on that day.
+Facts as of 2027-01-02: checked on 2027-01-02 against the Zeron [README](https://github.com/zeronsh/zeron), its [ARCHITECTURE.md](https://github.com/zeronsh/zeron/blob/main/ARCHITECTURE.md), and release [v0.3.41](https://github.com/zeronsh/zeron/releases/tag/v0.3.41) (2027-01-02). Ferryx facts are from [v2026.1229.1](https://github.com/Indosaram/ferryx/releases/tag/v2026.1229.1) and the [product facts](/docs/facts/) page. Anything marked "not stated by the project" was not found in the project's own site, repository or release notes on that day.
 
 ## Availability at a glance
 
 | | Ferryx | Zeron |
 | :--- | :--- | :--- |
-| Platforms | macOS arm64 DMG, Windows x64 (Microsoft Store or installer), Linux AppImage and .deb, headless `ferryx-cli` on Linux | macOS Apple silicon (13+), Windows, Linux; headless CLI on Linux; native iOS and Android clients ([README](https://github.com/zeronsh/zeron), [architecture](https://github.com/zeronsh/zeron/blob/main/ARCHITECTURE.md)) |
-| Shell | Tauri v2 with the OS webview; terminals parsed by libghostty-vt and drawn by WGPU | zgx: native Rust host with a hot-reloading Luau UI ([README](https://github.com/zeronsh/zeron)) |
-| Agents | Any CLI agent; status detection ships for <!-- agents:count -->16<!-- /agents:count --> | Claude Code, Codex, Cursor, OpenCode, Devin, Grok, Hermes, Pi, Antigravity, Muse Code and fx ([README](https://github.com/zeronsh/zeron)) |
-| Worktrees | Managed worktrees at `.ferryx-worktrees/<workspace-id>/<slug>`, jailed to the repository root | The engine owns repos and worktrees, with checkout-diff sync ([architecture](https://github.com/zeronsh/zeron/blob/main/ARCHITECTURE.md)) |
-| After a restart | Closing the window keeps sessions; a daemon or host restart ends processes, and supported agents resume their conversation in a new pane | The headless installer runs the engine as a service that survives reboots; whether running agents resume is not stated by the project ([README](https://github.com/zeronsh/zeron)) |
-| Remote and mobile | Authenticated mobile app; relay traffic end-to-end encrypted, plaintext refused by default | Optional sign-in syncs sessions through Cloudflare Durable Objects; devices on one account are trusted peers ([architecture](https://github.com/zeronsh/zeron/blob/main/ARCHITECTURE.md)); end-to-end encryption of synced data is not stated by the project |
-| License | Ferryx License, source-available; free for individuals and companies under 50 people and USD 5M revenue | MIT ([README](https://github.com/zeronsh/zeron)) |
+| Platforms | macOS arm64 DMG, Windows x64 (Microsoft Store or installer), Linux AppImage and `.deb`, headless `ferryx-cli`, Tauri mobile (store pending) | macOS Apple Silicon (13+), Windows x64, Linux x64/arm64; headless Linux VPS daemon; published iOS App Store and Android apps ([README](https://github.com/zeronsh/zeron), [v0.3.41](https://github.com/zeronsh/zeron/releases/tag/v0.3.41)) |
+| Shell & terminal | Tauri v2 UI shell; native `libghostty-vt` FFI + WGPU desktop terminal; on-demand Chromium (CEF) for browser tabs | `zgx`: pure native Rust host with hot-reloading Luau UI and embedded Ghostty; no webview or Chromium ([README](https://github.com/zeronsh/zeron)) |
+| Agents | Any CLI agent in PTYs (status detection for <!-- agents:count -->16<!-- /agents:count -->, OSC 7501); hidden-pane `PaneHost` supervisor across macOS, Linux, and Windows | Structured protocols for Claude Code, Codex, Cursor, OpenCode, Devin, Grok, Hermes, Pi, Oh My Pi, Antigravity, Muse Code and fx ([README](https://github.com/zeronsh/zeron)) |
+| Worktrees & review | Managed worktrees at `.ferryx-worktrees/<workspace-id>/<slug>`, jailed to repo root; no diff viewer or Git write UI | Engine-owned repos and worktrees (`~/.zeron/worktrees`) with unified diff, turn snapshots, and `gh` PR inspection ([architecture](https://github.com/zeronsh/zeron/blob/main/ARCHITECTURE.md)) |
+| After a restart | Closing the window keeps sessions; daemon handover keeps PTYs across upgrades; after crash/reboot, Ferryx reopens interrupted shells and resumes supported agents | Headless installer runs the engine as a service surviving reboots; whether running agent processes resume automatically is not stated by the project ([README](https://github.com/zeronsh/zeron)) |
+| Remote & mobile | End-to-end encrypted Noise IK relay (self-hostable) + P2P QUIC; Tauri mobile with native APNs/FCM + Sealed Push + Live Activities (store pending) | Optional sign-in syncs Loro CRDT sessions via Cloudflare Durable Objects with edge APNs push and published native mobile apps ([architecture](https://github.com/zeronsh/zeron/blob/main/ARCHITECTURE.md)); end-to-end encryption of synced data is not stated by the project |
+| License & telemetry | MIT License (OSI open source; trademarks in `TRADEMARK.md`); zero third-party telemetry | MIT; no third-party product analytics found ([README](https://github.com/zeronsh/zeron)) |
 
 ## Where the two actually differ
 
-**Chat or terminal.** Zeron's engine runs agents and keeps sessions and workspace metadata as Loro CRDT documents, so you start an agent on one device and follow or drive it from another. Ferryx runs each agent's own terminal UI and reads its output for status.
+**Native Rust/Luau UI vs. Tauri + expanded platform.** Zeron replaces webviews completely with its own Rust/Luau `zgx` UI, yielding a pure-native experience with hot-reloading plugins, themes, and templates. Ferryx uses Tauri v2 for desktop chrome while rendering terminals natively through `libghostty-vt` and WGPU, and expands around the terminal with on-demand Chromium (CEF) browser tabs (`ferryx-browser` MCP), a zero-read Agent Vault (`ferryx-vault`), cross-platform P2P remote desktop and agent computer use (`ferryx-rd`), and a multi-channel supervisor hub.
 
-**Sync model.** Zeron is local-only until you sign in; then devices on the same account can read and write each other's workspace files, and the README asks you to sign in only devices you trust. Ferryx pairs machines through an account and relays end-to-end encrypted traffic, with a direct QUIC path when both sides trust each other.
+**Sync model.** Zeron works offline with no account until you sign in; signed-in devices sync sessions as Loro CRDT documents through Cloudflare Durable Objects. Ferryx pairs machines through an account and relays Noise IK end-to-end encrypted traffic (with a self-hostable `ferryx-relay` binary) that upgrades opportunistically to direct P2P QUIC.
 
-**Mobile.** Zeron ships native iOS and Android clients on a shared Rust core. Ferryx's mobile client is an authenticated web app.
+**Mobile.** Zeron already publishes native iOS App Store and Android apps on a shared Rust core. Ferryx's Tauri v2 mobile companion ships native APNs/FCM Sealed Push, iOS Live Activities, and CarPlay/Android Auto in source, but its store publication is still pending.
 
 ## What Zeron does better
 
-Zeron's native mobile apps, its plugin, template and theme support in a hot-reloading Luau UI, and its broad agent list are things Ferryx doesn't match. It works without any account or network by default, and its MIT license is OSI open source, which the Ferryx License is not.
+Zeron's pure-native `zgx` shell with zero webview/Chromium, hot-reloading Luau plugins/themes/templates, built-in diff pane and turn snapshots, published iOS and Android apps, zero-account local default, make it one of the strongest native peers in this category (both tools are MIT-licensed).
 
 ## When Zeron is the better choice
 
-Choose Zeron if you want agent conversations that follow you across devices, including native phone apps. Ferryx fits better when you want every agent's own terminal UI, with managed worktrees and an end-to-end encrypted relay.
+Choose Zeron if you want a pure-native control plane with published mobile apps, Luau extensibility, CRDT multi-device sync, and built-in diff review. Choose Ferryx when you want each agent's own real terminal UI with daemon-to-daemon upgrade handovers, a self-hostable end-to-end encrypted relay with direct QUIC, a zero-read Agent Vault, an agent-drivable Chromium browser, or cross-platform remote desktop and computer use.
 
 ## Where to read next
 

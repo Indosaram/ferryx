@@ -12,10 +12,6 @@ use ferryx_browser::browser::agent::catalog;
 pub use ferryx_browser::browser::agent::grants;
 pub use ferryx_browser::browser::agent::limits;
 pub use ferryx_browser_host::browser::agent::authority;
-#[cfg(all(
-    feature = "desktop",
-    any(target_os = "windows", target_os = "macos", target_os = "linux")
-))]
 pub use ferryx_browser_host::browser::agent::cdp;
 #[cfg(all(
     feature = "desktop",
@@ -33,6 +29,7 @@ pub use ferryx_browser_host::browser::agent::client;
     any(target_os = "windows", target_os = "macos", target_os = "linux")
 ))]
 pub use ferryx_browser_host::browser::agent::daemon_host;
+pub use ferryx_browser_host::browser::agent::external_chrome;
 #[cfg(all(
     test,
     feature = "desktop",
