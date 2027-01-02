@@ -339,12 +339,14 @@ describe("markdown", () => {
 
   it("links to files open the file at its line, others leave the app, and strange ones are refused", async () => {
     const opened = jest.spyOn(Linking, "openURL").mockResolvedValue(undefined);
+    // A press event of the test library needs a responder, which a text inside another text does not show.
+    const follow = (text: string) => act(async () => screen.getByText(text).props.onPress());
     const { phone } = await answerWith("[code](src/a.ts:12) [site](https://a.test/) [bad](javascript:alert)");
-    await fireEvent.press(screen.getByText("site"));
+    await follow("site");
     expect(opened).toHaveBeenCalledWith("https://a.test/");
-    await fireEvent.press(screen.getByText("bad"));
+    await follow("bad");
     expect(opened).toHaveBeenCalledTimes(1);
-    await fireEvent.press(screen.getByText("code"));
+    await follow("code");
     expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "FileViewer", params: { path: "src/a.ts", line: 12, place: { sessionId: "one" } } });
   });
 });
