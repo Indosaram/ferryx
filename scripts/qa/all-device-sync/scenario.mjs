@@ -3,7 +3,7 @@
 //   phones ----+                 +-- relay and account server
 //   machine a -+-- gate (port) --+
 //   machine b -+                 each machine: daemon, desktop app, X server, D-Bus, directories
-import { appendFileSync, closeSync, copyFileSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, closeSync, copyFileSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 import net from 'node:net';
@@ -177,6 +177,10 @@ export async function scenario({ cluster, plan, options, report }) {
     // The machine's daemon runs already, and the app is not to hand it over by itself.
     delete env.FERRYX_DAEMON_SUPERVISOR_NAME;
     if (options['new-app']) env.ADS_BIN = path.dirname(plan.binaries.ferryx);
+    // The app writes which pane it attached and detached, and why, under its temporary directory only when asked.
+    env.FERRYX_SWITCH_DEBUG = '1';
+    env.TMPDIR = `/tmp/ads-sd-${plan.runId}-${name}`;
+    mkdirSync(env.TMPDIR, { recursive: true });
     const port = reserveFreePort();
     const driver = start(`driver-${name}-${generation}`, [plan.tools.tauriDriver,
       '--port', String(port), '--native-port', String(reserveFreePort()), '--native-driver', plan.tools.webKitWebDriver], { env, cwd: machine.project });
@@ -999,6 +1003,13 @@ export async function scenario({ cluster, plan, options, report }) {
     stopping = true;
     for (const socket of recordings) socket.destroy();
     for (const client of clients) await client.close().catch(() => {});
+    for (const { name, env } of clients.filter((client) => client instanceof Desktop)) {
+      if (!existsSync(env.TMPDIR)) continue;
+      for (const file of readdirSync(env.TMPDIR).filter((entry) => entry.startsWith('ferryx-switch-debug'))) {
+        copyFileSync(path.join(env.TMPDIR, file), path.join(evidence, 'logs', `${name}-${file}`));
+      }
+      rmSync(env.TMPDIR, { recursive: true, force: true });
+    }
     for (const [role, { layout }] of cluster.machines) {
       // Where the stand-in for the service manager keeps the output of each successor.
       const units = path.join(layout.root, 'xdg/systemd/units');
