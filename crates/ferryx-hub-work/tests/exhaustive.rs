@@ -503,14 +503,12 @@ fn issue(sim: &Sim, command: &Command, defect: Defect) -> Result<Change, Refusal
     Ok(change)
 }
 
-fn told(block: &Block) -> bool {
-    // His own pause is answered by the command that asked for it.
-    block.kind == BlockKind::OwnerPause || block.told_at_ms.is_some()
-}
-
 /// The rules that hold after every commit.
 fn broken(sim: &Sim) -> Option<&'static str> {
     let w = &sim.work;
+    if let Some(rule) = ferryx_hub_work::rules::broken_rule(w) {
+        return Some(rule);
+    }
     if w.run.is_some() && !matches!(w.phase, Phase::Sending | Phase::Running) {
         return Some("a run is open where its end cannot be recorded");
     }
@@ -520,16 +518,6 @@ fn broken(sim: &Sim) -> Option<&'static str> {
         .any(|d| d.state == DispatchState::Uncertain);
     let unknown = w.has_block(BlockKind::UnknownSend);
     for b in &w.blocks {
-        if b.kind.releaser() == Releaser::Owner {
-            if !told(b) {
-                return Some("an owner block has no notice");
-            }
-        } else if b.escalate_at_ms.is_none() {
-            return Some("a block has neither a notice nor a limit");
-        }
-        if matches!(b.reference, Some(BlockRef::Request(_))) && w.run.is_none() {
-            return Some("a live question outlived its run");
-        }
         if let Some(BlockRef::Dependency(d)) = &b.reference {
             if !w.waits.iter().any(|wait| wait.dependency == *d) {
                 return Some("a dependency block has no wait");
@@ -537,34 +525,9 @@ fn broken(sim: &Sim) -> Option<&'static str> {
         }
     }
     if w.phase.is_final() {
-        if !w.blocks.is_empty() {
-            return Some("finished work has an open block");
-        }
         if !w.dispatches.is_empty() || w.run.is_some() || !w.waits.is_empty() {
             return Some("finished work has an open dispatch, run or wait");
         }
-    }
-    let ready: Vec<_> = w
-        .dispatches
-        .iter()
-        .filter(|d| d.state == DispatchState::Ready)
-        .collect();
-    if ready.len() > 1
-        || ready
-            .iter()
-            .any(|d| d.request.revision != w.request_revision)
-    {
-        return Some("more than one ready dispatch, or a stale one");
-    }
-    let nothing = w
-        .blocks
-        .iter()
-        .any(|b| b.reference == Some(BlockRef::NothingToSend));
-    if w.phase == Phase::Queued && ready.len() != usize::from(!nothing) {
-        return Some("queued work without exactly one ready dispatch");
-    }
-    if w.dispatches.len() - ready.len() > 1 {
-        return Some("two attempts in flight");
     }
     if uncertain != unknown {
         return Some("an uncertain dispatch and unknown_send disagree");
@@ -609,13 +572,6 @@ fn broken(sim: &Sim) -> Option<&'static str> {
     }
     if w.phase == Phase::Sending && (w.run.is_none() || w.attempt().is_none()) {
         return Some("sending without a claim");
-    }
-    if w.phase == Phase::Running
-        && !w.is_observed()
-        && !(w.run.is_some() && w.attempt().is_some())
-        && w.blocks.is_empty()
-    {
-        return Some("running with no live attempt and no block");
     }
     if w.phase == Phase::Queued && w.is_observed() {
         return Some("queued work still bound to the owner's session");

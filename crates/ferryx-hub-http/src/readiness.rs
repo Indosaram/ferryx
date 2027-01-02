@@ -197,13 +197,19 @@ pub const DISPATCH_STALL_WINDOW_DAYS: i64 = 7;
 pub const DISPATCH_START_GRACE_MINUTES: i64 = 15;
 /// An enabled cron job with at least this many failures in a row is `CRON_JOB_FAILING`.
 pub const CRON_FAILING_THRESHOLD: i64 = 3;
-/// An action-loop item still `enqueued` after this long is `ACTION_LOOP_UNDELIVERED`.
+/// An action-loop item still `enqueued` and undelivered after this long is
+/// `ACTION_LOOP_UNDELIVERED`; so is one closed as `unanswered`.
 pub const ACTION_LOOP_UNDELIVERED_HOURS: i64 = 24;
+/// An owner notice not accepted after this long is `NOTICE_UNDELIVERED`.
+pub const NOTICE_UNDELIVERED_MINUTES: i64 = 15;
 
 pub const SUPERVISOR_DISPATCH_STALLED: &str = "SUPERVISOR_DISPATCH_STALLED";
 pub const CRON_JOB_PAUSED: &str = "CRON_JOB_PAUSED";
 pub const CRON_JOB_FAILING: &str = "CRON_JOB_FAILING";
 pub const ACTION_LOOP_UNDELIVERED: &str = "ACTION_LOOP_UNDELIVERED";
+pub const WORK_RULE_BROKEN: &str = "WORK_RULE_BROKEN";
+pub const WORK_STUCK: &str = "WORK_STUCK";
+pub const NOTICE_UNDELIVERED: &str = "NOTICE_UNDELIVERED";
 
 /// One failing liveness check: a stable code, the number of rows behind it, and a
 /// one-line explanation for the owner.
@@ -214,14 +220,29 @@ pub struct LivenessIssue {
     pub detail: String,
 }
 
-/// Every liveness check: the database pipelines. Model choice and fallback are the core's
-/// settings, which setup status reports, so nothing here judges them. An empty list means nothing is stuck; any entry
-/// makes hub status `degraded`.
+/// Every liveness check: the database pipelines and the watchdog's work-rule violations. Model
+/// choice and fallback are the core's settings, which setup status reports, so nothing here judges
+/// them. An empty list means nothing is stuck; any entry makes hub status `degraded`.
 pub async fn liveness(
     pool: &sqlx::SqlitePool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<LivenessIssue> {
-    pipeline_issues(pool, now).await
+    let mut issues = pipeline_issues(pool, now).await;
+    issues.extend(rule_break_issue(&crate::supervisor::watchdog::rule_breaks()));
+    issues
+}
+
+/// Goals the watchdog last found breaking a work rule, as `(goal_id, rule)` pairs.
+fn rule_break_issue(breaks: &[(String, String)]) -> Option<LivenessIssue> {
+    let listed: Vec<String> = breaks
+        .iter()
+        .map(|(goal_id, rule)| format!("{goal_id}: {rule}"))
+        .collect();
+    (!listed.is_empty()).then(|| LivenessIssue {
+        code: WORK_RULE_BROKEN,
+        count: listed.len() as i64,
+        detail: format!("work rule(s) broken: {}", listed.join(", ")),
+    })
 }
 
 /// The database checks. A query that fails (a table missing on an old schema) skips its check
@@ -243,7 +264,63 @@ pub async fn pipeline_issues(
         Ok(issue) => issues.extend(issue),
         Err(error) => tracing::warn!(%error, "readiness: action loop check skipped"),
     }
+    match work_stuck(pool, now).await {
+        Ok(issue) => issues.extend(issue),
+        Err(error) => tracing::warn!(%error, "readiness: stuck work check skipped"),
+    }
+    match notice_undelivered(pool, now).await {
+        Ok(issue) => issues.extend(issue),
+        Err(error) => tracing::warn!(%error, "readiness: work notice check skipped"),
+    }
     issues
+}
+
+/// Open blocks past their limit that do not wait for the owner, counted by kind. A due
+/// objection window is not stuck work: it finishes the goal.
+async fn work_stuck(
+    pool: &sqlx::SqlitePool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<LivenessIssue>, sqlx::Error> {
+    let kinds: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT kind, COUNT(*) FROM work_blocks
+          WHERE closed_at_ms IS NULL AND releaser <> 'owner' AND kind <> 'objection_window'
+            AND escalate_at_ms < ?
+          GROUP BY kind ORDER BY kind",
+    )
+    .bind(now.timestamp_millis())
+    .fetch_all(pool)
+    .await?;
+    let count: i64 = kinds.iter().map(|(_, count)| count).sum();
+    let listed: Vec<String> = kinds
+        .iter()
+        .map(|(kind, count)| format!("{kind} {count}"))
+        .collect();
+    Ok((count > 0).then(|| LivenessIssue {
+        code: WORK_STUCK,
+        count,
+        detail: format!("work block(s) past their limit: {}", listed.join(", ")),
+    }))
+}
+
+/// Owner notices still not accepted 15 minutes after they were written.
+async fn notice_undelivered(
+    pool: &sqlx::SqlitePool,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<LivenessIssue>, sqlx::Error> {
+    let cutoff = now - chrono::Duration::minutes(NOTICE_UNDELIVERED_MINUTES);
+    let late: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM work_outbox WHERE accepted_at_ms IS NULL AND created_at_ms < ?",
+    )
+    .bind(cutoff.timestamp_millis())
+    .fetch_one(pool)
+    .await?;
+    Ok((late > 0).then(|| LivenessIssue {
+        code: NOTICE_UNDELIVERED,
+        count: late,
+        detail: format!(
+            "{late} owner notice(s) undelivered for more than {NOTICE_UNDELIVERED_MINUTES} minutes"
+        ),
+    }))
 }
 
 /// Dispatches claimed in the last seven days (outside the start grace) of which none reached
@@ -306,22 +383,30 @@ async fn cron_issues(pool: &sqlx::SqlitePool) -> Result<Vec<LivenessIssue>, sqlx
     Ok(issues)
 }
 
-/// Action-loop items still `enqueued` (never delivered) after 24 h.
+/// Action-loop items still `enqueued` and never delivered after 24 h, and those the lead was
+/// handed twice without a result (closed as `unanswered`, until retention drops them).
 async fn action_loop_undelivered(
     pool: &sqlx::SqlitePool,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<Option<LivenessIssue>, sqlx::Error> {
     let cutoff = (now - chrono::Duration::hours(ACTION_LOOP_UNDELIVERED_HOURS)).to_rfc3339();
-    let stale: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM action_loop_outcomes WHERE status = 'enqueued' AND enqueued_at < ?",
+    let (stale, unanswered): (i64, i64) = sqlx::query_as(
+        "SELECT COALESCE(SUM(status = 'enqueued' AND delivered_at_ms IS NULL
+                             AND enqueued_at < ?), 0),
+                COALESCE(SUM(status = 'failed' AND result IS 'unanswered'), 0)
+           FROM action_loop_outcomes",
     )
     .bind(&cutoff)
     .fetch_one(pool)
     .await?;
-    Ok((stale > 0).then(|| LivenessIssue {
+    let count = stale + unanswered;
+    Ok((count > 0).then(|| LivenessIssue {
         code: ACTION_LOOP_UNDELIVERED,
-        count: stale,
-        detail: format!("{stale} action-loop item(s) enqueued for more than 24h without delivery"),
+        count,
+        detail: format!(
+            "{stale} action-loop item(s) enqueued for more than 24h without delivery, \
+             {unanswered} closed unanswered"
+        ),
     }))
 }
 
@@ -1329,6 +1414,103 @@ mod tests {
         let issues = pipeline_issues(&pool, now).await;
         assert_eq!(codes(&issues), vec![ACTION_LOOP_UNDELIVERED]);
         assert_eq!(issues[0].count, 2);
+    }
+
+    #[tokio::test]
+    async fn delivered_items_are_not_undelivered_but_unanswered_ones_count() {
+        let pool = liveness_pool().await;
+        let now = chrono::Utc::now();
+        seed_outcome(&pool, "with-lead", "enqueued", &ago(now, 60 * 25)).await;
+        sqlx::query("UPDATE action_loop_outcomes SET delivered_at_ms = ?")
+            .bind(now.timestamp_millis())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(pipeline_issues(&pool, now).await.is_empty());
+
+        seed_outcome(&pool, "ignored", "failed", &ago(now, 60)).await;
+        sqlx::query(
+            "UPDATE action_loop_outcomes SET result = 'unanswered' WHERE item_key = 'ignored'",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let issues = pipeline_issues(&pool, now).await;
+        assert_eq!(codes(&issues), vec![ACTION_LOOP_UNDELIVERED]);
+        assert_eq!(issues[0].count, 1);
+    }
+
+    async fn seed_block(pool: &sqlx::SqlitePool, goal: &str, kind: &str, releaser: &str, at: i64) {
+        sqlx::query(
+            "INSERT INTO work_blocks(goal_id, kind, releaser, goal_revision, opened_at_ms,
+                    escalate_at_ms, notice_key)
+             VALUES(?, ?, ?, 1, 0, ?, ?)",
+        )
+        .bind(goal)
+        .bind(kind)
+        .bind(releaser)
+        .bind(at)
+        .bind(goal)
+        .execute(pool)
+        .await
+        .expect("seed block");
+    }
+
+    #[tokio::test]
+    async fn overdue_blocks_are_stuck_by_kind_unless_the_owner_or_the_window_releases_them() {
+        let pool = liveness_pool().await;
+        let now = chrono::Utc::now();
+        let past = now.timestamp_millis() - 1;
+        seed_block(&pool, "g1", "owner_pause", "owner", past).await;
+        seed_block(&pool, "g2", "objection_window", "clock", past).await;
+        seed_block(&pool, "g3", "capacity", "capacity", now.timestamp_millis() + 60_000).await;
+        assert!(pipeline_issues(&pool, now).await.is_empty());
+
+        seed_block(&pool, "g4", "capacity", "capacity", past).await;
+        seed_block(&pool, "g5", "child_goal", "dependency", past).await;
+        seed_block(&pool, "g6", "child_goal", "dependency", past).await;
+        let issues = pipeline_issues(&pool, now).await;
+        assert_eq!(codes(&issues), vec![WORK_STUCK]);
+        assert_eq!(issues[0].count, 3);
+        assert!(issues[0].detail.ends_with("capacity 1, child_goal 2"));
+    }
+
+    #[tokio::test]
+    async fn a_notice_unaccepted_past_the_limit_is_undelivered() {
+        let pool = liveness_pool().await;
+        let now = chrono::Utc::now();
+        let old = (now - chrono::Duration::minutes(NOTICE_UNDELIVERED_MINUTES + 1))
+            .timestamp_millis();
+        for (key, created, accepted) in [
+            ("fresh", now.timestamp_millis(), None),
+            ("accepted", old, Some(old)),
+            ("late", old, None),
+        ] {
+            sqlx::query(
+                "INSERT INTO work_outbox(notice_key, goal_id, goal_revision, kind, payload,
+                        created_at_ms, next_attempt_at_ms, accepted_at_ms)
+                 VALUES(?, 'g1', 1, 'done', '{}', ?, ?, ?)",
+            )
+            .bind(key)
+            .bind(created)
+            .bind(created)
+            .bind(accepted)
+            .execute(&pool)
+            .await
+            .expect("seed notice");
+        }
+        let issues = pipeline_issues(&pool, now).await;
+        assert_eq!(codes(&issues), vec![NOTICE_UNDELIVERED]);
+        assert_eq!(issues[0].count, 1);
+    }
+
+    #[test]
+    fn broken_work_rules_name_their_goals() {
+        assert_eq!(rule_break_issue(&[]), None);
+        let issue = rule_break_issue(&[("g1".to_owned(), "ready_rule".to_owned())])
+            .expect("one broken rule");
+        assert_eq!((issue.code, issue.count), (WORK_RULE_BROKEN, 1));
+        assert!(issue.detail.contains("g1: ready_rule"));
     }
 
     // -----------------------------------------------------------------------------------

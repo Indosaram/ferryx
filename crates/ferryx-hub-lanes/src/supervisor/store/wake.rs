@@ -153,16 +153,3 @@ pub async fn report(
     rt.poke_wakes();
     Ok(wake)
 }
-
-/// Persists an explicit deadline for `goal_id`; it wakes the goal once `due_at` passes.
-pub async fn schedule_deadline(
-    pool: &SqlitePool,
-    rt: &SupervisorRuntime,
-    goal_id: &str,
-    deadline_id: &str,
-    due_at: DateTime<Utc>,
-) -> Result<PendingWake, SupervisorError> {
-    let wake = enqueue_wake(pool, rt, goal_id, WakeCause::Deadline, deadline_id, due_at).await?;
-    rt.poke_wakes();
-    Ok(wake)
-}

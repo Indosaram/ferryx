@@ -119,7 +119,7 @@ pub(super) fn overdue(tx: &mut Tx, block_id: u64) -> Result<(), Refusal> {
             tx.notify(&format!("{block_id}:late"), NoticeKind::Late(kind));
         }
         Some(told) => {
-            if block.reminded || told.saturating_add(limits::REMINDER_DELAY_MS) > tx.now {
+            if block.reminded || told.saturating_add(limits::effective_ms(limits::REMINDER_DELAY_MS)) > tx.now {
                 return Err(Refusal::InvalidCommand("no reminder is due"));
             }
             tx.emit(Effect::BlockReminded { id: block_id });

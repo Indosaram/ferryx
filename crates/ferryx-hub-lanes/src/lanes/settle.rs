@@ -23,9 +23,8 @@
 //! intent in one transaction, and a failure or an objection sends the goal back to its worker.
 //! Model grading is advisory input and never a settlement by itself.
 //!
-//! The window is durable on the lane row (`claim_objection_until`, migration 0064). Its close is
-//! driven by [`super::settle_driver::DueDriver`], which sleeps until the earliest deadline and is
-//! woken by each new claim (never a poll).
+//! The window is durable on the lane row (`claim_objection_until`, migration 0064). Goal windows
+//! and any other lane's are closed by the hub's watchdog through [`settle_due`].
 use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
@@ -161,7 +160,6 @@ pub async fn claim_done(
         transition(pool, key, LaneStatus::DoneClaimed, Some(CLAIM_REASON)).await?;
     }
     announce_claim(pool, key, request.evidence, close_at, request.advisory).await?;
-    rt.due_signal().notify_one();
     Ok(Claim {
         close_at,
         announced: true,
@@ -248,7 +246,7 @@ pub async fn object_claim(
 
 /// A lane (row `lanes`) whose live goal has an open block besides its objection window, a pause
 /// among them. Its claim waits for that to be released.
-pub(super) const HELD_GOAL_CLAIM: &str =
+const HELD_GOAL_CLAIM: &str =
     "EXISTS(SELECT 1 FROM supervisor_goals g JOIN work_blocks b ON b.goal_id = g.goal_id
       WHERE g.lane_key = lanes.key AND g.phase NOT IN ('done','cancelled')
         AND b.closed_at_ms IS NULL AND b.kind <> 'objection_window')";
@@ -274,8 +272,7 @@ pub async fn settle_claim(
 #[derive(Clone, Copy)]
 pub struct Settler<'a> {
     pub pool: &'a SqlitePool,
-    /// The hub generation the settlement runs in: a reopened window pokes its due driver and
-    /// its goal wakes.
+    /// The hub generation the settlement runs in: a reopened goal pokes its wakes.
     pub runtime: &'a crate::supervisor::SupervisorRuntime,
     pub stopper: Option<&'a dyn SessionStopper>,
 }
@@ -407,4 +404,78 @@ async fn object(
 ) -> Result<Settlement> {
     object_claim(pool, rt, key, &reasons).await?;
     Ok(Settlement::Objected { reasons })
+}
+
+/// Finishes every live lane that holds a current close intent, without re-running any check: a
+/// crash between a goal's committed completion and the lane's own transition resumes here, and
+/// so does one after a settled goal claim moved its lane `verified_done` in the completing
+/// transaction but before its session was stopped and its worktree removed.
+/// Returns how many closes were finished; one that fails is logged and left for the next pass.
+pub async fn resume_recorded_close_intents(
+    pool: &SqlitePool,
+    stopper: Option<&dyn SessionStopper>,
+) -> Result<u64> {
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT key FROM lanes WHERE close_intent_json IS NOT NULL
+            AND (status IN ('working','blocked','not_done','done_claimed')
+                 OR (status = 'verified_done' AND EXISTS (
+                     SELECT 1 FROM lane_owned_worktrees w
+                      WHERE w.lane_key = lanes.key AND w.state = 'registered'
+                        AND w.host_id IS NULL)))",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut resumed = 0;
+    for key in keys {
+        if close_intent(pool, &key).await?.is_none() {
+            continue;
+        }
+        let request = CloseRequest {
+            key: &key,
+            reason: SETTLED_REASON,
+            resumed: true,
+            stopper,
+        };
+        match finish_close(pool, request).await {
+            Ok(()) => resumed += 1,
+            Err(error) => tracing::warn!(lane = %key, %error, "a recorded close was not resumed"),
+        }
+    }
+    Ok(resumed)
+}
+
+/// Settles every lane whose objection window closed by `now` and that nothing holds. False when
+/// one could not be settled and has to be tried again.
+pub async fn settle_due(settler: Settler<'_>, now: DateTime<Utc>) -> Result<bool> {
+    let sql = format!(
+        "SELECT key, cwd, claim_objection_until FROM lanes
+          WHERE status = 'done_claimed' AND claim_objection_until IS NOT NULL
+            AND close_intent_json IS NULL AND NOT {HELD_GOAL_CLAIM}
+          ORDER BY claim_objection_until ASC"
+    );
+    let rows: Vec<(String, String, String)> = sqlx::query_as(&sql).fetch_all(settler.pool).await?;
+    let mut all = true;
+    for (key, cwd, until) in rows {
+        // An unreadable time is due: a claim never waits for good.
+        if DateTime::parse_from_rfc3339(&until).is_ok_and(|at| at > now) {
+            continue;
+        }
+        let target = SettleTarget {
+            key: &key,
+            cwd: &cwd,
+        };
+        match settler.settle_claim(target, now).await {
+            Ok(settlement) => tracing::info!(
+                lane = %key,
+                passed = settlement.passed(),
+                detail = %settlement.detail(),
+                "a claim's objection window closed"
+            ),
+            Err(error) => {
+                all = false;
+                tracing::warn!(lane = %key, %error, "a claim was not settled");
+            }
+        }
+    }
+    Ok(all)
 }

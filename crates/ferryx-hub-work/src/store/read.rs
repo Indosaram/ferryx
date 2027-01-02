@@ -111,7 +111,7 @@ pub async fn overdue(conn: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Ove
         let limit: Option<i64> = row.try_get("escalate_at_ms")?;
         let passed = limit.is_some_and(|at| at <= now_ms);
         let reminder = !row.try_get::<bool, _>("reminded")?
-            && told.is_some_and(|at| at.saturating_add(limits::REMINDER_DELAY_MS) <= now_ms);
+            && told.is_some_and(|at| at.saturating_add(limits::effective_ms(limits::REMINDER_DELAY_MS)) <= now_ms);
         // A setup failure is retried exactly when the clock retry would be accepted; every
         // other limit is acted on once: the notice, or `Finish` for an objection window.
         let act = passed
@@ -137,6 +137,37 @@ pub async fn overdue(conn: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Ove
     .await?;
     due.extend(late.into_iter().map(|goal_id| Overdue::Phase { goal_id }));
     Ok(due)
+}
+
+/// Stored work that breaks a rule of [`crate::rules`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleBreak {
+    pub goal_id: String,
+    pub rule: &'static str,
+}
+
+/// Checks every open goal, and every finished one that still has an open block.
+///
+/// # Errors
+/// Storage errors and unreadable rows.
+pub async fn broken_rules(conn: &mut SqliteConnection) -> Result<Vec<RuleBreak>, StoreError> {
+    let goals: Vec<String> = sqlx::query_scalar(
+        "SELECT g.goal_id FROM supervisor_goals g
+          WHERE g.phase NOT IN ('done','cancelled')
+             OR EXISTS(SELECT 1 FROM work_blocks b
+                        WHERE b.goal_id = g.goal_id AND b.closed_at_ms IS NULL)
+          ORDER BY g.goal_id",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut broken = Vec::new();
+    for goal_id in goals {
+        let work = load(conn, &goal_id).await?;
+        if let Some(rule) = crate::rules::broken_rule(&work) {
+            broken.push(RuleBreak { goal_id, rule });
+        }
+    }
+    Ok(broken)
 }
 
 /// A send that is claimed, started or in doubt.

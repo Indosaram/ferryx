@@ -169,7 +169,7 @@ pub async fn next_due(
            SELECT next_attempt_at_ms FROM work_outbox WHERE accepted_at_ms IS NULL)
           WHERE at > ?2",
     )
-    .bind(limits::REMINDER_DELAY_MS)
+    .bind(limits::effective_ms(limits::REMINDER_DELAY_MS))
     .bind(now_ms)
     .fetch_one(conn)
     .await?)

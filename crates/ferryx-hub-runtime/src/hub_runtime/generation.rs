@@ -374,24 +374,37 @@ pub fn spawn_supervisor_wakes(
     ))
 }
 
-/// Settles every done claim when its objection window closes, whether or not the lane has a
-/// supervisor goal: it sleeps until the earliest `claim_objection_until` and is woken by a claim.
-pub fn spawn_claim_due_driver(
+/// The supervisor's watchdog for this hub generation: enforces block limits, objection windows,
+/// phase deadlines, spaced retries, and periodic work-rule checks.
+pub fn spawn_supervisor_watchdog(
     launch: &HubLaunch,
     supervisor: &Arc<ferryx_hub::supervisor::SupervisorRuntime>,
+    mut converted: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
-    let stopper: std::sync::Arc<dyn ferryx_hub::lanes::settle_stop::SessionStopper> =
-        std::sync::Arc::new(ferryx_hub::lanes::settle_stop::AgentControlStopper(
-            launch.bridge.clone(),
-        ));
-    let driver = ferryx_hub::lanes::settle_driver::DueDriver::new(
-        launch.hub.pool.clone(),
-        Arc::clone(supervisor),
-        Some(stopper),
+    let pool = launch.hub.pool.clone();
+    let supervisor = Arc::clone(supervisor);
+    let stopper: Arc<dyn ferryx_hub::lanes::settle_stop::SessionStopper> = Arc::new(
+        ferryx_hub::lanes::settle_stop::AgentControlStopper(launch.bridge.clone()),
     );
-    ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(
-        driver.run(supervisor.due_signal()),
-    ))
+    ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(async move {
+        let _ = converted.wait_for(|done| *done).await;
+        ferryx_hub::supervisor::watchdog::run(pool, supervisor, Some(stopper)).await;
+    }))
+}
+
+/// The supervisor's notice relay for this hub generation: delivers committed `work_outbox`
+/// notices through the report gate and marks acceptance transactionally.
+pub fn spawn_supervisor_notice_relay(
+    launch: &HubLaunch,
+    supervisor: &Arc<ferryx_hub::supervisor::SupervisorRuntime>,
+    mut converted: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    let pool = launch.hub.pool.clone();
+    let supervisor = Arc::clone(supervisor);
+    ferryx_foundation::task::spawn(ferryx_hub::running_bot::carry(async move {
+        let _ = converted.wait_for(|done| *done).await;
+        ferryx_hub::supervisor::notice_relay::run(pool, supervisor).await;
+    }))
 }
 
 /// Re-arms the owner answer obligations a stop left open: every `owner_answer_obligations` row
@@ -710,7 +723,7 @@ pub async fn spawn_generation(
         launch,
         &supervisor,
         idle,
-        converted,
+        converted.clone(),
     ));
     let mut installed = Installed {
         paired: ferryx_hub::paired_lane::installed_host(),
@@ -722,7 +735,6 @@ pub async fn spawn_generation(
         launch.server.remote_state(),
         &supervisor,
     ));
-    tasks.push(spawn_claim_due_driver(launch, &supervisor));
     if let Some(autonomy) = panel_autonomy::installed_for(&launch.hub) {
         tasks.push(ferryx_foundation::task::spawn(
             ferryx_hub::running_bot::carry(panel_autonomy::supervise_sessions(
@@ -871,6 +883,16 @@ pub async fn spawn_generation(
         launch,
         &supervisor,
         launch.hub.pool.clone(),
+    ));
+    tasks.push(spawn_supervisor_watchdog(
+        launch,
+        &supervisor,
+        converted.clone(),
+    ));
+    tasks.push(spawn_supervisor_notice_relay(
+        launch,
+        &supervisor,
+        converted,
     ));
     // Owner memory seeding runs as this generation's task: only on
     // the lease holder, and a stand-down ends it with the generation.

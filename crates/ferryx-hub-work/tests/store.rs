@@ -68,6 +68,21 @@ async fn the_time_asking_first_failed_is_kept_until_an_answer_clears_it() {
 }
 
 #[tokio::test]
+async fn rows_written_past_the_core_are_named_as_broken() {
+    let db = Db::new().await;
+    let goal = db.admit(1, &Admit::default()).await;
+    let mut conn = db.pool.acquire().await.expect("conn");
+    assert_eq!(store::broken_rules(&mut conn).await.expect("rules"), []);
+    sqlx::query("DELETE FROM supervisor_dispatches")
+        .execute(&mut *conn)
+        .await
+        .expect("delete");
+    let broken = store::broken_rules(&mut conn).await.expect("rules");
+    assert_eq!(broken.len(), 1, "{broken:?}");
+    assert_eq!(broken[0].goal_id, goal);
+}
+
+#[tokio::test]
 async fn a_successful_run_leaves_run_dispatch_goal_and_response_in_one_commit() {
     let db = Db::new().await;
     let goal = db.admit(1, &Admit::default()).await;

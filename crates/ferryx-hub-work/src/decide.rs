@@ -183,10 +183,10 @@ impl Tx {
             return;
         }
         let limit = match kind {
-            BlockKind::HostUnreachable => Some(limits::HOST_UNREACHABLE_LIMIT_MS),
-            BlockKind::ChildGoal => Some(limits::CHILD_GOAL_LIMIT_MS),
-            BlockKind::ExternalEvent => Some(limits::EXTERNAL_EVENT_LIMIT_MS),
-            BlockKind::Capacity => Some(limits::CAPACITY_LIMIT_MS),
+            BlockKind::HostUnreachable => Some(limits::effective_ms(limits::HOST_UNREACHABLE_LIMIT_MS)),
+            BlockKind::ChildGoal => Some(limits::effective_ms(limits::CHILD_GOAL_LIMIT_MS)),
+            BlockKind::ExternalEvent => Some(limits::effective_ms(limits::EXTERNAL_EVENT_LIMIT_MS)),
+            BlockKind::Capacity => Some(limits::effective_ms(limits::CAPACITY_LIMIT_MS)),
             BlockKind::CheckerUnavailable => Some(limits::CHECKER_UNAVAILABLE_LIMIT_MS),
             BlockKind::ObjectionWindow => Some(if self.work.parent.is_some() {
                 limits::PLAN_PART_OBJECTION_WINDOW_MS

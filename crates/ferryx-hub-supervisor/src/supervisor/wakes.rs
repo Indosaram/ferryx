@@ -34,13 +34,13 @@
 //! poke of its generation ([`SupervisorRuntime::poke_wakes`]: the store sends one with every goal
 //! transition and owner correction), or the
 //! bounded [`WAKE_RESCAN`] (a database read): nothing calls a model while a goal waits.
-pub use super::{batch_window, report, schedule_deadline};
+pub use super::{batch_window, report};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use ferryx_hub_work::{BlockKind, BlockRef, Command};
+use ferryx_hub_work::Command;
 use sqlx::SqlitePool;
 use tokio::sync::{mpsc, Notify};
 
@@ -83,7 +83,6 @@ const MAX_DETAIL_CHARS: usize = 2_000;
 
 /// `state_detail` prefixes: a run that settled, and a passed deadline held for the owner.
 pub const TURN_SETTLED: &str = "TURN_SETTLED";
-pub const DEADLINE_PASSED: &str = "DEADLINE_PASSED";
 
 /// One handler turn: the wakes it consumes and the goal as the scheduler checked it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -917,7 +916,7 @@ impl WakeScheduler {
     async fn schedule_goal(
         &self,
         goal_id: &str,
-        wakes: Vec<PendingWake>,
+        present: Vec<PendingWake>,
         now: DateTime<Utc>,
         report: &mut TickReport,
     ) -> Result<(), SupervisorError> {
@@ -927,26 +926,12 @@ impl WakeScheduler {
         let generation = execution_binding_of(&self.pool, goal_id)
             .await?
             .map_or(0, |binding| binding.generation);
-        let rest = wakes;
         if crate::lanes::view::lane_ended(&self.pool, &goal.lane_key).await? {
-            let ids: Vec<i64> = rest.iter().map(|wake| wake.id).collect();
+            let ids: Vec<i64> = present.iter().map(|wake| wake.id).collect();
             settle_wakes(&self.pool, None, &ids, now).await?;
             self.runtime.changes().announce(&goal.goal_id);
             report.closed += ids.len();
             return Ok(());
-        }
-        let mut present = Vec::with_capacity(rest.len());
-        let mut next_due: Option<DateTime<Utc>> = None;
-        for wake in rest {
-            let due = parse_time(&wake.due_at, now);
-            if wake.cause == WakeCause::Deadline && due > now {
-                next_due = Some(next_due.map_or(due, |at| at.min(due)));
-                continue;
-            }
-            present.push(wake);
-        }
-        if let Some(due) = next_due {
-            report.due_at(due);
         }
         if present.is_empty() {
             return Ok(());
@@ -971,15 +956,12 @@ impl WakeScheduler {
         let waits_pending = !pending_wait_kinds(&self.pool, goal_id).await?.is_empty();
         let decisive = present.iter().any(|wake| wake.cause != WakeCause::Report);
         if waits_pending {
-            let releases = present.iter().any(|wake| wake.cause == WakeCause::Deadline);
-            if !releases {
-                report
-                    .deferred
-                    .push((goal_id.to_owned(), Deferral::Dependencies));
-                return Ok(());
-            }
+            report
+                .deferred
+                .push((goal_id.to_owned(), Deferral::Dependencies));
+            return Ok(());
         }
-        if waits_pending || decisive {
+        if decisive {
             let batch = Batch {
                 wakes: present,
                 urgent: true,
@@ -1302,54 +1284,13 @@ impl WakeScheduler {
     }
 }
 
-/// The deterministic wake handler; it calls no model. A passed deadline holds the goal for the
-/// owner ([`DEADLINE_PASSED`]); reports are status only. Dependencies, settles and owner
-/// controls are phases and blocks of the goal, never wakes.
-pub struct StateHandler {
-    pool: SqlitePool,
-    runtime: Arc<SupervisorRuntime>,
-}
-
-impl StateHandler {
-    pub fn new(pool: SqlitePool, runtime: Arc<SupervisorRuntime>) -> Self {
-        Self { pool, runtime }
-    }
-
-    async fn apply(&self, turn: &WakeTurn) -> Result<(), SupervisorError> {
-        let deadlines: Vec<&str> = turn
-            .wakes
-            .iter()
-            .filter(|wake| wake.cause == WakeCause::Deadline)
-            .map(|wake| wake.event_id.as_str())
-            .collect();
-        if deadlines.is_empty() {
-            return Ok(());
-        }
-        let command = Command::OpenBlock {
-            kind: BlockKind::OwnerDecision,
-            reference: Some(BlockRef::Code(truncate(&format!(
-                "{DEADLINE_PASSED}: {}",
-                deadlines.join(", ")
-            )))),
-            detail: None,
-        };
-        let mut tx = self.pool.begin_write().await?;
-        let applied = apply_work_in(&mut tx, &self.runtime, &turn.goal_id, command, None).await?;
-        tx.commit().await?;
-        announce_work(&self.runtime, &applied);
-        Ok(())
-    }
-}
+/// The deterministic wake handler; it calls no model. Reports are status only; deadlines,
+/// dependencies, settles and owner controls are phases and blocks of the goal, never wakes.
+pub struct StateHandler;
 
 #[async_trait]
 impl WakeHandler for StateHandler {
-    async fn handle(&self, turn: &WakeTurn) -> WakeAck {
-        match self.apply(turn).await {
-            Ok(()) | Err(SupervisorError::GoalClosed { .. }) => WakeAck::Done,
-            Err(error) => {
-                tracing::warn!(%error, turn_id = turn.turn_id, "wake turn was not applied; retrying later");
-                WakeAck::Busy
-            }
-        }
+    async fn handle(&self, _turn: &WakeTurn) -> WakeAck {
+        WakeAck::Done
     }
 }
