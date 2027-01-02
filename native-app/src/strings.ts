@@ -185,6 +185,7 @@ export const strings = {
     noneDetail: "Open Ferryx on a computer and sign in with the same account, or add one with the code it shows.",
     nonePaired: "No paired computers",
     nonePairedDetail: "Sign in to your account to reach the computers that belong to it.",
+    phoneOffline: "This phone is offline. Ferryx reaches your computers again by itself when the network is back.",
     allOffline: "All your computers are offline. Open Ferryx on one of them to reach it from here.",
     joining: "Waiting for it to connect",
     status: {

@@ -1,8 +1,9 @@
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
-import { useLayoutEffect } from "react";
+import { useLayoutEffect, useSyncExternalStore } from "react";
 import { Alert, StyleSheet, View } from "react-native";
 
 import { strings } from "../../strings";
+import { useEngine } from "../../connection/ConnectionProvider";
 import { EmptyState, ErrorNote, haptic, headerActions, List, Loading, Row, Screen, space, Text } from "../../ui";
 import { useAccount, usePhoneData, useSignedIn } from "../account/AccountProvider";
 import { askSignOut } from "../account/askSignOut";
@@ -23,6 +24,8 @@ export function MachinesScreen({ navigation, notices }: Props) {
   const { read, failed, refreshing, machines, plan, joining } = useRosterState();
   const { signOut } = useAccount();
   const signedIn = useSignedIn();
+  const { network } = useEngine();
+  const phoneOnline = useSyncExternalStore(network.subscribe, network.online);
   const keyMissing = usePhoneData((data) => data.attachIdentity() === "importing");
   const say = strings.machines;
 
@@ -72,7 +75,7 @@ export function MachinesScreen({ navigation, notices }: Props) {
           {failed ? <ErrorNote message={say.failed} action={{ label: say.retry, onPress: () => void roster.refresh() }} /> : null}
           {offline ? (
             <Text testID="all-offline" variant="secondary" color="textSecondary" style={styles.note}>
-              {say.allOffline}
+              {phoneOnline ? say.allOffline : say.phoneOffline}
             </Text>
           ) : null}
           {/* Takes the place its row will have, so that nothing moves when it comes. */}
