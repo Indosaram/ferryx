@@ -11,6 +11,11 @@ const list = JSON.parse(readFileSync(KEYS, "utf8")) as KeyList;
 
 /** Names that look like storage keys and are events, database names, classes or key fragments. */
 const NOT_STORAGE = new Set([
+  "ferryx:voice-settings-changed",
+  "ferryx:terminal-dictation-paste",
+  "ferryx:toggle-chat-dictation",
+  "ferryx:browser-design-element-picked",
+  "ferryx:external-chrome-auth-wall",
   "orca:terminal-settings",
   "rorca.",
   "orca.",
