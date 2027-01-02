@@ -1466,7 +1466,7 @@ mod tests {
         ));
         assert_eq!(
             normalize_process_cwd(Path::new(r"\\?\ab한")),
-            PathBuf::from(r"\\?\ab한")
+            std::path::PathBuf::from(r"\\?\ab한")
         );
     }
 }
