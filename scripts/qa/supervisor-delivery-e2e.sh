@@ -361,6 +361,8 @@ new_machine() {
   for file in auth.json settings.json models.json; do
     [ ! -f "$AGENT_DIR/$file" ] || cp "$AGENT_DIR/$file" "$S/home/.omo/agent/$file"
   done
+  # A worker's own memory upkeep deletes git branches, which the command guard asks the owner about.
+  printf '{"memory":{"enabled":false}}\n' >"$S/home/.omo/omo.json"
   ln -s "$MHC" "$S/bin/mhc"
   cp "$ROOT/gh.py" "$S/bin/gh"
   chmod 755 "$S/bin/gh"

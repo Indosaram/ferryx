@@ -23,11 +23,11 @@ mod tick;
 
 #[cfg(test)]
 mod tests;
+#[cfg(any(test, feature = "test-support"))]
+pub use store::start_run;
 pub use store::{
     ensure_run_in, note_report_in, record_usage, record_usage_total, status, totals, Row,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use store::start_run;
 pub use tick::{
     serve, FleetLaneStates, LaneReading, LaneRef, LaneStates, Oversight, OversightEffects,
     PaneEffects,

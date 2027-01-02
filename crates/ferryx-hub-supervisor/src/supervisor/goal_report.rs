@@ -11,6 +11,7 @@
 pub use super::runtime::{ReportNotice, ReportNotices};
 use std::str::FromStr;
 
+use ferryx_hub_work::{DispatchState, Phase, Work};
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
@@ -359,6 +360,17 @@ pub(crate) fn uncertain_words(goal_id: &str) -> String {
         &format!("작업자가 시작했는지 확인되지 않아 다시 보내지 않았습니다. 첫 작업자가 아직 실행 중일 수 있으니 먼저 확인해 주세요. 그다음 다시 보내려면 '작업 다시 보내기 {goal_id}', 그만두려면 '작업 취소 {goal_id}'라고만 보내 주세요."),
         &format!("It was not confirmed that a worker started, so nothing was sent again. The first worker may still be running, so check that first. Then send just 'resend goal {goal_id}' to send it again, or 'cancel goal {goal_id}' to give it up."),
     )
+}
+
+/// [`unconfirmed_correction_words`] when what `work` waits for is a correction typed into a live
+/// run: only such a send has texts before it.
+pub(super) fn unconfirmed_correction(goal_id: &str, work: &Work) -> Option<String> {
+    let steered = work.attempt().is_some_and(|attempt| {
+        attempt.state == DispatchState::Uncertain && !attempt.earlier.is_empty()
+    });
+    let running = work.phase == Phase::Running && work.run.is_some();
+    (steered && (running || work.phase == Phase::Checking))
+        .then(|| unconfirmed_correction_words(goal_id, running))
 }
 
 /// The same for a correction typed into a run that was working. `running` says it still is.

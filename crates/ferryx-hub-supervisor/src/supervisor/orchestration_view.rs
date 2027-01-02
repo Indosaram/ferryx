@@ -16,13 +16,12 @@ use super::backlog::{self, BacklogItem, State};
 use super::core_agent::{self, CoreChoice, CoreSettings, CoreStatus, SupervisorCore};
 use super::delivery_report;
 use super::goal_delivery::{self, Mode};
-use super::goal_report::{uncertain_words, unconfirmed_correction_words};
+use super::goal_report::{uncertain_words, unconfirmed_correction};
 use super::orchestration::HarnessInfo;
 use super::usage_limits::{self, Scope};
 use super::{owner_commands, SupervisorError, SupervisorRuntime};
 use crate::error::{HubError, Result};
 use ferryx_hub_proto::harness::{host_harness, pane_agent};
-use ferryx_hub_work::{DispatchState, Phase};
 
 /// Parent goals listed: open ones first, then the latest ended ones.
 const MAX_PARENTS: i64 = 30;
@@ -568,16 +567,8 @@ async fn uncertain_reasons(pool: &SqlitePool) -> Result<HashMap<String, String>>
     let mut reasons = HashMap::with_capacity(goals.len());
     for goal_id in goals {
         let work = super::work_apply::load(pool, &goal_id).await?;
-        // Only a correction typed into a live run has texts before it.
-        let steered = work.attempt().is_some_and(|attempt| {
-            attempt.state == DispatchState::Uncertain && !attempt.earlier.is_empty()
-        });
-        let running = work.phase == Phase::Running && work.run.is_some();
-        let words = if steered && (running || work.phase == Phase::Checking) {
-            unconfirmed_correction_words(&goal_id, running)
-        } else {
-            uncertain_words(&goal_id)
-        };
+        let words =
+            unconfirmed_correction(&goal_id, &work).unwrap_or_else(|| uncertain_words(&goal_id));
         reasons.insert(goal_id, words);
     }
     Ok(reasons)
@@ -792,6 +783,7 @@ pub async fn view(
 
 #[cfg(test)]
 mod tests {
+    use super::super::goal_report::unconfirmed_correction_words;
     use super::*;
     use ferryx_hub_work::model::{BlockKind, BlockRef, Phase};
     use ferryx_hub_work::testkit;

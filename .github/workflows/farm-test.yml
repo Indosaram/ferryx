@@ -410,6 +410,7 @@ jobs:
         env:
           BUNDLE: ${{ inputs.bundle }}
           SCCACHE_ENDPOINT: ${{ vars.SCCACHE_S3_ENDPOINT }}
+          SCCACHE_REGION: garage
           SCCACHE_BUCKET: ferryx-sccache
           AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}
@@ -489,6 +490,7 @@ jobs:
         env:
           BUNDLE: ${{ inputs.bundle }}
           SCCACHE_ENDPOINT: ${{ vars.SCCACHE_S3_ENDPOINT }}
+          SCCACHE_REGION: garage
           SCCACHE_BUCKET: ferryx-sccache
           AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_S3_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_S3_SECRET_ACCESS_KEY }}

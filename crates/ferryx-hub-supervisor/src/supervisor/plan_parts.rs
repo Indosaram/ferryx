@@ -366,6 +366,7 @@ pub async fn submit_plan(
         }
     }
     tx.commit().await.map_err(SupervisorError::Sql)?;
+    ferryx_hub_work::crash_point::reached("admit", ferryx_hub_work::crash_point::At::Committed);
     rt.changes().announce(&parent_id);
     for goal_id in goal_ids.values() {
         rt.changes().announce(goal_id);

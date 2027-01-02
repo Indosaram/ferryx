@@ -2,14 +2,12 @@
 
 use ferryx_hub_work::store::{self, DueNotice, Subject};
 use ferryx_hub_work::{
-    Block, BlockKind, BlockRef, Dependency, DispatchState, NoticeKind, OwnerAction, Phase, Releaser,
+    Block, BlockKind, BlockRef, Dependency, NoticeKind, OwnerAction, Releaser,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
-use super::goal_report::{
-    plain_reason, settled_body, uncertain_words, unconfirmed_correction_words,
-};
+use super::goal_report::{plain_reason, settled_body, uncertain_words, unconfirmed_correction};
 use super::memory_import::looks_like_secret;
 use super::{work_apply, RunState, SupervisorError};
 use crate::locale::text;
@@ -98,14 +96,8 @@ pub(super) async fn build(
             }
             if block.kind == BlockKind::UnknownSend {
                 let work = work_apply::load(pool, &notice.goal_id).await?;
-                // Only a correction typed into a live run has texts before it.
-                let steered = work.attempt().is_some_and(|attempt| {
-                    attempt.state == DispatchState::Uncertain && !attempt.earlier.is_empty()
-                });
-                let running = work.phase == Phase::Running && work.run.is_some();
-                if steered && (running || work.phase == Phase::Checking) {
+                if let Some(words) = unconfirmed_correction(&notice.goal_id, &work) {
                     if let Some((headline, _)) = told.body.split_once('\n') {
-                        let words = unconfirmed_correction_words(&notice.goal_id, running);
                         told.body = without_secrets(&format!("{headline}\n{words}"));
                     }
                 }
