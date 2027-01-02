@@ -2,11 +2,11 @@ import { act, fireEvent, screen } from "@testing-library/react-native";
 import * as Camera from "expo-camera";
 import { Alert, Platform } from "react-native";
 
-import { scanCode } from "../../../modules/ferryx-scanner";
+import { prepareScanner, scanCode } from "../../../modules/ferryx-scanner";
 import { strings } from "../../strings";
 import { answer, computer, layOut, openComputer, openPhone, openRow, PAIRED, refused, RELAY, SIGNED_IN } from "../testing/phone";
 
-jest.mock("../../../modules/ferryx-scanner", () => ({ scanCode: jest.fn() }));
+jest.mock("../../../modules/ferryx-scanner", () => ({ prepareScanner: jest.fn(async () => undefined), scanCode: jest.fn() }));
 jest.mock("expo-camera", () => ({ CameraView: jest.requireActual("react-native").View, useCameraPermissions: jest.fn() }));
 
 const say = strings.machines;
@@ -129,28 +129,56 @@ test("Android reads the code with the scanner of the system, which asks for no p
   jest.replaceProperty(Platform, "OS", "android");
   const scan = jest.mocked(scanCode);
   // Play services may have to fetch the scanner first: the button says that it works on it, and the code can be typed.
-  let close = (_text: string | null) => {};
-  scan.mockReturnValueOnce(new Promise((resolve) => { close = resolve; }));
+  let ready = () => {};
+  jest.mocked(prepareScanner).mockReturnValueOnce(new Promise((resolve) => { ready = resolve; }));
+  scan.mockResolvedValueOnce(null);
   await press("open-scanner");
   expect(screen.getByTestId("open-scanner")).toBeBusy();
   expect(screen.getByTestId("join-code")).toBeEnabled();
-  close(null);
+  expect(scan).not.toHaveBeenCalled();
+  ready();
   await phone.settled();
+  expect(scan).toHaveBeenCalledTimes(1);
   expect(screen.getByTestId("open-scanner")).not.toBeBusy();
   expect(findRequest).not.toHaveBeenCalled();
   scan.mockResolvedValueOnce("https://evil.test/approve?code=ABCD-EFGH");
   await press("open-scanner");
   await phone.settled();
   expect(screen.getByText(say.addComputer.errors.otherServer)).toBeTruthy();
+  const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
   scan.mockRejectedValueOnce(new Error("no Play services"));
   await press("open-scanner");
   await phone.settled();
   expect(screen.getByText(say.scanner.unavailable)).toBeTruthy();
+  expect(warn).toHaveBeenCalledWith("The scanner did not open", "no Play services");
+  warn.mockRestore();
   scan.mockResolvedValueOnce(`${RELAY}/approve?code=ABCD-EFGH`);
   await press("open-scanner");
   await phone.settled();
   expect(findRequest).toHaveBeenCalledTimes(1);
   expect(screen.getByTestId("approve")).toBeTruthy();
+});
+
+test.each<[string, (phone: Awaited<ReturnType<typeof openPhone>>) => unknown]>([
+  ["typed the code", async () => {
+    await fireEvent.changeText(screen.getByTestId("join-code"), "ABCD-EFGH");
+    await press("find-computer");
+  }],
+  ["left the app", (phone) => act(async () => phone.app.show(false))],
+])("the scanner does not open over a person who has %s meanwhile", async (_what, leave) => {
+  const phone = await openPhone({ stored: SIGNED_IN, service: { findRequest: jest.fn(async () => request) } });
+  await phone.header(say.add);
+  jest.replaceProperty(Platform, "OS", "android");
+  jest.mocked(scanCode).mockClear();
+  let ready = () => {};
+  jest.mocked(prepareScanner).mockReturnValueOnce(new Promise((resolve) => { ready = resolve; }));
+  await press("open-scanner");
+  await leave(phone);
+  await phone.settled();
+  ready();
+  await phone.settled();
+  expect(scanCode).not.toHaveBeenCalled();
+  expect(screen.getByTestId("open-scanner", { includeHiddenElements: true })).not.toBeBusy();
 });
 
 test("without the camera the code can still be typed", async () => {
