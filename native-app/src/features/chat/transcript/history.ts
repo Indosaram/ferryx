@@ -5,7 +5,7 @@ import type { Link } from "../../../connection/link";
 import type { AppStatePort, Clock } from "../../../connection/types";
 import type { ChatSession, OutgoingMessage } from "./contract";
 import { type Entry, entriesOf, joinOf, legacyEntries, textOf } from "./entries";
-import { type ChatRequests, codeOf, createChatRequests, type Identity } from "./requests";
+import { type ChatRequests, codeOf, createChatRequests, type Identity, parsedJson } from "./requests";
 import {
   createReferenceHistorySync, type HistoryCursor, type HistoryPage, type HistoryTicket, type LegacyRecord, mapAgentConversation,
   referenceHistoryErrorIsIdentity, referenceHistoryTurnFingerprints, referenceSentWords, referenceTargetKey, type ReferenceTargetRef,
@@ -68,7 +68,7 @@ export function createChatHistory({ link, clock, app, session, requests = create
   /** Where the newest page starts; older pages read from here. */
   let start: HistoryCursor | null = null;
   let next: HistoryCursor | null = null;
-  let legacy: { records: Map<number, LegacyRecord>; cursor: number | null; reading: boolean } | null = null;
+  let legacy: { records: Map<number, LegacyRecord>; cursor: number | null; reading: Promise<void> | null } | null = null;
   /** Counts what makes an older page that is still out useless. */
   let olderRun = 0;
   let refusedOpening = false;
@@ -121,7 +121,7 @@ export function createChatHistory({ link, clock, app, session, requests = create
     } else if (state.cut && from?.streamId !== start?.streamId) {
       dropOlder();
       change = { loadedOlder: false, cut: false };
-    } else if (moved) olderRun += 1;
+    } else if (moved && !state.cut) olderRun += 1;
     start = from;
     if (!(change.loadedOlder ?? state.loadedOlder)) {
       next = from;
@@ -155,6 +155,8 @@ export function createChatHistory({ link, clock, app, session, requests = create
       if (over) return;
       const code = codeOf(error);
       const settled = sync.settle(ticket, { kind: ticket.after && code === "MALFORMED_RESPONSE" ? "malformed" : "failed" });
+      // Another read or another target took its place, and this answer is about neither.
+      if (settled.kind === "stale" || !state.target || referenceTargetKey(state.target) !== ticket.targetKey) return;
       if (settled.kind === "full") follow = settled.ticket;
       else {
         if (referenceHistoryErrorIsIdentity(code)) return refused(code);
@@ -190,7 +192,7 @@ export function createChatHistory({ link, clock, app, session, requests = create
   async function readLegacy(cursor: number | null): Promise<void> {
     if (!legacy || legacy.reading) return;
     const mine = legacy;
-    mine.reading = true;
+    await (mine.reading = (async () => {
     try {
       const page = await requests.legacy(cursor, abort.signal);
       if (over || legacy !== mine) return;
@@ -203,13 +205,13 @@ export function createChatHistory({ link, clock, app, session, requests = create
         older: mine.cursor === null ? "none" : "more", loadedOlder: state.loadedOlder || cursor !== null,
       });
     } catch (error) {
-      if (over) return;
-      if (codeOf(error) === "TRANSCRIPT_NOT_FOUND") set({ phase: "shown", problem: "notStarted" });
-      else if (cursor !== null) set({ older: "more", problem: "older" });
+      if (over || legacy !== mine) return;
+      if (cursor !== null) set({ older: "more", problem: "older" });
+      else if (codeOf(error) === "TRANSCRIPT_NOT_FOUND") set({ phase: "shown", problem: "notStarted" });
       else failed(error);
-    } finally {
-      mine.reading = false;
     }
+    })());
+    mine.reading = null;
   }
 
   /** Asks the computer who it is, and which conversation the agent writes. Without an owner it has only the older kind of history. */
@@ -230,7 +232,7 @@ export function createChatHistory({ link, clock, app, session, requests = create
       }
       sync.setDeltaEnabled(identity.capabilities.includes("referenceHistoryDeltaV1"));
       sync.bind(target);
-      if (!target) legacy ??= { records: new Map(), cursor: null, reading: false };
+      if (!target) legacy ??= { records: new Map(), cursor: null, reading: null };
       else legacy = null;
       set({ identity, target });
     })()
@@ -289,7 +291,8 @@ export function createChatHistory({ link, clock, app, session, requests = create
     },
     onFrame(frame: string): void {
       if (over || !state.target || !frame.includes("referenceHistoryChanged")) return;
-      const event = JSON.parse(frame) as unknown;
+      const event = parsedJson(frame);
+      if (!event) return;
       if (app.visible()) void read(sync.onFrame(event));
       else if (sync.acceptsFrame(event)) sync.noteDeferred();
     },
@@ -299,7 +302,10 @@ export function createChatHistory({ link, clock, app, session, requests = create
     async loadOlder(): Promise<void> {
       if (state.older !== "more") return;
       set({ older: "loading", problem: state.problem === "older" ? null : state.problem });
-      if (legacy) return readLegacy(legacy.cursor);
+      if (legacy) {
+        await legacy.reading;
+        return readLegacy(legacy?.cursor ?? null);
+      }
       const { target } = state;
       const cursor = next;
       const run = olderRun;
@@ -307,7 +313,9 @@ export function createChatHistory({ link, clock, app, session, requests = create
       try {
         const answer = await requests.history(target, { cursor }, abort.signal);
         if (over) return;
-        if (run !== olderRun || answer.kind !== "page") return set({ older: "more" });
+        // What made it useless also said whether there is more.
+        if (run !== olderRun) return;
+        if (answer.kind !== "page") return set({ older: "more" });
         const { page } = answer;
         const known = new Set([...older, ...newest].map(({ id }) => id));
         older = [...entriesOf(page.turns, []).filter(({ id }) => !known.has(id)), ...older];
@@ -316,7 +324,7 @@ export function createChatHistory({ link, clock, app, session, requests = create
         keepBounds();
         set({ loadedOlder: true, older: page.hasMore && next ? "more" : "none", entries: shown() });
       } catch {
-        if (!over) set({ older: "more", problem: "older" });
+        if (!over && run === olderRun) set({ older: "more", problem: "older" });
       }
     },
     /** Back to the newest turns after `cut`. */

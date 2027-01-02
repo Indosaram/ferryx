@@ -7,12 +7,16 @@ import type { HostImage } from "./requests";
 
 const FOLDER = "shared-pictures";
 
-/** The system's sheet, which also saves it. Another app may read the file until the next one is shared. */
+/** Another app may still read what was shared shortly ago. */
+const READ_MS = 3_600_000;
+
+/** The system's sheet, which also saves it. */
 export async function sharePicture({ base64, mediaType }: HostImage): Promise<void> {
   const folder = new Directory(Paths.cache, FOLDER);
-  if (folder.exists) folder.delete();
-  folder.create({ intermediates: true });
-  const file = new File(folder, `ferryx-image.${mediaType.split("/")[1]!.replace("jpeg", "jpg").replace(/\W.*$/, "")}`);
+  folder.create({ intermediates: true, idempotent: true });
+  for (const old of folder.list()) if (old instanceof File && Date.now() - (old.modificationTime ?? 0) > READ_MS) old.delete();
+  const type = /^image\/(\w+)/.exec(mediaType)?.[1] ?? "png";
+  const file = new File(folder, `ferryx-image-${Date.now()}.${type === "jpeg" ? "jpg" : type}`);
   file.write(base64, { encoding: "base64" });
   await Sharing.shareAsync(file.uri, { mimeType: mediaType });
 }

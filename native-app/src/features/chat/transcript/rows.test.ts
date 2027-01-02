@@ -142,3 +142,13 @@ describe("what is read aloud", () => {
     expect(announcementsOf(heard, [turn], null, "everything").say).toEqual(["Done."]);
   });
 });
+
+it("a plan is shown however few calls are", () => {
+  const plan = agent("a1", [call("ExitPlanMode", { input: '{"plan":"# Do it"}' }), { kind: "text", text: "done" }]);
+  for (const visibility of ["hide-successful", "zen"] as const) expect(kinds([plan], { visibility })).toContain("plan");
+});
+
+it("a text that still grows is read and not kept", () => {
+  expect((sectionsOf("still gro", false, false)[0] as { node: object }).node).not.toBe((sectionsOf("still gro", false, false)[0] as { node: object }).node);
+  expect((sectionsOf("whole", false)[0] as { node: object }).node).toBe((sectionsOf("whole", false)[0] as { node: object }).node);
+});

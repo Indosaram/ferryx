@@ -7,6 +7,7 @@ import { strings } from "../../../../strings";
 import { type as typeScale, useTheme } from "../../../../ui";
 import { pageHtml } from "../../../files/pageHtml";
 import type { PageDocument } from "../../../files/protocol";
+import { parsedJson } from "../requests";
 
 /** Tells how tall the drawing is, now and whenever that changes. */
 const MEASURE = `(()=>{const root=document.getElementById("root");let last=0;const tell=()=>{const height=Math.ceil(root.getBoundingClientRect().height);if(height>0&&height!==last){last=height;window.ReactNativeWebView.postMessage(JSON.stringify({on:"height",height}))}};new ResizeObserver(tell).observe(root);tell()})();true;`;
@@ -14,6 +15,8 @@ const FLAT = "html,body{background:transparent}#root{min-height:0;padding:0}.pro
 const HERE = "about:blank";
 const TALLEST = 20_000;
 
+/** So often a page whose process ended begins again. A drawing that takes too much memory would do so for ever. */
+const RESTARTS = 3;
 const KEPT = 500;
 /** Heights that were measured, so that a drawing that comes back takes its room at once. */
 const heights = new Map<string, number>();
@@ -57,14 +60,17 @@ export function WebBlock({ testID, content, page, style = "", guess, large = fal
     [key, scheme, colors, fontSize, page, style],
   );
   const hear = (raw: string) => {
-    const event = JSON.parse(raw) as { on?: unknown; height?: unknown; href?: unknown };
-    if (event.on === "height" && typeof event.height === "number" && !large) {
+    const event = parsedJson(raw) as { on?: unknown; height?: unknown; href?: unknown } | null;
+    if (!event) return;
+    if (event.on === "height" && typeof event.height === "number" && event.height > 0 && !large) {
       const next = Math.min(event.height, TALLEST);
       keepHeight(key, next);
       setHeight(next);
     } else if (event.on === "link" && typeof event.href === "string") onLink?.(event.href);
     else if (event.on === "failed") onFailed?.();
   };
+  // The system may end the process of a page to get memory back.
+  const restart = () => (restarts < RESTARTS ? setRestarts(restarts + 1) : onFailed?.());
   return (
     <WebView<object>
       key={`${restarts}/${scheme}`}
@@ -73,7 +79,7 @@ export function WebBlock({ testID, content, page, style = "", guess, large = fal
       style={[styles.page, large ? styles.large : { height }]}
       containerStyle={large ? undefined : { height, flexGrow: 0 }}
       originWhitelist={["*"]}
-      onShouldStartLoadWithRequest={({ url }) => url === HERE || url.startsWith("data:text/html")}
+      onShouldStartLoadWithRequest={({ url }) => url === HERE}
       injectedJavaScript={MEASURE}
       onMessage={({ nativeEvent }) => hear(nativeEvent.data)}
       scrollEnabled={large}
@@ -85,9 +91,8 @@ export function WebBlock({ testID, content, page, style = "", guess, large = fal
       setSupportMultipleWindows={false}
       textZoom={100}
       webviewDebuggingEnabled={__DEV__}
-      // The system may end the process of a page to get memory back.
-      onContentProcessDidTerminate={() => setRestarts((count) => count + 1)}
-      onRenderProcessGone={() => setRestarts((count) => count + 1)}
+      onContentProcessDidTerminate={restart}
+      onRenderProcessGone={restart}
     />
   );
 }

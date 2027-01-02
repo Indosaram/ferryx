@@ -19,8 +19,11 @@ export function PictureViewer({ picture, onClose }: { picture: Picture; onClose:
   const [image, setImage] = useState<HostImage | null>(picture.preview);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
+    // The computer is away; the picture comes when it is back.
+    if (!loadImage) return setFailed(picture.preview === null);
     let gone = false;
-    loadImage?.(picture.ref, true).then(
+    setFailed(false);
+    loadImage(picture.ref, true).then(
       (original) => !gone && setImage(original),
       () => !gone && setFailed(true),
     );

@@ -11,7 +11,7 @@ import { agentFailureLabel, type SkillActivity } from "../shared";
 import { ActivityRow } from "./Activity";
 import { Fold } from "./Fold";
 import { IconAction } from "./IconAction";
-import { Marked } from "./Marked";
+import { contains, Marked } from "./Marked";
 import { Pictures } from "./Pictures";
 import { Aside, Work } from "./Work";
 
@@ -116,7 +116,7 @@ function UserRow({ row }: { row: RowOf<"user"> }) {
 function Thinking({ row }: { row: RowOf<"thinking"> }) {
   const { find } = useChatLook();
   return (
-    <Fold id={row.key} title={say.thinking} testID="thinking" automatic={row.live || (find !== "" && row.text.toLowerCase().includes(find))}>
+    <Fold id={row.key} title={say.thinking} testID="thinking" automatic={row.live || (find !== "" && contains(row.text, find))}>
       {() => <Aside><Markdown text={row.text} live={row.live} quiet /></Aside>}
     </Fold>
   );
@@ -157,7 +157,7 @@ function Plan({ id, text }: { id: string; text: string }) {
   const body = heading && text.slice(0, heading.index).trim() === "" ? text.slice(heading.index + heading[0].length).trim() : text;
   const long = body.length > LONG_CHARS || body.split("\n").length > LONG_LINES;
   const { find } = useChatLook();
-  const [open, toggle] = useFold(id, find !== "" && body.toLowerCase().includes(find));
+  const [open, toggle] = useFold(id, find !== "" && contains(body, find));
   return (
     <View testID="plan" style={[styles.card, { borderColor: colors.border, backgroundColor: colors.surface }]}>
       <View style={styles.cardHead}>

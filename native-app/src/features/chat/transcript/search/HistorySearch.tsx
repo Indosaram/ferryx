@@ -144,10 +144,13 @@ function Conversation({ requests, canRead, hit, onSession }: Pick<HistorySearchP
     setRead(now);
     try {
       // The match may be far into the conversation: it is read up to there at once.
+      const seen = new Set<string>();
       do {
+        if (now.next) seen.add(now.next);
         const page = await readConversation(requests, entryKey!, now.next);
         if (over.current) return;
-        now = { messages: [...now.messages, ...page.messages], next: page.next, state: "loading" };
+        // A computer that names a place again would be read for ever.
+        now = { messages: [...now.messages, ...page.messages], next: page.next && seen.has(page.next) ? null : page.next, state: "loading" };
       } while (until !== null && now.next && !now.messages.some(({ id }) => id === until));
       setRead({ ...now, state: "ready" });
     } catch {
@@ -160,7 +163,7 @@ function Conversation({ requests, canRead, hit, onSession }: Pick<HistorySearchP
     return () => {
       over.current = true;
     };
-  }, [entryKey]);
+  }, [entryKey, readable]);
 
   const open = async () => {
     setSession("opening");

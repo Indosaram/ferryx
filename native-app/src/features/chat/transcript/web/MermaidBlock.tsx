@@ -18,7 +18,11 @@ export const MermaidBlock = memo(function MermaidBlock({ source }: { source: str
   const [large, setLarge] = useState(false);
   const say = strings.chat.diagram;
   const content = { kind: "text", text: source, name: "diagram", language: "mermaid", line: null } as const;
-  const drawing = (inLarge: boolean) => <WebBlock testID={inLarge ? "mermaid-large" : "mermaid-block"} content={content} page={packed} guess={GUESS} large={inLarge} onFailed={() => setView("failed")} />;
+  const fail = () => {
+    setView("failed");
+    setLarge(false);
+  };
+  const drawing = (inLarge: boolean) => <WebBlock testID={inLarge ? "mermaid-large" : "mermaid-block"} content={content} page={packed} guess={GUESS} large={inLarge} onFailed={fail} />;
   return (
     <View style={[styles.block, { borderColor: colors.border }]}>
       <View style={styles.bar}>

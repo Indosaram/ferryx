@@ -28,10 +28,14 @@ const root = () => new Directory(Paths.cache, ROOT);
 
 export function createChatCache(keys: ChatKeys, clock: Clock) {
   const waiting = new Map<string, { chat: StoredChat; cancel: () => void }>();
+  /** Counts the sign-outs: what began before one may leave nothing behind. */
+  let era = 0;
+  let making: Promise<Crypto.AESEncryptionKey | null> | null = null;
   let held: { text: string; key: Promise<Crypto.AESEncryptionKey> } | null = null;
 
   function clear(): void {
-    held = null;
+    era += 1;
+    held = making = null;
     for (const { cancel } of waiting.values()) cancel();
     waiting.clear();
     if (root().exists) root().delete();
@@ -44,14 +48,19 @@ export function createChatCache(keys: ChatKeys, clock: Clock) {
     return held.key;
   }
 
-  async function makeKey(): Promise<Crypto.AESEncryptionKey> {
-    const known = openKey();
-    if (known) return known;
+  /** One key for everyone who asks while it is made. Null when the person signed out meanwhile. */
+  function makeKey(): Promise<Crypto.AESEncryptionKey | null> {
+    return openKey() ?? (making ??= generate(era).finally(() => (making = null)));
+  }
+
+  async function generate(mine: number): Promise<Crypto.AESEncryptionKey | null> {
     // Whatever is there was written with a key that is gone.
-    clear();
+    if (root().exists) root().delete();
     const key = await Crypto.AESEncryptionKey.generate();
     const text = await key.encoded("base64");
+    if (mine !== era) return null;
     await keys.setChatKey(text);
+    if (mine !== era) return null;
     held = { text, key: Promise.resolve(key) };
     return key;
   }
@@ -65,7 +74,9 @@ export function createChatCache(keys: ChatKeys, clock: Clock) {
   }
 
   async function write(name: string, { page, seen }: StoredChat): Promise<void> {
+    const mine = era;
     const key = await makeKey();
+    if (!key) return;
     let chars = 0;
     let from = page.turns.length;
     while (from > 0 && (chars += JSON.stringify(page.turns[from - 1]).length) <= CHARS) from -= 1;
@@ -73,7 +84,7 @@ export function createChatCache(keys: ChatKeys, clock: Clock) {
     const sealed = await (await Crypto.aesEncryptAsync(new TextEncoder().encode(text), key)).combined();
     const file = await fileOf(name);
     // Signed out meanwhile: nothing of the account may come back.
-    if (keys.chatKey() !== held?.text) return;
+    if (mine !== era || keys.chatKey() === null) return;
     root().create({ intermediates: true, idempotent: true });
     file.write(sealed);
     prune();

@@ -39,7 +39,8 @@ export function useChat({ target, session, link, computer }: SessionContentProps
     const history = createChatHistory({ link, clock, app, session: latest.current });
     let over = false;
     const stops = [computer.onFrame(history.onFrame), app.subscribe((visible) => !visible && void cache.flush())];
-    void cache.read(name).then((stored) => {
+    // A chat that cannot be read from the phone comes from the computer.
+    void cache.read(name).catch(() => null).then((stored) => {
       if (over) return;
       if (stored) history.restore(stored.page);
       setOpen({

@@ -9,6 +9,7 @@ import { Markdown } from "../markdown/Markdown";
 import { formatWorkedDuration, partExitCode, type PayloadResult, tailLines, type TaskResult, type TaskStatus, type ToolPart } from "../shared";
 import { callLine, sharedStatus, type Step, summaryOf, taskLine, toolStatus, workKind } from "../work";
 import { Fold, FoldLine } from "./Fold";
+import { contains } from "./Marked";
 
 const TAIL = 40;
 const ICONS = { commands: "terminal", edits: "edit", tasks: "chat", reads: "document", other: "tools" } as const satisfies Record<ReturnType<typeof workKind>, IconName>;
@@ -48,7 +49,7 @@ function WorkGroup({ id, steps, finding, telling, children }: { id: string; step
 
 const statusOf = (step: Step): TaskStatus | null => (step.kind === "task" ? step.task.status : toolStatus(step.part));
 const holds = (step: Step, find: string): boolean =>
-  (step.kind === "task" ? [step.task.title, step.task.result] : [step.part.summary, step.part.input, step.part.output, ...step.tasks.map(({ result }) => result)]).some((text) => text.toLowerCase().includes(find));
+  (step.kind === "task" ? [step.task.title, step.task.result] : [step.part.summary, step.part.input, step.part.output, ...step.tasks.map(({ result }) => result)]).some((text) => contains(text, find));
 
 const StepRow = memo(function StepRow({ id, step }: { id: string; step: Step }) {
   const { find } = useChatLook();
@@ -67,22 +68,26 @@ const StepRow = memo(function StepRow({ id, step }: { id: string; step: Step }) 
   );
 });
 
-function ToolBody({ part }: { part: ToolPart }) {
+export function ToolBody({ part }: { part: ToolPart }) {
   const { loadOutput } = useActions();
-  const [loaded, setLoaded] = useState<PayloadResult | "loading" | null>(null);
+  const [loaded, setLoaded] = useState<{ id: string; result: PayloadResult | null } | null>(null);
   const [whole, setWhole] = useState(false);
   const words = say.tool;
   const running = part.status === "running";
   const ref = part.outputPayload ?? part.outputRef ?? null;
   const size = part.outputPayload?.byteLength ?? part.outputSize ?? null;
-  const got = loaded !== null && loaded !== "loading" ? loaded : null;
+  // What was loaded belongs to one output: a call that goes on gets another.
+  const id = JSON.stringify(ref);
+  const mine = loaded?.id === id ? loaded : null;
+  const got = mine?.result ?? null;
   const body = got && "body" in got ? got.body : part.output;
   const tail = running && !whole ? tailLines(body, TAIL) : body;
   const more = ref !== null && !(got && "body" in got) && (part.outputPayload?.truncated !== false || !part.output);
   const code = partExitCode(part);
   const load = async () => {
-    setLoaded("loading");
-    setLoaded(await loadOutput!(ref!).catch((): PayloadResult => ({ status: "unavailable", code: "FAILED" })));
+    setLoaded({ id, result: null });
+    const result = await loadOutput!(ref!).catch((): PayloadResult => ({ status: "unavailable", code: "FAILED" }));
+    setLoaded((now) => (now?.id === id ? { id, result } : now));
   };
   const cut = got?.status === "truncated" ? words.truncated(sizeLabel(got.cap)) : got?.status === "expired" || got?.status === "notFound" ? words.expired : got?.status === "unavailable" ? words.failed : null;
   return (
@@ -91,7 +96,7 @@ function ToolBody({ part }: { part: ToolPart }) {
       {tail.trim() ? <Labelled label={tail === body ? words.output : `${words.output}. ${words.tail(TAIL)}`}><CodeBlock code={tail} language={languageOf(tail)} /></Labelled> : null}
       {tail !== body ? <Button kind="plain" label={words.whole(null)} onPress={() => setWhole(true)} /> : null}
       {code !== null ? <Text variant="caption" color={code === 0 ? "textSecondary" : "danger"}>{words.exit(code)}</Text> : null}
-      {more && loadOutput && !cut ? <Button kind="plain" testID="load-output" busy={loaded === "loading"} label={part.output ? words.whole(size === null ? null : sizeLabel(size)) : words.load} onPress={() => void load()} /> : null}
+      {more && loadOutput && (!cut || got?.status === "unavailable") ? <Button kind="plain" testID="load-output" busy={mine !== null && got === null} label={cut ? strings.chat.retry : part.output ? words.whole(size === null ? null : sizeLabel(size)) : words.load} onPress={() => void load()} /> : null}
       {cut ? <Text variant="caption" color="textSecondary">{cut}</Text> : null}
     </View>
   );

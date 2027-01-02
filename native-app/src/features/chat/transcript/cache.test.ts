@@ -85,3 +85,23 @@ it("keeps 60 chats and the end of a long one", async () => {
   await cache.flush();
   expect((await cache.read("long"))!.page.turns.map(({ id }) => id)).toEqual(["t3", "t4", "t5"]);
 });
+
+it("nothing of an account is written once it signed out, also by what was under way", async () => {
+  const phone = keys();
+  const cache = createChatCache(phone, manualClock());
+  cache.keep("one", { page: page("a"), seen: null });
+  const first = cache.flush();
+  phone.signOut();
+  await first;
+  expect(phone.chatKey()).toBeNull();
+  expect(disk.size).toBe(0);
+});
+
+it("chats that are kept together for the first time are all readable", async () => {
+  const phone = keys();
+  const cache = createChatCache(phone, manualClock());
+  cache.keep("one", { page: page("a"), seen: "t0" });
+  cache.keep("two", { page: page("b"), seen: "t0" });
+  await cache.flush();
+  for (const name of ["one", "two"]) await expect(cache.read(name)).resolves.toMatchObject({ seen: "t0" });
+});

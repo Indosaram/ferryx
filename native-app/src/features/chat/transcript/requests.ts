@@ -25,6 +25,15 @@ export const codeOf = (error: unknown): string => {
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const word = (value: unknown): string | null => (typeof value === "string" && value.trim() ? value.trim() : null);
 
+/** What came from outside as JSON; null where it is none. */
+export function parsedJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
 export type HistoryRead =
   | { readonly kind: "page"; readonly page: HistoryPage; /** As it was sent, for the fingerprints of its turns. */ readonly body: string }
   | { readonly kind: "delta"; readonly delta: HistoryDelta }
@@ -49,17 +58,9 @@ export function createChatRequests(link: Pick<Link, "connection">, sessionId: st
     return { status, text: new TextDecoder().decode(body) };
   }
 
-  const parsed = (text: string): unknown => {
-    try {
-      return JSON.parse(text);
-    } catch {
-      return null;
-    }
-  };
-
   async function json(path: string, signal?: AbortSignal): Promise<{ body: unknown; text: string }> {
     const { status, text } = await get(path, signal);
-    const body = parsed(text);
+    const body = parsedJson(text);
     if (status >= 200 && status < 300) return { body, text };
     const error = isRecord(body) ? (isRecord(body.error) ? body.error : body) : {};
     throw new ChatRefused(word(error.code) ?? `HTTP_${status}`);

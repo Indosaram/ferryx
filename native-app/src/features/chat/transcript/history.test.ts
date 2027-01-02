@@ -1,6 +1,7 @@
 import { fakeApp, manualClock, settle } from "../../../connection/testing/fakes";
 import type { LiveConnection } from "../../../connection/types";
 import { createChatHistory, OLDER_TURNS } from "./history";
+import { answer, refusal } from "../../worktrees/testing";
 import { answered, chatWorld, said, words } from "./testing";
 
 jest.mock("../../worktrees/screenTesting", () => ({}));
@@ -165,5 +166,76 @@ it("a session without an agent has no chat", async () => {
   await settle();
   expect(history.state().problem).toBe("noAgent");
   expect(asked).toHaveLength(0);
+  history.dispose();
+});
+
+/** Answers that come when the test says so. */
+function held() {
+  const waiting: ((value: ReturnType<typeof answer>) => void)[] = [];
+  return { route: () => new Promise<ReturnType<typeof answer>>((resolve) => void waiting.push(resolve)), give: (value: ReturnType<typeof answer>) => waiting.shift()!(value) };
+}
+const HISTORY = "/api/v1/reference-chat/one/history";
+
+it("a refusal for a daemon that is gone does not touch the chat of the one that runs now", async () => {
+  const { history, world, connect, clock, next, ids } = open([said("u1", "hi")]);
+  await settle();
+  const late = held();
+  world.routes = { [HISTORY]: late.route };
+  next();
+  clock.advance(3_000);
+  await settle();
+  world.routes = {};
+  world.capabilities = { daemonEpoch: "8" };
+  connect(false);
+  connect(true);
+  await settle();
+  late.give(refusal("NOT_FOUND", 404));
+  await settle();
+  expect(ids()).toEqual(["u1"]);
+  expect(history.state().problem).toBeNull();
+  history.dispose();
+});
+
+it("an older page that comes too late does not promise more", async () => {
+  const { history, world, poll } = open([said("u2", "b")], { page: { hasMore: true } });
+  await settle();
+  const late = held();
+  world.routes = { [HISTORY]: late.route };
+  const loading = history.loadOlder();
+  await settle();
+  world.routes = {};
+  world.page = { hasMore: false, cursor: { streamId: "s", offset: 0 } };
+  await poll();
+  expect(history.state().older).toBe("none");
+  late.give(answer({ source: "claude-transcript", availability: "native", turns: [said("u1", "a")], hasMore: true, generation: "1", cursor: { streamId: "s", offset: 50 } }));
+  await loading;
+  expect(history.state().older).toBe("none");
+  history.dispose();
+});
+
+it("earlier messages of the older kind of history also come while the newest are read", async () => {
+  const late = held();
+  const items = (ordinal: number, text: string, nextCursor: number | null) => answer({ items: [{ ordinal, role: "user", text }], sessionId: "one", nextCursor, partial: false, warnings: [] });
+  const { history, world, clock } = open([], { capabilities: { referenceOwnerId: undefined }, routes: { "/api/v1/agent-history/one": () => items(5, "late", 5) } });
+  await settle();
+  await settle();
+  expect(history.state().older).toBe("more");
+  world.routes = { "/api/v1/agent-history/one": late.route };
+  clock.advance(3_000);
+  await settle();
+  const loading = history.loadOlder();
+  late.give(items(5, "late", 5));
+  await settle();
+  late.give(items(1, "early", null));
+  await loading;
+  expect(history.state().entries).toHaveLength(2);
+  expect(history.state().older).toBe("none");
+  history.dispose();
+});
+
+it("an event that is not whole is no event", async () => {
+  const { history } = open([said("u1", "hi")]);
+  await settle();
+  expect(() => history.onFrame('{"type":"referenceHistoryChanged"')).not.toThrow();
   history.dispose();
 });
