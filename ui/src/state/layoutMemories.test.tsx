@@ -1040,7 +1040,7 @@ describe("the unsent edits of a window that was closed", () => {
     main.quit();
   });
 
-  it("wait for an unread empty worktree layout while offline so a close and rename hold when the machine returns", async () => {
+  it("wait for an unread worktree layout while offline so a close and rename hold when the machine returns", async () => {
     owner.write([web("a")]);
     const second = await start(null);
     const { worktreeKey } = await showFeature(second);
@@ -1075,6 +1075,16 @@ describe("the unsent edits of a window that was closed", () => {
     const first = await runTakeOver();
     expect(first).toMatchObject({ changed: false, unknown: true });
 
+    main.act({
+      type: "ADD_TAB_WITH_SESSION",
+      tab: { kind: "browser", id: "local", label: "local", browserId: "b-local", url: "https://local.test/" },
+    });
+    await advance();
+    expect(main.tabs()).toEqual(["local"]);
+
+    const whileOffline = await runTakeOver();
+    expect(whileOffline).toMatchObject({ changed: false, unknown: true });
+
     let readCount = 0;
     const stopRead = onLayoutRead((doc) => {
       if (doc.workspaceId === "x" && doc.worktreeKey === worktreeKey) readCount += 1;
@@ -1090,6 +1100,7 @@ describe("the unsent edits of a window that was closed", () => {
     expect(owner.doc("x", worktreeKey).tabs.map((tab) => [tab.id, tab.label])).toEqual([
       ["two", "renamed-two"],
       ["n", "n"],
+      ["local", "local"],
     ]);
     main.quit();
   });

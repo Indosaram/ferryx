@@ -631,23 +631,13 @@ export function mergeClosedWindowEdits(
   };
 
   const unsentRecords = savedMemories(closed, workspaceId).filter(({ memory }) => hasUnsentEdit(memory));
-  for (const { document, worktreePath } of unsentRecords) {
+  for (const { document } of unsentRecords) {
     const entry = entryOf(document);
     if (!entry?.loop || entry.loop.handOver) continue;
     const hereMemory = currentOf(entry);
     const hasKnownMemory = Boolean(hereMemory && (hereMemory.known !== null || isKnown(entry)));
     if (hasKnownMemory) continue;
-    const targetPath = entry.worktreePath ?? worktreePath;
-    const isActive = targetPath === null
-      ? state.activeWorktreePath === null
-      : state.activeWorktreePath !== null && isSameWorktreePath(state.activeWorktreePath, targetPath);
-    const parkedEntry = isActive
-      ? undefined
-      : Object.entries(state.worktreeLayouts ?? {}).find(([path]) =>
-        targetPath === null ? false : isSameWorktreePath(path, targetPath));
-    const targetLayout = isActive ? state.layout : parkedEntry?.[1];
-    const isEmptyLayout = !targetLayout || targetLayout.tabs.length === 0;
-    if (isEmptyLayout && entry.loop.isAwaitingRead?.() !== false) {
+    if (entry.loop.isAwaitingRead?.() !== false) {
       return { waiting: true };
     }
   }

@@ -976,19 +976,20 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
     knownEpoch = daemonEpoch;
     saved = held?.memory.known ?? null;
     const listWait = listWaitOf(documentId);
+    let opened: LayoutSyncLoop | undefined;
     const running: DocumentLoop = {
-      memory: () => ({ ...opened.memory(), unshown, daemonEpoch: knownEpoch }),
-      localChanged: () => opened.localChanged(),
+      memory: () => ({ ...created.memory(), unshown, daemonEpoch: knownEpoch }),
+      localChanged: () => created.localChanged(),
       onSave: (saved) => {
         const layout = layoutIn(saved);
         owesSave ||= layout !== undefined && layout !== readLayout;
       },
-      settled: () => opened.settled(),
+      settled: () => created.settled(),
       handOver,
-      isAwaitingRead: () => opened.isAwaitingRead(),
+      isAwaitingRead: () => created.isAwaitingRead(),
       listWait,
     };
-    const opened = createLayoutSyncLoop({
+    const created = createLayoutSyncLoop({
       resume: held?.memory,
       published: publishedFor(workspaceId, wireKey ?? ""),
       onDocument: (doc) => {
@@ -1036,7 +1037,7 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
       },
       onError: (error) => {
         if (!hasLeft) {
-          if (!opened.isAwaitingRead()) noteLayoutRead(documentId);
+          if (opened?.isAwaitingRead() === false) noteLayoutRead(documentId);
           scope.onError?.(error);
         }
       },
@@ -1055,17 +1056,18 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
         },
       } : {}),
     });
-    loop = opened;
+    opened = created;
+    loop = created;
     const leave = runDocumentLoop(documentId, worktreePath, running);
     const state = scope.getState();
     lastLayout = (state && layoutIn(state)) ?? null;
     snapshot = JSON.stringify(state && read(state));
     recordPublishedIds(state?.sessions ?? {}, lastIds);
     return {
-      loop: opened,
+      loop: created,
       leave: () => {
         hasLeft = true;
-        opened.stop();
+        created.stop();
         leave();
       },
     };
