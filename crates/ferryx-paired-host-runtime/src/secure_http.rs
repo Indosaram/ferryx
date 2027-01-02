@@ -2885,6 +2885,7 @@ mod tests {
         let origin = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let answers_before = *crate::client::RELAY_ANSWERED.borrow();
 
         for _ in 0..4 {
             allocate_past_offline_pause(
@@ -2899,6 +2900,10 @@ mod tests {
             .await
             .unwrap_err();
         }
+        let answers_after = *crate::client::RELAY_ANSWERED.borrow();
+        // Each HTTP response from the relay must bump RELAY_ANSWERED so a paused control
+        // channel wakes up; concurrent tests may also increment the shared counter.
+        assert!(answers_after >= answers_before + 4);
         let now = std::time::Instant::now();
         assert!(offline_gate_active(&origin, "flapping-machine", now));
         assert!(!offline_gate_active(

@@ -382,6 +382,12 @@ fn jittered(backoff: Duration, rng: &mut impl Rng) -> Duration {
     half + Duration::from_nanos(rng.gen_range(0..=(backoff - half).as_nanos() as u64))
 }
 
+/// Allows at most one early retry per outage and never after a terminal rejection, so a relay
+/// that answers other requests but drops or refuses the control channel causes no storm.
+fn may_hurry(hurried: bool, close_reason: Option<&str>) -> bool {
+    !hurried && !close_reason.is_some_and(is_terminal_rejection)
+}
+
 /// Waits before the next connect, and tells whether it ended early: a relay that answers other
 /// requests of this machine again is worth a try. `may_hurry` is false after a try that came of it
 /// and failed, so a relay that answers requests but drops the channel causes no storm.
@@ -1031,11 +1037,8 @@ impl RelayClient {
             // held across the await.
             let delay = jittered(backoff, &mut rand::thread_rng());
             relay_answered.mark_unchanged();
-            let refused = self
-                .last_control_close_reason()
-                .is_some_and(|reason| is_terminal_rejection(&reason));
-            let may_hurry = !hurried && !refused;
-            hurried = wait_to_reconnect(delay, &mut relay_answered, may_hurry).await;
+            let hurry = may_hurry(hurried, self.last_control_close_reason().as_deref());
+            hurried = wait_to_reconnect(delay, &mut relay_answered, hurry).await;
             backoff = std::cmp::min(backoff * 2, MAX_BACKOFF);
         }
     }
@@ -3461,6 +3464,18 @@ mod tests {
         answer_in(Duration::from_secs(3));
         assert!(!wait_to_reconnect(Duration::from_secs(20), &mut answered, false).await);
         assert_eq!(started.elapsed().as_secs(), 23);
+    }
+
+    /// Hurrying twice in a row would hammer a relay that answers HTTP but drops the control
+    /// channel, and hurrying after a terminal rejection would hammer one that refused us.
+    #[test]
+    fn reconnect_hurries_only_once_and_never_after_a_terminal_rejection() {
+        assert!(may_hurry(false, None));
+        assert!(may_hurry(false, Some("transient close")));
+        assert!(!may_hurry(true, None));
+        assert!(!may_hurry(false, Some(REMOTE_SUSPENDED)));
+        assert!(!may_hurry(false, Some(MACHINE_TOKEN_IN_USE)));
+        assert!(!may_hurry(false, Some("Relay authentication rejected")));
     }
 
     #[test]
