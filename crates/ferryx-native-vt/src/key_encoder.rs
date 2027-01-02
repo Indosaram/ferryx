@@ -95,6 +95,37 @@ fn validate_utf8_for_key_event(text: &str) -> Result<(), NativeTerminalError> {
     Ok(())
 }
 
+/// Standard xterm C0 control byte fallback for Ctrl+punctuation chords when
+/// libghostty-vt's legacy encoder emits nothing (e.g. when `utf8` is omitted
+/// under non-Kitty mode). Never runs when libghostty-vt already produced bytes
+/// (such as Kitty keyboard protocol CSI-u sequences).
+fn legacy_ctrl_punctuation_fallback(event: &KeyEvent) -> Option<Vec<u8>> {
+    if !matches!(event.action, KeyAction::Press | KeyAction::Repeat)
+        || !event.modifiers.ctrl
+        || event.modifiers.super_key
+    {
+        return None;
+    }
+    let KeyCode::Character(ch) = event.key else {
+        return None;
+    };
+    let ctrl_byte = match ch {
+        '@' | '2' | ' ' => 0x00,
+        '[' | '{' => 0x1B,
+        '\\' | '|' => 0x1C,
+        ']' | '}' => 0x1D,
+        '^' | '6' => 0x1E,
+        '_' | '/' | '?' => 0x1F,
+        _ => return None,
+    };
+    let mut out = Vec::with_capacity(2);
+    if event.modifiers.alt {
+        out.push(0x1B);
+    }
+    out.push(ctrl_byte);
+    Some(out)
+}
+
 pub fn encode_key_event(
     term_ptr: GhosttyTerminal,
     event: &KeyEvent,
@@ -208,6 +239,11 @@ pub fn encode_key_event_with_option_as_alt(
                 "foreign key encoder reported written size exceeding stack buffer capacity"
                     .to_string(),
             ));
+        }
+        if written == 0 {
+            if let Some(fallback) = legacy_ctrl_punctuation_fallback(event) {
+                return Ok(fallback);
+            }
         }
         Ok(stack_buf[..written].to_vec())
     } else if res == GHOSTTY_OUT_OF_SPACE {
