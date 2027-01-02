@@ -14,7 +14,7 @@ jest.mock("expo-file-system", () => ({
   },
 }));
 jest.mock("expo-clipboard", () => ({ hasImageAsync: jest.fn(async () => false), getImageAsync: jest.fn(), getStringAsync: jest.fn(async () => ""), setStringAsync: jest.fn() }));
-// The chat of plan todo 15 is not part of this: its place is taken by the message box alone.
+// The transcript is not part of this: its place is taken by the message box alone.
 jest.mock("../../worktrees/sessionContent", () => ({ ...jest.requireActual("../../worktrees/sessionContent"), contentOf: () => jest.requireActual("../testing/chatPhone").TestChat }));
 jest.mock("expo-crypto", () => ({
   ...jest.requireActual("expo-crypto"),

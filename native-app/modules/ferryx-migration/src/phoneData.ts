@@ -72,6 +72,8 @@ const DRAFT_PREFIXES = [
 ];
 const STASH_KEY = "ferryx.chat.composerStash:v1";
 const DRAFT_OWNER_KEY = "ferryx.chatDrafts.account";
+/** Opens the chats kept on this phone. Without it nobody can read them, so it goes with the session. */
+const CHAT_KEY = "ferryx.native.chatKey.v1";
 
 const LAST_TARGET_PREFIX = "ferryx.account.last_target.";
 
@@ -84,15 +86,16 @@ const INSTALLATION_KEYS = ["ferryx.remote.installation-id", "rorca.remote.instal
 const ATTACH_KEY = "idb:ferryx.account/ferryx.account.attachKey";
 const PRIORITY = { lan: 30, tailscale: 20 } as const;
 
-/** How much of an agent's work a chat shows, and what a screen reader hears of it. */
-export const TOOL_CALL_VISIBILITIES = ["all", "hide-successful", "hide-all", "zen"] as const;
-export const ANNOUNCE_LEVELS = ["status-only", "status-and-messages", "everything"] as const;
-export type ToolCallVisibility = (typeof TOOL_CALL_VISIBILITIES)[number];
-export type AnnounceLevel = (typeof ANNOUNCE_LEVELS)[number];
 
 /** How the previous app writes a setting. */
 type Codec<T> = { key: string; read(stored: string | null): T; write(value: T): string | null };
 const text = (key: string): Codec<string | null> => ({ key, read: (stored) => stored, write: (value) => value });
+/** One of `values`; anything else reads as the first. */
+const choice = <Value extends string>(key: string, values: readonly [Value, ...Value[]]): Codec<Value> => ({
+  key,
+  read: (stored) => values.find((value) => value === stored) ?? values[0],
+  write: (value) => value,
+});
 const PREFERENCES = {
   terminalInputMode: {
     key: "ferryx.remote.terminalInputMode",
@@ -120,24 +123,14 @@ const PREFERENCES = {
   /** The models each agent offered last, and the one chosen for its next chat, as features/chat/controls writes them. */
   knownModels: text("ferryx.native.knownModels.v1"),
   preferredModels: text("ferryx.native.preferredModels.v1"),
+  /** How a chat shows what the agent does between its answers. */
+  toolCallVisibility: choice("ferryx.paneChat.toolCallVisibility", ["all", "hide-successful", "hide-all", "zen"]),
+  /** What a screen reader says by itself while an agent works. */
+  announceLevel: choice("ferryx.paneChat.announceLevel", ["status-and-messages", "status-only", "everything"]),
+  renderMath: { key: "ferryx.paneChat.renderMath", read: (stored) => stored !== "false", write: String } as Codec<boolean>,
   preferredHarness: text("ferryx.mobile.preferredHarness.v1"),
   preferredEffort: text("ferryx.mobile.preferredEffort.v1"),
   preferredPermissionMode: text("ferryx.mobile.preferredPermissionMode.v1"),
-  renderMath: {
-    key: "ferryx.paneChat.renderMath",
-    read: (stored) => stored !== "false",
-    write: String,
-  } as Codec<boolean>,
-  toolCallVisibility: {
-    key: "ferryx.paneChat.toolCallVisibility",
-    read: (stored) => (TOOL_CALL_VISIBILITIES as readonly (string | null)[]).includes(stored) ? (stored as ToolCallVisibility) : "all",
-    write: (value) => value,
-  } as Codec<ToolCallVisibility>,
-  announceLevel: {
-    key: "ferryx.paneChat.announceLevel",
-    read: (stored) => (ANNOUNCE_LEVELS as readonly (string | null)[]).includes(stored) ? (stored as AnnounceLevel) : "status-and-messages",
-    write: (value) => value,
-  } as Codec<AnnounceLevel>,
 };
 export type Preferences = { [Name in keyof typeof PREFERENCES]: ReturnType<(typeof PREFERENCES)[Name]["read"]> };
 
@@ -402,6 +395,15 @@ export class PhoneData {
     set: async (changes) => this.storage.set(Object.fromEntries(Object.entries(changes).map(([key, value]) => [unsent(key), value]))),
   };
 
+  /** The key of the chats kept on this phone, in base64. */
+  chatKey(): string | null {
+    return this.storage.get(CHAT_KEY);
+  }
+
+  setChatKey(key: string): Promise<void> {
+    return this.change({ [CHAT_KEY]: key });
+  }
+
   /** Of the account service in use. The previous app kept one for the account and one for its session. */
   lastTarget(): LastTarget | null {
     const suffixes = this.storage.keys(LAST_TARGET_PREFIX).filter((key) => key.includes(`.${encodeURIComponent(this.accountOrigin())}.`));
@@ -449,7 +451,7 @@ export class PhoneData {
   }
 
   private withoutSession(): Record<string, null> {
-    return gone([...SESSION_KEYS, ...ACCOUNT_PREFIXES.flatMap((prefix) => this.storage.keys(prefix))]);
+    return gone([...SESSION_KEYS, CHAT_KEY, ...ACCOUNT_PREFIXES.flatMap((prefix) => this.storage.keys(prefix))]);
   }
 
   private withoutDrafts(): Record<string, null> {

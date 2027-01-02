@@ -1,5 +1,4 @@
 import { act, fireEvent, screen } from "@testing-library/react-native";
-import { Linking } from "react-native";
 
 import { deferred } from "../../../connection/testing/fakes";
 import type { ResponseLike } from "../../../connection/types";
@@ -12,7 +11,7 @@ import { approval, chatPhone, composerOf, lost, question } from "../testing/chat
 
 const mockBytes = jest.fn(async () => new Uint8Array([1, 2, 3]));
 jest.mock("expo-file-system", () => ({ File: class { bytes = () => mockBytes(); delete = () => undefined; } }));
-// The chat of plan todo 15 is not part of this: its place is taken by the message box alone.
+// The transcript is not part of this: its place is taken by the message box alone.
 jest.mock("../../worktrees/sessionContent", () => ({ ...jest.requireActual("../../worktrees/sessionContent"), contentOf: () => jest.requireActual("../testing/chatPhone").TestChat }));
 jest.mock("expo-crypto", () => ({
   ...jest.requireActual("expo-crypto"),
@@ -341,26 +340,6 @@ it("the conversation can go on as a copy in a new session", async () => {
   await press("continue-fork");
   expect(launches(studio).map(({ startup }) => startup)).toEqual([expect.objectContaining({ kind: "agentContinue", mode: "fork" })]);
   expect(phone.navigation.getCurrentRoute()).toMatchObject({ params: { sessionId: "three" } });
-});
-
-it("the branch and its pull request are in the settings of the chat", async () => {
-  const open = jest.spyOn(Linking, "openURL").mockResolvedValue(undefined);
-  const { press } = await chatPhone({ pullRequest: true });
-  await press("chat-settings");
-  screen.getByText("ferryx/app/login");
-  await press("checkout-pull-request");
-  expect(open).toHaveBeenCalledWith("https://github.com/me/app/pull/12");
-});
-
-it("how chats are shown is chosen once for the phone", async () => {
-  const { phone, press } = await chatPhone();
-  await press("chat-settings");
-  await press("chat-display-open");
-  await press("show-math");
-  await press("tools:hide-all");
-  await press("announce:everything");
-  expect([phone.data.preference("toolCallVisibility"), phone.data.preference("announceLevel")]).toEqual(["hide-all", "everything"]);
-  expect(phone.kept.get("ferryx.paneChat.renderMath")).toBeDefined();
 });
 
 it("a sheet closes with its button", async () => {

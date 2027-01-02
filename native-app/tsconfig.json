@@ -22,6 +22,7 @@
     "modules/ferryx-core/qa",
     "modules/ferryx-core/src/remoteCore*.ts",
     "src/connection/wire",
-    "src/features/files/page"
+    "src/features/files/page",
+    "src/features/chat/transcript/page"
   ]
 }

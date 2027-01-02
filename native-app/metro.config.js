@@ -11,6 +11,10 @@ config.watchFolders = [...config.watchFolders, path.join(__dirname, "../ui/src")
 config.resolver.nodeModulesPaths = [path.join(__dirname, "node_modules")];
 // A hook out there must use the React of this app, also where ui/node_modules has its own.
 config.resolver.resolveRequest = (context, name, platform) =>
-  context.resolveRequest(name === "react" || name.startsWith("react/") ? { ...context, originModulePath: __filename } : context, name, platform);
+  // The markdown parser brings KaTeX along for HTML, which the app does not make: its pages draw the formulas.
+  // The chat model of the web app names that app's own ways to a computer, and is given this app's connection instead.
+  name === "katex" || (/\/(remoteClient|relayE2E)$/.test(name) && context.originModulePath.includes("/ui/src/remote/"))
+    ? { type: "empty" }
+    : context.resolveRequest(name === "react" || name.startsWith("react/") ? { ...context, originModulePath: __filename } : context, name, platform);
 
 module.exports = config;

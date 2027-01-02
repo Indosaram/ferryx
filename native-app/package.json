@@ -4,12 +4,12 @@
   "private": true,
   "main": "index.ts",
   "scripts": {
-    "postinstall": "bun src/features/files/page/build.ts",
+    "postinstall": "bun src/features/files/page/build.ts && bun src/features/chat/transcript/page/build.ts",
     "start": "bun --bun expo start",
     "prebuild": "bun --bun expo prebuild --clean --no-install",
     "build:android": "bash scripts/build-release.sh android",
     "build:ios-simulator": "bash scripts/build-release.sh ios-simulator",
-    "typecheck": "bun --bun tsc --noEmit && bun --bun tsc --noEmit -p modules/ferryx-core && bun --bun tsc --noEmit -p src/features/files/page",
+    "typecheck": "bun --bun tsc --noEmit && bun --bun tsc --noEmit -p modules/ferryx-core && bun --bun tsc --noEmit -p src/features/files/page && bun --bun tsc --noEmit -p src/features/chat/transcript/page",
     "test": "bun test ./scripts ./plugins && bun --preload ./jest/bun-preload.cjs node_modules/jest/bin/jest.js && bun run test:core && bun run test:pages",
     "test:pages": "bun --preload ./jest/bun-preload.cjs node_modules/jest/bin/jest.js -c src/features/files/page/jest.config.js",
     "test:core": "bun --preload ./jest/bun-preload.cjs node_modules/jest/bin/jest.js -c jest.core.config.js",
@@ -38,6 +38,12 @@
     "expo-status-bar": "58.0.6",
     "expo-symbols": "58.0.5",
     "expo-system-ui": "58.0.7",
+    "highlight.js": "11.11.1",
+    "mdast-util-from-markdown": "2.1.0",
+    "mdast-util-gfm": "3.1.0",
+    "mdast-util-math": "3.0.0",
+    "micromark-extension-gfm": "3.0.0",
+    "micromark-extension-math": "3.1.0",
     "react": "19.3.0",
     "react-native": "0.88.2",
     "react-native-gesture-handler": "3.3.0",
@@ -54,12 +60,13 @@
     "@react-native/jest-preset": "0.88.2",
     "@testing-library/react-native": "14.2.0",
     "@types/jest": "30.0.0",
+    "@types/mdast": "4.0.4",
     "@types/node": "24.19.5",
     "@types/react": "19.3.4",
-    "highlight.js": "11.11.1",
     "jest": "30.5.2",
     "jest-expo": "58.0.18",
     "katex": "0.16.47",
+    "mermaid": "11.17.2",
     "pdfjs-dist": "6.5.438",
     "rehype-katex": "7.0.1",
     "remark-gfm": "4.0.1",
@@ -97,7 +104,7 @@
       "<rootDir>/src/features/files/page/"
     ],
     "transformIgnorePatterns": [
-      "/node_modules/(?!(.pnpm|react-native|@react-native|@react-native-community|expo|@expo|@expo-google-fonts|react-navigation|@react-navigation|@sentry/react-native|native-base|standard-navigation|@noble))",
+      "/node_modules/(?!(.pnpm|react-native|@react-native|@react-native-community|expo|@expo|@expo-google-fonts|react-navigation|@react-navigation|@sentry/react-native|native-base|standard-navigation|@noble|mdast-|micromark|unist-|character-entities|decode-named-character-reference|ccount|devlop|escape-string-regexp|longest-streak|markdown-table|zwitch))",
       "/node_modules/react-native-reanimated/plugin/"
     ],
     "resolver": "react-native-reanimated/jest/resolver",
@@ -105,7 +112,8 @@
       "<rootDir>/node_modules"
     ],
     "moduleNameMapper": {
-      "^react$": "<rootDir>/node_modules/react"
+      "^react$": "<rootDir>/node_modules/react",
+      "^@ferryx/remote-core/(.*)$": "<rootDir>/../packages/remote-core/src/$1"
     }
   },
   "patchedDependencies": {

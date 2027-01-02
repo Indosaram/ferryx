@@ -29,7 +29,7 @@ const fresh = (facts: Partial<TranscriptFacts>): typeof shown => ({
   listeners: new Set(), outgoing: [], handle: { current: null }, providerSession: undefined, frame: () => {},
 });
 
-/** Takes the place of the chat screen, which plan todo 15 builds. */
+/** Takes the place of the chat screen, whose own tests are beside it. */
 export function TestChat({ target, session, link, computer: { state } }: SessionContentProps) {
   const facts = useSyncExternalStore((listener) => {
     shown.listeners.add(listener);
@@ -115,7 +115,7 @@ export async function chatPhone({ facts = {}, capabilities = [QUEUE], sessions =
   shown.providerSession = providerSession;
   const chat = agentComputer();
   before?.(chat);
-  const login = worktree("app", "login", pullRequest ? { pullRequest: { prNumber: 12, repo: "me/app", url: "https://github.com/me/app/pull/12" } as never } : {});
+  const login = worktree("app", "login", pullRequest ? { pullRequest: { prNumber: 12, state: "open", repo: "me/app", url: "https://github.com/me/app/pull/12" } as never } : {});
   const studio = worktreeComputer({ projects: [project("app", [login])], sessions, capabilities });
   studio.has.attention = attention;
   const { connection } = studio;
