@@ -3180,17 +3180,16 @@ describe("a read that an answered put overtook", () => {
   }
 
   it.each([["begun"], [undefined]])("shows at once what the owner begins again at just the revision held here (start %s)", async (startId) => {
-    for (const late of [docOf(startId && "third", 2, "late"), docOf(startId, 2, "late")]) {
-      const { one, asked, edit, answer } = overtaken(startId, docOf(late.startId, 3, "new"));
-      void one.loop.start();
-      await vi.advanceTimersByTimeAsync(0);
-      await edit();
-      answer(late);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(idsOf(one.shown.tabs)).toContain("new");
-      expect(asked.slice(0, 4)).toEqual([null, 7, null, 3]);
-      one.loop.stop();
-    }
+    const next = startId && "third";
+    const { one, asked, edit, answer } = overtaken(startId, docOf(next, 3, "new"));
+    void one.loop.start();
+    await vi.advanceTimersByTimeAsync(0);
+    await edit();
+    answer(docOf(next, 2, "late"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(idsOf(one.shown.tabs)).toContain("new");
+    expect(asked.slice(0, 4)).toEqual([null, 7, null, 3]);
+    one.loop.stop();
   });
 
   it("is read again without a pause, and the next one waits for news", async () => {

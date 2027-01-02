@@ -3418,12 +3418,12 @@ export function createLayoutSyncLoop({
       && doc.startId === known.startId && isSameRevision(doc.tabs, known.tabs)) return "same";
     // The answer to a put was recorded while this read was out, and either can be the older one. Of a lower
     // revision nothing is taken, and a higher one of another start can be the document that the owner had
-    // before it lost it, and would undo what was done in the one begun since. The owner is asked again for
-    // whatever it has: once back at just the revision held here, it would let a read that asks past that wait.
-    // Without a document it has nothing to tell, and any later one is news.
+    // before it lost it, and would undo what was done in the one begun since. With another start, or none
+    // named, the owner is asked again for whatever it has: once back at just the revision held here, it would
+    // let a read that asks past that wait. Without a document it has nothing to tell, and any later one is news.
     if (known && known !== held) {
-      if (doc.revision < known.revision) return doc.revision > 0 ? "late" : "news";
-      if (doc.startId === undefined || doc.startId !== known.startId) return "late";
+      if (doc.revision > 0 && (doc.startId === undefined || doc.startId !== known.startId)) return "late";
+      if (doc.revision < known.revision) return "news";
     }
     if (doc.revision === 0) {
       if (known && known.revision > 0 && isEvicted && !hasUnsent(known)) {
