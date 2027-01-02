@@ -32,17 +32,20 @@ export function createTexts(store: ChatTexts, clock: Clock) {
     for (const listener of [...listeners]) listener();
   };
 
-  async function flush(): Promise<void> {
+  const stopTimer = () => {
     cancelTimer?.();
     cancelTimer = null;
+  };
+
+  async function flush(): Promise<void> {
+    stopTimer();
     const run = generation;
     while (inFlight) {
       if (waiting.size === 0) return inFlightRun === run ? inFlight : undefined;
       await inFlight.catch(() => undefined);
       if (run !== generation) return;
     }
-    cancelTimer?.();
-    cancelTimer = null;
+    stopTimer();
     if (waiting.size === 0) return;
     const changes: Changes = Object.fromEntries([...waiting].map((key) => [key, ahead.get(key) ?? null]));
     waiting.clear();
@@ -121,8 +124,7 @@ export function createTexts(store: ChatTexts, clock: Clock) {
     /** The person signed out: nothing of theirs may be written again. */
     forget(): void {
       generation += 1;
-      cancelTimer?.();
-      cancelTimer = null;
+      stopTimer();
       ahead.clear();
       waiting.clear();
       setFailed(false);

@@ -1,9 +1,14 @@
 import { fireEvent, render, screen } from "@testing-library/react-native";
+import type { ReactNode } from "react";
 
 import { strings } from "../../../strings";
+import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
 import type { Outgoing } from "./outbox";
 import type { QueuedRow } from "./shared";
 import { Queue, Unconfirmed } from "./Tray";
+
+const storage = createMemoryThemeStorage();
+const wrapper = ({ children }: { children: ReactNode }) => <ThemeProvider storage={storage}>{children}</ThemeProvider>;
 
 it("Unconfirmed re-enables actions when onCheck rejects", async () => {
   const onEdit = jest.fn();
@@ -16,6 +21,7 @@ it("Unconfirmed re-enables actions when onCheck rejects", async () => {
       onEdit={onEdit}
       onDiscard={() => undefined}
     />,
+    { wrapper },
   );
   await fireEvent.press(screen.getByTestId("unconfirmed-check"));
   await fireEvent.press(screen.getByTestId("unconfirmed-edit"));
@@ -38,6 +44,7 @@ it("Queue edit re-enables cancel when onEdit rejects", async () => {
       onEdit={() => Promise.reject(new Error("boom"))}
       onRemove={() => undefined}
     />,
+    { wrapper },
   );
   await fireEvent.press(screen.getByTestId("queue-save"));
   await fireEvent.press(screen.getByText(strings.chatWriting.queue.cancel));

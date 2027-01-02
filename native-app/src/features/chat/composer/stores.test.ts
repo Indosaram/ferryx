@@ -29,9 +29,9 @@ function fakeData() {
 }
 
 it("registers a single AppState listener across PhoneData instances and flushes each", () => {
-  let onChange: ((state: AppStateStatus) => void) | null = null;
+  const heard: ((state: AppStateStatus) => void)[] = [];
   const spy = jest.spyOn(AppState, "addEventListener").mockImplementation((_type, listener) => {
-    onChange = listener;
+    heard.push(listener);
     return { remove: jest.fn() };
   });
 
@@ -44,7 +44,7 @@ it("registers a single AppState listener across PhoneData instances and flushes 
 
   a.texts.storage.setItem("k1", "v1");
   b.texts.storage.setItem("k2", "v2");
-  onChange?.("background");
+  for (const listener of heard) listener("background");
 
   expect(first.set).toHaveBeenCalledWith({ k1: "v1" });
   expect(second.set).toHaveBeenCalledWith({ k2: "v2" });
