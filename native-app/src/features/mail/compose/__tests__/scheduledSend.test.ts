@@ -38,6 +38,7 @@ const makeRow = (overrides: Partial<SendLaterItem> = {}): SendLaterItem => ({
   handoff_id: null,
   handoff_host: null,
   handoff_label: null,
+  changed: false,
   ...overrides,
 });
 
