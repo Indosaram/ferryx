@@ -35,7 +35,7 @@ android {
     consumerProguardFiles 'consumer-rules.pro'
   }
   sourceSets {
-    main.java.srcDir bridges
+    main.java.srcDir bridges.get().asFile
     main.res.srcDirs += new File(templates, 'res')
   }
 }
