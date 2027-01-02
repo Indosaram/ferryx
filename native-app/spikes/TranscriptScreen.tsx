@@ -54,7 +54,9 @@ export function TranscriptScreen() {
     setVisit(count => count + 1);
   };
   const onScroll = ({ nativeEvent: { contentOffset, contentSize, layoutMeasurement } }: NativeSyntheticEvent<NativeScrollEvent>) => {
-    atEnd.current = contentSize.height - layoutMeasurement.height - contentOffset.y < layoutMeasurement.height / 10;
+    const nearEnd = contentSize.height - layoutMeasurement.height - contentOffset.y < layoutMeasurement.height / 10;
+    atEnd.current = nearEnd;
+    if (nearEnd && Number(latest.current.at(-1)!.id) < newestAt(ticks.current)) loadNewer();
   };
 
   useEffect(() => {
