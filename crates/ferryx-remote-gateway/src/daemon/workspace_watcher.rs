@@ -116,12 +116,7 @@ fn resolve_git_watch_dirs(repo_root: &std::path::Path) -> Option<(PathBuf, PathB
         dot_git
     } else if dot_git.is_file() {
         let raw = std::fs::read_to_string(&dot_git).ok()?;
-        let target = raw
-            .lines()
-            .next()?
-            .trim()
-            .strip_prefix("gitdir:")?
-            .trim();
+        let target = raw.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
         if target.is_empty() {
             return None;
         }
@@ -140,7 +135,13 @@ fn resolve_git_watch_dirs(repo_root: &std::path::Path) -> Option<(PathBuf, PathB
     }
     let common_dir = std::fs::read_to_string(git_dir.join("commondir"))
         .ok()
-        .and_then(|raw| raw.lines().next().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+        .and_then(|raw| {
+            raw.lines()
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
         .map(|rel| {
             let p = PathBuf::from(rel);
             let resolved = if p.is_absolute() { p } else { git_dir.join(p) };
@@ -485,7 +486,11 @@ mod tests {
         .await
         .unwrap();
         // Then missing paths are skipped and the live project root is watched non-recursively.
-        assert_eq!(watched_live, Some(false), "live project root must stay watched non-recursively");
+        assert_eq!(
+            watched_live,
+            Some(false),
+            "live project root must stay watched non-recursively"
+        );
         assert!(!watched_vanished, "a vanished parent must never be watched");
     }
 

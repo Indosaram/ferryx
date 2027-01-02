@@ -2312,10 +2312,8 @@ async fn mutate(
                             projects.retain(|project| project.workspace_id != workspace);
                         }
                         c.ownership.remove(&workspace);
-                        let removed_wt_rev = c
-                            .worktree_observations
-                            .remove(&workspace)
-                            .and_then(|raw| {
+                        let removed_wt_rev =
+                            c.worktree_observations.remove(&workspace).and_then(|raw| {
                                 super::workspace_catalog::parse_worktree_observation(&raw).0
                             });
                         (204, OperationOutcome::NoContent, removed_wt_rev)

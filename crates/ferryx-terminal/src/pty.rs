@@ -4599,9 +4599,7 @@ mod tests {
                 if remaining.is_zero() {
                     return false;
                 }
-                let timeout_ms = remaining
-                    .as_millis()
-                    .min(libc::c_int::MAX as u128) as libc::c_int;
+                let timeout_ms = remaining.as_millis().min(libc::c_int::MAX as u128) as libc::c_int;
                 let mut pending = libc::pollfd {
                     fd,
                     events: libc::POLLIN,
@@ -4641,9 +4639,7 @@ mod tests {
         let mut taken = successor
             .adopt_transferred_session_held(master, snapshot)
             .expect("adopt session");
-        let adopted = successor
-            .get_session(&session_id)
-            .expect("adopted session");
+        let adopted = successor.get_session(&session_id).expect("adopted session");
         // Printed while the successor holds the session: the terminal echoes it at once.
         successor
             .write_input(&session_id, b"held\n")
@@ -4711,9 +4707,7 @@ mod tests {
         let mut succ_output = successor
             .adopt_transferred_session_held(master, snapshot)
             .expect("adopt session held");
-        let adopted = successor
-            .get_session(&session_id)
-            .expect("adopted session");
+        let adopted = successor.get_session(&session_id).expect("adopted session");
         let parked = {
             let adopted = Arc::clone(&adopted);
             tokio::task::spawn_blocking(move || adopted.await_reader_parked(LOAD_TOLERANT_BOUND))
