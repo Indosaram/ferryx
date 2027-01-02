@@ -46,6 +46,7 @@ import {
   getLayoutMemory,
   getLayoutStart,
   listWaitOf,
+  noteLayoutRead,
   requestLayoutSave,
   runDocumentLoop,
   setLayoutStart,
@@ -984,6 +985,7 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
       },
       settled: () => opened.settled(),
       handOver,
+      isAwaitingRead: () => opened.isAwaitingRead(),
       listWait,
     };
     const opened = createLayoutSyncLoop({
@@ -991,6 +993,7 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
       published: publishedFor(workspaceId, wireKey ?? ""),
       onDocument: (doc) => {
         notePublished(workspaceId, wireKey ?? "", doc);
+        noteLayoutRead(documentId);
         knownEpoch = daemonEpoch;
         // A document the layout already equals changes nothing else that is saved.
         if (doc.revision !== (saved?.revision ?? 0) || doc.startId !== saved?.startId || JSON.stringify(doc.tabs) !== JSON.stringify(saved?.tabs ?? [])) requestLayoutSave(workspaceId);
@@ -1032,7 +1035,10 @@ export function createLayoutDocument(scope: LayoutDocumentScope): LayoutDocument
         follow.published(doc);
       },
       onError: (error) => {
-        if (!hasLeft) scope.onError?.(error);
+        if (!hasLeft) {
+          if (!opened.isAwaitingRead()) noteLayoutRead(documentId);
+          scope.onError?.(error);
+        }
       },
       debounceMs,
       ownerEpoch: () => listedEpoch,

@@ -187,6 +187,7 @@ export async function moveClosedWindowPanes(
       closedSessions: closedPlain.sessions,
       closedActivity: saved.activityBySessionId,
     });
+    if (merged?.waiting) return { changed: false, named, unknown: true };
     if (merged) {
       const endedBackends = new Set(
         [...left]

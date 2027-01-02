@@ -48,6 +48,8 @@ export type DocumentLoop = {
   settled?: () => Promise<void>;
   /** Of a pass: ends it for another loop, and resolves once that one can start. */
   handOver?: () => Promise<void>;
+  /** True while the loop has not read the document yet and the owner has not refused it permanently. */
+  isAwaitingRead?: () => boolean;
   /** Kept for the next loop of the document. */
   listWait?: ListWait;
 };
@@ -129,6 +131,7 @@ export function runDocumentLoop(document: LayoutDocumentId, worktreePath: string
     const entry = entryOf(document);
     if (entry?.loop !== loop) return;
     addEntry(document, { worktreePath, memory: currentOf(entry), isRecalled: false, loop: null, leftBy: loop, edited: null, listWait });
+    noteLayoutRead(document);
   };
 }
 
@@ -266,6 +269,19 @@ const editListeners = new Set<(document: LayoutDocumentId) => void>();
 export function onLayoutEdit(listener: (document: LayoutDocumentId) => void): () => void {
   editListeners.add(listener);
   return () => { editListeners.delete(listener); };
+}
+
+const readListeners = new Set<(document: LayoutDocumentId) => void>();
+
+/** Tells when a document's sync loop read from its owner, failed permanently, or stopped. */
+export function onLayoutRead(listener: (document: LayoutDocumentId) => void): () => void {
+  readListeners.add(listener);
+  return () => { readListeners.delete(listener); };
+}
+
+/** Notifies listeners that a document is no longer waiting on an unread sync loop. */
+export function noteLayoutRead(document: LayoutDocumentId): void {
+  for (const listener of readListeners) listener(document);
 }
 
 /** Every document of a workspace that is remembered here may hold edits to send now. */
@@ -447,13 +463,19 @@ export type ClosedWindowMergeOptions = {
   closedActivity?: WorkspaceState["activityBySessionId"];
 };
 
-export type ClosedWindowMergeResult = {
-  state: WorkspaceState;
-  /** Session ids minted or adopted for panes added from the closed window. */
-  mintedSessionIds: string[];
-  /** Notifies running sync loops after the caller has dispatched the merged state. */
-  notifyLoops: () => void;
-};
+export type ClosedWindowMergeResult =
+  | {
+    /** A running sync loop for an unsent document has not read from its owner yet. */
+    waiting: true;
+  }
+  | {
+    waiting?: false;
+    state: WorkspaceState;
+    /** Session ids minted or adopted for panes added from the closed window. */
+    mintedSessionIds: string[];
+    /** Notifies running sync loops after the caller has dispatched the merged state. */
+    notifyLoops: () => void;
+  };
 
 function sharedPaneLeafIds(pane: SharedPane | null | undefined): string[] {
   if (!pane) return [];
@@ -608,8 +630,29 @@ export function mergeClosedWindowEdits(
     return { sessions, activityBySessionId: activity };
   };
 
-  for (const { document, memory: closedMemory, worktreePath } of savedMemories(closed, workspaceId)) {
-    if (!hasUnsentEdit(closedMemory)) continue;
+  const unsentRecords = savedMemories(closed, workspaceId).filter(({ memory }) => hasUnsentEdit(memory));
+  for (const { document, worktreePath } of unsentRecords) {
+    const entry = entryOf(document);
+    if (!entry?.loop || entry.loop.handOver) continue;
+    const hereMemory = currentOf(entry);
+    const hasKnownMemory = Boolean(hereMemory && (hereMemory.known !== null || isKnown(entry)));
+    if (hasKnownMemory) continue;
+    const targetPath = entry.worktreePath ?? worktreePath;
+    const isActive = targetPath === null
+      ? state.activeWorktreePath === null
+      : state.activeWorktreePath !== null && isSameWorktreePath(state.activeWorktreePath, targetPath);
+    const parkedEntry = isActive
+      ? undefined
+      : Object.entries(state.worktreeLayouts ?? {}).find(([path]) =>
+        targetPath === null ? false : isSameWorktreePath(path, targetPath));
+    const targetLayout = isActive ? state.layout : parkedEntry?.[1];
+    const isEmptyLayout = !targetLayout || targetLayout.tabs.length === 0;
+    if (isEmptyLayout && entry.loop.isAwaitingRead?.() !== false) {
+      return { waiting: true };
+    }
+  }
+
+  for (const { document, memory: closedMemory, worktreePath } of unsentRecords) {
     const entry = entryOf(document);
     const targetPath = entry?.worktreePath ?? worktreePath;
     const isActive = targetPath === null
@@ -621,9 +664,9 @@ export function mergeClosedWindowEdits(
         targetPath === null ? false : isSameWorktreePath(path, targetPath));
     const targetLayout = isActive ? nextState.layout : parkedEntry?.[1];
     const hereMemory = entry ? currentOf(entry) : null;
-    const hasKnownMemory = Boolean(entry && isKnown(entry) && hereMemory);
-    if (!targetLayout && !hasKnownMemory) {
-      if (entry?.loop && !takeOverDocument(document)) continue;
+    const hasKnownMemory = Boolean(hereMemory && (hereMemory.known !== null || isKnown(entry!)));
+    const isEmptyLayout = !targetLayout || targetLayout.tabs.length === 0;
+    if (isEmptyLayout && !hasKnownMemory && (!entry?.loop || takeOverDocument(document))) {
       const closedState = options?.closedState;
       if (closedState && targetPath !== null) {
         const closedLayout = closedState.activeWorktreePath !== null && isSameWorktreePath(closedState.activeWorktreePath, targetPath)
@@ -641,7 +684,9 @@ export function mergeClosedWindowEdits(
             sessions: adopted.sessions,
             ...(adopted.activityBySessionId !== undefined ? { activityBySessionId: adopted.activityBySessionId } : {}),
             ...(worktreeRow ? { worktrees: [...nextState.worktrees, worktreeRow] } : {}),
-            worktreeLayouts: { ...nextState.worktreeLayouts, [targetPath]: adopted.layout },
+            ...(isActive
+              ? { layout: adopted.layout }
+              : { worktreeLayouts: { ...nextState.worktreeLayouts, [parkedEntry?.[0] ?? targetPath]: adopted.layout } }),
           };
         }
       }
@@ -660,7 +705,7 @@ export function mergeClosedWindowEdits(
     // but no sync memory of the document, cut the closed base down to tabs and panes present here
     // so missing tabs are added while renames on overlapping tabs still apply.
     const closedBase = closedMemory.known?.tabs ?? closedMemory.seen ?? [];
-    const localTabs = hasKnownMemory ? hereMemory!.mine : toSharedLayout(targetLayout!, nextState.sessions);
+    const localTabs = hasKnownMemory ? hereMemory!.mine : (targetLayout ? toSharedLayout(targetLayout, nextState.sessions) : []);
     const baseTabs = hasKnownMemory ? closedBase : cutBaseToLocal(closedBase, localTabs);
     const merged = mergeLayouts({
       base: baseTabs,

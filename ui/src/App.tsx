@@ -379,7 +379,7 @@ import { useWorkspaceRuntime } from "./state/workspaceRuntime";
 import { useLayoutSync, usePairedLayoutAdapter } from "./state/useLayoutSync";
 import { useParkedLayoutSync } from "./state/useParkedLayoutSync";
 import { useUnsavedPanes } from "./state/useUnsavedPanes";
-import { captureLayoutRecords, saveLayoutNow, setLayoutSaver, withLayoutRecords } from "./state/layoutMemories";
+import { captureLayoutRecords, onLayoutRead, saveLayoutNow, setLayoutSaver, withLayoutRecords } from "./state/layoutMemories";
 import { listPairedProjectWorktrees, readyPairedHost } from "./state/pairedProjectWorktrees";
 import { useMailUnreadCount } from "./mail/unreadStore";
 import { useMailShellMonitor } from "./mail/useMailShellMonitor";
@@ -6416,6 +6416,7 @@ function WorkspaceApp({
   const takenRequestRef = useRef(0);
   const takingOverRef = useRef(false);
   const takeoverWaitingRef = useRef(false);
+  const readDuringTakeoverRef = useRef(false);
   /** Projects of a waiting file (`label/workspaceId`) whose panes/edits were taken over already. */
   const takenProjectsRef = useRef(new Map<string, MovedProject>());
   /** The open project whose own tabs a waiting file needs restored first. */
@@ -6442,15 +6443,20 @@ function WorkspaceApp({
     window.addEventListener("focus", retryTakeover);
     window.addEventListener("ferryx:window-focused", retryTakeover);
     const unsubscribe = remoteHostStore.subscribe(retryTakeover);
+    const unsubscribeLayoutRead = onLayoutRead(() => {
+      if (takingOverRef.current) readDuringTakeoverRef.current = true;
+      retryTakeover();
+    });
     return () => {
       disposed = true;
       unlisten?.();
       unsubscribe();
+      unsubscribeLayoutRead();
       window.removeEventListener("focus", retryTakeover);
       window.removeEventListener("ferryx:window-focused", retryTakeover);
     };
   }, [isNativeRuntime, retryTakeover]);
-  useEffect(retryTakeover, [accountProjects.ownProjects, accountProjects.projects, retryTakeover]);
+  useEffect(retryTakeover, [accountProjects.ownProjects, accountProjects.projects, projects, retryTakeover]);
   useEffect(() => {
     const awaited = waitsForRestoreRef.current;
     if (!awaited || (awaited === activeProject.workspaceId && isWorkspaceUnread(awaited))) return;
@@ -6466,6 +6472,7 @@ function WorkspaceApp({
     takingOverRef.current = true;
     takenRequestRef.current = takeoverRequest;
     takeoverWaitingRef.current = false;
+    readDuringTakeoverRef.current = false;
     const orphaned = orphanedSessionIdsRef.current.splice(0);
     const named = new Set<string>();
     const wait = (label: string | null, error?: unknown) => {
@@ -6563,6 +6570,10 @@ function WorkspaceApp({
         }
         takingOverRef.current = false;
         setTakeoverDone((done) => done + 1);
+        if (takeoverWaitingRef.current && readDuringTakeoverRef.current) {
+          readDuringTakeoverRef.current = false;
+          setTakeoverRequest((request) => request + 1);
+        }
       });
   }, [addLocalProject, dispatchToWorkspace, isNativeRuntime, persistSessionStrict, projects.length, startupSettled, takeoverDone, takeoverRequest, workspaceRestoreStatus]);
 

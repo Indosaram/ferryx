@@ -1486,6 +1486,8 @@ export type LayoutSyncLoop = {
    * hand-over waits for this, but not without a bound, before it reads `memory`.
    */
   settled: () => Promise<void>;
+  /** True while the loop has not read the document yet and the owner has not refused it permanently. */
+  isAwaitingRead: () => boolean;
 };
 
 /** Which session each leaf of a document names. */
@@ -3508,8 +3510,8 @@ export function createLayoutSyncLoop({
         return "unjudged";
       }
     } catch (error) {
-      if (!stopped) fail(error);
       if (isOwnerUnreached(error)) isReached = false;
+      if (!stopped) fail(error);
       missedPanes = true;
       return "unjudged";
     }
@@ -3627,5 +3629,6 @@ export function createLayoutSyncLoop({
     flush,
     revision: () => known?.revision ?? 0,
     memory,
+    isAwaitingRead: () => known === null && (!isReached || !failing.has("document")),
   };
 }
