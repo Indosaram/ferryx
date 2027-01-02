@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 
 import { act, fireEvent, screen } from "@testing-library/react-native";
-import { createElement, useMemo, useRef, useSyncExternalStore } from "react";
+import { createElement, useCallback, useMemo, useRef, useSyncExternalStore } from "react";
 
 import type { ResponseLike } from "../../../connection/types";
 import { computer, layOut, openPhone, openRow, SIGNED_IN } from "../../testing/phone";
@@ -39,16 +39,19 @@ export function TestChat({ target, session, link, computer: { state } }: Session
   const frames = useRef(new Set<(frame: string) => void>());
   shown.frame = (frame) => frames.current.forEach((listener) => listener(frame));
   const sessionId = shown.replacement ?? session.sessionId;
+  // As in the app, both stay the same while the list of sessions is read again.
+  const lineOut = useMemo(() => ({ ...link, connection: () => (shown.away ? null : link.connection()) }), [link]);
+  const onFrame = useCallback((listener: (frame: string) => void) => {
+    frames.current.add(listener);
+    return () => void frames.current.delete(listener);
+  }, []);
   const lane = useMemo((): ChatLane => ({
     machine: target.machine, session: { ...session, sessionId, providerSession: shown.providerSession }, capabilities,
-    link: { ...link, connection: () => (shown.away ? null : link.connection()) },
+    link: lineOut,
     target: { target: { hostId: "host-1", ownerId: "owner-1", epoch: "7", backendSessionId: sessionId } },
-    onFrame(listener) {
-      frames.current.add(listener);
-      return () => void frames.current.delete(listener);
-    },
+    onFrame,
     refreshTarget() {},
-  }), [target.machine, session, sessionId, link, capabilities]);
+  }), [target.machine, session, sessionId, lineOut, onFrame, capabilities]);
   const transcript = useMemo(() => ({
     showOutgoing: (message: OutgoingMessage) => void shown.outgoing.push(message),
     withdrawOutgoing: (id: string) => void (shown.outgoing = shown.outgoing.filter((message) => message.id !== id)),

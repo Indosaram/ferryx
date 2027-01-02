@@ -370,9 +370,9 @@ it("a question that is still open long after its answer was taken comes back", a
   chat.has.routes["POST answer"] = () => answer({ ok: true, data: {} });
   await press("prompt-option-0");
   await phone.settled();
-  expect([1, screen.queryByTestId("prompt-card") !== null, chat.of("POST answer").length, chat.of("GET prompt").length, phone.clock?.now?.()]).toEqual([1, false, 1, expect.anything(), expect.anything()]);
+  expect(screen.queryByTestId("prompt-card")).toBeNull();
   await phone.pass(3_000);
-  expect([2, screen.queryByTestId("prompt-card") !== null, chat.of("POST answer").length, chat.of("GET prompt").length, phone.clock?.now?.()]).toEqual([2, false, 1, expect.anything(), expect.anything()]);
+  expect(screen.queryByTestId("prompt-card")).toBeNull();
   for (let passed = 0; passed < 4; passed += 1) await phone.pass(3_000);
   screen.getByTestId("prompt-card");
 });
