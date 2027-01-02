@@ -25,6 +25,8 @@ def copyBridges = tasks.register('copyMailBridges', Copy) {
       .replace('".fileprovider"', '".mail.fileprovider"')
   }
 }
+// The module that receives the pushes. A build without it has no mail pushes to handle.
+def push = findProject(':ferryx-push')
 tasks.named('preBuild').configure { dependsOn copyBridges }
 
 android {
@@ -36,11 +38,13 @@ android {
   }
   sourceSets {
     main.java.srcDir bridges.get().asFile
+    if (push) main.java.srcDir 'src/push/java'
     main.res.srcDirs += new File(templates, 'res')
   }
 }
 
 dependencies {
+  if (push) implementation push
   implementation 'androidx.work:work-runtime-ktx:2.10.0'
   implementation 'com.google.android.gms:play-services-auth:22.0.0'
   implementation 'androidx.credentials:credentials:1.5.0'

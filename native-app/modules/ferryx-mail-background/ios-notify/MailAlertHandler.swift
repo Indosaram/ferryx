@@ -1,18 +1,10 @@
 import Foundation
 import UserNotifications
 
-/// What the notify extension does with a push that is about mail. It is compiled into the extension
-/// beside `MailAlert.swift`; the extension's service hands over pushes and delivers the content.
-final class MailAlertHandler {
-    /// A watching computer's alert after the extension unsealed it.
-    struct Sealed {
-        let key: String
-        let accountID: String
-        let category: String
-        let sender: String
-        let subject: String
-    }
-
+/// Mail in the notify extension (`NotifyMailHandler`). It is compiled into the extension beside
+/// `MailAlert.swift`.
+@objc(FerryxNotifyMailHandler)
+final class MailAlertHandler: NSObject, NotifyMailHandler {
     private let environment: MailAlertEnvironment
     private let filtering: Bool
     private let recordAnnounced: (String) -> Void
@@ -21,11 +13,20 @@ final class MailAlertHandler {
     private var deliver: ((UNNotificationContent) -> Void)?
     private var relayContent: UNNotificationContent?
 
+    override convenience init() {
+        self.init(
+            environment: .device(),
+            filtering: Bundle.main.object(forInfoDictionaryKey: "FerryxMailFiltering") as? Bool ?? false,
+            recordAnnounced: MailAlertEnvironment.recordAnnounced,
+            recordWatched: MailAlertEnvironment.recordWatched
+        )
+    }
+
     init(
-        environment: MailAlertEnvironment = .device(),
-        filtering: Bool = Bundle.main.object(forInfoDictionaryKey: "FerryxMailFiltering") as? Bool ?? false,
-        recordAnnounced: @escaping (String) -> Void = MailAlertEnvironment.recordAnnounced,
-        recordWatched: @escaping (String) -> Void = MailAlertEnvironment.recordWatched
+        environment: MailAlertEnvironment,
+        filtering: Bool,
+        recordAnnounced: @escaping (String) -> Void,
+        recordWatched: @escaping (String) -> Void
     ) {
         self.environment = environment
         self.filtering = filtering
@@ -73,7 +74,7 @@ final class MailAlertHandler {
 
     /// A watching computer's alert follows the account's setting, and a message this phone already
     /// announced is not alerted again.
-    func handle(sealed alert: Sealed, content: UNNotificationContent, deliver: @escaping (UNNotificationContent) -> Void) {
+    func handle(sealed alert: SealedMailAlert, content: UNNotificationContent, deliver: @escaping (UNNotificationContent) -> Void) {
         begin(content, deliver)
         let shown = Self.mutable(content)
         let rule = environment.rule(alert.accountID)
@@ -103,7 +104,6 @@ final class MailAlertHandler {
 
     /// The extension's time is over: the relay's own text stands, with no invented sender. False when
     /// no mail push is open.
-    @discardableResult
     func expire() -> Bool {
         lock.lock()
         let content = relayContent

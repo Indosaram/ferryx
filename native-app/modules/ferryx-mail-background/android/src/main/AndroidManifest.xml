@@ -2,6 +2,7 @@
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
   <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
   <application>
+    <meta-data android:name="com.ferryx.push.MAIL_HANDLER" android:value="com.ferryx.mail.MailPush"/>
     <receiver android:name="com.ferryx.mobile.MailNoticeReceiver" android:exported="false">
       <intent-filter>
         <action android:name="android.intent.action.BOOT_COMPLETED"/>
