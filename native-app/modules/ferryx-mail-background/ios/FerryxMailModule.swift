@@ -1,9 +1,13 @@
+import AudioToolbox
 import ExpoModulesCore
 
 /// The share sheet, which also saves to Files and opens in another app.
 public class FerryxMailModule: Module {
   public func definition() -> ModuleDefinition {
     Name("FerryxMail")
+
+    // The system's "new mail".
+    Function("playNewMailSound") { AudioServicesPlaySystemSound(1000) }
 
     AsyncFunction("handOff") { (path: String, _: String, _: String, promise: Promise) in
       self.present(URL(fileURLWithPath: path), promise) {}

@@ -1,4 +1,5 @@
-// swiftc mobile/ios-templates/extensions/shared/MailAlert.swift ../MailAlertHandler.swift <this file>
+// swiftc mobile/ios-templates/extensions/shared/MailAlert.swift native-app/targets/notify/NotifyMailHandler.swift
+//   ../MailAlertHandler.swift <this file>
 import Foundation
 import UserNotifications
 
@@ -96,6 +97,8 @@ private func sealed(_ world: World, filtering: Bool) -> UNNotificationContent {
 @main
 private enum Tests {
     static func main() {
+        expect(NotifyHandlers.mail() is MailAlertHandler, true, "the extension finds the handler by its name")
+
         let other = World().handler(filtering: false)
         expect(other.handle(push(nil)) { _ in }, false, "a push without a signal is not mail")
         expect(other.handle(push("sealed-envelope")) { _ in }, false, "a sealed envelope is unsealed first")

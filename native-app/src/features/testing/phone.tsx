@@ -2,9 +2,10 @@
 // state machine over an account service and computers that the test decides.
 import { createHash } from "node:crypto";
 
-import { createNavigationContainerRef, NavigationContainer } from "@react-navigation/native";
+import { CommonActions, createNavigationContainerRef, NavigationContainer } from "@react-navigation/native";
 import type { NativeStackNavigationOptions } from "@react-navigation/native-stack";
 import { act, fireEvent, render, screen } from "@testing-library/react-native";
+import type { ReactNode } from "react";
 import { SafeAreaProvider, initialWindowMetrics } from "react-native-safe-area-context";
 
 import { PhoneData } from "../../../modules/ferryx-migration";
@@ -14,12 +15,13 @@ import type { Engine } from "../../connection/engine";
 import { ConnectionError } from "../../connection/faults";
 import { createLink, type Link } from "../../connection/link";
 import { fakeApp, fakeConnection, fakeNetwork, manualClock, settle } from "../../connection/testing/fakes";
-import type { LiveConnection, ResponseLike, Route, RoutePreferences, Target } from "../../connection/types";
+import type { Clock, LiveConnection, ResponseLike, Route, RoutePreferences, Target } from "../../connection/types";
 import { RootStack } from "../../navigation/RootStack";
 import { createMemoryThemeStorage, ThemeProvider } from "../../ui";
 import { AccountProvider } from "../account/AccountProvider";
 import type { AccountComputer, AccountService } from "../account/service";
 import { MachinesProvider } from "../machines/MachinesProvider";
+import { type PhoneMail, PhoneMailProvider } from "../mail/data";
 
 export const RELAY = "https://relay.ferryx.dev";
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -75,10 +77,17 @@ export type PhoneOptions = {
   /** Opens a connection to a computer; the default opens one that answers nothing. */
   open?: (target: Target) => Promise<LiveConnection>;
   notices?: string[];
+  /** The mail of this phone. Without it the app runs as if it had no mail engine. */
+  mail?: PhoneMail;
 };
 
+function WithMail({ phone, clock, children }: { phone?: PhoneMail; clock: Clock; children: ReactNode }) {
+  return phone ? <PhoneMailProvider phone={phone} clock={clock} device={SILENT}>{children}</PhoneMailProvider> : children;
+}
+const SILENT = { handOffBytes: async () => true, playNewMailSound() {} };
+
 /** The app behind its start, as it is once the stored state was read. */
-export async function openPhone({ stored = {}, computers = [], service: given, open = async () => openComputer().connection, notices = [] }: PhoneOptions = {}) {
+export async function openPhone({ stored = {}, computers = [], service: given, open = async () => openComputer().connection, notices = [], mail }: PhoneOptions = {}) {
   const kept = new Map(Object.entries({ "ferryx.remote.installation-id": "phone-1", ...stored }));
   const storage = new UpgradeStorage(
     {
@@ -117,9 +126,11 @@ export async function openPhone({ stored = {}, computers = [], service: given, o
         <ConnectionProvider access={data} hosts={data} engine={engine}>
           <AccountProvider data={data} service={service} clock={clock}>
             <MachinesProvider clock={clock}>
-              <NavigationContainer ref={navigation}>
-                <RootStack notices={notices} />
-              </NavigationContainer>
+              <WithMail phone={mail} clock={clock}>
+                <NavigationContainer ref={navigation}>
+                  <RootStack notices={notices} />
+                </NavigationContainer>
+              </WithMail>
             </MachinesProvider>
           </AccountProvider>
         </ConnectionProvider>
@@ -136,6 +147,15 @@ export async function openPhone({ stored = {}, computers = [], service: given, o
       if (button?.type !== "button") throw new Error(`The header has no button "${label}"`);
       await act(async () => button.onPress());
     },
+    /** Chooses an entry of a menu in the system header. */
+    async headerMenu(label: string, entry: string) {
+      const { unstable_headerRightItems: items } = navigation.getCurrentOptions() as NativeStackNavigationOptions;
+      const menu = items?.({ canGoBack: false }).find((item) => "label" in item && item.label === label);
+      const action = menu?.type === "menu" ? menu.menu.items.find((item) => item.type === "action" && item.label === entry) : undefined;
+      if (action?.type !== "action") throw new Error(`The header has no "${entry}" in "${label}"`);
+      await act(async () => action.onPress());
+    },
+    navigate: (screen: string) => navigation.dispatch(CommonActions.navigate(screen)),
     /** Lets time pass, then everything that waited for it. */
     async pass(ms: number) {
       await act(async () => {

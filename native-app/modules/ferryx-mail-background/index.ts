@@ -9,6 +9,8 @@ interface NativeMail {
   handOff(path: string, name: string, action: HandOffAction): Promise<boolean>;
   /** The same for bytes that are in no file of this phone yet. */
   handOffBytes(bytes: Uint8Array, name: string, action: HandOffAction): Promise<boolean>;
+  /** The phone's own sound for a new message. Silent when the phone is. */
+  playNewMailSound(): void;
 }
 
 export const mailFiles = requireNativeModule<NativeMail>("FerryxMail");

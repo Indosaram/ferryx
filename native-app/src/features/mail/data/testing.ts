@@ -2,6 +2,8 @@
 import { settle } from "../../../connection/testing/fakes";
 import type { MailEvent } from "./events";
 import type { MailCommands, MailMethods } from "./methods";
+import { MailError } from "./errors";
+import type { Inbound, PhoneMail, SignInProvider } from "./phone";
 import { type MailSource, type MailStatus, typedCalls } from "./source";
 import type { AccountSummary, EmailSummary, Folder, FolderType } from "./wire";
 
@@ -45,6 +47,69 @@ export function fakeMailSource(answers: Answers = {}, { kind = "phone", status =
     async send(event: MailEvent) {
       for (const listener of [...listeners]) listener(event);
       await settle();
+    },
+  };
+}
+
+/** This phone's mail for tests. `signIn` decides what the browser answers. */
+export function fakePhoneMail(answers: Answers = {}, options: { status?: MailStatus; signIn?: (provider: SignInProvider, accountId?: string) => Promise<void> } = {}) {
+  const fake = fakeMailSource(answers, options);
+  const status = { ...(options.status ?? { configured: true, opened: true }) };
+  const inboundListeners = new Set<() => void>();
+  const failureListeners = new Set<(code: string) => void>();
+  const inbound: Inbound[] = [];
+  const signIns: [SignInProvider, string | undefined][] = [];
+  const notices: { id: string; dueAt: Date; title: string; body: string }[][] = [];
+  const done = { resets: 0, cancels: 0, noticesAllowed: true, resetFails: null as MailError | null };
+  let cancel: ((error: unknown) => void) | null = null;
+  const phone: PhoneMail = {
+    ...fake.source,
+    kind: "phone",
+    status: async () => ({ ...status }),
+    signIn(provider, accountId) {
+      signIns.push([provider, accountId]);
+      return Promise.race([
+        (options.signIn ?? (async () => undefined))(provider, accountId).then(async () => {
+          status.configured = true;
+          await fake.send({ kind: "accountsChanged", accountId: "" });
+        }),
+        new Promise<never>((_, reject) => void (cancel = reject)),
+      ]);
+    },
+    async cancelSignIn() {
+      done.cancels += 1;
+      cancel?.(new MailError("OAUTH_CANCELLED", "cancelled"));
+      return cancel !== null;
+    },
+    onSignInFailure(listener) {
+      failureListeners.add(listener);
+      return () => failureListeners.delete(listener);
+    },
+    async reset() {
+      if (done.resetFails) throw done.resetFails;
+      done.resets += 1;
+      status.configured = false;
+      await fake.send({ kind: "accountsChanged", accountId: "" });
+    },
+    takeInbound: async () => inbound.shift() ?? null,
+    onInbound(listener) {
+      inboundListeners.add(listener);
+      return () => inboundListeners.delete(listener);
+    },
+    async showDueNotices(next) {
+      notices.push([...next]);
+      return done.noticesAllowed;
+    },
+    setOutboxText: async () => undefined,
+    engine: () => Promise.reject(new MailError("UNKNOWN", "no engine in this test")),
+    dispose() {},
+  };
+  return {
+    ...fake, phone, status, done, signIns, notices,
+    failSignIn: (code: string) => failureListeners.forEach((listener) => listener(code)),
+    share(next: Inbound) {
+      inbound.push(next);
+      for (const listener of inboundListeners) listener();
     },
   };
 }

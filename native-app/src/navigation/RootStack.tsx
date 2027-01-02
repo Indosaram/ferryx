@@ -4,6 +4,8 @@ import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import { usePhoneData, useSignedIn } from "../features/account/AccountProvider";
 import { type AccountParams, useAccountScreens, useSignInScreens } from "../features/account/screens";
 import { type MachineParams, useMachineScreens } from "../features/machines/screens";
+import { type MailAccountParams, useMailScreens } from "../features/mail/accounts/screens";
+import { useLocalMail, usePhoneMailNow } from "../features/mail/data";
 import { ReaderCheckScreen } from "../features/mail/reader/check/ReaderCheckScreen";
 import { internalBuild } from "../internalBuild";
 import { BuildInfoScreen } from "../screens/BuildInfoScreen";
@@ -13,7 +15,8 @@ import { type GalleryParams, useGalleryScreens } from "../ui/gallery/screens";
 
 export type RootStackParamList = GalleryParams &
   AccountParams &
-  MachineParams & {
+  MachineParams &
+  MailAccountParams & {
     /** Internal builds only. */
     MailReaderCheck: undefined;
   };
@@ -25,7 +28,9 @@ export function RootStack({ notices }: { notices: readonly string[] }) {
   const signedIn = useSignedIn();
   const signIn = useSignInScreens(notices, <WithoutAccount />);
   const machines = useMachineScreens({ notices });
-  const account = useAccountScreens();
+  const navigation = useNavigation<NavigationProp<RootStackParamList>>();
+  const mail = useMailScreens();
+  const account = useAccountScreens(mail ? { addMail: () => navigation.navigate("Mail") } : {});
   const internal = useInternalScreens();
   return (
     <Stack.Navigator screenOptions={useStackOptions()}>
@@ -33,6 +38,7 @@ export function RootStack({ notices }: { notices: readonly string[] }) {
       <Stack.Group navigationKey={signedIn ? "signed-in" : "signed-out"}>
         {signedIn ? null : signIn}
         {machines}
+        {mail}
         {signedIn ? account : null}
         {internal}
       </Stack.Group>
@@ -66,10 +72,23 @@ function useInternalScreens() {
 function WithoutAccount() {
   const navigation = useNavigation<NavigationProp<RootStackParamList>>();
   const paired = usePhoneData((data) => data.hosts().length);
+  const mail = usePhoneMailNow();
+  const { state, unread } = useLocalMail();
   const say = strings.account;
-  if (paired === 0 && !internalBuild()) return null;
+  if (paired === 0 && !mail && !internalBuild()) return null;
   return (
     <RowGroup>
+      {mail ? (
+        <Row
+          testID="phone-mail"
+          icon="mail"
+          title={state === "ready" || state === "reset" ? strings.mail.open : strings.mail.addAccount}
+          detail={strings.mail.openDetail}
+          value={unread > 0 ? strings.mail.unread(unread) : undefined}
+          opens
+          onPress={() => navigation.navigate("Mail")}
+        />
+      ) : null}
       {paired > 0 ? (
         <Row testID="paired-computers" icon="computer" title={say.signIn.pairedComputers} detail={say.signIn.pairedDetail(paired)} opens onPress={() => navigation.navigate("Machines")} />
       ) : null}
