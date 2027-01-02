@@ -1,33 +1,29 @@
-// The supervisor lease on the remote panel: one standby card per computer that does not hold
-// the account supervisor lease (where it runs, archived goals to adopt), and the lease warnings
-// of every other computer. Rendered above the shared PanelSurface on the phone home and the wide
+// The supervisor lease on the remote panel: the archived goals to adopt of each computer
+// that does not hold the lease, and the connector warnings of every other computer. Rendered above the shared PanelSurface on the phone home and the wide
 // sidebar; a standby never offers "Turn on", and no surface moves the supervisor.
 import type { ReactNode } from "react";
 
-import { LeaseNotices, StandbyCard } from "../../components/supervisorPanel/LeaseStatus";
+import { AdoptableGoalsCard, LeaseNotices } from "../../components/supervisorPanel/LeaseStatus";
 import { isStandbyRole, leaseNotices } from "../../lib/supervisorModel";
 import type { PhoneSupervisor } from "../home/usePhoneSupervisor";
 
 export function supervisorLeaseCards(
-  supervisor: Pick<PhoneSupervisor, "machines" | "host" | "adoptArchived">,
+  supervisor: Pick<PhoneSupervisor, "machines" | "adoptArchived">,
   touch: boolean,
 ): ReactNode {
   const cards = supervisor.machines.flatMap((machine) => {
     const snapshot = machine.snapshot;
     if (!snapshot) return [];
     if (isStandbyRole(snapshot.hub.role)) {
+      if ((snapshot.hub.adoptable ?? []).length === 0) return [];
       return [
-        <StandbyCard
+        <AdoptableGoalsCard
           key={machine.machineId}
           machineId={machine.machineId}
           hub={snapshot.hub}
           here={machine.label}
-          fallbackHolder={supervisor.host?.label ?? null}
           touch={touch}
-          adoptArchived={async (goalIds) => {
-            const result = await supervisor.adoptArchived(machine.machineId, goalIds);
-            return result.kind === "ok" ? { kind: "ok" } : { kind: "error", message: result.message };
-          }}
+          adoptArchived={(goalIds) => supervisor.adoptArchived(machine.machineId, goalIds)}
         />,
       ];
     }

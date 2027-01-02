@@ -123,6 +123,7 @@ const RemoteBrowserPane = lazy(() =>
 );
 import { MAC_TRAFFIC_LIGHT_OVERHANG } from "../../activity/DesktopActivityBar";
 import { toast } from "../../ui/sonner";
+import { toastError } from "../../../lib/toastError";
 import { BrowserModeCanvas } from "./BrowserModeCanvas";
 import {
   MahoAgentControlledBanner,
@@ -921,7 +922,7 @@ export function useMahoBrowserShell({
         return;
       }
       if (tab.suspended) {
-        void activateMahoTab(store, browserId).catch(() => toast.error("Could not restore tab"));
+        void activateMahoTab(store, browserId).catch((error: unknown) => toastError(error, "Couldn't restore the tab."));
         return;
       }
       landOnMahoTab(store, browserId);
@@ -951,7 +952,7 @@ export function useMahoBrowserShell({
     (agentTab: BrowserAgentTab) => {
       const kept = store.keepAgentTab(agentTab.tabId);
       if (!kept.ok) {
-        toast.error("Could not keep agent tab");
+        toast.error("Couldn't keep the agent tab.");
         return;
       }
       if (kept.value.pageState) {
@@ -1116,7 +1117,7 @@ export function useMahoBrowserShell({
 
   const retrySession = useCallback(
     (browserId: string) => {
-      void activateMahoTab(store, browserId).catch(() => toast.error("Could not restore tab"));
+      void activateMahoTab(store, browserId).catch((error: unknown) => toastError(error, "Couldn't restore the tab."));
     },
     [store],
   );
@@ -1128,7 +1129,7 @@ export function useMahoBrowserShell({
       if (tab && tabNeedsSession(tab)) {
         void activateMahoTab(store, browserId)
           .then(() => onRevealBrowser?.(browserId))
-          .catch(() => toast.error("Could not restore tab"));
+          .catch((error: unknown) => toastError(error, "Couldn't restore the tab."));
         return;
       }
       activateTab(browserId);
@@ -1141,7 +1142,7 @@ export function useMahoBrowserShell({
   useEffect(() => onBrowserAgentAction(({ browserId, action }) => {
     if (action === "detach") {
       void detachAgentFromBrowserTab(browserId).then((result) => {
-        if (!result.ok) toast.error(`${result.code}: ${result.message}`);
+        if (!result.ok) toastError(result, "Couldn't detach the agent from this tab.");
       });
       return;
     }
@@ -1162,7 +1163,7 @@ export function useMahoBrowserShell({
       for (const browserId of Object.keys(browserAgentAttachments.get())) {
         if (tabs[browserId]) continue;
         void detachAgentFromBrowserTab(browserId).then((result) => {
-          if (!result.ok) toast.error(`${result.code}: ${result.message}`);
+          if (!result.ok) toastError(result, "Couldn't detach the agent from this tab.");
         });
       }
     };

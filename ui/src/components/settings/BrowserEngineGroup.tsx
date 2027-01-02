@@ -4,7 +4,6 @@ import { AlertCircle, Check, Download, HardDrive, Loader2, RefreshCw, RotateCcw 
 
 import {
   checkBrowserEngineUpdate,
-  extractBrowserErrorCode,
   getBrowserEngineStatus,
   installBrowserEngine,
   installBrowserEngineBundledFirst,
@@ -21,7 +20,9 @@ import {
 import { getHostPlatform } from "../../lib/platform";
 import { setChromiumEngineAvailable } from "../../lib/browserSettings";
 import { isStructuredIpcError } from "../../lib/tauri";
+import { errorDetail, plainError, type PlainError } from "../../lib/userFacingError";
 import { Badge } from "../ui/badge";
+import { ErrorNote } from "../ui/ErrorNote";
 import { MicroButton, SettingRow, SettingsGroup } from "./primitives";
 
 export const BROWSER_ENGINE_INSTALL_PROGRESS_EVENT = "browser_engine_install_progress";
@@ -29,7 +30,7 @@ export const BROWSER_ENGINE_INSTALL_PROGRESS_EVENT = "browser_engine_install_pro
 type InstallProgress = { receivedBytes: number; totalBytes: number | null };
 /** `install` restores the engine bundled with Ferryx; `update` downloads the published one (the upgrade channel). */
 type EngineAction = "install" | "update" | "check" | "rollback";
-type EngineFailure = { code: string; reason: string | null; message: string; retry: EngineAction | "status" };
+type EngineFailure = { reason: string | null; error: PlainError; retry: EngineAction | "status" };
 
 /** What the user can do about each install failure reason the backend reports. */
 const FAILURE_TEXT: Record<string, string> = {
@@ -50,22 +51,22 @@ const FAILURE_TEXT: Record<string, string> = {
 };
 
 const INSTALL_ERROR_MESSAGES: Record<string, string> = {
-  IO_ERROR: "Couldn't write the engine to disk",
-  UNSUPPORTED_CAPABILITY: "No engine is published for this platform yet",
+  IO_ERROR: "Couldn't write the engine to disk.",
+  UNSUPPORTED_CAPABILITY: "No engine is published for this platform yet.",
 };
 
 function fallbackMessage(retry: EngineFailure["retry"]): string {
   switch (retry) {
     case "rollback":
-      return "The earlier engine could not be restored";
+      return "The earlier engine could not be restored.";
     case "status":
-      return "The engine status could not be read";
+      return "The engine status could not be read.";
     case "check":
-      return "Couldn't check for an engine update";
+      return "Couldn't check for an engine update.";
     case "update":
-      return "The engine update failed";
+      return "The engine update failed.";
     case "install":
-      return "The engine could not be installed";
+      return "The engine could not be installed.";
   }
 }
 
@@ -73,12 +74,16 @@ function describeFailure(failure: unknown, retry: EngineFailure["retry"]): Engin
   // A typed install failure (details.reason) gets a sentence saying what to do about it.
   const { reason } = parseBrowserEngineFailure(failure);
   const known = reason ? FAILURE_TEXT[reason] : undefined;
-  if (isStructuredIpcError(failure)) {
-    const message = failure.message.trim();
-    const fallback = INSTALL_ERROR_MESSAGES[failure.code] ?? fallbackMessage(retry);
-    return { code: failure.code, reason, message: known ?? (message || fallback), retry };
+  if (known) {
+    return { reason, error: { text: known, detail: errorDetail(failure) }, retry };
   }
-  return { code: extractBrowserErrorCode(failure), reason, message: known ?? fallbackMessage(retry), retry };
+  if (isStructuredIpcError(failure)) {
+    const mapped = INSTALL_ERROR_MESSAGES[failure.code];
+    if (mapped) {
+      return { reason, error: { text: mapped, detail: errorDetail(failure) }, retry };
+    }
+  }
+  return { reason, error: plainError(failure, fallbackMessage(retry)), retry };
 }
 
 /** What an update downloads and what an engine (each kept for rollback) takes on disk. */
@@ -131,7 +136,7 @@ const WAYLAND_DETAIL_TEXT: Record<string, string> = {
 function inactiveText(status: BrowserEngineStatus | null): string | null {
   if (status?.state !== "installed" || !status.inactive) return null;
   if (status.inactive === "wayland-session") {
-    const cause = status.inactiveDetail ? WAYLAND_DETAIL_TEXT[status.inactiveDetail] ?? status.inactiveDetail : null;
+    const cause = status.inactiveDetail ? WAYLAND_DETAIL_TEXT[status.inactiveDetail] ?? null : null;
     return `Not available in this Wayland session${cause ? `: ${cause}` : ""}. Start Ferryx with GDK_BACKEND=x11 to run Chromium (CEF) browser tabs.`;
   }
   return "Chromium (CEF) engine is not available in this session.";
@@ -425,19 +430,17 @@ export function BrowserEngineGroup() {
 
         {failure ? (
           <div
-            role="alert"
             data-testid="browser-engine-failure"
             data-reason={failure.reason ?? undefined}
             className="mx-4 my-3 flex items-start justify-between gap-3 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2"
           >
             <div className="flex min-w-0 items-start gap-2">
               <AlertCircle className="mt-0.5 size-3.5 shrink-0 text-destructive" aria-hidden="true" />
-              <div className="min-w-0">
-                <p className="text-[13px] text-foreground" data-testid="browser-engine-error-message">{failure.message}</p>
-                <p className="truncate text-[13px] text-muted-foreground" title={failure.code} data-testid="browser-engine-error-code">
-                  {failure.code}
-                </p>
-              </div>
+              <ErrorNote
+                error={failure.error}
+                className="text-[13px] text-foreground"
+                data-testid="browser-engine-error-message"
+              />
             </div>
             <MicroButton
               type="button"

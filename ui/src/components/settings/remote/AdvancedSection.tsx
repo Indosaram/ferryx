@@ -13,7 +13,7 @@ export function AdvancedSection({ nativeStatus, migrationStatus }: AdvancedSecti
 
       <SettingsGroup
         title="Connection diagnostics"
-        description="Local inventory and credential migration state."
+        description="Local inventory and saved sign-in migration state."
       >
         <dl className="grid grid-cols-1 gap-x-6 gap-y-3 px-4 py-3.5 sm:grid-cols-2">
           <div>
@@ -21,7 +21,9 @@ export function AdvancedSection({ nativeStatus, migrationStatus }: AdvancedSecti
             <dd className="mt-0.5 text-[13px] text-foreground">{nativeStatus ?? "unknown"}</dd>
           </div>
           <div>
-            <dt className="text-[12px] font-medium text-muted-foreground">Credential migration</dt>
+            <dt className="text-[12px] font-medium text-muted-foreground">
+              Saved sign-in migration
+            </dt>
             <dd className="mt-0.5 text-[13px] text-foreground">{migrationStatus ?? "unknown"}</dd>
           </div>
         </dl>

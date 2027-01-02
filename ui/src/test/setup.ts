@@ -172,6 +172,9 @@ if (typeof Element !== "undefined") {
   if (!Element.prototype.scrollIntoView) {
     Element.prototype.scrollIntoView = () => {};
   }
+  if (!Element.prototype.scrollTo) {
+    Element.prototype.scrollTo = () => {};
+  }
 }
 
 // jsdom does not currently expose DragEvent. Testing Library falls back to a plain Event in

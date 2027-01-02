@@ -14,11 +14,13 @@ import { getHostPlatform, type HostPlatform } from "../lib/platform";
 import { resolveSshHostPlatform, useSshHosts } from "../lib/sshHosts";
 import { useTailscaleTargetsByHost } from "../lib/tailscaleDiscovery";
 import { revealPath } from "../lib/tauri";
+import { toastError } from "../lib/toastError";
 import { sessionPreview, type SessionPreviewSource } from "../lib/sessionPreview";
 import { useSupervisor } from "../lib/supervisor";
 import { worktreeIdentity, type ActiveAgent, type DirtyState, type HostConnectivity, type Worktree } from "../lib/types";
 import { remoteHostStore } from "../state/remoteHostStore";
 import { SidebarDragRow } from "./sidebar-dnd/SidebarDragRow";
+import { worktreeLifecycleTier, type WorktreeLifecycleTier } from "./sidebar-dnd/worktreeReorder";
 import { worktreeRowLive, type SidebarRowLive } from "./sidebar/sidebarModel";
 import { SidebarEmptyStatus, SidebarWorktreeRow } from "./sidebar/SidebarWorktreeRow";
 import { SidebarHoverCardProvider } from "./sidebar/SidebarHoverCard";
@@ -304,7 +306,7 @@ export const WorktreeRow = memo(function WorktreeRow({
 
   const handleReveal = () => {
     revealPath(worktree.path).catch((err: unknown) => {
-      toast.error(`Failed to reveal path: ${err instanceof Error ? err.message : String(err)}`);
+      toastError(err, "Couldn't open this folder.");
     });
   };
 
@@ -392,17 +394,36 @@ export const WorktreeRow = memo(function WorktreeRow({
 
 type SortableWorktreeRowProps = WorktreeRowProps & {
   readonly workspaceId: string;
+  readonly lifecycleTier?: WorktreeLifecycleTier;
+  readonly machineKey?: string;
+  readonly blockTier?: "pinned" | "active";
+  readonly blockMode?: boolean;
 };
 
 export const SortableWorktreeRow = memo(function SortableWorktreeRow({
   workspaceId,
+  lifecycleTier,
+  machineKey,
+  blockTier,
+  blockMode,
   ...rowProps
 }: SortableWorktreeRowProps) {
   const worktreePath = rowProps.worktree.path;
   const rowWorkspaceId = rowProps.worktree.workspaceId;
+  const resolvedTier = lifecycleTier ?? worktreeLifecycleTier(rowProps.laneState);
   const sortable = useSortable({
     id: worktreeSortableId(workspaceId, worktreePath, rowWorkspaceId),
-    data: { type: "sidebar-worktree", workspaceId, worktreePath, rowWorkspaceId },
+    disabled: resolvedTier === "archived",
+    data: {
+      type: "sidebar-worktree",
+      workspaceId,
+      worktreePath,
+      rowWorkspaceId,
+      lifecycleTier: resolvedTier,
+      ...(machineKey !== undefined ? { machineKey } : {}),
+      ...(blockTier ? { blockTier } : {}),
+      ...(blockMode ? { blockMode } : {}),
+    },
   });
 
   return (

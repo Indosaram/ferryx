@@ -277,8 +277,11 @@ describe("RemoteSection account machines", () => {
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Confirm remove old-box from account" })); });
 
     expect(revokeCalls(fetchMock)).toHaveLength(1);
-    expect(within(screen.getByRole("dialog")).getByTestId("machine-drawer-error")).toHaveTextContent("no such machine on this account");
-    expect(screen.getByTestId("machine-drawer-error")).toHaveAttribute("data-error-kind", "MACHINE_NOT_FOUND");
+    const drawerError = within(screen.getByRole("dialog")).getByTestId("machine-drawer-error");
+    expect(drawerError).toHaveTextContent("Couldn't remove this computer from your account.");
+    expect(drawerError.querySelector("span")).not.toHaveTextContent("no such machine on this account");
+    expect(within(drawerError).getByTestId("error-detail")).toHaveTextContent("no such machine on this account");
+    expect(drawerError).toHaveAttribute("data-error-kind", "MACHINE_NOT_FOUND");
     expect(commands.forget).not.toHaveBeenCalled();
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());

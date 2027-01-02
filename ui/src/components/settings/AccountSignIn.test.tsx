@@ -147,7 +147,8 @@ describe("AccountSignIn - magic link auto sign-in polling", () => {
 
     const errorBanner = screen.getByTestId("account-signin-error");
     expect(errorBanner).not.toBeNull();
-    expect(errorBanner.textContent).toContain("Invalid or expired login handle");
+    expect(errorBanner.textContent).toContain("That sign-in link has expired or is no longer valid.");
+    expect(screen.getByTestId("error-detail").textContent).toContain("Invalid or expired login handle");
     expect(errorBanner.getAttribute("data-code")).toBe("LOGIN_HANDLE_INVALID");
 
     await act(async () => {

@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import { listRemoteDevices } from "./tauri";
+import { userFacingError } from "./userFacingError";
 
 /**
  * Bridge to the daemon-hosted keyferryx broker.
@@ -268,27 +269,50 @@ export function extractVaultError(err: unknown): VaultError {
   return { code: FALLBACK_CODE, message: "The vault request failed." };
 }
 
-const VAULT_ERROR_MESSAGES: Record<string, string> = {
-  BROKER_UNAVAILABLE: "The vault service is not available right now.",
-  VAULT_UNAVAILABLE: "The vault needs the desktop app.",
-  VAULT_REQUEST_FAILED: "The vault request failed.",
-  INVALID_ARGUMENT: "That request is invalid or no longer waiting.",
-  SECRET_NOT_FOUND: "This phone's signing key is missing. Set up this phone again.",
-  USER_CANCELLED: "Approval cancelled.",
-  APPROVER_NOT_FOUND: "This phone is not accepted on the computer yet.",
-  APPROVAL_NOT_FOUND: "This request is no longer waiting.",
-  PROVIDER_LOCKED: "Unlock the password manager first.",
-  NOT_CONNECTED: "Connect the password manager first.",
-  PERMISSION_DENIED: "You do not have permission to do that.",
-};
-
-/** Stable code plus the broker's own message; never a guess derived from the message text. */
+/** Plain-language sentence for a vault error, branched strictly on its code; never `CODE: message`. */
 export function describeVaultError(err: unknown): string {
-  const { code, message } = extractVaultError(err);
-  if (message === code || !message) {
-    return VAULT_ERROR_MESSAGES[code] ?? code;
+  const { code } = extractVaultError(err);
+  switch (code) {
+    case "BROKER_UNAVAILABLE":
+      return "The vault service is not available right now.";
+    case "VAULT_UNAVAILABLE":
+      return "The vault needs the desktop app.";
+    case "VAULT_REQUEST_FAILED":
+    case "VAULT_IPC_FAILED":
+      return "The vault request failed.";
+    case "INVALID_ARGUMENT":
+      return "That request is invalid or no longer waiting.";
+    case "SECRET_NOT_FOUND":
+      return "This phone's signing key is missing. Set up this phone again.";
+    case "USER_CANCELLED":
+    case "PRESENCE_DENIED":
+    case "APPROVAL_PRESENCE_DENIED":
+      return "Approval cancelled.";
+    case "APPROVER_NOT_FOUND":
+      return "This phone is not accepted on the computer yet.";
+    case "APPROVAL_NOT_FOUND":
+      return "This request is no longer waiting.";
+    case "ITEM_NOT_FOUND":
+      return "That item no longer exists.";
+    case "PROVIDER_LOCKED":
+      return "Unlock the password manager first.";
+    case "NOT_CONNECTED":
+      return "Connect the password manager first.";
+    case "PERMISSION_DENIED":
+      return "You do not have permission to do that.";
+    case "POLICY_DENIED":
+      return "This action isn't allowed by your vault policy.";
+    case "METHOD_NOT_AVAILABLE":
+    case "DAEMON_UPGRADE_REQUIRED":
+      return "Update Ferryx on that computer and try again.";
+    case "BROKER_BUSY":
+    case "VAULT_LOCKED":
+      return "The vault is busy with another operation. Try again shortly.";
+    case "KEYCHAIN_UNAVAILABLE":
+      return "The system keychain is locked or unavailable on this computer.";
+    default:
+      return userFacingError(err, { lead: "The vault request failed." });
   }
-  return `${code}: ${message}`;
 }
 
 export function vaultErrorCode(err: unknown): string {
@@ -747,11 +771,12 @@ export function removeVaultDevice(deviceId: string): Promise<VaultRemovalResult>
 }
 
 /**
- * Translates typed sync/policy error codes into plain, actionable English.
- * Unknown codes stay verbatim so unexpected errors remain reportable.
+ * Translates typed sync/policy error codes into plain, actionable sentences in the app language.
+ * Unknown codes fall back to a plain sentence rather than exposing raw codes.
  */
 export function describeSyncErrorCode(code: string): string {
-  switch (code.trim()) {
+  const trimmed = code.trim();
+  switch (trimmed) {
     case "DEVICE_REMOVED":
       return "Sync stopped: this vault removed that machine's device.";
     case "HOST_VAULT_CHANGED":
@@ -794,7 +819,9 @@ export function describeSyncErrorCode(code: string): string {
     case "SYNC_UNAUTHENTICATED":
       return "This device is not approved by that machine's vault.";
     default:
-      return code;
+      return userFacingError(trimmed ? { code: trimmed } : null, {
+        lead: "Couldn't sync with that computer.",
+      });
   }
 }
 

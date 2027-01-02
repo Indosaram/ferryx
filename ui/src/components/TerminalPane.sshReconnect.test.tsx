@@ -5,7 +5,7 @@ import { replaceExitedShellSession, clearShellReplacementInflightForTests } from
 import { TERMINAL_UNCONFIRMED } from "../lib/recoveryReasonCopy";
 import type { TerminalSession } from "../lib/types";
 import { workspaceReducer, type WorkspaceState } from "../state/workspaceStore";
-import { TerminalPane } from "./TerminalPane";
+import { PANE_RECONNECT_RETRY_DELAYS_MS, TerminalPane } from "./TerminalPane";
 
 vi.mock("./NativeTerminalPane", () => ({
   NativeTerminalPane: ({ session }: { session: TerminalSession }) => (
@@ -88,36 +88,60 @@ describe("SSH reconnect after daemon exit", () => {
   });
 
   it.each([null, { key: "session_id", id: "remote-provider" } as const])(
-    "offers SSH reconnect independently of provider reference %j",
+    "auto-retries SSH reconnect with capped backoff and no Reconnect button independently of provider reference %j",
     async (providerSession) => {
-      // Given: a disconnected SSH pane, whether or not the remote agent supplied a reference.
-      const session: TerminalSession = {
-        ...connectedWorkspace().sessions.pane,
-        remoteConnectionState: "disconnected",
-        providerSession,
-      };
-      const completion = new EventTarget();
-      const pending = new Promise<void>((resolve) => {
-        completion.addEventListener("complete", () => resolve(), { once: true });
-      });
-      const onReconnect = vi.fn(() => pending);
-      const onOpenNewShell = vi.fn();
-      render(<TerminalPane session={session} active onReconnect={onReconnect} onOpenNewShell={onOpenNewShell} />);
+      vi.useFakeTimers();
+      try {
+        // Given: a disconnected SSH pane, whether or not the remote agent supplied a reference.
+        const session: TerminalSession = {
+          ...connectedWorkspace().sessions.pane,
+          remoteConnectionState: "disconnected",
+          providerSession,
+        };
+        const completion = new EventTarget();
+        const pending = new Promise<void>((resolve) => {
+          completion.addEventListener("complete", () => resolve(), { once: true });
+        });
+        const onAutoReconnect = vi.fn().mockImplementationOnce(() => pending).mockResolvedValue(undefined);
+        const onReconnect = vi.fn();
+        const onOpenNewShell = vi.fn();
+        render(
+          <TerminalPane
+            session={session}
+            active
+            onAutoReconnect={onAutoReconnect}
+            onReconnect={onReconnect}
+            onOpenNewShell={onOpenNewShell}
+          />,
+        );
 
-      // When: user clicks Reconnect SSH.
-      const button = screen.getByRole("button", { name: "Reconnect" });
-      fireEvent.click(button);
-      fireEvent.click(button);
+        // Then: only Reconnecting... is shown with no Reconnect button.
+        expect(screen.getByRole("region")).toHaveTextContent("Reconnecting...");
+        expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
 
-      // Then: only the reconnect reattachment path runs, once, with an accessible busy state.
-      expect(onReconnect).toHaveBeenCalledExactlyOnceWith("pane");
-      expect(onOpenNewShell).not.toHaveBeenCalled();
-      expect(button).toBeDisabled();
-      expect(button).toHaveAttribute("aria-busy", "true");
-      await act(async () => {
-        completion.dispatchEvent(new Event("complete"));
-        await pending;
-      });
+        // When: the first backoff elapses, only the auto-reconnect reattachment path runs once.
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(PANE_RECONNECT_RETRY_DELAYS_MS[0]);
+        });
+        expect(onAutoReconnect).toHaveBeenCalledExactlyOnceWith("pane");
+        expect(onReconnect).not.toHaveBeenCalled();
+        expect(onOpenNewShell).not.toHaveBeenCalled();
+
+        await act(async () => {
+          completion.dispatchEvent(new Event("complete"));
+          await pending;
+        });
+
+        // Next retry waits for the second capped-backoff delay.
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(PANE_RECONNECT_RETRY_DELAYS_MS[1]);
+        });
+        expect(onAutoReconnect).toHaveBeenCalledTimes(2);
+        expect(onReconnect).not.toHaveBeenCalled();
+        expect(onOpenNewShell).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
     },
   );
 
@@ -145,60 +169,115 @@ describe("SSH reconnect after daemon exit", () => {
     expect(screen.getByTestId("native-terminal")).toHaveAttribute("data-backend-id", "stable-backend");
   });
 
-  it("shows a failed SSH attempt and allows retry through the rendered pane", async () => {
-    // Given: reconnecting fails with a structured error, then succeeds.
-    const failure = { code: "IO_ERROR", message: "SSH host is unreachable", details: {} };
-    let shouldFail = true;
+  it("keeps retrying a disconnected SSH pane silently after a failed attempt until it reconnects", async () => {
+    vi.useFakeTimers();
+    try {
+      // Given: reconnecting fails with a structured error, then succeeds.
+      const failure = { code: "IO_ERROR", message: "SSH host is unreachable", details: {} };
+      let shouldFail = true;
 
-    function Harness() {
-      const [state, dispatch] = useReducer(workspaceReducer, {
-        ...connectedWorkspace(),
-        sessions: {
-          pane: {
-            ...connectedWorkspace().sessions.pane,
-            remoteConnectionState: "disconnected",
-          },
-        },
-      });
-
-      const handleReconnect = async (_sessionId: string) => {
-        if (shouldFail) {
-          shouldFail = false;
-          throw failure;
-        }
-        dispatch({
-          type: "SESSION_REMOTE_STATUS",
-          status: {
-            sessionId: "stable-backend",
-            state: "connected",
-            generation: 2,
-            failure: null,
-            replayGap: null,
+      function Harness() {
+        const [state, dispatch] = useReducer(workspaceReducer, {
+          ...connectedWorkspace(),
+          sessions: {
+            pane: {
+              ...connectedWorkspace().sessions.pane,
+              remoteConnectionState: "disconnected",
+            },
           },
         });
-      };
 
-      return <TerminalPane session={state.sessions.pane} active onReconnect={handleReconnect} />;
+        const handleReconnect = async (_sessionId: string) => {
+          if (shouldFail) {
+            shouldFail = false;
+            throw failure;
+          }
+          dispatch({
+            type: "SESSION_REMOTE_STATUS",
+            status: {
+              sessionId: "stable-backend",
+              state: "connected",
+              generation: 2,
+              failure: null,
+              replayGap: null,
+            },
+          });
+        };
+
+        return <TerminalPane session={state.sessions.pane} active onAutoReconnect={handleReconnect} />;
+      }
+
+      render(<Harness />);
+
+      // When: first auto-retry fails.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(PANE_RECONNECT_RETRY_DELAYS_MS[0]);
+      });
+
+      // Then: raw error text is never shown, Reconnecting... remains, and no Reconnect button is shown.
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.queryByText(failure.message)).toBeNull();
+      expect(screen.getByRole("region")).toHaveTextContent("Reconnecting...");
+      expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
+
+      // When: second auto-retry runs on capped backoff.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(PANE_RECONNECT_RETRY_DELAYS_MS[1]);
+      });
+
+      // Then: reattachment succeeds and overlay disappears without minting a replacement backend.
+      expect(screen.queryByTestId("terminal-pane-overlay")).toBeNull();
+      expect(screen.getByTestId("native-terminal")).toHaveAttribute("data-backend-id", "stable-backend");
+    } finally {
+      vi.useRealTimers();
     }
+  });
 
-    render(<Harness />);
+  it("never calls onReconnect or onOpenNewShell from the automatic reconnect timer", async () => {
+    vi.useFakeTimers();
+    try {
+      const disconnectedSession: TerminalSession = {
+        ...connectedWorkspace().sessions.pane,
+        remoteConnectionState: "disconnected",
+      };
+      const onReconnect = vi.fn().mockResolvedValue(undefined);
+      const onOpenNewShell = vi.fn().mockResolvedValue(undefined);
 
-    // When: reconnect fails.
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
-    });
+      const { rerender } = render(
+        <TerminalPane
+          session={disconnectedSession}
+          active
+          onReconnect={onReconnect}
+          onOpenNewShell={onOpenNewShell}
+        />,
+      );
 
-    // Then: alert shows the error message and preserves the stable pane.
-    expect(screen.getByRole("alert")).toHaveTextContent(failure.message);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(PANE_RECONNECT_RETRY_DELAYS_MS[0] + PANE_RECONNECT_RETRY_DELAYS_MS[1]);
+      });
+      expect(onReconnect).not.toHaveBeenCalled();
+      expect(onOpenNewShell).not.toHaveBeenCalled();
 
-    // When: user retries.
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
-    });
+      const onAutoReconnect = vi.fn().mockResolvedValue(undefined);
+      rerender(
+        <TerminalPane
+          session={disconnectedSession}
+          active
+          onAutoReconnect={onAutoReconnect}
+          onReconnect={onReconnect}
+          onOpenNewShell={onOpenNewShell}
+        />,
+      );
 
-    // Then: reattachment succeeds and overlay disappears without minting a replacement backend.
-    expect(screen.queryByTestId("terminal-pane-overlay")).toBeNull();
-    expect(screen.getByTestId("native-terminal")).toHaveAttribute("data-backend-id", "stable-backend");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(PANE_RECONNECT_RETRY_DELAYS_MS[0]);
+      });
+      expect(onAutoReconnect).toHaveBeenCalledExactlyOnceWith("pane");
+      expect(onReconnect).not.toHaveBeenCalled();
+      expect(onOpenNewShell).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("shows remote session expired when the remote process has exited", () => {
@@ -213,58 +292,67 @@ describe("SSH reconnect after daemon exit", () => {
     expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
   });
 
-  it("shows a recoverable pane when the queried daemon does not know the session", () => {
-    // `missing` is transient (a draining predecessor daemon may still own the session), so the pane
-    // must offer reattachment instead of declaring the remote process dead.
-    const missingSession: TerminalSession = {
-      ...connectedWorkspace().sessions.pane,
-      remoteConnectionState: "missing",
-    };
-    render(<TerminalPane session={missingSession} active onReconnect={vi.fn()} />);
+  it("shows Reconnecting and auto-retries when the queried service does not know the session", async () => {
+    vi.useFakeTimers();
+    try {
+      const missingSession: TerminalSession = {
+        ...connectedWorkspace().sessions.pane,
+        remoteConnectionState: "missing",
+      };
+      const onAutoReconnect = vi.fn().mockResolvedValue(undefined);
+      const onReconnect = vi.fn();
+      render(<TerminalPane session={missingSession} active onAutoReconnect={onAutoReconnect} onReconnect={onReconnect} />);
 
-    expect(screen.queryByText("Remote session ended")).toBeNull();
-    expect(screen.getByText("The session may still be running on the host.")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Reconnect" })).toBeEnabled();
+      expect(screen.queryByText("Remote session ended")).toBeNull();
+      expect(screen.getByRole("region")).toHaveTextContent("Reconnecting...");
+      expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(PANE_RECONNECT_RETRY_DELAYS_MS[0]);
+      });
+      expect(onAutoReconnect).toHaveBeenCalledExactlyOnceWith("pane");
+      expect(onReconnect).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each(["disconnected", "reconnecting"] as const)(
-    "offers an enabled Reconnect once automatic recovery stopped (%s)",
+    "keeps showing Reconnecting and auto-retrying when remoteAutoRetryPaused is set (%s)",
     async (remoteConnectionState) => {
-      // Given: automatic SSH recovery gave up on this pane after its attempt limit.
-      function Harness({ onReconnect }: { onReconnect: (sessionId: string) => void }) {
-        const [state, dispatch] = useReducer(workspaceReducer, {
-          ...connectedWorkspace(),
-          sessions: {
-            pane: { ...connectedWorkspace().sessions.pane, remoteConnectionState, remoteAutoRetryPaused: true },
-          },
-        });
-        const handleReconnect = async (sessionId: string) => {
-          onReconnect(sessionId);
-          dispatch({
-            type: "SESSION_REMOTE_STATUS",
-            status: { sessionId: "stable-backend", state: "connected", generation: 2, failure: null, replayGap: null },
+      vi.useFakeTimers();
+      try {
+        function Harness({ onAutoReconnect }: { onAutoReconnect: (sessionId: string) => void }) {
+          const [state, dispatch] = useReducer(workspaceReducer, {
+            ...connectedWorkspace(),
+            sessions: {
+              pane: { ...connectedWorkspace().sessions.pane, remoteConnectionState, remoteAutoRetryPaused: true },
+            },
           });
-        };
-        return <TerminalPane session={state.sessions.pane} active onReconnect={handleReconnect} />;
+          const handleReconnect = async (sessionId: string) => {
+            onAutoReconnect(sessionId);
+            dispatch({
+              type: "SESSION_REMOTE_STATUS",
+              status: { sessionId: "stable-backend", state: "connected", generation: 2, failure: null, replayGap: null },
+            });
+          };
+          return <TerminalPane session={state.sessions.pane} active onAutoReconnect={handleReconnect} />;
+        }
+        const onAutoReconnect = vi.fn();
+        render(<Harness onAutoReconnect={onAutoReconnect} />);
+
+        expect(screen.getByText("Reconnecting...")).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
+
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(PANE_RECONNECT_RETRY_DELAYS_MS[0]);
+        });
+
+        expect(onAutoReconnect).toHaveBeenCalledExactlyOnceWith("pane");
+        expect(screen.queryByTestId("terminal-pane-overlay")).toBeNull();
+      } finally {
+        vi.useRealTimers();
       }
-      const onReconnect = vi.fn();
-      render(<Harness onReconnect={onReconnect} />);
-
-      // Then: the pane says recovery stopped instead of spinning, and Reconnect is available.
-      expect(screen.getByText("Automatic reconnect stopped after 12 attempts.")).toBeInTheDocument();
-      expect(screen.queryByText("Reconnecting...")).toBeNull();
-      const button = screen.getByRole("button", { name: "Reconnect" });
-      expect(button).toBeEnabled();
-
-      // When: the user reconnects and the retry reports connected.
-      await act(async () => {
-        fireEvent.click(button);
-      });
-
-      // Then: the reconnect path ran once and the connected status cleared the stopped state.
-      expect(onReconnect).toHaveBeenCalledExactlyOnceWith("pane");
-      expect(screen.queryByTestId("terminal-pane-overlay")).toBeNull();
-      expect(screen.queryByText("Automatic reconnect stopped after 12 attempts.")).toBeNull();
     },
   );
 
@@ -295,19 +383,23 @@ describe("SSH reconnect after daemon exit", () => {
     expect(onOpenNewShell).toHaveBeenCalledExactlyOnceWith("pane");
   });
 
-  it("claims no failed start for a pane whose terminal nobody could confirm, and offers Retry", () => {
+  it("offers one Retry, not an endless spinner, for a pane whose terminal nobody could confirm", async () => {
+    const onOpenNewShell = vi.fn();
     const session: TerminalSession = { ...connectedWorkspace().sessions.pane, backendSessionId: null, lifecycle: "exited",
       agentType: null, agentSessionId: null, providerSession: null, remoteConnectionState: "disconnected",
       recoveryState: { phase: "startFailed", reason: TERMINAL_UNCONFIRMED } };
-    render(<TerminalPane session={session} active onOpenNewShell={vi.fn()} />);
-    expect(screen.getByRole("region", { name: "Terminal not connected" })).toHaveTextContent(TERMINAL_UNCONFIRMED);
-    expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+    render(<TerminalPane session={session} active onOpenNewShell={onOpenNewShell} />);
+    expect(screen.getByRole("region", { name: "Terminal not open" })).not.toHaveTextContent("Reconnecting");
+    expect(screen.queryByRole("button", { name: "Open new shell" })).toBeNull();
+    expect(onOpenNewShell).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Retry" })); });
+    expect(onOpenNewShell).toHaveBeenCalledExactlyOnceWith("pane");
   });
 
   it("offers a new shell, on purpose, once the server could not start the pane's terminal again", async () => {
     const session: TerminalSession = { ...connectedWorkspace().sessions.pane, backendSessionId: null, lifecycle: "exited",
       agentType: null, agentSessionId: null, providerSession: null, remoteConnectionState: "disconnected",
-      recoveryState: { phase: "startFailed", reason: TERMINAL_UNCONFIRMED } };
+      recoveryState: { phase: "startFailed", reason: "SPAWN_FAILED" } };
     const onOpenNewShell = vi.fn()
       .mockRejectedValueOnce({ code: "TERMINAL_HELD", message: "This terminal could not be started again." })
       .mockResolvedValueOnce(undefined);
@@ -351,14 +443,15 @@ describe("SSH reconnect after daemon exit", () => {
     render(<Harness />);
 
     const bar = screen.getByRole("region", { name: "Couldn't start remote session" });
-    expect(bar.textContent?.match(/First failure/g)).toHaveLength(1);
+    expect(bar.textContent?.match(/Recovery stopped for an unexpected reason\./g)).toHaveLength(1);
+    expect(bar).not.toHaveTextContent("First failure");
     expect(bar).not.toHaveTextContent(/exited/i);
 
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     });
     expect(screen.getByRole("alert")).toHaveTextContent("couldn't download Ferryx");
-    expect(screen.queryByText("First failure")).toBeNull();
+    expect(screen.queryByText("Recovery stopped for an unexpected reason.")).toBeNull();
 
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Retry" }));

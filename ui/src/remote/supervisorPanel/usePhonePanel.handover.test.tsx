@@ -118,6 +118,6 @@ it("never sends a decision answer twice when the computer drops the connection",
 
   const sent = await actions().answer(decision, 2);
 
-  expect(sent).toEqual({ ok: false, stale: false, message: "This computer is not reachable right now." });
+  expect(sent).toEqual({ ok: false, stale: false, message: "Reconnecting…", code: "OFFLINE" });
   expect(posted).toHaveLength(1);
 });

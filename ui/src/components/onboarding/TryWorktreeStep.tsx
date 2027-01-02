@@ -1,13 +1,15 @@
 import { useRef, useState } from "react";
 import { GitBranch } from "lucide-react";
-import { toast } from "sonner";
 
 import type { ResolvedAgent } from "../../lib/agentsSettings";
 import { getHostPlatform } from "../../lib/platform";
 import { createWorktree, toIpcError, type RegisteredProject } from "../../lib/tauri";
+import { toastError } from "../../lib/toastError";
 import type { Worktree } from "../../lib/types";
+import { plainError, type PlainError } from "../../lib/userFacingError";
 import type { WorktreeAgentLaunch } from "../ProjectDialogs";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import { getAgentInstallCommand } from "./agentInstallCommands";
 
 /** Slug of the worktree the first-run step creates; the backend derives its branch and path. */
@@ -48,15 +50,10 @@ function agentLabel(name: string): string {
   return name.charAt(0).toUpperCase() + name.slice(1);
 }
 
-function errorMessage(cause: unknown): string {
-  const { message } = toIpcError(cause);
-  return message && message !== "Unknown IPC error" ? message : "Could not create the worktree.";
-}
-
 export function TryWorktreeStep(props: TryWorktreeStepProps): JSX.Element {
   const { project, agents, defaultAgentId, onCreated, onFinish, onBusyChange } = props;
   const [creating, setCreatingState] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
   const [notGit, setNotGit] = useState(project?.gitRoot === null);
   const setCreating = (busy: boolean) => {
     setCreatingState(busy);
@@ -77,8 +74,7 @@ export function TryWorktreeStep(props: TryWorktreeStepProps): JSX.Element {
   if (!project) {
     return (
       <p data-testid="onboarding-try-no-project" className="text-[12px] leading-relaxed text-muted-foreground">
-        Add a local Git project in the First project step to try a worktree here, or skip this step. You can create
-        worktrees any time from the sidebar.
+        Add a local Git project in the First project step to try a worktree here, or skip this step. You can create worktrees any time from the sidebar.
       </p>
     );
   }
@@ -107,7 +103,7 @@ export function TryWorktreeStep(props: TryWorktreeStepProps): JSX.Element {
     } catch (cause) {
       // WorktreeError::NotAGitRepository reaches the UI as INVALID_REPO_ROOT (ipc/error.rs).
       if (toIpcError(cause).code === "INVALID_REPO_ROOT") setNotGit(true);
-      else setError(errorMessage(cause));
+      else setError(plainError(cause, "Could not create the worktree."));
       inFlight.current = false;
       setCreating(false);
       return;
@@ -117,7 +113,10 @@ export function TryWorktreeStep(props: TryWorktreeStepProps): JSX.Element {
     try {
       await onCreated(worktree, agent ? { agentId: agent.name } : undefined);
     } catch (cause) {
-      toast.error(`The worktree was created, but the agent did not start: ${errorMessage(cause)}`);
+      toastError(
+        cause,
+        "The worktree was created, but the agent did not start.",
+      );
     }
     inFlight.current = false;
     onBusyChange?.(false);
@@ -138,8 +137,7 @@ export function TryWorktreeStep(props: TryWorktreeStepProps): JSX.Element {
 
       {notGit ? (
         <p data-testid="onboarding-try-not-git" className="text-[12px] leading-relaxed text-muted-foreground">
-          This folder is not a Git repository, so Ferryx cannot create a worktree in it. Skip this step; terminals
-          still work in the folder.
+          This folder is not a Git repository, so Ferryx cannot create a worktree in it. Skip this step; terminals still work in the folder.
         </p>
       ) : (
         <>
@@ -164,15 +162,15 @@ export function TryWorktreeStep(props: TryWorktreeStepProps): JSX.Element {
       )}
 
       {error ? (
-        <p data-testid="onboarding-try-error" className="text-[12px] text-destructive">
-          {error}
-        </p>
+        <ErrorNote error={error} data-testid="onboarding-try-error" />
       ) : null}
 
       {notGit ? null : (
         <div className="flex items-center gap-2">
           <Button size="sm" data-testid="onboarding-try-create" disabled={creating} onClick={() => void handleTry()}>
-            {agent ? `Create a worktree and start ${agentLabel(agent.name)}` : "Create a worktree"}
+            {agent
+              ? `Create a worktree and start ${agentLabel(agent.name)}`
+              : "Create a worktree"}
           </Button>
         </div>
       )}

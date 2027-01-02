@@ -2186,6 +2186,7 @@ mod tests {
         assert_eq!(meta.model.as_deref(), Some("deepseek"));
         assert_eq!(meta.usage.as_ref().unwrap().input_tokens, Some(3));
         assert_eq!(meta.usage.as_ref().unwrap().cache_write_tokens, Some(2));
+        assert_eq!(meta.usage.as_ref().unwrap().context_tokens, Some(10));
         let ReferencePart::Tool { status, .. } = turns[1]
             .parts
             .iter()

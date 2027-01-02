@@ -237,6 +237,10 @@ pub const REMOTE_DESKTOP_MIC_CAPABILITY: &str = "remoteDesktopMicV1";
 /// automation (`POST /api/v1/remote-desktop/agent` and `DaemonRequest::RemoteDesktopAgent`).
 pub const REMOTE_DESKTOP_AGENT_CAPABILITY: &str = "remoteDesktopAgentV1";
 
+/// Advertised in `GetCapabilities` by a daemon that serves `DaemonRequest::RemoteDesktopShare`.
+/// A daemon without remote desktop still forwards it to a paired host.
+pub const REMOTE_DESKTOP_SHARE_CAPABILITY: &str = "remoteDesktopShareV1";
+
 /// Supervisor chat ops (`DaemonRequest::SupervisorChatV1`).
 pub const SUPERVISOR_CHAT_CAPABILITY: &str = "supervisorChatV1";
 
@@ -1200,6 +1204,37 @@ fn rd_default_key_hold_ms() -> u64 {
 }
 fn rd_default_type_delay_ms() -> u64 {
     20
+}
+
+/// What a remote desktop share lets its viewer do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RdShareScope {
+    Watch,
+    Control,
+}
+
+/// One operation on a host's remote desktop shares (`remoteDesktopShareV1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum RdShareOp {
+    #[serde(rename_all = "camelCase")]
+    Issue {
+        label: String,
+        scope: RdShareScope,
+        ttl_secs: u32,
+    },
+    List,
+    #[serde(rename_all = "camelCase")]
+    Revoke {
+        grant_id: String,
+    },
+    /// Spends a ticket another owner issued; always over the relay.
+    #[serde(rename_all = "camelCase")]
+    Redeem {
+        grant_id: String,
+        ticket: String,
+    },
 }
 
 /// FFmpeg-free JSON wire protocol for `remoteDesktopAgentV1`.

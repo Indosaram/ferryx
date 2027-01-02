@@ -8,7 +8,9 @@ import i18next from "i18next";
 import { ToneAdjustButton } from "./ToneAdjustButton";
 import * as api from "../../api";
 import type { ReplyContext, AccountSummary, ComposeEmailRequest, Signature, ComposeAttachment, EmailTemplate, SendRequestedOptions } from "../../types";
-import { useToast } from "../ui/Toast";
+import { errorToastMessage, useToast } from "../ui/Toast";
+import { ErrorNote } from "../../../../components/ui/ErrorNote";
+import type { PlainError } from "../../../../lib/userFacingError";
 import { useConfirm } from "../ui/ConfirmDialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/Tooltip";
 import { formatFileSize } from "../ui/utils";
@@ -31,7 +33,7 @@ import { sanitizeEmailHtml } from "../../utils/sanitizeHtml";
 import { blockExternalResources } from "../../utils/trackerBlocker";
 import { queueUndoableSend, undoQueuedSend } from "../../undo_send";
 import { discardDraft } from "../../delete_flow";
-import { mailErrorMessage } from "../../mail_errors";
+import { mailPlainError } from "../../mail_errors";
 import { UndoSendToast } from "../common/UndoSendToast";
 import { emitMailUpdated } from "../../hooks/usePopoutWindow";
 import { isMacShortcutPlatform } from "../../../../lib/shortcuts";
@@ -374,7 +376,7 @@ export function ComposeForm({
   };
   const [sending, setSending] = useState(false);
   const submitRef = useRef(false);
-  const [sendError, setSendError] = useState<string | null>(null);
+  const [sendError, setSendError] = useState<PlainError | string | null>(null);
   const [selectedAccountId, setSelectedAccountId] = useState<string>("");
   const [showSchedule, setShowSchedule] = useState(false);
   // A composition restored from a saved snapshot (Undo Send, a recovered
@@ -384,7 +386,7 @@ export function ComposeForm({
   const attachmentsAreRestored = initialBodyIsComplete && initialAttachments !== undefined;
   const fetchesForwardedAttachments = forwardEmailUid !== undefined && !attachmentsAreRestored;
   const [loadingAttachments, setLoadingAttachments] = useState(fetchesForwardedAttachments);
-  const [attachmentLoadError, setAttachmentLoadError] = useState<string | null>(null);
+  const [attachmentLoadError, setAttachmentLoadError] = useState<PlainError | string | null>(null);
   const [lastSavedSnapshot, setLastSavedSnapshot] = useState<DraftSnapshot | null>(null);
 
   const [signatures, setSignatures] = useState<Signature[]>([]);
@@ -564,7 +566,9 @@ export function ComposeForm({
         ]);
       })
       .catch((error) => {
-        if (!cancelled) setAttachmentLoadError(error instanceof Error ? error.message : t("compose.failedToLoadAttachments"));
+        if (!cancelled) {
+          setAttachmentLoadError(mailPlainError(error, t("compose.failedToLoadAttachments")));
+        }
       })
       .finally(() => { if (!cancelled) setLoadingAttachments(false); });
     return () => { cancelled = true; };
@@ -923,9 +927,9 @@ export function ComposeForm({
           request.attachments = encryptedAttachments;
         }
       } catch (err) {
-        const message = err instanceof Error ? err.message : t("compose.pgpEncryptionFailed");
-        setSendError(message);
-        toast("error", message);
+        const lead = t("compose.pgpEncryptionFailed");
+        setSendError(mailPlainError(err, lead));
+        toast("error", errorToastMessage(err, lead));
         return;
       }
     }
@@ -937,9 +941,9 @@ export function ComposeForm({
         request.body_text = currentBody;
         request.body_html = `<pre>${currentBody}</pre>`;
       } catch (err) {
-        const message = err instanceof Error ? err.message : t("compose.smimeSigningFailed");
-        setSendError(message);
-        toast("error", message);
+        const lead = t("compose.smimeSigningFailed");
+        setSendError(mailPlainError(err, lead));
+        toast("error", errorToastMessage(err, lead));
         return;
       }
     }
@@ -960,9 +964,9 @@ export function ComposeForm({
         request.body_html = undefined;
         request.attachments = undefined;
       } catch (err) {
-        const message = err instanceof Error ? err.message : t("compose.smimeEncryptionFailed");
-        setSendError(message);
-        toast("error", message);
+        const lead = t("compose.smimeEncryptionFailed");
+        setSendError(mailPlainError(err, lead));
+        toast("error", errorToastMessage(err, lead));
         return;
       }
     }
@@ -1036,9 +1040,9 @@ export function ComposeForm({
 
     handled = await performSend(request, source);
     } catch (error) {
-      const message = error instanceof Error ? error.message : t("compose.failedToSchedule");
-      setSendError(message);
-      toast("error", message);
+      const lead = t("compose.failedToSchedule");
+      setSendError(mailPlainError(error, lead));
+      toast("error", errorToastMessage(error, lead));
     } finally {
       if (!handled) giveBack();
       submitRef.current = false;
@@ -1096,9 +1100,9 @@ export function ComposeForm({
           // Fall through to normal error
         }
       }
-      const message = err instanceof Error ? err.message : t("compose.failedToSend");
-      setSendError(message);
-      toast("error", message);
+      const lead = t("compose.failedToSend");
+      setSendError(mailPlainError(err, lead));
+      toast("error", errorToastMessage(err, lead));
       return false;
     } finally {
       setSending(false);
@@ -1128,7 +1132,7 @@ export function ComposeForm({
       draft.isDirtyRef.current = true;
       toast("success", t("app.sendCancelled"));
     } catch (error) {
-      toast("error", mailErrorMessage(error, t("compose.failedToSend")));
+      toast("error", errorToastMessage(error, t("compose.failedToSend")));
     }
   }
 
@@ -1172,10 +1176,10 @@ export function ComposeForm({
       toast("success", t("compose.savedToDrafts"));
       onClose();
     } catch (err) {
-      const message = err instanceof Error ? err.message : t("compose.failedToSaveDraft");
+      const lead = t("compose.failedToSaveDraft");
       giveBack();
-      setSendError(message);
-      toast("error", message);
+      setSendError(mailPlainError(err, lead));
+      toast("error", errorToastMessage(err, lead));
     } finally {
       setSending(false);
     }
@@ -1327,11 +1331,8 @@ export function ComposeForm({
         }}
       >
         {attachmentLoadError && (
-          <div
-            role="alert"
-            className="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-3 text-xs leading-5 text-destructive animate-fade-in"
-          >
-            <span className="min-w-0 flex-1">{attachmentLoadError}</span>
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-3 text-xs leading-5 text-destructive animate-fade-in">
+            <ErrorNote error={attachmentLoadError} className="min-w-0 flex-1 text-xs leading-5" />
             <button
               type="button"
               onClick={() => setAttachmentLoadAttempt((n) => n + 1)}
@@ -1352,10 +1353,9 @@ export function ComposeForm({
         {sendError && (
           <div
             id={sendErrorId}
-            role="alert"
             className="rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-3 text-xs leading-5 text-destructive animate-fade-in"
           >
-            {sendError}
+            <ErrorNote error={sendError} className="text-xs leading-5" />
           </div>
         )}
 

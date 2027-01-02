@@ -12,7 +12,7 @@ use ferryx_rd_host::session::{
     QUIC_TUNNEL_MAX_UDP_PAYLOAD_BYTES,
 };
 use ferryx_rd_host::{HostConfig, HostServer};
-use ferryx_rd_proto::{InputEventType, StreamCodecPreference};
+use ferryx_rd_proto::{ControlMessage, InputEventType, StreamCodecPreference};
 use tauri::ipc::{Channel, InvokeResponseBody, Response};
 use tokio_tungstenite::{tungstenite::client::IntoClientRequest, MaybeTlsStream};
 
@@ -314,6 +314,7 @@ impl Harness {
                             service: PairedHostService::open(dir.path().join("client")),
                             host_id: host_id.clone(),
                             generation: crate::scoped_contracts::Epoch(0),
+                            share: None,
                             on_route: None,
                         },
                         stopped,
@@ -662,6 +663,33 @@ fn a_host_without_input_injection_is_reported_to_the_ui_as_view_only() {
             ferryx_rd_proto::SecureAttentionResult::PermissionDenied
         );
     }
+    h.shutdown();
+}
+
+#[test]
+fn taking_and_releasing_control_answers_the_request_and_reaches_the_meta() {
+    let mut h = Harness::new(true);
+    // The only viewer owns input without asking.
+    let owned = h.meta(|meta| !meta["controlOwner"].is_null());
+    assert_eq!(owned["controlOwner"]["isYou"], true, "{owned}");
+    assert_eq!(owned["inputAllowed"], true, "{owned}");
+
+    let answer = h.shared.begin_control().unwrap();
+    assert!(h.shared.begin_control().is_none(), "one request at a time");
+    h.session.take_control().unwrap();
+    let ControlMessage::TakeControlResponse(taken) = answer.recv_timeout(BOUND).unwrap() else {
+        panic!("not a take control answer");
+    };
+    assert!(taken.granted);
+    assert_eq!(owned["controlOwner"]["ownerId"], taken.owner_id.as_str());
+
+    let answer = h.shared.begin_control().unwrap();
+    h.session.release_control().unwrap();
+    assert!(matches!(
+        answer.recv_timeout(BOUND).unwrap(),
+        // There is no other viewer to hand input to.
+        ControlMessage::ReleaseControlResponse(response) if !response.released
+    ));
     h.shutdown();
 }
 

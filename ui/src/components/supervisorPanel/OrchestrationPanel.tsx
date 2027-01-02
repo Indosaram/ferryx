@@ -15,9 +15,13 @@ import {
   type SupervisorSurface,
   type UnifiedSupervisorClient,
 } from "../../lib/unifiedSupervisor";
+import { isSupervisorConnectionFailure, useReconnectRetry } from "../../lib/supervisorConnection";
+import { plainError, userFacingError, type PlainError } from "../../lib/userFacingError";
 import type { HubMessenger } from "../../lib/supervisorModel";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Backlog } from "./BacklogSection";
 import { Deliveries, DeliveryModes } from "./DeliveriesSection";
+import { SupervisorReconnecting } from "./SupervisorReconnecting";
 import { Disclosure, FOCUS, HEADING, NumberSetting, type Refusal, type Save } from "./orchestrationParts";
 import { localized, tr } from "../../mail/app/i18n/language";
 
@@ -47,7 +51,6 @@ const ORCHESTRATION_EN = {
   messengers: "Messengers",
   noMessengers: "This hub has no messengers built in.",
   tryAgain: "Try again",
-  offline: "The supervisor's computer cannot be reached right now.",
 };
 
 export const ORCHESTRATION_COPY = localized<typeof ORCHESTRATION_EN>({
@@ -78,7 +81,6 @@ export const ORCHESTRATION_COPY = localized<typeof ORCHESTRATION_EN>({
     messengers: "메신저",
     noMessengers: "이 허브에는 내장 메신저가 없습니다.",
     tryAgain: "다시 시도",
-    offline: "지금은 수퍼바이저 컴퓨터에 연결할 수 없습니다.",
   },
 });
 
@@ -126,7 +128,8 @@ export function OrchestrationPanel({
   readonly messengers?: readonly HubMessenger[];
 }) {
   const [view, setView] = useState<OrchestrationView | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
+  const [lost, setLost] = useState(false);
   const [pending, setPending] = useState(false);
   // Kept until the next change, so the refetch that follows a stop does not hide it.
   const [unstopped, setUnstopped] = useState("");
@@ -148,15 +151,33 @@ export function OrchestrationPanel({
       if (writes) setPending(false);
       // A write's answer is never dropped: its refusal has no later fetch to report it.
       if (!writes && sequence !== latest.current) return;
+      setLost(result.kind === "error" && isSupervisorConnectionFailure(result));
       if (result.kind === "error") {
+        // Out of touch is only a spinner, and the view is read again until it answers.
+        if (isSupervisorConnectionFailure(result)) {
+          setError(null);
+          return;
+        }
         const place = refusalPlace(operation);
         if (place) {
-          setRefusal({ ...place, message: result.message });
+          setRefusal({
+            ...place,
+            message: userFacingError(result, { lead: "Couldn't update that item." }),
+          });
           // The refusal may be that the item moved on: show it as it is now.
           void call({ op: "view" });
           return;
         }
-        setError(!writes && result.message.startsWith("unknown action") ? ORCHESTRATION_COPY.unsupported : result.message);
+        setError(
+          !writes && (result.code === "UNSUPPORTED" || result.code === "UNKNOWN_ACTION")
+            ? ORCHESTRATION_COPY.unsupported
+            : plainError(
+                result,
+                writes
+                  ? "Couldn't update that setting."
+                  : "Couldn't load agents.",
+              ),
+        );
         return;
       }
       const next = parseOrchestration(result.value);
@@ -171,6 +192,8 @@ export function OrchestrationPanel({
   useEffect(() => {
     void call({ op: "view" });
   }, [call, changed]);
+
+  useReconnectRetry(lost, () => call({ op: "view" }));
 
   const save: Save = (operation) => void call(operation);
   const control = cn(
@@ -202,17 +225,22 @@ export function OrchestrationPanel({
       {view?.stoppedAt && view.jobsElsewhere.length > 0 ? (
         <p className="break-words text-status-warning">{`${ORCHESTRATION_COPY.elsewhere} ${view.jobsElsewhere.join(", ")}`}</p>
       ) : null}
-      {unstopped ? <p role="alert" className="break-words text-status-warning">{`Some runs could not be stopped: ${unstopped}`}</p> : null}
+      {unstopped ? (
+        <p role="alert" className="break-words text-status-warning">
+          {`Some runs could not be stopped: ${unstopped}`}
+        </p>
+      ) : null}
+      {lost ? <SupervisorReconnecting /> : null}
       {error ? (
-        <div role="alert" className="flex flex-wrap items-center gap-2 text-status-warning">
-          <p className="min-w-0 flex-1">{error}</p>
+        <div className="flex flex-wrap items-center gap-2">
+          <ErrorNote error={error} className="min-w-0 flex-1 text-status-warning" />
           <button type="button" onClick={() => save({ op: "view" })} className={button}>
             {ORCHESTRATION_COPY.tryAgain}
           </button>
         </div>
       ) : null}
       {!view ? (
-        error ? null : <p role="status" className="text-muted-foreground">{ORCHESTRATION_COPY.loading}</p>
+        error || lost ? null : <p role="status" className="text-muted-foreground">{ORCHESTRATION_COPY.loading}</p>
       ) : (
         <>
           <CoreLine core={view.core} label={label} />
@@ -228,7 +256,9 @@ export function OrchestrationPanel({
                       <li key={part.goalId} data-testid="orchestration-part">
                         <GoalLines goal={part} label={label} tag={part.role === "review" ? "Review" : part.key} />
                         {part.writeScope.length > 0 ? (
-                          <p className="truncate text-muted-foreground">{`Changes ${part.writeScope.join(", ")}`}</p>
+                          <p className="truncate text-muted-foreground">
+                            {`Changes ${part.writeScope.join(", ")}`}
+                          </p>
                         ) : null}
                       </li>
                     ))}
@@ -272,7 +302,9 @@ export function OrchestrationPanel({
             <Rules view={view} save={save} pending={pending} control={control} />
           </Disclosure>
           <Disclosure title={ORCHESTRATION_COPY.usage} touch={touch}>
-            <p className="text-muted-foreground">{`${view.usage.tokensToday.toLocaleString("en-US")} tokens used today.`}</p>
+            <p className="text-muted-foreground">
+              {`${view.usage.tokensToday.toLocaleString("en-US")} tokens used today.`}
+            </p>
             {(
               [
                 ["goal", "Tokens per goal", view.usage.goalLimit],
@@ -299,7 +331,9 @@ export function OrchestrationPanel({
                     <p className="font-semibold text-foreground">{messenger.id}</p>
                     <p className="text-muted-foreground">
                       {messenger.buttons ? tr("Answers with buttons", "버튼으로 답변") : tr("Answers by number", "번호로 답변")}
-                      {messenger.maxText === null ? "" : `; up to ${messenger.maxText.toLocaleString("en-US")} characters per message`}
+                      {messenger.maxText === null
+                        ? ""
+                        : `; up to ${messenger.maxText.toLocaleString("en-US")} characters per message`}
                     </p>
                   </li>
                 ))}
@@ -315,10 +349,11 @@ export function OrchestrationPanel({
 function CoreLine({ core, label }: { core: OrchestrationView["core"]; label: (id: string) => string }) {
   const name = core.core ? label(core.core) : "";
   const why = core.reason ?? "no reason reported";
+  const fallbackName = core.fallback ? label(core.fallback) : "";
   const line = {
     none: ORCHESTRATION_COPY.noCore,
     running: `Core ${name} is running.`,
-    fallback: `Core ${name} is stopped (${why}); the fallback ${core.fallback ? label(core.fallback) : ""} is in use.`,
+    fallback: `Core ${name} is stopped (${why}); the fallback ${fallbackName} is in use.`,
     stopped: `Core ${name} is stopped: ${why}`,
   }[core.state];
   const warning = core.state === "fallback" || core.state === "stopped";
@@ -344,7 +379,11 @@ function GoalLines({ goal, label, tag }: { goal: OrchestrationGoal; label: (id: 
         {goal.title}
       </p>
       <p className="text-muted-foreground">{facts.join(" · ")}</p>
-      {goal.waitingOn.length > 0 ? <p className="text-muted-foreground">{`Waiting for ${goal.waitingOn.join(", ")}`}</p> : null}
+      {goal.waitingOn.length > 0 ? (
+        <p className="text-muted-foreground">
+          {`Waiting for ${goal.waitingOn.join(", ")}`}
+        </p>
+      ) : null}
       {goal.reason ? <p className={cn("break-words", goal.run?.state === "failed" ? "text-status-warning" : "text-muted-foreground")}>{goal.reason}</p> : null}
     </div>
   );
@@ -403,7 +442,12 @@ function Harnesses({ view, save, pending, control, button }: SettingsProps & { b
   );
   return (
     <>
-      {view.harnessError ? <p role="alert" className="text-status-warning">{view.harnessError}</p> : null}
+      {view.harnessError ? (
+        <ErrorNote
+          error={plainError(view.harnessError, "Couldn't check harnesses.")}
+          className="text-status-warning"
+        />
+      ) : null}
       {view.harnesses.length === 0 && !view.harnessError ? <p className="text-muted-foreground">{ORCHESTRATION_COPY.noHarnesses}</p> : null}
       {select(ORCHESTRATION_COPY.core, core, ORCHESTRATION_COPY.notChosen, true, (next) =>
         setCore({ core: next, coreModel: null, ...(next === fallback ? { fallback: null, fallbackModel: null } : {}) }),
@@ -419,7 +463,9 @@ function Harnesses({ view, save, pending, control, button }: SettingsProps & { b
             <p className="font-semibold text-foreground">{harness.label}</p>
             <p className="break-words text-muted-foreground">{abilities(harness)}</p>
             {harness.available ? null : (
-              <p className="break-words text-status-warning">{`Unavailable: ${harness.unavailableReason ?? "no reason reported"}`}</p>
+              <p className="break-words text-status-warning">
+                {`Unavailable: ${harness.unavailableReason ?? "no reason reported"}`}
+              </p>
             )}
             <TextSetting
               label={`${harness.label} program`}
@@ -524,12 +570,18 @@ function Limits({ view, save, pending, control, button, label }: SettingsProps &
   ];
   return (
     <>
-      <p className="text-muted-foreground">Runs at once. A full limit queues the work; it never fails.</p>
+      <p className="text-muted-foreground">
+        Runs at once. A full limit queues the work; it never fails.
+      </p>
       {rows.length === 0 ? <p className="text-muted-foreground">{ORCHESTRATION_COPY.noHarnesses}</p> : null}
       {rows.map((row) => (
         <NumberSetting
           key={`${row.harnessId}\n${row.accountId}`}
-          label={row.accountId ? `${label(row.harnessId)}, account ${row.accountId}` : label(row.harnessId)}
+          label={
+            row.accountId
+              ? `${label(row.harnessId)}, account ${row.accountId}`
+              : label(row.harnessId)
+          }
           value={view.limits.find((limit) => limit.harnessId === row.harnessId && limit.accountId === row.accountId)?.maxRunning ?? null}
           disabled={pending}
           control={control}

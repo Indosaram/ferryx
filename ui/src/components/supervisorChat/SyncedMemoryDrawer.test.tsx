@@ -171,7 +171,9 @@ describe("synced memory from the chat header", () => {
     fireEvent.change(screen.getByTestId("memory-remember-input"), { target: { value: "token ghp_123" } });
     fireEvent.click(screen.getByTestId("memory-remember-submit"));
 
-    expect(await screen.findByTestId("memory-error")).toHaveTextContent("memory content looks like a secret/credential and was refused");
+    const errorNote = await screen.findByTestId("memory-error");
+    expect(errorNote).toHaveTextContent("Couldn't save that memory.");
+    expect(within(errorNote).getByTestId("error-detail")).toHaveTextContent("memory content looks like a secret/credential and was refused");
     expect(screen.getByTestId("memory-remember-input")).toHaveValue("token ghp_123");
     expect(fake.state.memories).toHaveLength(0);
 

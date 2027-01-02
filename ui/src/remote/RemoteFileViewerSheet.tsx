@@ -52,9 +52,10 @@ import {
   languageForPathSync,
   loadHighlight,
 } from "./chat/messages/codeHighlight";
+import { ErrorNote } from "../components/ui/ErrorNote";
 import { MobileSheet } from "./chat/MobileSheet";
 import { useEdgeSwipeBack } from "./home/useEdgeSwipeBack";
-import { userFacingCode, userFacingError } from "./userFacingError";
+import { errorDetail, plainError, userFacingCode, type PlainError } from "../lib/userFacingError";
 
 export const WORKTREE_FILE_READ_ROUTE = "/api/v1/workspace/worktree-file-read";
 
@@ -123,9 +124,9 @@ type ViewState =
       readonly kind: "largeMedia";
       readonly stream: OpenedWorktreeMediaStream;
       readonly downloading?: number;
-      readonly downloadError?: string | null;
+      readonly downloadError?: PlainError | string | null;
     }
-  | { readonly kind: "error"; readonly code: string | null; readonly message: string; readonly retryable: boolean };
+  | { readonly kind: "error"; readonly code: string | null; readonly error: PlainError; readonly retryable: boolean };
 
 export const FILE_READ_ERROR_COPY: Readonly<Record<string, string>> = {
   FILE_OUTSIDE_WORKTREE: "This file is outside the worktree, so it can't be opened from the phone.",
@@ -144,8 +145,13 @@ export const FILE_READ_ERROR_COPY: Readonly<Record<string, string>> = {
   REPAIR_REQUIRED: "Opening files over a relay requires an encrypted connection. Sign in with your Ferryx account.",
 };
 
-const UNREACHABLE_COPY = "Couldn't reach that computer. Check that Ferryx is running on it.";
-const RELAY_E2E_FORBIDDEN_COPY = "Opening files over a relay requires an encrypted connection, or that computer's Ferryx needs an update.";
+function unreachableCopy(): string {
+  return "Couldn't reach that computer. Check that Ferryx is running on it.";
+}
+
+function relayE2eForbiddenCopy(): string {
+  return "Opening files over a relay requires an encrypted connection, or that computer's Ferryx needs an update.";
+}
 
 const RETRYABLE_ERROR_CODES = new Set([
   "FILE_CHANGED",
@@ -507,7 +513,7 @@ function viewerPayload(file: ViewerFile, kind: FilePreviewKind, byteLength: numb
 }
 
 function BinaryViewer({ file, generation, onReload }: { file: ViewerFile; generation: number; onReload: () => void }) {
-  const [failure, setFailure] = useState<{ file: ViewerFile; message: string } | null>(null);
+  const [failure, setFailure] = useState<{ file: ViewerFile; error: PlainError | string } | null>(null);
   const props = {
     payload: viewerPayload(file, file.kind as FilePreviewKind, file.size ?? file.bytes?.length ?? 0),
     generation,
@@ -519,28 +525,30 @@ function BinaryViewer({ file, generation, onReload }: { file: ViewerFile; genera
         return;
       }
       if (file.mediaUrl.startsWith("http://127.0.0.1:")) {
-        setFailure({ file, message: "External open isn't supported for encrypted relay streams." });
+        setFailure({
+          file,
+          error: "External open isn't supported for encrypted relay streams.",
+        });
         return;
       }
       openExternal(file.mediaUrl);
     },
-    onFailure: (next: { message: string }) => setFailure({ file, message: next.message }),
+    onFailure: (next: { message: string }) =>
+      setFailure({ file, error: plainError(next, "Couldn't show this file.") }),
   };
   return (
     <>
       {failure?.file === file ? (
-        <p role="alert" data-testid="file-viewer-media-error" className="px-4 py-3 text-sm">
-          {failure.message}
-        </p>
+        <ErrorNote error={failure.error} data-testid="file-viewer-media-error" className="px-4 py-3 text-sm text-chat-foreground" />
       ) : null}
       {file.kind === "image" ? (
         <FilePreviewImage {...props} />
       ) : file.kind === "audio" ? (
         <FilePreviewAudio {...props} />
       ) : file.kind === "video" ? (
-        <FilePreviewVideo {...props} />
+        <FilePreviewVideo {...props} hideHeader />
       ) : (
-        <FilePreviewPdf {...props} />
+        <FilePreviewPdf {...props} interactive />
       )}
     </>
   );
@@ -651,13 +659,15 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
           target,
           openCycle: currentCycle,
           attempt: currentAttempt,
-          view: { kind: "error", code: null, message: UNREACHABLE_COPY, retryable: true },
+          view: { kind: "error", code: null, error: { text: unreachableCopy(), detail: null }, retryable: true },
         });
         return;
       }
       const code = errorCode(response.body);
       console.warn("Worktree file read refused", response.status, code);
       const bodylessRelay403 = response.status === 403 && code === null && response.body.trim().length === 0;
+      const rawError = { status: response.status, ...(code ? { code } : {}) };
+      const specific = bodylessRelay403 ? relayE2eForbiddenCopy() : (code ? FILE_READ_ERROR_COPY[code] : undefined);
       setSettled({
         target,
         openCycle: currentCycle,
@@ -665,10 +675,9 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
         view: {
           kind: "error",
           code,
-          message: bodylessRelay403
-            ? RELAY_E2E_FORBIDDEN_COPY
-            : (code && FILE_READ_ERROR_COPY[code]) ??
-              userFacingError({ status: response.status, ...(code ? { code } : {}) }, { action: "open the file" }),
+          error: specific
+            ? { text: specific, detail: errorDetail(rawError) }
+            : plainError(rawError, "Couldn't open the file."),
           retryable: !bodylessRelay403 && isRetryableFailure(response.status, code),
         },
       });
@@ -792,7 +801,10 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
                 view: {
                   kind: "error",
                   code: null,
-                  message: "Couldn't load the media stream. Try again.",
+                  error: {
+                    text: "Couldn't load the media stream. Try again.",
+                    detail: null,
+                  },
                   retryable: true,
                 },
               });
@@ -823,7 +835,10 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
             view: {
               kind: "error",
               code: null,
-              message: "Couldn't open the media stream on this connection. Try again.",
+              error: {
+                text: "Couldn't open the media stream on this connection. Try again.",
+                detail: null,
+              },
               retryable: true,
             },
           });
@@ -876,7 +891,7 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
         view: {
           kind: "error",
           code: null,
-          message: userFacingError({ status: 200 }, { action: "open the file" }),
+          error: plainError({ status: 200 }, "Couldn't open the file."),
           retryable: true,
         },
       });
@@ -898,6 +913,7 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
         RETRYABLE_ERROR_CODES.has(reasonCode) ||
         (mappedCode !== null && RETRYABLE_ERROR_CODES.has(mappedCode))
       );
+      const specific = reasonCode ? FILE_READ_ERROR_COPY[reasonCode] : undefined;
       setSettled({
         target,
         openCycle: currentCycle,
@@ -905,9 +921,9 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
         view: {
           kind: "error",
           code: reasonCode,
-          message:
-            (reasonCode && FILE_READ_ERROR_COPY[reasonCode]) ??
-            userFacingError(reason, { action: "open the file" }),
+          error: specific
+            ? { text: specific, detail: errorDetail(reason) }
+            : plainError(reason, "Couldn't open the file."),
           retryable,
         },
       });
@@ -1119,12 +1135,11 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
         ) : null}
         {view.kind === "error" ? (
           <div
-            role="alert"
             data-testid="file-viewer-error"
             data-code={view.code ?? undefined}
             className="mx-3 my-3 flex flex-col items-start gap-2.5 rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground"
           >
-            <p>{view.message}</p>
+            <ErrorNote error={view.error} className="text-sm text-chat-foreground" />
             {view.retryable ? (
               <button
                 type="button"
@@ -1220,7 +1235,7 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
               Instant streaming for large videos over a relay requires a direct connection or the native Ferryx mobile app. You can still download this file directly.
             </p>
             {view.downloadError ? (
-              <p role="alert" className="text-xs text-destructive">{view.downloadError}</p>
+              <ErrorNote error={view.downloadError} className="text-xs text-destructive" />
             ) : null}
             <div className="flex items-center gap-2">
               <button
@@ -1284,8 +1299,7 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
                       view: {
                         kind: "largeMedia",
                         stream,
-                        downloadError:
-                          "This file is larger than 256 MB, which exceeds browser download memory over a relay. Use the Ferryx mobile app or a direct connection.",
+                        downloadError: "This file is larger than 256 MB, which exceeds browser download memory over a relay. Use the Ferryx mobile app or a direct connection.",
                       },
                     });
                     return;
@@ -1337,7 +1351,11 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
                               target: dlTarget,
                               openCycle: dlCycle,
                               attempt: dlAttempt,
-                              view: { kind: "largeMedia", stream, downloadError: "Download interrupted. Try again." },
+                              view: {
+                                kind: "largeMedia",
+                                stream,
+                                downloadError: "Download interrupted. Try again.",
+                              },
                             });
                           }
                           return;
@@ -1373,7 +1391,11 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
                         target: dlTarget,
                         openCycle: dlCycle,
                         attempt: dlAttempt,
-                        view: { kind: "largeMedia", stream, downloadError: "Download interrupted. Try again." },
+                        view: {
+                          kind: "largeMedia",
+                          stream,
+                          downloadError: "Download interrupted. Try again.",
+                        },
                       });
                       return;
                     }
@@ -1398,7 +1420,11 @@ export function RemoteFileViewerSheet({ target, send, streamMedia, onClose, onOp
                       target: dlTarget,
                       openCycle: dlCycle,
                       attempt: dlAttempt,
-                      view: { kind: "largeMedia", stream, downloadError: "Could not download the file." },
+                      view: {
+                        kind: "largeMedia",
+                        stream,
+                        downloadError: plainError(reason, "Couldn't download the file."),
+                      },
                     });
                   });
                 }}

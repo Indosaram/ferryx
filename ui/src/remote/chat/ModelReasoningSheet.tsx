@@ -433,7 +433,7 @@ export function ModelReasoningSheet({
                 type="button"
                 aria-label={tr("Clear model search", "모델 검색 지우기")}
                 onClick={() => setSearch("")}
-                className="grid size-10 place-items-center rounded-md text-chat-foreground-tertiary hover:text-chat-foreground"
+                className="grid size-11 place-items-center rounded-md text-chat-foreground-tertiary hover:text-chat-foreground"
               >
                 <X aria-hidden="true" className="size-3.5" />
               </button>

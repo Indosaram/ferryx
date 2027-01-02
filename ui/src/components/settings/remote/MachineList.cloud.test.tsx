@@ -249,7 +249,9 @@ describe("CloudProvidersSection", () => {
 
     render(<CloudProvidersSection showEmpty />);
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("vault approval was denied");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Couldn't load cloud providers.");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("vault approval was denied");
     expect(screen.queryByText(/No cloud providers available/)).toBeNull();
 
     invokeMock.mockResolvedValueOnce(sampleProviders);

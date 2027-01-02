@@ -10,12 +10,12 @@ import {
   Pause,
   Play,
   Plus,
-  RotateCw,
   Shield,
   UserRound,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode, type TouchEvent } from "react";
 
+import { useSoftKeyboardOpen } from "../../components/MobileKeyDock";
 import { SupervisorCallButton } from "../../components/supervisor/SupervisorCallButton";
 import { Composer } from "../../components/supervisorPanel/Composer";
 import { toComposerResult } from "../../components/supervisorPanel/composerResult";
@@ -64,10 +64,11 @@ import { useOverlayHistory } from "../home/usePhoneNavigation";
 import type { SealedSecretEnvelope } from "../secretSeal";
 import { PhoneChatPanel, type PhoneChatSource } from "../supervisorChat/PhoneChatPanel";
 import { pullContentProps, usePullToRefresh } from "../home/usePullToRefresh";
+import { useStablePick } from "../../lib/useStablePick";
 import { sessionTriageChips, type SessionTriageChips } from "./panelModel";
+import { SupervisorReconnecting } from "../../components/supervisorPanel/SupervisorReconnecting";
 import type { SupervisorNotice } from "./leaseFeed";
 import type { PanelState } from "./usePhonePanel";
-import { isHostUnknownError, userFacingError } from "../userFacingError";
 import { localized, tr } from "../../mail/app/i18n/language";
 import { CHAT_COPY } from "../chat/chatCopy";
 
@@ -94,10 +95,10 @@ const PHONE_COPY = localized({
   },
 });
 
-/** The panel's error sentence; a computer the relay no longer knows never shows the relay's text. */
-export function panelErrorText(state: PanelState): string {
-  if (state.kind !== "error") return PHONE_COPY.unavailable;
-  return isHostUnknownError(state) ? userFacingError(state) : state.message;
+/** Why there is no panel to show, when only the person can change that; null while it is waited for. */
+export function panelMissingText(state: PanelState): string | null {
+  if (state.kind === "unhosted") return state.message;
+  return state.kind === "unsupported" ? PHONE_COPY.unavailable : null;
 }
 
 export type PhoneSupervisorHomeProps = {
@@ -111,6 +112,7 @@ export type PhoneSupervisorHomeProps = {
   readonly headerAction?: ReactNode;
   readonly onOpenAccount?: () => void;
   readonly onOpenAppearance?: () => void;
+  readonly onOpenMachines?: () => void;
   readonly resume?: { readonly title: string; readonly subtitle: string; readonly onOpen: () => void } | null;
   /** What the supervisor has to tell the owner (lease news), drawn as its messages in the chat. */
   readonly notices?: readonly SupervisorNotice[];
@@ -181,14 +183,16 @@ function SubviewHeader({ title, onBack, action }: { title: string; onBack: () =>
 }
 
 export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
-  const { state, now, actions, headerAction, onOpenAccount, onOpenAppearance, resume, onStartSession } = props;
+  const { state, now, actions, headerAction, onOpenAccount, onOpenAppearance, onStartSession } = props;
+  // Nothing sits between the message box and an open keyboard.
+  const keyboardOpen = useSoftKeyboardOpen();
+  const resume = keyboardOpen ? null : props.resume;
   const scrollRef = useRef<HTMLDivElement>(null);
   const pull = usePullToRefresh(scrollRef, props.onRefresh);
   const pullContent = pullContentProps(pull);
 
   const [subview, setSubview] = useState<PhoneSupervisorSubview>("home");
   const [activeChatThreadId, setActiveChatThreadId] = useState<string | null>(props.chatThreadId ?? null);
-  const [decisionIdx, setDecisionIdx] = useState(0);
   const [sessionFilter, setSessionFilter] = useState<SessionFilter>("all");
   const swipeStart = useRef<{ x: number; y: number } | null>(null);
 
@@ -200,9 +204,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   const seenKeysSignature = useMemo(() => {
     const snap = state.kind === "ready" ? state.snapshot : null;
     const keys: string[] = (props.notices ?? []).map((item) => item.key);
-    if (state.kind === "error" || (state.kind !== "loading" && !snap)) {
-      keys.push("panel-error:" + panelErrorText(state));
-    }
+    if (panelMissingText(state)) keys.push("panel-missing");
     if (snap && !props.suppressSetupCard) keys.push("setup");
     if (snap) keys.push("paused", "unsupervised");
     return keys.join("\n");
@@ -270,8 +272,10 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   });
 
   const decisionCount = view?.decisions.length ?? 0;
-  const clampedDecisionIdx = decisionCount > 0 ? Math.min(decisionIdx, decisionCount - 1) : 0;
-  const activeDecision = view && decisionCount > 0 ? view.decisions[clampedDecisionIdx] : null;
+  const [decisionIdx, setDecisionIdx] = useStablePick(
+    (view?.decisions ?? []).map((decision) => `${decision.sessionRef}\u0000${decision.promptId}`),
+  );
+  const activeDecision = view && decisionCount > 0 ? view.decisions[decisionIdx] : null;
   const secretMetaFor = (decision: DecisionView) =>
     decision.origin === "inboxSecret"
       ? rawSnapshot?.decisions.find((escalation) => escalation.prompt.promptId === decision.promptId)?.prompt.secretMeta ?? null
@@ -352,7 +356,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     setSubview("home");
     setDecisionIdx(focusedDecisionIdx);
     focusedRef.current?.done();
-  }, [focusedDecisionIdx]);
+  }, [focusedDecisionIdx, setDecisionIdx]);
   const revealWaitingRef = focused && focusedDecisionIdx < 0 ? focused.sessionRef : null;
 
   const sessionByRef = useMemo(() => new Map((snapshot?.sessions ?? []).map((session) => [session.sessionRef, session] as const)), [snapshot]);
@@ -441,7 +445,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     const dx = touch.clientX - start.x;
     const dy = touch.clientY - start.y;
     if (Math.abs(dx) < SWIPE_PX || Math.abs(dx) < Math.abs(dy) * 1.5) return;
-    setDecisionIdx(dx < 0 ? Math.min(decisionCount - 1, clampedDecisionIdx + 1) : Math.max(0, clampedDecisionIdx - 1));
+    setDecisionIdx(dx < 0 ? Math.min(decisionCount - 1, decisionIdx + 1) : Math.max(0, decisionIdx - 1));
   };
 
   const supervisorMenu: MenuItem[] = [];
@@ -527,25 +531,11 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
       );
     }
     if (!snapshot || !view) {
-      return (
-        <div
-          data-testid="phone-panel-error"
-          role="alert"
-          className="flex flex-col gap-3 rounded-xl bg-status-warning-container px-4 py-3 text-sm text-status-warning-on"
-        >
-          <p>
-            {panelErrorText(state)} You can also
-            pull down to refresh.
-          </p>
-          <button
-            type="button"
-            onClick={() => void props.onRefresh()}
-            className="inline-flex min-h-11 items-center justify-center gap-2 self-start rounded-lg bg-chat-surface-raised px-4 text-sm font-semibold text-chat-foreground"
-          >
-            <RotateCw aria-hidden className="size-4" />
-            {SUPERVISOR_COPY.tryAgain}
-          </button>
-        </div>
+      const missing = panelMissingText(state);
+      return missing ? (
+        <p data-testid="phone-panel-missing" role="status" className="px-1 text-sm text-chat-foreground-secondary">{missing}</p>
+      ) : (
+        <SupervisorReconnecting fill className="min-h-60" error={state.kind === "reconnecting" ? state.error : undefined} onOpenMachines={props.onOpenMachines ?? null} />
       );
     }
     if (view.setupRequired) {
@@ -594,20 +584,20 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                 <button
                   type="button"
                   aria-label={PHONE_COPY.previousQuestion}
-                  disabled={clampedDecisionIdx === 0}
-                  onClick={() => setDecisionIdx(Math.max(0, clampedDecisionIdx - 1))}
+                  disabled={decisionIdx === 0}
+                  onClick={() => setDecisionIdx(Math.max(0, decisionIdx - 1))}
                   className="grid size-11 place-items-center rounded-full text-chat-foreground-secondary transition-colors hover:text-chat-foreground disabled:opacity-30"
                 >
                   <ChevronLeft aria-hidden className="size-4" />
                 </button>
                 <span role="status" className="min-w-[8rem] text-center text-phone-label tabular-nums text-chat-foreground-secondary">
-                  {PHONE_COPY.questionOf(clampedDecisionIdx + 1, decisionCount)}
+                  {PHONE_COPY.questionOf(decisionIdx + 1, decisionCount)}
                 </span>
                 <button
                   type="button"
                   aria-label={PHONE_COPY.nextQuestion}
-                  disabled={clampedDecisionIdx >= decisionCount - 1}
-                  onClick={() => setDecisionIdx(Math.min(decisionCount - 1, clampedDecisionIdx + 1))}
+                  disabled={decisionIdx >= decisionCount - 1}
+                  onClick={() => setDecisionIdx(Math.min(decisionCount - 1, decisionIdx + 1))}
                   className="grid size-11 place-items-center rounded-full text-chat-foreground-secondary transition-colors hover:text-chat-foreground disabled:opacity-30"
                 >
                   <ChevronRight aria-hidden className="size-4" />
@@ -880,22 +870,8 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     const noticeButton =
       "inline-flex min-h-11 items-center justify-center gap-2 self-start rounded-lg bg-primary/15 px-3.5 text-sm font-semibold text-chat-link disabled:opacity-50";
     const notices: ChatFeedEntry[] = (props.notices ?? []).map((item) => notice(item.key, item.body, item.tone));
-    if (state.kind === "error" || (state.kind !== "loading" && !view)) {
-      const message = panelErrorText(state);
-      notices.push(
-        notice(
-          "panel-error:" + message,
-          <>
-            <p role="alert" className={noticeText}>{message}</p>
-            <button type="button" onClick={() => void props.onRefresh()} className={noticeButton}>
-              <RotateCw aria-hidden className="size-4" />
-              {SUPERVISOR_COPY.tryAgain}
-            </button>
-          </>,
-          "warning",
-        ),
-      );
-    }
+    const missing = panelMissingText(state);
+    if (missing) notices.push(notice("panel-missing", <p className={noticeText}>{missing}</p>));
     if (view?.setupRequired && !props.suppressSetupCard) {
       notices.push(
         notice(
@@ -974,11 +950,10 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
               ) : undefined
             }
             voicePort={props.noCall ? null : (props.voice?.port ?? null)}
-            nowMs={judgedNow}
           />
         ) : (
-          // No supervisor to talk to yet (still loading, off, or unreadable): only its messages.
-          <div data-testid="phone-supervisor-notices" className="min-h-0 flex-1 overflow-y-auto px-5 scrollbar-none">
+          // No supervisor to talk to yet (still loading, off, or out of touch): only its messages.
+          <div data-testid="phone-supervisor-notices" className="flex min-h-0 flex-1 flex-col overflow-y-auto px-5 scrollbar-none">
             {state.kind === "loading" ? (
               <p data-testid="phone-panel-loading" role="status" className="py-4 text-sm text-chat-foreground-secondary">
                 {tr("Checking your computers…", "컴퓨터 확인 중…")}
@@ -993,6 +968,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                   </li>
                 ))}
             </ol>
+            {state.kind === "reconnecting" ? <SupervisorReconnecting fill error={state.error} onOpenMachines={props.onOpenMachines ?? null} /> : null}
           </div>
         )}
         {resumeBar}
@@ -1140,7 +1116,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                 {props.orchestration ? (
                   <OrchestrationPanel touch surface="phone" client={props.orchestration.client} changed={props.orchestration.changed} messengers={props.orchestration.messengers} />
                 ) : (
-                  <p role="status" className="px-1 text-sm text-chat-foreground-secondary">{ORCHESTRATION_COPY.offline}</p>
+                  <SupervisorReconnecting className="px-1 text-sm" onOpenMachines={props.onOpenMachines ?? null} />
                 )}
               </div>
             ) : subview === "rules" && snapshot ? (

@@ -4,13 +4,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 
+import { ErrorNote } from "../components/ui/ErrorNote";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { LANE_LIFECYCLE_UNDO_MS, type LaneLifecycleAction, type LaneLifecycleState, type LaneLifecycleView } from "../lib/sidebarPersistence";
+import { toastError } from "../lib/toastError";
 import { MobileSheet } from "./chat/MobileSheet";
 import type { RemoteSidebarTarget } from "./RemoteSidebar";
 import { WORKTREES_ROUTE, type WorktreeDeleteTarget, type WorktreeRetirementReceipt, type WorktreeResponse } from "./RemoteWorktreeDeleteSheet";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
-import { userFacingError } from "./userFacingError";
+import { errorDetail, plainError, type PlainError } from "../lib/userFacingError";
 
 export type RemoteWorktreeSend = (
   machineId: string | null,
@@ -144,7 +146,7 @@ export function useRemoteWorktreeActions({ sections, send, onChanged, onAddWorkt
   ): Promise<number | undefined> => {
     const { machineId, node } = target;
     const name = node.worktreeSlug ?? node.label;
-    const failure = `Could not save the lane change for ${name}`;
+    const failureLead = `Couldn't save the lane change for ${name}.`;
     try {
       const response = await sendRef.current(machineId, `${WORKTREES_ROUTE}/lane`, {
         method: "POST",
@@ -167,13 +169,21 @@ export function useRemoteWorktreeActions({ sections, send, onChanged, onAddWorkt
         onChanged(machineId);
       }
       if (response?.status !== 200 || !row) {
-        console.warn("Lane write refused", response?.status, response ? errorCode(response) : undefined);
-        toast.error(response?.status === 409 ? `${name} changed elsewhere. Showing its current state.` : failure);
+        const code = response ? errorCode(response) : undefined;
+        console.warn("Lane write refused", response?.status, code);
+        if (response?.status === 409) {
+          toast.error(`${name} changed elsewhere. Showing its current state.`);
+        } else {
+          toastError(
+            response ? { status: response.status, ...(code ? { code } : {}) } : new TypeError("unreachable"),
+            failureLead,
+          );
+        }
       }
       return row?.revision;
     } catch (reason) {
       console.warn("Lane write failed", reason);
-      toast.error(failure);
+      toastError(reason, failureLead);
       return undefined;
     }
   }, [onChanged]);
@@ -239,14 +249,17 @@ export function useRemoteWorktreeActions({ sections, send, onChanged, onAddWorkt
         return;
       }
       console.warn("Agent state reset failed", failures);
-      toast.error(`Agent state reset failed for ${failures.length} of ${sessionIds.length} sessions`);
+      toastError(
+        failures[0]?.reason,
+        `Couldn't reset agent state for ${failures.length} of ${sessionIds.length} sessions.`,
+      );
     });
   }, [onChanged]);
 
   const restoreAction = useCallback((target: WorktreeDeleteTarget, receipt: WorktreeRetirementReceipt) => ({
     label: "Restore",
     onClick: () => {
-      const failure = `Failed to restore ${target.label}`;
+      const failureLead = `Couldn't restore ${target.label}.`;
       void sendRef.current(target.machineId, `${WORKTREES_ROUTE}/restore`, {
         method: "POST",
         body: JSON.stringify({ workspaceId: target.workspaceId, receiptId: receipt.id }),
@@ -256,18 +269,22 @@ export function useRemoteWorktreeActions({ sections, send, onChanged, onAddWorkt
           toast.success(`Restored ${target.label}`);
           return;
         }
-        console.warn("Worktree restore refused", response?.status, response ? errorCode(response) : undefined);
-        toast.error(failure);
+        const code = response ? errorCode(response) : undefined;
+        console.warn("Worktree restore refused", response?.status, code);
+        toastError(
+          response ? { status: response.status, ...(code ? { code } : {}) } : new TypeError("unreachable"),
+          failureLead,
+        );
       }, (reason: unknown) => {
         console.warn("Worktree restore failed", reason);
-        toast.error(failure);
+        toastError(reason, failureLead);
       });
     },
   }), [onChanged]);
 
   const [removing, setRemoving] = useState<RemoteProjectActionTarget | null>(null);
   const [removeBusy, setRemoveBusy] = useState(false);
-  const [removeError, setRemoveError] = useState<string | null>(null);
+  const [removeError, setRemoveError] = useState<PlainError | string | null>(null);
 
   const onProjectMenuAction = useCallback((target: RemoteProjectActionTarget, action: RemoteProjectAction) => {
     if (action === "add-worktree") {
@@ -278,7 +295,7 @@ export function useRemoteWorktreeActions({ sections, send, onChanged, onAddWorkt
     } else if (target.path) {
       void copyTextToClipboard(target.path).then((ok) => {
         if (ok) toast.success("Path copied to clipboard");
-        else toast.error("Failed to copy to clipboard");
+        else toast.error("Couldn't copy the path to the clipboard.");
       });
     }
   }, [onAddWorktree]);
@@ -303,14 +320,21 @@ export function useRemoteWorktreeActions({ sections, send, onChanged, onAddWorkt
       }
       const code = response ? errorCode(response) : undefined;
       console.warn("Project removal refused", response?.status, code);
+      const rawError = response ? { status: response.status, ...(code ? { code } : {}) } : new TypeError("unreachable");
+      const specific =
+        code === "PROJECT_BUSY"
+          ? "This project has open terminals. Close them before removing it."
+          : code === "PROJECT_NOT_FOUND"
+            ? "This project is managed by the desktop app. Remove it there."
+            : undefined;
       setRemoveError(
-        code === "PROJECT_BUSY" ? "This project has open terminals. Close them before removing it."
-          : code === "PROJECT_NOT_FOUND" ? "This project is managed by the desktop app. Remove it there."
-            : userFacingError(response ? { status: response.status, ...(code ? { code } : {}) } : new TypeError("unreachable"), { action: "remove the project" }),
+        specific
+          ? { text: specific, detail: errorDetail(rawError) }
+          : plainError(rawError, "Couldn't remove the project."),
       );
     } catch (reason) {
       console.warn("Project removal failed", reason);
-      setRemoveError(userFacingError(reason, { action: "remove the project" }));
+      setRemoveError(plainError(reason, "Couldn't remove the project."));
     } finally {
       setRemoveBusy(false);
     }
@@ -330,7 +354,7 @@ export function useRemoteWorktreeActions({ sections, send, onChanged, onAddWorkt
         <p className="text-sm text-chat-foreground">
           Remove <span className="font-medium">{removing?.label}</span> from Ferryx? Its files stay on your computer.
         </p>
-        {removeError ? <p role="alert" className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground">{removeError}</p> : null}
+        {removeError ? <ErrorNote error={removeError} className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground" /> : null}
         <button
           type="button"
           data-testid="remove-project-confirm"

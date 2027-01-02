@@ -221,14 +221,13 @@ describe("DesktopSupervisorWorkspace", () => {
     expect(screen.getAllByTestId("transcript-row")[0]).toHaveTextContent("How is the relay?");
   });
 
-  it("says when it last heard from the supervisor, and offers a retry when a read failed", () => {
-    const onRetry = vi.fn();
+  it("says when it last heard from the supervisor, and shows only a spinner while it reconnects", () => {
     const { rerender } = render(
       <DesktopSupervisorWorkspace
         snapshot={panelSnapshotFixture}
         actions={actionsMock()}
         nowMs={NOW}
-        connection={{ updatedAtMs: NOW - 5 * 60_000, error: null, onRetry }}
+        connection={{ updatedAtMs: NOW - 5 * 60_000, reconnecting: false }}
       />,
     );
     expect(screen.getByTestId("supervisor-connection")).toHaveTextContent("Updated 5 min ago");
@@ -237,16 +236,14 @@ describe("DesktopSupervisorWorkspace", () => {
         snapshot={panelSnapshotFixture}
         actions={actionsMock()}
         nowMs={NOW}
-        connection={{ updatedAtMs: NOW, error: "Couldn't read the supervisor.", onRetry }}
+        connection={{ updatedAtMs: NOW, reconnecting: true }}
       />,
     );
-    expect(screen.getByTestId("supervisor-connection")).toHaveAttribute("data-state", "error");
-    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
-    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(screen.getAllByTestId("supervisor-reconnecting").length).toBeGreaterThan(0);
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
   });
 
-  it("shows a skeleton while loading and a retry when the first read failed", () => {
-    const onRetry = vi.fn();
+  it("shows a skeleton while loading, and only a spinner when the first read got no answer", () => {
     const { rerender } = render(<DesktopSupervisorWorkspace snapshot={null} actions={actionsMock()} nowMs={NOW} />);
     expect(screen.getByTestId("supervisor-loading")).toBeInTheDocument();
     rerender(
@@ -254,12 +251,12 @@ describe("DesktopSupervisorWorkspace", () => {
         snapshot={null}
         actions={actionsMock()}
         nowMs={NOW}
-        connection={{ updatedAtMs: null, error: "Couldn't read the supervisor.", onRetry }}
+        connection={{ updatedAtMs: null, reconnecting: true }}
       />,
     );
-    expect(screen.getAllByRole("alert")[0]).toHaveTextContent("Couldn't read the supervisor.");
-    fireEvent.click(screen.getAllByRole("button", { name: "Try again" })[0]);
-    expect(onRetry).toHaveBeenCalled();
+    expect(screen.getByTestId("supervisor-reconnecting")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
   });
 
   it("folds the right column under the main one, then hides the session list, as the window narrows", () => {
@@ -540,6 +537,51 @@ describe("DesktopSupervisorWorkspace chat", () => {
     const snapshot = { ...panelSnapshotFixture, unsupervisedHosts: ["Lab"] };
     render(<DesktopSupervisorWorkspace snapshot={snapshot} actions={actionsMock()} nowMs={NOW} chat={chat} />);
     expect(await screen.findByTestId("unsupervised-notice")).toHaveTextContent("Lab");
+  });
+
+  it("keeps the session column, header actions and details in place in every state", async () => {
+    window.localStorage.setItem("ferryx.supervisor.sidePanelOpen", "true");
+    vi.stubGlobal("matchMedia", vi.fn(() => ({ matches: true, addEventListener: vi.fn(), removeEventListener: vi.fn() })));
+    try {
+      const { chat } = await chatFixture();
+      const props = { actions: actionsMock(), nowMs: NOW, chat };
+      const headerButtons = () =>
+        within(screen.getByTestId("supervisor-section-tab-overview").closest("header")!)
+          .getAllByRole("button")
+          .map((button) => button.getAttribute("aria-label") ?? button.textContent);
+      const view = render(<DesktopSupervisorWorkspace {...props} snapshot={null} />);
+      const column = screen.getByTestId("supervisor-column");
+      const details = screen.getByTestId("supervisor-details");
+      const buttons = headerButtons();
+      expect(screen.getByTestId("supervisor-loading")).toBeInTheDocument();
+      expect(screen.getByTestId("chat-new-session")).toBeDisabled();
+
+      const expectSameFrame = () => {
+        expect(screen.getByTestId("supervisor-column")).toBe(column);
+        expect(screen.getByTestId("supervisor-details")).toBe(details);
+        expect(headerButtons()).toEqual(buttons);
+      };
+      view.rerender(<DesktopSupervisorWorkspace {...props} snapshot={null} connection={{ updatedAtMs: null, reconnecting: true }} />);
+      expectSameFrame();
+      view.rerender(<DesktopSupervisorWorkspace {...props} snapshot={{ ...panelSnapshotFixture, setupRequired: true }} />);
+      expect(screen.getByTestId("setup-card")).toBeInTheDocument();
+      expectSameFrame();
+      view.rerender(<DesktopSupervisorWorkspace {...props} snapshot={panelSnapshotFixture} />);
+      expect(await screen.findByTestId("chat-composer-textarea")).toBeInTheDocument();
+      expectSameFrame();
+      view.rerender(<DesktopSupervisorWorkspace {...props} snapshot={panelSnapshotFixture} readOnly connection={{ updatedAtMs: NOW, reconnecting: true }} />);
+      expectSameFrame();
+      fireEvent.click(screen.getByTestId("supervisor-section-tab-automations"));
+      expect(screen.getByTestId("supervisor-automations-view")).toBeInTheDocument();
+      expectSameFrame();
+      // Picking a session leaves Automations for its chat.
+      fireEvent.click(screen.getAllByTestId("chat-session-row")[0]!);
+      expect(screen.queryByTestId("supervisor-automations-view")).toBeNull();
+      expectSameFrame();
+    } finally {
+      vi.unstubAllGlobals();
+      window.localStorage.removeItem("ferryx.supervisor.sidePanelOpen");
+    }
   });
 
   it("renders no chat without a chat client", () => {

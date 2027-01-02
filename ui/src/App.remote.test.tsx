@@ -818,7 +818,7 @@ describe("App SSH project lifecycle", () => {
       backendSessionId: null,
       lifecycle: "exited",
       reconnectLifecycle: "idle",
-      recoveryState: { phase: "startFailed", reason: "Connection refused" },
+      recoveryState: { phase: "startFailed", reason: "Something went wrong. Try again." },
     });
     await act(async () => { await native.openNewShell!(pendingSession.id); });
     expect(screen.queryByTestId("ssh-workspace-status")).not.toBeInTheDocument();
@@ -858,7 +858,8 @@ describe("App SSH project lifecycle", () => {
       silent.reject({ code: "IO_ERROR", message: "SSH operation timed out", details: { stage: "environment" } });
       await silent.promise.catch(() => undefined);
     });
-    expect(screen.getByTestId("ssh-workspace-status")).toHaveTextContent("build isn't answering.");
+    expect(screen.getByTestId("ssh-workspace-status")).toHaveTextContent("Reconnecting…");
+    expect(screen.getByTestId("ssh-workspace-status")).toHaveAttribute("aria-busy", "true");
     expect(screen.getByTestId("ssh-workspace-status")).not.toHaveTextContent("IO_ERROR");
     await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
     expect(native.registerRemoteProject).toHaveBeenCalledTimes(2);
@@ -877,7 +878,8 @@ describe("App SSH project lifecycle", () => {
     await act(async () => { native.remoteSelection?.({ workspaceId: remote.workspaceId }); });
     const banner = await screen.findByTestId("remote-registration-error");
     expect(banner).toHaveAttribute("role", "alert");
-    expect(banner).toHaveTextContent("Connection refused");
+    expect(banner).toHaveTextContent("Ferryx couldn't open this project on build.");
+    expect(banner).not.toHaveTextContent("Connection refused");
     expect(banner).not.toHaveTextContent("SSH_CONNECT_FAILED");
     expect(screen.getByTestId("active-tab").textContent).toBe(savedTab);
     expect(screen.queryByTestId("ssh-workspace-status")).not.toBeInTheDocument();
@@ -1046,7 +1048,9 @@ describe("App SSH project lifecycle", () => {
       expect(run.pairedHosts).toHaveBeenCalledTimes(1);
       expect(run.secondary).toHaveBeenCalledTimes(1);
       if (reason === "boot-error") {
-        expect(await screen.findByTestId("remote-registration-error")).toHaveTextContent("Alpha has no such project.");
+        const banner = await screen.findByTestId("remote-registration-error");
+        expect(banner).toHaveTextContent("Ferryx couldn't open this project on host-a.");
+        expect(banner).not.toHaveTextContent("Alpha has no such project.");
       }
     });
 
@@ -1141,7 +1145,8 @@ describe("App SSH project lifecycle", () => {
         silent.reject({ code: "TIMEOUT", message: "TIMEOUT" });
         await vi.advanceTimersByTimeAsync(0);
       });
-      expect(status()).toHaveTextContent("host-a isn't answering.");
+      expect(status()).toHaveTextContent("Reconnecting…");
+      expect(status()).toHaveAttribute("aria-busy", "true");
       expect(status()).not.toHaveTextContent("TIMEOUT");
 
       native.listPairedProjectWorktrees.mockResolvedValue([pairedRow("/srv/paired")]);
@@ -1625,7 +1630,7 @@ describe("App SSH project lifecycle", () => {
   it("resumes the setup wizard from the Add Project that Settings opened", async () => {
     await openSshSettingsFromWizard();
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Open paired project" })); });
-    expect(screen.getByRole("dialog", { name: "Add Paired Daemon Project" })).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "Add Project from Computer" })).toBeInTheDocument();
     expect(screen.queryByRole("dialog", { name: "Welcome to Ferryx" })).not.toBeInTheDocument();
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Cancel" })); });
     expect(await screen.findByRole("dialog", { name: "Welcome to Ferryx" })).toBeInTheDocument();
@@ -1642,7 +1647,7 @@ describe("App SSH project lifecycle", () => {
     });
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Open paired project" })); });
     expect(screen.queryByTestId("settings-section")).not.toBeInTheDocument();
-    expect(screen.getByRole("dialog", { name: "Add Paired Daemon Project" })).toBeInTheDocument();
+    expect(screen.getByRole("dialog", { name: "Add Project from Computer" })).toBeInTheDocument();
     // The machine selector is locked only when AddProjectDialog received a pairedDaemon initialTarget.
     expect(screen.getByRole("combobox", { name: "Paired machine" })).toBeDisabled();
   });
@@ -1660,13 +1665,13 @@ describe("App SSH project lifecycle", () => {
     expect(screen.getByRole("combobox", { name: "Paired machine" })).toBeDisabled();
 
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Cancel" })); });
-    expect(screen.queryByRole("dialog", { name: "Add Paired Daemon Project" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Add Project from Computer" })).not.toBeInTheDocument();
 
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Add Project" })); });
     // A stale pairedDaemon target would reopen the locked paired form instead of the location chooser.
     expect(screen.getByRole("dialog", { name: "Add Project" })).toBeInTheDocument();
     expect(screen.getByTestId("project-type-local")).toBeInTheDocument();
-    expect(screen.queryByRole("dialog", { name: "Add Paired Daemon Project" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Add Project from Computer" })).not.toBeInTheDocument();
     expect(screen.queryByRole("combobox", { name: "Paired machine" })).not.toBeInTheDocument();
   });
 
@@ -1782,12 +1787,13 @@ describe("App SSH project lifecycle", () => {
     const failed = native.registerRemoteProject.mock.calls.length;
     await act(async () => { window.dispatchEvent(new Event("focus")); });
     expect(native.registerRemoteProject).toHaveBeenCalledTimes(failed);
-    expect(screen.getAllByText(/git: not found/).length).toBeGreaterThan(0);
+    expect(screen.getByTestId("ssh-workspace-status")).toHaveTextContent("Ferryx couldn't open this project on build.");
+    expect(screen.queryByText(/git: not found/)).not.toBeInTheDocument();
 
     native.registerRemoteProject.mockResolvedValue(registered);
     await openRoot();
     expect(native.registerRemoteProject).toHaveBeenCalledTimes(failed + 1);
-    await waitFor(() => expect(screen.queryByText(/git: not found/)).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByTestId("ssh-workspace-status")).not.toBeInTheDocument());
   });
 
   it("asks for a failed SSH listing of an open project again when the window is focused", async () => {
@@ -1795,11 +1801,12 @@ describe("App SSH project lifecycle", () => {
     native.registerRemoteProject.mockResolvedValue(registered);
     native.listWorktrees.mockRejectedValue(noGit);
     await mount();
-    await waitFor(() => expect(screen.getAllByText(/git: not found/).length).toBeGreaterThan(0));
+    await waitFor(() => expect(screen.getByTestId("ssh-workspace-status")).toHaveTextContent("Ferryx couldn't open this project on build."));
+    expect(screen.queryByText(/git: not found/)).not.toBeInTheDocument();
 
     native.listWorktrees.mockResolvedValue([]);
     await act(async () => { window.dispatchEvent(new Event("focus")); });
-    await waitFor(() => expect(screen.queryByText(/git: not found/)).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByTestId("ssh-workspace-status")).not.toBeInTheDocument());
   });
 
   it("pauses between failed listings of an open SSH project, except after a sign that asking is worth it", async () => {
@@ -1807,7 +1814,8 @@ describe("App SSH project lifecycle", () => {
     native.registerRemoteProject.mockResolvedValue(registered);
     native.listWorktrees.mockRejectedValue(noGit);
     await mount();
-    await waitFor(() => expect(screen.getAllByText(/git: not found/).length).toBeGreaterThan(0));
+    await waitFor(() => expect(screen.getByTestId("ssh-workspace-status")).toHaveTextContent("Ferryx couldn't open this project on build."));
+    expect(screen.queryByText(/git: not found/)).not.toBeInTheDocument();
     await showWorktrees();
     const asked = () => native.listWorktrees.mock.calls.length;
     const focus = () => act(async () => { window.dispatchEvent(new Event("focus")); });

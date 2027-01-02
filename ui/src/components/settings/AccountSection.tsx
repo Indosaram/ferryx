@@ -19,10 +19,11 @@ import {
 import { revokeDrafts } from "../../remote/chat/composer/draftStorage";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
 import { Switch } from "../ui/switch";
 import { AccountSignIn } from "./AccountSignIn";
-import { AlertText, MicroButton, SettingField, SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
+import { MicroButton, SettingField, SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
 
 /** Stop-only setting: "off" disables automatic account pairing. Absent means on. */
 export const AUTO_PAIR_KEY = "ferryx.remote.autoPairAccountMachines";
@@ -55,7 +56,7 @@ export function validateAccountOrigin(raw: string): { origin: string } | { error
     next.hash
   ) {
     return {
-      error: "Use an HTTPS server origin without a path or credentials (HTTP is allowed only on this machine).",
+      error: "Use an HTTPS server URL without a path, username, or password (HTTP is allowed only on this machine).",
     };
   }
   return { origin: next.origin };
@@ -367,7 +368,7 @@ export function AccountSection({
                 Use account server
               </Button>
             </div>
-            {accountOriginError ? <AlertText className="mt-2">{accountOriginError}</AlertText> : null}
+            {accountOriginError ? <ErrorNote error={accountOriginError} className="mt-2 text-[13px]" /> : null}
           </SettingField>
         </SettingsGroup>
       ) : null}

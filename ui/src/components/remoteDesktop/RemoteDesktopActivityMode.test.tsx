@@ -293,7 +293,8 @@ describe("Remote Desktop Activity mode", () => {
     const alert = await screen.findByTestId("rd-session-error-host-2");
     expect(alert).toHaveAttribute("data-error-code", "RD_HOST_DISABLED");
     expect(alert).toHaveTextContent("Remote desktop hosting is turned off on that machine.");
-    expect(alert).not.toHaveTextContent("request timeout");
+    expect(alert.querySelector("span")).not.toHaveTextContent("request timeout");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("request timeout");
     // A failed attempt retains its main-area recovery UI, but is not a live session.
     expect(screen.getByTestId("rd-tab-host-2")).toHaveAttribute("data-rd-tab-status", "error");
     expect(screen.getByTestId("remote-desktop-status")).toHaveAttribute("role", "alert");

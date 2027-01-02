@@ -3,6 +3,13 @@
 // message text, which is the backend's human-readable diagnostic and may change or be
 // localized.
 
+import {
+  errorDetail,
+  userFacingCode,
+  userFacingError,
+  type PlainError,
+} from "../../lib/userFacingError";
+
 export interface MailErrorInfo {
   readonly code: string;
   readonly message: string;
@@ -112,8 +119,38 @@ export function isMailRsvpReplyQueued(error: unknown): boolean {
   return mailErrorCode(error) === MAIL_ERROR_CODES.rsvpReplyQueued;
 }
 
-/** A user-facing message: the backend's message, or `fallback` when it has none. */
+function normalizeMailError(error: unknown): unknown {
+  const info = mailErrorInfo(error);
+  // `lib/userFacingError` maps `MAIL_FAILED` to sign-in email copy; mail backend calls use it
+  // as a generic failure code, so strip it before delegating while keeping `errorDetail` intact.
+  if (info.code === MAIL_ERROR_CODES.failed) return {};
+  if (isMailAuthError(error)) return { code: "UNAUTHORIZED" };
+  if (isMailRateLimited(error)) return { code: "RATE_LIMITED" };
+  return error;
+}
+
+function toLeadSentence(lead: string): string {
+  const trimmed = lead.trim();
+  if (!trimmed) return "";
+  return /[.!?…]$/.test(trimmed) ? trimmed : `${trimmed}.`;
+}
+
+/** A plain user-facing message for a mail failure; never exposes raw backend prose or codes. */
 export function mailErrorMessage(error: unknown, fallback: string): string {
-  const message = mailErrorInfo(error).message.trim();
-  return message || fallback;
+  const normalized = normalizeMailError(error);
+  const code = userFacingCode(normalized);
+  const trimmedFallback = fallback.trim();
+  if (!trimmedFallback) return userFacingError(normalized);
+  if (code && code !== "UNKNOWN" && code !== MAIL_ERROR_CODES.failed && !code.startsWith("MAIL_")) {
+    return userFacingError(normalized, { lead: toLeadSentence(trimmedFallback) });
+  }
+  return trimmedFallback;
+}
+
+/** A plain mail error with the original code/message tucked away for "Details". */
+export function mailPlainError(error: unknown, lead: string): PlainError {
+  return {
+    text: mailErrorMessage(error, lead),
+    detail: errorDetail(error),
+  };
 }

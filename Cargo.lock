@@ -3453,7 +3453,7 @@ dependencies = [
 
 [[package]]
 name = "ferryx"
-version = "2026.1231.2"
+version = "2026.1231.3"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -4243,6 +4243,7 @@ dependencies = [
  "ferryx-daemon-client",
  "ferryx-foundation",
  "ferryx-terminal-types",
+ "flate2",
  "futures-util",
  "libc",
  "objc2-app-kit 0.3.2",
@@ -4252,11 +4253,14 @@ dependencies = [
  "png 0.18.1",
  "rand 0.8.7",
  "reqwest 0.12.28",
+ "roxmltree 0.21.1",
  "serde",
  "serde_json",
+ "tar",
  "tempfile",
  "tokio",
  "tracing",
+ "zip",
 ]
 
 [[package]]
@@ -5036,6 +5040,7 @@ dependencies = [
  "ferryx-foundation",
  "ferryx-hub-proto",
  "ferryx-paired-host",
+ "ferryx-rd-proto",
  "ferryx-remote-core",
  "ferryx-ssh",
  "ferryx-terminal-types",

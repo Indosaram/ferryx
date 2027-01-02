@@ -3027,9 +3027,15 @@ pub fn create_app_with_options<R: tauri::Runtime>(
         crate::ipc::file_preview::cmd_file_preview_close,
         crate::ipc::file_preview::cmd_file_preview_resolve,
         crate::ipc::file_preview::cmd_file_preview_changed,
+        crate::ipc::file_preview::cmd_file_preview_read_slice,
+        crate::ipc::file_preview::cmd_file_preview_inspect,
+        crate::ipc::file_preview::cmd_file_preview_copy_image,
         crate::ipc::remote_file::cmd_remote_file_fetch,
         crate::ipc::remote_file::cmd_remote_file_preview_open,
         crate::ipc::remote_file::cmd_remote_file_download,
+        crate::ipc::remote_file::cmd_remote_file_preview_read_slice,
+        crate::ipc::remote_file::cmd_remote_file_preview_inspect,
+        crate::ipc::remote_file::cmd_remote_file_preview_open_asset,
         crate::ipc::file_open_with::cmd_file_open_with_apps,
         crate::ipc::file_open_with::cmd_file_open_with,
         crate::ipc::file_open_with::cmd_webview_print,
@@ -3471,6 +3477,8 @@ pub fn create_app_with_options<R: tauri::Runtime>(
             invoke.message.command(),
             "cmd_rd_connect"
                 | "cmd_rd_input"
+                | "cmd_rd_take_control"
+                | "cmd_rd_release_control"
                 | "cmd_rd_special_key"
                 | "cmd_rd_set_stream_options"
                 | "cmd_rd_send_clipboard"
@@ -3509,6 +3517,8 @@ pub fn create_app_with_options<R: tauri::Runtime>(
             let handler: Box<tauri::ipc::InvokeHandler<R>> = Box::new(tauri::generate_handler![
                 crate::ipc::remote_desktop::commands::cmd_rd_connect,
                 crate::ipc::remote_desktop::commands::cmd_rd_input,
+                crate::ipc::remote_desktop::commands::cmd_rd_take_control,
+                crate::ipc::remote_desktop::commands::cmd_rd_release_control,
                 crate::ipc::remote_desktop::commands::cmd_rd_special_key,
                 crate::ipc::remote_desktop::commands::cmd_rd_set_stream_options,
                 crate::ipc::remote_desktop::commands::cmd_rd_send_clipboard,

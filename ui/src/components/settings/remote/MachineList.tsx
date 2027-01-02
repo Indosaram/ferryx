@@ -6,7 +6,9 @@ import {
   listCloudMachines,
   type CloudMachineSummary,
 } from "../../../lib/cloudHost";
+import type { PlainError } from "../../../lib/userFacingError";
 import { Button } from "../../ui/button";
+import { ErrorNote } from "../../ui/ErrorNote";
 import { Input } from "../../ui/input";
 import { CloudMachineRow } from "./MachineRow";
 
@@ -27,7 +29,7 @@ export interface MachineListProps {
   total: number;
   shown: number;
   searchQuery: string;
-  actionError: string | null;
+  actionError: PlainError | string | null;
   signedIn: boolean;
   onSearchChange: (value: string) => void;
   onAddMachine: () => void;
@@ -78,7 +80,7 @@ export function MachineList({
           <p className="mt-0.5 text-[12px] text-muted-foreground">Connect to another machine.</p>
         </div>
         <p className="text-[12px] tabular-nums text-muted-foreground">
-          {total} {total === 1 ? "machine" : "machines"}
+          {total === 1 ? `${total} machine` : `${total} machines`}
         </p>
       </header>
       <div className="flex flex-wrap items-center gap-2">
@@ -101,9 +103,9 @@ export function MachineList({
         </div>
       </div>
       {actionError ? (
-        <div role="alert" className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[13px] text-destructive">
-          <AlertCircle className="size-4 shrink-0" />
-          <span>{actionError}</span>
+        <div className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[13px] text-destructive">
+          <AlertCircle className="mt-0.5 size-4 shrink-0" />
+          <ErrorNote error={actionError} className="min-w-0 flex-1 text-[13px]" />
         </div>
       ) : null}
       {shown === 0 && clouds.length === 0 ? (
@@ -164,7 +166,7 @@ export function StaleMachineGroup({ count, defaultOpen = false, children }: { co
         onClick={() => setOpen(value => !value)}
       >
         {open ? <ChevronDown className="size-3.5" aria-hidden="true" /> : <ChevronRight className="size-3.5" aria-hidden="true" />}
-        Offline 14+ days ({count})
+        {`Offline 14+ days (${count})`}
       </button>
       {open ? (
         <div

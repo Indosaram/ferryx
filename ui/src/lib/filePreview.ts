@@ -16,9 +16,10 @@ import { openExternalUrl } from "./browserTauri";
 import { invoke as tauriInvoke, isTauri } from "@tauri-apps/api/core";
 
 import { loadFileLinkEditor } from "./fileLinkSettings";
-import { previewServiceFailureHeadline } from "./filePreviewFailureCopy";
+import { failureHeadline, previewServiceFailureHeadline } from "./filePreviewFailureCopy";
 import { resolveMarkdownDocumentPath } from "./markdownDocLink";
 import { remoteFileFetchErrorMessage } from "./terminalLinkTarget";
+import { errorDetail, userFacingError } from "./userFacingError";
 import {
   FILE_PREVIEW_COMMANDS,
   REMOTE_FILE_PREVIEW_COMMANDS,
@@ -84,6 +85,7 @@ export type FilePreviewState =
       readonly notice: FilePreviewNotice | null;
       readonly refreshing?: boolean;
       readonly refreshFailure?: FilePreviewFailure;
+      readonly refreshErrorDetail?: string | null;
     }
   | {
       readonly status: "failed";
@@ -91,6 +93,7 @@ export type FilePreviewState =
       readonly source: FilePreviewSource;
       readonly request: FilePreviewOpenRequest;
       readonly failure: FilePreviewFailure;
+      readonly errorDetail?: string | null;
     };
 
 export type FilePreviewController = {
@@ -158,11 +161,7 @@ export function toFilePreviewFailure(error: unknown, fallbackMessage: string): F
   // our own copy, keyed on its machine reason rather than on backend prose.
   const message = previewServiceFailureHeadline(error)
     ?? remoteFileFetchErrorMessage(error)
-    ?? (isRecord(error) && typeof error.message === "string" && error.message.length > 0
-      ? error.message
-      : error instanceof Error && error.message.length > 0
-        ? error.message
-        : fallbackMessage);
+    ?? (reason !== null ? failureHeadline(reason) : userFacingError(error, { lead: fallbackMessage }));
   const rawDetails = isRecord(error) ? error.details : null;
   const details = isRecord(rawDetails) && isFilePreviewErrorReason(rawDetails.reason)
     ? (rawDetails as unknown as FilePreviewErrorDetails)
@@ -270,7 +269,7 @@ export function createFilePreviewController(deps: Partial<FilePreviewDeps> = {})
     const sequence = ++openSequence;
     const preserved = request.remote && state.status === "ready" ? state : null;
     const current = preserved ? generation : beginGeneration();
-    if (preserved) setState({ ...preserved, refreshing: true, refreshFailure: undefined });
+    if (preserved) setState({ ...preserved, refreshing: true, refreshFailure: undefined, refreshErrorDetail: undefined });
     else setState({ status: "loading", generation: current, source, request });
     try {
       const useRemoteStreamOpen = Boolean(
@@ -384,7 +383,15 @@ export function createFilePreviewController(deps: Partial<FilePreviewDeps> = {})
       if (sequence !== openSequence || current !== generation) return;
       if (preserved) {
         if (state.status === "ready") {
-          setState({ ...state, refreshing: false, refreshFailure: toFilePreviewFailure(error, "The remote file could not be refreshed.") });
+          setState({
+            ...state,
+            refreshing: false,
+            refreshFailure: toFilePreviewFailure(
+              error,
+              "The remote file could not be refreshed.",
+            ),
+            refreshErrorDetail: errorDetail(error),
+          });
         }
         return;
       }
@@ -393,7 +400,11 @@ export function createFilePreviewController(deps: Partial<FilePreviewDeps> = {})
         generation: current,
         source,
         request,
-        failure: toFilePreviewFailure(error, "The file could not be previewed."),
+        failure: toFilePreviewFailure(
+          error,
+          "The file could not be previewed.",
+        ),
+        errorDetail: errorDetail(error),
       });
     }
   }

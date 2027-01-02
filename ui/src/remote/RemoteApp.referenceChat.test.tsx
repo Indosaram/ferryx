@@ -1207,7 +1207,7 @@ describe("reference chat lane (task 12)", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByTestId("chat-composer-attach-error")).toHaveTextContent(/over the size limit/i);
+      expect(screen.getByTestId("chat-composer-attach-error")).toHaveTextContent(/too many files, or they are too large/i);
     });
     // nothing was staged, so there is no chip and no mention, and the draft is untouched
     expect(screen.queryByTestId(/^attachment-preview-/)).not.toBeInTheDocument();
@@ -2269,7 +2269,7 @@ describe("reference chat lane review fixes", () => {
       });
       await drainSettledResponses();
 
-      expect(screen.getAllByText(/stop request was not delivered/).length).toBeGreaterThan(0);
+      expect(screen.getByTestId("chat-composer-warning")).toHaveTextContent(/stop request was not delivered/);
     } finally {
       remoteHostStore.reset();
     }
@@ -3335,9 +3335,36 @@ describe("reference chat lane review fixes", () => {
 
     expect(calls.filter((call) => call.method === "POST" && call.url.includes("/files"))).toHaveLength(2);
     expect(screen.queryByTestId("attachment-preview-att-three.txt")).not.toBeInTheDocument();
-    expect(screen.getByTestId("chat-composer-attach-error")).toHaveTextContent(/over the size limit/);
+    expect(screen.getByTestId("chat-composer-attach-error")).toHaveTextContent(/Not attached: three\.txt\..*total up to 20 MB/);
     expect(screen.getByTestId("chat-composer-attach-error").textContent).not.toMatch(/bytes/);
   }, 30_000);
+
+  it("attaches the rest of a pick when one file is too large, and names the one left out", async () => {
+    const calls = installLane(({ url, method, body }) => {
+      if (!url.includes("/files") || method !== "POST") return undefined;
+      const name = (body as { params: { name: string } }).params.name;
+      return jsonResponse({
+        ok: true,
+        data: {
+          receipt: { hostId: "local", attachmentId: `att-${name}`, sha256: NOTES_TXT_SHA256, sizeBytes: 3, mediaType: "text/plain" },
+          displayName: name,
+          mentionText: `@${name} `,
+        },
+        requestId: `r-${name}`,
+      });
+    });
+    render(<RemoteApp />);
+    await laneReady();
+    const huge = { name: "huge.txt", type: "text/plain", size: 11 * 1024 * 1024, arrayBuffer: async () => new ArrayBuffer(0) };
+    await act(async () => {
+      fireEvent.change(screen.getByTestId("file-upload-input"), {
+        target: { files: [huge, readableFile("abc", "notes.txt", "text/plain")] },
+      });
+    });
+    await screen.findByTestId("attachment-preview-att-notes.txt");
+    expect(calls.filter((call) => call.method === "POST" && call.url.includes("/files"))).toHaveLength(1);
+    expect(screen.getByTestId("chat-composer-attach-error")).toHaveTextContent(/Not attached: huge\.txt\..*larger than 10 MB/);
+  });
 
   it("ui-workspace-wiring-r15-2: a slide past a repeated turn keeps every turn it slid past", async () => {
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
@@ -4427,7 +4454,7 @@ describe("reference chat lane review fixes", () => {
       fireEvent.click(screen.getByTestId("queue-follow-up-button"));
     });
     expect((screen.getByTestId("chat-composer-textarea") as HTMLTextAreaElement).value).toBe("later");
-    expect(screen.getByText(/to queue messages/)).toBeInTheDocument();
+    expect(screen.getByTestId("chat-composer-warning")).toHaveTextContent(/to queue messages/);
     expect(calls.some((call) => call.url.includes("/queue"))).toBe(false);
   });
 

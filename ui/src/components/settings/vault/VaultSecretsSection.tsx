@@ -3,11 +3,13 @@ import { Eye, Pencil, Plus, RotateCcw, Trash2 } from "lucide-react";
 
 import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
-import { AlertText, MicroButton, SubsectionHeading } from "../primitives";
+import { ErrorNote } from "../../ui/ErrorNote";
+import { MicroButton, SubsectionHeading } from "../primitives";
+import { errorDetail, plainError, type PlainError } from "../../../lib/userFacingError";
 import {
   addVaultSecret,
   deleteVaultSecret,
-  describeVaultError,
+  extractVaultError,
   getVaultItem,
   listRestorableVaultItems,
   listVaultDevices,
@@ -56,7 +58,7 @@ export function VaultSecretsSection() {
   const [deviceNames, setDeviceNames] = useState<Record<string, string>>({});
   const [restoringKey, setRestoringKey] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   const [listed, setListed] = useState<boolean | null>(null);
   const loadedVersionByIdRef = useRef<Map<string, number>>(new Map());
   const versionLoadSeqRef = useRef(0);
@@ -156,7 +158,7 @@ export function VaultSecretsSection() {
         },
         (failure: unknown) => {
           setListed(false);
-          setError(describeVaultError(failure));
+          setError(secretError(failure, "Couldn't load saved secrets."));
         },
       ),
     [loadVersionsFor],
@@ -204,7 +206,8 @@ export function VaultSecretsSection() {
           setForm({ ...EMPTY_VAULT_ITEM, kind: form.kind });
           return load();
         },
-        (failure: unknown) => setError(describeVaultError(failure)),
+        (failure: unknown) =>
+          setError(secretError(failure, "Couldn't save that secret.")),
       )
       .finally(() => {
         setForm((current) => ({ ...current, secret: "" }));
@@ -224,7 +227,8 @@ export function VaultSecretsSection() {
           return next;
         });
       },
-      (failure: unknown) => setError(describeVaultError(failure)),
+      (failure: unknown) =>
+        setError(secretError(failure, "Couldn't delete that secret.")),
     );
   };
 
@@ -236,7 +240,8 @@ export function VaultSecretsSection() {
     void restoreVaultItem(id, rev)
       .then(
         () => reloadAll(new Set([id])),
-        (failure: unknown) => setError(describeVaultError(failure)),
+        (failure: unknown) =>
+          setError(secretError(failure, "Couldn't restore that item.")),
       )
       .finally(() => setRestoringKey(null));
   };
@@ -392,7 +397,7 @@ export function VaultSecretsSection() {
           </div>
         </div>
       ) : null}
-      {error ? <AlertText>{error}</AlertText> : null}
+      {error ? <ErrorNote error={error} className="text-[13px]" /> : null}
     </div>
   );
 }
@@ -401,7 +406,7 @@ function ItemEditor({ id, onClose, onSaved }: { id: string; onClose: () => void;
   const [form, setForm] = useState<VaultItemForm | null>(null);
   const [stored, setStored] = useState<VaultItemForm["source"]>("builtin");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -413,7 +418,9 @@ function ItemEditor({ id, onClose, onSaved }: { id: string; onClose: () => void;
         setStored(next.source);
       },
       (failure: unknown) => {
-        if (!cancelled) setError(describeVaultError(failure));
+        if (!cancelled) {
+          setError(secretError(failure, "Couldn't load that item."));
+        }
       },
     );
     return () => {
@@ -427,7 +434,9 @@ function ItemEditor({ id, onClose, onSaved }: { id: string; onClose: () => void;
     setBusy(true);
     setError(null);
     void patchVaultItem(id, patchFromForm(form))
-      .then(onSaved, (failure: unknown) => setError(describeVaultError(failure)))
+      .then(onSaved, (failure: unknown) =>
+        setError(secretError(failure, "Couldn't save your changes.")),
+      )
       .finally(() => {
         setForm((current) => current && { ...current, secret: "" });
         setBusy(false);
@@ -437,7 +446,7 @@ function ItemEditor({ id, onClose, onSaved }: { id: string; onClose: () => void;
   return (
     <div data-testid="vault-secret-editor" className="space-y-3 rounded-md bg-panel p-3">
       {form ? <VaultItemFields form={form} onChange={setForm} editing /> : null}
-      {error ? <AlertText>{error}</AlertText> : null}
+      {error ? <ErrorNote error={error} className="text-[13px]" /> : null}
       <div className="flex justify-end gap-2">
         <MicroButton type="button" variant="outline" onClick={onClose}>
           Cancel
@@ -456,7 +465,15 @@ function ItemEditor({ id, onClose, onSaved }: { id: string; onClose: () => void;
 }
 
 /** Shows a value after the OS confirms the owner. It is written to the element only, never to state. */
-function RevealButton({ id, title, onError }: { id: string; title: string; onError: (error: string | null) => void }) {
+function RevealButton({
+  id,
+  title,
+  onError,
+}: {
+  id: string;
+  title: string;
+  onError: (error: PlainError | null) => void;
+}) {
   const output = useRef<HTMLElement>(null);
   const timer = useRef<number>();
 
@@ -478,7 +495,8 @@ function RevealButton({ id, title, onError }: { id: string; title: string; onErr
         output.current.textContent = value;
         timer.current = window.setTimeout(clear, REVEAL_MS);
       },
-      (failure: unknown) => onError(describeVaultError(failure)),
+      (failure: unknown) =>
+        onError(secretError(failure, "Couldn't show that secret.")),
     );
   };
 
@@ -498,4 +516,44 @@ function RevealButton({ id, title, onError }: { id: string; title: string; onErr
       </Button>
     </>
   );
+}
+
+function secretError(failure: unknown, lead: string): PlainError {
+  switch (extractVaultError(failure).code) {
+    case "USER_CANCELLED":
+    case "PRESENCE_DENIED":
+    case "APPROVAL_PRESENCE_DENIED":
+      return {
+        text: "Confirmation was cancelled.",
+        detail: errorDetail(failure),
+      };
+    case "POLICY_DENIED":
+      return {
+        text: "This action isn't allowed by your vault policy.",
+        detail: errorDetail(failure),
+      };
+    case "ITEM_NOT_FOUND":
+      return {
+        text: "That item no longer exists.",
+        detail: errorDetail(failure),
+      };
+    case "METHOD_NOT_AVAILABLE":
+    case "DAEMON_UPGRADE_REQUIRED":
+      return {
+        text: "This version of Ferryx doesn't support this yet. Update Ferryx and try again.",
+        detail: errorDetail(failure),
+      };
+    case "BROKER_UNAVAILABLE":
+      return {
+        text: "The vault service is not available right now.",
+        detail: errorDetail(failure),
+      };
+    case "VAULT_UNAVAILABLE":
+      return {
+        text: "The vault needs the desktop app.",
+        detail: errorDetail(failure),
+      };
+    default:
+      return plainError(failure, lead);
+  }
 }

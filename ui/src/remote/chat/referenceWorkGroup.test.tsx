@@ -387,32 +387,14 @@ describe("desktop flat work log and token summary", () => {
           referenceMeta: {
             provider: "claude",
             model: "opus",
-            usage: { inputTokens: 1000, outputTokens: 250, cacheReadTokens: 2000 },
+            usage: { inputTokens: 1000, outputTokens: 250, cacheReadTokens: 2000, contextTokens: 1800 },
           },
         },
         { referenceMeta: null },
       ]),
     ).toEqual({
-      totalTokens: 3250,
+      contextTokens: 1800,
       detailLabel: "opus · 1000 in · 250 out · 2000 cache read",
     });
   });
-
-  it("does not count Codex cached input twice", () => {
-    expect(
-      latestReferenceTokenUsage([
-        {
-          referenceMeta: {
-            provider: "codex",
-            model: "gpt",
-            usage: { inputTokens: 100_000, outputTokens: 1_000, cacheReadTokens: 90_000 },
-          },
-        },
-      ]),
-    ).toEqual({
-      totalTokens: 101_000,
-      detailLabel: "gpt · 100000 in · 1000 out · 90000 cache read",
-    });
-  });
 });
-

@@ -356,9 +356,7 @@ pub fn sniff_media_kind(prefix: &[u8]) -> Option<(FilePreviewKind, &'static str)
         };
     }
     // WebM EBML header with `webm` DocType within the header probe.
-    if prefix.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])
-        && prefix.windows(4).any(|w| w == b"webm")
-    {
+    if prefix.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) && prefix.windows(4).any(|w| w == b"webm") {
         return Some((FilePreviewKind::Video, "video/webm"));
     }
     if prefix.starts_with(b"OggS") {
@@ -576,9 +574,8 @@ pub enum RemoteReadError {
 pub type RemoteReadFuture<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<Vec<u8>, RemoteReadError>> + Send + 'a>,
 >;
-pub type RemoteProbeFuture<'a> = std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<bool, RemoteReadError>> + Send + 'a>,
->;
+pub type RemoteProbeFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, RemoteReadError>> + Send + 'a>>;
 
 /// Random-access read-only byte source backed by a paired host or SSH SFTP stream.
 pub trait RemotePreviewSource: Send + Sync + 'static {
@@ -1126,15 +1123,8 @@ impl FilePreviewService {
         let slot = slot_key(&window_label, &owner_id);
         let epoch = self.begin_main_open(&slot);
 
-        let opened = open_remote_source(
-            remote_path,
-            byte_length,
-            initial_bytes,
-            source,
-            line,
-            col,
-        )
-        .await;
+        let opened =
+            open_remote_source(remote_path, byte_length, initial_bytes, source, line, col).await;
         let opened = match opened {
             Ok(opened) => opened,
             Err(error) => {
@@ -1359,6 +1349,293 @@ impl FilePreviewService {
                 Err(RemoteReadError::Changed) => Ok(true),
                 Err(RemoteReadError::Io(_)) => Ok(false),
             },
+        }
+    }
+
+    /// Reads the raw bytes and media type of an active image preview capability for clipboard copy.
+    pub async fn read_image_bytes(
+        &self,
+        window_label: &str,
+        handle: &str,
+    ) -> Result<(Vec<u8>, &'static str), IpcError> {
+        ensure_trusted_window_with(window_label, self.is_app_window)?;
+        self.parent_slot_key(window_label, handle)?;
+        enum ImageReadBacking {
+            Local(std::fs::File),
+            Remote(Arc<CachedRemoteSource>),
+        }
+        let (backing, media_type, byte_length, revoked) = {
+            let registry = self.registry.lock();
+            let record = registry.handles.get(handle).ok_or_else(|| {
+                preview_error(
+                    FilePreviewErrorReason::ExpiredHandle,
+                    "preview handle is unknown or has been revoked",
+                    None,
+                )
+            })?;
+            if record.revoked.load(Ordering::SeqCst) {
+                return Err(preview_error(
+                    FilePreviewErrorReason::ExpiredHandle,
+                    "preview handle is unknown or has been revoked",
+                    None,
+                ));
+            }
+            let media_type = record.media_type.ok_or_else(|| {
+                preview_error(
+                    FilePreviewErrorReason::UnsupportedFormat,
+                    "this preview handle does not hold an image",
+                    None,
+                )
+            })?;
+            if !media_type.starts_with("image/") {
+                return Err(preview_error(
+                    FilePreviewErrorReason::UnsupportedFormat,
+                    "this preview handle does not hold an image",
+                    None,
+                ));
+            }
+            if record.byte_length > limits::IMAGE_MAX_BYTES {
+                return Err(too_large(
+                    "image",
+                    record.byte_length,
+                    limits::IMAGE_MAX_BYTES,
+                ));
+            }
+            record.last_access_ms.store(
+                self.started_at.elapsed().as_millis() as u64,
+                Ordering::Relaxed,
+            );
+            let backing = match &record.backing {
+                HandleBacking::Local { file, .. } => {
+                    ImageReadBacking::Local(file.try_clone().map_err(|e| {
+                        IpcError::new(
+                            IpcErrorCode::IoError,
+                            format!("Could not read preview image handle: {e}"),
+                        )
+                    })?)
+                }
+                HandleBacking::Remote { source } => ImageReadBacking::Remote(Arc::clone(source)),
+            };
+            (
+                backing,
+                media_type,
+                record.byte_length,
+                Arc::clone(&record.revoked),
+            )
+        };
+
+        let limit = limits::IMAGE_MAX_BYTES;
+        let bytes = match backing {
+            ImageReadBacking::Local(cloned) => {
+                run_blocking(move || {
+                    let mut buf = Vec::with_capacity(byte_length.min(limit) as usize);
+                    let mut chunk = vec![0u8; 64 * 1024];
+                    let mut offset = 0u64;
+                    while offset <= limit {
+                        if revoked.load(Ordering::SeqCst) {
+                            return Err(preview_error(
+                                FilePreviewErrorReason::ExpiredHandle,
+                                "preview handle has been revoked",
+                                None,
+                            ));
+                        }
+                        let remaining = (limit + 1 - offset).min(chunk.len() as u64) as usize;
+                        let n = read_at(&cloned, &mut chunk[..remaining], offset).map_err(|e| {
+                            IpcError::new(
+                                IpcErrorCode::IoError,
+                                format!("Could not read preview image bytes: {e}"),
+                            )
+                        })?;
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        offset = offset.saturating_add(n as u64);
+                        if buf.len() as u64 > limit {
+                            return Err(too_large("image", buf.len() as u64, limit));
+                        }
+                    }
+                    Ok(buf)
+                })
+                .await?
+            }
+            ImageReadBacking::Remote(source) => {
+                let mut buf = Vec::with_capacity(byte_length.min(limit) as usize);
+                let mut offset = 0u64;
+                while offset < byte_length && (buf.len() as u64) <= limit {
+                    if revoked.load(Ordering::SeqCst) {
+                        return Err(preview_error(
+                            FilePreviewErrorReason::ExpiredHandle,
+                            "preview handle has been revoked",
+                            None,
+                        ));
+                    }
+                    let want = (byte_length - offset).min(256 * 1024) as usize;
+                    let chunk =
+                        source
+                            .read_window(offset, want)
+                            .await
+                            .map_err(|err| match err {
+                                RemoteReadError::Changed => preview_error(
+                                    FilePreviewErrorReason::FileChanged,
+                                    "The remote image changed while it was being copied.",
+                                    None,
+                                ),
+                                RemoteReadError::Io(msg) => {
+                                    IpcError::new(IpcErrorCode::IoError, msg)
+                                }
+                            })?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    offset = offset.saturating_add(chunk.len() as u64);
+                    buf.extend_from_slice(&chunk);
+                    if buf.len() as u64 > limit {
+                        return Err(too_large("image", buf.len() as u64, limit));
+                    }
+                }
+                buf
+            }
+        };
+        Ok((bytes, media_type))
+    }
+
+    /// Verifies that `window_label` owns an active preview `handle` and returns its cached
+    /// document path and UTF-8 text so remote Markdown/HTML asset loads can check that the
+    /// open document actually references the requested relative asset.
+    pub async fn read_document_for_remote_asset(
+        &self,
+        window_label: &str,
+        handle: &str,
+    ) -> Result<(Option<PathBuf>, String), IpcError> {
+        ensure_trusted_window_with(window_label, self.is_app_window)?;
+        self.parent_slot_key(window_label, handle)?;
+        enum DocReadBacking {
+            Local(std::fs::File, PathBuf),
+            Remote(Arc<CachedRemoteSource>, u64),
+        }
+        let (backing, revoked) = {
+            let registry = self.registry.lock();
+            let record = registry.handles.get(handle).ok_or_else(|| {
+                preview_error(
+                    FilePreviewErrorReason::ExpiredHandle,
+                    "preview handle is unknown or has been revoked",
+                    None,
+                )
+            })?;
+            if record.revoked.load(Ordering::SeqCst) {
+                return Err(preview_error(
+                    FilePreviewErrorReason::ExpiredHandle,
+                    "preview handle is unknown or has been revoked",
+                    None,
+                ));
+            }
+            record.last_access_ms.store(
+                self.started_at.elapsed().as_millis() as u64,
+                Ordering::Relaxed,
+            );
+            let backing = match &record.backing {
+                HandleBacking::Local {
+                    file,
+                    resolved_path,
+                    ..
+                } => DocReadBacking::Local(
+                    file.try_clone().map_err(|e| {
+                        IpcError::new(
+                            IpcErrorCode::IoError,
+                            format!("Could not read preview document handle: {e}"),
+                        )
+                    })?,
+                    resolved_path.clone(),
+                ),
+                HandleBacking::Remote { source } => {
+                    DocReadBacking::Remote(Arc::clone(source), record.byte_length)
+                }
+            };
+            (backing, Arc::clone(&record.revoked))
+        };
+
+        let limit = ferryx_foundation::preview_assets::MAX_DOCUMENT_BYTES;
+        match backing {
+            DocReadBacking::Local(cloned, resolved_path) => {
+                let text = run_blocking(move || {
+                    let mut buf = Vec::new();
+                    let mut chunk = vec![0u8; 64 * 1024];
+                    let mut offset = 0u64;
+                    while offset <= limit {
+                        if revoked.load(Ordering::SeqCst) {
+                            return Err(preview_error(
+                                FilePreviewErrorReason::ExpiredHandle,
+                                "preview handle has been revoked",
+                                None,
+                            ));
+                        }
+                        let remaining = (limit + 1 - offset).min(chunk.len() as u64) as usize;
+                        let n = read_at(&cloned, &mut chunk[..remaining], offset).map_err(|e| {
+                            IpcError::new(
+                                IpcErrorCode::IoError,
+                                format!("Could not read preview document bytes: {e}"),
+                            )
+                        })?;
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        offset = offset.saturating_add(n as u64);
+                        if buf.len() as u64 > limit {
+                            return Err(preview_error(
+                                FilePreviewErrorReason::TooLarge,
+                                "preview document exceeds inline asset reference limit",
+                                None,
+                            ));
+                        }
+                    }
+                    Ok(String::from_utf8_lossy(&buf).into_owned())
+                })
+                .await?;
+                Ok((Some(resolved_path), text))
+            }
+            DocReadBacking::Remote(source, byte_length) => {
+                if byte_length > limit {
+                    return Err(preview_error(
+                        FilePreviewErrorReason::TooLarge,
+                        "preview document exceeds inline asset reference limit",
+                        None,
+                    ));
+                }
+                let mut buf = Vec::with_capacity(byte_length as usize);
+                let mut offset = 0u64;
+                while offset < byte_length {
+                    if revoked.load(Ordering::SeqCst) {
+                        return Err(preview_error(
+                            FilePreviewErrorReason::ExpiredHandle,
+                            "preview handle has been revoked",
+                            None,
+                        ));
+                    }
+                    let want = (byte_length - offset).min(256 * 1024) as usize;
+                    let chunk =
+                        source
+                            .read_window(offset, want)
+                            .await
+                            .map_err(|err| match err {
+                                RemoteReadError::Changed => preview_error(
+                                    FilePreviewErrorReason::FileChanged,
+                                    "The remote document changed while loading its asset.",
+                                    None,
+                                ),
+                                RemoteReadError::Io(msg) => {
+                                    IpcError::new(IpcErrorCode::IoError, msg)
+                                }
+                            })?;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    offset = offset.saturating_add(chunk.len() as u64);
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok((None, String::from_utf8_lossy(&buf).into_owned()))
+            }
         }
     }
 
@@ -2081,9 +2358,7 @@ async fn open_remote_source(
                             "the remote file changed while it was being opened",
                             Some(json!({ "displayName": name })),
                         ),
-                        RemoteReadError::Io(msg) => {
-                            IpcError::new(IpcErrorCode::IoError, msg)
-                        }
+                        RemoteReadError::Io(msg) => IpcError::new(IpcErrorCode::IoError, msg),
                     })?;
                 if chunk.is_empty() {
                     break;
@@ -2146,7 +2421,11 @@ async fn open_remote_source(
         FilePreviewKind::Image => {
             if byte_length > limits::IMAGE_MAX_BYTES {
                 cached.close();
-                return Err(too_large(&display_name, byte_length, limits::IMAGE_MAX_BYTES));
+                return Err(too_large(
+                    &display_name,
+                    byte_length,
+                    limits::IMAGE_MAX_BYTES,
+                ));
             }
             let header = read_prefix(&cached, limits::IMAGE_HEADER_PROBE).await?;
             let signature = image_signature(&header).ok_or_else(|| {
@@ -2204,7 +2483,11 @@ async fn open_remote_source(
         FilePreviewKind::Text | FilePreviewKind::Markdown | FilePreviewKind::Html => {
             if byte_length > limits::TEXT_MAX_BYTES {
                 cached.close();
-                return Err(too_large(&display_name, byte_length, limits::TEXT_MAX_BYTES));
+                return Err(too_large(
+                    &display_name,
+                    byte_length,
+                    limits::TEXT_MAX_BYTES,
+                ));
             }
             let bytes = read_prefix(&cached, byte_length as usize).await?;
             if bytes.len() as u64 != byte_length {

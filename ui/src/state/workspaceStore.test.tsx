@@ -2990,7 +2990,7 @@ describe("optimistic openTab connecting lifecycle", () => {
       backendSessionId: null,
       lifecycle: "exited",
       reconnectLifecycle: "idle",
-      recoveryState: { phase: "startFailed", reason: "Relay timed out" },
+      recoveryState: { phase: "startFailed", reason: "That computer took too long to answer. Retry to reconnect." },
     });
   });
 
@@ -3092,7 +3092,7 @@ describe("optimistic openTab connecting lifecycle", () => {
     expect(services.spawnTerminal).not.toHaveBeenCalled();
     expect(result.current.state.sessions[session.id].recoveryState).toMatchObject({
       phase: "startFailed",
-      reason: "Relay timed out",
+      reason: "That computer took too long to answer. Retry to reconnect.",
     });
   });
 });

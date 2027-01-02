@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { cn } from "../../lib/cn";
 import { isMobileCompanion } from "../../lib/clientRuntime";
 import type { SecretPromptMeta } from "../../lib/supervisorPanel/contract";
+import { errorDetail } from "../../lib/userFacingError";
 import {
   nativeSecretStore,
   NativeSecretError,
@@ -12,6 +13,7 @@ import {
   SecretSealError,
   type SealedSecretEnvelope,
 } from "../../remote/secretSeal";
+import { ErrorNote } from "../ui/ErrorNote";
 
 import { tr } from "../../mail/app/i18n/language";
 export interface SecretRequestCardProps {
@@ -30,13 +32,15 @@ type Phase =
   | { kind: "idle" }
   | { kind: "working" }
   | { kind: "shared" }
-  | { kind: "error"; code: string; message: string };
+  | { kind: "error"; code: string; message: string; detail: string | null };
 
-function describeError(error: unknown): { code: string; message: string } {
+function describeError(error: unknown): { code: string; message: string; detail: string | null } {
+  const detail = errorDetail(error);
   if (error instanceof SecretSealError && error.code === "WEBCRYPTO_UNAVAILABLE") {
     return {
       code: error.code,
       get message() { return tr("This browser cannot seal secrets. Approve it in the Ferryx mobile app (com.ferryx.mobile) instead.", "이 브라우저에서는 시크릿을 봉인할 수 없습니다. 대신 Ferryx 모바일 앱(com.ferryx.mobile)에서 승인하세요."); },
+      detail,
     };
   }
   if (error instanceof NativeSecretError) {
@@ -46,10 +50,10 @@ function describeError(error: unknown): { code: string; message: string } {
       get BIOMETRIC_UNAVAILABLE() { return tr("Set up Face ID or fingerprint unlock on this device to share saved secrets.", "저장된 시크릿을 공유하려면 이 기기에서 Face ID 또는 지문 잠금 해제를 설정하세요."); },
       get SECRET_NOT_FOUND() { return tr("This secret is no longer saved on this device.", "이 시크릿은 더 이상 이 기기에 저장되어 있지 않습니다."); },
     };
-    return { code: error.code, message: messages[error.code] ?? tr("The secret could not be shared.", "시크릿을 공유하지 못했습니다.") };
+    return { code: error.code, message: messages[error.code] ?? tr("The secret could not be shared.", "시크릿을 공유하지 못했습니다."), detail };
   }
-  if (error instanceof SecretSealError) return { code: error.code, get message() { return tr("The secret could not be sealed.", "시크릿을 봉인하지 못했습니다."); } };
-  return { code: "SHARE_FAILED", get message() { return tr("The sealed secret could not be sent.", "봉인된 시크릿을 보내지 못했습니다."); } };
+  if (error instanceof SecretSealError) return { code: error.code, get message() { return tr("The secret could not be sealed.", "시크릿을 봉인하지 못했습니다."); }, detail };
+  return { code: "SHARE_FAILED", get message() { return tr("The sealed secret could not be sent.", "봉인된 시크릿을 보내지 못했습니다."); }, detail };
 }
 
 /**
@@ -196,9 +200,9 @@ export function SecretRequestCard({ itemId, machineId, hostLabel, secretMeta, on
           )}
 
           {phase.kind === "error" && (
-            <p role="alert" data-testid="secret-request-error" data-code={phase.code} className="text-destructive">
-              {phase.message}
-            </p>
+            <div data-testid="secret-request-error" data-code={phase.code}>
+              <ErrorNote error={{ text: phase.message, detail: phase.detail }} />
+            </div>
           )}
 
           <div className="flex flex-wrap gap-2">

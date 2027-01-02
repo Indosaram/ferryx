@@ -1,4 +1,4 @@
-import { userFacingError } from "../userFacingError";
+import { userFacingError } from "../../lib/userFacingError";
 import type { ReferencePart } from "./referenceTypes";
 
 /**

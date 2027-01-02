@@ -6,6 +6,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import type { TunnelWebSocket } from "../remote/attachTunnel";
+import { isSupervisorConnectionFailure, supervisorActionNeeded } from "./supervisorConnection";
+import { errorDetail, plainError, userFacingCode, type PlainError } from "./userFacingError";
 import { resample } from "./voiceCall";
 import type { VoiceFetch } from "./voiceCallPort";
 
@@ -116,9 +118,173 @@ export type LiveVoiceServerEvent =
 
 export interface LiveVoiceChannelCallbacks {
   readonly onEvent: (event: LiveVoiceServerEvent) => void;
-  readonly onError?: (message: string) => void;
+  readonly onError?: (message: string, code?: string) => void;
   readonly onClose?: (reason: string) => void;
   readonly onAudioChunk?: (pcm16Le: Uint8Array) => void;
+}
+
+export interface LiveVoiceError extends Error {
+  readonly code: string;
+  readonly status?: number;
+}
+
+function createLiveVoiceError(code: string, message: string, status?: number): LiveVoiceError {
+  const error = new Error(message) as LiveVoiceError & { code: string; status?: number };
+  error.code = code;
+  if (status !== undefined) error.status = status;
+  return error;
+}
+
+const LIVE_VOICE_CONNECTION_DROP_CODES: ReadonlySet<string> = new Set([
+  "TRANSPORT_ERROR",
+  "STREAM_CLOSED",
+  "SOCKET_CLOSED",
+  "TUNNEL_CLOSED",
+  "UPSTREAM_STREAM_ERROR",
+  "UPSTREAM_SEND_FAILED",
+  "NETWORK",
+  "NETWORK_ERROR",
+  "TIMEOUT",
+  "RELAY_TIMEOUT",
+  "RELAY_UNREACHABLE",
+  "MACHINE_OFFLINE",
+]);
+
+const LIVE_VOICE_NORMAL_CLOSE_REASONS: ReadonlySet<string> = new Set([
+  "",
+  "client_stop",
+  "client_stopped",
+  "normal",
+  "stopped",
+  "cancelled",
+  "user_hangup",
+]);
+
+const LIVE_VOICE_NON_RETRYABLE_CLOSE_REASONS: ReadonlySet<string> = new Set([
+  "device_revoked",
+  "unauthorized",
+  "auth_expired",
+  "forbidden",
+  "repair_required",
+  "machine_key_changed",
+  "update_required",
+  "daemon_update_required",
+  "daemon_upgrade_required",
+  "plan_limit",
+  "insufficient_quota",
+  "e2e_required",
+  "e2e_unsupported",
+  "host_unknown",
+]);
+
+const LIVE_VOICE_NON_RETRYABLE_CODES: ReadonlySet<string> = new Set([
+  "UNAUTHORIZED",
+  "FORBIDDEN",
+  "MACHINE_KEY_CHANGED",
+  "REPAIR_REQUIRED",
+  "DEVICE_REVOKED",
+  "E2E_REQUIRED",
+  "E2E_UNSUPPORTED",
+  "DAEMON_UPDATE_REQUIRED",
+  "DAEMON_UPGRADE_REQUIRED",
+  "UPDATE_REQUIRED",
+  "UNSUPPORTED",
+  "HOST_UNKNOWN",
+  "MISSING_MACHINE",
+  "PLAN_LIMIT",
+  "SUPERVISOR_HOLDER_OUTDATED",
+  "SUPERVISOR_HOLDER_REPAIR_REQUIRED",
+]);
+
+/** Whether a caught error or error code represents a transient connection drop the client can retry. */
+export function isLiveVoiceConnectionError(error: unknown): boolean {
+  if (supervisorActionNeeded(error) !== null) return false;
+  const rawCode =
+    error && typeof error === "object" && typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code
+      : null;
+  if (rawCode && LIVE_VOICE_NON_RETRYABLE_CODES.has(rawCode)) return false;
+  const mapped = userFacingCode(error);
+  if (mapped && LIVE_VOICE_NON_RETRYABLE_CODES.has(mapped)) return false;
+  if (isSupervisorConnectionFailure(error)) return true;
+  if (rawCode && LIVE_VOICE_CONNECTION_DROP_CODES.has(rawCode)) return true;
+  return mapped !== null && LIVE_VOICE_CONNECTION_DROP_CODES.has(mapped);
+}
+
+/** Whether a live voice close reason represents a normal or intentional stop. */
+export function isLiveVoiceNormalCloseReason(reason: string | null | undefined): boolean {
+  return LIVE_VOICE_NORMAL_CLOSE_REASONS.has((reason ?? "").trim());
+}
+
+/** Whether a live voice close reason represents a connection drop that the client should retry. */
+export function isLiveVoiceReconnectableClose(reason: string | null | undefined): boolean {
+  const normalized = (reason ?? "").trim();
+  if (LIVE_VOICE_NORMAL_CLOSE_REASONS.has(normalized)) return false;
+  if (LIVE_VOICE_NON_RETRYABLE_CLOSE_REASONS.has(normalized)) return false;
+  return true;
+}
+
+function liveVoiceCodeText(code: string): string | null {
+  switch (code) {
+    case "VOICE_MIC_REFUSED":
+      return "The microphone was refused. Allow it in system settings, or type below.";
+    case "VOICE_MIC_UNSUPPORTED":
+      return "This device can't access a microphone here. Type below instead.";
+    case "VOICE_AUDIO_UNSUPPORTED":
+      return "This device can't capture audio here. Type below instead.";
+    case "VOICE_PLAYBACK_FAILED":
+      return "Couldn't play the spoken reply.";
+    case "VOICE_TRANSPORT_UNAVAILABLE":
+      return "Live voice isn't available here. Type below instead.";
+    case "VOICE_PROVIDER_FAILED":
+      return "Couldn't reach the voice service. Try again in a moment.";
+    case "GEMINI_LIVE_ERROR":
+    case "UPSTREAM_RESPONSE_FAILED":
+      return "The voice service couldn't answer. Try again.";
+    case "FRAME_TOO_LARGE":
+    case "TEXT_TOO_LARGE":
+      return "That message is too long for live voice. Shorten it and try again.";
+    case "INVALID_EVENT":
+      return "Couldn't send that to live voice. Try again.";
+    case "invalid_api_key":
+    case "authentication_error":
+      return "The voice service rejected the saved API key. Check your voice settings.";
+    case "rate_limit_exceeded":
+      return "Too many voice requests. Wait a minute and try again.";
+    case "insufficient_quota":
+      return "The voice provider's quota has been reached. Check your provider account.";
+    case "session_expired":
+      return "The voice session expired. Start the call again.";
+    default:
+      return null;
+  }
+}
+
+/** Maps any caught voice error or `{ code, message }` event to a plain sentence, keeping original detail behind Details. */
+export function liveVoicePlainError(error: unknown, lead: string): PlainError {
+  const rawCode =
+    error && typeof error === "object" && typeof (error as { code?: unknown }).code === "string"
+      ? (error as { code: string }).code
+      : null;
+  if (rawCode) {
+    const specific = liveVoiceCodeText(rawCode);
+    if (specific) return { text: specific, detail: errorDetail(error) };
+  }
+  return plainError(error, lead);
+}
+
+/** Maps a non-retryable live voice close reason to a plain sentence. */
+export function liveVoiceClosePlainError(reason: string): PlainError {
+  if (reason === "device_revoked") {
+    return {
+      text: "This device's access was revoked. Pair it again.",
+      detail: reason,
+    };
+  }
+  return {
+    text: "The voice call ended unexpectedly. Try starting it again.",
+    detail: reason || null,
+  };
 }
 
 export interface LiveVoiceAudioChannel {
@@ -372,9 +538,9 @@ async function defaultStartMicCapture(input: {
   readonly isMuted: () => boolean;
 }): Promise<() => void> {
   const Ctor = audioContextCtor();
-  if (!Ctor) throw new Error("This WebView has no audio capture support.");
+  if (!Ctor) throw createLiveVoiceError("VOICE_AUDIO_UNSUPPORTED", "This WebView has no audio capture support.");
   if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
-    throw new Error("This WebView has no microphone API.");
+    throw createLiveVoiceError("VOICE_MIC_UNSUPPORTED", "This WebView has no microphone API.");
   }
   let stream: MediaStream;
   try {
@@ -387,7 +553,10 @@ async function defaultStartMicCapture(input: {
       },
     });
   } catch {
-    throw new Error("The microphone was refused. Allow it in system settings, or type below.");
+    throw createLiveVoiceError(
+      "VOICE_MIC_REFUSED",
+      "The microphone was refused. Allow it in system settings, or type below.",
+    );
   }
 
   const ctx = new Ctor();
@@ -501,13 +670,13 @@ async function openWebSocketAudioChannel(input: {
       socket.onerror = () => {
         if (!openSettled) {
           openSettled = true;
-          reject(new Error("Live voice WebSocket failed to connect."));
+          reject(createLiveVoiceError("TRANSPORT_ERROR", "Live voice WebSocket failed to connect."));
         }
       };
       socket.onclose = () => {
         if (!openSettled) {
           openSettled = true;
-          reject(new Error("Live voice WebSocket closed before opening."));
+          reject(createLiveVoiceError("SOCKET_CLOSED", "Live voice WebSocket closed before opening."));
         }
       };
     });
@@ -525,7 +694,7 @@ async function openWebSocketAudioChannel(input: {
   };
 
   socket.onerror = () => {
-    if (!closed) callbacks.onError?.("Live voice stream encountered a transport error.");
+    if (!closed) callbacks.onError?.("Live voice stream encountered a transport error.", "TRANSPORT_ERROR");
   };
 
   socket.onclose = (event: { reason?: string } | Event) => {
@@ -553,8 +722,12 @@ async function openWebSocketAudioChannel(input: {
       },
     });
   } catch (error) {
+    const code =
+      error && typeof error === "object" && typeof (error as { code?: unknown }).code === "string"
+        ? (error as { code: string }).code
+        : undefined;
     const message = error instanceof Error ? error.message : String(error);
-    callbacks.onError?.(message);
+    callbacks.onError?.(message, code);
   }
 
   return {
@@ -601,10 +774,17 @@ function decodeJson(body: Uint8Array | string): unknown {
   }
 }
 
-function failureMessage(body: Uint8Array | string, fallback: string): string {
-  const data = decodeJson(body) as { error?: { message?: unknown }; message?: unknown } | null;
-  const message = data?.error?.message ?? data?.message;
-  return typeof message === "string" && message.trim() ? message : fallback;
+function failureInfo(
+  body: Uint8Array | string,
+  status: number,
+  fallback: string,
+): { code: string; message: string } {
+  const data = decodeJson(body) as { error?: { code?: unknown; message?: unknown }; code?: unknown; message?: unknown } | null;
+  const rawCode = data?.error?.code ?? data?.code;
+  const code = typeof rawCode === "string" && rawCode.trim() ? rawCode.trim() : `HTTP_${status}`;
+  const rawMessage = data?.error?.message ?? data?.message;
+  const message = typeof rawMessage === "string" && rawMessage.trim() ? rawMessage : fallback;
+  return { code, message };
 }
 
 /**
@@ -630,7 +810,10 @@ export function desktopLiveVoicePort(
 
     openAudioChannel: async (session, callbacks) => {
       if (!session.wsUrl) {
-        throw new Error("Desktop live voice session did not return a WebSocket URL.");
+        throw createLiveVoiceError(
+          "VOICE_TRANSPORT_UNAVAILABLE",
+          "Desktop live voice session did not return a WebSocket URL.",
+        );
       }
       const socket = options?.createWebSocket
         ? options.createWebSocket(session.wsUrl)
@@ -649,14 +832,15 @@ export function remoteLiveVoicePort(
   openWebSocket: LiveVoiceWebSocketOpener,
   options?: LiveVoiceMediaOptions,
 ): LiveVoicePort {
-  const callJson = async (path: string, init?: { method?: string; body?: string }, fallback = "Live voice is unreachable.") => {
+  const callJson = async (path: string, init?: { method?: string; body?: string }, fallback = "Live voice didn't start.") => {
     const headers = init?.body === undefined ? undefined : { "Content-Type": "application/json" };
     const response = await fetchLike(
       path,
       init?.method || init?.body !== undefined ? { method: init?.method ?? "GET", headers, body: init?.body } : undefined,
     );
     if (response.status < 200 || response.status >= 300) {
-      throw new Error(failureMessage(response.body, fallback));
+      const info = failureInfo(response.body, response.status, fallback);
+      throw createLiveVoiceError(info.code, info.message, response.status);
     }
     return decodeJson(response.body);
   };
@@ -665,7 +849,7 @@ export function remoteLiveVoicePort(
     capabilities: async () => {
       const data = await callJson("/api/v1/voice/live/capabilities", undefined, "Live voice capabilities unavailable.");
       if (!data || typeof data !== "object") {
-        throw new Error("Live voice capabilities response was not readable.");
+        throw createLiveVoiceError("INVALID_RESPONSE", "Live voice capabilities response was not readable.");
       }
       return data as LiveVoiceCapabilities;
     },
@@ -677,7 +861,7 @@ export function remoteLiveVoicePort(
         "Could not start live voice session.",
       );
       if (!data || typeof data !== "object" || typeof (data as { sessionId?: unknown }).sessionId !== "string") {
-        throw new Error("Live voice session response was not readable.");
+        throw createLiveVoiceError("INVALID_RESPONSE", "Live voice session response was not readable.");
       }
       return data as LiveVoiceSessionStartResponse;
     },
@@ -755,7 +939,7 @@ export function mobileNativeLiveVoicePort(
     startSession: async (request = {}) => {
       const payload = { includePendingDecisions: true, ...request };
       if (!isMobileShell()) {
-        if (!fallback) throw new Error("Live voice transport is not available.");
+        if (!fallback) throw createLiveVoiceError("VOICE_TRANSPORT_UNAVAILABLE", "Live voice transport is not available.");
         return fallback.startSession(payload);
       }
 
@@ -810,7 +994,7 @@ export function mobileNativeLiveVoicePort(
     openAudioChannel: async (session, callbacks) => {
       const state = nativeSessions.get(session.sessionId);
       if (!state) {
-        if (!fallback) throw new Error("Live voice audio channel is not available.");
+        if (!fallback) throw createLiveVoiceError("VOICE_TRANSPORT_UNAVAILABLE", "Live voice audio channel is not available.");
         return fallback.openAudioChannel(session, callbacks);
       }
 

@@ -35,8 +35,9 @@ describe("VaultPolicySection", () => {
     vault.getVaultPolicy.mockResolvedValue({ toml: "", integrity: "bad_signature", integrityOk: false });
     render(<VaultPolicySection />);
     const warning = await screen.findByTestId("vault-policy-integrity");
-    expect(warning).toHaveTextContent("bad_signature");
+    expect(warning).toHaveTextContent("The stored policy failed its signature check.");
     expect(warning).toHaveTextContent("every request stays on ask");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("bad_signature");
   });
 
   it("saves the edited policy and confirms it", async () => {
@@ -50,13 +51,16 @@ describe("VaultPolicySection", () => {
     expect(await screen.findByTestId("vault-policy-saved")).toBeInTheDocument();
   });
 
-  it("surfaces a rejected save by its code and keeps the edit", async () => {
+  it("surfaces a rejected save with plain text and keeps the edit", async () => {
     vault.applyVaultPolicy.mockRejectedValue({ code: "INVALID_POLICY", message: "schema rejected line 4" });
     render(<VaultPolicySection />);
     await vi.waitFor(() => expect(screen.getByTestId("vault-policy-editor")).toHaveValue('default = "ask"'));
     fireEvent.change(screen.getByTestId("vault-policy-editor"), { target: { value: "broken" } });
     fireEvent.click(screen.getByTestId("vault-policy-save"));
-    expect(await screen.findByRole("alert")).toHaveTextContent("INVALID_POLICY");
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Couldn't save the policy because it has a syntax or rule error.",
+    );
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("INVALID_POLICY");
     expect(screen.getByTestId("vault-policy-editor")).toHaveValue("broken");
     expect(screen.queryByTestId("vault-policy-saved")).toBeNull();
   });

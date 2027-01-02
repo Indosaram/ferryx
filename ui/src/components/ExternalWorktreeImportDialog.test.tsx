@@ -106,7 +106,8 @@ describe("ExternalWorktreeImportDialog", () => {
       onImported={onImported} onLater={vi.fn()} onClose={onClose} />);
     fireEvent.click(screen.getAllByRole("checkbox")[0]);
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Import selected" })); });
-    expect(screen.getByRole("alert").textContent).toBe("gone");
+    expect(screen.getByRole("alert").textContent).toContain("Couldn't import this worktree.");
+    expect(screen.getByTestId("error-detail").textContent).toContain("INVALID_REPO_ROOT: gone");
     expect(onClose).not.toHaveBeenCalled();
     expect(onImported).not.toHaveBeenCalled();
     expect(loadPromptedExternalWorktrees().size).toBe(0);

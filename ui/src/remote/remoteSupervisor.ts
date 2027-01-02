@@ -21,7 +21,7 @@ import {
   type RunSetupOptions,
   type SetupCallResult,
 } from "../lib/supervisorSetupModel";
-import { HOST_UNKNOWN, isHostUnknownError, userFacingError } from "./userFacingError";
+import { HOST_UNKNOWN, isHostUnknownError, userFacingError } from "../lib/userFacingError";
 
 export const SUPERVISOR_CAPABILITY = "supervisorV1";
 export const SUPERVISOR_CHANGED_FRAME = "supervisorChanged";

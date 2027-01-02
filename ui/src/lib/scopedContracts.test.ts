@@ -26,7 +26,7 @@ describe("scoped contract wire", () => {
       expect(wire).toEqual(dto);
     }
     expect([ATTACHMENT_MAX_FILE_BYTES, ATTACHMENT_MAX_FILES_PER_TURN,
-      ATTACHMENT_MAX_TURN_BYTES, ATTACHMENT_UNREFERENCED_TTL_MS]).toEqual([10_485_760, 4, 20_971_520, 86_400_000]);
+      ATTACHMENT_MAX_TURN_BYTES, ATTACHMENT_UNREFERENCED_TTL_MS]).toEqual([10_485_760, 8, 20_971_520, 86_400_000]);
   });
   it("preserves all routing fields and full u64 epoch through JSON", () => {
     // Given a typed identity beyond JS integer precision.

@@ -99,4 +99,83 @@ describe("remote lane publication", () => {
     expect(screen.getByRole("link", { name: "#42 merged" })).toBeInTheDocument();
     expect(m.fetchLike).toHaveBeenCalledTimes(1);
   });
+
+  it("re-sorts project.worktrees immediately on panel.lanes and sidebar lifecycle loads (legacy, keyFormat 2, and mixed Local+SSH) while skipping regressed projects", () => {
+    const mkRow = (worktreeKey: string, workspaceId: string, worktreePath: string, position: number, revision: number): LaneLifecycleView => ({
+      worktreeKey, workspaceId, worktreePath,
+      state: "active", effectiveState: "active", pinnedTabs: [], snoozedUntil: null,
+      position, revision, updatedAt: "2026-11-15T00:00:00Z",
+    });
+
+    const multiSidebar: SidebarModel = {
+      ...sidebar,
+      projects: [{
+        ...sidebar.projects[0]!,
+        groupId: "ferryx",
+        primaryWorkspaceId: "ferryx",
+        worktrees: [
+          {
+            key: "k1", workspaceId: "ferryx", path: "/local/ferryx", worktreeSlug: null,
+            lifecycleKey: "p:mach-air~ferryx/local/ferryx", lifecycle: "active", lifecycleRevision: 2,
+            pinnedTabs: [], pullRequest: null, label: "local-root", hostLabel: null, stale: false, listingFailure: null,
+          },
+          {
+            key: "k2", workspaceId: "ssh:box:ferryx", path: "/remote/ferryx", worktreeSlug: "feat",
+            lifecycleKey: "w:ssh:box:ferryx/feat", lifecycle: "active", lifecycleRevision: 2,
+            pinnedTabs: [], pullRequest: null, label: "ssh-feat", hostLabel: "box", stale: false, listingFailure: null,
+          },
+          {
+            key: "k3", workspaceId: "ferryx", path: "/local/ferryx/untracked", worktreeSlug: null,
+            lifecycleKey: "p:mach-air~ferryx/local/ferryx/untracked", lifecycle: "active", lifecycleRevision: 2,
+            pinnedTabs: [], pullRequest: null, label: "untracked", hostLabel: null, stale: false, listingFailure: null,
+          },
+        ],
+      }],
+    };
+
+    // Key Format 2 model reorders ssh-feat ahead of local-root inside the qualified section;
+    // untracked row keeps its relative position at the end.
+    const reorderedModel: LaneLifecycleModel = {
+      keyFormat: 2,
+      revision: 3,
+      sections: [{
+        workspaceId: "mach-air~ferryx",
+        rows: [
+          mkRow("w:ssh:box:ferryx/feat", "mach-air~ferryx", "/remote/ferryx", 0, 3),
+          mkRow("p:mach-air~ferryx/local/ferryx", "mach-air~ferryx", "/local/ferryx", 1, 3),
+        ],
+      }],
+    };
+
+    const sorted = applyLaneLifecycleModel(multiSidebar, reorderedModel);
+    expect(sorted.projects[0]!.worktrees.map((w) => w.label)).toEqual(["ssh-feat", "local-root", "untracked"]);
+
+    // A stale frame where one row regresses (revision 1 < 3) must NOT revert the project's order.
+    const staleModel: LaneLifecycleModel = {
+      keyFormat: 2,
+      revision: 1,
+      sections: [{
+        workspaceId: "mach-air~ferryx",
+        rows: [
+          mkRow("p:mach-air~ferryx/local/ferryx", "mach-air~ferryx", "/local/ferryx", 0, 1),
+          mkRow("w:ssh:box:ferryx/feat", "mach-air~ferryx", "/remote/ferryx", 1, 1),
+        ],
+      }],
+    };
+    const afterStale = applyLaneLifecycleModel(sorted, staleModel);
+    expect(afterStale.projects[0]!.worktrees.map((w) => w.label)).toEqual(["ssh-feat", "local-root", "untracked"]);
+
+    // Under keyFormat 2, a stray unqualified `ssh:box:ferryx` section must NOT pull the SSH row
+    // ahead of unranked local rows (matches desktop `laneOrderScope` qualified-only filtering).
+    const straySshModel: LaneLifecycleModel = {
+      keyFormat: 2,
+      revision: 4,
+      sections: [{
+        workspaceId: "ssh:box:ferryx",
+        rows: [mkRow("w:ssh:box:ferryx/feat", "ssh:box:ferryx", "/remote/ferryx", 0, 4)],
+      }],
+    };
+    const afterStray = applyLaneLifecycleModel(multiSidebar, straySshModel);
+    expect(afterStray.projects[0]!.worktrees.map((w) => w.label)).toEqual(["local-root", "ssh-feat", "untracked"]);
+  });
 });

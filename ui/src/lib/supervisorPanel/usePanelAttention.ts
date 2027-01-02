@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { toast } from "sonner";
 
+import { toastError } from "../toastError";
 import { attentionBySessionIdOf, type AttentionBySessionId, type SessionAttention } from "./sessionAttention";
 import { useSessionStatusSnapshot } from "../sessionStatusStore";
 import type { FleetSession, PanelEvent, PanelSnapshot, SessionRef, UndoHandle } from "./contract";
@@ -288,14 +289,23 @@ export function useSessionTriage(port: SessionTriagePort | null | undefined, ses
 
   const rollback = useCallback((requestId: string, code: string, message: string): boolean => {
     if (!settle(requestId, true)) return false;
-    if (code === REQUEST_CONFLICT) toast.info(TRIAGE_CONFLICT_NOTICE);
-    else toast.error("The session triage did not go through.", { description: message || code });
+    if (code === REQUEST_CONFLICT) {
+      toast.info(TRIAGE_CONFLICT_NOTICE);
+    } else {
+      toastError({ code, message }, "The session triage did not go through.");
+    }
     return true;
   }, [settle]);
 
   const send = useCallback(async (request: AgentControlRequest<unknown>): Promise<AgentControlSendResult> => {
     const current = portRef.current;
-    if (!current) return { ok: false, code: "UNAVAILABLE", message: "This computer cannot take session triage." };
+    if (!current) {
+      return {
+        ok: false,
+        code: "UNAVAILABLE",
+        message: "This computer cannot take session triage.",
+      };
+    }
     try {
       return await current.send(request);
     } catch (error) {
@@ -358,14 +368,16 @@ export function useSessionTriage(port: SessionTriagePort | null | undefined, ses
     const result = await send(inboxAnswerRequest(askId, answer, requestId(), optionIndex));
     if (!result.ok) {
       answeredRef.current.delete(askId);
-      toast.error("The answer did not go through.", { description: result.message || result.code });
+      toastError({ code: result.code, message: result.message }, "The answer did not go through.");
     }
     return result.ok;
   }, [requestId, send]);
 
   const clearUnknownDraft = useCallback(async (sessionRef: SessionRef, draftRequestId: string) => {
     const result = await send(clearUnknownDraftRequest(sessionRef, draftRequestId, requestId()));
-    if (!result.ok) toast.error("The held draft was not cleared.", { description: result.message || result.code });
+    if (!result.ok) {
+      toastError({ code: result.code, message: result.message }, "The held draft was not cleared.");
+    }
     return result.ok;
   }, [requestId, send]);
 

@@ -95,7 +95,9 @@ describe("CliStep", () => {
     fireEvent.click(await screen.findByTestId("onboarding-install-cli"));
 
     const errorLine = await screen.findByRole("alert");
-    expect(errorLine.textContent).toBe("write protected path");
+    expect(errorLine.querySelector("span")?.textContent).toContain("Installing the Ferryx CLI failed.");
+    expect(errorLine.querySelector("span")?.textContent).not.toContain("write protected path");
+    expect(screen.getByTestId("error-detail").textContent).toBe("write protected path");
     expect(screen.queryByTestId("onboarding-cli-installed")).toBeNull();
     expect(
       (screen.getByTestId("onboarding-install-cli") as HTMLButtonElement).disabled
@@ -166,9 +168,10 @@ describe("CliStep", () => {
     renderStep({ installCli });
 
     fireEvent.click(await screen.findByTestId("onboarding-install-cli"));
-    expect((await screen.findByRole("alert")).textContent).toBe(
-      "permission denied creating launcher"
-    );
+    const alert = await screen.findByRole("alert");
+    expect(alert.querySelector("span")?.textContent).toContain("Installing the Ferryx CLI failed.");
+    expect(alert.querySelector("span")?.textContent).not.toContain("permission denied creating launcher");
+    expect(screen.getByTestId("error-detail").textContent).toBe("EACCES: permission denied creating launcher");
 
     cleanup();
     const userBinStatus: CliLauncherStatus = {

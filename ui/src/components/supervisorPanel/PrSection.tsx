@@ -20,6 +20,7 @@ import {
   type PrLaneView,
   type PullRequestRowView,
 } from '../../lib/supervisorPanel/prLane';
+import { ErrorNote } from '../ui/ErrorNote';
 import type { TouchProps } from './types';
 
 import { tr } from "../../mail/app/i18n/language";
@@ -59,7 +60,7 @@ export function prLaneStatusText(status: PrLaneStatus): string | null {
     case 'unauthenticated':
       return 'GitHub is not signed in on this computer, so pull requests cannot be read.';
     case 'query_error':
-      return `GitHub could not be read just now (${status.code}).`;
+      return "Couldn't read GitHub right now. Try again in a moment.";
   }
 }
 
@@ -131,9 +132,11 @@ function FailingCheck({
         ) : null}
       </div>
       {error ? (
-        <p role="alert" data-testid={`pr-check-error-${row.number}-${index}`} className={cn('text-status-warning', touch ? 'text-sm' : 'text-xs')}>
-          {error}
-        </p>
+        <ErrorNote
+          error={error}
+          data-testid={`pr-check-error-${row.number}-${index}`}
+          className={cn('text-status-warning', touch ? 'text-sm' : 'text-xs')}
+        />
       ) : null}
     </li>
   );
@@ -219,9 +222,11 @@ function PrRow({ row, actions, touch, checks }: { row: PullRequestRowView; actio
       </div>
       {checks && checks.length > 0 ? <PrChecks row={row} checks={checks} actions={actions} touch={touch} /> : null}
       {error ? (
-        <p role="alert" data-testid={`pr-error-${row.number}`} className={cn('text-status-warning', touch ? 'text-sm' : 'text-xs')}>
-          {error}
-        </p>
+        <ErrorNote
+          error={error}
+          data-testid={`pr-error-${row.number}`}
+          className={cn('text-status-warning', touch ? 'text-sm' : 'text-xs')}
+        />
       ) : null}
     </li>
   );
@@ -239,14 +244,23 @@ export function PrSection({ view, actions, touch, checks, status }: PrSectionPro
     return (
       <section aria-label={tr("Pull requests", "풀 리퀘스트")} className="flex flex-col gap-2" data-testid="supervisor-prs">
         <h2 className={cn('font-medium text-muted-foreground', touch ? 'text-sm' : 'text-xs')}>{tr("Pull requests", "풀 리퀘스트")}</h2>
-        <p
-          role={status.kind === 'no_pull_request' ? 'status' : 'alert'}
-          data-testid="supervisor-prs-status"
-          data-status={status.kind}
-          className={cn(status.kind === 'no_pull_request' ? 'text-muted-foreground' : 'text-status-warning', touch ? 'text-sm' : 'text-xs')}
-        >
-          {statusText}
-        </p>
+        {status.kind === 'query_error' ? (
+          <div data-testid="supervisor-prs-status" data-status={status.kind}>
+            <ErrorNote
+              error={{ text: statusText, detail: status.code }}
+              className={cn('text-status-warning', touch ? 'text-sm' : 'text-xs')}
+            />
+          </div>
+        ) : (
+          <p
+            role={status.kind === 'no_pull_request' ? 'status' : 'alert'}
+            data-testid="supervisor-prs-status"
+            data-status={status.kind}
+            className={cn(status.kind === 'no_pull_request' ? 'text-muted-foreground' : 'text-status-warning', touch ? 'text-sm' : 'text-xs')}
+          >
+            {statusText}
+          </p>
+        )}
       </section>
     );
   }

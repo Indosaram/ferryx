@@ -80,7 +80,7 @@ export type EventReplay<T, S> =
   | { readonly kind: "events"; readonly events: readonly ScopeEvent<T>[]; readonly afterSequence: number }
   | { readonly kind: "gap"; readonly snapshot: InventorySnapshot<S>; readonly afterSequence: number };
 export const ATTACHMENT_MAX_FILE_BYTES = 10 * 1024 * 1024;
-export const ATTACHMENT_MAX_FILES_PER_TURN = 4;
+export const ATTACHMENT_MAX_FILES_PER_TURN = 8;
 export const ATTACHMENT_MAX_TURN_BYTES = 20 * 1024 * 1024;
 export const ATTACHMENT_UNREFERENCED_TTL_MS = 24 * 60 * 60 * 1000;
 export type AttachmentMediaType =

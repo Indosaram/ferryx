@@ -3,6 +3,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { ErrorNote } from "../../components/ui/ErrorNote";
+import { errorDetail, type PlainError } from "../../lib/userFacingError";
 import { useConfirm } from "../app/components/ui/ConfirmDialog";
 import { Button } from "../common/ui/button";
 import { Input } from "../common/ui/input";
@@ -20,10 +22,13 @@ export function MailSyncPane({ pane }: { readonly pane: PaneDefinition }) {
   const [recovery, setRecovery] = useState<MailSyncRecovery | null>(null);
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState<string | null>(null);
+  const [problem, setProblem] = useState<{ code: string; detail: string | null } | null>(null);
 
-  const explain = (failure: string) =>
-    t(`mailSettings.sync.errors.${failure}`, { defaultValue: t("mailSettings.sync.errors.other", { code: failure }) });
+  const explain = (failureCode: string, detail: string | null): PlainError => {
+    const key = `mailSettings.sync.errors.${failureCode}`;
+    if (i18n.exists(key)) return { text: t(key), detail: null };
+    return { text: t("mailSettings.sync.errors.other"), detail: detail ?? failureCode };
+  };
 
   const run = useCallback(async (work: () => Promise<void>) => {
     setBusy(true);
@@ -32,7 +37,10 @@ export function MailSyncPane({ pane }: { readonly pane: PaneDefinition }) {
       await work();
     } catch (error) {
       console.warn("[mail] decision sync failed", error);
-      setProblem(error instanceof MailSyncError ? error.code : "MAIL_FAILED");
+      setProblem({
+        code: error instanceof MailSyncError ? error.code : "MAIL_FAILED",
+        detail: errorDetail(error),
+      });
     } finally {
       setBusy(false);
     }
@@ -76,7 +84,7 @@ export function MailSyncPane({ pane }: { readonly pane: PaneDefinition }) {
     if (confirmed) step(api.reset);
   };
 
-  const failure = problem ?? status?.error ?? null;
+  const failure = problem ? explain(problem.code, problem.detail) : status?.error ? explain(status.error, null) : null;
   return (
     <PaneShell pane={pane}>
       <SectionCard title={t("mailSettings.sync.title")} description={t("mailSettings.sync.description")} padded>
@@ -84,11 +92,7 @@ export function MailSyncPane({ pane }: { readonly pane: PaneDefinition }) {
           <p className="text-sm font-medium">
             {status ? t(`mailSettings.sync.state.${status.state}`) : t("mailSettings.sync.loading")}
           </p>
-          {failure ? (
-            <p role="alert" className="text-sm text-destructive">
-              {explain(failure)}
-            </p>
-          ) : null}
+          <ErrorNote error={failure} className="text-sm" />
           {!status && problem ? (
             <Button type="button" variant="outline" disabled={busy} onClick={() => void load()}>
               {t("mailSettings.common.retry")}

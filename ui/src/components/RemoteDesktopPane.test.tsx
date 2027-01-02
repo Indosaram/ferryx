@@ -336,7 +336,8 @@ describe("RemoteDesktopPane", () => {
     expect(screen.getByTestId("remote-desktop-status")).toHaveTextContent("Connecting");
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_connect", expect.objectContaining({ hostId: "host-1" })));
     act(() => channels[0].onmessage(statusFrame("reconnecting", "network lost")));
-    expect(screen.getByTestId("remote-desktop-status")).toHaveTextContent("Reconnecting… network lost");
+    expect(screen.getByTestId("remote-desktop-status")).toHaveTextContent("Reconnecting…");
+    expect(screen.getByTestId("remote-desktop-status")).not.toHaveTextContent("network lost");
 
     // GAP-7: leaving a worktree detaches the canvas but must not drop the connection.
     view.unmount();
@@ -677,7 +678,7 @@ describe("RemoteDesktopPane", () => {
     invoke.mockImplementation(async (command: string) => {
       if (command === "cmd_rd_connect") {
         connects += 1;
-        if (connects > 1) throw { code: "RD_HOST_OFFLINE", message: "offline", details: {} };
+        if (connects > 1) throw { code: "RD_HOST_DISABLED", message: "hosting off", details: {} };
         return { rdSessionId: "rd-1" };
       }
       return undefined;
@@ -693,10 +694,10 @@ describe("RemoteDesktopPane", () => {
     expect(screen.getByTestId("remote-desktop-canvas")).toHaveStyle({ visibility: "visible" });
 
     act(() => channels[0].onmessage(statusFrame("ended")));
-    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    fireEvent.click(screen.getByTestId("rd-reconnect-btn"));
     // The toolbar notice also carries role="alert", so target the status line itself.
-    const alert = await screen.findByTestId("remote-desktop-status");
-    expect(screen.getByTestId("remote-desktop-pane")).toHaveAttribute("data-rd-state", "error");
+    await waitFor(() => expect(screen.getByTestId("remote-desktop-pane")).toHaveAttribute("data-rd-state", "error"));
+    const alert = screen.getByTestId("remote-desktop-status");
     expect(alert).toHaveClass("text-destructive");
     expect(screen.getByTestId("remote-desktop-overlay")).toHaveAttribute("data-scrim", "true");
     expect(screen.getByTestId("remote-desktop-canvas")).toHaveStyle({ visibility: "visible" });
@@ -935,7 +936,8 @@ describe("RemoteDesktopPane", () => {
     );
 
     act(() => channels[0].onmessage(metaFrame({ displayModes: displayModes(true), displayModeError: "busy" })));
-    expect(await screen.findByText("Host resolution unchanged: busy")).toBeInTheDocument();
+    expect(await screen.findByText("Couldn't change the host resolution.")).toBeInTheDocument();
+    expect(screen.queryByText(/busy/i)).toBeNull();
     fireEvent.click(screen.getByTestId("rd-display-trigger"));
     fireEvent.click(screen.getByTestId("rd-resolution-restore"));
     await waitFor(() =>
@@ -1131,6 +1133,137 @@ async function connectPane() {
   await waitFor(() => expect(screen.getByRole("button", { name: "Toggle pointer lock" })).toBeEnabled());
   return { view, canvas };
 }
+
+describe("RemoteDesktopPane control ownership", () => {
+  const ownerFrame = (ownerId: string | null, isYou: boolean) => metaFrame({ controlOwner: { ownerId, isYou } });
+
+  /** The pane remembers a session's last meta, so each test needs a session id of its own. */
+  function controlBackend(sessionId: string, answers: Record<string, () => unknown> = {}) {
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "cmd_rd_connect") return { rdSessionId: sessionId };
+      if (command === "cmd_rd_surface_attach") return { backend: "canvas2d", reason: "mock" };
+      if (command === "cmd_rd_stats") return rdStatsFixture();
+      return answers[command]?.();
+    });
+  }
+
+  it("keeps a non-owner's keys and mouse local until the host makes it the owner", async () => {
+    controlBackend("rd-control-input");
+    const { canvas } = await connectPane();
+    act(() => {
+      channels[0].onmessage(nativePresentedFrame(400, 400));
+      channels[0].onmessage(ownerFrame("viewer-2", false));
+    });
+    expect(screen.getByTestId("rd-view-only")).toHaveAttribute("data-reason", "not-owner");
+    expect(screen.getByTestId("rd-view-only-badge")).toBeInTheDocument();
+    expect(screen.getByTestId("rd-take-control")).toBeEnabled();
+    expect(screen.queryByTestId("rd-release-control")).not.toBeInTheDocument();
+
+    fireEvent.pointerDown(canvas, { button: 0, buttons: 1, clientX: 100, clientY: 100, pointerId: 1 });
+    fireEvent.pointerMove(canvas, { buttons: 1, clientX: 120, clientY: 120, pointerId: 1 });
+    fireEvent.pointerUp(canvas, { button: 0, clientX: 120, clientY: 120, pointerId: 1 });
+    fireEvent.wheel(canvas, { deltaY: 40, clientX: 120, clientY: 120 });
+    fireEvent.keyDown(canvas, { code: "KeyA", key: "a" });
+    fireEvent.keyUp(canvas, { code: "KeyA", key: "a" });
+    expect(forwardCapturedRemoteDesktopShortcut("cmdW")).toBe(false);
+    fireEvent.click(screen.getByTestId("rd-keys-trigger"));
+    expect(screen.getByTestId("rd-key-altTab")).toBeDisabled();
+    fireEvent.change(screen.getByTestId("rd-ime-input"), { target: { value: "hi" } });
+    fireEvent.keyDown(screen.getByTestId("rd-ime-input"), { key: "Enter" });
+    fireEvent.click(screen.getByTestId("rd-keys-trigger"));
+
+    act(() => channels[0].onmessage(ownerFrame("viewer-1", true)));
+    expect(screen.queryByTestId("rd-view-only")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("rd-view-only-badge")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("rd-take-control")).not.toBeInTheDocument();
+    expect(screen.getByTestId("rd-release-control")).toBeEnabled();
+    fireEvent.pointerDown(canvas, { button: 0, buttons: 1, clientX: 200, clientY: 200, pointerId: 1 });
+
+    // Input is sent in order, so anything that leaked above would come first.
+    await waitFor(() => expect(sentInputEvents()).toContainEqual({ kind: "mouseButton", button: 0, down: true }));
+    expect(sentInputEvents()).toEqual([
+      { kind: "mouseMove", x: 0.5, y: 0.5 },
+      { kind: "mouseButton", button: 0, down: true },
+    ]);
+    expect(invoke).not.toHaveBeenCalledWith("cmd_rd_special_key", expect.anything());
+  });
+
+  it("asks the host for control and stays view-only until the host names it the owner", async () => {
+    let answerTake: (response: { granted: boolean; ownerId: string }) => void = () => undefined;
+    const takeAnswer = new Promise<{ granted: boolean; ownerId: string }>((resolve) => { answerTake = resolve; });
+    controlBackend("rd-control-take", { cmd_rd_take_control: () => takeAnswer });
+    await connectPane();
+    act(() => channels[0].onmessage(ownerFrame("viewer-2", false)));
+
+    fireEvent.click(screen.getByTestId("rd-take-control"));
+    expect(invoke).toHaveBeenCalledWith("cmd_rd_take_control", { rdSessionId: "rd-control-take" });
+    expect(screen.getByTestId("rd-take-control")).toBeDisabled();
+    expect(screen.getByTestId("rd-view-only-take")).toBeDisabled();
+
+    await act(async () => answerTake({ granted: false, ownerId: "viewer-2" }));
+    expect(screen.getByTestId("rd-take-control")).toBeEnabled();
+    expect(screen.getByTestId("rd-toolbar-notice")).toHaveTextContent("The host didn't give you control.");
+    expect(screen.getByTestId("rd-view-only")).toBeInTheDocument();
+  });
+
+  it("lifts held keys before releasing control, then may still type", async () => {
+    controlBackend("rd-control-release", { cmd_rd_release_control: () => ({ released: true }) });
+    const { canvas } = await connectPane();
+    act(() => channels[0].onmessage(ownerFrame("viewer-1", true)));
+    fireEvent.keyDown(canvas, { code: "ShiftLeft", key: "Shift", shiftKey: true });
+    await waitFor(() => expect(sentInputEvents()).toHaveLength(1));
+
+    fireEvent.click(screen.getByTestId("rd-release-control"));
+    await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_release_control", { rdSessionId: "rd-control-release" }));
+    await waitFor(() => expect(sentInputEvents()).toContainEqual({ kind: "key", code: "ShiftLeft", down: false }));
+    const order = invoke.mock.calls.map(([command]) => command);
+    expect(order.lastIndexOf("cmd_rd_input")).toBeLessThan(order.indexOf("cmd_rd_release_control"));
+
+    act(() => channels[0].onmessage(ownerFrame("", false)));
+    expect(screen.queryByTestId("rd-view-only")).not.toBeInTheDocument();
+    expect(screen.getByTestId("rd-take-control")).toBeInTheDocument();
+  });
+
+  it("sends input and offers control while nobody owns it", async () => {
+    controlBackend("rd-control-free", { cmd_rd_take_control: () => ({ granted: true, ownerId: "viewer-1" }) });
+    const { canvas } = await connectPane();
+    act(() => channels[0].onmessage(ownerFrame(null, false)));
+    expect(screen.queryByTestId("rd-view-only")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("rd-view-only-badge")).not.toBeInTheDocument();
+    fireEvent.keyDown(canvas, { code: "ShiftLeft", key: "Shift", shiftKey: true });
+    await waitFor(() => expect(sentInputEvents()).toMatchObject([{ kind: "key", code: "ShiftLeft", down: true }]));
+
+    expect(screen.getByTestId("rd-take-control")).toBeEnabled();
+    await act(async () => fireEvent.click(screen.getByTestId("rd-take-control")));
+    expect(invoke).toHaveBeenCalledWith("cmd_rd_take_control", { rdSessionId: "rd-control-free" });
+  });
+
+  it("is view-only and offers control while someone else owns it", async () => {
+    controlBackend("rd-control-other");
+    const { canvas } = await connectPane();
+    act(() => channels[0].onmessage(ownerFrame("someone-else", false)));
+    expect(screen.getByTestId("rd-view-only")).toHaveAttribute("data-reason", "not-owner");
+    expect(screen.getByTestId("rd-take-control")).toBeEnabled();
+    expect(screen.getByTestId("rd-view-only-take")).toBeEnabled();
+    fireEvent.keyDown(canvas, { code: "ShiftLeft", key: "Shift", shiftKey: true });
+
+    // Input is sent in order, so a leaked key above would come before this one.
+    act(() => channels[0].onmessage(ownerFrame("viewer-1", true)));
+    fireEvent.keyDown(canvas, { code: "ControlLeft", key: "Control", ctrlKey: true });
+    await waitFor(() => expect(sentInputEvents()).toHaveLength(1));
+    expect(sentInputEvents()).toMatchObject([{ kind: "key", code: "ControlLeft", down: true }]);
+  });
+
+  it("offers no take button to a viewer the host never lets type", async () => {
+    controlBackend("rd-control-watch");
+    await connectPane();
+    act(() => channels[0].onmessage(metaFrame({ inputAllowed: false, controlOwner: { ownerId: "viewer-2", isYou: false } })));
+    expect(screen.getByTestId("rd-view-only")).toHaveAttribute("data-reason", "not-allowed");
+    expect(screen.getByTestId("rd-view-only-badge")).toBeInTheDocument();
+    expect(screen.queryByTestId("rd-take-control")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("rd-view-only-take")).not.toBeInTheDocument();
+  });
+});
 
 describe("RemoteDesktopPane Pointer Lock", () => {
   it("forwards relative motion while locked and drops the lock plus held keys on blur", async () => {
@@ -1524,6 +1657,8 @@ describe("RemoteDesktopPane toolbar and stats HUD wiring", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Toggle stats overlay" }));
     expect(await screen.findByTestId("remote-desktop-stats-overlay")).toBeInTheDocument();
+    act(() => channels[0].onmessage(metaFrame({ route: "relay", routeReason: "direct probe failed" })));
+    expect(screen.getByTestId("remote-desktop-stream-path")).toHaveTextContent("Relay (direct probe failed)");
 
     fireEvent.click(screen.getByRole("tab", { name: "Competitive" }));
     await waitFor(() => expect(invoke).toHaveBeenCalledWith("cmd_rd_set_options", {
@@ -1540,6 +1675,31 @@ describe("RemoteDesktopPane toolbar and stats HUD wiring", () => {
       volume: 1,
     }));
     await waitFor(() => expect(window.localStorage.getItem(RD_AUDIO_MUTED_STORAGE_KEY)).toBe("true"));
+  });
+
+  it("names the relay reason beside the route without opening stats, and none on a direct path", async () => {
+    await connectPane();
+    act(() => channels[0].onmessage(metaFrame({ route: "relay", routeReason: "direct probe failed" })));
+    expect(screen.queryByTestId("remote-desktop-stats-overlay")).toBeNull();
+    expect(screen.getByTestId("rd-route-badge").textContent).toBe("Relay · direct probe failed");
+
+    // Only the reason changes here.
+    act(() => channels[0].onmessage(metaFrame({ route: "relay", routeReason: "direct stalled" })));
+    expect(screen.getByTestId("rd-route-badge").textContent).toBe("Relay · direct stalled");
+
+    // The controls stay expanded until the first picture arrives.
+    act(() => channels[0].onmessage(nativePresentedFrame(400, 200)));
+    fireEvent.click(screen.getByTestId("rd-controls-minimize"));
+    const collapsed = screen.getByTestId("rd-collapsed-route-badge");
+    expect(collapsed.textContent).toBe("Relay · direct stalled");
+
+    act(() => channels[0].onmessage(metaFrame({ route: "relay", routeReason: null })));
+    expect(collapsed.textContent).toBe("Relay");
+
+    // The backend also names why a path is direct; that is not a fallback.
+    act(() => channels[0].onmessage(metaFrame({ route: "direct", routeReason: "direct upgraded" })));
+    expect(collapsed.textContent).toBe("Direct");
+    expect(screen.getByTestId("rd-route-badge").textContent).toBe("Direct");
   });
 
   it("lists audio output devices when Session details open and switches output device", async () => {
@@ -2274,6 +2434,134 @@ describe("RemoteDesktopPane IME proxy, caps, fullscreen and control layout", () 
       expect(viewport.scrollTop).toBeLessThan(100);
     } finally {
       rafSpy.mockRestore();
+    }
+  });
+
+  it("auto-retries with capped backoff after an established session drops and shows only Reconnecting…", async () => {
+    vi.useFakeTimers();
+    try {
+      let connects = 0;
+      invoke.mockImplementation(async (command: string) => {
+        if (command === "cmd_rd_connect") {
+          connects += 1;
+          if (connects === 2) throw { code: "RD_HOST_OFFLINE", message: "socket reset", details: {} };
+          return { rdSessionId: `rd-${connects}` };
+        }
+        return undefined;
+      });
+
+      render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
+      await act(async () => { await Promise.resolve(); });
+      expect(connects).toBe(1);
+      act(() => channels[0].onmessage(statusFrame("connected")));
+
+      // Dropping an established stream shows the Reconnecting… spinner with no reason, label, or Retry button.
+      act(() => channels[0].onmessage(statusFrame("ended", "EOF on relay")));
+      const overlay = screen.getByTestId("remote-desktop-overlay");
+      expect(screen.getByTestId("remote-desktop-status")).toHaveTextContent("Reconnecting…");
+      expect(overlay).not.toHaveTextContent("EOF on relay");
+      expect(overlay).not.toHaveTextContent("Studio");
+      expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
+
+      // First retry after 1s fails with transient offline; stays Reconnecting… and backs off to 2s.
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(connects).toBe(2);
+      expect(screen.getByTestId("remote-desktop-status")).toHaveTextContent("Reconnecting…");
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_999); });
+      expect(connects).toBe(2);
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+      expect(connects).toBe(3);
+
+      act(() => channels[channels.length - 1].onmessage(statusFrame("connected")));
+      expect(screen.getByTestId("remote-desktop-pane")).toHaveAttribute("data-rd-state", "connected");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops auto-retrying on non-retryable refusal and never auto-retries after user disconnect or first-connect failure", async () => {
+    vi.useFakeTimers();
+    try {
+      // 1. First-connect refusal must not auto-retry.
+      let connects = 0;
+      invoke.mockImplementation(async (command: string) => {
+        if (command === "cmd_rd_connect") {
+          connects += 1;
+          throw { code: "RD_HOST_OFFLINE", message: "raw backend trace", details: {} };
+        }
+        return undefined;
+      });
+      const first = render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
+      await act(async () => { await Promise.resolve(); });
+      expect(connects).toBe(1);
+      expect(screen.getByTestId("remote-desktop-status")).toHaveTextContent("offline or unreachable");
+      expect(screen.getByRole("button", { name: "Reconnect" })).toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(connects).toBe(1);
+      first.unmount();
+
+      // 2. Established session that hits a permission error on retry stops and shows the plain error.
+      connects = 0;
+      invoke.mockImplementation(async (command: string) => {
+        if (command === "cmd_rd_connect") {
+          connects += 1;
+          if (connects === 1) return { rdSessionId: "rd-1" };
+          throw { code: "RD_PERMISSION_REQUIRED", message: "CGPreflightScreenCaptureAccess denied", details: {} };
+        }
+        return undefined;
+      });
+      const second = render(<RemoteDesktopPane hostId="host-2" label="Lab" visible />);
+      await act(async () => { await Promise.resolve(); });
+      act(() => channels[channels.length - 1].onmessage(statusFrame("connected")));
+      act(() => channels[channels.length - 1].onmessage(statusFrame("ended")));
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(connects).toBe(2);
+      expect(screen.getByTestId("remote-desktop-status")).toHaveTextContent("The machine has not granted remote desktop access to this device.");
+      expect(screen.getByRole("button", { name: "Reconnect" })).toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      expect(connects).toBe(2);
+      second.unmount();
+
+      // 3. Established session that hits an update-required error on retry stops auto-retrying.
+      connects = 0;
+      invoke.mockImplementation(async (command: string) => {
+        if (command === "cmd_rd_connect") {
+          connects += 1;
+          if (connects === 1) return { rdSessionId: "rd-upgrade-1" };
+          throw { code: "DAEMON_UPGRADE_REQUIRED", message: "daemon protocol too old", details: {} };
+        }
+        return undefined;
+      });
+      const upgradeView = render(<RemoteDesktopPane hostId="host-upgrade" label="Build" visible />);
+      await act(async () => { await Promise.resolve(); });
+      act(() => channels[channels.length - 1].onmessage(statusFrame("connected")));
+      act(() => channels[channels.length - 1].onmessage(statusFrame("ended")));
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(connects).toBe(2);
+      expect(screen.getByRole("button", { name: "Reconnect" })).toBeInTheDocument();
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      expect(connects).toBe(2);
+      upgradeView.unmount();
+
+      // 4. Explicit user disconnect never auto-retries.
+      connects = 0;
+      invoke.mockImplementation(async (command: string) => {
+        if (command === "cmd_rd_connect") {
+          connects += 1;
+          return { rdSessionId: `rd-${connects}` };
+        }
+        return undefined;
+      });
+      render(<RemoteDesktopPane hostId="host-3" label="Desk" visible />);
+      await act(async () => { await Promise.resolve(); });
+      act(() => channels[channels.length - 1].onmessage(statusFrame("connected")));
+      fireEvent.click(screen.getByTestId("rd-disconnect-btn"));
+      fireEvent.click(screen.getByRole("button", { name: "End session" }));
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(connects).toBe(1);
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

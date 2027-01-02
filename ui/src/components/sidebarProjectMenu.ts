@@ -4,6 +4,7 @@ import { isExternalWorktreePromptMuted, setExternalWorktreePromptMuted } from ".
 import { copyTextToClipboard } from "../lib/clipboard";
 import { openContextMenu, type NativeMenuEntry } from "../lib/contextMenu";
 import { revealPath, type RegisteredProject } from "../lib/tauri";
+import { toastError } from "../lib/toastError";
 import { buildProjectRowActions } from "./sidebar/projectRowActions";
 import { fileManagerActionLabel } from "./WorktreeList";
 
@@ -57,7 +58,7 @@ export function openProjectMenu(
       else if (id === "past-conversations") actions.onOpenHistory?.();
       else if (id === "reveal" && !remote) {
         revealPath(project.repoRoot).catch((err: unknown) => {
-          toast.error(`Failed to reveal path: ${err instanceof Error ? err.message : String(err)}`);
+          toastError(err, "Couldn't open that folder.");
         });
       } else if (id === "copy-path") {
         void copyTextToClipboard(project.repoRoot).then((ok) => {

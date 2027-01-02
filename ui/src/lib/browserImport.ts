@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 
+
 /** Data a browser import can bring over. */
 export type BrowserImportType = "bookmarks" | "history" | "cookies" | "passwords";
 
@@ -118,7 +119,9 @@ const TYPE_ERROR_MESSAGES: Record<string, string> = {
 export function describeBrowserImportResult(result: BrowserImportTypeResult): string {
   const label = browserImportTypeLabel(result.type);
   if (result.error) {
-    const reason = TYPE_ERROR_MESSAGES[result.error.code] ?? result.error.message;
+    const reason =
+      TYPE_ERROR_MESSAGES[result.error.code] ??
+      "Couldn't import this data.";
     return `${label}: ${reason}`;
   }
   const duplicates = result.duplicates ? `, ${result.duplicates} already in Ferryx` : "";
@@ -140,12 +143,9 @@ const RUN_ERROR_MESSAGES: Record<string, string> = {
 /** The message for a whole-command failure (`BROWSER_IMPORT_FAILED` + `details.reason`). */
 export function formatBrowserImportError(error: unknown): string {
   if (error && typeof error === "object") {
-    const record = error as { code?: unknown; message?: unknown; details?: { reason?: unknown } };
+    const record = error as { details?: { reason?: unknown } };
     const reason = typeof record.details?.reason === "string" ? record.details.reason : null;
     if (reason && RUN_ERROR_MESSAGES[reason]) return RUN_ERROR_MESSAGES[reason];
-    if (typeof record.message === "string" && record.message.trim()) return record.message.trim();
-    if (typeof record.code === "string") return record.code;
   }
-  if (typeof error === "string" && error.trim()) return error.trim();
   return "Import failed.";
 }

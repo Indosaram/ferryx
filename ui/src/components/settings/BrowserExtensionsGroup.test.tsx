@@ -173,7 +173,7 @@ describe("BrowserExtensionsGroup", () => {
     fireEvent.click(within(alpha).getByTestId("browser-extension-remove"));
     fireEvent.click(within(alpha).getByTestId("browser-extension-remove-confirm-yes"));
     const cancelled = await within(alpha).findByTestId("browser-extension-error");
-    expect(cancelled).toHaveAttribute("role", "alert");
+    expect(within(cancelled).getByRole("alert")).toBeInTheDocument();
     expect(cancelled).toHaveAttribute("data-reason", "cancelled");
     expect(within(await row("bbb")).queryByTestId("browser-extension-error")).toBeNull();
 
@@ -226,10 +226,14 @@ describe("BrowserExtensionsGroup", () => {
     expect(screen.queryByTestId("browser-extensions-install-engine")).toBeNull();
   });
 
-  it("shows the structured error message in an alert", async () => {
+  it("shows a plain error in an alert with raw details hidden behind Details", async () => {
     ext.listBrowserExtensions.mockRejectedValue({ code: "INTERNAL_ERROR", message: "profile is locked", details: {} });
     render(<BrowserExtensionsGroup />);
-    expect(await screen.findByRole("alert")).toBeInTheDocument();
-    expect(screen.getByTestId("browser-extensions-error")).toHaveTextContent("profile is locked");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toBeInTheDocument();
+    const errorEl = screen.getByTestId("browser-extensions-error");
+    expect(errorEl.querySelector("span")).toHaveTextContent("Couldn't load extensions.");
+    expect(errorEl.querySelector("span")).not.toHaveTextContent("profile is locked");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("INTERNAL_ERROR: profile is locked");
   });
 });

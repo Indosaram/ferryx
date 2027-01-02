@@ -66,8 +66,22 @@ vi.mock("./BrowserPane", () => ({
 }));
 
 vi.mock("./FilePreviewPane", () => ({
-  FilePreviewPane: ({ path, visible }: { path: string; visible?: boolean }) => (
-    <div data-testid="file-preview-pane" data-path={path} data-visible={String(visible)} />
+  FilePreviewPane: ({
+    path,
+    visible,
+    paneDragHandle,
+  }: {
+    path: string;
+    visible?: boolean;
+    paneDragHandle?: { trailingActions?: React.ReactNode };
+  }) => (
+    <div data-testid="file-preview-pane" data-path={path} data-visible={String(visible)}>
+      {paneDragHandle ? (
+        <div data-testid="pane-toolbar" data-dnd-type="pane">
+          {paneDragHandle.trailingActions}
+        </div>
+      ) : null}
+    </div>
   ),
 }));
 
@@ -361,20 +375,19 @@ describe("TerminalSplitView mixed terminal and browser pane layout", () => {
     const browserToolbar = within(paneLeaves[1]).getByTestId("pane-toolbar");
     expect(within(browserToolbar).queryByRole("button", { name: "Copy Debug Info" })).not.toBeInTheDocument();
 
-    // File leaf: no Copy Debug Info, and pane toolbar stays clear above its own file header bar
+    // File leaf: no Copy Debug Info, and pane toolbar merges into the unified 1-row file header
     const fileToolbar = within(paneLeaves[2]).getByTestId("pane-toolbar");
     expect(within(fileToolbar).queryByRole("button", { name: "Copy Debug Info" })).not.toBeInTheDocument();
-    expect(fileToolbar).toHaveClass("pointer-events-auto", "opacity-100", "h-5");
     const fileContent = within(paneLeaves[2]).getByTestId("pane-content");
     expect(fileContent).toHaveAttribute("data-pane-content-kind", "file");
-    expect(fileContent).toHaveAttribute("data-pane-toolbar-inset", "20");
-    expect(fileContent).toHaveClass("pt-5");
-    expect(fileContent.style.paddingTop).toBe("20px");
-    expect(fileContent.contains(fileToolbar)).toBe(false);
+    expect(fileContent).toHaveAttribute("data-pane-toolbar-inset", "0");
+    expect(fileContent).not.toHaveClass("pt-5");
+    expect(fileContent.style.paddingTop).toBe("");
+    expect(fileContent.contains(fileToolbar)).toBe(true);
     expect(within(paneLeaves[0]).getByTestId("pane-content")).toHaveAttribute("data-pane-toolbar-inset", "0");
   });
 
-  it("keeps standalone file tab preview content below the permanent pane toolbar strip", () => {
+  it("merges standalone file tab drag handle into the unified 1-row file header", () => {
     const tab: FileTab = {
       kind: "file",
       id: "tab-file-standalone",
@@ -404,12 +417,11 @@ describe("TerminalSplitView mixed terminal and browser pane layout", () => {
     const toolbar = screen.getByTestId("pane-toolbar");
     const content = screen.getByTestId("pane-content");
 
-    expect(toolbar).toHaveClass("pointer-events-auto", "opacity-100", "h-5");
     expect(content).toHaveAttribute("data-pane-content-kind", "file");
-    expect(content).toHaveAttribute("data-pane-toolbar-inset", "20");
-    expect(content).toHaveClass("pt-5");
-    expect(content.style.paddingTop).toBe("20px");
-    expect(content.contains(toolbar)).toBe(false);
+    expect(content).toHaveAttribute("data-pane-toolbar-inset", "0");
+    expect(content).not.toHaveClass("pt-5");
+    expect(content.style.paddingTop).toBe("");
+    expect(content.contains(toolbar)).toBe(true);
   });
 
   it.each<{ label: string; content: PaneContent }>([
@@ -503,8 +515,8 @@ describe("TerminalSplitView mixed terminal and browser pane layout", () => {
     const otherToolbar = within(paneLeaves[1]).getByTestId("pane-toolbar");
     const otherContent = within(paneLeaves[1]).getByTestId("pane-content");
     expect(otherContent).toHaveAttribute("data-pane-content-kind", label);
-    if (label === "browser") {
-      // Browser panes merge the pane drag handle into their unified top bar (zero separate inset).
+    if (label === "browser" || label === "file") {
+      // Browser and file panes merge the pane drag handle into their unified top bar (zero separate inset).
       expect(otherContent).toHaveAttribute("data-pane-toolbar-inset", "0");
       expect(otherContent).not.toHaveClass("pt-5");
       expect(otherContent.style.paddingTop).toBe("");

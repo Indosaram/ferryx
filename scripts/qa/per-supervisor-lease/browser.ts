@@ -245,14 +245,14 @@ try {
         await dialog.waitFor({ state: "hidden", timeout: WAIT });
         await page.locator(`[data-testid="supervisor-bot-switcher"][data-bot="${bot}"]`).first().waitFor({ state: "visible", timeout: WAIT });
         await page.waitForLoadState("networkidle").catch(() => undefined);
-        const broken = page.getByText("Couldn't read the supervisor panel");
+        const broken = page.getByTestId("supervisor-reconnecting");
         await page.getByText("Checking your computers").first().waitFor({ state: "hidden", timeout: WAIT });
         const readable = says.startsWith("Runs on");
         if (readable) await broken.first().waitFor({ state: "hidden", timeout: WAIT }).catch(() => undefined);
         await shot(`${bot}-opened`);
         if (readable && (await broken.count()) > 0) throw new Error(`${bot} is held, and its panel cannot be read for ${WAIT / 1000} s`);
         const text = (await page.locator("body").innerText()).replace(/\s+/g, " ").slice(0, 500);
-        opened.push({ bot, rows, rowHeight: target?.height ?? null, unreadable: await page.getByTestId("supervisor-bot-unreadable").allTextContents(), text });
+        opened.push({ bot, rows, rowHeight: target?.height ?? null, reconnecting: await broken.count(), text });
         if (!box || box.x < 0 || box.x + box.width > width) throw new Error(`the bot dialog is outside of the page: ${JSON.stringify(box)}`);
         if (options.isMobile && (target?.height ?? 0) < 44) throw new Error(`a bot row is ${target?.height} px high`);
       }

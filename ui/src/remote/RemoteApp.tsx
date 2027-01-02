@@ -1,6 +1,6 @@
 import { ChevronDown, LoaderCircle, MailPlus, Plus } from "lucide-react";
 import { turnWithoutHubContext } from "../lib/hubContext";
-import React, { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import React, { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Toaster } from "../components/ui/sonner";
 import { StopSupervisorDialog } from "../components/StopSupervisorDialog";
 import { createCoalescedRunner } from "./coalescedRunner";
@@ -43,6 +43,8 @@ import {
   setCachedDirectRoute,
   setHostTransportPreference,
 } from "../state/remoteHostStore";
+import { useSoftKeyboardOpen } from "../components/MobileKeyDock";
+import { subscribeSoftKeyboard, visibleViewport } from "../lib/softKeyboard";
 import { MobileHostDrawer } from "./MobileHostDrawer";
 import {
   contextName,
@@ -383,19 +385,21 @@ import { paneSelection, useRemotePaneMarks, WORKSPACE_VIEW_CAPABILITY } from "./
 import { AccountButton } from "./home/AccountButton";
 import { HOME_HEADER_ICON } from "./home/PhoneHomeHeader";
 import { optionForSession } from "./home/phoneHomeModel";
+import { PhoneHomeLayer } from "./home/PhoneHomeLayer";
 import { PhoneHomeView } from "./home/PhoneHomeView";
 import { SupervisorSessionStrip } from "./home/SupervisorSessionStrip";
 import { usePhoneChatPresence } from "./supervisorChat/phoneChatPresence";
 import { usePhoneNavigation } from "./home/usePhoneNavigation";
-import { edgeSwipeHostSupported, useEdgeSwipeBack } from "./home/useEdgeSwipeBack";
+import { edgeSwipeHostSupported, useEdgeSwipeBack, type EdgeSwipeUnderlay } from "./home/useEdgeSwipeBack";
 import { usePhoneSupervisor } from "./home/usePhoneSupervisor";
-import { usePhonePanel, type PanelActionResult } from "./supervisorPanel/usePhonePanel";
+import { usePhonePanel, type PanelActionResult, type PanelState } from "./supervisorPanel/usePhonePanel";
 import { usePhoneBots } from "./supervisorPanel/phoneBots";
 import { BotSwitcher } from "../components/supervisorBots/BotSwitcher";
 import type { SessionTriagePort } from "../lib/supervisorPanel/usePanelAttention";
 import {
   effectivePanelState,
-  noHubHostMessage,
+  NO_HUB_HOST_MESSAGE,
+  supervisorHeld,
   panelSessionTarget,
   pickSetupHost,
   pinPanelHost,
@@ -435,9 +439,11 @@ import {
   relayE2EState,
   REPAIR_REQUIRED,
 } from "./relayE2E";
-import { userFacingError } from "./userFacingError";
+import { ErrorNote } from "../components/ui/ErrorNote";
+import { reconnectingText } from "../lib/supervisorConnection";
+import { errorDetail, plainError, userFacingCode, userFacingError, type PlainError } from "../lib/userFacingError";
 import { CHAT_ALLOW_RESEND_LABEL } from "../lib/desktopChat";
-import { CHAT_NO_AGENT, CHAT_NO_READER as CHAT_NO_READER_WARNING, chatRefusedWithoutAgent } from "../lib/chatHostRefusal";
+import { chatNoAgentText, chatNoReaderText, chatRefusedWithoutAgent } from "../lib/chatHostRefusal";
 import { tr } from "../mail/app/i18n/language";
 import { checkoutBadges, checkoutProjectLabel } from "./chat/checkoutBadges";
 import { uploadTerminalImage } from "./terminalImagePaste";
@@ -612,20 +618,13 @@ export function selectionErrorMessage(error: unknown, machineName?: string | nul
     return `${name} reaches this project over SSH and can't start a terminal there. Open the project under the computer that hosts it, or start a terminal there first.`;
   }
   if (error instanceof SelectionFailure && error.code === "AGENT_LAUNCH_CAPABILITY_MISSING") {
-    return `Update Ferryx on ${name || "your computer"} to start a chat`;
+    const target = name || "your computer";
+    return `Update Ferryx on ${target} to start a chat`;
   }
   if (error instanceof SelectionFailure) {
-    const detail = error.detail?.trim();
-    if (
-      (error.code === "AGENT_NOT_INSTALLED" || error.code === "AGENT_LAUNCH_UNSUPPORTED") &&
-      detail &&
-      detail !== error.code
-    ) {
-      return detail;
-    }
     return SELECTION_FAILURE_COPY[error.code];
   }
-  return userFacingError(error, { action: "open this worktree" });
+  return userFacingError(error, { lead: "Couldn't open this worktree." });
 }
 
 /** One plain sentence per picker failure cause, naming the computer that failed; machine codes
@@ -635,8 +634,14 @@ function pickerFailureMessage(status: {
   machine: { displayName: string; machineId: string; platform?: string };
 }): string {
   const code = status.errorCode ?? null;
-  if (code === "UNAUTHORIZED") return "You were signed out. Sign in again to see your worktrees.";
-  return userFacingError({ code: code ?? undefined }, { action: `load worktrees from ${machineDisplayLabel(status.machine)}` });
+  if (code === "UNAUTHORIZED") {
+    return "You were signed out. Sign in again to see your worktrees.";
+  }
+  const machine = machineDisplayLabel(status.machine);
+  return userFacingError(
+    { code: code ?? undefined },
+    { lead: `Couldn't load worktrees from ${machine}.` },
+  );
 }
 
 /** The worktree name a typed label becomes: lowercase letters, numbers and single dashes. */
@@ -721,23 +726,35 @@ const MACHINE_KEY_CHANGED_FAILURE: ReconnectFailure = {
 /** What the connection strip offers besides its sentence; null means no button helps right now. */
 type ReconnectAction =
   | { readonly kind: "sign-in"; readonly label: string }
-  | { readonly kind: "retry-machine"; readonly label: string }
-  | { readonly kind: "reconnect"; readonly label: string }
   | { readonly kind: "retry-direct"; readonly label: string }
   | { readonly kind: "use-relay"; readonly label: string };
 
 type ConnectionStripModel = {
   readonly text: string;
+  readonly spinner?: boolean;
   readonly action: ReconnectAction | null;
   /** A second, explicit choice; a forced direct route never falls back to the relay by itself. */
   readonly secondaryAction?: ReconnectAction;
 };
 
+/** Capped exponential backoff for transient account-tunnel reconnect failures. */
+const TUNNEL_AUTO_RETRY_BASE_MS = 3_000;
+const TUNNEL_AUTO_RETRY_MAX_MS = 30_000;
+const TUNNEL_RETRY_AFTER_CAP_MS = 300_000;
+
+function tunnelAutoRetryDelayMs(attempt: number, retryAfterSeconds?: number): number {
+  const backoffMs = Math.min(TUNNEL_AUTO_RETRY_MAX_MS, TUNNEL_AUTO_RETRY_BASE_MS * 2 ** Math.min(attempt, 4));
+  if (typeof retryAfterSeconds === "number" && Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0) {
+    return Math.max(backoffMs, Math.min(TUNNEL_RETRY_AFTER_CAP_MS, Math.ceil(retryAfterSeconds * 1000)));
+  }
+  return backoffMs;
+}
+
 /**
- * The sentence and the single action a stalled connection offers. The reason decides both, so a
- * signed-out session never renders a useless "Reconnect" and an offline computer keeps the copy
- * that names it. Account mode passes a structured failure; a direct/paired link passes none and
- * reports only that its events socket has been down long enough to matter.
+ * The sentence and the single action a stalled connection offers. Transient loss (offline, dropped
+ * direct link, unreachable computer, transport error, rate limit) always shows only the reconnecting
+ * spinner while the app retries automatically. Failures waiting cannot fix (expired sign-in, changed
+ * security key, unlinked computer, plan limit, refused direct route) state the cause and action.
  */
 function connectionStrip(input: {
   readonly health: "connected" | "reconnecting" | "offline";
@@ -746,33 +763,24 @@ function connectionStrip(input: {
   readonly directLinkDown: boolean;
 }): ConnectionStripModel | null {
   if (input.health === "connected") return null;
-  if (input.health === "offline") {
-    return { text: "You're offline. Ferryx reconnects when you're back online.", action: null };
-  }
+  const reconnecting: ConnectionStripModel = { text: reconnectingText(), spinner: true, action: null };
+  if (input.health === "offline") return reconnecting;
   const failure = input.failure;
   if (failure === null) {
-    // No outcome recorded: either a reconnect is still running, or a direct link lost its socket.
-    return input.directLinkDown
-      ? { text: "The connection to your computer dropped.", action: { kind: "reconnect", label: "Reconnect" } }
-      : { text: `Reconnecting to ${input.machineName}...`, action: null };
+    // Transient reconnect in flight, or a direct/paired link whose events socket is retrying.
+    return input.directLinkDown ? reconnecting : reconnecting;
   }
-  const retry: ReconnectAction = { kind: "retry-machine", label: "Retry" };
-  const reconnect: ReconnectAction = { kind: "reconnect", label: "Reconnect" };
   const signIn: ReconnectAction = { kind: "sign-in", label: "Sign in again" };
   switch (failure.code) {
     case "UNAUTHORIZED":
-      return { text: `Your session expired. Sign in again to reconnect to ${input.machineName}.`, action: signIn };
+      return {
+        text: `Your session expired. Sign in again to reconnect to ${input.machineName}.`,
+        action: signIn,
+      };
     case "MACHINE_KEY_CHANGED":
       return {
         text: `${input.machineName}'s security key changed. Sign in again to pair this phone with it.`,
         action: signIn,
-      };
-    case "RATE_LIMITED":
-      return {
-        text: failure.retryAfterSeconds
-          ? `Too many reconnect attempts. Try ${input.machineName} again in ${failure.retryAfterSeconds}s.`
-          : `Too many reconnect attempts. Wait a moment, then try ${input.machineName} again.`,
-        action: { kind: "reconnect", label: "Retry" },
       };
     case "DIRECT_ROUTE_UNAVAILABLE":
       return {
@@ -780,14 +788,17 @@ function connectionStrip(input: {
         action: { kind: "retry-direct", label: "Retry direct" },
         secondaryAction: { kind: "use-relay", label: "Use relay" },
       };
-    case "MACHINE_OFFLINE":
-      return { text: `${input.machineName} is offline.`, action: retry };
     case "MISSING_MACHINE":
-      return { text: `${input.machineName} is no longer linked to this account.`, action: signIn };
+      return {
+        text: `${input.machineName} is no longer linked to this account.`,
+        action: signIn,
+      };
     case "PLAN_LIMIT":
-      return { text: failure.message, action: null };
+      return { text: userFacingError({ code: "PLAN_LIMIT" }), action: null };
+    case "RATE_LIMITED":
+    case "MACHINE_OFFLINE":
     case "TRANSPORT_ERROR":
-      return { text: `Couldn't reconnect to ${input.machineName}.`, action: reconnect };
+      return reconnecting;
     default: {
       const unreachable: never = failure.code;
       return unreachable;
@@ -1062,7 +1073,7 @@ const CONNECTION_HEALTH_LABEL = {
   connected: "Connected",
   reconnecting: "Reconnecting...",
   offline: "Offline",
-} as const;
+};
 
 function directCandidate(type: "lan" | "tailscale", value: unknown): CandidateEndpoint | null {
   const url = normalizeDirectCandidateOrigin(value);
@@ -1632,7 +1643,8 @@ const CHAT_ROW_OUTCOME_UNKNOWN_WARNING =
 const CHAT_STOP_REFUSED_WARNING =
   "Stop isn't available for this agent here, so nothing was sent. Open the terminal and press Ctrl-C to interrupt it.";
 const CHAT_QUEUE_POLL_MS = 2_000;
-const CHAT_STOP_FAILED_WARNING = "The stop request was not delivered.";
+const CHAT_STOP_FAILED_WARNING = "The stop request was not delivered. Try again.";
+const CHAT_STOP_WARNINGS: readonly string[] = [CHAT_STOP_REFUSED_WARNING, CHAT_STOP_FAILED_WARNING];
 const CHAT_HELD_WARNING = "Not sent: answer with one of the options above.";
 const CHAT_AMBIGUOUS_ANSWER_WARNING = "That answer did not name exactly one option, so it was not sent.";
 const CHAT_NO_SESSION_WARNING = "This session is not attached yet, so nothing was sent.";
@@ -1644,11 +1656,28 @@ const CHAT_HELD_REMOVED_NOTICE = "Held message removed.";
 /** How long a removed held message can be brought back. */
 const CHAT_HELD_UNDO_MS = 5000;
 
-/** A file refusal as one plain sentence: the limit codes name the limit, nothing else leaks. */
-function chatAttachErrorMessage(error: unknown): string {
-  const code = error && typeof error === "object" && "code" in error ? (error as { code?: unknown }).code : undefined;
-  return referenceFileLimitMessage(code) ?? userFacingError(error, { action: "attach that file" });
+/** A file refusal as one plain sentence (the limit codes name the limit, nothing else leaks), and
+    whether only this file is at fault, so the rest of the pick can still go through. */
+function chatAttachFailure(error: unknown): { readonly message: string; readonly fileOnly: boolean } {
+  const { code, details } = (error && typeof error === "object" ? error : {}) as { code?: unknown; details?: unknown };
+  const limit = referenceFileLimitMessage(code, details);
+  return {
+    message: limit ?? userFacingError(error, { lead: "Couldn't attach that file." }),
+    fileOnly: limit !== null && (details as { limit?: unknown } | undefined)?.limit !== "fileCount",
+  };
 }
+
+const CHAT_ATTACH_NAMES_SHOWN = 3;
+/** Names the files left out of a pick of several; a single file needs no name. */
+function chatAttachErrorText(picked: number, skipped: readonly string[], messages: ReadonlySet<string>): string {
+  const reasons = [...messages].join(" ");
+  if (picked === 1) return reasons;
+  const more = skipped.length - CHAT_ATTACH_NAMES_SHOWN;
+  const names = skipped.slice(0, CHAT_ATTACH_NAMES_SHOWN).join(", ");
+  return `Not attached: ${names}${more > 0 ? ` and ${more} more` : ""}. ${reasons}`;
+}
+
+const NO_CHAT_WARNINGS: readonly string[] = [];
 
 /** The reference-chat page size for the newest read and for an older page. */
 const CHAT_HISTORY_PAGE_LIMIT = 200;
@@ -2379,23 +2408,22 @@ export const RemoteHostConnection: React.FC<{
   /** The events effect's own recovery: re-dials a dead socket or re-reads state on a live one. */
   const eventsReconnectRef = useRef<(() => void) | null>(null);
   const creationSessionsRef = useRef<Set<string> | null>(null);
-  /* The one owner of the soft-keyboard layout: the root follows the visual viewport's height and
-     its offset, so iOS scrolling the layout viewport under the keyboard never hides the top bar or
-     the composer. No focused-field scrolling: the composer docks above the keyboard by layout. */
-  const [visualViewportBox, setVisualViewportBox] = useState(() =>
-    window.visualViewport ? { height: window.visualViewport.height, top: window.visualViewport.offsetTop } : null,
-  );
-  useEffect(() => {
-    const viewport = window.visualViewport;
-    if (!viewport) return;
-    const update = () => setVisualViewportBox({ height: viewport.height, top: viewport.offsetTop });
-    viewport.addEventListener("resize", update);
-    viewport.addEventListener("scroll", update);
-    return () => {
-      viewport.removeEventListener("resize", update);
-      viewport.removeEventListener("scroll", update);
+  /* The one owner of the soft-keyboard layout: the root follows the visible height and its offset,
+     so iOS scrolling the layout viewport under the keyboard never hides the top bar or the
+     composer. No focused-field scrolling: the composer docks above the keyboard by layout. Written
+     to the element, not to state: the height changes on every frame of the keyboard's slide. */
+  const [root, setRoot] = useState<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    if (!root) return;
+    const update = () => {
+      const box = visibleViewport();
+      if (!box) return;
+      Object.assign(root.style, { position: "fixed", left: "0px", right: "0px", top: `${box.top}px`, height: `${box.height}px` });
     };
-  }, []);
+    update();
+    return subscribeSoftKeyboard(update);
+  }, [root]);
+  const softKeyboardOpen = useSoftKeyboardOpen();
   const [hostDrawerOpen, setHostDrawerOpen] = useState(false);
   // Chat is the default at EVERY width: the terminal is a mode the user asks for, never the
   // landing surface of a phone or a desktop. One owner decides the mode, so no nested drawer
@@ -2855,7 +2883,7 @@ export const RemoteHostConnection: React.FC<{
       },
     };
   }, [directHostRows, heldPick, publishedModel]);
-  const [paneRetry, setPaneRetry] = useState<{ sessionId: string; pending: boolean; error: string | null } | null>(null);
+  const [paneRetry, setPaneRetry] = useState<{ sessionId: string; pending: boolean; error: PlainError | string | null } | null>(null);
   /** The pane being retried, under its current id. */
   const paneRetryInFlightRef = useRef<string | null>(null);
   const heldPickRef = useRef(heldPick);
@@ -3366,8 +3394,9 @@ export const RemoteHostConnection: React.FC<{
           current.filter((item) => item.browserId !== updated.browserId),
         );
       } catch (err) {
-        const message = err instanceof Error ? err.message : "Failed to update browser handoff";
-        setHandoffErrorMessage(message);
+        setHandoffErrorMessage(
+          userFacingError(err, { lead: "Couldn't update the browser handoff." }),
+        );
       } finally {
         setHandoffBusyBrowserId((current) => (current === browserId ? null : current));
       }
@@ -4109,8 +4138,25 @@ export const RemoteHostConnection: React.FC<{
     let retry: ReturnType<typeof setTimeout> | null = null;
     let attempt = 0;
     let disposed = false;
+    let permanentStop = false;
     let connecting = false;
     let eventsOpened = false;
+    const NON_RETRYABLE_EVENTS_CODES = new Set([
+      "UNAUTHORIZED",
+      "FORBIDDEN",
+      "MACHINE_KEY_CHANGED",
+      "REPAIR_REQUIRED",
+      "DEVICE_REVOKED",
+      "E2E_REQUIRED",
+      "E2E_UNSUPPORTED",
+      "DAEMON_UPDATE_REQUIRED",
+      "DAEMON_UPGRADE_REQUIRED",
+      "UPDATE_REQUIRED",
+      "UNSUPPORTED",
+      "HOST_UNKNOWN",
+      "MISSING_MACHINE",
+      "PLAN_LIMIT",
+    ]);
     const abort = new AbortController();
     const onMessage = (raw: any) => {
       const text = typeof raw === "string"
@@ -4235,9 +4281,12 @@ export const RemoteHostConnection: React.FC<{
       if (selectionRequestAcceptedRef.current) void confirmSelection(pendingSelection);
     };
     const connect = async () => {
-      if (disposed || connecting) return;
+      if (disposed || permanentStop || connecting) return;
       connecting = true;
-      retry = null;
+      if (retry !== null) {
+        clearTimeout(retry);
+        retry = null;
+      }
       let current: WebSocket | TunnelWebSocket;
       try {
         if (activeTunnelConnection) {
@@ -4257,12 +4306,14 @@ export const RemoteHostConnection: React.FC<{
         if (error instanceof RelayRepairRequiredError) {
           // The relay only carries encrypted traffic and this device cannot encrypt to the host:
           // retrying cannot succeed, so surface the re-pair prompt and stop.
+          permanentStop = true;
           setRelayRepairErrorBase(transportBaseUrl);
           return;
         }
         if (isPermanentRelayE2EFailure(error)) {
           // A revoked device or a relay too old to carry ciphertext: retrying cannot succeed, so
           // stop and say why instead of re-dialing forever.
+          permanentStop = true;
           console.warn("Event socket connection refused", error);
           if (error.code === "UNAUTHORIZED") revokeHostDrafts();
           setRelayE2EStop({ base: transportBaseUrl, code: error.code });
@@ -4270,7 +4321,14 @@ export const RemoteHostConnection: React.FC<{
         }
         const limitState = planLimitStateFromError(error);
         if (limitState) {
+          permanentStop = true;
           handlePlanLimit(limitState);
+          return;
+        }
+        const errorCode = userFacingCode(error);
+        if (errorCode && NON_RETRYABLE_EVENTS_CODES.has(errorCode)) {
+          permanentStop = true;
+          console.warn("Event socket stopped on non-retryable error", error);
           return;
         }
         if (!activeTunnelConnection && transport.url !== relayUrl) rollbackTransport();
@@ -4320,6 +4378,7 @@ export const RemoteHostConnection: React.FC<{
         setEventsDownSince((since) => since ?? Date.now());
         const limitState = planLimitStateFromCloseEvent(event);
         if (limitState) {
+          permanentStop = true;
           handlePlanLimit(limitState);
           return;
         }
@@ -4332,9 +4391,12 @@ export const RemoteHostConnection: React.FC<{
       };
     };
     const recover = () => {
-      if (document.visibilityState === "hidden") return;
+      if (disposed || permanentStop || document.visibilityState === "hidden") return;
       if (!socket) {
-        if (retry !== null) clearTimeout(retry);
+        if (retry !== null) {
+          clearTimeout(retry);
+          retry = null;
+        }
         connect();
       } else {
         void refreshWorkspace();
@@ -4343,6 +4405,7 @@ export const RemoteHostConnection: React.FC<{
     // A socket held through a sleep or a lost network can be dead without ever reporting a close,
     // and then no state change arrives again. Its replacement opens with the current state.
     const replace = () => {
+      if (disposed || permanentStop) return;
       const held = socket;
       socket = null;
       held?.close();
@@ -5516,11 +5579,13 @@ export const RemoteHostConnection: React.FC<{
     [accountDiscovery.sessionInventories],
   );
   const panelUnsettled = !phoneHome && panelHostId === null ? phoneBots.unsettled : null;
-  const panelState = useMemo(
-    () => phoneBots.panelOverride ?? panelUnsettled ?? effectivePanelState(panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName, panelSessionTitles),
-    [phoneBots.panelOverride, panelUnsettled, panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName, panelSessionTitles],
-  );
   const setupHost = pickSetupHost(panelHostId, phoneSupervisor.machines);
+  // The supervisor runs on a computer this device cannot read yet: it is waited for, not set up again.
+  const panelAway = panelHostId === null && setupHost.kind === "none" && supervisorHeld(phoneSupervisor.host, phoneSupervisor.machines);
+  const panelState = useMemo<PanelState>(
+    () => phoneBots.panelOverride ?? panelUnsettled ?? (panelAway ? { kind: "reconnecting" } : effectivePanelState(panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName, panelSessionTitles)),
+    [phoneBots.panelOverride, panelUnsettled, panelAway, panelHostId, phonePanel.state, accountDiscovery.loading, panelHostName, panelSessionTitles],
+  );
   const onlineAccountMachines = accountDiscovery.machines.filter((m) => m.online);
   const panelComputerLabel =
     setupHost.kind === "host"
@@ -5533,13 +5598,13 @@ export const RemoteHostConnection: React.FC<{
   const panelTurnOn = async (): Promise<PanelActionResult> => {
     if (panelHostId !== null) return phonePanel.actions.turnOn();
     if (setupHost.kind !== "host") {
-      return { ok: false, stale: false, message: setupHost.kind === "none" ? noHubHostMessage(phoneSupervisor.host, phoneSupervisor.machines) : SEVERAL_HUB_HOSTS_MESSAGE };
+      return { ok: false, stale: false, message: setupHost.kind === "none" ? NO_HUB_HOST_MESSAGE : SEVERAL_HUB_HOSTS_MESSAGE };
     }
     const result = await phoneSupervisor.startHub(setupHost.machineId);
-    return result.kind === "ok" ? { ok: true } : { ok: false, stale: false, message: result.message };
+    return result.kind === "ok" ? { ok: true } : { ok: false, stale: false, message: userFacingError(result, { lead: "Couldn't turn on the supervisor." }), code: result.code };
   };
-  // The account supervisor lease. The wide remote shows a standby card per computer on standby
-  // and the holder's own warnings above the panel; the phone screen is only the chat, so there
+  // The account supervisor lease. The wide remote shows the archived goals to adopt and the
+  // connector warnings above the panel; the phone screen is only the chat, so there
   // the same news (and the archived goals to adopt) arrives as supervisor messages.
   // Lease news is about the computers that host the shown bot.
   const leaseSupervisor = phoneBots.routed
@@ -5552,11 +5617,6 @@ export const RemoteHostConnection: React.FC<{
   const panelLease = phoneHome ? null : supervisorLeaseCards(leaseSupervisor, false);
   const [decisionGoneAtMs, setDecisionGoneAtMs] = useState<number | null>(null);
   const phoneLeaseNotices = phoneHome ? supervisorLeaseNotices(leaseSupervisor) : [];
-  // A held bot out of reach says why it cannot be read; an unheld one says so as the panel error.
-  const botUnreadable = phoneBots.unreadable && phoneBots.panelOverride?.kind === "ready" ? (
-    <p role="status" data-testid="supervisor-bot-unreadable" className="text-phone-body text-status-warning">{phoneBots.unreadable}</p>
-  ) : null;
-  if (phoneHome && botUnreadable) phoneLeaseNotices.push({ key: "bot-unreadable", tone: "warning", body: botUnreadable });
   const botSwitcher = phoneBots.view && phoneBots.bot && phoneBots.directory ? (
     <BotSwitcher
       view={phoneBots.view}
@@ -5574,7 +5634,7 @@ export const RemoteHostConnection: React.FC<{
     phoneLeaseNotices.push({
       key: "no-supervisor-host",
       tone: "warning",
-      body: <p data-testid="supervisor-no-host" className="text-phone-body text-chat-foreground">{noHubHostMessage(phoneSupervisor.host, phoneSupervisor.machines)}</p>,
+      body: <p data-testid="supervisor-no-host" className="text-phone-body text-chat-foreground">{NO_HUB_HOST_MESSAGE}</p>,
     });
   }
   if (phoneHome && decisionGoneAtMs !== null) {
@@ -5816,6 +5876,26 @@ export const RemoteHostConnection: React.FC<{
       window.removeEventListener("offline", update);
     };
   }, []);
+  const tunnelAutoRetryAttemptRef = useRef(0);
+  useEffect(() => {
+    if (tunnelResume === "idle" || !activeTunnelConnection) {
+      tunnelAutoRetryAttemptRef.current = 0;
+      return;
+    }
+    if (tunnelResume !== "failed" || !tunnelResumeFailure || !browserOnline) return;
+    const code = tunnelResumeFailure.code;
+    if (code !== "MACHINE_OFFLINE" && code !== "TRANSPORT_ERROR" && code !== "RATE_LIMITED") return;
+    const delayMs = tunnelAutoRetryDelayMs(tunnelAutoRetryAttemptRef.current, tunnelResumeFailure.retryAfterSeconds);
+    const machineId = activeTunnelConnection.machine.machineId;
+    const timer = setTimeout(() => {
+      if (tunnelResumeInFlightRef.current) return;
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      tunnelAutoRetryAttemptRef.current = Math.min(tunnelAutoRetryAttemptRef.current + 1, 6);
+      if (code === "MACHINE_OFFLINE") void accountDiscoveryRef.current.retryMachine(machineId);
+      void resumeTunnel(true);
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [activeTunnelConnection, browserOnline, resumeTunnel, tunnelResume, tunnelResumeFailure]);
   const [eventsDownLong, setEventsDownLong] = useState(false);
   useEffect(() => {
     if (eventsDownSince === null) {
@@ -5830,7 +5910,9 @@ export const RemoteHostConnection: React.FC<{
     : tunnelResume !== "idle" || eventsDownLong || directRouteFailure !== null
       ? "reconnecting"
       : "connected";
-  const connectionMachineName = activeTunnelConnection ? machineDisplayLabel(activeTunnelConnection.machine) : "your computer";
+  const connectionMachineName = activeTunnelConnection
+    ? machineDisplayLabel(activeTunnelConnection.machine)
+    : "your computer";
   /* Several failures can be known at once (a refused resume, a forced direct route that did not
      answer); the strip names the one with the highest precedence. A transient one waits out its
      grace so a blip never flashes; a stale or changed credential shows at once. */
@@ -5852,8 +5934,8 @@ export const RemoteHostConnection: React.FC<{
     && (connectionFailureGraceMs(rankedFailure.code) === 0 || graceElapsedFor === rankedFailure)
     ? rankedFailure
     : null;
-  /* A paired/direct link has no account outcome to report: its stall is the events socket being
-     down long enough to matter, and its one action is re-dialing that socket. */
+  /* A paired/direct link has no account outcome to report: its events socket retries automatically
+     with capped backoff while the strip shows the reconnecting spinner. */
   const connectionStripModel = rankedFailure !== null && visibleFailure === null
     ? null
     : connectionStrip({
@@ -5881,18 +5963,6 @@ export const RemoteHostConnection: React.FC<{
         handleSignOut();
         return;
       }
-      case "retry-machine": {
-        const machineId = activeTunnelConnection?.machine.machineId;
-        if (!machineId) return;
-        // Re-probe discovery so the next resume finds the machine online, then reconnect now.
-        void accountDiscovery.retryMachine(machineId);
-        void resumeTunnel(true);
-        return;
-      }
-      case "reconnect":
-        if (isAccountMode) void resumeTunnel(true);
-        else eventsReconnectRef.current?.();
-        return;
       case "retry-direct":
         setDirectRouteFailure(null);
         setRouteRaceAttempt((attempt) => attempt + 1);
@@ -5908,6 +5978,7 @@ export const RemoteHostConnection: React.FC<{
     }
   };
   const phoneBack = phoneNav.back;
+  const phoneHomeLayerRef = useRef<EdgeSwipeUnderlay>(null);
   /** The worktree a phone tap is opening while its tunnel is acquired; shown at once on the Session screen. */
   const [phoneOpening, setPhoneOpening] = useState<string | null>(null);
   const openPhoneSessionRef = useRef<(option: AccountWorktreeOption) => void>(() => {});
@@ -5929,7 +6000,11 @@ export const RemoteHostConnection: React.FC<{
   }, [phoneBack, phoneSessionLost]);
   /* Edge swipe back on the Session screen, only where the app owns the left edge. */
   const [edgeSwipeHost] = useState(edgeSwipeHostSupported);
-  const sessionScreenRef = useEdgeSwipeBack({ enabled: phoneHome && edgeSwipeHost, onBack: phoneBack });
+  const sessionScreenRef = useEdgeSwipeBack({
+    enabled: phoneHome && edgeSwipeHost,
+    onBack: () => phoneBack({ instant: true }),
+    underlayRef: phoneHomeLayerRef,
+  });
   const activeMachineInventory = activeTunnelConnection
     ? accountDiscovery.sessionInventories[activeTunnelConnection.machine.machineId] ?? null
     : null;
@@ -5954,8 +6029,9 @@ export const RemoteHostConnection: React.FC<{
     if (paneRetryInFlightRef.current === sessionId) return;
     paneRetryInFlightRef.current = sessionId;
     setPaneRetry({ sessionId, pending: true, error: null });
-    let error: string | null = null;
+    let error: PlainError | string | null = null;
     let settledId = sessionId;
+    const retryLead = "Couldn't retry that terminal.";
     try {
       const path = `/api/v1/sessions/${encodeURIComponent(sessionId)}/restore`;
       const init = { method: "POST", headers: { Authorization: `Bearer ${token}` } };
@@ -5963,14 +6039,28 @@ export const RemoteHostConnection: React.FC<{
         ? tunnelRawToResponse(await activeTunnelConnection.transport.fetchLike(path, init))
         : await remoteFetch(transportBaseUrl, path, init);
       if (!response.ok) {
-        const body = (await response.json().catch(() => null)) as { error?: { code?: unknown; details?: unknown } } | null;
+        const body = (await response.json().catch(() => null)) as {
+          error?: { code?: unknown; details?: unknown; message?: unknown };
+        } | null;
         const code = typeof body?.error?.code === "string" ? body.error.code : null;
-        error = paneRetryRefusal(code, body?.error?.details, code ?? `HTTP ${response.status}`);
+        const rawFailure = {
+          code: code ?? undefined,
+          status: response.status,
+          message: typeof body?.error?.message === "string" ? body.error.message : `HTTP ${response.status}`,
+        };
+        if (code === "PANE_NOT_RESTORABLE" || code === "AGENT_SESSION_CONFLICT") {
+          error = {
+            text: paneRetryRefusal(code, body?.error?.details, userFacingError(rawFailure, { lead: retryLead })),
+            detail: errorDetail(rawFailure),
+          };
+        } else {
+          error = plainError(rawFailure, retryLead);
+        }
       } else {
         await refreshWorkspaceRef.current();
       }
     } catch (failure) {
-      error = failure instanceof Error ? failure.message : String(failure);
+      error = plainError(failure, retryLead);
     } finally {
       settledId = paneRetryInFlightRef.current ?? sessionId;
       paneRetryInFlightRef.current = null;
@@ -6251,7 +6341,10 @@ export const RemoteHostConnection: React.FC<{
     // Also outside the chat view and on an exited pane: an unknown or failed row must stay shown.
     enabled: chatGateway?.capabilities.includes(SEND_QUEUE_CAPABILITY) === true,
     pollMs: CHAT_QUEUE_POLL_MS,
-    onMigrationRefused: (_at, message) => setChatWarnings((prev) => withChatWarning(prev, message)),
+    onMigrationRefused: () => setChatWarnings((prev) => withChatWarning(
+      prev,
+      "Couldn't move queued messages to that computer.",
+    )),
   });
   // Every pane of this host with an on-device queue has it moved on connect, shown or not.
   const chatMigrationTargets: ReferenceTargetRef[] =
@@ -6267,8 +6360,24 @@ export const RemoteHostConnection: React.FC<{
     targets: chatMigrationTargets,
     call: chatQueueCall,
     enabled: chatGateway?.capabilities.includes(SEND_QUEUE_CAPABILITY) === true,
-    onRefused: (message) => setChatWarnings((prev) => withChatWarning(prev, message)),
+    onRefused: () => setChatWarnings((prev) => withChatWarning(
+      prev,
+      "Couldn't move queued messages to that computer.",
+    )),
   });
+  /** Says why nothing happened right above the message box, where the press was; the notes at the
+      top of the conversation are off screen for a reader at its end. */
+  const showChatRefusal = useCallback((message: string) => {
+    setChatComposerNotice(message);
+    setChatWarnings((prev) => withChatWarning(prev, message));
+  }, []);
+  const clearChatRefusals = useCallback((messages: readonly string[]) => {
+    setChatComposerNotice((notice) => (notice !== null && messages.includes(notice) ? null : notice));
+    setChatWarnings((prev) => (prev.some((warning) => messages.includes(warning))
+      ? prev.filter((warning) => !messages.includes(warning))
+      : prev));
+  }, []);
+  const chatQueueRefusalsRef = useRef(new Set<string>());
   /** Runs one queue request and says why when the host refuses it. */
   const requestChatQueue = useCallback(async (
     target: ReferenceTargetRef,
@@ -6280,11 +6389,19 @@ export const RemoteHostConnection: React.FC<{
       const refusal =
         reply.code === "FORBIDDEN"
           ? CHAT_VIEW_ONLY_WARNING
-          : reply.message;
-      setChatWarnings((prev) => withChatWarning(prev, refusal));
+          : userFacingError(
+              { code: reply.code },
+              { lead: "Couldn't update the message queue." },
+            );
+      chatQueueRefusalsRef.current.add(refusal);
+      if (chatTargetRef.current && sameReferenceTarget(chatTargetRef.current, target)) showChatRefusal(refusal);
+      else setChatWarnings((prev) => withChatWarning(prev, refusal));
+    } else {
+      clearChatRefusals([...chatQueueRefusalsRef.current, SEND_QUEUE_UNSUPPORTED]);
+      chatQueueRefusalsRef.current.clear();
     }
     return reply;
-  }, [runChatQueue]);
+  }, [clearChatRefusals, runChatQueue, showChatRefusal]);
   /** Queues a new chat's first message; the host types it once the agent is first idle. */
   const deliverLaunchPrompt = useCallback((target: ReferenceTargetRef, agentType: HarnessId, text: string) => {
     const keepInComposer = () => {
@@ -6867,7 +6984,7 @@ export const RemoteHostConnection: React.FC<{
       setChatWarnings((prev) =>
         withChatWarning(
           prev.filter((warning) => warning !== CHAT_REFRESH_WARNING && warning !== CHAT_UNAVAILABLE_WARNING),
-          CHAT_NO_READER_WARNING,
+          chatNoReaderText(),
         ),
       );
       return;
@@ -7041,7 +7158,7 @@ export const RemoteHostConnection: React.FC<{
               warning !== CHAT_REFRESH_WARNING &&
               warning !== CHAT_UNAVAILABLE_WARNING &&
               warning !== CHAT_NOT_STARTED_WARNING &&
-              warning !== CHAT_NO_READER_WARNING &&
+              warning !== chatNoReaderText() &&
               warning !== CHAT_RETENTION_WARNING,
           );
           const next = chatRetentionTruncatedRef.current
@@ -7348,11 +7465,11 @@ export const RemoteHostConnection: React.FC<{
       const text = rawText.trim();
       if (!text) return false;
       if (!target || !sessionId || !bearer) {
-        setChatWarnings((prev) => withChatWarning(prev, CHAT_NO_SESSION_WARNING));
+        showChatRefusal(CHAT_NO_SESSION_WARNING);
         return false;
       }
       if (text.length > REFERENCE_SUBMIT_MAX_CHARS) {
-        setChatWarnings((prev) => withChatWarning(prev, CHAT_SUBMIT_TOO_LONG_WARNING));
+        showChatRefusal(CHAT_SUBMIT_TOO_LONG_WARNING);
         return false;
       }
       if (heldId !== undefined) {
@@ -7471,7 +7588,11 @@ export const RemoteHostConnection: React.FC<{
             prev.filter(
               (warning) =>
                 warning !== CHAT_SEND_FAILED_WARNING &&
-                warning !== CHAT_NO_AGENT &&
+                warning !== CHAT_NO_SESSION_WARNING &&
+                warning !== CHAT_SUBMIT_TOO_LONG_WARNING &&
+                warning !== CHAT_AMBIGUOUS_ANSWER_WARNING &&
+                warning !== CHAT_HELD_WARNING &&
+                warning !== chatNoAgentText() &&
                 warning !== CHAT_OUTCOME_UNKNOWN_WARNING &&
                 warning !== SEND_QUEUE_UNSUPPORTED &&
                 warning !== CHAT_VIEW_ONLY_WARNING &&
@@ -7523,7 +7644,7 @@ export const RemoteHostConnection: React.FC<{
           : unknown
             ? isRow ? CHAT_ROW_OUTCOME_UNKNOWN_WARNING : CHAT_OUTCOME_UNKNOWN_WARNING
             : chatRefusedWithoutAgent(outcome)
-              ? isRow ? CHAT_ROW_NO_AGENT_WARNING : CHAT_NO_AGENT
+              ? isRow ? CHAT_ROW_NO_AGENT_WARNING : chatNoAgentText()
               : isRow ? CHAT_ROW_SEND_FAILED_WARNING : CHAT_SEND_FAILED_WARNING;
       setChatComposerNotice(refusal);
       setChatMessages((prev) => prev.filter((message) => message.id !== pending.id));
@@ -7538,7 +7659,7 @@ export const RemoteHostConnection: React.FC<{
       setChatWarnings((prev) => withChatWarning(prev, refusal));
       return false;
     },
-    [chatTargetIsCurrent, paneHome, releaseStagedChatFiles],
+    [chatTargetIsCurrent, paneHome, releaseStagedChatFiles, showChatRefusal],
   );
 
   /**
@@ -7551,13 +7672,12 @@ export const RemoteHostConnection: React.FC<{
     const sessionId = chatSessionIdRef.current;
     const bearer = chatTokenRef.current;
     if (!target || !sessionId || !bearer) {
-      setChatWarnings((prev) => withChatWarning(prev, CHAT_NO_SESSION_WARNING));
+      showChatRefusal(CHAT_NO_SESSION_WARNING);
       return;
     }
     const capability = chatStopCapabilityFor(chatAgentTypeRef.current);
     if (capability === "refused") {
-      setChatComposerNotice(CHAT_STOP_REFUSED_WARNING);
-      setChatWarnings((prev) => withChatWarning(prev, CHAT_STOP_REFUSED_WARNING));
+      showChatRefusal(CHAT_STOP_REFUSED_WARNING);
       return;
     }
     // Each request carries a fresh requestId, so the host would send a second interrupt for a
@@ -7580,10 +7700,14 @@ export const RemoteHostConnection: React.FC<{
     } finally {
       chatStopInFlightRef.current.delete(stopKey);
     }
-    if (!outcome.ok && chatTargetIsCurrent(target)) {
-      setChatWarnings((prev) => withChatWarning(prev, CHAT_STOP_FAILED_WARNING));
-    }
-  }, [chatMutationBody, chatTargetIsCurrent]);
+    if (!chatTargetIsCurrent(target)) return;
+    if (outcome.ok) clearChatRefusals(CHAT_STOP_WARNINGS);
+    else showChatRefusal(CHAT_STOP_FAILED_WARNING);
+  }, [chatMutationBody, chatTargetIsCurrent, clearChatRefusals, showChatRefusal]);
+  // A stop that did not go through no longer matters once the turn is over.
+  useEffect(() => {
+    if (!chatIsRunning) clearChatRefusals(CHAT_STOP_WARNINGS);
+  }, [chatIsRunning, clearChatRefusals]);
 
   /**
    * Answer the prompt the user is looking at. The card owns the press/focus rules; this only
@@ -7624,7 +7748,9 @@ export const RemoteHostConnection: React.FC<{
       }
       if (!outcome.ok) {
         console.warn("Prompt answer refused", outcome.code);
-        setChatPromptError(userFacingError({ code: outcome.code }, { action: "send your answer" }));
+        setChatPromptError(
+          userFacingError({ code: outcome.code }, { lead: "Couldn't send your answer." }),
+        );
         throw new ReferencePromptRefused(outcome.code, outcome.message);
       }
       setChatTypedAnswer(null);
@@ -7711,7 +7837,7 @@ export const RemoteHostConnection: React.FC<{
     async (files: readonly File[]) => {
       const target = chatTargetRef.current;
       if (!target) {
-        setChatWarnings((prev) => withChatWarning(prev, CHAT_NO_SESSION_WARNING));
+        showChatRefusal(CHAT_NO_SESSION_WARNING);
         return;
       }
       setChatAttaching(true);
@@ -7721,9 +7847,10 @@ export const RemoteHostConnection: React.FC<{
       const route: ChatLaneRoute = { baseUrl: chatBaseUrlRef.current, token: chatTokenRef.current, computer: chatComputerRef.current };
       const staged: ReferenceFileReceipt[] = [];
       const stagedPairs: Array<{ readonly receipt: ReferenceFileReceipt; readonly file: File }> = [];
-      let failure: string | null = null;
+      const skipped: string[] = [];
+      const reasons = new Set<string>();
       const signal = chatLaneAbortRef.current.signal;
-      for (const file of files) {
+      for (const [at, file] of files.entries()) {
         try {
           const used = [...chatStagedFiles, ...staged].reduce((sum, entry) => sum + entry.receipt.sizeBytes, 0);
           const receipt = await stageReferenceChatFile(
@@ -7737,8 +7864,13 @@ export const RemoteHostConnection: React.FC<{
           stagedPairs.push({ receipt, file });
         } catch (error) {
           console.warn("Staging a chat file failed", error);
-          failure = chatAttachErrorMessage(error);
-          break;
+          const failure = chatAttachFailure(error);
+          reasons.add(failure.message);
+          if (!failure.fileOnly) {
+            skipped.push(...files.slice(at).map((left) => left.name));
+            break;
+          }
+          skipped.push(file.name);
         }
         if (!chatTargetIsCurrent(target)) break;
       }
@@ -7752,7 +7884,7 @@ export const RemoteHostConnection: React.FC<{
         return;
       }
       setChatAttaching(false);
-      if (failure !== null) setChatAttachError(failure);
+      if (skipped.length > 0) setChatAttachError(chatAttachErrorText(files.length, skipped, reasons));
       if (staged.length === 0) return;
       for (const { receipt, file } of stagedPairs) {
         stagedPreviews.registerPreview(receipt.receipt.attachmentId, file);
@@ -7772,7 +7904,7 @@ export const RemoteHostConnection: React.FC<{
       referenceDrafts.set(target, inserted);
       setChatDraftText(inserted);
     },
-    [chatFileTransport, chatStagedFiles, chatTargetIsCurrent, releaseStagedChatFiles, stagedPreviews.registerPreview],
+    [chatFileTransport, chatStagedFiles, chatTargetIsCurrent, releaseStagedChatFiles, showChatRefusal, stagedPreviews.registerPreview],
   );
 
   /** Delete a staged file. Explicit, and the only path that removes one. */
@@ -7794,6 +7926,7 @@ export const RemoteHostConnection: React.FC<{
         return;
       }
       if (stillCurrent) {
+        setChatAttachError(null);
         stagedPreviews.revokePreview(attachmentId);
         chatStagedFilesRef.current = chatStagedFilesRef.current.filter(
           (file) => file.receipt.attachmentId !== attachmentId,
@@ -7893,7 +8026,7 @@ export const RemoteHostConnection: React.FC<{
         }
         // An answer with no live session would be refused before it is sent: keep the text.
         if (!chatTargetRef.current || !chatSessionIdRef.current || !chatTokenRef.current) {
-          setChatWarnings((prev) => withChatWarning(prev, CHAT_NO_SESSION_WARNING));
+          showChatRefusal(CHAT_NO_SESSION_WARNING);
           return false;
         }
         if (referencePromptNeedsConfirmation(chatPrompt, typed)) {
@@ -7903,7 +8036,7 @@ export const RemoteHostConnection: React.FC<{
         }
         if (!referenceAnswerIsSingleChoice(typed)) {
           // An answer naming two options is ambiguous: it is neither sent nor held.
-          setChatWarnings((prev) => withChatWarning(prev, CHAT_AMBIGUOUS_ANSWER_WARNING));
+          showChatRefusal(CHAT_AMBIGUOUS_ANSWER_WARNING);
           return false;
         }
         const revision = chatScreenRevision;
@@ -7934,11 +8067,11 @@ export const RemoteHostConnection: React.FC<{
       const trimmed = text.trim();
       if (!trimmed) return false;
       if (!chatTargetRef.current || !chatSessionIdRef.current || !chatTokenRef.current) {
-        setChatWarnings((prev) => withChatWarning(prev, CHAT_NO_SESSION_WARNING));
+        showChatRefusal(CHAT_NO_SESSION_WARNING);
         return false;
       }
       if (trimmed.length > REFERENCE_SUBMIT_MAX_CHARS) {
-        setChatWarnings((prev) => withChatWarning(prev, CHAT_SUBMIT_TOO_LONG_WARNING));
+        showChatRefusal(CHAT_SUBMIT_TOO_LONG_WARNING);
         return false;
       }
       const target = chatTargetRef.current;
@@ -7952,10 +8085,11 @@ export const RemoteHostConnection: React.FC<{
         setChatHeld([...referenceQueues.read(target)]);
         setChatComposerNotice(null);
       }
+      setChatAttachError(null);
       void sendChatMessage(text, undefined, fromBox);
       return true;
     },
-    [answerChatPrompt, chatPrompt, chatScreenRevision, chatTargetIsCurrent, holdChatMessage, paneHome, sendChatMessage],
+    [answerChatPrompt, chatPrompt, chatScreenRevision, chatTargetIsCurrent, holdChatMessage, paneHome, sendChatMessage, showChatRefusal],
   );
   /** The ids of messages whose enqueue was not confirmed, so queuing one again cannot double it. */
   const pendingEnqueues = useRef(new Map<string, string>());
@@ -7966,11 +8100,11 @@ export const RemoteHostConnection: React.FC<{
     if (chatPageRef.current?.composer?.followUp.queue !== true) return false;
     if (chatActivityRef.current !== "working" || chatPromptRef.current !== null) return false;
     if (trimmed.length > REFERENCE_SUBMIT_MAX_CHARS) {
-      setChatWarnings((prev) => withChatWarning(prev, CHAT_SUBMIT_TOO_LONG_WARNING));
+      showChatRefusal(CHAT_SUBMIT_TOO_LONG_WARNING);
       return false;
     }
     if (chatGatewayRef.current?.capabilities.includes(SEND_QUEUE_CAPABILITY) !== true) {
-      setChatWarnings((prev) => withChatWarning(prev, SEND_QUEUE_UNSUPPORTED));
+      showChatRefusal(SEND_QUEUE_UNSUPPORTED);
       return false;
     }
     if (!referenceDrafts.begin(target, trimmed)) return false;
@@ -8000,7 +8134,7 @@ export const RemoteHostConnection: React.FC<{
       if (chatTargetIsCurrent(target)) setChatDraftText(referenceDrafts.read(target).text);
     });
     return false;
-  }, [chatTargetIsCurrent, requestChatQueue]);
+  }, [chatTargetIsCurrent, requestChatQueue, showChatRefusal]);
 
   const steerChatMessage = useCallback((text: string): boolean => {
     if (chatPageRef.current?.composer?.followUp.steer !== true) return false;
@@ -8021,11 +8155,11 @@ export const RemoteHostConnection: React.FC<{
   const sendChatQueuedNow = useCallback((id: string) => {
     // Queued text was not written for the open question, so it never answers one.
     if (chatPromptRef.current !== null) {
-      setChatWarnings((prev) => withChatWarning(prev, CHAT_HELD_WARNING));
+      showChatRefusal(CHAT_HELD_WARNING);
       return;
     }
     actOnChatQueued({ action: "sendNow", id });
-  }, [actOnChatQueued]);
+  }, [actOnChatQueued, showChatRefusal]);
 
   const [chatLaunchingAgent, setChatLaunchingAgent] = useState<HarnessId | null>(null);
   const [chatLaunchFailure, setChatLaunchFailure] = useState<{
@@ -8120,6 +8254,13 @@ export const RemoteHostConnection: React.FC<{
   const runningChatHarnessId: HarnessId | null = normalizedChatProvider
     ? harnessDescriptor(normalizedChatProvider).id
     : null;
+  /* The lane is reset by an effect, one render after the pane changes; until then its warnings
+     speak of the pane just left ("no conversation yet") and must not be shown for this one. */
+  const chatLaneTarget = chatLaneTargetRef.current;
+  const shownChatWarnings =
+    chatReferenceTarget !== null && chatLaneTarget !== null && !sameReferenceTarget(chatLaneTarget, chatReferenceTarget)
+      ? NO_CHAT_WARNINGS
+      : chatWarnings;
   /* An agent pane whose history has not been read yet is not an empty chat: its starters would
      stand in for a conversation that is still on its way. */
   const chatHistoryPending =
@@ -8128,8 +8269,8 @@ export const RemoteHostConnection: React.FC<{
     chatPage === null &&
     (chatGateway === null ||
       (chatReferenceTarget !== null &&
-        !chatWarnings.includes(CHAT_NOT_STARTED_WARNING) &&
-        !chatWarnings.includes(CHAT_UNAVAILABLE_WARNING)));
+        !shownChatWarnings.includes(CHAT_NOT_STARTED_WARNING) &&
+        !shownChatWarnings.includes(CHAT_UNAVAILABLE_WARNING)));
   const openModelSheet = useCallback(() => {
     setModelSheetHarness(runningChatHarnessId ?? preferredNewChatProvider);
     setModelSheetOpen(true);
@@ -8389,7 +8530,15 @@ export const RemoteHostConnection: React.FC<{
         return;
       }
       if (result.status === "rejected") {
-        setChatControlNotice({ status: "rejected", message: result.message ?? "Rejected." });
+        setChatControlNotice({
+          status: "rejected",
+          message: result.code === "START_ONLY"
+            ? "This option applies only when the session starts."
+            : userFacingError(
+                { code: result.code },
+                { lead: "Couldn't apply that setting." },
+              ),
+        });
         return;
       }
       setChatControlNotice({ status: "applied", message: "Applied." });
@@ -8731,11 +8880,7 @@ export const RemoteHostConnection: React.FC<{
       enabled: chatVoiceConversation.status.available === true,
     };
   }, [chatVoiceConversation?.status, chatVoicePort]);
-  const mobileKeyboardOpen =
-    !desktopSidebar &&
-    visualViewportBox !== null &&
-    typeof window !== "undefined" &&
-    visualViewportBox.height < window.innerHeight - 120;
+  const mobileKeyboardOpen = softKeyboardOpen && !desktopSidebar;
 
   /** What the message box says while a prompt waits, so the user knows what typing does. */
   const chatComposerPlaceholder =
@@ -8743,7 +8888,7 @@ export const RemoteHostConnection: React.FC<{
 
   const [newWorktreeOpen, setNewWorktreeOpen] = useState(false);
   const [newWorktreeName, setNewWorktreeName] = useState("");
-  const [newWorktreeError, setNewWorktreeError] = useState<string | null>(null);
+  const [newWorktreeError, setNewWorktreeError] = useState<PlainError | string | null>(null);
   /** Why the open project cannot take a new worktree from here; the sheet shows only this. */
   const [newWorktreeRefusal, setNewWorktreeRefusal] = useState<string | null>(null);
   const [newWorktreeBusy, setNewWorktreeBusy] = useState(false);
@@ -8865,7 +9010,9 @@ export const RemoteHostConnection: React.FC<{
         }),
       });
       if (!response) {
-        setNewWorktreeError("Couldn't reach that computer. Check that Ferryx is running on it.");
+        setNewWorktreeError(
+          "Couldn't reach that computer. Check that Ferryx is running on it.",
+        );
         return;
       }
       if (response.status < 200 || response.status >= 300) {
@@ -8873,7 +9020,10 @@ export const RemoteHostConnection: React.FC<{
         setNewWorktreeError(
           response.status === 409
             ? "A worktree with that name already exists."
-            : userFacingError({ status: response.status }, { action: "create the worktree" }),
+            : plainError(
+                { status: response.status, message: `HTTP ${response.status}` },
+                "Couldn't create the worktree.",
+              ),
         );
         return;
       }
@@ -8896,7 +9046,7 @@ export const RemoteHostConnection: React.FC<{
       }
     } catch (error) {
       console.warn("Worktree creation failed", error);
-      setNewWorktreeError(userFacingError(error, { action: "create the worktree" }));
+      setNewWorktreeError(plainError(error, "Couldn't create the worktree."));
     } finally {
       setNewWorktreeBusy(false);
     }
@@ -9297,7 +9447,7 @@ export const RemoteHostConnection: React.FC<{
       // Keyed by the shown bot: nothing typed or read for another one survives a switch.
       key={phoneBots.scope}
       switcher={botSwitcher}
-      lease={botUnreadable ? <>{panelLease}{botUnreadable}</> : panelLease}
+      lease={panelLease}
       state={panelState}
       now={phoneSupervisor.now}
       computerLabel={panelComputerLabel}
@@ -9654,7 +9804,11 @@ export const RemoteHostConnection: React.FC<{
     accountDiscovery.loading || accountStatuses.some((status) => status.status === "tunneling");
   // Once any worktree is listed, a computer still connecting is shown in its own section;
   // a page-level skeleton or "taking longer" banner above a full list is noise.
-  const accountInventoryBlocking = accountInventoryLoading && accountDiscovery.accountOptions.length === 0;
+  // The same goes while the list itself is showing its own loading state.
+  const accountInventoryBlocking =
+    accountInventoryLoading &&
+    accountDiscovery.accountOptions.length === 0 &&
+    !sidebarSections.some((section) => section.state === "loading");
   const failedStatuses = accountStatuses.filter((status) => status.status === "error");
   const failedMachineIds = failedStatuses.map((status) => status.machine.machineId);
   // Machines already rendered as their own sidebar section show a single per-machine status card
@@ -9703,10 +9857,8 @@ export const RemoteHostConnection: React.FC<{
         </div>
       ) : null}
       {accountInventoryBlocking && accountInventoryRead !== "stalled" ? (
-        <div role="status" aria-label="Loading worktrees" className="space-y-1.5 px-2 py-1">
-          {[0, 1, 2].map((row) => (
-            <div key={row} aria-hidden="true" className="h-11 rounded-lg bg-chat-surface-raised animate-pulse motion-reduce:animate-none" />
-          ))}
+        <div role="status" aria-label="Loading worktrees" className="flex justify-center px-2 py-16">
+          <LoaderCircle aria-hidden="true" className="size-6 animate-spin text-chat-foreground-tertiary motion-reduce:animate-none" />
         </div>
       ) : null}
       {accountInventoryBlocking && accountInventoryRead === "stalled" ? (
@@ -10042,8 +10194,7 @@ export const RemoteHostConnection: React.FC<{
           transport.type,
         transport: activeRouteKind ?? transport.type,
         ariaLabel: `${CONNECTION_HEALTH_LABEL[connectionHealth]} ${
-          activeRouteKind === "direct" ? "Direct" : CONNECTION_BADGE_LABEL[transport.type]
-        }`,
+          activeRouteKind === "direct" ? "Direct" : CONNECTION_BADGE_LABEL[transport.type]}`,
       };
   type UnusedChat = { sessionId: string; daemonEpoch: string; baseUrl: string; bearer: string; tunnel: typeof activeTunnelConnection };
   /** End a chat that was replaced before anyone wrote to it, so its agent does not stay running. */
@@ -10643,11 +10794,14 @@ export const RemoteHostConnection: React.FC<{
   return (
     <DecisionFocusContext.Provider value={decisionFocusApi}>
     <SessionMuteContext.Provider value={sessionMute}>
-    <div className="flex h-[100dvh] min-h-0 min-w-0 flex-col overflow-hidden remote-app-root bg-background text-foreground" style={visualViewportBox ? { position: "fixed", insetInline: 0, top: visualViewportBox.top, height: visualViewportBox.height } : undefined}>
+    <div ref={setRoot} className="flex h-[100dvh] min-h-0 min-w-0 flex-col overflow-hidden remote-app-root bg-background text-foreground">
       <Toaster />
       <StopSupervisorDialog />
       {dueSendPrompt(localMailShown, pairedMail?.takesSchedules ? pairedMail : null)}
-      {showPhoneHome ? (
+      {/* The phone home stays mounted beneath the Session screen, which lies on top of it. */}
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+      {phoneHome ? (
+        <PhoneHomeLayer ref={phoneHomeLayerRef} covered={!showPhoneHome}>
         <PhoneHomeView
           panel={{
             state: panelState,
@@ -10681,15 +10835,17 @@ export const RemoteHostConnection: React.FC<{
           destination={phoneNav.destination}
           onSelectTab={phoneNav.selectTab}
           worktrees={phoneWorktrees}
-          mail={localMail.transport && localMailAvailable ? mailPane("remote-phone", phoneNav.destination === "mail") : undefined}
+          mail={localMail.transport && localMailAvailable ? mailPane("remote-phone", showPhoneHome && phoneNav.destination === "mail") : undefined}
           mailUnreadCount={localMail.unread}
           onRefresh={() =>
             // The Worktrees list reads account discovery, so a pull re-probes each computer.
             Promise.allSettled(accountDiscovery.machines.map((machine) => accountDiscovery.retryMachine(machine.machineId)))
           }
         />
-      ) : (
-      <div ref={sessionScreenRef} data-testid="phone-session-screen" className="flex min-h-0 min-w-0 flex-1 flex-col">
+        </PhoneHomeLayer>
+      ) : null}
+      {showPhoneHome ? null : (
+      <div ref={sessionScreenRef} data-testid="phone-session-screen" className="relative z-[1] flex min-h-0 min-w-0 flex-1 flex-col bg-background">
       {desktopSidebar ? (
       <header className="flex h-7 min-h-11 [@media(pointer:coarse)]:h-14 shrink-0 items-center justify-between border-b border-chat-border bg-chat-surface px-2.5">
         <RemoteAppearanceButton open={appearanceOpen} onOpen={() => setAppearanceOpen(true)} />
@@ -10719,8 +10875,7 @@ export const RemoteHostConnection: React.FC<{
           >
             <span
               className={`size-1.5 shrink-0 rounded-full ${
-                connectionHealth === "connected" ? "bg-status-success" : connectionHealth === "offline" ? "bg-destructive" : "bg-status-warning"
-              }`}
+                connectionHealth === "connected" ? "bg-status-success" : connectionHealth === "offline" ? "bg-destructive" : "bg-status-warning"}`}
               aria-hidden="true"
             />
             <span>{CONNECTION_HEALTH_LABEL[connectionHealth]}</span>
@@ -10763,8 +10918,7 @@ export const RemoteHostConnection: React.FC<{
               className={`flex h-5 [@media(pointer:coarse)]:h-11 items-center rounded px-1.5 [@media(pointer:coarse)]:px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
                 viewMode === "chat"
                   ? "bg-chat-surface-raised text-chat-foreground"
-                  : "text-chat-foreground-secondary hover:text-chat-foreground"
-              }`}
+                  : "text-chat-foreground-secondary hover:text-chat-foreground"}`}
             >
               Chat
             </button>
@@ -10776,8 +10930,7 @@ export const RemoteHostConnection: React.FC<{
               className={`flex h-5 [@media(pointer:coarse)]:h-11 items-center rounded px-1.5 [@media(pointer:coarse)]:px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
                 viewMode === "terminal"
                   ? "bg-chat-surface-raised text-chat-foreground"
-                  : "text-chat-foreground-secondary hover:text-chat-foreground"
-              }`}
+                  : "text-chat-foreground-secondary hover:text-chat-foreground"}`}
             >
               Terminal
             </button>
@@ -10790,8 +10943,7 @@ export const RemoteHostConnection: React.FC<{
                 className={`flex h-5 [@media(pointer:coarse)]:h-11 items-center rounded px-1.5 [@media(pointer:coarse)]:px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
                   viewMode === "browser"
                     ? "bg-chat-surface-raised text-chat-foreground"
-                    : "text-chat-foreground-secondary hover:text-chat-foreground"
-                }`}
+                    : "text-chat-foreground-secondary hover:text-chat-foreground"}`}
               >
                 Browser
               </button>
@@ -10807,8 +10959,7 @@ export const RemoteHostConnection: React.FC<{
                 className={`flex h-5 [@media(pointer:coarse)]:h-11 items-center gap-1 rounded px-1.5 [@media(pointer:coarse)]:px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 ${
                   viewMode === "mail"
                     ? "bg-chat-surface-raised text-chat-foreground"
-                    : "text-chat-foreground-secondary hover:text-chat-foreground"
-                }`}
+                    : "text-chat-foreground-secondary hover:text-chat-foreground"}`}
               >
                 <span>{mailLabels.tab}</span>
                 <MailUnreadBadge count={localMail.hasAccounts ? localMail.unread : mailUnreadCount} testId="remote-view-mode-mail-badge" />
@@ -10954,7 +11105,7 @@ export const RemoteHostConnection: React.FC<{
                 Retry
               </button>
               {paneRetry?.sessionId === effectiveSessionId && paneRetry.error ? (
-                <span role="alert">{paneRetry.error}</span>
+                <ErrorNote error={paneRetry.error} />
               ) : null}
             </div>
           ) : null}
@@ -10969,6 +11120,13 @@ export const RemoteHostConnection: React.FC<{
           role="status"
           className="mx-3 mt-2 flex min-h-11 items-center gap-3 rounded-lg bg-chat-surface-raised px-3 py-2 text-sm text-chat-foreground"
         >
+          {connectionStripModel.spinner ? (
+            <LoaderCircle
+              aria-hidden="true"
+              data-testid="remote-connection-spinner"
+              className="size-3.5 shrink-0 animate-spin motion-reduce:animate-none"
+            />
+          ) : null}
           <span className="min-w-0 flex-1">
             {connectionStripModel.text}
           </span>
@@ -11237,8 +11395,8 @@ export const RemoteHostConnection: React.FC<{
                 warnings={
                   canLaunchChatOnPlainShell ||
                   chatTranscript.some((message) => !message.id.startsWith("pending-"))
-                    ? chatWarnings.filter((warning) => warning !== CHAT_NO_READER_WARNING && warning !== chatStaleWarning)
-                    : chatWarnings
+                    ? shownChatWarnings.filter((warning) => warning !== chatNoReaderText() && warning !== chatStaleWarning)
+                    : shownChatWarnings
                         // The first message is on its way: the reader can see the conversation starting.
                         .filter((warning) => warning !== CHAT_NOT_STARTED_WARNING || chatTranscript.length === 0)
                         .map((warning) => warning === CHAT_REFRESH_WARNING ? CHAT_LOAD_WARNING : warning)
@@ -11338,14 +11496,13 @@ export const RemoteHostConnection: React.FC<{
                     : chatPaneBlock !== null && chatRefused?.sessionId === effectiveSessionId
                       ? chatPaneBlock === "starting"
                         ? CHAT_PANE_STARTING_WARNING
-                        : chatPaneBlock === "noAgent" ? (chatRefused?.keptInRow ? CHAT_ROW_NO_AGENT_WARNING : CHAT_NO_AGENT)
+                        : chatPaneBlock === "noAgent" ? (chatRefused?.keptInRow ? CHAT_ROW_NO_AGENT_WARNING : chatNoAgentText())
                         : `This terminal has ended, so nothing was sent. ${
                             canRetrySelectedPane
                               ? "Press Retry to bring it back."
                               : continuationAffordance?.availableModes.length
                                 ? "Press Continue in new pane to go on."
-                                : "Start a new chat to go on."
-                          }`
+                                : "Start a new chat to go on."}`
                       : chatComposerNotice ?? (connectionStripModel ? null : chatStaleWarning)
                 }
                 composerWarningAction={
@@ -11435,8 +11592,7 @@ export const RemoteHostConnection: React.FC<{
                       className={`flex h-11 shrink-0 items-center rounded-lg px-3 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring ${
                         selectedBrowserId === session.browserId
                           ? "bg-chat-surface-raised text-chat-foreground"
-                          : "text-chat-foreground-secondary hover:bg-chat-surface-hover hover:text-chat-foreground"
-                      }`}
+                          : "text-chat-foreground-secondary hover:bg-chat-surface-hover hover:text-chat-foreground"}`}
                     >
                       {session.title || "Browser"}
                     </button>
@@ -11507,6 +11663,7 @@ export const RemoteHostConnection: React.FC<{
       </RemoteWorkspaceMirror>
       </div>
       )}
+      </div>
 
       {isAccountMode ? null : (
         <MobileHostDrawer
@@ -11914,7 +12071,7 @@ export const RemoteHostConnection: React.FC<{
               {newWorktreeSlug ? `Will be created as ${newWorktreeSlug}` : "Letters, numbers and dashes."}
             </p>
             {newWorktreeError ? (
-              <p role="alert" className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground">{newWorktreeError}</p>
+              <ErrorNote error={newWorktreeError} className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground" />
             ) : null}
             <button
               type="submit"

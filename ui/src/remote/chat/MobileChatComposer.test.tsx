@@ -728,12 +728,12 @@ describe("composer capabilities and dictation", () => {
     expect(screen.getByTestId("mobile-chat-composer").className).toContain("pb-safe");
 
     rerender(<MobileChatComposer onSend={vi.fn()} keyboardOpen={true} />);
-    expect(screen.getByTestId("mobile-chat-composer").className).not.toContain("pb-safe");
+    expect(screen.getByTestId("mobile-chat-composer").className).not.toMatch(/pb-safe|mb-2/);
   });
 
-  it("shows CHAT_ATTACHMENTS_NOT_QUEUEABLE offline and retains draft text and attachments", () => {
+  it("says in words that files cannot go offline, keeps the draft, and drops the notice once online", () => {
     const onSend = vi.fn();
-    render(
+    const { rerender } = render(
       <MobileChatComposer
         onSend={onSend}
         attachments={[stagedFile({ displayName: "keep.png" })]}
@@ -746,9 +746,15 @@ describe("composer capabilities and dictation", () => {
     fireEvent.click(screen.getByTestId("send-button"));
 
     expect(onSend).not.toHaveBeenCalled();
-    expect(screen.getByTestId("chat-attachments-not-queueable")).toHaveTextContent(
-      "CHAT_ATTACHMENTS_NOT_QUEUEABLE",
+    const notice = screen.getByTestId("chat-attachments-not-queueable");
+    expect(notice).toHaveTextContent("Attachments can't be sent while offline. Your message and files are kept.");
+    expect(notice).not.toHaveTextContent(/[A-Z]+_[A-Z]+/);
+    expect(textarea).toHaveValue("keep this draft");
+
+    rerender(
+      <MobileChatComposer onSend={onSend} attachments={[stagedFile({ displayName: "keep.png" })]} offline={false} />,
     );
+    expect(screen.queryByTestId("chat-attachments-not-queueable")).not.toBeInTheDocument();
     expect(textarea).toHaveValue("keep this draft");
   });
 });

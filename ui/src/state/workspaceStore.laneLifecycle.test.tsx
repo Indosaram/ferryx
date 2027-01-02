@@ -1,7 +1,14 @@
-import { act, renderHook } from "@testing-library/react";
+import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { toast } from "../components/ui/sonner";
-import { setLaneLifecycleTransport, type LaneLifecycleTransport, type LaneLifecycleView } from "../lib/sidebarPersistence";
+import {
+  LANE_LIFECYCLE_IMPORT_STORAGE_KEY,
+  LaneLifecycleError,
+  setLaneLifecycleTransport,
+  type LaneLifecycleModel,
+  type LaneLifecycleTransport,
+  type LaneLifecycleView,
+} from "../lib/sidebarPersistence";
 import { createLayoutState } from "./layout";
 import { pendingLaneLifecycleState, useWorkspaceStore, workspaceReducer, type WorkspaceServices, type WorkspaceState } from "./workspaceStore";
 
@@ -166,6 +173,223 @@ describe("lane lifecycle undo window", () => {
     expect(result.current.state.lanePending?.[saved.worktreeKey]).toBeDefined();
     await act(async () => { await result.current.commitLaneLifecycle(saved.worktreeKey); });
     expect(result.current.state.lanePending?.[saved.worktreeKey]).toBeUndefined();
+    unmount();
+  });
+});
+
+describe("durable worktree reorder outbox & archived reactivation in workspaceStore", () => {
+  const second = { ...root, path: "/code/ferryx/wt-b", branch: "ferryx/ferryx/wt-b" };
+  const keyA = "p:ferryx/code/ferryx";
+  const keyB = "w:ferryx/wt-b";
+
+  afterEach(() => {
+    window.localStorage.clear();
+  });
+
+  it("commits a LaneLifecycleModel returned directly from reorder() without an extra read()", async () => {
+    window.localStorage.clear();
+    window.localStorage.setItem(LANE_LIFECYCLE_IMPORT_STORAGE_KEY, "imported");
+    const rowA: LaneLifecycleView = { ...saved, worktreeKey: keyA, worktreePath: root.path, state: "active", effectiveState: "active", position: 0, revision: 1 };
+    const rowB: LaneLifecycleView = { ...saved, worktreeKey: keyB, worktreePath: second.path, state: "active", effectiveState: "active", position: 1, revision: 1 };
+    const updatedModel: LaneLifecycleModel = {
+      sections: [{ workspaceId: "ferryx", rows: [{ ...rowB, position: 0, revision: 2 }, { ...rowA, position: 1, revision: 2 }] }],
+      revision: 2,
+    };
+    const api = transport();
+    api.read = vi.fn(async () => ({ sections: [{ workspaceId: "ferryx", rows: [rowA, rowB] }], revision: 1 }));
+    api.reorder = vi.fn(async () => updatedModel);
+    setLaneLifecycleTransport(api);
+
+    const { result, unmount } = renderHook(() => useWorkspaceStore({ workspaceId: "ferryx", initialWorktrees: [root, second], services }));
+    await act(async () => { await result.current.refreshLaneLifecycles(); });
+    const readsBefore = vi.mocked(api.read).mock.calls.length;
+
+    await act(async () => {
+      result.current.reorderWorktrees({
+        groupId: "ferryx",
+        sectionId: "ferryx",
+        rows: [
+          { worktreePath: second.path, rowWorkspaceId: "ferryx", branch: second.branch, fallbackKey: keyB },
+          { worktreePath: root.path, rowWorkspaceId: "ferryx", branch: root.branch, fallbackKey: keyA },
+        ],
+        keys: [keyB, keyA],
+        sortableIds: [`sidebar-worktree:ferryx:${second.path}`, `sidebar-worktree:ferryx:${root.path}`],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(api.reorder).toHaveBeenCalledExactlyOnceWith("ferryx", [keyB, keyA]);
+    // Direct model return avoids an extra read() round-trip and removes the outbox entry atomically.
+    expect(vi.mocked(api.read).mock.calls.length).toBe(readsBefore);
+    expect(result.current.state.laneOrder?.ferryx).toEqual([keyB, keyA]);
+    expect(result.current.state.laneOrderOutbox ?? {}).toEqual({});
+    unmount();
+  });
+
+  it("queues a SUPERVISOR_STANDBY reorder in localStorage outbox across remounts and flushes on reconnect", async () => {
+    window.localStorage.clear();
+    window.localStorage.setItem(LANE_LIFECYCLE_IMPORT_STORAGE_KEY, "imported");
+    let online = false;
+    const rowA: LaneLifecycleView = { ...saved, worktreeKey: keyA, worktreePath: root.path, state: "active", effectiveState: "active", position: 0, revision: 1 };
+    const rowB: LaneLifecycleView = { ...saved, worktreeKey: keyB, worktreePath: second.path, state: "active", effectiveState: "active", position: 1, revision: 1 };
+    const api = transport();
+    api.read = vi.fn(async () => ({ sections: [{ workspaceId: "ferryx", rows: [rowA, rowB] }], revision: 1 }));
+    api.reorder = vi.fn(async () => {
+      if (!online) throw new LaneLifecycleError("standby", { code: "SUPERVISOR_STANDBY" });
+      return {
+        sections: [{ workspaceId: "ferryx", rows: [{ ...rowB, position: 0, revision: 2 }, { ...rowA, position: 1, revision: 2 }] }],
+        revision: 2,
+      };
+    });
+    setLaneLifecycleTransport(api);
+
+    const firstMount = renderHook(() => useWorkspaceStore({ workspaceId: "ferryx", initialWorktrees: [root, second], services }));
+    await act(async () => { await firstMount.result.current.refreshLaneLifecycles(); });
+    await act(async () => {
+      firstMount.result.current.reorderWorktrees({
+        groupId: "ferryx",
+        sectionId: "ferryx",
+        rows: [
+          { worktreePath: second.path, rowWorkspaceId: "ferryx", branch: second.branch, fallbackKey: keyB },
+          { worktreePath: root.path, rowWorkspaceId: "ferryx", branch: root.branch, fallbackKey: keyA },
+        ],
+        keys: [keyB, keyA],
+        sortableIds: [`sidebar-worktree:ferryx:${second.path}`, `sidebar-worktree:ferryx:${root.path}`],
+      });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(firstMount.result.current.state.laneOrderOutbox?.ferryx?.status).toBe("retrying");
+    firstMount.unmount();
+
+    // Fresh store mount restores the persisted outbox entry and flushes once the holder comes back.
+    online = true;
+    const secondMount = renderHook(() => useWorkspaceStore({ workspaceId: "ferryx", initialWorktrees: [root, second], services }));
+    expect(secondMount.result.current.state.laneOrderOutbox?.ferryx?.keys).toEqual([keyB, keyA]);
+    await act(async () => {
+      await secondMount.result.current.refreshLaneLifecycles();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(secondMount.result.current.state.laneOrder?.ferryx).toEqual([keyB, keyA]);
+    expect(secondMount.result.current.state.laneOrderOutbox ?? {}).toEqual({});
+    secondMount.unmount();
+  });
+
+  it("sends the archived row's revision as expectedRevision when reactivating a row from model.archived", async () => {
+    window.localStorage.clear();
+    window.localStorage.setItem(LANE_LIFECYCLE_IMPORT_STORAGE_KEY, "imported");
+    const archivedRow: LaneLifecycleView = {
+      ...saved,
+      worktreeKey: keyB,
+      worktreePath: second.path,
+      state: "archived",
+      effectiveState: "archived",
+      position: 0,
+      revision: 7,
+    };
+    const api = transport();
+    api.read = vi.fn(async () => ({
+      sections: [{ workspaceId: "ferryx", rows: [{ ...saved, worktreeKey: keyA, state: "active" as const, effectiveState: "active" as const, revision: 1 }] }],
+      archived: [archivedRow],
+      revision: 7,
+    }));
+    api.write = vi.fn(async () => ({ ...archivedRow, state: "active" as const, effectiveState: "active" as const, revision: 8 }));
+    setLaneLifecycleTransport(api);
+
+    const { result, unmount } = renderHook(() => useWorkspaceStore({ workspaceId: "ferryx", initialWorktrees: [root, second], services }));
+    await act(async () => { await result.current.refreshLaneLifecycles(); });
+    expect(result.current.state.laneLifecycle?.[keyB]).toBe("archived");
+    expect(result.current.state.laneArchivedRevisions?.[keyB]).toBe(7);
+
+    act(() => result.current.beginLaneLifecycle({ worktreeKey: keyB, workspaceId: "ferryx", path: second.path, action: "activate" }));
+    await act(async () => { await result.current.commitLaneLifecycle(keyB); });
+
+    expect(api.write).toHaveBeenCalledWith({
+      worktreeKey: keyB,
+      workspaceId: "ferryx",
+      path: second.path,
+      action: "activate",
+      until: null,
+      expectedRevision: 7,
+    });
+    expect(result.current.state.laneLifecycle?.[keyB]).toBe("active");
+    expect(result.current.state.laneArchivedRevisions?.[keyB]).toBeUndefined();
+    unmount();
+  });
+
+  it("waits for initial listing/owners on startup drags even after prior localStorage import, and keeps outbox until void reorder refresh completes", async () => {
+    window.localStorage.clear();
+    window.localStorage.setItem(LANE_LIFECYCLE_IMPORT_STORAGE_KEY, "imported");
+    let finishInitialRead!: (model: LaneLifecycleModel) => void;
+    const initialRead = new Promise<LaneLifecycleModel>((resolve) => { finishInitialRead = resolve; });
+    let finishSecondRead!: (model: LaneLifecycleModel) => void;
+    const secondRead = new Promise<LaneLifecycleModel>((resolve) => { finishSecondRead = resolve; });
+
+    const rowA: LaneLifecycleView = { ...saved, worktreeKey: "p:mach-air~ferryx/code/ferryx", workspaceId: "mach-air~ferryx", worktreePath: root.path, state: "active", effectiveState: "active", position: 0, revision: 1 };
+    const rowB: LaneLifecycleView = { ...saved, worktreeKey: "w:mach-air~ferryx/wt-b", workspaceId: "mach-air~ferryx", worktreePath: second.path, state: "active", effectiveState: "active", position: 1, revision: 1 };
+
+    let reorderCalled = false;
+    const api = transport();
+    api.reconcileIdentities = vi.fn(async () => (reorderCalled ? secondRead : initialRead));
+    api.reorder = vi.fn(async () => {
+      reorderCalled = true;
+      return undefined; // void return -> triggers post-write refresh
+    });
+    setLaneLifecycleTransport(api);
+
+    const registeredProjects = [{ workspaceId: "ferryx", repoRoot: "/code/ferryx", gitRoot: "/code/ferryx" }];
+    const testServices: WorkspaceServices = { ...services, selfMachineId: async () => "mach-air" };
+    const { result, unmount } = renderHook(() => useWorkspaceStore({
+      workspaceId: "ferryx",
+      initialWorktrees: [root, second],
+      registeredProjects,
+      services: testServices,
+    }));
+
+    // Drag immediately on startup BEFORE initialRead has settled (even though imported=true).
+    act(() => {
+      result.current.reorderWorktrees({
+        groupId: "ferryx",
+        sectionId: "ferryx",
+        rows: [
+          { worktreePath: second.path, rowWorkspaceId: "ferryx", branch: second.branch, fallbackKey: keyB },
+          { worktreePath: root.path, rowWorkspaceId: "ferryx", branch: root.branch, fallbackKey: keyA },
+        ],
+        keys: [keyB, keyA],
+        sortableIds: [`sidebar-worktree:ferryx:${second.path}`, `sidebar-worktree:ferryx:${root.path}`],
+      });
+    });
+
+    // Must NOT have flushed under legacy keys before initialRead settled!
+    await act(async () => { await Promise.resolve(); });
+    expect(api.reorder).not.toHaveBeenCalled();
+
+    // Settle initialRead with keyFormat: 2 -> flush now re-projects onto `mach-air~ferryx`!
+    act(() => {
+      finishInitialRead({ sections: [{ workspaceId: "mach-air~ferryx", rows: [rowA, rowB] }], revision: 2, keyFormat: 2 });
+    });
+    await waitFor(() => {
+      expect(api.reorder).toHaveBeenCalledExactlyOnceWith("mach-air~ferryx", [rowB.worktreeKey, rowA.worktreeKey]);
+    });
+    // Because reorder() returned void and secondRead is still in flight, outbox must STILL be present
+    // (no premature snap-back flicker!).
+    expect(result.current.state.laneOrderOutbox?.ferryx).toBeDefined();
+
+    // Once secondRead settles with the new order, outbox clears cleanly.
+    act(() => {
+      finishSecondRead({
+        sections: [{ workspaceId: "mach-air~ferryx", rows: [{ ...rowB, position: 0, revision: 2 }, { ...rowA, position: 1, revision: 2 }] }],
+        revision: 4,
+        keyFormat: 2,
+      });
+    });
+    await waitFor(() => {
+      expect(result.current.state.laneOrder?.["mach-air~ferryx"]).toEqual([rowB.worktreeKey, rowA.worktreeKey]);
+      expect(result.current.state.laneOrderOutbox ?? {}).toEqual({});
+    });
     unmount();
   });
 });

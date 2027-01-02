@@ -5,9 +5,10 @@ import { useState } from "react";
 import { toast } from "sonner";
 
 import { cn } from "../../lib/cn";
+import { isSupervisorConnectionFailure, reconnectingText } from "../../lib/supervisorConnection";
 import type { PaneSupervision } from "../../lib/supervisorModel";
+import { toastError } from "../../lib/toastError";
 import type { LanePauseResult } from "../remoteSupervisor";
-import { userFacingError } from "../userFacingError";
 import { relativeTime } from "./phoneHomeModel";
 
 export type SupervisorSessionStripProps = {
@@ -72,7 +73,15 @@ export function SupervisorSessionStrip({ state, now, onSetPaused, onFocusInput, 
     const result = await onSetPaused(lane.key, paused);
     setBusy(false);
     if (result.kind === "error") {
-      toast.error(userFacingError(result, { action: paused ? "pause the supervisor" : "resume the supervisor" }));
+      if (isSupervisorConnectionFailure(result)) toast(reconnectingText());
+      else {
+        toastError(
+          result,
+          paused
+            ? "Couldn't pause the supervisor."
+            : "Couldn't resume the supervisor.",
+        );
+      }
       return false;
     }
     return true;
@@ -114,7 +123,9 @@ export function SupervisorSessionStrip({ state, now, onSetPaused, onFocusInput, 
           <span className="flex min-w-0 flex-1 flex-col">
             {/* Primary ink: the acting strip sits on the light accent, where secondary grey drops to 4:1. */}
             <span className="text-xs text-chat-foreground">
-              {takeOverFailed ? "Couldn't pause the supervisor. Try again." : `Supervisor typed ${relativeTime(state.atMs, now)}`}
+              {takeOverFailed
+                ? "Couldn't pause the supervisor. Try again."
+                : `Supervisor typed ${relativeTime(state.atMs, now)}`}
             </span>
             <span className="min-w-0 truncate font-mono text-chat-foreground">{state.text ?? "Typed into this session"}</span>
           </span>

@@ -218,7 +218,8 @@ describe("AttentionAskPanel", () => {
       fireEvent.click(screen.getByRole("button", { name: "Ask" }));
     });
 
-    expect(screen.getByRole("alert").textContent).toContain("history unavailable");
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn't search past conversations.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("history unavailable");
   });
 
   it("does not query for an empty question", async () => {

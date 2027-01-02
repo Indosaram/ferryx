@@ -73,6 +73,7 @@ export function SupervisorCallButton({
   livePort,
   onConverse,
   variant = "icon",
+  disabled = false,
   className,
 }: {
   view: UnifiedSupervisorView | null;
@@ -82,6 +83,8 @@ export function SupervisorCallButton({
   livePort?: (() => LiveVoicePort | null) | LiveVoicePort | null;
   onConverse?: (text: string) => Promise<string>;
   variant?: "icon" | "pill" | "mobile";
+  /** Keeps its place while there is nobody to call. */
+  disabled?: boolean;
   className?: string;
 }) {
   const [open, setOpen] = useState(false);
@@ -90,6 +93,7 @@ export function SupervisorCallButton({
     <>
       <button
         type="button"
+        disabled={disabled}
         onClick={() => setOpen(true)}
         aria-label={ko ? "수퍼바이저와 음성 통화 시작" : "Start a voice call with the supervisor"}
         title={ko ? "수퍼바이저와 통화" : "Call the supervisor"}
@@ -100,6 +104,7 @@ export function SupervisorCallButton({
             : variant === "mobile"
               ? "grid size-11 shrink-0 place-items-center rounded-full text-chat-foreground-secondary transition-colors hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               : "inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-white/[0.08] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+          "disabled:pointer-events-none disabled:opacity-50",
           className,
         )}
       >

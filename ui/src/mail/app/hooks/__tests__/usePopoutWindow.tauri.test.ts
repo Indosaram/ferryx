@@ -28,9 +28,13 @@ vi.mock("@/lib/windowIdentity", () => ({
   currentWindowLabel: () => labelRef.current,
 }));
 
-vi.mock("../../components/ui/Toast", () => ({
-  useToast: () => ({ toast: vi.fn() }),
-}));
+vi.mock("../../components/ui/Toast", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../components/ui/Toast")>();
+  return {
+    ...actual,
+    useToast: () => ({ toast: vi.fn() }),
+  };
+});
 
 import {
   closePopout,

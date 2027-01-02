@@ -92,20 +92,21 @@ it.each(["desktop", "mobile"] as const)("sends what Live voice hears to the open
   await waitFor(() => expect(holder.of("submit")[0]).toMatchObject({ session: "default" }), { timeout: 3000 });
 });
 
-it("blocks a new session with the reason while the holder is away, and keeps memory open", async () => {
+it("blocks a new session with only a spinner while the holder is away, and keeps memory open", async () => {
   render(
     <SupervisorChatSurface
       client={createSupervisorChatClient(paneHolder().transport)}
       variant="desktop"
-      holderUnavailableReason="Mac Studio cannot be reached"
+      reconnecting
       readOnly
     />,
   );
-  expect(await screen.findByText("Mac Studio cannot be reached")).toBeInTheDocument();
+  expect((await screen.findAllByTestId("supervisor-reconnecting")).length).toBeGreaterThan(0);
+  expect(document.body.textContent).not.toMatch(/reached|unreachable|offline/i);
   expect(screen.getByTestId("chat-readonly")).toBeInTheDocument();
   expect(screen.getByTestId("chat-new-session")).toBeDisabled();
-  // An unread transcript is not a new chat: no "What should we build?" under the away note.
-  expect(await screen.findByTestId("chat-away-empty")).toBeInTheDocument();
+  // An unread transcript is not a new chat: no "What should we build?" beside the spinner.
+  expect(await screen.findByTestId("chat-empty-state")).toHaveTextContent("Reconnecting…");
   expect(screen.queryByTestId("chat-draft-hero")).toBeNull();
   fireEvent.click(screen.getByTestId("chat-memory-button"));
   expect(await screen.findByTestId("synced-memory-drawer")).toBeInTheDocument();
@@ -155,7 +156,7 @@ it("keeps a message that failed before its pane typed it, with the holder's reas
   expect(unsent).toHaveTextContent("from Slack · Failed · Not started: the daily usage limit is reached.");
 });
 
-it("a message held on this device says so in its bubble, not Sending", async () => {
+it("a message held on this device reads as being sent and can be cancelled", async () => {
   const holder = paneHolder({
     sessions: [paneSession()],
     pane: (_session, request) =>
@@ -167,14 +168,13 @@ it("a message held on this device says so in its bubble, not Sending", async () 
   fireEvent.change(await input(), { target: { value: "send me later" } });
   fireEvent.click(screen.getByTestId("send-button"));
   await waitFor(() => expect(holder.of("submit")).toHaveLength(1));
-  expect(await screen.findByTestId("user-message-sending")).toHaveTextContent("Kept on this device until the supervisor's computer answers");
-  expect(screen.getByTestId("user-message-sending")).not.toHaveTextContent("Sending…");
+  expect(await screen.findByTestId("user-message-sending")).toHaveTextContent("Sending…");
   fireEvent.click(screen.getByTestId("chat-held-cancel"));
   await waitFor(() => expect(screen.queryByTestId("user-message-sending")).toBeNull());
   expect(window.localStorage.getItem("ferryx.supervisorPane.outbox.default") ?? "[]").toBe("[]");
 });
 
-it("tells the person to update a holder that has no pane sessions instead of retrying", async () => {
+it("shows only the spinner for a holder that has no pane sessions", async () => {
   const holder = paneHolder();
   const transport: SupervisorChatTransport = {
     ...holder.transport,
@@ -186,7 +186,8 @@ it("tells the person to update a holder that has no pane sessions instead of ret
     },
   };
   render(<SupervisorChatSurface client={createSupervisorChatClient(transport)} variant="desktop" />);
-  expect(await screen.findByTestId("chat-session-error")).toHaveTextContent("older Ferryx");
+  expect((await screen.findAllByTestId("supervisor-reconnecting")).length).toBeGreaterThan(0);
+  expect(screen.queryByTestId("chat-session-error")).toBeNull();
 });
 
 it("changes the open session's model from the composer", async () => {
@@ -287,7 +288,7 @@ it("stages an image on the holder through the session, sends its mention and cle
 it("refuses a file while the holder is away and keeps what was typed", async () => {
   const holder = paneHolder({ sessions: [paneSession()], files: FILE_LIMITS });
   render(
-    <SupervisorChatSurface client={createSupervisorChatClient(holder.transport)} variant="mobile" holderUnavailableReason="Studio cannot be reached" />,
+    <SupervisorChatSurface client={createSupervisorChatClient(holder.transport)} variant="mobile" reconnecting />,
   );
   fireEvent.change(await input(), { target: { value: "keep me" } });
   fireEvent.change(await screen.findByTestId("file-upload-input"), { target: { files: [image()] } });
@@ -339,4 +340,22 @@ it("offers no Stop or Start where the owner cannot run them, or on another sessi
   );
   expect(screen.queryByTestId("chat-stop-supervisor")).toBeNull();
   expect(screen.queryByTestId("chat-start-supervisor")).toBeNull();
+});
+
+it("shows plain text with raw backend detail behind Details when supervisor chat is forbidden", async () => {
+  const holder = paneHolder();
+  const transport: SupervisorChatTransport = {
+    ...holder.transport,
+    async run<O extends ChatOp>(op: O): Promise<ChatResult<ChatAnswer<O>>> {
+      if (op.op !== "supervisorSessions") return holder.transport.run(op);
+      return {
+        ok: false,
+        error: { code: "FORBIDDEN", message: "raw backend acl denial", status: 403, holderMachineId: null, holderLabel: null },
+      } as ChatResult<ChatAnswer<O>>;
+    },
+  };
+  render(<SupervisorChatSurface client={createSupervisorChatClient(transport)} variant="desktop" />);
+  const errorNote = await screen.findByTestId("chat-session-error");
+  expect(errorNote).toHaveTextContent("Couldn't open supervisor chat.");
+  expect(within(errorNote).getByTestId("error-detail")).toHaveTextContent("raw backend acl denial");
 });

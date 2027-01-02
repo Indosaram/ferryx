@@ -1,5 +1,7 @@
 import { Component, createRef, type ErrorInfo, type ReactNode } from "react";
 import i18next from "i18next";
+import { errorDetail } from "../../../../lib/userFacingError";
+import { tr } from "../../i18n/language";
 
 export interface ErrorBoundaryProps {
   children: ReactNode;
@@ -38,6 +40,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
   render(): ReactNode {
     if (this.state.hasError) {
+      const detail = this.state.error ? errorDetail(this.state.error) : null;
       return (
         <main className="flex h-full items-center justify-center overflow-y-auto bg-background p-4">
           <div className="max-w-md w-full text-center" role="alert" aria-live="assertive" aria-labelledby="app-error-title">
@@ -64,12 +67,18 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
               <p className="text-sm text-muted-foreground mb-4">
                 {i18next.t("errorBoundary.description")}
               </p>
-              {this.state.error && (
-                <div className="mb-6 p-3 rounded-md bg-muted border border-border text-left overflow-auto">
-                  <code className="text-xs text-destructive font-mono break-all">
-                    {this.state.error.message}
-                  </code>
-                </div>
+              {detail && (
+                <details className="mb-6 text-left">
+                  <summary className="cursor-pointer select-none text-xs text-muted-foreground hover:text-foreground">
+                    {tr("Details", "자세히")}
+                  </summary>
+                  <pre
+                    data-testid="error-detail"
+                    className="mt-1.5 max-h-40 overflow-auto rounded-md bg-muted border border-border p-3 font-mono text-xs text-destructive whitespace-pre-wrap break-all"
+                  >
+                    {detail}
+                  </pre>
+                </details>
               )}
             </div>
             <button

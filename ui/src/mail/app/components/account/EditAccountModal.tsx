@@ -5,9 +5,11 @@ import * as api from '../../api';
 import type { Encryption, CreateAccountRequest, AccountResponse, UpdateAccountRequest } from '../../types';
 import { Button, Input, Select, Skeleton } from '../ui';
 import type { SelectOption } from '../ui';
-import { useToast } from '../ui/Toast';
+import { errorToastMessage, useToast } from '../ui/Toast';
 import { MicrosoftGraphSwitch } from './MicrosoftGraphSwitch';
-import { MAIL_ERROR_CODES, mailErrorCode, mailErrorMessage } from '../../mail_errors';
+import { MAIL_ERROR_CODES, mailErrorCode, mailPlainError } from '../../mail_errors';
+import { ErrorNote } from '../../../../components/ui/ErrorNote';
+import { errorDetail, type PlainError } from '../../../../lib/userFacingError';
 import { MailServerTrustPanel } from '../../../common/mail/mail_server_trust_panel';
 import { mailServerKey, useMailServerTrust } from '../../../common/mail/use_mail_server_trust';
 
@@ -46,7 +48,7 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<boolean | null>(null);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
 
   const trust = useMailServerTrust({
     email,
@@ -83,13 +85,13 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
       setUsername(account.username);
       setPassword('');
     } catch (err) {
-      const message = err instanceof Error ? err.message : t('account.loadFailed');
-      setError(message);
-      toast('error', message);
+      const lead = t('account.loadFailed');
+      setError(mailPlainError(err, lead));
+      toast('error', errorToastMessage(err, lead));
     } finally {
       setLoading(false);
     }
-  }, [accountId, toast]);
+  }, [accountId, t, toast]);
 
   useEffect(() => {
     if (isOpen) {
@@ -179,9 +181,9 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
     } catch (err) {
       setTestResult(false);
       if (trust.noteFailure(`${mailErrorCode(err)} ${err instanceof Error ? err.message : ''}`)) return;
-      const message = err instanceof Error ? err.message : t('account.testFailed');
-      setError(message);
-      toast('error', message);
+      const lead = t('account.testFailed');
+      setError(mailPlainError(err, lead));
+      toast('error', errorToastMessage(err, lead));
     } finally {
       setTesting(false);
     }
@@ -211,11 +213,15 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
       onClose();
     } catch (err) {
       // A changed IMAP/SMTP server must not reuse the stored secret (B14): ask for the password.
-      const message = mailErrorCode(err) === MAIL_ERROR_CODES.credentialsRequired
-        ? t('account.passwordRequiredForServerChange')
-        : mailErrorMessage(err, t('account.updateFailed'));
-      setError(message);
-      toast('error', message);
+      if (mailErrorCode(err) === MAIL_ERROR_CODES.credentialsRequired) {
+        const text = t('account.passwordRequiredForServerChange');
+        setError({ text, detail: errorDetail(err) });
+        toast('error', errorToastMessage(err, text));
+      } else {
+        const lead = t('account.updateFailed');
+        setError(mailPlainError(err, lead));
+        toast('error', errorToastMessage(err, lead));
+      }
     } finally {
       setSaving(false);
     }
@@ -414,9 +420,9 @@ export function EditAccountModal({ accountId, isOpen, onClose, onAccountUpdated 
               )}
 
               {error && (
-                <div className="flex items-center gap-2 text-sm text-destructive bg-destructive/10 border border-destructive/30 rounded-lg px-3 py-2">
-                  <AlertTriangle size={16} />
-                  {error}
+                <div className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+                  <AlertTriangle size={16} className="mt-0.5 shrink-0" />
+                  <ErrorNote error={error} className="text-sm" />
                 </div>
               )}
 

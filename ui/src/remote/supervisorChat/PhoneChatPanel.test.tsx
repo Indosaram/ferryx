@@ -40,15 +40,15 @@ describe("PhoneChatPanel", () => {
     expect(panel.textContent ?? "").not.toMatch(/move here/i);
   });
 
-  it("says the holder is unreachable once a read finds it so", async () => {
+  it("only marks the chat as reconnecting once a read finds the holder unreachable", async () => {
     const holder = fakeMachine("mach-holder", "Studio", { [PANE]: () => "throw" });
     const standby = fakeMachine("mach-standby", "Laptop", {});
     render(<PhoneChatPanel chat={chatInputs([holder, standby], "mach-holder")} threadId="thr-123" variant="phone" />);
     // The chat surface (mocked here) reads its sessions as soon as it is drawn.
     await act(async () => void (await lastSurface().client.supervisorSessions()));
 
-    await waitFor(() => expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Studio unreachable"));
-    expect(lastSurface().holderUnavailableReason).toMatch(/can't reach Studio/);
+    await waitFor(() => expect(lastSurface().reconnecting).toBe(true));
+    expect(screen.getByTestId("phone-chat-panel").textContent).not.toMatch(/Studio|unreachable/);
     expect(standby.requests).toEqual([]);
   });
 
@@ -83,12 +83,10 @@ describe("PhoneChatPanel", () => {
       <PhoneChatPanel chat={chatInputs([fakeMachine("mach-holder", "Studio", {})], "mach-holder")} threadId="pane:release/r1" variant="phone" voicePort={voicePort} />,
     );
     expect(lastSurface()).toMatchObject({ threadId: "pane:release/r1", variant: "mobile", compact: false, hostId: "mach-holder", voicePort, readOnly: false });
-    expect(lastSurface().holderUnavailableReason).toBeNull();
-    expect(screen.getByTestId("phone-chat-route")).toHaveAttribute("data-reachable", "true");
-    expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Studio");
+    expect(lastSurface().reconnecting).toBe(false);
   });
 
-  it("tells in the chat that the holder is out of reach, and hands the surface the shown bot's client", async () => {
+  it("adds no message about a holder out of reach, and hands the surface the shown bot's client", async () => {
     const holder = fakeMachine("mach-holder", "Studio", { [DETAIL]: () => "throw" });
     render(<PhoneChatPanel chat={{ ...chatInputs([holder], "mach-holder"), botId: "work" }} variant="phone" fill active={false} />);
     expect(lastSurface().client.botId).toBe("work");
@@ -96,8 +94,8 @@ describe("PhoneChatPanel", () => {
     await act(async () => {
       await lastSurface().client.threadDetail("thr-123");
     });
-    await waitFor(() => expect(lastSurface().feed?.map((entry) => entry.key)).toContain("route"));
-    expect(lastSurface().holderUnavailableReason).not.toBeNull();
+    await waitFor(() => expect(lastSurface().reconnecting).toBe(true));
+    expect(lastSurface().feed ?? []).toEqual([]);
   });
 
   it("draws the desktop chat, compact, on a wide screen", () => {
@@ -126,7 +124,6 @@ describe("PhoneChatPanel", () => {
       render(<PhoneChatPanel chat={chatInputs([holder], "mach-holder")} threadId="thr-123" variant="phone" />);
       await act(async () => void (await lastSurface().client.supervisorSessions()));
       await waitFor(() => expect(presence.result.current).toMatchObject({ queued: 1 }));
-      await waitFor(() => expect(screen.getByTestId("phone-chat-route")).toHaveTextContent("Studio unreachable · 1 waiting here"));
     } finally {
       window.localStorage.removeItem("ferryx.supervisorPane.outbox.default");
     }

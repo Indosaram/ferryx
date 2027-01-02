@@ -2,9 +2,10 @@ import { useMemo, useState, useSyncExternalStore } from "react";
 import { LayoutGrid, Maximize2, Monitor, Moon, PanelRight, ScreenShare, Search, X } from "lucide-react";
 
 import { cn } from "../../lib/cn";
-import { rdErrorMessage, rdWakeOnLan } from "../../lib/remoteDesktop";
+import { rdWakeOnLan } from "../../lib/remoteDesktop";
 import { loadRdHostMacs, saveRdHostMac } from "../../lib/remoteDesktopPrefs";
 import { toIpcError } from "../../lib/tauri";
+import { plainError, type PlainError } from "../../lib/userFacingError";
 import {
   remoteDesktopStore,
   type RemoteDesktopSession,
@@ -16,6 +17,7 @@ import { useSshHosts } from "../../lib/sshHosts";
 import { RdMicIndicator } from "./RdMicControls";
 import { mergeSshHostsForRemoteDesktop, PairedMachineRow } from "./RemoteDesktopActivitySidebar";
 import { RemoteDesktopHostSection } from "../settings/remote/RemoteDesktopHostSection";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
 import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
@@ -44,7 +46,7 @@ function ComputerLibrary({
   const [wakeTarget, setWakeTarget] = useState<HostEndpoint | null>(null);
   const [wakeMacDraft, setWakeMacDraft] = useState("");
   const [wakeBusy, setWakeBusy] = useState(false);
-  const [wakeStatus, setWakeStatus] = useState<{ tone: "info" | "error"; text: string } | null>(null);
+  const [wakeStatus, setWakeStatus] = useState<{ tone: "info"; text: string } | { tone: "error"; error: PlainError } | null>(null);
   const { hosts: sshHosts } = useSshHosts();
   const hosts = mergeSshHostsForRemoteDesktop(selectHostList(inventory), sshHosts);
   const filtered = hosts.filter((host) => (!availableOnly || host.online) &&
@@ -54,13 +56,20 @@ function ComputerLibrary({
   const triggerWake = async (target: HostEndpoint, mac: string) => {
     setWakeBusy(true);
     setWakeStatus(null);
+    const targetName = target.displayName ?? target.name;
     try {
       await rdWakeOnLan(mac);
       setHostMacs(saveRdHostMac(target.hostId, mac));
       setWakeTarget(null);
-      setWakeStatus({ tone: "info", text: `Sent Wake-on-LAN packet to ${target.displayName ?? target.name}.` });
+      setWakeStatus({
+        tone: "info",
+        text: `Sent Wake-on-LAN packet to ${targetName}.`,
+      });
     } catch (err: unknown) {
-      setWakeStatus({ tone: "error", text: rdErrorMessage(toIpcError(err)) });
+      setWakeStatus({
+        tone: "error",
+        error: plainError(toIpcError(err), "Couldn't send the Wake-on-LAN packet."),
+      });
     } finally {
       setWakeBusy(false);
     }
@@ -100,18 +109,21 @@ function ComputerLibrary({
             </header>
 
             {wakeStatus ? (
-              <p
-                role={wakeStatus.tone === "error" ? "alert" : "status"}
-                data-testid="rd-wake-status"
-                className={cn(
-                  "break-words rounded-lg border px-3 py-2 text-[12.5px] leading-snug md:text-[12px]",
-                  wakeStatus.tone === "error"
-                    ? "border-destructive/30 bg-destructive/10 text-destructive"
-                    : "border-border bg-panel text-foreground",
-                )}
-              >
-                {wakeStatus.text}
-              </p>
+              wakeStatus.tone === "error" ? (
+                <ErrorNote
+                  error={wakeStatus.error}
+                  data-testid="rd-wake-status"
+                  className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-[12.5px] leading-snug md:text-[12px]"
+                />
+              ) : (
+                <p
+                  role="status"
+                  data-testid="rd-wake-status"
+                  className="break-words rounded-lg border border-border bg-panel px-3 py-2 text-[12.5px] leading-snug text-foreground md:text-[12px]"
+                >
+                  {wakeStatus.text}
+                </p>
+              )
             ) : null}
 
             <div className="flex flex-wrap items-center gap-2">
@@ -170,7 +182,9 @@ function ComputerLibrary({
                 </span>
                 <div className="space-y-1.5">
                   <p className="text-[15px] font-semibold tracking-[-0.01em] text-foreground">
-                    {hosts.length === 0 ? "No paired computers yet" : "No computers match these filters"}
+                    {hosts.length === 0
+                      ? "No paired computers yet"
+                      : "No computers match these filters"}
                   </p>
                   <p className="mx-auto max-w-md text-pretty text-[12.5px] leading-relaxed text-muted-foreground">
                     {hosts.length === 0
@@ -202,7 +216,11 @@ function ComputerLibrary({
                 {[true, false].map((online) => {
                   const group = filtered.filter((host) => host.online === online);
                   return group.length ? (
-                    <section key={String(online)} aria-label={online ? "Available computers" : "Offline computers"} className="min-w-0 space-y-2.5">
+                    <section
+                      key={String(online)}
+                      aria-label={online ? "Available computers" : "Offline computers"}
+                      className="min-w-0 space-y-2.5"
+                    >
                       <div className="flex items-center gap-2">
                         <span
                           aria-hidden="true"
@@ -264,10 +282,10 @@ function ComputerLibrary({
             </span>
             <div className="min-w-0 space-y-1">
               <DialogTitle className="truncate text-[15px] font-semibold leading-snug tracking-[-0.01em] text-foreground">
-                Wake {wakeTarget?.displayName ?? wakeTarget?.name ?? "computer"}
+                {`Wake ${wakeTarget?.displayName ?? wakeTarget?.name ?? "computer"}`}
               </DialogTitle>
               <DialogDescription className="text-pretty text-[12.5px] leading-relaxed text-muted-foreground">
-                Enter this computer&apos;s MAC address to send a Wake-on-LAN magic packet.
+                Enter this computer's MAC address to send a Wake-on-LAN magic packet.
               </DialogDescription>
             </div>
           </div>
@@ -293,12 +311,10 @@ function ComputerLibrary({
               />
             </label>
             {wakeStatus?.tone === "error" ? (
-              <p
-                role="alert"
-                className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-[12px] leading-snug text-destructive"
-              >
-                {wakeStatus.text}
-              </p>
+              <ErrorNote
+                error={wakeStatus.error}
+                className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-[12px] leading-snug"
+              />
             ) : null}
             <div className="mt-1 flex items-center justify-end gap-2 border-t border-border/60 pt-4">
               <Button

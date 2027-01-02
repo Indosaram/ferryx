@@ -473,44 +473,19 @@ export function describeInstalledCookieImportBlock(
   if (!blocked || typeof blocked !== "object") return null;
   const reason = typeof blocked.reason === "string" ? blocked.reason.trim() : "";
   if (!reason) return null;
-  const actionable = getBrowserCookieImportActionableMessage(reason);
-  const hresult = typeof blocked.hresult === "string" && blocked.hresult.trim() ? ` (${blocked.hresult.trim()})` : "";
-  const prefix = `${reason}${hresult}`;
-  return actionable ? `${prefix}: ${actionable}` : prefix;
+  return (
+    getBrowserCookieImportActionableMessage(reason) ??
+    "Some cookies could not be imported."
+  );
 }
 
 export function formatBrowserCookieImportError(err: unknown): string {
-  if (!err) return "UNKNOWN_ERROR";
-
-  if (typeof err === "object" && err !== null) {
-    const errObj = err as Record<string, unknown>;
-    const reason = extractBrowserCookieImportReason(err);
-
-    if (reason) {
-      const actionable = getBrowserCookieImportActionableMessage(reason);
-      return actionable ? `${reason}: ${actionable}` : reason;
-    }
-
-    const code = typeof errObj.code === "string" ? errObj.code.trim() : undefined;
-    if (code) {
-      return code;
-    }
-
-    if (err instanceof Error && err.message.trim()) {
-      return err.message.trim();
-    }
-
-    const message = typeof errObj.message === "string" ? errObj.message.trim() : undefined;
-    if (message) {
-      return message;
-    }
+  const reason = extractBrowserCookieImportReason(err);
+  if (reason) {
+    const actionable = getBrowserCookieImportActionableMessage(reason);
+    if (actionable) return actionable;
   }
-
-  if (typeof err === "string" && err.trim()) {
-    return err.trim();
-  }
-
-  return "UNKNOWN_ERROR";
+  return "Couldn't import cookies.";
 }
 
 export function extractBrowserErrorCode(err: unknown): string {

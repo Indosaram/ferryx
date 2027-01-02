@@ -21,8 +21,12 @@ import {
   type SupervisorBot,
 } from "../../lib/supervisorBots";
 import { cn } from "../../lib/cn";
+import { isSupervisorConnectionFailure, useReconnectRetry } from "../../lib/supervisorConnection";
+import { errorDetail, plainError, type PlainError } from "../../lib/userFacingError";
+import { SupervisorReconnecting } from "../supervisorPanel/SupervisorReconnecting";
 import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
 
 export type BotSwitcherProps = {
@@ -39,6 +43,16 @@ export type BotSwitcherProps = {
 
 /** An action waiting for its confirmation, with what it will do. */
 type Pending = { readonly botId: string; readonly action: BotAction; readonly consequence: string };
+
+function botTroubleError(trouble: { readonly code: string; readonly message: string }, lead: string): PlainError {
+  if (trouble.code === "HANDOVER_PENDING") {
+    return {
+      text: "This bot is still moving from the other computer. Keep Ferryx running until it finishes.",
+      detail: errorDetail(trouble),
+    };
+  }
+  return plainError(trouble, lead);
+}
 
 /** "2 running": a dot and a count in a status colour. */
 function CountPill({ count, word, testId, tone }: { count: number; word: string; testId: string; tone: "working" | "warning" }) {
@@ -67,9 +81,16 @@ function plain(view: BotsView): boolean {
 export function hostConsequence(view: BotsView, bot: SupervisorBot, here: string): string {
   const current = view.bots.find((other) => other.id === view.hostedBot && other.id !== bot.id);
   const parts = [`${bot.name} will be hosted on ${here}.`];
-  if (current) parts.push(`${current.name} stops being hosted there and does not run there until it is hosted again.`);
+  if (current) {
+    parts.push(
+      `${current.name} stops being hosted there and does not run there until it is hosted again.`,
+    );
+  }
   if (bot.holder && bot.holder.machineId !== view.machineId) {
-    parts.push(`${bot.holder.label || bot.holder.machineId} runs it now and keeps it until it gives it up.`);
+    const runningOn = bot.holder.label || bot.holder.machineId;
+    parts.push(
+      `${runningOn} runs it now and keeps it until it gives it up.`,
+    );
   }
   return parts.join(" ");
 }
@@ -103,6 +124,9 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
   const away = heldElsewhere(view, shown) ? holderLabel(shown) : null;
   const size = touch ? "h-11" : "h-8";
   const registry = view.registryError;
+  // A list not read in full is asked for again; meanwhile it is only a spinner.
+  const unread = Boolean(registry || view.settingsError);
+  useReconnectRetry(unread, async () => onChanged());
 
   const run = async (action: BotAction) => {
     setBotDialog({ busy: true, report: null });
@@ -142,7 +166,11 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
         data-testid="supervisor-bot-switcher"
         data-bot={shown.id}
         aria-haspopup="dialog"
-        aria-label={compact ? "Supervisor bots" : `Supervisor bot: ${shown.name}${away ? `, runs on ${away}` : ""}. Choose a bot`}
+        aria-label={
+          compact
+            ? "Supervisor bots"
+            : `Supervisor bot: ${shown.name}${away ? `, runs on ${away}` : ""}. Choose a bot`
+        }
         title={compact ? "Supervisor bots" : away ? `${shown.name} · ${away}` : shown.name}
         onClick={() => {
           setBotDialog({ report: null });
@@ -165,36 +193,46 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
           </>
         )}
       </button>
-      {view.registryError || view.settingsError || view.deletedBot ? (
+      {view.deletedBot ? (
         <p role="status" data-testid="bot-list-notice" className="w-full text-xs text-status-warning">
-          {view.deletedBot
-            ? `“${view.deletedBot}” no longer exists. Showing ${shown.name}.`
-            : `The bot list could not be read. Still showing ${shown.name}.`}
+          {`“${view.deletedBot}” no longer exists. Showing ${shown.name}.`}
         </p>
+      ) : unread ? (
+        <SupervisorReconnecting />
       ) : null}
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent className="flex max-h-[85dvh] w-[calc(100vw-2rem)] max-w-md flex-col gap-3 overflow-hidden">
           <div className="flex flex-col gap-1 pr-6">
             <DialogTitle>Supervisor bots</DialogTitle>
-            <DialogDescription>Choosing a bot shows it here. It does not move it.</DialogDescription>
+            <DialogDescription>
+              Choosing a bot shows it here. It does not move it.
+            </DialogDescription>
           </div>
-          {registry ? (
-            <p role="alert" data-testid="bot-registry-error" data-code={registry.code} className="text-xs text-status-warning">
-              {registry.message}
-            </p>
-          ) : null}
-          {view.settingsError ? (
-            <p role="alert" data-code={view.settingsError.code} className="text-xs text-status-warning">
-              {view.settingsError.message}
-            </p>
-          ) : null}
+          {unread ? <SupervisorReconnecting /> : null}
           {report && report.notes.length > 0 ? (
-            <div role={report.failed ? "alert" : "status"} data-testid="bot-report" className="flex flex-col gap-1 rounded-md border border-status-warning-border bg-status-warning-container px-2.5 py-2 text-xs text-status-warning-on">
-              {report.notes.map((note) => (
-                <p key={note.code} data-code={note.code} className="break-words">
-                  {note.message}
-                </p>
-              ))}
+            <div
+              data-testid="bot-report"
+              className="flex flex-col gap-1 rounded-md border border-status-warning-border bg-status-warning-container px-2.5 py-2 text-xs text-status-warning-on"
+            >
+              {report.notes.map((note) =>
+                isSupervisorConnectionFailure(note) ? (
+                  <SupervisorReconnecting key={note.code} />
+                ) : report.failed ? (
+                  <div key={note.code} data-code={note.code}>
+                    <ErrorNote
+                      error={plainError(note, "Couldn't complete that bot action.")}
+                      className="text-status-warning-on"
+                    />
+                  </div>
+                ) : (
+                  <div key={note.code} data-code={note.code}>
+                    <ErrorNote
+                      error={botTroubleError(note, "The bot action finished with a note.")}
+                      className="text-status-warning-on"
+                    />
+                  </div>
+                ),
+              )}
             </div>
           ) : null}
           <ul aria-label="Supervisor bots" className="-mx-1 min-h-0 flex-1 overflow-y-auto px-1 scrollbar-sleek">
@@ -221,11 +259,6 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
                       <span data-testid="bot-place" className="block break-words text-xs text-muted-foreground">
                         {botPlace(view, bot, here, machines)}
                       </span>
-                      {bot.warning ? (
-                        <span data-testid="bot-warning" data-code={bot.warning.code} className="block break-words text-xs text-status-warning">
-                          {bot.warning.message}
-                        </span>
-                      ) : null}
                     </span>
                     {counts ? (
                       <span className="flex shrink-0 flex-wrap justify-end gap-1 pt-0.5">
@@ -234,6 +267,14 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
                       </span>
                     ) : null}
                   </button>
+                  {bot.warning && !isSupervisorConnectionFailure(bot.warning) ? (
+                    <div data-testid="bot-warning" data-code={bot.warning.code} className="px-8 pt-1">
+                      <ErrorNote
+                        error={botTroubleError(bot.warning, "This bot needs attention.")}
+                        className="text-xs text-status-warning"
+                      />
+                    </div>
+                  ) : null}
                   {bot.deleted && !bot.hostedHere ? null : confirming ? (
                     <div role="group" aria-label={`Confirm for ${bot.name}`} className="flex flex-col gap-2 px-2 pt-1.5 text-xs">
                       <p data-testid="bot-consequence" className="text-foreground">{confirming.consequence}</p>
@@ -255,10 +296,14 @@ export function BotSwitcher({ view, shownId, directory, onChanged, here, touch }
                               consequence: `No bot will be hosted on ${here}. ${bot.name} does not run there until it is hosted again.`,
                             });
                           })
-                        : actionButton(touch ? `Host on ${here}` : "Host here", `Host ${bot.name} on ${here}`, () => {
-                            setMoving(null);
-                            setPending({ botId: bot.id, action: { action: "host", supervisorId: bot.id }, consequence: hostConsequence(view, bot, here) });
-                          })}
+                        : actionButton(
+                            touch ? `Host on ${here}` : "Host here",
+                            `Host ${bot.name} on ${here}`,
+                            () => {
+                              setMoving(null);
+                              setPending({ botId: bot.id, action: { action: "host", supervisorId: bot.id }, consequence: hostConsequence(view, bot, here) });
+                            },
+                          )}
                       {!registry && targets.length > 0 ? (
                         moving === bot.id ? (
                           <label className="flex min-w-0 flex-1 items-center gap-2 text-xs text-muted-foreground">

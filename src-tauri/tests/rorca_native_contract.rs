@@ -240,17 +240,34 @@ async fn project_registration_returns_canonical_root_and_lists_local_branches() 
     let daemon_state = app.state::<Arc<DaemonClient>>();
 
     let registered = cmd_project_register(
-        daemon_state,
+        daemon_state.clone(),
         registry_state.clone(),
         RegisterProjectRequest {
             workspace_id: "project-a".into(),
-            repo_path: nested,
+            repo_path: repo.path().join("."),
         },
     )
     .await
     .expect("register project");
     assert_eq!(registered.workspace_id, "project-a");
     assert_eq!(registered.repo_root, canonical_root);
+
+    // A nested non-git subdirectory registers as its own plain-folder workspace instead of
+    // being hijacked to the enclosing Git repository.
+    let canonical_nested = nested.canonicalize().expect("canonical nested dir");
+    let registered_nested = cmd_project_register(
+        daemon_state,
+        registry_state.clone(),
+        RegisterProjectRequest {
+            workspace_id: "nested-plain".into(),
+            repo_path: nested,
+        },
+    )
+    .await
+    .expect("register nested plain directory");
+    assert_eq!(registered_nested.workspace_id, "nested-plain");
+    assert_eq!(registered_nested.repo_root, canonical_nested);
+    assert!(registered_nested.git_root.is_none());
 
     let registration_json = serde_json::to_value(&registered).expect("serialize registration");
     assert!(registration_json.get("workspaceId").is_some());
@@ -454,11 +471,11 @@ async fn project_registration_enforces_one_workspace_id_per_canonical_root() {
     .expect("first registration");
     assert_eq!(first.workspace_id, "project-a");
 
-    // A different ID, and a nested path inside the same root, both collapse
+    // A different ID, and a non-canonical spelling of the same root, both collapse
     // onto the already-registered project.
     for (requested_id, repo_path) in [
         ("project-b", repo.path().to_path_buf()),
-        (LEGACY_DEFAULT_WORKSPACE_ID, nested.clone()),
+        (LEGACY_DEFAULT_WORKSPACE_ID, repo.path().join(".")),
     ] {
         let duplicate = cmd_project_register(
             daemon_state.clone(),
@@ -484,6 +501,22 @@ async fn project_registration_enforces_one_workspace_id_per_canonical_root() {
         .collect::<Vec<_>>();
     assert_eq!(registered_ids, vec!["project-a".to_string()]);
 
+    // A nested non-git subdirectory is a distinct canonical root and registers independently.
+    let nested_project = cmd_project_register(
+        daemon_state.clone(),
+        registry_state.clone(),
+        RegisterProjectRequest {
+            workspace_id: "nested-plain".into(),
+            repo_path: nested.clone(),
+        },
+    )
+    .await
+    .expect("nested subdirectory registers as its own plain-folder workspace");
+    assert_eq!(nested_project.workspace_id, "nested-plain");
+    assert_eq!(nested_project.repo_root, nested.canonicalize().unwrap());
+    assert!(nested_project.git_root.is_none());
+    assert_eq!(registry_state.list().len(), 2);
+
     // Distinct roots still register independently.
     let other_repo = setup_git_project();
     let other = cmd_project_register(
@@ -497,7 +530,7 @@ async fn project_registration_enforces_one_workspace_id_per_canonical_root() {
     .await
     .expect("a distinct root registers under its own id");
     assert_eq!(other.workspace_id, "project-b");
-    assert_eq!(registry_state.list().len(), 2);
+    assert_eq!(registry_state.list().len(), 3);
 
     // If another repository also requests "project-a", it disambiguates instead of crashing
     let third_repo = setup_git_project();
@@ -512,7 +545,7 @@ async fn project_registration_enforces_one_workspace_id_per_canonical_root() {
     .await
     .expect("colliding id disambiguates to a unique slug");
     assert_eq!(third.workspace_id, "project-a-2");
-    assert_eq!(registry_state.list().len(), 3);
+    assert_eq!(registry_state.list().len(), 4);
 }
 
 #[test]

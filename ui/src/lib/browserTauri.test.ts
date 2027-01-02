@@ -514,7 +514,7 @@ describe("browser automation ipc", () => {
       hresult: "0x8004A007",
     });
     expect(describeInstalledCookieImportBlock(result.blocked)).toBe(
-      "app-bound-key-refused (0x8004A007): Chrome refused to release its app-bound cookies to Ferryx, so those were skipped; sign in again on the sites that need them.",
+      "Chrome refused to release its app-bound cookies to Ferryx, so those were skipped; sign in again on the sites that need them.",
     );
   });
 
@@ -571,7 +571,7 @@ describe("browser cookie import error formatting and reasoning", () => {
 
     expect(extractBrowserCookieImportReason(error)).toBe("keychain-denied");
     expect(formatBrowserCookieImportError(error)).toBe(
-      "keychain-denied: Allow Keychain access in the macOS prompt to import cookies.",
+      "Allow Keychain access in the macOS prompt to import cookies.",
     );
   });
 
@@ -584,7 +584,7 @@ describe("browser cookie import error formatting and reasoning", () => {
 
     expect(extractBrowserCookieImportReason(error)).toBe("no-tab");
     expect(formatBrowserCookieImportError(error)).toBe(
-      "no-tab: Open a browser tab using this profile before importing cookies.",
+      "Open a browser tab using this profile before importing cookies.",
     );
   });
 
@@ -597,7 +597,7 @@ describe("browser cookie import error formatting and reasoning", () => {
 
     expect(extractBrowserCookieImportReason(error)).toBe("no-profile");
     expect(formatBrowserCookieImportError(error)).toBe(
-      "no-profile: Browser profile directory or cookie database was not found.",
+      "Browser profile directory or cookie database was not found.",
     );
   });
 
@@ -607,7 +607,7 @@ describe("browser cookie import error formatting and reasoning", () => {
       details: { reason: "no-cookies" },
     };
     expect(formatBrowserCookieImportError(noCookiesError)).toBe(
-      "no-cookies: No importable cookies found in the selected profile.",
+      "No importable cookies found in the selected profile.",
     );
 
     const unsupportedPlatformError = {
@@ -615,7 +615,7 @@ describe("browser cookie import error formatting and reasoning", () => {
       details: { reason: "unsupported-platform" },
     };
     expect(formatBrowserCookieImportError(unsupportedPlatformError)).toBe(
-      "unsupported-platform: Installed browser cookie import is not supported on this platform.",
+      "Installed browser cookie import is not supported on this platform.",
     );
 
     const genericFailedError = {
@@ -623,11 +623,11 @@ describe("browser cookie import error formatting and reasoning", () => {
       details: { reason: "cookie-import-failed" },
     };
     expect(formatBrowserCookieImportError(genericFailedError)).toBe(
-      "cookie-import-failed: Failed to import cookies from browser profile.",
+      "Failed to import cookies from browser profile.",
     );
   });
 
-  it("formats an app-bound refusal with the reason and its measured hresult", () => {
+  it("formats an app-bound refusal in plain words without raw reason or hresult", () => {
     const error = {
       code: "BROWSER_COOKIE_IMPORT_FAILED",
       message:
@@ -637,54 +637,50 @@ describe("browser cookie import error formatting and reasoning", () => {
 
     expect(extractBrowserCookieImportReason(error)).toBe("app-bound-key-refused");
     expect(formatBrowserCookieImportError(error)).toBe(
-      "app-bound-key-refused: Chrome refused to release its app-bound cookies to Ferryx, so those were skipped; sign in again on the sites that need them.",
+      "Chrome refused to release its app-bound cookies to Ferryx, so those were skipped; sign in again on the sites that need them.",
     );
   });
 
-  it("formats custom reason without actionable mapping as reason alone", () => {
+  it("falls back to plain copy for unknown reasons, raw codes, messages, or empty payloads", () => {
     const customError = {
       code: "BROWSER_COOKIE_IMPORT_FAILED",
       details: { reason: "custom-source-failure" },
     };
 
     expect(extractBrowserCookieImportReason(customError)).toBe("custom-source-failure");
-    expect(formatBrowserCookieImportError(customError)).toBe("custom-source-failure");
-  });
+    expect(formatBrowserCookieImportError(customError)).toBe("Couldn't import cookies.");
 
-  it("preserves raw error code semantics when details reason is missing", () => {
     const failedCodeOnly = {
       code: "BROWSER_COOKIE_IMPORT_FAILED",
       message: "Cookie import failed",
     };
 
     expect(extractBrowserCookieImportReason(failedCodeOnly)).toBeNull();
-    expect(formatBrowserCookieImportError(failedCodeOnly)).toBe("BROWSER_COOKIE_IMPORT_FAILED");
-  });
+    expect(formatBrowserCookieImportError(failedCodeOnly)).toBe("Couldn't import cookies.");
 
-  it("preserves Error message and string errors when code and reason are absent", () => {
-    expect(formatBrowserCookieImportError(new Error("Disk read error"))).toBe("Disk read error");
-    expect(formatBrowserCookieImportError("Plain string failure")).toBe("Plain string failure");
-    expect(formatBrowserCookieImportError({ message: "Only message provided" })).toBe("Only message provided");
-  });
+    expect(formatBrowserCookieImportError(new Error("Disk read error"))).toBe("Couldn't import cookies.");
+    expect(formatBrowserCookieImportError("Plain string failure")).toBe("Couldn't import cookies.");
+    expect(formatBrowserCookieImportError({ message: "Only message provided" })).toBe("Couldn't import cookies.");
 
-  it("falls back to UNKNOWN_ERROR for null, undefined, or empty payload", () => {
-    expect(formatBrowserCookieImportError(null)).toBe("UNKNOWN_ERROR");
-    expect(formatBrowserCookieImportError(undefined)).toBe("UNKNOWN_ERROR");
-    expect(formatBrowserCookieImportError({})).toBe("UNKNOWN_ERROR");
-    expect(formatBrowserCookieImportError("   ")).toBe("UNKNOWN_ERROR");
+    expect(formatBrowserCookieImportError(null)).toBe("Couldn't import cookies.");
+    expect(formatBrowserCookieImportError(undefined)).toBe("Couldn't import cookies.");
+    expect(formatBrowserCookieImportError({})).toBe("Couldn't import cookies.");
+    expect(formatBrowserCookieImportError("   ")).toBe("Couldn't import cookies.");
   });
 
   it("getBrowserCookieImportActionableMessage returns null for unrecognized reasons", () => {
     expect(getBrowserCookieImportActionableMessage("unknown-reason")).toBeNull();
   });
 
-  it("describeInstalledCookieImportBlock is null unless a named block was reported", () => {
+  it("describeInstalledCookieImportBlock is null unless a named block was reported and never exposes raw reasons", () => {
     expect(describeInstalledCookieImportBlock(undefined)).toBeNull();
     expect(describeInstalledCookieImportBlock(null)).toBeNull();
     expect(describeInstalledCookieImportBlock({ reason: "  " })).toBeNull();
-    expect(describeInstalledCookieImportBlock({ reason: "custom-block" })).toBe("custom-block");
+    expect(describeInstalledCookieImportBlock({ reason: "custom-block" })).toBe(
+      "Some cookies could not be imported.",
+    );
     expect(describeInstalledCookieImportBlock({ reason: "custom-block", hresult: "0x1" })).toBe(
-      "custom-block (0x1)",
+      "Some cookies could not be imported.",
     );
   });
 });

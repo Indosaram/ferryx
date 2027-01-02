@@ -8,6 +8,7 @@
 
 import React, { useState } from "react";
 import { browserRemoteReclaim, browserRemoteRevoke, isTauriRuntime } from "../lib/tauri";
+import { plainError, type PlainError } from "../lib/userFacingError";
 import {
   emitSharingState,
   parseSharingState,
@@ -15,6 +16,7 @@ import {
   REMOTE_BROWSER_SHARING_TAURI_EVENT,
   type RemoteBrowserSharingState,
 } from "../remote/browserProtocol";
+import { ErrorNote } from "./ui/ErrorNote";
 
 const FEEDBACK_MESSAGE_TTL_MS = 5000;
 
@@ -42,7 +44,7 @@ export const RemoteBrowserSharingIndicator: React.FC<RemoteBrowserSharingIndicat
   const [internalSessionsCount, setInternalSessionsCount] = useState(activeSessionsCount);
   const [internalDriverDeviceId, setInternalDriverDeviceId] = useState(driverDeviceId);
   const [reclaiming, setReclaiming] = useState(false);
-  const [feedbackMessage, setFeedbackMessage] = useState<string | null>(null);
+  const [feedbackMessage, setFeedbackMessage] = useState<PlainError | string | null>(null);
 
   const applySharingState = React.useCallback((state: RemoteBrowserSharingState) => {
     setInternalSharing(state.isSharing);
@@ -145,7 +147,7 @@ export const RemoteBrowserSharingIndicator: React.FC<RemoteBrowserSharingIndicat
       emitSharingState(reclaimed);
       setFeedbackMessage("Control reclaimed by desktop owner");
     } catch (err) {
-      setFeedbackMessage(`Reclaim error: ${err instanceof Error ? err.message : String(err)}`);
+      setFeedbackMessage(plainError(err, "Couldn't reclaim control."));
     } finally {
       setReclaiming(false);
     }
@@ -168,9 +170,9 @@ export const RemoteBrowserSharingIndicator: React.FC<RemoteBrowserSharingIndicat
       };
       applySharingState(revoked);
       emitSharingState(revoked);
-      setFeedbackMessage("Remote driver lease revoked");
+      setFeedbackMessage("Remote control revoked.");
     } catch (err) {
-      setFeedbackMessage(`Revoke error: ${err instanceof Error ? err.message : String(err)}`);
+      setFeedbackMessage(plainError(err, "Couldn't revoke remote control."));
     } finally {
       setReclaiming(false);
     }
@@ -197,14 +199,22 @@ export const RemoteBrowserSharingIndicator: React.FC<RemoteBrowserSharingIndicat
             Driver Active{internalDriverDeviceId ? `: ${internalDriverDeviceId}` : ""}
           </span>
         )}
-        {feedbackMessage && (
-          <span
-            data-testid="reclaim-feedback-msg"
-            className="text-[11px] text-amber-300/80 italic ml-2"
-          >
-            {feedbackMessage}
-          </span>
-        )}
+        {feedbackMessage ? (
+          typeof feedbackMessage === "string" ? (
+            <span
+              data-testid="reclaim-feedback-msg"
+              className="text-[11px] text-amber-300/80 italic ml-2"
+            >
+              {feedbackMessage}
+            </span>
+          ) : (
+            <ErrorNote
+              error={feedbackMessage}
+              data-testid="reclaim-feedback-msg"
+              className="ml-2 text-[11px] text-amber-300"
+            />
+          )
+        ) : null}
       </div>
 
       <div className="flex items-center gap-1.5">

@@ -184,20 +184,69 @@ describe("FilePreviewImage zoom and pan", () => {
     expect(screen.getByTestId("file-preview-image-zoom")).toHaveTextContent("15%");
   });
 
-  it("pans only while zoomed and resets pan and zoom together", () => {
+  it("pans immediately via drag in fit and zoomed modes, and resets pan, zoom, and rotation together", () => {
     renderImage(imagePayload());
     loadImage(screen.getByRole("img") as HTMLImageElement, 2000, 1500);
 
-    drag(viewport(), { x: 100, y: 100 }, { x: 160, y: 130 });
-    expect(screen.getByTestId("file-preview-image-canvas").style.transform).toBe("");
-
-    fireEvent.click(screen.getByRole("button", { name: "Actual size" }));
+    // Dragging works right away in Fit mode as well as zoomed mode.
     drag(viewport(), { x: 100, y: 100 }, { x: 160, y: 130 });
     expect(screen.getByTestId("file-preview-image-canvas").style.transform).toBe("translate(60px, 30px)");
+
+    fireEvent.click(screen.getByRole("button", { name: "Actual size" }));
+    expect(screen.getByRole("img")).toHaveClass("shrink-0", "max-w-none", "max-h-none");
+    drag(viewport(), { x: 100, y: 100 }, { x: 160, y: 130 });
+    expect(screen.getByTestId("file-preview-image-canvas").style.transform).toBe("translate(60px, 30px)");
+
+    fireEvent.click(screen.getByTestId("file-preview-image-rotate"));
+    expect(screen.getByTestId("file-preview-image-rotation")).toHaveTextContent("90°");
 
     fireEvent.click(screen.getByRole("button", { name: "Reset view" }));
     expect(screen.getByTestId("file-preview-image-zoom")).toHaveTextContent("Fit");
     expect(screen.getByTestId("file-preview-image-canvas").style.transform).toBe("");
+    expect(screen.queryByTestId("file-preview-image-rotation")).toBeNull();
+  });
+
+  it("zooms via mouse wheel, trackpad ctrl+wheel pinch, double-click, and keyboard shortcuts", () => {
+    renderImage(imagePayload());
+    const host = viewport();
+    Object.defineProperty(host, "clientWidth", { configurable: true, value: 800 });
+    Object.defineProperty(host, "clientHeight", { configurable: true, value: 600 });
+    loadImage(screen.getByRole("img") as HTMLImageElement, 1600, 1200);
+
+    // Plain wheel up zooms in from 50% fit.
+    fireEvent.wheel(host, { deltaY: -120, clientX: 400, clientY: 300 });
+    const afterWheel = Number(screen.getByTestId("file-preview-image-zoom").textContent?.replace("%", ""));
+    expect(afterWheel).toBeGreaterThan(50);
+
+    // Pinch ctrl+wheel down zooms out.
+    fireEvent.wheel(host, { deltaY: 60, ctrlKey: true, clientX: 400, clientY: 300 });
+    const afterPinchOut = Number(screen.getByTestId("file-preview-image-zoom").textContent?.replace("%", ""));
+    expect(afterPinchOut).toBeLessThan(afterWheel);
+
+    // Keyboard shortcuts: 0 resets to Fit, 1 jumps to 100%, + steps up, - steps down, r rotates.
+    fireEvent.keyDown(host, { key: "0" });
+    expect(screen.getByTestId("file-preview-image-zoom")).toHaveTextContent("Fit");
+    fireEvent.keyDown(host, { key: "1" });
+    expect(screen.getByTestId("file-preview-image-zoom")).toHaveTextContent("100%");
+    fireEvent.keyDown(host, { key: "+" });
+    expect(screen.getByTestId("file-preview-image-zoom")).toHaveTextContent("110%");
+    fireEvent.keyDown(host, { key: "-" });
+    expect(screen.getByTestId("file-preview-image-zoom")).toHaveTextContent("100%");
+    fireEvent.keyDown(host, { key: "r" });
+    expect(screen.getByTestId("file-preview-image-rotation")).toHaveTextContent("90%".replace("%", "°"));
+
+    // Double-click toggles between zoomed and Fit.
+    fireEvent.doubleClick(host, { clientX: 400, clientY: 300 });
+    expect(screen.getByTestId("file-preview-image-zoom")).toHaveTextContent("Fit");
+    fireEvent.doubleClick(host, { clientX: 400, clientY: 300 });
+    expect(screen.getByTestId("file-preview-image-zoom")).toHaveTextContent("100%");
+  });
+
+  it("toggles checkerboard background for transparent images", () => {
+    renderImage(imagePayload({ mediaType: "image/png" }));
+    expect(viewport()).toHaveAttribute("data-checkerboard", "true");
+    fireEvent.click(screen.getByTestId("file-preview-image-checkerboard"));
+    expect(viewport()).toHaveAttribute("data-checkerboard", "false");
   });
 
   it("returns to fit and clears pan when a new generation replaces the image", () => {

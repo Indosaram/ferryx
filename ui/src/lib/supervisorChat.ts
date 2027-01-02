@@ -7,6 +7,7 @@ import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen as tauriListen } from "@tauri-apps/api/event";
 
 import { safeExternalUrl } from "./externalLinks";
+import { isSupervisorConnectionFailure, reconnectingText } from "./supervisorConnection";
 import type { SupervisorFrameBus } from "../remote/home/machineSupervisorSources";
 import type { SupervisorFetch, SupervisorHttpResponse } from "../remote/remoteSupervisor";
 import {
@@ -50,8 +51,6 @@ function text(value: unknown): string | null {
   return typeof value === "string" && value ? value : null;
 }
 
-const CHAT_UNREACHABLE_COPY = "Could not reach the supervisor.";
-
 function parseErrorAction(raw: unknown): ErrorAction | undefined {
   const obj = objectOf(raw);
   if (!obj) return undefined;
@@ -88,14 +87,16 @@ function chatError(
     text(envelope?.user_message) ??
     undefined;
   const action = parseErrorAction(details?.action ?? envelope?.action);
+  const lost = isSupervisorConnectionFailure({ code });
   return {
     code,
-    message,
+    // Out of touch is one thing on every surface, whatever the transport or the daemon called it.
+    message: lost ? reconnectingText() : message,
     status,
     holderMachineId: text(details?.holderMachineId),
     holderLabel: text(details?.holderLabel),
-    ...(userMessage ? { userMessage } : {}),
-    ...(action ? { action } : {}),
+    ...(userMessage && !lost ? { userMessage } : {}),
+    ...(action && !lost ? { action } : {}),
   };
 }
 
@@ -106,12 +107,12 @@ export function ipcChatError(error: unknown): ChatError {
   // `details` carries the hub's own code; the IPC code may be a coarser mapping of it.
   const code = text(details?.code) ?? text(envelope?.code) ?? CHAT_OFFLINE;
   // Only the daemon's structured error or a plain string reaches the user; a thrown JS error
-  // (a broken bridge, a bug) is logged and shown as unreachable instead of its raw text.
+  // (a broken bridge, a bug) is logged and shown as reconnecting instead of its raw text.
   if (error instanceof Error) console.warn("[supervisorChat] invoke failed", error);
   const message =
     error instanceof Error
-      ? CHAT_UNREACHABLE_COPY
-      : (text(details?.message) ?? text(envelope?.message) ?? text(error) ?? CHAT_UNREACHABLE_COPY);
+      ? reconnectingText()
+      : (text(details?.message) ?? text(envelope?.message) ?? text(error) ?? reconnectingText());
   return chatError(code, message, null, details, envelope);
 }
 
@@ -301,7 +302,7 @@ export function phoneChatTransport({ fetch, machineId, bus, pollIntervalMs = PHO
     } catch (error) {
       // The transport's own text ("STREAM_CLOSED: ...") is for the log, never for the screen.
       console.warn("[supervisorChat] request failed", route.path, error);
-      return { ok: false, error: chatError(CHAT_OFFLINE, CHAT_UNREACHABLE_COPY, null, null) };
+      return { ok: false, error: chatError(CHAT_OFFLINE, reconnectingText(), null, null) };
     }
     if (response.status >= 200 && response.status < 300) {
       return { ok: true, value: decode(response.body) as ChatAnswer<O> };

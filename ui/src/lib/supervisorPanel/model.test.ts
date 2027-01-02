@@ -586,13 +586,15 @@ describe("sessions the supervisor cannot act on", () => {
   const reasonOf = (overrides: Partial<FleetSession>) =>
     buildPanelView(withSessions([fleetSession(overrides)]), options).sessions[0].reason;
 
-  it("adds why to the session's own reason", () => {
+  it("adds why to the session's own reason except when the host is only unreachable", () => {
     const supervised = reasonOf({ reason: "Build failed" });
     expect(supervised).toBe("Build failed");
-    const reasons = (["hostUnreachable", "unknownAgent", "noAgentEvents", "promptNotReported"] as const).map(
+    expect(reasonOf({ reason: "Build failed", unsupervised: "hostUnreachable" })).toBe("Build failed");
+    expect(reasonOf({ reason: null, unsupervised: "hostUnreachable" })).toBeNull();
+    const reasons = (["unknownAgent", "noAgentEvents", "promptNotReported"] as const).map(
       (unsupervised) => reasonOf({ reason: "Build failed", unsupervised }),
     );
-    expect(new Set([supervised, ...reasons]).size).toBe(5);
+    expect(new Set([supervised, ...reasons]).size).toBe(4);
     for (const reason of reasons) expect(reason).toContain("Build failed");
     expect(reasonOf({ reason: null })).toBeNull();
     expect(reasonOf({ reason: null, unsupervised: "unknownAgent" })).not.toBeNull();

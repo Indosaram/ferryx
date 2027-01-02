@@ -21,13 +21,15 @@ import {
   type OrgInvite,
   type OrgMember,
 } from "../../lib/billingApi";
+import { errorDetail, plainError, type PlainError } from "../../lib/userFacingError";
 import { Alert, AlertDescription } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
 import { Progress } from "../ui/progress";
-import { AlertText, MicroButton, SettingRow, SettingsHeading } from "./primitives";
+import { MicroButton, SettingRow, SettingsHeading } from "./primitives";
 
 const DAY_MS = 86_400_000;
 const TEAM_MIN_SEATS = 3;
@@ -110,31 +112,73 @@ function usagePercent(entitlement: BillingEntitlement): number {
   return Math.min(100, Math.round((entitlement.machinesUsed / entitlement.machineLimit) * 100));
 }
 
-function errorText(error: BillingApiError): string {
+function billingPlainError(error: BillingApiError, lead: string): PlainError {
   if (error.code === "PLAN_COMING_SOON") {
-    return "Paid plans are coming soon. Only the Free plan is available right now.";
+    return {
+      text: "Paid plans are coming soon. Only the Free plan is available right now.",
+      detail: errorDetail(error),
+    };
   }
   if (error.code === "PLAN_LIMIT_REACHED") {
     const details = planLimitDetails(error.details);
     if (details) {
-      return `The ${details.plan ?? "current"} plan allows ${details.limit ?? "?"} machines and ${details.used ?? "?"} are registered. Remove a machine to continue.`;
+      return {
+        text: `The ${details.plan ?? "current"} plan allows ${details.limit ?? "?"} machines and ${details.used ?? "?"} are registered. Remove a machine to continue.`,
+        detail: errorDetail(error),
+      };
     }
   }
   if (error.code === "REMOTE_SUSPENDED") {
     const details = suspensionDetails(error.details);
     if (details?.graceEndsAt) {
-      return `Remote access is stopped; the grace period ended ${formatDeadline(details.graceEndsAt)}.`;
+      const deadline = formatDeadline(details.graceEndsAt);
+      return {
+        text: `Remote access is stopped; the grace period ended ${deadline}.`,
+        detail: errorDetail(error),
+      };
     }
-    return "Remote access is stopped for this account.";
+    return {
+      text: "Remote access is stopped for this account.",
+      detail: errorDetail(error),
+    };
   }
-  if (error.code === "ORG_ROLE_REQUIRED") return "Only the team owner can do that.";
+  if (error.code === "ORG_ROLE_REQUIRED") {
+    return {
+      text: "Only the team owner can do that.",
+      detail: errorDetail(error),
+    };
+  }
   if (error.code === "BILLING_UNCONFIGURED") {
-    return "This account server has no billing configured. Contact the operator.";
+    return {
+      text: "This account server has no billing configured. Contact the operator.",
+      detail: errorDetail(error),
+    };
+  }
+  if (error.code === "ACCOUNT_SESSION_REQUIRED") {
+    return {
+      text: "Sign in to your account to manage your plan.",
+      detail: errorDetail(error),
+    };
   }
   if (error.code === "UNAUTHORIZED" || error.status === 401) {
-    return "Your account session expired. Sign in again in Account settings, then retry.";
+    return {
+      text: "Your account session expired. Sign in again in Account settings, then retry.",
+      detail: errorDetail(error),
+    };
   }
-  return error.message;
+  if (error.code === "REQUEST_TIMEOUT") {
+    return {
+      text: "The account server took too long to respond. Try again in a moment.",
+      detail: errorDetail(error),
+    };
+  }
+  if (error.code === "NETWORK_FAILED") {
+    return {
+      text: "Couldn't reach the account server. Check your connection and try again.",
+      detail: errorDetail(error),
+    };
+  }
+  return plainError(error, lead);
 }
 
 export interface PlanSectionProps {
@@ -167,10 +211,10 @@ export function PlanSection({
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<BillingApiError | null>(null);
   const [unavailable, setUnavailable] = useState(false);
-  const [actionError, setActionError] = useState<BillingApiError | null>(null);
+  const [actionError, setActionError] = useState<{ readonly error: BillingApiError; readonly lead: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [members, setMembers] = useState<readonly OrgMember[] | null>(null);
-  const [membersError, setMembersError] = useState<string | null>(null);
+  const [membersError, setMembersError] = useState<PlainError | null>(null);
   // Raw text drafts: clamping on every keystroke turns typing "10" into 20 and clearing into 2.
   // The value is clamped when applied (and the field is normalized on blur).
   const [packsText, setPacksText] = useState("0");
@@ -275,7 +319,10 @@ export function PlanSection({
         }
         const billingError = toBillingApiError(error);
         if (billingError.code === "REQUEST_ABORTED") return;
-        setMembersError(billingError.message);
+        setMembersError({
+          text: "Team members unavailable. Reopen this section to retry.",
+          detail: errorDetail(billingError),
+        });
       }
     },
     [call],
@@ -302,7 +349,10 @@ export function PlanSection({
       await openExternalUrl(url);
     } catch (error) {
       if (accountGenerationRef.current !== currentAccountGen) return;
-      setActionError(toBillingApiError(error));
+      setActionError({
+        error: toBillingApiError(error),
+        lead: "Couldn't start checkout.",
+      });
     } finally {
       if (accountGenerationRef.current === currentAccountGen) {
         setBusy(false);
@@ -324,7 +374,10 @@ export function PlanSection({
       setRenewalNotice({ change: kind, limit: next.machineLimit });
     } catch (error) {
       if (accountGenerationRef.current !== currentAccountGen) return;
-      setActionError(toBillingApiError(error));
+      setActionError({
+        error: toBillingApiError(error),
+        lead: "Couldn't update your plan.",
+      });
     } finally {
       if (accountGenerationRef.current === currentAccountGen) {
         setBusy(false);
@@ -336,7 +389,10 @@ export function PlanSection({
     try {
       await openExternalUrl(url);
     } catch (error) {
-      setActionError(toBillingApiError(error));
+      setActionError({
+        error: toBillingApiError(error),
+        lead: "Couldn't open the billing page.",
+      });
     }
   };
 
@@ -354,7 +410,10 @@ export function PlanSection({
       await loadMembers();
     } catch (error) {
       if (accountGenerationRef.current !== currentAccountGen) return;
-      setActionError(toBillingApiError(error));
+      setActionError({
+        error: toBillingApiError(error),
+        lead: "Couldn't send the invitation.",
+      });
     } finally {
       if (accountGenerationRef.current === currentAccountGen) {
         setBusy(false);
@@ -373,7 +432,10 @@ export function PlanSection({
       await loadMembers();
     } catch (error) {
       if (accountGenerationRef.current !== currentAccountGen) return;
-      setActionError(toBillingApiError(error));
+      setActionError({
+        error: toBillingApiError(error),
+        lead: "Couldn't remove the team member.",
+      });
     } finally {
       if (accountGenerationRef.current === currentAccountGen) {
         setBusy(false);
@@ -383,8 +445,8 @@ export function PlanSection({
 
   if (unavailable) return null;
 
-  const limitDetails = actionError ? planLimitDetails(actionError.details) : null;
-  const stoppedDetails = actionError ? suspensionDetails(actionError.details) : null;
+  const limitDetails = actionError ? planLimitDetails(actionError.error.details) : null;
+  const stoppedDetails = actionError ? suspensionDetails(actionError.error.details) : null;
   const loadLimitDetails = loadError ? planLimitDetails(loadError.details) : null;
   const loadStoppedDetails = loadError ? suspensionDetails(loadError.details) : null;
   const graceDays = entitlement ? daysLeft(entitlement.graceEndsAt, now) : null;
@@ -411,21 +473,26 @@ export function PlanSection({
       ) : null}
 
       {loadError ? (
-        <Alert
+        <div
           data-testid="plan-error"
           data-code={loadError.code}
           data-limit={loadLimitDetails?.limit ?? undefined}
           data-used={loadLimitDetails?.used ?? undefined}
           data-grace-ends-at={loadStoppedDetails?.graceEndsAt ?? undefined}
-          className="flex flex-wrap items-start gap-2 rounded-md border border-border bg-card p-3 [&>svg]:static [&>svg~*]:pl-0"
+          className="flex flex-wrap items-start gap-2 rounded-md border border-border bg-card p-3"
         >
           <AlertTriangle
             className={`mt-0.5 size-3.5 shrink-0 ${
-              loadError.code === "UNAUTHORIZED" ? "text-destructive" : "text-status-warning"
-            }`}
+              loadError.code === "UNAUTHORIZED" ? "text-destructive" : "text-status-warning"}`}
           />
-          <AlertDescription className="min-w-0 text-[13px] leading-normal text-muted-foreground">
-            <p>{errorText(loadError)}</p>
+          <div className="min-w-0 flex-1 text-[13px] leading-normal text-muted-foreground">
+            <ErrorNote
+              error={billingPlainError(
+                loadError,
+                "Couldn't load your plan.",
+              )}
+              className="text-[13px] leading-normal text-muted-foreground"
+            />
             <Button
               type="button"
               variant="outline"
@@ -436,8 +503,8 @@ export function PlanSection({
             >
               Retry
             </Button>
-          </AlertDescription>
-        </Alert>
+          </div>
+        </div>
       ) : null}
 
       {entitlement ? (
@@ -538,19 +605,20 @@ export function PlanSection({
           ) : null}
 
           {actionError ? (
-            <Alert
+            <div
               data-testid="plan-action-error"
-              data-code={actionError.code}
+              data-code={actionError.error.code}
               data-limit={limitDetails?.limit ?? undefined}
               data-used={limitDetails?.used ?? undefined}
               data-grace-ends-at={stoppedDetails?.graceEndsAt ?? undefined}
-              className="mt-4 flex flex-wrap items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-3 [&>svg]:static [&>svg~*]:pl-0"
+              className="mt-4 flex flex-wrap items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-3"
             >
               <AlertTriangle className="mt-0.5 size-3.5 shrink-0 text-destructive" />
-              <AlertDescription className="min-w-0 text-[13px] leading-normal text-destructive">
-                {errorText(actionError)}
-              </AlertDescription>
-            </Alert>
+              <ErrorNote
+                error={billingPlainError(actionError.error, actionError.lead)}
+                className="flex-1 text-[13px] leading-normal"
+              />
+            </div>
           ) : null}
 
           <div className="mt-8 space-y-3">
@@ -712,9 +780,7 @@ export function PlanSection({
               {showMembers ? (
                 <>
                   {membersError ? (
-                    <AlertText>
-                      Team members unavailable. Reopen this section to retry.
-                    </AlertText>
+                    <ErrorNote error={membersError} className="text-[13px]" />
                   ) : null}
                   <Card
                     data-testid="plan-members-card"

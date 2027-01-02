@@ -1,6 +1,7 @@
 // The phone panel's data: GET /api/v1/supervisor/panel on the hub host, then `panel.*` owner
 // frames from that host's `/api/v1/events` (through the supervisor frame bus). It subscribes
-// before it fetches and never polls; a subscribe, lag or restart boundary refetches once.
+// before it fetches; a subscribe, lag or restart boundary refetches once. It polls only after a
+// read that got no answer, until one does.
 // Actions are direct hub routes (answer, pause, converse); each refetches on success so the
 // card leaves.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -16,8 +17,8 @@ import { botTrouble } from "../../lib/supervisorBots";
 import { parseTranscriptPage, type TranscriptPageLoader } from "../../lib/supervisorPanel/transcript";
 import { useTranscript, type TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
 import type { SupervisorFrameBus } from "../home/machineSupervisorSources";
-import { isResyncBoundaryFrame, isSupervisorChangedFrame, type SupervisorFetch } from "../remoteSupervisor";
-import { isHostUnknownError, userFacingError } from "../userFacingError";
+import { isResyncBoundaryFrame, isSupervisorChangedFrame, SUPERVISOR_OFFLINE, type SupervisorFetch } from "../remoteSupervisor";
+import { reconnectingText, useReconnectRetry } from "../../lib/supervisorConnection";
 import { applyPanelEvent, parsePanelFrame } from "./panelModel";
 
 export type { PanelActionResult };
@@ -27,7 +28,10 @@ export type PanelState =
   | { readonly kind: "ready"; readonly snapshot: PanelSnapshot }
   /** The host has no panel route (404): the caller keeps the previous home until it does. */
   | { readonly kind: "unsupported" }
-  | { readonly kind: "error"; readonly message: string; /** The computer no longer serves this bot: nothing older stays. */ readonly gone?: boolean };
+  /** No answer: the panel asks again on its own. `gone`: the computer no longer serves this bot, so nothing older stays. */
+  | { readonly kind: "reconnecting"; readonly gone?: boolean; readonly error?: unknown }
+  /** No computer hosts the chosen bot; `message` says what to do about it. */
+  | { readonly kind: "unhosted"; readonly message: string };
 
 function decode(body: Uint8Array | string): unknown {
   try {
@@ -66,18 +70,22 @@ export async function fetchPanel(fetchLike: SupervisorFetch): Promise<PanelState
   let res;
   try {
     res = await fetchLike("/api/v1/supervisor/panel");
-  } catch (err) {
-    if (isHostUnknownError(err)) return { kind: "error", message: userFacingError({ code: "HOST_UNKNOWN" }) };
-    return { kind: "error", message: "This computer is not reachable right now." };
+  } catch (error) {
+    console.warn("supervisor panel: no answer", error);
+    return { kind: "reconnecting", error };
   }
   if (res.status === 404) return { kind: "unsupported" };
   if (res.status === 409) {
-    const refusal = botTrouble((decode(res.body) as { error?: unknown } | null)?.error);
-    if (refusal?.code === "SUPERVISOR_NOT_HOSTED") return { kind: "error", message: refusal.message, gone: true };
+    const rawError = (decode(res.body) as { error?: unknown } | null)?.error;
+    const refusal = botTrouble(rawError);
+    if (refusal?.code === "SUPERVISOR_NOT_HOSTED") return { kind: "reconnecting", gone: true, error: rawError ?? refusal };
   }
-  if (res.status < 200 || res.status >= 300) return { kind: "error", message: "Couldn't read the supervisor panel." };
+  if (res.status < 200 || res.status >= 300) {
+    const rawError = (decode(res.body) as { error?: unknown } | null)?.error;
+    return { kind: "reconnecting", error: rawError ?? { code: `HTTP_${res.status}` } };
+  }
   const data = decode(res.body);
-  if (!isSnapshot(data)) return { kind: "error", message: "Couldn't read the supervisor panel." };
+  if (!isSnapshot(data)) return { kind: "reconnecting" };
   const record = data as unknown as Partial<PanelSnapshot>;
   return { kind: "ready", snapshot: { ...data, rules: record.rules ?? [], paused: record.paused === true, setupRequired: record.setupRequired === true } };
 }
@@ -137,6 +145,7 @@ async function postOnce(fetchLike: SupervisorFetch, path: string, body?: unknown
       result: {
         ok: false,
         stale: res.status === 409,
+        ...(res.status >= 500 ? { code: `HTTP_${res.status}` } : {}),
         message:
           res.status === 403
             ? "This phone can only view the panel."
@@ -147,7 +156,7 @@ async function postOnce(fetchLike: SupervisorFetch, path: string, body?: unknown
     };
   } catch {
     return {
-      result: { ok: false, stale: false, message: "This computer is not reachable right now." },
+      result: { ok: false, stale: false, message: reconnectingText(), code: SUPERVISOR_OFFLINE },
       handover: false,
       unreachable: true,
       stored: false,
@@ -182,7 +191,7 @@ export async function postThroughHandover(
       // the transcript. A failure here would invite a resend under a new request id, which is a
       // second turn.
       if (options.sameRequest && stored) return { ok: true };
-      return { ok: false, stale: false, message: "Ferryx is updating on this computer. Try again in a moment." };
+      return { ok: false, stale: false, message: reconnectingText(), code: SUPERVISOR_OFFLINE };
     }
     await options.wait(attempt + 1);
   }
@@ -213,10 +222,10 @@ export type PhonePanel = {
   readonly transcript: TranscriptSource;
 };
 
-type Held = { readonly scope: string; readonly state: PanelState; readonly prLane: PrLane | null };
+type Held = { readonly scope: string; readonly state: PanelState; readonly prLane: PrLane | null; /** The last read got no answer. */ readonly lost: boolean };
 
 function emptyHeld(scope: string): Held {
-  return { scope, state: { kind: "loading" }, prLane: null };
+  return { scope, state: { kind: "loading" }, prLane: null, lost: false };
 }
 
 export function usePhonePanel(input: {
@@ -242,7 +251,7 @@ export function usePhonePanel(input: {
       return { ...base, ...change(base) };
     });
   }, []);
-  const { state, prLane } = held.scope === scope ? held : emptyHeld(scope);
+  const { state, prLane, lost } = held.scope === scope ? held : emptyHeld(scope);
   const fetchLike = enabled && hostId ? fetchFor(hostId) : null;
   const fetchRef = useRef(fetchLike);
   fetchRef.current = fetchLike;
@@ -266,10 +275,12 @@ export function usePhonePanel(input: {
     if (seqRef.current !== seq) return;
     const missed = journalRef.current ?? [];
     journalRef.current = null;
+    const unanswered = next.kind === "reconnecting";
     write(forScope, (previous) => {
-      if (next.kind === "ready") return { state: { kind: "ready", snapshot: missed.reduce(applyPanelEvent, next.snapshot) } };
-      return next.kind === "error" && !next.gone && previous.state.kind === "ready" ? {} : { state: next };
+      if (next.kind === "ready") return { lost: false, state: { kind: "ready", snapshot: missed.reduce(applyPanelEvent, next.snapshot) } };
+      return next.kind === "reconnecting" && !next.gone && previous.state.kind === "ready" ? { lost: true } : { state: next, lost: unanswered };
     });
+    if (unanswered) return;
     // The lane rides with the panel: a pull-to-refresh reads both.
     const lane = await fetchPrLane(current);
     write(forScope, () => ({ prLane: lane }));
@@ -277,7 +288,7 @@ export function usePhonePanel(input: {
 
   useEffect(() => {
     if (!enabled || !hostId || !fetchLike) {
-      write(scope, () => ({ state: { kind: "loading" } }));
+      write(scope, () => ({ state: { kind: "loading" }, lost: false }));
       return;
     }
     const unsubscribe = bus.subscribe(hostId, (frame) => {
@@ -303,12 +314,14 @@ export function usePhonePanel(input: {
     // The fetch identity changes with the tunnel; a replaced tunnel resubscribes and refetches.
   }, [enabled, hostId, fetchLike, bus, refresh, refreshTranscript, scope, write]);
 
+  useReconnectRetry(lost, refresh);
+
   const act = useCallback(
     async (path: string, body?: unknown, sameRequest = false): Promise<PanelActionResult> => {
       // Drawn for another bot: nothing is sent.
       if (scopeRef.current !== scope) return { ok: false, stale: false, message: "You switched bots, so nothing was sent." };
       const current = fetchRef.current;
-      if (!current) return { ok: false, stale: false, message: "This computer is not connected right now." };
+      if (!current) return { ok: false, stale: false, message: reconnectingText(), code: SUPERVISOR_OFFLINE };
       const result = await postThroughHandover(current, path, body, { sameRequest, wait: handoverWait });
       // A stale answer means the card moved on: read the truth again.
       if (result.ok || result.stale) await refresh();

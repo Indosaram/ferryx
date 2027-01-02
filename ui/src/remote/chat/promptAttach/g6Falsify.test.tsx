@@ -188,8 +188,8 @@ describe("claim 4: limits", () => {
   it("F11 exactly the server's per-turn cap fits, the next file is refused", () => {
     const store = new ReferenceAnswerAttachmentStore();
     // the cap is the server's `ATTACHMENT_MAX_FILES_PER_TURN`, not t3code's docs figure:
-    // `reference_file_bounds_check` refuses the fifth file of a turn
-    expect(PROMPT_ATTACH_MAX_FILES).toBe(4);
+    // `reference_file_bounds_check` refuses the ninth file of a turn
+    expect(PROMPT_ATTACH_MAX_FILES).toBe(8);
     const files = Array.from({ length: PROMPT_ATTACH_MAX_FILES + 1 }, (_, i) => file(`f${i}.txt`, 1));
     const { added, refusals } = store.add("k", files, { ...REFERENCE_FILE_LIMITS, maxTurnBytes: 1e9 });
     expect(added).toHaveLength(PROMPT_ATTACH_MAX_FILES);

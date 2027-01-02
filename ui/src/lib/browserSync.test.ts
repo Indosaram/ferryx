@@ -178,9 +178,12 @@ describe("daemon sync status, recoverySecret & deriveSidebarSyncAttention", () =
 });
 
 describe("browserSyncErrorText", () => {
-  it("names known codes in plain words and keeps unknown codes identifiable", () => {
+  it("names known codes in plain words and falls back to plain copy for unknown codes", () => {
     expect(browserSyncErrorText("SYNC_NEEDS_KEY")).toMatch(/sync key/);
     expect(browserSyncErrorText("BROWSER_SYNC_PAUSED_OLD_APP")).toMatch(/older Ferryx app/);
-    expect(browserSyncErrorText("SOMETHING_ELSE")).toBe("SOMETHING_ELSE");
+    expect(browserSyncErrorText("DAEMON_UPGRADE_REQUIRED")).toMatch(/background service/);
+    expect(browserSyncErrorText("DAEMON_UPGRADE_REQUIRED")).not.toMatch(/daemon/i);
+    expect(browserSyncErrorText("SOMETHING_ELSE")).toBe("Couldn't sync browser data. Try again.");
+    expect(browserSyncErrorText("SOMETHING_ELSE")).not.toContain("SOMETHING_ELSE");
   });
 });

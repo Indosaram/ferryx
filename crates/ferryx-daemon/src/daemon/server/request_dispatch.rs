@@ -246,7 +246,8 @@ impl DaemonServer {
             DaemonRequest::AgentMemoryBlock { .. }
             | DaemonRequest::Mail { .. }
             | DaemonRequest::Browser { .. }
-            | DaemonRequest::RemoteDesktopAgent { .. } => false,
+            | DaemonRequest::RemoteDesktopAgent { .. }
+            | DaemonRequest::RemoteDesktopShare { .. } => false,
             _ => request_session_id(request).is_some_and(barred),
         }
     }
@@ -2734,10 +2735,13 @@ impl DaemonServer {
                         error: crate::paired_host::service::ServiceError::unavailable(),
                     },
                 },
-                Ok(DaemonRequest::PairedHostForget { host_id, expected_generation }) => match self.paired_hosts.forget(host_id, expected_generation).await {
-                    Ok(()) => DaemonResponse::PairedHostForgetOk,
-                    Err(error) => DaemonResponse::PairedHostError { error },
-                },
+                Ok(DaemonRequest::PairedHostForget { host_id, expected_generation }) => {
+                    tracing::info!(%host_id, generation = expected_generation.0, "a local client asked to forget a paired host");
+                    match self.paired_hosts.forget(host_id, expected_generation).await {
+                        Ok(()) => DaemonResponse::PairedHostForgetOk,
+                        Err(error) => DaemonResponse::PairedHostError { error },
+                    }
+                }
                 Ok(DaemonRequest::PairedHostRevoke { host_id, generation }) => {
                     // Sent only after an operation answered UNAUTHORIZED: revoked only when a
                     // fresh Capabilities re-check confirms the rejection.
@@ -2766,6 +2770,10 @@ impl DaemonServer {
                 }) => {
                     self.handle_remote_desktop_agent(host, controller_id, controller_label, op)
                         .await
+                }
+                // Boxed like the pane gates: this loop's poll frame holds every arm's future.
+                Ok(DaemonRequest::RemoteDesktopShare { host, op }) => {
+                    Box::pin(self.handle_remote_desktop_share(host, op)).await
                 }
                 Ok(DaemonRequest::GetAgentIntegration) => DaemonResponse::AgentIntegrationOk {
                     enabled: self.agent_integration.enabled(),

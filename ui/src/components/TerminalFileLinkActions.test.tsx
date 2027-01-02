@@ -48,6 +48,16 @@ vi.mock("./ui/sonner", () => ({
   },
 }));
 
+vi.mock("sonner", () => ({
+  toast: {
+    custom: (renderFn: (id: string) => ReactNode, options?: any) =>
+      mockToast.custom(renderFn, options),
+    dismiss: (id?: any) => mockToast.dismiss(id),
+    error: (...args: any[]) => mockToast.error(...args),
+    success: (...args: any[]) => mockToast.success(...args),
+  },
+}));
+
 describe("TerminalFileLinkActions", () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -322,7 +332,12 @@ describe("TerminalFileLinkActions", () => {
     fireEvent.click(revealButton);
 
     await waitFor(() => {
-      expect(mockToast.error).toHaveBeenCalledWith("Path does not exist");
+      expect(mockToast.error).toHaveBeenCalledWith(
+        "Could not reveal the file. Something went wrong. Try again.",
+        expect.objectContaining({
+          action: expect.objectContaining({ label: "Copy details" }),
+        }),
+      );
     });
     expect(mockToast.dismiss).toHaveBeenCalledWith("custom-toast-id");
   });
@@ -395,7 +410,12 @@ describe("TerminalFileLinkActions", () => {
     fireEvent.click(openButton);
 
     await waitFor(() => {
-      expect(mockToast.error).toHaveBeenCalledWith("Launch error");
+      expect(mockToast.error).toHaveBeenCalledWith(
+        "Could not open terminal link. Something went wrong. Try again.",
+        expect.objectContaining({
+          action: expect.objectContaining({ label: "Copy details" }),
+        }),
+      );
     });
   });
 

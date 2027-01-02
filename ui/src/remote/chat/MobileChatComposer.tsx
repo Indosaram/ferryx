@@ -1,7 +1,8 @@
-import React, { useCallback, useImperativeHandle, useState } from "react";
+import React, { useCallback, useEffect, useImperativeHandle, useState } from "react";
 import { Plus } from "lucide-react";
+import { ErrorNote } from "../../components/ui/ErrorNote";
+import { useSoftKeyboardOpen } from "../../components/MobileKeyDock";
 import { cn } from "../../lib/cn";
-import { CHAT_ATTACHMENTS_NOT_QUEUEABLE } from "../../lib/supervisorChatTypes";
 import type { ChatAttachment } from "./MobileChatComponents";
 import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { isImeConfirmingKey } from "./imeKeys";
@@ -43,7 +44,7 @@ export type {
 } from "./composer/composerTypes";
 
 type MobileChatComposerFullProps = MobileChatComposerProps & {
-  /** When true, sending with staged attachments is rejected with CHAT_ATTACHMENTS_NOT_QUEUEABLE. */
+  /** When true, sending with staged attachments is refused and the draft is kept. */
   readonly offline?: boolean;
 };
 
@@ -197,7 +198,12 @@ export const MobileChatComposer = React.forwardRef<
     fileInputRef,
   });
   const { dictation, toggleDictation } = useComposerDictation(draft, { dictationFence, dictationSuspended, hostStt });
-  const [offlineNotice, setOfflineNotice] = useState<string | null>(null);
+  const [offlineRefused, setOfflineRefused] = useState(false);
+  // The refusal stands only while its cause does: back online, or without files, there is nothing to say.
+  const offlineBlocksFiles = offline && attachments.length > 0;
+  useEffect(() => {
+    if (!offlineBlocksFiles) setOfflineRefused(false);
+  }, [offlineBlocksFiles]);
 
   const replaceCitation = useCallback((start: number, end: number, insertion: string) => {
     partialSpanRef.current = null;
@@ -217,10 +223,8 @@ export const MobileChatComposer = React.forwardRef<
     // a file still staging has no mention yet: sending now would leave it behind
     if (disabled || attaching || submitDisabled || submitting || isPromptTooLong(textRef.current)) return;
     if (!message) return;
-    if (offline && attachments.length > 0) {
-      setOfflineNotice(
-        `${CHAT_ATTACHMENTS_NOT_QUEUEABLE}: Attachments can't be queued while offline. Your draft and attachments are kept.`,
-      );
+    if (offlineBlocksFiles) {
+      setOfflineRefused(true);
       return;
     }
     if (editingQueuedRef.current !== null) {
@@ -232,10 +236,9 @@ export const MobileChatComposer = React.forwardRef<
     if (consumed === false) return;
     // The owner keeps the sent text until the host acknowledges it, so a failed send puts it
     // back; the field itself clears the moment the send goes out.
-    setOfflineNotice(null);
     recallRef.current = INITIAL_RECALL;
     clearSentField();
-  }, [attachments.length, attaching, clearSentField, commitQueuedEdit, disabled, submitDisabled, submitting, editingQueuedRef, message, offline, recallRef, textRef, onSend]);
+  }, [attaching, clearSentField, commitQueuedEdit, disabled, submitDisabled, submitting, editingQueuedRef, message, offlineBlocksFiles, recallRef, textRef, onSend]);
 
   const applyRecall = useCallback((next: RecallState, direction: "up" | "down") => {
     recallRef.current = next;
@@ -409,8 +412,11 @@ export const MobileChatComposer = React.forwardRef<
       thinkingControl={thinkingControl}
     />
   );
-  const formClass = keyboardOpen
-    ? dc.composerForm.replace(/\bpb-safe\b/g, "").trim()
+  // The keyboard covers the home indicator, so the message box sits right on top of it. Owners that
+  // do not report the keyboard (the supervisor chat) get the same layout.
+  const softKeyboardOpen = useSoftKeyboardOpen();
+  const formClass = keyboardOpen || softKeyboardOpen
+    ? dc.composerForm.replace(/\b(?:pb-safe|mb-2)\b/g, "").trim()
     : dc.composerForm;
 
   return (
@@ -461,14 +467,14 @@ export const MobileChatComposer = React.forwardRef<
           data-testid={fileInputTestId}
         />
 
-        {offlineNotice !== null && (
+        {offlineRefused && offlineBlocksFiles && (
           <div
             data-testid="chat-attachments-not-queueable"
             role="status"
             aria-live="polite"
             className="mb-1.5 rounded-lg border border-chat-border bg-chat-surface-raised px-3 py-1.5 text-xs text-chat-danger"
           >
-            {offlineNotice}
+            Attachments can't be sent while offline. Your message and files are kept.
           </div>
         )}
 
@@ -594,9 +600,11 @@ export const MobileChatComposer = React.forwardRef<
             </div>
           </div>
           {dictation.error && dictation.error.code !== "unsupported" ? (
-            <p role="status" data-testid="dictation-error" className="px-2 pb-1 text-xs text-chat-foreground-secondary">
-              {dictation.error.message}
-            </p>
+            <ErrorNote
+              error={{ text: dictation.error.message, detail: dictation.error.detail ?? null }}
+              data-testid="dictation-error"
+              className="px-2 pb-1 text-xs text-chat-foreground-secondary"
+            />
           ) : null}
           {cardOverlay}
         </div>

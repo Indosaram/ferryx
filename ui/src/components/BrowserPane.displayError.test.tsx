@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { BrowserTab } from "../lib/types";
@@ -73,8 +73,10 @@ describe("BrowserPane display error banner and retry", () => {
 
     const banner = await screen.findByTestId("browser-pane-error");
     expect(banner).toBeInTheDocument();
-    expect(banner).toHaveTextContent("Couldn't show the page: This tab is no longer open.");
-    expect(banner).not.toHaveTextContent("WEBVIEW_NOT_FOUND");
+    const visible = banner.querySelector("[role='alert'] > span");
+    expect(visible).toHaveTextContent("Couldn't show the page: This tab is no longer open.");
+    expect(visible).not.toHaveTextContent("WEBVIEW_NOT_FOUND");
+    expect(within(banner).getByTestId("error-detail")).toHaveTextContent("WEBVIEW_NOT_FOUND");
     expect(banner).toHaveAttribute("data-error-code", "WEBVIEW_NOT_FOUND");
 
     const retryButton = screen.getByTestId("browser-retry-bounds");
@@ -133,8 +135,10 @@ describe("BrowserPane display error banner and retry", () => {
     expect(browserMocks.setBrowserBounds).toHaveBeenCalledTimes(3);
 
     const banner = screen.getByTestId("browser-pane-error");
-    expect(banner).toHaveTextContent("Couldn't show the page: This tab is no longer open.");
-    expect(banner).not.toHaveTextContent("WEBVIEW_NOT_FOUND");
+    const visible = banner.querySelector("[role='alert'] > span");
+    expect(visible).toHaveTextContent("Couldn't show the page: This tab is no longer open.");
+    expect(visible).not.toHaveTextContent("WEBVIEW_NOT_FOUND");
+    expect(within(banner).getByTestId("error-detail")).toHaveTextContent("WEBVIEW_NOT_FOUND");
   });
 
   it("renders error banner with visibility operation if setBrowserVisible rejects", async () => {
@@ -149,8 +153,10 @@ describe("BrowserPane display error banner and retry", () => {
 
     const banner = await screen.findByTestId("browser-pane-error");
     expect(banner).toBeInTheDocument();
-    expect(banner).toHaveTextContent("Couldn't show the page: The page surface was interrupted.");
-    expect(banner).not.toHaveTextContent("SURFACE_LOST");
+    const visible = banner.querySelector("[role='alert'] > span");
+    expect(visible).toHaveTextContent("Couldn't show the page: The page surface was interrupted.");
+    expect(visible).not.toHaveTextContent("SURFACE_LOST");
+    expect(within(banner).getByTestId("error-detail")).toHaveTextContent("SURFACE_LOST");
     expect(banner).toHaveAttribute("data-error-code", "SURFACE_LOST");
   });
 });

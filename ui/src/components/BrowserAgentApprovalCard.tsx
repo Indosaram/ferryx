@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import { ShieldAlert, ShieldQuestion, X } from "lucide-react";
 import { toast } from "sonner";
 
-import { describeBrowserError } from "../lib/browserErrorText";
+import { plainBrowserError } from "../lib/browserErrorText";
+import { copyTextToClipboard } from "../lib/clipboard";
+import type { PlainError } from "../lib/userFacingError";
 import {
   controllerName,
   describeGrantTarget,
@@ -16,6 +18,7 @@ import {
   type BrowserAgentController,
 } from "../lib/browserAgent";
 import { Button } from "./ui/button";
+import { ErrorNote } from "./ui/ErrorNote";
 
 /**
  * Consent card for browser automation: shows the oldest pending pairing, origin grant or
@@ -30,7 +33,7 @@ export function BrowserAgentApprovalCard() {
   const [acknowledged, setAcknowledged] = useState(false);
   const [busy, setBusy] = useState(false);
   // `requestId` names the request a failed answer was for; a failed refresh has none.
-  const [error, setError] = useState<{ requestId: string | null; message: string } | null>(null);
+  const [error, setError] = useState<{ requestId: string | null; error: PlainError } | null>(null);
   const refreshSeqRef = useRef(0);
 
   useEffect(() => {
@@ -51,7 +54,7 @@ export function BrowserAgentApprovalCard() {
         },
         (failure: unknown) => {
           if (!cancelled && seq === refreshSeqRef.current) {
-            setError({ requestId: null, message: describeBrowserError(failure, { context: "Agent approvals" }) });
+            setError({ requestId: null, error: plainBrowserError(failure, { context: "Agent approvals" }) });
           }
         },
       );
@@ -76,7 +79,13 @@ export function BrowserAgentApprovalCard() {
   // A failed answer whose card is gone is told in a toast, never under the next request's title.
   useEffect(() => {
     if (!error?.requestId || error.requestId === current?.id) return;
-    toast.error(error.message);
+    const { text, detail } = error.error;
+    toast.error(
+      text,
+      detail
+        ? { action: { label: "Copy details", onClick: () => void copyTextToClipboard(detail) } }
+        : undefined,
+    );
     setError(null);
   }, [current?.id, error]);
 
@@ -94,7 +103,7 @@ export function BrowserAgentApprovalCard() {
           setPending((list) => list.filter((item) => item.id !== current.id));
         },
         (failure: unknown) => {
-          setError({ requestId: current.id, message: describeBrowserError(failure, { context: "Agent approval response" }) });
+          setError({ requestId: current.id, error: plainBrowserError(failure, { context: "Agent approval response" }) });
         },
       )
       .finally(() => setBusy(false));
@@ -113,8 +122,7 @@ export function BrowserAgentApprovalCard() {
       data-maho-nonmodal=""
       data-risk={risk}
       className={`fixed left-1/2 top-2 z-[60] w-[min(440px,calc(100vw-24px))] -translate-x-1/2 rounded-lg border bg-popover p-3 text-popover-foreground shadow-lg ${
-        risk === "evalAll" ? "border-2 border-destructive" : risk === "broad" ? "border-amber-500" : "border-border"
-      }`}
+        risk === "evalAll" ? "border-2 border-destructive" : risk === "broad" ? "border-amber-500" : "border-border"}`}
     >
       <div className="flex items-start gap-2">
         {risk === "normal" ? (
@@ -176,8 +184,8 @@ export function BrowserAgentApprovalCard() {
             <p className="mt-1 text-[11px] text-muted-foreground">{pending.length - 1} more waiting</p>
           ) : null}
           {error && (error.requestId === null || error.requestId === current.id) ? (
-            <div role="alert" className="mt-1 flex items-center justify-between gap-2 text-[11px] text-destructive">
-              <span className="min-w-0 flex-1 truncate">{error.message}</span>
+            <div className="mt-1 flex items-start justify-between gap-2">
+              <ErrorNote error={error.error} className="min-w-0 flex-1 text-[11px]" />
               <button
                 type="button"
                 aria-label="Dismiss"
@@ -236,7 +244,7 @@ function describeApproval(
     case "pairController":
       return {
         title: `Allow "${approval.label}" to control the browser?`,
-        detail: "A local program asks to pair as a browser automation controller. It gets no page access until you grant sites.",
+        detail: "A local program asks to pair as a browser automation controller. It gets no page access until you allow sites.",
       };
     case "originGrant": {
       const target = describeGrantTarget(approval.origin, approval.breadth);

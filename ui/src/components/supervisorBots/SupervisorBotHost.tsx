@@ -2,13 +2,15 @@
 // showing under, or being sent to, another is here: the panel is keyed by the bot and where it is
 // served, so switching unmounts everything read for the previous one (chats, drafts, memory,
 // goals, approvals, live updates), and every command of the new panel names its own bot.
-import { useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { Loader2 } from 'lucide-react';
+import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { SidebarSupervisorVisibilityContext } from '../sidebar/SidebarView';
 
 import { createSupervisorChatClient, desktopChatTransport } from '../../lib/supervisorChat';
 import { useBotDraftCarry } from '../../lib/supervisorPaneChat';
 import { desktopBots, desktopBotSources } from '../../lib/supervisorDesktopBot';
 import {
+  DEFAULT_BOT_ID,
   botPlace,
   heldElsewhere,
   holderLabel,
@@ -20,10 +22,12 @@ import {
   type BotsView,
   type SupervisorBot,
 } from '../../lib/supervisorBots';
+import { SUPERVISOR_COPY } from '../supervisorPanel/copy';
+import { SupervisorColumn, SupervisorIdentity, SupervisorPane } from '../supervisorPanel/SupervisorFrame';
 import { SupervisorPanelHost, type SupervisorPanelHostProps } from '../supervisorPanel/SupervisorPanelHost';
 import { BotSwitcher } from './BotSwitcher';
 
-const HERE = 'this computer';
+const hereLabel = () => 'this computer';
 /** How long the first bot list may take before a panel is drawn without it. */
 const LIST_PATIENCE_MS = 2_500;
 /** A list that could not be read is asked for again after this long, doubling up to the maximum. */
@@ -55,9 +59,25 @@ function useOverdue(waiting: boolean): boolean {
   return waiting && overdue;
 }
 
+/** The workspace while there is no bot's panel to show: the frame the panel is drawn in later. */
+function EmptyWorkspace({ botId = DEFAULT_BOT_ID, switcher, insetPx, children }: {
+  readonly botId?: string;
+  readonly switcher?: ReactNode;
+  readonly insetPx?: number;
+  readonly children: ReactNode;
+}) {
+  return (
+    <div className="flex h-full min-h-0 min-w-0 flex-1 overflow-hidden bg-background text-foreground">
+      <SupervisorColumn insetPx={insetPx} header={<SupervisorIdentity supervisorId={botId} switcher={switcher} />} />
+      <SupervisorPane title={SUPERVISOR_COPY.title}>{children}</SupervisorPane>
+    </div>
+  );
+}
+
 export function SupervisorBotHost({ directory = desktopBots(), sourcesFor = desktopBotSources, ...props }: SupervisorBotHostProps) {
   const { view: listed, loading, failures, reload } = useSupervisorBots(directory);
   const selected = useSelectedBot();
+  const workspace = props.layout === 'workspace';
   const overdue = useOverdue(loading);
   // A list that takes too long counts as one that cannot be read: the chosen bot is shown as last known.
   const view = useMemo(() => listed ?? (overdue ? settledView(null, 'The bot list has not been read yet.', selected) : null), [listed, overdue, selected]);
@@ -73,36 +93,54 @@ export function SupervisorBotHost({ directory = desktopBots(), sourcesFor = desk
   const unlisted = view === null && (overdue || failures > 0);
   if (!view || !shown || !directory) {
     if (unlisted) return <UnlistedPanel key="unlisted" panel={props} />;
-    return loading ? (
-      <div data-testid="supervisor-bot-loading" role="status" className="flex-1 p-4 text-xs text-muted-foreground">
-        Loading supervisor…
+    const waiting = (
+      <div
+        data-testid="supervisor-bot-loading"
+        role="status"
+        className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-sm text-muted-foreground"
+      >
+        <Loader2 aria-hidden className="size-6 shrink-0 animate-spin motion-reduce:animate-none" />
+        <span>Loading supervisor…</span>
       </div>
+    );
+    return loading ? (
+      workspace ? <EmptyWorkspace insetPx={props.trafficLightClearancePx}>{waiting}</EmptyWorkspace> : waiting
     ) : (
       <SupervisorPanelHost key="hosted" {...props} />
     );
   }
   const bot = shown;
   const heldBy = servedElsewhere(view, bot);
-  const switcher = <BotSwitcher view={view} shownId={bot.id} directory={directory} onChanged={reload} here={HERE} />;
+  const here = hereLabel();
+  const switcher = <BotSwitcher view={view} shownId={bot.id} directory={directory} onChanged={reload} here={here} />;
   // Hosted here or held by another machine: there is a supervisor to show.
   if (!idle) {
     return (
       <BotPanel key={`${bot.id}:${heldBy === null ? '' : (bot.holder?.machineId ?? heldBy)}`} botId={bot.id} botName={bot.name} heldBy={heldBy} holderId={view.registryError || view.settingsError ? undefined : bot.holder?.machineId} hereId={view.machineId} sourcesFor={sourcesFor} switcher={switcher} panel={props} />
     );
   }
-  return (
+  const idlePanel = (
     <div
       data-testid="supervisor-bot-idle"
-      className={props.layout === 'workspace' ? 'flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center gap-3 bg-background p-6 text-center' : 'flex min-h-0 flex-1 flex-col gap-2 p-3'}
+      className={workspace ? 'flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center gap-3 p-6 text-center' : 'flex min-h-0 flex-1 flex-col gap-2 p-3'}
     >
-      {switcher}
+      {workspace ? null : switcher}
       <p role="status" className="text-sm font-medium text-foreground break-words">
-        {bot.name}: {botPlace(view, bot, HERE)}
+        {bot.name}: {botPlace(view, bot, here)}
       </p>
       <p className="max-w-sm text-xs text-muted-foreground">
-        {bot.deleted ? 'Choose another bot.' : bot.hostedHere ? 'Turn it on to start it on this computer.' : 'It answers once a machine hosts it. Open the bot list to host it here.'}
+        {bot.deleted
+          ? 'Choose another bot.'
+          : bot.hostedHere
+            ? 'Turn it on to start it on this computer.'
+            : 'It answers once a machine hosts it. Open the bot list to host it here.'}
       </p>
     </div>
+  );
+  return workspace ? (
+    <EmptyWorkspace botId={bot.id} switcher={switcher} insetPx={props.trafficLightClearancePx}>{idlePanel}</EmptyWorkspace>
+  ) : (
+    idlePanel
   );
 }
 

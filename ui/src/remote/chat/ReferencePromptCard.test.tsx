@@ -5,7 +5,7 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { userFacingError } from "../userFacingError";
+import { userFacingError } from "../../lib/userFacingError";
 import { ReferencePromptCard, type ReferencePromptCardProps } from "./ReferencePromptCard";
 import { REFERENCE_PROMPT_STALE_MESSAGE } from "./referencePromptAnswer";
 import { referenceAnswerAttachmentStore } from "./promptAttach/referencePromptAttach";
@@ -883,13 +883,13 @@ describe("ReferencePromptCard answer attachments", () => {
     const uploader = vi.fn(async (files: readonly File[]) => files.map((each) => stagedReceipt(each.name)));
     renderCard({ prompt: customPrompt(), onAttachAnswerFiles: uploader });
     const input = screen.getByTestId("reference-answer-attach-input");
-    const five = [0, 1, 2, 3, 4].map((index) => staged(`f${index}.txt`, 1));
+    const nine = Array.from({ length: 9 }, (_, index) => staged(`f${index}.txt`, 1));
     await act(async () => {
-      fireEvent.change(input, { target: { files: five } });
+      fireEvent.change(input, { target: { files: nine } });
     });
-    expect(uploader).toHaveBeenCalledWith([expect.any(File), expect.any(File), expect.any(File), expect.any(File)]);
-    expect(screen.getByTestId("reference-prompt-error")).toHaveTextContent("at most 4");
-    expect(document.querySelectorAll('[data-testid^="reference-answer-attachment-"][data-status]')).toHaveLength(4);
+    expect(uploader).toHaveBeenCalledWith(Array.from({ length: 8 }, () => expect.any(File)));
+    expect(screen.getByTestId("reference-prompt-error")).toHaveTextContent("at most 8");
+    expect(document.querySelectorAll('[data-testid^="reference-answer-attachment-"][data-status]')).toHaveLength(8);
   });
 });
 

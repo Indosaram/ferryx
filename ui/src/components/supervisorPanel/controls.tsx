@@ -8,6 +8,8 @@ import { openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from '../
 import { useOverlayHistory } from '../../remote/home/usePhoneNavigation';
 import type { PanelActionResult, PanelActions } from '../../lib/supervisorPanel/actions';
 import type { LegacyGoal } from '../../lib/supervisorPanel/legacyGoals';
+import { isSupervisorConnectionFailure } from '../../lib/supervisorConnection';
+import { ErrorNote } from '../ui/ErrorNote';
 import { stoppedNotice, SUPERVISOR_COPY } from './copy';
 
 import { tr } from "../../mail/app/i18n/language";
@@ -216,7 +218,8 @@ export function useActionFeedback(noticeMs = 4000): ActionFeedback {
       if (timer.current !== null) window.clearTimeout(timer.current);
       if (!result.ok) {
         setNotice(null);
-        setError(result.message);
+        // The surface's spinner says it is reconnecting; what was asked for is still there to ask again.
+        setError(isSupervisorConnectionFailure(result) ? null : result.message);
         return false;
       }
       setError(null);
@@ -236,9 +239,11 @@ export function useActionFeedback(noticeMs = 4000): ActionFeedback {
 export function FeedbackLine({ feedback, touch, className }: { feedback: ActionFeedback; touch?: boolean; className?: string }) {
   if (feedback.error) {
     return (
-      <p role="alert" data-testid="supervisor-panel-error" className={cn('text-status-warning', touch ? 'px-1 text-sm' : 'text-xs', className)}>
-        {feedback.error}
-      </p>
+      <ErrorNote
+        error={feedback.error}
+        data-testid="supervisor-panel-error"
+        className={cn('text-status-warning', touch ? 'px-1 text-sm' : 'text-xs', className)}
+      />
     );
   }
   return (
@@ -266,7 +271,7 @@ export function useSupervisorControls(actions: PanelActions, paused: boolean) {
     setSetupError(null);
     const result = await actions.turnOn();
     setSetupPending(false);
-    if (!result.ok) setSetupError(result.message);
+    if (!result.ok && !isSupervisorConnectionFailure(result)) setSetupError(result.message);
   };
   return { feedback, pausing, togglePause, setupPending, setupError, turnOn };
 }

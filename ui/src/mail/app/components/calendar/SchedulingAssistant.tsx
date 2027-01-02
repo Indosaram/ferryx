@@ -4,7 +4,7 @@ import { Search, Loader2, TriangleAlert } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import * as api from "../../api";
 import { isMailRateLimited } from "../../mail_errors";
-import { useToast } from "../ui/Toast";
+import { errorToastMessage, useToast } from "../ui/Toast";
 import { mailIntlLocale } from "../ui/utils";
 
 interface SchedulingAssistantProps {
@@ -349,7 +349,7 @@ export function SchedulingAssistant({ accountId, attendees, onPickSlot, duration
         toast("warning", t("calendar.scheduling.noSlot"));
       }
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : t("calendar.scheduling.queryFailed"));
+      toast("error", errorToastMessage(err, t("calendar.scheduling.queryFailed")));
     } finally {
       setQuerying(false);
     }

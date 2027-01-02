@@ -137,7 +137,8 @@ describe("PhoneFleetView", () => {
     expect(failures).toHaveLength(1);
     expect(failures[0]).toHaveAttribute("data-host-id", "h-off");
     expect(failures[0]).toHaveAttribute("data-code", "OFFLINE");
-    expect(failures[0]).toHaveTextContent("offline-box: OFFLINE");
+    expect(failures[0]).toHaveTextContent("offline-box: That computer is offline.");
+    expect(failures[0]).not.toHaveTextContent("OFFLINE");
 
     expect(screen.getByRole("switch", { name: "Work on Studio Mac" })).toHaveAttribute("aria-checked", "false");
     expect(screen.getByRole("switch", { name: "Work on omarchy" })).toHaveAttribute("aria-checked", "false");

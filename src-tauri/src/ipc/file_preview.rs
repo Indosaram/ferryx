@@ -182,6 +182,207 @@ pub async fn cmd_file_preview_changed<R: tauri::Runtime>(
         .await
 }
 
+/// Reads a bounded head/tail/offset text slice from a local file of any size (used for large
+/// logs and files past the 2 MiB inline preview cap, plus Follow Tail live refresh).
+#[tauri::command]
+pub async fn cmd_file_preview_read_slice<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    daemon_client: tauri::State<'_, Arc<crate::daemon::DaemonClient>>,
+    path: String,
+    backend_session_id: Option<String>,
+    workspace_id: Option<String>,
+    mode: ferryx_file_preview::structured::FilePreviewSliceMode,
+    offset: Option<u64>,
+    max_bytes: Option<usize>,
+) -> Result<ferryx_file_preview::structured::FilePreviewSliceResponse, IpcError> {
+    let window_label = webview.label().to_string();
+    ensure_trusted_window_with(&window_label, crate::window_registry::is_app_window_label)?;
+    let cwd = admitted_session_cwd(
+        &webview,
+        &daemon_client,
+        &path,
+        backend_session_id.as_deref(),
+        workspace_id,
+    )
+    .await?;
+    if cwd.is_none() && needs_session_cwd(&path) {
+        return Err(preview_error(
+            FilePreviewErrorReason::MissingFile,
+            "The terminal's current directory could not be read. Use an absolute file path.",
+            None,
+        ));
+    }
+    let resolved = crate::ipc::run_blocking(move || {
+        Ok(resolve_preview_target(
+            &path,
+            cwd.as_deref(),
+            crate::ipc::file_link::home_dir(),
+        ))
+    })
+    .await?;
+    if !resolved.exists {
+        return Err(preview_error(
+            FilePreviewErrorReason::MissingFile,
+            "The requested file could not be found.",
+            None,
+        ));
+    }
+    let target = PathBuf::from(resolved.resolved_path);
+    crate::ipc::run_blocking(move || {
+        ferryx_file_preview::structured::read_text_slice_local(&target, mode, offset, max_bytes)
+    })
+    .await
+}
+
+/// Inspects a local archive (`.zip`, `.tar`, `.tar.gz`, `.tgz`, `.gz`) or Office document
+/// (`.xlsx`, `.docx`, `.pptx`) safely with bounded memory usage.
+#[tauri::command]
+pub async fn cmd_file_preview_inspect<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    daemon_client: tauri::State<'_, Arc<crate::daemon::DaemonClient>>,
+    path: String,
+    backend_session_id: Option<String>,
+    workspace_id: Option<String>,
+    entry_path: Option<String>,
+) -> Result<ferryx_file_preview::structured::FilePreviewStructuredPayload, IpcError> {
+    let window_label = webview.label().to_string();
+    ensure_trusted_window_with(&window_label, crate::window_registry::is_app_window_label)?;
+    let cwd = admitted_session_cwd(
+        &webview,
+        &daemon_client,
+        &path,
+        backend_session_id.as_deref(),
+        workspace_id,
+    )
+    .await?;
+    if cwd.is_none() && needs_session_cwd(&path) {
+        return Err(preview_error(
+            FilePreviewErrorReason::MissingFile,
+            "The terminal's current directory could not be read. Use an absolute file path.",
+            None,
+        ));
+    }
+    let resolved = crate::ipc::run_blocking(move || {
+        Ok(resolve_preview_target(
+            &path,
+            cwd.as_deref(),
+            crate::ipc::file_link::home_dir(),
+        ))
+    })
+    .await?;
+    if !resolved.exists {
+        return Err(preview_error(
+            FilePreviewErrorReason::MissingFile,
+            "The requested file could not be found.",
+            None,
+        ));
+    }
+    let target = PathBuf::from(resolved.resolved_path);
+    crate::ipc::run_blocking(move || {
+        ferryx_file_preview::structured::inspect_structured_path(&target, entry_path.as_deref())
+    })
+    .await
+}
+
+/// Copies a previewed image (via active capability `handle` or rasterized `png_base64`, e.g. for
+/// SVG/WebP or a video frame snapshot) to the OS clipboard as PNG on macOS, Windows, and Linux.
+#[tauri::command]
+pub async fn cmd_file_preview_copy_image<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    handle: Option<String>,
+    png_base64: Option<String>,
+) -> Result<(), IpcError> {
+    ensure_trusted_window_with(webview.label(), crate::window_registry::is_app_window_label)?;
+    let png_bytes: Vec<u8> = if let Some(b64) = png_base64 {
+        use base64::Engine as _;
+        let trimmed = b64.trim();
+        let max_b64_len =
+            (crate::ipc::file_preview_contract::limits::IMAGE_MAX_BYTES as usize).div_ceil(3) * 4
+                + 4;
+        if trimmed.len() > max_b64_len {
+            return Err(preview_error(
+                FilePreviewErrorReason::TooLarge,
+                "Image is too large to copy to the clipboard.",
+                None,
+            ));
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(trimmed)
+            .map_err(|e| {
+                IpcError::new(
+                    crate::ipc::IpcErrorCode::InvalidRequest,
+                    format!("Invalid PNG image payload: {e}"),
+                )
+            })?;
+        if decoded.len() as u64 > crate::ipc::file_preview_contract::limits::IMAGE_MAX_BYTES {
+            return Err(preview_error(
+                FilePreviewErrorReason::TooLarge,
+                "Image is too large to copy to the clipboard.",
+                None,
+            ));
+        }
+        if !decoded.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return Err(IpcError::new(
+                crate::ipc::IpcErrorCode::InvalidRequest,
+                "Clipboard image payload must be a valid PNG.",
+            ));
+        }
+        decoded
+    } else if let Some(handle) = handle {
+        let service = managed_preview_service(&webview)?;
+        let (raw, media_type) = service.read_image_bytes(webview.label(), &handle).await?;
+        if media_type == "image/png" {
+            raw
+        } else if media_type == "image/jpeg" {
+            crate::ipc::run_blocking(move || {
+                let decoded = image::load_from_memory_with_format(&raw, image::ImageFormat::Jpeg)
+                    .map_err(|e| {
+                    IpcError::new(
+                        crate::ipc::IpcErrorCode::ParseError,
+                        format!("Could not decode JPEG for clipboard: {e}"),
+                    )
+                })?;
+                let mut cursor = std::io::Cursor::new(Vec::new());
+                decoded
+                    .write_to(&mut cursor, image::ImageFormat::Png)
+                    .map_err(|e| {
+                        IpcError::new(
+                            crate::ipc::IpcErrorCode::IoError,
+                            format!("Could not encode PNG for clipboard: {e}"),
+                        )
+                    })?;
+                Ok(cursor.into_inner())
+            })
+            .await?
+        } else {
+            return Err(preview_error(
+                FilePreviewErrorReason::UnsupportedFormat,
+                "Pass rasterized PNG bytes to copy this image format.",
+                None,
+            ));
+        }
+    } else {
+        return Err(IpcError::new(
+            crate::ipc::IpcErrorCode::InvalidRequest,
+            "Provide either a preview handle or pngBase64.",
+        ));
+    };
+
+    #[cfg(feature = "native-terminal")]
+    {
+        crate::clipboard_image::write_clipboard_image_png_for_app(webview.app_handle(), png_bytes)
+            .await
+    }
+    #[cfg(not(feature = "native-terminal"))]
+    {
+        let _ = png_bytes;
+        Err(IpcError::new(
+            crate::ipc::IpcErrorCode::Unsupported,
+            "Image clipboard copy requires the desktop native clipboard feature.",
+        ))
+    }
+}
+
 #[cfg(test)]
 #[path = "file_preview_tests.rs"]
 mod file_preview_tests;

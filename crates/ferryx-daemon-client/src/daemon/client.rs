@@ -1091,6 +1091,7 @@ pub fn request_type_name(req: &DaemonRequest) -> &'static str {
         DaemonRequest::RemoteDesktopHostKickAgent => "remoteDesktopHostKickAgent",
         DaemonRequest::RemoteDesktopHostResolveHandoff { .. } => "remoteDesktopHostResolveHandoff",
         DaemonRequest::RemoteDesktopAgent { .. } => "remoteDesktopAgent",
+        DaemonRequest::RemoteDesktopShare { .. } => "remoteDesktopShare",
         DaemonRequest::RemoteDesktopLocalPair { .. } => "remoteDesktopLocalPair",
         DaemonRequest::ReferenceChatIdentity => "referenceChatIdentity",
         DaemonRequest::AgentMemoryBlock { .. } => "agentMemoryBlock",
@@ -1745,7 +1746,7 @@ pub fn request_timeout(request: &DaemonRequest) -> std::time::Duration {
         // Turning the remote desktop host on probes capture and binds; the host bounds that at 30 s.
         DaemonRequest::RemoteDesktopHostSet { .. }
         | DaemonRequest::RemoteDesktopLocalPair { .. } => REMOTE_DESKTOP_SET_TIMEOUT,
-        DaemonRequest::RemoteDesktopAgent { .. } => {
+        DaemonRequest::RemoteDesktopAgent { .. } | DaemonRequest::RemoteDesktopShare { .. } => {
             DaemonClient::<()>::PAIRED_MUTATION_OUTER_TIMEOUT
         }
         DaemonRequest::ReferenceChat { .. } => REFERENCE_CHAT_REQUEST_TIMEOUT,
@@ -4574,6 +4575,46 @@ impl<L: DaemonLifecycle> DaemonClient<L> {
             }
             _ => Err(IpcError::internal(
                 "Unexpected daemon response for RemoteDesktopAgent",
+            )),
+        }
+    }
+
+    /// Runs one `remoteDesktopShareV1` operation locally (`host: None`) or on a paired host.
+    pub async fn remote_desktop_share(
+        &self,
+        host: Option<String>,
+        op: crate::daemon::protocol::RdShareOp,
+    ) -> Result<serde_json::Value, IpcError> {
+        let reply = self
+            .negotiated_optional_request(
+                crate::daemon::protocol::REMOTE_DESKTOP_SHARE_CAPABILITY,
+                DaemonRequest::RemoteDesktopShare { host, op },
+            )
+            .await?
+            .ok_or_else(|| {
+                IpcError::new(
+                    IpcErrorCode::DaemonUpgradeRequired,
+                    "The running Ferryx daemon predates remote desktop shares; they work after the daemon restarts",
+                )
+            })?;
+        match reply {
+            DaemonResponse::RemoteDesktopShareOk { value } => Ok(value),
+            DaemonResponse::Error {
+                code,
+                message,
+                details,
+            } => {
+                let err = IpcError::new(
+                    IpcErrorCode::Custom(code.unwrap_or_else(|| "INTERNAL_ERROR".into())),
+                    message,
+                );
+                Err(match details {
+                    Some(details) => err.with_details(details),
+                    None => err,
+                })
+            }
+            _ => Err(IpcError::internal(
+                "Unexpected daemon response for RemoteDesktopShare",
             )),
         }
     }

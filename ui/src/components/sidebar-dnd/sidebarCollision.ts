@@ -15,7 +15,14 @@ export const sidebarCollisionDetection: CollisionDetection = (args) => {
     const candidate = readSidebarDragData(container.data.current);
     if (!candidate || candidate.type !== active.type) return false;
     if (active.type === "sidebar-worktree" && candidate.type === "sidebar-worktree") {
-      return candidate.workspaceId === active.workspaceId;
+      if (candidate.workspaceId !== active.workspaceId) return false;
+      const activeTier = active.lifecycleTier ?? "active";
+      const candidateTier = candidate.lifecycleTier ?? "active";
+      if (activeTier === "archived" || candidateTier === "archived") return false;
+      if (active.blockMode && active.machineKey !== undefined && candidate.machineKey !== undefined && active.machineKey !== candidate.machineKey) {
+        return (candidate.blockTier ?? "active") === (active.blockTier ?? "active");
+      }
+      return candidateTier === activeTier;
     }
     return true;
   });

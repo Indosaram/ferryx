@@ -145,7 +145,7 @@ fn identical_screenshots_when_snapshot_ownership_is_shared() {
     );
     assert_eq!(
         nv12_to_rgb(2, 2, &[128, 128, 128, 128, 0, 255]).unwrap(),
-        [255, 92, 0].repeat(4)
+        [255, 93, 0].repeat(4)
     );
     let mut source = vec![128; 1920 * 1080 * 3 / 2];
     for (i, y) in source[..1920 * 1080].iter_mut().enumerate() {

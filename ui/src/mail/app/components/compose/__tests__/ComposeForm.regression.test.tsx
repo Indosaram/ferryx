@@ -66,7 +66,8 @@ it("C03 retains hydrated draft attachments", async () => {
 it("C04 Retry keeps files the user attached while the load error showed", async () => {
  vi.mocked(api.getForwardedAttachments).mockRejectedValueOnce(new Error("load failed"));
  await setup({ forwardEmailUid: 9, forwardFolderId: "inbox" });
- expect(await screen.findByText("load failed")).toBeTruthy();
+ expect(await screen.findByText("Failed to load original attachments")).toBeTruthy();
+ expect(screen.getByTestId("error-detail")).toHaveTextContent("load failed");
  let reader!: FileReader;
  const read = vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementation(function(this: FileReader) { reader = this; });
  try {
@@ -83,7 +84,8 @@ it("C04 Retry keeps files the user attached while the load error showed", async 
 it("C04 Retry keeps a user file that shares a forwarded attachment's filename", async () => {
  vi.mocked(api.getForwardedAttachments).mockRejectedValueOnce(new Error("load failed"));
  await setup({ forwardEmailUid: 9, forwardFolderId: "inbox" });
- expect(await screen.findByText("load failed")).toBeTruthy();
+ expect(await screen.findByText("Failed to load original attachments")).toBeTruthy();
+ expect(screen.getByTestId("error-detail")).toHaveTextContent("load failed");
  let reader!: FileReader;
  const read = vi.spyOn(FileReader.prototype, "readAsDataURL").mockImplementation(function(this: FileReader) { reader = this; });
  try {

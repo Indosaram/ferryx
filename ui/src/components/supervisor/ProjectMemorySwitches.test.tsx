@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { parseProjectMemory, type ProjectMemoryActions, type ProjectMemorySwitch } from "../../lib/projectMemory";
@@ -32,7 +32,9 @@ describe("ProjectMemorySwitches", () => {
     render(<ProjectMemorySwitches actions={actions} />);
     const toggle = await screen.findByRole("switch", { name: "Give x decisions to agents" });
     fireEvent.click(toggle);
-    expect(await screen.findByTestId("project-memory-error")).toHaveTextContent("FORBIDDEN: owner only");
+    const note = await screen.findByTestId("project-memory-error");
+    expect(note).toHaveTextContent("Couldn't update project memory.");
+    expect(within(note).getByTestId("error-detail")).toHaveTextContent("FORBIDDEN: owner only");
     expect(toggle).toHaveAttribute("aria-checked", "false");
   });
 

@@ -151,29 +151,79 @@ export function clampPreviewTarget(
 
 export type PreviewMatch = { readonly line: number; readonly start: number; readonly end: number };
 
+export type PreviewSearchOptions = {
+  readonly caseSensitive?: boolean;
+  readonly regex?: boolean;
+};
+
+/** Returns true when `regex` is enabled and `query` fails to compile as a RegExp. */
+export function isInvalidSearchRegex(query: string, regex: boolean): boolean {
+  if (!regex || query.trim().length === 0) return false;
+  try {
+    new RegExp(query);
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+export const MAX_SEARCH_MATCHES = 5_000;
+
 /**
- * Literal, case-insensitive, non-overlapping search. The query is never
- * compiled as a regular expression, and case folding is skipped for any line
- * whose lowercase form changes length so reported offsets stay exact.
+ * Non-overlapping document search. Defaults to literal case-insensitive search
+ * (never compiles a regex unless `options.regex === true`). Case folding is
+ * skipped for any line whose lowercase form changes length so offsets stay exact.
+ * Capped at `MAX_SEARCH_MATCHES` so broad queries cannot freeze the webview.
  */
-export function findPreviewMatches(lines: readonly string[], query: string): PreviewMatch[] {
+export function findPreviewMatches(
+  lines: readonly string[],
+  query: string,
+  options: PreviewSearchOptions = {},
+): PreviewMatch[] {
   if (query.trim().length === 0) return [];
   const matches: PreviewMatch[] = [];
+  const caseSensitive = options.caseSensitive === true;
+
+  if (options.regex) {
+    let pattern: RegExp;
+    try {
+      pattern = new RegExp(query, caseSensitive ? "g" : "gi");
+    } catch {
+      return [];
+    }
+    for (let index = 0; index < lines.length && matches.length < MAX_SEARCH_MATCHES; index += 1) {
+      const line = lines[index]!;
+      pattern.lastIndex = 0;
+      let hit: RegExpExecArray | null;
+      while ((hit = pattern.exec(line)) !== null && matches.length < MAX_SEARCH_MATCHES) {
+        const len = hit[0].length;
+        if (len === 0) {
+          pattern.lastIndex += 1;
+          if (pattern.lastIndex > line.length) break;
+          continue;
+        }
+        matches.push({ line: index, start: hit.index, end: hit.index + len });
+      }
+    }
+    return matches;
+  }
+
   const loweredQuery = query.toLowerCase();
 
-  lines.forEach((line, index) => {
-    const lowered = line.toLowerCase();
-    const haystack = lowered.length === line.length ? lowered : line;
-    const needle = lowered.length === line.length ? loweredQuery : query;
-    if (needle.length === 0) return;
+  for (let index = 0; index < lines.length && matches.length < MAX_SEARCH_MATCHES; index += 1) {
+    const line = lines[index]!;
+    const useFold = !caseSensitive && line.toLowerCase().length === line.length;
+    const haystack = useFold ? line.toLowerCase() : line;
+    const needle = useFold ? loweredQuery : query;
+    if (needle.length === 0) continue;
     let from = 0;
-    for (;;) {
+    while (matches.length < MAX_SEARCH_MATCHES) {
       const start = haystack.indexOf(needle, from);
       if (start < 0) break;
       matches.push({ line: index, start, end: start + needle.length });
       from = start + needle.length;
     }
-  });
+  }
 
   return matches;
 }

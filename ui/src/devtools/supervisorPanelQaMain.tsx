@@ -298,7 +298,7 @@ function QaDesktopApp({ state }: { readonly state: string | null }) {
         actions={actions}
         nowMs={QA_NOW}
         computerLabel="MacBook Pro"
-        connection={{ updatedAtMs: QA_NOW - 20_000, error: null }}
+        connection={{ updatedAtMs: QA_NOW - 20_000, reconnecting: state === "readonly" }}
         call={{ view: qaUnifiedView, client: qaUnifiedClient, projectId: "ferryx", port: () => qaVoicePort }}
         trafficLightClearancePx={28}
         readOnly={state === "readonly"}

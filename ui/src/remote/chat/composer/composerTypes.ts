@@ -48,7 +48,8 @@ export interface ComposerControlNotice {
 }
 
 export interface ComposerContextUsage {
-  readonly usedTokens: number;
+  /** Absent until the agent reports a model call. */
+  readonly usedTokens?: number;
   /** Absent when the agent does not say how much its model holds. */
   readonly limitTokens?: number;
   /** The recorded counts of the last turn, for the ring's tooltip. */

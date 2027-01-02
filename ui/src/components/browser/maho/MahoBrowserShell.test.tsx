@@ -41,7 +41,9 @@ vi.mock("./MahoBrowserSidebar", () => ({
   },
 }));
 vi.mock("./mahoAutoArchive", () => ({ useBrowserAutoArchive: () => {} }));
-vi.mock("../../ui/sonner", () => ({ toast: { info: vi.fn(), success: vi.fn(), error: vi.fn() } }));
+const toastMocks = vi.hoisted(() => ({ info: vi.fn(), success: vi.fn(), error: vi.fn() }));
+vi.mock("sonner", () => ({ toast: toastMocks }));
+vi.mock("../../ui/sonner", () => ({ toast: toastMocks }));
 
 import { isValidElement, type ReactElement } from "react";
 import {
@@ -414,7 +416,12 @@ describe("Maho browser shell parity wiring", () => {
       fireEvent.keyDown(input, { key: "Enter" });
     });
 
-    await vi.waitFor(() => expect(toast.error).toHaveBeenCalledWith("Reopen closed tab failed", expect.anything()));
+    await vi.waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "Reopen closed tab failed. Your plan's limit has been reached.",
+        { action: { label: "Copy details", onClick: expect.any(Function) } },
+      ),
+    );
     expect(sharedClosedTabStack().pop()).toEqual({ kind: "browser", url: "https://closed.test/" });
   });
 
@@ -434,7 +441,10 @@ describe("Maho browser shell parity wiring", () => {
     await act(async () => {
       fireEvent.keyDown(input, { key: "Enter" });
     });
-    expect(toast.error).toHaveBeenCalledWith("Reload failed", { description: "This tab is no longer open." });
+    expect(toast.error).toHaveBeenCalledWith(
+      "Reload failed. That tab is closed, or that computer is showing another worktree.",
+      { action: { label: "Copy details", onClick: expect.any(Function) } },
+    );
   });
 
   it("steps onto and past an errored tab whose session cannot come back, without recreating it", async () => {
@@ -476,7 +486,12 @@ describe("Maho browser shell parity wiring", () => {
     await act(async () => {
       shortcut("close-tab");
     });
-    await vi.waitFor(() => expect(toast.error).toHaveBeenCalledWith("Close tab failed", { description: "This tab could not be closed." }));
+    await vi.waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "Close tab failed. Something went wrong. Try again.",
+        { action: { label: "Copy details", onClick: expect.any(Function) } },
+      ),
+    );
     // The session is still running: its row comes back as the page, so Mod+W can close it again.
     expect(store.getState().tabs["tab-0"]).toBeDefined();
     expect(store.getState().activeBrowserIdBySpace[store.getState().activeSpaceId]).toBe("tab-0");
@@ -760,7 +775,10 @@ describe("Maho browser shell parity wiring", () => {
     vi.mocked(toast.error).mockClear();
     host.invoke.mockRejectedValueOnce({ code: "BROWSER_CREATE_FAILED", message: "boom" });
     await expect(openMiniBrowserTab("https://fail.test/", store)).rejects.toEqual({ code: "BROWSER_CREATE_FAILED", message: "boom" });
-    expect(toast.error).toHaveBeenCalledWith("Mini browser failed", { description: "This tab's page could not be started." });
+    expect(toast.error).toHaveBeenCalledWith(
+      "Mini browser failed. Something went wrong. Try again.",
+      { action: { label: "Copy details", onClick: expect.any(Function) } },
+    );
 
     const onOpenInSpace = vi.fn();
     const space = store.createSpace({ name: "Work" });
@@ -794,7 +812,12 @@ describe("Maho browser shell parity wiring", () => {
     expect(option).not.toHaveAttribute("aria-disabled", "true");
     await act(async () => { fireEvent.keyDown(input, { key: "Enter" }); });
 
-    await vi.waitFor(() => expect(toast.error).toHaveBeenCalledWith("Back failed", { description: "This tab is no longer open." }));
+    await vi.waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "Back failed. That tab is closed, or that computer is showing another worktree.",
+        { action: { label: "Copy details", onClick: expect.any(Function) } },
+      ),
+    );
   });
 
   it("exposes Command Bar entries for find, zoom, print, bookmark, pick element, DevTools, extensions, and external browser", async () => {
@@ -1046,13 +1069,19 @@ describe("Maho browser shell parity wiring", () => {
     const sidebarOnReload = shellCaptured.sidebarProps?.onReload as (() => void) | undefined;
     sidebarOnReload?.();
     await vi.waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
-    expect(toast.error).toHaveBeenCalledWith("Reload failed", { description: "Something went wrong." });
+    expect(toast.error).toHaveBeenCalledWith(
+      "Reload failed. Something went wrong. Try again.",
+      { action: { label: "Copy details", onClick: expect.any(Function) } },
+    );
 
     vi.mocked(toast.error).mockClear();
     const canvasOnReload = shellCaptured.canvasProps?.onReload as ((browserId: string) => void) | undefined;
     canvasOnReload?.("tab-0");
     await vi.waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
-    expect(toast.error).toHaveBeenCalledWith("Reload failed", { description: "Something went wrong." });
+    expect(toast.error).toHaveBeenCalledWith(
+      "Reload failed. Something went wrong. Try again.",
+      { action: { label: "Copy details", onClick: expect.any(Function) } },
+    );
   });
 
   it("keeps MahoBrowserChatPanel mounted (hidden, visible=false) after closing once opened without taking rightOffset", async () => {

@@ -4490,7 +4490,7 @@ async fn a_staged_mention_resolves_from_the_panes_live_cwd_after_a_cd() {
 #[tokio::test]
 async fn concurrent_stages_for_one_target_respect_the_file_cap() {
     let fixture = fixture().await;
-    let attempts = (0..8).map(|index| {
+    let attempts = (0..crate::scoped_contracts::ATTACHMENT_MAX_FILES_PER_TURN * 2).map(|index| {
         let fixture = &fixture;
         async move {
             fixture

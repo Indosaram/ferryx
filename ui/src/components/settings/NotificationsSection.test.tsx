@@ -183,7 +183,8 @@ describe("NotificationsSection", () => {
     render(<NotificationsSection />);
     fireEvent.click(await screen.findByRole("button", { name: /request permission/i }));
 
-    expect(await screen.findByText("notifications require a bundled .app")).toBeDefined();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't request notification permission.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("notifications require a bundled .app");
   });
 
   it("reports why a test notification did not appear when the OS withholds permission", async () => {
@@ -309,7 +310,7 @@ describe("NotificationsSection", () => {
     expect(native.requestNotificationPermission).toHaveBeenCalledTimes(1);
     expect(
       screen.getByText(
-        "macOS does not re-prompt apps that already have permission. The badge capability was registered — enable 'Badge application icon' under System Settings → Notifications → Ferryx if the Dock badge is missing."
+        "macOS does not re-prompt apps that already have permission. Badge notifications were registered — enable 'Badge application icon' under System Settings → Notifications → Ferryx if the Dock badge is missing."
       )
     ).toBeInTheDocument();
   });

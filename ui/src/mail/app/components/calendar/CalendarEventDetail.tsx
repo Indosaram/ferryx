@@ -12,13 +12,14 @@ import {
 import { Button } from "../ui/Button";
 import { Badge } from "../ui/Badge";
 import { useConfirm } from "../ui/ConfirmDialog";
-import { useToast } from "../ui/Toast";
+import { errorToastMessage, useToast } from "../ui/Toast";
 import * as api from "../../api";
 import type { CalendarEvent } from "../../types";
 import { openExternalUrl } from "../../utils/openExternal";
 import { mailIntlLocale } from "../ui/utils";
 import { parseAllDayDate } from "../../utils/calendarDate";
 import { isEventReadOnly } from "./eventReadOnly";
+import { tr } from "../../i18n/language";
 
 interface CalendarEventDetailProps {
   event: CalendarEvent;
@@ -93,7 +94,7 @@ export function CalendarEventDetail({
       toast("success", t("calendar.snoozed", { minutes }) || `Snoozed for ${minutes} minutes`);
       onClose();
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : String(err));
+      toast("error", errorToastMessage(err, tr("Couldn't snooze the reminder.", "알림을 다시 알림으로 미루지 못했습니다.")));
     }
   };
 
@@ -116,7 +117,7 @@ export function CalendarEventDetail({
       window.dispatchEvent(new CustomEvent("calendar-events-changed", { detail: event.account_id }));
       onClose();
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : String(err));
+      toast("error", errorToastMessage(err, tr("Couldn't duplicate the event.", "일정을 복제하지 못했습니다.")));
     }
   };
 
@@ -137,7 +138,7 @@ export function CalendarEventDetail({
       
       toast("success", t("calendar.exportedOne"));
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : String(err));
+      toast("error", errorToastMessage(err, tr("Couldn't export the event.", "일정을 내보내지 못했습니다.")));
     }
   };
 

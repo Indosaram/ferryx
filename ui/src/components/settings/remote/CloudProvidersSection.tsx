@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { AlertCircle, Cloud, KeyRound } from "lucide-react";
 import { Button } from "../../ui/button";
+import { ErrorNote } from "../../ui/ErrorNote";
 import { Input } from "../../ui/input";
 import { MicroButton } from "../primitives";
 import {
@@ -9,7 +10,7 @@ import {
   setCloudProviderSecret,
   type CloudProviderStatus,
 } from "../../../lib/cloudHost";
-import { extractIpcErrorMessage } from "../../../lib/sshHosts";
+import { plainError, type PlainError } from "../../../lib/userFacingError";
 
 const PLAIN_TEXT_KEYS = new Set(["BL_WORKSPACE", "FERRYX_CODESPACE_REPO", "FERRYX_CODESPACE_MACHINE"]);
 
@@ -23,12 +24,12 @@ export interface CloudProvidersSectionProps {
 export function CloudProvidersSection({ providers: initialProviders, onUpdated, showEmpty = false }: CloudProvidersSectionProps) {
   const [providers, setProviders] = useState<CloudProviderStatus[]>(initialProviders ?? []);
   const [loading, setLoading] = useState(!initialProviders);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<PlainError | string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [migrating, setMigrating] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
 
   const load = useCallback(async () => {
     if (initialProviders) return;
@@ -37,7 +38,7 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated, 
     try {
       setProviders(await listCloudProviders());
     } catch (cause) {
-      setLoadError(extractIpcErrorMessage(cause, "Could not load cloud providers."));
+      setLoadError(plainError(cause, "Couldn't load cloud providers."));
     } finally {
       setLoading(false);
     }
@@ -65,9 +66,9 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated, 
           </p>
         </header>
         {loadError ? (
-          <div role="alert" className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[12px] text-destructive">
-            <AlertCircle className="size-4 shrink-0" />
-            <span className="min-w-0 flex-1 break-words">{loadError}</span>
+          <div className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[12px] text-destructive">
+            <AlertCircle className="mt-0.5 size-4 shrink-0" />
+            <ErrorNote error={loadError} className="min-w-0 flex-1" />
             <MicroButton type="button" variant="outline" onClick={() => void load()}>
               Retry
             </MicroButton>
@@ -105,7 +106,7 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated, 
         return next;
       });
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(plainError(cause, "Couldn't save the provider key."));
     } finally {
       setSavingKey(null);
     }
@@ -123,7 +124,7 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated, 
       onUpdated?.(latest);
       setEditingId(null);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(plainError(cause, "Couldn't clear the provider key."));
     } finally {
       setSavingKey(null);
     }
@@ -147,7 +148,7 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated, 
         );
       }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setError(plainError(cause, "Couldn't move cloud keys into the vault."));
     } finally {
       setMigrating(false);
     }
@@ -180,9 +181,9 @@ export function CloudProvidersSection({ providers: initialProviders, onUpdated, 
       </header>
 
       {error ? (
-        <div role="alert" className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[12px] text-destructive">
-          <AlertCircle className="size-4 shrink-0" />
-          <span>{error}</span>
+        <div className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[12px] text-destructive">
+          <AlertCircle className="mt-0.5 size-4 shrink-0" />
+          <ErrorNote error={error} className="min-w-0 flex-1" />
         </div>
       ) : null}
 

@@ -291,7 +291,8 @@ export function referenceTurnUsageText(meta: ReferenceTurnMeta | null | undefine
 }
 
 export interface ReferenceTokenSummary {
-  readonly totalTokens: number;
+  /** What the newest model call held; absent when the host is too old to say. */
+  readonly contextTokens?: number;
   readonly detailLabel: string;
 }
 
@@ -317,7 +318,7 @@ export function latestReferenceTokenUsage(
     if (totalTokens <= 0) continue;
     const detailLabel = referenceTurnUsageText(meta) ?? `${totalTokens} tokens`;
     return {
-      totalTokens,
+      ...(usage.contextTokens ? { contextTokens: usage.contextTokens } : {}),
       detailLabel,
     };
   }

@@ -15,7 +15,7 @@ use ferryx_rd_decode::{
 };
 use ferryx_rd_proto::{
     ControlMessage, DisplayModeStatus, StreamCodecPreference, StreamOptionsActive,
-    StreamOptionsRequest,
+    StreamOptionsRequest, StreamPath, ViewerTimingReport,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -165,8 +165,21 @@ impl ViewerRuntime {
             .display_mode_result
             .filter(|result| result.status != DisplayModeStatus::Applied)
             .map(|result| result.message);
+        // The bridge's route only stands in until the session has a path of its own: a direct
+        // upgrade leaves a relay bridge in place.
+        let (route, route_reason) = match session.stream_path() {
+            Some(state) => (
+                match state.update.path {
+                    StreamPath::Direct => "direct",
+                    StreamPath::Relay => "relay",
+                },
+                Some(state.update.reason),
+            ),
+            None => (*self.route.lock(), None),
+        };
         RdSessionMeta {
-            route: (*self.route.lock()).to_owned(),
+            route: route.to_owned(),
+            route_reason,
             host_name: self.host_name.lock().clone(),
             displays,
             active_display,
@@ -190,6 +203,7 @@ impl ViewerRuntime {
             input_unavailable: session
                 .session_info()
                 .is_ok_and(|info| info.input_unavailable),
+            control_owner: session.control_owner().ok().flatten().map(Into::into),
             audio_available: self.shared.audio_available.load(Ordering::Relaxed),
             audio_muted,
             display_modes,
@@ -461,6 +475,8 @@ pub struct ViewerShared {
     pub clipboard_poller: Arc<ClipboardPollerControl>,
     /// At most one in-flight Secure Attention (Ctrl+Alt+Del) request waiter.
     pub sas_waiter: Arc<Mutex<Option<SasWaiter>>>,
+    /// At most one take or release control request waits for the host's answer.
+    control_waiter: Arc<Mutex<Option<mpsc::Sender<ControlMessage>>>>,
     /// The viewing window's refresh rate; changes live with the monitor.
     target_fps: Arc<AtomicU32>,
     /// JPEG quality for the canvas path and the optional presentation cap. A cap of
@@ -504,6 +520,7 @@ impl ViewerShared {
             clipboard_bridge: Arc::new(Mutex::new(None)),
             clipboard_poller: Arc::new(ClipboardPollerControl::default()),
             sas_waiter: Arc::new(Mutex::new(None)),
+            control_waiter: Arc::new(Mutex::new(None)),
             target_fps: Arc::new(AtomicU32::new(target_fps)),
             jpeg_quality: Arc::new(AtomicU32::new(DEFAULT_JPEG_QUALITY)),
             max_present_fps: Arc::new(AtomicU32::new(DEFAULT_MAX_PRESENT_FPS)),
@@ -662,6 +679,34 @@ impl ViewerShared {
     /// Clears any pending Secure Attention waiter so its receiver disconnects immediately.
     pub fn clear_sas(&self) {
         let _ = self.sas_waiter.lock().take();
+    }
+
+    /// Registers the waiter for a take or release control request; `None` while one is pending.
+    pub fn begin_control(&self) -> Option<mpsc::Receiver<ControlMessage>> {
+        let mut slot = self.control_waiter.lock();
+        if slot.is_some() {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel();
+        *slot = Some(tx);
+        Some(rx)
+    }
+
+    /// Hands the host's answer to the waiting request.
+    pub fn resolve_control(&self, response: ControlMessage) {
+        if let Some(waiter) = self.control_waiter.lock().take() {
+            let _ = waiter.send(response);
+        }
+    }
+
+    pub fn clear_control(&self) {
+        let _ = self.control_waiter.lock().take();
+    }
+
+    /// Ends every request still waiting for an answer from a host that is gone.
+    fn clear_waiters(&self) {
+        self.clear_sas();
+        self.clear_control();
     }
 }
 
@@ -1209,7 +1254,7 @@ pub fn run_with(config: ViewerConfig, shared: ViewerShared, options: ViewerOptio
             tracing::warn!("remote desktop remote clipboard writer thread panicked");
         }
     }
-    shared.clear_sas();
+    shared.clear_waiters();
     shared.session_handle.lock().take();
     let _ = session.disconnect();
     shared.audio.lock().stop();
@@ -1336,13 +1381,17 @@ fn run_session(
     // interval is enough, and media datagrams in between are handled without them.
     const HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(5);
     let mut last_housekeeping: Option<Instant> = None;
+    let mut stream_path = session.subscribe_stream_path();
 
     while !stop.load(Ordering::SeqCst) && ended.is_none() {
         if signals.viewer_closed.load(Ordering::SeqCst) {
             ended = Some("The viewer closed".to_owned());
             break;
         }
-        let mut meta_dirty = false;
+        let mut meta_dirty = stream_path.has_changed().unwrap_or(false);
+        if meta_dirty {
+            stream_path.mark_unchanged();
+        }
         while let Ok(event) = tcp_runtime.events().try_recv() {
             match event {
                 Ok(SessionEvent::StreamConfig(ControlMessage::SessionEnded(_))) => {
@@ -1416,6 +1465,15 @@ fn run_session(
                 ))) => {
                     shared.resolve_sas(response);
                 }
+                Ok(SessionEvent::StreamConfig(ControlMessage::ControlOwnerChanged(_))) => {
+                    meta_dirty = true;
+                }
+                Ok(SessionEvent::StreamConfig(
+                    response @ (ControlMessage::TakeControlResponse(_)
+                    | ControlMessage::ReleaseControlResponse(_)),
+                )) => {
+                    shared.resolve_control(response);
+                }
                 Ok(SessionEvent::MicStatus(status)) => {
                     shared.mic.with(|mic| mic.on_status(status));
                 }
@@ -1475,7 +1533,7 @@ fn run_session(
                 .mic
                 .with(|mic| mic.reset_link(!reconnecting && session.supports_mic_uplink()));
             if reconnecting {
-                shared.clear_sas();
+                shared.clear_waiters();
                 // A recovered reconnect never reaches the end record, so a loop of them
                 // would otherwise leave no viewer-side trace at all.
                 ferryx_foundation::logging::append_record(&viewer_event_record(
@@ -1581,7 +1639,7 @@ fn run_session(
             }
         }
     }
-    shared.clear_sas();
+    shared.clear_waiters();
     let _ = tcp_runtime.stop();
     ended
 }
@@ -1656,7 +1714,25 @@ struct JpegEncodeJob {
     picture: DecodedVideoFrame,
     decode_us: u64,
     received: Instant,
+    decode_started: Instant,
     present_started: Instant,
+}
+
+/// Counts the frame as presented and reports how long this viewer held it.
+fn report_presented(
+    session: &ClientSession,
+    frame_id: u32,
+    received: Instant,
+    decode_started: Instant,
+    present_started: Instant,
+    presented: Instant,
+) {
+    let _ = session.frame_presented(frame_id);
+    let _ = session.viewer_timing(ViewerTimingReport {
+        frame_id: u64::from(frame_id),
+        decode_wait_us: micros(decode_started.saturating_duration_since(received)),
+        presentation_hold_us: micros(presented.saturating_duration_since(present_started)),
+    });
 }
 
 fn spawn_jpeg_worker(
@@ -1710,7 +1786,14 @@ fn spawn_jpeg_worker(
                             job.picture.frame.height,
                             now,
                         );
-                        let _ = session.frame_presented(job.frame_id);
+                        report_presented(
+                            &session,
+                            job.frame_id,
+                            job.received,
+                            job.decode_started,
+                            job.present_started,
+                            now,
+                        );
                     }
                     Err(error) => {
                         tracing::debug!(%error, "remote desktop jpeg encode failed");
@@ -1931,7 +2014,14 @@ fn decode_loop(context: DecodeContext) {
                     pic_height,
                     now,
                 );
-                let _ = session.frame_presented(frame_id);
+                report_presented(
+                    &session,
+                    frame_id,
+                    received,
+                    decode_started,
+                    present_started,
+                    now,
+                );
             }
             Some(Presented::ChannelClosed) => {
                 signals.viewer_closed.store(true, Ordering::SeqCst);
@@ -1956,6 +2046,7 @@ fn decode_loop(context: DecodeContext) {
                             picture,
                             decode_us,
                             received,
+                            decode_started,
                             present_started,
                         });
                     }
@@ -2008,6 +2099,7 @@ mod tests {
                     width: 2,
                     height: 2,
                     is_key_frame: key,
+                    screen_idle: false,
                     total_chunks: 1,
                     total_size: 1,
                 },
@@ -2016,6 +2108,19 @@ mod tests {
             },
             Instant::now(),
         )
+    }
+
+    #[test]
+    fn presented_frame_reports_its_decode_wait_and_presentation_hold() {
+        let mut config = ferryx_rd_app::SessionConfig::direct("127.0.0.1", "test");
+        config.pairing_store_path = Some("unused-pairings.json".into());
+        let session = ClientSession::new(config).unwrap();
+        let received = Instant::now();
+        let at = |ms: u64| received + Duration::from_millis(ms);
+        report_presented(&session, 7, received, at(20), at(25), at(33));
+        let snapshot = session.receiver_snapshot().unwrap();
+        assert_eq!(snapshot.viewer_decode_wait_us.unwrap().max_us, 20_000);
+        assert_eq!(snapshot.viewer_presentation_hold_us.unwrap().max_us, 8_000);
     }
 
     fn next_id(slot: &FrameQueueSlot) -> u32 {

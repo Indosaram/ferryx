@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { browserErrorText, describeBrowserError, isVaultUnavailable, logBrowserError, VAULT_UNAVAILABLE_CODE } from "./browserErrorText";
+import { browserErrorText, describeBrowserError, isVaultUnavailable, logBrowserError, plainBrowserError, VAULT_UNAVAILABLE_CODE } from "./browserErrorText";
 
 describe("browserErrorText", () => {
   it("never shows a known code verbatim", () => {
@@ -56,5 +56,12 @@ describe("browserErrorText", () => {
   it("recognizes the vault-unavailable rejection", () => {
     expect(isVaultUnavailable({ code: VAULT_UNAVAILABLE_CODE, message: "no keyring" })).toBe(true);
     expect(isVaultUnavailable({ code: "BROWSER_VAULT_NOT_FOUND", message: "gone" })).toBe(false);
+  });
+
+  it("never leaks raw Error messages and keeps original details only in plainBrowserError.detail", () => {
+    expect(describeBrowserError(new Error("sqlite busy: /var/db"))).toBe("Something went wrong.");
+    const plain = plainBrowserError({ code: "BROWSER_NOT_FOUND", message: "session missing" }, { lead: "Couldn't open tab." });
+    expect(plain.text).toBe("Couldn't open tab. This tab is no longer open.");
+    expect(plain.detail).toBe("BROWSER_NOT_FOUND: session missing");
   });
 });

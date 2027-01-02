@@ -2,6 +2,7 @@ import { ChevronDown, Plus, Sparkles } from "lucide-react";
 import { useState } from "react";
 import { supportedBrowserProfiles, useBrowserSettings } from "../../../lib/browserSettings";
 import { SPACE_IDENTITY_ICONS, type BrowserStore } from "../../../state/browserStore";
+import { ErrorNote } from "../../ui/ErrorNote";
 import { DEFAULT_SPACE_PRESET_ID, SPACE_PRESETS } from "./mahoSpacePalette";
 import { MahoSpaceIdentity } from "./MahoSpaceIdentity";
 
@@ -12,12 +13,12 @@ export function MahoCreateSpace({ store, onDone }: { store: BrowserStore; onDone
   const [color, setColor] = useState(SPACE_PRESETS.find((preset) => preset.id === DEFAULT_SPACE_PRESET_ID)!.hex);
   const [profileId, setProfileId] = useState(settings.defaultProfileId);
   const [pickingIcon, setPickingIcon] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<string | null>(null);
   return (
     <form className="maho-create-space-pane" role="dialog" aria-label="Create Space" data-maho-nonmodal="" onSubmit={(event) => {
       event.preventDefault();
       const result = store.createSpace({ name, color, icon, profileId });
-      if (!result.ok) { setError("Could not create Space. Enter a name and try again."); return; }
+      if (!result.ok) { setError("Couldn't create the Space. Enter a name and try again."); return; }
       store.setActiveSpace(result.value.id);
       onDone();
     }}>
@@ -41,7 +42,7 @@ export function MahoCreateSpace({ store, onDone }: { store: BrowserStore; onDone
       </label>
       <fieldset><legend>Choose a Theme</legend><div className="maho-space-colors" role="group" aria-label="Space color">{SPACE_PRESETS.map((preset) => <button type="button" key={preset.id} className="maho-space-colors__swatch" aria-label={preset.label} aria-pressed={color === preset.hex} style={{ backgroundColor: preset.hex }} onClick={() => setColor(preset.hex)} />)}</div></fieldset>
       <div className="maho-create-space-pane__bottom">
-        {error ? <p role="alert">{error}</p> : null}
+        {error ? <ErrorNote error={error} /> : null}
         <button type="submit" disabled={!name.trim()}>Create</button>
         <button type="button" onClick={onDone}>Cancel</button>
       </div>

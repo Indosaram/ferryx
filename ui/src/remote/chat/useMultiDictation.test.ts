@@ -502,4 +502,24 @@ describe("MultiTargetVoiceSheet", () => {
     expect(screen.getByTestId("voice-sheet-transcript")).toHaveValue("");
     expect(submit).toHaveBeenCalledTimes(1);
   });
+
+  it("shows a plain sentence for browser dictation errors and keeps raw detail behind Details", () => {
+    const { win, instances } = fakeSpeechWindow();
+    render(
+      h(MultiTargetVoiceSheet, {
+        open: true,
+        onOpenChange: vi.fn(),
+        sessions: [{ sessionId: "s1", label: "API" }],
+        initialSessionIds: ["s1"],
+        submit: vi.fn<DictationSubmit>(async () => ({ ok: true })),
+        autoStart: true,
+        speechWindow: win,
+        storage: memoryStorage(),
+      }),
+    );
+    act(() => instances.at(-1)?.onerror?.({ error: "audio-capture", message: "raw hardware fault" }));
+    const alert = screen.getByTestId("voice-sheet-error");
+    expect(alert).toHaveTextContent("Dictation didn't work. Try again.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("raw hardware fault");
+  });
 });

@@ -9,7 +9,10 @@ vi.mock("../../../events", () => ({ listen: vi.fn().mockResolvedValue(() => {}) 
 const t = (key: string) => key;
 const toast = vi.fn();
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t, i18n: { language: "en" } }) }));
-vi.mock("../../ui/Toast", () => ({ useToast: () => ({ toast }) }));
+vi.mock("../../ui/Toast", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../ui/Toast")>()),
+  useToast: () => ({ toast }),
+}));
 vi.mock("sonner", () => ({ toast: { success: vi.fn() } }));
 vi.mock("../../../api", () => ({
   listCalendarEvents: vi.fn(), listAccountCalendars: vi.fn(),

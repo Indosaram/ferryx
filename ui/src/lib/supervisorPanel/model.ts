@@ -547,7 +547,7 @@ function hasFailed(session: FleetSession, health: SessionHealth | undefined): bo
 }
 
 const UNSUPERVISED_REASON: Record<NonNullable<FleetSession["unsupervised"]>, string> = {
-  hostUnreachable: "Not supervised: this computer is not answering",
+  hostUnreachable: "",
   unknownAgent: "Not supervised: the supervisor does not support this agent",
   noAgentEvents: "Not supervised: the agent has not reported its status",
   promptNotReported: "Not supervised: the agent has not reported this prompt",

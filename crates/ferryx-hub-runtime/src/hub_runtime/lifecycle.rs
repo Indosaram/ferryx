@@ -24,7 +24,7 @@ pub async fn ensure_open() {
     ensure_open_with(false, open_hub).await;
 }
 
-/// [`ensure_open`] for `hub start`: a failed open is retried at once.
+/// [`ensure_open`] for explicit user-initiated writes and `hub start`: retries a failed open at once.
 pub async fn ensure_open_now() {
     ensure_open_with(true, open_hub).await;
 }

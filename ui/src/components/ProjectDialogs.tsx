@@ -16,7 +16,7 @@ import { FormEvent, useCallback, useEffect, useMemo, useRef, useState, useSyncEx
 import { copyTextToClipboard } from "../lib/clipboard";
 import { resolveSshHostToPairedHost } from "../lib/machineGroups";
 import { remoteHostStore } from "../state/remoteHostStore";
-import { createPairedWorktreeActions, pairedActionMessage } from "../lib/pairedWorktreeActions";
+import { createPairedWorktreeActions, pairedActionPlainError } from "../lib/pairedWorktreeActions";
 import { createRemoteWorktree, registerRemoteProject, toRegisteredProject } from "../lib/remoteProject";
 import { formatSshTarget, useSshHosts } from "../lib/sshHosts";
 import {
@@ -27,13 +27,14 @@ import {
   previewGitHubIssue,
   registerProject,
   setWorktreeSettings,
-  toIpcError,
   type GitHubIssuePreview,
   type ProjectRefs,
   type RegisteredProject,
   type WorktreeSettings,
 } from "../lib/tauri";
 import type { Worktree } from "../lib/types";
+import { errorDetail, plainError, type PlainError } from "../lib/userFacingError";
+import { ErrorNote } from "./ui/ErrorNote";
 import { RemoteDirectoryPicker } from "./RemoteDirectoryPicker";
 import { PairedDaemonProjectForm } from "./PairedDaemonProjectForm";
 import { useModalDialog } from "./useModalDialog";
@@ -49,16 +50,61 @@ function checkIsTauri(): boolean {
   }
 }
 
-/// IPC failures arrive as structured `{ code, message }` objects (not `Error`
-/// instances), so extract the reason from both shapes before falling back.
-function extractErrorMessage(cause: unknown, fallback: string): string {
-  if (cause instanceof Error && cause.message) return cause.message;
-  if (typeof cause === "string" && cause) return cause;
-  if (typeof cause === "object" && cause !== null) {
-    const message = (cause as { message?: unknown }).message;
-    if (typeof message === "string" && message) return message;
+function readErrorCode(cause: unknown): string | null {
+  if (!cause || typeof cause !== "object") return null;
+  const code = (cause as { code?: unknown }).code;
+  return typeof code === "string" && code.length > 0 ? code : null;
+}
+
+function projectRegistrationError(cause: unknown, lead: string): PlainError {
+  const code = readErrorCode(cause);
+  if (code === "INVALID_REPO_ROOT") {
+    return {
+      text: "That folder isn't a valid project directory.",
+      detail: errorDetail(cause),
+    };
   }
-  return fallback;
+  if (code === "INVALID_PATH" || code === "DIRECTORY_NOT_FOUND") {
+    return {
+      text: "That folder wasn't found.",
+      detail: errorDetail(cause),
+    };
+  }
+  return plainError(cause, lead);
+}
+
+function issuePreviewError(cause: unknown): PlainError {
+  if (readErrorCode(cause) === "CLI_EXECUTABLE_NOT_FOUND") {
+    return {
+      text: "GitHub CLI (gh) wasn't found. Install it and run `gh auth login`.",
+      detail: errorDetail(cause),
+    };
+  }
+  return plainError(cause, "Couldn't read that GitHub issue.");
+}
+
+function worktreeCreateError(cause: unknown, isPaired: boolean): PlainError {
+  if (isPaired) return pairedActionPlainError(cause);
+  const code = readErrorCode(cause);
+  if (code === "WORKTREE_ALREADY_EXISTS") {
+    return {
+      text: "That worktree already exists.",
+      detail: errorDetail(cause),
+    };
+  }
+  if (code === "WORKTREE_SETUP_COMMAND_INVALID") {
+    return {
+      text: "That setup command isn't valid. Use a single line.",
+      detail: errorDetail(cause),
+    };
+  }
+  if (code === "GIT_COMMAND_FAILED") {
+    return {
+      text: "Couldn't create the worktree from that branch or ref. Check the name and try again.",
+      detail: errorDetail(cause),
+    };
+  }
+  return plainError(cause, "Couldn't create the worktree.");
 }
 
 /// The text a user copies out of an issue preview and pastes into the new pane
@@ -135,7 +181,7 @@ export function AddProjectDialog({
   const [repoPath, setRepoPath] = useState("");
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [localError, setLocalError] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<PlainError | string | null>(null);
 
   // Remote flow state
   const enabledHosts = hosts.filter((h) => !h.disabled);
@@ -151,7 +197,7 @@ export function AddProjectDialog({
   const handleRemoteSelect = useCallback((path: string | null) => {
     setRemoteSelection(path === null ? null : { hostKey, path });
   }, [hostKey]);
-  const [remoteError, setRemoteError] = useState<string | null>(null);
+  const [remoteError, setRemoteError] = useState<PlainError | string | null>(null);
 
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -249,8 +295,7 @@ export function AddProjectDialog({
         .catch((cause) => {
           if (dismissedRef.current || !isMountedRef.current) return;
           console.error(cause);
-          const message = typeof cause === "string" ? cause : toIpcError(cause).message;
-          setLocalError(message || "Could not open folder picker.");
+          setLocalError(plainError(cause, "Couldn't open the folder picker."));
           setStep("local-manual");
         })
         .finally(() => {
@@ -278,7 +323,7 @@ export function AddProjectDialog({
       handleDismiss();
     } catch (cause) {
       if (dismissedRef.current || !isMountedRef.current) return;
-      setLocalError(extractErrorMessage(cause, "Could not register this project."));
+      setLocalError(projectRegistrationError(cause, "Couldn't add this project."));
     } finally {
       if (!dismissedRef.current && isMountedRef.current) {
         setSubmitting(false);
@@ -300,7 +345,7 @@ export function AddProjectDialog({
       handleDismiss();
     } catch (cause) {
       if (dismissedRef.current || !isMountedRef.current) return;
-      setLocalError(extractErrorMessage(cause, "Could not register this project."));
+      setLocalError(projectRegistrationError(cause, "Couldn't add this project."));
     } finally {
       if (!dismissedRef.current && isMountedRef.current) {
         setSubmitting(false);
@@ -324,7 +369,7 @@ export function AddProjectDialog({
       authoritativeHosts = await refreshHosts();
     } catch (cause) {
       if (dismissedRef.current || !isMountedRef.current) return;
-      setRemoteError(extractErrorMessage(cause, "Failed to refresh SSH machines."));
+      setRemoteError(plainError(cause, "Couldn't refresh SSH machines."));
       setSubmitting(false);
       return;
     }
@@ -366,7 +411,7 @@ export function AddProjectDialog({
       handleDismiss();
     } catch (cause) {
       if (dismissedRef.current || !isMountedRef.current) return;
-      setRemoteError(extractErrorMessage(cause, "Could not register this remote project."));
+      setRemoteError(projectRegistrationError(cause, "Couldn't add this remote project."));
     } finally {
       if (!dismissedRef.current && isMountedRef.current) {
         setSubmitting(false);
@@ -471,8 +516,10 @@ export function AddProjectDialog({
                 className="flex w-full items-start gap-3 rounded-md border border-border/80 bg-background p-3 text-left hover:bg-accent/40 focus-visible:border-ring">
                 <Radio className="mt-0.5 size-4 shrink-0 text-primary" />
                 <div>
-                  <div className="text-xs font-medium text-foreground">Paired Daemon</div>
-                  <div className="mt-0.5 text-[11px] text-muted-foreground">Choose a folder on a paired machine without SSH.</div>
+                  <div className="text-xs font-medium text-foreground">Paired Computer</div>
+                  <div className="mt-0.5 text-[11px] text-muted-foreground">
+                    Choose a folder on a paired computer without SSH.
+                  </div>
                 </div>
               </button>
             </div>
@@ -565,7 +612,7 @@ export function AddProjectDialog({
             <div className="rounded-md border border-border/70 bg-muted/35 px-3 py-2 text-xs">
               <div className="break-all font-mono text-muted-foreground">{selectedPath}</div>
             </div>
-            {localError ? <p className="text-xs text-destructive">{localError}</p> : null}
+            {localError ? <ErrorNote error={localError} className="text-xs" /> : null}
           </div>
           <div className="flex justify-end gap-2 border-t border-border px-3 py-2">
             <button
@@ -646,7 +693,10 @@ export function AddProjectDialog({
                   No active SSH machines found. Configure SSH machines in Settings before adding a remote project.
                 </p>
                 {hostsLoadError ? (
-                  <p className="text-[11px] text-destructive">{hostsLoadError}</p>
+                  <ErrorNote
+                    error={plainError(hostsLoadError, "Couldn't load SSH machines.")}
+                    className="text-[11px]"
+                  />
                 ) : null}
                 <div>
                   <button
@@ -718,7 +768,7 @@ export function AddProjectDialog({
                   </p>
                 ) : null}
 
-                {remoteError ? <p className="text-[11px] text-destructive">{remoteError}</p> : null}
+                {remoteError ? <ErrorNote error={remoteError} className="text-[11px]" /> : null}
               </>
             )}
           </div>
@@ -828,7 +878,7 @@ export function AddProjectDialog({
               placeholder="/path/to/repository"
             />
           </label>
-          {localError ? <p className="text-[11px] text-destructive">{localError}</p> : null}
+          {localError ? <ErrorNote error={localError} className="text-[11px]" /> : null}
         </div>
         <div className="flex justify-end gap-2 border-t border-border px-3 py-2">
           <button
@@ -903,11 +953,11 @@ export function AddWorktreeDialog({
   const [slug, setSlug] = useState("");
   const [loadingBranches, setLoadingBranches] = useState(!isRemote && isGitBacked);
   const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   const [issueRef, setIssueRef] = useState("");
   const [issue, setIssue] = useState<GitHubIssuePreview | null>(null);
   const [loadingIssue, setLoadingIssue] = useState(false);
-  const [issueError, setIssueError] = useState<string | null>(null);
+  const [issueError, setIssueError] = useState<PlainError | string | null>(null);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
   // Loaded only for local git-backed projects; the field stays hidden until it is known, so a
   // save can always keep the stored prefix.
@@ -950,7 +1000,7 @@ export function AddWorktreeDialog({
       })
       .catch((cause) => {
         if (!alive) return;
-        setError(extractErrorMessage(cause, "Could not load local branches and tags."));
+        setError(plainError(cause, "Couldn't load local branches and tags."));
       })
       .finally(() => {
         if (alive) setLoadingBranches(false);
@@ -998,7 +1048,7 @@ export function AddWorktreeDialog({
     } catch (cause) {
       if (issueRequestId.current !== requestId) return;
       setIssue(null);
-      setIssueError(extractErrorMessage(cause, "Could not read that GitHub issue."));
+      setIssueError(issuePreviewError(cause));
     } finally {
       if (issueRequestId.current === requestId) setLoadingIssue(false);
     }
@@ -1058,7 +1108,7 @@ export function AddWorktreeDialog({
       }
       onClose();
     } catch (cause) {
-      setError(isPaired ? pairedActionMessage(cause) : extractErrorMessage(cause, "Could not create the worktree."));
+      setError(worktreeCreateError(cause, isPaired));
     } finally {
       submitInFlight.current = false;
       setSubmitting(false);
@@ -1218,9 +1268,7 @@ export function AddWorktreeDialog({
                     ) : null}
                   </div>
                   {issueError ? (
-                    <p role="alert" className="text-[11px] text-destructive">
-                      {issueError}
-                    </p>
+                    <ErrorNote error={issueError} className="text-[11px]" />
                   ) : null}
                   {copyState === "copied" ? (
                     <p className="text-[10px] text-muted-foreground">
@@ -1254,7 +1302,7 @@ export function AddWorktreeDialog({
             </p>
           )}
           <p className="truncate text-[10px] text-muted-foreground/70">{project.repoRoot}</p>
-          {error ? <p className="text-[11px] text-destructive">{error}</p> : null}
+          {error ? <ErrorNote error={error} className="text-[11px]" /> : null}
         </div>
         <div className="flex justify-end gap-2 border-t border-border px-3 py-2">
           <button type="button" disabled={submitting} className="h-7 rounded-md px-2.5 text-xs text-muted-foreground hover:bg-accent disabled:opacity-45" onClick={onClose}>

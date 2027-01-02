@@ -144,7 +144,9 @@ describe("ImportBrowserDataDialog", () => {
     renderDialog();
     await screen.findByRole("option", { name: "Chrome" });
     fireEvent.click(screen.getByRole("button", { name: "Import" }));
-    expect((await screen.findByRole("alert")).textContent).toBe("Another import is running.");
+    const alert = await screen.findByRole("alert");
+    expect(alert.querySelector("span")?.textContent).toBe("Another import is running.");
+    expect(screen.getByTestId("error-detail").textContent).toContain("BROWSER_IMPORT_FAILED: another import is running");
   });
 
   it("clears the last import's results when the source or file changes", async () => {

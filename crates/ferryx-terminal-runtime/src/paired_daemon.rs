@@ -332,9 +332,36 @@ impl Proxy {
         }
         Ok(())
     }
+    /// Lifts a block on the host's pairing once the host is paired, whatever generation that
+    /// pairing has.
     pub async fn rearm_authority(&mut self, host: &str) -> bool {
-        if host != self.descriptor.host_id
-            || self.exited
+        if host != self.descriptor.host_id {
+            return false;
+        }
+        let Some(generation) = self.pairing_past_block().await else {
+            return false;
+        };
+        self.descriptor.generation = generation;
+        self.rearm();
+        true
+    }
+    /// Like [`Self::rearm_authority`], only when the host was paired again since this proxy's
+    /// generation: the announcement of that pairing may precede the failure that blocked it.
+    pub async fn follow_new_pairing(&mut self) -> bool {
+        match self.pairing_past_block().await {
+            Some(generation) if generation != self.descriptor.generation => {
+                self.descriptor.generation = generation;
+                self.rearm();
+                true
+            }
+            _ => false,
+        }
+    }
+    /// The generation the host is paired under now, for a proxy blocked on its pairing. The host
+    /// id names one machine on one relay, and every attach proves the machine, daemon epoch and
+    /// session again, so a new pairing reaches the same session or is refused.
+    async fn pairing_past_block(&self) -> Option<Epoch> {
+        if self.exited
             || !matches!(
                 self.blocked.as_deref(),
                 Some(
@@ -346,20 +373,14 @@ impl Proxy {
                 )
             )
         {
-            return false;
+            return None;
         }
-        let Some(service) = &self.recovery else {
-            return false;
-        };
-        if service
-            .current_generation(self.descriptor.host_id.clone(), self.descriptor.generation)
+        self.recovery
+            .as_ref()?
+            .paired_generation(self.descriptor.host_id.clone())
             .await
-            .is_err()
-        {
-            return false;
-        }
-        self.rearm();
-        true
+            .ok()
+            .flatten()
     }
     pub fn recovery_failed(&mut self, failure: &ClientError) {
         if let Some(attached_at) = self.attached_at.take() {

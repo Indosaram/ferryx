@@ -133,8 +133,8 @@ it("offers no voice call for a bot another machine holds", async () => {
 });
 
 // A bot on another machine has no holder view here: without its own refused read the panel would
-// stay writable with no reason shown.
-it("says why a bot on an unreachable machine is read-only", async () => {
+// stay writable with no sign of it.
+it("shows only a spinner for a bot on an unreachable machine", async () => {
   const { sourcesFor } = sources((botId) =>
     botId === "default" ? Promise.resolve(quiet) : Promise.reject({ code: "SUPERVISOR_HOLDER_UNREACHABLE", message: "omarchy did not answer" }),
   );
@@ -143,7 +143,8 @@ it("says why a bot on an unreachable machine is read-only", async () => {
     render(<SupervisorBotHost layout="workspace" onFocusSession={vi.fn()} directory={directory} sourcesFor={sourcesFor} />);
   });
   await act(async () => selectBot("work"));
-  expect(screen.getByTestId("supervisor-holder-banner").getAttribute("data-code")).toBe("SUPERVISOR_HOLDER_UNREACHABLE");
+  expect(screen.getAllByTestId("supervisor-reconnecting").length).toBeGreaterThan(0);
+  expect(document.body.textContent).not.toMatch(/did not answer|unreachable|can't reach/i);
   // Nothing was read from it, so whether its supervisor is on is not known.
   expect(screen.queryByRole("button", { name: "Turn on" })).toBeNull();
 });

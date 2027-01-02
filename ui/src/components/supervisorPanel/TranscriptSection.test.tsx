@@ -53,7 +53,8 @@ describe('TranscriptSection', () => {
     expect(onExport).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId('transcript-export-status')).toHaveTextContent('Downloaded supervisor-transcript.txt');
     await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Export transcript' })));
-    expect(screen.getByRole('alert')).toHaveTextContent('disk full');
+    expect(screen.getByRole('alert')).toHaveTextContent("Couldn't export the transcript.");
+    expect(screen.getByTestId('error-detail')).toHaveTextContent('disk full');
   });
 
   it('keeps the panel to the latest rows and says the export has all of them', () => {

@@ -549,6 +549,29 @@ fn rpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
     })
 }
 
+/// The result of a failed tool call. A structured agent failure (`reason`, `next`, `applied`) is
+/// in `data`, and again as a second text item because MCP clients show a model only the content.
+fn tool_error(code: &str, message: &str, details: Option<&Value>) -> Value {
+    let payload = json!({ "ok": false, "code": code, "message": message });
+    let mut result = json!({
+        "content": [{ "type": "text", "text": payload.to_string() }],
+        "isError": true
+    });
+    if let Some(details) = details.filter(|details| details["reason"].is_string()) {
+        let data: Map<String, Value> = ["reason", "next", "applied"]
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), details.get(key)?.clone())))
+            .collect();
+        let data = Value::Object(data);
+        result["content"] = json!([
+            { "type": "text", "text": payload.to_string() },
+            { "type": "text", "text": data.to_string() }
+        ]);
+        result["data"] = data;
+    }
+    result
+}
+
 fn canonical_host_key(
     rt: &tokio::runtime::Runtime,
     client: &crate::daemon::DaemonClient,
@@ -709,18 +732,10 @@ pub fn run_rd_mcp_stdio(default_host: Option<String>) -> i32 {
                         continue;
                     }
                     Err(ToolTranslateError::DriverRequired(msg)) => {
-                        let payload = json!({
-                            "ok": false,
-                            "code": "RD_DRIVER_REQUIRED",
-                            "message": msg,
-                        });
                         let reply = json!({
                             "jsonrpc": "2.0",
                             "id": id,
-                            "result": {
-                                "content": [{ "type": "text", "text": payload.to_string() }],
-                                "isError": true
-                            }
+                            "result": tool_error("RD_DRIVER_REQUIRED", &msg, None)
                         });
                         let _ = writeln!(stdout, "{reply}");
                         let _ = stdout.flush();
@@ -778,18 +793,10 @@ pub fn run_rd_mcp_stdio(default_host: Option<String>) -> i32 {
                         if matches!(code.as_str(), "RD_DRIVER_EXPIRED" | "RD_DRIVER_REQUIRED") {
                             leases.remove(&lease_key);
                         }
-                        let payload = json!({
-                            "ok": false,
-                            "code": code,
-                            "message": err.message,
-                        });
                         json!({
                             "jsonrpc": "2.0",
                             "id": id,
-                            "result": {
-                                "content": [{ "type": "text", "text": payload.to_string() }],
-                                "isError": true
-                            }
+                            "result": tool_error(&code, &err.message, err.details.as_ref())
                         })
                     }
                 }
@@ -863,6 +870,40 @@ mod tests {
             read_bounded_line(&mut input, 5).unwrap(),
             BoundedLine::Ok(ref line) if line == "ok\n"
         ));
+    }
+
+    #[test]
+    fn tool_error_carries_the_structured_failure() {
+        let data = json!({
+            "reason": "backend_error",
+            "next": ["rd_release_all", "rd_get_screen_info"],
+            "applied": 4
+        });
+        let result = tool_error("RD_INPUT_FAILED", "I/O failed", Some(&data));
+        assert_eq!(result["isError"], true);
+        assert_eq!(result["data"], data);
+        let text = |index: usize| -> Value {
+            serde_json::from_str(result["content"][index]["text"].as_str().unwrap()).unwrap()
+        };
+        assert_eq!(
+            text(0),
+            json!({ "ok": false, "code": "RD_INPUT_FAILED", "message": "I/O failed" })
+        );
+        assert_eq!(text(1), data);
+
+        let without_applied = json!({ "reason": "unknown_key", "next": ["rd_type_text"] });
+        let result = tool_error("INVALID_REQUEST", "unknown key", Some(&without_applied));
+        assert_eq!(result["data"], without_applied);
+    }
+
+    #[test]
+    fn tool_error_without_a_structured_failure_has_no_data() {
+        for details in [None, Some(json!({ "candidates": ["air"] }))] {
+            let result = tool_error("AMBIGUOUS_HOST", "two hosts match", details.as_ref());
+            assert_eq!(result["isError"], true);
+            assert!(result.get("data").is_none());
+            assert_eq!(result["content"].as_array().unwrap().len(), 1);
+        }
     }
 
     #[test]

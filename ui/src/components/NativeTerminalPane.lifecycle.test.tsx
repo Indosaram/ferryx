@@ -494,7 +494,7 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
 
   it.each([
     ["exited", "Terminal process exited"],
-    ["daemonDisconnected", "Terminal daemon disconnected"],
+    ["daemonDisconnected", "Reconnecting…"],
   ] as const)("shows a %s stream end as its own state until a reattach succeeds", async (cause, label) => {
     // Given: the stream listener is registered and the first attach completed.
     let ended: ((event: { payload: { sessionId: string; cause: string } }) => void) | undefined;
@@ -1755,7 +1755,8 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
       await advance(3_099);
       expect(view.queryByRole("alert")).toBeNull();
       await advance(1);
-      expect(view.getByRole("alert")).toHaveTextContent(refusal.code);
+      expect(view.getByRole("alert").querySelector("span")).toHaveTextContent("Failed to update native terminal bounds.");
+      expect(view.getByTestId("error-detail")).toHaveTextContent(refusal.code);
       expect(boundsCalls()).toBe(6);
 
       await advance(10_000);
@@ -1777,7 +1778,8 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
           await vi.advanceTimersByTimeAsync(50);
         });
         expect(boundsCalls()).toBe(before + 1);
-        expect(view.getByRole("alert")).toHaveTextContent(refusal.code);
+        expect(view.getByRole("alert").querySelector("span")).toHaveTextContent("Failed to update native terminal bounds.");
+        expect(view.getByTestId("error-detail")).toHaveTextContent(refusal.code);
       } finally {
         measured.mockRestore();
       }
@@ -1830,7 +1832,7 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
     }
   });
 
-  it("preserves the structured cause of a bounds failure in the visible error", async () => {
+  it("shows a plain bounds failure headline and keeps the structured cause under Details", async () => {
     // Given: the backend supplies a typed render failure.
     const failure = { code: "INVALID_ARGUMENT", message: "Native terminal viewport is outside the configured surface" };
     tauriInvoke.mockImplementation(async (command) => {
@@ -1842,9 +1844,14 @@ describe("NativeTerminalPane compositor ownership lifecycle", () => {
     const view = render(<NativeTerminalPane session={session("bounds-cause")} />);
     await act(async () => {});
 
-    // Then: both backend fields survive the UI boundary instead of becoming a generic banner.
-    expect(view.getByRole("alert")).toHaveTextContent(failure.code);
-    expect(view.getByRole("alert")).toHaveTextContent(failure.message);
+    // Then: the visible headline is plain, while both backend fields live inside Details.
+    const alert = view.getByRole("alert");
+    expect(alert.querySelector("span")).toHaveTextContent("Failed to update native terminal bounds.");
+    expect(alert.querySelector("span")).not.toHaveTextContent(failure.code);
+    expect(alert.querySelector("span")).not.toHaveTextContent(failure.message);
+    expect(alert.querySelector("details")).not.toHaveAttribute("open");
+    expect(view.getByTestId("error-detail")).toHaveTextContent(failure.code);
+    expect(view.getByTestId("error-detail")).toHaveTextContent(failure.message);
   });
 
   it.each([

@@ -17,9 +17,6 @@ import { SIDEBAR_PARITY_QA_STATES, SidebarParityQaState } from "./sidebarParityQ
 import { PHONE_NAV_QA_STATE, PhoneNavQaState } from "./phoneNavQa";
 import type { DecisionShelfItem } from "../remote/chat/DockedDecisionShelf";
 import type { ReferenceFileReceipt } from "../remote/chat/referenceTypes";
-import {
-  CHAT_ATTACHMENTS_NOT_QUEUEABLE,
-} from "../lib/supervisorChatTypes";
 
 const STATE = (() => {
   if (typeof window === "undefined") return "stream";
@@ -325,7 +322,7 @@ const PslUnificationQaState: React.FC = () => {
     (text: string): boolean => {
       if (stagedFiles.length > 0) {
         setAttachError(
-          `${CHAT_ATTACHMENTS_NOT_QUEUEABLE}: Attachments can't be queued while offline. Your draft and attachments are kept.`,
+          "Attachments can't be sent while offline. Your message and files are kept.",
         );
         return false;
       }

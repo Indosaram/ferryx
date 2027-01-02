@@ -11,7 +11,6 @@ import {
   DEFAULT_PANE_SESSION,
   carryOldDrafts,
   flushHeldMessages,
-  holderLacksPaneChat,
   originLabel,
   recordsByRow,
   sessionStatusText,
@@ -20,9 +19,6 @@ import {
   supervisorPaneIdentity,
   supervisorPaneSession,
   supervisorPaneTransport,
-  supervisorHolderOutdatedText,
-  supervisorHolderAwayText,
-  supervisorHeldBubbleText,
   supervisorHeldCancelText,
   cancelHeldMessage,
   supervisorHeldSentAnywayText,
@@ -30,6 +26,8 @@ import {
   useSentDespiteCancel,
   type SupervisorPaneFiles,
 } from "../../lib/supervisorPaneChat";
+import { isSupervisorConnectionFailure } from "../../lib/supervisorConnection";
+import { plainError, type PlainError } from "../../lib/userFacingError";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { setSupervisorChatLink, useSupervisorChatLink } from "../../lib/supervisorChatLink";
 import { confirmStopSupervisor, type SupervisorSessionOutcome, type SupervisorSessionVerb } from "../../lib/supervisorSession";
@@ -39,7 +37,10 @@ import { ChatDensityProvider } from "../../remote/chat/ChatDensityContext";
 import type { DecisionShelfItem } from "../../remote/chat/DockedDecisionShelf";
 import type { ComposerSettings } from "../../remote/chat/composer/ComposerSettingPills";
 import { DesktopChatPane } from "../DesktopChatPane";
+import { SupervisorColumn, SupervisorPane } from "../supervisorPanel/SupervisorFrame";
+import { SupervisorReconnecting } from "../supervisorPanel/SupervisorReconnecting";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import { modelLabel, pickerHarnesses, resolveEffort } from "./SupervisorModelPicker";
 import { SupervisorHistory } from "./SupervisorHistory";
 import { SyncedMemoryDrawer } from "./SyncedMemoryDrawer";
@@ -53,7 +54,6 @@ const LABELS = {
     history: "History", memory: "Synced memory", model: "Agent and model", close: "Close",
     readOnly: "Read-only view: sending is disabled.",
     via: "from",
-    awayEmpty: "Nothing to show until the supervisor's computer answers. What you send now is kept on this device and delivered when it returns.",
     stop: "Stop supervisor", start: "Start supervisor",
   },
   ko: {
@@ -61,7 +61,6 @@ const LABELS = {
     history: "이전 대화", memory: "동기화된 메모리", model: "에이전트와 모델", close: "닫기",
     readOnly: "읽기 전용입니다. 보낼 수 없습니다.",
     via: "출처",
-    awayEmpty: "수퍼바이저 컴퓨터가 응답할 때까지 표시할 내용이 없습니다. 지금 보내는 메시지는 이 기기에 보관했다가 연결되면 전달합니다.",
     stop: "수퍼바이저 중지", start: "수퍼바이저 시작",
   },
 } as const;
@@ -77,8 +76,10 @@ export type SupervisorChatSurfaceProps = {
   readonly voicePort?: VoiceCallPort | null;
   /** The paired computer serving the bot; unpairing it removes the drafts and held messages. */
   readonly hostId?: string;
-  /** Set while the supervisor holder is unreachable. */
-  readonly holderUnavailableReason?: string | null;
+  /** The surface around the chat has lost the supervisor; the chat finds out on its own too. */
+  readonly reconnecting?: boolean;
+  /** Last error from the surrounding surface while reconnecting; update/pair refusals show an action instead of a spinner. */
+  readonly reconnectingError?: unknown;
   readonly readOnly?: boolean;
   /** Supervisor events (questions, live handling, automatic actions) merged into the feed by time. */
   readonly feed?: readonly ChatFeedEntry[];
@@ -86,6 +87,10 @@ export type SupervisorChatSurfaceProps = {
   readonly sidebarHeader?: ReactNode;
   readonly headerActions?: ReactNode;
   readonly banner?: ReactNode;
+  /** Drawn where the open chat would be (loading, setup, automations); the sessions and header stay. */
+  readonly pane?: ReactNode;
+  /** A session or History was picked while `pane` covers the chat. Must be stable. */
+  readonly onShowChat?: () => void;
   /** Desktop: room left of the session column's header for the window controls. */
   readonly sidebarInsetPx?: number;
   readonly decisionItems?: readonly DecisionShelfItem[];
@@ -99,8 +104,8 @@ export type SupervisorChatSurfaceProps = {
    * the holder is this computer; the terminal-only card then offers "Open terminal".
    */
   readonly onOpenSession?: (sessionRef: string) => void;
-  /** The owner's Stop and Start of the supervisor's own session; absent where he cannot. */
-  readonly supervisorSession?: (verb: SupervisorSessionVerb) => Promise<SupervisorSessionOutcome>;
+  /** The owner's Stop and Start of the supervisor's own session; absent where he never can, null while he cannot now. */
+  readonly supervisorSession?: ((verb: SupervisorSessionVerb) => Promise<SupervisorSessionOutcome>) | null;
   readonly className?: string;
 };
 
@@ -138,12 +143,15 @@ export function SupervisorChatSurface({
   onTitleChange,
   voicePort = null,
   hostId,
-  holderUnavailableReason = null,
+  reconnecting = false,
+  reconnectingError,
   readOnly = false,
   feed = EMPTY_FEED,
   sidebarHeader,
   headerActions,
   banner,
+  pane,
+  onShowChat,
   sidebarInsetPx = 0,
   decisionItems,
   active = true,
@@ -166,7 +174,31 @@ export function SupervisorChatSurface({
   const [focusRequest, setFocusRequest] = useState(linked?.[1] ?? null);
   const [records, setRecords] = useState<readonly SupervisorMessageRecord[]>([]);
   const [files, setFiles] = useState<SupervisorPaneFiles>("away");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
+  // The last read of the sessions, or of the open one's transcript, got no answer. Both are asked again on a timer.
+  const [unanswered, setUnanswered] = useState(false);
+  const [unansweredError, setUnansweredError] = useState<unknown>(null);
+  const [transcriptLost, setTranscriptLost] = useState(false);
+  const away = reconnecting || unanswered;
+  const spinning = away || transcriptLost;
+  const spinError = reconnectingError ?? unansweredError;
+  /** What a refused request says. One that only lost the supervisor says nothing: the spinner does. */
+  const refuse = useCallback(
+    (refused: { readonly code: string; readonly message: string; readonly details?: unknown }, lead?: string) => {
+      if (isSupervisorConnectionFailure(refused)) {
+        setUnansweredError(refused);
+        setUnanswered(true);
+      } else {
+        setError(
+          plainError(
+            refused,
+            lead ?? "The supervisor couldn't do that.",
+          ),
+        );
+      }
+    },
+    [],
+  );
   const [refresh, setRefresh] = useState(0);
   const [historyOpen, setHistoryOpen] = useState(Boolean(threadId) && linked === null);
   const [memoryOpen, setMemoryOpen] = useState(false);
@@ -181,9 +213,10 @@ export function SupervisorChatSurface({
       setFocusRequest(message ?? null);
     }
     setHistoryOpen(!threadId.startsWith("pane:"));
+    onShowChat?.();
     // A click is used once: the next one may name the same chat again.
     if (threadId === clicked) queueMicrotask(() => setSupervisorChatLink(null));
-  }, [clicked, threadId]);
+  }, [clicked, onShowChat, threadId]);
 
   useEffect(() => {
     if (!active) return;
@@ -191,19 +224,26 @@ export function SupervisorChatSurface({
     const read = async () => {
       const [list, sent] = await Promise.all([client.supervisorSessions(), client.supervisorMessages(selected)]);
       if (!live) return;
-      // A holder older than pane sessions has no route for them: retrying cannot help, updating it does.
-      const outdated = !list.ok && holderLacksPaneChat(list.error);
       if (list.ok) {
         setAnswered(true);
         setSessions(list.value.sessions);
         const next = list.value.files ?? "older";
         setFiles((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
-        await flushHeldMessages(client, language);
+        await flushHeldMessages(client);
       } else {
-        setFiles(outdated ? "older" : "away");
+        setFiles("away");
       }
       if (sent.ok) setRecords(sent.value.messages);
-      setError(outdated ? supervisorHolderOutdatedText(language) : !list.ok ? list.error.message : !sent.ok ? sent.error.message : null);
+      const failed = !list.ok ? list.error : !sent.ok ? sent.error : null;
+      // Only a device that may not read says so: any other failed read is made again until it lands.
+      const refused = failed !== null && (failed.code === "FORBIDDEN" || failed.code === "UNAUTHORIZED");
+      setUnansweredError(failed !== null && !refused ? failed : null);
+      setUnanswered(failed !== null && !refused);
+      setError(
+        refused
+          ? plainError(failed, "Couldn't open supervisor chat.")
+          : null,
+      );
     };
     setRecords([]);
     void read();
@@ -212,22 +252,23 @@ export function SupervisorChatSurface({
       live = false;
       clearInterval(timer);
     };
-  }, [active, client, language, refresh, selected]);
+  }, [active, client, refresh, selected]);
 
   const current = sessions.find((session) => session.session === selected) ?? null;
   useEffect(() => {
-    // Asked once the holder answers: before that it would only repeat that the holder is away.
-    if (!answered) return;
+    // Asked while the holder answers: otherwise it would only fail with everything else.
+    if (!answered || away) return;
     let live = true;
     void client.listHarnesses().then((result) => {
       if (!live) return;
       if (result.ok) setHarnesses(result.value.harnesses);
-      else setError(result.error.message);
+      else refuse(result.error, "Couldn't load the available agents.");
     });
     return () => {
       live = false;
     };
-  }, [answered, client, hostId]);
+    // `away`: the list is asked for again once the supervisor is back.
+  }, [answered, away, client, hostId, refuse]);
   const identity = useMemo(() => supervisorPaneIdentity(client.botId), [client.botId]);
   useEffect(() => {
     if (hostId) window.localStorage.setItem(`${SUPERVISOR_SERVED_BY}${client.botId ?? "default"}`, hostId);
@@ -238,7 +279,7 @@ export function SupervisorChatSurface({
   const paneSession = useMemo(() => supervisorPaneSession(selected, agent), [agent, selected]);
   // Every client stages its files on the holder, through the session's own pane requests.
   const ownSession = current ? current.kind === "owner" : selected === DEFAULT_PANE_SESSION;
-  const filesNow: SupervisorPaneFiles = holderUnavailableReason !== null ? "away" : files;
+  const filesNow: SupervisorPaneFiles = away ? "away" : files;
   const fileStaging = useMemo(
     () => (readOnly || !ownSession ? undefined : supervisorPaneFileStaging(client, selected, filesNow, language, hostId ?? client.computer ?? null)),
     [client, filesNow, hostId, language, ownSession, readOnly, selected],
@@ -271,15 +312,14 @@ export function SupervisorChatSurface({
         const id = held(shown) ?? "";
         return !cancelledHeld.has(id) || sentAnyway.has(id);
       }).map((shown) => {
-        // A message held on this device has not left it: its bubble says so instead of "Sending…",
-        // and it can still be cancelled here.
+        // A message held on this device has not left it: it reads as being sent and can still be
+        // cancelled here.
         const heldId = held(shown);
         const row = heldId !== null && heldIds.has(heldId)
           ? {
               ...shown,
               // The holder never took it, even though this device accepted it.
               pending: true,
-              pendingLabel: supervisorHeldBubbleText(language),
               footerSlot: (
                 <button
                   type="button"
@@ -355,14 +395,15 @@ export function SupervisorChatSurface({
 
   const openSession = async () => {
     const result = await client.supervisorOpenSession(`${labels.sessionName} ${sessions.filter((s) => s.kind === "owner").length + 1}`);
-    if (!result.ok) return setError(result.error.message);
+    if (!result.ok) return refuse(result.error, "Couldn't open a new session.");
     setSelected(result.value.session);
+    onShowChat?.();
     setRefresh((value) => value + 1);
   };
 
   const choose = async (next: { agent: string; model: string | null; effort: string | null }) => {
     const result = await client.supervisorChoose(selected, next);
-    if (!result.ok) return setError(result.error.message);
+    if (!result.ok) return refuse(result.error, "Couldn't change the agent or model.");
     setRefresh((value) => value + 1);
   };
 
@@ -418,7 +459,10 @@ export function SupervisorChatSurface({
             data-testid="chat-session-row"
             data-session={row.session}
             aria-current={row.session === selected ? "true" : undefined}
-            onClick={() => setSelected(row.session)}
+            onClick={() => {
+              setSelected(row.session);
+              onShowChat?.();
+            }}
             className={cn(
               "flex w-full max-w-60 min-w-0 flex-col rounded-md px-2.5 py-1 text-left transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
               touch,
@@ -428,7 +472,8 @@ export function SupervisorChatSurface({
             )}
           >
             <span className="w-full truncate text-[13px]">{row.title}</span>
-            {row.status ? <span title={row.status} className="w-full truncate text-[11px] text-chat-foreground-tertiary">{row.status}</span> : null}
+            {/* The line is kept before the status is known, so the list does not grow when it lands. */}
+            <span title={row.status || undefined} className="min-h-[1lh] w-full truncate text-[11px] text-chat-foreground-tertiary">{row.status}</span>
           </button>
         </li>
       ))}
@@ -441,7 +486,7 @@ export function SupervisorChatSurface({
       size="sm"
       variant="outline"
       data-testid="chat-new-session"
-      disabled={readOnly || holderUnavailableReason !== null}
+      disabled={readOnly || away || !active}
       onClick={() => void openSession()}
       className={cn("shrink-0 gap-1.5", touch)}
     >
@@ -450,7 +495,7 @@ export function SupervisorChatSurface({
     </Button>
   );
 
-  const iconButton = (testId: string, label: string, icon: ReactNode, onClick: () => void) => (
+  const iconButton = (testId: string, label: string, icon: ReactNode, onClick: () => void, disabled = !active) => (
     <Button
       type="button"
       size="sm"
@@ -458,6 +503,7 @@ export function SupervisorChatSurface({
       data-testid={testId}
       aria-label={label}
       title={label}
+      disabled={disabled}
       onClick={onClick}
       className={cn("shrink-0 px-2", mobile && "min-h-11 min-w-11")}
     >
@@ -471,35 +517,56 @@ export function SupervisorChatSurface({
     if (!supervisorSession) return;
     if (verb === "stop" && !(await confirmStopSupervisor())) return;
     const outcome = await supervisorSession(verb);
-    if (!outcome.ok) setError(outcome.error.message);
+    if (!outcome.ok) {
+      refuse(
+        outcome.error,
+        verb === "stop"
+          ? "Couldn't stop the supervisor."
+          : "Couldn't start the supervisor.",
+      );
+    }
     setRefresh((value) => value + 1);
   };
 
   const paneActions = (
     <>
-      {iconButton("chat-history-button", labels.history, <History aria-hidden className="size-4" />, () => setHistoryOpen(true))}
+      {iconButton("chat-history-button", labels.history, <History aria-hidden className="size-4" />, () => {
+        setHistoryOpen(true);
+        onShowChat?.();
+      })}
       {iconButton("chat-memory-button", labels.memory, <Brain aria-hidden className="size-4" />, () => setMemoryOpen(true))}
-      {supervisorSession && selected === DEFAULT_PANE_SESSION && current
+      {supervisorSession !== undefined && selected === DEFAULT_PANE_SESSION
         ? stopped
-          ? iconButton("chat-start-supervisor", labels.start, <Play aria-hidden className="size-4" />, () => void runSupervisorSession("start"))
-          : iconButton("chat-stop-supervisor", labels.stop, <Square aria-hidden className="size-4" />, () => void runSupervisorSession("stop"))
+          ? iconButton("chat-start-supervisor", labels.start, <Play aria-hidden className="size-4" />, () => void runSupervisorSession("start"), !supervisorSession || !active)
+          : iconButton("chat-stop-supervisor", labels.stop, <Square aria-hidden className="size-4" />, () => void runSupervisorSession("stop"), !supervisorSession || !current || !active)
         : null}
       {headerActions}
     </>
   );
 
-  const notes =
-    banner || error || holderUnavailableReason || readOnly ? (
+  const lines =
+    banner || error || readOnly ? (
       <div className="flex flex-col gap-1 px-3 py-1.5 text-xs">
         {banner}
-        {holderUnavailableReason ? <p role="status" className="text-chat-foreground-secondary">{holderUnavailableReason}</p> : null}
-        {holderUnavailableReason ? <p role="status" data-testid="chat-held-on-device" className="text-chat-foreground-secondary">{supervisorHolderAwayText(language)}</p> : null}
         {readOnly ? <p role="status" data-testid="chat-readonly" className="text-chat-foreground-secondary">{labels.readOnly}</p> : null}
-        {error ? <p role="alert" data-testid="chat-session-error" className="text-chat-danger">{error}</p> : null}
+        {error ? <ErrorNote error={error} data-testid="chat-session-error" className="text-chat-danger" /> : null}
       </div>
+    ) : null;
+  // The spinner comes and goes by itself, so it floats over the feed instead of pushing it down.
+  // An empty chat has it in its middle instead.
+  const notes =
+    lines || spinning ? (
+      <>
+        {lines}
+        {spinning ? (
+          <div className="pointer-events-none relative z-10 h-0 group-has-[[data-chat-reconnecting]]/supervisor:hidden">
+            <SupervisorReconnecting className="pointer-events-auto absolute left-1/2 top-2 -translate-x-1/2 rounded-full border border-chat-border bg-chat-surface-raised px-3 py-1 shadow-sm" error={spinError} />
+          </div>
+        ) : null}
+      </>
     ) : undefined;
 
-  if (historyOpen) {
+  if (historyOpen && !pane) {
     return (
       <div className={cn("flex h-full min-h-0 min-w-0 flex-1", className)}>
         <SupervisorHistory
@@ -525,16 +592,13 @@ export function SupervisorChatSurface({
         data-testid="supervisor-chat-surface"
         data-variant={variant}
         aria-label={labels.supervisor}
-        className={cn("flex h-full min-h-0 min-w-0 flex-1 text-chat-foreground", !column && "flex-col", className)}
+        className={cn("group/supervisor flex h-full min-h-0 min-w-0 flex-1 text-chat-foreground", !column && "flex-col", className)}
       >
         {column ? (
-          <aside className="flex w-[232px] shrink-0 flex-col gap-2 border-r border-chat-border bg-worktree-sidebar px-2 pb-3">
-            <div data-tauri-drag-region="true" className="shrink-0 pt-2.5" style={{ paddingLeft: sidebarInsetPx + "px" }}>
-              {sidebarHeader}
-            </div>
+          <SupervisorColumn insetPx={sidebarInsetPx} header={sidebarHeader}>
             {newSessionButton}
             <div className="min-h-0 flex-1 overflow-y-auto scrollbar-sleek">{list}</div>
-          </aside>
+          </SupervisorColumn>
         ) : (
           <div className="flex shrink-0 flex-col gap-1 border-b border-chat-border px-2 py-1.5">
             {sidebarHeader}
@@ -544,42 +608,44 @@ export function SupervisorChatSurface({
             </div>
           </div>
         )}
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
-          <DesktopChatPane
-            key={selected}
-            session={paneSession}
-            // The hub reads its sessions itself; the agent's name may not be known yet.
-            readsWithoutAgent
-            visible
-            active={active}
-            transport={transport}
-            identity={identity}
-            title={title}
-            onViewTerminal={onOpenSession && current?.terminalSession ? () => onOpenSession(`local:${current.terminalSession}`) : undefined}
-            voicePort={readOnly ? null : voicePort}
-            activityState={current?.activity === "working" ? "working" : null}
-            headerActions={paneActions}
-            composerSettings={composerSettings}
-            banner={notes}
-            emptyState={
-              // While the holder is away an empty transcript means "not read", not "a new chat":
-              // the hero would ask what to build under a note that the last messages are shown.
-              holderUnavailableReason !== null ? (
-                <div data-testid="chat-empty-state" className="flex flex-1 items-center justify-center px-6">
-                  <p data-testid="chat-away-empty" role="status" className="max-w-md text-center text-sm text-chat-foreground-secondary">
-                    {labels.awayEmpty}
-                  </p>
-                </div>
-              ) : undefined
-            }
-            decisionCards={decisionItems}
-            decorateMessages={decorate}
-            readOnly={readOnly || (current !== null && current.kind !== "owner")}
-            fileStaging={fileStaging}
-            onOpenFile={onOpenFile}
-            onOpenExternal={onOpenExternal}
-          />
-        </div>
+        {pane ? (
+          <SupervisorPane title={title} actions={paneActions} notes={lines}>{pane}</SupervisorPane>
+        ) : (
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-chat-screen">
+            <DesktopChatPane
+              key={selected}
+              session={paneSession}
+              // The hub reads its sessions itself; the agent's name may not be known yet.
+              readsWithoutAgent
+              visible
+              active={active}
+              transport={transport}
+              identity={identity}
+              title={title}
+              onViewTerminal={onOpenSession && current?.terminalSession ? () => onOpenSession(`local:${current.terminalSession}`) : undefined}
+              voicePort={readOnly ? null : voicePort}
+              activityState={current?.activity === "working" ? "working" : null}
+              headerActions={paneActions}
+              composerSettings={composerSettings}
+              banner={notes}
+              emptyState={
+                // While the supervisor is away an empty transcript means "not read", not "a new chat".
+                spinning ? (
+                  <div data-testid="chat-empty-state" data-chat-reconnecting className="flex flex-1">
+                    <SupervisorReconnecting fill error={spinError} />
+                  </div>
+                ) : undefined
+              }
+              onReconnecting={setTranscriptLost}
+              decisionCards={decisionItems}
+              decorateMessages={decorate}
+              readOnly={readOnly || (current !== null && current.kind !== "owner")}
+              fileStaging={fileStaging}
+              onOpenFile={onOpenFile}
+              onOpenExternal={onOpenExternal}
+            />
+          </div>
+        )}
         <SyncedMemoryDrawer client={client} open={memoryOpen} onOpenChange={setMemoryOpen} threadId={null} variant={variant} />
       </section>
     </ChatDensityProvider>

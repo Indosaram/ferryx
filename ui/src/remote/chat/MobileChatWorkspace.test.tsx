@@ -13,7 +13,7 @@ import { MobileChatWorkspace, applyToolCallVisibility, chatStarterPrompts } from
 import { ChatDensityProvider } from "./ChatDensityContext";
 import type { MobileChatMessageProps } from "./MobileChatMessage";
 
-window.HTMLElement.prototype.scrollIntoView = vi.fn();
+window.HTMLElement.prototype.scrollTo = vi.fn();
 
 describe("MobileChatWorkspace", () => {
   beforeEach(() => {
@@ -196,11 +196,23 @@ describe("MobileChatWorkspace", () => {
 
     expect(scrollPill).toHaveClass("min-h-11");
     fireEvent.click(scrollPill);
-    expect(window.HTMLElement.prototype.scrollIntoView).toHaveBeenLastCalledWith({ behavior: "smooth", block: "end" });
+    expect(window.HTMLElement.prototype.scrollTo).toHaveBeenLastCalledWith({ top: 1000, behavior: "smooth" });
+
+    // Positions on the way down neither bring the pill back nor restart the scroll.
+    vi.mocked(window.HTMLElement.prototype.scrollTo).mockClear();
+    stream.scrollTop = 400;
+    fireEvent.scroll(stream);
+    expect(screen.queryByTestId("scroll-to-latest-pill")).not.toBeInTheDocument();
+    expect(window.HTMLElement.prototype.scrollTo).not.toHaveBeenCalled();
+
+    // The reader's own scroll takes over.
+    fireEvent.wheel(stream);
+    fireEvent.scroll(stream);
+    expect(screen.getByTestId("scroll-to-latest-pill")).toBeInTheDocument();
   });
 
   it("follows a growing stream without animating it", () => {
-    vi.mocked(window.HTMLElement.prototype.scrollIntoView).mockClear();
+    vi.mocked(window.HTMLElement.prototype.scrollTo).mockClear();
     const first: MobileChatMessageProps[] = [{ id: "a", role: "assistant", content: "one", timestamp: 1 }];
     const { rerender } = render(<MobileChatWorkspace messages={first} onSendMessage={vi.fn()} />);
     rerender(
@@ -209,7 +221,7 @@ describe("MobileChatWorkspace", () => {
         onSendMessage={vi.fn()}
       />,
     );
-    expect(window.HTMLElement.prototype.scrollIntoView).toHaveBeenLastCalledWith({ behavior: "auto", block: "end" });
+    expect(window.HTMLElement.prototype.scrollTo).toHaveBeenLastCalledWith({ top: 0, behavior: "auto" });
   });
 
   it("stays at the end when content grows without a new message, unless the reader left it", () => {
@@ -238,13 +250,13 @@ describe("MobileChatWorkspace", () => {
       );
       const column = screen.getByTestId("chat-reading-column");
       const grow = () => {
-        vi.mocked(window.HTMLElement.prototype.scrollIntoView).mockClear();
+        vi.mocked(window.HTMLElement.prototype.scrollTo).mockClear();
         for (const { callback, targets } of observers) {
           if (targets.includes(column)) callback([], {} as ResizeObserver);
         }
       };
       grow();
-      expect(window.HTMLElement.prototype.scrollIntoView).toHaveBeenLastCalledWith({ behavior: "auto", block: "end" });
+      expect(window.HTMLElement.prototype.scrollTo).toHaveBeenLastCalledWith({ top: 0, behavior: "auto" });
 
       const stream = screen.getByTestId("chat-message-stream");
       Object.defineProperty(stream, "scrollHeight", { value: 1000, configurable: true });
@@ -252,7 +264,7 @@ describe("MobileChatWorkspace", () => {
       Object.defineProperty(stream, "scrollTop", { value: 100, configurable: true, writable: true });
       fireEvent.scroll(stream);
       grow();
-      expect(window.HTMLElement.prototype.scrollIntoView).not.toHaveBeenCalled();
+      expect(window.HTMLElement.prototype.scrollTo).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllGlobals();
     }
@@ -272,6 +284,31 @@ describe("MobileChatWorkspace", () => {
     Object.defineProperty(stream, "scrollTop", { value: 610, configurable: true, writable: true });
     fireEvent.scroll(stream);
     expect(screen.getByTestId("scroll-to-latest-pill")).toBeInTheDocument();
+  });
+
+  it("moves to the person's own message when they send from further up, and stays put when it is refused", () => {
+    const onSend = vi.fn((_text: string): boolean => false);
+    render(
+      <MobileChatWorkspace messages={[{ id: "a", role: "assistant", content: "one", timestamp: 1 }]} onSendMessage={onSend} />,
+    );
+    const stream = screen.getByTestId("chat-message-stream");
+    Object.defineProperty(stream, "scrollHeight", { value: 1000, configurable: true });
+    Object.defineProperty(stream, "clientHeight", { value: 300, configurable: true });
+    Object.defineProperty(stream, "scrollTop", { value: 100, configurable: true, writable: true });
+    fireEvent.scroll(stream);
+    const scrollTo = vi.mocked(window.HTMLElement.prototype.scrollTo);
+    scrollTo.mockClear();
+
+    fireEvent.change(screen.getByTestId("chat-composer-textarea"), { target: { value: "hello" } });
+    fireEvent.click(screen.getByTestId("send-button"));
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(scrollTo).not.toHaveBeenCalled();
+    expect(screen.getByTestId("scroll-to-latest-pill")).toBeInTheDocument();
+
+    onSend.mockReturnValue(true);
+    fireEvent.click(screen.getByTestId("send-button"));
+    expect(scrollTo).toHaveBeenCalledWith({ top: 1000, behavior: "auto" });
+    expect(screen.queryByTestId("scroll-to-latest-pill")).not.toBeInTheDocument();
   });
 
   it("9. onStopExecution triggers stop when the pane is running", () => {
@@ -657,7 +694,7 @@ describe("MobileChatWorkspace", () => {
     );
 
     // at the bottom the view follows the newest turn rather than being pinned to a stale offset
-    expect(window.HTMLElement.prototype.scrollIntoView).toHaveBeenCalled();
+    expect(window.HTMLElement.prototype.scrollTo).toHaveBeenCalled();
   });
 
   it("18. renders header by default and hides header when showHeader is false", () => {
@@ -777,7 +814,7 @@ describe("MobileChatWorkspace", () => {
       followUp: { queue: false, steer: false },
     });
     const messages: MobileChatMessageProps[] = [
-      { id: "a1", role: "assistant", content: "Done.", timestamp: 1, referenceMeta: { provider: "maho", model: "M", usage: { inputTokens: 40_000, cacheReadTokens: 10_000 } } },
+      { id: "a1", role: "assistant", content: "Done.", timestamp: 1, referenceMeta: { provider: "maho", model: "M", usage: { inputTokens: 80_000, cacheReadTokens: 10_000, contextTokens: 50_000 } } },
     ];
     const { rerender } = render(<MobileChatWorkspace messages={messages} onSendMessage={vi.fn()} composerCapabilities={capabilities(200_000)} />);
     expect(screen.getByTestId("composer-context-ring").title).toContain("25% (50K / 200K)");

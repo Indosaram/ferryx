@@ -25,7 +25,7 @@ import {
   type BrowserStoreTab,
 } from "../../../state/browserStore";
 import { activateMahoTab, closeMahoTabFromRow, displayHost, displayUrl, mahoDragId, moveTabToToday, tabErrorText } from "./mahoBrowserTabActions";
-import { toast } from "sonner";
+import { toastError } from "../../../lib/toastError";
 import { openMahoTabContextMenu, type SyncedTabActions } from "./mahoTabContextMenu";
 import { MAHO_LAYOUT_TOKENS } from "./mahoTokens";
 
@@ -123,7 +123,7 @@ function FavoriteTile({
             onViewLiveOnMachine: handleViewLive,
           }
         : undefined,
-    }).catch(() => toast.error("Could not open tab menu"));
+    }).catch((error: unknown) => toastError(error, "Couldn't open the tab menu."));
   };
   return (
     <div
@@ -233,7 +233,7 @@ export function MahoFavoritesGrid({
   const { setNodeRef, isOver } = useDroppable({ id: mahoDragId({ kind: "section", section: "favorite" }) });
 
   const activate = (browserId: string) => {
-    void activateMahoTab(store, browserId, onActivateTab).catch(() => toast.error("Could not restore tab"));
+    void activateMahoTab(store, browserId, onActivateTab).catch((error: unknown) => toastError(error, "Couldn't restore the tab."));
   };
 
   return (

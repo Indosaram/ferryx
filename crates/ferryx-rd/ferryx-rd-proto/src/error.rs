@@ -49,6 +49,8 @@ pub enum CodecError {
     },
     #[error("invalid value for {field}: {value}")]
     InvalidValue { field: &'static str, value: u64 },
+    #[error("unknown {field} tag {value}")]
+    InvalidTag { field: &'static str, value: u8 },
     #[error("trailing bytes after {field}: {remaining}")]
     TrailingBytes {
         field: &'static str,

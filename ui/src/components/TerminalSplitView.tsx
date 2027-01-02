@@ -57,7 +57,8 @@ import { isMacShortcutPlatform, shortcutLabel } from "../lib/shortcuts";
 import { openContextMenu, type NativeMenuEntry } from "../lib/contextMenu";
 import { createFileTabMenuHandlers } from "../lib/fileTabPaths";
 import { getFilePreview } from "../lib/filePreviewTabRegistry";
-import { revealPath, toIpcError } from "../lib/tauri";
+import { revealPath } from "../lib/tauri";
+import { plainError } from "../lib/userFacingError";
 import {
   containsLeaf,
   isRedundantSplit as isRedundantPaneSplit,
@@ -2160,12 +2161,12 @@ const PaneLeafView = React.memo(function PaneLeafView({
   const needsAttention = attentionFrameEnabled && (group === "needsYou" || group === "unread");
   const flashSessionId = content.kind === "terminal" ? session.id : null;
   const flashToken = usePaneFlashToken(flashSessionId);
-  // Every non-terminal pane (browser, file, mail, remote desktop/browser, DAG) draws its own
-  // top controls, so keep the pane toolbar as a permanent strip above it instead of an overlay.
-  // Browser panes merge the pane drag handle and pane controls into their single unified
-  // Aside-style top header instead of stacking a separate 20px strip above the address bar.
-  const usesUnifiedBrowserHeader = content.kind === "browser";
-  const hasPermanentToolbar = content.kind !== "terminal" && !usesUnifiedBrowserHeader;
+  // Every non-terminal pane (mail, remote desktop/browser, DAG) draws its own top controls,
+  // so keep the pane toolbar as a permanent strip above it instead of an overlay.
+  // Browser and file panes merge the pane drag handle and pane controls into their single
+  // unified top header instead of stacking a separate 20px strip above their own toolbar.
+  const usesUnifiedPaneHeader = content.kind === "browser" || content.kind === "file";
+  const hasPermanentToolbar = content.kind !== "terminal" && !usesUnifiedPaneHeader;
   const toolbarInset = hasPermanentToolbar ? PANE_TOOLBAR_PX : 0;
   const continuation = content.kind === "terminal"
     ? getContinuationAffordance(session, {
@@ -2201,15 +2202,25 @@ const PaneLeafView = React.memo(function PaneLeafView({
         }
         // The pane keeps its original process: surface the failure as a toast with Retry instead
         // of closing the pane or overlaying a top strip.
-        const ipcError = toIpcError(error);
-        const message = ipcError.message.trim() || ipcError.code;
-        toast.error(message, {
+        const { text, detail } = plainError(
+          error,
+          "Couldn't restart the terminal.",
+        );
+        toast.error(text, {
           id: toastId,
           duration: Infinity,
           action: {
             label: "Retry",
             onClick: () => runRestartRef.current(),
           },
+          ...(detail
+            ? {
+                cancel: {
+                  label: "Copy details",
+                  onClick: () => void copyTextToClipboard(detail),
+                },
+              }
+            : {}),
         });
       },
     ).finally(() => {
@@ -2303,6 +2314,10 @@ const PaneLeafView = React.memo(function PaneLeafView({
       : isRemotePane
         ? onOpenNewShell
         : (onReconnectLocalSession ?? onOpenNewShell);
+  // Runs on a timer, so only the handlers that look for the pane's own session: the others start one.
+  const onAutoReconnect = isPairedPane || isRemotePane
+    ? remoteTargetOwned ? (isPairedPane ? onReconnectPairedSession : onReconnectSshSession) : undefined
+    : onReconnectLocalSession;
   const retryChatBinding = () => {
     // Only a pane whose spawn or reconnect failed is restarted; a slow one just gets a new wait.
     if (chatSpawnFailed && session) void onReconnect?.(session.id);
@@ -2359,8 +2374,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
         leafRef.current = node;
       }}
       className={`relative flex h-full w-full min-h-0 min-w-0 flex-col overflow-hidden bg-terminal ${
-        droppable.isOver ? "ring-2 ring-primary/80 ring-inset" : ""
-      } ${isOnlyLeaf ? "" : `border ${isActive ? "border-primary/60" : "border-transparent"}`}`}
+        droppable.isOver ? "ring-2 ring-primary/80 ring-inset" : ""} ${isOnlyLeaf ? "" : `border ${isActive ? "border-primary/60" : "border-transparent"}`}`}
       data-testid="pane-leaf"
       data-pane-focused={!isOnlyLeaf && isActive ? "true" : undefined}
       data-shortcut-scope-active={isActive && !showsDropFeedback}
@@ -2434,7 +2448,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
           />
         </>
       ) : null}
-      {!usesUnifiedBrowserHeader ? (
+      {!usesUnifiedPaneHeader ? (
         <>
           <div
             className="absolute inset-x-0 top-0 z-20 h-5 pointer-events-none"
@@ -2453,8 +2467,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
             className={`absolute inset-x-0 top-0 z-30 flex h-5 items-center justify-between overflow-visible border-b border-border/30 bg-background/85 px-2 text-[11px] text-muted-foreground transition-opacity duration-150 select-none cursor-grab touch-none active:cursor-grabbing ${
               hasPermanentToolbar || isHoveredTop || isFocusedWithin
                 ? "pointer-events-auto opacity-100"
-                : "pointer-events-none opacity-0"
-            } ${draggable.isDragging ? "opacity-30" : ""}`}
+                : "pointer-events-none opacity-0"} ${draggable.isDragging ? "opacity-30" : ""}`}
             data-testid="pane-toolbar"
             data-dnd-type="pane"
             onPointerDown={(event) => {
@@ -2705,6 +2718,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
                         searchOpen={searchOpen && !chatShown}
                         onCloseSearch={onCloseSearch}
                         onReconnect={onReconnect}
+                        onAutoReconnect={onAutoReconnect}
                         onRefreshSessionIdentity={onRefreshSessionIdentity}
                         onOpenNewShell={onOpenNewShell}
                         onBackendSessionUnavailable={onBackendSessionUnavailable}
@@ -2965,7 +2979,156 @@ const PaneLeafView = React.memo(function PaneLeafView({
                 />
               );
             }
-            case "file":
+            case "file": {
+              const filePaneDragHandle: BrowserPaneDragHandleProps = {
+                setNodeRef: (node) => {
+                  draggable.setNodeRef(node);
+                  draggable.setActivatorNodeRef?.(node);
+                },
+                attributes: draggable.attributes,
+                listeners: draggable.listeners,
+                isDragging: draggable.isDragging,
+                onPointerDown: (event) => {
+                  if (event.button !== 0) return;
+                  if (isInteractiveTarget(event.target as HTMLElement | null)) return;
+                  handleFocusedByPointerRef.current = true;
+                  focusPaneInput();
+                  draggable.listeners?.onPointerDown?.(event);
+                },
+                onKeyDown: (event) => {
+                  if (event.target !== event.currentTarget || isInteractiveTarget(event.target as HTMLElement | null)) {
+                    return;
+                  }
+                  const isActivationKey =
+                    event.key === "Enter" || event.key === " " || event.code === "Enter" || event.code === "Space";
+                  if (handleFocusedByPointerRef.current && isActivationKey) return;
+                  draggable.listeners?.onKeyDown?.(event);
+                },
+                onClick: (event) => {
+                  if (isInteractiveTarget(event.target as HTMLElement | null)) return;
+                  focusPaneInput();
+                },
+                onContextMenu: (event) => openPaneContextMenu(event, false),
+                onFocusCapture: () => setIsFocusedWithin(true),
+                onBlurCapture: (event) => {
+                  if (event.target === event.currentTarget) handleFocusedByPointerRef.current = false;
+                  const nextTarget = event.relatedTarget;
+                  if (!(nextTarget instanceof Element) || !event.currentTarget.contains(nextTarget)) {
+                    setIsFocusedWithin(false);
+                  }
+                },
+                trailingActions: (
+                  <>
+                    {onTogglePaneExpanded && !isOnlyLeaf ? (
+                      <IconButton
+                        label={isExpanded ? "Restore split view" : "Maximize pane"}
+                        data-testid="pane-toggle-expanded"
+                        data-pane-expanded={isExpanded ? "true" : undefined}
+                        size="sm"
+                        className="size-6 rounded p-0 text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                        onPointerDown={(event) => event.stopPropagation()}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onTogglePaneExpanded(tab.id, leafId);
+                        }}
+                      >
+                        {isExpanded ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}
+                      </IconButton>
+                    ) : null}
+                    {!isOnlyLeaf ? (
+                      <IconButton
+                        label="Close pane"
+                        data-shortcut="tab.close"
+                        size="sm"
+                        className="size-6 rounded p-0 text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                        onPointerDown={(event) => event.stopPropagation()}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onClosePane(tab.id, leafId);
+                        }}
+                        onContextMenu={(event) => {
+                          openPaneContextMenu(event, true);
+                        }}
+                      >
+                        <X className="size-3.5" />
+                      </IconButton>
+                    ) : null}
+                  </>
+                ),
+                moreActions: (
+                  <>
+                    <IconButton
+                      label="Split pane right"
+                      size="sm"
+                      className="size-6 rounded p-0 text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                      onPointerDown={(event) => event.stopPropagation()}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onSplitPane(tab.id, leafId, "horizontal");
+                      }}
+                    >
+                      <Columns2 className="size-3.5" />
+                    </IconButton>
+                    <IconButton
+                      label="Split pane down"
+                      size="sm"
+                      className="size-6 rounded p-0 text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                      onPointerDown={(event) => event.stopPropagation()}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onSplitPane(tab.id, leafId, "vertical");
+                      }}
+                    >
+                      <Rows2 className="size-3.5" />
+                    </IconButton>
+                    {advancedFeatures && onSplitWithBrowser ? (
+                      <IconButton
+                        label="Split pane right with browser"
+                        data-testid="pane-split-browser"
+                        size="sm"
+                        className="size-6 rounded p-0 text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                        onPointerDown={(event) => event.stopPropagation()}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onSplitWithBrowser(tab.id, leafId, "horizontal");
+                        }}
+                      >
+                        <Globe className="size-3.5" />
+                      </IconButton>
+                    ) : null}
+                    {onSplitWithRemoteDesktop ? (
+                      <IconButton
+                        label="Split pane right with remote desktop"
+                        data-testid="pane-split-remote-desktop"
+                        size="sm"
+                        className="size-6 rounded p-0 text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                        onPointerDown={(event) => event.stopPropagation()}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onSplitWithRemoteDesktop(tab.id, leafId, "horizontal");
+                        }}
+                      >
+                        <Monitor className="size-3.5" />
+                      </IconButton>
+                    ) : null}
+                    {onSplitWithMail ? (
+                      <IconButton
+                        label="Split pane right with mail"
+                        data-testid="pane-split-mail"
+                        size="sm"
+                        className="size-6 rounded p-0 text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                        onPointerDown={(event) => event.stopPropagation()}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onSplitWithMail(tab.id, leafId, "horizontal");
+                        }}
+                      >
+                        <Mail className="size-3.5" />
+                      </IconButton>
+                    ) : null}
+                  </>
+                ),
+              };
               return (
                 <FilePreviewPane
                   previewId={content.previewId}
@@ -2976,8 +3139,10 @@ const PaneLeafView = React.memo(function PaneLeafView({
                   col={content.col}
                   workspaceId={content.workspaceId}
                   visible={tabVisible}
+                  paneDragHandle={filePaneDragHandle}
                 />
               );
+            }
             case "remoteDesktop":
               return (
                 <RemoteDesktopPane
@@ -3208,15 +3373,13 @@ function PaneResizeDivider({
       onPointerDown={handlePointerDown}
       onLostPointerCapture={handleLostPointerCapture}
       className={`no-drag relative z-20 shrink-0 touch-none ${
-        isHorizontal ? "w-px cursor-col-resize" : "h-px cursor-row-resize"
-      }`}
+        isHorizontal ? "w-px cursor-col-resize" : "h-px cursor-row-resize"}`}
       style={{ backgroundColor: "var(--terminal-divider)" }}
     >
       <span
         data-divider-hit-area="true"
         className={`absolute z-10 ${
-          isHorizontal ? "-inset-x-1 inset-y-0 cursor-col-resize" : "-inset-y-1 inset-x-0 cursor-row-resize"
-        }`}
+          isHorizontal ? "-inset-x-1 inset-y-0 cursor-col-resize" : "-inset-y-1 inset-x-0 cursor-row-resize"}`}
       />
     </div>
   );

@@ -784,8 +784,8 @@ fn store_checkpoint(id: &str) {
 }
 
 #[tokio::test]
-async fn a_standby_line_goes_out_with_the_checkpoints_token() {
-    let name = "a_standby_line_goes_out_with_the_checkpoints_token";
+async fn a_standby_behind_a_holder_has_nothing_to_tell() {
+    let name = "a_standby_behind_a_holder_has_nothing_to_tell";
     if !in_child_with(name, NO_SLACK) {
         return;
     }
@@ -794,11 +794,20 @@ async fn a_standby_line_goes_out_with_the_checkpoints_token() {
         gone: false,
     };
     let mut machine = StandbyMachine::new(gate, true).await;
+    // A missing owner is told whatever the lease says; here only the lease is judged.
+    let config = HubConfig {
+        messengers: ferryx_hub::config::messenger_settings([("ownerSlackId", "UOWNER")]),
+        ..HubConfig::default()
+    };
+    let pool = ferryx_hub::storage::memory().await.unwrap();
+    machine.launch = test_launch(pool, config, &CountingEffects::new()).0;
     machine.self_check().await;
-    let retry = tokio::spawn(retry_unsent_lines_without_client());
-    machine.publish();
-    assert!(machine.posted().await.contains("LaptopB"));
-    retry.abort();
+    assert!(UNSENT_LINES.borrow().ids.is_empty());
+    let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox")
+        .fetch_one(&machine.launch.hub.pool)
+        .await
+        .unwrap();
+    assert_eq!(queued, 0);
 }
 
 #[tokio::test]
@@ -867,7 +876,7 @@ async fn an_unreadable_checkpoint_neither_loses_the_line_nor_replaces_its_loan()
         return;
     }
     let gate = Follower {
-        holder: Some("LaptopB"),
+        holder: None,
         gone: false,
     };
     let mut machine = StandbyMachine::new(gate, true).await;

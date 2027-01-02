@@ -71,7 +71,7 @@ describe("VoiceConversationButton", () => {
 
     const button = screen.getByTestId<HTMLButtonElement>("voice-conversation-button");
     expect(button.disabled).toBe(true);
-    expect(button.getAttribute("title")).toBe("No speech provider is configured.");
+    expect(button.getAttribute("title")).toBe("Voice isn't configured on that computer.");
     expect(send).not.toHaveBeenCalled();
   });
 
@@ -202,5 +202,55 @@ describe("VoiceConversationButton", () => {
     await waitFor(() => expect(screen.queryByTestId("voice-conversation-live-status")).toBeNull());
     expect(channel.close).toHaveBeenCalledWith("client_stop");
     expect(livePort.stopSession).toHaveBeenCalledWith("chat-live-1");
+  });
+
+  it("shows the reconnecting spinner instead of an error when live voice drops mid-call", async () => {
+    let callbacks: LiveVoiceChannelCallbacks | null = null;
+    const channel: LiveVoiceAudioChannel = {
+      sendTypedText: vi.fn(async () => true),
+      bargeIn: vi.fn(async () => undefined),
+      cutPlayback: vi.fn(),
+      setMuted: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+    };
+    const livePort: LiveVoicePort = {
+      capabilities: vi.fn(async (): Promise<LiveVoiceCapabilities> => ({
+        available: true,
+        defaultProvider: "openai",
+        providers: [],
+        settings: { provider: "auto", voice: null, model: null },
+      })),
+      startSession: vi.fn(async (): Promise<LiveVoiceSessionStartResponse> => ({
+        sessionId: "chat-live-drop",
+        provider: "openai",
+        transport: "pcm_ws",
+        model: "gpt-realtime",
+        voice: "marin",
+        sampleRateInHz: 16_000,
+        sampleRateOutHz: 24_000,
+        threadId: null,
+        pendingDecisionCount: 0,
+      })),
+      stopSession: vi.fn(async () => undefined),
+      openAudioChannel: vi.fn(async (_session, cb) => {
+        callbacks = cb;
+        return channel;
+      }),
+    };
+
+    render(<VoiceConversationButton port={port()} livePort={livePort} status={status} host={{ send: vi.fn() }} />);
+    await act(async () => undefined);
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("voice-conversation-button"));
+    });
+    await waitFor(() => expect(screen.getByTestId("voice-conversation-live-status")).toBeTruthy());
+
+    act(() => {
+      callbacks?.onError?.("Live voice stream encountered a transport error.", "TRANSPORT_ERROR");
+    });
+
+    expect(screen.getByTestId("supervisor-reconnecting").textContent).toContain("Reconnecting…");
+    expect(screen.queryByTestId("voice-conversation-error")).toBeNull();
   });
 });

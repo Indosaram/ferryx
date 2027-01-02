@@ -5,19 +5,16 @@ import { useEffect, useState } from "react";
 
 import { cn } from "../../lib/cn";
 import type { ProjectMemoryActions, ProjectMemorySwitch } from "../../lib/projectMemory";
+import { plainError, type PlainError } from "../../lib/userFacingError";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Switch } from "../ui/switch";
 
 import { tr } from "../../mail/app/i18n/language";
-function errorText(error: unknown): string {
-  const raw = (error && typeof error === "object" ? error : {}) as { code?: unknown; message?: unknown };
-  const code = typeof raw.code === "string" && raw.code ? raw.code : "INTERNAL_ERROR";
-  return `${code}: ${typeof raw.message === "string" ? raw.message : String(error)}`;
-}
 
 export function ProjectMemorySwitches({ actions, className }: { actions: ProjectMemoryActions; className?: string }) {
   const [rows, setRows] = useState<ProjectMemorySwitch[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -39,7 +36,7 @@ export function ProjectMemorySwitches({ actions, className }: { actions: Project
     try {
       setRows(await actions.set(row.repoIdentity, enabled));
     } catch (failure) {
-      setError(errorText(failure));
+      setError(plainError(failure, "Couldn't update project memory."));
     } finally {
       setBusy(null);
     }
@@ -54,7 +51,10 @@ export function ProjectMemorySwitches({ actions, className }: { actions: Project
           <li key={row.repoIdentity} data-testid={`project-memory-${row.projectId}`} className="flex min-w-0 items-center gap-2 py-1">
             <span className="min-w-0 flex-1 truncate" title={row.repoIdentity}>
               {row.name}
-              <span className="text-muted-foreground"> · {row.items === 1 ? "1 decision" : `${row.items} decisions`}</span>
+              <span className="text-muted-foreground">
+                {" "}
+                · {row.items === 1 ? "1 decision" : `${row.items} decisions`}
+              </span>
             </span>
             <Switch
               aria-label={tr(`Give ${row.name} decisions to agents`, `${row.name} 결정 사항을 에이전트에게 전달`)}
@@ -65,11 +65,7 @@ export function ProjectMemorySwitches({ actions, className }: { actions: Project
           </li>
         ))}
       </ul>
-      {error ? (
-        <p role="alert" data-testid="project-memory-error" className="break-words text-destructive">
-          {error}
-        </p>
-      ) : null}
+      <ErrorNote error={error} data-testid="project-memory-error" className="break-words" />
     </section>
   );
 }

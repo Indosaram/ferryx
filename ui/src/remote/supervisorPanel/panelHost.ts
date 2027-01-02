@@ -66,15 +66,10 @@ import { agentDisplayNameForType } from "../../lib/agentTitle";
 import type { FleetSession } from "../../lib/supervisorPanel/contract";
 import type { PanelState } from "./usePhonePanel";
 
-const NO_HUB_HOST_MESSAGE = "No computer is ready to run the supervisor. Open Ferryx on the computer you want, then try again.";
-/**
- * Why there is nobody to talk to. A supervisor that runs on a computer this phone cannot reach
- * is named: asking to open Ferryx on "the computer you want" would send the person elsewhere.
- */
-export function noHubHostMessage(holder: { readonly label: string } | null, machines: readonly SupervisorMachineView[]): string {
-  const named = machines.find((machine) => isStandbyRole(machine.snapshot?.hub.role) && machine.snapshot?.hub.holderMachineId)?.snapshot?.hub;
-  const label = holder?.label ?? machines.find((machine) => machine.machineId === named?.holderMachineId)?.label ?? named?.holderLabel;
-  return label ? `The supervisor runs on ${label}, which isn't answering right now. It will show up here when it does.` : NO_HUB_HOST_MESSAGE;
+export const NO_HUB_HOST_MESSAGE = "No computer is ready to run the supervisor. Open Ferryx on the computer you want, then try again.";
+/** Whether a supervisor runs on some computer, reachable or not: then it is waited for, never set up again. */
+export function supervisorHeld(host: { readonly label: string } | null, machines: readonly SupervisorMachineView[]): boolean {
+  return host !== null || machines.some((machine) => isStandbyRole(machine.snapshot?.hub.role) && Boolean(machine.snapshot?.hub.holderMachineId || machine.snapshot?.hub.holderLabel));
 }
 
 export const SEVERAL_HUB_HOSTS_MESSAGE = "More than one computer could run the supervisor. Turn it on from the computer you want to use.";

@@ -130,11 +130,25 @@ describe("BrowserReaderView", () => {
     reader.readBrowserArticle.mockRejectedValueOnce({ code: "BROWSER_NOT_FOUND", message: "gone" });
     reader.readBrowserArticle.mockResolvedValueOnce(ARTICLE);
     renderReader();
-    const alert = await screen.findByRole("alert");
-    expect(alert).toHaveAttribute("data-error-code", "BROWSER_NOT_FOUND");
+    const notice = await screen.findByTestId("browser-reader-error");
+    expect(notice).toHaveAttribute("data-error-code", "BROWSER_NOT_FOUND");
+    const alert = screen.getByRole("alert");
+    expect(alert.querySelector(":scope > span")).not.toHaveTextContent("BROWSER_NOT_FOUND");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("BROWSER_NOT_FOUND: gone");
+    expect(screen.getByTestId("error-detail").closest("details")).not.toHaveAttribute("open");
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByRole("heading", { level: 1, name: "Reading without the clutter" })).toBeInTheDocument();
     expect(reader.readBrowserArticle).toHaveBeenCalledTimes(2);
+  });
+
+  it("hides raw error messages behind Details when a read fails without a known code", async () => {
+    reader.readBrowserArticle.mockRejectedValueOnce(new Error("raw backend failure"));
+    renderReader();
+    const alert = await screen.findByRole("alert");
+    expect(alert.querySelector(":scope > span")).toHaveTextContent("Couldn't read this page.");
+    expect(alert.querySelector(":scope > span")).not.toHaveTextContent("raw backend failure");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("raw backend failure");
+    expect(screen.getByTestId("error-detail").closest("details")).not.toHaveAttribute("open");
   });
 
   it("closes on Escape and from its close button", async () => {

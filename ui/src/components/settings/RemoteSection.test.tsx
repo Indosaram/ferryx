@@ -372,7 +372,8 @@ describe("RemoteSection UX Unification & Review Blockers", () => {
     const offlineRow = screen.getByText("Offline Box").closest("[data-machine-id]") as HTMLElement;
     expect(within(offlineRow).getByTestId("machine-status")).toHaveAttribute("data-code", "OFFLINE");
     expect(within(offlineRow).getByRole("button", { name: "Add Project on Offline Box" })).toBeDisabled();
-    expect(within(offlineRow).getByTestId("machine-disabled-reason")).toHaveTextContent("relay has no route");
+    expect(within(offlineRow).getByTestId("machine-disabled-reason")).toHaveTextContent("That computer is offline.");
+    expect(within(offlineRow).getByTestId("machine-disabled-reason")).not.toHaveTextContent("relay has no route");
 
     const checkingRow = screen.getByText("Checking Box").closest("[data-machine-id]") as HTMLElement;
     expect(within(checkingRow).getByTestId("machine-status")).toHaveAttribute("data-code", "CHECKING");
@@ -780,7 +781,7 @@ describe("RemoteSection UX Unification & Review Blockers", () => {
     });
 
     // Shows imported result clearly separated with NO ready / project offer
-    expect(screen.getByText(/Imported 1 machine into inventory/i)).toBeInTheDocument();
+    expect(screen.getByText(/Imported 1 machine/i)).toBeInTheDocument();
     expect(screen.getByText(/Imported machines are recorded as unchecked/i)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Add Project" })).toBeNull();
 
@@ -1196,7 +1197,7 @@ describe("RemoteSection UX Unification & Review Blockers", () => {
 
       // Open the details drawer on the ungranted machine: metadata shows unknown grant and needsMachineGrant authStatus
       fireEvent.click(screen.getByRole("button", { name: "Details for Ungranted Account Box" }));
-      expect(screen.getByText("unknown")).toBeInTheDocument();
+      expect(screen.getByText("Access level").nextElementSibling).toHaveTextContent("Unknown");
       expect(screen.getByText("needsMachineGrant")).toBeInTheDocument();
     } finally {
       vi.unstubAllGlobals();

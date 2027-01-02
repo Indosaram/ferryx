@@ -10,7 +10,6 @@ import {
   botTrouble,
   botWorkOf,
   DEFAULT_BOT_ID,
-  holderLabel,
   parseBotsView,
   shownBot,
   selectBot, useSelectedBot,
@@ -98,7 +97,7 @@ export function phoneBotDirectory(input: {
             : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(request.body) },
         );
       } catch {
-        return { ok: false, error: { code: "OPERATION_OUTCOME_UNKNOWN", message: "The computer did not answer. Check the list before trying again." } };
+        return { ok: false, error: { code: "OPERATION_OUTCOME_UNKNOWN", message: "That isn't confirmed yet. Check the list before trying again." } };
       }
       const data = decode(res);
       if (res.status >= 200 && res.status < 300) return botOutcomeOf(data);
@@ -155,9 +154,7 @@ export type PhoneBots = {
   readonly scope: string;
   /** Request functions that name the chosen bot; the plain ones when not routed. */
   readonly fetchFor: (machineId: string) => SupervisorFetch | null;
-  /** Why the chosen bot cannot be read. */
-  readonly unreadable: string | null;
-  /** What the panel shows instead of a computer's answer: still listing, or the bot unreadable. */
+  /** What the panel shows instead of a computer's answer: still listing, or the bot out of reach. */
   readonly panelOverride: PanelState | null;
   /**
    * What the desktop-width panel shows while no computer is known to run the supervisor, instead
@@ -279,17 +276,11 @@ export function usePhoneBots(input: {
   const listless = (listedBy !== null && !loading && !read && failures === 0) || machines.some((machine) => machine.state === "unsupported");
   const linking = loading || machines.some((machine) => machine.state === "loading" || machine.state === "not-connected");
   const unsettledKind = !enabled || machines.length === 0 ? null : holder ? "held" : read || listless ? null : linking ? "linking" : "unread";
-  const holderName = holder && bot ? holderLabel(bot) : null;
   const unsettled = useMemo<PanelState | null>(() => {
     if (unsettledKind === null) return null;
     if (unsettledKind === "linking") return { kind: "loading" };
-    return {
-      kind: "error",
-      message: unsettledKind === "held"
-        ? `The supervisor runs on ${holderName}, which can't be reached right now. This page keeps trying.`
-        : "The supervisor list can't be read right now. This page keeps trying.",
-    };
-  }, [unsettledKind, holderName]);
+    return { kind: "reconnecting" };
+  }, [unsettledKind]);
 
   const scopedFetchFor = useCallback(
     (machineId: string) => {
@@ -299,11 +290,11 @@ export function usePhoneBots(input: {
     [fetchFor, botId],
   );
 
-  const unreadable =
-    routed && view && bot && !servingId
-      ? bot.holder
-        ? `${bot.name} runs on ${holderLabel(bot)}. This phone can't reach ${holderLabel(bot)} right now, so ${bot.name} can't be read or answered here.`
-        : `${bot.name}: ${botPlace(view, bot, here, machines.map((machine) => ({ id: machine.machineId, label: machine.label })))}. Open the bot list to host it.`
+  const outOfReach = routed && bot !== null && !servingId;
+  // Only a bot no computer hosts needs the person; one that is hosted somewhere comes back.
+  const unhosted =
+    outOfReach && view && bot && !bot.holder && (bot.deleted || bot.hostedBy.length === 0)
+      ? `${bot.name}: ${botPlace(view, bot, here, machines.map((machine) => ({ id: machine.machineId, label: machine.label })))}. Open the bot list to host it.`
       : null;
   // A queued send or a memory write only ever goes to a computer that hosts the same bot. With
   // the registry unread, hosts are unknown: a named request is then refused by any other bot.
@@ -318,9 +309,10 @@ export function usePhoneBots(input: {
   const panelOverride = useMemo<PanelState | null>(() => {
     if (!routed) return null;
     if (!view) return { kind: "loading" };
-    if (!unreadable) return null;
-    return bot?.holder ? { kind: "ready", snapshot: { ...emptyPanelSnapshot(), setupRequired: false } } : { kind: "error", message: unreadable };
-  }, [routed, view, unreadable, bot]);
+    if (!outOfReach) return null;
+    if (unhosted) return { kind: "unhosted", message: unhosted };
+    return bot?.holder ? { kind: "ready", snapshot: { ...emptyPanelSnapshot(), setupRequired: false } } : { kind: "reconnecting" };
+  }, [routed, view, outOfReach, unhosted, bot]);
 
   return {
     view,
@@ -333,7 +325,6 @@ export function usePhoneBots(input: {
     servingId,
     scope: routed ? `${botId}@${servingId ?? ""}` : "hosted",
     fetchFor: routed ? scopedFetchFor : fetchFor,
-    unreadable,
     panelOverride,
     unsettled,
     listedHolderId,

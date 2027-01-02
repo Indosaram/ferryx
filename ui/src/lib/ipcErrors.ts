@@ -1,4 +1,5 @@
 import { appLanguage } from "../mail/app/i18n/language";
+import { isSupervisorConnectionFailure, reconnectingText } from "./supervisorConnection";
 import type { StructuredIpcError } from "./types";
 
 export function worktreeErrorMessage(error: StructuredIpcError) {
@@ -10,31 +11,24 @@ export function worktreeErrorMessage(error: StructuredIpcError) {
     case "GIT_ERROR":
       return "The selected base ref is not allowed or does not exist.";
     default:
-      return error.message;
+      return "Couldn't complete that worktree action. Try again.";
   }
 }
 
 /**
- * What to tell the person about a supervisor refusal, by its code. A standby desktop gets the
- * holder's code but never its prose (the paired-host projection drops remote text), so every
- * supervisor wire code the holder can refuse with (the non-500 codes of the hub's
- * `status_for_code`, including the `MHC_*` and `MEMORY_*` families, plus
- * `STALE_SUPERVISOR_FENCE`) has its own sentence here. Three are left to `HolderBanner`'s
- * `holderFailureText`, which the panel shows for any refused write that names an out-of-reach
- * holder: `SUPERVISOR_UNAVAILABLE`, `SUPERVISOR_HOLDER_OUTDATED` and
- * `SUPERVISOR_HOLDER_REPAIR_REQUIRED`. The generic machine codes the hub shares with every
- * other caller (`INVALID_REQUEST`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`) keep the backend's
- * message, because a local refusal's message under them is the only reason given; so does every
- * non-supervisor code (transport, paired host).
+ * What to tell the person about a supervisor refusal, by its code. Every supervisor wire code
+ * (including the `MHC_*` and `MEMORY_*` families) has its own sentence.
+ * Codes that only say the supervisor is out of touch or moving all read "Reconnecting…".
+ * Unknown codes fall back to a generic sentence and never return raw `error.message`.
  */
 export function supervisorErrorMessage(error: StructuredIpcError): string {
+  if (isSupervisorConnectionFailure(error)) return reconnectingText();
   const korean = appLanguage() === "ko";
   if (korean) {
     const said = SUPERVISOR_ERRORS_KO[error.code] ?? familySentenceKo(error.code);
     if (said) return said;
   }
-  // In Korean a code without a sentence of its own gets a plain one, never the backend's prose.
-  return supervisorSentence(error) ?? (korean ? SUPERVISOR_ERROR_KO_FALLBACK : error.message);
+  return supervisorSentence(error) ?? (korean ? SUPERVISOR_ERROR_KO_FALLBACK : SUPERVISOR_ERROR_EN_FALLBACK);
 }
 
 /**
@@ -42,12 +36,10 @@ export function supervisorErrorMessage(error: StructuredIpcError): string {
  * (a code this file does not know) reads `SUPERVISOR_ERROR_KO_FALLBACK`.
  */
 const SUPERVISOR_ERRORS_KO: Readonly<Record<string, string>> = {
-  MHC_NOT_RUNNING: "수퍼바이저가 다시 시작하는 중입니다. 잠시 후 다시 보내세요.",
   MHC_QUOTA: "수퍼바이저 에이전트의 사용량이 지금은 소진되었습니다. 나중에 다시 시도하세요.",
   MHC_BUDGET: "수퍼바이저 에이전트의 사용량이 지금은 소진되었습니다. 나중에 다시 시도하세요.",
   MHC_AUTH: "수퍼바이저 컴퓨터에서 수퍼바이저 에이전트가 로그인되어 있지 않습니다.",
   MHC_MISSING_EXECUTABLE: "수퍼바이저 컴퓨터에 수퍼바이저 에이전트가 설치되어 있지 않습니다.",
-  MEMORY_UNAVAILABLE: "지금은 수퍼바이저 메모리에 연결할 수 없습니다. 잠시 후 다시 시도하세요.",
   MEMORY_REFUSED: "수퍼바이저 메모리가 그 변경을 거부했습니다.",
   MEMORY_CONTENT_RETAINED: "그 메모리의 모든 사본을 지우지 못했습니다. 수퍼바이저는 더 이상 쓰지 않습니다.",
   TURN_IN_FLIGHT: "수퍼바이저가 작업 중입니다. 끝난 뒤 다시 시도하세요.",
@@ -64,6 +56,7 @@ const SUPERVISOR_ERRORS_KO: Readonly<Record<string, string>> = {
   CROSS_OWNER: "다른 소유자의 항목입니다.",
 };
 
+const SUPERVISOR_ERROR_EN_FALLBACK = "The supervisor couldn't complete that request. Try again in a moment.";
 const SUPERVISOR_ERROR_KO_FALLBACK = "수퍼바이저가 요청을 처리하지 못했습니다. 잠시 후 다시 시도하세요.";
 
 function familySentenceKo(code: string): string | null {
@@ -75,14 +68,6 @@ function familySentenceKo(code: string): string | null {
 /** The English sentence for a supervisor code, or null for a code that keeps its own message. */
 function supervisorSentence(error: StructuredIpcError): string | null {
   switch (error.code) {
-    case "SUPERVISOR_STANDBY": {
-      const holder = error.details?.holderLabel;
-      return typeof holder === "string" && holder.trim() !== ""
-        ? `The supervisor now runs on ${holder}. Try again.`
-        : "The supervisor now runs on another computer. Try again.";
-    }
-    case "STALE_SUPERVISOR_FENCE":
-      return "The supervisor moved to another computer while this was sent. Try again.";
     case "SUPERVISOR_OWNED":
       return "The supervisor already runs this session.";
     case "SUPERVISOR_INSTRUCTION_REQUIRED":
@@ -160,8 +145,6 @@ function supervisorSentence(error: StructuredIpcError): string | null {
       return "The supervisor couldn't grade that run yet. It isn't marked done.";
     case "INVENTORY_INCOMPLETE":
       return "The supervisor couldn't see every session yet. Try again in a moment.";
-    case "MEMORY_UNAVAILABLE":
-      return "The supervisor's memory isn't reachable right now. Try again in a moment.";
     case "MEMORY_CONTENT_RETAINED":
       return "The supervisor couldn't remove every copy of that memory. It will stop using it.";
     case "MEMORY_REFUSED":
@@ -173,8 +156,22 @@ function supervisorSentence(error: StructuredIpcError): string | null {
       return "The supervisor's agent isn't signed in on the supervisor's computer.";
     case "MHC_MISSING_EXECUTABLE":
       return "The supervisor's agent isn't installed on the supervisor's computer.";
-    case "MHC_NOT_RUNNING":
-      return "The supervisor is restarting. Send it again in a moment.";
+    case "UNAUTHORIZED":
+      return "You were signed out. Sign in again to continue.";
+    case "FORBIDDEN":
+    case "PERMISSION_DENIED":
+      return "You don't have permission to do that.";
+    case "NOT_FOUND":
+      return "That item could not be found.";
+    case "INVALID_REQUEST":
+    case "INVALID_ARGUMENT":
+      return "That value can't be used. Check it and try again.";
+    case "RATE_LIMITED":
+      return "Too many attempts. Wait a minute and try again.";
+    case "PLAN_LIMIT":
+      return "Your plan's limit has been reached.";
+    case "UNSUPPORTED":
+      return "That computer's Ferryx version doesn't support this yet. Update Ferryx on that computer.";
     default:
       if (error.code.startsWith("MHC_")) {
         return "The supervisor's agent couldn't take that right now. Try again in a moment.";

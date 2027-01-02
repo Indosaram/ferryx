@@ -111,12 +111,17 @@ pub struct FrameHeader {
     pub width: u16,
     pub height: u16,
     pub is_key_frame: bool,
+    /// The host's screen is still: it has stopped sending changed pictures, and this one only
+    /// refines or repeats the last. Hosts that predate the flag always send `false`.
+    pub screen_idle: bool,
     pub total_chunks: u16,
     pub total_size: u32,
 }
 
 impl FrameHeader {
     pub const SIZE: usize = 16;
+    /// Bit in the flags byte, which older peers write as zero and ignore when reading.
+    const FLAG_SCREEN_IDLE: u8 = 1;
 
     fn validate(&self) -> Result<(), CodecError> {
         if self.total_chunks > MAX_CHUNKS_PER_FRAME {
@@ -156,23 +161,32 @@ impl WireCodec for FrameHeader {
         push_u16(&mut output, self.height);
         output.push(u8::from(self.is_key_frame));
         push_u16(&mut output, self.total_chunks);
-        output.push(0);
+        output.push(if self.screen_idle {
+            Self::FLAG_SCREEN_IDLE
+        } else {
+            0
+        });
         push_u32(&mut output, self.total_size);
         Ok(output)
     }
 
     fn decode(input: &[u8]) -> Result<Self, CodecError> {
         let mut decoder = Decoder::new(input);
+        let frame_id = decoder.u32("frame ID")?;
+        let width = decoder.u16("frame width")?;
+        let height = decoder.u16("frame height")?;
+        let is_key_frame = decoder.u8("frame key flag")? != 0;
+        let total_chunks = decoder.u16("frame chunk count")?;
+        let flags = decoder.u8("frame flags")?;
+        let total_size = decoder.u32("frame total size")?;
         let value = Self {
-            frame_id: decoder.u32("frame ID")?,
-            width: decoder.u16("frame width")?,
-            height: decoder.u16("frame height")?,
-            is_key_frame: decoder.u8("frame key flag")? != 0,
-            total_chunks: decoder.u16("frame chunk count")?,
-            total_size: {
-                let _padding = decoder.u8("frame padding")?;
-                decoder.u32("frame total size")?
-            },
+            frame_id,
+            width,
+            height,
+            is_key_frame,
+            screen_idle: flags & Self::FLAG_SCREEN_IDLE != 0,
+            total_chunks,
+            total_size,
         };
         decoder.finish("frame header")?;
         value.validate()?;
@@ -643,6 +657,7 @@ mod tests {
             width: 1920,
             height: 1080,
             is_key_frame: true,
+            screen_idle: false,
             total_chunks: 1,
             total_size: MAX_VIDEO_CHUNK_BYTES as u32 + 1,
         };
@@ -659,6 +674,7 @@ mod tests {
             width: 1920,
             height: 1080,
             is_key_frame: true,
+            screen_idle: false,
             total_chunks: 0,
             total_size: 1,
         };
@@ -675,10 +691,32 @@ mod tests {
             width: 1920,
             height: 1080,
             is_key_frame: true,
+            screen_idle: false,
             total_chunks: 1,
             total_size: MAX_VIDEO_CHUNK_BYTES as u32,
         };
         let bytes = header.encode().unwrap();
         assert_eq!(FrameHeader::decode(&bytes).unwrap(), header);
+    }
+
+    #[test]
+    fn screen_idle_uses_the_byte_older_peers_leave_zero() {
+        let mut header = FrameHeader {
+            frame_id: 1,
+            width: 1920,
+            height: 1080,
+            is_key_frame: false,
+            screen_idle: false,
+            total_chunks: 1,
+            total_size: 1,
+        };
+        let active = header.encode().unwrap();
+        assert_eq!(active[11], 0);
+        header.screen_idle = true;
+        let mut idle = header.encode().unwrap();
+        assert_eq!(FrameHeader::decode(&idle).unwrap(), header);
+        // Only the flags byte differs, so the rest reads the same for an older viewer.
+        idle[11] = 0;
+        assert_eq!(idle, active);
     }
 }

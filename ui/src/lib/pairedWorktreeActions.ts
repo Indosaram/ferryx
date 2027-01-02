@@ -1,21 +1,54 @@
 import { createPairedDaemonProjectAdapter, PairedOperationError, type PairedDaemonProjectAdapter } from "./pairedDaemonProject";
 import { remoteHostStore } from "../state/remoteHostStore";
+import { errorDetail, userFacingError, type PlainError } from "./userFacingError";
 import { safeRandomUUID } from "./uuid";
 import { isManagedBranchPrefix, worktreeIdentity, type RegisteredProject, type Worktree } from "./types";
 
+export function pairedCodeMessage(code: string): string | null {
+  switch (code) {
+    case "PAIRED_HOST_UNAVAILABLE":
+      return "That computer is offline. Open Ferryx on it and try again.";
+    case "PAIRED_OWNER_REQUIRED":
+      return "This worktree belongs to a paired computer that isn't available here. Reopen the project and try again.";
+    case "STALE_HOST_GENERATION":
+      return "That computer's pairing changed. Reopen this dialog and try again.";
+    case "REVISION_CONFLICT":
+      return "The remote state changed. Review a fresh deletion preview before deleting.";
+    case "WORKSPACE_BUSY":
+      return "The project still has open sessions. Close them on that computer first.";
+    case "DIRTY_WORKTREE":
+      return "The remote worktree has uncommitted changes. Safe deletion was refused.";
+    case "UNMERGED_BRANCH":
+      return "The remote branch is unmerged. Safe deletion was refused.";
+    case "UNSUPPORTED_CAPABILITY":
+      return "Update Ferryx on that computer to use this action.";
+    case "MUTATION_PENDING":
+      return "The previous request is still being checked. Try again in a moment.";
+    case "CROSS_HOST_RESULT":
+    case "INVALID_NAMESPACE":
+    case "INVALID_RESPONSE":
+      return "Couldn't verify that computer's response. Reopen this dialog and try again.";
+    default:
+      return null;
+  }
+}
+
 export function pairedActionMessage(cause: unknown): string {
-  if (!(cause instanceof PairedOperationError)) return cause instanceof Error ? cause.message : "The paired operation failed.";
-  const messages: Record<string, string> = {
-    PAIRED_HOST_UNAVAILABLE: "The owning machine is offline. No Local or SSH fallback was attempted.",
-    STALE_HOST_GENERATION: "The machine pairing changed. Reopen this dialog to use the current pairing.",
-    REVISION_CONFLICT: "The remote state changed. Review a fresh deletion preview before deleting.",
-    WORKSPACE_BUSY: "The project still has live sessions. Close them explicitly on the owning machine first.",
-    DIRTY_WORKTREE: "The remote worktree has uncommitted changes. Safe deletion was refused.",
-    UNMERGED_BRANCH: "The remote branch is unmerged. Safe deletion was refused.",
-    UNSUPPORTED_CAPABILITY: "This action is not supported by the owning machine.",
-  };
-  const message = messages[cause.code] ?? `The owning machine reported ${cause.code}.`;
-  return cause.ambiguous ? `${message} Outcome unresolved; reconcile request ${cause.requestId ?? "unknown"}. Do not resend the mutation.` : message;
+  const lead = "Couldn't complete the action on that computer.";
+  if (!(cause instanceof PairedOperationError)) return userFacingError(cause, { lead });
+  const message = pairedCodeMessage(cause.code) ?? userFacingError(cause, { lead });
+  return cause.ambiguous
+    ? `${message} Ferryx couldn't confirm whether the change finished. Try again to check its status before repeating it.`
+    : message;
+}
+
+export function pairedActionPlainError(cause: unknown): PlainError {
+  const base = errorDetail(cause);
+  const requestId = cause instanceof PairedOperationError && cause.ambiguous && cause.requestId
+    ? `request ${cause.requestId}`
+    : null;
+  const detail = [base, requestId].filter(Boolean).join(" — ") || null;
+  return { text: pairedActionMessage(cause), detail };
 }
 
 /** Captures ownership at dialog open; switching the selected machine cannot reroute a mutation. */

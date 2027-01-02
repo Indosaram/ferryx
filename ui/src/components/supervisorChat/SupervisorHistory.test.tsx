@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { onOpenPaneRequest, type OpenPaneRequest } from "../../lib/openPaneRequest";
@@ -90,7 +90,9 @@ describe("supervisor history", () => {
     render(<SupervisorHistory client={clientFor([], { ...thread, continuable: true }, refused)} variant="mobile" onClose={() => {}} />);
     fireEvent.click(await screen.findByTestId("chat-history-row"));
     fireEvent.click(await screen.findByTestId("chat-history-continue"));
-    expect((await screen.findByTestId("chat-history-continue-refused")).textContent).toBe("Claude Code is not installed on this computer");
+    const refusedNote = await screen.findByTestId("chat-history-continue-refused");
+    expect(refusedNote).toHaveTextContent("That agent isn't installed on this computer.");
+    expect(within(refusedNote).getByTestId("error-detail")).toHaveTextContent("Claude Code is not installed on this computer");
     stop();
     expect(opened).toEqual([]);
   });

@@ -2,6 +2,7 @@
 // and each memory identity with what needs the owner's eye. Opens by itself when something does.
 import { cn } from "../../lib/cn";
 import type { MemorySync, MemorySyncHarness, MemorySyncIdentity } from "../../lib/supervisorChatTypes";
+import { SupervisorReconnecting } from "../supervisorPanel/SupervisorReconnecting";
 import { MEMORY_SYNC_COPY as COPY } from "../supervisorPanel/copy";
 
 type IdentityLine = { readonly key: string; readonly name: string; readonly notes: readonly string[]; readonly settled: boolean };
@@ -68,8 +69,6 @@ function problemsOf({ status, agentMemory = [] }: MemorySync): string[] {
   const unsupported = new Set(agentMemory.map(({ harness }) => harness).filter((harness) => !known.has(harness)));
   return [
     ...(status.storeError ? [COPY.storeError] : []),
-    ...(status.holderOffline ? [COPY.holderOffline] : []),
-    ...(status.holderOutdated ? [COPY.holderOutdated] : []),
     ...status.harnesses
       .filter((harness) => !isAbsent(harness, agentMemory))
       .map(harnessProblem)
@@ -125,7 +124,8 @@ export function MemorySyncStatus({ sync, mobile, computer }: { readonly sync: Me
   const problems = problemsOf(sync).map(named);
   const absences = absencesOf(sync).map(named);
   const lines = linesOf(sync).map((line) => ({ ...line, notes: line.notes.map(named) }));
-  if (problems.length === 0 && absences.length === 0 && lines.length === 0) return null;
+  const reconnecting = sync.status.holderOffline || Boolean(sync.status.holderOutdated);
+  if (!reconnecting && problems.length === 0 && absences.length === 0 && lines.length === 0) return null;
   const attention = problems.length > 0 || lines.some((line) => !line.settled);
   return (
     <details
@@ -135,6 +135,7 @@ export function MemorySyncStatus({ sync, mobile, computer }: { readonly sync: Me
       className={cn("shrink-0 rounded-lg border border-chat-border bg-chat-surface-raised px-2.5 py-1.5", mobile ? "text-sm" : "text-xs")}
     >
       <summary className={cn("cursor-pointer text-chat-foreground-secondary", mobile && "flex min-h-11 items-center")}>{COPY.title}</summary>
+      {reconnecting ? <SupervisorReconnecting className="pt-1" /> : null}
       {problems.map((problem) => (
         <p key={problem} data-testid="memory-sync-problem" className="pt-1 text-chat-foreground">
           {problem}

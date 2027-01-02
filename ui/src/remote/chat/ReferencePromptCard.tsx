@@ -28,7 +28,7 @@ import React, {
 import { AlertCircle, Check, Loader2, Send } from "lucide-react";
 import { cn } from "../../lib/cn";
 import { haptic } from "../haptics";
-import { userFacingError } from "../userFacingError";
+import { userFacingError } from "../../lib/userFacingError";
 import { appLanguage, tr } from "../../mail/app/i18n/language";
 import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { isImeConfirmingKey } from "./imeKeys";

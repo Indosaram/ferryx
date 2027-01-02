@@ -310,6 +310,27 @@ describe("pushSubscription on the native iOS shell", () => {
   });
 });
 
+describe("why phone alerts could not be turned on", () => {
+  const prefs = { phoneNeedsInput: true, phoneFinishedMode: "off" } as const;
+
+  it("names the native error", async () => {
+    nativeShellState.mobile = true;
+    nativeShellState.permission = async () => { throw new Error("notifications were not allowed"); };
+    const onFailure = vi.fn();
+    await expect(enablePhoneAlerts(vi.fn(), prefs, "host-a", onFailure)).resolves.toBe("error");
+    expect(onFailure).toHaveBeenCalledWith("notifications were not allowed");
+  });
+
+  it("names the computer's refusal", async () => {
+    nativeShellState.mobile = true;
+    nativeShellState.permission = async () => ({ token: "a".repeat(64), sandbox: false });
+    const onFailure = vi.fn();
+    const request = vi.fn(async () => new Response("", { status: 403 }));
+    await expect(enablePhoneAlerts(request, prefs, "host-a", onFailure)).resolves.toBe("error");
+    expect(onFailure).toHaveBeenCalledWith("the computer answered HTTP 403");
+  });
+});
+
 describe("phone alerts outside the native shell and preferences", () => {
   it("reports unsupported outside the mobile companion without touching Web Push", async () => {
     await expect(readPhoneAlertState("host-a")).resolves.toBe("unsupported");

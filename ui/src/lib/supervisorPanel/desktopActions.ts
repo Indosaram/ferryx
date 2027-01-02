@@ -13,7 +13,7 @@ import {
 } from "../tauri";
 import { setSupervisorLanePaused } from "../supervisor";
 import { supervisorErrorMessage } from "../ipcErrors";
-import { extractIpcErrorMessage } from "../sshHosts";
+import { userFacingError } from "../userFacingError";
 import {
   parseConverseReply,
   STALE_DECISION_MESSAGE,
@@ -32,7 +32,11 @@ function missingCommand(error: unknown): string | null {
 export function failure(error: unknown, fallback: string): PanelActionResult {
   const missing = missingCommand(error);
   if (missing) {
-    return { ok: false, stale: false, message: `This build of Ferryx can't do that yet (${missing} is missing).` };
+    return {
+      ok: false,
+      stale: false,
+      message: "This version of Ferryx doesn't support that yet. Update Ferryx and try again.",
+    };
   }
   if (isStructuredIpcError(error) && error.code === "REQUEST_CONFLICT") {
     return { ok: false, stale: true, message: STALE_DECISION_MESSAGE };
@@ -41,7 +45,7 @@ export function failure(error: unknown, fallback: string): PanelActionResult {
     const message = supervisorErrorMessage(error).trim() || fallback;
     return { ok: false, stale: false, message, code: error.code };
   }
-  return { ok: false, stale: false, message: extractIpcErrorMessage(error, fallback) };
+  return { ok: false, stale: false, message: userFacingError(error, { lead: fallback }) };
 }
 
 async function run(call: () => Promise<unknown>, fallback: string): Promise<PanelActionResult> {

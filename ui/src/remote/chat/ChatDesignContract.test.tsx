@@ -210,8 +210,8 @@ describe("chat design contract", () => {
     render(<DockedDecisionShelf items={items} />);
     expect(screen.getByTestId("decision-shelf")).toHaveClass("max-w-[780px]");
     expect(screen.getByTestId("decision-shelf")).not.toHaveClass("max-w-[46rem]");
-    expect(screen.getByTestId("decision-shelf-prev")).toHaveClass("size-10");
-    expect(screen.getByTestId("decision-shelf-next")).toHaveClass("size-10");
+    expect(screen.getByTestId("decision-shelf-prev")).toHaveClass("size-11");
+    expect(screen.getByTestId("decision-shelf-next")).toHaveClass("size-11");
     expect(screen.getByTestId("decision-shelf-later")).toHaveClass("min-h-11");
     fireEvent.click(screen.getByTestId("decision-shelf-later"));
     expect(screen.getByTestId("decision-shelf-folded")).toHaveClass("min-h-10", "px-3.5", "text-[13px]");
@@ -243,7 +243,7 @@ describe("chat design contract", () => {
       <ChatDensityProvider value="desktop">
         <ComposerPrimaryControls {...baseProps} density="desktop" />
         <ChatHostRefusalBanner
-          refusal={{ hostId: "h1", hostLabel: "studio", cause: "unreachable" }}
+          refusal={{ hostId: "h1", hostLabel: "studio", cause: "repairRequired" }}
           onRetry={vi.fn()}
           onShowTerminal={vi.fn()}
         />
@@ -255,6 +255,7 @@ describe("chat design contract", () => {
     expect(screen.getByTestId("queue-follow-up-button")).toHaveClass("h-7", "text-xs");
     expect(screen.getByTestId("dictation-mic-button")).toHaveClass("size-7");
     expect(screen.getByTestId("chat-host-refusal-retry")).toHaveClass("min-h-7", "text-xs");
+    expect(screen.queryByTestId("chat-host-refusal-terminal")).toBeNull();
     fireEvent.click(screen.getByTestId("work-row"));
     expect(screen.getByTestId("reference-tool-output").parentElement).toHaveClass("border-l-2", "border-chat-border", "pl-3");
     cleanup();
@@ -263,7 +264,7 @@ describe("chat design contract", () => {
       <ChatDensityProvider value="mobile">
         <ComposerPrimaryControls {...baseProps} density="mobile" />
         <ChatHostRefusalBanner
-          refusal={{ hostId: "h1", hostLabel: "studio", cause: "unreachable" }}
+          refusal={{ hostId: "h1", hostLabel: "studio", cause: "repairRequired" }}
           onRetry={vi.fn()}
           onShowTerminal={vi.fn()}
         />
@@ -272,6 +273,22 @@ describe("chat design contract", () => {
     expect(screen.getByTestId("queue-follow-up-button")).toHaveClass("h-11", "text-sm");
     expect(screen.getByTestId("dictation-mic-button")).toHaveClass("size-11");
     expect(screen.getByTestId("chat-host-refusal-retry")).toHaveClass("min-h-11", "text-sm");
+    expect(screen.queryByTestId("chat-host-refusal-terminal")).toBeNull();
+    cleanup();
+
+    render(
+      <ChatDensityProvider value="desktop">
+        <ChatHostRefusalBanner
+          refusal={{ hostId: "h1", hostLabel: "studio", cause: "unreachable" }}
+          onRetry={vi.fn()}
+          onShowTerminal={vi.fn()}
+        />
+      </ChatDensityProvider>,
+    );
+    expect(screen.getByTestId("chat-host-refusal")).toHaveAttribute("role", "status");
+    expect(screen.getByTestId("chat-host-refusal")).toHaveTextContent("Reconnecting…");
+    expect(screen.queryByTestId("chat-host-refusal-retry")).toBeNull();
+    expect(screen.queryByTestId("chat-host-refusal-terminal")).toBeNull();
   });
 
   it("exports single-source density classes with desktop parity and mobile guard values", () => {
@@ -301,7 +318,7 @@ describe("chat design contract", () => {
     expect(mobile.messageActionsPinned).toBe("");
     expect(mobile.toolCallBody).toBe("rounded-lg border border-chat-border bg-chat-surface px-3 py-2");
     expect(mobile.decisionShelfAction).toBe("min-h-11");
-    expect(mobile.decisionShelfPagerButton).toBe("size-10");
+    expect(mobile.decisionShelfPagerButton).toBe("size-11");
     expect(mobile.suggestionRow).toBe("min-h-11 text-sm");
   });
 

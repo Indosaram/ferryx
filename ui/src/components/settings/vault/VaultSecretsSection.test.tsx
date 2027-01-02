@@ -57,10 +57,11 @@ describe("VaultSecretsSection", () => {
     expect(await screen.findByTestId("vault-secrets-empty")).toBeInTheDocument();
   });
 
-  it("shows a structured read failure rather than claiming there are no items", async () => {
+  it("shows a plain read failure rather than claiming there are no items", async () => {
     vault.listVaultSecrets.mockRejectedValue({ code: "METHOD_NOT_AVAILABLE", message: "method is not available" });
     render(<VaultSecretsSection />);
-    expect(await screen.findByRole("alert")).toHaveTextContent("METHOD_NOT_AVAILABLE");
+    expect(await screen.findByRole("alert")).toHaveTextContent("This version of Ferryx doesn't support this yet.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("METHOD_NOT_AVAILABLE");
   });
 
   it("sends the typed value once and clears it as soon as the broker answers", async () => {
@@ -84,7 +85,8 @@ describe("VaultSecretsSection", () => {
     render(<VaultSecretsSection />);
     fillDraft("sk-live-PLACEHOLDER");
     fireEvent.click(screen.getByTestId("vault-secret-add"));
-    expect(await screen.findByRole("alert")).toHaveTextContent("POLICY_DENIED");
+    expect(await screen.findByRole("alert")).toHaveTextContent("This action isn't allowed by your vault policy.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("POLICY_DENIED");
     expect(screen.getByTestId("vault-secret-value")).toHaveValue("");
   });
 
@@ -116,11 +118,12 @@ describe("VaultSecretsSection", () => {
     await vi.waitFor(() => expect(screen.queryByTestId("vault-secret-row")).toBeNull());
   });
 
-  it("reports a delete failure as a structured code", async () => {
+  it("reports a plain delete failure and keeps the code in Details", async () => {
     vault.deleteVaultSecret.mockRejectedValue({ code: "ITEM_NOT_FOUND", message: "gone" });
     render(<VaultSecretsSection />);
     fireEvent.click(await screen.findByTestId("vault-secret-delete"));
-    expect(await screen.findByRole("alert")).toHaveTextContent("ITEM_NOT_FOUND");
+    expect(await screen.findByRole("alert")).toHaveTextContent("That item no longer exists.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("ITEM_NOT_FOUND");
     expect(screen.getByTestId("vault-secret-row")).toBeInTheDocument();
   });
 

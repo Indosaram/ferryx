@@ -8,7 +8,7 @@ import { DEFAULT_APPEARANCE_SETTINGS, useAppearanceSettings } from "../lib/appea
 import { APPEARANCE_SETTINGS_STORAGE_KEY } from "../lib/storageKeys";
 import { RemoteAppearanceSheet } from "../remote/appearance/RemoteAppearanceSheet";
 
-import { userFacingError } from "../remote/userFacingError";
+import { userFacingError } from "../lib/userFacingError";
 import { ReferencePromptCard } from "../remote/chat/ReferencePromptCard";
 import type { DecisionShelfItem } from "../remote/chat/DockedDecisionShelf";
 import type { ActivityState } from "../remote/chat/MobileChatComponents";

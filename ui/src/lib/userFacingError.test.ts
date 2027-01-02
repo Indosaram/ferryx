@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { TunnelError } from "./attachTunnel";
-import { isHostUnknownError, userFacingCode, userFacingError } from "./userFacingError";
-import { hubOnlyResumeText } from "../lib/rolePanes";
+import { TunnelError } from "../remote/attachTunnel";
+import { errorDetail, isHostUnknownError, plainError, userFacingCode, userFacingError } from "./userFacingError";
+import { hubOnlyResumeText } from "./rolePanes";
 
 class Coded extends Error {
   constructor(readonly code: string, message: string, readonly status?: number) {
@@ -90,5 +90,17 @@ describe("userFacingError", () => {
     expect(userFacingCode({ code: "WEIRD", message: "HTTP 400: unknown host" })).toBe("HOST_UNKNOWN");
     expect(isHostUnknownError(new Coded("SERVER", "unknown host", 500))).toBe(false);
     expect(isHostUnknownError(new Coded("NOT_FOUND", "no such worktree", 404))).toBe(false);
+  });
+
+  it("keeps the original error out of the sentence and in the detail", () => {
+    const shown = plainError({ code: "GIT_ERROR", message: "fatal: bad ref" }, "Couldn't create the worktree.");
+    expect(shown.text).toBe("Couldn't create the worktree. Something went wrong. Try again.");
+    expect(shown.detail).toBe("GIT_ERROR: fatal: bad ref");
+    expect(errorDetail({ code: "GIT_ERROR", message: "GIT_ERROR: fatal" })).toBe("GIT_ERROR: fatal");
+  });
+
+  it("says Ferryx is reconnecting when an action met a lost connection", () => {
+    expect(userFacingError({ code: "HOST_UNAVAILABLE", message: "x" }, { lead: "Couldn't save the file." }))
+      .toBe("Couldn't save the file. Ferryx is reconnecting. Try again in a moment.");
   });
 });

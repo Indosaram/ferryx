@@ -245,6 +245,9 @@ pub fn classify_cli(request: &BrowserCliRequest) -> Result<Classification, Autho
         R::Act { request } => Classification::new(ToolId::Act, browser(&request.browser_id)),
         R::OpenFile { .. } => Classification::new(ToolId::OpenFile, Target::Global),
         R::OpenInboundUrl { .. } => Classification::new(ToolId::OpenInboundUrl, Target::Global),
+        R::OpenRemoteDesktopShare { .. } => {
+            Classification::new(ToolId::OpenRemoteDesktopShare, Target::Global)
+        }
         R::Open { url, .. } => {
             Classification::new(ToolId::Open, Target::Global).with_destination(Some(url.as_str()))
         }
@@ -541,8 +544,12 @@ pub fn authorize(
 
     // OpenFile is an editor operation under its existing policy, and OpenInboundUrl is the
     // OS handing a clicked link to the running app (a second Ferryx process, no controller).
-    // Neither needs nor manufactures a browser principal.
-    if matches!(tool, ToolId::OpenFile | ToolId::OpenInboundUrl) {
+    // OpenRemoteDesktopShare shows the user a share this device already joined.
+    // None of them needs or manufactures a browser principal.
+    if matches!(
+        tool,
+        ToolId::OpenFile | ToolId::OpenInboundUrl | ToolId::OpenRemoteDesktopShare
+    ) {
         return Ok(Authorization {
             principal: match caller {
                 Caller::TransportOnly => None,
@@ -709,7 +716,8 @@ pub fn authorize(
                 | ToolId::ViewportSet
                 | ToolId::ViewportReset
                 | ToolId::OpenFile
-                | ToolId::OpenInboundUrl => {
+                | ToolId::OpenInboundUrl
+                | ToolId::OpenRemoteDesktopShare => {
                     return Err(forbidden(
                         tool,
                         "operation is not exposed to remote devices",
@@ -907,6 +915,14 @@ mod tests {
                     url: "https://a.test".into(),
                 },
                 ToolId::OpenInboundUrl,
+            ),
+            (
+                BrowserCliRequest::OpenRemoteDesktopShare {
+                    host_id: "h".into(),
+                    label: "Studio".into(),
+                    grant_id: "ab12".into(),
+                },
+                ToolId::OpenRemoteDesktopShare,
             ),
             (
                 BrowserCliRequest::Open {
@@ -1441,11 +1457,12 @@ mod tests {
         let ctx = context(&directory, Platform::MacOs);
         for (request, tool) in every_cli_request() {
             let result = authorize_cli(&Caller::TransportOnly, &request, &ctx);
-            if matches!(tool, ToolId::OpenFile | ToolId::OpenInboundUrl) {
+            if matches!(
+                tool,
+                ToolId::OpenFile | ToolId::OpenInboundUrl | ToolId::OpenRemoteDesktopShare
+            ) {
                 assert_eq!(
-                    result
-                        .expect("open-file and inbound links keep their policy")
-                        .obligations,
+                    result.expect("app requests keep their policy").obligations,
                     vec![Obligation::NonBrowserPolicy]
                 );
             } else {
@@ -1473,7 +1490,10 @@ mod tests {
             session_epoch: SessionEpoch(1),
         });
         for (request, tool) in every_cli_request() {
-            if matches!(tool, ToolId::OpenFile | ToolId::OpenInboundUrl) {
+            if matches!(
+                tool,
+                ToolId::OpenFile | ToolId::OpenInboundUrl | ToolId::OpenRemoteDesktopShare
+            ) {
                 continue;
             }
             let error = authorize_cli(&unpaired, &request, &ctx).expect_err("unpaired denied");

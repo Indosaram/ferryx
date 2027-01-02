@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useEffect, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { cn } from "../../lib/cn";
+import { useStablePick } from "../../lib/useStablePick";
 import { chatDensityClasses, useChatDensity } from "./ChatDensityContext";
 import { isImeConfirmingKey } from "./imeKeys";
 import { CHAT_COPY } from "./chatCopy";
@@ -94,7 +95,7 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
       uniqueItems.push(item);
     }
   }
-  const [index, setIndex] = useState(0);
+  const [at, setAt] = useStablePick(uniqueItems.map((item) => item.id));
   const [folded, setFolded] = useState(false);
   const seen = useRef<Set<string>>(new Set());
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -109,9 +110,10 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
         if (fresh === null) fresh = at;
       }
     });
-    if (fresh !== null) {
+    // An open shelf stays on the decision being read; the pager counts the new one.
+    if (fresh !== null && folded) {
       setFolded(false);
-      setIndex(fresh);
+      setAt(fresh);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the id list
   }, [ids]);
@@ -126,10 +128,9 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
     else bodyRef.current?.querySelector<HTMLElement>(FOCUSABLE_OPTION)?.focus();
   }, [folded]);
 
-  const current = uniqueItems.length > 0 ? uniqueItems[Math.min(index, uniqueItems.length - 1)]! : null;
+  const current = uniqueItems[at] ?? null;
 
   if (!current) return null;
-  const at = Math.min(index, uniqueItems.length - 1);
   const count = uniqueItems.length;
   const tray = cn(
     "mx-auto mb-2 w-full overflow-hidden rounded-2xl border border-chat-border bg-chat-surface-raised shadow-sm",
@@ -193,8 +194,8 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
         const editable =
           event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement;
         if (editable || count < 2) return;
-        if (event.key === "ArrowLeft") setIndex((value) => (value - 1 + count) % count);
-        if (event.key === "ArrowRight") setIndex((value) => (value + 1) % count);
+        if (event.key === "ArrowLeft") setAt((at - 1 + count) % count);
+        if (event.key === "ArrowRight") setAt((at + 1) % count);
       }}
     >
       <header className={cn("flex shrink-0 items-center gap-2 border-b border-chat-border", dc.decisionShelfHeader)}>
@@ -209,7 +210,7 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
               data-testid="decision-shelf-prev"
               aria-label={CHAT_COPY.previousDecision}
               aria-keyshortcuts="ArrowLeft"
-              onClick={() => setIndex((at - 1 + count) % count)}
+              onClick={() => setAt((at - 1 + count) % count)}
               className={cn(
                 "flex items-center justify-center rounded-md transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                 dc.decisionShelfPagerButton,
@@ -225,7 +226,7 @@ export function DockedDecisionShelf({ items, className }: { items: readonly Deci
               data-testid="decision-shelf-next"
               aria-label={CHAT_COPY.nextDecision}
               aria-keyshortcuts="ArrowRight"
-              onClick={() => setIndex((at + 1) % count)}
+              onClick={() => setAt((at + 1) % count)}
               className={cn(
                 "flex items-center justify-center rounded-md transition-colors hover:bg-chat-surface-hover hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
                 dc.decisionShelfPagerButton,

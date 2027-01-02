@@ -9,7 +9,7 @@ import type { ActivitySummary } from "../lib/activity";
 import type { SidebarModel } from "../components/sidebar/sidebarModel";
 import { sidebarSessionSignals } from "../components/sidebar/sidebarSessionSignals";
 import { RemoteSidebar } from "./RemoteSidebar";
-import { userFacingError } from "./userFacingError";
+import { userFacingError } from "../lib/userFacingError";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
 import type { RemoteSessionInventory } from "./remoteSessionInventory";
 import { sidebarModelFixture } from "./remoteSidebarTestUtils";

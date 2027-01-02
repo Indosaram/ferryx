@@ -2,6 +2,8 @@ import { useCallback, useMemo, useState } from "react";
 
 import { VaultApprovalCard } from "../../components/VaultApprovalCard";
 import { Button } from "../../components/ui/button";
+import { ErrorNote } from "../../components/ui/ErrorNote";
+import { errorDetail, type PlainError } from "../../lib/userFacingError";
 import { describeVaultError } from "../../lib/vault";
 import type { HostRequest } from "../headlessBrowserApi";
 import { phoneVaultApprovals, readPhoneApprover, requestPhoneApprover } from "./phoneApproverApi";
@@ -10,7 +12,7 @@ import { phoneVaultApprovals, readPhoneApprover, requestPhoneApprover } from "./
 export function PhoneApproverSetup({ request, hostLabel }: { request: HostRequest; hostLabel: string }) {
   const [code, setCode] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
 
   const ask = () => {
     setBusy(true);
@@ -18,7 +20,7 @@ export function PhoneApproverSetup({ request, hostLabel }: { request: HostReques
     void requestPhoneApprover(request, navigator.platform || "Phone")
       .then(
         (answer) => setCode(answer.code),
-        (failure: unknown) => setError(describeVaultError(failure)),
+        (failure: unknown) => setError({ text: describeVaultError(failure), detail: errorDetail(failure) }),
       )
       .finally(() => setBusy(false));
   };
@@ -41,11 +43,7 @@ export function PhoneApproverSetup({ request, hostLabel }: { request: HostReques
           </Button>
         </>
       )}
-      {error ? (
-        <p role="alert" className="break-words text-destructive">
-          {error}
-        </p>
-      ) : null}
+      <ErrorNote error={error} />
     </div>
   );
 }

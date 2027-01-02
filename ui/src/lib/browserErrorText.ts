@@ -1,4 +1,5 @@
 import { extractBrowserErrorCode } from "./browserTauri";
+import { errorDetail, type PlainError } from "./userFacingError";
 
 export const VAULT_UNAVAILABLE_CODE = "BROWSER_VAULT_UNAVAILABLE";
 
@@ -68,7 +69,7 @@ const READABLE: Record<string, string> = {
   TIMEOUT: "That action timed out.",
   PARSE_ERROR: "The page returned an unreadable response.",
   UNSUPPORTED: "This action isn't supported on this platform.",
-  UNSUPPORTED_CAPABILITY: "This browser capability isn't supported here.",
+  UNSUPPORTED_CAPABILITY: "This browser feature isn't supported here.",
   HOST_UNAVAILABLE: "The host connection isn't available.",
   PAYLOAD_TOO_LARGE: "That data is too large to process.",
   RATE_LIMITED: "Too many requests right now. Wait a moment and try again.",
@@ -116,6 +117,32 @@ const READABLE: Record<string, string> = {
   UNKNOWN_ERROR: "Something went wrong.",
 };
 
+function lookupReadable(code: string): string | null {
+  const trimmed = code.trim();
+  if (!trimmed) return null;
+  if (trimmed in READABLE) return READABLE[trimmed];
+  if (trimmed in READABLE) return READABLE[trimmed];
+  const stripped = trimmed.replace(/^net::/i, "");
+  if (stripped in READABLE) return READABLE[stripped];
+  if (stripped in READABLE) return READABLE[stripped];
+  const upper = stripped.toUpperCase();
+  if (upper in READABLE) return READABLE[upper];
+  if (upper in READABLE) return READABLE[upper];
+  return null;
+}
+
+function structuredBrowserErrorCode(error: unknown): string | null {
+  if (!error) return null;
+  if (typeof error === "object") {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === "string" && code.trim() ? code.trim() : null;
+  }
+  if (typeof error === "string" && error.trim()) {
+    return error.trim();
+  }
+  return null;
+}
+
 export function isRawBrowserErrorCode(code: string): boolean {
   const trimmed = code.trim();
   if (!trimmed) return false;
@@ -139,17 +166,15 @@ export function logBrowserError(context: string, error: unknown, options: { priv
  * while leaving already-translated user prose untouched. */
 export function browserErrorText(code: string): string {
   const trimmed = code.trim();
-  if (!trimmed) return READABLE.UNKNOWN_ERROR;
-  if (trimmed in READABLE) return READABLE[trimmed];
-  const stripped = trimmed.replace(/^net::/i, "");
-  if (stripped in READABLE) return READABLE[stripped];
-  const upper = stripped.toUpperCase();
-  if (upper in READABLE) return READABLE[upper];
-  if (RAW_CODE_PATTERN.test(trimmed)) return READABLE.UNKNOWN_ERROR;
+  const fallback = READABLE.UNKNOWN_ERROR;
+  if (!trimmed) return fallback;
+  const matched = lookupReadable(trimmed);
+  if (matched) return matched;
+  if (RAW_CODE_PATTERN.test(trimmed)) return fallback;
   return trimmed;
 }
 
-/** Plain-words text for a rejected browser IPC call. */
+/** Plain-words text for a rejected browser IPC call; never exposes raw error messages or codes. */
 export function describeBrowserError(
   error: unknown,
   logOptions?: { context?: string; privateTab?: boolean },
@@ -157,7 +182,21 @@ export function describeBrowserError(
   if (logOptions?.context) {
     logBrowserError(logOptions.context, error, { privateTab: logOptions.privateTab });
   }
-  return browserErrorText(extractBrowserErrorCode(error));
+  const code = structuredBrowserErrorCode(error);
+  return (code ? lookupReadable(code) : null) ?? READABLE.UNKNOWN_ERROR;
+}
+
+/** A caught browser failure as a plain sentence, keeping the original only for "Details". */
+export function plainBrowserError(
+  error: unknown,
+  options?: { lead?: string; context?: string; privateTab?: boolean },
+): PlainError {
+  const body = describeBrowserError(
+    error,
+    options?.context ? { context: options.context, privateTab: options.privateTab } : undefined,
+  );
+  const text = options?.lead ? `${options.lead} ${body}` : body;
+  return { text, detail: errorDetail(error) };
 }
 
 export function isVaultUnavailable(error: unknown): boolean {

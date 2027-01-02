@@ -46,6 +46,8 @@ import {
 } from "../../../state/browserStore";
 import type { HostEndpoint } from "../../../state/remoteHostStore";
 import { browserErrorText } from "../../../lib/browserErrorText";
+import { plainError, type PlainError } from "../../../lib/userFacingError";
+import { ErrorNote } from "../../ui/ErrorNote";
 import { isPrivateBrowserProfileId, PRIVATE_BROWSER_PROFILE } from "../../../lib/browserSettings";
 import { useShortcutOverrides, useShortcutPreset } from "../../../lib/shortcutOverrides";
 import { isMacShortcutPlatform, shortcutLabel } from "../../../lib/shortcuts";
@@ -480,7 +482,7 @@ export function BrowserModeCanvas({
   };
 
   const [installingCefForTabId, setInstallingCefForTabId] = useState<string | null>(null);
-  const [cefInstallError, setCefInstallError] = useState<string | null>(null);
+  const [cefInstallError, setCefInstallError] = useState<PlainError | string | null>(null);
   const [cefInstallProgress, setCefInstallProgress] = useState<{
     receivedBytes: number;
     totalBytes: number | null;
@@ -545,9 +547,7 @@ export function BrowserModeCanvas({
         .catch((error: unknown) => {
           if (!canvasMountedRef.current) return;
           setCefInstallError(
-            error instanceof Error && error.message
-              ? error.message
-              : "Could not install the Chromium (CEF) browser engine.",
+            plainError(error, "Couldn't install the Chromium (CEF) browser engine."),
           );
         })
         .finally(() => {
@@ -915,7 +915,7 @@ export function BrowserModeCanvas({
                             return (
                               <div
                                 className="maho-canvas__empty maho-canvas__empty--error"
-                                role="alert"
+                                role={cefInstallError ? undefined : "alert"}
                                 data-testid="browser-canvas-session-error"
                                 data-error-code={hydrationError}
                               >
@@ -927,9 +927,13 @@ export function BrowserModeCanvas({
                                     <h2 className="maho-canvas__session-error-title">
                                       {isInstallingThisPane ? progressText : "Tab session unavailable"}
                                     </h2>
-                                    <p className="maho-canvas__session-error-description">
-                                      {cefInstallError ?? errorDetail}
-                                    </p>
+                                    {cefInstallError ? (
+                                      <ErrorNote error={cefInstallError} className="maho-canvas__session-error-description" />
+                                    ) : (
+                                      <p className="maho-canvas__session-error-description">
+                                        {errorDetail}
+                                      </p>
+                                    )}
                                   </div>
                                   {isInstallingThisPane ? (
                                     <div

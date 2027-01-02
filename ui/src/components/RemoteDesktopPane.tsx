@@ -37,7 +37,9 @@ import {
 } from "lucide-react";
 import { useNativeTerminalVisibilityState } from "../lib/nativeTerminalVisibility";
 import { isMacShortcutPlatform } from "../lib/shortcuts";
+import { reconnectingText } from "../lib/supervisorConnection";
 import { toIpcError } from "../lib/tauri";
+import { errorDetail, plainError, userFacingError, type PlainError } from "../lib/userFacingError";
 import { isMacHost } from "../lib/platform";
 import {
   classifyWheelEvent,
@@ -50,6 +52,7 @@ import {
   onRdDisplayRefreshChanged,
   rdDisplayModesEqual,
   rdModeForViewport,
+  RD_ERROR_MESSAGES,
   RD_MAX_CLIPBOARD_TEXT_BYTES,
   RD_MAX_UNICODE_TEXT_UNITS,
   RD_MOD_META,
@@ -60,7 +63,6 @@ import {
   rdCopyClipboardImage,
   rdDisplayRefresh,
   rdDownloadFile,
-  rdErrorMessage,
   rdButtonMask,
   rdInput,
   rdMouseButton,
@@ -109,6 +111,7 @@ import {
   useRemoteDesktopSession,
   type RemoteDesktopStatus,
 } from "../state/remoteDesktopStore";
+import { useStreamState } from "../state/useStreamState";
 import { cn } from "../lib/cn";
 import {
   computeToolbarMenuPlacement,
@@ -124,8 +127,10 @@ import {
 import { RemoteDesktopStatsOverlay } from "./RemoteDesktopStatsOverlay";
 import { readRdPreferences, RemoteDesktopToolbar, writeRdPreference } from "./RemoteDesktopToolbar";
 import { RdMicButton, RdMicDeviceSelect } from "./remoteDesktop/RdMicControls";
+import { useControlOwnership, type ControlOwnership, type RdViewOnlyReason } from "./remoteDesktop/useControlOwnership";
 import { loadRdHostQuality, saveRdHostQuality } from "../lib/remoteDesktopPrefs";
 import { Button } from "./ui/button";
+import { ErrorNote } from "./ui/ErrorNote";
 import { Input } from "./ui/input";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "./ui/dialog";
 
@@ -218,6 +223,62 @@ const STATUS_LABEL: Record<RdConnectionState, string> = {
   ended: "Session ended",
 };
 
+function rdPlainError(error: unknown, lead: string): PlainError {
+  const ipc = toIpcError(error);
+  const mapped = RD_ERROR_MESSAGES[ipc.code];
+  if (mapped) return { text: mapped, detail: errorDetail(ipc) };
+  return plainError(ipc, lead);
+}
+
+function rdUserErrorText(error: unknown, lead: string): string {
+  const ipc = toIpcError(error);
+  const mapped = RD_ERROR_MESSAGES[ipc.code];
+  if (mapped) return mapped;
+  return userFacingError(ipc, { lead });
+}
+
+const AUTO_RETRY_INITIAL_MS = 1_000;
+const AUTO_RETRY_MAX_MS = 30_000;
+
+const NON_RETRYABLE_RD_CODES = new Set([
+  "RD_PERMISSION_REQUIRED",
+  "RD_REPAIR_REQUIRED",
+  "RD_UNSUPPORTED",
+  "RD_HOST_DISABLED",
+  "RD_AGENT_DISABLED",
+  "RD_HOST_START_FAILED",
+  "RD_SHARE_REFUSED",
+  "RD_SHARE_RELAY_REQUIRED",
+  "RD_SHARE_UNSUPPORTED",
+  "PERMISSION_DENIED",
+  "UNAUTHORIZED",
+  "FORBIDDEN",
+  "REPAIR_REQUIRED",
+  "MACHINE_KEY_CHANGED",
+  "DEVICE_REVOKED",
+  "E2E_REQUIRED",
+  "E2E_UNSUPPORTED",
+  "HOST_UNKNOWN",
+  "UNKNOWN_HOST",
+  "HOST_NOT_FOUND",
+  "MACHINE_NOT_FOUND",
+  "MISSING_MACHINE",
+  "UNSUPPORTED",
+  "DAEMON_UPDATE_REQUIRED",
+  "DAEMON_UPGRADE_REQUIRED",
+  "SSH_DAEMON_UPGRADE_REQUIRED",
+  "UPDATE_REQUIRED",
+  "SUPERVISOR_HOLDER_OUTDATED",
+  "SUPERVISOR_HOLDER_REPAIR_REQUIRED",
+  "PLAN_LIMIT",
+]);
+
+function isNonRetryableRdError(code: string | undefined): boolean {
+  if (!code) return false;
+  if (NON_RETRYABLE_RD_CODES.has(code)) return true;
+  return code.startsWith("PLAN_LIMIT") || code.endsWith("_LIMIT");
+}
+
 const SPECIAL_KEY_ITEMS: ReadonlyArray<{ action: RdSpecialKeyAction; label: string; hint?: string }> = [
   { action: "ctrlAltDel", label: "Ctrl + Alt + Del", hint: "SAS" },
   { action: "altTab", label: "Alt + Tab" },
@@ -230,9 +291,13 @@ const SPECIAL_KEY_ITEMS: ReadonlyArray<{ action: RdSpecialKeyAction; label: stri
   { action: "escape", label: "Esc" },
 ];
 
-function statusDotClass(status: RemoteDesktopStatus, wireState: RdConnectionState | null): string {
+function statusDotClass(
+  status: RemoteDesktopStatus,
+  wireState: RdConnectionState | null,
+  reconnecting = false,
+): string {
+  if (reconnecting || status === "connecting" || wireState === "reconnecting") return "bg-status-warning";
   if (status === "connected") return "bg-status-success";
-  if (status === "connecting" || wireState === "reconnecting") return "bg-status-warning";
   if (status === "error") return "bg-destructive";
   return "bg-muted-foreground/40";
 }
@@ -245,6 +310,18 @@ function formatTelemetry(meta: RdSessionMeta | null, frameSize: { width: number;
   if (meta && meta.fps > 0) parts.push(`${meta.fps} fps`);
   if (meta?.rttMs !== null && meta?.rttMs !== undefined) parts.push(`${Math.round(meta.rttMs)} ms`);
   return parts.join(" · ");
+}
+
+/** The route, and on a relay why it is not direct. A tight row cuts the reason, never the route. */
+function RouteLabel({ route, relayReason }: { route: string; relayReason: string }) {
+  if (route === "direct") return "Direct";
+  if (!relayReason) return "Relay";
+  return (
+    <span className="inline-flex min-w-0 items-center">
+      <span className="shrink-0 whitespace-pre">{"Relay · "}</span>
+      <span className="max-w-[24ch] truncate py-px">{relayReason}</span>
+    </span>
+  );
 }
 
 /**
@@ -435,6 +512,16 @@ function cursorShapeUrl(message: RdCursorFrame): string | null {
   return URL.createObjectURL(new Blob([encodeRgbaPng(width, height, rgba)], { type: "image/png" }));
 }
 
+function viewOnlyText(reason: RdViewOnlyReason): string {
+  if (reason === "unavailable") {
+    return "View only: this machine cannot accept keyboard or mouse input. Check remote desktop hosting on that machine, then reconnect.";
+  }
+  if (reason === "not-allowed") {
+    return "View only: keyboard and mouse control is not allowed on this connection.";
+  }
+  return "View only: another viewer has control of this desktop.";
+}
+
 function currentWindowLabel(): string | null {
   if (typeof window === "undefined") return null;
   const internals = (window as { __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: unknown } } } })
@@ -558,7 +645,12 @@ export function RemoteDesktopPane({
   const [clipboardEnabled, setClipboardEnabled] = useState(true);
   const [audioDevices, setAudioDevices] = useState<RdAudioDeviceInfo[]>([]);
   const [selectedAudioDevice, setSelectedAudioDevice] = useState("");
-  const [renderError, setRenderError] = useState<string | null>(null);
+  const [renderError, setRenderError] = useState<PlainError | null>(null);
+  const [autoReconnecting, setAutoReconnecting] = useState(false);
+  const hadEstablishedRef = useRef(false);
+  const userDisconnectedRef = useRef(false);
+  const autoRetryAttemptRef = useRef(0);
+  const autoRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [fitMode, setFitMode] = useState<RdFitMode>("fit");
   // Read when a new session id resolves: a reconnect keeps the chosen view mode, so the
   // new viewer session must be told how to present it (it starts as aspect-fit).
@@ -605,9 +697,91 @@ export function RemoteDesktopPane({
     }, 3500);
   }, []);
   const showMicError = useCallback(
-    (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
+    (error: unknown) => showNotice("error", rdUserErrorText(error, "Couldn't update the microphone.")),
     [showNotice],
   );
+
+  const showControlError = useCallback(
+    (error: unknown) => showNotice("error", rdUserErrorText(error, "Couldn't change who has control.")),
+    [showNotice],
+  );
+  const showTakeRefused = useCallback(
+    () => showNotice("error", "The host didn't give you control."),
+    [showNotice],
+  );
+  const ownership = useControlOwnership(rdSessionId, meta, showControlError, showTakeRefused);
+  const viewOnly = ownership.viewOnlyReason !== null;
+  // Read by `send`, the one path to the host for keys and pointer, so nothing slips past a handler.
+  const viewOnlyRef = useRef(viewOnly);
+  viewOnlyRef.current = viewOnly;
+
+  const clearAutoRetryTimer = useCallback(() => {
+    if (autoRetryTimerRef.current !== null) {
+      clearTimeout(autoRetryTimerRef.current);
+      autoRetryTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    clearAutoRetryTimer();
+    hadEstablishedRef.current = false;
+    userDisconnectedRef.current = false;
+    autoRetryAttemptRef.current = 0;
+    setAutoReconnecting(false);
+  }, [hostId, clearAutoRetryTimer]);
+
+  useEffect(() => () => clearAutoRetryTimer(), [clearAutoRetryTimer]);
+
+  useEffect(() => {
+    if (status === "connected") {
+      clearAutoRetryTimer();
+      hadEstablishedRef.current = true;
+      userDisconnectedRef.current = false;
+      autoRetryAttemptRef.current = 0;
+      setAutoReconnecting(false);
+      return;
+    }
+
+    if (status === "idle" && !wireState) {
+      clearAutoRetryTimer();
+      hadEstablishedRef.current = false;
+      autoRetryAttemptRef.current = 0;
+      setAutoReconnecting(false);
+      return;
+    }
+
+    if (wireState === "reconnecting") {
+      clearAutoRetryTimer();
+      return;
+    }
+
+    if (userDisconnectedRef.current || !hadEstablishedRef.current) {
+      clearAutoRetryTimer();
+      setAutoReconnecting(false);
+      return;
+    }
+
+    if (status === "error" && isNonRetryableRdError(session?.error?.code)) {
+      clearAutoRetryTimer();
+      hadEstablishedRef.current = false;
+      autoRetryAttemptRef.current = 0;
+      setAutoReconnecting(false);
+      return;
+    }
+
+    if (wireState === "ended" || status === "error") {
+      setAutoReconnecting(true);
+      if (autoRetryTimerRef.current === null) {
+        const delay = Math.min(AUTO_RETRY_MAX_MS, AUTO_RETRY_INITIAL_MS * 2 ** Math.min(autoRetryAttemptRef.current, 6));
+        autoRetryAttemptRef.current += 1;
+        autoRetryTimerRef.current = setTimeout(() => {
+          autoRetryTimerRef.current = null;
+          if (userDisconnectedRef.current || !hadEstablishedRef.current) return;
+          void remoteDesktopStore.connect(hostId, label);
+        }, delay);
+      }
+    }
+  }, [status, wireState, session?.error?.code, hostId, label, clearAutoRetryTimer]);
 
   useEffect(() => () => {
     if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
@@ -719,6 +893,11 @@ export function RemoteDesktopPane({
   useEffect(() => {
     if (!remoteDesktopStore.getSession(hostId)) void remoteDesktopStore.connect(hostId, label);
   }, [hostId, label]);
+  // Subscribing to frames creates the host's idle session record, so it must follow the effect
+  // above, which connects only a host that has none.
+  const streamState = useStreamState(hostId);
+  // Why the session is not direct. A direct path needs no explanation; the stats HUD still has it.
+  const relayReason = streamState?.path === "relay" ? streamState.reason : "";
 
   /**
    * Pane geometry in logical pixels. The native surface is placed from this rect, so it is
@@ -857,7 +1036,7 @@ export function RemoteDesktopPane({
         bitmap.close();
       })
       .catch((error: unknown) => {
-        setRenderError(rdErrorMessage(toIpcError(error)));
+        setRenderError(rdPlainError(error, "Couldn't display the video frame."));
       })
       .finally(() => {
         decodingRef.current = false;
@@ -963,7 +1142,9 @@ export function RemoteDesktopPane({
       const refusal = message.meta.displayModeError;
       if (refusal !== displayModeErrorRef.current) {
         displayModeErrorRef.current = refusal;
-        if (refusal) showNotice("error", `Host resolution unchanged: ${refusal}`);
+        if (refusal) {
+          showNotice("error", "Couldn't change the host resolution.");
+        }
       }
       setAudioMuted(message.meta.audioMuted);
       audioRef.current?.setMuted(message.meta.audioMuted);
@@ -1349,7 +1530,7 @@ export function RemoteDesktopPane({
     }
   }), [hostId, enterFullscreen]);
 
-  const inputEnabled = status === "connected" && rdSessionId !== null && paneInteractive;
+  const inputEnabled = status === "connected" && rdSessionId !== null && paneInteractive && !viewOnly;
   // Fullscreen mode always captures all keyboard shortcuts (leaving only local escape hatches).
   const effectiveCaptureShortcuts = captureShortcuts || isFullscreen;
   const capturingKeys = inputEnabled && effectiveCaptureShortcuts && !openMenu && !confirmDisconnect;
@@ -1430,7 +1611,7 @@ export function RemoteDesktopPane({
         }
       }
       void rdSpecialKey(sid, action).catch((error: unknown) => {
-        showNotice("error", rdErrorMessage(toIpcError(error)));
+        showNotice("error", rdUserErrorText(error, "Couldn't send the key shortcut."));
       });
       return true;
     });
@@ -1471,6 +1652,7 @@ export function RemoteDesktopPane({
   }, [rdSessionId, fitMode]);
 
   const send = useCallback((event: RdInputEvent) => {
+    if (viewOnlyRef.current) return;
     remoteDesktopStore.sendInput(hostId, event);
   }, [hostId]);
 
@@ -1574,7 +1756,7 @@ export function RemoteDesktopPane({
 
   // Hiding is not disconnecting: stop drawing, hand back the pointer and the mouse, and let the far
   // side know about keys it still believes are held. `inputEnabled` already folds `visible`,
-  // `occluded` and modal ownership in, so this one effect covers every yielding case.
+  // `occluded`, modal ownership and view-only in, so this one effect covers every yielding case.
   useEffect(() => {
     if (inputEnabled) return;
     pendingFrameRef.current = null;
@@ -1584,6 +1766,9 @@ export function RemoteDesktopPane({
     compositionTailCharRef.current = null;
     suppressedTailCodeRef.current = null;
     lastPointerClientRef.current = null;
+    // A touch that ends from here on is ignored, so it must not count as a finger still down.
+    activeTouchesRef.current.clear();
+    twoFingerTouchRef.current = false;
     if (imeClearRafRef.current !== null && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(imeClearRafRef.current);
       imeClearRafRef.current = null;
@@ -1604,6 +1789,16 @@ export function RemoteDesktopPane({
       }
     };
   }, []);
+
+  const toolbarControl: ControlOwnership = {
+    ...ownership,
+    releaseControl: () => {
+      // Another viewer may take control at once and block our key-ups, so lift what is held first.
+      exitPointerLock();
+      releasePressedKeys();
+      ownership.releaseControl();
+    },
+  };
 
   const toggleStats = useCallback(() => {
     setStatsOpen((open) => !open);
@@ -2224,7 +2419,7 @@ export function RemoteDesktopPane({
     if (!sid || !text) return;
     // Sync clipboard text over the clipboard channel rather than typing it character-by-character.
     void rdSendClipboard(sid, text).catch((error: unknown) => {
-      showNotice("error", rdErrorMessage(toIpcError(error)));
+      showNotice("error", rdUserErrorText(error, "Couldn't send to the remote clipboard."));
     });
   };
 
@@ -2272,9 +2467,12 @@ export function RemoteDesktopPane({
 
   const handleSendUnicodeText = (text: string) => {
     const sid = sessionIdRef.current;
-    if (!sid || !text) return;
+    if (!sid || !text || viewOnly) return;
     if (text.length > RD_MAX_UNICODE_TEXT_UNITS) {
-      showNotice("error", `Text input exceeds the ${RD_MAX_UNICODE_TEXT_UNITS} UTF-16 code unit limit.`);
+      showNotice(
+        "error",
+        `Text input exceeds the ${RD_MAX_UNICODE_TEXT_UNITS} UTF-16 code unit limit.`,
+      );
       return;
     }
     const chunks = splitUnicodeTextChunks(text, RD_UNICODE_CHUNK_UNITS);
@@ -2286,20 +2484,20 @@ export function RemoteDesktopPane({
         showNotice("info", "Sent text input");
         focusRemoteInput();
       },
-      (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
+      (error: unknown) => showNotice("error", rdUserErrorText(error, "Couldn't send text input.")),
     );
   };
 
   const handleSendSpecialKey = (action: RdSpecialKeyAction, actionLabel: string) => {
     const sid = sessionIdRef.current;
     setOpenMenu(null);
-    if (!sid) return;
+    if (!sid || viewOnly) return;
     void rdSpecialKey(sid, action).then(
       () => {
         showNotice("info", `Sent ${actionLabel}`);
         focusRemoteInput();
       },
-      (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
+      (error: unknown) => showNotice("error", rdUserErrorText(error, "Couldn't send the key shortcut.")),
     );
   };
 
@@ -2314,7 +2512,7 @@ export function RemoteDesktopPane({
         showNotice("info", `Switched to display ${displayIndex + 1}`);
         focusRemoteInput();
       },
-      (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
+      (error: unknown) => showNotice("error", rdUserErrorText(error, "Couldn't switch displays.")),
     );
   };
 
@@ -2325,10 +2523,15 @@ export function RemoteDesktopPane({
     if (!sid) return;
     void rdSetDisplayMode(sid, displayIndex, mode).then(
       () => {
-        showNotice("info", mode ? `Changing host resolution to ${mode.width}×${mode.height}` : "Restoring host resolution");
+        showNotice(
+          "info",
+          mode
+            ? `Changing host resolution to ${mode.width}×${mode.height}`
+            : "Restoring host resolution",
+        );
         focusRemoteInput();
       },
-      (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
+      (error: unknown) => showNotice("error", rdUserErrorText(error, "Couldn't change the host resolution.")),
     );
   };
 
@@ -2362,7 +2565,7 @@ export function RemoteDesktopPane({
         saveRdHostQuality(hostId, presetId);
         showNotice("info", `Quality: ${preset.label}`);
       },
-      (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
+      (error: unknown) => showNotice("error", rdUserErrorText(error, "Couldn't change stream quality.")),
     );
   };
 
@@ -2374,7 +2577,7 @@ export function RemoteDesktopPane({
         lastMetaBySessionId.set(sid, updated);
         setMeta(updated);
       },
-      (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
+      (error: unknown) => showNotice("error", rdUserErrorText(error, "Couldn't update stream settings.")),
     );
   };
 
@@ -2384,7 +2587,7 @@ export function RemoteDesktopPane({
     if (!sid) return;
     void rdRequestKeyframe(sid).then(
       () => showNotice("info", "Keyframe requested"),
-      (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
+      (error: unknown) => showNotice("error", rdUserErrorText(error, "Couldn't refresh the video frame.")),
     );
   };
 
@@ -2392,7 +2595,10 @@ export function RemoteDesktopPane({
     const sid = sessionIdRef.current;
     if (!sid || !text) return;
     if (new TextEncoder().encode(text).byteLength > RD_MAX_CLIPBOARD_TEXT_BYTES) {
-      showNotice("error", "Clipboard text exceeds the 4 KiB remote desktop limit.");
+      showNotice(
+        "error",
+        "Clipboard text exceeds the 4 KiB remote desktop limit.",
+      );
       return;
     }
     void rdSendClipboard(sid, text).then(
@@ -2400,7 +2606,7 @@ export function RemoteDesktopPane({
         setClipboardDraft("");
         showNotice("info", "Sent to remote clipboard");
       },
-      (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
+      (error: unknown) => showNotice("error", rdUserErrorText(error, "Couldn't send to the remote clipboard.")),
     );
   };
 
@@ -2435,7 +2641,7 @@ export function RemoteDesktopPane({
       (bytes) => {
         showNotice("info", `Sent clipboard image (${formatByteSize(bytes)})`);
       },
-      (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
+      (error: unknown) => showNotice("error", rdUserErrorText(error, "Couldn't send the clipboard image.")),
     );
   };
 
@@ -2446,7 +2652,7 @@ export function RemoteDesktopPane({
         setHasUnreadClipboard(false);
         showNotice("info", "Copied remote image to clipboard");
       },
-      (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
+      (error: unknown) => showNotice("error", rdUserErrorText(error, "Couldn't copy the remote image.")),
     );
   };
 
@@ -2497,7 +2703,7 @@ export function RemoteDesktopPane({
           : `Uploaded ${uploadedCount} files`,
       );
     } catch (error: unknown) {
-      showNotice("error", rdErrorMessage(toIpcError(error)));
+      showNotice("error", rdUserErrorText(error, "Couldn't upload the file."));
     } finally {
       setTransferBusy(false);
     }
@@ -2530,7 +2736,7 @@ export function RemoteDesktopPane({
         ].slice(0, 8));
         showNotice("info", `Saved ${fileName} to Downloads`);
       },
-      (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))),
+      (error: unknown) => showNotice("error", rdUserErrorText(error, "Couldn't download the file.")),
     ).finally(() => setTransferBusy(false));
   };
 
@@ -2573,7 +2779,7 @@ export function RemoteDesktopPane({
     const sid = sessionIdRef.current;
     if (!sid) return;
     void rdSetAudioMuted(sid, nextMuted).catch((error: unknown) => {
-      showNotice("error", rdErrorMessage(toIpcError(error)));
+      showNotice("error", rdUserErrorText(error, "Couldn't update audio settings."));
     });
   };
 
@@ -2613,6 +2819,11 @@ export function RemoteDesktopPane({
   };
 
   const handleDisconnect = () => {
+    clearAutoRetryTimer();
+    userDisconnectedRef.current = true;
+    hadEstablishedRef.current = false;
+    autoRetryAttemptRef.current = 0;
+    setAutoReconnecting(false);
     exitFullscreen();
     releasePointerCapture();
     releasePressedKeys();
@@ -2622,6 +2833,10 @@ export function RemoteDesktopPane({
   };
 
   const handleReconnect = () => {
+    clearAutoRetryTimer();
+    userDisconnectedRef.current = false;
+    autoRetryAttemptRef.current = 0;
+    setAutoReconnecting(false);
     setOpenMenu(null);
     if (status === "connected" || status === "connecting") {
       const sid = sessionIdRef.current;
@@ -2632,21 +2847,25 @@ export function RemoteDesktopPane({
     void remoteDesktopStore.connect(hostId, label);
   };
 
+  const isReconnecting = wireState === "reconnecting" || autoReconnecting;
   const waitingForVideo = status === "connected" && !hasFrame && !nativePresented;
-  const statusText = waitingForVideo ? "Waiting for video" : status === "error"
-    ? rdErrorMessage(session?.error ?? { code: "UNKNOWN", message: "Remote desktop failed." })
-    : status === "idle" && !wireState
-      ? "Disconnected"
-      : wireState && wireState !== "connected" && session?.reason
-        ? `${STATUS_LABEL[wireState]} ${session.reason}`
-        : wireState
-          ? STATUS_LABEL[wireState]
-          : "Connecting…";
-  const canRetry = status === "error" || status === "idle" || wireState === "ended";
+  const isErrorOverlay = !isReconnecting && status === "error";
+  const statusText = isReconnecting
+    ? reconnectingText()
+    : waitingForVideo
+      ? "Waiting for video"
+      : status === "idle" && !wireState
+        ? "Disconnected"
+        : wireState === "ended" && session?.reason
+          ? `${STATUS_LABEL.ended} ${session.reason}`
+          : wireState
+            ? STATUS_LABEL[wireState]
+            : STATUS_LABEL.connecting;
+  const canRetry = !isReconnecting && (status === "error" || status === "idle" || wireState === "ended");
   // A frozen frame is arbitrary image content, so the overlay needs its own opaque scrim for
   // readable status text. The panel uses semantic colors in both themes.
   const scrim = hasFrame || nativePresented;
-  const statusColor = status === "error" ? "text-destructive" : "text-foreground";
+  const statusColor = isErrorOverlay ? "text-destructive" : "text-foreground";
   const displays = meta?.displays ?? [];
   const activeDisplayModes = meta?.displayModes.find((entry) => entry.displayIndex === (meta?.activeDisplay ?? 0)) ?? null;
   const clipboardAllowed = clipboardEnabled && (meta?.clipboardAllowed ?? true);
@@ -2665,7 +2884,7 @@ export function RemoteDesktopPane({
     void rdSetOptions(sid, { canvasPresentation: mode === "actual", stretchPresentation: mode === "stretch" }).then(() => {
       setFitMode(mode);
       setOpenMenu(null);
-    }, (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))));
+    }, (error: unknown) => showNotice("error", rdUserErrorText(error, "Couldn't change the view scale.")));
   };
 
   useEffect(() => {
@@ -2695,8 +2914,7 @@ export function RemoteDesktopPane({
     `inline-flex h-9 min-w-9 items-center justify-center gap-1.5 rounded-md px-2 text-[12px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-45 md:h-7 md:min-w-0 md:text-[11.5px] ${
       active
         ? "bg-accent text-accent-foreground"
-        : "text-foreground/80 hover:bg-surface-hover hover:text-foreground"
-    }`;
+        : "text-foreground/80 hover:bg-surface-hover hover:text-foreground"}`;
 
   const detailSelectClass =
     "h-9 w-full appearance-none rounded-md border border-input bg-background px-2.5 pr-7 text-[12px] font-medium text-foreground transition-colors hover:border-foreground/30 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 md:h-7 md:text-[11.5px]";
@@ -2709,8 +2927,7 @@ export function RemoteDesktopPane({
       className={`${
         isFullscreen && !nativeFullscreen
           ? "fixed inset-0 z-50 flex min-h-0 min-w-0 flex-col overflow-hidden"
-          : "relative flex h-full w-full min-h-0 min-w-0 flex-col overflow-hidden"
-      }${nativeSurfaceOwnsPixels ? "" : " bg-black"}`}
+          : "relative flex h-full w-full min-h-0 min-w-0 flex-col overflow-hidden"}${nativeSurfaceOwnsPixels ? "" : " bg-black"}`}
       data-testid="remote-desktop-pane"
       data-rd-state={status}
       data-rd-fullscreen={isFullscreen ? "true" : "false"}
@@ -2740,13 +2957,19 @@ export function RemoteDesktopPane({
                 End this session?
               </DialogTitle>
               <DialogDescription className="text-[12.5px] leading-relaxed text-foreground/75">
-                Disconnect from <span className="font-medium text-foreground">{label}</span> and return to Computers.
+                {"Disconnect from "}
+                <span className="font-medium text-foreground">{label}</span>
+                {" and return to Computers."}
               </DialogDescription>
             </div>
           </div>
           <div className="flex justify-end gap-2 border-t border-border pt-3">
-            <Button type="button" variant="outline" size="sm" className="h-9 md:h-8" onClick={() => setConfirmDisconnect(false)}>Cancel</Button>
-            <Button type="button" variant="destructive" size="sm" className="h-9 md:h-8" onClick={() => { setConfirmDisconnect(false); handleDisconnect(); }}>End session</Button>
+            <Button type="button" variant="outline" size="sm" className="h-9 md:h-8" onClick={() => setConfirmDisconnect(false)}>
+              Cancel
+            </Button>
+            <Button type="button" variant="destructive" size="sm" className="h-9 md:h-8" onClick={() => { setConfirmDisconnect(false); handleDisconnect(); }}>
+              End session
+            </Button>
           </div>
         </DialogContent>
       </Dialog>
@@ -2770,7 +2993,8 @@ export function RemoteDesktopPane({
             : toolbarPosition
               ? cn(
                 "pointer-events-none absolute z-40",
-                launcherVisible ? "w-fit max-w-[min(70rem,calc(100%-1.5rem))]" : "w-max",
+                "max-w-[min(70rem,calc(100%-1.5rem))]",
+                launcherVisible ? "w-fit" : "w-max",
               )
               : "pointer-events-none absolute inset-x-3 top-3 z-40 mx-auto w-fit max-w-[min(70rem,calc(100%-1.5rem))]"
         }
@@ -2811,25 +3035,29 @@ export function RemoteDesktopPane({
               setLauncherVisible(true);
             }}
             className={cn(
-              "pointer-events-auto flex h-9 items-center gap-2 rounded-full border border-border bg-popover pl-2.5 pr-3 text-[12px] font-medium text-popover-foreground shadow-elevation-3 transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-8",
+              "pointer-events-auto flex h-9 max-w-full items-center gap-2 rounded-full border border-border bg-popover pl-2.5 pr-3 text-[12px] font-medium text-popover-foreground shadow-elevation-3 transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-8",
               !dockControlsInFlow && "mx-auto",
             )}
           >
-            <span className={`size-2 shrink-0 rounded-full ${statusDotClass(status, wireState)}`} aria-hidden />
+            <span className={`size-2 shrink-0 rounded-full ${statusDotClass(status, wireState, isReconnecting)}`} aria-hidden />
             <span className="max-w-[180px] truncate font-semibold text-foreground">{meta?.hostName || label}</span>
             {meta?.route ? (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border bg-background px-1.5 py-0.5 text-[12px] font-medium leading-none text-foreground/80 md:text-[10px]">
+              <span
+                data-testid="rd-collapsed-route-badge"
+                title={relayReason || undefined}
+                className="inline-flex min-w-0 items-center gap-1 rounded-full border border-border bg-background px-1.5 py-0.5 text-[12px] font-medium leading-none text-foreground/80 md:text-[10px]"
+              >
                 <span
                   aria-hidden="true"
                   className={cn(
-                    "size-1.5 rounded-full",
+                    "size-1.5 shrink-0 rounded-full",
                     meta.route === "direct" ? "bg-status-success" : "bg-status-warning",
                   )}
                 />
-                {meta.route === "direct" ? "Direct" : "Relay"}
+                <RouteLabel route={meta.route} relayReason={relayReason} />
               </span>
             ) : null}
-            <ChevronDown aria-hidden="true" className="size-3.5 text-foreground/75" />
+            <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 text-foreground/75" />
           </button>
         ) : null}
 
@@ -2856,26 +3084,35 @@ export function RemoteDesktopPane({
                 <GripVertical aria-hidden="true" className="-ml-0.5 size-3.5 shrink-0 text-foreground/55" />
               ) : null}
               <span
-                className={`size-2 shrink-0 rounded-full ${statusDotClass(status, wireState)}`}
+                className={`size-2 shrink-0 rounded-full ${statusDotClass(status, wireState, isReconnecting)}`}
                 aria-hidden
               />
               <span className="max-w-[150px] truncate font-semibold text-foreground">
                 {meta?.hostName || label}
               </span>
               <span data-testid="rd-connection-state" className="shrink-0 text-[12px] font-medium text-foreground/75 md:text-[11px]">
-                {wireState ? STATUS_LABEL[wireState] : status === "error" ? "Failed" : status === "idle" ? "Disconnected" : "Connecting…"}
+                {isReconnecting
+                  ? reconnectingText()
+                  : wireState
+                    ? STATUS_LABEL[wireState]
+                    : status === "error"
+                      ? "Failed"
+                      : status === "idle"
+                        ? "Disconnected"
+                        : "Connecting…"}
               </span>
               {meta?.route ? (
                 <span
                   data-testid="rd-route-badge"
+                  title={relayReason || undefined}
                   className={cn(
-                    "shrink-0 rounded-full border px-2 py-0.5 text-[12px] font-medium leading-none md:text-[10.5px]",
+                    "inline-flex min-w-0 items-center rounded-full border px-2 py-0.5 text-[12px] font-medium leading-none md:text-[10.5px]",
                     meta.route === "direct"
                       ? "border-status-success-border/40 bg-status-success-container text-status-success-on"
                       : "border-status-warning-border/40 bg-status-warning-container text-status-warning-on",
                   )}
                 >
-                  {meta.route === "direct" ? "Direct" : "Relay"}
+                  <RouteLabel route={meta.route} relayReason={relayReason} />
                 </span>
               ) : null}
               {!canRetry ? (
@@ -2893,8 +3130,7 @@ export function RemoteDesktopPane({
                   data-testid="rd-toolbar-notice"
                   role={notice.tone === "error" ? "alert" : "status"}
                   className={`max-w-[180px] truncate text-[12px] font-medium md:text-[11px] ${
-                    notice.tone === "error" ? "text-destructive" : "text-foreground/80"
-                  }`}
+                    notice.tone === "error" ? "text-destructive" : "text-foreground/80"}`}
                 >
                   {notice.text}
                 </span>
@@ -2936,7 +3172,9 @@ export function RemoteDesktopPane({
                 >
                   <Monitor className="size-3.5" aria-hidden />
                   <span className="hidden md:inline">
-                    {displays.length > 1 ? `Display ${(meta?.activeDisplay ?? 0) + 1}` : "Display"}
+                    {displays.length > 1
+                      ? `Display ${(meta?.activeDisplay ?? 0) + 1}`
+                      : "Display"}
                   </span>
                 </button>
                 {openMenu === "display" ? (
@@ -3098,7 +3336,9 @@ export function RemoteDesktopPane({
                           <span className="font-medium">Remap Cmd ↔ Ctrl</span>
                           {isCrossOsRemapApplicable(isMacHost(), meta?.hostOs) ? (
                             <span data-testid="rd-remap-active-hint" className="text-[12px] text-foreground/75 md:text-[10.5px]">
-                              {remapCmdToCtrl ? "Active for cross-OS host" : "Off for cross-OS host"}
+                              {remapCmdToCtrl
+                                ? "Active for cross-OS host"
+                                : "Off for cross-OS host"}
                             </span>
                           ) : null}
                         </span>
@@ -3119,7 +3359,9 @@ export function RemoteDesktopPane({
                         <span className="flex flex-col">
                           <span className="font-medium">IME mode</span>
                           <span data-testid="rd-ime-mode-label" className="text-[12px] text-foreground/75 md:text-[10.5px]">
-                            {imeMode === "local" ? "Local IME (Unicode)" : "Remote IME (Raw keys)"}
+                            {imeMode === "local"
+                              ? "Local IME (Unicode)"
+                              : "Remote IME (Raw keys)"}
                           </span>
                         </span>
                       </button>
@@ -3136,8 +3378,9 @@ export function RemoteDesktopPane({
                             key={item.action}
                             type="button"
                             data-testid={`rd-key-${item.action}`}
+                            disabled={viewOnly}
                             className={cn(
-                              "flex min-h-9 items-center rounded-md border border-border/80 bg-background px-2 py-1.5 text-left text-[12px] font-medium text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:min-h-0 md:text-[11.5px]",
+                              "flex min-h-9 items-center rounded-md border border-border/80 bg-background px-2 py-1.5 text-left text-[12px] font-medium text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50 md:min-h-0 md:text-[11.5px]",
                               isSas ? "col-span-2 justify-between gap-2" : "justify-center text-center",
                             )}
                             onClick={() => handleSendSpecialKey(item.action, item.label)}
@@ -3178,7 +3421,7 @@ export function RemoteDesktopPane({
                           size="sm"
                           className="h-9 px-2.5 text-[12px] md:h-7 md:text-[11.5px]"
                           data-testid="rd-ime-send"
-                          disabled={!imeDraft}
+                          disabled={!imeDraft || viewOnly}
                           onClick={() => handleSendUnicodeText(imeDraft)}
                         >
                           Send
@@ -3201,7 +3444,9 @@ export function RemoteDesktopPane({
                   onClick={(event) => toggleMenu("quality", event.currentTarget)}
                 >
                   <SlidersHorizontal className="size-3.5" aria-hidden />
-                  <span className="hidden lg:inline">{fitMode === "fit" ? "Fit" : fitMode === "stretch" ? "Stretch" : "1:1"}</span>
+                  <span className="hidden lg:inline">
+                    {fitMode === "fit" ? "Fit" : fitMode === "stretch" ? "Stretch" : "1:1"}
+                  </span>
                 </button>
                 {openMenu === "quality" ? (
                   <div
@@ -3448,7 +3693,7 @@ export function RemoteDesktopPane({
                         <div className="rounded-lg border border-border/80 bg-background/85 p-2.5">
                           <div className="mb-1.5 flex items-center justify-between gap-2">
                             <span className="text-[12px] font-medium text-foreground/75 md:text-[11px]">
-                              Remote image ({formatByteSize(remoteClipboardImage.bytes)})
+                              {`Remote image (${formatByteSize(remoteClipboardImage.bytes)})`}
                             </span>
                             <button
                               type="button"
@@ -3471,7 +3716,7 @@ export function RemoteDesktopPane({
                               data-testid="rd-clipboard-remote-image-preview"
                               className="text-[12px] text-foreground/75 md:text-[11px]"
                             >
-                              PNG image ready ({formatByteSize(remoteClipboardImage.bytes)})
+                              {`PNG image ready (${formatByteSize(remoteClipboardImage.bytes)})`}
                             </p>
                           )}
                         </div>
@@ -3746,6 +3991,7 @@ export function RemoteDesktopPane({
               statsOpen={statsOpen}
               pointerLocked={pointerLocked}
               refreshHz={refreshHz}
+              control={toolbarControl}
               onPlayoutModeChange={changePlayoutMode}
               onScaleModeChange={changeScaleMode}
               onAudioChange={changeAudio}
@@ -3794,7 +4040,9 @@ export function RemoteDesktopPane({
                     defaultValue="auto"
                     onChange={(event) => {
                       if (!rdSessionId) return;
-                      void rdSetOptions(rdSessionId, { codec: event.target.value as "auto" | "h264" | "hevc" }).catch((error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))));
+                      void rdSetOptions(rdSessionId, { codec: event.target.value as "auto" | "h264" | "hevc" }).catch((error: unknown) =>
+                        showNotice("error", rdUserErrorText(error, "Couldn't change the video codec.")),
+                      );
                     }}
                     className={detailSelectClass}
                   >
@@ -3816,13 +4064,19 @@ export function RemoteDesktopPane({
                     onChange={(event) => {
                       const nextDevice = event.target.value;
                       if (!rdSessionId) return;
-                      void rdSetAudioDevice(rdSessionId, nextDevice || null).then(() => setSelectedAudioDevice(nextDevice), (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))));
+                      void rdSetAudioDevice(rdSessionId, nextDevice || null).then(
+                        () => setSelectedAudioDevice(nextDevice),
+                        (error: unknown) =>
+                          showNotice("error", rdUserErrorText(error, "Couldn't switch the audio output.")),
+                      );
                     }}
                     className={detailSelectClass}
                   >
                     <option value="">System default</option>
                     {audioDevices.map((device) => (
-                      <option key={device.name} value={device.name}>{device.isDefault ? `${device.name} (Default)` : device.name}</option>
+                      <option key={device.name} value={device.name}>
+                        {device.isDefault ? `${device.name} (Default)` : device.name}
+                      </option>
                     ))}
                   </select>
                   <ChevronDown aria-hidden="true" className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-foreground/70" />
@@ -3852,7 +4106,11 @@ export function RemoteDesktopPane({
                     onChange={(event) => {
                       const enabled = event.target.checked;
                       if (!rdSessionId) return;
-                      void rdSetOptions(rdSessionId, { clipboardEnabled: enabled }).then(() => setClipboardEnabled(enabled), (error: unknown) => showNotice("error", rdErrorMessage(toIpcError(error))));
+                      void rdSetOptions(rdSessionId, { clipboardEnabled: enabled }).then(
+                        () => setClipboardEnabled(enabled),
+                        (error: unknown) =>
+                          showNotice("error", rdUserErrorText(error, "Couldn't update clipboard sharing.")),
+                      );
                     }}
                     className="peer sr-only"
                   />
@@ -3949,10 +4207,10 @@ export function RemoteDesktopPane({
           >
             <Upload aria-hidden="true" className="size-7 text-foreground" />
             <p className="text-[14px] font-semibold text-foreground">
-              Drop files to upload to {label}
+              {`Drop files to upload to ${label}`}
             </p>
             <p className="text-[12px] text-foreground/75">
-              Files are uploaded securely to the remote host&apos;s temporary paste folder.
+              Files are uploaded securely to the remote host's temporary paste folder.
             </p>
           </div>
         ) : null}
@@ -3960,11 +4218,12 @@ export function RemoteDesktopPane({
           rdSessionId={rdSessionId}
           open={statsOpen}
           visible={surfaceVisible}
+          streamState={streamState}
           className={detailsOpen ? "hidden md:block" : undefined}
         />
         {renderError ? (
-          <div role="alert" className="absolute bottom-4 left-4 z-20 flex items-center gap-3 rounded-lg border border-border bg-popover px-3.5 py-2.5 text-[12.5px] text-destructive shadow-elevation-3">
-            <p>{renderError}</p>
+          <div className="absolute bottom-4 left-4 z-20 flex items-center gap-3 rounded-lg border border-border bg-popover px-3.5 py-2.5 shadow-elevation-3">
+            <ErrorNote error={renderError} className="text-[12.5px]" />
             <Button type="button" size="sm" variant="outline" className="h-9 shrink-0 text-[12px] md:h-7 md:text-[11px]" onClick={() => { setRenderError(null); handleRefreshFrame(); }}>
               Retry video
             </Button>
@@ -3980,104 +4239,145 @@ export function RemoteDesktopPane({
             )}
           >
             <div className="flex w-full max-w-sm flex-col items-center gap-3.5 rounded-2xl border border-border bg-panel p-6 shadow-elevation-4">
-              <span className="flex size-12 items-center justify-center rounded-xl border border-border bg-background">
-                {status === "error" ? (
-                  <AlertCircle aria-hidden="true" className="size-6 text-destructive" />
-                ) : canRetry ? (
-                  <Monitor aria-hidden="true" className="size-6 text-foreground/75" />
-                ) : (
-                  <LoaderCircle aria-hidden="true" className="size-6 animate-spin text-primary motion-reduce:animate-none" />
-                )}
-              </span>
-
-              <div className="space-y-1">
-                <p className="text-[12px] font-medium text-foreground/75">{label}</p>
-                <p
-                  role={status === "error" ? "alert" : "status"}
-                  data-testid="remote-desktop-status"
-                  className={cn("max-w-xs text-[20px] font-semibold leading-snug tracking-tight", statusColor)}
-                >
-                  {statusText}
-                </p>
-              </div>
-
-              {!canRetry ? (
+              {isReconnecting ? (
                 <>
-                  <p className="text-[12.5px] text-foreground/75">
-                    {waitingForVideo ? "Connected. Waiting for the first frame." : "Establishing a secure session"}
-                  </p>
-                  <ol aria-label="Connection progress" className="flex items-center text-[12px] md:text-[11.5px]">
-                    <li
-                      aria-current={!waitingForVideo ? "step" : undefined}
-                      className={cn(
-                        "inline-flex items-center gap-1 rounded-full border px-3 py-1 font-medium",
-                        waitingForVideo
-                          ? "border-status-success-border/40 bg-status-success-container text-status-success-on"
-                          : "border-border bg-accent text-foreground",
-                      )}
-                    >
-                      {waitingForVideo ? <Check aria-hidden="true" className="size-3" /> : null}
-                      Connect
-                    </li>
-                    <li
-                      aria-hidden="true"
-                      className={cn(
-                        "h-px w-6 shrink-0 transition-colors",
-                        waitingForVideo ? "bg-status-success-border/60" : "bg-border",
-                      )}
-                    />
-                    <li
-                      aria-current={waitingForVideo ? "step" : undefined}
-                      className={cn(
-                        "inline-flex items-center gap-1 rounded-full border px-3 py-1 font-medium",
-                        waitingForVideo
-                          ? "border-border bg-accent text-foreground"
-                          : "border-border bg-background text-foreground/75",
-                      )}
-                    >
-                      First frame
-                    </li>
-                  </ol>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    className="mt-1 h-9 px-4 text-[12px] md:h-8"
-                    data-testid="rd-cancel-connect"
-                    onClick={handleDisconnect}
+                  <span className="flex size-12 items-center justify-center rounded-xl border border-border bg-background">
+                    <LoaderCircle aria-hidden="true" className="size-6 animate-spin text-primary motion-reduce:animate-none" />
+                  </span>
+                  <p
+                    role="status"
+                    data-testid="remote-desktop-status"
+                    className="max-w-xs text-[20px] font-semibold leading-snug tracking-tight text-foreground"
                   >
-                    Cancel
-                  </Button>
+                    {reconnectingText()}
+                  </p>
                 </>
-              ) : null}
+              ) : (
+                <>
+                  <span className="flex size-12 items-center justify-center rounded-xl border border-border bg-background">
+                    {isErrorOverlay ? (
+                      <AlertCircle aria-hidden="true" className="size-6 text-destructive" />
+                    ) : canRetry ? (
+                      <Monitor aria-hidden="true" className="size-6 text-foreground/75" />
+                    ) : (
+                      <LoaderCircle aria-hidden="true" className="size-6 animate-spin text-primary motion-reduce:animate-none" />
+                    )}
+                  </span>
 
-              {canRetry ? (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant="default"
-                  className="pointer-events-auto mt-1 h-9 px-4 text-[12px] md:h-8"
-                  onClick={handleReconnect}
-                >
-                  Reconnect
-                </Button>
-              ) : null}
+                  <div className="space-y-1">
+                    <p className="text-[12px] font-medium text-foreground/75">{label}</p>
+                    {isErrorOverlay ? (
+                      <ErrorNote
+                        error={rdPlainError(
+                          session?.error ?? { code: "RD_CONNECT_FAILED", message: "" },
+                          "Couldn't connect to the remote desktop.",
+                        )}
+                        data-testid="remote-desktop-status"
+                        className="max-w-xs text-[15px] font-semibold leading-snug tracking-tight"
+                      />
+                    ) : (
+                      <p
+                        role="status"
+                        data-testid="remote-desktop-status"
+                        className={cn("max-w-xs text-[20px] font-semibold leading-snug tracking-tight", statusColor)}
+                      >
+                        {statusText}
+                      </p>
+                    )}
+                  </div>
+
+                  {!canRetry ? (
+                    <>
+                      <p className="text-[12.5px] text-foreground/75">
+                        {waitingForVideo
+                          ? "Connected. Waiting for the first frame."
+                          : "Establishing a secure session"}
+                      </p>
+                      <ol aria-label="Connection progress" className="flex items-center text-[12px] md:text-[11.5px]">
+                        <li
+                          aria-current={!waitingForVideo ? "step" : undefined}
+                          className={cn(
+                            "inline-flex items-center gap-1 rounded-full border px-3 py-1 font-medium",
+                            waitingForVideo
+                              ? "border-status-success-border/40 bg-status-success-container text-status-success-on"
+                              : "border-border bg-accent text-foreground",
+                          )}
+                        >
+                          {waitingForVideo ? <Check aria-hidden="true" className="size-3" /> : null}
+                          Connect
+                        </li>
+                        <li
+                          aria-hidden="true"
+                          className={cn(
+                            "h-px w-6 shrink-0 transition-colors",
+                            waitingForVideo ? "bg-status-success-border/60" : "bg-border",
+                          )}
+                        />
+                        <li
+                          aria-current={waitingForVideo ? "step" : undefined}
+                          className={cn(
+                            "inline-flex items-center gap-1 rounded-full border px-3 py-1 font-medium",
+                            waitingForVideo
+                              ? "border-border bg-accent text-foreground"
+                              : "border-border bg-background text-foreground/75",
+                          )}
+                        >
+                          First frame
+                        </li>
+                      </ol>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="mt-1 h-9 px-4 text-[12px] md:h-8"
+                        data-testid="rd-cancel-connect"
+                        onClick={handleDisconnect}
+                      >
+                        Cancel
+                      </Button>
+                    </>
+                  ) : null}
+
+                  {canRetry ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="default"
+                      className="pointer-events-auto mt-1 h-9 px-4 text-[12px] md:h-8"
+                      onClick={handleReconnect}
+                    >
+                      Reconnect
+                    </Button>
+                  ) : null}
+                </>
+              )}
             </div>
           </div>
         ) : null}
       </div>
 
       {/* In flow, not over the video: off macOS the native video window covers its whole box. */}
-      {status === "connected" && (meta?.inputUnavailable || meta?.inputAllowed === false) ? (
+      {status === "connected" && ownership.viewOnlyReason ? (
         <div
           role="status"
           data-testid="rd-view-only"
-          data-reason={meta.inputUnavailable ? "unavailable" : "not-allowed"}
-          className="shrink-0 border-t border-border/60 bg-background px-3 py-1.5 text-center text-[12.5px] leading-snug text-foreground"
+          data-reason={ownership.viewOnlyReason}
+          className="flex shrink-0 flex-wrap items-center justify-center gap-x-2 gap-y-1 border-t border-border/60 bg-background px-3 py-1.5 text-center text-[12.5px] leading-snug text-foreground"
         >
-          {meta.inputUnavailable
-            ? "View only: this machine cannot accept keyboard or mouse input. Check remote desktop hosting on that machine, then reconnect."
-            : "View only: keyboard and mouse control is not allowed on this connection."}
+          <span>{viewOnlyText(ownership.viewOnlyReason)}</span>
+          {ownership.canTake ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-testid="rd-view-only-take"
+              className="h-9 px-2.5 text-[12px] md:h-7 md:text-[11.5px]"
+              disabled={ownership.pending}
+              onClick={ownership.takeControl}
+            >
+              Take control
+            </Button>
+          ) : null}
         </div>
       ) : null}
     </div>

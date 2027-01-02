@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { ShieldCheck } from "lucide-react";
 
-import { AlertText, MicroButton } from "../primitives";
+import { ErrorNote } from "../../ui/ErrorNote";
+import { MicroButton } from "../primitives";
+import { errorDetail, plainError, userFacingError, type PlainError } from "../../../lib/userFacingError";
 import {
   extractVaultError,
   getVaultAudit,
@@ -13,14 +15,14 @@ import {
 type VerifyState =
   | { status: "idle" }
   | { status: "ok"; verification: VaultAuditVerification }
-  | { status: "failed"; code: string; message: string; seq?: number; reason?: string };
+  | { status: "failed"; text: string; detail: string | null; seq?: number };
 
 /** Read-only audit trail with an explicit chain verification. */
 export function VaultAuditSection() {
   const [entries, setEntries] = useState<VaultAuditEntry[]>([]);
   const [state, setState] = useState<VerifyState>({ status: "idle" });
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -29,7 +31,9 @@ export function VaultAuditSection() {
         if (!cancelled) setEntries(next);
       },
       (failure: unknown) => {
-        if (!cancelled) setError(describe(failure));
+        if (!cancelled) {
+          setError(auditError(failure, "Couldn't load the audit log."));
+        }
       },
     );
     return () => {
@@ -47,11 +51,17 @@ export function VaultAuditSection() {
         (failure: unknown) => {
           // A failed walk is either a tampered chain or an unreachable broker; both mean the
           // ledger cannot be trusted right now, so neither is reported as intact.
-          const { code, message, details } = extractVaultError(failure);
+          const { code, details } = extractVaultError(failure);
           const info = details && typeof details === "object" ? (details as Record<string, unknown>) : {};
           const seq = typeof info.seq === "number" ? info.seq : typeof info.errorSeq === "number" ? info.errorSeq : undefined;
           const reason = typeof info.reason === "string" ? info.reason : undefined;
-          setState({ status: "failed", code, message, seq, reason });
+          const baseDetail = errorDetail(failure);
+          const detailParts = [
+            baseDetail,
+            reason && (!baseDetail || !baseDetail.includes(reason)) ? reason : null,
+          ].filter(Boolean);
+          const text = verifyFailureText(code, failure);
+          setState({ status: "failed", text, detail: detailParts.join("\n") || null, seq });
         },
       )
       .finally(() => setBusy(false));
@@ -92,15 +102,23 @@ export function VaultAuditSection() {
           data-testid="vault-audit-unverified"
           className="rounded-md bg-status-warning-container p-2 text-[13px] text-status-warning-on"
         >
-          <p className="font-medium">The audit chain could not be verified ({state.code}).</p>
-          <p className="mt-0.5 break-words">{state.message}</p>
+          <p className="font-medium">{state.text}</p>
           {state.seq !== undefined ? (
-            <p data-testid="vault-audit-seq" className="mt-0.5">Broke at event {state.seq}.</p>
+            <p data-testid="vault-audit-seq" className="mt-0.5">
+              {`Broke at event ${state.seq}.`}
+            </p>
           ) : null}
-          {state.reason ? (
-            <p data-testid="vault-audit-reason" className="mt-0.5 break-words">Reason: {state.reason}</p>
+          <p className="mt-0.5">
+            Treat the audit log as untrusted and rotate affected secrets.
+          </p>
+          {state.detail ? (
+            <details className="mt-1 text-[12px] opacity-90">
+              <summary className="w-fit cursor-pointer select-none">Details</summary>
+              <p data-testid="error-detail" className="mt-1 whitespace-pre-wrap break-all font-mono">
+                {state.detail}
+              </p>
+            </details>
           ) : null}
-          <p className="mt-0.5">Treat the ledger as untrusted and rotate affected credentials.</p>
         </div>
       ) : null}
 
@@ -118,16 +136,39 @@ export function VaultAuditSection() {
         </ol>
       ) : null}
 
-      {error ? (
-        <AlertText>
-          {error}
-        </AlertText>
-      ) : null}
+      {error ? <ErrorNote error={error} className="text-[13px]" /> : null}
     </div>
   );
 }
 
-function describe(failure: unknown): string {
-  const { code, message } = extractVaultError(failure);
-  return message === code ? code : `${code}: ${message}`;
+function verifyFailureText(code: string, failure: unknown): string {
+  switch (code) {
+    case "AUDIT_TAMPER":
+      return "The audit chain could not be verified because a record does not match.";
+    case "BROKER_UNAVAILABLE":
+      return "The audit chain could not be verified because the vault service is not available right now.";
+    case "VAULT_UNAVAILABLE":
+      return "The audit chain could not be verified because the vault needs the desktop app.";
+    default:
+      return userFacingError(failure, {
+        lead: "The audit chain could not be verified.",
+      });
+  }
+}
+
+function auditError(failure: unknown, lead: string): PlainError {
+  switch (extractVaultError(failure).code) {
+    case "BROKER_UNAVAILABLE":
+      return {
+        text: "The vault service is not available right now.",
+        detail: errorDetail(failure),
+      };
+    case "VAULT_UNAVAILABLE":
+      return {
+        text: "The vault needs the desktop app.",
+        detail: errorDetail(failure),
+      };
+    default:
+      return plainError(failure, lead);
+  }
 }

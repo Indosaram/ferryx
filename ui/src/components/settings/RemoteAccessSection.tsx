@@ -1,5 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { AlertTriangle, ChevronDown, ChevronRight, Radio, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Radio, Trash2 } from "lucide-react";
 
 import {
   getAgentControlSettings,
@@ -17,10 +17,11 @@ import {
   useRemoteAccessState,
 } from "./remote/useRemoteAccessState";
 import { DEFAULT_RELAY_ORIGIN } from "../../lib/pairedHostInventory";
+import { plainError, type PlainError } from "../../lib/userFacingError";
 import { PhoneRelayNotice, phoneRelay } from "../PhoneRelayNotice";
-import { Alert, AlertDescription } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
 import { Switch } from "../ui/switch";
 import { SegmentedControl } from "../ui/SegmentedControl";
@@ -29,12 +30,8 @@ const DEFAULT_RELAY_PLACEHOLDER = DEFAULT_RELAY_ORIGIN;
 
 const ACCESS_DESCRIPTION = "Let your phone or other signed-in devices reach terminals on this computer.";
 
-const AGENT_CONTROL_WARNING = "Lets paired devices with a Control grant type into your terminals";
-
-function errorMessage(error: unknown, fallback: string): string {
-  if (error instanceof Error) return error.message;
-  if (error && typeof error === "object" && "message" in error && typeof error.message === "string") return error.message;
-  return fallback;
+function agentControlWarning(): string {
+  return "Lets paired devices with control access type into your terminals";
 }
 
 const ROLE_OPTIONS = [
@@ -68,7 +65,7 @@ function AccessFactsCard({ status, statusError }: {
   return (
     <SettingsGroup
       title="Access"
-      description="Current reachability and listener state reported by the local daemon."
+      description="Current reachability and listener state reported by the local background service."
     >
       {statusError || !status ? (
         <p className="px-4 py-3 text-[13px] text-muted-foreground">Access facts unavailable.</p>
@@ -106,7 +103,7 @@ function AccessFactsCard({ status, statusError }: {
 function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
   const [settings, setSettings] = useState<AgentControlSettings | null>(null);
   const [loadError, setLoadError] = useState(false);
-  const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<PlainError | string | null>(null);
   const [saving, setSaving] = useState(false);
   const [auditOpen, setAuditOpen] = useState(false);
 
@@ -124,13 +121,19 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
     try {
       setSettings(await setAgentControlSettings({ enabled, excludedDeviceIds }));
     } catch (error: unknown) {
-      setSaveError(errorMessage(error, "Failed to update agent control"));
+      setSaveError(plainError(error, "Couldn't update agent control."));
     } finally {
       setSaving(false);
     }
   };
 
-  if (loadError) return <AlertText className="mt-6">Agent control setting unavailable. Reopen this section to retry.</AlertText>;
+  if (loadError) {
+    return (
+      <AlertText className="mt-6">
+        Agent control setting unavailable. Reopen this section to retry.
+      </AlertText>
+    );
+  }
   if (!settings) return null;
 
   const excluded = new Set(settings.excludedDeviceIds);
@@ -145,7 +148,7 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
   return (
     <section aria-label="Agent control">
       <SettingsGroup title="Agent control">
-        <SettingRow label="Allow agent control" description={AGENT_CONTROL_WARNING}>
+        <SettingRow label="Allow agent control" description={agentControlWarning()}>
           <Switch
             id="agent-control-enable"
             aria-label="Agent control"
@@ -154,12 +157,14 @@ function AgentControlCard({ devices }: { devices: DeviceInfo[] }) {
             onCheckedChange={(checked) => void save(checked, settings.excludedDeviceIds)}
           />
         </SettingRow>
-        {saveError ? <AlertText className="px-4 py-2">{saveError}</AlertText> : null}
+        {saveError ? <ErrorNote error={saveError} className="px-4 py-2" /> : null}
         {settings.enabled || controlDevices.length > 0 ? (
           <div className="space-y-1.5 border-b border-border/50 px-4 py-3">
             <div className="text-[13px] font-medium text-foreground">Excluded devices</div>
             {controlDevices.length === 0 ? (
-              <p className="text-[12px] text-muted-foreground">No paired devices with a Control grant.</p>
+              <p className="text-[12px] text-muted-foreground">
+                No paired devices with control access.
+              </p>
             ) : (
               <ul aria-label="Agent control devices" className="space-y-1.5">
                 {controlDevices.map((dev) => {
@@ -246,8 +251,7 @@ function GatewayReadiness({ status }: { readonly status: RemoteGatewayStatus }) 
       className={`gap-1.5 rounded-full px-2 py-0.5 text-[12px] font-medium ${
         ready
           ? "border-status-success-border/40 bg-status-success-container text-status-success"
-          : "border-status-warning-border/40 bg-status-warning-container text-status-warning"
-      }`}
+          : "border-status-warning-border/40 bg-status-warning-container text-status-warning"}`}
     >
       <span aria-hidden="true" className={`size-1.5 rounded-full ${ready ? "bg-status-success" : "bg-status-warning"}`} />
       {label}
@@ -278,7 +282,7 @@ export function RemoteAccessSection({
   const { status, devices, loading, appliedRelayUrl, statusError, devicesError, autoTrust, autoTrustBusy } = useRemoteAccessState();
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [roleBusyId, setRoleBusyId] = useState<string | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<PlainError | string | null>(null);
   const [relayUrl, setRelayUrl] = useState(appliedRelayUrl);
   const [relayUrlDirty, setRelayUrlDirty] = useState(false);
 
@@ -291,7 +295,7 @@ export function RemoteAccessSection({
     try {
       await setAutoTrustDisabled(!enabled);
     } catch (error: unknown) {
-      setActionError(error instanceof Error ? error.message : "Failed to update automatic trust");
+      setActionError(plainError(error, "Couldn't update automatic trust."));
     }
   };
 
@@ -300,7 +304,7 @@ export function RemoteAccessSection({
     try {
       await toggleRemoteAccess(enabled, relayUrl);
     } catch (error: unknown) {
-      setActionError(errorMessage(error, "Failed to update remote access"));
+      setActionError(plainError(error, "Couldn't update remote access."));
     }
   };
 
@@ -310,7 +314,7 @@ export function RemoteAccessSection({
       await applyRelayUrl(url);
       setRelayUrlDirty(false);
     } catch (error: unknown) {
-      setActionError(errorMessage(error, "Failed to apply relay URL"));
+      setActionError(plainError(error, "Couldn't apply the relay URL."));
     }
   };
 
@@ -319,7 +323,7 @@ export function RemoteAccessSection({
     try {
       await switchToLocalNetwork();
     } catch (error: unknown) {
-      setActionError(errorMessage(error, "Failed to switch to local network"));
+      setActionError(plainError(error, "Couldn't switch to the local network."));
     }
   };
 
@@ -338,7 +342,7 @@ export function RemoteAccessSection({
     try {
       await setDevicePermission(dev.id, permission);
     } catch (error: unknown) {
-      setActionError(errorMessage(error, "Failed to change the device role"));
+      setActionError(plainError(error, "Couldn't change the device role."));
     } finally {
       setRoleBusyId(null);
     }
@@ -348,12 +352,12 @@ export function RemoteAccessSection({
     setActionError(null);
     try {
       if (!await revokeDevice(deviceId)) {
-        setActionError("Could not revoke device. Refresh and retry.");
+        setActionError("Couldn't revoke the device. Refresh and try again.");
         return;
       }
       setConfirmRevokeId(null);
     } catch (error: unknown) {
-      setActionError(error instanceof Error ? error.message : "Failed to revoke device");
+      setActionError(plainError(error, "Couldn't revoke the device."));
     }
   };
 
@@ -385,13 +389,10 @@ export function RemoteAccessSection({
     return (
       <section aria-label="Relay and trust settings" className="space-y-7">
         {actionError ? (
-          <Alert
-            variant="destructive"
-            className="flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[12px] text-destructive [&>svg]:static [&>svg~*]:pl-0"
-          >
-            <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-            <AlertDescription className="text-[12px] leading-normal">{actionError}</AlertDescription>
-          </Alert>
+          <ErrorNote
+            error={actionError}
+            className="rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[12px] leading-normal"
+          />
         ) : null}
 
         <SettingsGroup
@@ -486,13 +487,10 @@ export function RemoteAccessSection({
       ) : null}
 
       {actionError ? (
-        <Alert
-          variant="destructive"
-          className="mb-4 flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[12px] text-destructive [&>svg]:static [&>svg~*]:pl-0"
-        >
-          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-          <AlertDescription className="text-[12px] leading-normal">{actionError}</AlertDescription>
-        </Alert>
+        <ErrorNote
+          error={actionError}
+          className="mb-4 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[12px] leading-normal"
+        />
       ) : null}
 
       <SettingsGroup

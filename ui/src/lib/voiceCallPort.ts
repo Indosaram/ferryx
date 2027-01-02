@@ -55,10 +55,22 @@ function decodeJson(body: Uint8Array | string): unknown {
   }
 }
 
-function failureOf(body: Uint8Array | string): string {
-  const data = decodeJson(body) as { error?: { message?: unknown }; message?: unknown } | null;
+export type VoicePortError = Error & { code: string; status?: number };
+
+function voicePortError(code: string, message: string, status?: number): VoicePortError {
+  const err = new Error(message) as VoicePortError;
+  err.code = code;
+  if (status !== undefined) err.status = status;
+  return err;
+}
+
+function failureOf(body: Uint8Array | string, status: number): VoicePortError {
+  const data = decodeJson(body) as { error?: { code?: unknown; message?: unknown }; code?: unknown; message?: unknown } | null;
+  const rawCode = data?.error?.code ?? data?.code;
+  const code = typeof rawCode === "string" && rawCode.trim() ? rawCode.trim() : `HTTP_${status}`;
   const message = data?.error?.message ?? data?.message;
-  return typeof message === "string" && message.trim() ? message : "The supervisor's voice is unreachable.";
+  const text = typeof message === "string" && message.trim() ? message : "That didn't go through.";
+  return voicePortError(code, text, status);
 }
 
 /**
@@ -101,15 +113,17 @@ function createVoicePort(transport: VoiceTransport): VoiceCallPort {
 
     record: async (take: TakeOptions) => {
       const Ctor = audioContextCtor();
-      if (!Ctor) throw new Error("This WebView has no audio capture support.");
-      if (!navigator.mediaDevices?.getUserMedia) throw new Error("This WebView has no microphone API.");
+      if (!Ctor) throw voicePortError("VOICE_AUDIO_UNSUPPORTED", "This WebView has no audio capture support.");
+      if (!navigator.mediaDevices?.getUserMedia) {
+        throw voicePortError("VOICE_MIC_UNSUPPORTED", "This WebView has no microphone API.");
+      }
       let opened: MediaStream;
       try {
         opened = await navigator.mediaDevices.getUserMedia({
           audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true },
         });
       } catch {
-        throw new Error("The microphone was refused. Allow it in system settings, or type the request.");
+        throw voicePortError("VOICE_MIC_REFUSED", "The microphone was refused. Allow it in system settings, or type the request.");
       }
       stream = opened;
       const ctx = new Ctor();
@@ -143,7 +157,7 @@ function createVoicePort(transport: VoiceTransport): VoiceCallPort {
       muted.connect(ctx.destination);
       await done;
 
-      if (!gate.heard) throw new Error("nothing-recorded");
+      if (!gate.heard) throw voicePortError("NOTHING_RECORDED", "nothing-recorded");
       const mono = resample(gate.samples(), rate, take.sampleRate);
       return base64(encodeWav(toInt16(mono), take.sampleRate));
     },
@@ -167,7 +181,7 @@ function createVoicePort(transport: VoiceTransport): VoiceCallPort {
       audio = element;
       await new Promise<void>((resolve, reject) => {
         element.onended = () => resolve();
-        element.onerror = () => reject(new Error("The spoken reply could not be played."));
+        element.onerror = () => reject(voicePortError("VOICE_PLAYBACK_FAILED", "The spoken reply could not be played."));
         void element.play().catch(reject);
       });
       releasePlayback();
@@ -197,7 +211,7 @@ export function remoteVoicePort(fetchLike: VoiceFetch): VoiceCallPort {
   const call = async (path: string, init?: { method?: string; body?: string }) => {
     const headers = init?.body === undefined ? undefined : { "Content-Type": "application/json" };
     const res = await fetchLike(path, init?.body === undefined ? undefined : { method: init.method, headers, body: init.body });
-    if (res.status < 200 || res.status >= 300) throw new Error(failureOf(res.body));
+    if (res.status < 200 || res.status >= 300) throw failureOf(res.body, res.status);
     return decodeJson(res.body);
   };
   return createVoicePort({

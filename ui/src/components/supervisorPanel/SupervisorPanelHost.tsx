@@ -11,7 +11,6 @@ import type { PanelEvent, PanelSnapshot, SessionRef } from '../../lib/supervisor
 import { desktopPanelActions } from '../../lib/supervisorPanel/desktopActions';
 import { desktopSessionTriagePort } from '../../lib/supervisorPanel/desktopTriagePort';
 import { useSessionTriage, type SessionTriagePort } from '../../lib/supervisorPanel/usePanelAttention';
-import { emptyPanelSnapshot } from '../../lib/supervisorPanel/emptySnapshot';
 import { applyPanelEvent, buildPanelView } from '../../lib/supervisorPanel/model';
 import { legacyGoalsBySession } from '../../lib/supervisorPanel/legacyGoals';
 import { loadDesktopTranscriptPage, type TranscriptPageLoader } from '../../lib/supervisorPanel/transcript';
@@ -23,8 +22,9 @@ import { isStandbyRole } from '../../lib/supervisorModel';
 import type { SupervisorCallResult, UnifiedSupervisorClient } from '../../lib/unifiedSupervisor';
 import { getSupervisorPanel, getSupervisorPrs, listWorktrees, onSupervisorPanelEvent } from '../../lib/tauri';
 import { createSupervisorChatClient, desktopChatTransport, type SupervisorChatClient } from '../../lib/supervisorChat';
-import { supervisorHolderAwayText, useHeldMessageDelivery } from '../../lib/supervisorPaneChat';
-import { appLanguage, tr } from '../../mail/app/i18n/language';
+import { isSupervisorConnectionFailure, useReconnectRetry } from '../../lib/supervisorConnection';
+import { useHeldMessageDelivery } from '../../lib/supervisorPaneChat';
+import { tr } from '../../mail/app/i18n/language';
 import type { PrLane } from '../../lib/supervisorPanel/contract';
 import { buildPrLaneView, prChecksByNumber, type WorktreeOnBranch } from '../../lib/supervisorPanel/prLane';
 import type { DecisionShelfItem } from '../../remote/chat/DockedDecisionShelf';
@@ -37,13 +37,14 @@ import { SUPERVISOR_COPY, undoneNotice } from './copy';
 import { FeedbackLine, OverflowMenu, useLanePause, useSupervisorControls } from './controls';
 import { useDesktopSecretRequest } from './DesktopSecretRequest';
 import { DesktopSupervisorWorkspace } from './DesktopSupervisorWorkspace';
-import { awayBotText, HolderBanner, holderFailureOf, holderFailureText, holderMenuItems, holderName, showsHolderSupervisor, type HolderFailure } from './HolderBanner';
-import { LeaseNotices, StandbyCard, useStandbyLease, type LeaseAdoptResult } from './LeaseStatus';
+import { HolderAdopt, holderMenuItems, showsHolderSupervisor } from './HolderAdopt';
+import { AdoptableGoalsCard, LeaseNotices, useStandbyLease, type LeaseAdoptResult } from './LeaseStatus';
 import { LiveDecision } from './LiveDecision';
 import { logLine, PanelSurface } from './PanelSurface';
 import { PrSection } from './PrSection';
 import { triageControlsFor, triageMenuItems } from './Rows';
 import { SupervisorEvent } from './SupervisorEvent';
+import { SupervisorReconnecting } from './SupervisorReconnecting';
 import { activeRuleCount, SupervisorRulesList } from './SupervisorRulesList';
 import { SupervisorSidePanel } from './SupervisorSidePanel';
 import { desktopVoicePort } from '../../lib/voiceCallPort';
@@ -104,14 +105,11 @@ export type SupervisorPanelHostProps = {
   trafficLightClearancePx?: number;
 };
 
-const READ_ERROR = "Couldn't read the supervisor.";
-
-/** `actions` with every refused write that names an out-of-reach holder reported to `onFailure`. */
-function watchHolderFailures(actions: PanelActions, onFailure: (failure: HolderFailure) => void): PanelActions {
+/** `actions` with every write that could not reach the supervisor reported to `onLost`. */
+function watchLostWrites(actions: PanelActions, onLost: (error?: unknown) => void): PanelActions {
   const watch = async (call: Promise<PanelActionResult>): Promise<PanelActionResult> => {
     const result = await call;
-    const failure = result.ok ? null : holderFailureOf(result);
-    if (failure) onFailure(failure);
+    if (!result.ok && isSupervisorConnectionFailure(result)) onLost(result);
     return result;
   };
   const { handOffPr } = actions;
@@ -130,17 +128,13 @@ function watchHolderFailures(actions: PanelActions, onFailure: (failure: HolderF
 
 /**
  * The same for the supervisor client the call button drives: its goal, hand-over and lane
- * lifecycle requests (and memory writes) go to the holder too, and a refusal for being out of
- * reach turns the view read-only like any other write.
+ * lifecycle requests (and memory writes) go to the holder too, and one that could not reach it
+ * makes the panel reconnect like any other write.
  */
-export function watchClientHolderFailures(
-  client: UnifiedSupervisorClient,
-  onFailure: (failure: HolderFailure) => void,
-): UnifiedSupervisorClient {
+export function watchClientLostWrites(client: UnifiedSupervisorClient, onLost: (error?: unknown) => void): UnifiedSupervisorClient {
   const watch = async (call: Promise<SupervisorCallResult>): Promise<SupervisorCallResult> => {
     const result = await call;
-    const failure = result.kind === 'error' ? holderFailureOf(result) : null;
-    if (failure) onFailure(failure);
+    if (result.kind === 'error' && isSupervisorConnectionFailure(result)) onLost(result);
     return result;
   };
   return {
@@ -152,13 +146,13 @@ export function watchClientHolderFailures(
 
 async function adoptResult(call: Promise<SupervisorCallResult>): Promise<LeaseAdoptResult> {
   const result = await call;
-  return result.kind === 'ok' ? { kind: 'ok' } : { kind: 'error', message: result.message };
+  return result.kind === 'ok' ? { kind: 'ok' } : { kind: 'error', message: result.message, ...(result.code ? { code: result.code } : {}) };
 }
 
 /**
  * The left sidebar's Supervisor: loads the panel snapshot, folds in panel.* events through the
- * shared reducer and composes the shared PanelSurface. Until the backend answers (older build,
- * no hub) it shows the setup state instead of failing; writes the build lacks report failure.
+ * shared reducer and composes the shared PanelSurface. While the supervisor does not answer, or
+ * moves, it shows a reconnecting spinner beside the last view and reads again by itself.
  */
 export function SupervisorPanelHost({
   onFocusSession,
@@ -195,9 +189,9 @@ export function SupervisorPanelHost({
   const chat = useMemo(() => ({ client: chatClient ?? createSupervisorChatClient(desktopChatTransport()) }), [chatClient]);
   // When the panel last heard from the supervisor, and whether the last read failed.
   const [heardAtMs, setHeardAtMs] = useState<number | null>(null);
-  const [readError, setReadError] = useState<string | null>(null);
-  // A read the holder of a standby refused because it is out of reach; the banner says why.
-  const [readFailure, setReadFailure] = useState<HolderFailure | null>(null);
+  // The last read got no answer, or a write could not reach the supervisor: read again until it does.
+  const [lost, setLost] = useState(false);
+  const [lastError, setLastError] = useState<unknown>(null);
   // The lease (role and holder) the panel in `snapshot` was read under; null until a read lands.
   // A view read under another holder is never shown as the current one's.
   const [readKey, setReadKey] = useState<string | null>(null);
@@ -247,35 +241,32 @@ export function SupervisorPanelHost({
     const seq = (reloadSeq.current += 1);
     const startedUnder = leaseKeyNowRef.current;
     const isStale = () => reloadSeq.current !== seq || leaseKeyNowRef.current !== startedUnder;
-    let stale = false;
-    load()
-      .then(
-        (initial) => {
-          stale = isStale();
-          if (!disposed && !stale) {
-            setReadError(null);
-            setReadFailure(null);
-            setReadKey(leaseKeyNowRef.current);
-            setHeardAtMs(nowRef.current());
-          }
-          return initial;
-        },
-        (error: unknown) => {
-          stale = isStale();
-          if (!disposed && !stale) {
-            setReadError(READ_ERROR);
-            setReadFailure(holderFailureOf(error));
-          }
-          return emptyPanelSnapshot();
-        },
-      )
-      .then((initial) => {
+    load().then(
+      (initial) => {
         if (disposed) return;
         loaded = true;
         const pending = early.splice(0);
-        if (stale) setSnapshot((current) => (current ? pending.reduce(applyPanelEvent, current) : current));
-        else setSnapshot(pending.reduce(applyPanelEvent, initial));
-      });
+        if (isStale()) {
+          setSnapshot((current) => (current ? pending.reduce(applyPanelEvent, current) : current));
+          return;
+        }
+        setLost(false);
+        setLastError(null);
+        setReadKey(leaseKeyNowRef.current);
+        setHeardAtMs(nowRef.current());
+        setSnapshot(pending.reduce(applyPanelEvent, initial));
+      },
+      (err) => {
+        if (disposed) return;
+        // What arrived meanwhile is in the next read, which the retry below makes.
+        loaded = true;
+        early.length = 0;
+        if (!isStale()) {
+          setLastError(err);
+          setLost(true);
+        }
+      },
+    );
 
     return () => {
       disposed = true;
@@ -352,48 +343,50 @@ export function SupervisorPanelHost({
   // read keeps what is on screen.
   const reload = useCallback(() => {
     const seq = (reloadSeq.current += 1);
-    loadRef.current().then(
+    const read = loadRef.current().then(
       (next) => {
         if (reloadSeq.current !== seq) return;
         setSnapshot(next);
-        setReadError(null);
-        setReadFailure(null);
+        setLost(false);
+        setLastError(null);
         setReadKey(leaseKeyNowRef.current);
         setHeardAtMs(nowRef.current());
       },
-      (error: unknown) => {
-        if (reloadSeq.current !== seq) return;
-        setReadError(READ_ERROR);
-        setReadFailure(holderFailureOf(error));
+      (err) => {
+        if (reloadSeq.current === seq) {
+          setLastError(err);
+          setLost(true);
+        }
       },
     );
     refreshPrs();
+    return read;
   }, [refreshPrs]);
 
 
-  // A write the holder of a standby refused because it is out of reach turns the view read-only
-  // and reads the hub again, the same as a refused read.
+  // A write that could not reach the supervisor reads the hub and the panel again, the same as a
+  // read that got no answer.
   const refreshHubRef = useRef(refreshHub);
   refreshHubRef.current = refreshHub;
   // A resync naming one session says only that row is stale: the lease and the holder view did
   // not change, so only the panel is read again.
   resyncRef.current = (event) => {
     if (!event.sessionRef) void refreshHubRef.current();
-    reload();
+    void reload();
   };
-  const onHolderFailure = useCallback((failure: HolderFailure) => {
-    setReadFailure(failure);
-    void refreshHubRef.current();
+  const onLost = useCallback((err?: unknown) => {
+    if (err !== undefined) setLastError(err);
+    setLost(true);
   }, []);
   const actions = useMemo(
-    () => watchHolderFailures(actionsFor({ openSession: onFocusSession, onChanged: reload }), onHolderFailure),
-    [actionsFor, onFocusSession, reload, onHolderFailure],
+    () => watchLostWrites(actionsFor({ openSession: onFocusSession, onChanged: () => void reload() }), onLost),
+    [actionsFor, onFocusSession, reload, onLost],
   );
   const unifiedClient = useMemo(
-    () => watchClientHolderFailures(unifiedClientProp, onHolderFailure),
-    [unifiedClientProp, onHolderFailure],
+    () => watchClientLostWrites(unifiedClientProp, onLost),
+    [unifiedClientProp, onLost],
   );
-  const triagePort = useMemo(() => triagePortFor({ onChanged: reload }), [triagePortFor, reload]);
+  const triagePort = useMemo(() => triagePortFor({ onChanged: () => void reload() }), [triagePortFor, reload]);
   const triage = useSessionTriage(triagePort, snapshot?.sessions);
   const { apply: applyTriage } = triage;
   const [defaultVoicePort] = useState<VoiceCallPort | null>(() => (voicePortProp === undefined ? desktopVoicePort() : null));
@@ -409,7 +402,7 @@ export function SupervisorPanelHost({
   const hubPending = awaitingFirst && !bot?.heldBy;
 
   // A view is the holder's that served it: when the lease moves (or this computer takes it) the
-  // previous holder's panel, read time and failure are dropped and the panel is read again.
+  // previous holder's panel and read time are dropped and the panel is read again.
   const leaseKey = `${hub.hub.role ?? ''}:${holderMachineId ?? ''}`;
   leaseKeyNowRef.current = leaseKey;
   const fromRead = readKey === leaseKey;
@@ -418,8 +411,7 @@ export function SupervisorPanelHost({
     if (leaseKeyRef.current === leaseKey) return;
     leaseKeyRef.current = leaseKey;
     setHeardAtMs(null);
-    setReadFailure(null);
-    reload();
+    void reload();
   }, [leaseKey, reload]);
 
   useEffect(() => {
@@ -457,54 +449,41 @@ export function SupervisorPanelHost({
 
   // A standby paired to the holder shows the holder's supervisor. When the holder could not be
   // read (the hub's holder view or this panel's own read says so) the last view read stays on
-  // screen read-only. A routine events reconnect is neither, so it never flashes the banner.
+  // screen read-only. A routine events reconnect is neither, so it never shows the spinner.
   const holderShown = showsHolderSupervisor(hub.hub);
   // A bot read on the machine that holds it: nothing is queued here for it, and what only this
-  // computer's hub offers is not shown. It has no holder view here, so its own refused read is
+  // computer's hub offers is not shown. It has no holder view here, so its own unanswered read is
   // what says the holder is out of reach.
   const awayBot = bot?.heldBy ? bot.name : null;
-  const holder = bot?.heldBy ?? holderName(hub.hub);
-  const holderFailure = holderShown ? (readFailure ?? hub.hub.holderView?.error ?? null) : awayBot ? readFailure : null;
+  const standbyCard = isStandbyRole(hub.hub.role) && !holderShown;
+  const reconnecting = standbyCard || lost || (holderShown && Boolean(hub.hub.holderView?.error));
+  const unpairedError =
+    isStandbyRole(hub.hub.role) && hub.hub.holderPairing && hub.hub.holderPairing !== 'paired'
+      ? {
+          code: 'SUPERVISOR_HOLDER_REPAIR_REQUIRED',
+          ...(bot?.heldBy ? { details: { hostLabel: bot.heldBy } } : {}),
+        }
+      : undefined;
+  const reconnectingError = unpairedError ?? (holderShown ? hub.hub.holderView?.error : undefined) ?? lastError;
+  // Writes for another machine's supervisor wait until it answers again.
+  const readOnly = reconnecting && (holderShown || awayBot !== null);
+  useReconnectRetry(reconnecting && isVisible, () => Promise.all([refreshHub(), reload()]));
   // The base view (the holder's last one read while this panel has none of its own, else this
   // panel's read), with the owner's pending triage marks painted on.
   // Before anything was read from another machine's bot, the empty view would offer to turn it on.
   const unread = hubPending || (awayBot !== null && readKey === null);
   const baseSnapshot = unread ? null : holderShown && !fromRead ? store.getLastPanelSnapshot(holderMachineId) : snapshot;
   const shownSnapshot = useMemo(() => (baseSnapshot ? applyTriage(baseSnapshot) : null), [baseSnapshot, applyTriage]);
-  const shownReadError = holderFailure ? null : readError;
-  const standbyCard = isStandbyRole(hub.hub.role) && !holderShown;
   const adopt = (goalIds: readonly string[]) => adoptResult(adoptArchived(goalIds));
   const lease = useStandbyLease(adopt);
-  // While the holder is out of reach, the supervisor chat holds messages here; the banner counts them
-  // and they are offered to the holder again even while no chat is open.
-  const held = useHeldMessageDelivery(chat.client, appLanguage());
-  const retry = useCallback(() => {
-    void refreshHub();
-    reload();
-  }, [refreshHub, reload]);
-  // One time for the banner and the header: while the holder is out of reach it is when this
-  // panel last read the holder, or, before any read here, when the hub last reached it.
-  const holderTimeMs = holderFailure ? (fromRead ? heardAtMs : (hub.hub.holderView?.reachedAtMs ?? null)) : heardAtMs;
+  // Messages the supervisor chat holds here are offered to the holder again even while no chat is open.
+  useHeldMessageDelivery(chat.client);
   const here = bot?.heldBy ?? 'This computer';
-  const holderBanner = (variant: 'strip' | 'card') =>
-    holderShown || (awayBot && holderFailure) ? (
-      <HolderBanner
-        holder={holder}
-        failure={holderFailure}
-        reachedAtMs={holderTimeMs}
-        showingLast={shownSnapshot !== null}
-        onRetry={retry}
-        lease={lease}
-        variant={variant}
-        row={variant === 'card' ? { adoptable: hub.hub.adoptable ?? [] } : undefined}
-        heldCount={holderFailure !== null ? held : 0}
-        awayText={awayBot && holderFailure ? awayBotText(awayBot, holder, holderFailure) : undefined}
-      />
-    ) : null;
+  const adoptRow = holderShown ? <HolderAdopt lease={lease} adoptable={hub.hub.adoptable ?? []} /> : null;
   // The voice call runs on this computer's hub, so a bot held elsewhere has none.
   const call = awayBot
     ? null
-    : lastUnified && !holderFailure
+    : lastUnified && !readOnly
       ? { view: lastUnified, client: unifiedClient, projectId: lastUnified.projects[0]?.projectId ?? null }
       : undefined;
   const sidebarChatClient = chatClient ?? (typeof isTauri === 'function' && isTauri() ? chat.client : null);
@@ -536,18 +515,7 @@ export function SupervisorPanelHost({
   const sidebarLanes = useLanePause(actions, sidebarControls.feedback);
   const sidebarSecretRequestFor = useDesktopSecretRequest(shownSnapshot, triagePort);
   if (layout === 'workspace') {
-    const standby = standbyCard ? (
-      <StandbyCard
-        hub={hub.hub}
-        here={here}
-        adoptArchived={adopt}
-      />
-    ) : undefined;
-    const offlineText = !holderFailure
-      ? null
-      : awayBot
-        ? awayBotText(awayBot, holder, holderFailure)
-        : holderFailureText(holderFailure.code, holder);
+    const standby = standbyCard ? <AdoptableGoalsCard hub={hub.hub} here={here} adoptArchived={adopt} /> : undefined;
     return (
       <DesktopSupervisorWorkspace
         snapshot={shownSnapshot}
@@ -568,26 +536,18 @@ export function SupervisorPanelHost({
         messengers={hub.hub.role === 'standby' ? undefined : hub.hub.messengers}
         transcript={transcript}
         voicePort={awayBot ? null : resolvedVoicePort}
-        connection={{
-          updatedAtMs: holderTimeMs,
-          error: shownSnapshot || !offlineText ? shownReadError : offlineText,
-          onRetry: holderShown || awayBot ? retry : reload,
-        }}
+        connection={{ updatedAtMs: heardAtMs, reconnecting, error: reconnectingError }}
         trafficLightClearancePx={trafficLightClearancePx}
-        holder={holderBanner('strip')}
+        holder={holderShown ? <HolderAdopt lease={lease} adoptable={[]} /> : null}
         menuItems={holderShown ? holderMenuItems(hub.hub, lease) : undefined}
-        readOnly={holderFailure !== null}
+        readOnly={readOnly}
         visible={isVisible}
-        chat={{
-          ...chat,
-          ...(awayBot && holderFailure ? { holderUnavailableReason: awayBotText(awayBot, holder, holderFailure) } : {}),
-        }}
+        chat={chat}
       />
     );
   }
 
   if (sidebarUsesChat && sidebarChatClient && shownSnapshot && sidebarView) {
-    const readOnlySidebar = holderFailure !== null;
     const { feedback: sidebarFeedback } = sidebarControls;
     const sessionByRef = new Map(shownSnapshot.sessions.map((session) => [session.sessionRef, session] as const));
     const decisionItems: DecisionShelfItem[] = sidebarView.decisions.map((decision) => ({
@@ -598,7 +558,7 @@ export function SupervisorPanelHost({
       tone: decision.blocking ? 'danger' : 'warning',
       kind: decision.origin === 'inboxAsk' || decision.origin === 'inboxSecret' ? 'question' : 'approval',
       content: (
-        <fieldset disabled={readOnlySidebar} className="m-0 min-w-0 border-0 p-0">
+        <fieldset disabled={readOnly} className="m-0 min-w-0 border-0 p-0">
           <LiveDecision
             decision={decision}
             actions={actions}
@@ -626,7 +586,7 @@ export function SupervisorPanelHost({
           atMs,
           open: true,
           node: (
-            <SupervisorEvent label={label} tone={row.waiting ? 'warning' : undefined} atMs={atMs} disabled={readOnlySidebar}>
+            <SupervisorEvent label={label} tone={row.waiting ? 'warning' : undefined} atMs={atMs} disabled={readOnly}>
               <SessionFeedCard
                 row={row}
                 goal={goal}
@@ -665,7 +625,7 @@ export function SupervisorPanelHost({
           atMs: entry.createdAtMs,
           open: true,
           node: (
-            <SupervisorEvent label="working on it" atMs={entry.createdAtMs} disabled={readOnlySidebar}>
+            <SupervisorEvent label="working on it" atMs={entry.createdAtMs} disabled={readOnly}>
               <HandlingFeedCard
                 entry={entry}
                 title={session?.title}
@@ -680,7 +640,7 @@ export function SupervisorPanelHost({
         key: 'log:' + entry.id,
         atMs: entry.createdAtMs,
         node: (
-          <SupervisorEvent compact disabled={readOnlySidebar}>
+          <SupervisorEvent compact disabled={readOnly}>
             <ol className="flex flex-col">
               <LogLine line={logLine(entry, tick)} onUndo={undo} />
             </ol>
@@ -690,23 +650,11 @@ export function SupervisorPanelHost({
     ];
     const sidebarBanner = (
       <>
-        {shownReadError ? (
-          <p role="alert" data-testid="supervisor-read-error" className="flex items-center gap-2 text-xs text-status-warning">
-            <span className="min-w-0 flex-1">{shownReadError}</span>
-            <button
-              type="button"
-              onClick={holderShown ? retry : reload}
-              className="shrink-0 rounded-md px-2 py-1 font-medium text-chat-foreground hover:bg-chat-row-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            >
-              {tr("Try again", "다시 시도")}
-            </button>
-          </p>
-        ) : null}
         <LeaseNotices hub={hub.hub} here={here} />
-        {holderBanner('card')}
+        {adoptRow}
         <FeedbackLine feedback={sidebarFeedback} />
         {sidebarView.paused ? (
-          <PausedNotice disabled={sidebarControls.pausing || readOnlySidebar} onResume={() => void sidebarControls.togglePause()} />
+          <PausedNotice disabled={sidebarControls.pausing || readOnly} onResume={() => void sidebarControls.togglePause()} />
         ) : null}
         {sidebarView.unsupervisedHosts ? <UnsupervisedNotice text={sidebarView.unsupervisedHosts} /> : null}
         <BlockerSummary blockers={sidebarView.blockers.filter((line) => line.kind === 'stalled')} onOpen={(ref) => actions.openSession(ref)} />
@@ -714,7 +662,15 @@ export function SupervisorPanelHost({
     );
     const sidebarHeaderActions = (
       <>
-        {call ? <SupervisorCallButton variant="icon" view={call.view} client={call.client} projectId={call.projectId} /> : null}
+        {call !== null ? (
+          <SupervisorCallButton
+            variant="icon"
+            disabled={!call}
+            view={call?.view ?? null}
+            client={call?.client ?? null}
+            projectId={call?.projectId ?? null}
+          />
+        ) : null}
         <Button
           type="button"
           size="sm"
@@ -738,7 +694,7 @@ export function SupervisorPanelHost({
             {
               label: sidebarView.paused ? SUPERVISOR_COPY.resume : SUPERVISOR_COPY.pause,
               icon: sidebarView.paused ? <Play aria-hidden className="size-3.5" /> : <Pause aria-hidden className="size-3.5" />,
-              disabled: sidebarControls.pausing || readOnlySidebar,
+              disabled: sidebarControls.pausing || readOnly,
               onSelect: () => void sidebarControls.togglePause(),
             },
             ...(holderShown ? holderMenuItems(hub.hub, lease) : []),
@@ -764,16 +720,11 @@ export function SupervisorPanelHost({
           decisionItems={decisionItems}
           onOpenSession={awayBot ? undefined : onFocusSession}
           supervisorSession={awayBot ? undefined : (verb) => desktopSupervisorSession(verb, sidebarChatClient.botId)}
-          voicePort={awayBot || readOnlySidebar ? null : resolvedVoicePort}
+          voicePort={awayBot || readOnly ? null : resolvedVoicePort}
           active={isVisible}
           readOnly={false}
-          holderUnavailableReason={
-            awayBot && holderFailure
-              ? awayBotText(awayBot, holder, holderFailure)
-              : readOnlySidebar
-                ? supervisorHolderAwayText(appLanguage())
-                : null
-          }
+          reconnecting={reconnecting}
+          reconnectingError={reconnectingError}
           className="min-h-0 flex-1"
         />
         <SupervisorSidePanel
@@ -781,7 +732,7 @@ export function SupervisorPanelHost({
           onOpenChange={setSidebarDetailsOpen}
           forceSheet
           client={sidebarChatClient}
-          readOnly={readOnlySidebar}
+          readOnly={readOnly}
           computerLabel={here}
           activityContent={
             <>
@@ -808,29 +759,17 @@ export function SupervisorPanelHost({
     >
       {switcher ? <div className="flex min-w-0 justify-end pb-1">{switcher}</div> : null}
       {standbyCard ? (
-        // Another computer holds the account supervisor lease and this one cannot show it: it
-        // never offers to turn a second supervisor on, nor to move the one there is.
-        <StandbyCard
-          hub={hub.hub}
-          here={here}
-          adoptArchived={adopt}
-        />
+        // Another computer holds the account supervisor lease and this one cannot show it yet: it
+        // never offers to turn a second supervisor on.
+        <div className="flex min-h-full flex-col gap-3">
+          <SupervisorReconnecting fill error={reconnectingError} />
+          <AdoptableGoalsCard hub={hub.hub} here={here} adoptArchived={adopt} />
+        </div>
       ) : shownSnapshot ? (
         <div className="flex flex-col gap-3">
-          {shownReadError ? (
-            <p role="alert" data-testid="supervisor-read-error" className="flex items-center gap-2 text-status-warning">
-              <span className="min-w-0 flex-1">{shownReadError}</span>
-              <button
-                type="button"
-                onClick={holderShown ? retry : reload}
-                className="shrink-0 rounded-md px-2 py-1 font-medium text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-              >
-                {tr("Try again", "다시 시도")}
-              </button>
-            </p>
-          ) : null}
+          {reconnecting ? <SupervisorReconnecting error={reconnectingError} /> : null}
           <LeaseNotices hub={hub.hub} here={here} />
-          {holderBanner('card')}
+          {adoptRow}
           {call ? (
             <div data-testid="supervisor-call" className="flex min-h-9 items-center gap-2">
               <span className="text-muted-foreground">{tr("Talk to the supervisor", "수퍼바이저와 대화")}</span>
@@ -838,16 +777,14 @@ export function SupervisorPanelHost({
             </div>
           ) : null}
           {/* A read-only view disables every control of the panel at once. */}
-          <PanelSurface snapshot={shownSnapshot} actions={actions} nowMs={tick} goals={goals} computerLabel={bot?.heldBy ?? 'this computer'} transcript={transcript} voiceConversation={awayBot ? undefined : voiceConversation} prLane={prLane} worktrees={worktrees} triage={triage} secretPort={triagePort} readOnly={holderFailure !== null} />
-          <fieldset disabled={holderFailure !== null} className="m-0 min-w-0 border-0 p-0">
+          <PanelSurface snapshot={shownSnapshot} actions={actions} nowMs={tick} goals={goals} computerLabel={bot?.heldBy ?? 'this computer'} transcript={transcript} voiceConversation={awayBot ? undefined : voiceConversation} prLane={prLane} worktrees={worktrees} triage={triage} secretPort={triagePort} readOnly={readOnly} />
+          <fieldset disabled={readOnly} className="m-0 min-w-0 border-0 p-0">
             <ProjectMemorySwitches actions={projectMemory} />
           </fieldset>
         </div>
-      ) : holderShown || holderFailure ? (
-        <div className="flex flex-col gap-3">
-          <LeaseNotices hub={hub.hub} here={here} />
-          {holderBanner('card')}
-          {holderFailure ? null : <p className="text-muted-foreground">{tr("Loading supervisor…", "수퍼바이저 불러오는 중…")}</p>}
+      ) : reconnecting ? (
+        <div className="flex min-h-full flex-col">
+          <SupervisorReconnecting fill error={reconnectingError} />
         </div>
       ) : (
         <p className="text-muted-foreground">{tr("Loading supervisor…", "수퍼바이저 불러오는 중…")}</p>

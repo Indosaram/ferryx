@@ -1,5 +1,6 @@
 import { useState, useRef, useCallback, useEffect, useMemo } from "react";
 import * as api from "../api";
+import { errorToastMessage, type StructuredMessage } from "../components/ui/Toast";
 import type { Email, EmailDetail, ComposeEmailRequest, SendRequestedOptions } from "../types";
 import { parseStoredRecipients } from "./useComposeRecipients";
 
@@ -16,7 +17,7 @@ export async function fetchReplyThreading(
   return { in_reply_to: messageId || undefined, references: references || undefined };
 }
 
-type ToastFn = (type: "success" | "error", message: string) => void;
+type ToastFn = (type: "success" | "error", message: string | StructuredMessage) => void;
 
 interface UseQuickReplyOptions {
   email: Email | null;
@@ -89,7 +90,7 @@ export function useQuickReply({
       try {
         threading = await fetchReplyThreading(email);
       } catch (error) {
-        toast("error", error instanceof Error ? error.message : t("email.quickReplyFailed"));
+        toast("error", errorToastMessage(error, t("email.quickReplyFailed")));
         return;
       }
       const request: ComposeEmailRequest = {
@@ -120,7 +121,7 @@ export function useQuickReply({
           setQuickReplyText("");
           setQuickReplyExpanded(false);
         } catch (err) {
-          toast("error", err instanceof Error ? err.message : t("email.quickReplyFailed"));
+          toast("error", errorToastMessage(err, t("email.quickReplyFailed")));
         } finally {
           setQuickReplySending(false);
         }
@@ -134,7 +135,7 @@ export function useQuickReply({
         setQuickReplyExpanded(false);
         toast("success", t("email.quickReplySent"));
       } catch (err) {
-        toast("error", err instanceof Error ? err.message : t("email.quickReplyFailed"));
+        toast("error", errorToastMessage(err, t("email.quickReplyFailed")));
       } finally {
         setQuickReplySending(false);
       }

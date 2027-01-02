@@ -368,13 +368,12 @@ pub struct BootFacts {
     pub no_holder_span: Option<(u64, u64)>,
 }
 
-/// The outcome of one start self-check.
+/// The outcome of one start self-check. A standby behind a holder is healthy: which machine runs
+/// the supervisor is no news for the owner, so it is neither part of the outcome nor of its line
+/// (`hub status` and the settings name the holder).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BootCheck {
     pub issues: Vec<LivenessIssue>,
-    /// The machine running the supervisor while this one stands by; only a named holder (a
-    /// standby that does not know its holder yet is still settling and says nothing).
-    pub standby_holder: Option<String>,
     /// The no-holder span a [`BOOT_NO_HOLDER`] issue is about ([`BootFacts::no_holder_span`]).
     pub no_holder_span: Option<(u64, u64)>,
 }
@@ -383,7 +382,7 @@ impl BootCheck {
     /// The outcome's identity: the same outcome is announced once, a different one again. A
     /// no-holder issue carries its span, so a later span is a new outcome.
     pub fn state(&self) -> String {
-        let mut parts: Vec<String> = self
+        let parts: Vec<String> = self
             .issues
             .iter()
             .map(|issue| match (issue.code, self.no_holder_span) {
@@ -393,9 +392,6 @@ impl BootCheck {
                 (code, _) => code.to_owned(),
             })
             .collect();
-        if let Some(holder) = &self.standby_holder {
-            parts.push(format!("standby:{holder}"));
-        }
         if parts.is_empty() {
             "ok".to_owned()
         } else {
@@ -403,28 +399,21 @@ impl BootCheck {
         }
     }
 
-    /// The one home-channel line, in the owner's language; `None` for a healthy holder.
+    /// The one home-channel line, in the owner's language; `None` when nothing failed.
     pub fn line(&self) -> Option<String> {
-        let mut parts = Vec::new();
-        if !self.issues.is_empty() {
-            let details: Vec<&str> = self
-                .issues
-                .iter()
-                .map(|issue| issue.detail.as_str())
-                .collect();
-            parts.push(crate::locale::text(
-                &format!("⚠️ 허브 시작 점검 실패: {}", details.join("; ")),
-                &format!("⚠️ Hub start check failed: {}", details.join("; ")),
-            ));
+        if self.issues.is_empty() {
+            return None;
         }
-        if let Some(holder) = &self.standby_holder {
-            // The holder is a code span: a long machine id must not read as foreign prose.
-            parts.push(crate::locale::text(
-                &format!("대기 중: `{holder}`가 supervisor를 맡고 있어요"),
-                &format!("Standby: `{holder}` runs the supervisor"),
-            ));
-        }
-        (!parts.is_empty()).then(|| parts.join(" / "))
+        let details: Vec<&str> = self
+            .issues
+            .iter()
+            .map(|issue| issue.detail.as_str())
+            .collect();
+        let details = details.join("; ");
+        Some(crate::locale::text(
+            &format!("⚠️ 허브 시작 점검 실패: {details}"),
+            &format!("⚠️ Hub start check failed: {details}"),
+        ))
     }
 }
 
@@ -527,9 +516,6 @@ async fn boot_check_in(conn: &mut sqlx::SqliteConnection, facts: &BootFacts) -> 
             });
             check.no_holder_span = facts.no_holder_span;
         }
-        if lease.role == LeaseRole::Standby {
-            check.standby_holder = lease.known_holder();
-        }
     }
     check
 }
@@ -550,7 +536,7 @@ pub struct SelfCheckLines {
 /// Runs [`boot_check`] and queues its line for `home_session` when the outcome differs from the
 /// last one announced. A healthy outcome is silent; it only resets the record so the next
 /// failure is told again. A line an earlier outcome queued and nobody posted is cancelled, so a
-/// promoted standby never flushes a stale standby line.
+/// promoted standby never flushes a stale line.
 ///
 /// A no-holder span is told once: while its line ([`BOOT_NO_HOLDER_TOLD_KEY`]) stands (queued
 /// or delivered, not cancelled), a later outcome with the same span leaves it out of any new
@@ -1450,6 +1436,7 @@ mod tests {
     async fn an_unsent_line_of_a_told_outcome_is_handed_back() {
         let pool = crate::storage::memory().await.unwrap();
         let facts = BootFacts {
+            owner_missing: Some("FERRYX_HUB_SLACK_OWNER"),
             lease: Some(standby(Some("Laptop B"))),
             ..healthy()
         };
@@ -1475,6 +1462,7 @@ mod tests {
         let nowhere =
             crate::chat::session::SessionKey::new("slack", None::<String>, "", None::<String>, "");
         let facts = BootFacts {
+            owner_missing: Some("FERRYX_HUB_SLACK_OWNER"),
             lease: Some(standby(Some("Laptop B"))),
             ..healthy()
         };
@@ -1571,7 +1559,6 @@ mod tests {
         };
         let check = boot_check(&pool, &no_relay).await.unwrap();
         assert_eq!(codes(&check.issues), vec![BOOT_LEASE_UNAVAILABLE]);
-        assert_eq!(check.standby_holder, None);
 
         assert!(start(&pool, &transport, &no_relay, false).await);
         assert!(!start(&pool, &transport, &no_relay, false).await);
@@ -1631,43 +1618,59 @@ mod tests {
         );
     }
 
+    /// Which machine runs the supervisor is no news for the owner: a standby says nothing, however
+    /// often the holder changes, and a failure told once is not told again for a new holder.
     #[tokio::test]
-    async fn a_standby_announces_its_holder_once_and_a_promotion_retracts_an_unsent_line() {
+    async fn a_standby_never_tells_the_owner_which_machine_holds_the_supervisor() {
         let pool = liveness_pool().await;
-        // A standby that does not know its holder yet is still settling: nothing to say.
-        let settling = BootFacts {
-            lease: Some(standby(None)),
-            ..healthy()
-        };
         let transport = sent(true);
-        assert!(!start(&pool, &transport, &settling, false).await);
-
-        // Its own line goes out although every other standby send waits for the holder.
-        let named = BootFacts {
-            lease: Some(standby(Some("Laptop B"))),
+        let behind = |label| BootFacts {
+            lease: Some(standby(label)),
             ..healthy()
         };
-        assert!(start(&pool, &transport, &named, false).await);
-        assert!(!start(&pool, &transport, &named, false).await);
-        assert_eq!(
-            *transport.0.lock().unwrap(),
-            vec!["대기 중: `Laptop B`가 supervisor를 맡고 있어요".to_owned()]
-        );
+        for label in [None, Some("Laptop B"), Some("Desk"), Some("Laptop B")] {
+            assert!(!start(&pool, &transport, &behind(label), false).await);
+            assert!(!start(&pool, &transport, &healthy(), true).await);
+        }
+        assert!(queued_lines(&pool).await.is_empty());
 
-        // Another holder is another state. Its line is not taken by the transport and stays
-        // queued; promoted, this machine is healthy and cancels it before any flush.
-        let other = BootFacts {
+        let no_owner = |label| BootFacts {
+            owner_missing: Some("FERRYX_HUB_SLACK_OWNER"),
+            ..behind(Some(label))
+        };
+        assert!(start(&pool, &transport, &no_owner("Laptop B"), false).await);
+        assert!(!start(&pool, &transport, &no_owner("Desk"), false).await);
+        let posts = transport.0.lock().unwrap();
+        assert_eq!(posts.len(), 1, "{posts:?}");
+        assert!(!posts[0].contains("Laptop B"), "{}", posts[0]);
+    }
+
+    /// The first check after an update from a build that announced the holder drops that build's
+    /// unsent line, and a promoted standby drops its own, before any flush.
+    #[tokio::test]
+    async fn a_stale_unsent_line_is_cancelled_before_any_flush() {
+        let pool = liveness_pool().await;
+        let no_owner = BootFacts {
+            owner_missing: Some("FERRYX_HUB_SLACK_OWNER"),
             lease: Some(standby(Some("Desk"))),
             ..healthy()
         };
-        assert!(start(&pool, &sent(false), &other, false).await);
-        assert!(!start(&pool, &transport, &healthy(), true).await);
+        assert!(start(&pool, &sent(false), &no_owner, false).await);
+        sqlx::query("UPDATE hub_meta SET value = 'standby:Desk' WHERE key = ?")
+            .bind(BOOT_CHECK_STATE_KEY)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let standing_by = BootFacts {
+            owner_missing: None,
+            ..no_owner.clone()
+        };
+        assert!(!start(&pool, &sent(true), &standing_by, false).await);
+        assert!(start(&pool, &sent(false), &no_owner, false).await);
+        assert!(!start(&pool, &sent(true), &healthy(), true).await);
         let lines = queued_lines(&pool).await;
         assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(
-            lines[1].0.contains("Desk") && lines[1].1,
-            "the unsent line is cancelled: {lines:?}"
-        );
+        assert!(lines.iter().all(|(_, cancelled)| *cancelled), "{lines:?}");
         assert_eq!(crate::chat::reply::flush_pending(&pool).await.unwrap(), 0);
     }
 
@@ -1723,13 +1726,22 @@ mod tests {
         assert_eq!(lines.len(), 1, "{lines:?}");
         assert!(!lines[0].1, "{lines:?}");
 
-        // The lease changes before delivery: the rerun still finds the jobs missing.
+        // The lease changes before delivery: the rerun still finds the jobs missing and hands
+        // the same line back for delivery.
         let transport = sent(true);
         let standby_now = BootFacts {
             lease: Some(standby(Some("Laptop B"))),
             ..healthy()
         };
-        assert!(start(&pool, &transport, &standby_now, false).await);
+        let rerun = queue_self_check(&pool, &home(), &standby_now)
+            .await
+            .unwrap();
+        assert_eq!(rerun.queued, None);
+        assert_eq!(rerun.unsent.len(), 1, "{rerun:?}");
+        assert_eq!(
+            deliver(&pool, &transport, rerun.unsent[0]).await,
+            LineDelivery::Delivered
+        );
         let posts = transport.0.lock().unwrap().clone();
         assert_eq!(posts.len(), 1, "{posts:?}");
         assert!(
@@ -1737,7 +1749,6 @@ mod tests {
             "{}",
             posts[0]
         );
-        assert!(posts[0].contains("Laptop B"), "{}", posts[0]);
         let live: Vec<_> = queued_lines(&pool)
             .await
             .into_iter()
@@ -1754,19 +1765,20 @@ mod tests {
     }
 
     /// A standby's no-holder line no transport took stays queued; a delivery pass for exactly
-    /// that line is not satisfied by an older self-check line that was delivered (a standby
-    /// line), posts it once a transport is up, and then reports it delivered without posting it
+    /// that line is not satisfied by an older self-check line that was delivered (a missing
+    /// owner), posts it once a transport is up, and then reports it delivered without posting it
     /// again. A cancelled line is missing.
     #[tokio::test]
     async fn a_queued_no_holder_line_is_delivered_by_its_own_id_only() {
         let pool = crate::storage::memory().await.unwrap();
-        let standby_line = BootFacts {
+        let owner_line = BootFacts {
+            owner_missing: Some("FERRYX_HUB_SLACK_OWNER"),
             lease: Some(standby(Some("Laptop B"))),
             ..healthy()
         };
-        let older = start_id(&pool, &sent(true), &standby_line, false)
+        let older = start_id(&pool, &sent(true), &owner_line, false)
             .await
-            .expect("standby line queued");
+            .expect("owner line queued");
         let no_holder = BootFacts {
             lease: Some(crate::control::LiveLease {
                 no_holder_past_ttl: true,
@@ -1785,7 +1797,7 @@ mod tests {
         assert_eq!(
             retry(sent(false)).await,
             LineDelivery::Pending,
-            "the delivered standby line does not count"
+            "the delivered owner line does not count"
         );
         let transport = sent(true);
         assert_eq!(retry(transport.clone()).await, LineDelivery::Delivered);
