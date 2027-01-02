@@ -140,6 +140,7 @@ test("switching between day, agenda, and year views renders each view and tappin
   await layOut("cal-year-list");
   await fireEvent.press(screen.getByTestId(`cal-year-day-${y}-05-03`));
   await act(settle);
+  await layOut("cal-day-agenda");
   expect(screen.getByTestId("cal-month-grid")).toBeTruthy();
 });
 

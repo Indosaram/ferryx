@@ -7,12 +7,13 @@ export function MailEntry({ onPress }: { onPress: () => void }) {
   const { state, unread } = useLocalMail();
   const say = strings.mail;
   if (!usePhoneMailNow()) return null;
+  const hasMail = state === "ready" || state === "reset";
   return (
     <Row
       testID="phone-mail"
       icon="mail"
-      title={state === "ready" || state === "reset" ? say.open : say.addAccount}
-      detail={say.openDetail}
+      title={hasMail ? say.open : say.addAccount}
+      detail={hasMail ? undefined : say.openDetail}
       value={unread > 0 ? say.unread(unread) : undefined}
       opens
       onPress={onPress}

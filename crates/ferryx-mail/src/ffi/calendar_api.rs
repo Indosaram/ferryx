@@ -1530,9 +1530,8 @@ fn series_times(
     }
     let time = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
     let back = time(first)? - time(occurrence)?;
-    let moved = |s: &str| {
-        Some((time(s)? + back).to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-    };
+    let moved =
+        |s: &str| Some((time(s)? + back).to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
     Some((moved(dtstart)?, dtend.and_then(moved)))
 }
 
@@ -4258,10 +4257,15 @@ pub extern "C" fn MahoMailUpdateCalendarEvent(
                     {
                         let first = if source == "google" {
                             let calendar = google_calendar_id.as_deref().unwrap_or("primary");
-                            google_calendar_get_event_internal(&ctx, &account_id, calendar, &target_id)
-                                .await?
-                                .start
-                                .and_then(|start| pick_start(&start).0)
+                            google_calendar_get_event_internal(
+                                &ctx,
+                                &account_id,
+                                calendar,
+                                &target_id,
+                            )
+                            .await?
+                            .start
+                            .and_then(|start| pick_start(&start).0)
                         } else {
                             crate::ffi::calendar_providers::microsoft::microsoft_event_start(
                                 &ctx,
@@ -4293,7 +4297,8 @@ pub extern "C" fn MahoMailUpdateCalendarEvent(
                             })
                             .ok_or_else(|| {
                                 MailFfiError::Core(ferryx_mail_core::error::AppError::Validation(
-                                    "A repeating event cannot change between all day and timed.".to_string(),
+                                    "A repeating event cannot change between all day and timed."
+                                        .to_string(),
                                 ))
                             })?;
                         edited_series = Some(account_id.clone());

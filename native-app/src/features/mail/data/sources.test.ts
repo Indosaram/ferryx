@@ -60,7 +60,7 @@ test("an engine that did not start is started again by the next call", async () 
   await settle();
   broken.mail.dispose();
   const later = jest.fn().mockRejectedValueOnce(new Error("locked")).mockRejectedValueOnce(new Error("locked"));
-  const second = createPhoneMail({ launch: later, refusal: () => null, handOff: {}, links: () => () => {} } as unknown as PhoneMailNative, fakeApp().port);
+  const second = createPhoneMail({ launch: later, refusal: () => null, handOff: {}, alerts: () => ({}), links: () => () => {} } as unknown as PhoneMailNative, fakeApp().port);
   await settle();
   await expect(second.status()).rejects.toThrow("locked");
   expect(later).toHaveBeenCalledTimes(2);

@@ -737,7 +737,9 @@ pub async fn microsoft_event_start(
         .await
         .map_err(network)?;
     let all_day = event.is_all_day.unwrap_or(false);
-    Ok(event.start.map(|s| normalize_graph_dt(&s.date_time, all_day)))
+    Ok(event
+        .start
+        .map(|s| normalize_graph_dt(&s.date_time, all_day)))
 }
 
 pub async fn delete_microsoft_event(

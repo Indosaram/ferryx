@@ -265,11 +265,7 @@ mod tests {
         drop(tx);
         driver.await.unwrap();
 
-        let titles: Vec<String> = observed
-            .lock()
-            .iter()
-            .filter_map(|t| t.clone())
-            .collect();
+        let titles: Vec<String> = observed.lock().iter().filter_map(|t| t.clone()).collect();
         assert!(
             !titles.is_empty() && titles.len() <= 3,
             "15 rapid spinner title changes should coalesce to <= 3 refreshes, got: {titles:?}"

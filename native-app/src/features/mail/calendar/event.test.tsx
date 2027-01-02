@@ -182,19 +182,16 @@ test("EventScreen hides edit, duplicate, and delete on read-only calendars", asy
   expect(screen.queryByTestId("event-delete")).toBeNull();
 });
 
-test("EventScreen snoozes reminder and confirms recurring delete scope", async () => {
-  const alert = jest.spyOn(Alert, "alert").mockImplementation(() => undefined);
-  const fake = await openEvent({
-    GetCalendarEvent: () => makeEvent({ recurrence_rule: "FREQ=WEEKLY" }),
-    ListAccountCalendars: () => [],
-    SnoozeCalendarEvent: () => null,
-    DeleteCalendarEvent: () => null,
-  });
-
+test("a reminder is put off", async () => {
+  const fake = await openEvent({ GetCalendarEvent: () => makeEvent(), ListAccountCalendars: () => [] });
   await fireEvent.press(screen.getByTestId("event-snooze-5"));
   await act(settle);
   expect(fake.called("SnoozeCalendarEvent")).toEqual([[{ event_id: "ev-1", minutes: 5 }]]);
+});
 
+test("deleting a repeating event asks which ones are meant", async () => {
+  const alert = jest.spyOn(Alert, "alert").mockImplementation(() => undefined);
+  const fake = await openEvent({ GetCalendarEvent: () => makeEvent({ recurrence_rule: "FREQ=WEEKLY" }), ListAccountCalendars: () => [] });
   await fireEvent.press(screen.getByTestId("event-delete"));
   const buttons = alert.mock.calls[0]?.[2] as AlertButton[];
   await act(async () => {
