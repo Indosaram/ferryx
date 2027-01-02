@@ -198,10 +198,10 @@ it("retains the machine prefix and grid geometry on the real encrypted terminal 
   expect(socket).toBeDefined();
   const url = new URL(socket!.url);
   expect(url.pathname).toBe("/host/audit-a/api/v1/terminal/audit-terminal");
-  expect(Object.fromEntries(url.searchParams)).toEqual({ render: "grid", cols: "80", rows: "20", inputAck: "1" });
+  expect(Object.fromEntries(url.searchParams)).toEqual({ render: "grid", cols: "80", rows: "20", inputAck: "1", refusal: "frame" });
   const tunnel = tunnels.of("audit-a");
   expect(tunnel.openWebSocket).toHaveBeenCalledWith(
-    "/api/v1/terminal/audit-terminal?render=grid&cols=80&rows=20&inputAck=1",
+    "/api/v1/terminal/audit-terminal?render=grid&cols=80&rows=20&inputAck=1&refusal=frame",
     { Authorization: "Bearer audit-device-a" },
   );
   // Every host request is tunneled, terminal preferences included.

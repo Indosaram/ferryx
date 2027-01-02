@@ -609,8 +609,8 @@ mod tests {
                     extra_sessions: Vec::new(),
                     seeded: true,
                     epoch: 0,
-                ..DeviceGrant::default()
-            })
+                    ..DeviceGrant::default()
+                })
                 .expect("grant");
             assert_eq!(issued.epoch, 1);
         }
@@ -723,8 +723,8 @@ mod tests {
                 extra_sessions: Vec::new(),
                 seeded: true,
                 epoch: 0,
-            ..DeviceGrant::default()
-        })
+                ..DeviceGrant::default()
+            })
             .expect("grant");
         let dropped = store.retain_devices(&|id| id != "old").expect("retain");
         assert_eq!(dropped, vec!["old".to_string()]);
