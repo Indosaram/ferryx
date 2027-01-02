@@ -84,7 +84,8 @@ keep() {
 case "$platform" in
   android)
     gradle_arguments=(--no-daemon --init-script "$PWD/scripts/release/unsigned.gradle"
-      -Pandroid.enableMinifyInReleaseBuilds=true)
+      -Pandroid.enableMinifyInReleaseBuilds=true -Pandroid.enableShrinkResourcesInReleaseBuilds=true)
+    bun scripts/release/shrink-images.mjs android/app/src/main/res
     [ "${FERRYX_CRASH_QA:-}" != 1 ] || gradle_arguments+=(-PferryxCrashQa=true)
     [ "${FERRYX_PUSH_QA:-}" != 1 ] || gradle_arguments+=(-PferryxPushQa=true)
     (cd android && ./gradlew "${gradle_arguments[@]}" :app:assembleRelease :app:bundleRelease)

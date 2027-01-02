@@ -5,6 +5,8 @@ allprojects { app ->
     // After app/build.gradle has run and before the variants and their bundle tasks exist.
     androidComponents.finalizeDsl { android ->
       android.buildTypes.release.signingConfig = null
+      // The app speaks English; the libraries would add their own words in eighty other languages.
+      android.androidResources.localeFilters.add('en')
       // The crash QA build starts from an entry that can crash and hang on request.
       if (app.findProperty('ferryxCrashQa') == 'true') {
         app.extensions.getByName('react').entryFile.set(app.rootProject.file('../modules/ferryx-crash/qa/entry.ts'))

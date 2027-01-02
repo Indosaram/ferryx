@@ -1,13 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { crc32, deflateRawSync } from "node:zlib";
 import { differences, fingerprint } from "./config-check.mjs";
 import { deviceSizes, findSecrets, hasCrashQa, inspect, overBudget, scan, sizeOf } from "./inspect.mjs";
 import { fetchFile, relayHostId, remoteScript } from "./release.mjs";
+import { shrinkImages } from "./shrink-images.mjs";
 import { keyFor, signingCommand } from "./sign-android.mjs";
 import { buildNumber, fromVersion } from "./version-code.mjs";
 import budgets from "./size-budget.json";
@@ -275,4 +276,18 @@ describe("release command", () => {
     expect(script).toContain("export FERRYX_BUILD_NUMBER='1'\\''; rm -rf /'");
     execFileSync("bash", ["-n", "-c", script]);
   });
+});
+
+test("the icons that Expo writes become real WebP, and nine patches stay", async () => {
+  const res = temporary();
+  const icon = readFileSync(path.join(import.meta.dir, "../../assets/icon-foreground.png"));
+  for (const file of ["mipmap-hdpi/ic_launcher.webp", "drawable-hdpi/splashscreen_logo.png", "drawable/frame.9.png"]) {
+    mkdirSync(path.join(res, path.dirname(file)), { recursive: true });
+    writeFileSync(path.join(res, file), icon);
+  }
+  expect(await shrinkImages(res)).toBeGreaterThan(icon.length);
+  expect(readdirSync(path.join(res, "drawable-hdpi"))).toEqual(["splashscreen_logo.webp"]);
+  expect(readFileSync(path.join(res, "mipmap-hdpi/ic_launcher.webp")).subarray(8, 12).toString()).toBe("WEBP");
+  expect(readFileSync(path.join(res, "drawable/frame.9.png")).equals(icon)).toBe(true);
+  rmSync(res, { recursive: true });
 });
