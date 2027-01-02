@@ -1229,9 +1229,7 @@ mod tests {
             write_simple_input_envelope(&backend, session, &env, device, true, false, false, || ())
         };
 
-        write(&holder)
-            .await
-            .expect("the first writer holds input");
+        write(&holder).await.expect("the first writer holds input");
         let mut noted = false;
         let refusal = write_simple_input_envelope(
             &backend,
