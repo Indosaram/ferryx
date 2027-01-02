@@ -1,11 +1,14 @@
 #!/usr/bin/env bun
 // Two real Ferryx desktops and two phone pages on isolated daemons, compared with the owner's
 // documents after every step of the all-device continuity plan. Linux only.
-//   bun scripts/qa/all-device-sync/run.mjs --evidence DIR [--old-machine a|b] [--until gate|paired]
-//     [--rounds N] [--cut b] [--lose tab|session] [--build DIR]
+//   bun scripts/qa/all-device-sync/run.mjs --evidence DIR [--old-machine a|b] [--new-app]
+//     [--until gate|paired] [--rounds N] [--successors new|old,...] [--cut b] [--lose tab|session] [--build DIR]
 // --old-machine  that machine runs the build of the commit before the change (OLD_COMMIT)
+// --new-app      only the daemon of the old machine is old, as after an update its app restarted for
 // --until        stop after an earlier stage; takeovers hands every terminal of two worktrees round
 //                all four clients --rounds times instead of the steps
+// --successors   the builds machine a's daemon hands over to, one a round and from the first again; by
+//                default the build that machine runs
 // --cut b        take desktop B's link down before the first step: the comparison has to fail
 // --lose         take a tab or a session of both desktops away after the paired stage: that has to fail
 // --build DIR    keep the built programs there and use what an earlier run left; by default every
@@ -28,8 +31,10 @@ const repoRoot = path.resolve(here, '../../..');
 const { values: options } = parseArgs({ options: {
   evidence: { type: 'string' },
   'old-machine': { type: 'string' },
+  'new-app': { type: 'boolean', default: false },
   until: { type: 'string', default: 'steps' },
   rounds: { type: 'string', default: '10' },
+  successors: { type: 'string' },
   cut: { type: 'string' },
   lose: { type: 'string' },
   build: { type: 'string' },
@@ -40,6 +45,9 @@ if (!options.evidence) fail('--evidence DIR is required');
 if (!['phones', 'gate', 'paired', 'takeovers', 'outages', 'handover', 'steps'].includes(options.until)) fail('--until takes phones, gate, paired, takeovers, outages, handover or steps');
 if (!(Number(options.rounds) > 0)) fail('--rounds takes a number');
 if (![undefined, 'a', 'b'].includes(options['old-machine'])) fail('--old-machine takes a or b');
+if (options['new-app'] && !options['old-machine']) fail('--new-app needs --old-machine');
+const successors = options.successors?.split(',') ?? [options['old-machine'] === 'a' ? 'old' : 'new'];
+if (!successors.every((name) => ['new', 'old'].includes(name))) fail('--successors takes new and old, separated by commas');
 if (![undefined, 'b'].includes(options.cut)) fail('--cut takes b');
 if (![undefined, 'tab', 'session'].includes(options.lose)) fail('--lose takes tab or session');
 
@@ -54,11 +62,19 @@ mkdirSync(path.join(evidence, 'logs'), { recursive: true });
 mkdirSync(runDir, { recursive: true, mode: 0o700 });
 
 const buildDir = options.build ? assertOwnDirectory('build directory', options.build) : path.join(runDir, 'build');
-const report = { passed: false, runId, oldMachine: options['old-machine'] ?? null, until: options.until, cut: options.cut ?? null, lose: options.lose ?? null, failures: [], steps: [] };
+const report = { passed: false, runId, oldMachine: options['old-machine'] ?? null, newApp: options['new-app'], successors, until: options.until, cut: options.cut ?? null, lose: options.lose ?? null, failures: [], steps: [] };
 let cluster = null;
 let oldCheckout = null;
 let cleaning = null;
 const clean = () => (cleaning ??= (async () => {
+  // What the daemons and the units of their successors logged, while their directories exist.
+  for (const [from, name] of [[path.join(runDir, 'cluster'), 'machines'], [runtimeDir, 'runtime']]) {
+    for (const file of existsSync(from) ? new Bun.Glob('**/*.log').scanSync({ cwd: from, dot: true }) : []) {
+      const into = path.join(evidence, 'logs', name, file);
+      mkdirSync(path.dirname(into), { recursive: true });
+      cpSync(path.join(from, file), into);
+    }
+  }
   // The run directory goes below, once the server logs are out of it.
   await cluster?.cleanup({ keepRunDir: true });
   await endProcesses(runDir);
@@ -100,9 +116,9 @@ try {
     .trim().split('\n').map((line) => line.split('=')));
   const binaries = await build(repoRoot, path.join(buildDir, 'new'), 'new', true);
   const machines = { a: binaries, b: binaries };
-  if (options['old-machine']) {
-    machines[options['old-machine']] = await build(null, path.join(buildDir, 'old'), 'old', false);
-  }
+  const builds = { new: binaries };
+  if (options['old-machine'] || successors.includes('old')) builds.old = await build(null, path.join(buildDir, 'old'), 'old', false);
+  if (options['old-machine']) machines[options['old-machine']] = builds.old;
   // One launcher serves both machines: each finds its own build by its environment.
   const launchers = path.join(runDir, 'launch');
   mkdirSync(launchers);
@@ -113,7 +129,7 @@ try {
     runId, runDir: path.join(runDir, 'cluster'), runtimeBaseDir: runtimeDir, skipEngine: true,
     binaries: { ...binaries, ferryx: path.join(launchers, 'ferryx'), cli: path.join(launchers, 'ferryx-cli') },
   });
-  await scenario({ cluster, plan: { runId, runDir, evidence, tools, binaries, machines }, options, report });
+  await scenario({ cluster, plan: { runId, runDir, evidence, tools, binaries, machines, successors: successors.map((name) => ({ name, cli: builds[name].cli })) }, options, report });
   report.passed = report.failures.length === 0;
 } catch (error) {
   report.error ??= error.stack;
