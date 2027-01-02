@@ -94,6 +94,7 @@ export function NewWorktreeSheet({ navigation, route: { params } }: NativeStackS
                 help={slug === "" ? say.help : say.preview(slug)}
                 error={error ?? (typed.trim() !== "" && slug === "" ? say.help : undefined)}
                 autoFocus
+                code
                 autoCapitalize="none"
                 autoCorrect={false}
                 disabled={busy}

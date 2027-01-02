@@ -4,6 +4,7 @@ import { strings } from "../../strings";
 import { EmptyState, haptic, List, Loading } from "../../ui";
 import type { FleetState } from "../worktrees/fleet";
 import { useMinute } from "../worktrees/useMinute";
+import { usePhoneOnline } from "../worktrees/usePhoneOnline";
 import { useWorktreeActions } from "../worktrees/useWorktreeActions";
 import { useWorktrees } from "../worktrees/WorktreesProvider";
 import { HomeRowView } from "./HomeRowView";
@@ -44,7 +45,10 @@ export function WorktreeList({ fleet, view, query = "", header, testID }: Worktr
   const empty = query.trim() !== "" ? { title: strings.home.noneFound, message: strings.home.noneFoundDetail(query.trim()) } : emptyOf(view, () => setView({ computer: null, show: "current" }));
   // The line of the computers that are offline is no answer to where the worktrees are.
   const onlyAway = rows.length === 1 && rows[0]?.kind === "away";
-  const away = { title: strings.home.allOffline, message: strings.home.allOfflineDetail };
+  const phoneOnline = usePhoneOnline();
+  const away = phoneOnline
+    ? { title: strings.home.allOffline, message: strings.home.allOfflineDetail }
+    : { title: strings.home.phoneOffline, message: strings.home.phoneOfflineDetail };
   const allAway = query.trim() === "" && !isFiltered(view) && fleet.sections.every(({ state }) => state === "away");
   return (
     <List

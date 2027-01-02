@@ -120,6 +120,15 @@ describe("the list", () => {
     screen.getByText(say.allOffline);
   });
 
+  it("does not blame the computers while the phone itself has no network", async () => {
+    const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("laptop", { online: false })] });
+    await layOut("home");
+    await act(async () => phone.network.change(false));
+    screen.getByText(say.phoneOffline);
+    screen.getByText(say.unreached(1));
+    expect(screen.queryByText(say.offline(1))).toBeNull();
+  });
+
   it("offers the way to a computer when there is none", async () => {
     await openPhone({ stored: SIGNED_IN });
     screen.getByText(strings.machines.none);
