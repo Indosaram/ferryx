@@ -506,11 +506,42 @@ mod systemd {
         format!("{REAPER_LABEL}.service")
     }
 
+    fn quote_systemd_exec_arg(raw: &str) -> String {
+        let needs_quote = raw.is_empty()
+            || raw
+                .chars()
+                .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\' | '%' | '$' | ';'));
+        if !needs_quote {
+            return raw.to_owned();
+        }
+        let mut out = String::with_capacity(raw.len() + 2);
+        out.push('"');
+        for ch in raw.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '%' => out.push_str("%%"),
+                '$' => out.push_str("$$"),
+                other => out.push(other),
+            }
+        }
+        out.push('"');
+        out
+    }
+
+    fn systemd_unavailable_message(detail: &str) -> bool {
+        let lower = detail.to_ascii_lowercase();
+        lower.contains("failed to connect to bus")
+            || lower.contains("system has not been booted with systemd")
+            || lower.contains("no medium found")
+    }
+
     /// A `Type=oneshot` service: reconcile exits when the sweep is done, so nothing lingers.
     pub(super) fn render_service(config: &ReaperConfig) -> String {
+        let executable = quote_systemd_exec_arg(&config.executable.to_string_lossy());
         format!(
             "[Unit]\nDescription=Ferryx cloud host reaper\n\n[Service]\nType=oneshot\nExecStart={} {}\n",
-            config.executable.display(),
+            executable,
             RECONCILE_ARGS.join(" ")
         )
     }
@@ -565,12 +596,16 @@ mod systemd {
             &[OsString::from("--user"), OsString::from("daemon-reload")],
         )?;
         if !reload.success {
+            let detail = reload.combined();
+            if systemd_unavailable_message(&detail) {
+                return Err(ReaperError::Unsupported {
+                    platform: platform(),
+                    detail: format!("systemd --user bus unavailable: {}", detail.trim()),
+                });
+            }
             return Err(ReaperError::failed(
                 "install",
-                format!(
-                    "systemctl --user daemon-reload: {}",
-                    reload.combined().trim()
-                ),
+                format!("systemctl --user daemon-reload: {}", detail.trim()),
             ));
         }
         let enable = run_tool(
@@ -794,6 +829,11 @@ mod tests {
         assert!(systemd::render_timer().contains("OnUnitActiveSec=300"));
         assert!(systemd::render_service(&config())
             .contains("/opt/ferryx/bin/ferryx-cli cloud reconcile"));
+
+        let mut spaced = config();
+        spaced.executable = PathBuf::from("/opt/My Ferryx/100%/ferryx-cli");
+        assert!(systemd::render_service(&spaced)
+            .contains("ExecStart=\"/opt/My Ferryx/100%%/ferryx-cli\" cloud reconcile"));
     }
 
     #[test]

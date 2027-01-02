@@ -1551,6 +1551,7 @@ pub(crate) fn configure_app_window<R: tauri::Runtime>(
     #[cfg(target_os = "linux")]
     {
         let _ = window.set_focus();
+        install_linux_webview_media_permissions(window);
         crate::browser::bridge::linux::install_app_webview_focus_observer(window);
         if let Err(error) = crate::linux_file_drop::install(window) {
             tracing::warn!("failed to install the Linux file drop destination: {error}");
@@ -1558,6 +1559,7 @@ pub(crate) fn configure_app_window<R: tauri::Runtime>(
     }
     #[cfg(target_os = "windows")]
     {
+        apply_windows_dark_titlebar(window);
         let _ = window.set_focus();
         crate::browser::bridge::windows::install_app_webview_focus_observer(window);
     }
@@ -1577,6 +1579,100 @@ pub(crate) fn configure_app_window<R: tauri::Runtime>(
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "desktop")]
+#[cfg(target_os = "linux")]
+fn is_app_owned_webview_origin(uri: &str) -> bool {
+    uri.starts_with("tauri://")
+        || uri.starts_with("http://tauri.localhost")
+        || uri.starts_with("https://tauri.localhost")
+        || uri.starts_with("http://127.0.0.1")
+        || uri.starts_with("http://localhost")
+}
+
+/// WebKitGTK silently denies `navigator.mediaDevices.getUserMedia` unless a `permission-request`
+/// handler explicitly allows it. Grant microphone access strictly to the app shell's own origins
+/// so Linux desktop Hub Voice Call and Live Voice work on both X11 and Wayland.
+#[cfg(feature = "desktop")]
+#[cfg(target_os = "linux")]
+fn install_linux_webview_media_permissions<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    let installed = window.with_webview(|platform| {
+        use webkit2gtk::glib::object::Cast;
+        use webkit2gtk::{
+            PermissionRequestExt, UserMediaPermissionRequest, UserMediaPermissionRequestExt,
+            WebViewExt,
+        };
+
+        platform
+            .inner()
+            .connect_permission_request(|view, request| {
+                let Some(media) = request.downcast_ref::<UserMediaPermissionRequest>() else {
+                    return false;
+                };
+                if !media.is_for_audio_device() {
+                    return false;
+                }
+                let uri = view.uri().map(|u| u.to_string()).unwrap_or_default();
+                if is_app_owned_webview_origin(&uri) {
+                    request.allow();
+                    return true;
+                }
+                false
+            });
+    });
+    if let Err(error) = installed {
+        tracing::warn!("failed to install Linux WebKitGTK microphone permission handler: {error}");
+    }
+}
+
+/// Requests dark window chrome on Windows 10 (1903+) / Windows 11 so the native titlebar matches
+/// Ferryx's dark desktop UI instead of flashing white.
+#[cfg(feature = "desktop")]
+#[cfg(target_os = "windows")]
+fn apply_windows_dark_titlebar<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: *mut std::ffi::c_void,
+            dw_attribute: u32,
+            pv_attribute: *const std::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+    const DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1: u32 = 19;
+
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = win32.hwnd.get() as *mut std::ffi::c_void;
+    let enabled: i32 = 1;
+    // SAFETY: `hwnd` is a live top-level Win32 window handle and `enabled` is a 4-byte BOOL.
+    let hr = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (&enabled as *const i32).cast(),
+            std::mem::size_of::<i32>() as u32,
+        )
+    };
+    if hr < 0 {
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1,
+                (&enabled as *const i32).cast(),
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
 }
 
 #[cfg(feature = "desktop")]

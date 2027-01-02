@@ -11,11 +11,15 @@ pub fn private_file(path: &std::path::Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
-        let user = std::env::var("USERNAME").map_err(|e| e.to_string())?;
+        // Prefer the current process token SID (`*S-1-5-...`) over `%USERNAME%` so
+        // Entra ID / localized Windows accounts never fail principal lookup in `icacls`.
+        let principal = current_windows_sid_principal()
+            .or_else(|| std::env::var("USERNAME").ok().filter(|u| !u.is_empty()))
+            .ok_or_else(|| "cannot resolve current Windows user principal".to_string())?;
         let grant = if path.is_dir() {
-            format!("{user}:(OI)(CI)(F)")
+            format!("{principal}:(OI)(CI)(F)")
         } else {
-            format!("{user}:(F)")
+            format!("{principal}:(F)")
         };
         let result = std::process::Command::new("icacls")
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
@@ -28,6 +32,107 @@ pub fn private_file(path: &std::path::Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn current_windows_sid_principal() -> Option<String> {
+    use std::ffi::c_void;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+    }
+
+    let mut token: *mut c_void = std::ptr::null_mut();
+    // SAFETY: OpenProcessToken queries the current process token with read-only TOKEN_QUERY.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+        || token.is_null()
+    {
+        return None;
+    }
+
+    struct HandleGuard(*mut c_void);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+    let _token_guard = HandleGuard(token);
+
+    let mut needed = 0u32;
+    unsafe {
+        let _ = GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+    }
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return None;
+    }
+    // SAFETY: `GetTokenInformation(TokenUser)` writes a `TOKEN_USER` whose first field is `SidAndAttributes`.
+    let sid = unsafe { (*(buf.as_ptr().cast::<SidAndAttributes>())).sid };
+    if sid.is_null() {
+        return None;
+    }
+    let mut raw_sid: *mut u16 = std::ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(sid, &mut raw_sid) } == 0 || raw_sid.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *raw_sid.add(len) != 0 {
+            len += 1;
+        }
+        let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(raw_sid, len));
+        let _ = LocalFree(raw_sid.cast());
+        (!sid_str.is_empty()).then(|| format!("*{sid_str}"))
+    }
 }
 
 /// Whether this process is held to file mode bits, so a test can provoke an I/O fault with `chmod`.

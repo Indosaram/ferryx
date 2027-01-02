@@ -405,22 +405,24 @@ const POSIX_RD_BRIDGE_CMD: &str =
 
 /// Mirror `POSIX_RD_BRIDGE_CMD`: try the self-updating app install directory ahead of `PATH`
 /// and standalone `bin` directories so a stale `ferryx-cli.exe` does not hijack `rd-bridge`.
+/// Prefer `ferryx.exe` ahead of `ferryx-cli.exe` because the desktop binary always includes
+/// `remote-desktop` while standalone `ferryx-cli.exe` builds may omit it.
 const WINDOWS_RD_BRIDGE_SCRIPT: &str = concat!(
     "$installed = @(",
-    "(Join-Path $env:LOCALAPPDATA 'Ferryx\\ferryx-cli.exe'), ",
     "(Join-Path $env:LOCALAPPDATA 'Ferryx\\ferryx.exe'), ",
-    "(Join-Path $env:ProgramFiles 'Ferryx\\ferryx-cli.exe'), ",
-    "(Join-Path $env:ProgramFiles 'Ferryx\\ferryx.exe')",
+    "(Join-Path $env:ProgramFiles 'Ferryx\\ferryx.exe'), ",
+    "(Join-Path $env:LOCALAPPDATA 'Ferryx\\ferryx-cli.exe'), ",
+    "(Join-Path $env:ProgramFiles 'Ferryx\\ferryx-cli.exe')",
     "); ",
     "$candidates = @(",
+    "(Join-Path $env:LOCALAPPDATA 'Microsoft\\WindowsApps\\ferryx.exe'), ",
     "(Join-Path $env:LOCALAPPDATA 'Ferryx\\bin\\ferryx-cli.exe'), ",
-    "(Join-Path $env:USERPROFILE '.local\\bin\\ferryx-cli.exe'), ",
-    "(Join-Path $env:LOCALAPPDATA 'Microsoft\\WindowsApps\\ferryx.exe')",
+    "(Join-Path $env:USERPROFILE '.local\\bin\\ferryx-cli.exe')",
     "); ",
     "$bin = $null; ",
     "foreach ($p in $installed) { if ($p -and (Test-Path -LiteralPath $p)) { $bin = $p; break } }; ",
     "if (-not $bin) { ",
-    "  foreach ($name in @('ferryx-cli.exe', 'ferryx-cli', 'ferryx.exe', 'ferryx')) { ",
+    "  foreach ($name in @('ferryx.exe', 'ferryx', 'ferryx-cli.exe', 'ferryx-cli')) { ",
     "    $cmd = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; ",
     "    if ($cmd -and $cmd.Source) { $bin = $cmd.Source; break } ",
     "  } ",

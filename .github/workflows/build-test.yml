@@ -812,7 +812,9 @@ jobs:
             -- --test-threads=1 \
             windows_edge_probe_contract:: \
             windows_window_opacity_contract:: \
-            q4_windows_paths::
+            q4_windows_paths:: \
+            worktree_safety:: \
+            daemon_duplicate_prevention::
 
       # q4_windows_paths above is the only end-to-end check that Git's worktree inventory and
       # WorktreeManager agree on Windows path identity. The step below runs the src-tauri library
@@ -847,6 +849,7 @@ jobs:
             echo "Testing split crate: $m"
             cargo test --manifest-path "$m" --target ${{ matrix.target }} $f -- --test-threads=1
           done <<< "$split_runs"
+          cargo test --manifest-path crates/ferryx-rd/Cargo.toml --workspace --target ${{ matrix.target }} --lib -- --test-threads=1
 
       - name: Cargo Test (Linux)
         if: matrix.os_name == 'linux'
@@ -887,6 +890,7 @@ jobs:
             echo "Testing split crate: $m"
             cargo test --manifest-path "$m" --target ${{ matrix.target }} $f -- --test-threads=1
           done <<< "$split_runs"
+          cargo test --manifest-path crates/ferryx-rd/Cargo.toml --workspace --target ${{ matrix.target }} --lib -- --test-threads=1
 
       # The remote grid mirror spans Rust and TypeScript: this asserts real serialized
       # backend frames parse in the actual frontend parser. It lives here, not in the ui

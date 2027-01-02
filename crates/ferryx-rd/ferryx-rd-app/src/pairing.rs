@@ -739,7 +739,113 @@ impl Drop for StoreFileLock {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+impl StoreFileLock {
+    pub(crate) fn acquire(path: &Path) -> Result<Self, PairingStoreError> {
+        use std::os::windows::io::AsRawHandle;
+
+        #[repr(C)]
+        struct Overlapped {
+            internal: usize,
+            internal_high: usize,
+            offset: u32,
+            offset_high: u32,
+            h_event: *mut std::ffi::c_void,
+        }
+
+        const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LockFileEx(
+                h_file: *mut std::ffi::c_void,
+                dw_flags: u32,
+                dw_reserved: u32,
+                n_number_of_bytes_to_lock_low: u32,
+                n_number_of_bytes_to_lock_high: u32,
+                lp_overlapped: *mut Overlapped,
+            ) -> i32;
+        }
+
+        let parent = path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "pairing path has no parent")
+        })?;
+        fs::create_dir_all(parent)?;
+        let stem = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("pairings");
+        let lock_path = parent.join(format!(".{stem}.lock"));
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        let mut overlapped = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: std::ptr::null_mut(),
+        };
+        // SAFETY: `file` is an open Win32 file handle and `overlapped` is a valid zeroed OVERLAPPED.
+        let ok = unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                LOCKFILE_EXCLUSIVE_LOCK,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(Self { _file: file })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StoreFileLock {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+
+        #[repr(C)]
+        struct Overlapped {
+            internal: usize,
+            internal_high: usize,
+            offset: u32,
+            offset_high: u32,
+            h_event: *mut std::ffi::c_void,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn UnlockFileEx(
+                h_file: *mut std::ffi::c_void,
+                dw_reserved: u32,
+                n_number_of_bytes_to_unlock_low: u32,
+                n_number_of_bytes_to_unlock_high: u32,
+                lp_overlapped: *mut Overlapped,
+            ) -> i32;
+        }
+
+        let mut overlapped = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: std::ptr::null_mut(),
+        };
+        unsafe {
+            let _ = UnlockFileEx(self._file.as_raw_handle(), 0, 1, 0, &mut overlapped);
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 impl StoreFileLock {
     pub(crate) fn acquire(path: &Path) -> Result<Self, PairingStoreError> {
         let parent = path.parent().ok_or_else(|| {
@@ -751,23 +857,13 @@ impl StoreFileLock {
             .and_then(|n| n.to_str())
             .unwrap_or("pairings");
         let lock_path = parent.join(format!(".{stem}.lock"));
-        let start = std::time::Instant::now();
-        loop {
-            match fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&lock_path)
-            {
-                Ok(file) => return Ok(Self { _file: file }),
-                Err(_) if start.elapsed() < std::time::Duration::from_secs(5) => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        Ok(Self { _file: file })
     }
 }
 
@@ -1379,10 +1475,131 @@ fn set_private_permissions(path: &Path) -> io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        let principal = current_windows_sid_principal()
+            .or_else(|| std::env::var("USERNAME").ok().filter(|u| !u.is_empty()))
+            .ok_or_else(|| io::Error::other("could not resolve current Windows user for ACL"))?;
+        let grant = format!("{principal}:(F)");
+        let status = std::process::Command::new("icacls")
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .arg(path)
+            .args(["/inheritance:r", "/grant:r", &grant])
+            .output()?;
+        if !status.status.success() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "icacls failed to restrict pairing store ACL",
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
         Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn current_windows_sid_principal() -> Option<String> {
+    use std::ffi::c_void;
+
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+    }
+
+    let mut token: *mut c_void = std::ptr::null_mut();
+    // SAFETY: OpenProcessToken queries the current process token with read-only TOKEN_QUERY.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+        || token.is_null()
+    {
+        return None;
+    }
+
+    struct HandleGuard(*mut c_void);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+    let _token_guard = HandleGuard(token);
+
+    let mut needed = 0u32;
+    unsafe {
+        let _ = GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+    }
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
+    {
+        return None;
+    }
+    // SAFETY: `GetTokenInformation(TokenUser)` initializes a `TOKEN_USER` whose first field is `SidAndAttributes`.
+    let sid = unsafe { (*(buf.as_ptr().cast::<SidAndAttributes>())).sid };
+    if sid.is_null() {
+        return None;
+    }
+    let mut raw_sid: *mut u16 = std::ptr::null_mut();
+    if unsafe { ConvertSidToStringSidW(sid, &mut raw_sid) } == 0 || raw_sid.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *raw_sid.add(len) != 0 {
+            len += 1;
+        }
+        let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(raw_sid, len));
+        let _ = LocalFree(raw_sid.cast());
+        (!sid_str.is_empty()).then(|| format!("*{sid_str}"))
     }
 }
 

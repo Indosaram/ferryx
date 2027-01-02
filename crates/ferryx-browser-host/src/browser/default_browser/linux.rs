@@ -63,8 +63,18 @@ pub fn status() -> DefaultBrowserStatus {
         Ok(output) if output.status.success() => {
             super::linux_status_from_xdg(&String::from_utf8_lossy(&output.stdout))
         }
-        Ok(_) => DefaultBrowserStatus::NotDefault { current: None },
-        Err(_) => DefaultBrowserStatus::Unsupported,
+        // Tiling WMs (Hyprland, Sway, i3) often lack XDG_CURRENT_DESKTOP, causing xdg-settings
+        // to exit non-zero even when xdg-mime has a configured default HTTP handler.
+        _ => match Command::new("xdg-mime")
+            .args(["query", "default", "x-scheme-handler/http"])
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                super::linux_status_from_xdg(&String::from_utf8_lossy(&output.stdout))
+            }
+            Ok(_) => DefaultBrowserStatus::NotDefault { current: None },
+            Err(_) => DefaultBrowserStatus::Unsupported,
+        },
     }
 }
 

@@ -282,7 +282,9 @@ fn run_stdio_bridge_with_io_and_path(
 
     // No idle connections are kept: a server restart would break a reused one after the request was
     // written, while a new connection is refused and the request can safely be sent again.
+    // Loopback MCP calls must bypass HTTP_PROXY/ALL_PROXY so proxies cannot intercept local tokens.
     let client = match reqwest::Client::builder()
+        .no_proxy()
         .connect_timeout(CONNECT_TIMEOUT)
         .pool_max_idle_per_host(0)
         .build()

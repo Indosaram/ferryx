@@ -2982,6 +2982,8 @@ mod tests {
 
     #[test]
     fn ctrl_punctuation_chords_encode_control_bytes() {
+        use crate::key::{KeyAction, KeyCode, KeyEvent, KeyModifiers};
+
         let mut term = NativeTerminal::new(80, 24).expect("create NativeTerminal");
         let cases: &[(char, bool, &[u8])] = &[
             ('[', false, &[0x1b]),
@@ -2997,7 +2999,7 @@ mod tests {
                 .encode_key(&KeyEvent {
                     key: KeyCode::Character(ch),
                     action: KeyAction::Press,
-                    modifiers: Modifiers {
+                    modifiers: KeyModifiers {
                         ctrl: true,
                         shift,
                         ..Default::default()

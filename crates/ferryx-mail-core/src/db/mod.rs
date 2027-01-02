@@ -359,23 +359,39 @@ fn ensure_wal_journal(conn: &Connection, db_path: &Path) -> Result<(), AppError>
 /// opening the file the same way regardless of what the surrounding process
 /// installed. Windows has no `unix` VFS (opening with it fails with "no such
 /// vfs"), so it names SQLite's `win32` VFS instead.
+fn vfs_uri_for(raw_path: &str, vfs: &str) -> String {
+    // Strip Windows verbatim prefixes (`\\?\UNC\server\share\...` and `\\?\C:\...`)
+    // before converting separators and percent-encoding `?`; otherwise `\\?\C:\...`
+    // turns into `file://%3f/C:/...`, which SQLite rejects.
+    let normalized = if let Some(unc) = raw_path
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw_path.strip_prefix(r"\\?\unc\"))
+    {
+        format!("//{}", unc.replace('\\', "/"))
+    } else if let Some(stripped) = raw_path.strip_prefix(r"\\?\") {
+        stripped.replace('\\', "/")
+    } else {
+        raw_path.replace('\\', "/")
+    };
+    let path = if normalized.as_bytes().get(1) == Some(&b':') {
+        format!("/{normalized}")
+    } else {
+        normalized
+    };
+    format!(
+        "file:{}?vfs={vfs}",
+        path.replace('%', "%25")
+            .replace('?', "%3f")
+            .replace('#', "%23")
+    )
+}
+
 fn vfs_uri(db_path: &Path) -> String {
     #[cfg(windows)]
     const NATIVE_VFS: &str = "win32";
     #[cfg(not(windows))]
     const NATIVE_VFS: &str = "unix";
-    let path = db_path.to_string_lossy().replace('\\', "/");
-    let path = if path.as_bytes().get(1) == Some(&b':') {
-        format!("/{path}")
-    } else {
-        path
-    };
-    format!(
-        "file:{}?vfs={NATIVE_VFS}",
-        path.replace('%', "%25")
-            .replace('?', "%3f")
-            .replace('#', "%23")
-    )
+    vfs_uri_for(&db_path.to_string_lossy(), NATIVE_VFS)
 }
 
 fn open_flags() -> rusqlite::OpenFlags {
@@ -845,6 +861,18 @@ mod tests {
     fn vfs_uri_uses_absolute_drive_path_on_windows() {
         let uri = super::vfs_uri(std::path::Path::new(r"C:\Users\me\mail.db"));
         assert_eq!(uri, "file:/C:/Users/me/mail.db?vfs=win32");
+    }
+
+    #[test]
+    fn vfs_uri_strips_windows_verbatim_and_unc_prefixes() {
+        assert_eq!(
+            super::vfs_uri_for(r"\\?\C:\Users\me\mail.db", "win32"),
+            "file:/C:/Users/me/mail.db?vfs=win32"
+        );
+        assert_eq!(
+            super::vfs_uri_for(r"\\?\UNC\fileserver\share\mail.db", "win32"),
+            "file://fileserver/share/mail.db?vfs=win32"
+        );
     }
 
     #[test]

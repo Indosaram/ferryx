@@ -23,7 +23,22 @@ pub(super) fn watch<R: tauri::Runtime>(webview: &tauri::Webview<R>) {
                 || kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
             {
                 tracing::warn!(label = %label, kind = kind.0, "app page's process died");
-                super::end_page(&app, &label);
+                let app_for_main = app.clone();
+                let label_for_main = label.clone();
+                let scheduled = app.run_on_main_thread(move || {
+                    if let Some(webview) = app_for_main.get_webview(&label_for_main) {
+                        let _ = super::handle_web_content_process_terminated(
+                            &webview,
+                            super::shared_crash_guard(),
+                            std::time::Instant::now(),
+                        );
+                    } else {
+                        super::end_page(&app_for_main, &label_for_main);
+                    }
+                });
+                if scheduled.is_err() {
+                    super::end_page(&app, &label);
+                }
             }
             Ok(())
         }));

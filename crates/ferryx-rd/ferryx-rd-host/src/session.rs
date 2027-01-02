@@ -1681,6 +1681,72 @@ fn truncate_str_to_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// Probes connected displays via `xrandr --query` on Linux desktops outside Hyprland
+/// (X11 and XWayland under GNOME/KDE/Sway/i3).
+#[cfg(target_os = "linux")]
+fn probe_xrandr_monitors() -> Vec<HostDisplay> {
+    let Ok(output) = std::process::Command::new("xrandr").arg("--query").output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    parse_xrandr_monitors(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Parses `xrandr --query` connected output lines (e.g. `DP-1 connected primary 2560x1440+0+0 ...`)
+/// into [`HostDisplay`] entries.
+#[cfg(any(target_os = "linux", test))]
+fn parse_xrandr_monitors(stdout: &str) -> Vec<HostDisplay> {
+    let mut displays = Vec::new();
+    for line in stdout.lines() {
+        if displays.len() >= ferryx_rd_proto::MAX_HOST_DISPLAYS {
+            break;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(raw_name) = parts.next() else {
+            continue;
+        };
+        if parts.next() != Some("connected") {
+            continue;
+        }
+        let mut primary = false;
+        let mut geom: Option<(u32, u32)> = None;
+        for token in parts {
+            if token == "primary" {
+                primary = true;
+                continue;
+            }
+            // Match WxH+X+Y (e.g. 2560x1440+1920+0).
+            if let Some((size_part, _offset)) = token.split_once('+') {
+                if let Some((w_str, h_str)) = size_part.split_once('x') {
+                    if let (Ok(w), Ok(h)) = (w_str.parse::<u32>(), h_str.parse::<u32>()) {
+                        if w > 0 && h > 0 {
+                            geom = Some((w, h));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((width, height)) = geom {
+            let index = displays.len() as u8;
+            let name = truncate_str_to_bytes(raw_name, MAX_HOST_DISPLAY_NAME_BYTES).to_string();
+            displays.push(HostDisplay {
+                index,
+                width,
+                height,
+                primary,
+                name,
+            });
+        }
+    }
+    if !displays.is_empty() && !displays.iter().any(|d| d.primary) {
+        displays[0].primary = true;
+    }
+    displays
+}
+
 /// Enumerates host displays for HostDisplayList control messages.
 pub fn host_displays(config: &HostConfig) -> Vec<HostDisplay> {
     #[cfg(all(target_os = "macos", not(test)))]
@@ -1761,6 +1827,10 @@ pub fn host_displays(config: &HostConfig) -> Vec<HostDisplay> {
                     return displays;
                 }
             }
+        }
+        let xrandr_displays = probe_xrandr_monitors();
+        if !xrandr_displays.is_empty() {
+            return xrandr_displays;
         }
     }
 
@@ -15854,6 +15924,26 @@ mod tests {
         let white = vec![255_u8; stride * h as usize];
         let frame = bgra_to_nv12_persistent(w, h, &white, stride, &[], &mut persistent).unwrap();
         assert!(frame[..(w * h) as usize].iter().all(|&y| y == 255));
+    }
+
+    #[test]
+    fn parse_xrandr_monitors_extracts_connected_displays_and_primary() {
+        let sample = "\
+Screen 0: minimum 320 x 200, current 4480 x 1440, maximum 16384 x 16384
+DP-1 connected primary 2560x1440+0+0 (normal left inverted right x axis y axis) 597mm x 336mm
+   2560x1440     59.95*+
+HDMI-1 disconnected (normal left inverted right x axis y axis)
+DP-2 connected 1920x1080+2560+0 (normal left inverted right x axis y axis) 527mm x 296mm
+   1920x1080     60.00*+
+";
+        let displays = parse_xrandr_monitors(sample);
+        assert_eq!(displays.len(), 2);
+        assert_eq!(displays[0].name, "DP-1");
+        assert_eq!((displays[0].width, displays[0].height), (2560, 1440));
+        assert!(displays[0].primary);
+        assert_eq!(displays[1].name, "DP-2");
+        assert_eq!((displays[1].width, displays[1].height), (1920, 1080));
+        assert!(!displays[1].primary);
     }
 
     #[test]

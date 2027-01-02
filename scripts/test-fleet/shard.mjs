@@ -119,6 +119,36 @@ export function osOnly(source, platform) {
   return !gate || new RegExp(`#!?\\[cfg(_attr)?\\((?![^\\]]*\\b(not|any)\\()[^\\]]*${gate}`).test(source);
 }
 
+// Extracts the contiguous `#![...]` / `#[...]` attribute lines immediately preceding `mod <name>;`
+// in `src-tauri/tests/integration.rs`, so module-level `#[cfg(windows)]` / `#[cfg(target_os = "macos")]`
+// gates on consolidated suites (e.g. `q4_windows_paths`) are honoured by `osOnly`.
+export function integrationModuleAttrs(integrationRsText, name) {
+  if (!integrationRsText) return "";
+  const lines = integrationRsText.split(/\r?\n/);
+  const modRe = new RegExp(`^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?mod\\s+${name}\\s*;`);
+  const idx = lines.findIndex(l => modRe.test(l));
+  if (idx <= 0) return "";
+  const attrs = [];
+  for (let i = idx - 1; i >= 0; i--) {
+    const trimmed = lines[i].trim();
+    if (trimmed.startsWith("#[")) {
+      attrs.unshift(trimmed);
+    } else if (trimmed === "" || trimmed.startsWith("//")) {
+      continue;
+    } else {
+      break;
+    }
+  }
+  return attrs.join("\n");
+}
+
+export function suiteMatchesOs(name, integrationRsText, readSource, platform) {
+  const attrs = integrationModuleAttrs(integrationRsText, name);
+  if (attrs && osOnly(attrs, platform)) return true;
+  const src = readSource(name);
+  return src !== null ? osOnly(src, platform) : true;
+}
+
 export function shardOf(tests, shards, index) {
   return tests.filter((_, i) => i % shards === index);
 }
@@ -392,12 +422,16 @@ async function integration({ index, of, from, concurrency }) {
     const intSrc = readFileSync(consolidated.source, "utf8");
     const suiteNames = testTargets([], readFileSync("src-tauri/Cargo.toml", "utf8"), intSrc);
     const standaloneByName = new Map(standalone.map(t => [t.name, t]));
+    const readSuiteSource = name => {
+      const st = standaloneByName.get(name);
+      const candidates = st
+        ? [st.source]
+        : [join("src-tauri/tests", `${name}.rs`), join("src-tauri/tests", name, "mod.rs")];
+      const found = candidates.find(p => existsSync(p));
+      return found ? readFileSync(found, "utf8") : null;
+    };
     const allSuites = suiteNames
-      .filter(name => {
-        const st = standaloneByName.get(name);
-        const srcPath = st ? st.source : join("src-tauri/tests", `${name}.rs`);
-        return existsSync(srcPath) ? osOnly(readFileSync(srcPath, "utf8"), process.platform) : true;
-      })
+      .filter(name => suiteMatchesOs(name, intSrc, readSuiteSource, process.platform))
       .sort();
     const units = unitsOf(allSuites);
     const mine = balance(units, of, index);

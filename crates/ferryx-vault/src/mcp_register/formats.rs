@@ -862,7 +862,7 @@ fn remove_codex_toml(text: &str, server: McpServerSpec) -> Result<String, String
     let prefix = if suffix.is_empty() {
         // Collapse only the separator we may have introduced when appending at EOF. A file that
         // had no trailing newline keeps that shape; a file that did keeps exactly one.
-        let trimmed = prefix_before.trim_end_matches('\n');
+        let trimmed = prefix_before.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             String::new()
         } else if prefix_before.ends_with("\r\n") {

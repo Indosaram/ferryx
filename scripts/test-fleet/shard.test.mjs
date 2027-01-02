@@ -3,7 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { hostEnv, hostScript } from "./fleet.mjs";
-import { balance, chunk, KEEPER_BIN_TARGETS, lastStarted, merge, parseList, parseRun, RELAY_BIN_TARGETS, runNames, runPool, shardOf, UNIT_SECONDS, unitsOf, unitTests, withIsolatedTemp } from "./shard.mjs";
+import { balance, chunk, KEEPER_BIN_TARGETS, lastStarted, merge, parseList, parseRun, RELAY_BIN_TARGETS, runNames, runPool, shardOf, suiteMatchesOs, UNIT_SECONDS, unitsOf, unitTests, withIsolatedTemp } from "./shard.mjs";
 
 const tests = Array.from({ length: 23 }, (_, i) => `m::t${i}`).sort();
 const result = (index, over = {}) => {
@@ -533,4 +533,21 @@ echo 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("suiteMatchesOs honours #[cfg(...)] attributes on mod declarations in integration.rs", () => {
+  const integrationRs = `
+#[cfg(windows)]
+mod q4_windows_paths;
+#[cfg(target_os = "macos")]
+mod keeper_adopt_real_launchd;
+mod portable_suite;
+`;
+  const plainSrc = () => "fn test_without_inner_cfg() {}\n";
+  expect(suiteMatchesOs("q4_windows_paths", integrationRs, plainSrc, "win32")).toBe(true);
+  expect(suiteMatchesOs("q4_windows_paths", integrationRs, plainSrc, "darwin")).toBe(false);
+  expect(suiteMatchesOs("keeper_adopt_real_launchd", integrationRs, plainSrc, "darwin")).toBe(true);
+  expect(suiteMatchesOs("keeper_adopt_real_launchd", integrationRs, plainSrc, "win32")).toBe(false);
+  expect(suiteMatchesOs("portable_suite", integrationRs, plainSrc, "linux")).toBe(true);
+  expect(suiteMatchesOs("portable_suite", integrationRs, plainSrc, "win32")).toBe(false);
 });

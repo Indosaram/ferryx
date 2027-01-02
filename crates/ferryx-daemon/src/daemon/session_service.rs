@@ -1513,6 +1513,9 @@ pub struct DaemonSessionService {
     /// Runs in the spawn worker of a local spawn right before the PTY fork.
     #[cfg(feature = "test-support")]
     pub local_spawn_hook: parking_lot::Mutex<Option<LocalSpawnHook>>,
+    /// Boot-staged git hook wrappers, PATH shim directory, and guard snapshot path.
+    pub(super) git_guard_staging:
+        Arc<RwLock<Option<crate::daemon::agent_extension::GitGuardStaging>>>,
 }
 
 /// A pane's worktree identity as the machine protocol names it.
@@ -1526,6 +1529,15 @@ pub(crate) fn wire_worktree(
 }
 
 impl DaemonSessionService {
+    /// Records the boot-staged git guard paths so newly spawned panes receive them when
+    /// caller-supplied `PaneSpawnOptions` do not override them.
+    pub(super) fn set_git_guard_staging(
+        &self,
+        staged: crate::daemon::agent_extension::GitGuardStaging,
+    ) {
+        *self.git_guard_staging.write() = Some(staged);
+    }
+
     /// Releases a terminal's observed agent state, on the legacy peer that still owns it when
     /// there is one. A pane the supervisor's hub launched is left as it is, whoever asks.
     pub(super) async fn reset_agent_state(
@@ -7356,6 +7368,23 @@ impl DaemonSessionService {
         }
         if pane_options.account_id.is_some() && pane_options.resolved_account_home.is_none() {
             return Err(SpawnError::Other("ACCOUNT_HOME_UNRESOLVED".into()));
+        }
+        if let Some(staged) = self.git_guard_staging.read().clone() {
+            if pane_options.guard_snapshot_path.is_none() {
+                pane_options.guard_snapshot_path = staged.guard_snapshot_path;
+            }
+            if pane_options.git_shim_dir.is_none() {
+                pane_options.git_shim_dir = staged.git_shim_dir;
+            }
+            if pane_options.real_git_path.is_none() {
+                pane_options.real_git_path = staged.real_git_path;
+            }
+            if pane_options.git_hooks_dir.is_none() {
+                pane_options.git_hooks_dir = staged.git_hooks_dir;
+            }
+            if pane_options.attribution_bin.is_none() {
+                pane_options.attribution_bin = staged.attribution_bin;
+            }
         }
         let SpawnOptions {
             worktree,

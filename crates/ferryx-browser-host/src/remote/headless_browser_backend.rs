@@ -2402,7 +2402,14 @@ pub mod cef {
             },
             Event::Closed { tab, .. } => HeadlessTabEvent::Closed { tab },
             // A restarting engine reloads its tabs; one that stays down closes them.
-            Event::Crashed { .. } => return,
+            Event::Crashed { tabs } => {
+                if !cef_engine::will_restart(profile) {
+                    for crashed in tabs {
+                        events(HeadlessTabEvent::Closed { tab: crashed.tab });
+                    }
+                }
+                return;
+            }
             Event::PermissionRequest { request, .. } => {
                 let _ = cef_engine::answer_permission(profile, request, false);
                 return;

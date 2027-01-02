@@ -99,6 +99,14 @@ impl WebviewCrashLoopGuard {
     }
 }
 
+/// Shared crash-loop rate limiter for platforms that attach recovery hooks per webview
+/// (Windows WebView2 `ProcessFailed`, Linux WebKitGTK `web-process-terminated`).
+#[cfg(all(any(windows, target_os = "linux"), feature = "desktop"))]
+pub(super) fn shared_crash_guard() -> &'static WebviewCrashLoopGuard {
+    static GUARD: std::sync::OnceLock<WebviewCrashLoopGuard> = std::sync::OnceLock::new();
+    GUARD.get_or_init(WebviewCrashLoopGuard::default)
+}
+
 /// Handles one web content-process termination: rate-limit, drop the window's stale native
 /// viewers, then reload.
 #[cfg(feature = "desktop")]

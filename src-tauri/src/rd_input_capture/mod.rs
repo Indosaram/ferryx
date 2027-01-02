@@ -241,11 +241,12 @@ pub fn should_capture_windows_key(
                 return false;
             }
             // Capture Ctrl chords (WebView2/app shortcuts), Alt window/navigation chords,
-            // function keys (F1-F24), and PrintScreen; leave Win+* and Alt+Tab to Windows.
+            // function keys (F1-F24), and PrintScreen; leave Win+*, Alt+Tab, and AltGr
+            // (Ctrl+Alt on international Windows layouts) to Windows.
             if ctrl && !alt {
                 return true;
             }
-            if alt && matches!(vk, 0x0D | 0x1B | 0x20 | 0x25 | 0x27 | 0x73) {
+            if alt && !ctrl && matches!(vk, 0x0D | 0x1B | 0x20 | 0x25 | 0x27 | 0x73) {
                 return true;
             }
             matches!(vk, 0x2C | 0x70..=0x87)
@@ -743,6 +744,19 @@ mod tests {
         // Extended Enter maps to NumpadEnter (76), regular Enter maps to Return (36).
         assert_eq!(windows_vk_to_wire(0x0D, false), Some(36));
         assert_eq!(windows_vk_to_wire(0x0D, true), Some(76));
+        // Windowed mode must NOT swallow Windows AltGr (Ctrl+Alt) on Alt-captured keys such as Space.
+        assert!(!should_capture_windows_key(
+            RdCaptureMode::Windowed,
+            0x20, /* Space with AltGr = Ctrl+Alt */
+            false,
+            MOD_CTRL | MOD_ALT
+        ));
+        assert!(should_capture_windows_key(
+            RdCaptureMode::Windowed,
+            0x20, /* Plain Alt+Space still captured */
+            false,
+            MOD_ALT
+        ));
         assert_eq!(
             windows_vk_to_wire(0x2C, true),
             Some(ferryx_rd_proto::extended_keys::PRINT_SCREEN)

@@ -251,6 +251,7 @@ impl DaemonServer {
             test_shell_command: parking_lot::Mutex::new(None),
             #[cfg(feature = "test-support")]
             local_spawn_hook: parking_lot::Mutex::new(None),
+            git_guard_staging: Arc::new(RwLock::new(None)),
         });
         handover_manager.set_agent_states(session_service.agent_state_hub());
         // Tunnel state belongs to the daemon: definitions in their own file beside

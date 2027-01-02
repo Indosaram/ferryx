@@ -681,7 +681,10 @@ impl ProcessSpec {
         #[cfg(windows)]
         {
             match &self.command {
-                Some(command) => ("cmd.exe".into(), vec!["/c".into(), command.clone()]),
+                Some(command) => (
+                    "cmd.exe".into(),
+                    vec!["/d".into(), "/c".into(), command.clone()],
+                ),
                 None => {
                     let builder = ferryx_terminal::shell::resolve_shell_command(None);
                     let argv: Vec<String> = builder
@@ -772,6 +775,11 @@ fn spawn_pty(
 fn spawn_piped(spec: &ProcessSpec) -> std::io::Result<tokio::process::Child> {
     let (program, args) = spec.argv();
     let mut command = tokio::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     command
         .args(&args)
         .current_dir(&spec.account.home)
@@ -1067,9 +1075,14 @@ impl SftpFs {
 pub fn sftp_local_path(home: &Path, raw: &str) -> PathBuf {
     let raw = if raw.is_empty() { "." } else { raw };
     #[cfg(windows)]
+    let raw_owned: String;
+    #[cfg(windows)]
     let raw = {
         let bytes = raw.as_bytes();
-        if bytes.len() >= 3 && bytes[0] == b'/' && bytes[2] == b':' {
+        if bytes.len() == 3 && bytes[0] == b'/' && bytes[2] == b':' {
+            raw_owned = format!("{}/", &raw[1..]);
+            raw_owned.as_str()
+        } else if bytes.len() >= 3 && bytes[0] == b'/' && bytes[2] == b':' {
             &raw[1..]
         } else {
             raw
@@ -1109,16 +1122,23 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 /// The wire form of a local path: forward slashes, and `/C:/...` on Windows.
 pub fn sftp_wire_path(path: &Path) -> String {
     let text = path.to_string_lossy();
-    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-    if cfg!(windows) {
-        let text = text.replace('\\', "/");
-        if text.as_bytes().get(1) == Some(&b':') {
-            format!("/{text}")
-        } else {
-            text
-        }
+    let normalized = if let Some(unc) = text
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| text.strip_prefix(r"\\?\unc\"))
+    {
+        format!("//{}", unc.replace('\\', "/"))
     } else {
-        text.to_owned()
+        let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        if cfg!(windows) {
+            stripped.replace('\\', "/")
+        } else {
+            stripped.to_owned()
+        }
+    };
+    if cfg!(windows) && normalized.as_bytes().get(1) == Some(&b':') {
+        format!("/{normalized}")
+    } else {
+        normalized
     }
 }
 
@@ -1432,7 +1452,18 @@ impl russh_sftp::server::Handler for SftpFs {
             }
             #[cfg(windows)]
             {
-                std::os::windows::fs::symlink_file(&target, &link)
+                let resolved_target = if target.is_absolute() {
+                    target.clone()
+                } else {
+                    link.parent()
+                        .map(|parent| parent.join(&target))
+                        .unwrap_or_else(|| target.clone())
+                };
+                if resolved_target.is_dir() {
+                    std::os::windows::fs::symlink_dir(&target, &link)
+                } else {
+                    std::os::windows::fs::symlink_file(&target, &link)
+                }
             }
         })
         .await

@@ -1040,6 +1040,16 @@ pub fn stop_profile_engine(profile: &str, timeout: Duration) {
     wait_profile_engine_exited(profile, timeout);
 }
 
+/// Stops every running Chromium engine process across all profiles so on-disk engine binaries
+/// can be cleanly removed or replaced (notably on Windows where live `.exe`/`.dll` files lock
+/// their directory against `remove_dir_all`). Blocking: run through `run_blocking`.
+pub fn stop_all_engines(timeout: Duration) {
+    let profiles: Vec<String> = ENGINES.lock().keys().cloned().collect();
+    for profile in profiles {
+        stop_profile_engine(&profile, timeout);
+    }
+}
+
 /// Command-line switches that guarantee desktop and headless daemon engines use the exact same
 /// Chromium cookie-encryption key source for a shared profile directory on this OS.
 pub const fn cookie_encryption_switches() -> &'static [&'static str] {

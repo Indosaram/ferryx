@@ -1214,6 +1214,27 @@ fn auto_register_never_touches_an_opted_out_agent() {
 }
 
 #[test]
+fn remove_codex_toml_preserves_crlf_without_double_cr() {
+    let original = "model = \"o3\"\r\n";
+    let added = super::formats::apply_config(
+        ConfigFormat::CodexToml,
+        Some(original),
+        McpServerSpec::Vault,
+        Path::new("/usr/local/bin/ferryx-cli"),
+    )
+    .unwrap();
+    let crlf_added = added.replace("\r\n", "\n").replace('\n', "\r\n");
+    let removed =
+        super::formats::remove_config(ConfigFormat::CodexToml, &crlf_added, McpServerSpec::Vault)
+            .unwrap();
+    assert!(
+        !removed.contains("\r\r\n"),
+        "CRLF removal must not emit \\r\\r\\n: {removed:?}"
+    );
+    assert_eq!(removed, original);
+}
+
+#[test]
 fn auto_register_never_overwrites_a_user_modified_entry() {
     let home = TempDir::new().unwrap();
     let cfg = home.path().join(".claude.json");

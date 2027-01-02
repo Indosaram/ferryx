@@ -5538,7 +5538,8 @@ pub async fn cmd_browser_engine_install_bundled<R: tauri::Runtime>(
     let inactive = engine_inactive_reason(&app);
     Ok(engine_install::mark_inactive(status, inactive))
 }
-/// Removes every installed engine; open Chromium tabs keep running until closed.
+/// Removes every installed engine; stops running engine processes first so locked executables
+/// on Windows do not fail directory removal with a sharing violation.
 pub async fn cmd_browser_engine_remove<R: tauri::Runtime>(
     app: AppHandle<R>,
 ) -> Result<crate::browser::engine_install::EngineStatus, IpcError> {
@@ -5546,6 +5547,7 @@ pub async fn cmd_browser_engine_remove<R: tauri::Runtime>(
     let _guard = ENGINE_PROVISION_LOCK.lock().await;
     let data_dir = engine_data_dir(&app)?;
     ferryx_foundation::blocking::run_blocking(move || {
+        crate::browser::cef_engine::stop_all_engines(std::time::Duration::from_secs(3));
         engine_install::remove_all(&data_dir).map_err(engine_install_error)?;
         Ok(engine_install::status(&data_dir, ENGINE_EXECUTABLE))
     })

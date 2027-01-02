@@ -759,6 +759,17 @@ impl HwMft {
                     unsafe {
                         self.transform.SetOutputType(0, &available_type, 0)?;
                     }
+                    // Dynamic stream changes reset MFT codec properties on some GPU drivers;
+                    // re-apply low-latency/bitrate/scenario controls and request a fresh IDR.
+                    if let Some(api) = &self.codec_api {
+                        apply_codec_properties(api, self.config);
+                        let _ = apply_bitrate_properties(api, self.config.bitrate);
+                        let scenario_val = VARIANT::from(eAVScenarioInfo_DisplayRemoting.0 as u32);
+                        unsafe {
+                            let _ = api.SetValue(&CODECAPI_AVScenarioInfo, &scenario_val);
+                        }
+                    }
+                    self.force_keyframe = true;
                     return Ok(None);
                 }
                 return Err(error.into());

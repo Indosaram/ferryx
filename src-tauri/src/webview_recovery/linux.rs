@@ -13,7 +13,15 @@ pub(super) fn watch<R: tauri::Runtime>(webview: &tauri::Webview<R>) {
             .inner()
             .connect_web_process_terminated(move |_, reason| {
                 tracing::warn!(label = %label, ?reason, "app page's web process died");
-                super::end_page(&app, &label);
+                if let Some(webview) = app.get_webview(&label) {
+                    let _ = super::handle_web_content_process_terminated(
+                        &webview,
+                        super::shared_crash_guard(),
+                        std::time::Instant::now(),
+                    );
+                } else {
+                    super::end_page(&app, &label);
+                }
             });
     });
     if let Err(error) = watched {

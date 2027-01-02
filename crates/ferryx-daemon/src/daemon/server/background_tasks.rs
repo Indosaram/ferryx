@@ -162,6 +162,7 @@ impl DaemonServer {
             return;
         };
         let setting = Arc::clone(&self.agent_integration);
+        let sessions = Arc::clone(&self.session_service);
         let runtime_dir = get_runtime_dir();
         drop(ferryx_foundation::task::spawn(async move {
             let staged =
@@ -173,6 +174,7 @@ impl DaemonServer {
                 snapshot = staged.guard_snapshot_path.is_some(),
                 "Git guard staged"
             );
+            sessions.set_git_guard_staging(staged);
         }));
     }
 

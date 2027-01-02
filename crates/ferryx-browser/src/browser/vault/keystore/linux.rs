@@ -70,8 +70,42 @@ impl Session {
         ])
     }
 
+    /// Ensures the default Secret Service collection is unlocked before searching or storing.
+    /// Never silently treats a locked keyring as empty (which would risk overwriting or
+    /// quarantining encrypted stores).
+    fn ensure_default_collection_unlocked(&self) -> Result<(), KeystoreError> {
+        let collection = self.proxy(DEFAULT_COLLECTION, COLLECTION_IFACE)?;
+        let locked: bool = match collection.get_property("Locked") {
+            Ok(value) => value,
+            // Some minimal providers do not expose the default alias until an item is created;
+            // SearchItems still reports locked items below.
+            Err(_) => return Ok(()),
+        };
+        if !locked {
+            return Ok(());
+        }
+        let service = self.proxy(SERVICE_PATH, SERVICE_IFACE)?;
+        let default_path = OwnedObjectPath::try_from(DEFAULT_COLLECTION).map_err(|e| {
+            KeystoreError::Failed(format!("invalid default collection object path: {e}"))
+        })?;
+        let (_unlocked, prompt): (Vec<OwnedObjectPath>, OwnedObjectPath) = service
+            .call("Unlock", &(vec![default_path],))
+            .map_err(failed)?;
+        if prompt.as_str() != NO_PROMPT {
+            self.prompt(&prompt)?;
+        }
+        let still_locked: bool = collection.get_property("Locked").unwrap_or(true);
+        if still_locked {
+            return Err(KeystoreError::Failed(
+                "the Secret Service keyring is locked; unlock it to access the vault key".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Items for `account`, unlocking locked ones (which may show the keyring's own prompt).
     fn find(&self, account: &str) -> Result<Vec<OwnedObjectPath>, KeystoreError> {
+        self.ensure_default_collection_unlocked()?;
         let service = self.proxy(SERVICE_PATH, SERVICE_IFACE)?;
         let (mut unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) = service
             .call("SearchItems", &(Self::attributes(account),))
@@ -84,15 +118,25 @@ impl Session {
                 self.prompt(&prompt)?;
                 return self.find_unlocked(account);
             }
+            if unlocked.is_empty() {
+                return Err(KeystoreError::Failed(
+                    "the Secret Service vault key remains locked".into(),
+                ));
+            }
         }
         Ok(unlocked)
     }
 
     fn find_unlocked(&self, account: &str) -> Result<Vec<OwnedObjectPath>, KeystoreError> {
         let service = self.proxy(SERVICE_PATH, SERVICE_IFACE)?;
-        let (unlocked, _locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) = service
+        let (unlocked, locked): (Vec<OwnedObjectPath>, Vec<OwnedObjectPath>) = service
             .call("SearchItems", &(Self::attributes(account),))
             .map_err(failed)?;
+        if unlocked.is_empty() && !locked.is_empty() {
+            return Err(KeystoreError::Failed(
+                "the Secret Service vault key remains locked after unlock prompt".into(),
+            ));
+        }
         Ok(unlocked)
     }
 
@@ -179,6 +223,7 @@ impl KeyStore for SecretService {
 
     fn store(&self, account: &str, secret: &[u8]) -> Result<(), KeystoreError> {
         let session = Session::open()?;
+        session.ensure_default_collection_unlocked()?;
         let collection = session.proxy(DEFAULT_COLLECTION, COLLECTION_IFACE)?;
         let attributes: HashMap<String, String> = Session::attributes(account)
             .into_iter()

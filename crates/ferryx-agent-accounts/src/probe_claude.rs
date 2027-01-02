@@ -406,8 +406,86 @@ fn io_error(error: anyhow::Error) -> std::io::Error {
     std::io::Error::new(kind, error.to_string())
 }
 
+/// Resolves the Claude executable on Windows, supporting native `claude.exe` as well as npm
+/// global shims (`claude.cmd` / `claude.bat`) which `CreateProcessW` cannot launch directly
+/// without `cmd.exe /d /c`.
+#[cfg(any(windows, test))]
+fn resolve_windows_claude_in_paths(
+    program: &OsString,
+    args: &[OsString],
+    path_var: Option<&std::ffi::OsStr>,
+) -> Option<(OsString, Vec<OsString>)> {
+    let raw = Path::new(program);
+    let candidate_names: Vec<String> = if raw.extension().is_some() {
+        let stem = raw.file_stem().and_then(|s| s.to_str()).unwrap_or("claude");
+        vec![
+            program.to_string_lossy().into_owned(),
+            format!("{stem}.cmd"),
+            format!("{stem}.bat"),
+        ]
+    } else {
+        let name = program.to_string_lossy();
+        vec![
+            format!("{name}.exe"),
+            format!("{name}.cmd"),
+            format!("{name}.bat"),
+        ]
+    };
+
+    let dirs: Vec<PathBuf> = if raw.components().count() > 1 {
+        raw.parent()
+            .map(|p| vec![p.to_path_buf()])
+            .unwrap_or_default()
+    } else {
+        path_var
+            .map(|p| {
+                std::env::split_paths(p)
+                    .filter(|d| !d.as_os_str().is_empty())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    for name in &candidate_names {
+        let candidate_name = Path::new(name)
+            .file_name()
+            .unwrap_or_else(|| std::ffi::OsStr::new(name));
+        for dir in &dirs {
+            let full = dir.join(candidate_name);
+            if full.is_file() {
+                let is_batch = full
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")
+                    });
+                if is_batch {
+                    let mut wrapped = Vec::with_capacity(args.len() + 3);
+                    wrapped.push(OsString::from("/d"));
+                    wrapped.push(OsString::from("/c"));
+                    wrapped.push(full.into_os_string());
+                    wrapped.extend(args.iter().cloned());
+                    return Some((OsString::from("cmd.exe"), wrapped));
+                }
+                return Some((full.into_os_string(), args.to_vec()));
+            }
+        }
+    }
+    None
+}
+
 fn spawn_hidden_pty(launch: &ClaudeProbeLaunch) -> std::io::Result<Box<dyn ProbePty>> {
     use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+    #[cfg(windows)]
+    let (resolved_program, resolved_args) = resolve_windows_claude_in_paths(
+        &launch.program,
+        &launch.args,
+        std::env::var_os("PATH").as_deref(),
+    )
+    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "claude not found on PATH"))?;
+    #[cfg(not(windows))]
+    let (resolved_program, resolved_args) = (launch.program.clone(), launch.args.clone());
+
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 40,
@@ -416,8 +494,8 @@ fn spawn_hidden_pty(launch: &ClaudeProbeLaunch) -> std::io::Result<Box<dyn Probe
             pixel_height: 0,
         })
         .map_err(io_error)?;
-    let mut command = CommandBuilder::new(&launch.program);
-    command.args(&launch.args);
+    let mut command = CommandBuilder::new(&resolved_program);
+    command.args(&resolved_args);
     command.cwd(&launch.home);
     command.env("CLAUDE_CONFIG_DIR", &launch.home);
     let child = pair.slave.spawn_command(command).map_err(io_error)?;
@@ -685,6 +763,32 @@ mod tests {
                 code: "CLAUDE_EXITED".into()
             })
         );
+    }
+
+    #[test]
+    fn resolve_windows_claude_prefers_exe_and_wraps_cmd_shims() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd_shim = dir.path().join("claude.cmd");
+        std::fs::write(&cmd_shim, "@echo off\r\n").unwrap();
+        let path_var = std::env::join_paths([dir.path()]).unwrap();
+        let args = vec![OsString::from("--settings"), OsString::from("probe.json")];
+
+        let (prog, resolved_args) =
+            resolve_windows_claude_in_paths(&OsString::from("claude.exe"), &args, Some(&path_var))
+                .expect("should resolve claude.cmd shim");
+        assert_eq!(prog, OsString::from("cmd.exe"));
+        assert_eq!(resolved_args[0], OsString::from("/d"));
+        assert_eq!(resolved_args[1], OsString::from("/c"));
+        assert_eq!(resolved_args[2], cmd_shim.into_os_string());
+        assert_eq!(&resolved_args[3..], args.as_slice());
+
+        let exe = dir.path().join("claude.exe");
+        std::fs::write(&exe, b"MZ").unwrap();
+        let (prog, resolved_args) =
+            resolve_windows_claude_in_paths(&OsString::from("claude.exe"), &args, Some(&path_var))
+                .expect("should prefer claude.exe over claude.cmd");
+        assert_eq!(prog, exe.into_os_string());
+        assert_eq!(resolved_args, args);
     }
 
     #[test]
