@@ -1396,6 +1396,14 @@ describe("edits of two windows in one document", () => {
     expect(order({ base: abc, seen: abc, movedHere: ["tab-n"], mine: tabs("n", "a", "b", "c"), theirs: tabs("a", "b", "c", "n") })).toBe("nabc");
   });
 
+  it("keeps a tab moved before another when it was already open beside it before the document had it", () => {
+    const tabs = (...names: string[]) => names.map((name) => paneTab(name));
+    const order = (input: Parameters<typeof mergeLayouts>[0]) => mergeLayouts(input).tabs.map((tab) => tab.label).join("");
+    expect(order({
+      base: tabs("a"), seen: tabs("a"), seenOrder: ["tab-a", "tab-n"], mine: tabs("n", "a"), theirs: tabs("a", "n"),
+    })).toBe("na");
+  });
+
   it("leaves a pane where another window put it back, also in the tab the owner gives it", () => {
     const back: SharedTab = { ...paneTab("s"), id: "tab:owner-s", paneTree: { type: "leaf", leafId: "pane:owner-s", backendSessionId: "s" } };
     const base = [paneTab("a", split(pane("x"), pane("s")))];
