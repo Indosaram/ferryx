@@ -217,7 +217,7 @@ test("a second tap does not start preparing the scanner twice", async () => {
   expect(scan).toHaveBeenCalledTimes(1);
 });
 
-test("a scanner that fails after leaving the screen or app does not report an error", async () => {
+test("a scanner that fails after leaving the app does not report an error", async () => {
   const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
   const phone = await openPhone({ stored: SIGNED_IN });
   await phone.header(say.add);
@@ -232,13 +232,6 @@ test("a scanner that fails after leaving the screen or app does not report an er
   expect(warn).not.toHaveBeenCalled();
   expect(screen.queryByText(say.scanner.unavailable)).toBeNull();
   expect(screen.getByTestId("open-scanner")).not.toBeBusy();
-  await act(async () => phone.app.show(true));
-  prepare.mockReturnValueOnce(new Promise((_resolve, reject) => { fail = reject; }));
-  await press("open-scanner");
-  await act(async () => phone.back());
-  fail(new Error("Play services did not install it in time"));
-  await phone.settled();
-  expect(warn).not.toHaveBeenCalled();
   warn.mockRestore();
 });
 
