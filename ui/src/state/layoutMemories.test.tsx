@@ -1106,6 +1106,198 @@ describe("the unsent edits of a window that was closed", () => {
     main.quit();
   });
 
+  it("keep a closed window's close and rename after switching away from an unread worktree while offline", async () => {
+    owner.write([web("a")]);
+    const second = await start(null);
+    const { worktreeKey } = await showFeature(second);
+    owner.online = false;
+    second.act(
+      { type: "CLOSE_TAB", tabId: "one" },
+      { type: "RENAME_TAB", tabId: "two", label: "renamed-two" },
+      { type: "ADD_TAB_WITH_SESSION", tab: { kind: "browser", id: "n", label: "n", browserId: "b-n", url: "https://n.test/" } },
+    );
+    await advance(400);
+    const closed = second.save();
+    second.quit();
+
+    owner.online = true;
+    const main = await offlineWith([web("a")]);
+    main.act({ type: "ADD_WORKTREES", worktrees: [row(FEATURE)] }, { type: "SELECT_WORKTREE", path: FEATURE });
+    await advance();
+    expect(main.tabs()).toEqual([]);
+
+    const dispatch = (workspaceId: string, action: WorkspaceAction) => {
+      if (workspaceId === "x") main.dispatch(action);
+      else dispatchParked(workspaceId, action);
+    };
+    const runTakeOver = () =>
+      act(() =>
+        moveClosedWindowPanes(closed, "x", async () => null, dispatch, {
+          projects: [X, Y],
+          openWorkspaceId: () => "x",
+        }),
+      );
+
+    const first = await runTakeOver();
+    expect(first).toMatchObject({ changed: false, unknown: true });
+
+    main.act({
+      type: "ADD_TAB_WITH_SESSION",
+      tab: { kind: "browser", id: "local", label: "local", browserId: "b-local", url: "https://local.test/" },
+    });
+    await advance();
+    expect(main.tabs()).toEqual(["local"]);
+
+    main.act({ type: "SELECT_WORKTREE", path: X.repoRoot });
+    await advance();
+
+    const secondAttempt = await runTakeOver();
+    expect(secondAttempt).toMatchObject({ changed: true, unknown: false });
+    expect(getLayoutMemory({ workspaceId: "x", worktreeKey })?.memory.known).not.toBeNull();
+
+    owner.online = true;
+    main.act({ type: "SELECT_WORKTREE", path: FEATURE });
+    await advance();
+    expect(owner.doc("x", worktreeKey).tabs.map((tab) => [tab.id, tab.label])).toEqual([
+      ["two", "renamed-two"],
+      ["n", "n"],
+      ["local", "local"],
+    ]);
+    main.quit();
+  });
+
+  it("keep a closed window's close and rename when an unread parked pass is running", async () => {
+    owner.write([web("a")]);
+    const second = await start(null);
+    const { worktreeKey } = await showFeature(second);
+    owner.online = false;
+    second.act(
+      { type: "CLOSE_TAB", tabId: "one" },
+      { type: "RENAME_TAB", tabId: "two", label: "renamed-two" },
+      { type: "ADD_TAB_WITH_SESSION", tab: { kind: "browser", id: "n", label: "n", browserId: "b-n", url: "https://n.test/" } },
+    );
+    await advance(400);
+    const closed = second.save();
+    second.quit();
+
+    owner.online = true;
+    const main = await offlineWith([web("a")]);
+    main.act({ type: "ADD_WORKTREES", worktrees: [row(FEATURE)] }, { type: "SELECT_WORKTREE", path: FEATURE });
+    await advance();
+    main.act({
+      type: "ADD_TAB_WITH_SESSION",
+      tab: { kind: "browser", id: "local", label: "local", browserId: "b-local", url: "https://local.test/" },
+    });
+    await advance();
+    main.act({ type: "SELECT_WORKTREE", path: X.repoRoot });
+    await advance();
+
+    const parkedMemory = getLayoutMemory({ workspaceId: "x", worktreeKey })!.memory;
+    expect(parkedMemory.known).toBeNull();
+    const handOver = vi.fn(async () => {
+      await Promise.resolve();
+      leaveParked();
+    });
+    const localChanged = vi.fn();
+    const leaveParked = runDocumentLoop({ workspaceId: "x", worktreeKey }, FEATURE, {
+      memory: () => parkedMemory,
+      localChanged,
+      handOver,
+      isAwaitingRead: () => true,
+    });
+
+    const dispatch = (workspaceId: string, action: WorkspaceAction) => {
+      if (workspaceId === "x") main.dispatch(action);
+      else dispatchParked(workspaceId, action);
+    };
+    const result = await act(() =>
+      moveClosedWindowPanes(closed, "x", async () => null, dispatch, {
+        projects: [X, Y],
+        openWorkspaceId: () => "x",
+      }),
+    );
+    expect(result).toMatchObject({ changed: true, unknown: false });
+    expect(handOver).toHaveBeenCalledTimes(1);
+    expect(localChanged).not.toHaveBeenCalled();
+    await advance();
+    expect(getLayoutMemory({ workspaceId: "x", worktreeKey })?.memory.known).not.toBeNull();
+
+    owner.online = true;
+    main.act({ type: "SELECT_WORKTREE", path: FEATURE });
+    await advance();
+    expect(owner.doc("x", worktreeKey).tabs.map((tab) => [tab.id, tab.label])).toEqual([
+      ["two", "renamed-two"],
+      ["n", "n"],
+      ["local", "local"],
+    ]);
+    main.quit();
+  });
+
+  it("end the unread layout wait when an offline owner later refuses layouts permanently", async () => {
+    owner.write([web("a")]);
+    const second = await start(null);
+    const { worktreeKey } = await showFeature(second);
+    owner.online = false;
+    second.act(
+      { type: "CLOSE_TAB", tabId: "one" },
+      { type: "RENAME_TAB", tabId: "two", label: "renamed-two" },
+      { type: "ADD_TAB_WITH_SESSION", tab: { kind: "browser", id: "n", label: "n", browserId: "b-n", url: "https://n.test/" } },
+    );
+    await advance(400);
+    const closed = second.save();
+    second.quit();
+
+    owner.online = true;
+    const main = await offlineWith([web("a")]);
+    main.act({ type: "ADD_WORKTREES", worktrees: [row(FEATURE)] }, { type: "SELECT_WORKTREE", path: FEATURE });
+    await advance();
+    expect(main.tabs()).toEqual([]);
+
+    const dispatch = (workspaceId: string, action: WorkspaceAction) => {
+      if (workspaceId === "x") main.dispatch(action);
+      else dispatchParked(workspaceId, action);
+    };
+    const runTakeOver = () =>
+      act(() =>
+        moveClosedWindowPanes(closed, "x", async () => null, dispatch, {
+          projects: [X, Y],
+          openWorkspaceId: () => "x",
+        }),
+      );
+
+    const whileOffline = await runTakeOver();
+    expect(whileOffline).toMatchObject({ changed: false, unknown: true });
+
+    let readCount = 0;
+    const stopRead = onLayoutRead((doc) => {
+      if (doc.workspaceId === "x" && doc.worktreeKey === worktreeKey) readCount += 1;
+    });
+    const getImpl = native.layoutGet.getMockImplementation()!;
+    const refused = Object.assign(new Error("unsupported"), { code: "UNSUPPORTED_CAPABILITY" });
+    const refusalAfters: (number | null | undefined)[] = [];
+    native.layoutGet.mockImplementation(async (workspaceId: string, after?: number | null, key?: string) => {
+      if (workspaceId === "x" && key === worktreeKey) {
+        refusalAfters.push(after);
+        throw refused;
+      }
+      return getImpl(workspaceId, after, key);
+    });
+
+    await advance();
+    stopRead();
+    expect(readCount).toBe(1);
+    expect(refusalAfters.length).toBeGreaterThan(1);
+    expect(refusalAfters.every((after) => after === null)).toBe(true);
+
+    const afterRefusal = await runTakeOver();
+    expect(afterRefusal).toMatchObject({ changed: true, unknown: false });
+    expect(main.state().layout.tabs.map((tab) => [tab.id, tab.label])).toEqual([
+      ["two", "renamed-two"],
+      ["n", "n"],
+    ]);
+    main.quit();
+  });
+
   it("keep a closed window's rename on an overlapping tab without sync memory while leaving an untouched tab alone", async () => {
     const closed = await closedAfter([web("a"), web("b")], { type: "RENAME_TAB", tabId: "b", label: "closed-b" });
     owner.online = true;

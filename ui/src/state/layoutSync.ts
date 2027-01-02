@@ -2744,6 +2744,7 @@ export function createLayoutSyncLoop({
   function healthy(source: "document" | "sessions" | "apply" = "document") {
     failing.delete(source);
   }
+  const isAwaitingRead = () => known === null && (!isReached || !failing.has("document"));
 
   function later(run: () => void, delayMs: number): Wait {
     return mode === "pass" ? {} : { timer: setTimeout(run, delayMs) };
@@ -3530,8 +3531,14 @@ export function createLayoutSyncLoop({
       }
     } catch (error) {
       readAgain = null;
-      if (isOwnerUnreached(error)) isReached = false;
-      if (!stopped) fail(error);
+      const wasAwaiting = isAwaitingRead();
+      const wasReached = isReached;
+      isReached = !isOwnerUnreached(error);
+      if (!wasReached && isReached) unread = true;
+      if (!stopped) {
+        if (wasAwaiting && isReached) failing.delete("document");
+        fail(error);
+      }
       missedPanes = true;
       return "unjudged";
     }
@@ -3656,6 +3663,6 @@ export function createLayoutSyncLoop({
     flush,
     revision: () => known?.revision ?? 0,
     memory,
-    isAwaitingRead: () => known === null && (!isReached || !failing.has("document")),
+    isAwaitingRead,
   };
 }
