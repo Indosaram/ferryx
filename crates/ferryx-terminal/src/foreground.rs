@@ -189,6 +189,15 @@ pub enum KeyboardModeEdge {
 }
 
 impl KeyboardModeTransition {
+    /// Starting state for a session adopted across a daemon handover: a program may have held
+    /// the terminal before the handover and exited while the predecessor's hub was frozen, so
+    /// the first shell sample on the successor restores the keyboard modes once.
+    pub fn adopted() -> Self {
+        Self {
+            program_observed: true,
+        }
+    }
+
     /// A sample of the pane's foreground ownership.
     ///
     /// Only a program that held the terminal can have changed these modes, and only the shell
@@ -211,6 +220,26 @@ impl KeyboardModeTransition {
                 self.program_observed = true;
                 None
             }
+        }
+    }
+
+    /// Records `current` and, when a program-exit edge fires, consumes it only if `publish`
+    /// returns `true`. When `publish` returns `false` (for example because a concurrent
+    /// handover export froze the hub), `program_observed` remains set so the next shell sample
+    /// after an abort retries the reset.
+    pub fn observe_and_publish(
+        &mut self,
+        current: Option<Foreground>,
+        publish: impl FnOnce(KeyboardModeEdge) -> bool,
+    ) -> bool {
+        let Some(edge) = self.observe(current) else {
+            return false;
+        };
+        if publish(edge) {
+            true
+        } else {
+            self.program_observed = true;
+            false
         }
     }
 }
@@ -3015,6 +3044,42 @@ mod tests {
         assert_eq!(
             modes.observe(Some(Foreground::Shell)),
             Some(KeyboardModeEdge::ProgramExited)
+        );
+    }
+
+    #[test]
+    fn failed_publish_does_not_consume_keyboard_mode_reset_edge() {
+        let mut modes = KeyboardModeTransition::default();
+        assert!(!modes.observe_and_publish(Some(Foreground::Other), |_| {
+            panic!("running program must not publish a reset")
+        }));
+        assert!(
+            !modes.observe_and_publish(Some(Foreground::Shell), |_| false),
+            "a rejected publish (e.g. frozen handover hub) must report false"
+        );
+        assert!(
+            modes.observe_and_publish(Some(Foreground::Shell), |_| true),
+            "the next shell sample after unfreeze must still receive the reset edge"
+        );
+        assert!(
+            !modes.observe_and_publish(Some(Foreground::Shell), |_| {
+                panic!("consumed edge must not fire a second time")
+            }),
+            "once published, subsequent shell samples must not re-fire"
+        );
+    }
+
+    #[test]
+    fn adopted_session_resets_keyboard_modes_once_on_first_shell_sample() {
+        let mut modes = KeyboardModeTransition::adopted();
+        assert!(
+            modes.observe_and_publish(Some(Foreground::Shell), |_| true),
+            "first shell sample on an adopted session must publish the reset once"
+        );
+        assert!(
+            !modes.observe_and_publish(Some(Foreground::Shell), |_| {
+                panic!("adopted reset must only fire once")
+            })
         );
     }
 

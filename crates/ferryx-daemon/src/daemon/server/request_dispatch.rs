@@ -3459,13 +3459,34 @@ impl DaemonServer {
                                     let mut failures: Vec<String> = Vec::new();
                                     let transfer_id = uuid::Uuid::new_v4().to_string();
                                     let mut seq = 1;
+                                    let mut aborted_during_transfer = false;
                                     for session_id in sessions {
+                                        let current_status = self.handover_manager.status();
+                                        if current_status != crate::daemon::handover::HandoverStatus::Prepared {
+                                            failures.push(format!(
+                                                "{session_id}: handover left Prepared ({current_status:?}) before export"
+                                            ));
+                                            aborted_during_transfer = true;
+                                            break;
+                                        }
                                         // A session dropped here dies when this predecessor retires: it
                                         // has already promised the successor a handover, and nothing
                                         // downstream can recover a session that was never sent. Name
                                         // every casualty instead of silently skipping it.
                                         match self.terminal_service.pty_manager().export_session_off_runtime(&session_id).await {
                                             Ok(export) => {
+                                                let current_status = self.handover_manager.status();
+                                                if current_status != crate::daemon::handover::HandoverStatus::Prepared {
+                                                    // Handover left Prepared while this export ran
+                                                    // (e.g. expiry abort); resume this session so it
+                                                    // is never left paused/frozen, and stop exporting.
+                                                    self.terminal_service.pty_manager().resume_session_reader(&session_id);
+                                                    failures.push(format!(
+                                                        "{session_id}: handover left Prepared ({current_status:?}) during export"
+                                                    ));
+                                                    aborted_during_transfer = true;
+                                                    break;
+                                                }
                                                 self.handover_manager.note_transferred_local(&session_id);
                                                 // The successor can only take ownership of a session
                                                 // with the record that proves who owns it, so the
@@ -3513,14 +3534,31 @@ impl DaemonServer {
                                                     "Failed to export a session for handover; it will not survive this handover"
                                                 );
                                                 failures.push(format!("{session_id}: export failed: {error}"));
+                                                if self.handover_manager.status() != crate::daemon::handover::HandoverStatus::Prepared {
+                                                    aborted_during_transfer = true;
+                                                    break;
+                                                }
                                             }
+                                        }
+                                    }
+                                    if !aborted_during_transfer {
+                                        let current_status = self.handover_manager.status();
+                                        if current_status != crate::daemon::handover::HandoverStatus::Prepared {
+                                            failures.push(format!(
+                                                "handover left Prepared ({current_status:?}) before transfer completion"
+                                            ));
+                                            aborted_during_transfer = true;
                                         }
                                     }
                                     // A TRANSFER_DONE that never reached the candidate leaves it
                                     // without a complete transfer: record it, skip the authority
                                     // offer on the broken stream, and answer an error below so the
                                     // candidate aborts and this predecessor keeps serving.
-                                    let done = send_transfer_done_recorded(&stream, &transfer_id, seq, &mut failures);
+                                    let done = if aborted_during_transfer {
+                                        false
+                                    } else {
+                                        send_transfer_done_recorded(&stream, &transfer_id, seq, &mut failures)
+                                    };
                                     if done {
                                         // Authority transfer (todo 8): the candidate keeps this stream
                                         // open and asks for the public listeners and lock fds once it

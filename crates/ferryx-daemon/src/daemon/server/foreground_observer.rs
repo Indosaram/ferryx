@@ -436,25 +436,38 @@ impl DaemonServer {
                                     // exactly the panes that ran a killable program.
                                     // An exported session publishes nothing; the edge waits for
                                     // the end of the pause, so an aborted handover restores too.
-                                    let exported = server
-                                        .terminal_service
-                                        .get_session(&id)
+                                    // An adopted session starts as if a program may have exited
+                                    // during the handover pause, so its first shell sample restores
+                                    // once without changing the handover wire format.
+                                    let session = server.terminal_service.get_session(&id);
+                                    let exported = session
+                                        .as_ref()
                                         .is_some_and(|session| session.is_pause_requested());
-                                    if !exported
-                                        && keyboard_modes
+                                    if !exported {
+                                        use crate::terminal::foreground::{
+                                            KeyboardModeTransition, KEYBOARD_MODE_RESET,
+                                        };
+                                        let adopted = session
+                                            .as_ref()
+                                            .is_some_and(|session| session.is_adopted());
+                                        keyboard_modes
                                             .entry(id.clone())
-                                            .or_default()
-                                            .observe(observation)
-                                            .is_some()
-                                    {
-                                        // Publish returns None when the session's hub is
-                                        // gone; the retain above already drops dead sessions,
-                                        // so a miss here is teardown and needs no recovery.
-                                        let _ = server.terminal_service.output_hub().publish(
-                                            &id,
-                                            crate::terminal::foreground::KEYBOARD_MODE_RESET
-                                                .to_vec(),
-                                        );
+                                            .or_insert_with(|| {
+                                                if adopted {
+                                                    KeyboardModeTransition::adopted()
+                                                } else {
+                                                    KeyboardModeTransition::default()
+                                                }
+                                            })
+                                            .observe_and_publish(observation, |_| {
+                                                // Publish returns None when the hub is frozen or
+                                                // gone; only a delivered reset consumes the edge.
+                                                server
+                                                    .terminal_service
+                                                    .output_hub()
+                                                    .publish(&id, KEYBOARD_MODE_RESET.to_vec())
+                                                    .is_some()
+                                            });
                                     }
                                     match observation {
                                         Some(crate::terminal::foreground::Foreground::Agent {

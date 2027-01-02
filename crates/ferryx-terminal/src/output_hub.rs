@@ -2505,6 +2505,16 @@ impl TerminalOutputHub {
             .and_then(ResizeFenceGuard::commit)
     }
 
+    /// Current geometry recorded on `session_id`'s hub (latest resize point, or initial size).
+    pub fn current_geometry(&self, session_id: &str) -> Option<(u16, u16)> {
+        let session_hub = {
+            let sessions = self.sessions.read();
+            sessions.get(session_id).cloned()
+        }?;
+        let hub = session_hub.read();
+        hub.current_geometry()
+    }
+
     /// Text of the session's mirrored visible screen. The hub and mirror locks are held only
     /// while the rows are copied out; trimming and gap-seam removal run after they are released.
     pub fn visible_screen_text(
