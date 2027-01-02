@@ -391,7 +391,6 @@ pub async fn route_inbound(
         session_id,
         text: fence_untrusted(&origin, &inbound.text),
         request_id: format!("chat-{}-{}", key.storage_key(), message_token(inbound)),
-        receipt: false,
     };
     control.execute(None, op.clone()).await?;
     Ok(op)

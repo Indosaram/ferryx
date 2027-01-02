@@ -935,7 +935,6 @@ async fn answer_sessions(
                         session_id: target.to_owned(),
                         text: text.to_owned(),
                         request_id: "discord-sessions-send".into(),
-                        receipt: false,
                     },
                 )
                 .await?;

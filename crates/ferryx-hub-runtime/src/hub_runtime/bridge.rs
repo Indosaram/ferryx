@@ -13,7 +13,6 @@ pub fn to_agent_control_op(op: &AgentOp) -> Result<AgentControlOp, String> {
             session_id,
             text,
             request_id,
-            receipt: false,
         } => AgentControlOp::Send {
             session_id: session_id.clone(),
             text: text.clone(),

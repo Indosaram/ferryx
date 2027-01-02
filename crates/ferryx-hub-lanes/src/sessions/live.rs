@@ -292,7 +292,6 @@ pub async fn send_on(
                 session_id: session_id.to_owned(),
                 text: text.to_owned(),
                 request_id: Uuid::new_v4().to_string(),
-                receipt: false,
             },
         )
         .await

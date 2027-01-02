@@ -95,7 +95,6 @@ pub trait AgentControl: Send + Sync {
             session_id: session_id.to_owned(),
             text: text.to_owned(),
             request_id: request_id.to_owned(),
-            receipt: false,
         };
         match self.execute(host_id, op).await {
             Ok(_) => SendOutcome::Started,
@@ -230,7 +229,6 @@ impl AgentControl for RecordingControl {
             session_id: send.session_id.clone(),
             text: send.text.clone(),
             request_id: send.request_id.clone(),
-            receipt: false,
         };
         if let Err(error) = self.execute(send.host_id.as_deref(), op).await {
             let text = error.to_string();
@@ -405,7 +403,6 @@ mod tests {
                     session_id: "pane-1".into(),
                     text: "next step".into(),
                     request_id: "hub-goal-lane-a-1".into(),
-                    receipt: false,
                 }
             )]
         );

@@ -51,7 +51,6 @@ impl SessionControl for AgentSessionControl {
                     session_id: session.backend_session_id().to_owned(),
                     text: text.to_owned(),
                     request_id: Uuid::new_v4().to_string(),
-                    receipt: false,
                 },
             )
             .await
