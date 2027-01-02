@@ -66,8 +66,8 @@ function OpenMachine({ machine, target, navigation, Content }: Pick<Props, "navi
   /** The pairing that the computer refuses goes first, so that the sign-in makes a new one. */
   const onSignIn = async () => {
     navigation.popToTop();
-    await roster.forget(machine);
-    signInAgain();
+    await roster.forget(machine).catch((error: unknown) => console.warn("A computer was not removed", (error as Error).name));
+    if (target.kind === "account") signInAgain();
   };
   return (
     <View style={styles.fill}>

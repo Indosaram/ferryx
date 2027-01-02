@@ -27,8 +27,11 @@ export function SignInScreen({ navigation, notices, children }: SignInScreenProp
     if (signIn.state().step === "waiting") navigation.navigate("CheckEmail", { resumed: true });
   }, [navigation, signIn]);
   const send = async () => {
-    if (await signIn.send(email)) navigation.navigate("CheckEmail");
-    else if (signIn.state().error) haptic("error");
+    if (await signIn.send(email)) {
+      if (navigation.isFocused()) navigation.navigate("CheckEmail");
+    } else if (signIn.state().error) {
+      haptic("error");
+    }
   };
   return (
     <Screen testID="sign-in">

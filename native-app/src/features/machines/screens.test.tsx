@@ -1,6 +1,6 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react-native";
 import * as Camera from "expo-camera";
-import { Alert, Platform } from "react-native";
+import { Alert, Linking, Platform } from "react-native";
 
 import { prepareScanner, scanCode } from "../../../modules/ferryx-scanner";
 import { strings } from "../../strings";
@@ -317,4 +317,145 @@ test("a pairing is forgotten after the question, with the key of its computer", 
   await phone.settled();
   expect(phone.data.hosts()).toHaveLength(0);
   expect(phone.engine).toMatchObject({ forgotten: ["attic"] });
+});
+
+test("checking a plan limit while offline keeps the notice and does not reopen cached computers", async () => {
+  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")] });
+  await layOut("machines");
+  jest.mocked(phone.service.computers).mockRejectedValueOnce(refused("PLAN_LIMIT", 402));
+  jest.mocked(phone.service.entitlement).mockRejectedValueOnce(new TypeError("Network request failed"));
+  await phone.pass(30_000);
+  expect(screen.getByTestId("plan-limit")).toBeTruthy();
+  const openedBefore = phone.opened.length;
+  jest.mocked(phone.service.entitlement).mockRejectedValueOnce(new TypeError("Network request failed"));
+  jest.mocked(phone.service.computers).mockRejectedValueOnce(new TypeError("Network request failed"));
+  await press("plan-retry");
+  await phone.settled();
+  expect(screen.getByTestId("plan-limit")).toBeTruthy();
+  expect(phone.opened.length).toBe(openedBefore);
+});
+
+test("retrying a slow first load returns to the slow notice if it hangs again", async () => {
+  const phone = await openPhone({ stored: SIGNED_IN, service: { computers: jest.fn(() => new Promise<never>(() => {})) } });
+  await phone.pass(10_000);
+  expect(screen.getByText(say.slow)).toBeTruthy();
+  await fireEvent.press(screen.getByText(say.retry));
+  expect(screen.queryByText(say.slow)).toBeNull();
+  await phone.pass(10_000);
+  expect(screen.getByText(say.slow)).toBeTruthy();
+});
+
+test("leaving AddComputer while looking up a code does not open ApproveComputer later", async () => {
+  let resolveRequest: (value: typeof request) => void = () => {};
+  const findRequest = jest.fn(() => new Promise<typeof request>((resolve) => { resolveRequest = resolve; }));
+  const phone = await openPhone({ stored: SIGNED_IN, service: { findRequest } });
+  await phone.header(say.add);
+  await fireEvent.changeText(screen.getByTestId("join-code"), "ABCD-EFGH");
+  await press("find-computer");
+  await act(async () => phone.navigation.goBack());
+  resolveRequest(request);
+  await phone.settled();
+  expect(phone.navigation.getCurrentRoute()?.name).toBe("Machines");
+});
+
+test("double-tapping Continue on AddComputer only looks up the code once", async () => {
+  let resolveRequest: (value: typeof request) => void = () => {};
+  const findRequest = jest.fn(() => new Promise<typeof request>((resolve) => { resolveRequest = resolve; }));
+  const phone = await openPhone({ stored: SIGNED_IN, service: { findRequest } });
+  await phone.header(say.add);
+  await fireEvent.changeText(screen.getByTestId("join-code"), "ABCD-EFGH");
+  const button = screen.getByTestId("find-computer");
+  await act(async () => {
+    await Promise.all([fireEvent.press(button), fireEvent.press(button)]);
+  });
+  expect(findRequest).toHaveBeenCalledTimes(1);
+  resolveRequest(request);
+  await phone.settled();
+});
+
+test("leaving SignIn while sending a link does not hijack navigation to CheckEmail", async () => {
+  let resolveLogin: (handle: string) => void = () => {};
+  const requestLogin = jest.fn(() => new Promise<string>((resolve) => { resolveLogin = resolve; }));
+  const phone = await openPhone({ stored: PAIRED, service: { requestLogin } });
+  await fireEvent.changeText(screen.getByTestId("email"), "me@example.com");
+  await press("send-link");
+  await press("paired-computers");
+  expect(phone.navigation.getCurrentRoute()?.name).toBe("Machines");
+  resolveLogin("handle-1");
+  await phone.settled();
+  expect(phone.navigation.getCurrentRoute()?.name).toBe("Machines");
+});
+
+test("dismissing ApproveComputer while approving does not pop AddComputer afterward", async () => {
+  let resolveApprove: () => void = () => {};
+  const approve = jest.fn(() => new Promise<void>((resolve) => { resolveApprove = resolve; }));
+  const phone = await openPhone({ stored: SIGNED_IN, service: { findRequest: jest.fn(async () => request), approve } });
+  await phone.header(say.add);
+  await fireEvent.changeText(screen.getByTestId("join-code"), "ABCD-EFGH");
+  await press("find-computer");
+  await phone.settled();
+  await press("approve");
+  await act(async () => phone.navigation.goBack());
+  expect(phone.navigation.getCurrentRoute()?.name).toBe("AddComputer");
+  resolveApprove();
+  await phone.settled();
+  expect(phone.navigation.getCurrentRoute()?.name).toBe("AddComputer");
+});
+
+test("an empty Android scan result reports an invalid QR code instead of silent cancel", async () => {
+  const phone = await openPhone({ stored: SIGNED_IN });
+  await phone.header(say.add);
+  jest.replaceProperty(Platform, "OS", "android");
+  jest.mocked(scanCode).mockResolvedValueOnce("");
+  await press("open-scanner");
+  await phone.settled();
+  expect(screen.getByText(say.addComputer.errors.notFerryx)).toBeTruthy();
+});
+
+test("rapidly tapping two agent account switches sends only one toggle request", async () => {
+  let finishToggle: () => void = () => {};
+  const studio = openComputer({
+    "/api/v1/resources": () => answer({}),
+    "/api/v1/agent-accounts": () =>
+      answer({
+        profiles: [
+          { id: "a1", provider: "claude", label: "Work", enabled: true },
+          { id: "a2", provider: "codex", label: "Home", enabled: true },
+        ],
+      }),
+    "/api/v1/agent-accounts/toggle": () => new Promise((resolve) => { finishToggle = () => resolve(answer({ ok: true })); }),
+  });
+  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => studio.connection });
+  await layOut("machines");
+  await openRow("machine-account:studio");
+  await phone.settled();
+  await press("open-tools");
+  await phone.settled();
+  const first = screen.getByTestId("account-a1");
+  const second = screen.getByTestId("account-a2");
+  await act(async () => {
+    await Promise.all([fireEvent.press(first), fireEvent.press(second)]);
+  });
+  expect(studio.asked.filter(({ path }) => path.endsWith("toggle"))).toHaveLength(1);
+  finishToggle();
+  await phone.settled();
+});
+
+test("failing to open pricing or system settings does not leave an unhandled rejection", async () => {
+  jest.replaceProperty(Platform, "OS", "android");
+  const openURL = jest.spyOn(Linking, "openURL").mockRejectedValueOnce(new Error("no browser"));
+  const phone = await openPhone({ stored: SIGNED_IN, service: { computers: jest.fn(async () => { throw refused("PLAN_LIMIT", 402); }) } });
+  await press("pricing");
+  await phone.settled();
+  expect(openURL).toHaveBeenCalledTimes(1);
+
+  jest.replaceProperty(Platform, "OS", "ios");
+  camera({ granted: false, canAskAgain: false });
+  const openSettings = jest.spyOn(Linking, "openSettings").mockRejectedValueOnce(new Error("no settings"));
+  const phone2 = await openPhone({ stored: SIGNED_IN });
+  await phone2.header(say.add);
+  await press("open-scanner");
+  await fireEvent.press(screen.getByText(say.scanner.settings));
+  await phone2.settled();
+  expect(openSettings).toHaveBeenCalledTimes(1);
 });

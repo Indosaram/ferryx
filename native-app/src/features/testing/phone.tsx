@@ -128,7 +128,7 @@ export async function openPhone({ stored = {}, computers = [], service: given, o
   );
   await act(settle);
   return {
-    data, kept, service, engine, network, app, opened,
+    data, kept, service, engine, network, app, opened, navigation,
     /** Presses the button that the screen in front has in its system header. */
     async header(label: string) {
       const { unstable_headerRightItems: items } = navigation.getCurrentOptions() as NativeStackNavigationOptions;

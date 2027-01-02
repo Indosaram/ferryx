@@ -35,37 +35,42 @@ export function AddComputerScreen({ navigation, route }: NativeStackScreenProps<
   const [finding, setFinding] = useState(false);
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string>();
+  const findingRef = useRef(false);
   /** The scanner that is being opened. Whatever the person does instead makes it stale. */
   const attempt = useRef<object | null>(null);
   const say = strings.machines.addComputer;
 
   const find = async (text: string) => {
     const signedIn = session();
-    if (finding || !signedIn) return;
+    if (findingRef.current || !signedIn) return;
     const entered = enteredCode(text, signedIn.origin);
     if (!entered || "error" in entered) {
       haptic("error");
       return setError(entered ? say.errors[entered.error] : say.errors.code);
     }
+    findingRef.current = true;
     attempt.current = null;
     setOpening(false);
     setFinding(true);
     setError(undefined);
     try {
       const request = await service.findRequest(signedIn, entered.code);
+      if (!navigation.isFocused()) return;
       navigation.navigate("ApproveComputer", { code: entered.code, request });
     } catch (failure) {
-      if (refused(signedIn, failure)) return;
+      if (refused(signedIn, failure) || !navigation.isFocused()) return;
       haptic("error");
       setError(joinError(failure));
     } finally {
+      findingRef.current = false;
       setFinding(false);
     }
   };
 
   const scan = async () => {
+    if (findingRef.current) return;
     if (Platform.OS !== "android") return navigation.navigate("ScanCode");
-    if (attempt.current || finding) return;
+    if (attempt.current) return;
     const mine = {};
     attempt.current = mine;
     setError(undefined);

@@ -29,7 +29,7 @@ class FerryxScannerModule : Module() {
 
     AsyncFunction("scan") { promise: Promise ->
       scanner(appContext.currentActivity ?: throw Exceptions.MissingActivity()).startScan()
-        .addOnSuccessListener { code -> promise.resolve(code.rawValue) }
+        .addOnSuccessListener { code -> promise.resolve(code.rawValue ?: "") }
         .addOnCanceledListener { promise.resolve(null) }
         .addOnFailureListener { error ->
           // Play services can call the module installed a little before the scanner agrees.
