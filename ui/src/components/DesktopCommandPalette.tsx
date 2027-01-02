@@ -50,8 +50,10 @@ import { copyTextToClipboard } from "../lib/clipboard";
 import { useMailPaletteBridge } from "../lib/commandPalette/mailBridge";
 import { recordPaletteMru, usePaletteMru } from "../lib/commandPalette/mru";
 import type { PaletteBadge, PaletteItem, PaletteSubAction } from "../lib/commandPalette/types";
+import { resolveHostDisplayLabel } from "../lib/machineLabel";
 import type { RemoteContext } from "../lib/machineNavigation";
 import { chatSupportedAgents, loadLastChatAgentId, orderChatAgents } from "../lib/paneChatPreferences";
+import { getSessionStatusSnapshot, subscribeSessionStatusStore } from "../lib/sessionStatusStore";
 import {
   buildPaletteCommandsFromRegistry,
   isMacShortcutPlatform,
@@ -62,6 +64,7 @@ import {
 } from "../lib/shortcuts";
 import { useShortcutOverrides, useShortcutPreset } from "../lib/shortcutOverrides";
 import type { ActivityMode } from "../lib/sidebarPersistence";
+import { getCachedSshHosts, subscribeSshHosts, type SshHost } from "../lib/sshHosts";
 import { staticTabLabel } from "../lib/tabTitle";
 import { revealPath, type RegisteredProject, type WorkspaceAction } from "../lib/tauri";
 import { actionCategoryLabel, formatWorkspaceActionCommand } from "../lib/workspaceActions";
@@ -87,6 +90,9 @@ import { SETTINGS_NAV_SECTIONS } from "./settings/sections";
 import type { SectionId } from "./settings/types";
 import { worktreeActivityKey } from "./sidebar/sidebarModel";
 import { fileManagerActionLabel } from "./WorktreeList";
+
+const EMPTY_SSH_HOSTS: readonly SshHost[] = [];
+const getSshHostsSnapshot = (): readonly SshHost[] => getCachedSshHosts() ?? EMPTY_SSH_HOSTS;
 
 export type PaletteAgent = {
   readonly name: string;
@@ -353,6 +359,16 @@ export function DesktopCommandPalette({
     remoteHostStore.getState,
     remoteHostStore.getState,
   );
+  const sshHosts = useSyncExternalStore(
+    subscribeSshHosts,
+    getSshHostsSnapshot,
+    getSshHostsSnapshot,
+  );
+  const sessionStatus = useSyncExternalStore(
+    subscribeSessionStatusStore,
+    getSessionStatusSnapshot,
+    getSessionStatusSnapshot,
+  );
   const rdSessions = useSyncExternalStore(
     remoteDesktopStore.subscribe,
     () => remoteDesktopStore.getState().sessions,
@@ -450,7 +466,14 @@ export function DesktopCommandPalette({
     for (const item of inboxItems) {
       const itemKey = attentionKeyString(item.key);
       const locationLabel = attentionLocationLabel(item);
-      const hostLabel = item.key.type === "session" && item.key.hostId !== "local" ? item.key.hostId : null;
+      const hostLabel =
+        item.key.type === "session" && item.key.hostId !== "local"
+          ? resolveHostDisplayLabel(item.key.hostId, {
+              sessions: sessionStatus.sessions,
+              remoteHosts: remoteHostState.hosts,
+              sshHosts,
+            })
+          : null;
       const subActions: PaletteSubAction[] = [
         {
           id: `att:jump:${itemKey}`,
@@ -1426,6 +1449,8 @@ export function DesktopCommandPalette({
     shortcutHandlers,
     shortcutOverrides,
     shortcutPreset,
+    sessionStatus.sessions,
+    sshHosts,
     state.layout.tabs,
     state.worktrees,
     workspaceActions,

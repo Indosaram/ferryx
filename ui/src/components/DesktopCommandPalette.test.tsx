@@ -467,4 +467,113 @@ describe("DesktopCommandPalette", () => {
     expect(onRunWorkspaceAction).toHaveBeenCalledWith(action);
     expect(onClose).toHaveBeenCalled();
   });
+
+  it("displays friendly host names instead of raw relay URLs on Needs Attention items", () => {
+    const relayHostId = "https://relay.ferryx.dev/host/79b83fa8-5857-4934-9f20-ea220eb946f9";
+    remoteHostStore.upsertHost({
+      hostId: relayHostId,
+      machineId: "79b83fa8-5857-4934-9f20-ea220eb946f9",
+      name: "Mac Studio",
+      displayName: "Mac Studio",
+      address: "https://relay.ferryx.dev",
+      relayOrigin: "https://relay.ferryx.dev",
+      transport: "relay",
+      authStatus: "paired",
+      grantScope: "machine",
+      online: true,
+    });
+
+    const remoteInboxItem: AttentionItem = {
+      key: { type: "session", hostId: relayHostId, backendSessionId: "s-remote" },
+      kind: "completed",
+      shelf: "center",
+      status: { type: "active" },
+      title: "Claude finished",
+      body: "ferryx",
+      episodeId: null,
+      workspaceLabel: "ferryx",
+      worktreeLabel: null,
+      agentLabel: "Claude",
+      target: { type: "session", hostId: relayHostId, backendSessionId: "s-remote", workspaceHint: "ferryx" },
+      promptAction: null,
+      createdAtMs: Date.now(),
+      updatedAtMs: Date.now(),
+      turnDurationMs: null,
+      bannerShown: true,
+      muted: false,
+    };
+
+    render(
+      <DesktopCommandPalette
+        open={true}
+        activityMode="worktrees"
+        projects={[activeProject]}
+        activeProject={activeProject}
+        state={makeWorkspaceState()}
+        inactiveProjectWorktrees={{}}
+        activity={stubActivity}
+        inboxItems={[remoteInboxItem]}
+        onSelectProject={vi.fn()}
+        onSelectWorktree={vi.fn()}
+        onSelectTab={vi.fn()}
+        onSelectActivityMode={vi.fn()}
+        onFocusInboxItem={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: "Command palette" });
+    const row = within(dialog).getByRole("button", { name: /Claude finished/i });
+    expect(row).toHaveTextContent("ferryx · Mac Studio");
+    expect(row).not.toHaveTextContent("https://relay.ferryx.dev");
+  });
+
+  it("falls back to a short computer label for unlisted relay URLs on Needs Attention items", () => {
+    const unknownRelayHostId = "https://relay.ferryx.dev/host/abcdef12-0000-4000-8000-000000000000";
+    const unknownItem: AttentionItem = {
+      key: { type: "session", hostId: unknownRelayHostId, backendSessionId: "s-unknown" },
+      kind: "completed",
+      shelf: "center",
+      status: { type: "active" },
+      title: "Antigravity finished",
+      body: "project",
+      episodeId: null,
+      workspaceLabel: "project",
+      worktreeLabel: null,
+      agentLabel: "Antigravity",
+      target: { type: "session", hostId: unknownRelayHostId, backendSessionId: "s-unknown", workspaceHint: "project" },
+      promptAction: null,
+      createdAtMs: Date.now(),
+      updatedAtMs: Date.now(),
+      turnDurationMs: null,
+      bannerShown: true,
+      muted: false,
+    };
+
+    render(
+      <DesktopCommandPalette
+        open={true}
+        activityMode="worktrees"
+        projects={[activeProject]}
+        activeProject={activeProject}
+        state={makeWorkspaceState()}
+        inactiveProjectWorktrees={{}}
+        activity={stubActivity}
+        inboxItems={[unknownItem]}
+        onSelectProject={vi.fn()}
+        onSelectWorktree={vi.fn()}
+        onSelectTab={vi.fn()}
+        onSelectActivityMode={vi.fn()}
+        onFocusInboxItem={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: "Command palette" });
+    const row = within(dialog).getByRole("button", { name: /Antigravity finished/i });
+    expect(row).toHaveTextContent("project · Computer abcd");
+    expect(row).not.toHaveTextContent("https://relay.ferryx.dev");
+  });
 });

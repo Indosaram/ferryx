@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import { ChevronDown, ChevronRight, Ellipsis, X } from "lucide-react";
 
@@ -15,7 +15,14 @@ import {
 } from "../../lib/attentionTypes";
 import { cn } from "../../lib/cn";
 import { formatAttentionTime } from "../../lib/formatAttentionTime";
+import {
+  isOpaqueMachineId,
+  relayHostMachineId,
+  resolveHostDisplayLabel,
+  type HostLabelSources,
+} from "../../lib/machineLabel";
 import { useSessionStatusSnapshot, refreshSessionStatusStore } from "../../lib/sessionStatusStore";
+import { getCachedSshHosts, subscribeSshHosts, type SshHost } from "../../lib/sshHosts";
 import { floatingSurface } from "../../lib/surface";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import type { PanelEvent, PanelSnapshot } from "../../lib/supervisorPanel/contract";
@@ -27,6 +34,7 @@ import { type SessionTriagePort } from "../../lib/supervisorPanel/usePanelAttent
 import { dispatchAttentionAction } from "../../lib/tauri";
 import { userFacingError } from "../../lib/userFacingError";
 import { requestOpenMailEmail } from "../../mail/shellTransport";
+import { remoteHostStore } from "../../state/remoteHostStore";
 import { PromptActionControls, type PromptActionRespondResult } from "../notification/PromptActionControls";
 import { LiveDecision } from "../supervisorPanel/LiveDecision";
 import { useDesktopSecretRequest } from "../supervisorPanel/DesktopSecretRequest";
@@ -55,6 +63,39 @@ const KIND_STYLE: Record<AttentionKind, string> = {
   mail: "bg-primary/15 text-primary",
   system: "bg-muted text-muted-foreground",
 };
+
+const EMPTY_SSH_HOSTS: readonly SshHost[] = [];
+const getSshHostsSnapshot = (): readonly SshHost[] => getCachedSshHosts() ?? EMPTY_SSH_HOSTS;
+
+function splitSessionRefForDisplay(sessionRef: string): { hostId: string | null; backendId: string } {
+  const trimmed = sessionRef.trim();
+  const relayPrefix = /^(?:unmapped:)?[a-z][a-z0-9+.-]*:\/\/[^/]+(?:\/[^?#]*)?\/host\/[^/?#:]+/i.exec(trimmed);
+  if (relayPrefix) {
+    const hostId = relayPrefix[0];
+    const rest = trimmed.slice(hostId.length);
+    return rest.startsWith(":") ? { hostId, backendId: rest.slice(1) } : { hostId, backendId: "" };
+  }
+  return {
+    hostId: hostIdOf(trimmed),
+    backendId: backendSessionIdOf(trimmed),
+  };
+}
+
+function formatChattySessionLabel(sessionRef: string, sources: HostLabelSources): string {
+  const trimmed = sessionRef.trim();
+  if (!trimmed) return "";
+  const { hostId, backendId } = splitSessionRefForDisplay(trimmed);
+  if (!hostId || hostId === "local") return backendId || trimmed;
+  const lower = hostId.toLowerCase();
+  if (lower === "http" || lower === "https" || lower === "unmapped") {
+    return relayHostMachineId(trimmed) !== null || isOpaqueMachineId(trimmed)
+      ? resolveHostDisplayLabel(trimmed, sources)
+      : trimmed;
+  }
+  const hostLabel = resolveHostDisplayLabel(hostId, sources);
+  if (!hostLabel) return trimmed;
+  return backendId ? `${hostLabel}:${backendId}` : hostLabel;
+}
 
 function nextMorning0900Ms(nowMs: number): number {
   const date = new Date(nowMs);
@@ -124,6 +165,16 @@ export function InboxPopover({
 }: InboxPopoverProps) {
   const attention = useAttentionStore();
   const snapshot = useSessionStatusSnapshot({ load, subscribe });
+  const remoteState = useSyncExternalStore(
+    remoteHostStore.subscribe,
+    remoteHostStore.getState,
+    remoteHostStore.getState,
+  );
+  const sshHosts = useSyncExternalStore(
+    subscribeSshHosts,
+    getSshHostsSnapshot,
+    getSshHostsSnapshot,
+  );
   const [refreshed, setRefreshed] = useState<{ baseline: PanelSnapshot; next: PanelSnapshot } | null>(null);
   const [centerOpen, setCenterOpen] = useState(true);
   const [reconcileNotice, setReconcileNotice] = useState<string | null>(null);
@@ -218,15 +269,12 @@ export function InboxPopover({
     : false;
   const chattySessionLabel = useMemo(() => {
     if (!chattyPrompt) return "";
-    const hostId = hostIdOf(chattyPrompt.sessionRef);
-    const backendId = backendSessionIdOf(chattyPrompt.sessionRef);
-    if (!hostId || hostId === "local") return backendId || chattyPrompt.sessionRef;
-    const match = shown.sessions.find(
-      (session) => session.hostId === hostId || session.sessionRef === chattyPrompt.sessionRef,
-    );
-    const hostLabel = match?.hostLabel?.trim();
-    return hostLabel ? `${hostLabel}:${backendId}` : chattyPrompt.sessionRef;
-  }, [chattyPrompt, shown.sessions]);
+    return formatChattySessionLabel(chattyPrompt.sessionRef, {
+      sessions: shown.sessions,
+      remoteHosts: remoteState.hosts,
+      sshHosts,
+    });
+  }, [chattyPrompt, remoteState.hosts, shown.sessions, sshHosts]);
 
   const toggleChattyMute = async () => {
     if (!chattyPrompt) return;
@@ -357,44 +405,85 @@ export function InboxPopover({
         ? decision
         : null;
     const isSnoozed = item.status.type === "snoozed";
-    const hostLabel = item.key.type === "session" && item.key.hostId !== "local" ? item.key.hostId : null;
+    const rawHostId = item.key.type === "session" && item.key.hostId !== "local" ? item.key.hostId : null;
+    const hostLabel = rawHostId
+      ? resolveHostDisplayLabel(rawHostId, {
+          sessions: shown.sessions,
+          remoteHosts: remoteState.hosts,
+          sshHosts,
+        })
+      : null;
+    const resolvedCard = card && hostLabel ? { ...card, hostLabel } : card;
     const triageItems = triageItemsFor(item);
+    const showMetaRow = Boolean(location || (!card && hostLabel));
 
     return (
       <li key={itemKey}>
         <section aria-label={`Inbox item for ${item.title}`} className="group relative rounded-lg border border-border bg-card">
-          <button
-            type="button"
-            aria-label={[item.title, KIND_LABEL[item.kind], location].filter(Boolean).join(", ")}
-            className="flex w-full min-w-0 flex-col rounded-lg py-2 pl-2.5 pr-8 text-left transition-colors hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            onClick={() => focus(item)}
-          >
-            <span className="flex min-w-0 items-center gap-1.5">
-              <span className={cn("shrink-0 rounded px-1.5 py-px text-[11px] font-semibold", KIND_STYLE[item.kind])}>
-                {KIND_LABEL[item.kind]}
+          <div className="flex items-start">
+            <button
+              type="button"
+              aria-label={[item.title, KIND_LABEL[item.kind], location, !card ? hostLabel : null].filter(Boolean).join(", ")}
+              className="flex min-w-0 flex-1 flex-col overflow-hidden rounded-lg py-2 pl-2.5 pr-1.5 text-left transition-colors hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              onClick={() => focus(item)}
+            >
+              <span className="flex w-full min-w-0 items-center gap-1.5">
+                <span className={cn("shrink-0 rounded px-1.5 py-px text-[11px] font-semibold", KIND_STYLE[item.kind])}>
+                  {KIND_LABEL[item.kind]}
+                </span>
+                {!card ? (
+                  <span title={item.title} className="min-w-0 flex-1 truncate text-[12px] font-semibold text-foreground">
+                    {item.title}
+                  </span>
+                ) : null}
+                {isSnoozed ? (
+                  <span className="shrink-0 rounded bg-muted px-1 text-[11px] text-muted-foreground">Snoozed</span>
+                ) : null}
+                <time className="ml-auto shrink-0 text-[11px] tabular-nums text-muted-foreground">{formatAttentionTime(item.updatedAtMs, tick)}</time>
               </span>
-              {!decision ? <span className="min-w-0 truncate text-[12px] font-semibold text-foreground">{item.title}</span> : null}
-              {!decision && hostLabel ? <span className="shrink-0 rounded bg-muted px-1 text-[11px] text-muted-foreground">{hostLabel}</span> : null}
-              {isSnoozed ? (
-                <span className="shrink-0 rounded bg-muted px-1 text-[11px] text-muted-foreground">Snoozed</span>
+              {showMetaRow ? (
+                <span className="mt-1 flex w-full min-w-0 items-center gap-1.5">
+                  {location ? (
+                    <span title={location} className="min-w-0 truncate text-[11px] text-muted-foreground">
+                      {location}
+                    </span>
+                  ) : null}
+                  {!card && hostLabel ? (
+                    <span
+                      data-testid="inbox-item-host-label"
+                      title={hostLabel}
+                      className="max-w-[140px] shrink-0 truncate rounded bg-muted px-1.5 py-px text-[10px] font-medium text-muted-foreground"
+                    >
+                      {hostLabel}
+                    </span>
+                  ) : null}
+                </span>
               ) : null}
-              <time className="ml-auto shrink-0 text-[11px] tabular-nums text-muted-foreground">{formatAttentionTime(item.updatedAtMs, tick)}</time>
-            </span>
-            {location ? <span className="mt-0.5 min-w-0 truncate text-[11px] text-muted-foreground">{location}</span> : null}
-            {!decision && !item.promptAction && item.body && item.body !== location ? (
-              <span title={item.body} className="mt-1 line-clamp-2 min-w-0 break-words rounded border border-border bg-background/40 px-1.5 py-0.5 font-mono text-[11px] leading-snug text-foreground/85">
-                {item.body}
-              </span>
-            ) : null}
-          </button>
-          <IconButton
-            label={`Dismiss ${item.title}`}
-            size="sm"
-            onClick={() => acknowledge(item)}
-            className="absolute right-1 top-1.5 opacity-0 focus-visible:opacity-100 group-hover:opacity-100"
-          >
-            <X className="size-3" />
-          </IconButton>
+              {!card && !item.promptAction && item.body && item.body !== location ? (
+                <span title={item.body} className="mt-1 line-clamp-2 w-full min-w-0 break-words rounded border border-border bg-background/40 px-1.5 py-0.5 font-mono text-[11px] leading-snug text-foreground/85">
+                  {item.body}
+                </span>
+              ) : null}
+            </button>
+            <div className="flex shrink-0 items-center gap-0.5 pr-1 pt-1.5">
+              {triageItems.length > 0 ? (
+                <OverflowMenu
+                  label={`Triage ${item.title}`}
+                  trigger={<Ellipsis aria-hidden className="size-3.5" />}
+                  triggerClassName="size-6 rounded-md hover:bg-accent"
+                  items={triageItems}
+                />
+              ) : null}
+              <IconButton
+                label={`Dismiss ${item.title}`}
+                size="sm"
+                onClick={() => acknowledge(item)}
+                className="opacity-50 focus-visible:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100"
+              >
+                <X className="size-3" />
+              </IconButton>
+            </div>
+          </div>
           {item.promptAction && !card ? (
             <div className="px-2 pb-2">
               <PromptActionControls
@@ -428,19 +517,9 @@ export function InboxPopover({
               />
             </div>
           ) : null}
-          {card ? (
+          {resolvedCard ? (
             <div className="px-1 pb-1">
-              <LiveDecision decision={card} actions={actions} renderSecretRequest={secretRequestFor(card)} />
-            </div>
-          ) : null}
-          {triageItems.length > 0 ? (
-            <div className="flex justify-end px-1 pb-1">
-              <OverflowMenu
-                label={`Triage ${item.title}`}
-                trigger={<Ellipsis aria-hidden className="size-3.5" />}
-                triggerClassName="min-h-6 min-w-6 rounded-md px-1"
-                items={triageItems}
-              />
+              <LiveDecision decision={resolvedCard} actions={actions} renderSecretRequest={secretRequestFor(resolvedCard)} />
             </div>
           ) : null}
         </section>
@@ -480,7 +559,7 @@ export function InboxPopover({
           <X className="size-3.5" />
         </IconButton>
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-3 pt-2 text-[12px] scrollbar-sleek">
+      <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-2.5 pb-3 pt-2 text-[12px] scrollbar-sleek">
         {chattyPrompt && !hideChattyBanner ? (
           <div
             role="status"
@@ -491,7 +570,7 @@ export function InboxPopover({
               type="button"
               data-testid="chatty-mute-focus"
               onClick={() => onFocusSession(chattyPrompt.sessionRef)}
-              className="min-w-0 flex-1 rounded text-left leading-snug text-status-warning hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="min-w-0 flex-1 break-words rounded text-left leading-snug text-status-warning hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
               {isChattyMuted
                 ? `Background alerts muted for ${chattySessionLabel}.`

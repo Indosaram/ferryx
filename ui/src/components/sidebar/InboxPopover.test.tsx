@@ -8,6 +8,8 @@ import type { PanelEvent, PanelSnapshot } from "../../lib/supervisorPanel/contra
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { emptyPanelSnapshot } from "../../lib/supervisorPanel/emptySnapshot";
 import { resetSessionStatusStoreForTests } from "../../lib/sessionStatusStore";
+import { resetSshHostsCache } from "../../lib/sshHosts";
+import { remoteHostStore } from "../../state/remoteHostStore";
 
 const tauriMocks = vi.hoisted(() => ({
   dispatchAttentionAction: vi.fn(async (_action: unknown) => undefined),
@@ -24,6 +26,8 @@ afterEach(() => {
   cleanup();
   resetAttentionStoreForTests();
   resetSessionStatusStoreForTests();
+  resetSshHostsCache();
+  remoteHostStore.reset();
   tauriMocks.dispatchAttentionAction.mockReset();
   tauriMocks.dispatchAttentionAction.mockResolvedValue(undefined);
 });
@@ -622,5 +626,255 @@ describe("InboxPopover", () => {
     } finally {
       warnSpy.mockRestore();
     }
+  });
+
+  it("resolves paired relay host URLs to friendly display names, constrains overflow without clipping triage menus, and formats chatty refs", async () => {
+    const relayHostId = "https://relay.ferryx.dev/host/79b83fa8-5857-4934-9f20-ea220eb946f9";
+    const shiftedRelayHostId = "https://relay-kr.ferryx.dev/host/79b83fa8-5857-4934-9f20-ea220eb946f9";
+    const unknownRelayHostId = "https://relay.ferryx.dev/host/abcdef12-0000-4000-8000-000000000000";
+    remoteHostStore.setState((prev) => ({
+      ...prev,
+      hosts: {
+        ...prev.hosts,
+        [relayHostId]: {
+          hostId: relayHostId,
+          machineId: "79b83fa8-5857-4934-9f20-ea220eb946f9",
+          displayName: "",
+          name: "Mac Studio",
+          address: "https://relay.ferryx.dev",
+          relayOrigin: "https://relay.ferryx.dev",
+          transport: "relay",
+          authStatus: "paired",
+          online: true,
+        },
+      },
+    }));
+
+    const items = [
+      makeItem({
+        id: "s-mac",
+        key: { type: "session", hostId: shiftedRelayHostId, backendSessionId: "s-mac" },
+        target: { type: "session", hostId: shiftedRelayHostId, backendSessionId: "s-mac", workspaceHint: "ferryx" },
+        kind: "completed",
+        shelf: "center",
+        title: "Antigravity finished",
+        body: "ferryx",
+        workspaceLabel: "ferryx",
+        worktreeLabel: null,
+      }),
+      makeItem({
+        id: "s-unknown",
+        key: { type: "session", hostId: unknownRelayHostId, backendSessionId: "s-unknown" },
+        target: { type: "session", hostId: unknownRelayHostId, backendSessionId: "s-unknown", workspaceHint: "project" },
+        kind: "completed",
+        shelf: "center",
+        title: "Claude finished",
+        body: "project",
+        workspaceLabel: "project",
+        worktreeLabel: null,
+      }),
+    ];
+
+    setAttentionSnapshotForTests(
+      makeSnapshot(items, {
+        chattyPrompt: { sessionRef: `${relayHostId}:daemon-session:proxy-42`, count: 10, muted: true },
+        mutedSessions: [`${relayHostId}:daemon-session:proxy-42`],
+      }),
+    );
+
+    render(
+      <InboxPopover
+        onClose={vi.fn()}
+        onFocusSession={vi.fn()}
+        load={async () => emptyPanelSnapshot()}
+        subscribe={async () => () => undefined}
+        actionsFor={() => actions()}
+      />,
+    );
+
+    const popup = await screen.findByTestId("inbox-popover");
+    const cardSection = within(popup).getByRole("region", { name: "Inbox item for Antigravity finished" });
+    expect(cardSection.className).not.toContain("overflow-hidden");
+    const cardButton = within(cardSection).getByRole("button", { name: /^Antigravity finished/ });
+    expect(cardButton.className).toContain("overflow-hidden");
+    expect(within(cardButton).getByText("Antigravity finished")).toBeInTheDocument();
+    expect(within(cardButton).getByText("ferryx")).toBeInTheDocument();
+
+    const badges = within(popup).getAllByTestId("inbox-item-host-label");
+    expect(badges[0]).toHaveTextContent("Mac Studio");
+    expect(badges[0]).not.toHaveTextContent("https://relay");
+    expect(badges[0]?.className).toContain("truncate");
+    expect(badges[0]?.className).toContain("max-w-");
+
+    // Unlisted relay URL falls back to Computer <short-id> rather than raw URL.
+    expect(badges[1]).toHaveTextContent("Computer abcd");
+    expect(badges[1]).not.toHaveTextContent("https://relay.ferryx.dev");
+
+    // Chatty mute banner preserves colon-containing backend session ids without raw relay URLs.
+    const banner = within(popup).getByTestId("chatty-mute-banner");
+    expect(banner).toHaveTextContent("Background alerts muted for Mac Studio:daemon-session:proxy-42.");
+    expect(banner).not.toHaveTextContent("https://relay.ferryx.dev");
+
+    // Opening the triage menu on the paired card stays reachable and dispatches settle.
+    fireEvent.click(within(cardSection).getByRole("button", { name: "Triage Antigravity finished" }));
+    fireEvent.click(screen.getByTestId("session-triage-done"));
+    await waitFor(() =>
+      expect(tauriMocks.dispatchAttentionAction).toHaveBeenCalledWith({
+        type: "settle",
+        key: items[0]!.key,
+      }),
+    );
+  });
+
+  it("formats unmapped, bare, and trailing-colon relay chatty refs without leaking raw URLs", async () => {
+    const relayHostId = "https://relay.ferryx.dev/host/79b83fa8-5857-4934-9f20-ea220eb946f9";
+    remoteHostStore.setState((prev) => ({
+      ...prev,
+      hosts: {
+        ...prev.hosts,
+        [relayHostId]: {
+          hostId: relayHostId,
+          machineId: "79b83fa8-5857-4934-9f20-ea220eb946f9",
+          displayName: "Mac Studio",
+          name: "Mac Studio",
+          address: "https://relay.ferryx.dev",
+          relayOrigin: "https://relay.ferryx.dev",
+          transport: "relay",
+          authStatus: "paired",
+          online: true,
+        },
+      },
+    }));
+
+    const cases: ReadonlyArray<{ sessionRef: string; expected: string }> = [
+      { sessionRef: `unmapped:${relayHostId}:s1`, expected: "Mac Studio:s1" },
+      { sessionRef: relayHostId, expected: "Mac Studio" },
+      { sessionRef: `${relayHostId}:`, expected: "Mac Studio" },
+      { sessionRef: "local:daemon-session:proxy-1", expected: "daemon-session:proxy-1" },
+    ];
+
+    for (const testCase of cases) {
+      cleanup();
+      setAttentionSnapshotForTests(
+        makeSnapshot([], {
+          chattyPrompt: { sessionRef: testCase.sessionRef, count: 12, muted: false },
+        }),
+      );
+      render(
+        <InboxPopover
+          onClose={vi.fn()}
+          onFocusSession={vi.fn()}
+          load={async () => emptyPanelSnapshot()}
+          subscribe={async () => () => undefined}
+          actionsFor={() => actions()}
+        />,
+      );
+      const banner = await screen.findByTestId("chatty-mute-banner");
+      expect(banner).toHaveTextContent(`${testCase.expected} sent 12 background alerts — Mute?`);
+      expect(banner).not.toHaveTextContent("https://relay.ferryx.dev");
+    }
+  });
+
+  it("replaces raw relay URL hostLabel on LiveDecision cards with the resolved friendly machine name", async () => {
+    const relayHostId = "https://relay.ferryx.dev/host/79b83fa8-5857-4934-9f20-ea220eb946f9";
+    const sessionRef = `${relayHostId}:s-live`;
+    remoteHostStore.setState((prev) => ({
+      ...prev,
+      hosts: {
+        ...prev.hosts,
+        [relayHostId]: {
+          hostId: relayHostId,
+          machineId: "79b83fa8-5857-4934-9f20-ea220eb946f9",
+          displayName: "Mac Studio",
+          name: "Mac Studio",
+          address: "https://relay.ferryx.dev",
+          relayOrigin: "https://relay.ferryx.dev",
+          transport: "relay",
+          authStatus: "paired",
+          online: true,
+        },
+      },
+    }));
+
+    const liveDecision = {
+      ...panelSnapshotFixture.decisions[0]!,
+      sessionRef,
+    };
+    const liveSession = {
+      ...panelSnapshotFixture.sessions[0]!,
+      sessionRef,
+      hostId: relayHostId,
+      hostLabel: relayHostId,
+      state: "blocked" as const,
+      stale: false,
+      pendingPrompt: liveDecision.prompt,
+    };
+    const item = makeItem({
+      id: "s-live",
+      key: { type: "session", hostId: relayHostId, backendSessionId: "s-live" },
+      target: { type: "session", hostId: relayHostId, backendSessionId: "s-live", workspaceHint: "ferryx" },
+      kind: "approval",
+      shelf: "stage",
+      title: liveDecision.prompt.question,
+      episodeId: liveDecision.prompt.promptId,
+    });
+
+    renderInbox({
+      snapshot: { ...panelSnapshotFixture, decisions: [liveDecision], sessions: [liveSession] },
+      attentionItems: [item],
+    });
+
+    const popup = await screen.findByTestId("inbox-popover");
+    const card = await within(popup).findByTestId("decision-card");
+    expect(card).toHaveTextContent("Mac Studio");
+    expect(card).not.toHaveTextContent("https://relay.ferryx.dev");
+  });
+
+  it("keeps item title and resolved host label visible when a live decision lacks a screenRevision for LiveDecision", async () => {
+    const relayHostId = "https://relay.ferryx.dev/host/79b83fa8-5857-4934-9f20-ea220eb946f9";
+    const sessionRef = `${relayHostId}:s-fallback`;
+    const barePrompt = {
+      ...panelSnapshotFixture.decisions[0]!.prompt,
+      screenRevision: null,
+    };
+    const bareDecision = {
+      ...panelSnapshotFixture.decisions[0]!,
+      sessionRef,
+      prompt: barePrompt,
+    };
+    const liveSession = {
+      ...panelSnapshotFixture.sessions[0]!,
+      sessionRef,
+      hostId: relayHostId,
+      hostLabel: relayHostId,
+      state: "blocked" as const,
+      stale: false,
+      pendingPrompt: barePrompt,
+    };
+    const item = makeItem({
+      id: "s-fallback",
+      key: { type: "session", hostId: relayHostId, backendSessionId: "s-fallback" },
+      target: { type: "session", hostId: relayHostId, backendSessionId: "s-fallback", workspaceHint: "ferryx" },
+      kind: "approval",
+      shelf: "stage",
+      title: "Claude needs input",
+      workspaceLabel: "ferryx",
+      worktreeLabel: null,
+      promptAction: { type: "toolApproval", toolName: "bash", summary: "bun test" },
+    });
+    const load = vi.fn(async () => ({
+      ...panelSnapshotFixture,
+      decisions: [bareDecision],
+      sessions: [liveSession],
+    }));
+
+    renderInbox({ load, attentionItems: [item] });
+
+    const popup = await screen.findByTestId("inbox-popover");
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(within(popup).getByText("Look at the terminal to answer.")).toBeInTheDocument());
+    expect(within(popup).queryByTestId("decision-card")).toBeNull();
+    expect(within(popup).getByText("Claude needs input")).toBeInTheDocument();
+    expect(within(popup).getByTestId("inbox-item-host-label")).toHaveTextContent("Computer 79b8");
   });
 });

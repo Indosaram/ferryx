@@ -31,7 +31,7 @@ export function relayHostMachineId(value: string): string | null {
   const match = /^(?:unmapped:)?[a-z][a-z0-9+.-]*:\/\/[^/]+(?:\/[^?#]*)?\/host\/([^/?#]+)/i.exec(value.trim());
   if (!match) return null;
   try {
-    return decodeURIComponent(match[1]!) || null;
+    return decodeURIComponent(match[1]!).trim() || null;
   } catch {
     return null;
   }
@@ -52,4 +52,154 @@ export function machineDisplayLabel(machine: {
   const noun = PLATFORM_NOUN[normalizeHostPlatform(machine.platform)];
   const tail = machine.machineId.replace(/[^0-9a-z]/gi, "").slice(0, 4);
   return tail ? `${noun} ${tail}` : noun;
+}
+
+export interface HostLabelSources {
+  readonly sessions?: ReadonlyArray<{
+    readonly hostId: string;
+    readonly hostLabel?: string | null;
+  }>;
+  readonly remoteHosts?: Readonly<
+    Record<
+      string,
+      {
+        readonly hostId: string;
+        readonly machineId?: string;
+        readonly displayName?: string;
+        readonly name?: string;
+      }
+    >
+  >;
+  readonly sshHosts?: ReadonlyArray<{
+    readonly id: string;
+    readonly label?: string;
+  }>;
+}
+
+function machineIdsEqual(
+  left: string | null | undefined,
+  right: string | null | undefined,
+): boolean {
+  const a = left?.trim();
+  const b = right?.trim();
+  if (!a || !b) return false;
+  if (a === b) return true;
+  return isOpaqueMachineId(a) && isOpaqueMachineId(b) && a.toLowerCase() === b.toLowerCase();
+}
+
+function extractHostMachineId(host: {
+  readonly hostId: string;
+  readonly machineId?: string;
+}): string | null {
+  const raw = host.machineId?.trim();
+  if (raw) return relayHostMachineId(raw) ?? raw;
+  return relayHostMachineId(host.hostId);
+}
+
+function readableHostName(
+  candidate: string | null | undefined,
+  ...rawIds: ReadonlyArray<string | undefined>
+): string | null {
+  const trimmed = candidate?.trim();
+  if (!trimmed || isOpaqueMachineId(trimmed)) return null;
+  if (rawIds.some((id) => id && trimmed === id)) return null;
+  return trimmed;
+}
+
+/**
+ * Resolves a non-local session `hostId` (which may be a raw relay URL such as
+ * `https://relay.ferryx.dev/host/<uuid>`) to a human-readable machine name.
+ * Never returns a raw relay URL or opaque UUID.
+ */
+export function resolveHostDisplayLabel(hostId: string, sources: HostLabelSources): string {
+  const trimmed = hostId.trim();
+  if (!trimmed) return "";
+  const relayMachineId = relayHostMachineId(trimmed);
+
+  if (sources.sessions) {
+    for (const session of sources.sessions) {
+      const sessionHostId = session.hostId.trim();
+      const sessionMachineId = relayHostMachineId(sessionHostId);
+      const matches =
+        sessionHostId === trimmed ||
+        machineIdsEqual(sessionMachineId, relayMachineId ?? trimmed);
+      if (!matches) continue;
+      const label = readableHostName(
+        session.hostLabel,
+        sessionHostId,
+        trimmed,
+        relayMachineId ?? undefined,
+        sessionMachineId ?? undefined,
+      );
+      if (label) return label;
+    }
+  }
+
+  if (sources.remoteHosts) {
+    if (Object.prototype.hasOwnProperty.call(sources.remoteHosts, trimmed)) {
+      const direct = sources.remoteHosts[trimmed];
+      if (direct) {
+        const directMachineId = extractHostMachineId(direct);
+        const label =
+          readableHostName(
+            direct.displayName,
+            trimmed,
+            direct.hostId,
+            direct.machineId,
+            directMachineId ?? undefined,
+            relayMachineId ?? undefined,
+          ) ??
+          readableHostName(
+            direct.name,
+            trimmed,
+            direct.hostId,
+            direct.machineId,
+            directMachineId ?? undefined,
+            relayMachineId ?? undefined,
+          );
+        if (label) return label;
+      }
+    }
+    for (const host of Object.values(sources.remoteHosts)) {
+      const hostMachineId = extractHostMachineId(host);
+      const matches =
+        host.hostId.trim() === trimmed ||
+        machineIdsEqual(hostMachineId, trimmed) ||
+        (relayMachineId !== null && machineIdsEqual(hostMachineId, relayMachineId));
+      if (!matches) continue;
+      const label =
+        readableHostName(
+          host.displayName,
+          trimmed,
+          host.hostId,
+          host.machineId,
+          hostMachineId ?? undefined,
+          relayMachineId ?? undefined,
+        ) ??
+        readableHostName(
+          host.name,
+          trimmed,
+          host.hostId,
+          host.machineId,
+          hostMachineId ?? undefined,
+          relayMachineId ?? undefined,
+        );
+      if (label) return label;
+    }
+  }
+
+  if (sources.sshHosts) {
+    const sshId = trimmed.startsWith("ssh:") ? trimmed.slice("ssh:".length) : trimmed;
+    const ssh = sources.sshHosts.find((host) => host.id === trimmed || host.id === sshId);
+    const label = readableHostName(ssh?.label, trimmed, sshId);
+    if (label) return label;
+  }
+
+  if (relayMachineId !== null) {
+    return machineDisplayLabel({ machineId: relayMachineId });
+  }
+  if (URL_OR_KEY.test(trimmed)) {
+    return PLATFORM_NOUN.unknown;
+  }
+  return machineDisplayLabel({ machineId: trimmed });
 }
