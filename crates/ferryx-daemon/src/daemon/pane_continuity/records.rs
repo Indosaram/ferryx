@@ -1811,15 +1811,49 @@ impl DaemonSessionService {
         }
     }
 
-    /// Records every PTY adopted in a handover or from a retired keeper, then watches for its exit. Each receiver is the
-    /// one `pump_adopted_output` returned, which closes when the pane's output ends.
+    /// Records every PTY adopted from a retired keeper (non-handover startup), then watches for
+    /// its exit. Each receiver is the one `pump_adopted_output` returned, which closes when the
+    /// pane's output ends.
     pub async fn record_adopted_panes(&self, adopted: Vec<(String, watch::Receiver<()>)>) {
+        self.record_adopted_panes_inner(adopted, false, &std::collections::HashSet::new())
+            .await;
+    }
+
+    /// Records every PTY adopted in a handover (plus any sessions adopted from a retired keeper
+    /// during the same startup), then watches for its exit.
+    ///
+    /// During a handover, a session without metadata or an existing pane record is an ownerless
+    /// shell unless it was adopted from the retired keeper; skip `record_keeper_pane` so it is not
+    /// filed under whichever project holds its current directory.
+    pub async fn record_adopted_panes_for_handover(
+        &self,
+        adopted: Vec<(String, watch::Receiver<()>)>,
+        keeper_adopted: &std::collections::HashSet<String>,
+    ) {
+        self.record_adopted_panes_inner(adopted, true, keeper_adopted)
+            .await;
+    }
+
+    async fn record_adopted_panes_inner(
+        &self,
+        adopted: Vec<(String, watch::Receiver<()>)>,
+        handover: bool,
+        keeper_adopted: &std::collections::HashSet<String>,
+    ) {
         let mut panes = Vec::new();
         for (session_id, _) in &adopted {
             let meta = self.session_metadata.read().get(session_id).cloned();
             let Some(meta) = meta else {
                 // A keeper pane: no earlier spawn of this daemon described it.
-                self.record_keeper_pane(session_id).await;
+                // In a handover, only call `record_keeper_pane` for sessions that came from the
+                // retired keeper or already have a pane record; an ownerless shell keeps only its
+                // exit watch.
+                if !handover
+                    || keeper_adopted.contains(session_id)
+                    || self.pane_records.get(session_id).is_some()
+                {
+                    self.record_keeper_pane(session_id).await;
+                }
                 continue;
             };
             if crate::ssh::projects::is_remote(&meta.workspace_id) {

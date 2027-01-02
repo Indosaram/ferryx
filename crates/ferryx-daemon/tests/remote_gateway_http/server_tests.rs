@@ -2008,7 +2008,7 @@ async fn session_mute_and_panel_presence_routes_are_authenticated_and_effective(
 }
 
 #[tokio::test]
-async fn test_headless_auto_spawns_default_shell() {
+async fn test_headless_mirror_read_starts_no_shell() {
     let pty = Arc::new(crate::terminal::PtyManager::new());
     let hub = Arc::new(TerminalOutputHub::default());
     let terminal_service = Arc::new(TerminalService::new(Arc::clone(&pty), Arc::clone(&hub)));
@@ -2040,22 +2040,10 @@ async fn test_headless_auto_spawns_default_shell() {
         .expect("get_workspace_state succeeds");
     let ws_state = res.0;
 
-    let session_id = ws_state
-        .active_context
-        .session_id
-        .expect("session_id populated");
-    assert_eq!(ws_state.active_context.terminal_tabs.len(), 1);
-    assert_eq!(ws_state.active_context.terminal_tabs[0].id, session_id);
-    assert_eq!(ws_state.active_context.terminal_tabs[0].label, "Terminal");
-
-    assert_eq!(ws_state.sessions.len(), 1);
-    let s = &ws_state.sessions[0];
-    assert_eq!(s.session_id, session_id);
-    assert_eq!(s.title.as_deref(), Some("Terminal"));
-    assert_eq!(s.worktree_label.as_deref(), Some("default"));
-    assert!(s.running);
-
-    let _ = terminal_service.close_session(&session_id).await;
+    assert!(state.terminal_service.list_sessions().is_empty());
+    assert!(ws_state.sessions.is_empty());
+    assert_eq!(ws_state.active_context.session_id, None);
+    assert!(ws_state.active_context.terminal_tabs.is_empty());
 }
 
 /// A phone of machine scope lists the sessions and starts its own; reading the state starts none.

@@ -1267,6 +1267,10 @@ impl DaemonServer {
         // empty and only the local PTYs are reconciled below.
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut recovered_keeper_sessions: Vec<String> = Vec::new();
+        #[cfg(unix)]
+        #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+        let mut keeper_adopted_sessions: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
         let mut vanished_keeper_sessions: Vec<String> = Vec::new();
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
@@ -1362,6 +1366,7 @@ impl DaemonServer {
             match discovery {
                 Ok(report) => {
                     recovered_keeper_sessions = report.sessions.clone();
+                    keeper_adopted_sessions = report.adopted.iter().cloned().collect();
                     vanished_keeper_sessions = report.vanished.clone();
                     vanished_keeper_principals = report.vanished_principals.clone();
                     keeper_attached = Some(report.attached.iter().cloned().collect());
@@ -1583,9 +1588,18 @@ impl DaemonServer {
             .open_pane_generation(handover_from.is_some(), identity, previous_owner)
             .await;
         #[cfg(unix)]
-        self.session_service
-            .record_adopted_panes(self.terminal_service.take_adopted_ends())
-            .await;
+        if handover_from.is_some() {
+            self.session_service
+                .record_adopted_panes_for_handover(
+                    self.terminal_service.take_adopted_ends(),
+                    &keeper_adopted_sessions,
+                )
+                .await;
+        } else {
+            self.session_service
+                .record_adopted_panes(self.terminal_service.take_adopted_ends())
+                .await;
+        }
 
         if handover_from.is_none() {
             self.restore_remote_sessions_at(self.remote_sessions_path.clone())
