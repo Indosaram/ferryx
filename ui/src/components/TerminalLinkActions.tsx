@@ -54,6 +54,12 @@ export function TerminalLinkActions() {
               role="dialog"
               aria-label="Terminal link actions"
               data-native-terminal-yield="off"
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  toast.dismiss(t);
+                }
+              }}
               className="w-[min(26rem,calc(100vw-2rem))] rounded-xl border border-border bg-popover p-3 text-popover-foreground shadow-2xl"
             >
               <div className="flex items-start gap-3">
@@ -131,10 +137,7 @@ export function TerminalLinkActions() {
           const choose = async (mode: RemoteLocalhostDestination) => {
             toast.dismiss(t);
             try {
-              if (rememberChoice && (mode === "remote-browser" || mode === "port-forward")) {
-                saveBrowserSettings({ remoteLocalhostAction: mode });
-              }
-              await routeContextualLink(detail.url, {
+              const outcome = await routeContextualLink(detail.url, {
                 source: detail.source,
                 origin: detail.origin,
                 shiftKey: detail.shiftKey,
@@ -142,6 +145,16 @@ export function TerminalLinkActions() {
                 remoteLocalhostMode: mode,
                 skipChooser: true,
               });
+              if (
+                outcome !== "refused" &&
+                rememberChoice &&
+                (mode === "remote-browser" || mode === "port-forward")
+              ) {
+                saveBrowserSettings({
+                  remoteLocalhostAction: mode,
+                  ...(detail.source === "chat" ? { showTerminalLinkActions: false } : {}),
+                });
+              }
             } catch {
               // ignore routing error
             }
@@ -159,6 +172,12 @@ export function TerminalLinkActions() {
               role="dialog"
               aria-label="Remote localhost link actions"
               data-native-terminal-yield="off"
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  toast.dismiss(t);
+                }
+              }}
               className="w-[min(28rem,calc(100vw-2rem))] rounded-xl border border-border bg-popover p-3 text-popover-foreground shadow-2xl"
             >
               <div className="flex items-start gap-3">

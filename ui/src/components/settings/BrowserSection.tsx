@@ -538,12 +538,12 @@ export function BrowserSection() {
             />
           </SettingRow>
           <SettingRow
-            label="Show terminal link actions"
+            label="Show link actions on plain click"
             description="Plain-clicking a link in terminal or chat shows open choices. Command/Ctrl-click opens immediately with your configured browser. Turn off to open immediately on plain click too."
           >
             <Switch
               id="browser-show-terminal-actions"
-              aria-label="Show terminal link actions"
+              aria-label="Show link actions on plain click"
               checked={settings.showTerminalLinkActions}
               onCheckedChange={(checked) => void update({ showTerminalLinkActions: checked })}
             />

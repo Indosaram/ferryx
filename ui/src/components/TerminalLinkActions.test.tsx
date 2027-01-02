@@ -127,4 +127,20 @@ describe("TerminalLinkActions", () => {
     // nativeTerminalVisibility treats an opted-out dialog as non-yielding.
     expect(dialog.closest('[data-native-terminal-yield="off"]')).toBe(dialog);
   });
+
+  it("dismisses on Escape and uses Open link heading for chat source", () => {
+    render(<TerminalLinkActions />);
+    window.dispatchEvent(
+      new CustomEvent(TERMINAL_LINK_ACTION_EVENT, {
+        detail: { url: "https://example.com/chat", source: "chat" },
+      }),
+    );
+    const { getByRole, getByText } = render(customToastRender!("toast-chat-esc") as React.ReactElement);
+
+    expect(getByText("Open link")).toBeTruthy();
+    const dialog = getByRole("dialog", { name: "Terminal link actions" });
+    fireEvent.keyDown(dialog, { key: "Escape" });
+
+    expect(mockToast.dismiss).toHaveBeenCalledWith("toast-chat-esc");
+  });
 });

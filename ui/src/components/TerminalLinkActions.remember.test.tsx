@@ -129,4 +129,58 @@ describe("remember terminal link destination", () => {
       unregRemote();
     }
   });
+
+  it("remembers chat remote localhost choice so the next plain click bypasses the chooser, and does not persist on refusal", async () => {
+    const remoteOpener = vi
+      .fn<() => Promise<"remote-browser" | "port-forward" | "refused">>()
+      .mockResolvedValueOnce("refused")
+      .mockResolvedValueOnce("port-forward")
+      .mockResolvedValueOnce("port-forward");
+    const unregRemote = registerRemoteLocalhostLinkOpener(remoteOpener);
+    try {
+      saveBrowserSettings({ remoteLocalhostAction: "remote-browser", showTerminalLinkActions: true });
+      render(<TerminalLinkActions />);
+
+      // First click: refused outcome must NOT persist settings.
+      expect(
+        await routeContextualLink("http://localhost:5173/", {
+          source: "chat",
+          origin: { kind: "paired", hostId: "host-pro", hostLabel: "Pro" },
+        }),
+      ).toBe("chooser");
+      const first = render(toasts.render!("choice-1"));
+      fireEvent.click(first.getByRole("checkbox"));
+      await act(async () => fireEvent.click(first.getByRole("button", { name: "Forward port" })));
+      expect(loadBrowserSettings()).toMatchObject({
+        remoteLocalhostAction: "remote-browser",
+        showTerminalLinkActions: true,
+      });
+      first.unmount();
+
+      // Second click: succeeded outcome persists both remoteLocalhostAction and showTerminalLinkActions: false.
+      expect(
+        await routeContextualLink("http://localhost:5173/", {
+          source: "chat",
+          origin: { kind: "paired", hostId: "host-pro", hostLabel: "Pro" },
+        }),
+      ).toBe("chooser");
+      const second = render(toasts.render!("choice-2"));
+      fireEvent.click(second.getByRole("checkbox"));
+      await act(async () => fireEvent.click(second.getByRole("button", { name: "Forward port" })));
+      expect(loadBrowserSettings()).toMatchObject({
+        remoteLocalhostAction: "port-forward",
+        showTerminalLinkActions: false,
+      });
+
+      // Next plain click opens directly via port-forward without showing chooser again.
+      expect(
+        await routeContextualLink("http://localhost:5173/next", {
+          source: "chat",
+          origin: { kind: "paired", hostId: "host-pro", hostLabel: "Pro" },
+        }),
+      ).toBe("port-forward");
+    } finally {
+      unregRemote();
+    }
+  });
 });
