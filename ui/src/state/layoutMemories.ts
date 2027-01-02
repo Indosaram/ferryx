@@ -635,8 +635,7 @@ export function mergeClosedWindowEdits(
     const entry = entryOf(document);
     if (!entry?.loop || entry.loop.handOver) continue;
     const hereMemory = currentOf(entry);
-    const hasKnownMemory = Boolean(hereMemory && (hereMemory.known !== null || isKnown(entry)));
-    if (hasKnownMemory) continue;
+    if (hereMemory && hereMemory.known !== null) continue;
     if (entry.loop.isAwaitingRead?.() !== false) {
       return { waiting: true };
     }
@@ -654,7 +653,8 @@ export function mergeClosedWindowEdits(
         targetPath === null ? false : isSameWorktreePath(path, targetPath));
     const targetLayout = isActive ? nextState.layout : parkedEntry?.[1];
     const hereMemory = entry ? currentOf(entry) : null;
-    const hasKnownMemory = Boolean(hereMemory && (hereMemory.known !== null || isKnown(entry!)));
+    const hasReadMemory = Boolean(hereMemory && hereMemory.known !== null);
+    const hasKnownMemory = Boolean(hereMemory && (hasReadMemory || isKnown(entry!)));
     const isEmptyLayout = !targetLayout || targetLayout.tabs.length === 0;
     if (isEmptyLayout && !hasKnownMemory && (!entry?.loop || takeOverDocument(document))) {
       const closedState = options?.closedState;
@@ -696,7 +696,7 @@ export function mergeClosedWindowEdits(
     // so missing tabs are added while renames on overlapping tabs still apply.
     const closedBase = closedMemory.known?.tabs ?? closedMemory.seen ?? [];
     const localTabs = hasKnownMemory ? hereMemory!.mine : (targetLayout ? toSharedLayout(targetLayout, nextState.sessions) : []);
-    const baseTabs = hasKnownMemory ? closedBase : cutBaseToLocal(closedBase, localTabs);
+    const baseTabs = hasReadMemory ? closedBase : cutBaseToLocal(closedBase, localTabs);
     const merged = mergeLayouts({
       base: baseTabs,
       seen: closedMemory.seen,
@@ -711,7 +711,7 @@ export function mergeClosedWindowEdits(
       offered: closedMemory.unanswered.map((sent) => sent.mine),
       arrivable: closedMemory.unanswered.filter((sent) => !sent.isUnreached).map((sent) => sent.mine),
     });
-    const mergedTabs = hasKnownMemory
+    const mergedTabs = hasReadMemory
       ? merged.tabs
       : (() => {
         const localById = new Map(localTabs.map((tab) => [tab.id, tab]));
@@ -729,8 +729,9 @@ export function mergeClosedWindowEdits(
           return tab;
         });
       })();
-    if (deepEqualJson(mergedTabs, localTabs)) continue;
-    if (targetLayout) {
+    const layoutChanged = !deepEqualJson(mergedTabs, localTabs);
+    if (!layoutChanged && (hasReadMemory || (entry?.loop && !entry.loop.handOver))) continue;
+    if (layoutChanged && targetLayout) {
       const revision = hereMemory?.known?.revision ?? closedMemory.known?.revision ?? 0;
       const doc: SharedLayout = { workspaceId, revision, tabs: mergedTabs };
       if (isActive) {
@@ -752,10 +753,10 @@ export function mergeClosedWindowEdits(
         };
       }
     }
-    if (entry?.loop) {
+    if (entry?.loop && (hasReadMemory || !takeOverDocument(document))) {
       entry.edited = { read: entry.loop.memory().mine, mine: mergedTabs };
       loopsToNotify.push(entry.loop);
-    } else if (entry && hasKnownMemory) {
+    } else if (entry && hasReadMemory) {
       entry.memory = withMine(hereMemory!, mergedTabs);
     } else {
       addEntry(document, {
