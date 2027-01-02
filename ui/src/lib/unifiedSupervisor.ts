@@ -268,7 +268,7 @@ export function newRequestId(surface: SupervisorSurface, action: string): string
   return `${surface}-${action}-${random}`;
 }
 
-export type GoalAction = "pause" | "resume" | "cancel" | "approve" | "correct" | "resolve_delivery";
+export type GoalAction = "pause" | "resume" | "cancel" | "approve" | "retry" | "correct" | "resolve_delivery";
 
 /** A goal action always carries the goal's revision as the compare-and-set. */
 export function goalEnvelope(

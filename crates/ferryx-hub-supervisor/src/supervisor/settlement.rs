@@ -242,6 +242,10 @@ pub async fn record_claim(
             .fetch_one(&mut *tx)
             .await?;
     tx.commit().await?;
+    ferryx_hub_work::crash_point::reached(
+        "check_passed",
+        ferryx_hub_work::crash_point::At::Committed,
+    );
     announce_work(rt, &applied);
     if done {
         after_done(pool, &goal.goal_id, &claim.run.request_id).await;
@@ -401,6 +405,7 @@ async fn finish_in_tx(
         return Ok(Err("the goal moved during the objection window".into()));
     };
     tx.commit().await?;
+    ferryx_hub_work::crash_point::reached("finish", ferryx_hub_work::crash_point::At::Committed);
     Ok(Ok(applied))
 }
 

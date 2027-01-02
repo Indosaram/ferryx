@@ -5755,6 +5755,7 @@ export const RemoteHostConnection: React.FC<{
     ? {
         client: phoneCallHost.client,
         changed: phoneCallHost.view,
+        goals: phoneCallHost.view?.goals,
         messengers: phoneSupervisor.machines.find((machine) => machine.machineId === phoneCallHost.machineId)?.snapshot?.hub.messengers,
       }
     : null;

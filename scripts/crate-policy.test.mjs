@@ -96,3 +96,19 @@ test("only SQL that writes work state is refused", () => {
   expect(check('q("UPDATE lanes SET updated_at = ? WHERE status = ?")')).toEqual([]);
   expect(check("Event::Update { id }; format!(\"turned into {other}\")")).toEqual([]);
 });
+
+test("an exempt file may write only its listed columns", () => {
+  const file = "crates/a/src/lib.rs";
+  const exceptions = { [file]: { reason: "text", columns: ["supervisor_goals.state_detail"] } };
+  const check = source => workStateSqlViolations([file], () => source, exceptions);
+  expect(check('q("UPDATE supervisor_goals SET state_detail = ? WHERE goal_id = ?")')).toEqual([]);
+  for (const write of [
+    'q("UPDATE supervisor_goals SET state_detail = ?, phase = ? WHERE goal_id = ?")',
+    'q("UPDATE work_blocks SET state_detail = ?")',
+    'q("DELETE FROM supervisor_goals")',
+  ]) {
+    const problems = check(`q("UPDATE supervisor_goals SET state_detail = ?"); ${write}`);
+    expect(problems).toEqual([expect.stringContaining("forbidden work-state SQL")]);
+  }
+  expect(check("")).toEqual([expect.stringContaining("stale work-state SQL exception")]);
+});

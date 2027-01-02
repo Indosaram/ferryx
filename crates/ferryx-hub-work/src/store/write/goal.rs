@@ -4,7 +4,7 @@ use sqlx::SqliteConnection;
 
 use super::super::codec::{self, int};
 use super::super::StoreError;
-use crate::{project_run_state, Binding, Block, BlockRef, Evidence, Notice, Phase, Work};
+use crate::{project_run_state, Binding, Block, BlockKind, BlockRef, Evidence, Notice, Phase, Work};
 
 /// Stamps a goal a command changed.
 pub(in crate::store) async fn touched(
@@ -206,8 +206,20 @@ pub(in crate::store) async fn describe(
                     .unwrap_or_default();
             // The words it was opened with; without any, what it is about.
             match &block.reference {
-                Some(reference) if words.is_empty() => codec::reference(&next.goal_id, reference),
-                _ => words,
+                _ if !words.is_empty() => words,
+                // A bare child or event id tells the owner nothing.
+                _ if matches!(block.kind, BlockKind::ChildGoal | BlockKind::ExternalEvent) => {
+                    let pending = next
+                        .blocks
+                        .iter()
+                        .filter(|b| {
+                            matches!(b.kind, BlockKind::ChildGoal | BlockKind::ExternalEvent)
+                        })
+                        .count();
+                    format!("WAITING_ON: {pending} pending dependencies")
+                }
+                Some(reference) => codec::reference(&next.goal_id, reference),
+                None => words,
             }
         }
         // A send the pane refused waits for its delay with no block: the owner still sees why.

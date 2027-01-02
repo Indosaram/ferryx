@@ -13,16 +13,16 @@ import {
   type OrchestrationView,
   type RuleDecision,
   type SupervisorSurface,
+  type UnifiedGoal,
   type UnifiedSupervisorClient,
 } from "../../lib/unifiedSupervisor";
 import { isSupervisorConnectionFailure, useReconnectRetry } from "../../lib/supervisorConnection";
 import { plainError, userFacingError, type PlainError } from "../../lib/userFacingError";
 import type { HubMessenger } from "../../lib/supervisorModel";
 import { ErrorNote } from "../ui/ErrorNote";
-import { describeGoalBlock } from "../../lib/supervisorPanel/goalBlocks";
 import { Backlog } from "./BacklogSection";
 import { Deliveries, DeliveryModes } from "./DeliveriesSection";
-import { StopReasonLine } from "./StopReasonLine";
+import { StopReasonLine, useStopReasonActions, type StopReasonActionHandlers } from "./StopReasonLine";
 import { SupervisorReconnecting } from "./SupervisorReconnecting";
 import { Disclosure, FOCUS, HEADING, NumberSetting, type Refusal, type Save } from "./orchestrationParts";
 import { localized, tr } from "../../mail/app/i18n/language";
@@ -120,6 +120,7 @@ export function OrchestrationPanel({
   surface,
   touch = false,
   messengers,
+  goals,
 }: {
   readonly client: UnifiedSupervisorClient;
   /** A new value (the supervisor snapshot's view) refetches. */
@@ -128,6 +129,8 @@ export function OrchestrationPanel({
   readonly touch?: boolean;
   /** The hub's own list; undefined (an older hub) shows none. */
   readonly messengers?: readonly HubMessenger[];
+  /** The snapshot's goals; a stop line offers actions only for a goal listed here. */
+  readonly goals?: readonly UnifiedGoal[];
 }) {
   const [view, setView] = useState<OrchestrationView | null>(null);
   const [error, setError] = useState<PlainError | string | null>(null);
@@ -197,6 +200,8 @@ export function OrchestrationPanel({
 
   useReconnectRetry(lost, () => call({ op: "view" }));
 
+  const stopActions = useStopReasonActions(client, surface, goals);
+
   const save: Save = (operation) => void call(operation);
   const control = cn(
     "rounded-md border border-border bg-card px-2 text-foreground disabled:opacity-50",
@@ -241,6 +246,7 @@ export function OrchestrationPanel({
           </button>
         </div>
       ) : null}
+      {stopActions.error ? <ErrorNote error={stopActions.error} className="text-status-warning" /> : null}
       {!view ? (
         error || lost ? null : <p role="status" className="text-muted-foreground">{ORCHESTRATION_COPY.loading}</p>
       ) : (
@@ -252,11 +258,18 @@ export function OrchestrationPanel({
             <ul className="flex flex-col gap-2">
               {view.parents.map((parent) => (
                 <li key={parent.goalId} data-testid="orchestration-goal" className="rounded-xl border border-border bg-card p-3">
-                  <GoalLines goal={parent} label={label} touch={touch} />
+                  <GoalLines goal={parent} label={label} touch={touch} handlers={stopActions.handlersFor(parent.goalId)} disabled={stopActions.pending} />
                   <ul aria-label={tr(`Parts of ${parent.title}`, `${parent.title}의 하위 작업`)} className="mt-2 flex flex-col gap-2 border-l border-border pl-3">
                     {parent.parts.map((part) => (
                       <li key={part.goalId} data-testid="orchestration-part">
-                        <GoalLines goal={part} label={label} tag={part.role === "review" ? "Review" : part.key} touch={touch} />
+                        <GoalLines
+                          goal={part}
+                          label={label}
+                          tag={part.role === "review" ? "Review" : part.key}
+                          touch={touch}
+                          handlers={stopActions.handlersFor(part.goalId)}
+                          disabled={stopActions.pending}
+                        />
                         {part.writeScope.length > 0 ? (
                           <p className="truncate text-muted-foreground">
                             {`Changes ${part.writeScope.join(", ")}`}
@@ -371,11 +384,15 @@ function GoalLines({
   label,
   tag,
   touch,
+  handlers,
+  disabled,
 }: {
   goal: OrchestrationGoal;
   label: (id: string) => string;
   tag?: string;
   touch: boolean;
+  handlers?: StopReasonActionHandlers;
+  disabled: boolean;
 }) {
   const facts = [
     words(goal.runState),
@@ -384,7 +401,6 @@ function GoalLines({
     goal.run ? `attempt ${goal.run.attempt}` : null,
     goal.run && goal.run.state !== goal.runState ? `run ${words(goal.run.state)}` : null,
   ].filter(Boolean);
-  const hasStopReason = describeGoalBlock(goal.blocks) !== null;
   return (
     <div className="min-w-0">
       <p className="break-words font-semibold text-foreground">
@@ -397,9 +413,8 @@ function GoalLines({
           {`Waiting for ${goal.waitingOn.join(", ")}`}
         </p>
       ) : null}
-      {hasStopReason ? (
-        <StopReasonLine blocks={goal.blocks} touch={touch} />
-      ) : goal.reason ? (
+      <StopReasonLine blocks={goal.blocks} handlers={handlers} disabled={disabled} touch={touch} />
+      {goal.reason && goal.reason !== goal.blocks?.[0]?.detail ? (
         <p className={cn("break-words", goal.run?.state === "failed" ? "text-status-warning" : "text-muted-foreground")}>
           {goal.reason}
         </p>

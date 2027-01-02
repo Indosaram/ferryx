@@ -1828,7 +1828,7 @@ mod tests {
         let submit = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"supervisor.request",
             "arguments":{"requestId":"mcp-pause","action":"submit","payload":{"request":"Write result.txt.",
                 "work":{"title":"Write result.txt","instruction":"Create result.txt containing READY.",
-                    "requirements":[{"id":"r1","text":"result.txt contains READY","verifier":"verify.sh exits 0"}]}}}}}});
+                    "requirements":[{"id":"r1","text":"result.txt contains READY","verifier":"verify.sh exits 0"}]}}}}});
         let admitted = dispatch(&context, &submit).await;
         let body: Value =
             serde_json::from_str(admitted["result"]["content"][0]["text"].as_str().unwrap())

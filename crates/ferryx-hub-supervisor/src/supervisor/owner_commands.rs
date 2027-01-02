@@ -829,9 +829,13 @@ async fn cancel_goal(pool: &SqlitePool, goal_id: &str) -> Result<String> {
     let parts = super::plan_parts::open_parts(pool, goal_id)
         .await
         .map_err(|error| failed(error.to_string()))?;
-    let uncertain = std::iter::once(&goal)
-        .chain(&parts)
-        .any(|goal| goal.run_state == RunState::DeliveryUncertain);
+    let mut uncertain = false;
+    for goal in std::iter::once(&goal).chain(&parts) {
+        uncertain |= super::work_apply::load(pool, &goal.goal_id)
+            .await
+            .map_err(|error| failed(error.to_string()))?
+            .has_block(BlockKind::UnknownSend);
+    }
     let receipt = super::request::cancel_goal(
         pool,
         &SupervisorRuntime::current(),
@@ -1145,6 +1149,26 @@ mod tests {
         ] {
             assert_eq!(parse(text), None, "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_paused_unconfirmed_start_still_names_the_first_worker() {
+        use ferryx_hub_work::{testkit, BlockKind, Phase};
+        let pool = crate::storage::memory().await.unwrap();
+        let goal_id = testkit::admit(&pool, "paused-send").await.unwrap().goal_id;
+        let blocks = [(BlockKind::UnknownSend, None), (BlockKind::OwnerPause, None)];
+        testkit::put(&pool, &goal_id, Phase::Sending, &blocks)
+            .await
+            .unwrap();
+
+        let reply = handle(&pool, &format!("cancel goal {goal_id}"))
+            .await
+            .unwrap();
+
+        assert!(
+            reply.contains("first worker") || reply.contains("첫 작업자"),
+            "{reply}"
+        );
     }
 
     #[tokio::test]

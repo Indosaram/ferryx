@@ -225,21 +225,18 @@ pub async fn object_claim(
         Some(LaneStatus::DoneClaimed | LaneStatus::Working | LaneStatus::Blocked) => {}
         _ => return Ok(false),
     }
-    announce(pool, key, OBJECTION_EVENT, &detail, None).await?;
-    // A supervisor goal's claim goes back to its worker with the reasons.
-    match Box::pin(crate::ports::ports().reject_claim(pool, rt, key, reasons)).await {
-        Ok(Some(outcome)) => {
-            tracing::info!(
-                lane = key,
-                ?outcome,
-                "a refused goal claim went back to its worker"
-            )
-        }
-        Ok(None) => {}
-        Err(error) => {
-            tracing::warn!(lane = key, %error, "a refused goal claim was not sent back; the goal waits")
-        }
+    // A supervisor goal's claim goes back to its worker with the reasons, before anyone is told:
+    // an objection that was not recorded is the caller's to repeat.
+    if let Some(outcome) =
+        Box::pin(crate::ports::ports().reject_claim(pool, rt, key, reasons)).await?
+    {
+        tracing::info!(
+            lane = key,
+            ?outcome,
+            "a refused goal claim went back to its worker"
+        );
     }
+    announce(pool, key, OBJECTION_EVENT, &detail, None).await?;
     Ok(true)
 }
 
@@ -446,17 +443,30 @@ pub async fn resume_recorded_close_intents(
 /// one could not be settled and has to be tried again.
 pub async fn settle_due(settler: Settler<'_>, now: DateTime<Utc>) -> Result<bool> {
     let sql = format!(
-        "SELECT key, cwd, claim_objection_until FROM lanes
+        "SELECT key, cwd, claim_objection_until, claim_evidence FROM lanes
           WHERE status = 'done_claimed' AND claim_objection_until IS NOT NULL
             AND close_intent_json IS NULL AND NOT {HELD_GOAL_CLAIM}
           ORDER BY claim_objection_until ASC"
     );
-    let rows: Vec<(String, String, String)> = sqlx::query_as(&sql).fetch_all(settler.pool).await?;
+    let rows: Vec<(String, String, String, Option<String>)> =
+        sqlx::query_as(&sql).fetch_all(settler.pool).await?;
     let mut all = true;
-    for (key, cwd, until) in rows {
+    for (key, cwd, until, evidence) in rows {
         // An unreadable time is due: a claim never waits for good.
-        if DateTime::parse_from_rfc3339(&until).is_ok_and(|at| at > now) {
-            continue;
+        if let Ok(at) = DateTime::parse_from_rfc3339(&until) {
+            let close_at = at.with_timezone(&Utc);
+            if close_at > now {
+                // A hub that died right after opening the window told nobody; the notice's
+                // event key keeps it to one.
+                let evidence = evidence.as_deref().unwrap_or("a done claim");
+                if let Err(error) =
+                    announce_claim(settler.pool, &key, evidence, close_at, None).await
+                {
+                    all = false;
+                    tracing::warn!(lane = %key, %error, "an open claim was not announced");
+                }
+                continue;
+            }
         }
         let target = SettleTarget {
             key: &key,

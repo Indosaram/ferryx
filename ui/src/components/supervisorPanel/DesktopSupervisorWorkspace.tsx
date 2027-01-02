@@ -8,7 +8,6 @@ import { setSupervisorDecisions } from "../../lib/supervisorMoodStore";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { buildAllSessionsList, type SessionFilter, type UnifiedSessionItem } from "../../lib/supervisorPanel/allSessions";
 import type { PanelSnapshot, PrLane, WorkOrigin } from "../../lib/supervisorPanel/contract";
-import { describeGoalBlock } from "../../lib/supervisorPanel/goalBlocks";
 import { buildPanelView, needsYouCount, type DecisionView } from "../../lib/supervisorPanel/model";
 import { buildPrLaneView, prChecksByNumber, type WorktreeOnBranch } from "../../lib/supervisorPanel/prLane";
 import type { SessionTriageApi, SessionTriagePort } from "../../lib/supervisorPanel/usePanelAttention";
@@ -46,7 +45,8 @@ import { PrSection } from "./PrSection";
 import { DeliveryPill, HeldDraftIndicator, SnoozedPill, triageControlsFor, triageMenuItems, type HeldDraftControls } from "./Rows";
 import { SetupCard } from "./SetupCard";
 import { StatusGlyph } from "./StatusGlyph";
-import { StopReasonLine } from "./StopReasonLine";
+import { StopReasonLine, useStopReasonActions } from "./StopReasonLine";
+import { ErrorNote } from "../ui/ErrorNote";
 import { SupervisorEvent } from "./SupervisorEvent";
 import { SupervisorIdentity } from "./SupervisorFrame";
 import { SupervisorReconnecting } from "./SupervisorReconnecting";
@@ -392,6 +392,7 @@ export function DesktopSupervisorWorkspace({
   const rulesOnCount = snapshot ? activeRuleCount(snapshot.rules) : 0;
   // An older hub sends no work list: the section stays out.
   const work = snapshot?.work ?? [];
+  const stopActions = useStopReasonActions(call?.client, "desktop", call?.view?.goals);
   const detailRef = useRef<HTMLElement>(null);
   const selected = selectedRef ? allSessions.find((s) => s.sessionRef === selectedRef) ?? null : null;
   const selectedSessionRef = selected?.sessionRef ?? null;
@@ -462,7 +463,7 @@ export function DesktopSupervisorWorkspace({
   const selectedHandling = selected && view ? view.handling.find((h) => h.sessionRef === selected.sessionRef) ?? null : null;
 
   const orchestration = call?.client ? (
-    <OrchestrationPanel client={call.client} changed={call.view} surface="desktop" messengers={messengers} />
+    <OrchestrationPanel client={call.client} changed={call.view} goals={call.view?.goals} surface="desktop" messengers={messengers} />
   ) : null;
 
   // An older hub sends no work list: the section stays out.
@@ -473,41 +474,43 @@ export function DesktopSupervisorWorkspace({
                         <span>{SUPERVISOR_COPY.work}</span>
                         <span className="tabular-nums">{work.length}</span>
                       </div>
-                      {work.map((item) => {
-                        const hasStopReason = describeGoalBlock(item.blocks) !== null;
-                        return (
-                          <div
-                            key={item.goalId}
-                            data-testid="work-row"
-                            data-origin={item.origin}
-                            className="flex items-start gap-2.5 rounded-lg border border-border bg-card px-3 py-2.5"
-                          >
-                            <StatusGlyph state={WORK_GLYPH[item.runState] ?? "idle"} className="mt-0.5" />
-                            <div className="min-w-0 flex-1">
-                              <span className={cn("block truncate font-medium text-foreground", PRIMARY)}>{item.title}</span>
-                              <span className={cn("block truncate text-muted-foreground", SECONDARY)}>
-                                {WORK_ORIGIN_LABEL[item.origin] ?? item.origin} ·{" "}
-                                {WORK_STATE_LABEL[item.runState] ?? item.runState.replace(/_/g, " ")}
-                              </span>
-                              {hasStopReason ? (
-                                <StopReasonLine blocks={item.blocks} className={SECONDARY} />
-                              ) : item.detail ? (
-                                <span className={cn("block truncate text-muted-foreground", SECONDARY)}>{item.detail}</span>
-                              ) : null}
-                              {item.doneMeans.length > 0 ? (
-                                <ul
-                                  aria-label={tr(`Done means for ${item.title}`, `${item.title} 완료 기준`)}
-                                  className={cn("mt-1.5 flex list-disc flex-col gap-0.5 pl-4 leading-snug text-muted-foreground", SECONDARY)}
-                                >
-                                  {item.doneMeans.map((text, index) => (
-                                    <li key={index}>{text}</li>
-                                  ))}
-                                </ul>
-                              ) : null}
-                            </div>
+                      {stopActions.error ? <ErrorNote error={stopActions.error} className={cn("text-status-warning", SECONDARY)} /> : null}
+                      {work.map((item) => (
+                        <div
+                          key={item.goalId}
+                          data-testid="work-row"
+                          data-origin={item.origin}
+                          className="flex items-start gap-2.5 rounded-lg border border-border bg-card px-3 py-2.5"
+                        >
+                          <StatusGlyph state={WORK_GLYPH[item.runState] ?? "idle"} className="mt-0.5" />
+                          <div className="min-w-0 flex-1">
+                            <span className={cn("block truncate font-medium text-foreground", PRIMARY)}>{item.title}</span>
+                            <span className={cn("block truncate text-muted-foreground", SECONDARY)}>
+                              {WORK_ORIGIN_LABEL[item.origin] ?? item.origin} ·{" "}
+                              {WORK_STATE_LABEL[item.runState] ?? item.runState.replace(/_/g, " ")}
+                            </span>
+                            <StopReasonLine
+                              blocks={item.blocks}
+                              handlers={stopActions.handlersFor(item.goalId)}
+                              disabled={stopActions.pending || readOnly}
+                              className={SECONDARY}
+                            />
+                            {item.detail && item.detail !== item.blocks?.[0]?.detail ? (
+                              <span className={cn("block truncate text-muted-foreground", SECONDARY)}>{item.detail}</span>
+                            ) : null}
+                            {item.doneMeans.length > 0 ? (
+                              <ul
+                                aria-label={tr(`Done means for ${item.title}`, `${item.title} 완료 기준`)}
+                                className={cn("mt-1.5 flex list-disc flex-col gap-0.5 pl-4 leading-snug text-muted-foreground", SECONDARY)}
+                              >
+                                {item.doneMeans.map((text, index) => (
+                                  <li key={index}>{text}</li>
+                                ))}
+                              </ul>
+                            ) : null}
                           </div>
-                        );
-                      })}
+                        </div>
+                      ))}
                     </section>
                   ) : null;
 

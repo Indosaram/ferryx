@@ -9,7 +9,7 @@ use ferryx_hub::supervisor::admission::OperationClass;
 use ferryx_hub::supervisor::goal_report::session_of;
 use ferryx_hub::supervisor::notice_relay::deliver_due;
 use ferryx_hub::supervisor::*;
-use ferryx_hub_work::{limits, BlockKind, Command};
+use ferryx_hub_work::{limits, BlockKind, BlockRef, Command};
 use sqlx::SqlitePool;
 
 use crate::work;
@@ -311,6 +311,39 @@ async fn a_finished_plan_part_is_left_to_its_parent() {
         [Some("spoken_by_parent".to_owned())]
     );
     assert_eq!(messages(&fx.pool).await, [0, 0]);
+}
+
+#[tokio::test]
+async fn a_hold_a_part_shares_with_its_parent_is_asked_once() {
+    let fx = fixture().await;
+    let parent = fx.goal(ChannelProvider::DESKTOP, None, 1).await;
+    let part = fx.goal(ChannelProvider::DESKTOP, None, 2).await;
+    sqlx::query(
+        "INSERT INTO supervisor_goal_parts(child_goal_id, parent_goal_id, part_key, position)
+         VALUES(?, ?, 'part', 1)",
+    )
+    .bind(&part)
+    .bind(&parent)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    for goal in [&parent, &part] {
+        let hold = Command::OpenBlock {
+            kind: BlockKind::OwnerDecision,
+            reference: Some(BlockRef::Code("SCOPE_NEEDS_OWNER".to_owned())),
+            detail: None,
+        };
+        work::command(&fx.pool, goal, hold).await;
+    }
+
+    fx.deliver(soon()).await;
+
+    assert_eq!(
+        accepted(&fx.pool, &part).await,
+        [Some("spoken_by_parent".to_owned())]
+    );
+    assert_eq!(accepted(&fx.pool, &parent).await, [Some("told".to_owned())]);
+    assert_eq!(messages(&fx.pool).await, [0, 1]);
 }
 
 #[tokio::test]

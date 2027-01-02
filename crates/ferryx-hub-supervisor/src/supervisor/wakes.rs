@@ -1,19 +1,18 @@
-//! Goal-aware wakes: dependency waits, run settles, explicit deadlines, owner controls and
+//! Goal-aware wakes: dependency waits, run settles, owner controls and
 //! ordinary reports become durable [`PendingWake`] rows, and one scheduler turns them into at
 //! most one handler turn per goal and event set.
 //!
 //! Every tick ([`WakeScheduler::tick`]) runs in this order, all of it database work:
 //! 1. Apply the durable state-event log from the persisted cursor: a child hold is recorded on
 //!    the waits of its parents as progress.
-//! 2. Per goal, deterministic state checks decide the stored wakes (reports and explicit
-//!    deadlines), with no model call. Every decisive wake of the goal is read, and its ordinary
+//! 2. Per goal, deterministic state checks decide the stored wakes, with no model call. Every decisive wake of the goal is read, and its ordinary
 //!    reports oldest first, at most `WAKE_LIMIT` per goal and tick, so one goal's backlog never
 //!    hides another goal:
 //!    - wakes of an ended goal are closed;
 //!    - a held, degraded or uncertain goal, or a busy one (dispatch in flight, dispatching, or
 //!      `ready` with an unsent intent the dispatcher will claim), keeps its wakes pending and
 //!      only its status changes;
-//!    - with dependencies pending, only a due deadline releases the goal;
+//!    - with dependencies pending, the wakes stay pending;
 //!    - ordinary reports alone follow the lane dispatcher's policy
 //!      ([`crate::lanes::dispatch::batch_window_elapsed`]): admitted once the oldest is 30s
 //!      old and the goal had no delivery in the last 30s, never extended by newer reports.
@@ -25,12 +24,10 @@
 //!
 //! A turn is written `pending` before the handler runs and settled with its wake receipts
 //! after the handler acknowledges, so a crash re-delivers it under the same turn id (the
-//! handler's idempotency key) and never loses it; a busy handler, or one that cannot act on a
-//! decisive wake in the goal's current state ([`WakeAck::NotApplicable`]), leaves everything
-//! pending. A storage error that fails the same way on every retry (a constraint, a row that
+//! handler's idempotency key) and never loses it; a busy handler leaves everything pending. A storage error that fails the same way on every retry (a constraint, a row that
 //! does not decode) is confined to its goal, or stops the log at its event while persisted
 //! wakes are still scheduled; any other storage error stops the tick.
-//! The loop ([`WakeScheduler::run`]) sleeps until the next batch or deadline is due, a
+//! The loop ([`WakeScheduler::run`]) sleeps until the next batch or judge retry is due, a
 //! poke of its generation ([`SupervisorRuntime::poke_wakes`]: the store sends one with every goal
 //! transition and owner correction), or the
 //! bounded [`WAKE_RESCAN`] (a database read): nothing calls a model while a goal waits.
@@ -61,7 +58,7 @@ pub const WAKE_RESCAN: Duration = Duration::from_secs(5);
 const EVENT_BATCH: i64 = 256;
 
 /// Ordinary reports read per goal and tick, oldest first. Decisive wakes (owner, dependency,
-/// settle, deadline) are never capped: each one can be the result the goal needs.
+/// settle) are never capped: each one can be the result the goal needs.
 pub const WAKE_LIMIT: i64 = 4096;
 
 /// After the judge fails for a goal it is asked again only after this long, doubling per
@@ -80,9 +77,6 @@ const JUDGE_THRESHOLD: f64 = 0.5;
 const EVENT_RETENTION: &str = "-7 days";
 
 const MAX_DETAIL_CHARS: usize = 2_000;
-
-/// `state_detail` prefixes: a run that settled, and a passed deadline held for the owner.
-pub const TURN_SETTLED: &str = "TURN_SETTLED";
 
 /// One handler turn: the wakes it consumes and the goal as the scheduler checked it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,15 +99,10 @@ impl WakeTurn {
 }
 
 /// A handler's answer. `Busy` keeps the turn and its wakes pending for a later tick.
-/// `NotApplicable` keeps them pending too: the goal is in a state where the handler cannot act
-/// on a decisive wake (a settle reaching a goal that resumed to `ready`), and receipting it as
-/// delivered would lose it. It is offered again on later ticks and applies once the goal
-/// reaches a state where it can.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WakeAck {
     Done,
     Busy,
-    NotApplicable,
 }
 
 /// What acts on an admitted wake turn: the deterministic [`StateHandler`], or a decision
@@ -170,8 +159,6 @@ pub enum Deferral {
     /// Ordinary reports inside the batch window or the delivery spacing.
     Batching,
     HandlerBusy,
-    /// The handler cannot act on a decisive wake in this run state; it stays pending.
-    NotApplicable(RunState),
     /// The judge failed; it is asked again after a backoff (`next_due`).
     JudgeUnavailable,
 }
@@ -188,7 +175,7 @@ pub struct TickReport {
     /// Wakes closed because their goal had ended.
     pub closed: usize,
     pub deferred: Vec<(String, Deferral)>,
-    /// When the earliest deferred batch or deadline becomes due.
+    /// When the earliest deferred batch or judge retry becomes due.
     pub next_due: Option<DateTime<Utc>>,
 }
 
@@ -686,7 +673,7 @@ impl WakeScheduler {
 
     /// Ticks at start (recovering everything durable), then on every poke of `wake` (its
     /// generation's [`SupervisorRuntime::wake_signal`]), when the earliest deferred batch or
-    /// deadline is due, and on the bounded rescan.
+    /// judge retry is due, and on the bounded rescan.
     pub async fn run(self, wake: Arc<Notify>) {
         loop {
             let notified = wake.notified();
@@ -1145,13 +1132,6 @@ impl WakeScheduler {
                 report
                     .deferred
                     .push((goal.goal_id.clone(), Deferral::HandlerBusy));
-                false
-            }
-            WakeAck::NotApplicable => {
-                report.deferred.push((
-                    goal.goal_id.clone(),
-                    Deferral::NotApplicable(goal.run_state),
-                ));
                 false
             }
         };

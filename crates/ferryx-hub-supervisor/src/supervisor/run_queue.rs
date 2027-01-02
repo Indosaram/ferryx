@@ -909,8 +909,10 @@ impl RunQueue {
                 Ok(_) => self.settle_pane(&run, close).await,
                 Err(error) => {
                     tracing::error!(%error, %goal_id, run_id = %run.run_id, "the end of a run was not recorded");
-                    // Nothing is closed that the stored record does not account for.
-                    self.settle_pane(&run, false).await;
+                    // The pane stays recorded open, so the next sweep reads the result again.
+                    if let Some(pane) = &run.pane {
+                        pane.keep();
+                    }
                 }
             }
         }
@@ -1808,7 +1810,7 @@ impl RunQueue {
         };
         let question: String = question.chars().take(ask::MAX_QUESTION_CHARS).collect();
         let now = chrono::Utc::now().timestamp_millis();
-        if let Err(error) = ask::ask(
+        ask::ask(
             &self.pool,
             &reporter,
             &evidence::GitRemote,
@@ -1817,17 +1819,19 @@ impl RunQueue {
             now,
         )
         .await
-        {
-            tracing::warn!(%error, goal_id, "a run's question for the owner was not recorded");
-        }
+        .map_err(|error| {
+            SupervisorError::Storage(format!(
+                "a run's question for the owner was not recorded: {error}"
+            ))
+        })?;
         Ok(())
     }
 
     /// Settles the runs this queue left: every run it launched whose pane is still recorded
     /// open while its goal runs it, and every running run no task of this hub follows.
     async fn recover_claims(&self) -> Result<(), SupervisorError> {
-        self.recover_steers().await?;
-        self.follow_asked().await?;
+        let steers = self.recover_steers().await;
+        let asked = self.follow_asked().await;
         let left: Vec<Claimed> = sqlx::query_as(
             "SELECT d.goal_id, d.run_id, r.handed_at,
                     r.pane_launch IS NOT NULL AND r.fap_thread IS NULL,
@@ -1844,9 +1848,17 @@ impl RunQueue {
         .await?;
         let asks = left
             .into_iter()
-            .map(|row| Box::pin(self.recover_claim(row)))
+            .map(|row| {
+                Box::pin(async move {
+                    let goal_id = row.0.clone();
+                    self.recover_claim(row).await.inspect_err(|error| {
+                        tracing::warn!(%error, %goal_id, "a claimed run was not recovered");
+                    })
+                })
+            })
             .collect();
-        join_bounded(asks, ASKS_AT_ONCE).await.into_iter().collect()
+        let claims = join_bounded(asks, ASKS_AT_ONCE).await.into_iter().collect();
+        steers.and(asked).and(claims)
     }
 
     async fn recover_claim(
@@ -2092,7 +2104,13 @@ impl RunQueue {
         .await?;
         let asks = rows
             .iter()
-            .map(|row| Box::pin(self.follow_one(row)))
+            .map(|row| {
+                Box::pin(async move {
+                    self.follow_one(row).await.inspect_err(|error| {
+                        tracing::warn!(%error, goal_id = %row.0, "an asked run was not followed");
+                    })
+                })
+            })
             .collect();
         join_bounded(asks, ASKS_AT_ONCE).await.into_iter().collect()
     }
@@ -2136,7 +2154,13 @@ impl RunQueue {
         .await?;
         let asks = rows
             .iter()
-            .map(|row| Box::pin(self.recover_steer(row)))
+            .map(|row| {
+                Box::pin(async move {
+                    self.recover_steer(row).await.inspect_err(|error| {
+                        tracing::warn!(%error, goal_id = %row.0, "a steer was not recovered");
+                    })
+                })
+            })
             .collect();
         join_bounded(asks, ASKS_AT_ONCE).await.into_iter().collect()
     }
@@ -2209,7 +2233,7 @@ impl RunQueue {
 
     /// A run row that ended while its goal still runs that run.
     pub async fn recover(&self) -> Result<(), SupervisorError> {
-        self.recover_claims().await?;
+        let mut recovered = self.recover_claims().await;
         type Left = (
             String,
             String,
@@ -2237,23 +2261,29 @@ impl RunQueue {
             if self.live.holds(&run_id) {
                 continue;
             }
-            if pane_state.as_deref() == Some("closed") {
-                // The hub died between closing the pane and recording the run's end.
-                let stopped = Outcome::Stopped("the hub restarted during the run".into());
-                self.finish(&run_id, &goal_id, stopped).await?;
-            } else if pane_state.is_some() {
-                let request = request.unwrap_or_else(|| run_id.clone());
-                self.recover_pane(&run_id, &goal_id, &harness, &thread, &request)
-                    .await?;
-            } else {
-                let cut = format!(
-                    "{RUN_CUT_OFF}: the update to this version ended the run while it worked"
-                );
-                self.finish(&run_id, &goal_id, Outcome::Uncertain(cut))
-                    .await?;
-            }
+            let one = async {
+                if pane_state.as_deref() == Some("closed") {
+                    // The hub died between closing the pane and recording the run's end.
+                    let stopped = Outcome::Stopped("the hub restarted during the run".into());
+                    self.finish(&run_id, &goal_id, stopped).await?;
+                } else if pane_state.is_some() {
+                    let request = request.unwrap_or_else(|| run_id.clone());
+                    self.recover_pane(&run_id, &goal_id, &harness, &thread, &request)
+                        .await?;
+                } else {
+                    let cut = format!(
+                        "{RUN_CUT_OFF}: the update to this version ended the run while it worked"
+                    );
+                    self.finish(&run_id, &goal_id, Outcome::Uncertain(cut))
+                        .await?;
+                }
+                Ok::<(), SupervisorError>(())
+            };
+            recovered = recovered.and(one.await.inspect_err(|error| {
+                tracing::warn!(%error, %goal_id, "a left run was not recovered");
+            }));
         }
-        Ok(())
+        recovered
     }
 
     /// What only a starting hub does: kept panes are guarded again and questions of an earlier

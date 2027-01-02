@@ -1159,7 +1159,17 @@ impl Dispatcher {
                     Ok(skipped(request_id, RUN_QUEUED))
                 }
                 Err(SupervisorError::Sql(error)) => Err(SupervisorError::Sql(error)),
-                Err(error) => Ok(skipped(request_id, error.code())),
+                Err(error) => {
+                    let code = error.code();
+                    tracing::warn!(
+                        %error,
+                        goal_id = %goal.goal_id,
+                        "a worker run was not admitted"
+                    );
+                    let detail = format!("{code}: {error}");
+                    self.note_wait(&goal, code, &detail, Some(queue)).await?;
+                    Ok(skipped(request_id, code))
+                }
             };
             return result.map(Admission::Done);
         }

@@ -351,7 +351,10 @@ async fn the_state_detail_describes_the_present_block_only() {
         detail: None,
     };
     db.apply(&goal, open).await.expect("open");
-    assert_eq!(text(&db, detail).await, ["WHY"]);
+    assert_eq!(
+        text(&db, detail).await,
+        ["WAITING_ON: 1 pending dependencies"]
+    );
     let arrived = Command::DependencyEnded {
         dependency: event,
         failed: false,

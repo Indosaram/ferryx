@@ -864,7 +864,7 @@ fn format_goal_block_line(block: &Value) -> Option<String> {
     Some(format!("block: {}", parts.join(" | ")))
 }
 
-/// Format `ferryx-cli supervisor goal show` output: `--json` or a receipt without `blocks`
+/// Format `ferryx-cli supervisor goal show` output: `--json` or a reply without `goal.blocks`
 /// prints the JSON unchanged; otherwise each open block is appended as one plain line.
 pub fn format_goal_show_output(value: &Value, json: bool) -> String {
     let base = value.to_string();
@@ -872,8 +872,8 @@ pub fn format_goal_show_output(value: &Value, json: bool) -> String {
         return base;
     }
     let blocks = value
-        .get("blocks")
-        .or_else(|| value.get("goal").and_then(|goal| goal.get("blocks")))
+        .get("goal")
+        .and_then(|goal| goal.get("blocks"))
         .and_then(Value::as_array);
     let Some(blocks) = blocks else {
         return base;
@@ -1769,7 +1769,8 @@ mod tests {
     fn goal_show_prints_blocks_or_falls_back_when_missing_or_json() {
         let without_blocks = serde_json::json!({
             "ok": true,
-            "goal": {"laneKey": "ledger", "runState": "running"}
+            "lanes": [],
+            "goal": {"laneKey": "ledger", "goalContract": null}
         });
         assert_eq!(
             format_goal_show_output(&without_blocks, false),
@@ -1779,8 +1780,10 @@ mod tests {
 
         let with_blocks = serde_json::json!({
             "ok": true,
+            "lanes": [],
             "goal": {
                 "laneKey": "ledger",
+                "goalContract": null,
                 "blocks": [
                     {
                         "kind": "waiting_for_answer",

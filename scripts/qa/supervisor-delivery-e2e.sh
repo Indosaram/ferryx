@@ -109,10 +109,12 @@ elif mode == "q":
         for row in db.execute(args[1]):
             print("|".join("" if value is None else str(value) for value in row))
 elif mode == "submit":
-    title, instruction, check = args
+    title, instruction, check = args[:3]
     work = {"title": title, "instruction": instruction,
             "requirements": [{"id": "r1", "text": "the check script passes", "verifier": check + " exits 0"}],
             "operations": ["edit", "test", "commit"]}
+    if len(args) > 3:
+        work["projectId"] = args[3]
     print(json.dumps({"requestId": "e2e-" + uuid.uuid4().hex, "action": "submit",
                       "payload": {"request": instruction, "work": work}}))
 elif mode == "port":
@@ -246,7 +248,7 @@ isolated() {
     TMPDIR="$S/tmp" FERRYX_E2E_RUN="$MARK" GIT_CONFIG_NOSYSTEM=1 \
     FERRYX_RUNTIME_DIR="$S/run" FERRYX_DATA_DIR="$S/data" FERRYX_SESSION_DIR="$S/sessions" \
     FERRYX_ACCOUNT_DATA_DIR="$S/account" FERRYX_ENROLL_DEVICE_KEY=0 \
-    FERRYX_HUB_MHC_BIN="$S/bin/mhc-wrap" MAHO_CODING_AGENT_DIR="$S/home/.omo/agent" \
+    FERRYX_HUB_MHC_BIN="$MHC" MAHO_CODING_AGENT_DIR="$S/home/.omo/agent" \
     FERRYX_HUB_EXTRA_PATH="$S/bin" FERRYX_HUB_TRACKER_ADDR="127.0.0.1:$PORT" \
     FERRYX_HUB_WORKSPACE=e2e FERRYX_HUB_OWNER_LANGUAGE=en FERRYX_HUB_OWNER_TIMEZONE=UTC \
     OMON_LANE_AUTO_WORKTREE=1 \
@@ -345,12 +347,6 @@ new_machine() {
   done
   cp "$ROOT/gh.py" "$S/bin/gh"
   chmod 755 "$S/bin/gh"
-  cat >"$S/bin/mhc-wrap" <<WRAP
-#!/usr/bin/env bash
-printf '{"request_id":"%s","args":%s}\n' "\${FERRYX_REQUEST_ID:-}" "\$(python3 -c 'import json,sys;print(json.dumps(sys.argv[1:]))' "\$@")" >>"$S/evidence/agent.log"
-exec "$MHC" "\$@"
-WRAP
-  chmod 755 "$S/bin/mhc-wrap"
   echo pass >"$S/ci-bucket"
   PORT="$(helper port)"
   printf '[user]\n\tname = Ferryx E2E\n\temail = e2e@example.invalid\n[init]\n\tdefaultBranch = main\n' >"$S/home/.gitconfig"
@@ -403,7 +399,9 @@ has_goal() { [ -n "$(goal_id "$1")" ]; }
 submit() {
   local instruction="$1"
   helper submit "$TITLE" "$instruction" check.sh >"$S/evidence/submit.json"
+  # A crash point armed for the admission ends the hub before it answers.
   isolated "$CLI" supervisor request --json - <"$S/evidence/submit.json" >"$S/evidence/submit-reply.json" ||
+    [ -e "${CRASH_MARKER:-}" ] ||
     fail "the work was refused: $(head -c 400 "$S/evidence/submit-reply.json")"
   wait_for "the goal" 60 has_goal "$TITLE"
   GOAL="$(goal_id "$TITLE")"
@@ -682,7 +680,7 @@ assert_work_core() {
   local extra=("$@")
   python3 "$ASSERT_GOALS" \
     --db "$(hub_db)" \
-    --agent-log "$S/evidence/agent.log" \
+    --agent-sessions "$S/home/.omo/agent/sessions" \
     "${extra[@]}" || fail "assert-goals.py failed"
 }
 
@@ -730,7 +728,6 @@ scenario_slack() {
     "SLACK_APP_TOKEN_FILE=$S/slack-app.token"
     "SLACK_BOT_TOKEN_FILE=$S/slack-bot.token"
     "FERRYX_HUB_SLACK_OWNER=UOWNER"
-    "SLACK_CHANNEL=CMOCK"
     "SLACK_HOME_CHANNEL=CHOME"
     "FERRYX_HUB_SLACK_API=http://127.0.0.1:$slack_port/api"
     "FERRYX_HUB_QUIET_HOURS=off"
@@ -746,17 +743,11 @@ scenario_slack() {
   wait_for "slack goal created" 120 bash -c "test \"\$(python3 '$ROOT/helper.py' q '$(hub_db)' 'SELECT COUNT(*) FROM supervisor_goals')\" -ge 1"
   GOAL="$(db "SELECT goal_id FROM supervisor_goals ORDER BY rowid DESC LIMIT 1")"
 
-  # Wait for either a delivery approval question or a worker question in Slack, then answer in thread.
-  wait_for "slack question or delivery" "$TIMEOUT" grep -q '"chat.postMessage"' "$slack_log"
-  if [ "$(delivery state 2>/dev/null || true)" = "asking" ]; then
-    slack_inject "$slack_port" \
-      "{\"type\":\"events_api\",\"payload\":{\"event\":{\"type\":\"message\",\"channel\":\"CMOCK\",\"user\":\"UOWNER\",\"thread_ts\":\"$thread_ts\",\"text\":\"deliver yes $GOAL\",\"ts\":\"1700000001.0002\"}}}"
-    wait_delivery delivered
-  else
-    slack_inject "$slack_port" \
-      "{\"type\":\"events_api\",\"payload\":{\"event\":{\"type\":\"message\",\"channel\":\"CMOCK\",\"user\":\"UOWNER\",\"thread_ts\":\"$thread_ts\",\"text\":\"yes, proceed and deliver\",\"ts\":\"1700000001.0002\"}}}"
-    wait_delivery delivered
-  fi
+  # No rule allows the merge, so the hub asks first; approve in the thread.
+  wait_delivery asking
+  slack_inject "$slack_port" \
+    "{\"type\":\"events_api\",\"payload\":{\"event\":{\"type\":\"message\",\"channel\":\"CMOCK\",\"user\":\"UOWNER\",\"thread_ts\":\"$thread_ts\",\"text\":\"deliver yes $GOAL\",\"ts\":\"1700000001.0002\"}}}"
+  wait_delivery delivered
   assert_work_core --slack-log "$slack_log"
 }
 
@@ -793,20 +784,20 @@ scenario_crash() {
     helper register "$S/run/daemon.sock" "$(cd "$S/ws" && pwd -P)"
     base="$(tip)"
     TITLE="Crash $pt"
-    submit "$WORK"
-    # Wait for the crash marker to appear (or the goal to finish if the point was already past).
+    CRASH_MARKER="$marker" submit "$WORK"
     local deadline=$((SECONDS + TIMEOUT))
-    until [ -e "$marker" ] || [ "$(delivery state 2>/dev/null || true)" = "delivered" ]; do
-      [ "$SECONDS" -lt "$deadline" ] || fail "crash point $pt neither fired nor delivered"
+    until [ -e "$marker" ]; do
+      if [ "$(delivery state 2>/dev/null || true)" = delivered ] && [ ! -e "$marker" ]; then
+        fail "the goal was delivered without reaching crash point $pt"
+      fi
+      [ "$SECONDS" -lt "$deadline" ] || fail "crash point $pt never fired"
       sleep 1
     done
-    if [ -e "$marker" ]; then
-      echo "$pt" >>"$killed_log"
-      kill_owned TERM
-      EXTRA_ENV=()
-      start_daemon
-      helper register "$S/run/daemon.sock" "$(cd "$S/ws" && pwd -P)"
-    fi
+    echo "$pt" >>"$killed_log"
+    kill_owned TERM
+    EXTRA_ENV=()
+    start_daemon
+    helper register "$S/run/daemon.sock" "$(cd "$S/ws" && pwd -P)"
     wait_delivery delivered
     # Reset greeting.txt for the next crash iteration.
     echo 'hi' >"$REPO/greeting.txt"
@@ -826,11 +817,15 @@ scenario_limits() {
   start_daemon
   helper register "$S/run/daemon.sock" "$(cd "$S/ws" && pwd -P)"
 
+  # The `ghost` project lives only on a host nothing is paired with.
   isolated "$CLI" supervisor setup --owner qa-owner --project ghost --repo-identity qa:ghost \
-    --host missing-host --git-common-dir "$REPO/.git" --json >"$S/evidence/setup-ghost.json" || true
+    --host missing-host --remote --git-common-dir "$REPO/.git" --json >"$S/evidence/setup-ghost.json" ||
+    fail "ghost project setup refused: $(head -c 400 "$S/evidence/setup-ghost.json")"
+  local ghost
+  ghost="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["projectId"])' "$S/evidence/setup-ghost.json")"
 
   TITLE="Missing host limit"
-  helper submit "$TITLE" "Run on missing-host: $WORK" check.sh >"$S/evidence/submit-limits.json"
+  helper submit "$TITLE" "Run on missing-host: $WORK" check.sh "$ghost" >"$S/evidence/submit-limits.json"
   isolated "$CLI" supervisor request --json - <"$S/evidence/submit-limits.json" >"$S/evidence/submit-limits-reply.json" ||
     fail "limits submit refused"
   wait_for "limits goal" 60 has_goal "$TITLE"
@@ -860,38 +855,47 @@ scenario_upgrade() {
 
   # Leave work in five states in the parent hub database.
   python3 - "$(hub_db)" <<'PY'
-import sqlite3, sys, time
+import datetime, sqlite3, sys, uuid
 db = sqlite3.connect(sys.argv[1], timeout=30)
-now = int(time.time() * 1000)
+now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+supervisor, project, owner = db.execute(
+    "SELECT p.supervisor_id, p.project_id, i.owner_principal FROM supervisor_projects p"
+    " JOIN supervisor_identity i USING(supervisor_id)"
+).fetchone()
+# lane, lane status, goal run_state; a finished goal needs a finished lane.
 states = [
-    ("upg-ready", "ready"),
-    ("upg-running", "running"),
-    ("upg-awaiting", "awaiting_owner"),
-    ("upg-completed", "completed"),
-    ("upg-cancelled", "cancelled"),
+    ("upg-ready", "queued", "ready"),
+    ("upg-running", "working", "running"),
+    ("upg-awaiting", "blocked", "awaiting_owner"),
+    ("upg-completed", "verified_done", "completed"),
+    ("upg-cancelled", "failed", "cancelled"),
 ]
-for gid, st in states:
-    lkey = f"lane:{gid}"
+for lane, status, run_state in states:
     db.execute(
-        "INSERT OR IGNORE INTO lanes(key, title, status, created_at_ms, updated_at_ms) VALUES (?, ?, 'open', ?, ?)",
-        (lkey, gid, now, now),
+        "INSERT INTO lanes(key, title, lead_session_key, cwd, session_key, status, done_signals, last_activity_at)"
+        " VALUES (?, ?, 'upg', '/', 'upg', ?, '[]', ?)",
+        (lane, lane, status, now),
     )
+    db.execute("INSERT INTO lane_goal(lane_key, updated_at) VALUES (?, ?)", (lane, now))
     db.execute(
-        "INSERT OR IGNORE INTO supervisor_goals(goal_id, lane_key, run_state, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?)",
-        (gid, lkey, st, now, now),
+        "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key, owner_principal,"
+        " run_state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (str(uuid.uuid4()), supervisor, project, lane, owner, run_state, now, now),
     )
 db.commit()
 PY
+  local ready
+  ready="$(db "SELECT goal_id FROM supervisor_goals WHERE lane_key = 'upg-ready'")"
 
   # New CLI beside still-running old hub must report HUB_UPGRADE_PENDING and leave old hub unharmed.
   local mcp_out show_out
   mcp_out="$(printf '%s\n' \
     '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
-    '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"supervisor_goal_show","arguments":{"goalId":"upg-ready"}}}' \
+    '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"lane_goal_show","arguments":{"key":"upg-ready"}}}' \
     | isolated timeout 30 "$CLI" mcp 2>&1 || true)"
   [[ "$mcp_out" == *"HUB_UPGRADE_PENDING"* ]] || fail "new CLI mcp did not report HUB_UPGRADE_PENDING: $mcp_out"
 
-  show_out="$(isolated "$CLI" supervisor goal show upg-ready --json 2>&1 || true)"
+  show_out="$(isolated "$CLI" supervisor goal show "$ready" --json 2>&1 || true)"
   [[ "$show_out" == *"HUB_UPGRADE_PENDING"* ]] || fail "new CLI goal show did not report HUB_UPGRADE_PENDING: $show_out"
   daemon_alive || fail "old hub daemon was harmed by new CLI"
 
@@ -923,7 +927,7 @@ scenario_rollback() {
   DAEMON_PID=$!
   wait_for "rollback daemon socket" 90 helper ready "$S/run/daemon.sock"
   wait_for "rollback hub start" 90 isolated "$PARENT_CLI" hub start
-  [ "$(db "SELECT COUNT(*) FROM supervisor_goals WHERE goal_id LIKE 'upg-%'")" -eq 5 ] ||
+  [ "$(db "SELECT COUNT(*) FROM supervisor_goals WHERE lane_key LIKE 'upg-%'")" -eq 5 ] ||
     fail "restored parent hub database lost upgraded goals"
 }
 

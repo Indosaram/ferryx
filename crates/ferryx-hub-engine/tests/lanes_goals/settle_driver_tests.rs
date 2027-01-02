@@ -9,6 +9,7 @@ use ferryx_hub_engine::lanes::settle::{
 };
 use ferryx_hub_engine::lanes::settle_close::close_intent;
 use ferryx_hub_engine::lanes::settle_close::record_close_intent;
+use ferryx_hub_engine::lanes::settle_close::CLAIM_EVENT;
 use ferryx_hub_engine::lanes::settle_stop::SessionStopper;
 use ferryx_hub_engine::lanes::state::{insert_lane, status_of, transition, LaneStatus};
 use sqlx::SqlitePool;
@@ -104,6 +105,53 @@ async fn a_claim_without_a_supervisor_goal_settles_when_its_window_elapses() {
         status_of(&pool, "lane-a").await.unwrap(),
         Some(LaneStatus::VerifiedDone)
     );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
+async fn an_open_window_whose_notice_was_lost_is_announced_once() {
+    ferryx_hub_engine::install();
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
+    let rt = ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread();
+    let root = repo();
+    working_lane(&pool, "lane-a", &root).await;
+    let cwd = root.to_string_lossy().into_owned();
+    let claim = claim_done(
+        &pool,
+        ClaimRequest {
+            target: ferryx_hub_engine::lanes::settle::SettleTarget {
+                key: "lane-a",
+                cwd: &cwd,
+            },
+            evidence: "marker exists",
+            advisory: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    // As a hub that died between opening the window and telling the lead left it.
+    sqlx::query("DELETE FROM lane_events WHERE kind = ?")
+        .bind(CLAIM_EVENT)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let settler = Settler {
+        pool: &pool,
+        runtime: &rt,
+        stopper: None,
+    };
+    let early = claim.close_at - chrono::Duration::seconds(1);
+
+    assert!(settle_due(settler, early).await.unwrap());
+    assert!(settle_due(settler, early).await.unwrap());
+
+    let told: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE kind = ?")
+        .bind(CLAIM_EVENT)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(told, 1);
     std::fs::remove_dir_all(&root).unwrap();
 }
 

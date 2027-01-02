@@ -39,6 +39,8 @@ import { PrSection } from "../../components/supervisorPanel/PrSection";
 import { DeliveryPill, HeldDraftIndicator, HeldRowList, SnoozedPill } from "../../components/supervisorPanel/Rows";
 import { SetupCard } from "../../components/supervisorPanel/SetupCard";
 import { StatusGlyph } from "../../components/supervisorPanel/StatusGlyph";
+import { StopReasonLine, useStopReasonActions } from "../../components/supervisorPanel/StopReasonLine";
+import { ErrorNote } from "../../components/ui/ErrorNote";
 import { activeRuleCount, SupervisorRulesList } from "../../components/supervisorPanel/SupervisorRulesList";
 import { TranscriptSection } from "../../components/supervisorPanel/TranscriptSection";
 import { cn } from "../../lib/cn";
@@ -46,14 +48,15 @@ import { DEFAULT_BOT_ID } from "../../lib/supervisorBots";
 import { setSupervisorDecisions } from "../../lib/supervisorMoodStore";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { buildAllSessionsList, type SessionFilter, type UnifiedSessionItem } from "../../lib/supervisorPanel/allSessions";
-import type { PrLane } from "../../lib/supervisorPanel/contract";
+import type { PrLane, WorkItem } from "../../lib/supervisorPanel/contract";
+import { describeGoalBlock } from "../../lib/supervisorPanel/goalBlocks";
 import { bandOfGlyph, buildPanelView, inboxAnswerRequest, needsYouCount, SESSION_TRIAGE_LABELS, type DecisionView } from "../../lib/supervisorPanel/model";
 import { buildPrLaneView } from "../../lib/supervisorPanel/prLane";
 import { clockTime } from "../../lib/supervisorPanel/timeFormat";
 import { useSessionTriage, useSnoozeWake, type SessionTriagePort } from "../../lib/supervisorPanel/usePanelAttention";
 import type { TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
 import type { HubMessenger } from "../../lib/supervisorModel";
-import type { UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
+import type { UnifiedGoal, UnifiedSupervisorClient, UnifiedSupervisorView } from "../../lib/unifiedSupervisor";
 import { useVoiceConversation } from "../../lib/useVoiceConversation";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { ORCHESTRATION_COPY, OrchestrationPanel } from "../../components/supervisorPanel/OrchestrationPanel";
@@ -138,6 +141,7 @@ export type PhoneSupervisorHomeProps = {
     readonly client: UnifiedSupervisorClient;
     readonly changed: unknown;
     readonly messengers?: readonly HubMessenger[];
+    readonly goals?: readonly UnifiedGoal[];
   } | null;
   /** The bot switcher, drawn beside the title. */
   readonly switcher?: ReactNode;
@@ -249,6 +253,8 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   }, [phoneMoodId, view?.decisions.length, view?.handling.length]);
   const controls = useSupervisorControls(actions, view?.paused ?? false);
   const { feedback } = controls;
+  const stopActions = useStopReasonActions(props.orchestration?.client, "phone", props.orchestration?.goals);
+  const stoppedWork = (snapshot?.work ?? []).filter((item) => describeGoalBlock(item.blocks) !== null);
   const allSessions = useMemo(
     () => (snapshot && view ? buildAllSessionsList(snapshot, view, judgedNow) : []),
     [snapshot, view, judgedNow],
@@ -673,6 +679,19 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
           </section>
         ) : null}
 
+        {stoppedWork.length > 0 ? (
+          <section aria-label={SUPERVISOR_COPY.work} className="flex flex-col gap-1.5">
+            <h2 className={GROUP_HEADING}>
+              <span>{SUPERVISOR_COPY.work}</span>
+              <span className="tabular-nums">{stoppedWork.length}</span>
+            </h2>
+            {stopError}
+            <div className="divide-y divide-chat-border/50 overflow-hidden rounded-xl bg-chat-surface-raised">
+              {stoppedWork.map(stoppedWorkRow)}
+            </div>
+          </section>
+        ) : null}
+
         <nav aria-label={tr("Supervisor sections", "수퍼바이저 섹션")} className="overflow-hidden rounded-xl bg-chat-surface-raised">
           {navRow("phone-supervisor-open-sessions", <Layers aria-hidden className="size-4" />, SUPERVISOR_COPY.allSessions, allSessions.length, () => goSessions("all"), 0)}
           {navRow(
@@ -705,6 +724,23 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
       </>
     );
   };
+
+  const stopError = stopActions.error ? <ErrorNote error={stopActions.error} className="text-status-warning" /> : null;
+  const stoppedWorkRow = (item: WorkItem) => (
+    <div key={item.goalId} data-testid="work-row" className="flex flex-col gap-1 px-4 py-3">
+      <p className="truncate text-phone-input text-chat-foreground">{item.title}</p>
+      <StopReasonLine
+        touch
+        blocks={item.blocks}
+        handlers={stopActions.handlersFor(item.goalId)}
+        disabled={stopActions.pending}
+        className="text-phone-label"
+      />
+      {item.detail && item.detail !== item.blocks?.[0]?.detail ? (
+        <p className="break-words text-phone-label text-chat-foreground-secondary">{item.detail}</p>
+      ) : null}
+    </div>
+  );
 
   const sessionGroup = (label: string, items: UnifiedSessionItem[]) =>
     items.length > 0 ? (
@@ -816,6 +852,16 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
           ),
         };
       }),
+      ...stoppedWork.map((item) => ({
+        key: "work:" + item.goalId,
+        atMs: item.updatedAtMs,
+        open: true,
+        node: (
+          <SupervisorEvent touch label="stopped" tone="warning" atMs={item.updatedAtMs}>
+            <div className="rounded-[20px] bg-chat-surface-raised">{stoppedWorkRow(item)}</div>
+          </SupervisorEvent>
+        ),
+      })),
       ...view.handling.map((entry) => {
         const ref = entry.sessionRef;
         const session = ref ? snapshot.sessions.find((s) => s.sessionRef === ref) : undefined;
@@ -902,6 +948,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     if (view?.unsupervisedHosts && !view.setupRequired) {
       notices.push(notice("unsupervised", <p className={noticeText}>{view.unsupervisedHosts}</p>));
     }
+    if (stopError) notices.push(notice("stop-action-error", stopError, "warning"));
     if (feedback.error) {
       notices.push(notice("feedback-error:" + feedback.error, <p role="alert" className={noticeText}>{feedback.error}</p>, "warning"));
     } else if (feedback.notice) {
@@ -1114,7 +1161,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
               <div data-testid="phone-supervisor-subview" className={cn("flex flex-col gap-3.5", SUBVIEW_ENTER)}>
                 <SubviewHeader title={ORCHESTRATION_COPY.title} onBack={back} />
                 {props.orchestration ? (
-                  <OrchestrationPanel touch surface="phone" client={props.orchestration.client} changed={props.orchestration.changed} messengers={props.orchestration.messengers} />
+                  <OrchestrationPanel touch surface="phone" client={props.orchestration.client} changed={props.orchestration.changed} goals={props.orchestration.goals} messengers={props.orchestration.messengers} />
                 ) : (
                   <SupervisorReconnecting className="px-1 text-sm" onOpenMachines={props.onOpenMachines ?? null} />
                 )}

@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { SupervisorCallResult, SupervisorEnvelope, UnifiedSupervisorClient } from "../../lib/unifiedSupervisor";
+import type { SupervisorCallResult, SupervisorEnvelope, UnifiedGoal, UnifiedSupervisorClient } from "../../lib/unifiedSupervisor";
 import { OrchestrationPanel } from "./OrchestrationPanel";
 
 afterEach(cleanup);
@@ -65,6 +65,22 @@ describe("OrchestrationPanel", () => {
     expect(part.textContent).toContain("Alpha");
     expect(part.textContent).toContain("attempt 2");
     expect(part.textContent).toContain("limit reached");
+  });
+
+  it("sends a stop line's action as the goal command at the snapshot's revision", async () => {
+    const blocks = [{ kind: "unknown_send", releaser: "owner", sinceMs: 1, actions: ["delivered"] }];
+    const { client, request } = clientAnswering(() => ok({ ...VIEW, parents: [{ ...VIEW.parents[0], blocks }] }));
+    const goals = [{ goalId: "p", projectId: "proj", revision: 7 }] as unknown as UnifiedGoal[];
+    render(<OrchestrationPanel client={client} changed={0} surface="desktop" goals={goals} />);
+
+    fireEvent.click(await screen.findByTestId("stop-reason-action-delivered"));
+    await waitFor(() => expect(client.refresh).toHaveBeenCalled());
+    expect(request.mock.calls.at(-1)?.[0]).toMatchObject({
+      action: "resolve_delivery",
+      goalId: "p",
+      expectedRevision: 7,
+      payload: { outcome: "delivered" },
+    });
   });
 
   it("offers only reported harnesses as core and disables an unavailable one", async () => {

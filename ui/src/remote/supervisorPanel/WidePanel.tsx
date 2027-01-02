@@ -25,7 +25,7 @@ import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { buildPanelView } from "../../lib/supervisorPanel/model";
 import type { TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
 import type { HubMessenger } from "../../lib/supervisorModel";
-import type { UnifiedSupervisorClient } from "../../lib/unifiedSupervisor";
+import type { UnifiedGoal, UnifiedSupervisorClient } from "../../lib/unifiedSupervisor";
 import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
 import { PhoneChatPanel, type PhoneChatInputs } from "../supervisorChat/PhoneChatPanel";
 import type { PanelState } from "./usePhonePanel";
@@ -47,6 +47,7 @@ export type WidePanelProps = {
     readonly client: UnifiedSupervisorClient;
     readonly changed: unknown;
     readonly messengers?: readonly HubMessenger[];
+    readonly goals?: readonly UnifiedGoal[];
   } | null;
   /** Supervisor chat on the account's machines; omitted, no chat panel. */
   readonly chat?: PhoneChatInputs | null;
@@ -79,7 +80,7 @@ export function WidePanel({
   }, [moodBotId, view?.decisions.length, view?.handling.length]);
   const { feedback, pausing, togglePause } = useSupervisorControls(actions, view?.paused ?? false);
   const useChat = Boolean(state.kind === "ready" && chat && view && !state.snapshot.setupRequired);
-  const parts = orchestration ? <OrchestrationPanel surface="phone" client={orchestration.client} changed={orchestration.changed} messengers={orchestration.messengers} /> : null;
+  const parts = orchestration ? <OrchestrationPanel surface="phone" client={orchestration.client} changed={orchestration.changed} goals={orchestration.goals} messengers={orchestration.messengers} /> : null;
 
   let body: ReactNode;
   if (state.kind === "reconnecting") {

@@ -2,6 +2,8 @@
 //! older request changes nothing.
 
 use ferryx_hub_core::test_dirs::ShortDir;
+use ferryx_hub_engine::lanes::settle::object_claim;
+use ferryx_hub_engine::lanes::settle_close::OBJECTION_EVENT;
 use ferryx_hub_supervisor::supervisor::completion::RunEvidence;
 use ferryx_hub_supervisor::supervisor::settlement::{
     complete_claim, record_claim, reject_claim, ClaimClose, ClaimRecord, Claimed, PassedCheck,
@@ -274,6 +276,31 @@ async fn an_objection_cut_at_any_write_stays_in_the_window_or_is_queued() {
 
     assert!(cut > 1, "no write was cut");
     assert!(load(&pool, &goal).await.ready().is_some());
+}
+
+#[tokio::test]
+async fn an_objection_that_is_not_recorded_is_returned_and_not_announced() {
+    ferryx_hub_engine::install();
+    let (pool, rt, (_dir, cwd)) = (database().await, SupervisorRuntime::new(), worktree(0));
+    let cwd = cwd.as_str();
+    let (goal, work) = checked_goal(&pool, &rt, 1, cwd).await;
+    pass(&pool, &rt, &goal, work.request_revision, cwd).await;
+    let lane = open_lane(&pool, &goal).await;
+    arm(&pool).await;
+    sqlx::query("UPDATE test_fault SET left_writes = 1")
+        .execute(&pool)
+        .await
+        .expect("armed");
+
+    let objected = object_claim(&pool, &rt, &lane, &["the docs are missing".to_owned()]).await;
+
+    assert!(objected.is_err(), "{objected:?}");
+    let told: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lane_events WHERE kind = ?")
+        .bind(OBJECTION_EVENT)
+        .fetch_one(&pool)
+        .await
+        .expect("events");
+    assert_eq!(told, 0);
 }
 
 /// Makes the writes of the work tables count down and abort the one that reaches zero.

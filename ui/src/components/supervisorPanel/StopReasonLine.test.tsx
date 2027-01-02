@@ -43,4 +43,20 @@ describe("StopReasonLine", () => {
     fireEvent.click(mapButton);
     expect(onMapHost).toHaveBeenCalledTimes(1);
   });
+
+  it("shows the block's detail and cancels only after a confirmation", () => {
+    const onCancel = vi.fn();
+    render(
+      <StopReasonLine
+        blocks={[{ kind: "capacity", releaser: "capacity", sinceMs: 1, detail: "USAGE_LIMIT", actions: ["cancel"] }]}
+        handlers={{ cancel: onCancel }}
+      />,
+    );
+
+    expect(screen.getByTestId("stop-reason-line")).toHaveTextContent("USAGE_LIMIT");
+    fireEvent.click(screen.getByTestId("stop-reason-action-cancel"));
+    expect(onCancel).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel goal" }));
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
 });

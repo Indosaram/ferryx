@@ -190,6 +190,7 @@ pub async fn admit_request_bound(
         return Ok(admission);
     }
     tx.commit().await?;
+    ferryx_hub_work::crash_point::reached("admit", ferryx_hub_work::crash_point::At::Committed);
     let goal_id = &admission.receipt.goal_id;
     rt.changes().announce(goal_id);
     Ok(admission)

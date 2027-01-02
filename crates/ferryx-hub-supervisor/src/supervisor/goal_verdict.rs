@@ -298,8 +298,8 @@ fn store(error: impl std::fmt::Display) -> WorkToolRejection {
 
 /// One `supervisor_goal_verdict` call, from the turn whose message is `turn_request` (the turn's
 /// leader). Recorded only when that turn carries the ask for this goal and attempt, the attempt is
-/// the goal's newest settled run, the goal still waits in `verifying` and the attempt has no
-/// verdict yet; the wake scheduler then applies it.
+/// the goal's newest settled run (a handed-over goal's superseded dispatch), the goal still waits
+/// in `verifying` and the attempt has no verdict yet; the wake scheduler then applies it.
 #[allow(clippy::too_many_arguments)]
 pub async fn record(
     pool: &SqlitePool,
@@ -342,7 +342,8 @@ pub async fn record(
     let current: Option<(String, i64, Option<String>)> = sqlx::query_as(
         "SELECT g.run_state, g.revision,
                 (SELECT d.request_id FROM supervisor_dispatches d
-                  WHERE d.goal_id = g.goal_id AND d.state = 'settled'
+                  WHERE d.goal_id = g.goal_id
+                    AND (d.state = 'settled' OR (g.observed = 1 AND d.state = 'superseded'))
                   ORDER BY d.id DESC LIMIT 1)
            FROM supervisor_goals g WHERE g.goal_id = ?",
     )

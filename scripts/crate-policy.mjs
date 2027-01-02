@@ -96,30 +96,53 @@ const WORK_STATE_TABLES = [
   "work_outbox",
 ];
 
-// Files outside crates/ferryx-hub-work allowed to match the work-state SQL check: path -> reason.
+// The work-state SQL allowed outside crates/ferryx-hub-work: path -> why, and each "table.column"
+// it writes, as spelled in the statement. Every other match is refused.
 export const WORK_STATE_SQL_EXCEPTIONS = {
-  "crates/ferryx-hub-checkpoint/src/checkpoint.rs":
-    "rewrites host_id columns in the exported copy via dynamic UPDATE {table}",
-  "crates/ferryx-hub-checkpoint/src/checkpoint_import.rs":
-    "rewrites host_id columns on imported tables via dynamic UPDATE {table}",
-  "crates/ferryx-hub-core/src/outbound_redact.rs":
-    "masks secrets in stored text columns via dynamic UPDATE {table}",
-  "crates/ferryx-hub-http/src/import.rs":
-    "copies the legacy gateway's tables via dynamic INSERT INTO {table}",
-  "crates/ferryx-hub-lanes/src/lanes/state.rs":
-    "moves lanes.status only for lanes without a goal",
-  "crates/ferryx-hub-lanes/src/supervisor/store/identity.rs":
-    "rewrites owner_principal when the owner identity changes",
-  "crates/ferryx-hub-supervisor/src/supervisor/completion.rs":
-    "writes state_detail, the text shown to the owner",
-  "crates/ferryx-hub-supervisor/src/supervisor/dispatcher.rs":
-    "writes supervisor_dispatches.accepted_at, shown to the owner only",
-  "crates/ferryx-hub-supervisor/src/supervisor/request.rs":
-    "writes state_detail and the checker's retry backoff",
-  "crates/ferryx-hub-supervisor/src/supervisor/run_queue.rs":
-    "writes the run columns queued_reason and pane_conversation",
-  "crates/ferryx-hub-supervisor/src/supervisor/wakes.rs":
-    "writes the wake judge's retry backoff",
+  "crates/ferryx-hub-checkpoint/src/checkpoint.rs": {
+    reason: "rewrites host_id columns in the exported copy",
+    columns: ["{table}.host_id"],
+  },
+  "crates/ferryx-hub-checkpoint/src/checkpoint_import.rs": {
+    reason: "rewrites host_id columns on imported tables",
+    columns: ["{table}.host_id"],
+  },
+  "crates/ferryx-hub-core/src/outbound_redact.rs": {
+    reason: "masks secrets in stored text columns",
+    columns: ["{table}.{column}"],
+  },
+  "crates/ferryx-hub-http/src/import.rs": {
+    reason: "copies the legacy gateway's tables",
+    columns: ["{table}.{list}", "{table}.{set}"],
+  },
+  "crates/ferryx-hub-lanes/src/lanes/state.rs": {
+    reason: "moves lanes.status only for lanes without a goal",
+    columns: ["lanes.claim_retries", "lanes.status", "lanes.updated_at"],
+  },
+  "crates/ferryx-hub-lanes/src/supervisor/store/identity.rs": {
+    reason: "rewrites owner_principal when the owner identity changes",
+    columns: ["{}.owner_principal"],
+  },
+  "crates/ferryx-hub-supervisor/src/supervisor/completion.rs": {
+    reason: "writes the text shown to the owner",
+    columns: ["supervisor_goals.state_detail"],
+  },
+  "crates/ferryx-hub-supervisor/src/supervisor/dispatcher.rs": {
+    reason: "writes a time shown to the owner only",
+    columns: ["supervisor_dispatches.accepted_at"],
+  },
+  "crates/ferryx-hub-supervisor/src/supervisor/request.rs": {
+    reason: "writes the text shown to the owner and the checker's retry backoff",
+    columns: ["supervisor_goals.state_detail", "supervisor_goals.verify_judge_failures", "supervisor_goals.verify_judge_retry_at_ms", "supervisor_goals.verify_judge_first_failed_at_ms", "supervisor_goals.verify_judge_alerted_at_ms"],
+  },
+  "crates/ferryx-hub-supervisor/src/supervisor/run_queue.rs": {
+    reason: "writes run columns no decision reads",
+    columns: ["supervisor_goal_runs.queued_reason", "supervisor_goal_runs.pane_conversation"],
+  },
+  "crates/ferryx-hub-supervisor/src/supervisor/wakes.rs": {
+    reason: "writes the wake judge's retry backoff",
+    columns: ["supervisor_goals.wake_judge_retry_at_ms", "supervisor_goals.wake_judge_failures"],
+  },
 };
 
 const WORK_SQL_PATTERNS = [
@@ -258,39 +281,80 @@ function normalizeSqlLines(source) {
     .replace(/"[\s,]*"/g, m => m.replace(/[^\n]/g, " "));
 }
 
+// The comma-separated parts of a SET or column list: up to WHERE, the end of the string literal
+// or the parenthesis that closes the list.
+function listItems(text) {
+  const items = [""];
+  let depth = 0;
+  let quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "'") quoted = !quoted;
+    else if (!quoted) {
+      if (ch === '"' || (depth === 0 && (ch === ")" || /^\sWHERE\b/i.test(text.slice(i, i + 7))))) break;
+      if (ch === "(") depth++;
+      else if (ch === ")") depth--;
+      else if (ch === "," && depth === 0) {
+        items.push("");
+        continue;
+      }
+    }
+    items[items.length - 1] += ch;
+  }
+  return items.map(item => item.split("=")[0].trim()).filter(Boolean);
+}
+
+// The "table.column" names a matched statement writes; "table.*" when it names none.
+function writtenColumns(match, rest) {
+  const words = match.trim().split(/\s+/);
+  const set = /\bSET\b/i.exec(match + rest);
+  let table;
+  let columns = [];
+  if (/^(?:INSERT|REPLACE)\b/i.test(match)) {
+    table = words.at(-1);
+    const list = /^\s*\(/.exec(rest);
+    if (list) columns = listItems(rest.slice(list[0].length));
+    const upsert = /^[^"]*?\bDO\s+UPDATE\s+SET\b/i.exec(rest);
+    if (upsert) columns.push(...listItems(rest.slice(upsert[0].length)));
+  } else if (/^DELETE\b/i.test(match)) {
+    table = words.at(-1);
+  } else {
+    table = /([\w{}]+)\s+SET\b/i.exec(match + rest)?.[1] ?? words.at(-1);
+    if (set) columns = listItems((match + rest).slice(set.index + set[0].length));
+  }
+  return (columns.length ? columns : ["*"]).map(column => `${table}.${column}`);
+}
+
 export function workStateSqlViolations(
   files,
   read,
   exceptions = WORK_STATE_SQL_EXCEPTIONS,
 ) {
   const problems = [];
-  const hitExceptions = new Set();
+  const used = new Set();
 
   for (const file of files) {
     if (!isWorkSqlCheckedFile(file)) continue;
     const text = normalizeSqlLines(stripCommentsAndCfgTest(read(file)));
-    const hits = [];
+    const allowed = exceptions[file]?.columns ?? [];
     for (const pattern of WORK_SQL_PATTERNS) {
       pattern.lastIndex = 0;
       let match;
       while ((match = pattern.exec(text)) !== null) {
+        const written = writtenColumns(match[0], text.slice(match.index + match[0].length));
+        const refused = written.filter(column => !allowed.includes(column));
+        for (const column of written) used.add(`${file} ${column}`);
+        if (refused.length === 0) continue;
         const line = text.slice(0, match.index).split("\n").length;
         const snippet = match[0].replace(/\s+/g, " ").trim();
-        hits.push(`${file}:${line}: forbidden work-state SQL (${snippet})`);
-      }
-    }
-    if (hits.length > 0) {
-      if (Object.hasOwn(exceptions, file)) {
-        hitExceptions.add(file);
-      } else {
-        problems.push(...hits);
+        problems.push(`${file}:${line}: forbidden work-state SQL (${snippet}) writes ${refused.join(", ")}`);
       }
     }
   }
 
-  for (const [file, reason] of Object.entries(exceptions)) {
-    if (!hitExceptions.has(file)) {
-      problems.push(`${file}:1: stale work-state SQL exception (${reason})`);
+  for (const [file, { columns }] of Object.entries(exceptions)) {
+    for (const column of columns) {
+      if (!used.has(`${file} ${column}`)) problems.push(`${file}:1: stale work-state SQL exception (${column})`);
     }
   }
   return problems;

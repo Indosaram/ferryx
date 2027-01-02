@@ -397,6 +397,54 @@ async fn a_handed_over_goal_is_graded_from_its_binding() {
 }
 
 #[tokio::test]
+async fn a_handed_over_goal_takes_the_verdict_on_its_superseded_dispatch() {
+    let (pool, rt) = (database().await, SupervisorRuntime::new());
+    let dir = ShortDir::new("observed-verdict");
+    let cwd = dir.join("").to_string_lossy().into_owned();
+    let goal = admit_bound(&pool, &rt, 1, &cwd, CHECK, Some("pane-verdict")).await;
+    let work = load(&pool, &goal).await;
+    let ended = Command::ObservedEnded {
+        request: work.binding.as_ref().expect("bound").request,
+        generation: work.generation,
+        pane_gone: true,
+    };
+    apply(&pool, &rt, &goal, ended).await;
+    let approve = Command::Approve {
+        revision: load(&pool, &goal).await.revision,
+        grant_present: false,
+    };
+    apply(&pool, &rt, &goal, approve).await;
+    let asked = Arc::new(Asked::default());
+    let completion = driver(&pool, &rt, "idle").with_asker(asked.clone());
+    assert_eq!(
+        completion.verify(&goal).await.expect("asked"),
+        skipped(VERDICT_PENDING)
+    );
+    let (turn, _) = asked.0.lock().expect("lock")[0].clone();
+    let attempt: String = sqlx::query_scalar(
+        "SELECT request_id FROM supervisor_dispatches
+          WHERE goal_id = ? AND state = 'superseded'",
+    )
+    .bind(&goal)
+    .fetch_one(&pool)
+    .await
+    .expect("attempt");
+
+    goal_verdict::record(
+        &pool,
+        &rt,
+        Some(&turn),
+        &goal,
+        &attempt,
+        Verdict::Complete,
+        "proven",
+        &[],
+    )
+    .await
+    .expect("verdict");
+}
+
+#[tokio::test]
 async fn a_handed_over_goal_that_reports_finished_goes_to_checking() {
     use ferryx_hub_engine::lanes::evidence::{
         report, GitRemote, ReportInput, ReportKind, Reporter,

@@ -65,6 +65,20 @@ afterEach(() => {
 });
 
 describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
+  it("lists only the work that stopped, with its stop line", () => {
+    const item = { runState: "paused" as const, origin: "owner" as const, doneMeans: [], detail: null, updatedAtMs: NOW };
+    const work = [
+      { ...item, goalId: "moving", title: "Moving goal" },
+      { ...item, goalId: "held", title: "Held goal", blocks: [{ kind: "owner_pause", releaser: "owner", sinceMs: NOW, actions: ["resume"] }] },
+    ];
+    renderHome({ state: { kind: "ready", snapshot: { ...panelSnapshotFixture, work } } });
+
+    const rows = screen.getAllByTestId("work-row");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toHaveTextContent("Held goal");
+    expect(within(rows[0]).getByTestId("stop-reason-line")).toHaveTextContent("you paused it");
+  });
+
   it("shows one decision card at a time in the prompt's order, with a pager that says where you are", () => {
     renderHome();
     const cards = screen.getAllByTestId("decision-card");

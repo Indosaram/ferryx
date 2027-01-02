@@ -171,9 +171,10 @@ async fn record_failure(
 /// Why a notice is accepted without a message of its own, if someone else tells it.
 async fn spoken_by_other(
     pool: &SqlitePool,
-    goal_id: &str,
+    notice: &DueNotice,
     kind: &NoticeKind,
 ) -> Result<Option<Acceptance>, SupervisorError> {
+    let goal_id = notice.goal_id.as_str();
     Ok(match kind {
         NoticeKind::Done | NoticeKind::Cancelled
             if super::plan_parts::parent_of(pool, goal_id).await?.is_some() =>
@@ -185,8 +186,35 @@ async fn spoken_by_other(
         {
             Some(Acceptance::SpokenByBacklog)
         }
+        NoticeKind::Block(BlockKind::OwnerDecision)
+        | NoticeKind::Reminder(BlockKind::OwnerDecision)
+            if parent_asks_the_same(pool, notice).await? =>
+        {
+            Some(Acceptance::SpokenByParent)
+        }
         _ => None,
     })
+}
+
+/// Whether the notice is about a plan part's hold that its parent holds too: approving the
+/// parent releases both, so the parent's request speaks for the part.
+async fn parent_asks_the_same(
+    pool: &SqlitePool,
+    notice: &DueNotice,
+) -> Result<bool, SupervisorError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(
+           SELECT 1 FROM work_blocks part
+             JOIN supervisor_goal_parts p ON p.child_goal_id = part.goal_id
+             JOIN work_blocks whole ON whole.goal_id = p.parent_goal_id
+              AND whole.kind = part.kind AND whole.ref IS part.ref AND whole.closed_at_ms IS NULL
+            WHERE part.goal_id = ?1 AND part.kind = 'owner_decision' AND part.closed_at_ms IS NULL
+              AND (part.notice_key = ?2 OR ?2 LIKE '%:' || part.block_id || ':reminder'))",
+    )
+    .bind(&notice.goal_id)
+    .bind(&notice.key)
+    .fetch_one(pool)
+    .await?)
 }
 
 async fn deliver_one(
@@ -196,7 +224,7 @@ async fn deliver_one(
     kind: &NoticeKind,
     now_ms: i64,
 ) -> Result<usize, SupervisorError> {
-    let text = match spoken_by_other(pool, &notice.goal_id, kind).await? {
+    let text = match spoken_by_other(pool, notice, kind).await? {
         Some(acceptance) => Err(acceptance),
         None => notice_text::build(pool, notice)
             .await?

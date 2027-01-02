@@ -1059,7 +1059,10 @@ async fn resume_with_pending_waits_returns_to_waiting() {
     .await
     .unwrap();
     assert_eq!(resumed["runState"], "waiting_children", "{resumed}");
-    assert_eq!(resumed["stateDetail"], json!(child), "{resumed}");
+    assert_eq!(
+        resumed["stateDetail"], "WAITING_ON: 1 pending dependencies",
+        "{resumed}"
+    );
 }
 
 #[tokio::test]

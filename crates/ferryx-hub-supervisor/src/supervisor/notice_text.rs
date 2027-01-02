@@ -463,7 +463,7 @@ mod tests {
             (BlockKind::SetupMissing, None, "then retry"),
             (
                 BlockKind::OwnerDecision,
-                Some(BlockRef::DependencyFailed),
+                Some(BlockRef::DependencyFailed(None)),
                 "then approve",
             ),
         ];

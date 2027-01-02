@@ -719,6 +719,123 @@ async fn a_harness_nobody_signed_in_to_is_skipped_without_using_up_the_retries()
 }
 
 #[tokio::test]
+async fn an_owner_question_that_cannot_be_recorded_keeps_the_run_to_be_read_again() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    let (_, events) = start(&mut f, "thread-1").await;
+    sqlx::query(
+        "CREATE TRIGGER cut BEFORE INSERT ON lane_reports
+         BEGIN SELECT RAISE(ABORT, 'INJECTED'); END",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    events
+        .send(RunEvent::Ended(RunEnd::Succeeded {
+            response: "Owner question: which branch?".into(),
+        }))
+        .await
+        .unwrap();
+    next(&mut f.ended).await;
+    assert_eq!(pane_of(&f.pool, &goal).await.1.as_deref(), Some("open"));
+    assert_eq!(
+        run_states(&f.pool, &goal).await,
+        [("alpha".into(), "running".into())]
+    );
+    sqlx::query("DROP TRIGGER cut")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    f.queue.recover().await.unwrap();
+
+    let asked: Vec<String> = sqlx::query_scalar("SELECT text FROM lane_reports")
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(asked, ["which branch?"]);
+    assert_ne!(run_states(&f.pool, &goal).await[0].1, "running");
+}
+
+#[tokio::test]
+async fn one_run_that_cannot_be_recovered_does_not_stop_the_others() {
+    let mut f = fixture().await;
+    admit(&f.pool, "m-1").await;
+    admit(&f.pool, "m-2").await;
+    let mut changes = f.runtime.changes().subscribe();
+    f.dispatcher.drain().await;
+    let mut channels = Vec::new();
+    for thread in ["thread-1", "thread-2"] {
+        let (request, events) = next(&mut f.runs).await;
+        events
+            .send(RunEvent::Started {
+                thread: thread.into(),
+            })
+            .await
+            .unwrap();
+        let recorded = "SELECT EXISTS(SELECT 1 FROM supervisor_dispatches
+                         WHERE state = 'started' AND run_id = ?)";
+        until(&f.pool, &mut changes, recorded, &request.run_id).await;
+        channels.push(events);
+    }
+    drop(f.dispatcher);
+    let goals: Vec<String> =
+        sqlx::query_scalar("SELECT goal_id FROM supervisor_goal_runs ORDER BY rowid")
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+    sqlx::query(&format!(
+        "CREATE TRIGGER cut BEFORE UPDATE OF state ON supervisor_goal_runs
+           WHEN OLD.goal_id = '{}'
+         BEGIN SELECT RAISE(ABORT, 'INJECTED'); END",
+        goals[0]
+    ))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    assert!(f.queue.recover().await.is_err());
+
+    assert_eq!(run_states(&f.pool, &goals[0]).await[0].1, "running");
+    assert_eq!(run_states(&f.pool, &goals[1]).await[0].1, "stopped");
+}
+
+#[tokio::test]
+async fn an_admission_that_fails_waits_in_a_capacity_block_that_says_why() {
+    let mut f = fixture().await;
+    let parent = admit(&f.pool, "m-parent").await;
+    let revision = goal_of(&f.pool, &parent).await.unwrap().unwrap().revision;
+    let pause = Command::Pause {
+        revision: u64::try_from(revision).unwrap(),
+    };
+    command(&f.pool, &parent, pause).await;
+    let running = admit(&f.pool, "m-1").await;
+    let _run = start(&mut f, "thread-1").await;
+    let goal = admit(&f.pool, "m-2").await;
+    for (position, child) in [&running, &goal].into_iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO supervisor_goal_parts
+                 (child_goal_id, parent_goal_id, part_key, position, write_scope)
+             VALUES(?,?,?,?,'{}')",
+        )
+        .bind(child)
+        .bind(&parent)
+        .bind(child)
+        .bind(i64::try_from(position).unwrap())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    }
+
+    f.dispatcher.drain().await;
+
+    let blocks = open_blocks(&f.pool, &goal).await;
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert_eq!(blocks[0].0, "capacity");
+    assert!(blocks[0].1.contains("write scope"), "{blocks:?}");
+}
+
+#[tokio::test]
 async fn a_restart_stops_the_live_run_before_queueing_the_goal_again() {
     let mut f = fixture().await;
     let goal = admit(&f.pool, "m-1").await;
@@ -778,7 +895,7 @@ async fn a_hand_over_under_way_at_a_restart_is_held_and_never_typed_again() {
 
     let held = goal_of(&f.pool, &goal).await.unwrap().unwrap();
     assert_eq!(held.run_state, RunState::DeliveryUncertain);
-    assert_eq!(open_blocks(&f.pool, &goal).await, ["unknown_send"]);
+    assert_eq!(open_kinds(&f.pool, &goal).await, ["unknown_send"]);
     assert_eq!(owner_notices(&f.pool, &goal).await, 1);
     assert!(f.panes.closed().is_empty(), "the pane stays for the owner");
     assert!(f.runs.try_recv().is_err(), "nothing was handed over again");
@@ -847,7 +964,7 @@ async fn a_step_main_started_is_held_and_told_once_never_started_again_silently(
             dispatcher.sweep().await;
             dispatcher.drain().await;
         }
-        assert_eq!(open_blocks(&f.pool, &goal).await, ["unknown_send"]);
+        assert_eq!(open_kinds(&f.pool, &goal).await, ["unknown_send"]);
         assert!(f.runs.try_recv().is_err(), "nothing started by itself");
         assert_eq!(owner_notices(&f.pool, &goal).await, 1);
 
@@ -1437,7 +1554,7 @@ async fn a_start_whose_handover_may_have_been_typed_holds_the_goal_and_is_never_
         f.dispatcher.sweep().await;
         assert!(f.dispatcher.drain().await.is_empty());
     }
-    assert_eq!(open_blocks(&f.pool, &goal).await, ["unknown_send"]);
+    assert_eq!(open_kinds(&f.pool, &goal).await, ["unknown_send"]);
     assert!(f.runs.try_recv().is_err(), "nothing was handed over again");
     assert!(f.panes.closed().is_empty(), "the pane stays for the owner");
 }
@@ -1459,7 +1576,7 @@ async fn a_run_held_as_unconfirmed_is_told_to_the_owner_once() {
     }
     let held = goal_of(&f.pool, &goal).await.unwrap().unwrap();
     assert_eq!(held.run_state, RunState::DeliveryUncertain);
-    assert_eq!(open_blocks(&f.pool, &goal).await, ["unknown_send"]);
+    assert_eq!(open_kinds(&f.pool, &goal).await, ["unknown_send"]);
     assert_eq!(owner_notices(&f.pool, &goal).await, 1);
 }
 
@@ -1750,7 +1867,7 @@ async fn succeed(f: &mut Fixture, events: &mpsc::Sender<RunEvent>) {
     next(&mut f.ended).await;
 }
 
-async fn open_blocks(pool: &SqlitePool, goal: &str) -> Vec<String> {
+async fn open_kinds(pool: &SqlitePool, goal: &str) -> Vec<String> {
     sqlx::query_scalar(
         "SELECT kind FROM work_blocks WHERE goal_id = ? AND closed_at_ms IS NULL ORDER BY block_id",
     )
@@ -1780,7 +1897,7 @@ async fn a_steer_the_hub_could_not_record_is_an_unknown_send_and_is_never_typed_
     correct(&f, &goal).await;
     assert_eq!(next(&mut f.calls).await, "steer Write STEADY instead.");
     succeed(&mut f, &events).await;
-    assert_eq!(open_blocks(&f.pool, &goal).await, ["unknown_send"]);
+    assert_eq!(open_kinds(&f.pool, &goal).await, ["unknown_send"]);
     f.dispatcher.sweep().await;
     assert_eq!(f.dispatcher.drain().await, []);
     assert!(f.runs.try_recv().is_err());
@@ -1835,7 +1952,7 @@ async fn a_live_question_holds_the_goal_and_an_answer_after_the_run_reaches_the_
     let waiting = "SELECT EXISTS(SELECT 1 FROM supervisor_goals
                     WHERE goal_id = ? AND run_state = 'awaiting_owner')";
     until(&f.pool, &mut changes, waiting, &goal).await;
-    assert_eq!(open_blocks(&f.pool, &goal).await, ["worker_question"]);
+    assert_eq!(open_kinds(&f.pool, &goal).await, ["worker_question"]);
     assert!(f.host.stopped.lock().unwrap().is_empty());
     let code: String = sqlx::query_scalar(
         "SELECT json_extract(value, '$.code') FROM hub_meta WHERE instr(key, 'run_question:') = 1",
@@ -1846,7 +1963,7 @@ async fn a_live_question_holds_the_goal_and_an_answer_after_the_run_reaches_the_
 
     succeed(&mut f, &events).await;
     assert!(!timeout(DEADLINE, asked).await.unwrap().unwrap().unwrap());
-    assert!(!open_blocks(&f.pool, &goal)
+    assert!(!open_kinds(&f.pool, &goal)
         .await
         .contains(&"worker_question".to_owned()));
     assert!(f.queue.answer_by_code(&code, "1").await.unwrap().is_some());
@@ -1974,7 +2091,7 @@ async fn a_question_cut_at_any_write_holds_nothing_and_loses_no_answer() {
             assert!(!timeout(DEADLINE, waiting).await.unwrap().unwrap());
         }
         assert!(
-            !open_blocks(&f.pool, &goal)
+            !open_kinds(&f.pool, &goal)
                 .await
                 .contains(&"worker_question".to_owned()),
             "cut at write {cut}"
@@ -2202,7 +2319,7 @@ async fn stopping_everything_while_typing_begins_leaves_an_unknown_send() {
     ferryx_hub_engine::supervisor::owner_commands::stop_all(&f.pool)
         .await
         .unwrap();
-    assert!(open_blocks(&f.pool, &goal)
+    assert!(open_kinds(&f.pool, &goal)
         .await
         .contains(&"unknown_send".to_owned()));
 }
@@ -2332,7 +2449,7 @@ async fn an_unconfirmed_send_of_a_paused_goal_can_still_be_sent_again() {
         .await
         .unwrap();
 
-    assert_eq!(open_blocks(&f.pool, &goal).await, ["owner_pause"]);
+    assert_eq!(open_kinds(&f.pool, &goal).await, ["owner_pause"]);
     assert_eq!(instructions(&f.pool, &goal).await.pop().unwrap().0, "ready");
 }
 

@@ -4,7 +4,7 @@
 //!
 //! Harnesses come only from the running agent host; nothing here names one.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use chrono::Utc;
 use serde::Deserialize;
@@ -16,12 +16,13 @@ use super::backlog::{self, BacklogItem, State};
 use super::core_agent::{self, CoreChoice, CoreSettings, CoreStatus, SupervisorCore};
 use super::delivery_report;
 use super::goal_delivery::{self, Mode};
-use super::goal_report::uncertain_words;
+use super::goal_report::{uncertain_words, unconfirmed_correction_words};
 use super::orchestration::HarnessInfo;
 use super::usage_limits::{self, Scope};
 use super::{owner_commands, SupervisorError, SupervisorRuntime};
 use crate::error::{HubError, Result};
 use ferryx_hub_proto::harness::{host_harness, pane_agent};
+use ferryx_hub_work::{DispatchState, Phase};
 
 /// Parent goals listed: open ones first, then the latest ended ones.
 const MAX_PARENTS: i64 = 30;
@@ -558,13 +559,28 @@ async fn parents(pool: &SqlitePool) -> Result<Vec<Value>> {
     Ok(parents)
 }
 
-async fn uncertain_goals(pool: &SqlitePool) -> Result<HashSet<String>> {
+async fn uncertain_reasons(pool: &SqlitePool) -> Result<HashMap<String, String>> {
     let goals: Vec<String> = sqlx::query_scalar(
         "SELECT goal_id FROM supervisor_goals WHERE run_state = 'delivery_uncertain'",
     )
     .fetch_all(pool)
     .await?;
-    Ok(goals.into_iter().collect())
+    let mut reasons = HashMap::with_capacity(goals.len());
+    for goal_id in goals {
+        let work = super::work_apply::load(pool, &goal_id).await?;
+        // Only a correction typed into a live run has texts before it.
+        let steered = work.attempt().is_some_and(|attempt| {
+            attempt.state == DispatchState::Uncertain && !attempt.earlier.is_empty()
+        });
+        let running = work.phase == Phase::Running && work.run.is_some();
+        let words = if steered && (running || work.phase == Phase::Checking) {
+            unconfirmed_correction_words(&goal_id, running)
+        } else {
+            uncertain_words(&goal_id)
+        };
+        reasons.insert(goal_id, words);
+    }
+    Ok(reasons)
 }
 
 /// Every delivery, split goal or not: the unfinished ones first, then the latest ended.
@@ -579,7 +595,7 @@ async fn deliveries(pool: &SqlitePool) -> Result<Vec<Value>> {
     .bind(MAX_PARENTS)
     .fetch_all(pool)
     .await?;
-    let uncertain = uncertain_goals(pool).await?;
+    let uncertain = uncertain_reasons(pool).await?;
     let mut entries = Vec::with_capacity(rows.len());
     for (goal_id, project_id, title) in rows {
         if let Some(row) = goal_delivery::get_delivery(pool, &goal_id).await? {
@@ -588,8 +604,8 @@ async fn deliveries(pool: &SqlitePool) -> Result<Vec<Value>> {
             entry["projectId"] = json!(project_id);
             entry["title"] = json!(title);
             if let Some(repair) = row.repair_goal_id.as_deref() {
-                if uncertain.contains(repair) {
-                    entry["reason"] = json!(uncertain_words(repair));
+                if let Some(words) = uncertain.get(repair) {
+                    entry["reason"] = json!(words);
                 }
             }
             entries.push(entry);
@@ -601,7 +617,7 @@ async fn deliveries(pool: &SqlitePool) -> Result<Vec<Value>> {
 /// The open backlog in start order, its settings and why nothing starts now. The stored work
 /// stays out: it carries the whole instruction.
 async fn backlog_view(pool: &SqlitePool, projects: &[(String, String)]) -> Result<Value> {
-    let uncertain = uncertain_goals(pool).await?;
+    let uncertain = uncertain_reasons(pool).await?;
     let items: Vec<Value> = backlog::list(pool, false)
         .await?
         .into_iter()
@@ -619,8 +635,8 @@ async fn backlog_view(pool: &SqlitePool, projects: &[(String, String)]) -> Resul
                 "state": item.state,
                 "attempts": item.attempts,
                 "reason": item.goal_id.as_deref()
-                    .filter(|goal| uncertain.contains(*goal))
-                    .map(uncertain_words)
+                    .and_then(|goal| uncertain.get(goal))
+                    .cloned()
                     .or(item.reason),
                 "goalId": item.goal_id,
             })
@@ -812,6 +828,65 @@ mod tests {
             .await
             .unwrap();
         pool
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_correction_of_a_running_goal_says_the_worker_still_runs() {
+        use ferryx_hub_work::store::{self, Context};
+        use ferryx_hub_work::{Attempt, Command, Work};
+
+        async fn run(pool: &SqlitePool, goal_id: &str, command: Command) -> Work {
+            let runtime = SupervisorRuntime::new();
+            let context = Context {
+                revocations: runtime.revocations(),
+                now_ms: chrono::Utc::now().timestamp_millis(),
+                delivery: None,
+            };
+            store::apply(pool, &context, goal_id, command).await.unwrap();
+            crate::supervisor::work_apply::load(pool, goal_id)
+                .await
+                .unwrap()
+        }
+        fn attempt(work: &Work) -> Attempt {
+            let dispatch = work.attempt().unwrap();
+            Attempt {
+                request: dispatch.request,
+                generation: dispatch.generation,
+                run_id: dispatch.run_id.clone().unwrap(),
+            }
+        }
+
+        let pool = fixture().await;
+        let goal_id = &goal(&pool, "sv-steer", "ready").await;
+        let claim = Command::Claim {
+            run_id: "r1".into(),
+            harness_id: "omo".into(),
+            account_id: String::new(),
+        };
+        let claimed = run(&pool, goal_id, claim).await;
+        let started = Command::Started {
+            attempt: attempt(&claimed),
+            session: "s".into(),
+        };
+        let running = run(&pool, goal_id, started).await;
+        let correct = Command::Correct {
+            revision: running.revision,
+            text: "also the docs".into(),
+        };
+        run(&pool, goal_id, correct).await;
+        let steer = Command::Steer {
+            harness_can_steer: true,
+        };
+        let steering = run(&pool, goal_id, steer).await;
+        let unknown = Command::SteerUnknown {
+            attempt: attempt(&steering),
+            code: "TIMEOUT".into(),
+        };
+        run(&pool, goal_id, unknown).await;
+
+        let reasons = uncertain_reasons(&pool).await.unwrap();
+
+        assert_eq!(reasons[goal_id], unconfirmed_correction_words(goal_id, true));
     }
 
     #[tokio::test]

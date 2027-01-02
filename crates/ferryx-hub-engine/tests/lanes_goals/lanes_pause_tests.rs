@@ -27,8 +27,8 @@ async fn a_paused_goal_lane_shows_blocked_and_resumes() {
     assert!(is_paused(&pool, &key).await.unwrap());
     assert!(paused_keys(&pool).await.unwrap().contains(&key));
     assert_eq!(lane_status(&pool, &key).await, "blocked");
-    assert!(resume(&pool, &key).await.unwrap());
-    assert!(!resume(&pool, &key).await.unwrap());
+    assert!(resume(&pool, &rt, &key).await.unwrap());
+    assert!(!resume(&pool, &rt, &key).await.unwrap());
     assert_eq!(lane_status(&pool, &key).await, "working");
     assert!(pause(&pool, &rt, "nope", "x").await.is_err());
 
@@ -66,7 +66,7 @@ async fn a_lane_without_a_goal_is_history_to_pause_and_resume() {
         Some(ferryx_hub_engine::lanes::runner::LEGACY_LANE_HISTORICAL),
         "{refused:?}"
     );
-    assert!(!resume(&pool, "ledger").await.unwrap());
+    assert!(!resume(&pool, &rt, "ledger").await.unwrap());
     assert!(!is_paused(&pool, "ledger").await.unwrap());
     assert_eq!(lane_status(&pool, "ledger").await, "working");
 }

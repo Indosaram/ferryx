@@ -484,7 +484,7 @@ pub fn revision_refusal(error: ferryx_hub::goals::GoalError) -> SupervisorGoalEr
 pub const GOAL_DEFAULT_TURN_LIMIT: u32 = 20;
 
 /// Shows or steers one lane's goal contract and returns the supervisor snapshot afterwards,
-/// with a `goal` entry `{laneKey, goalContract}` for the lane the action named (present even
+/// with a `goal` entry `{laneKey, goalContract, blocks?}` for the lane the action named (present even
 /// when the lane has ended and so left the snapshot's lane list). Every change tells the
 /// Supervisor views to refetch.
 pub async fn supervisor_goal(
@@ -519,22 +519,41 @@ pub async fn supervisor_goal_local(
         crate::remote::server::agent_control_service::publish_supervisor_changed(state, payload);
         switch_point("committed");
     }
-    let view = match ferryx_hub::lanes::supervised::goal_view(&hub.pool, &lane_key).await {
-        Ok(view) => json!(view),
+    let read = async {
+        let view = ferryx_hub::lanes::supervised::goal_view(&hub.pool, &lane_key)
+            .await
+            .map_err(|error| error.to_string())?;
+        // The receipt's blocks, so `goal show` names what holds the goal as other surfaces do.
+        let blocks = match ferryx_hub::supervisor::goal_of_lane(&hub.pool, &lane_key)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            Some(goal) => ferryx_hub::supervisor::request::goal_receipt(&hub.pool, &goal.goal_id)
+                .await
+                .map_err(|failure| failure.message)?
+                .get_mut("blocks")
+                .map(Value::take),
+            None => None,
+        };
+        Ok::<_, String>((json!(view), blocks))
+    };
+    let (view, blocks) = match read.await {
+        Ok(read) => read,
         // The change is committed (a switch may close the pool here), so it stays a success:
         // reporting a failure would have the caller run it again.
         Err(error) if mutates => {
             tracing::warn!(%error, "the committed goal could not be read back");
-            Value::Null
+            (Value::Null, None)
         }
-        Err(error) => return Err(SupervisorGoalError::Storage(error.to_string())),
+        Err(error) => return Err(SupervisorGoalError::Storage(error)),
     };
     let mut snapshot = supervisor_snapshot(state).await;
     if let Some(fields) = snapshot.as_object_mut() {
-        fields.insert(
-            "goal".into(),
-            json!({ "laneKey": lane_key, "goalContract": view }),
-        );
+        let mut goal = json!({ "laneKey": lane_key, "goalContract": view });
+        if let Some(blocks) = blocks {
+            goal["blocks"] = blocks;
+        }
+        fields.insert("goal".into(), goal);
     }
     Ok(snapshot)
 }

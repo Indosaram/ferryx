@@ -1166,8 +1166,18 @@ async fn a_settle_from_a_fenced_generation_is_refused() {
         },
         usage: None,
     };
+    let before = work::load(pool, &fenced).await;
     let refused = ferryx_hub_work::store::apply(pool, &context, &fenced, ended).await;
-    assert!(refused.is_err(), "a fenced settle is refused");
+    assert!(
+        matches!(
+            refused,
+            Err(ferryx_hub_work::store::StoreError::Refused(
+                ferryx_hub_work::Refusal::Stale
+            ))
+        ),
+        "a fenced settle is stale: {refused:?}"
+    );
+    assert_eq!(work::load(pool, &fenced).await, before);
     settle_run(pool, &current_run, "run-c").await;
 
     let handler = Recorder::plain();
@@ -1500,7 +1510,7 @@ async fn a_wake_turns_model_call_carries_its_cause_and_merged_event_ids() {
     assert_eq!(cause.merged_event_ids, ["rep-a", "rep-b"]);
 }
 
-/// Retry ticks for an already-pending wake turn (handler Busy/NotApplicable) must reuse the
+/// Retry ticks for an already-pending wake turn (handler Busy) must reuse the
 /// existing row via the read fast-path without writing to the WAL on every rescan.
 #[tokio::test]
 async fn busy_wake_retry_ticks_write_zero_wal_bytes() {
