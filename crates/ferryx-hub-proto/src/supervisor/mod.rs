@@ -20,6 +20,21 @@ use crate::holder::{
 use crate::supervisor_home::InvalidSupervisorId;
 use crate::ProtoError;
 
+/// One open reason why a goal does not move, as every client shows it. A client that does not
+/// know a kind or an action leaves it out and shows the goal's detail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GoalBlock {
+    pub kind: String,
+    pub releaser: String,
+    pub since_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub actions: Vec<String>,
+}
+
 pub const SETUP_CONFLICT: &str = "SETUP_CONFLICT";
 pub const SESSION_ALREADY_BOUND: &str = "SESSION_ALREADY_BOUND";
 pub const SUPERVISOR_OWNED: &str = "SUPERVISOR_OWNED";

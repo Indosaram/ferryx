@@ -13,4 +13,6 @@ pub mod testkit;
 pub use decide::decide;
 pub use effect::{Change, DispatchMark, Effect};
 pub use model::*;
-pub use project::{project_lane, project_lane_status, project_run_state};
+pub use project::{
+    owner_actions, project_lane, project_lane_status, project_run_state, OwnerAction,
+};

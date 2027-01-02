@@ -25,7 +25,7 @@ pub use load::load;
 pub use notice::{
     accept_in, due_notices, next_due, notice_failed, Acceptance, DueNotice, Subject,
 };
-pub use read::{in_flight, open_blocks, overdue, runnable, InFlight, Overdue};
+pub use read::{in_flight, open_blocks, overdue, runnable, shown_blocks, InFlight, Overdue};
 pub use side_run::{end_side_run, open_side_run};
 pub use write::stop_owed;
 

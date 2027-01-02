@@ -1,5 +1,5 @@
 use crate::model::{
-    Block, BlockKind, CloseIntent, Lane, LaneClaim, LaneStatus, Phase, Releaser, Work,
+    Block, BlockKind, BlockRef, CloseIntent, Lane, LaneClaim, LaneStatus, Phase, Releaser, Work,
 };
 
 /// The lane row of this work. Finished work closes its lane at `now`.
@@ -84,5 +84,69 @@ pub fn project_lane_status(phase: Phase, blocks: &[Block], ever_sent: bool) -> L
                 LaneStatus::Working
             }
         }
+    }
+}
+
+/// A command the owner can give about an open block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OwnerAction {
+    Approve,
+    Answer,
+    Correct,
+    Retry,
+    Resume,
+    Resend,
+    Delivered,
+    MapHost,
+    Cancel,
+}
+
+impl OwnerAction {
+    /// The id clients switch on.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Answer => "answer",
+            Self::Correct => "correct",
+            Self::Retry => "retry",
+            Self::Resume => "resume",
+            Self::Resend => "resend",
+            Self::Delivered => "delivered",
+            Self::MapHost => "map_host",
+            Self::Cancel => "cancel",
+        }
+    }
+}
+
+/// What the owner can do about a block, the command that releases it first. Every open goal can
+/// be cancelled.
+#[must_use]
+pub fn owner_actions(kind: BlockKind, reference: Option<&BlockRef>) -> Vec<OwnerAction> {
+    use OwnerAction::{
+        Answer, Approve, Cancel, Correct, Delivered, MapHost, Resend, Resume, Retry,
+    };
+    match kind {
+        BlockKind::OwnerPause | BlockKind::CeilingPause => vec![Resume, Cancel],
+        BlockKind::UnknownSend => vec![Resend, Delivered, Cancel],
+        BlockKind::OwnerDecision => match reference {
+            Some(BlockRef::RemoteHostUnmapped) => vec![MapHost, Cancel],
+            Some(BlockRef::NothingToSend | BlockRef::InstructionTooLong) => vec![Correct, Cancel],
+            _ => vec![Approve, Correct, Cancel],
+        },
+        BlockKind::WorkerQuestion => match reference {
+            Some(_) => vec![Answer, Cancel],
+            None => vec![Correct, Cancel],
+        },
+        BlockKind::GrantMissing => vec![Approve, Retry, Cancel],
+        BlockKind::RunFailed
+        | BlockKind::SetupMissing
+        | BlockKind::LimitReached
+        | BlockKind::CheckerUnavailable => vec![Retry, Correct, Cancel],
+        BlockKind::HostUnreachable
+        | BlockKind::ChildGoal
+        | BlockKind::ExternalEvent
+        | BlockKind::Capacity
+        | BlockKind::ObjectionWindow => vec![Correct, Cancel],
     }
 }

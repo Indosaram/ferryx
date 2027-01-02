@@ -1,10 +1,13 @@
 //! What the drivers of the hub look for.
 
+use ferryx_hub_proto::supervisor::GoalBlock;
 use sqlx::{Row, SqliteConnection};
 
 use super::codec::{self, uint};
 use super::{load, StoreError};
-use crate::{decide, limits, Attempt, Block, BlockKind, Command, DispatchState, Work};
+use crate::{
+    decide, limits, owner_actions, Attempt, Block, BlockKind, Command, DispatchState, Work,
+};
 
 /// Goals whose ready instruction may be claimed now, longest untouched first.
 ///
@@ -38,6 +41,36 @@ pub async fn open_blocks(
     let mut work = Work::new(goal_id);
     load::blocks(conn, &mut work).await?;
     Ok(work.blocks)
+}
+
+/// The open blocks of one goal as clients show them, oldest first.
+///
+/// # Errors
+/// Storage errors and unreadable rows.
+pub async fn shown_blocks(
+    conn: &mut SqliteConnection,
+    goal_id: &str,
+) -> Result<Vec<GoalBlock>, StoreError> {
+    let mut shown = Vec::new();
+    for block in open_blocks(conn, goal_id).await? {
+        let detail: String =
+            sqlx::query_scalar("SELECT detail FROM work_blocks WHERE block_id = ?")
+                .bind(codec::int(block.id))
+                .fetch_one(&mut *conn)
+                .await?;
+        shown.push(GoalBlock {
+            kind: codec::kind_name(block.kind).to_owned(),
+            releaser: codec::releaser(block.kind.releaser()).to_owned(),
+            since_ms: block.opened_at_ms,
+            limit_ms: block.escalate_at_ms,
+            detail: (!detail.is_empty()).then_some(detail),
+            actions: owner_actions(block.kind, block.reference.as_ref())
+                .into_iter()
+                .map(|action| action.as_str().to_owned())
+                .collect(),
+        });
+    }
+    Ok(shown)
 }
 
 /// Something whose time has passed.
