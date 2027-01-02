@@ -30,6 +30,9 @@ export interface InputHandlers {
   onUnknown(text: string): void;
 }
 
+/** An account computer refuses a larger message. */
+const MAX_BYTES = 64 * 1024;
+
 type Json = Record<string, unknown>;
 type Send = (data: Uint8Array | string) => void;
 type Generation = string | number;
@@ -107,8 +110,16 @@ export function createInput(ports: InputPorts, handlers: InputHandlers) {
       if (!ready || !bound) return handlers.onHeld(data);
       if (bound.sequenced && stream) return sendSequenced(stream, data);
       const { generation } = bound;
+      if (generation !== null) {
+        if (!attempt(JSON.stringify({ type: "remoteWrite", generation, data }))) handlers.onHeld(data);
+        return;
+      }
       // An account computer takes keys as bytes, and ignores text that is no control message.
-      if (!attempt(generation === null ? new TextEncoder().encode(data) : JSON.stringify({ type: "remoteWrite", generation, data }))) handlers.onHeld(data);
+      const bytes = new TextEncoder().encode(data);
+      for (let from = 0; from < bytes.length; from += MAX_BYTES) {
+        // A part of it that went out cannot be told from the rest, so the person decides.
+        if (!attempt(bytes.subarray(from, from + MAX_BYTES))) return (from === 0 ? handlers.onHeld : handlers.onUnknown)(data);
+      }
     },
     /** Takes a control message about input; false for every other message. */
     receive(message: Json, send: Send): boolean {

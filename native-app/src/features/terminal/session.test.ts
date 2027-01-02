@@ -274,6 +274,13 @@ describe("what was typed", () => {
     expect(t.session.view().doubted).toBe(false);
   });
 
+  test("a large paste goes to an account computer in parts that it takes", async () => {
+    const t = await terminal(ACCOUNT);
+    await t.attach();
+    t.session.send("x".repeat(150_000));
+    expect(t.sent("write").map(({ data }) => data.length)).toEqual([65_536, 65_536, 18_928]);
+  });
+
   test("an interrupt is a signal, or a key in its place among numbered input", async () => {
     const account = await terminal(ACCOUNT);
     await account.attach();
