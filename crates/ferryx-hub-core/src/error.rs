@@ -64,6 +64,9 @@ pub enum HubError {
     /// [`HUB_UPGRADE_PENDING`]. The message names what is pending.
     #[error("HUB_UPGRADE_PENDING: {0}; restart the hub to finish the update")]
     UpgradePending(String),
+    /// The daemon or paired host does not know the operation; the text is its code and message.
+    #[error("{0}")]
+    Unsupported(String),
 }
 
 /// The wire code of [`HubError::UpgradePending`].
@@ -160,6 +163,7 @@ impl HubError {
             Self::Agent { code, .. } => Some(code),
             Self::PermissionUnenforced(_) => Some("PERMISSION_UNENFORCED"),
             Self::UpgradePending(_) => Some(HUB_UPGRADE_PENDING),
+            Self::Unsupported(_) => Some("UNSUPPORTED"),
             _ => None,
         }
     }

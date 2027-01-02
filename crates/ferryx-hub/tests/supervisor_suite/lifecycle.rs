@@ -5,7 +5,7 @@
 //!
 //! `repair` runs migration 0067 itself over a fixture of mixed, disagreeing rows, the state an
 //! upgraded hub finds: the repair keeps the lane's verdict and the triggers then hold.
-use crate::work::transition_goal;
+use crate::work::{cancel, complete, start, succeed};
 use sqlx::SqlitePool;
 
 use ferryx_hub::goals::contract::RequirementSpec;
@@ -89,14 +89,8 @@ async fn run_state(pool: &SqlitePool, goal_id: &str) -> RunState {
 /// The goal straight to `verifying`, the state the completion path grades from. Not terminal, so
 /// the schema has no say; the run itself is what the completion tests drive.
 async fn to_verifying(pool: &SqlitePool, goal_id: &str) {
-    crate::work::transition_goal(
-        pool,
-        goal_id,
-        ferryx_hub::supervisor::RunState::Verifying,
-        None,
-    )
-    .await
-    .unwrap();
+    start(pool, goal_id, &format!("run-{goal_id}"), "pane-seeded").await;
+    succeed(pool, goal_id).await;
 }
 
 /// The goal's state is a column generated from its work, so no statement can set it apart from
@@ -145,9 +139,8 @@ async fn a_terminal_goal_transition_settles_lane_and_goal_together() {
     // completed: the lane is verified done in the same transaction as the goal.
     let (goal_id, lane_key) = admit(&pool, "m-1").await;
     to_verifying(&pool, &goal_id).await;
-    let completed = transition_goal(&pool, &goal_id, RunState::Completed, Some("verified"))
-        .await
-        .unwrap();
+    complete(&pool, &goal_id).await;
+    let completed = goal_of(&pool, &goal_id).await.unwrap().unwrap();
     assert_eq!(completed.run_state, RunState::Completed);
     assert_eq!(
         lane_status(&pool, &lane_key).await,
@@ -176,14 +169,8 @@ async fn a_terminal_goal_transition_settles_lane_and_goal_together() {
 
     // cancelled: an owner stop ends the lane, and the goal follows it.
     let (stopped_goal, stopped_lane) = admit(&pool, "m-2").await;
-    let cancelled = transition_goal(
-        &pool,
-        &stopped_goal,
-        RunState::Cancelled,
-        Some("owner cancelled"),
-    )
-    .await
-    .unwrap();
+    cancel(&pool, &stopped_goal).await;
+    let cancelled = goal_of(&pool, &stopped_goal).await.unwrap().unwrap();
     assert_eq!(cancelled.run_state, RunState::Cancelled);
     assert_eq!(lane_status(&pool, &stopped_lane).await, LaneStatus::Failed);
 

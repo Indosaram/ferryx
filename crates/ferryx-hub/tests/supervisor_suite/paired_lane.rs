@@ -2,7 +2,7 @@
 //! guarantees as a local one, each decided from the host's own facts; a typed refusal when the
 //! host cannot; and an unreachable host that holds the goal until it returns, never re-sending
 //! what may already have run.
-use crate::work::transition_goal;
+use crate::work::pause;
 use std::sync::Arc;
 
 use sqlx::SqlitePool;
@@ -469,9 +469,7 @@ impl PairedLaneHost for ActingHost {
     ) -> Result<ferryx_hub::agent_control::LaunchedAgent, HostRefusal> {
         match &self.act {
             DuringLaunch::Pause(goal_id) => {
-                transition_goal(&self.pool, goal_id, RunState::Paused, Some("owner pause"))
-                    .await
-                    .unwrap();
+                pause(&self.pool, goal_id).await;
             }
             DuringLaunch::BreakStore => {
                 sqlx::query(

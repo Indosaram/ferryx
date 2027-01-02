@@ -266,6 +266,8 @@ pub(crate) async fn remove_mode(pool: &SqlitePool, project_id: &str) -> Result<b
     Ok(removed.rows_affected() > 0)
 }
 
+/// A delivery that waits, without the completion that stores one.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn insert_delivery_in(
     conn: &mut SqliteConnection,
     goal_id: &str,

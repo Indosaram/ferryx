@@ -4,7 +4,7 @@
 //! legacy goal, goals on one project start in their own worktrees, and every effect is fenced
 //! by the claim. Signals are awaited with a bounded deadline; nothing waits on wall-clock time.
 use crate::work::claim_dispatch;
-use crate::work::transition_goal;
+use crate::work::{complete, start, succeed};
 use ferryx_hub_work::limits::{MAX_SEND_REFUSALS, SEND_REFUSAL_BACKOFF_MS};
 use ferryx_hub_work::{store, Command};
 use std::path::{Path, PathBuf};
@@ -2780,17 +2780,9 @@ async fn a_second_submit_in_a_bound_thread_with_live_work_names_the_running_goal
     );
 
     // QA failure scenario: the thread's goal completed, so the next submit is new work.
-    crate::work::transition_goal(
-        &pool,
-        &goal_id,
-        ferryx_hub::supervisor::RunState::Verifying,
-        None,
-    )
-    .await
-    .unwrap();
-    transition_goal(&pool, &goal_id, RunState::Completed, Some("verified"))
-        .await
-        .unwrap();
+    start(&pool, &goal_id, &format!("run-{goal_id}"), "pane-seeded").await;
+    succeed(&pool, &goal_id).await;
+    complete(&pool, &goal_id).await;
     let next = admitted(
         handle_message(
             &pool,

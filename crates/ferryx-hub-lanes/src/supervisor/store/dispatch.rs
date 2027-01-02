@@ -63,6 +63,7 @@ pub async fn dispatches_of(
 
 /// Unsent intents whose goal is `ready` at the intent's revision and has no dispatch in flight,
 /// oldest first: exactly the intents a claim would accept.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn ready_dispatches(
     pool: &SqlitePool,
     limit: u32,

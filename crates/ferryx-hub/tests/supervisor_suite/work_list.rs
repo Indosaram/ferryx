@@ -1,6 +1,5 @@
 //! The panel's work list (plan todo 16): every open supervisor goal with its origin and what
 //! done means for it, plus the goals that ended inside the panel's window.
-use crate::work::transition_goal;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -75,9 +74,7 @@ async fn owner_goal(
 }
 
 async fn cancel(pool: &sqlx::SqlitePool, (goal_id, ..): &(String, i64, RunState)) {
-    transition_goal(pool, goal_id, RunState::Cancelled, Some("owner cancelled"))
-        .await
-        .unwrap();
+    crate::work::cancel(pool, goal_id).await;
 }
 
 #[tokio::test]

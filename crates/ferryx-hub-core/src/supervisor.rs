@@ -22,8 +22,8 @@
 //! Delivery rests on one invariant: per goal and execution generation at most one dispatch is
 //! *in flight* — `claimed`, `accepted`, `started`, or `uncertain` and not yet resolved by the
 //! owner. A claim, a move into `ready` (which would allow a claim) and a released claim's
-//! `dispatching -> ready` reset are refused or skipped while another dispatch is in flight
-//! (`DISPATCH_IN_FLIGHT`); a partial unique index enforces the same invariant in the schema.
+//! `dispatching -> ready` reset are refused or skipped while another dispatch is in flight; a
+//! partial unique index enforces the same invariant in the schema.
 //! Only the owner releases an uncertain dispatch (the owner's `resolve_delivery` request in
 //! [`request`]); its row and evidence stay, and it is
 //! never transmitted again: a resend is a new dispatch with its own request id. A claim given
@@ -94,8 +94,6 @@ pub enum SupervisorError {
     },
     #[error("goal {goal_id} has no live run on its current execution generation")]
     NoLiveRun { goal_id: String },
-    #[error("goal {goal_id} has dispatch {request_id} in flight; it takes no new dispatch")]
-    DispatchInFlight { goal_id: String, request_id: String },
     #[error("dispatch {request_id} was released before transmission: {why}")]
     ClaimReleased { request_id: String, why: String },
     #[error(
@@ -202,7 +200,6 @@ impl SupervisorError {
             SupervisorError::RevisionConflict { .. } => "REVISION_CONFLICT",
             SupervisorError::StateConflict { .. } => "REVISION_CONFLICT",
             SupervisorError::NoLiveRun { .. } => "NO_LIVE_RUN",
-            SupervisorError::DispatchInFlight { .. } => "DISPATCH_IN_FLIGHT",
             SupervisorError::ClaimReleased { .. } => "SUPERSEDED",
             SupervisorError::RequestBodyChanged { .. } => "REQUEST_CONFLICT",
             SupervisorError::IllegalTransition { .. } => "ILLEGAL_TRANSITION",

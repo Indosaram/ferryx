@@ -1100,6 +1100,7 @@ release_settings() {
   local release="${FERRYX_E2E_RELEASE_CLI:-}" name
   if [ -z "$release" ]; then
     echo "NOT RUN release-settings: FERRYX_E2E_RELEASE_CLI is not set"
+    NOT_RUN_LIST+=(release-settings)
     return
   fi
   for name in FERRYX_WORK_CRASH_AT FERRYX_WORK_CRASH_ONCE FERRYX_WORK_LIMITS_MS; do

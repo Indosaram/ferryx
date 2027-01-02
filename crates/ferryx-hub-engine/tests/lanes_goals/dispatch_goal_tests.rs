@@ -80,7 +80,7 @@ async fn a_supervisor_lane_report_becomes_a_goal_wake_not_a_lead_turn() {
         &pool,
         &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
         chrono::Utc::now(),
-        move |_, _| {
+        move |_, _, _| {
             counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             async { true }
         },
@@ -116,7 +116,7 @@ async fn a_supervisor_lane_report_becomes_a_goal_wake_not_a_lead_turn() {
         &pool,
         &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
         chrono::Utc::now(),
-        |_, _| async { true },
+        |_, _, _| async { true },
     )
     .await
     .unwrap();
@@ -140,7 +140,7 @@ async fn a_supervisor_lane_report_becomes_a_goal_wake_not_a_lead_turn() {
         &pool,
         &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
         later,
-        move |key, text| {
+        move |key, text, _| {
             record.lock().unwrap().push((key.storage_key(), text));
             async { true }
         },
@@ -199,7 +199,7 @@ async fn a_supervisor_lane_report_becomes_a_goal_wake_not_a_lead_turn() {
         &pool,
         &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
         much_later,
-        move |_, text| {
+        move |_, text, _| {
             heard.lock().unwrap().push(text);
             async { true }
         },

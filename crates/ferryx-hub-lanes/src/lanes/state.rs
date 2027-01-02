@@ -161,24 +161,6 @@ async fn move_in(
     Ok(true)
 }
 
-/// [`status_of`] inside the caller's transaction.
-pub async fn status_of_in(
-    conn: &mut SqliteConnection,
-    key: &str,
-) -> Result<Option<LaneStatus>, LaneTransitionError> {
-    let row: Option<String> = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
-        .bind(key)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
-    row.map(|status| {
-        status
-            .parse()
-            .map_err(|error: UnknownLaneStatus| LaneTransitionError::Storage(error.to_string()))
-    })
-    .transpose()
-}
-
 /// Ends a lane without a goal along a move the transition table does not hold (cron expiring an
 /// abandoned lane, or closing one whose job recovered), in the caller's write transaction. False,
 /// with nothing written, when the lane left `from` or a goal owns it.
@@ -217,20 +199,6 @@ pub async fn end_without_goal_in(
     .await
     .map_err(storage)?;
     Ok(true)
-}
-
-/// [`transition`] inside the caller's write transaction, so the lane move and its history entry
-/// commit with everything else the caller writes there. It is for a lane without a goal: a goal's
-/// lane is refused, as [`transition`] refuses it.
-/// [`LaneTransitionError::IllegalTransition`] when the move is not allowed,
-/// [`LaneTransitionError::LaneNotFound`] for a lane that does not exist.
-pub async fn transition_in(
-    conn: &mut SqliteConnection,
-    key: &str,
-    to: LaneStatus,
-    reason: Option<&str>,
-) -> Result<bool, LaneTransitionError> {
-    move_in(conn, key, to, reason, false).await
 }
 
 pub async fn insert_lane(

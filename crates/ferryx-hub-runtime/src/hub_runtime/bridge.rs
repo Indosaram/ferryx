@@ -276,10 +276,16 @@ impl AgentControl for DaemonBridge {
             .map_err(|error| HubError::message(error.to_string()))?;
         match response {
             DaemonResponse::AgentControlOk { result } => Ok(result),
-            DaemonResponse::Error { message, code, .. } => Err(HubError::message(format!(
-                "{} {message}",
-                code.unwrap_or_default()
-            ))),
+            DaemonResponse::Error { message, code, .. } => {
+                let code = code.unwrap_or_default();
+                let text = format!("{code} {message}");
+                Err(match code.as_str() {
+                    "UNSUPPORTED" | ferryx_agent_control_proto::CAPABILITY_UNSUPPORTED_CODE => {
+                        HubError::Unsupported(text)
+                    }
+                    _ => HubError::message(text),
+                })
+            }
             _ => Err(HubError::message(
                 "the daemon returned an unexpected agent-control response",
             )),
@@ -1686,7 +1692,10 @@ impl ferryx_hub::supervisor::pane_host::PaneHost for DaemonBridge {
             }
         }
         let hide_existing = hub_folder_root(launch).is_some();
-        let configured = ferryx_hub::hub_env::var("FERRYX_HUB_WORKSPACE").ok();
+        // The override names a project's workspace; the hub's own folders lie outside it.
+        let configured = (!hide_existing)
+            .then(|| ferryx_hub::hub_env::var("FERRYX_HUB_WORKSPACE").ok())
+            .flatten();
         let workspace = self
             .lane_workspace_with_internal(configured, &pane_workspace_root(launch), hide_existing)
             .await

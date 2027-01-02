@@ -6,6 +6,7 @@ use std::time::Duration;
 use sqlx::SqlitePool;
 
 use crate::agent_control::{AgentControl, AgentOp, LOCAL_HOST_ID};
+use crate::error::HubError;
 use crate::supervisor::pane_host::TurnOutcome;
 
 /// How long one ask waits for its daemon.
@@ -62,7 +63,7 @@ pub(super) async fn ask(control: &dyn AgentControl, local_host: &str, sent: Sent
             }
         }
         // An older daemon or paired host does not know the request.
-        Ok(Err(error)) if error.to_string().contains("UNSUPPORTED") => Receipt::Unknown,
+        Ok(Err(HubError::Unsupported(_))) => Receipt::Unknown,
         Ok(Err(error)) => Receipt::Waiting(error.to_string()),
         Err(_) => Receipt::Waiting("the daemon did not answer".to_owned()),
     }

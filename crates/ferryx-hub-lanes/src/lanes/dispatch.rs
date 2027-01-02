@@ -336,7 +336,7 @@ pub async fn dispatch_tick<A, F>(
     mut admit: A,
 ) -> Result<usize>
 where
-    A: FnMut(SessionKey, String) -> F,
+    A: FnMut(SessionKey, String, bool) -> F,
     F: std::future::Future<Output = bool>,
 {
     let stamp = now.to_rfc3339();
@@ -580,7 +580,8 @@ where
                 event.body.chars().take(limit).collect::<String>()
             )
         }));
-        if !admit(session, format!("[LANE_EVENT]\n{}", lines.join("\n"))).await {
+        let text = format!("[LANE_EVENT]\n{}", lines.join("\n"));
+        if !admit(session, text, selected.is_empty()).await {
             continue;
         }
         tracing::info!(lead_session_key = %target, events = all_ids.len(), "lane event admitted to lead turn");
@@ -773,7 +774,7 @@ mod tests {
             pool,
             &crate::supervisor::SupervisorRuntime::of_test_thread(),
             now,
-            |_, text| {
+            |_, text, _| {
                 turns.push(text);
                 async { true }
             },
@@ -896,7 +897,7 @@ mod tests {
             &pool,
             &crate::supervisor::SupervisorRuntime::of_test_thread(),
             chrono::Utc::now(),
-            move |key, text| {
+            move |key, text, _| {
                 record.lock().unwrap().push((key.storage_key(), text));
                 async { true }
             },
@@ -939,7 +940,7 @@ mod tests {
             &pool,
             &crate::supervisor::SupervisorRuntime::of_test_thread(),
             chrono::Utc::now(),
-            |_, _| async { false },
+            |_, _, _| async { false },
         )
         .await
         .unwrap();
@@ -992,7 +993,7 @@ mod tests {
             &pool,
             &crate::supervisor::SupervisorRuntime::of_test_thread(),
             now,
-            |_, _| async { true },
+            |_, _, _| async { true },
         )
         .await
         .unwrap();
@@ -1004,7 +1005,7 @@ mod tests {
             &pool,
             &crate::supervisor::SupervisorRuntime::of_test_thread(),
             later,
-            move |_, text| {
+            move |_, text, _| {
                 *record.lock().unwrap() = text;
                 async { true }
             },
@@ -1035,7 +1036,7 @@ mod tests {
             &pool,
             &crate::supervisor::SupervisorRuntime::of_test_thread(),
             later + chrono::Duration::seconds(31),
-            |_, _| async { true },
+            |_, _, _| async { true },
         )
         .await
         .unwrap();
@@ -1068,7 +1069,7 @@ mod tests {
             &pool,
             &crate::supervisor::SupervisorRuntime::of_test_thread(),
             chrono::Utc::now(),
-            move |_, text| {
+            move |_, text, _| {
                 *record.lock().unwrap() = text;
                 async { true }
             },
@@ -1105,7 +1106,7 @@ mod tests {
             &pool,
             &crate::supervisor::SupervisorRuntime::of_test_thread(),
             now,
-            move |key, text| {
+            move |key, text, _| {
                 record.lock().unwrap().push((key.storage_key(), text));
                 async { true }
             },
@@ -1155,7 +1156,7 @@ mod tests {
             &pool,
             &crate::supervisor::SupervisorRuntime::of_test_thread(),
             start,
-            |_, _| async { true },
+            |_, _, _| async { true },
         )
         .await
         .unwrap();
@@ -1171,7 +1172,7 @@ mod tests {
             &pool,
             &crate::supervisor::SupervisorRuntime::of_test_thread(),
             again,
-            |_, _| async { true },
+            |_, _, _| async { true },
         )
         .await
         .unwrap();
@@ -1198,7 +1199,7 @@ mod tests {
             &pool,
             &crate::supervisor::SupervisorRuntime::of_test_thread(),
             other,
-            move |_, text| {
+            move |_, text, _| {
                 *record.lock().unwrap() = text;
                 async { true }
             },
@@ -1230,7 +1231,7 @@ mod tests {
             &pool,
             &crate::supervisor::SupervisorRuntime::of_test_thread(),
             now,
-            |_, body| {
+            |_, body, _| {
                 admitted_bodies.push(body);
                 async { true }
             },

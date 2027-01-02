@@ -28,12 +28,13 @@ type RawRow = (
         Option<i64>,
         i64,
         Option<i64>,
+        Option<i64>,
     ),
 );
 
 const ROW_SQL: &str = "SELECT run, backend, ended, run_started_at_ms, last_progress_at_ms, reminders_sent,
     stall_alerted, ceiling_reported, waiting_on_owner, deadline_at_ms, wall_ceiling_min, token_ceiling,
-    cost_ceiling_micros, stuck_alerted, fingerprint_at_ms FROM lane_oversight WHERE lane_key = ?";
+    cost_ceiling_micros, stuck_alerted, fingerprint_at_ms, clocks_stopped_at_ms FROM lane_oversight WHERE lane_key = ?";
 
 type FlatRow = (
     i64,
@@ -51,24 +52,25 @@ type FlatRow = (
     Option<i64>,
     i64,
     Option<i64>,
+    Option<i64>,
 );
 
 fn split(flat: FlatRow) -> RawRow {
-    let (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o) = flat;
-    ((a, b, c, d, e, f, g, h, i), (j, k, l, m, n, o))
+    let (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p) = flat;
+    ((a, b, c, d, e, f, g, h, i), (j, k, l, m, n, o, p))
 }
 
 fn row_of(raw: RawRow) -> Row {
     let (
         (run, backend, ended, started, progress, reminders, stall, ceiling, waiting),
-        (deadline_at, wall, tokens, cost, stuck, fingerprint_at),
+        (deadline_at_ms, wall, tokens, cost, stuck, fingerprint_at, stopped_at_ms),
     ) = raw;
     Row {
         run,
         backend: Backend::parse(&backend),
         ended: ended != 0,
-        deadline_at_ms: deadline_at.filter(|at| *at >= 0),
-        stopped_at_ms: deadline_at.filter(|at| *at < 0).map(|at| -at),
+        deadline_at_ms,
+        stopped_at_ms,
         snapshot: Snapshot {
             run_started_at_ms: started,
             last_progress_at_ms: progress,
@@ -123,6 +125,7 @@ pub async fn ensure_run_in(
 }
 
 /// Starts a new run of `lane` with the ceilings set at open: a fresh quiet clock and evidence set.
+#[cfg(any(test, feature = "test-support"))]
 pub async fn start_run(
     pool: &SqlitePool,
     lane: &str,
@@ -135,7 +138,7 @@ pub async fn start_run(
          VALUES(?, 1, ?, ?, ?, ?, ?)
          ON CONFLICT(lane_key) DO UPDATE SET run = run + 1, run_started_at_ms = excluded.run_started_at_ms,
              last_progress_at_ms = excluded.last_progress_at_ms, reminders_sent = 0, stall_alerted = 0,
-             ceiling_reported = 0, waiting_on_owner = 0, ended = 0, deadline_at_ms = NULL,
+             ceiling_reported = 0, waiting_on_owner = 0, ended = 0, deadline_at_ms = NULL, clocks_stopped_at_ms = NULL,
              stuck_alerted = 0, fingerprint = NULL, fingerprint_at_ms = NULL,
              wall_ceiling_min = excluded.wall_ceiling_min, token_ceiling = excluded.token_ceiling,
              cost_ceiling_micros = excluded.cost_ceiling_micros, token_allowance = NULL,
@@ -193,7 +196,7 @@ pub(super) async fn stop_clocks_except(
 ) -> Result<()> {
     let going: Vec<String> = sqlx::query_scalar(
         "SELECT lane_key FROM lane_oversight
-          WHERE ended = 0 AND (deadline_at_ms IS NULL OR deadline_at_ms >= 0)",
+          WHERE ended = 0 AND clocks_stopped_at_ms IS NULL",
     )
     .fetch_all(pool)
     .await?;
@@ -234,8 +237,9 @@ pub(super) async fn note_pass(pool: &SqlitePool, now_ms: i64) -> Result<Vec<Appl
         None => release_ceiling_holds_in(&mut tx, now_ms).await?,
         Some(last) if now_ms - last > 2 * PASS_NOTED_MS => {
             sqlx::query(
-                "UPDATE lane_oversight SET deadline_at_ms = -MAX(?, run_started_at_ms)
-                  WHERE ended = 0 AND (deadline_at_ms IS NULL OR deadline_at_ms >= 0)",
+                "UPDATE lane_oversight
+                    SET clocks_stopped_at_ms = MAX(?, run_started_at_ms), deadline_at_ms = NULL
+                  WHERE ended = 0 AND clocks_stopped_at_ms IS NULL",
             )
             .bind(last)
             .execute(&mut *tx)
@@ -302,7 +306,7 @@ async fn release_ceiling_hold(
     sqlx::query(
         "UPDATE lane_oversight SET run_started_at_ms = ?1, last_progress_at_ms = ?1,
                 fingerprint = NULL, fingerprint_at_ms = NULL, ceiling_reported = 0,
-                deadline_at_ms = NULL
+                deadline_at_ms = NULL, clocks_stopped_at_ms = NULL
           WHERE lane_key = ?2",
     )
     .bind(now_ms)
@@ -328,6 +332,7 @@ pub(super) async fn rearm_ceiling(
     let mut tx = pool.begin_write().await?;
     sqlx::query(
         "UPDATE lane_oversight SET ceiling_reported = 0, run_started_at_ms = ?1, deadline_at_ms = NULL,
+             clocks_stopped_at_ms = NULL,
              token_allowance = COALESCE(token_allowance, token_ceiling),
              token_ceiling = CASE WHEN token_ceiling <= ?2
                  THEN ?2 + COALESCE(token_allowance, token_ceiling) ELSE token_ceiling END,
@@ -356,11 +361,11 @@ pub(super) async fn restart_clocks(pool: &SqlitePool, lane: &str, now_ms: i64) -
     let mut tx = pool.begin_write().await?;
     sqlx::query(
         "UPDATE lane_oversight SET
-             run_started_at_ms = MIN(?1, run_started_at_ms + ?1 + deadline_at_ms),
-             last_progress_at_ms = MIN(?1, last_progress_at_ms + ?1 + deadline_at_ms),
-             fingerprint_at_ms = MIN(?1, fingerprint_at_ms + ?1 + deadline_at_ms),
-             deadline_at_ms = NULL
-          WHERE lane_key = ?2 AND deadline_at_ms < 0",
+             run_started_at_ms = MIN(?1, run_started_at_ms + ?1 - clocks_stopped_at_ms),
+             last_progress_at_ms = MIN(?1, last_progress_at_ms + ?1 - clocks_stopped_at_ms),
+             fingerprint_at_ms = MIN(?1, fingerprint_at_ms + ?1 - clocks_stopped_at_ms),
+             clocks_stopped_at_ms = NULL
+          WHERE lane_key = ?2 AND clocks_stopped_at_ms IS NOT NULL",
     )
     .bind(now_ms)
     .bind(lane)

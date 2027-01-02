@@ -1,11 +1,11 @@
 //! Moves a seeded goal the way production does: by commands to the work store.
 
 use ferryx_hub::supervisor::{
-    claim_moved, dispatches_of, goal_of, Dispatch, DispatchState, Receipt, RunState,
-    SupervisorError, SupervisorGoal, SupervisorRuntime,
+    claim_moved, dispatches_of, Dispatch, DispatchState, Receipt, SupervisorError,
+    SupervisorRuntime,
 };
 use ferryx_hub_work::store::{self, Applied, Context, StoreError};
-use ferryx_hub_work::{Attempt, BlockKind, Command, NotSentReason, Phase, RunOutcome, Work};
+use ferryx_hub_work::{Attempt, Command, NotSentReason, Phase, RunOutcome, Work};
 use sqlx::SqlitePool;
 
 pub async fn load(pool: &SqlitePool, goal_id: &str) -> Work {
@@ -130,62 +130,9 @@ pub async fn pause(pool: &SqlitePool, goal_id: &str) {
     command(pool, goal_id, Command::Pause { revision }).await;
 }
 
-/// Puts a goal in the state a test needs, by the command production would use to get there.
-/// The arguments are those of the transition the test used to write directly.
-pub async fn transition_goal(
-    pool: &SqlitePool,
-    goal_id: &str,
-    to: RunState,
-    detail: Option<&str>,
-) -> Result<SupervisorGoal, SupervisorError> {
+pub async fn resume(pool: &SqlitePool, goal_id: &str) {
     let revision = load(pool, goal_id).await.revision;
-    let hold = |kind| Command::OpenBlock {
-        kind,
-        reference: None,
-        detail: detail.map(str::to_owned),
-    };
-    let current = goal_of(pool, goal_id).await?.expect("the goal");
-    if current.run_state == to {
-        return Ok(current);
-    }
-    if current.run_state == RunState::Paused && to != RunState::Cancelled {
-        // Resuming keeps the goal in the phase it was paused in.
-        command(pool, goal_id, Command::Resume { revision }).await;
-        return Ok(goal_of(pool, goal_id).await?.expect("the goal"));
-    }
-    if current.run_state == RunState::AwaitingOwner && to != RunState::Cancelled {
-        let retry = Command::Retry {
-            revision,
-            grant_present: true,
-        };
-        command(pool, goal_id, retry).await;
-        return Ok(goal_of(pool, goal_id).await?.expect("the goal"));
-    }
-    match to {
-        RunState::Paused => pause(pool, goal_id).await,
-        RunState::Degraded => command(pool, goal_id, hold(BlockKind::SetupMissing)).await,
-        RunState::AwaitingOwner => command(pool, goal_id, hold(BlockKind::OwnerDecision)).await,
-        RunState::Cancelled => cancel(pool, goal_id).await,
-        RunState::Running => {
-            start(pool, goal_id, &format!("run-{goal_id}"), "pane-seeded").await;
-        }
-        RunState::Verifying => {
-            if load(pool, goal_id).await.attempt().is_none() {
-                start(pool, goal_id, &format!("run-{goal_id}"), "pane-seeded").await;
-            }
-            succeed(pool, goal_id).await;
-        }
-        RunState::Completed => complete(pool, goal_id).await,
-        RunState::Ready => {
-            let retry = Command::Retry {
-                revision,
-                grant_present: true,
-            };
-            command(pool, goal_id, retry).await;
-        }
-        other => panic!("no command leads to {other:?}"),
-    }
-    Ok(goal_of(pool, goal_id).await?.expect("the goal"))
+    command(pool, goal_id, Command::Resume { revision }).await;
 }
 
 fn invalid(why: impl std::fmt::Display) -> SupervisorError {

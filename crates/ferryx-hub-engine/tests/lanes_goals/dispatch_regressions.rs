@@ -33,7 +33,7 @@ impl Fixture {
             &self.pool,
             &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
             self.now,
-            |_, _| async { true },
+            |_, _, _| async { true },
         )
         .await
         .unwrap()
@@ -64,7 +64,7 @@ impl Fixture {
                 &self.pool,
                 &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
                 now,
-                |_, _| async { true },
+                |_, _, _| async { true },
             )
             .await
             .unwrap();
@@ -83,7 +83,7 @@ impl Fixture {
             &self.pool,
             &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
             now.max(urgent_at),
-            |_, _| async { true },
+            |_, _, _| async { true },
         )
         .await
         .unwrap();
@@ -174,7 +174,7 @@ async fn quiet_events_ride_on_the_next_waking_turn() {
         &fixture.pool,
         &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
         fixture.now,
-        |_, text| {
+        |_, text, _| {
             heard = text;
             async { true }
         },
@@ -247,7 +247,7 @@ async fn a_delivered_item_left_open_is_listed_once_more_then_closed_unanswered()
             &fixture.pool,
             &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
             later,
-            |_, _| async { true }
+            |_, _, _| async { true }
         )
         .await
         .unwrap(),
@@ -306,7 +306,7 @@ async fn an_undelivered_action_loop_item_is_not_listed_twice() {
             &fixture.pool,
             &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
             later,
-            |_, _| async { false }
+            |_, _, _| async { false }
         )
         .await
         .unwrap(),

@@ -360,6 +360,78 @@ async fn contents(path: &Path) -> Vec<String> {
     rows
 }
 
+/// The old build kept "pause this session" and the stopped clocks of a run outside the goal.
+#[tokio::test]
+async fn work_core_converts_session_pauses_and_stopped_clocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = old_states::named();
+    let path = stopped(dir.path(), &cases).await;
+    let of = |name: &str| goal_id(cases.iter().position(|c| c.name == name).unwrap());
+    let old = storage::connect_existing(&path).await.unwrap();
+    for name in ["running", "owner pause of running", "completed"] {
+        sqlx::query("INSERT INTO hub_meta(key, value) VALUES('supervisor_owned_pause:' || ?, '1')")
+            .bind(of(name))
+            .execute(&old)
+            .await
+            .unwrap();
+    }
+    for (lane, deadline) in [("stopped", -5_000), ("due", 7_000)] {
+        sqlx::query(
+            "INSERT INTO lane_oversight(lane_key, run, run_started_at_ms, last_progress_at_ms,
+                                        deadline_at_ms) VALUES(?, 1, 1, 1, ?)",
+        )
+        .bind(lane)
+        .bind(deadline)
+        .execute(&old)
+        .await
+        .unwrap();
+    }
+    storage::close_fully(&old).await;
+
+    let pool = storage::connect_for_hub(&path).await.expect("converted");
+
+    for (name, pauses, shown) in [
+        ("running", 1, "paused"),
+        ("owner pause of running", 1, "paused"),
+        ("completed", 0, "completed"),
+    ] {
+        let found: (i64, String) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM work_blocks b JOIN work_outbox o USING(notice_key)
+                      WHERE b.goal_id = g.goal_id AND b.kind = 'owner_pause'
+                        AND b.closed_at_ms IS NULL), run_state
+               FROM supervisor_goals g WHERE goal_id = ?",
+        )
+        .bind(of(name))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(found, (pauses, shown.to_owned()), "{name}");
+    }
+    assert_eq!(
+        number(
+            &pool,
+            "SELECT count(*) FROM hub_meta WHERE key LIKE 'supervisor_owned_pause:%'"
+        )
+        .await,
+        0
+    );
+    let clocks: Vec<(String, Option<i64>, Option<i64>)> = sqlx::query_as(
+        "SELECT lane_key, deadline_at_ms, clocks_stopped_at_ms FROM lane_oversight
+          WHERE lane_key IN ('due', 'stopped') ORDER BY lane_key",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        clocks,
+        [
+            ("due".to_owned(), Some(7_000), None),
+            ("stopped".to_owned(), None, Some(5_000)),
+        ]
+    );
+    storage::close_fully(&pool).await;
+}
+
 #[tokio::test]
 async fn work_core_opener_beside_the_old_hub_is_refused_and_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();

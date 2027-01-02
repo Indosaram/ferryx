@@ -248,7 +248,7 @@ impl SystemTurns {
     /// (`Reply::Report`); a turn that fails reports the events as received. Returns the batches
     /// the route took.
     pub async fn tick(&self, now: chrono::DateTime<chrono::Utc>) -> crate::Result<usize> {
-        crate::lanes::dispatch::dispatch_tick(&self.pool, &self.runtime, now, |key, text| {
+        crate::lanes::dispatch::dispatch_tick(&self.pool, &self.runtime, now, |key, text, _| {
             let route = Arc::clone(&self.route);
             let urgent = key.storage_key() == self.lead;
             async move { submit_events(&route, key, urgent, text).await }
@@ -413,9 +413,8 @@ pub async fn relay_without_engine(
     )
     .fetch_all(pool)
     .await?;
-    let delivered = crate::lanes::dispatch::dispatch_tick(pool, rt, now, |key, text| async move {
-        // A tick's text opens with this when no event of the batch would start a turn by itself.
-        if text.starts_with("[LANE_EVENT]\n[QUIET_EVENTS]\n") {
+    let delivered = crate::lanes::dispatch::dispatch_tick(pool, rt, now, |key, text, quiet| async move {
+        if quiet {
             return false;
         }
         let urgent = key.storage_key() == lead;
