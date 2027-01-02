@@ -491,7 +491,9 @@ async fn any_one_client_showing_the_panel_is_enough_and_a_stale_report_is_not() 
     assert!(state.panel_shown(now), "the tablet still shows the panel");
     assert!(state
         .panel_presence
-        .shown(now + PANEL_PRESENCE_STALE - Duration::from_secs(1), |_| true));
+        .shown(now + PANEL_PRESENCE_STALE - Duration::from_secs(1), |_| {
+            true
+        }));
     assert!(
         !state
             .panel_presence
