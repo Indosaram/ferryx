@@ -1,5 +1,5 @@
 import { composeJamoRuns } from "../../../ui/src/remote/hangulComposition";
-import { applyGridFrame, parseGridFrame, type TerminalGridState } from "../../../ui/src/remote/terminalGridProtocol";
+import { applyGridFrame, parseGridFrame, type TerminalGridState } from "../../../packages/remote-core/src/terminalGridProtocol";
 import frames from "./fixtures/frames.json";
 import hangul from "./fixtures/hangul.json";
 

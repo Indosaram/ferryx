@@ -1,5 +1,5 @@
 import { useRef, useState } from "react";
-import { ScrollView, StyleSheet, View } from "react-native";
+import { ScrollView, StyleSheet, View, type ViewStyle } from "react-native";
 
 import { strings } from "../../strings";
 import { type MenuAction, MenuButton, space, useTheme } from "../../ui";
@@ -85,7 +85,7 @@ function ArrowKey({ arrow, icon, onKey }: { arrow: Arrow; icon: (typeof ARROWS)[
   );
 }
 
-export function ModifierKey({ name, modifiers, onModifiers, style }: Pick<DockActions, "modifiers" | "onModifiers"> & { name: Modifier; style?: typeof styles.fill }) {
+export function ModifierKey({ name, modifiers, onModifiers, style }: Pick<DockActions, "modifiers" | "onModifiers"> & { name: Modifier; style?: ViewStyle }) {
   const tappedAt = useRef(-Infinity);
   const state = modifiers[name];
   const say = strings.terminal.dock;

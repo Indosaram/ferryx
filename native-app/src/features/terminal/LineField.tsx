@@ -1,4 +1,4 @@
-import { type Ref, useRef, useState } from "react";
+import { type ComponentRef, type Ref, useRef, useState } from "react";
 import { StyleSheet, TextInput, View } from "react-native";
 
 import { LineKeys } from "../../../modules/ferryx-terminal";
@@ -7,7 +7,7 @@ import { IconButton, radius, space, type, useTheme } from "../../ui";
 import { keepLineDraft, lineDraft } from "./drafts";
 
 export type LineFieldProps = {
-  readonly ref?: Ref<TextInput>;
+  readonly ref?: Ref<ComponentRef<typeof TextInput>>;
   readonly sessionId: string;
   readonly onSend: (line: string) => void;
   readonly onFocused: (focused: boolean) => void;

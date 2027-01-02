@@ -1,6 +1,6 @@
 import { useIsFocused } from "@react-navigation/native";
 import { randomUUID } from "expo-crypto";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type ComponentRef, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Linking, StyleSheet, type TextInput, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -66,7 +66,7 @@ export function Terminal({ link, target, onCustomizeKeys, onNeighbour, onBackToC
   const [config, saveConfig] = useDockConfig();
 
   const terminal = useRef<TerminalRef>(null);
-  const field = useRef<TextInput>(null);
+  const field = useRef<ComponentRef<typeof TextInput>>(null);
   const [modes, setModes] = useState({ bracketedPaste: false, search: false });
   const [modifiers, setModifiers] = useModifiers();
   const [notice, setNotice] = useNotice();

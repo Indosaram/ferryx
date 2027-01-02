@@ -28,7 +28,7 @@ async function terminal(target: TerminalTarget, { refuse, followsHost }: { refus
   );
   await settle();
   const socket = () => live().sockets.at(-1)!;
-  const sent = (type?: string, from: FakeSocket = socket()) => from.sent.map((text) => JSON.parse(text)).filter((message) => type === undefined || message.type === type);
+  const sent = (type?: string, from: FakeSocket = socket()) => from.sent.map((text) => (text.startsWith("{") ? JSON.parse(text) : { type: "write", data: text })).filter((message) => type === undefined || message.type === type);
   return {
     session, clock, shown, ready, searched, live, socket, sent,
     say: (...messages: (object | string)[]) => messages.forEach((message) => socket().say(message)),
