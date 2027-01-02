@@ -136,6 +136,22 @@ test("Android's navigation bar buttons contrast with the app's appearance when i
   platform.restore();
 });
 
+test("Android's bars are told again after the switch was drawn", async () => {
+  const platform = jest.replaceProperty(Platform, "OS", "android");
+  const frames: FrameRequestCallback[] = [];
+  const request = jest.spyOn(globalThis, "requestAnimationFrame").mockImplementation((frame) => frames.push(frame));
+  const { result } = await openTheme();
+  await act(() => result.current.setMode("light"));
+  const [statusBar, buttons] = [jest.mocked(setStatusBarStyle), jest.mocked(NavigationBar.setStyle)];
+  statusBar.mockClear();
+  buttons.mockClear();
+  for (let drawn = 0; drawn < 2; drawn += 1) for (const frame of frames.splice(0)) frame(0);
+  expect(statusBar.mock.calls.map(([style]) => style).slice(-2)).toEqual(["light", "dark"]);
+  expect(buttons.mock.calls.map(([style]) => style).slice(-2)).toEqual(["light", "dark"]);
+  request.mockRestore();
+  platform.restore();
+});
+
 test.each([
   ["cut off", broken],
   ["with a color that is none", unknownColor],
