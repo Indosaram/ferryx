@@ -5,7 +5,7 @@ import * as api from "../../api";
 import type { CalendarEvent } from "../../types";
 import { Button } from "../ui/Button";
 import { Badge } from "../ui/Badge";
-import { useToast } from "../ui/Toast";
+import { errorToastMessage, useToast } from "../ui/Toast";
 import { isMailRsvpReplyQueued } from "../../mail_errors";
 import { parseAllDayDate } from "../../utils/calendarDate";
 import { mailIntlLocale } from "../ui/utils";
@@ -117,7 +117,7 @@ export function CalendarInviteCard({ emailId, accountId, bodyText, bodyHtml }: C
         toast("info", t("calendar.rsvpToast.queuedTitle"), t("calendar.rsvpToast.queuedDescription", { summary: event.summary }));
         return;
       }
-      toast("error", err instanceof Error ? err.message : t("calendar.rsvpFailed", "RSVP failed"));
+      toast("error", errorToastMessage(err, t("calendar.rsvpFailed", "RSVP failed")));
     } finally {
       setLoadingRsvp(null);
     }

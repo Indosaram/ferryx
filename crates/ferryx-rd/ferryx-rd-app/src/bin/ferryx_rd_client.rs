@@ -11,13 +11,15 @@ use std::{
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use ferryx_rd_app::{
+    agent_error_reason,
     agent_input::{
         CursorOverlay, CursorSnapshot, ExtendedScreenInfo, FrameMetadata, MonitorInfo, ScreenInfo,
     },
-    agent_server::{AgentServer, AgentServerBackend},
+    agent_server::{AgentServer, AgentServerBackend, PartialSendError},
+    backend_error_message,
     mcp_server::run_mcp_stdio_until,
-    ClientSession, CursorState, LatencyRecorder, PairingRecord, PairingStore, ReceiverSnapshot,
-    SessionConfig, SessionEvent,
+    AgentErrorReason, AgentFailure, AgentSurface, ClientSession, CursorState, LatencyRecorder,
+    PairingRecord, PairingStore, ReceiverSnapshot, SessionConfig, SessionEvent,
 };
 use ferryx_rd_decode::HevcDecoder;
 use ferryx_rd_proto::{
@@ -143,6 +145,11 @@ struct Cli {
     /// the host, applying host updates locally with echo suppression (macOS).
     #[arg(long)]
     watch_clipboard: bool,
+
+    /// On failure, print the error as one JSON line on stderr
+    /// (`{"ok":false,"error":...,"reason":...,"next":[...]}`) instead of text.
+    #[arg(long)]
+    json: bool,
 }
 
 impl std::fmt::Debug for Cli {
@@ -184,6 +191,7 @@ impl std::fmt::Debug for Cli {
                 &self.clipboard_send.as_ref().map(String::len),
             )
             .field("watch_clipboard", &self.watch_clipboard)
+            .field("json", &self.json)
             .finish()
     }
 }
@@ -363,26 +371,40 @@ impl AgentServerBackend for ClientBackend {
                 let pairing_id = self
                     .pairing_id
                     .as_deref()
-                    .ok_or_else(|| error.to_string())?;
-                self.session
-                    .reconnect(pairing_id)
-                    .map_err(|retry| format!("{error}; reconnect failed: {retry}"))?;
+                    .ok_or_else(|| backend_error_message(&error))?;
+                self.session.reconnect(pairing_id).map_err(|retry| {
+                    format!(
+                        "{}; reconnect failed: {retry}",
+                        backend_error_message(&error)
+                    )
+                })?;
                 self.session
                     .send_input(event)
-                    .map_err(|retry| retry.to_string())
+                    .map_err(|retry| backend_error_message(&retry))
             }
-            Err(error) => Err(error.to_string()),
+            Err(error) => Err(backend_error_message(&error)),
         }
     }
 
-    fn send_unicode_text(&self, text: &str, pos: (f32, f32)) -> std::result::Result<usize, String> {
+    fn send_unicode_text(
+        &self,
+        text: &str,
+        pos: (f32, f32),
+    ) -> std::result::Result<usize, PartialSendError> {
         if !self.is_session_alive() {
-            return Err("RD_SESSION_DISCONNECTED: remote desktop session ended".into());
+            return Err(AgentFailure::session_closed().message.into());
         }
-        self.session
-            .send_unicode_text_at(text, pos.0, pos.1)
-            .map(|()| text.chars().count().max(1))
-            .map_err(|e| e.to_string())
+        let mut applied = 0;
+        match self
+            .session
+            .send_unicode_text_counted(text, pos.0, pos.1, &mut applied)
+        {
+            Ok(()) => Ok(applied),
+            Err(error) => Err(PartialSendError {
+                applied,
+                message: backend_error_message(&error),
+            }),
+        }
     }
 
     fn get_screen_info(&self) -> ScreenInfo {
@@ -475,7 +497,7 @@ impl AgentServerBackend for ClientBackend {
         }
         self.session
             .send_clipboard_text(text.to_owned())
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| backend_error_message(&e))?;
         if let Ok(mut live) = self.live_screen.write() {
             live.last_clipboard = Some(text.to_owned());
         }
@@ -497,7 +519,7 @@ impl AgentServerBackend for ClientBackend {
                 display_index,
                 bitrate: 0,
             })
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| backend_error_message(&e))?;
         let guard = self.display_cond.0.lock().unwrap();
         let _ = self
             .display_cond
@@ -626,6 +648,7 @@ mod continuity_tests {
                     width: 2,
                     height: 2,
                     is_key_frame: key,
+                    screen_idle: false,
                     total_chunks: 1,
                     total_size: 1,
                 },
@@ -763,8 +786,67 @@ fn main() -> Result<()> {
         )
         .init();
 
-    let cli = Cli::parse();
-    run_client(cli)
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        if error.use_stderr() && std::env::args_os().any(|arg| arg == "--json") {
+            let failure = AgentFailure::new(AgentErrorReason::InvalidRequest, error.to_string());
+            eprintln!("{}", failure_json(&failure));
+            std::process::exit(error.exit_code());
+        }
+        error.exit()
+    });
+    let json = cli.json;
+    match run_client(cli) {
+        Err(error) if json => {
+            eprintln!("{}", failure_json(&failure_from_error(&error)));
+            std::process::exit(1);
+        }
+        result => result,
+    }
+}
+
+/// The reason comes from the first typed error in the chain; the text is the whole chain.
+fn failure_from_error(error: &anyhow::Error) -> AgentFailure {
+    let reason = error
+        .chain()
+        .find_map(|cause| {
+            cause
+                .downcast_ref::<AgentFailure>()
+                .map(|failure| failure.reason)
+                .or_else(|| {
+                    cause
+                        .downcast_ref::<ferryx_rd_app::SessionError>()
+                        .map(agent_error_reason)
+                })
+        })
+        .unwrap_or(AgentErrorReason::BackendError);
+    AgentFailure::new(reason, format!("{error:#}"))
+}
+
+fn failure_json(failure: &AgentFailure) -> String {
+    #[derive(serde::Serialize)]
+    struct Failure<'a> {
+        ok: bool,
+        error: &'a str,
+        #[serde(flatten)]
+        body: ferryx_rd_app::AgentErrorBody,
+    }
+    serde_json::json!(Failure {
+        ok: false,
+        error: &failure.message,
+        body: failure.body(AgentSurface::Cli),
+    })
+    .to_string()
+}
+
+/// Ends the process without the normal session cleanup, as a rejected stream option always has.
+fn exit_unsupported(json: bool, message: String) -> ! {
+    if json {
+        let failure = AgentFailure::new(AgentErrorReason::Unsupported, message);
+        eprintln!("{}", failure_json(&failure));
+    } else {
+        eprintln!("{message}");
+    }
+    std::process::exit(1);
 }
 
 fn run_client(mut cli: Cli) -> Result<()> {
@@ -884,7 +966,11 @@ fn run_client(mut cli: Cli) -> Result<()> {
                     .reconnect(pairing_id)
                     .context("reconnect with stored pairing failed")?
             } else {
-                bail!("either --pin, --psk-hex, or --pairing-id must be provided");
+                return Err(AgentFailure::new(
+                    AgentErrorReason::PairingRequired,
+                    "either --pin, --psk-hex, or --pairing-id must be provided",
+                )
+                .into());
             }
         }
         (Some(_), Some(_)) => {
@@ -1382,8 +1468,10 @@ fn run_client(mut cli: Cli) -> Result<()> {
                         ))?;
                     }
                     ControlMessage::StreamConfigReject(reject) => {
-                        eprintln!("stream options rejected: {}", reject.message);
-                        std::process::exit(1);
+                        exit_unsupported(
+                            cli.json,
+                            format!("stream options rejected: {}", reject.message),
+                        );
                     }
                     _ => {}
                 },
@@ -1474,8 +1562,10 @@ fn run_client(mut cli: Cli) -> Result<()> {
                                         .map(|s| s.host_supports_stream_options)
                                         .unwrap_or(false);
                                     if !host_supports_options {
-                                        eprintln!("host does not support stream options");
-                                        std::process::exit(1);
+                                        exit_unsupported(
+                                            cli.json,
+                                            "host does not support stream options".to_string(),
+                                        );
                                     }
                                     let scale_val = cli.scale.unwrap_or(1.0);
                                     let scale_permille =
@@ -1654,7 +1744,11 @@ fn run_client(mut cli: Cli) -> Result<()> {
     cleanup_result?;
 
     if !reached_target && cli.deadline_expired(start_time.elapsed()) {
-        bail!("timeout expired before decoding requested frames (got {decoded_frames}/{target_frames})");
+        return Err(AgentFailure::new(
+            AgentErrorReason::Timeout,
+            format!("timeout expired before decoding requested frames (got {decoded_frames}/{target_frames})"),
+        )
+        .into());
     }
 
     Ok(())
@@ -1824,6 +1918,24 @@ mod pipeline_tests {
     }
 
     #[test]
+    fn json_failure_names_the_reason_behind_the_context() {
+        let error = anyhow::Error::new(ferryx_rd_app::SessionError::PairingNotFound("p1".into()))
+            .context("reconnect with stored pairing failed");
+        let json: serde_json::Value =
+            serde_json::from_str(&failure_json(&failure_from_error(&error))).unwrap();
+        assert_eq!(json["ok"], false);
+        assert_eq!(
+            json["error"],
+            "reconnect with stored pairing failed: pairing record p1 was not found"
+        );
+        assert_eq!(json["reason"], "pairing_required");
+        assert!(!json["next"].as_array().unwrap().is_empty());
+
+        let untyped = failure_from_error(&anyhow::anyhow!("plain"));
+        assert_eq!(untyped.reason, AgentErrorReason::BackendError);
+    }
+
+    #[test]
     fn agent_default_has_no_deadline() {
         let cli = Cli::parse_from(["ferryx-rd-client", "--host", "fixture", "--mcp"]);
         assert_eq!(
@@ -1904,6 +2016,7 @@ mod pipeline_tests {
                     width: 2,
                     height: 2,
                     is_key_frame: key,
+                    screen_idle: false,
                     total_chunks: 1,
                     total_size: 1,
                 },

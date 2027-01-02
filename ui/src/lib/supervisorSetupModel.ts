@@ -3,6 +3,7 @@
 // `GET /api/v1/supervisor/setup`), what it means for the person, and the next action to offer.
 // Pure: no Tauri or transport imports, so the phone bundle can use it.
 import { SUPERVISOR_SETUP_BANNER_DISMISSED_STORAGE_KEY } from "./storageKeys";
+import { userFacingError } from "./userFacingError";
 
 export const SETUP_NEXT_ACTIONS = [
   "unsupported_platform",
@@ -46,7 +47,9 @@ export type SetupStatus = {
 
 /** What to tell the person about a refused setup call. */
 export function setupErrorText(error: { code: string; message: string }): string {
-  return `${error.code}: ${error.message}`;
+  return userFacingError(error, {
+    lead: "Couldn't update supervisor setup.",
+  });
 }
 
 /** One registered local project handed to setup for mapping. */
@@ -173,10 +176,12 @@ export function parseAdoptAll(raw: unknown): AdoptAllResult {
 /** One line summarising an adopt-all answer. */
 export function adoptSummary(result: Extract<AdoptAllResult, { kind: "ok" }>): string {
   const handed = result.adopted.length;
-  const head = handed === 0 ? "No jobs were handed over." : `Handed ${handed} job${handed === 1 ? "" : "s"} to the supervisor.`;
+  const head =
+    handed === 0
+      ? "No jobs were handed over."
+      : `Handed ${handed} job${handed === 1 ? "" : "s"} to the supervisor.`;
   if (result.refused.length === 0) return head;
-  const codes = [...new Set(result.refused.map((row) => row.code))].join(", ");
-  return `${head} ${result.refused.length} could not be handed over (${codes}).`;
+  return `${head} ${result.refused.length} could not be handed over.`;
 }
 
 /**
@@ -255,22 +260,34 @@ function plural(n: number, one: string, many = `${one}s`): string {
 
 function coreRow(status: SetupStatus): SetupChecklistRow {
   const base = { id: "core" as const, label: "Supervisor core" };
-  const { harness, available, reason, fallback } = status.core;
+  const { harness, available, fallback } = status.core;
   const answers = fallback ? `; ${fallback} answers meanwhile` : "";
   if (status.nextAction === "unsupported_platform") {
-    return { ...base, state: "blocked", detail: "No supervisor core can run on this computer" };
+    return {
+      ...base,
+      state: "blocked",
+      detail: "No supervisor core can run on this computer",
+    };
   }
   if (status.nextAction === "wait_core") return { ...base, state: "active", detail: "Starting" };
-  if (status.signInRequired) return { ...base, state: "blocked", detail: `Sign in to ${harness}${answers}` };
-  if (!available) return { ...base, state: "blocked", detail: `${reason ?? "Not available"}${answers}` };
-  if (!status.supervisorHealthy) return { ...base, state: "blocked", detail: status.fault?.code || "failing" };
+  if (status.signInRequired) {
+    return {
+      ...base,
+      state: "blocked",
+      detail: `Sign in to ${harness ?? "the agent"}${answers}`,
+    };
+  }
+  if (!available) return { ...base, state: "blocked", detail: `Not available${answers}` };
+  if (!status.supervisorHealthy) return { ...base, state: "blocked", detail: "Failing" };
   return { ...base, state: "done", detail: harness ?? "Ready" };
 }
 
 function modelRow(status: SetupStatus): SetupChecklistRow {
   const base = { id: "model" as const, label: "Model" };
   if (status.modelRequired) return { ...base, state: "blocked", detail: "Choose a model" };
-  if (!status.core.available) return { ...base, state: "pending", detail: status.coreModel ?? "Waits for the core" };
+  if (!status.core.available) {
+    return { ...base, state: "pending", detail: status.coreModel ?? "Waits for the core" };
+  }
   return { ...base, state: "done", detail: status.coreModel ?? "The harness's default" };
 }
 
@@ -280,9 +297,19 @@ function cutoverRow(status: SetupStatus): SetupChecklistRow {
   if (unifiedOpen && legacy === "stopped") return { ...base, state: "done", detail: "Done" };
   // A fresh install has no earlier job runner to stop: open intake is the whole cutover.
   if (unifiedOpen && !legacyHistory) return { ...base, state: "done", detail: "Taking requests" };
-  if (origin === "rollback") return { ...base, state: "pending", detail: "Rolled back; it will not cut over on its own" };
-  if (status.autoCutover && !unifiedOpen) return { ...base, state: "pending", detail: "waiting for the core" };
-  if (unifiedOpen) return { ...base, state: "pending", detail: "The earlier job runner is still on" };
+  if (origin === "rollback") {
+    return {
+      ...base,
+      state: "pending",
+      detail: "Rolled back; it will not cut over on its own",
+    };
+  }
+  if (status.autoCutover && !unifiedOpen) {
+    return { ...base, state: "pending", detail: "waiting for the core" };
+  }
+  if (unifiedOpen) {
+    return { ...base, state: "pending", detail: "The earlier job runner is still on" };
+  }
   return { ...base, state: "pending", detail: "Not yet" };
 }
 
@@ -308,22 +335,44 @@ export function setupChecklist(status: SetupStatus): SetupChecklistRow[] {
     const importing = status.nextAction === "import_memory";
     rows.push(
       lastAt !== null
-        ? { id: "memory", label: "Learned from your sessions", state: "done", detail: `${plural(sessions, "session")}, ${plural(turns, "note")}` }
-        : { id: "memory", label: "Learned from your sessions", state: importing ? "active" : "pending", detail: importing ? "Reading what you typed" : "Not yet" },
+        ? {
+            id: "memory",
+            label: "Learned from your sessions",
+            state: "done",
+            detail: `${plural(sessions, "session")}, ${plural(turns, "note")}`,
+          }
+        : {
+            id: "memory",
+            label: "Learned from your sessions",
+            state: importing ? "active" : "pending",
+            detail: importing ? "Reading what you typed" : "Not yet",
+          },
     );
   }
   rows.push(
     status.adoptable > 0
-      ? { id: "earlier_jobs", label: "Earlier jobs", state: "pending", detail: `${status.adoptable} can be handed over` }
-      : { id: "earlier_jobs", label: "Earlier jobs", state: "done", detail: "None waiting" },
+      ? {
+          id: "earlier_jobs",
+          label: "Earlier jobs",
+          state: "pending",
+          detail: `${status.adoptable} can be handed over`,
+        }
+      : {
+          id: "earlier_jobs",
+          label: "Earlier jobs",
+          state: "done",
+          detail: "None waiting",
+        },
   );
   return rows;
 }
 
 function faultDescription(status: SetupStatus): string {
-  const parts = [status.fault?.message, status.core.available ? null : status.core.reason];
-  if (status.fault?.code) parts.push(`Fault code: ${status.fault.code}`);
-  return parts.filter(Boolean).join(" ") || "Nothing is decided automatically until it is fixed.";
+  const lead = "Nothing is decided automatically until it is fixed.";
+  if (status.fault && (status.fault.code || status.fault.message)) {
+    return userFacingError(status.fault, { lead });
+  }
+  return lead;
 }
 
 /** The one thing to tell (and offer) the person for this setup state. */
@@ -335,18 +384,23 @@ export function actionFor(status: SetupStatus): SetupAction {
       return {
         kind,
         label: "The supervisor can't run on this computer",
-        description: `No supervisor core runs here. Run it on a macOS or Linux computer.${status.core.reason ? ` ${status.core.reason}` : ""}`,
+        description: "No supervisor core runs here. Run it on a macOS or Linux computer.",
         primary: null,
       };
     case "sign_in":
       return {
         kind,
         label: `Sign in to ${harness}`,
-        description: status.core.reason ?? `Sign in to ${harness} on this computer, then check again.`,
+        description: `Sign in to ${harness} on this computer, then check again.`,
         primary: null,
       };
     case "fix_core":
-      return { kind, label: "The supervisor core can't run", description: faultDescription(status), primary: null };
+      return {
+        kind,
+        label: "The supervisor core can't run",
+        description: faultDescription(status),
+        primary: null,
+      };
     case "choose_model":
       return {
         kind,
@@ -356,7 +410,12 @@ export function actionFor(status: SetupStatus): SetupAction {
       };
   }
   if (!status.supervisorHealthy) {
-    return { kind, label: "The supervisor is failing", description: faultDescription(status), primary: null };
+    return {
+      kind,
+      label: "The supervisor is failing",
+      description: faultDescription(status),
+      primary: null,
+    };
   }
   if (isRolledBack(status)) {
     return {

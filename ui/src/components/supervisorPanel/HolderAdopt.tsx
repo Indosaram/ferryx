@@ -2,6 +2,7 @@
 // here is adopting the goals of this computer's archived supervisor.
 import { cn } from '../../lib/cn';
 import { isStandbyRole, type ArchivedGoal, type SupervisorHubState } from '../../lib/supervisorModel';
+import { ErrorNote } from '../ui/ErrorNote';
 import type { MenuItem } from './controls';
 import { leaseButton, type StandbyLease } from './LeaseStatus';
 
@@ -56,9 +57,11 @@ export function HolderAdopt({ lease, adoptable }: HolderAdoptProps) {
         </div>
       ) : null}
       {lease.error ? (
-        <p role="alert" data-testid="supervisor-standby-error" className="text-status-warning">
-          {lease.error}
-        </p>
+        <ErrorNote
+          error={{ text: lease.error, detail: lease.errorDetail ?? null }}
+          data-testid="supervisor-standby-error"
+          className="text-status-warning"
+        />
       ) : null}
     </section>
   );

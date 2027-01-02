@@ -14,7 +14,7 @@ import { cn } from "../../lib/cn";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { handleContextMenuKeyDown, openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../../lib/contextMenu";
 import { groupMachines } from "../../lib/machineGroups";
-import { onRdHostConsent, rdErrorMessage, rdHostState, useRemoteDesktopSupported, type RdHostState } from "../../lib/remoteDesktop";
+import { onRdHostConsent, rdHostState, useRemoteDesktopSupported, type RdHostState } from "../../lib/remoteDesktop";
 import { useSshHosts, type SshHost } from "../../lib/sshHosts";
 import {
   clampSidebarWidth,
@@ -22,9 +22,11 @@ import {
   saveSidebarWidthForMode,
   SIDEBAR_RANGE_BY_MODE,
 } from "../../lib/sidebarPersistence";
+import { errorDetail, plainError, type PlainError } from "../../lib/userFacingError";
 import { remoteDesktopStore, useRemoteDesktopSession, type RemoteDesktopStatus } from "../../state/remoteDesktopStore";
 import { remoteHostStore, selectHostList, type HostEndpoint } from "../../state/remoteHostStore";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import { IconButton } from "../ui/IconButton";
 import { RdMicIndicator } from "./RdMicControls";
 
@@ -37,6 +39,31 @@ const SESSION_LABEL: Record<RemoteDesktopStatus, string> = {
   connected: "Connected",
   error: "Failed",
 };
+
+const RD_CODE_COPY: Record<string, string> = {
+  RD_UNSUPPORTED: "Remote desktop is not available in this build.",
+  RD_HOST_OFFLINE: "The machine is offline or unreachable.",
+  RD_HOST_DISABLED: "Remote desktop hosting is turned off on that machine.",
+  RD_AGENT_DISABLED: "Agent control of remote desktop is turned off on that machine.",
+  RD_INPUT_DISABLED: "Remote input is turned off on that machine.",
+  RD_CLIPBOARD_DISABLED: "Remote clipboard sharing is turned off on that machine.",
+  RD_DRIVER_BUSY: "Another agent currently holds control of that desktop.",
+  RD_HANDOFF_ACTIVE: "Agent control is paused while waiting for human handoff.",
+  RD_PERMISSION_REQUIRED: "The machine has not granted remote desktop access to this device.",
+  RD_REPAIR_REQUIRED: "This machine was added with a method Ferryx no longer supports. Add it again with your Ferryx account.",
+  RD_NOT_FOUND: "The remote desktop session no longer exists.",
+  RD_CONNECT_FAILED: "Could not connect to the remote desktop.",
+  RD_HOST_START_FAILED: "That machine's remote desktop host could not start.",
+  RD_SHARE_REFUSED: "That share has ended or belongs to another device.",
+  RD_SHARE_RELAY_REQUIRED: "A shared desktop opens only through the relay.",
+  RD_SHARE_UNSUPPORTED: "The remote desktop service on that machine cannot host shares.",
+};
+
+function rdSessionPlainError(error: { code: string; message: string }): PlainError {
+  const mapped = RD_CODE_COPY[error.code];
+  if (mapped) return { text: mapped, detail: errorDetail(error) };
+  return plainError(error, "Couldn't connect to the remote desktop.");
+}
 
 /** Human-friendly transport label so raw enum keys like `sshTunnel` never appear in UI copy. */
 export function formatTransportLabel(transport: string | null | undefined): string {
@@ -109,7 +136,10 @@ export function remoteDesktopConnectBlock(
     };
   }
   if (!host.online) {
-    return { code: "RD_HOST_OFFLINE", reason: "The machine is offline or unreachable." };
+    return {
+      code: "RD_HOST_OFFLINE",
+      reason: "The machine is offline or unreachable.",
+    };
   }
   return null;
 }
@@ -128,6 +158,8 @@ export type RemoteDesktopActivitySidebarProps = {
    * pane host (the mobile app has no pane tree), which hides the action instead of faking it.
    */
   onOpenBesideTerminal?: (hostId: string) => void;
+  /** Horizontal macOS traffic-light overhang (px) when the drawer sits directly beside the Activity Bar. */
+  trafficLightClearancePx?: number;
 };
 
 /**
@@ -180,6 +212,7 @@ export function RemoteDesktopActivitySidebar({
   activeHostId,
   onSelectHost,
   onOpenBesideTerminal,
+  trafficLightClearancePx = 0,
 }: RemoteDesktopActivitySidebarProps) {
   const remoteState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
   const rdState = useSyncExternalStore(remoteDesktopStore.subscribe, remoteDesktopStore.getState, remoteDesktopStore.getState);
@@ -280,6 +313,7 @@ export function RemoteDesktopActivitySidebar({
       <header
         data-tauri-drag-region
         className="flex h-titlebar shrink-0 items-center justify-between gap-2 border-b border-border px-3"
+        style={trafficLightClearancePx > 0 ? { paddingLeft: `${trafficLightClearancePx + 12}px` } : undefined}
       >
         <h2 className="truncate text-[13px] font-semibold tracking-[-0.01em] text-foreground">Remote Desktop</h2>
         <span className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full border border-border/60 bg-background/60 px-1.5 text-[12px] font-medium tabular-nums text-muted-foreground md:text-[11px]">
@@ -303,7 +337,7 @@ export function RemoteDesktopActivitySidebar({
           {liveCount > 0 ? (
             <span className="ml-auto inline-flex h-5 shrink-0 items-center gap-1 rounded-full border border-status-success-border/35 bg-status-success-container px-1.5 text-[12px] font-medium leading-none tabular-nums text-status-success-on md:text-[11px]">
               <span aria-hidden="true" className="size-1.5 rounded-full bg-status-success" />
-              {liveCount} live
+              {`${liveCount} live`}
             </span>
           ) : null}
         </button>
@@ -319,7 +353,7 @@ export function RemoteDesktopActivitySidebar({
               <Monitor aria-hidden="true" className="size-4" />
             </span>
             <p className="text-[12px] leading-relaxed text-muted-foreground md:text-[11.5px]">
-              Pair a machine from Settings &gt; Remote to control it here.
+              {"Pair a machine from Settings > Remote to control it here."}
             </p>
           </div>
         ) : (
@@ -358,7 +392,7 @@ export function RemoteDesktopActivitySidebar({
                     aria-hidden="true"
                     className={cn("size-3.5 shrink-0 transition-transform duration-150 motion-reduce:transition-none", offlineOpen && "rotate-90")}
                   />
-                  <span className="truncate">Offline ({offlineHosts.length})</span>
+                  <span className="truncate">{`Offline (${offlineHosts.length})`}</span>
                 </button>
                 {offlineOpen ? (
                   <ul aria-label="Offline machines" data-testid="rd-offline-section" className="mt-1 space-y-1">
@@ -482,7 +516,12 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
     const targetLive = targetStatus === "connected" || targetStatus === "connecting";
     const items: NativeMenuEntry[] = [
       targetLive
-        ? { kind: "item", id: "disconnect", label: targetStatus === "connecting" ? "Cancel Connection" : "Disconnect", destructive: true }
+        ? {
+            kind: "item",
+            id: "disconnect",
+            label: targetStatus === "connecting" ? "Cancel Connection" : "Disconnect",
+            destructive: true,
+          }
         : { kind: "item", id: "connect", label: "Connect", enabled: !targetBlocked },
       ...(onOpenBesideTerminal
         ? [{ kind: "item" as const, id: "open-beside", label: "Open Beside Terminal", enabled: !targetBlocked }]
@@ -564,7 +603,11 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
                 "h-6 shrink-0 px-2 text-[12px] font-medium hover:bg-destructive/10 hover:text-destructive md:text-[11px]",
                 active ? "text-foreground/85" : "text-muted-foreground",
               )}
-              aria-label={`${status === "connecting" ? "Cancel connection to" : "Disconnect"} ${name}`}
+              aria-label={
+                status === "connecting"
+                  ? `Cancel connection to ${name}`
+                  : `Disconnect ${name}`
+              }
               data-testid={`rd-disconnect-${id}`}
               onClick={() => void remoteDesktopStore.disconnect(host.hostId)}
             >
@@ -581,7 +624,11 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
                   ? "text-muted-foreground disabled:opacity-55"
                   : "border-border/80 bg-background/70 text-foreground shadow-none hover:bg-surface-hover",
               )}
-              aria-label={`${status === "error" ? "Reconnect" : "Connect"} ${name}`}
+              aria-label={
+                status === "error"
+                  ? `Reconnect ${name}`
+                  : `Connect ${name}`
+              }
               data-testid={`rd-connect-${id}`}
               disabled={block !== null}
               aria-describedby={block ? reasonId : undefined}
@@ -634,7 +681,7 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
               >
                 {granted
                   ? (transportLabel && !isSsh ? (live ? transportLabel : ` · ${transportLabel}`) : "")
-                  : (live ? "No access" : " · No access")}
+                  : (live ? "No access" : ` · No access`)}
               </span>
               {host.online && host.latencyMs != null ? (
                 <span className="tabular-nums">
@@ -689,17 +736,16 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
         </div>
 
         {session?.error ? (
-          <p
-            role="alert"
+          <div
             data-testid={`rd-session-error-${id}`}
             data-error-code={session.error.code}
             className={cn(
-              "mt-0.5 break-words rounded-md border border-destructive/25 px-2 py-1 text-[12px] leading-snug text-destructive",
+              "mt-0.5 rounded-md border border-destructive/25 px-2 py-1 leading-snug",
               active ? "bg-background/90" : "ml-4 bg-destructive/10",
             )}
           >
-            {rdErrorMessage(session.error)}
-          </p>
+            <ErrorNote error={rdSessionPlainError(session.error)} />
+          </div>
         ) : null}
 
         {block && !live ? (
@@ -890,14 +936,13 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
       </div>
 
       {session?.error ? (
-        <p
-          role="alert"
+        <div
           data-testid={`rd-session-error-${id}`}
           data-error-code={session.error.code}
-          className="break-words rounded-md border border-destructive/25 bg-destructive/10 px-2.5 py-1.5 text-[12px] leading-snug text-destructive"
+          className="rounded-md border border-destructive/25 bg-destructive/10 px-2.5 py-1.5 leading-snug"
         >
-          {rdErrorMessage(session.error)}
-        </p>
+          <ErrorNote error={rdSessionPlainError(session.error)} />
+        </div>
       ) : null}
 
       {block && !live ? (
@@ -965,7 +1010,11 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
                   size="sm"
                   variant="ghost"
                   className="h-9 px-2.5 text-[12px] font-medium text-muted-foreground hover:bg-destructive/10 hover:text-destructive md:h-7 md:px-2 md:text-[11px]"
-                  aria-label={`${status === "connecting" ? "Cancel connection to" : "Disconnect"} ${name}`}
+                  aria-label={
+                    status === "connecting"
+                      ? `Cancel connection to ${name}`
+                      : `Disconnect ${name}`
+                  }
                   data-testid={`rd-disconnect-${id}`}
                   onClick={() => void remoteDesktopStore.disconnect(host.hostId)}
                 >
@@ -1000,7 +1049,11 @@ export function PairedMachineRow({ host, active, onConnect, onSelect, onWake, on
                         : "border border-border/60 bg-background/40 text-muted-foreground disabled:opacity-65"
                       : undefined,
                   )}
-                  aria-label={`${status === "error" ? "Reconnect" : "Connect"} ${name}`}
+                  aria-label={
+                    status === "error"
+                      ? `Reconnect ${name}`
+                      : `Connect ${name}`
+                  }
                   data-testid={`rd-connect-${id}`}
                   disabled={block !== null}
                   aria-describedby={block ? reasonId : undefined}

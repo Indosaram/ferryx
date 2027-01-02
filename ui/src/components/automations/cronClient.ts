@@ -199,7 +199,16 @@ export function createCronClient(send: HubCronSend = sendHubCron): CronClient {
   async function requestHubCron<T>(method: HubCronMethod, path: string, body?: unknown): Promise<T> {
     const reply = await send(method, path, body);
     if (reply.status < 200 || reply.status >= 300) {
-      throw new Error(extractErrorMessage(reply.value, method, path, reply.status));
+      const error = new Error(extractErrorMessage(reply.value, method, path, reply.status)) as Error & {
+        status?: number;
+        code?: string;
+      };
+      error.status = reply.status;
+      if (typeof reply.value === "object" && reply.value !== null) {
+        const code = (reply.value as { code?: unknown }).code;
+        if (typeof code === "string" && code.trim()) error.code = code.trim();
+      }
+      throw error;
     }
     return reply.value as T;
   }

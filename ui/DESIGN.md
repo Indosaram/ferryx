@@ -299,7 +299,7 @@ compact scale; phone changes are gated on the remote root or the existing touch/
   `backdrop-blur` on opaque surfaces, no decorative shadows on the dark opaque UI.
 - **Copy.** Sentence case. Plain language; machines are "computer". No raw codes, enums, session
   ids or CLI commands on screen. Every user-visible error goes through
-  `ui/src/remote/userFacingError.ts`. An empty state always offers its next action as a button.
+  `ui/src/lib/userFacingError.ts`. An empty state always offers its next action as a button.
   Actionable failures stay visible inline; a toast is a confirmation, never the only record.
 - **Toasts.** On phones the Toaster sits top-center below `safe-area-inset-top`, clear of the tab
   bar, composer and keyboard.
@@ -809,3 +809,16 @@ Applies to `ui/src/components/settings/remote/MachineApprovalCard.tsx`, shown in
 - **Primary action**: review the requesting computer's details and make a deliberate `Deny` (focused default) or `Approve` decision.
 - **Required content**: computer name, OS, app version, IP address, live `tabular-nums` expiry countdown (`data-testid="approval-*"`, `data-expired`, `data-remaining-seconds`), one verification warning, and code-mapped error alerts.
 - **Layout**: one compact card with a hairline metadata strip; never nest a bordered card inside it.
+
+## 19. Browser Mode (Maho) Surface Contract
+
+Applies to `ui/src/components/browser/maho/*` (`maho.css`, `surfaces/*.css`, `MahoBrowserShell.tsx`, `MahoBrowserSidebar.tsx`, `MahoCreateSpace.tsx`, `MahoPinnedSection.tsx`, `BrowserModeCanvas.tsx`, `MahoContentsHeader.tsx`, `MahoCommandBar.tsx`, `MahoTabSwitcher.tsx`, `MahoLibraryMode.tsx`, `MahoMiniPane.tsx`, `MahoNowPlayingCard.tsx`).
+
+- **Single global theme source (browser-own theming retired)**: Settings > Appearance is the only theme system in Ferryx. Maho Browser has no Space color picker, no theme override UI, no derived JS palette engine (`mahoSpacePalette.ts` / `mahoThemeBase.ts` are retired), and no `--maho-space-*` color custom properties. Spaces are distinguished by name, identity icon (`MahoSpaceIdentity`), and browser profile only. Legacy `space.color` fields in store/sync wire formats are ignored by the UI.
+- **Live `:root` token consumption**: All Maho chrome consumes Ferryx's live semantic tokens directly so built-in themes, curated/imported `t3code` themes, OS system accent sync, contrast adjustments, custom CSS, and Visual Theme Editor element inspection (`themeInspector.ts`) apply immediately without recomputation.
+- **Sibling parity**:
+  - **Drawer & Sidebar**: Flat `bg-worktree-sidebar text-worktree-sidebar-foreground` with a visible `1px` `bg-worktree-sidebar-border` right divider (`hover:bg-ring/45`), `6px` flat row hover/selection (`--worktree-sidebar-accent`), and neutral `var(--radius)` favorite tiles — matching Worktrees (`Sidebar.tsx`) and Remote Desktop (`RemoteDesktopActivitySidebar.tsx`).
+  - **Contents Header & Canvas**: `36px` flat `var(--card)` header with `border-b: 1px solid var(--border)`, `28px` `rounded-md` buttons, and `Ask Agent` pill matching `BrowserToolbar`, `TabBar`, and `MahoBrowserChatPanel`. Page surfaces are flush and square (`border-radius: 0`) over `var(--background)` with a `1px` `var(--terminal-divider)` split seam.
+  - **Overlays & Floating Cards**: `MahoCommandBar`, `MahoTabSwitcher`, `MahoMiniPane`, and `MahoSpacePopover` use solid `var(--popover)` + `1px solid var(--border)` + `12px` radius (`rounded-xl`) + flat `var(--accent)` selection, matching `CommandPalette` (blur is allowed only on the modal backdrop scrim, never on solid panels).
+  - **Library, Agent & Now Playing**: Docked Library uses `var(--worktree-sidebar)` (overlay Library uses `var(--popover)`) with flat `rounded-md` rail selection; Agent Tasks and Now Playing use flat `var(--panel)` cards with `1px solid var(--border)`.
+- **Forbidden patterns**: Never reintroduce Space diagonal gradients (`linear-gradient(135deg, ...)` / `background-attachment: fixed`), frosted-glass panel blur (`backdrop-filter` on panels/popovers), bevelled `inset 0 1px 0` specular highlights, Library `::before` colored side stripes, or `-apple-system` font overrides.

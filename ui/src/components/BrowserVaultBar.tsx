@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { KeyRound, X } from "lucide-react";
 
-import { describeBrowserError, isVaultUnavailable } from "../lib/browserErrorText";
+import { isVaultUnavailable, plainBrowserError } from "../lib/browserErrorText";
 import { extractBrowserErrorCode } from "../lib/browserTauri";
+import type { PlainError } from "../lib/userFacingError";
+import { ErrorNote } from "./ui/ErrorNote";
 import {
   dismissVaultPrompt,
   fillVaultItem,
@@ -26,10 +28,10 @@ function isWebUrl(url: string): boolean {
 /** Offers to save a submitted password and to fill a saved login for the current page. */
 export function BrowserVaultBar({ browserId, url, loading }: { browserId: string; url: string; loading: boolean }) {
   const [prompt, setPrompt] = useState<VaultSavePrompt | null>(null);
-  const [promptError, setPromptError] = useState<string | null>(null);
+  const [promptError, setPromptError] = useState<PlainError | null>(null);
   const [matches, setMatches] = useState<VaultItemSummary[]>([]);
   const [dismissedUrl, setDismissedUrl] = useState<string | null>(null);
-  const [fillError, setFillError] = useState<string | null>(null);
+  const [fillError, setFillError] = useState<PlainError | null>(null);
   // The prompt a Save or Not now is running for: both buttons wait for it, so a second click
   // cannot race the first (the presence sheet can take a while).
   const [busyPromptId, setBusyPromptId] = useState<string | null>(null);
@@ -53,7 +55,7 @@ export function BrowserVaultBar({ browserId, url, loading }: { browserId: string
         else unlisten = stop;
       },
       (failure: unknown) => {
-        if (!cancelled) setPromptError(describeBrowserError(failure));
+        if (!cancelled) setPromptError(plainBrowserError(failure));
       },
     );
     return () => {
@@ -83,7 +85,7 @@ export function BrowserVaultBar({ browserId, url, loading }: { browserId: string
         ) {
           return;
         }
-        setFillError(describeBrowserError(failure));
+        setFillError(plainBrowserError(failure));
       },
     );
     return () => {
@@ -104,7 +106,7 @@ export function BrowserVaultBar({ browserId, url, loading }: { browserId: string
         },
         (failure: unknown) => {
           if (resolvedPromptIds.current.has(promptId)) return;
-          setPromptError(describeBrowserError(failure));
+          setPromptError(plainBrowserError(failure));
           if (!RETRYABLE_PROMPT_CODES.has(extractBrowserErrorCode(failure))) {
             resolvedPromptIds.current.add(promptId);
             setPrompt((shown) => (shown?.promptId === promptId ? null : shown));
@@ -120,7 +122,7 @@ export function BrowserVaultBar({ browserId, url, loading }: { browserId: string
 
   const fill = (id: string) => {
     setFillError(null);
-    void fillVaultItem(browserId, id).catch((failure: unknown) => setFillError(describeBrowserError(failure)));
+    void fillVaultItem(browserId, id).catch((failure: unknown) => setFillError(plainBrowserError(failure)));
   };
 
   const showOffer = matches.length > 0 && dismissedUrl !== url;
@@ -134,11 +136,7 @@ export function BrowserVaultBar({ browserId, url, loading }: { browserId: string
           <span className="min-w-0 flex-1 truncate">
             {prompt.update ? "Update" : "Save"} password for {prompt.username} on {prompt.origin}?
           </span>
-          {promptError ? (
-            <span role="alert" className="text-destructive">
-              {promptError}
-            </span>
-          ) : null}
+          <ErrorNote error={promptError} className="text-[11px]" />
           <button
             type="button"
             onClick={() => acceptPrompt(prompt)}
@@ -160,20 +158,14 @@ export function BrowserVaultBar({ browserId, url, loading }: { browserId: string
         </div>
       ) : promptError ? (
         <div className={barClass}>
-          <span role="alert" className="text-destructive">
-            {promptError}
-          </span>
+          <ErrorNote error={promptError} className="text-[11px]" />
         </div>
       ) : null}
       {showOffer ? (
         <div className={barClass} data-testid="vault-fill-offer">
           <KeyRound className="size-3.5 shrink-0" />
           <span className="min-w-0 flex-1 truncate">Fill saved login</span>
-          {fillError ? (
-            <span role="alert" className="text-destructive">
-              {fillError}
-            </span>
-          ) : null}
+          <ErrorNote error={fillError} className="text-[11px]" />
           {matches.slice(0, MAX_FILL_OFFERS).map((match) => (
             <button
               key={match.id}
@@ -197,9 +189,7 @@ export function BrowserVaultBar({ browserId, url, loading }: { browserId: string
         </div>
       ) : fillError ? (
         <div className={barClass}>
-          <span role="alert" className="text-destructive">
-            {fillError}
-          </span>
+          <ErrorNote error={fillError} className="text-[11px]" />
         </div>
       ) : null}
     </>

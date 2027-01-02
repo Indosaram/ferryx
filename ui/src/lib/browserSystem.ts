@@ -83,7 +83,7 @@ export function onBrowserPdfSaved(listener: (payload: BrowserPdfSavedPayload) =>
 }
 
 /** A short reason for a failed download the user can act on. */
-export function downloadFailureLabel(failure: string | null | undefined, error: string | null | undefined): string {
+export function downloadFailureLabel(failure: string | null | undefined, _error?: string | null | undefined): string {
   switch (failure) {
     case "diskFull":
       return "Disk full";
@@ -94,6 +94,6 @@ export function downloadFailureLabel(failure: string | null | undefined, error: 
     case "server":
       return "Server refused";
     default:
-      return error || "Failed";
+      return "Failed";
   }
 }

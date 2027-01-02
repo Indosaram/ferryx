@@ -18,6 +18,7 @@ import type { LayoutState, TerminalSession, Worktree } from "./types";
 
 let currentSnapshot: AttentionSnapshot = EMPTY_ATTENTION_SNAPSHOT;
 const listeners = new Set<() => void>();
+let dismissedChattyKeys = new Set<string>();
 let started = false;
 let generation = 0;
 let unlistenFn: (() => void) | null = null;
@@ -33,6 +34,7 @@ function applySnapshot(next: AttentionSnapshot, force = false): void {
   if (!next || typeof next !== "object") return;
   if (!force && next.revision < currentSnapshot.revision) return;
   if (next === currentSnapshot) return;
+  if (next.chattyPrompt === null) dismissedChattyKeys.clear();
   currentSnapshot = next;
   notifyListeners();
 }
@@ -90,6 +92,15 @@ export function getAttentionSnapshot(): AttentionSnapshot {
   return currentSnapshot;
 }
 
+/** Hides the chatty banner for this snapshot episode without muting the session. */
+export function dismissChattyPrompt(sessionRef: string): void {
+  dismissedChattyKeys.add(sessionRef);
+  notifyListeners();
+}
+export function isChattyPromptDismissed(sessionRef: string): boolean {
+  return dismissedChattyKeys.has(sessionRef);
+}
+
 export function useAttentionStore(): AttentionSnapshot {
   return useSyncExternalStore(
     subscribeAttentionSnapshot,
@@ -119,6 +130,7 @@ export function useAttentionCounts(): AttentionCounts {
 export function setAttentionSnapshotForTests(snapshot: AttentionSnapshot): void {
   testOverrideActive = true;
   stopAttentionStore();
+  dismissedChattyKeys.clear();
   currentSnapshot = snapshot;
   notifyListeners();
 }

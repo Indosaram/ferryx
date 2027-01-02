@@ -2,6 +2,8 @@ import { useEffect, useId, useRef, useState, type ChangeEvent, type KeyboardEven
 import { ArrowRight } from 'lucide-react';
 
 import { cn } from '../../lib/cn';
+import { plainError, type PlainError } from '../../lib/userFacingError';
+import { ErrorNote } from '../ui/ErrorNote';
 import { VoiceConversationButton } from '../supervisor/VoiceConversationButton';
 import { parseMentions } from '../../lib/supervisorPanel/model';
 import type { ComposerProps, ComposerSendResult, MentionOption } from './types';
@@ -30,7 +32,7 @@ export function Composer({ sessions, touch, onSend, seed, voiceConversation }: C
   const [active, setActive] = useState(0);
   const [dismissed, setDismissed] = useState(false);
   const [sending, setSending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   const [reply, setReply] = useState<{ text: string; unverified: boolean } | null>(null);
 
   useEffect(() => {
@@ -74,7 +76,9 @@ export function Composer({ sessions, touch, onSend, seed, voiceConversation }: C
     );
     if (parsed.ambiguous.length > 0) {
       const first = parsed.ambiguous[0];
-      setError(`${first.mention} fits ${first.candidates.length} sessions. Pick one from the list.`);
+      setError(
+        `${first.mention} fits ${first.candidates.length} sessions. Pick one from the list.`,
+      );
       return;
     }
     setError(null);
@@ -82,8 +86,10 @@ export function Composer({ sessions, touch, onSend, seed, voiceConversation }: C
     let result: ComposerSendResult | undefined;
     try {
       result = (await onSend(value, parsed.targets)) as ComposerSendResult | undefined;
-    } catch {
-      result = { ok: false, message: 'That did not go through.' };
+    } catch (caught) {
+      setSending(false);
+      setError(plainError(caught, "Couldn't send that message."));
+      return;
     }
     setSending(false);
     if (result && !result.ok) {
@@ -202,9 +208,11 @@ export function Composer({ sessions, touch, onSend, seed, voiceConversation }: C
         {voiceConversation ? <VoiceConversationButton {...voiceConversation} /> : null}
       </div>
       {error ? (
-        <p role="alert" data-testid="supervisor-composer-error" className={cn('mt-1 px-1 text-status-warning', touch ? 'text-sm' : 'text-xs')}>
-          {error}
-        </p>
+        <ErrorNote
+          error={error}
+          data-testid="supervisor-composer-error"
+          className={cn('mt-1 px-1 text-status-warning', touch ? 'text-sm' : 'text-xs')}
+        />
       ) : null}
       {reply ? (
         <p data-testid="supervisor-reply" className={cn('mt-2 px-1 leading-snug text-foreground', touch ? 'text-sm' : 'text-xs')}>

@@ -68,4 +68,36 @@ describe("desktop lifecycle channel", () => {
     installDesktopLaneLifecycleTransport();
     await expect(laneLifecycleTransportOrDefault().read()).rejects.toThrow("the row moved on");
   });
+
+  it("returns the authoritative LaneLifecycleModel from reorder() when the hub sends one", async () => {
+    const model = {
+      sections: [{
+        workspaceId: "ferryx",
+        rows: [{
+          worktreeKey: "p:ferryx/code/ferryx", workspaceId: "ferryx", worktreePath: "/code/ferryx",
+          state: "active", effectiveState: "active", pinnedTabs: [], snoozedUntil: null,
+          position: 0, revision: 2, updatedAt: "2026-11-15T00:00:00Z",
+        }],
+      }],
+      revision: 2,
+    };
+    vi.mocked(invoke).mockResolvedValue({ status: 200, value: model });
+    installDesktopLaneLifecycleTransport();
+    expect(await laneLifecycleTransportOrDefault().reorder("ferryx", ["p:ferryx/code/ferryx"])).toEqual(model);
+  });
+
+  it("preserves HTTP status and fromHttpFallback metadata on fallback errors for old-daemon detection", async () => {
+    vi.mocked(invoke).mockResolvedValue(null);
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      ok: false,
+      status: 404,
+      json: async () => ({ error: "not found" }),
+    }));
+    installDesktopLaneLifecycleTransport();
+    await expect(laneLifecycleTransportOrDefault().reorder("ferryx", ["p:ferryx/code/ferryx"])).rejects.toMatchObject({
+      name: "LaneLifecycleError",
+      status: 404,
+      fromHttpFallback: true,
+    });
+  });
 });

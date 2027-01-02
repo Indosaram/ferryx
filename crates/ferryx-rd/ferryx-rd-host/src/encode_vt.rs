@@ -1,3 +1,9 @@
+//! VideoToolbox encoding for the macOS host.
+//!
+//! Region control: none is exposed. The only per-frame property used here is
+//! force-key-frame, and the macOS capture layer reads no dirty rects either. Unchanged frames
+//! are skipped whole (`idle_gate.rs`).
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};

@@ -4,10 +4,9 @@ import { Radio } from "lucide-react";
 import type { MachineFilter, MachineProjectTarget, RemoteContext } from "../../lib/machineNavigation";
 import { DEFAULT_MACHINE_LABEL, pairedHostInventory, type ReconcileReport } from "../../lib/pairedHostInventory";
 import type { PairedHostContext } from "../../lib/pairedDaemonProject";
-import { MACHINE_STATUS_EXPLANATIONS } from "../../lib/machineStatus";
 import { bootstrapPairedHostReachability } from "../../lib/pairedHostReachability";
 import { bootstrapPairedHostRoute } from "../../lib/pairedHostRoute";
-import { extractIpcErrorMessage, useSshHosts, type SshHost } from "../../lib/sshHosts";
+import { useSshHosts, type SshHost } from "../../lib/sshHosts";
 import { hasSshTunnelCapability } from "../../lib/sshTunnels";
 import { isTailscaleProvisioned, syncTailscaleMachines, useTailscaleDiscovery, useTailscaleTargetsByHost } from "../../lib/tailscaleDiscovery";
 import { remoteHostStore, type HostEndpoint, type RemoteHostStore } from "../../state/remoteHostStore";
@@ -34,9 +33,10 @@ import { adoptAccountSession, adoptAccountSessionWithReport } from "../../lib/ac
 import { getAccountEnrollmentStatus, getAgentIntegration, toIpcError, type AccountEnrollmentStatus } from "../../lib/tauri";
 import { groupMachines, type MachineGroup } from "../../lib/machineGroups";
 import { useRemoteDesktopSupported } from "../../lib/remoteDesktop";
+import { plainError, userFacingError, type PlainError } from "../../lib/userFacingError";
 import { SegmentedControl } from "../ui/SegmentedControl";
 import { AUTO_PAIR_KEY, readAutoPairEnabled } from "./AccountSection";
-import { AddMachineModal, type AddMachineMethod } from "./AddMachineModal";
+import { AddMachineModal, getModalErrorMessage, type AddMachineMethod } from "./AddMachineModal";
 import { MicroButton, SettingsHeading } from "./primitives";
 import { AdvancedSection } from "./remote/AdvancedSection";
 import { CloudProvidersSection } from "./remote/CloudProvidersSection";
@@ -49,10 +49,8 @@ import { PairedMachineRow, pairedDisplayName, SshMachineRow, sshRowStatus } from
 import { SshTunnelsPanel } from "./remote/SshTunnelsPanel";
 import { ThisMachineSection } from "./remote/ThisMachineSection";
 import {
-  accountErrorMessage,
   CHECK_RESULT_CODES,
   defaultNegotiate,
-  describeAccountError,
   matchesQuery,
   mergePairedHosts,
   type MixedItem,
@@ -62,33 +60,40 @@ import { useSshTunnels } from "./remote/useSshTunnels";
 
 type RemoteTab = "machines" | "access" | "cloud" | "details";
 
-/** Account-wide failures a reconciliation pass can report, in the user's terms. */
-const REPAIR_BLOCKED_COPY: Record<string, string> = {
-  NOT_SIGNED_IN: "The daemon has no account session, so it could not re-pair anything. Sign in again.",
-  UNAUTHORIZED: "Your account session has expired. Sign in again to re-pair this machine.",
-  SESSION_EXPIRED: "Your account session has expired. Sign in again to re-pair this machine.",
-  SESSION_NOT_SAVED: "The daemon could not store your account session. Try signing in again.",
-  INVENTORY_UNAVAILABLE: "The local machine inventory is unavailable, so pairing could not be checked. Try again in a moment.",
-};
+/** Account-wide failures a reconciliation pass can report, in plain words. */
+function repairBlockedMessage(code: string): string {
+  switch (code) {
+    case "NOT_SIGNED_IN":
+      return "You aren't signed in yet. Sign in under Account, then try again.";
+    case "UNAUTHORIZED":
+    case "SESSION_EXPIRED":
+      return "Your account session has expired. Sign in again to pair this computer.";
+    case "SESSION_NOT_SAVED":
+      return "Couldn't save your sign-in on this computer. Try signing in again.";
+    case "INVENTORY_UNAVAILABLE":
+      return "Couldn't check your computers right now. Try again in a moment.";
+    default:
+      return "Couldn't pair this computer again. Try again in a moment.";
+  }
+}
 
 /**
- * Turns one reconciliation pass into the drawer's outcome line. Every branch names a code the
- * daemon produced, so the message is specific without inventing prose about a failure the UI
- * cannot see.
+ * Turns one reconciliation pass into the drawer's outcome line. Every branch maps a structured
+ * code into plain guidance without showing raw codes or inventing details the UI cannot see.
  */
 function describeReconcileReport(report: ReconcileReport | null, host: HostEndpoint): RepairFeedback {
   if (!report) {
     return {
       tone: "error",
       code: "PAIRED_HOST_UNAVAILABLE",
-      message: "Re-pairing did not complete. Check the connection to your account and try again.",
+      message: "Couldn't pair this computer again. Check your connection and try again.",
     };
   }
   if (report.blocked) {
     return {
       tone: "error",
       code: report.blocked,
-      message: REPAIR_BLOCKED_COPY[report.blocked] ?? `Re-pairing stopped: ${report.blocked}.`,
+      message: repairBlockedMessage(report.blocked),
     };
   }
   const skip = report.skipped.find((entry) => entry.machineId === host.machineId);
@@ -96,16 +101,28 @@ function describeReconcileReport(report: ReconcileReport | null, host: HostEndpo
     return {
       tone: "error",
       code: skip.code,
-      message: MACHINE_STATUS_EXPLANATIONS[skip.code] ?? `This machine could not be re-paired: ${skip.code}.`,
+      message: getModalErrorMessage(skip.code),
     };
   }
   if (report.paired.includes(host.hostId)) {
-    return { tone: "success", code: "PAIRED", message: "This machine was re-paired. Its credentials are up to date." };
+    return {
+      tone: "success",
+      code: "PAIRED",
+      message: "This computer is paired again and ready to use.",
+    };
   }
   if (host.machineId && report.alreadyUsable.includes(host.machineId)) {
-    return { tone: "success", code: "ALREADY_USABLE", message: "This machine is already paired with your account, so nothing needed to change." };
+    return {
+      tone: "success",
+      code: "ALREADY_USABLE",
+      message: "This computer is already paired with your account, so nothing needed to change.",
+    };
   }
-  return { tone: "neutral", code: "NO_CHANGE", message: "The account pass finished and left this machine as it was." };
+  return {
+    tone: "neutral",
+    code: "NO_CHANGE",
+    message: "Finished checking your account. No changes were needed for this computer.",
+  };
 }
 
 /** Account polling cadence while the Add Machine wizard is open or a machine awaits approval. */
@@ -156,11 +173,11 @@ export function RemoteSection({
   const remoteDesktopSupported = useRemoteDesktopSupported();
   // Declared first: the account-list effect below reports failures through this setter, so it
   // must exist before that effect is created (a later binding would be a TDZ error on render).
-  const [actionError, setActionErrorState] = useState<string | null>(null);
+  const [actionError, setActionErrorState] = useState<PlainError | string | null>(null);
   /* The structured reason behind `actionError`: the drawer renders it as a token so a caller
      asserts the cause instead of the sentence. */
   const [actionErrorKind, setActionErrorKind] = useState<string | null>(null);
-  const setActionError = useCallback((error: string | null, kind: string | null = null) => {
+  const setActionError = useCallback((error: PlainError | string | null, kind: string | null = null) => {
     setActionErrorState(error);
     setActionErrorKind(kind);
   }, []);
@@ -235,8 +252,9 @@ export function RemoteSection({
           endAccountSession();
           return;
         }
-        const message = accountErrorMessage(err);
-        if (message !== null) setActionError(message);
+        setActionError(
+          plainError(err, "Couldn't load your computers."),
+        );
       });
     return () => {
       active = false;
@@ -266,7 +284,8 @@ export function RemoteSection({
         setAccountToken(null);
         return;
       }
-      setActionError(describe(describeAccountError(err)));
+      const next = plainError(err, "Couldn't refresh your computers.");
+      setActionError({ ...next, text: describe(next.text) });
     }
   };
 
@@ -482,12 +501,16 @@ export function RemoteSection({
         if (active) setAgentIntegrationEnabled(state.enabled);
       })
       .catch((err: unknown) => {
-        if (active) setActionError(extractIpcErrorMessage(err, "Failed to read the agent integration setting."));
+        if (active) {
+          setActionError(
+            plainError(err, "Couldn't load the agent integration setting."),
+          );
+        }
       });
     return () => {
       active = false;
     };
-  }, []);
+  }, [setActionError]);
 
   useEffect(() => {
     let active = true;
@@ -560,7 +583,9 @@ export function RemoteSection({
       await deleteCloudMachine(name);
       setCloudRefreshSignal((n) => n + 1);
     } catch (failure) {
-      setActionError(failure instanceof Error ? failure.message : String(failure));
+      setActionError(
+        plainError(failure, "Couldn't delete that cloud computer."),
+      );
     } finally {
       setDeletingCloudName(null);
     }
@@ -598,7 +623,9 @@ export function RemoteSection({
     if (!confirmForget) return;
     const current = state.hosts[confirmForget.hostId];
     if (current?.generation !== confirmForget.generation) {
-      setActionError("Credentials changed during this request. Refresh and retry.");
+      setActionError(
+        "Your computer list changed while this was running. Refresh and try again.",
+      );
       setConfirmForget(null);
       return;
     }
@@ -608,7 +635,7 @@ export function RemoteSection({
       if (await inventory.forget(confirmForget.hostId)) {
         setConfirmForget(null);
       } else {
-        setActionError("The native host operation failed.");
+        setActionError("Couldn't forget this computer. Try again.");
       }
     } finally {
       setBusy(false);
@@ -630,7 +657,10 @@ export function RemoteSection({
     try {
       await revokeMachine(origin, token, target.machineRecordId);
     } catch (err: unknown) {
-      setActionError(describeAccountError(err), err instanceof AccountSessionError ? err.code : null);
+      setActionError(
+        plainError(err, "Couldn't remove this computer from your account."),
+        err instanceof AccountSessionError ? err.code : null,
+      );
       setBusy(false);
       return;
     }
@@ -734,10 +764,13 @@ export function RemoteSection({
     ? {
         tone: tailscaleState.status === "error" ? ("alert" as const) : ("status" as const),
         message: tailscaleState.refreshing
-          ? "Discovering Tailscale machines…"
+          ? "Finding Tailscale computers…"
           : tailscaleState.status === "error"
-          ? tailscaleState.discoveryError?.message ?? tailscaleState.lastError ?? "Tailscale discovery failed."
-          : "No Tailscale machines discovered.",
+          ? userFacingError(
+              tailscaleState.discoveryError ?? tailscaleState.lastError,
+              { lead: "Couldn't check Tailscale computers." },
+            )
+          : "No Tailscale computers found.",
       }
     : null;
   const retryTailscale = () => void syncTailscaleMachines().catch(() => undefined);
@@ -910,7 +943,7 @@ export function RemoteSection({
       <SettingsHeading
         icon={<Radio />}
         title="Remote"
-        description="Connect to remote machines and control which devices can reach this computer."
+        description="Connect to other computers and control which devices can reach this one."
       />
 
       {!accountToken ? (
@@ -926,13 +959,14 @@ export function RemoteSection({
           <span className="min-w-0 flex-1">
             {sessionExpired ? (
               <>
-                Your account session expired. Already-paired machines stay connected, but new machines will not appear until you sign in again under{" "}
+                Your account session expired. Already-paired computers stay connected, but new ones won't appear until you sign in again under{" "}
                 <span className="font-medium">Account</span>.
               </>
             ) : (
               <>
-                Not signed in. SSH machines still work; sign in under{" "}
-                <span className="font-medium text-foreground">Account</span> to auto-pair computers and connect from your phone.
+                Not signed in. SSH computers still work; sign in under{" "}
+                <span className="font-medium text-foreground">Account</span>{" "}
+                to auto-pair computers and connect from your phone.
               </>
             )}
           </span>

@@ -77,7 +77,8 @@ it("retries identity loading after a failure and lets the user view the terminal
   const onShowTerminal = vi.fn();
   render(<LocalChatPane tabId="tab" leafId="leaf" active visible agentType="claude" onShowTerminal={onShowTerminal}
     session={paneSession} />);
-  expect(await screen.findByText("daemon busy")).toBeInTheDocument();
+  expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't connect to this session.");
+  expect(screen.getByTestId("error-detail")).toHaveTextContent("daemon busy");
   fireEvent.click(screen.getByRole("button", { name: "View terminal" }));
   expect(onShowTerminal).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByRole("button", { name: "Retry" }));

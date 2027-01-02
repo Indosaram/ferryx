@@ -15,8 +15,11 @@ describe("worktreeErrorMessage", () => {
     expect(worktreeErrorMessage(error("GIT_ERROR", "irrelevant"))).toContain("base ref");
   });
 
-  it("never infers an error code by parsing the message", () => {
-    expect(worktreeErrorMessage(error("UNKNOWN", "DIRTY_WORKTREE: text only"))).toBe("DIRTY_WORKTREE: text only");
+  it("never infers an error code by parsing the message or leaks raw text", () => {
+    const text = worktreeErrorMessage(error("UNKNOWN", "DIRTY_WORKTREE: text only"));
+    expect(text).not.toContain("DIRTY_WORKTREE");
+    expect(text).not.toContain("text only");
+    expect(text.trim()).not.toBe("");
   });
 });
 
@@ -93,8 +96,14 @@ describe("supervisorErrorMessage", () => {
     }
   });
 
-  it("keeps the backend's message for any other code, never parsing it", () => {
-    expect(supervisorErrorMessage(error("FORBIDDEN", "SUPERVISOR_OWNED: text only"))).toBe("SUPERVISOR_OWNED: text only");
+  it("never returns the raw backend message for an unknown or generic code", () => {
+    const forbidden = supervisorErrorMessage(error("FORBIDDEN", "SUPERVISOR_OWNED: text only"));
+    expect(forbidden).not.toContain("SUPERVISOR_OWNED");
+    expect(forbidden).not.toContain("text only");
+    const unknown = supervisorErrorMessage(error("SOME_FUTURE_CODE", "raw backend prose"));
+    expect(unknown).not.toContain("raw backend prose");
+    expect(unknown).not.toContain("SOME_FUTURE_CODE");
+    expect(unknown.trim()).not.toBe("");
   });
 });
 

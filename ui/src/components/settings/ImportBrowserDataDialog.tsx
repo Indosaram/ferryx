@@ -5,7 +5,6 @@ import {
   browserImportTypeLabel,
   cancelBrowserImport,
   describeBrowserImportResult,
-  formatBrowserImportError,
   importPasswordFile,
   listBrowserImportSources,
   PASSWORD_FILE_FORMATS,
@@ -15,8 +14,10 @@ import {
   type BrowserImportTypeResult,
   type PasswordFileFormat,
 } from "../../lib/browserImport";
+import { errorDetail, plainError, userFacingError, type PlainError } from "../../lib/userFacingError";
 import { Button } from "../ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
+import { ErrorNote } from "../ui/ErrorNote";
 
 type Profile = { id: string; name: string };
 
@@ -32,9 +33,51 @@ const PASSWORD_FILE_SOURCE = "password-file";
 const selectClass =
   "h-8 w-full rounded-md border border-border bg-background px-2 text-[13px] text-foreground outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-60";
 
+const RUN_ERROR_TEXT: Record<string, string> = {
+  "unknown-source": "That browser is no longer available. Refresh the list and pick it again.",
+  "invalid-profile": "Choose a Ferryx profile to import into.",
+  "private-profile": "Private browsing keeps nothing. Choose another profile.",
+  busy: "Another import is running.",
+  "no-data-dir": "Ferryx could not find its data folder.",
+};
+
+const KNOWN_TYPE_ERROR_CODES = new Set([
+  "not-found",
+  "permission-denied",
+  "locked",
+  "key-unavailable",
+  "parse",
+  "io",
+  "cancelled",
+  "no-destination",
+  "unsupported",
+  "no-file",
+  "sink-failed",
+  "store-failed",
+  "vault-unavailable",
+  "cleanup-failed",
+]);
+
+function importError(error: unknown, lead: string): PlainError {
+  if (error && typeof error === "object") {
+    const details = (error as { details?: { reason?: unknown } }).details;
+    const reason = typeof details?.reason === "string" ? details.reason : null;
+    const known = reason ? RUN_ERROR_TEXT[reason] : undefined;
+    if (known) return { text: known, detail: errorDetail(error) };
+  }
+  return plainError(error, lead);
+}
+
+function renderImportResultLine(result: BrowserImportTypeResult): string {
+  if (result.error && !KNOWN_TYPE_ERROR_CODES.has(result.error.code)) {
+    return `${browserImportTypeLabel(result.type)}: ${userFacingError(result.error)}`;
+  }
+  return describeBrowserImportResult(result);
+}
+
 export function ImportBrowserDataDialog({ open, onOpenChange, profiles, defaultProfileId }: Props) {
   const [sources, setSources] = useState<BrowserImportSource[] | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<PlainError | null>(null);
   const [sourceId, setSourceId] = useState("");
   const [profileId, setProfileId] = useState(defaultProfileId);
   const [types, setTypes] = useState<ReadonlySet<BrowserImportType>>(new Set());
@@ -42,7 +85,7 @@ export function ImportBrowserDataDialog({ open, onOpenChange, profiles, defaultP
   const [passwordFile, setPasswordFile] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
   const [results, setResults] = useState<BrowserImportTypeResult[] | null>(null);
-  const [runError, setRunError] = useState<string | null>(null);
+  const [runError, setRunError] = useState<PlainError | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -61,7 +104,7 @@ export function ImportBrowserDataDialog({ open, onOpenChange, profiles, defaultP
         if (!live) return;
         setSources([]);
         setSourceId(PASSWORD_FILE_SOURCE);
-        setLoadError(formatBrowserImportError(error));
+        setLoadError(importError(error, "Couldn't find installed browsers."));
       },
     );
     return () => {
@@ -125,7 +168,7 @@ export function ImportBrowserDataDialog({ open, onOpenChange, profiles, defaultP
         setResults(report.results);
       }
     } catch (error) {
-      setRunError(formatBrowserImportError(error));
+      setRunError(importError(error, "Couldn't import browser data."));
     } finally {
       setRunning(false);
     }
@@ -162,9 +205,7 @@ export function ImportBrowserDataDialog({ open, onOpenChange, profiles, defaultP
             </select>
           </label>
           {loadError ? (
-            <div role="alert" className="text-[13px] text-destructive">
-              Finding browsers failed: {loadError}
-            </div>
+            <ErrorNote error={loadError} className="text-[13px]" />
           ) : null}
           {sources !== null && sources.length === 0 && !loadError ? (
             <div className="text-[13px] text-muted-foreground">No other browsers were found on this computer.</div>
@@ -244,7 +285,7 @@ export function ImportBrowserDataDialog({ open, onOpenChange, profiles, defaultP
           <ul aria-label="Import results" className="grid gap-1 text-[13px]">
             {results.map((result) => (
               <li key={result.type} className={result.error ? "text-destructive" : "text-foreground"}>
-                {describeBrowserImportResult(result)}
+                {renderImportResultLine(result)}
                 {result.notes.map((note) => (
                   <div key={note} className="text-[13px] text-muted-foreground">
                     {note}
@@ -255,9 +296,7 @@ export function ImportBrowserDataDialog({ open, onOpenChange, profiles, defaultP
           </ul>
         ) : null}
         {runError ? (
-          <div role="alert" className="text-[13px] text-destructive">
-            {runError}
-          </div>
+          <ErrorNote error={runError} className="text-[13px]" />
         ) : null}
 
         <div className="flex justify-end gap-2">

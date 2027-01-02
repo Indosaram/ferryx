@@ -1,5 +1,7 @@
 import { toast } from "../components/ui/sonner";
+import { copyTextToClipboard } from "./clipboard";
 import { DISMISSED_UPDATE_VERSION_STORAGE_KEY } from "./storageKeys";
+import { plainError } from "./userFacingError";
 import {
   applyStagedUpdate,
   cancelUpdateDownload,
@@ -152,10 +154,19 @@ export function handleUpdateStatusChange(
     }
     case "error": {
       if (status.error) {
-        toast.error(status.error, {
+        const { text, detail } = plainError(
+          status.error,
+          "Couldn't update Ferryx.",
+        );
+        toast.error(text, {
           id: UPDATE_TOAST_ID,
           duration: Infinity,
-          action: undefined,
+          action: detail
+            ? {
+                label: "Copy details",
+                onClick: () => void copyTextToClipboard(detail),
+              }
+            : undefined,
         });
       }
       break;

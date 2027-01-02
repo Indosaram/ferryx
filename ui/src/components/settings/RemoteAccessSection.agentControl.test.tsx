@@ -71,7 +71,7 @@ describe("RemoteAccessSection agent control card", () => {
     });
 
     const card = await screen.findByRole("region", { name: "Agent control" });
-    expect(within(card).getByText("Lets paired devices with a Control grant type into your terminals")).toBeInTheDocument();
+    expect(within(card).getByText("Lets paired devices with control access type into your terminals")).toBeInTheDocument();
     // Recent activity starts collapsed to keep the main settings surface clean.
     expect(within(card).queryByRole("list", { name: "Agent control audit" })).toBeNull();
     fireEvent.click(within(card).getByRole("button", { name: /Recent activity/ }));
@@ -121,7 +121,9 @@ describe("RemoteAccessSection agent control card", () => {
 
     const card = await screen.findByRole("region", { name: "Agent control" });
     fireEvent.click(within(card).getByRole("switch", { name: "Agent control" }));
-    expect(await within(card).findByRole("alert")).toHaveTextContent("disk full");
+    const alert = await within(card).findByRole("alert");
+    expect(alert).toHaveTextContent("Couldn't update agent control.");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("disk full");
     expect(within(card).getByRole("switch", { name: "Agent control" })).not.toBeChecked();
   });
 });

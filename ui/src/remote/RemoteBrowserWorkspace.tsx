@@ -18,7 +18,13 @@ import { reconcileMapRevision, type BrowserSubscribeOptions } from "./browserPro
 import { createRemoteInputQueue } from "./remoteInputQueue";
 import { useRemoteBrowser, type UseRemoteBrowserOptions } from "./useRemoteBrowser";
 import { useRemoteBrowserDriver } from "./useRemoteBrowserDriver";
-import { userFacingError } from "./userFacingError";
+import { ErrorNote } from "../components/ui/ErrorNote";
+import {
+  errorDetail,
+  isHostUnknownError,
+  plainError,
+  userFacingError,
+} from "../lib/userFacingError";
 import {
   BrowserRouteError,
   formatDownloadSize,
@@ -428,8 +434,7 @@ export const RemoteBrowserWorkspace: React.FC<RemoteBrowserWorkspaceProps> = ({
   const focus = BROWSER_FOCUS_RING;
   const touchTarget = phone ? "min-h-11" : "min-h-7";
   const imeInputCls = `rounded bg-chat-surface border border-chat-border text-chat-foreground text-base sm:text-xs ${focus} ${
-    phone ? "min-h-11 px-3" : "px-2 py-1"
-  }`;
+    phone ? "min-h-11 px-3" : "px-2 py-1"}`;
 
   const controls = (
     <div className="flex flex-col">
@@ -466,8 +471,7 @@ export const RemoteBrowserWorkspace: React.FC<RemoteBrowserWorkspaceProps> = ({
             className={`flex items-center gap-1.5 px-3 rounded border transition-colors ${touchTarget} ${focus} ${
               showImeBar
                 ? "bg-chat-surface-raised border-chat-primary text-chat-primary"
-                : "bg-chat-surface-raised border-chat-border text-chat-foreground-secondary hover:text-chat-foreground"
-            }`}
+                : "bg-chat-surface-raised border-chat-border text-chat-foreground-secondary hover:text-chat-foreground"}`}
           >
             <Keyboard className="size-4" aria-hidden="true" />
             Type text
@@ -545,19 +549,23 @@ export const RemoteBrowserWorkspace: React.FC<RemoteBrowserWorkspaceProps> = ({
         </form>
       )}
 
-      {(driver.error || imeError || actionError || browserError) && (
-        <div
-          data-testid="remote-browser-driver-error"
-          role="alert"
-          className="px-2 py-1.5 bg-chat-surface-raised border-b border-chat-border text-chat-danger text-xs flex flex-col gap-1"
-        >
-          <span>{userFacingError(driver.error ?? imeError ?? actionError ?? browserError)}</span>
-          <details className="text-chat-foreground-secondary">
-            <summary className={`cursor-pointer rounded ${focus}`}>Details</summary>
-            <span className="font-mono break-words">{(driver.error ?? imeError ?? actionError ?? browserError)?.message}</span>
-          </details>
-        </div>
-      )}
+      {(driver.error || imeError || actionError || browserError) && (() => {
+        const activeError = driver.error ?? imeError ?? actionError ?? browserError;
+        const activeErrorLead = driver.error
+          ? "Couldn't control the browser."
+          : imeError
+            ? "Couldn't send text to the page."
+            : actionError
+              ? "Couldn't complete that browser action."
+              : "Couldn't connect to the browser.";
+        return (
+          <ErrorNote
+            error={plainError(activeError, activeErrorLead)}
+            data-testid="remote-browser-driver-error"
+            className="px-2 py-1.5 bg-chat-surface-raised border-b border-chat-border text-chat-danger text-xs"
+          />
+        );
+      })()}
     </div>
   );
 
@@ -605,7 +613,7 @@ type NewTabPhase =
       /** The host has answered the install request (or this phone only follows another's). */
       answered: boolean;
     }
-  | { kind: "installFailed"; reason: string | null; message: string }
+  | { kind: "installFailed"; reason: string | null; text?: string; detail: string | null }
   | { kind: "offscreenUnsupported" };
 
 const INSTALL_FAILURE_COPY: Record<string, string> = {
@@ -641,7 +649,7 @@ function openTabErrorText(error: Error): string {
         return "That address doesn't look right.";
     }
   }
-  return userFacingError(error, { action: "open the tab" });
+  return userFacingError(error, { lead: "Couldn't open the tab." });
 }
 
 /**
@@ -723,7 +731,7 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
         }
         if (current.kind !== "installing") return;
         if (update.ok) finishInstall();
-        else setPhase({ kind: "installFailed", reason: update.reason, message: update.message });
+        else setPhase({ kind: "installFailed", reason: update.reason, detail: update.message || null });
       }),
     [subscribeEvents, finishInstall, setPhase],
   );
@@ -745,12 +753,12 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
       if (status && !status.installing) {
         const last = status.lastInstall;
         if (status.ready || last?.ok) finishInstall();
-        else if (last) setPhase({ kind: "installFailed", reason: last.reason, message: last.message });
-        else setPhase({ kind: "installFailed", reason: null, message: "The install stopped on your computer." });
+        else if (last) setPhase({ kind: "installFailed", reason: last.reason, detail: last.message || null });
+        else setPhase({ kind: "installFailed", reason: null, text: "The install stopped on your computer.", detail: null });
         return;
       }
       if (polls >= INSTALL_STATUS_POLL_LIMIT) {
-        setPhase({ kind: "installFailed", reason: "noWord", message: "" });
+        setPhase({ kind: "installFailed", reason: "noWord", detail: null });
         return;
       }
       timer = setTimeout(() => void poll(), INSTALL_STATUS_POLL_MS);
@@ -787,10 +795,11 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
       } else if (code === "BROWSER_ENGINE_OFFSCREEN_UNSUPPORTED") {
         setPhase({ kind: "offscreenUnsupported" });
       } else if (code === "BROWSER_ENGINE_NOT_INSTALLED") {
-        setPhase({ kind: "installFailed", reason: "unsupported", message: "" });
+        setPhase({ kind: "installFailed", reason: "unsupported", detail: null });
       } else {
         console.warn("remote browser: the engine install request failed", err);
-        setPhase({ kind: "installFailed", reason: null, message: userFacingError(err) });
+        const plain = plainError(err, "The browser engine couldn't be installed.");
+        setPhase({ kind: "installFailed", reason: null, text: plain.text, detail: isHostUnknownError(err) ? null : plain.detail });
       }
     }
   }, [request, finishInstall, setPhase]);
@@ -865,20 +874,20 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
     );
   } else if (phase.kind === "installFailed") {
     const retryable = phase.reason !== "unsupported";
+    const installErrorText =
+      (phase.reason && INSTALL_FAILURE_COPY[phase.reason]) ||
+      phase.text ||
+      "The browser engine couldn't be installed.";
     body = (
       <section data-testid="remote-browser-engine-install-card" aria-labelledby="remote-browser-engine-title" className={card}>
         <h2 id="remote-browser-engine-title" className="text-base font-semibold text-chat-foreground">
           The browser engine wasn't installed
         </h2>
-        <p role="alert" data-testid="remote-browser-engine-install-error" className="text-sm text-chat-danger">
-          {(phase.reason && INSTALL_FAILURE_COPY[phase.reason]) || "The browser engine couldn't be installed."}
-        </p>
-        {phase.message && (
-          <details className="text-xs text-chat-foreground-secondary">
-            <summary className={`cursor-pointer w-fit rounded ${focus}`}>Details</summary>
-            <span className="mt-1 block font-mono break-words">{phase.message}</span>
-          </details>
-        )}
+        <ErrorNote
+          error={{ text: installErrorText, detail: phase.detail }}
+          data-testid="remote-browser-engine-install-error"
+          className="text-sm text-chat-danger"
+        />
         <div className="flex flex-wrap gap-2">
           {retryable && (
             <button type="button" data-testid="remote-browser-engine-install-retry" onClick={() => void install()} className={primaryBtn}>
@@ -898,8 +907,7 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
           Open the Ferryx app on your computer
         </h2>
         <p role="alert" className="text-sm text-chat-foreground-secondary">
-          This computer's browser engine can't run tabs without the Ferryx desktop app yet. Open the Ferryx desktop app on
-          your computer instead, and its browser tabs will show up here.
+          This computer's browser engine can't run tabs without the Ferryx desktop app yet. Open the Ferryx desktop app on your computer instead, and its browser tabs will show up here.
         </p>
         <div className="flex flex-wrap gap-2">
           <button type="button" onClick={() => setPhase({ kind: "form", error: null })} className={secondaryBtn}>
@@ -938,14 +946,14 @@ export const RemoteBrowserNewTab: React.FC<RemoteBrowserNewTabProps> = ({
           className={`w-full rounded-lg bg-chat-screen border border-chat-border text-chat-foreground text-base sm:text-sm px-3 ${touchTarget} ${focus}`}
         />
         {error && (
-          <div
-            role="alert"
+          <ErrorNote
+            error={{
+              text: openTabErrorText(error),
+              detail: isHostUnknownError(error) ? null : errorDetail(error),
+            }}
             data-testid="remote-browser-new-tab-error"
-            data-error-code={(error as { code?: string }).code}
             className="text-sm text-chat-danger"
-          >
-            {openTabErrorText(error)}
-          </div>
+          />
         )}
         <div className="flex flex-wrap gap-2">
           <button
@@ -993,7 +1001,9 @@ export const RemoteBrowserNoTab: React.FC<RemoteBrowserNoTabProps> = ({ headless
   return (
     <div data-testid="remote-browser-empty" className="flex flex-1 flex-col items-center justify-center gap-4 p-6 text-center text-chat-foreground">
       <p className="text-sm">
-        {listFailed ? "Couldn't load the browsers open on your computer." : "No browser is open in this worktree on your computer."}
+        {listFailed
+          ? "Couldn't load the browsers open on your computer."
+          : "No browser is open in this worktree on your computer."}
       </p>
       <div className="flex flex-wrap items-center justify-center gap-2">
         {onRefresh && (

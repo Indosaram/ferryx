@@ -1,6 +1,7 @@
 import { createPairedDaemonProjectAdapter, type PairedHostContext } from "../../../lib/pairedDaemonProject";
 import { DEFAULT_MACHINE_LABEL } from "../../../lib/pairedHostInventory";
 import type { SshHost } from "../../../lib/sshHosts";
+import { userFacingError } from "../../../lib/userFacingError";
 import { remoteHostKey, selectHostList, type HostEndpoint, type RemoteHostState } from "../../../state/remoteHostStore";
 import { AccountSessionError, type AccountMachineView } from "../../../remote/accountSession";
 
@@ -30,18 +31,17 @@ export function sameConnection(left: SshHost, right: SshHost): boolean {
   );
 }
 
-/** Message for a typed or plain error; null for values that carry none. */
+/** Plain user-facing sentence for a typed or plain error; null for values that carry none. */
 export function accountErrorMessage(err: unknown): string | null {
-  if (err instanceof AccountSessionError) return err.message;
+  if (err instanceof AccountSessionError) return userFacingError(err);
   if (err && typeof err === "object" && "code" in err && typeof (err as { code: unknown }).code === "string") {
-    const typed = err as { code: string; message?: string };
-    return typed.message || typed.code;
+    return userFacingError(err);
   }
-  return err instanceof Error ? err.message : null;
+  return err instanceof Error ? userFacingError(err) : null;
 }
 
 export function describeAccountError(err: unknown): string {
-  return accountErrorMessage(err) ?? String(err);
+  return accountErrorMessage(err) ?? userFacingError(err);
 }
 
 /** `hostname` prints "(none)" on Linux hosts and containers that never set one. */

@@ -1111,39 +1111,23 @@ impl DaemonServer {
         let Some((id, source, launched_here, transcript_path)) = discovered else {
             return false;
         };
-        let cwd_fallback = source == ferryx_scope::agent_discovery::DiscoverySource::CwdFallback;
-        // pi keeps no transcript open on idle and reports its exact transcript path through its
-        // extension (ctx.sessionManager), so never bind a CWD guess for pi.
-        if cwd_fallback && agent == "pi" {
+        // A CWD-based store/cache lookup is not process-bound and can point to another session in
+        // the same directory, so never bind it to this pane; keep probing until a live handle or
+        // hook report names the real conversation.
+        if source == ferryx_scope::agent_discovery::DiscoverySource::CwdFallback {
             return false;
         }
         // Still the best guess for a pane nothing else names, but it must not replace the
-        // conversation a client already stored. A CWD fallback is never treated as confirmed.
-        let launch_argv = cwd_fallback
-            || (!launched_here && binding_discovery(agent, id.clone(), source).is_none());
-        // Never assign a CWD-guessed conversation that another live pane already owns.
-        if cwd_fallback
-            && self.agent_states.continue_sources().iter().any(|other| {
-                other.session_id != session_id
-                    && other.agent.as_deref().is_some_and(|other_agent| {
-                        crate::terminal::foreground::same_agent_family(other_agent, agent)
-                    })
-                    && other
-                        .provider_session
-                        .as_ref()
-                        .is_some_and(|provider| provider.id == id)
-            })
-        {
-            return false;
-        }
+        // conversation a client already stored.
+        let launch_argv = !launched_here && binding_discovery(agent, id.clone(), source).is_none();
         let retained = self.agent_states.retained_state(session_id);
         let current = self.agent_states.current(session_id);
         let already_published = retained
             .as_ref()
             .and_then(|state| state.provider_session.as_ref())
             .is_some_and(|provider| provider.id == id);
-        // An id marked as read from an older launch or CWD fallback is news once a live handle
-        // or new launch names it.
+        // An id marked as read from an older launch is news once a live handle or new launch names
+        // it.
         let confirms = !launch_argv
             && current
                 .as_ref()
@@ -1157,7 +1141,7 @@ impl DaemonServer {
             baseline.as_ref(),
         );
         if (already_published && !confirms) || holds_live {
-            return !cwd_fallback;
+            return true;
         }
         let report = discovered_machine_report_with_transcript(
             session_id,
@@ -1194,9 +1178,7 @@ impl DaemonServer {
                     self.agent_states
                         .publish_discovered(state, baseline.as_ref());
                 }
-                // Keep probing with backoff after a CWD fallback so a live open handle or hook
-                // report can confirm or replace the guess.
-                !cwd_fallback
+                true
             }
             Some((outcome, _)) => {
                 tracing::debug!(

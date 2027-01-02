@@ -2,10 +2,11 @@
 // sends DELETE /api/v1/workspace/worktrees through the same gateway that created it.
 import { useEffect, useRef, useState } from "react";
 
+import { ErrorNote } from "../components/ui/ErrorNote";
 import { supervisorWorkBlocksDelete, WORKTREE_SUPERVISOR_WORK } from "../lib/rolePanes";
 import { inUseElsewhereCopy } from "../lib/recoveryReasonCopy";
 import { MobileSheet } from "./chat/MobileSheet";
-import { userFacingError } from "./userFacingError";
+import { errorDetail, plainError, type PlainError } from "../lib/userFacingError";
 
 export const WORKTREES_ROUTE = "/api/v1/workspace/worktrees";
 /** An SSH project's checkouts are deleted permanently on the SSH host, never retired. */
@@ -155,7 +156,7 @@ export function RemoteWorktreeDeleteSheet({
   const [deleteBranch, setDeleteBranch] = useState(retireCapable);
   const [archiveConfirm, setArchiveConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   const sendRef = useRef(send);
   sendRef.current = send;
 
@@ -177,7 +178,13 @@ export function RemoteWorktreeDeleteSheet({
         // An SSH delete stays blocked without this answer, so the reason is shown.
         const code = parsed || !response || !target.workspaceId.startsWith("ssh:") ? null : errorCode(response.body);
         if (code) {
-          setError(SSH_REFUSAL_COPY[code] ?? REFUSAL_COPY[code] ?? userFacingError({ status: response?.status, code }, { action: "check the worktree" }));
+          const rawError = { status: response?.status, code };
+          const specific = SSH_REFUSAL_COPY[code] ?? REFUSAL_COPY[code];
+          setError(
+            specific
+              ? { text: specific, detail: errorDetail(rawError) }
+              : plainError(rawError, "Couldn't check the worktree."),
+          );
         }
       })
       .catch((reason: unknown) => {
@@ -250,11 +257,18 @@ export function RemoteWorktreeDeleteSheet({
       }
       console.warn("Worktree delete refused", response.status, code);
       if (code === "WORKTREE_NOT_FOUND" || code === "STALE_REVISION") onListStale?.(target);
-      setError((code === WORKTREE_SUPERVISOR_WORK ? supervisorWorkBlocksDelete() : null)
-        ?? (code && ((ssh && SSH_REFUSAL_COPY[code]) || REFUSAL_COPY[code])) ?? userFacingError({ status: response.status, ...(code ? { code } : {}) }, { action: "delete the worktree" }));
+      const rawError = { status: response.status, ...(code ? { code } : {}) };
+      const specific =
+        (code === WORKTREE_SUPERVISOR_WORK ? supervisorWorkBlocksDelete() : null) ??
+        (code ? ((ssh && SSH_REFUSAL_COPY[code]) || REFUSAL_COPY[code]) : undefined);
+      setError(
+        specific
+          ? { text: specific, detail: errorDetail(rawError) }
+          : plainError(rawError, "Couldn't delete the worktree."),
+      );
     } catch (reason) {
       console.warn("Worktree delete failed", reason);
-      setError(userFacingError(reason, { action: "delete the worktree" }));
+      setError(plainError(reason, "Couldn't delete the worktree."));
     } finally {
       setBusy(false);
     }
@@ -322,7 +336,7 @@ export function RemoteWorktreeDeleteSheet({
           </span>
         </label>}
         {error ? (
-          <p role="alert" className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground">{error}</p>
+          <ErrorNote error={error} className="rounded-lg bg-destructive/10 p-3 text-sm text-chat-foreground" />
         ) : null}
         <button
           type="button"

@@ -76,16 +76,17 @@ describe("describeBrowserImportResult", () => {
         notes: [],
         error: { code: "something-new", message: "raw detail" },
       }),
-    ).toBe("Bookmarks: raw detail");
+    ).toBe("Bookmarks: Couldn't import this data.");
   });
 });
 
 describe("formatBrowserImportError", () => {
-  it("maps details.reason, then falls back to the message", () => {
+  it("maps details.reason, then falls back to plain copy without raw codes or messages", () => {
     expect(
       formatBrowserImportError({ code: "BROWSER_IMPORT_FAILED", message: "x", details: { reason: "busy" } }),
     ).toBe("Another import is running.");
-    expect(formatBrowserImportError({ code: "INTERNAL_ERROR", message: "boom" })).toBe("boom");
+    expect(formatBrowserImportError({ code: "INTERNAL_ERROR", message: "boom" })).toBe("Import failed.");
+    expect(formatBrowserImportError("raw error string")).toBe("Import failed.");
     expect(formatBrowserImportError(undefined)).toBe("Import failed.");
   });
 });

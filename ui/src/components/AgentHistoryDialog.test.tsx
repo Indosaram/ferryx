@@ -293,7 +293,8 @@ describe("AgentHistoryDialog", () => {
 
     const alertElement = view.getByRole("alert");
     expect(alertElement).toBeTruthy();
-    expect(alertElement.textContent).toContain("Failed to scan past conversations");
+    expect(alertElement.textContent).toContain("Couldn't search past conversations.");
+    expect(view.getByTestId("error-detail").textContent).toContain("Failed to scan past conversations");
   });
 
   it("a stale entry-read response must not survive a newer search", async () => {

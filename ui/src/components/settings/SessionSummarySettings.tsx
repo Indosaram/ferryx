@@ -5,11 +5,12 @@ import { useState } from "react";
 import {
   summaryDryRunEstimate,
   summarySetEnabled,
-  toIpcError,
   type SummaryDryRunResult,
   type SummaryOptInState,
 } from "../../lib/tauri";
+import { plainError, type PlainError } from "../../lib/userFacingError";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import { SettingRow, SettingsGroup } from "./primitives";
 
 function usdLabel(usd: number): string {
@@ -63,26 +64,31 @@ export function SessionSummarySettings({
   const [dryRun, setDryRun] = useState<SummaryDryRunResult | null>(null);
   const [optIn, setOptIn] = useState<SummaryOptInState | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
 
-  const run = async (call: () => Promise<void>) => {
+  const run = async (call: () => Promise<void>, lead: string) => {
     setBusy(true);
     setError(null);
     try {
       await call();
     } catch (failure) {
-      setError(toIpcError(failure).message || "The request did not go through.");
+      setError(plainError(failure, lead));
     } finally {
       setBusy(false);
     }
   };
 
   const toggle = (next: boolean) =>
-    void run(async () => {
-      const state = await setEnabled(next);
-      setOptIn(state);
-      setEnabledState(state.enabled);
-    });
+    void run(
+      async () => {
+        const state = await setEnabled(next);
+        setOptIn(state);
+        setEnabledState(state.enabled);
+      },
+      next
+        ? "Couldn't turn on session summaries."
+        : "Couldn't turn off session summaries.",
+    );
 
   return (
     <SettingsGroup
@@ -105,9 +111,7 @@ export function SessionSummarySettings({
               </span>
             ) : null}
             {error ? (
-              <span role="alert" className="mt-1 block text-destructive">
-                {error}
-              </span>
+              <ErrorNote error={error} className="mt-1 text-[13px]" />
             ) : null}
           </>
         }
@@ -119,11 +123,14 @@ export function SessionSummarySettings({
             size="sm"
             disabled={busy}
             onClick={() =>
-              void run(async () => {
-                const result = await estimate(null);
-                setDryRun(result);
-                setEnabledState(result.enabled);
-              })
+              void run(
+                async () => {
+                  const result = await estimate(null);
+                  setDryRun(result);
+                  setEnabledState(result.enabled);
+                },
+                "Couldn't run the dry-run estimate.",
+              )
             }
           >
             Run dry-run estimate

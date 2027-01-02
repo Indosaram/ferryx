@@ -71,8 +71,9 @@ describe("BrowserSection silent failure surfacing", () => {
     fireEvent.click(focusButton);
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Focus failed: This tab is no longer open.");
-    expect(alert).not.toHaveTextContent("WEBVIEW_NOT_FOUND");
+    expect(alert.querySelector("span")).toHaveTextContent("Couldn't focus that browser tab. This tab is no longer open.");
+    expect(alert.querySelector("span")).not.toHaveTextContent("WEBVIEW_NOT_FOUND");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("WEBVIEW_NOT_FOUND");
 
     const row = screen.getByText("Example").closest("div.flex");
     expect(row).not.toBeNull();

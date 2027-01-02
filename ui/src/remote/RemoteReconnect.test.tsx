@@ -2,7 +2,7 @@ import { openRemoteChatView, openRemoteTerminalView, openRemoteSessionSwitcher }
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 
-import { CHAT_NO_AGENT, CHAT_NO_READER } from "../lib/chatHostRefusal";
+import { chatNoAgentText, chatNoReaderText } from "../lib/chatHostRefusal";
 import { RemoteApp } from "./RemoteApp";
 import { findSidebarRow } from "./remoteSidebarTestUtils";
 import { referenceDrafts } from "./chat/referenceDraft";
@@ -527,8 +527,13 @@ it("lists a failed pane with no desktop window and keeps a refused Retry in plai
   await act(async () => { retry.click(); });
 
   const refusal = await screen.findByRole("alert");
-  expect(refusal.textContent).toContain("codex, pid 4242");
-  expect(refusal.textContent).not.toContain("PANE_NOT_RESTORABLE");
+  const visible = refusal.querySelector("span")?.textContent ?? "";
+  expect(visible).toContain("codex, pid 4242");
+  expect(visible).not.toContain("PANE_NOT_RESTORABLE");
+  const details = refusal.querySelector("details");
+  expect(details).not.toBeNull();
+  expect(details?.open).toBe(false);
+  expect(within(refusal).getByTestId("error-detail").textContent).toContain("PANE_NOT_RESTORABLE");
 });
 
 it("retries a failed pane with no desktop window and keeps the restored pane open", async () => {
@@ -732,7 +737,7 @@ it("keeps text typed on a retried agent pane that came back as a plain shell", a
   await sendText("carry on");
 
   expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("carry on");
-  await screen.findByText(CHAT_NO_AGENT);
+  await screen.findByText(chatNoAgentText());
   expect(textDeliveredTo()).toEqual([]);
   expect(agentsStarted()).toEqual([]);
 });
@@ -775,17 +780,17 @@ async function followDesktop(agentType: string | null, sessionId: string, queued
 it("keeps text typed after the shown pane's agent quit, until a list names the agent again", async () => {
   const { openDesktop } = await followDesktop("claude", "s-mix-running");
   await openDesktop(null);
-  await waitFor(() => { expect(screen.getByTestId("chat-history-warning")).toHaveTextContent(CHAT_NO_READER); });
+  await waitFor(() => { expect(screen.getByTestId("chat-history-warning")).toHaveTextContent(chatNoReaderText()); });
   await sendText("carry on");
 
   expect(screen.getByTestId("chat-composer-textarea")).toHaveValue("carry on");
-  expect(screen.getByTestId("chat-composer-warning")).toHaveTextContent(CHAT_NO_AGENT);
+  expect(screen.getByTestId("chat-composer-warning")).toHaveTextContent(chatNoAgentText());
   expect(screen.getByTestId("mobile-topbar-new-chat")).toBeEnabled();
   expect(textDeliveredTo()).toEqual([]);
   expect(agentsStarted()).toEqual([]);
 
   await openDesktop("claude");
-  await waitFor(() => { expect(screen.queryByText(CHAT_NO_READER, { exact: false })).toBeNull(); });
+  await waitFor(() => { expect(screen.queryByText(chatNoReaderText(), { exact: false })).toBeNull(); });
   await act(async () => { fireEvent.click(screen.getByTestId("send-button")); });
   await waitFor(() => { expect(screen.getByTestId("chat-composer-textarea")).toHaveValue(""); });
   expect(textDeliveredTo()).toEqual(["s-mix-running"]);
@@ -803,7 +808,7 @@ it("starts a chat from a shown plain shell that never had an agent", async () =>
 it("says that a queued message stays in its row when the shown pane's agent quit", async () => {
   const { openDesktop } = await followDesktop("claude", "s-mix-running", [{ id: "q1", text: "queued text", state: "queued" }]);
   await openDesktop(null);
-  await waitFor(() => { expect(screen.getByTestId("chat-history-warning")).toHaveTextContent(CHAT_NO_READER); });
+  await waitFor(() => { expect(screen.getByTestId("chat-history-warning")).toHaveTextContent(chatNoReaderText()); });
   await act(async () => { fireEvent.click(await screen.findByTestId("queued-follow-up-send-now-q1")); });
 
   expect(screen.getByTestId("chat-composer-warning")).toHaveTextContent(

@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { StickyNote } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { ErrorNote } from "../../../../components/ui/ErrorNote";
+import type { PlainError } from "../../../../lib/userFacingError";
 import * as api from "../../api";
-import { getErrorMessage } from "../../lib/utils";
+import { mailPlainError } from "../../mail_errors";
 
 /**
  * The owner's private note on a message. Saved on blur; a blank note is removed. Notes stay in
@@ -12,7 +14,7 @@ export function EmailNote({ emailId }: { emailId: string }) {
   const { t } = useTranslation();
   const [note, setNote] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
   const saved = useRef("");
 
   useEffect(() => {
@@ -28,13 +30,13 @@ export function EmailNote({ emailId }: { emailId: string }) {
         setOpen(saved.current !== "");
       },
       (err: unknown) => {
-        if (current) setError(getErrorMessage(err, t("email.note.loadFailed")));
+        if (current) setError(mailPlainError(err, t("email.note.loadFailed")));
       },
     );
     return () => {
       current = false;
     };
-  }, [emailId]);
+  }, [emailId, t]);
 
   const save = async (body: string) => {
     if (body.trim() === saved.current.trim()) return;
@@ -44,7 +46,7 @@ export function EmailNote({ emailId }: { emailId: string }) {
       setError(null);
       if (!stored) setOpen(false);
     } catch (err) {
-      setError(getErrorMessage(err, t("email.note.saveFailed")));
+      setError(mailPlainError(err, t("email.note.saveFailed")));
     }
   };
 
@@ -78,7 +80,7 @@ export function EmailNote({ emailId }: { emailId: string }) {
           {t("email.note.add")}
         </button>
       )}
-      {error && <p role="alert" className="mt-1 text-xs text-destructive">{error}</p>}
+      <ErrorNote error={error} className="mt-1" />
     </div>
   );
 }

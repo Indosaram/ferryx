@@ -805,6 +805,12 @@ mod tests {
             ));
             assert!(message_type.supported_by(Capabilities::all(), Capabilities::all()));
         }
+        for tag in 44..=46 {
+            let message_type = ControlMessageType::try_from(tag).unwrap();
+            let before = Capabilities::from_bits_retain((1 << 35) - 1);
+            assert!(!message_type.supported_by(Capabilities::all(), before));
+            assert!(message_type.supported_by(Capabilities::all(), Capabilities::all()));
+        }
         assert_eq!(Capabilities::MIC_UPLINK.bits(), 1 << 32);
         assert!(Capabilities::all().contains(Capabilities::MIC_UPLINK));
     }

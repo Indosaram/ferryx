@@ -10,7 +10,7 @@ const host = vi.hoisted(() => ({
 vi.mock("@tauri-apps/api/core", () => ({ invoke: host.invoke, isTauri: () => false }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => undefined) }));
 
-const { cleanup, fireEvent, render, screen, waitFor } = await import("@testing-library/react");
+const { cleanup, fireEvent, render, screen, waitFor, within } = await import("@testing-library/react");
 const { BrowserToolbar } = await import("./BrowserToolbar");
 const { printBrowser, saveBrowserPdf } = await import("../lib/browserSystem");
 
@@ -71,13 +71,17 @@ describe("BrowserToolbar print and Save as PDF", () => {
     render(<BrowserToolbar tab={tab} onNavigate={() => undefined} onReload={() => undefined} />);
     fireEvent.click(screen.getByRole("button", { name: "Print page" }));
     const printError = await screen.findByTestId("browser-toolbar-error");
-    expect(printError).toHaveTextContent("Print failed: This tab is no longer open.");
-    expect(printError).not.toHaveTextContent("WEBVIEW_NOT_FOUND");
+    const printVisible = printError.querySelector("[role='alert'] > span");
+    expect(printVisible).toHaveTextContent("Print failed: This tab is no longer open.");
+    expect(printVisible).not.toHaveTextContent("WEBVIEW_NOT_FOUND");
+    expect(within(printError).getByTestId("error-detail")).toHaveTextContent("WEBVIEW_NOT_FOUND");
     fireEvent.click(screen.getByRole("button", { name: "Save page as PDF" }));
     await waitFor(() => {
       const pdfError = screen.getByTestId("browser-toolbar-error");
-      expect(pdfError).toHaveTextContent("Save as PDF failed: This page couldn't complete that action.");
-      expect(pdfError).not.toHaveTextContent("BROWSER_NAVIGATION_FAILED");
+      const pdfVisible = pdfError.querySelector("[role='alert'] > span");
+      expect(pdfVisible).toHaveTextContent("Save as PDF failed: This page couldn't complete that action.");
+      expect(pdfVisible).not.toHaveTextContent("BROWSER_NAVIGATION_FAILED");
+      expect(within(pdfError).getByTestId("error-detail")).toHaveTextContent("BROWSER_NAVIGATION_FAILED");
     });
   });
 

@@ -436,7 +436,7 @@ describe("a pane of the shared layout without a proxy", () => {
     ["never answers", (released: Promise<void>) => released, [{ sessionId: "pty-1", running: true }]],
     ["fails", async () => { throw { code: "TIMEOUT", message: "TIMEOUT" }; }, [{ sessionId: "pty-1", running: true }]],
     ["lacks the pane", async () => {}, []],
-  ] as const)("names its state and offers Retry when the owner's list %s", async (_case, beforeListing, rows) => {
+  ] as const)("stays reconnecting without a Retry button when the owner's list %s", async (_case, beforeListing, rows) => {
     const owner = ownerMachine([...rows]);
     let release = () => {};
     const released = new Promise<void>((resolve) => { release = resolve; });
@@ -452,25 +452,23 @@ describe("a pane of the shared layout without a proxy", () => {
           } } }
         : answer(command, args));
     const desktop = show(owner);
+    try {
+      await advance(1_000);
+      expect(notice()).toHaveAttribute("data-pane-status-bar", "docked");
+      expect(notice()).toHaveTextContent("Reconnecting...");
+      expect(screen.queryByRole("button", { name: "Retry session recovery" })).toBeNull();
 
-    await advance(1_000);
-    expect(notice()).toHaveAttribute("data-pane-status-bar", "docked");
-    expect(notice()).toHaveTextContent("Reconnecting...");
-    expect(screen.queryByRole("button", { name: "Retry session recovery" })).toBeNull();
-
-    await advance(11_000);
-    expect(notice()).toHaveTextContent("The machine isn't answering yet.");
-    expect(notice()).not.toHaveTextContent("TIMEOUT");
-    const lists = () => owner.kinds.filter((kind) => kind === "sessions").length;
-    const before = lists();
-    fireEvent.click(screen.getByRole("button", { name: "Retry session recovery" }));
-    await advance(0);
-    expect(lists()).toBeGreaterThan(before);
-    expect(native.invoke.mock.calls.map(([command]) => command)).not.toContain("cmd_native_terminal_attach");
-    desktop.close();
-    // Reads of one machine are shared, so one left waiting would hold up the next case.
-    release();
-    await advance(0);
+      await advance(11_000);
+      expect(notice()).toHaveTextContent("Reconnecting...");
+      expect(notice()).not.toHaveTextContent("TIMEOUT");
+      expect(screen.queryByRole("button", { name: "Retry session recovery" })).toBeNull();
+      expect(native.invoke.mock.calls.map(([command]) => command)).not.toContain("cmd_native_terminal_attach");
+    } finally {
+      desktop.close();
+      // Reads of one machine are shared, so one left waiting would hold up the next case.
+      release();
+      await advance(0);
+    }
   });
 
   const noReason: PaneContinuity = { state: "none", owned: true };
@@ -538,10 +536,11 @@ describe("a pane of the shared layout without a proxy", () => {
       // Never the new id under the old epoch, and no proxy of the new session is claimed.
       expect(desktop.pane()).toMatchObject({ ownerSessionId: "pty-2", daemonEpoch: null, remoteConnectionState: "reconnecting" });
       await advance(11_000);
-      expect(notice()).toHaveTextContent("The machine isn't answering yet.");
+      expect(notice()).toHaveTextContent("Reconnecting...");
+      expect(screen.queryByRole("button", { name: "Retry session recovery" })).toBeNull();
       owner.beforeRecord = async () => {};
-      fireEvent.click(screen.getByRole("button", { name: "Retry session recovery" }));
-      await advance(0);
+      fireEvent.focus(window);
+      await advance(1_000);
     }
     if (exitCode === 0) {
       expect(desktop.pane()).toBeUndefined();

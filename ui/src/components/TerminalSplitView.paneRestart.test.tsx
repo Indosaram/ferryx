@@ -105,14 +105,16 @@ describe("TerminalSplitView pane restart", () => {
 
     fireEvent.click(screen.getAllByTestId("pane-restart")[0]);
 
-    expect(await screen.findByText("daemon unreachable")).toBeInTheDocument();
+    expect(await screen.findByText("Couldn't restart the terminal. Something went wrong. Try again.")).toBeInTheDocument();
+    expect(screen.queryByText("daemon unreachable")).toBeNull();
     expect(screen.queryByTestId("pane-restart-error")).toBeNull();
     expect(screen.getAllByTestId("pane-leaf")).toHaveLength(2);
+    expect(screen.getByRole("button", { name: "Copy details" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
 
     expect(onRestartPane).toHaveBeenCalledTimes(2);
-    await waitFor(() => expect(screen.queryByText("daemon unreachable")).toBeNull());
+    await waitFor(() => expect(screen.queryByText(/Couldn't restart the terminal\./)).toBeNull());
   });
 
   it("leaves a failed start to the pane's own status bar when no process exists", async () => {
@@ -131,11 +133,10 @@ describe("TerminalSplitView pane restart", () => {
     expect(onRestartPane).toHaveBeenCalledTimes(1);
     expect(screen.queryByTestId("pane-restart-error")).toBeNull();
     expect(screen.queryByText("install failed")).toBeNull();
+    expect(screen.queryByText(/Couldn't restart the terminal\./)).toBeNull();
   });
 
-  it("shows the message of a structured rejection in the toast instead of [object Object]", async () => {
-    // The restart path rejects with the structured { code, message, details } shape, which is not
-    // an Error instance. Stringifying it rendered "[object Object]" and hid the real reason.
+  it("shows a plain error in the toast for a structured rejection instead of [object Object] or raw message", async () => {
     const onRestartPane = vi.fn().mockRejectedValue({
       code: "AGENT_RESUME_INVALID",
       message: "Terminal session cannot be restarted",
@@ -149,7 +150,9 @@ describe("TerminalSplitView pane restart", () => {
 
     fireEvent.click(screen.getAllByTestId("pane-restart")[0]);
 
-    expect(await screen.findByText("Terminal session cannot be restarted")).toBeInTheDocument();
+    expect(await screen.findByText("Couldn't restart the terminal. Something went wrong. Try again.")).toBeInTheDocument();
+    expect(screen.queryByText("Terminal session cannot be restarted")).toBeNull();
+    expect(screen.getByRole("button", { name: "Copy details" })).toBeInTheDocument();
     expect(screen.queryByTestId("pane-restart-error")).toBeNull();
     expect(screen.queryByText(/\[object Object\]/)).toBeNull();
   });
@@ -165,7 +168,7 @@ describe("TerminalSplitView pane restart", () => {
     );
 
     fireEvent.click(screen.getAllByTestId("pane-restart")[0]);
-    expect(await screen.findByText("first failure")).toBeInTheDocument();
+    expect(await screen.findByText("Couldn't restart the terminal. Something went wrong. Try again.")).toBeInTheDocument();
 
     rerender(
       <>
@@ -177,7 +180,7 @@ describe("TerminalSplitView pane restart", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(firstRestart).toHaveBeenCalledTimes(1);
     expect(secondRestart).toHaveBeenCalledTimes(1);
-    await waitFor(() => expect(screen.queryByText("first failure")).toBeNull());
+    await waitFor(() => expect(screen.queryByText(/Couldn't restart the terminal\./)).toBeNull());
 
     let rejectPending!: (error: Error) => void;
     const pendingRestart = vi.fn().mockImplementation(
@@ -197,5 +200,6 @@ describe("TerminalSplitView pane restart", () => {
       rejectPending(new Error("late failure after unmount"));
     });
     expect(screen.queryByText("late failure after unmount")).toBeNull();
+    expect(screen.queryByText(/Couldn't restart the terminal\./)).toBeNull();
   });
 });

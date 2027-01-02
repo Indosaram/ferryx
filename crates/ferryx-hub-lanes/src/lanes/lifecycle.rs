@@ -123,7 +123,7 @@ fn key_machine(key: &str) -> Option<&str> {
 /// `/code/ferryx` and the same checkout written `code/ferryx` would key `p:ferryx//code/ferryx`
 /// and `p:ferryx/code/ferryx`, and one checkout must never become two sidebar rows. Only
 /// separators are dropped, never a segment, so `C:/code/ferryx` keeps its drive.
-fn normalize_path(path: &str) -> String {
+pub fn normalize_path(path: &str) -> String {
     path.trim()
         .replace('\\', "/")
         .split('/')
@@ -142,11 +142,14 @@ fn normalize_path(path: &str) -> String {
 /// (`p:/code/ferryx`, a row whose workspace is not known yet): it round-trips through
 /// [`worktree_key`] unchanged, so it costs nothing to accept. Any segment without `/` is a
 /// workspace, which is what lets the machine-qualified `<machineId>~<workspaceId>` form through.
+/// Maximum UTF-8 byte length of the `<workspaceId>/<path>` body of a lifecycle key.
+pub const MAX_KEY_REST_BYTES: usize = 4096;
+
 pub fn valid_key(key: &str) -> bool {
     let Some((prefix, rest)) = key.split_once(':') else {
         return false;
     };
-    if !matches!(prefix, "w" | "p") || rest.len() > 512 || rest.contains('\0') {
+    if !matches!(prefix, "w" | "p") || rest.len() > MAX_KEY_REST_BYTES || rest.contains('\0') {
         return false;
     }
     match rest.split_once('/') {
@@ -674,6 +677,13 @@ pub async fn set_pinned_tabs(
     Ok(row.into_lifecycle(now, linked))
 }
 
+/// Whether a workspace segment carries its own machine/host scope (key format 2 `<machine>~<ws>`
+/// or an SSH project workspace `ssh:...`) so group sections must never confuse it with another
+/// machine's rows.
+pub fn is_scoped_workspace(workspace: &str) -> bool {
+    is_qualified(workspace) || workspace.starts_with("ssh:")
+}
+
 /// Promote a provisional path identity when the caller supplies the managed identity. Renaming
 /// the row preserves state, pins, order, timestamps and revision instead of inserting a sibling.
 async fn converge_managed_row(
@@ -685,11 +695,40 @@ async fn converge_managed_row(
     if !key.starts_with("w:") || path.is_empty() {
         return Ok(());
     }
-    // A machine-qualified key names its own workspace; the section it is stored under can be a
-    // sidebar group's, which may belong to another machine, so only the key's segment is safe.
-    let provisional = match key_workspace(key).filter(|workspace| is_qualified(workspace)) {
-        Some(owner) => worktree_key(owner, path, None),
-        None => worktree_key(workspace_id, path, None),
+    // A machine-qualified or SSH-scoped key names its own workspace; the section it is stored
+    // under can be a sidebar group's, which may belong to another machine, so never converge a
+    // different machine's provisional row into this key.
+    let provisional_owner = match key_workspace(key) {
+        Some(owner) if is_scoped_workspace(owner) => owner,
+        _ if is_scoped_workspace(workspace_id) => return Ok(()),
+        _ => workspace_id,
+    };
+    let exact_provisional = worktree_key(provisional_owner, path, None);
+    let provisional = if sqlx::query_scalar::<_, String>(
+        "SELECT worktree_key FROM lane_lifecycles WHERE worktree_key = ?",
+    )
+    .bind(&exact_provisional)
+    .fetch_optional(&mut **tx)
+    .await?
+    .is_some()
+    {
+        exact_provisional
+    } else if is_drive_path(&normalize_path(path)) {
+        let prefix = format!("p:{provisional_owner}/");
+        let candidates: Vec<String> = sqlx::query_scalar(
+            "SELECT worktree_key FROM lane_lifecycles
+              WHERE substr(worktree_key, 1, length(?1)) = ?1
+              ORDER BY worktree_key ASC",
+        )
+        .bind(&prefix)
+        .fetch_all(&mut **tx)
+        .await?;
+        candidates
+            .into_iter()
+            .find(|candidate| candidate.eq_ignore_ascii_case(&exact_provisional))
+            .unwrap_or(exact_provisional)
+    } else {
+        exact_provisional
     };
     let existing: Option<String> =
         sqlx::query_scalar("SELECT worktree_key FROM lane_lifecycles WHERE worktree_key = ?")
@@ -727,9 +766,11 @@ async fn converge_managed_row(
 
 /// The stored row one candidate `(key, path)` names, as `(worktree_key, worktree_path)`.
 ///
-/// Existing managed rows beat path aliases, even when the import sends an explicit p: key. A
-/// machine-qualified key only ever resolves to a row of the same machine: a group section holds
-/// rows of several machines, and two of them can share a folder path.
+/// Existing managed rows beat path aliases, even when the import sends an explicit p: key.
+/// Machine-qualified and SSH-scoped keys only ever resolve to rows of the same scope: a group
+/// section holds rows of several machines, and two of them can share a folder path. Windows drive
+/// paths fall back to ASCII case-insensitive matching (restricted to the same workspace for `p:`
+/// keys) so `c:/repo` and `C:/repo` converge to one row.
 async fn stored_order_match(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     workspace_id: &str,
@@ -737,44 +778,87 @@ async fn stored_order_match(
     path: &str,
 ) -> Result<Option<(String, String)>> {
     let machine = key_machine(key);
-    let same_machine = |stored_key: &str| machine.is_none() || key_machine(stored_key) == machine;
-    // A qualified row may sit in another section already (its own, or a group's), so its machine's
-    // rows are candidates wherever they are stored.
-    let machine_prefix = machine
+    let ws = key_workspace(key);
+    let ssh_ws = ws.filter(|segment| segment.starts_with("ssh:"));
+    let same_scope = |stored_key: &str| {
+        if machine.is_some() {
+            key_machine(stored_key) == machine
+        } else if ssh_ws.is_some() {
+            key_workspace(stored_key) == ssh_ws
+        } else {
+            key_machine(stored_key).is_none()
+                && !key_workspace(stored_key).is_some_and(|segment| segment.starts_with("ssh:"))
+        }
+    };
+    let norm_path = normalize_path(path);
+    let drive = !norm_path.is_empty() && is_drive_path(&norm_path);
+    // A qualified or SSH-scoped row may sit in another section already (its own, or a group's),
+    // so its scope's rows are candidates wherever they are stored. Unqualified Windows drive paths
+    // also search their own workspace prefix so cross-section case-variant reorders converge.
+    let scope_prefix = machine
         .map(|machine| format!("{machine}{MACHINE_SEPARATOR}"))
+        .or_else(|| ssh_ws.map(|segment| format!("{segment}/")))
+        .or_else(|| {
+            drive
+                .then_some(ws)
+                .flatten()
+                .filter(|segment| !segment.is_empty())
+                .map(|segment| format!("{segment}/"))
+        })
         .unwrap_or_default();
     let mut stored: Vec<(String, String)> = sqlx::query_as(
         "SELECT worktree_key, worktree_path FROM lane_lifecycles
           WHERE workspace_id = ?1
-             OR (?2 <> '' AND substr(worktree_key, 3, length(?2)) = ?2)",
+             OR (?2 <> '' AND substr(worktree_key, 3, length(?2)) = ?2)
+          ORDER BY worktree_key ASC",
     )
     .bind(workspace_id)
-    .bind(&machine_prefix)
+    .bind(&scope_prefix)
     .fetch_all(&mut **tx)
     .await?;
-    let managed = stored.iter().position(|(stored_key, stored_path)| {
-        !path.is_empty()
+    // 1. Exact managed `w:` path match within scope.
+    let exact_managed = stored.iter().position(|(stored_key, stored_path)| {
+        !norm_path.is_empty()
             && stored_key.starts_with("w:")
-            && same_machine(stored_key.as_str())
-            && normalize_path(stored_path) == normalize_path(path)
+            && same_scope(stored_key.as_str())
+            && normalize_path(stored_path) == norm_path
     });
-    let matched = managed.or_else(|| stored.iter().position(|(stored_key, _)| stored_key == key));
+    // 2. Windows drive ASCII case-insensitive `w:` path match within scope (managed rows always
+    //    beat stale `p:` path aliases, even when drive/path casing differs).
+    let ci_managed = exact_managed.or_else(|| {
+        if !drive {
+            return None;
+        }
+        stored.iter().position(|(stored_key, stored_path)| {
+            stored_key.starts_with("w:")
+                && same_scope(stored_key.as_str())
+                && normalize_path(stored_path).eq_ignore_ascii_case(&norm_path)
+        })
+    });
+    // 3. Exact lifecycle key match.
+    let exact_key = ci_managed
+        .or_else(|| stored.iter().position(|(stored_key, _)| stored_key == key));
+    // 4. Windows drive ASCII case-insensitive `p:` match restricted to exact same key_workspace.
+    let matched = exact_key.or_else(|| {
+        if !drive || !key.starts_with("p:") {
+            return None;
+        }
+        stored.iter().position(|(stored_key, _)| {
+            stored_key.starts_with("p:")
+                && key_workspace(stored_key) == ws
+                && stored_key.eq_ignore_ascii_case(key)
+        })
+    });
     Ok(matched.map(|index| stored.swap_remove(index)))
 }
 
-/// Resolve and store import/reorder identically. The key's normalised path is identity only;
-/// `worktree_path` retains the actual directory used by activity and PR ownership joins.
-///
-/// An identifier with two readings ([`identifier_readings`]) takes the first one that names a
-/// stored row, and the preferred one when none does, so an ambiguous drive letter never mints a
-/// row next to the one it already names.
-async fn store_order_row(
+/// Resolve one import/reorder identifier to its canonical `(worktree_key, worktree_path)` before
+/// writing, so callers can deduplicate on the resolved key and track the exact rows written.
+async fn resolve_order_row(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     workspace_id: &str,
     identifier: &str,
-    position: i64,
-    now: &str,
-) -> Result<()> {
+) -> Result<(String, String)> {
     let trimmed = identifier.trim();
     let candidates: Vec<(String, String)> = if valid_key(trimmed) {
         let path = match trimmed.strip_prefix("p:") {
@@ -819,7 +903,18 @@ async fn store_order_row(
             break;
         }
     }
-    converge_managed_row(tx, &key, workspace_id, &path).await?;
+    Ok((key, path))
+}
+
+async fn write_order_row(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    workspace_id: &str,
+    key: &str,
+    path: &str,
+    position: i64,
+    now: &str,
+) -> Result<()> {
+    converge_managed_row(tx, key, workspace_id, path).await?;
     // The section is part of what an order writes: the client orders a sidebar group under one
     // section id, so a row can move from its own section into its group's even when its index is
     // unchanged, and the read model (grouped by `workspace_id`) must then list it there.
@@ -839,15 +934,33 @@ async fn store_order_row(
             OR (excluded.worktree_path <> ''
                 AND lane_lifecycles.worktree_path IS NOT excluded.worktree_path)",
     )
-    .bind(&key)
+    .bind(key)
     .bind(workspace_id)
-    .bind(&path)
+    .bind(path)
     .bind(position)
     .bind(now)
     .bind(now)
     .execute(&mut **tx)
     .await?;
     Ok(())
+}
+
+/// Resolve and store import/reorder identically. The key's normalised path is identity only;
+/// `worktree_path` retains the actual directory used by activity and PR ownership joins.
+///
+/// An identifier with two readings ([`identifier_readings`]) takes the first one that names a
+/// stored row, and the preferred one when none does, so an ambiguous drive letter never mints a
+/// row next to the one it already names.
+async fn store_order_row(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    workspace_id: &str,
+    identifier: &str,
+    position: i64,
+    now: &str,
+) -> Result<String> {
+    let (key, path) = resolve_order_row(tx, workspace_id, identifier).await?;
+    write_order_row(tx, workspace_id, &key, &path, position, now).await?;
+    Ok(key)
 }
 
 /// A listed row's authoritative identity, supplied by the same worktree listing the UI renders.
@@ -999,21 +1112,55 @@ async fn fill_from_legacy(
     Ok(())
 }
 
-/// The server-owned section order for one workspace: `keys` become positions 0..n. Keys the
-/// server does not hold yet are created in that order, which is how the one-time import of the
-/// desktop's `localStorage` order lands.
+/// The server-owned section order for one workspace: `keys` become positions `0..n` (after
+/// resolving aliases and deduplicating on canonical key, preserving first occurrence). Live rows
+/// already in `workspace_id` that were not named (offline machines, deleted checkouts, hidden
+/// rows) are pushed past `n` only where they would collide, preserving their relative order
+/// without touching `updated_at` (7-day idle clock) or `revision` (pending 5 s undo guards).
 pub async fn reorder(
     pool: &SqlitePool,
     workspace_id: &str,
     keys: &[String],
     now: &str,
 ) -> Result<()> {
-    let mut tx = pool.begin_write().await?;
-    for (index, key) in keys.iter().enumerate() {
+    for key in keys {
         if !valid_key(key) {
             return Err(HubError::message(format!("not a lifecycle key: {key}")));
         }
-        store_order_row(&mut tx, workspace_id, key, index as i64, now).await?;
+    }
+    let mut tx = pool.begin_write().await?;
+    let mut written_set = std::collections::HashSet::with_capacity(keys.len());
+    let mut next_written_pos = 0i64;
+    for key in keys {
+        let (canonical_key, path) = resolve_order_row(&mut tx, workspace_id, key).await?;
+        if written_set.insert(canonical_key.clone()) {
+            write_order_row(&mut tx, workspace_id, &canonical_key, &path, next_written_pos, now)
+                .await?;
+            next_written_pos += 1;
+        }
+    }
+    let unmentioned: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT worktree_key, position FROM lane_lifecycles
+          WHERE workspace_id = ? AND state <> 'archived'
+          ORDER BY position ASC, worktree_key ASC",
+    )
+    .bind(workspace_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut next_pos = next_written_pos;
+    for (row_key, pos) in unmentioned {
+        if written_set.contains(&row_key) {
+            continue;
+        }
+        if pos >= next_pos {
+            break;
+        }
+        sqlx::query("UPDATE lane_lifecycles SET position = ? WHERE worktree_key = ?")
+            .bind(next_pos)
+            .bind(&row_key)
+            .execute(&mut *tx)
+            .await?;
+        next_pos += 1;
     }
     tx.commit().await?;
     Ok(())
@@ -1040,22 +1187,38 @@ impl<'a> IdentifierReading<'a> {
 
     /// The machine-qualified workspace this reading names as its row's owner, if any.
     ///
-    /// A 3-part sortable id `sidebar-worktree:<group>:<machineId>~<workspaceId>:<path>` and a
-    /// member key `<machineId>~<workspaceId>:<path>` name their row's own qualified workspace,
+    /// A 3-part sortable id (`sidebar-worktree:<group>:<machineId>~<workspaceId>:<path>`) and a
+    /// member key (`<machineId>~<workspaceId>:<path>`) name their row's own qualified workspace,
     /// which wins over the section it is ordered under: a group section holds rows of several
     /// machines, so the section alone cannot say which machine a path belongs to. A 2-part
-    /// sortable id `sidebar-worktree:<group>:<path>` and a bare path name no owner (`None`), even
-    /// under a qualified section: the caller looks the path up in that section rather than
+    /// sortable id (`sidebar-worktree:<group>:<path>`) and a bare path name no owner (`None`),
+    /// even under a qualified section: the caller looks the path up in that section rather than
     /// assuming the group's machine.
     pub fn owner(self) -> Option<&'a str> {
         let qualifier = self.qualifier?;
-        let row_segment = match qualifier.strip_prefix(SORTABLE_PREFIX) {
-            // `<group>:<rowWorkspace>`: the row segment is the last one, and only when it is not
-            // the group itself.
-            Some(sortable) => sortable.rsplit_once(':').map(|(_, row)| row)?,
+        let row = match qualifier.strip_prefix(SORTABLE_PREFIX) {
+            Some(sortable) => sortable.rsplit_once(':')?.1,
             None => qualifier.rsplit(':').next()?,
         };
-        is_qualified(row_segment).then_some(row_segment)
+        is_qualified(row).then_some(row)
+    }
+
+    /// The SSH-scoped workspace (`ssh:...`) this reading names as its row's owner, if any.
+    ///
+    /// Kept separate from [`Self::owner`] so legacy pre-format-2 imports into plain sections
+    /// (`sidebar-worktree:ferryx:ssh:abc:<path>`) still resolve against existing plain rows when
+    /// no `ssh:...` row exists, while live drag resolution (`stored_for_reading`) can match an
+    /// existing `w:ssh:...` / `p:ssh:...` row first without misreading a 2-part
+    /// `sidebar-worktree:ssh:...:<path>` group id as a row owner.
+    pub fn ssh_owner(self) -> Option<&'a str> {
+        let qualifier = self.qualifier?;
+        match qualifier.strip_prefix(SORTABLE_PREFIX) {
+            Some(sortable) => {
+                let pos = sortable.find(":ssh:")?;
+                Some(&sortable[pos + 1..])
+            }
+            None => qualifier.starts_with("ssh:").then_some(qualifier),
+        }
     }
 
     /// Whether this reading's group is the section `workspace_id`, each reading by its own shape.
@@ -1183,7 +1346,7 @@ pub fn section_readings<'a>(workspace_id: &str, identifier: &'a str) -> Vec<Iden
 }
 
 /// A single ASCII letter, a colon, then a separator: `C:/x` and `c:\x`. Nothing else is a drive.
-fn is_drive_path(identifier: &str) -> bool {
+pub fn is_drive_path(identifier: &str) -> bool {
     let bytes = identifier.as_bytes();
     bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
@@ -2797,5 +2960,305 @@ mod tests {
             3,
             "no row was created"
         );
+    }
+
+    #[test]
+    fn valid_key_accepts_deep_paths_up_to_max_rest_bytes_and_ssh_managed_keys() {
+        let max_path = "a".repeat(MAX_KEY_REST_BYTES - "ferryx/".len());
+        assert!(valid_key(&format!("p:ferryx/{max_path}")));
+        let too_long = "a".repeat(MAX_KEY_REST_BYTES - "ferryx/".len() + 1);
+        assert!(!valid_key(&format!("p:ferryx/{too_long}")));
+        assert!(valid_key("w:ssh:box:ferryx/feat-1"));
+        assert!(valid_key("p:ssh:box:ferryx/home/dev/ferryx"));
+    }
+
+    #[tokio::test]
+    async fn reorder_deduplicates_canonical_keys_and_push_waves_unmentioned_live_rows_without_touching_metadata_or_archived() {
+        let pool = crate::storage::memory().await.expect("memory database");
+        let old_ts = "2026-01-01T00:00:00Z";
+        let new_ts = "2026-01-05T00:00:00Z";
+
+        // Seed rows: offline at pos 0, a at pos 1, b at pos 2, far at pos 10, archived at pos 0.
+        reorder(
+            &pool,
+            "ferryx",
+            &[
+                "w:ferryx/offline".into(),
+                "w:ferryx/a".into(),
+                "w:ferryx/b".into(),
+            ],
+            old_ts,
+        )
+        .await
+        .expect("seed");
+        sqlx::query(
+            "INSERT INTO lane_lifecycles(worktree_key, workspace_id, worktree_path, state,
+                pinned_tabs, position, revision, updated_at, created_at)
+             VALUES('w:ferryx/far', 'ferryx', '/code/far', 'active', '[]', 10, 4, ?1, ?1),
+                   ('w:ferryx/arch', 'ferryx', '/code/arch', 'archived', '[]', 0, 7, ?1, ?1)",
+        )
+        .bind(old_ts)
+        .execute(&pool)
+        .await
+        .expect("seed extra");
+
+        let offline_before = stored(&pool, "w:ferryx/offline").await;
+        let far_before = stored(&pool, "w:ferryx/far").await;
+        let arch_before = stored(&pool, "w:ferryx/arch").await;
+
+        // Reorder mentions b, a, and duplicate b -> b must stay at 0, a at 1.
+        reorder(
+            &pool,
+            "ferryx",
+            &[
+                "w:ferryx/b".into(),
+                "w:ferryx/a".into(),
+                "w:ferryx/b".into(),
+            ],
+            new_ts,
+        )
+        .await
+        .expect("reorder");
+
+        assert_eq!(stored(&pool, "w:ferryx/b").await.position, 0);
+        assert_eq!(stored(&pool, "w:ferryx/a").await.position, 1);
+
+        let offline_after = stored(&pool, "w:ferryx/offline").await;
+        assert_eq!(offline_after.position, 2, "colliding unmentioned row pushed to >= n");
+        assert_eq!(offline_after.revision, offline_before.revision, "revision unchanged for 5s undo guard");
+        assert_eq!(offline_after.updated_at, offline_before.updated_at, "updated_at unchanged for 7-day auto-settle");
+
+        let far_after = stored(&pool, "w:ferryx/far").await;
+        assert_eq!(far_after.position, far_before.position, "non-colliding row untouched");
+
+        let arch_after = stored(&pool, "w:ferryx/arch").await;
+        assert_eq!(arch_after.state, "archived");
+        assert_eq!(arch_after.position, arch_before.position);
+        assert_eq!(arch_after.revision, arch_before.revision);
+    }
+
+    #[tokio::test]
+    async fn ssh_managed_worktree_keys_stay_isolated_from_local_and_paired_rows() {
+        let pool = crate::storage::memory().await.expect("memory database");
+        written(
+            &pool,
+            "w:ferryx/feat",
+            "ferryx",
+            "/local/ferryx/.ferryx-worktrees/ferryx/feat",
+            LifecycleOp::Pin { pinned: true },
+        )
+        .await;
+        written(
+            &pool,
+            "p:mach-air~ferryx/code/ferryx",
+            "mach-air~ferryx",
+            "/code/ferryx",
+            LifecycleOp::Activate,
+        )
+        .await;
+        written(
+            &pool,
+            "w:ssh:box:ferryx/feat",
+            "ssh:box:ferryx",
+            "/code/ferryx",
+            LifecycleOp::Activate,
+        )
+        .await;
+
+        // Reconciling the SSH managed row at the same path `/code/ferryx` must NOT delete or
+        // rename `p:mach-air~ferryx/code/ferryx` or touch local `w:ferryx/feat`.
+        reconcile_identities(
+            &pool,
+            &[ListedIdentity {
+                worktree_key: "w:ssh:box:ferryx/feat".into(),
+                workspace_id: "ssh:box:ferryx".into(),
+                path: "/code/ferryx".into(),
+                legacy_key: None,
+            }],
+        )
+        .await
+        .expect("reconcile");
+
+        assert_eq!(stored(&pool, "w:ferryx/feat").await.state, "pinned");
+        assert_eq!(
+            stored(&pool, "p:mach-air~ferryx/code/ferryx").await.workspace_id,
+            "mach-air~ferryx"
+        );
+
+        // Reordering both into the group section keeps all 3 rows distinct.
+        reorder(
+            &pool,
+            "mach-air~ferryx",
+            &[
+                "w:ssh:box:ferryx/feat".into(),
+                "p:mach-air~ferryx/code/ferryx".into(),
+            ],
+            "2026-01-03T00:00:00Z",
+        )
+        .await
+        .expect("group reorder");
+
+        let order = order_by_workspace(&pool, NOW).await.expect("order");
+        assert_eq!(
+            order["mach-air~ferryx"],
+            ["w:ssh:box:ferryx/feat", "p:mach-air~ferryx/code/ferryx"]
+        );
+        assert_eq!(order["ferryx"], ["w:ferryx/feat"]);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await, 3);
+    }
+
+    #[tokio::test]
+    async fn windows_drive_paths_match_case_insensitively_across_reorder_and_reconcile() {
+        let pool = crate::storage::memory().await.expect("memory database");
+        written(
+            &pool,
+            "p:mach-win~ferryx/C:/Users/Dev/Repo",
+            "mach-win~ferryx",
+            "C:\\Users\\Dev\\Repo",
+            LifecycleOp::Activate,
+        )
+        .await;
+        written(
+            &pool,
+            "w:mach-win~ferryx/feat",
+            "mach-win~ferryx",
+            "C:\\Users\\Dev\\Repo\\.ferryx-worktrees\\ferryx\\feat",
+            LifecycleOp::Activate,
+        )
+        .await;
+
+        // Reorder using lowercase Windows drive & path segments: both must resolve to the existing
+        // rows rather than creating duplicate rows.
+        reorder(
+            &pool,
+            "mach-win~ferryx",
+            &[
+                "p:mach-win~ferryx/c:/users/dev/repo/.ferryx-worktrees/ferryx/feat".into(),
+                "p:mach-win~ferryx/c:/users/dev/repo".into(),
+            ],
+            "2026-01-03T00:00:00Z",
+        )
+        .await
+        .expect("win ci reorder");
+
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await, 2);
+        let order = order_by_workspace(&pool, NOW).await.expect("order");
+        assert_eq!(
+            order["mach-win~ferryx"],
+            [
+                "w:mach-win~ferryx/feat",
+                "p:mach-win~ferryx/C:/Users/Dev/Repo"
+            ]
+        );
+
+        // Windows CI convergence via `reconcile_identities`: a lowercase provisional row
+        // `p:mach-win~ferryx/c:/users/dev/other` converges cleanly onto `w:mach-win~ferryx/other`.
+        written(
+            &pool,
+            "p:mach-win~ferryx/c:/users/dev/other",
+            "mach-win~ferryx",
+            "c:/users/dev/other",
+            LifecycleOp::Pin { pinned: true },
+        )
+        .await;
+        reconcile_identities(
+            &pool,
+            &[ListedIdentity {
+                worktree_key: "w:mach-win~ferryx/other".into(),
+                workspace_id: "mach-win~ferryx".into(),
+                path: "C:\\Users\\Dev\\Other".into(),
+                legacy_key: None,
+            }],
+        )
+        .await
+        .expect("win ci reconcile");
+        assert_eq!(stored(&pool, "w:mach-win~ferryx/other").await.state, "pinned");
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await, 3);
+    }
+
+    #[tokio::test]
+    async fn windows_ci_managed_beats_stale_p_alias_and_single_reorder_dedupes_case_variants() {
+        let pool = crate::storage::memory().await.expect("memory database");
+        // Seed both a managed w: row (uppercase C:) and a stale p: alias (lowercase c:).
+        written(
+            &pool,
+            "w:mach-win~ferryx/feat",
+            "mach-win~ferryx",
+            "C:\\Users\\Dev\\Repo\\feat",
+            LifecycleOp::Activate,
+        )
+        .await;
+        written(
+            &pool,
+            "p:mach-win~ferryx/c:/users/dev/repo/feat",
+            "mach-win~ferryx",
+            "c:/users/dev/repo/feat",
+            LifecycleOp::Activate,
+        )
+        .await;
+
+        // Reorder naming lowercase p: key must resolve to the managed w: row, NOT the stale p: alias.
+        reorder(
+            &pool,
+            "mach-win~ferryx",
+            &[
+                "p:mach-win~ferryx/c:/users/dev/repo/feat".into(),
+                "p:mach-win~ferryx/C:/Users/Dev/BrandNew".into(),
+                "p:mach-win~ferryx/c:/users/dev/brandnew".into(),
+            ],
+            "2026-01-04T00:00:00Z",
+        )
+        .await
+        .expect("reorder");
+
+        let order = order_by_workspace(&pool, NOW).await.expect("order");
+        assert_eq!(order["mach-win~ferryx"][0], "w:mach-win~ferryx/feat");
+        assert_eq!(order["mach-win~ferryx"][1], "p:mach-win~ferryx/C:/Users/Dev/BrandNew");
+        // The stale lowercase `p:` alias was converged/removed and the case-variant duplicate
+        // `c:/users/dev/brandnew` did NOT create a second row.
+        assert_eq!(order["mach-win~ferryx"].len(), 2);
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await, 2);
+
+        // Cross-section move of an unqualified Windows `p:` key with different casing moves the
+        // existing row rather than inserting a duplicate.
+        written(
+            &pool,
+            "p:plain/C:/Users/Dev/Cross",
+            "plain",
+            "C:\\Users\\Dev\\Cross",
+            LifecycleOp::Activate,
+        )
+        .await;
+        reorder(
+            &pool,
+            "group-plain",
+            &["p:plain/c:/users/dev/cross".into()],
+            "2026-01-04T00:00:00Z",
+        )
+        .await
+        .expect("cross-section win ci reorder");
+        assert_eq!(
+            stored(&pool, "p:plain/C:/Users/Dev/Cross").await.workspace_id,
+            "group-plain"
+        );
+        assert_eq!(count(&pool, "SELECT COUNT(*) FROM lane_lifecycles").await, 3);
+    }
+
+    #[test]
+    fn identifier_reading_ssh_owner_recognizes_three_part_ssh_sortable_ids_without_misreading_two_part_ones() {
+        let three_part =
+            identifier_readings("sidebar-worktree:mach-air~ferryx:ssh:box:ferryx:/code/ferryx");
+        assert_eq!(three_part[0].owner(), None);
+        assert_eq!(three_part[0].ssh_owner(), Some("ssh:box:ferryx"));
+        assert_eq!(three_part[0].path(), "/code/ferryx");
+
+        let two_part = identifier_readings("sidebar-worktree:ssh:box:ferryx:/code/ferryx");
+        assert_eq!(two_part[0].owner(), None);
+        assert_eq!(two_part[0].ssh_owner(), None);
+        assert_eq!(two_part[0].path(), "/code/ferryx");
+
+        let member_key = identifier_readings("ssh:box:ferryx:/code/ferryx");
+        assert_eq!(member_key[0].owner(), None);
+        assert_eq!(member_key[0].ssh_owner(), Some("ssh:box:ferryx"));
     }
 }

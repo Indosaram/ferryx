@@ -1,9 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, RefreshCw, ShieldAlert } from "lucide-react";
 
+import { SupervisorReconnecting } from "../../supervisorPanel/SupervisorReconnecting";
 import { Badge } from "../../ui/badge";
+import { ErrorNote } from "../../ui/ErrorNote";
 import { Switch } from "../../ui/switch";
-import { AlertText, MicroButton, SubsectionHeading } from "../primitives";
+import { MicroButton, SubsectionHeading } from "../primitives";
+import { isSupervisorConnectionFailure } from "../../../lib/supervisorConnection";
+import { errorDetail, plainError, userFacingError, type PlainError } from "../../../lib/userFacingError";
 import {
   describeSyncErrorCode,
   extractVaultError,
@@ -36,7 +40,7 @@ const ROUTE_LABEL: Record<VaultSyncRoute, string> = {
 export function VaultDevicesSection() {
   const [devices, setDevices] = useState<VaultDevice[]>([]);
   const [syncStatus, setSyncStatus] = useState<VaultSyncStatus | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [pendingRemove, setPendingRemove] = useState<VaultDevice | null>(null);
@@ -50,7 +54,8 @@ export function VaultDevicesSection() {
         setDevices(next);
         setLoaded(true);
       },
-      (failure: unknown) => setError(describe(failure)),
+      (failure: unknown) =>
+        setError(deviceError(failure, "Couldn't load paired devices.")),
     );
   };
 
@@ -63,7 +68,9 @@ export function VaultDevicesSection() {
         setLoaded(true);
       },
       (failure: unknown) => {
-        if (!cancelled) setError(describe(failure));
+        if (!cancelled) {
+          setError(deviceError(failure, "Couldn't load paired devices."));
+        }
       },
     );
     return () => {
@@ -130,7 +137,9 @@ export function VaultDevicesSection() {
     );
 
     void promise
-      .catch((failure: unknown) => setError(describe(failure)))
+      .catch((failure: unknown) =>
+        setError(deviceError(failure, "Couldn't remove that device.")),
+      )
       .finally(() => setRemoving(false));
   };
 
@@ -145,7 +154,7 @@ export function VaultDevicesSection() {
           <div data-testid="vault-devices-unloaded" className="flex items-start gap-2 text-[13px] text-destructive">
             <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden />
             <div className="min-w-0">
-              {error ? <AlertText className="break-words">{error}</AlertText> : <p>Reading paired devices...</p>}
+              {error ? <ErrorNote error={error} className="text-[13px]" /> : <p>Reading paired devices...</p>}
               {error ? (
                 <MicroButton
                   type="button"
@@ -241,10 +250,10 @@ export function VaultDevicesSection() {
           </p>
         ) : null}
         {loaded && error ? (
-          <AlertText className="flex items-start gap-1.5">
-            <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden />
-            {error}
-          </AlertText>
+          <div className="flex items-start gap-1.5">
+            <ShieldAlert className="mt-0.5 size-3.5 shrink-0 text-destructive" aria-hidden />
+            <ErrorNote error={error} className="text-[13px]" />
+          </div>
         ) : null}
       </div>
     </div>
@@ -258,7 +267,8 @@ function VaultSyncBlock({
   onStatusLoaded?: (status: VaultSyncStatus) => void;
 }) {
   const [status, setStatus] = useState<VaultSyncStatus | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [togglingAccountSync, setTogglingAccountSync] = useState(false);
   const visible = useVisibleDocument();
@@ -269,8 +279,17 @@ function VaultSyncBlock({
         setStatus(next);
         onStatusLoaded?.(next);
         setError(null);
+        setReconnecting(false);
       },
-      (failure: unknown) => setError(describe(failure)),
+      (failure: unknown) => {
+        if (isSupervisorConnectionFailure(failure)) {
+          setReconnecting(true);
+          setError(null);
+        } else {
+          setReconnecting(false);
+          setError(deviceError(failure, "Couldn't read sync status."));
+        }
+      },
     );
   }, [onStatusLoaded]);
 
@@ -288,7 +307,9 @@ function VaultSyncBlock({
     setBusy(true);
     setError(null);
     void syncVaultNow()
-      .then(read, (failure: unknown) => setError(describe(failure)))
+      .then(read, (failure: unknown) =>
+        setError(deviceError(failure, "Couldn't sync right now.")),
+      )
       .finally(() => setBusy(false));
   };
 
@@ -302,7 +323,13 @@ function VaultSyncBlock({
           setStatus((prev) => (prev ? { ...prev, accountSyncEnabled: enabled } : prev));
           read();
         },
-        (failure: unknown) => setError(describe(failure)),
+        (failure: unknown) =>
+          setError(
+            deviceError(
+              failure,
+              "Couldn't update account mailbox sync.",
+            ),
+          ),
       )
       .finally(() => setTogglingAccountSync(false));
   };
@@ -375,10 +402,16 @@ function VaultSyncBlock({
         >
           <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden />
           <div className="min-w-0 flex-1">
-            <p className="font-medium">{policySync.lastRefusal.plainMessage}</p>
-            <p className="mt-0.5 font-mono text-[12px] opacity-90">
-              Signer: {policySync.lastRefusal.signerDeviceId} ({policySync.lastRefusal.code})
+            <p className="font-medium">
+              {policySync.lastRefusal.plainMessage ||
+                "Refused an incoming policy update."}
             </p>
+            <details className="mt-1 text-[12px] opacity-90">
+              <summary className="w-fit cursor-pointer select-none">Details</summary>
+              <p data-testid="error-detail" className="mt-1 whitespace-pre-wrap break-all font-mono">
+                {`Signer: ${policySync.lastRefusal.signerDeviceId} (${policySync.lastRefusal.code})`}
+              </p>
+            </details>
           </div>
         </div>
       ) : null}
@@ -449,22 +482,28 @@ function VaultSyncBlock({
               <div
                 data-testid="vault-sync-host-state"
                 className={`max-w-full shrink-0 text-right sm:max-w-[55%] ${
-                  row.state.kind === "error" ? "text-destructive" : "text-muted-foreground"
-                }`}
+                  row.state.kind === "error" ? "text-destructive" : "text-muted-foreground"}`}
               >
-                {row.state.text}
+                {row.state.kind === "error" ? (
+                  <ErrorNote error={row.state.error} className="text-right text-[13px]" />
+                ) : (
+                  row.state.text
+                )}
               </div>
             </div>
           ))}
         </div>
       )}
 
-      {error ? <AlertText>{error}</AlertText> : null}
+      {reconnecting ? <SupervisorReconnecting /> : null}
+      {error ? <ErrorNote error={error} className="text-[13px]" /> : null}
     </div>
   );
 }
 
-type SyncHostState = { kind: "synced" | "enrolling" | "offline" | "pending" | "error"; text: string };
+type SyncHostState =
+  | { kind: "synced" | "enrolling" | "offline" | "pending"; text: string }
+  | { kind: "error"; error: PlainError };
 
 type SyncDisplayRow = {
   key: string;
@@ -510,7 +549,7 @@ function describeSyncDevice(device: VaultDeviceSyncStatus, host?: VaultSyncHost)
   if (device.lastError) {
     return {
       kind: "error",
-      text: device.plainError?.trim() || describeSyncErrorCode(device.lastError),
+      error: syncRowError(device.plainError, device.lastError),
     };
   }
   if (host && !host.enrolled && device.route === "direct") {
@@ -530,13 +569,32 @@ function describeSyncHost(host: VaultSyncHost): SyncHostState {
   if (host.lastError) {
     return {
       kind: "error",
-      text: host.plainError?.trim() || describeSyncErrorCode(host.lastError),
+      error: syncRowError(host.plainError, host.lastError),
     };
   }
   if (!host.online) return { kind: "offline", text: "Offline" };
   if (!host.enrolled) return { kind: "enrolling", text: "Enrolling..." };
   if (host.lastSyncAt === null) return { kind: "pending", text: "Waiting for first sync" };
   return { kind: "synced", text: `Synced ${relativeTime(host.lastSyncAt)}` };
+}
+
+function syncRowError(plain: string | null | undefined, code: string): PlainError {
+  const trimmedCode = code.trim();
+  const fromBackend = plain?.trim();
+  if (fromBackend) {
+    return { text: fromBackend, detail: trimmedCode || null };
+  }
+  const described = describeSyncErrorCode(trimmedCode);
+  if (described && described !== trimmedCode) {
+    return { text: described, detail: trimmedCode || null };
+  }
+  return {
+    text: userFacingError(
+      { code: trimmedCode },
+      { lead: "Couldn't sync with that computer." },
+    ),
+    detail: trimmedCode || null,
+  };
 }
 
 /** `just now`, `4m ago`, `2h ago`, `3d ago` for a millisecond timestamp. */
@@ -564,7 +622,32 @@ function useVisibleDocument(): boolean {
   return visible;
 }
 
-function describe(failure: unknown): string {
-  const { code, message } = extractVaultError(failure);
-  return message === code ? code : `${code}: ${message}`;
+function deviceError(failure: unknown, lead: string): PlainError {
+  const code = extractVaultError(failure).code;
+  switch (code) {
+    case "BROKER_BUSY":
+    case "VAULT_LOCKED":
+      return {
+        text: "The vault is busy with another operation. Try again in a moment.",
+        detail: errorDetail(failure),
+      };
+    case "METHOD_NOT_AVAILABLE":
+    case "DAEMON_UPGRADE_REQUIRED":
+      return {
+        text: "This version of Ferryx doesn't support device sync yet. Update Ferryx and try again.",
+        detail: errorDetail(failure),
+      };
+    case "BROKER_UNAVAILABLE":
+      return {
+        text: "The vault service is not available right now.",
+        detail: errorDetail(failure),
+      };
+    case "VAULT_UNAVAILABLE":
+      return {
+        text: "The vault needs the desktop app.",
+        detail: errorDetail(failure),
+      };
+    default:
+      return plainError(failure, lead);
+  }
 }

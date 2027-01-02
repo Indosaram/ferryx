@@ -1,12 +1,14 @@
 import { useState } from 'react';
 
 import { cn } from '../../lib/cn';
+import { plainError, type PlainError } from '../../lib/userFacingError';
 import {
   isReportMessage,
   reportExcerpt,
   type ExportResult,
   type TranscriptMessage,
 } from '../../lib/supervisorPanel/transcript';
+import { ErrorNote } from '../ui/ErrorNote';
 import { ReportViewer } from './ReportViewer';
 import type { TouchProps } from './types';
 
@@ -36,7 +38,9 @@ function Row({ message, touch, onOpenReport }: { message: TranscriptMessage; tou
       data-role={owner ? 'owner' : report ? 'report' : 'supervisor'}
       className={cn('flex flex-col gap-1 rounded-md px-2 py-1.5', owner && 'bg-muted/60')}
     >
-      <span className="text-xs font-medium text-muted-foreground">{owner ? 'You' : report ? 'Supervisor report' : 'Supervisor'}</span>
+      <span className="text-xs font-medium text-muted-foreground">
+        {owner ? 'You' : report ? 'Supervisor report' : 'Supervisor'}
+      </span>
       {excerpt ? (
         <>
           <span className="whitespace-pre-wrap break-words text-foreground">{excerpt.head}</span>
@@ -61,7 +65,7 @@ function Row({ message, touch, onOpenReport }: { message: TranscriptMessage; tou
 export function TranscriptSection({ messages, touch, onExport, hideHeading, limit = TRANSCRIPT_ROWS_SHOWN }: TranscriptSectionProps) {
   const [viewing, setViewing] = useState<TranscriptMessage | null>(null);
   const [exporting, setExporting] = useState(false);
-  const [status, setStatus] = useState<{ ok: boolean; text: string } | null>(null);
+  const [status, setStatus] = useState<{ ok: true; text: string } | { ok: false; error: PlainError } | null>(null);
   const shown = messages.slice(-limit);
 
   const exportNow = async () => {
@@ -70,7 +74,11 @@ export function TranscriptSection({ messages, touch, onExport, hideHeading, limi
     setStatus(null);
     const result = await onExport();
     setExporting(false);
-    setStatus(result.ok ? { ok: true, text: result.summary } : { ok: false, text: result.message });
+    setStatus(
+      result.ok
+        ? { ok: true, text: result.summary }
+        : { ok: false, error: plainError(result.message, "Couldn't export the transcript.") },
+    );
   };
   return (
     <section aria-label={tr("Conversation", "대화")} data-testid="supervisor-transcript" className={cn('flex flex-col gap-2', touch ? 'text-sm' : 'text-xs')}>
@@ -87,7 +95,9 @@ export function TranscriptSection({ messages, touch, onExport, hideHeading, limi
         </button>
       </div>
       {messages.length > shown.length ? (
-        <p className="text-muted-foreground">{`Latest ${shown.length} of ${messages.length}. The export has all of them.`}</p>
+        <p className="text-muted-foreground">
+          {`Latest ${shown.length} of ${messages.length}. The export has all of them.`}
+        </p>
       ) : null}
       <ol className={cn('flex flex-col gap-1.5', hideHeading && '-mx-2')}>
         {shown.map((message) => (
@@ -95,9 +105,13 @@ export function TranscriptSection({ messages, touch, onExport, hideHeading, limi
         ))}
       </ol>
       {status ? (
-        <p role={status.ok ? 'status' : 'alert'} data-testid="transcript-export-status" className={status.ok ? 'text-muted-foreground' : 'text-status-warning'}>
-          {status.text}
-        </p>
+        status.ok ? (
+          <p role="status" data-testid="transcript-export-status" className="text-muted-foreground">
+            {status.text}
+          </p>
+        ) : (
+          <ErrorNote error={status.error} data-testid="transcript-export-status" className="text-status-warning" />
+        )
       ) : null}
       {viewing ? <ReportViewer message={viewing} onClose={() => setViewing(null)} /> : null}
     </section>

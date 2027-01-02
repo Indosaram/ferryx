@@ -213,4 +213,43 @@ describe("RemoteSearchSheet", () => {
     fireEvent.click(await screen.findByTestId("remote-search-hit"));
     expect(await screen.findByTestId("remote-search-detail-unavailable")).toBeInTheDocument();
   });
+
+  it("shows a plain sentence and hides raw error codes behind Details when reading a conversation fails", async () => {
+    const search = vi.fn(async () => ({
+      items: [{
+        key: "claude\u0000prov-err\u0000msg-1",
+        entryKey: "entry-1",
+        provider: "claude",
+        providerSessionId: "prov-err",
+        messageId: "msg-1",
+        role: "user",
+        snippet: { text: "broken conversation", matches: [] as Array<readonly [number, number]> },
+        timestampMs: null,
+      }],
+      nextCursor: null,
+      partial: false,
+      coverage: { indexedSources: 1, excludedRootCount: 0, capReached: false },
+    }));
+    const readByEntryKey = vi.fn(async () => {
+      throw Object.assign(new Error("Failed to load conversation (HTTP 500)."), { code: "HTTP_500" });
+    });
+    render(
+      <RemoteSearchSheet
+        open
+        available
+        search={search}
+        readByEntryKey={readByEntryKey}
+        onOpenHit={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    fireEvent.submit(screen.getByRole("search"));
+    fireEvent.click(await screen.findByTestId("remote-search-hit"));
+    const alert = await screen.findByTestId("remote-search-detail-error");
+    expect(alert).toHaveAttribute("role", "alert");
+    expect(alert.querySelector("span")).toHaveTextContent("Couldn't load that conversation.");
+    expect(alert.querySelector("span")).not.toHaveTextContent("HTTP_500");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("HTTP_500");
+  });
 });

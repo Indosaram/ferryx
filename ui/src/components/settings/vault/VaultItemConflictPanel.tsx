@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, Eye, EyeOff } from "lucide-react";
 
-import { AlertText, MicroButton } from "../primitives";
+import { MicroButton } from "../primitives";
+import { errorDetail, plainError, type PlainError } from "../../../lib/userFacingError";
+import { ErrorNote } from "../../ui/ErrorNote";
 import {
   extractVaultError,
   resolveVaultItem,
@@ -25,7 +27,7 @@ export type VaultItemConflictPanelProps = {
   versions: VaultItemVersionSummary[];
   deviceNames?: Record<string, string>;
   onResolved: (outcome: VaultResolveOutcome, mode: VaultResolveMode) => void;
-  onError?: (error: string) => void;
+  onError?: (error: PlainError) => void;
 };
 
 /**
@@ -48,7 +50,7 @@ export function VaultItemConflictPanel({
   const [busyMode, setBusyMode] = useState<string | null>(null);
   const [revealing, setRevealing] = useState(false);
   const [revealedSecret, setRevealedSecret] = useState<string | null>(null);
-  const [localError, setLocalError] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<PlainError | null>(null);
 
   useEffect(() => {
     if (revealedSecret === null) return;
@@ -78,9 +80,9 @@ export function VaultItemConflictPanel({
           onResolved(outcome, mode);
         },
         (failure: unknown) => {
-          const text = describe(failure);
-          setLocalError(text);
-          onError?.(text);
+          const err = conflictError(failure, "Couldn't resolve the versions.");
+          setLocalError(err);
+          onError?.(err);
         },
       )
       .finally(() => setBusyMode(null));
@@ -95,7 +97,7 @@ export function VaultItemConflictPanel({
         (secret) => setRevealedSecret(secret),
         (failure: unknown) => {
           setRevealedSecret(null);
-          setLocalError(describe(failure));
+          setLocalError(conflictError(failure, "Couldn't reveal the secret."));
         },
       )
       .finally(() => setRevealing(false));
@@ -261,7 +263,7 @@ export function VaultItemConflictPanel({
         )}
       </div>
 
-      {localError ? <AlertText>{localError}</AlertText> : null}
+      {localError ? <ErrorNote error={localError} className="text-[13px]" /> : null}
     </div>
   );
 }
@@ -278,7 +280,42 @@ function formatEditedAt(epochSeconds: number): string {
   });
 }
 
-function describe(failure: unknown): string {
-  const { code, message } = extractVaultError(failure);
-  return message === code ? code : `${code}: ${message}`;
+function conflictError(failure: unknown, lead: string): PlainError {
+  switch (extractVaultError(failure).code) {
+    case "USER_CANCELLED":
+    case "PRESENCE_DENIED":
+    case "APPROVAL_PRESENCE_DENIED":
+      return {
+        text: "Confirmation was cancelled.",
+        detail: errorDetail(failure),
+      };
+    case "POLICY_DENIED":
+      return {
+        text: "This action isn't allowed by your vault policy.",
+        detail: errorDetail(failure),
+      };
+    case "ITEM_NOT_FOUND":
+      return {
+        text: "That item no longer exists.",
+        detail: errorDetail(failure),
+      };
+    case "METHOD_NOT_AVAILABLE":
+    case "DAEMON_UPGRADE_REQUIRED":
+      return {
+        text: "This version of Ferryx doesn't support this yet. Update Ferryx and try again.",
+        detail: errorDetail(failure),
+      };
+    case "BROKER_UNAVAILABLE":
+      return {
+        text: "The vault service is not available right now.",
+        detail: errorDetail(failure),
+      };
+    case "VAULT_UNAVAILABLE":
+      return {
+        text: "The vault needs the desktop app.",
+        detail: errorDetail(failure),
+      };
+    default:
+      return plainError(failure, lead);
+  }
 }

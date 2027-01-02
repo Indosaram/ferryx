@@ -41,6 +41,9 @@ describe("EmailNote", () => {
     const note = await screen.findByRole("textbox", { name: "Private note" });
     fireEvent.change(note, { target: { value: "b" } });
     fireEvent.blur(note);
-    expect(await screen.findByRole("alert")).toHaveTextContent("store locked");
+    const alert = await screen.findByRole("alert");
+    expect(alert.firstElementChild).toHaveTextContent("The note was not saved");
+    expect(alert.firstElementChild).not.toHaveTextContent("store locked");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("store locked");
   });
 });

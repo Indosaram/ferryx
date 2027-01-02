@@ -61,9 +61,12 @@ describe("SiteSettingsGroup", () => {
     expect(await screen.findByTestId("site-settings-empty")).toBeInTheDocument();
   });
 
-  it("shows the structured error code when the list cannot be read", async () => {
+  it("shows a plain error when the list cannot be read", async () => {
     sites.listSitePermissions.mockRejectedValue({ code: "IO_ERROR", message: "disk" });
     render(<SiteSettingsGroup />);
-    expect(await screen.findByRole("alert")).toHaveTextContent("IO_ERROR");
+    const alert = await screen.findByRole("alert");
+    expect(alert.querySelector("span")).toHaveTextContent("Couldn't load site permissions.");
+    expect(alert.querySelector("span")).not.toHaveTextContent("IO_ERROR");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("IO_ERROR: disk");
   });
 });

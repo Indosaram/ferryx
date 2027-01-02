@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 
 import { cn } from "../lib/cn";
 import { rdStats, useRdMicState, type RdLatencyStats, type RdMicState, type RdSessionStats } from "../lib/remoteDesktop";
+import type { StreamState } from "../state/useStreamState";
 
 /**
  * Delay between one settled `cmd_rd_stats` and the next ask. Deliberately a chained timeout and
@@ -106,6 +107,40 @@ function Metric({
   );
 }
 
+/** The transport path and why it is in use; dimmed to the last known one while reconnecting. */
+function StreamPathBadge({ state }: { state: StreamState }) {
+  const path = state.path === "direct" ? "Direct" : "Relay";
+  return (
+    <div className="mb-2 flex max-w-[300px] items-start justify-between gap-3">
+      <span
+        data-testid="remote-desktop-stream-path"
+        className={cn(
+          "min-w-0 rounded-md border px-1.5 py-0.5 font-medium [overflow-wrap:anywhere]",
+          !state.connected
+            ? "border-border/70 bg-panel/80 text-foreground/75"
+            : state.path === "direct"
+              ? "border-status-success-border/35 bg-status-success-container text-status-success-on"
+              : "border-status-warning-border/35 bg-status-warning-container text-status-warning-on",
+        )}
+      >
+        {state.reason ? `${path} (${state.reason})` : path}
+      </span>
+      {state.connected ? null : (
+        <span
+          data-testid="remote-desktop-stream-reconnecting"
+          className="inline-flex shrink-0 items-center gap-1.5 py-0.5 text-foreground/85"
+        >
+          <span
+            aria-hidden="true"
+            className="size-1.5 rounded-full bg-status-warning animate-pulse motion-reduce:animate-none"
+          />
+          Reconnecting…
+        </span>
+      )}
+    </div>
+  );
+}
+
 /** The uplink's own readings, shown only while the viewer's microphone is on. */
 function MicSection({ mic }: { mic: RdMicState }) {
   const { latencyMs, stats } = mic;
@@ -126,6 +161,8 @@ export type RemoteDesktopStatsOverlayProps = {
   open: boolean;
   /** False while the owning tab is hidden. */
   visible: boolean;
+  /** Transport path of the session; `null` until the backend reports one. */
+  streamState?: StreamState | null;
   className?: string;
 };
 
@@ -136,7 +173,13 @@ export type RemoteDesktopStatsOverlayProps = {
  * `open && visible && rdSessionId` hold: hiding the tab, closing the HUD, switching sessions, or
  * unmounting all stop the chain, and `RD_NOT_FOUND` ends it for good.
  */
-export function RemoteDesktopStatsOverlay({ rdSessionId, open, visible, className }: RemoteDesktopStatsOverlayProps) {
+export function RemoteDesktopStatsOverlay({
+  rdSessionId,
+  open,
+  visible,
+  streamState = null,
+  className,
+}: RemoteDesktopStatsOverlayProps) {
   const [reading, setReading] = useState<OverlayReading | null>(null);
   const active = open && visible && Boolean(rdSessionId);
   const mic = useRdMicState(active ? rdSessionId : null);
@@ -192,6 +235,7 @@ export function RemoteDesktopStatsOverlay({ rdSessionId, open, visible, classNam
         className,
       )}
     >
+      {streamState && !ended ? <StreamPathBadge state={streamState} /> : null}
       {stats ? (
         <>
           <div className="flex items-center justify-between gap-3">

@@ -73,11 +73,11 @@ export function chatBindingOf(
 export function chatBindingNotice(binding: Exclude<ChatBinding, "capable">, hostLabel: string): string {
   switch (binding) {
     case "legacy":
-      return `Chat needs Ferryx's daemon on ${hostLabel}. Reopen this pane to use chat.`;
+      return `Chat needs Ferryx's background service on ${hostLabel}. Reopen this pane to use chat.`;
     case "failed":
-      return `Could not connect chat to ${hostLabel}.`;
+      return `Couldn't connect chat to ${hostLabel}.`;
     case "connecting":
-      return `Connecting chat to ${hostLabel}...`;
+      return `Connecting chat to ${hostLabel}…`;
   }
 }
 

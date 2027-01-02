@@ -341,3 +341,21 @@ it("offers no Stop or Start where the owner cannot run them, or on another sessi
   expect(screen.queryByTestId("chat-stop-supervisor")).toBeNull();
   expect(screen.queryByTestId("chat-start-supervisor")).toBeNull();
 });
+
+it("shows plain text with raw backend detail behind Details when supervisor chat is forbidden", async () => {
+  const holder = paneHolder();
+  const transport: SupervisorChatTransport = {
+    ...holder.transport,
+    async run<O extends ChatOp>(op: O): Promise<ChatResult<ChatAnswer<O>>> {
+      if (op.op !== "supervisorSessions") return holder.transport.run(op);
+      return {
+        ok: false,
+        error: { code: "FORBIDDEN", message: "raw backend acl denial", status: 403, holderMachineId: null, holderLabel: null },
+      } as ChatResult<ChatAnswer<O>>;
+    },
+  };
+  render(<SupervisorChatSurface client={createSupervisorChatClient(transport)} variant="desktop" />);
+  const errorNote = await screen.findByTestId("chat-session-error");
+  expect(errorNote).toHaveTextContent("Couldn't open supervisor chat.");
+  expect(within(errorNote).getByTestId("error-detail")).toHaveTextContent("raw backend acl denial");
+});

@@ -305,7 +305,8 @@ describe("PermissionsSection", () => {
       fireEvent.click(screen.getByTestId("request-notifications"));
     });
 
-    expect(await screen.findByText("notifications require a bundled .app")).toBeDefined();
+    expect(await screen.findByText(/Couldn't request notification permission\./)).toBeDefined();
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("notifications require a bundled .app");
     expect(screen.getByText("Desktop Notifications")).toBeDefined();
   });
 
@@ -436,6 +437,7 @@ describe("PermissionsSection", () => {
     });
 
     expect(screen.getByText("Desktop Notifications")).toBeDefined();
-    expect(screen.getByText("daemon unreachable")).toBeDefined();
+    expect(screen.getByText(/Couldn't load system permissions status\./)).toBeDefined();
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("IPC_ERROR: daemon unreachable");
   });
 });

@@ -1,7 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import type { ResolvedAgent } from "../../lib/agentsSettings";
 import { EMPTY_SNAPSHOT, setSupervisorSnapshotForTest } from "../../lib/supervisor";
 import {
   createSupervisorChatClient,
@@ -12,8 +11,9 @@ import {
   type HarnessView,
   type SupervisorChatTransport,
 } from "../../lib/supervisorChat";
+import { RECONNECT_RETRY_MS } from "../../lib/supervisorConnection";
 import { createFakeChatTransport } from "../../lib/supervisorChatFake";
-import { KEYS_STAY_LOCAL, LEASE_EXPLAINER } from "./HarnessSetup";
+import { KEYS_STAY_LOCAL } from "./HarnessSetup";
 import { SupervisorStep } from "./SupervisorStep";
 
 const ipc = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -104,10 +104,6 @@ function chatWith(discover: ChatResult<HarnessDiscovery>, harnesses: HarnessView
 
 const found = (candidates: DiscoveredHarness[]): ChatResult<HarnessDiscovery> => ({ ok: true, value: { candidates, machineId: "m-holder" } });
 
-function agent(command: string, available: boolean): ResolvedAgent {
-  return { name: command, command, available, enabled: true, args: "", custom: false };
-}
-
 async function renderStep(props: Partial<Parameters<typeof SupervisorStep>[0]> & Pick<Parameters<typeof SupervisorStep>[0], "chat">) {
   const onReady = vi.fn();
   let view!: ReturnType<typeof render>;
@@ -144,8 +140,7 @@ describe("SupervisorStep harness discovery", () => {
     expect(screen.getByTestId("onboarding-harness-key-codex")).toHaveTextContent("Set it in your shell");
     expect(screen.queryByTestId("onboarding-harness-key-opencode")).toBeNull();
 
-    expect(screen.getByTestId("onboarding-harness-lease")).toHaveTextContent("This machine holds the lease.");
-    expect(screen.getByTestId("onboarding-harness-lease")).toHaveTextContent(LEASE_EXPLAINER);
+    expect(screen.queryByTestId("onboarding-harness-lease")).toBeNull();
     expect(screen.getByTestId("setup-checklist-harness")).toHaveAttribute("data-state", "pending");
     expect(screen.getByTestId("onboarding-supervisor-run")).toBeInTheDocument();
     expect(onReady).not.toHaveBeenCalled();
@@ -215,22 +210,16 @@ describe("SupervisorStep harness discovery", () => {
     expect(onReady).toHaveBeenCalledTimes(1);
   });
 
-  it("on a standby registers from the holder's discovery and says whether this machine can take over", async () => {
+  it("omits lease wording even on a standby machine", async () => {
     daemon("none", { role: "standby", holderMachineId: "m-holder", holderLabel: "Studio" });
     const { client } = chatWith(found([claude]), [registeredClaude]);
-    const { onReady, rerender } = await renderStep({ chat: client, localAgents: [agent("claude", false)] });
+    const { onReady } = await renderStep({ chat: client });
 
     await screen.findByTestId("onboarding-harness-claude");
-    expect(screen.getByTestId("onboarding-harness")).toHaveTextContent("found on Studio");
-    expect(screen.getByTestId("onboarding-harness-lease")).toHaveTextContent("Studio holds the lease.");
-    expect(screen.getByTestId("onboarding-harness-takeover")).toHaveAttribute("data-can-take-over", "false");
-    expect(screen.getByTestId("onboarding-harness-takeover")).toHaveTextContent("This machine can take over:");
-    expect(onReady).toHaveBeenCalledTimes(1);
-
-    rerender(
-      <SupervisorStep projects={[{ name: "ferryx", path: "/code/ferryx" }]} onReady={onReady} chat={client} localAgents={[agent("/opt/bin/claude", true)]} />,
-    );
-    expect(screen.getByTestId("onboarding-harness-takeover")).toHaveAttribute("data-can-take-over", "true");
+    expect(screen.getByTestId("onboarding-harness")).toHaveTextContent("Agent CLI the supervisor runs");
+    expect(screen.getByTestId("onboarding-harness")).not.toHaveTextContent(/lease|found on Studio/i);
+    expect(screen.queryByTestId("onboarding-harness-lease")).toBeNull();
+    expect(screen.queryByTestId("onboarding-harness-takeover")).toBeNull();
     expect(onReady).toHaveBeenCalledTimes(1);
   });
 
@@ -275,5 +264,55 @@ describe("SupervisorStep harness discovery", () => {
     expect(screen.getByTestId("supervisor-reconnecting")).toBeInTheDocument();
     expect(screen.queryByTestId("onboarding-harness-error")).toBeNull();
     expect(onReady).not.toHaveBeenCalled();
+  });
+
+  it("shows a reconnecting spinner and retries setup status on connection errors", async () => {
+    vi.useFakeTimers();
+    try {
+      let calls = 0;
+      const readyStatus = setup("create_owner");
+      ipc.invoke.mockImplementation(async (command: string) => {
+        if (command === "cmd_supervisor_setup_status") {
+          calls += 1;
+          if (calls === 1) throw { code: "DAEMON_UNAVAILABLE", message: "socket gone", details: null };
+          return readyStatus;
+        }
+        return { hub: { available: true, running: true }, lanes: [], watched: [], actions: [] };
+      });
+      const { client } = chatWith(found([claude]));
+      await act(async () => {
+        render(<SupervisorStep projects={[{ name: "ferryx", path: "/code/ferryx" }]} onReady={vi.fn()} chat={client} />);
+      });
+
+      const unknown = screen.getByTestId("onboarding-supervisor-unknown");
+      expect(within(unknown).getByTestId("supervisor-reconnecting")).toBeInTheDocument();
+      expect(unknown).not.toHaveTextContent(/DAEMON_UNAVAILABLE|socket gone/);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(RECONNECT_RETRY_MS);
+      });
+
+      expect(screen.getByTestId("onboarding-supervisor")).toBeInTheDocument();
+      expect(calls).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("hides raw load errors when setup status is unsupported", async () => {
+    ipc.invoke.mockImplementation(async (command: string) => {
+      if (command === "cmd_supervisor_setup_status") {
+        throw { code: "UNKNOWN_COMMAND", message: "no such command", details: null };
+      }
+      return { hub: { available: true, running: true }, lanes: [], watched: [], actions: [] };
+    });
+    const { client } = chatWith(found([claude]));
+    await act(async () => {
+      render(<SupervisorStep projects={[{ name: "ferryx", path: "/code/ferryx" }]} onReady={vi.fn()} chat={client} />);
+    });
+
+    const unknown = screen.getByTestId("onboarding-supervisor-unknown");
+    expect(unknown).toHaveTextContent("This version of the background service does not report supervisor setup yet.");
+    expect(unknown).not.toHaveTextContent(/UNKNOWN_COMMAND|no such command/);
   });
 });

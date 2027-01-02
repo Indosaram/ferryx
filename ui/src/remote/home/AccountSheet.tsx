@@ -5,7 +5,7 @@ import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 
 import { AccountSessionError } from "../accountSession";
 import { MobileSheet, MobileSheetItem } from "../chat/MobileSheet";
-import { userFacingError } from "../userFacingError";
+import { userFacingError } from "../../lib/userFacingError";
 import { remoteMailLabels } from "../RemoteMailSurface";
 
 const ACCOUNT_EMAIL_KEY = "ferryx.account.email";

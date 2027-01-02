@@ -1,10 +1,9 @@
-// The BYO harness part of the supervisor step: which agent CLI the supervisor runs turns with,
-// whether its API key is set in this machine's shell, and which machine holds the lease. Keys
-// never pass through here: discovery reports only the env var name and `configured`.
+// The BYO harness part of the supervisor step: which agent CLI the supervisor runs turns with
+// and whether its API key is set in this machine's shell. Keys never pass through here: discovery
+// reports only the env var name and `configured`.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, TerminalSquare } from "lucide-react";
 
-import type { ResolvedAgent } from "../../lib/agentsSettings";
 import { isMonochromeAgentLogoByCommandName, resolveAgentLogoByCommandName } from "../../lib/agentIcon";
 import { getHostPlatform } from "../../lib/platform";
 import {
@@ -15,17 +14,17 @@ import {
   type HarnessView,
   type SupervisorChatClient,
 } from "../../lib/supervisorChat";
-import { isStandbyRole, type SupervisorLeaseRole } from "../../lib/supervisorModel";
 import { isSupervisorConnectionFailure, useReconnectRetry } from "../../lib/supervisorConnection";
+import { plainError } from "../../lib/userFacingError";
 import { SupervisorReconnecting } from "../supervisorPanel/SupervisorReconnecting";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import { getAgentInstallCommand } from "./agentInstallCommands";
 import { WizardRow, WizardRowList, WizardStatus } from "./WizardPrimitives";
 
 export const KEYS_STAY_LOCAL = "API keys stay on this machine and are never stored or synced";
-export const LEASE_EXPLAINER = "The machine holding the lease runs your turns. Each machine needs its own CLI and key to take over.";
 
-type Load<T> = { kind: "loading" } | { kind: "reconnecting" } | { kind: "ok"; value: T } | { kind: "unavailable"; code: string | null };
+type Load<T> = { kind: "loading" } | { kind: "reconnecting" } | { kind: "ok"; value: T } | { kind: "unavailable" };
 
 export type HarnessSetupState = {
   readonly discovery: Load<HarnessDiscovery>;
@@ -64,7 +63,7 @@ export function useHarnessSetup(chat: SupervisorChatClient): HarnessSetupState {
         const value = result.ok ? discoveryOf(result.value) : null;
         if (value) setDiscovery({ kind: "ok", value });
         else if (!result.ok && isSupervisorConnectionFailure(result.error)) setDiscovery({ kind: "reconnecting" });
-        else setDiscovery({ kind: "unavailable", code: result.ok ? null : result.error.code });
+        else setDiscovery({ kind: "unavailable" });
       }),
       chat.listHarnesses().then((result) => {
         if (current() && result.ok) setHarnesses(harnessesOf(result.value));
@@ -123,21 +122,6 @@ function basename(command: string): string {
   return last.replace(/\.(exe|cmd|bat)$/i, "").toLowerCase();
 }
 
-/**
- * Whether this machine could run the registered harnesses if it took the lease: every one's CLI
- * is installed here. Null when nothing is registered yet or this machine's agents are unknown.
- */
-export function canTakeOver(harnesses: readonly HarnessView[] | null, localAgents: readonly ResolvedAgent[] | undefined): boolean | null {
-  const enabled = (harnesses ?? []).filter((h) => h.enabled);
-  if (!localAgents || enabled.length === 0) return null;
-  const installed = new Set(localAgents.filter((agent) => agent.available).map((agent) => basename(agent.command)));
-  return enabled.every((h) => installed.has(basename(h.command)));
-}
-
-function errorText(error: ChatError): string {
-  return `${error.code}: ${error.message}`;
-}
-
 function HarnessLogo({ command }: { command: string }) {
   const logo = resolveAgentLogoByCommandName(basename(command));
   if (!logo) return <TerminalSquare aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />;
@@ -194,19 +178,13 @@ function CustomCommand({ busy, onRegister }: { busy: boolean; onRegister: (name:
 
 export type HarnessSetupProps = {
   readonly setup: HarnessSetupState;
-  readonly role: SupervisorLeaseRole | null | undefined;
-  readonly holderLabel: string | null | undefined;
-  /** This machine's agent CLIs, to say whether it could take over the lease. */
-  readonly localAgents?: readonly ResolvedAgent[];
 };
 
-export function HarnessSetup({ setup, role, holderLabel, localAgents }: HarnessSetupProps): JSX.Element {
+export function HarnessSetup({ setup }: HarnessSetupProps): JSX.Element {
   const { discovery, harnesses, registering, error } = setup;
-  const standby = isStandbyRole(role);
   const candidates = discovery.kind === "ok" ? discovery.value.candidates : [];
   const found = candidates.filter((candidate) => candidate.available);
   const withKeys = candidates.filter((candidate) => candidate.byok?.envVar);
-  const takeOver = standby ? canTakeOver(harnesses, localAgents) : null;
   const platform = getHostPlatform();
   const hints = candidates
     .map((candidate) => ({ candidate, install: getAgentInstallCommand(basename(candidate.command), platform) }))
@@ -216,7 +194,7 @@ export function HarnessSetup({ setup, role, holderLabel, localAgents }: HarnessS
     <div data-testid="onboarding-harness" data-discovery={discovery.kind} className="space-y-4">
       <section aria-labelledby="onboarding-harness-title">
         <div id="onboarding-harness-title" className="mb-1 text-[11px] font-medium text-muted-foreground">
-          Agent CLI the supervisor runs{standby ? ` (found on ${holderLabel ?? "the machine holding the lease"})` : ""}
+          Agent CLI the supervisor runs
         </div>
         {discovery.kind === "loading" ? (
           <p className="flex items-center gap-2 text-[12px] text-muted-foreground">
@@ -227,7 +205,7 @@ export function HarnessSetup({ setup, role, holderLabel, localAgents }: HarnessS
           <SupervisorReconnecting />
         ) : discovery.kind === "unavailable" ? (
           <p data-testid="onboarding-harness-unavailable" className="text-[12px] text-muted-foreground">
-            {`This version of the background service can't list agent CLIs yet${discovery.code ? ` (${discovery.code})` : ""}.`}
+            This version of the background service can't list agent CLIs yet.
           </p>
         ) : (
           <WizardRowList>
@@ -265,7 +243,7 @@ export function HarnessSetup({ setup, role, holderLabel, localAgents }: HarnessS
                         className="h-7"
                       >
                         {registering === candidate.suggestedId ? <Loader2 aria-hidden="true" className="animate-spin" /> : null}
-                        Use {candidate.displayName}
+                        {`Use ${candidate.displayName}`}
                       </Button>
                     ) : null
                   }
@@ -277,7 +255,7 @@ export function HarnessSetup({ setup, role, holderLabel, localAgents }: HarnessS
         {discovery.kind === "ok" && found.length === 0 ? (
           <div data-testid="onboarding-harness-none" className="mt-2 space-y-2">
             <p className="text-[12px] text-muted-foreground">
-              No agent CLI was found{standby ? " on the machine holding the lease" : ""}. Install one and come back, or register your own command.
+              No agent CLI was found. Install one and come back, or register your own command.
             </p>
             {hints.length > 0 ? (
               <ul className="space-y-1">
@@ -293,9 +271,11 @@ export function HarnessSetup({ setup, role, holderLabel, localAgents }: HarnessS
           </div>
         ) : null}
         {error ? (
-          <p data-testid="onboarding-harness-error" role="alert" className="mt-2 break-words text-[12px] text-destructive">
-            {errorText(error)}
-          </p>
+          <ErrorNote
+            error={plainError(error, "Couldn't register that agent CLI.")}
+            data-testid="onboarding-harness-error"
+            className="mt-2"
+          />
         ) : null}
       </section>
 
@@ -303,7 +283,9 @@ export function HarnessSetup({ setup, role, holderLabel, localAgents }: HarnessS
         <div id="onboarding-keys-title" className="mb-1 text-[11px] font-medium text-muted-foreground">
           API keys
         </div>
-        <p className="text-[12px] text-muted-foreground">{KEYS_STAY_LOCAL}.</p>
+        <p className="text-[12px] text-muted-foreground">
+          {`${KEYS_STAY_LOCAL}.`}
+        </p>
         {withKeys.length > 0 ? (
           <ul className="mt-1 space-y-1">
             {withKeys.map((candidate) => (
@@ -322,32 +304,6 @@ export function HarnessSetup({ setup, role, holderLabel, localAgents }: HarnessS
               </li>
             ))}
           </ul>
-        ) : null}
-      </section>
-
-      <section aria-labelledby="onboarding-lease-title" data-testid="onboarding-harness-lease" data-role={role ?? "unknown"}>
-        <div id="onboarding-lease-title" className="mb-1 text-[11px] font-medium text-muted-foreground">
-          Lease
-        </div>
-        <p className="text-[12px] text-foreground">
-          {standby
-            ? `${holderLabel ?? "Another machine"} holds the lease.`
-            : role === "holder" || role === "provisional"
-              ? "This machine holds the lease."
-              : "This machine runs the supervisor."}
-        </p>
-        <p className="mt-0.5 text-[12px] text-muted-foreground">{LEASE_EXPLAINER}</p>
-        {standby ? (
-          <p data-testid="onboarding-harness-takeover" data-can-take-over={takeOver === null ? "unknown" : String(takeOver)} className="mt-1 text-[12px]">
-            <span className="text-foreground">This machine can take over: </span>
-            {takeOver === null ? (
-              <span className="text-muted-foreground">register a CLI first</span>
-            ) : takeOver ? (
-              <WizardStatus tone="success" label="Yes" />
-            ) : (
-              <WizardStatus tone="warning" label="No, install the same CLI here" />
-            )}
-          </p>
         ) : null}
       </section>
     </div>

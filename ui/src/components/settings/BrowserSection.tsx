@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Cookie, FolderOpen, Globe, Plus, RotateCcw, Trash2, X } from "lucide-react";
 
-import { browserErrorText, describeBrowserError, logBrowserError } from "../../lib/browserErrorText";
+import { browserErrorText, isRawBrowserErrorCode, logBrowserError } from "../../lib/browserErrorText";
 
 import {
   BROWSER_ZOOM_LEVELS,
@@ -20,9 +20,10 @@ import {
 import { clearAllBrowserHistory } from "../../lib/browserLibrary";
 import {
   deleteBrowserProfileData,
-  describeInstalledCookieImportBlock,
+  extractBrowserCookieImportReason,
+  extractBrowserErrorCode,
   focusBrowser,
-  formatBrowserCookieImportError,
+  getBrowserCookieImportActionableMessage,
   importBrowserCookies,
   importInstalledBrowserCookies,
   listBrowsers,
@@ -36,8 +37,10 @@ import {
   type FileOpenTarget,
 } from "../../lib/fileOpenTargets";
 import type { BrowserSessionSummary } from "../../lib/types";
+import { errorDetail, plainError, type PlainError } from "../../lib/userFacingError";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
 import {
   Select,
@@ -56,21 +59,49 @@ import { BrowserSyncGroup } from "./BrowserSyncGroup";
 import { AlertText, FieldSelectTrigger, MicroButton, SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
 import { ImportBrowserDataDialog } from "./ImportBrowserDataDialog";
 
+function toBrowserPlainError(error: unknown, lead: string): PlainError {
+  const code = extractBrowserErrorCode(error);
+  if (isRawBrowserErrorCode(code) && code !== "INTERNAL_ERROR" && code !== "UNKNOWN_ERROR") {
+    const text = browserErrorText(code);
+    if (text !== "Something went wrong.") {
+      return { text: `${lead} ${text}`, detail: errorDetail(error) };
+    }
+  }
+  return plainError(error, lead);
+}
+
+function cookieImportError(error: unknown): PlainError {
+  const reason = extractBrowserCookieImportReason(error);
+  const actionable = reason ? getBrowserCookieImportActionableMessage(reason) : null;
+  if (actionable) {
+    return { text: actionable, detail: errorDetail(error) };
+  }
+  const code = extractBrowserErrorCode(error);
+  if (code === "BROWSER_COOKIE_IMPORT_FAILED") {
+    return {
+      text: "Cookies could not be imported.",
+      detail: errorDetail(error),
+    };
+  }
+  return toBrowserPlainError(error, "Couldn't import cookies.");
+}
+
 export function BrowserSection() {
   const { settings, updateSettings, resetSettings } = useBrowserSettings();
   const [homeDraft, setHomeDraft] = useState(settings.homePage);
   const [homeError, setHomeError] = useState<string | null>(null);
-  const [tabActionError, setTabActionError] = useState<string | null>(null);
+  const [tabActionError, setTabActionError] = useState<PlainError | null>(null);
   const [profileDraft, setProfileDraft] = useState("");
   const [importStatus, setImportStatus] = useState<Record<string, string>>({});
+  const [importErrors, setImportErrors] = useState<Record<string, PlainError>>({});
   const [importingProfiles, setImportingProfiles] = useState<ReadonlySet<string>>(new Set());
   const [pendingDeleteProfileId, setPendingDeleteProfileId] = useState<string | null>(null);
   const [activeBrowsers, setActiveBrowsers] = useState<BrowserSessionSummary[]>([]);
   // Section-level failures (listing tabs, applying the default zoom) have no field of their own, so
   // they surface once at the top of the section; per-row actions (Focus) report inside their row.
   // One entry per action: a later success of one action must not hide that another one failed.
-  const [actionErrors, setActionErrors] = useState<Record<string, string>>({});
-  const [focusErrors, setFocusErrors] = useState<Record<string, string>>({});
+  const [actionErrors, setActionErrors] = useState<Record<string, PlainError>>({});
+  const [focusErrors, setFocusErrors] = useState<Record<string, PlainError>>({});
   const actionSeqRef = useRef<Record<string, number>>({});
   const tabActionSeqRef = useRef(0);
   const namedProfilesSupported = browserNamedProfilesSupported();
@@ -86,23 +117,28 @@ export function BrowserSection() {
   useEffect(() => setHomeDraft(settings.homePage), [settings.homePage]);
 
   /** Runs one request of `action`; only the newest request of the same action sets its error. */
-  const trackAction = useCallback(async (action: string, request: () => Promise<unknown>) => {
+  const trackAction = useCallback(async (action: string, lead: string, request: () => Promise<unknown>) => {
     const seq = (actionSeqRef.current[action] ?? 0) + 1;
     actionSeqRef.current[action] = seq;
-    let message: string | null = null;
+    let nextError: PlainError | null = null;
     try {
       await request();
     } catch (error) {
-      message = `${action} failed: ${describeBrowserError(error, { context: action })}`;
+      logBrowserError(action, error);
+      nextError = toBrowserPlainError(error, lead);
     }
     if (seq !== actionSeqRef.current[action]) return;
-    setActionErrors(({ [action]: _previous, ...others }) => (message ? { ...others, [action]: message } : others));
+    setActionErrors(({ [action]: _previous, ...others }) => (nextError ? { ...others, [action]: nextError } : others));
   }, []);
 
   useEffect(() => {
-    void trackAction("List browser tabs", async () => {
-      setActiveBrowsers(await listBrowsers());
-    });
+    void trackAction(
+      "List browser tabs",
+      "Couldn't list browser tabs.",
+      async () => {
+        setActiveBrowsers(await listBrowsers());
+      },
+    );
   }, [trackAction]);
 
   const update = async (patch: Partial<BrowserSettingsState>) => {
@@ -110,11 +146,15 @@ export function BrowserSection() {
     if (patch.defaultZoom !== undefined) {
       // Native browser state can disappear while a tab is closing, but a partially applied zoom
       // must be visible instead of assumed.
-      await trackAction("Apply default zoom", async () => {
-        const list = await listBrowsers();
-        setActiveBrowsers(list);
-        await Promise.all(list.map((browser) => setBrowserZoom(browser.browserId, next.defaultZoom / 100)));
-      });
+      await trackAction(
+        "Apply default zoom",
+        "Couldn't apply the default zoom.",
+        async () => {
+          const list = await listBrowsers();
+          setActiveBrowsers(list);
+          await Promise.all(list.map((browser) => setBrowserZoom(browser.browserId, next.defaultZoom / 100)));
+        },
+      );
     }
     return next;
   };
@@ -126,7 +166,11 @@ export function BrowserSection() {
       setHomeError(null);
       void update({ homePage });
     } catch (error) {
-      setHomeError(describeBrowserError(error, { context: "Default home page" }));
+      setHomeError(
+        error instanceof Error && error.message.trim()
+          ? error.message.trim()
+          : "Enter a valid http(s) URL.",
+      );
     }
   };
 
@@ -158,7 +202,10 @@ export function BrowserSection() {
       next.add(profileId);
       return next;
     });
-    void trackAction(`Delete profile data (${profileId})`, async () => {
+    void trackAction(
+      `Delete profile data (${profileId})`,
+      `Couldn't delete profile data (${profileId}).`,
+      async () => {
       try {
         // Delete disk data FIRST so a failure never prematurely tombstones the profile in the
         // daemon registry (or mints a mismatched UUID on rollback).
@@ -207,15 +254,14 @@ export function BrowserSection() {
       });
       const path = Array.isArray(selected) ? selected[0] : selected;
       if (!path) return;
+      setImportErrors(({ [profileId]: _cleared, ...others }) => others);
       setImportStatus((prev) => ({ ...prev, [profileId]: "Importing…" }));
       const count = await importBrowserCookies(profileId, path);
       setImportStatus((prev) => ({ ...prev, [profileId]: `Imported ${count} cookie${count === 1 ? "" : "s"}` }));
     } catch (error) {
       logBrowserError("cookie-import", error);
-      setImportStatus((prev) => ({
-        ...prev,
-        [profileId]: `Cookie import failed: ${browserErrorText(formatBrowserCookieImportError(error))}`,
-      }));
+      setImportStatus(({ [profileId]: _cleared, ...others }) => others);
+      setImportErrors((prev) => ({ ...prev, [profileId]: cookieImportError(error) }));
     } finally {
       setImporting(profileId, false);
     }
@@ -225,6 +271,7 @@ export function BrowserSection() {
     if (importingProfiles.has(profileId)) return;
     setImporting(profileId, true);
     try {
+      setImportErrors(({ [profileId]: _cleared, ...others }) => others);
       setImportStatus((prev) => ({
         ...prev,
         [profileId]: `Importing from ${source === "chrome" ? "Chrome" : "Edge"}…`,
@@ -233,7 +280,7 @@ export function BrowserSection() {
       const skippedText = skippedCount > 0 ? ` (${skippedCount} skipped)` : "";
       // A refusal the browser reported while the rest imported is part of the outcome, not a
       // detail to hide: it comes back typed, and says why those rows were skipped.
-      const blockedText = describeInstalledCookieImportBlock(blocked);
+      const blockedText = blocked?.reason ? getBrowserCookieImportActionableMessage(blocked.reason) : null;
       setImportStatus((prev) => ({
         ...prev,
         [profileId]: blockedText
@@ -242,10 +289,8 @@ export function BrowserSection() {
       }));
     } catch (error) {
       logBrowserError("cookie-import", error);
-      setImportStatus((prev) => ({
-        ...prev,
-        [profileId]: `Cookie import failed: ${browserErrorText(formatBrowserCookieImportError(error))}`,
-      }));
+      setImportStatus(({ [profileId]: _cleared, ...others }) => others);
+      setImportErrors((prev) => ({ ...prev, [profileId]: cookieImportError(error) }));
     } finally {
       setImporting(profileId, false);
     }
@@ -262,14 +307,13 @@ export function BrowserSection() {
         description="Configure navigation, link routing, browser sessions, and cookies."
       />
       <h2 id="settings-browser-heading" className="sr-only">Browser</h2>
-      {Object.entries(actionErrors).map(([action, message]) => (
+      {Object.entries(actionErrors).map(([action, error]) => (
         <div
           key={action}
-          role="alert"
           data-testid="browser-settings-error"
-          className="mb-4 flex items-center justify-between gap-2 rounded border border-destructive/30 bg-destructive/10 px-2 py-1 text-[13px] text-destructive"
+          className="mb-4 flex items-start justify-between gap-2 rounded border border-destructive/30 bg-destructive/10 px-2 py-1"
         >
-          <span className="min-w-0 flex-1">{message}</span>
+          <ErrorNote error={error} className="min-w-0 flex-1 text-[13px]" />
           <button
             type="button"
             aria-label="Dismiss"
@@ -299,9 +343,13 @@ export function BrowserSection() {
                   return Promise.all(list.map((browser) => setBrowserZoom(browser.browserId, next.defaultZoom / 100)));
                 })
                 .catch((error: unknown) => {
+                  logBrowserError("Reset default zoom", error);
                   if (seq === tabActionSeqRef.current) {
                     setTabActionError(
-                      `Settings were reset, but the default zoom could not be applied to every open tab: ${describeBrowserError(error, { context: "Reset default zoom" })}`,
+                      toBrowserPlainError(
+                        error,
+                        "Settings were reset, but the default zoom could not be applied to every open tab.",
+                      ),
                     );
                   }
                 });
@@ -398,7 +446,13 @@ export function BrowserSection() {
               aria-label="Remember browsing history"
               checked={settings.rememberBrowsingHistory}
               onCheckedChange={(checked) => {
-                if (!checked) void trackAction("Clear browsing history", clearAllBrowserHistory);
+                if (!checked) {
+                  void trackAction(
+                    "Clear browsing history",
+                    "Couldn't clear browsing history.",
+                    clearAllBrowserHistory,
+                  );
+                }
                 void update({ rememberBrowsingHistory: checked });
               }}
             />
@@ -639,6 +693,7 @@ export function BrowserSection() {
                 />
                 <div className="truncate px-1 font-mono text-[13px] text-muted-foreground" title={profile.id}>{profile.id}</div>
                 {importStatus[profile.id] ? <div className="mt-0.5 px-1 text-[13px] text-muted-foreground">{importStatus[profile.id]}</div> : null}
+                {importErrors[profile.id] ? <ErrorNote error={importErrors[profile.id]} className="mt-0.5 px-1 text-[13px]" /> : null}
                 {!installedImportSupported ? (
                   <div className="mt-0.5 px-1 text-[13px] text-muted-foreground" data-testid="browser-profile-import-hint">
                     To bring cookies from Chrome or Edge, use Import browser data… under Import below.
@@ -741,8 +796,8 @@ export function BrowserSection() {
                   <div className="truncate text-[14px] font-medium">{browser.title || browser.url || browser.browserId}</div>
                   <div className="truncate font-mono text-[13px] text-muted-foreground">{browser.url} · profile:{browser.profileId}</div>
                   {focusErrors[browser.browserId] ? (
-                    <AlertText className="mt-0.5 flex items-center gap-1.5 truncate">
-                      <span className="min-w-0 flex-1 truncate">{focusErrors[browser.browserId]}</span>
+                    <div className="mt-0.5 flex items-start gap-1.5">
+                      <ErrorNote error={focusErrors[browser.browserId]} className="min-w-0 flex-1 text-[13px]" />
                       <button
                         type="button"
                         aria-label={`Dismiss focus error for ${browser.title || browser.browserId}`}
@@ -758,7 +813,7 @@ export function BrowserSection() {
                       >
                         <X className="size-3" aria-hidden="true" />
                       </button>
-                    </AlertText>
+                    </div>
                   ) : null}
                 </div>
                 <MicroButton
@@ -775,10 +830,16 @@ export function BrowserSection() {
                         delete remaining[browser.browserId];
                         return remaining;
                       }))
-                      .catch((error: unknown) => setFocusErrors((prev) => ({
-                        ...prev,
-                        [browser.browserId]: `Focus failed: ${describeBrowserError(error, { context: "Focus browser tab" })}`,
-                      })));
+                      .catch((error: unknown) => {
+                        logBrowserError("Focus browser tab", error);
+                        setFocusErrors((prev) => ({
+                          ...prev,
+                          [browser.browserId]: toBrowserPlainError(
+                            error,
+                            "Couldn't focus that browser tab.",
+                          ),
+                        }));
+                      });
                   }}
                 >
                   Focus
@@ -788,8 +849,8 @@ export function BrowserSection() {
           )}
         </div>
         {tabActionError ? (
-          <AlertText className="mt-2 flex items-center justify-between gap-2">
-            <span className="min-w-0 flex-1">{tabActionError}</span>
+          <div className="mt-2 flex items-start justify-between gap-2">
+            <ErrorNote error={tabActionError} className="min-w-0 flex-1 text-[13px]" />
             <button
               type="button"
               aria-label="Dismiss"
@@ -798,7 +859,7 @@ export function BrowserSection() {
             >
               <X className="size-3" aria-hidden="true" />
             </button>
-          </AlertText>
+          </div>
         ) : null}
       </SettingsGroup>
       <ImportBrowserDataGroup

@@ -61,5 +61,8 @@ it("quick reply keeps the typed text when the send request fails", async () => {
  act(() => result.current.setQuickReplyText("keep me"));
  await act(async () => result.current.handleQuickReply(false));
  expect(result.current.quickReplyText).toBe("keep me");
- expect(toast).toHaveBeenCalledWith("error", "draft save failed");
+ expect(toast).toHaveBeenCalledWith("error", {
+  summary: "email.quickReplyFailed",
+  detail: "draft save failed",
+ });
 });

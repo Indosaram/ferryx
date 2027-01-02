@@ -218,7 +218,7 @@ describe("RemoteSection SSH machine actions", () => {
       openDetails("Dev Server");
       await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Prepare agent integration on Dev Server" })); });
 
-      expect(within(screen.getByRole("dialog")).getByRole("alert")).toHaveTextContent("Prepare failed on remote");
+      expect(within(screen.getByRole("dialog")).getByRole("alert")).toHaveTextContent("Couldn't prepare agent integration.");
     });
 
     it("removes integration only after confirmation and only from the chosen host", async () => {
@@ -286,7 +286,7 @@ describe("RemoteSection SSH machine actions", () => {
       await renderSection();
       await chooseRowMenuItem("Dev Server", "Disable");
 
-      expect(screen.getByRole("alert")).toHaveTextContent("Cannot toggle host: machine state is locked");
+      expect(screen.getByRole("alert")).toHaveTextContent("Couldn't update this SSH machine.");
       expect(screen.getByRole("button", { name: "Retry on Dev Server" })).toBeEnabled();
     });
   });
@@ -324,7 +324,8 @@ describe("RemoteSection SSH machine actions", () => {
       await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Test connection to Dev Server" })); });
 
       expect(drawerStatusCode()).toBe("ERROR");
-      expect(screen.getByText("Network unreachable: host is down")).toBeInTheDocument();
+      expect(within(screen.getByRole("dialog")).getByRole("alert")).toHaveTextContent("Couldn't test the SSH connection.");
+      expect(within(screen.getByRole("dialog")).getByRole("alert")).toHaveTextContent("Network unreachable: host is down");
     });
 
     it.each(["success", "failure"] as const)("ignores a late connection %s after the host configuration changes", async (outcome) => {
@@ -407,7 +408,7 @@ describe("RemoteSection SSH machine actions", () => {
 
       await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Save Changes" })); });
 
-      expect(within(screen.getByRole("dialog")).getByRole("alert")).toHaveTextContent("Authentication failed for ubuntu");
+      expect(within(screen.getByRole("dialog")).getByRole("alert")).toHaveTextContent("Couldn't sign in with that SSH password.");
       expect(invokeMock).not.toHaveBeenCalledWith("cmd_ssh_update_host", expect.anything());
       expect(invokeMock).not.toHaveBeenCalledWith("cmd_ssh_set_password", expect.anything());
       // The form stays open so the user can correct the password.
@@ -424,7 +425,7 @@ describe("RemoteSection SSH machine actions", () => {
 
       await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Save Changes" })); });
 
-      const alert = within(screen.getByRole("dialog")).getByRole("alert");
+      const alert = within(screen.getByRole("dialog")).getByTestId("machine-drawer-error");
       expect(alert).toHaveAttribute("data-error-kind", "password-required");
       expect(invokeMock).not.toHaveBeenCalledWith("cmd_ssh_update_host", expect.anything());
       expect(invokeMock).not.toHaveBeenCalledWith("cmd_ssh_set_password", expect.anything());
@@ -522,7 +523,7 @@ describe("RemoteSection SSH machine actions", () => {
       fireEvent.change(screen.getByLabelText("Label"), { target: { value: "Renamed" } });
       await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Save Changes" })); });
 
-      expect(within(screen.getByRole("dialog")).getByRole("alert")).toHaveTextContent("Failed to persist SSH host to disk: permission denied");
+      expect(within(screen.getByRole("dialog")).getByRole("alert")).toHaveTextContent("Couldn't save this SSH machine.");
       expect(screen.getByRole("button", { name: "Save Changes" })).toBeInTheDocument();
     });
 
@@ -547,7 +548,7 @@ describe("RemoteSection SSH machine actions", () => {
       fireEvent.click(screen.getByRole("button", { name: "Delete Dev Server" }));
       await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Confirm delete Dev Server" })); });
 
-      expect(within(screen.getByRole("dialog")).getByRole("alert")).toHaveTextContent("Cannot delete host: entry is locked by active session");
+      expect(within(screen.getByRole("dialog")).getByRole("alert")).toHaveTextContent("Couldn't delete this SSH machine.");
       closeDrawer();
       expect(screen.getByRole("button", { name: "Details for Dev Server" })).toBeInTheDocument();
     });

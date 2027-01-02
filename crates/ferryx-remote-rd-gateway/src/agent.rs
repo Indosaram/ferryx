@@ -19,6 +19,7 @@ use ferryx_daemon_protocol::protocol::{
     RdAgentCropRect, RdAgentInputAction, RdAgentLeaseSummary, RdAgentMouseButton, RdAgentOp,
     RdAgentScreenshotFormat, RdHandoffRecord, RdHandoffStatus,
 };
+use ferryx_rd_app::agent_error::{AgentFailure, AgentSurface};
 use ferryx_rd_app::agent_input::{
     encode_nv12_screenshot_with_options, AgentAction, CropRect, InputStateTracker, MouseButton,
     ScreenshotFormat, ScreenshotOptions, DEFAULT_SCREENSHOT_MAX_EDGE,
@@ -28,6 +29,7 @@ use ferryx_rd_app::agent_server::{
 };
 use ferryx_rd_app::agent_session::ManagedRdAgentSession;
 use ferryx_rd_app::PairingRecord;
+use ferryx_rd_proto::ferryx_rd_step;
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -123,6 +125,23 @@ fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+/// Keeps the structured part of `failure`. Its `next` steps name the standalone server's
+/// `remote_*` tools; the `ferryx-rd` server has the same tools as `rd_*`.
+fn input_error(code: &'static str, failure: AgentFailure) -> RdError {
+    let mut body = failure.body(AgentSurface::Mcp);
+    for step in &mut body.next {
+        *step = ferryx_rd_step(step);
+    }
+    let details = match json!(body) {
+        Value::Object(details) => Some(details),
+        _ => None,
+    };
+    RdError {
+        details,
+        ..RdError::new(code, failure)
+    }
 }
 
 fn convert_button(button: RdAgentMouseButton) -> MouseButton {
@@ -1244,8 +1263,8 @@ impl RdAgentService {
                 "eventsSent": events_sent,
                 "lease": lease,
             })),
-            Err(ActionDispatchError::Invalid(err)) => Err(RdError::new("INVALID_REQUEST", err)),
-            Err(ActionDispatchError::Backend(err)) => Err(RdError::new("RD_INPUT_FAILED", err)),
+            Err(ActionDispatchError::Invalid(err)) => Err(input_error("INVALID_REQUEST", err)),
+            Err(ActionDispatchError::Backend(err)) => Err(input_error("RD_INPUT_FAILED", err)),
         }
     }
 }

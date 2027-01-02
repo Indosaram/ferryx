@@ -215,6 +215,33 @@ describe("useBookmarks", () => {
     });
     expect(unlisten).toHaveBeenCalledTimes(1);
   });
+
+  it("maps bookmark load rejections to plain text without exposing raw codes or messages", async () => {
+    invoke.mockRejectedValueOnce({ code: "IO_ERROR", message: "raw disk path /secret" });
+    const { result, unmount } = renderHook(() => useBookmarks());
+    await act(async () => {});
+    expect(result.current.error).toBe("Couldn't read or write the saved browser data.");
+    expect(result.current.error).not.toContain("IO_ERROR");
+    expect(result.current.error).not.toContain("/secret");
+    expect(result.current.errorDetail).toBe("IO_ERROR: raw disk path /secret");
+
+    invoke.mockRejectedValueOnce({ code: "BRAND_NEW_CODE", message: "raw host detail" });
+    await act(async () => {
+      result.current.refresh();
+    });
+    expect(result.current.error).toBe("Something went wrong.");
+    expect(result.current.error).not.toContain("BRAND_NEW_CODE");
+    expect(result.current.error).not.toContain("raw host detail");
+    expect(result.current.errorDetail).toBe("BRAND_NEW_CODE: raw host detail");
+
+    invoke.mockResolvedValueOnce({ tree: { version: 1, folders: [], bookmarks: [] }, recovery: "recoveredFromBackup" });
+    await act(async () => {
+      result.current.refresh();
+    });
+    expect(result.current.error).toBe("recoveredFromBackup");
+    expect(result.current.errorDetail).toBeNull();
+    unmount();
+  });
 });
 
 describe("findBookmarkByUrl", () => {

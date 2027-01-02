@@ -43,7 +43,9 @@ export function LiveDecision({
     const target = { sessionRef: decision.sessionRef, promptId: decision.promptId, screenRevision: decision.screenRevision };
     const result = text === undefined ? await actions.answer(target, index) : await actions.reply!(target, text);
     setPending(false);
-    if (!result.ok) setError(result.stale ? STALE_DECISION_MESSAGE : result.message);
+    if (!result.ok) {
+      setError(result.stale ? STALE_DECISION_MESSAGE : result.message);
+    }
   };
   const answer = (index: number, text?: string) => {
     if (pending) return;

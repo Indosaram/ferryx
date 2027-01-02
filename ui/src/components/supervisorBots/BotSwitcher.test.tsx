@@ -43,14 +43,17 @@ it("says what hosting stops before it runs it", async () => {
   expect(runs).toEqual([{ action: "host", supervisorId: "work" }]);
 });
 
-it("shows a refusal in the backend's words and reads the list again", async () => {
+it("shows a refusal as a plain error with details behind Details and reads the list again", async () => {
   const { row, onChanged } = await open(twoBots(), () => ({ ok: false, error: { code: "OPERATION_OUTCOME_UNKNOWN", message: "list the bots again" } }));
   const before = onChanged.mock.calls.length;
   fireEvent.click(within(row("default")).getByRole("button", { name: "Stop hosting Default" }));
   await act(async () => {
     fireEvent.click(within(row("default")).getByRole("button", { name: "Continue" }));
   });
-  expect(within(screen.getByTestId("bot-report")).getByText("list the bots again").getAttribute("data-code")).toBe("OPERATION_OUTCOME_UNKNOWN");
+  const report = screen.getByTestId("bot-report");
+  expect(report.querySelector('[data-code="OPERATION_OUTCOME_UNKNOWN"]')).not.toBeNull();
+  expect(within(report).getByRole("alert").textContent).toContain("Couldn't complete that bot action.");
+  expect(within(report).getByTestId("error-detail").textContent).toContain("list the bots again");
   expect(onChanged.mock.calls.length).toBeGreaterThan(before);
 });
 
@@ -70,7 +73,23 @@ it("still shows an action's outcome after the switcher is remounted", async () =
   cleanup();
   const view = twoBots();
   render(<BotSwitcher view={view} shownId="default" directory={fakeDirectory(view).directory} onChanged={() => undefined} here="This computer" />);
-  expect(within(screen.getByTestId("bot-report")).getByText("keep Ferryx running")).toBeTruthy();
+  const report = screen.getByTestId("bot-report");
+  expect(report.querySelector('[data-code="HANDOVER_PENDING"]')).not.toBeNull();
+  expect(within(report).getByRole("alert").textContent).toContain("This bot is still moving from the other computer.");
+  expect(within(report).getByTestId("error-detail").textContent).toContain("keep Ferryx running");
+});
+
+it("shows a bot warning as plain text with the backend detail behind Details", async () => {
+  const view = twoBots({
+    bots: [
+      botFixture({ id: "default", name: "Default", hostedHere: true, warning: { code: "BACKEND_WARN", message: "raw backend warning text" } }),
+    ],
+  });
+  const { row } = await open(view);
+  const warning = within(row("default")).getByTestId("bot-warning");
+  expect(warning).toHaveAttribute("data-code", "BACKEND_WARN");
+  expect(within(warning).getByRole("alert").textContent).toContain("This bot needs attention.");
+  expect(within(warning).getByTestId("error-detail").textContent).toContain("raw backend warning text");
 });
 
 // A count nobody read would say "nothing waits" about a bot whose machine is out of reach.

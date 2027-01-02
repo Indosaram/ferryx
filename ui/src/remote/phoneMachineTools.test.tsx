@@ -87,7 +87,10 @@ describe("phone session triage port", () => {
       await flushMicrotasks();
     });
     expect(screen.getByTestId("triage-state")).toHaveTextContent("open|awake");
-    expect(toastMock.error).toHaveBeenCalledWith("The session triage did not go through.", { description: "This computer is not reachable right now." });
+    expect(toastMock.error).toHaveBeenCalledWith(
+      "The session triage did not go through. Something went wrong. Try again.",
+      { action: { label: "Copy details", onClick: expect.any(Function) } },
+    );
   });
 });
 

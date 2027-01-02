@@ -87,7 +87,9 @@ describe("ErrorBoundary", () => {
     expect(
       screen.getByRole("button", { name: "Reload" }),
     ).toBeInTheDocument();
-    expect(screen.getByText("Crash for boundary test")).toBeInTheDocument();
+    const detail = screen.getByTestId("error-detail");
+    expect(detail).toHaveTextContent("Crash for boundary test");
+    expect(detail.closest("details")).not.toHaveAttribute("open");
 
     consoleSpy.mockRestore();
   });

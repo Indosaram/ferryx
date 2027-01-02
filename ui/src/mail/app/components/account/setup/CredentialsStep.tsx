@@ -8,10 +8,12 @@ import { Button } from '../../ui';
 import { Input } from '../../ui';
 import { Select } from '../../ui';
 import type { SelectOption } from '../../ui';
-import { useToast } from '../../ui/Toast';
+import { errorToastMessage, useToast } from '../../ui/Toast';
 import { trackEvent } from '../../../utils/analytics';
 import { isMobile } from '../../../utils/platform';
-import { mailErrorCode } from '../../../mail_errors';
+import { mailErrorCode, mailPlainError } from '../../../mail_errors';
+import { ErrorNote } from '../../../../../components/ui/ErrorNote';
+import { type PlainError } from '../../../../../lib/userFacingError';
 
 import {
   isProtonUnsupportedOnPhone,
@@ -59,7 +61,7 @@ export function CredentialsStep({ providerHint, onSuccess, onBack }: Credentials
   const [submitting, setSubmitting] = useState(false);
   const [protocol, setProtocol] = useState<IncomingProtocol>('imap');
   const [deleteAfterDownload, setDeleteAfterDownload] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
 
   const isDisabled = submitting || testing;
   const protonUnsupportedOnPhone = isProtonUnsupportedOnPhone(providerHint, email, isMobile());
@@ -158,9 +160,9 @@ export function CredentialsStep({ providerHint, onSuccess, onBack }: Credentials
     } catch (err) {
       setTestResult(false);
       if (trust.noteFailure(`${mailErrorCode(err)} ${err instanceof Error ? err.message : ''}`)) return;
-      const message = err instanceof Error ? err.message : t('account.testFailed');
-      setError(message);
-      toast('error', message);
+      const lead = t('account.testFailed');
+      setError(mailPlainError(err, lead));
+      toast('error', errorToastMessage(err, lead));
     } finally {
       setTesting(false);
     }
@@ -181,14 +183,14 @@ export function CredentialsStep({ providerHint, onSuccess, onBack }: Credentials
       try {
         await api.syncFolders(account.id);
       } catch (syncErr) {
-        toast('error', syncErr instanceof Error ? syncErr.message : t("account.folderSyncFailedAfterCreate"));
+        toast('error', errorToastMessage(syncErr, t("account.folderSyncFailedAfterCreate")));
       }
       onSuccess(account.id);
     } catch (err) {
       if (trust.noteFailure(`${mailErrorCode(err)} ${err instanceof Error ? err.message : ''}`)) return;
-      const message = err instanceof Error ? err.message : t('onboarding.addFailed');
-      setError(message);
-      toast('error', message);
+      const lead = t('onboarding.addFailed');
+      setError(mailPlainError(err, lead));
+      toast('error', errorToastMessage(err, lead));
     } finally {
       setSubmitting(false);
     }
@@ -327,9 +329,9 @@ export function CredentialsStep({ providerHint, onSuccess, onBack }: Credentials
         )}
 
         {error && (
-          <div className="flex items-center gap-2 text-sm text-destructive bg-destructive/10 border border-destructive/30 rounded-lg px-3 py-2">
-            <AlertTriangle size={16} />
-            {error}
+          <div className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+            <AlertTriangle size={16} className="mt-0.5 shrink-0" />
+            <ErrorNote error={error} className="text-sm" />
           </div>
         )}
 

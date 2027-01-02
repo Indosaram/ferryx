@@ -15,7 +15,8 @@ import { assignSessionsToWorktrees, listedWorktreeSessions, RemoteSidebar } from
 import { sidebarModelFixture } from "./remoteSidebarTestUtils";
 import type { RemoteSessionInventoryEntry } from "./remoteSessionInventory";
 import type { RemoteSidebarSection } from "./useRemoteSidebarModel";
-import { userFacingError } from "./userFacingError";
+import { BOUNDED_READ_GRACE_MS } from "./useBoundedRead";
+import { userFacingError } from "../lib/userFacingError";
 
 const ROWS = [{ workspaceId: "ws-ferryx", slug: "main", label: "main", projectLabel: "ferryx" }];
 
@@ -251,6 +252,31 @@ describe("remote sidebar on a phone", () => {
     render(<RemoteSidebar sections={[bare("empty-mac")]} density="touch" groupedTouch pending={null} onSelect={() => undefined} view="worktrees" />);
     expect(screen.getByTestId("remote-sidebar-empty")).toHaveTextContent("No projects yet");
     expect(screen.queryByText("No projects registered yet.")).toBeNull();
+  });
+
+  it("shows one spinner for every loading computer, and one Retry for all once they stall", () => {
+    vi.useFakeTimers();
+    try {
+      const onRetrySection = vi.fn();
+      const props = { density: "touch", groupedTouch: true, pending: null, onSelect: () => undefined, onRetrySection, view: "worktrees" } as const;
+      const { rerender } = render(<RemoteSidebar {...props} sections={["a", "b", "c"].map((id) => section(id, "loading", false))} />);
+      expect(screen.getAllByRole("status", { name: "Loading worktrees" })).toHaveLength(1);
+      expect(screen.queryByText(/Loading worktrees/)).toBeNull();
+
+      act(() => { vi.advanceTimersByTime(BOUNDED_READ_GRACE_MS); });
+      fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      expect(onRetrySection.mock.calls).toEqual([["a"], ["b"], ["c"]]);
+      expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+
+      rerender(<RemoteSidebar {...props} sections={[section("a", "ok", true), section("b", "loading", false)]} />);
+      expect(screen.getAllByTestId("remote-sidebar-section").map((el) => el.dataset.machineId)).toEqual(["a"]);
+      expect(screen.getAllByRole("status", { name: "Loading worktrees" })).toHaveLength(1);
+
+      rerender(<RemoteSidebar {...props} sections={[section("a", "ok", true), section("b", "ok", true)]} />);
+      expect(screen.queryByRole("status", { name: "Loading worktrees" })).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("names a hash-labeled project by its checkout folder and splits a desktop host suffix off its heading", () => {

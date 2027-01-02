@@ -3,7 +3,7 @@
 import { useDroppable } from "@dnd-kit/core";
 import { SortableContext, rectSortingStrategy, useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
-import { CircleAlert, EyeOff, Globe, GripVertical, PanelRight, StarOff, WandSparkles, X } from "lucide-react";
+import { CircleAlert, EyeOff, Globe, GripVertical, PanelRight, Star, StarOff, X } from "lucide-react";
 import { useEffect, useId, useRef, useState, type CSSProperties } from "react";
 import { isPrivateBrowserProfileId } from "../../../lib/browserSettings";
 import { useBrowserAgentAttachment } from "../../../lib/browserAgentAttach";
@@ -25,7 +25,7 @@ import {
   type BrowserStoreTab,
 } from "../../../state/browserStore";
 import { activateMahoTab, closeMahoTabFromRow, displayHost, displayUrl, mahoDragId, moveTabToToday, tabErrorText } from "./mahoBrowserTabActions";
-import { toast } from "sonner";
+import { toastError } from "../../../lib/toastError";
 import { openMahoTabContextMenu, type SyncedTabActions } from "./mahoTabContextMenu";
 import { MAHO_LAYOUT_TOKENS } from "./mahoTokens";
 
@@ -51,7 +51,6 @@ export function favoriteColumns(count: number): number {
 function favoriteTileStyle(): CSSProperties {
   return {
     height: `${FAVORITES.tileHeight}px`,
-    borderRadius: `${FAVORITES.tileCornerRadius}px`,
   };
 }
 
@@ -123,7 +122,7 @@ function FavoriteTile({
             onViewLiveOnMachine: handleViewLive,
           }
         : undefined,
-    }).catch(() => toast.error("Could not open tab menu"));
+    }).catch((error: unknown) => toastError(error, "Couldn't open the tab menu."));
   };
   return (
     <div
@@ -233,7 +232,7 @@ export function MahoFavoritesGrid({
   const { setNodeRef, isOver } = useDroppable({ id: mahoDragId({ kind: "section", section: "favorite" }) });
 
   const activate = (browserId: string) => {
-    void activateMahoTab(store, browserId, onActivateTab).catch(() => toast.error("Could not restore tab"));
+    void activateMahoTab(store, browserId, onActivateTab).catch((error: unknown) => toastError(error, "Couldn't restore the tab."));
   };
 
   return (
@@ -270,7 +269,7 @@ export function MahoFavoritesGrid({
       </SortableContext>
       {favorites.length === 0 && (!hintDismissed || isOver) ? (
         <div className="maho-favorites__empty">
-          <span className="maho-favorites__empty-badge" aria-hidden="true"><WandSparkles /></span>
+          <span className="maho-favorites__empty-badge" aria-hidden="true"><Star /></span>
           <button type="button" className="maho-favorites__dismiss" aria-label="Dismiss favorites hint" onClick={() => setHintDismissed(true)}><X aria-hidden="true" /></button>
           <strong>Drag to add Favorites</strong>
           <p>Favorites keep your most used sites<br />and apps close</p>

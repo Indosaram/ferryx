@@ -8300,6 +8300,7 @@ impl DaemonSessionService {
                                 agent_type,
                                 provider_session,
                                 &requested,
+                                &default_cwd,
                                 pane_options
                                     .resolved_account_home
                                     .as_ref()

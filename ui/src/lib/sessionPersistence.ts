@@ -1101,7 +1101,7 @@ export function deserializeWorkspaceState(
         reconnectLifecycle: "failed",
         reconnectError: {
           code: "SPAWN_ATTEMPT_TIMEOUT",
-          message: "Shell startup requires reconciliation. Retry the original request.",
+          message: "Couldn't confirm that the shell started. Try again.",
           details: { delivery: "ambiguous" },
         },
       });

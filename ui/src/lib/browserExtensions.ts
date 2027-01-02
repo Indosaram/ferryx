@@ -95,6 +95,11 @@ export function openSettingsSection(section: OpenSettingsDetail["section"], anch
   );
 }
 
+/** Opens the settings page that pairs, signs in to and updates other computers. */
+export function openMachineSettings(): void {
+  openSettingsSection("remote");
+}
+
 /** Asks the app shell to open `url` in a new browser tab on `profileId`. */
 export function openBrowserUrlInNewTab(url: string, profileId?: string): void {
   window.dispatchEvent(

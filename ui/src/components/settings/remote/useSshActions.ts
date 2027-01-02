@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import {
   clearSshPassword,
   deleteSshHost,
-  extractIpcErrorMessage,
   prepareSshIntegration,
   removeSshIntegration,
   setSshPassword,
@@ -11,6 +10,7 @@ import {
   type SshHost,
 } from "../../../lib/sshHosts";
 import { askSshMachineAgain } from "../../../lib/unusedSession";
+import { plainError, type PlainError } from "../../../lib/userFacingError";
 import type { HostFormData } from "../AddMachineModal";
 import type { SshTestState } from "./MachineDrawer";
 import { sameConnection } from "./remoteModel";
@@ -20,6 +20,7 @@ import { useHostTunnels, type HostTunnelsSource } from "./useHostTunnels";
 export interface SshPasswordFeedback {
   tone: "success" | "error";
   message: string;
+  detail?: string | null;
 }
 
 /** SSH machine state and actions of the Remote section, moved out of RemoteSection unchanged. */
@@ -27,7 +28,7 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
   sshHosts: SshHost[];
   busy: boolean;
   setBusy: (busy: boolean) => void;
-  setActionError: (error: string | null, kind?: string | null) => void;
+  setActionError: (error: PlainError | string | null, kind?: string | null) => void;
   /**
    * The capabilities the connected daemon advertises. `undefined` means "not known yet" and
    * is treated exactly like an absent `sshTunnelV1`: the tunnel section explains itself and
@@ -118,12 +119,20 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
       const summary = await testSshConnection(host);
       if (summary.reachable) void askSshMachineAgain(host.id);
       if (!isCurrentHost(host)) return;
+      const error = summary.reachable
+        ? null
+        : summary.diagnostic || summary.lastError
+          ? plainError(
+              summary.diagnostic ?? summary.lastError,
+              "Couldn't connect to this SSH machine.",
+            )
+          : null;
       setSshTestResults(prev => ({
         ...prev,
         [host.id]: {
           testing: false,
           reachable: summary.reachable,
-          error: summary.lastError,
+          error,
           environment: summary.environment,
           stage: summary.diagnostic?.details?.stage,
         },
@@ -135,7 +144,7 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
         [host.id]: {
           testing: false,
           reachable: false,
-          error: extractIpcErrorMessage(err, "Connection test failed."),
+          error: plainError(err, "Couldn't test the SSH connection."),
         },
       }));
     }
@@ -152,7 +161,9 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
       setSshPreparedHosts(prev => ({ ...prev, [host.id]: true }));
     } catch (err) {
       if (!isCurrentHost(host) || !isCurrentOperation(operation)) return;
-      setActionError(extractIpcErrorMessage(err, "Agent integration preparation failed."));
+      setActionError(
+        plainError(err, "Couldn't prepare agent integration."),
+      );
     } finally {
       if (isCurrentOperation(operation)) setBusy(false);
     }
@@ -173,7 +184,9 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
       }));
     } catch (err) {
       if (!isCurrentHost(host) || !isCurrentOperation(operation)) return;
-      setActionError(extractIpcErrorMessage(err, "Agent integration removal failed."));
+      setActionError(
+        plainError(err, "Couldn't remove agent integration."),
+      );
     } finally {
       if (isCurrentOperation(operation)) setBusy(false);
     }
@@ -188,7 +201,9 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
       await updateSshHost({ ...host, disabled: !host.disabled });
     } catch (err) {
       if (!isCurrentOperation(operation)) return;
-      setActionError(extractIpcErrorMessage(err, "Failed to update SSH machine."));
+      setActionError(
+        plainError(err, "Couldn't update this SSH machine."),
+      );
     } finally {
       if (isCurrentOperation(operation)) setBusy(false);
     }
@@ -205,7 +220,9 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
       setConfirmDeleteSshId(null);
     } catch (err) {
       if (!isCurrentOperation(operation)) return;
-      setActionError(extractIpcErrorMessage(err, "Failed to delete SSH machine."));
+      setActionError(
+        plainError(err, "Couldn't delete this SSH machine."),
+      );
     } finally {
       if (isCurrentOperation(operation)) setBusy(false);
     }
@@ -225,7 +242,10 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
     try {
       await clearSshPassword(host);
       if (!isCurrentOperation(operation)) return;
-      setSshPasswordFeedback(prev => ({ ...prev, [host.id]: { tone: "success", message: "Saved password cleared." } }));
+      setSshPasswordFeedback(prev => ({
+        ...prev,
+        [host.id]: { tone: "success", message: "Saved password cleared." },
+      }));
       // The credential changed, so any earlier test result no longer describes this host.
       setSshTestResults(prev => {
         const next = { ...prev };
@@ -234,9 +254,10 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
       });
     } catch (err) {
       if (!isCurrentOperation(operation)) return;
+      const failure = plainError(err, "Couldn't clear the saved password.");
       setSshPasswordFeedback(prev => ({
         ...prev,
-        [host.id]: { tone: "error", message: extractIpcErrorMessage(err, "Failed to clear the saved password.") },
+        [host.id]: { tone: "error", message: failure.text, detail: failure.detail },
       }));
     } finally {
       if (isCurrentOperation(operation)) setBusy(false);
@@ -276,7 +297,10 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
     const newPassword = editFormData.authMethod === "password" ? editPassword : "";
     if (switchingToPassword && !newPassword) {
       // Saving here would store a password host with no credential and leave the machine unusable.
-      setActionError("Enter the SSH password to switch this machine to password authentication.", "password-required");
+      setActionError(
+        "Enter the SSH password to switch this machine to password authentication.",
+        "password-required",
+      );
       return;
     }
 
@@ -303,7 +327,12 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
         const summary = await testSshConnection(updated, newPassword);
         if (!isCurrentOperation(operation)) return;
         if (!summary.reachable) {
-          setActionError(summary.lastError || "SSH authentication failed.");
+          setActionError(
+            plainError(
+              summary.diagnostic ?? summary.lastError,
+              "Couldn't sign in with that SSH password.",
+            ),
+          );
           return;
         }
         await updateSshHost(updated);
@@ -319,7 +348,9 @@ export function useSshActions({ sshHosts, busy, setBusy, setActionError, capabil
       setEditFormData(null);
     } catch (err) {
       if (!isCurrentOperation(operation)) return;
-      setActionError(extractIpcErrorMessage(err, "Failed to save SSH machine."));
+      setActionError(
+        plainError(err, "Couldn't save this SSH machine."),
+      );
     } finally {
       if (isCurrentOperation(operation)) setBusy(false);
     }

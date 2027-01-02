@@ -485,6 +485,16 @@ describe("SshTunnelsPanel refresh contract", () => {
     const rows = screen.getAllByTestId("tunnel-row");
     expect(rows).toHaveLength(1);
     expect(stateOf(rows[0])).toBe("stale");
-    expect(screen.getByTestId("ssh-tunnels-error")).toBeTruthy();
+    const errNode = screen.getByTestId("ssh-tunnels-error");
+    expect(errNode).toHaveTextContent("Couldn't read SSH tunnels.");
+    expect(within(errNode).getByTestId("error-detail")).toHaveTextContent("boom");
+  });
+
+  it("shows the reconnecting spinner instead of an error alert when the background service is unreachable", async () => {
+    answerList([() => Promise.reject({ code: "DAEMON_UNAVAILABLE", message: "socket closed" })]);
+    await act(async () => { render(<SshTunnelsPanel hosts={hosts} />); });
+
+    expect(screen.getByTestId("supervisor-reconnecting")).toBeTruthy();
+    expect(screen.queryByTestId("ssh-tunnels-error")).toBeNull();
   });
 });

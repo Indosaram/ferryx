@@ -301,7 +301,6 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
         return (
           <SupervisorStep
             projects={supervisorProjects}
-            localAgents={agents}
             onReady={() => {
               setSupervisorReady(true);
               recordCompleted("supervisor");
@@ -377,7 +376,7 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
           </ol>
 
           <p className="mt-auto pt-4 text-[11px] text-muted-foreground">
-            You can reopen this from Settings &gt; Permissions.
+            {"You can reopen this from Settings > Permissions."}
           </p>
         </div>
 
@@ -392,7 +391,7 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
                   data-testid="onboarding-step-indicator"
                   className="text-[11px] font-medium text-muted-foreground"
                 >
-                  Step {currentStepIndex + 1} of {steps.length}
+                  {`Step ${currentStepIndex + 1} of ${steps.length}`}
                 </span>
               </div>
 
@@ -459,7 +458,11 @@ export function WelcomeWizard(props: WelcomeWizardProps): JSX.Element | null {
                   onClick={handleFinish}
                   className="min-w-24"
                 >
-                  {finishingWithoutAccount ? "Finish without signing in" : skippingOptional ? "Skip" : "Done"}
+                  {finishingWithoutAccount
+                    ? "Finish without signing in"
+                    : skippingOptional
+                      ? "Skip"
+                      : "Done"}
                 </Button>
               ) : (
                 <Button

@@ -64,10 +64,15 @@ describe("desktop supervisor panel IPC", () => {
     expect(mocks.enable.mock.invocationCallOrder[0]).toBeLessThan(mocks.start.mock.invocationCallOrder[0]);
   });
 
-  it("shows the daemon's reason and starts nothing when this connection is not the owner", async () => {
+  it("turns a FORBIDDEN refusal into a plain sentence and starts nothing when this connection is not the owner", async () => {
     const why = "process 4242 runs inside a Ferryx pane (pane job); a pane process may not change the supervisor";
     mocks.enable.mockRejectedValue({ code: "FORBIDDEN", message: why, details: {} });
-    await expect(actions().turnOn()).resolves.toEqual({ ok: false, stale: false, message: why, code: "FORBIDDEN" });
+    await expect(actions().turnOn()).resolves.toEqual({
+      ok: false,
+      stale: false,
+      message: supervisorErrorMessage({ code: "FORBIDDEN", message: why }),
+      code: "FORBIDDEN",
+    });
     expect(mocks.start).not.toHaveBeenCalled();
   });
 

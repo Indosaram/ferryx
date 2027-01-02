@@ -11,12 +11,16 @@ vi.mock("../../api", () => ({
 }));
 
 const mockToast = vi.fn();
-vi.mock("../../components/ui/Toast", () => ({
-  useToast: () => ({
-    toast: mockToast,
-  }),
-  Toaster: () => null,
-}));
+vi.mock("../../components/ui/Toast", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../components/ui/Toast")>();
+  return {
+    ...actual,
+    useToast: () => ({
+      toast: mockToast,
+    }),
+    Toaster: () => null,
+  };
+});
 
 function defaultProps() {
   return {
@@ -270,7 +274,10 @@ describe("useComposeDraft", () => {
 
     expect(saveDraftMock).toHaveBeenCalledTimes(1);
     expect(result.current.isDirtyRef.current).toBe(true); // Should remain dirty on failure
-    expect(mockToast).toHaveBeenCalledWith("error", "Auto-save failed: Database write locked");
+    expect(mockToast).toHaveBeenCalledWith("error", {
+      summary: "Failed to save draft",
+      detail: "Database write locked",
+    });
   });
 });
 

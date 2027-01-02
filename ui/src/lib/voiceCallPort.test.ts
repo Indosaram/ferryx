@@ -54,7 +54,47 @@ describe("remoteVoicePort", () => {
     const { fetchLike } = transport({
       "/api/v1/voice/status": { status: 503, body: { error: { code: "VOICE_UNAVAILABLE", message: "Voice is switched off." } } },
     });
-    await expect(remoteVoicePort(fetchLike).status()).rejects.toThrow("Voice is switched off.");
+    await expect(remoteVoicePort(fetchLike).status()).rejects.toMatchObject({
+      code: "VOICE_UNAVAILABLE",
+      message: "Voice is switched off.",
+    });
+  });
+
+  it("attaches typed codes to capture errors while keeping their messages", async () => {
+    const { fetchLike } = transport({});
+    const scope = globalThis as { AudioContext?: unknown; webkitAudioContext?: unknown };
+    const origAudioContext = scope.AudioContext;
+    const origWebkitAudioContext = scope.webkitAudioContext;
+    const origMediaDevices = navigator.mediaDevices;
+    const take = { sampleRate: 16000, minSpeechMs: 250, silenceMs: 700, maxUtteranceMs: 10000 };
+    try {
+      scope.AudioContext = undefined;
+      scope.webkitAudioContext = undefined;
+      await expect(remoteVoicePort(fetchLike).record(take)).rejects.toMatchObject({
+        code: "VOICE_AUDIO_UNSUPPORTED",
+        message: "This WebView has no audio capture support.",
+      });
+
+      scope.AudioContext = class FakeAudioContext {};
+      Object.defineProperty(navigator, "mediaDevices", { value: undefined, configurable: true });
+      await expect(remoteVoicePort(fetchLike).record(take)).rejects.toMatchObject({
+        code: "VOICE_MIC_UNSUPPORTED",
+        message: "This WebView has no microphone API.",
+      });
+
+      Object.defineProperty(navigator, "mediaDevices", {
+        value: { getUserMedia: async () => { throw new Error("denied"); } },
+        configurable: true,
+      });
+      await expect(remoteVoicePort(fetchLike).record(take)).rejects.toMatchObject({
+        code: "VOICE_MIC_REFUSED",
+        message: "The microphone was refused. Allow it in system settings, or type the request.",
+      });
+    } finally {
+      scope.AudioContext = origAudioContext;
+      scope.webkitAudioContext = origWebkitAudioContext;
+      Object.defineProperty(navigator, "mediaDevices", { value: origMediaDevices, configurable: true });
+    }
   });
 
   it("refuses a spoken reply that is not an object", async () => {

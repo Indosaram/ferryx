@@ -687,6 +687,7 @@ pub(crate) fn run_x11(
         }
     };
     let interval = Duration::from_micros(1_000_000 / u64::from(fps.max(1)));
+    let mut publisher = linux_capture_pipeline::Publisher::new(scale_permille);
 
     while !handoff.is_stopped() {
         let started = Instant::now();
@@ -755,11 +756,12 @@ pub(crate) fn run_x11(
                 width,
                 height,
                 stride: row_bytes as u32,
+                // XGetImage reports no damage; the publisher compares pixels instead.
                 damage: Vec::new(),
                 presentation_time_ns: 0,
             }
         };
-        linux_capture_pipeline::publish_captured(handoff, frame, scale_permille);
+        publisher.captured(handoff, frame, Instant::now());
         handoff.pace_until(started + interval);
     }
 

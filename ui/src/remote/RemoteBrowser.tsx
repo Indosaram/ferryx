@@ -24,7 +24,8 @@ import {
 } from "./useRemoteBrowser";
 import { RemoteBrowserKeyboard } from "./RemoteBrowserKeyboard";
 import type { RemoteInput } from "./remoteInputQueue";
-import { userFacingError } from "./userFacingError";
+import { ErrorNote } from "../components/ui/ErrorNote";
+import { errorDetail, userFacingError } from "../lib/userFacingError";
 
 export const BROWSER_FOCUS_RING = "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
 
@@ -792,15 +793,19 @@ const RemoteBrowserView: React.FC<RemoteBrowserProps & { session: UseRemoteBrows
         )}
 
         {status === "closed" && (
-          <div className="absolute inset-0 bg-chat-screen/80 flex flex-col items-center justify-center gap-3 p-4 z-20">
-            <p
-              role="status"
+          <div
+            data-error-code={(error as { code?: string } | null)?.code}
+            className="absolute inset-0 bg-chat-screen/80 flex flex-col items-center justify-center gap-3 p-4 z-20"
+          >
+            <ErrorNote
+              error={
+                error
+                  ? { text: userFacingError(error), detail: errorDetail(error) }
+                  : "The connection to your computer dropped."
+              }
               data-testid="remote-browser-closed-message"
-              data-error-code={(error as { code?: string } | null)?.code}
-              className="text-chat-foreground text-center"
-            >
-              {error ? userFacingError(error) : "The connection to your computer dropped."}
-            </p>
+              className="text-center text-sm text-chat-foreground"
+            />
             <button
               ref={reconnectButtonRef}
               type="button"

@@ -215,6 +215,7 @@ fn fresh_counter_retransmit_reassembles_beyond_replay_window() {
                 width: 2,
                 height: 2,
                 is_key_frame: true,
+                screen_idle: false,
                 total_chunks: 2,
                 total_size: 5,
             },

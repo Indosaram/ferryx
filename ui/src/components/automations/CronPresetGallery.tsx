@@ -1,14 +1,16 @@
 import { Check, Clock, Download, Loader2 } from "lucide-react";
 
+import type { PlainError } from "../../lib/userFacingError";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import type { CronPreset } from "./cronClient";
 
 export interface CronPresetGalleryProps {
   readonly presets: readonly CronPreset[];
   readonly installedPresetIds: ReadonlySet<string>;
   readonly installingId: string | null;
-  readonly errorByPresetId: Readonly<Record<string, string>>;
+  readonly errorByPresetId: Readonly<Record<string, PlainError | string>>;
   readonly noticeByPresetId: Readonly<Record<string, string>>;
   readonly onInstall: (preset: CronPreset) => void;
 }
@@ -105,11 +107,7 @@ export function CronPresetGallery({
               </p>
             ) : null}
 
-            {error ? (
-              <p role="alert" className="text-xs text-destructive">
-                {error}
-              </p>
-            ) : null}
+            {error ? <ErrorNote error={error} /> : null}
           </article>
         );
       })}

@@ -3,6 +3,7 @@ import { MACHINE_STATE_LABELS, pairedMachineStatus } from "../../lib/machineStat
 import type { PairedHostReachabilityView } from "../../lib/pairedHostReachability";
 import { pairedPathLabel, type PairedHostRouteView } from "../../lib/pairedHostRoute";
 import type { AgentState, Worktree } from "../../lib/types";
+import { ACCOUNT_PLACEHOLDER_REASONS } from "../../lib/useAccountProjects";
 import type { RemoteHostState } from "../../state/remoteHostStore";
 import type { StatusDotState } from "../ui/StatusDot";
 import type { SidebarSlotState } from "./SidebarStateSlot";
@@ -53,13 +54,20 @@ export type ProjectStatusSlot = { status: SidebarStatus; title?: string; connect
 
 export type PairedSlotStatus = { label: string; connected: boolean; checking: boolean; reason: string | null };
 
+/** Read at call time: this module and useAccountProjects import each other. */
+const isKnownListingReason = (reason: string): boolean =>
+  (Object.values(ACCOUNT_PLACEHOLDER_REASONS) as readonly string[]).includes(reason);
+
 export function projectStatus(input: {
   readonly listingFailure: string | undefined;
   readonly paired: (PairedSlotStatus & { readonly staleSummary?: string }) | null;
 }): ProjectStatusSlot | null {
   const { listingFailure, paired } = input;
   if (listingFailure) {
-    return { status: { kind: "failure", label: "Unavailable" }, title: `Couldn't load worktrees: ${listingFailure}`, connected: false };
+    const title = isKnownListingReason(listingFailure)
+      ? `Couldn't load worktrees: ${listingFailure}`
+      : "Couldn't load worktrees.";
+    return { status: { kind: "failure", label: "Unavailable" }, title, connected: false };
   }
   if (!paired) return null;
   const connected = paired.connected && !paired.staleSummary;

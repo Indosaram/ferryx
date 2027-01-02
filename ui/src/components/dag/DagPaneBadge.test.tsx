@@ -746,6 +746,15 @@ describe("DagPaneBadge", () => {
       const failureEl = screen.getByTestId("dag-watch-failure");
       expect(failureEl).toBeInTheDocument();
       expect(failureEl).toHaveAttribute("data-code", "helper_missing");
+      expect(failureEl).toHaveAttribute(
+        "aria-label",
+        "Task graph updates aren't supported on that computer. Update Ferryx on that computer.",
+      );
+      expect(failureEl).toHaveAttribute(
+        "title",
+        "Task graph updates aren't supported on that computer. Update Ferryx on that computer.",
+      );
+      expect(failureEl.getAttribute("title")).not.toContain("DAG helper is missing");
     });
 
     it("does not match remote failure against a local workspace", () => {

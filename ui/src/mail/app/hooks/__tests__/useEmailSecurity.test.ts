@@ -136,7 +136,10 @@ describe("useEmailSecurity", () => {
     });
 
     expect(result.current.smimeDecrypting).toBe(false);
-    expect(result.current.smimeDecryptError).toBe("decryption failed");
+    expect(result.current.smimeDecryptError).toEqual({
+      text: "Couldn't decrypt the S/MIME message.",
+      detail: "decryption failed",
+    });
 
     await act(async () => {
       await result.current.handleSmimeVerify();
@@ -147,7 +150,7 @@ describe("useEmailSecurity", () => {
       trusted: false,
       signer_matches_from: false,
       signer_email: null,
-      signer_subject: "verification failed",
+      signer_subject: "Verification failed",
     });
 
     act(() => {

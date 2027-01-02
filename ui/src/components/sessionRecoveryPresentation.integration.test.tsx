@@ -199,7 +199,7 @@ describe("Session recovery presentation cross-flow integration matrix", () => {
     afterEach(() => {
       localStorage.removeItem(PROJECTS_STORAGE_KEY);
     });
-    it("renders recovering outcome with preserved task activity, appropriate retry button, zero spawn, and admission cancellation", async () => {
+    it("renders recovering outcome with spinner, preserved task activity, no raw reason or retry button, and zero spawn", async () => {
       const disposeAdmission = vi.fn();
       const onRefreshSessionIdentity = vi.fn().mockReturnValue(disposeAdmission);
       const onOpenNewShell = vi.fn();
@@ -222,7 +222,7 @@ describe("Session recovery presentation cross-flow integration matrix", () => {
         agentType: "omo",
       };
 
-      const { unmount } = render(
+      render(
         <TerminalPane
           session={recoveringSession}
           active={true}
@@ -233,49 +233,31 @@ describe("Session recovery presentation cross-flow integration matrix", () => {
         />,
       );
 
-      // Verify unified recovering headline
+      // Verify unified recovering headline and spinner without exposing raw backend reason or Retry button
       expect(screen.getByRole("heading", { name: "Reconnecting..." })).toBeInTheDocument();
-
-      // Verify structured reason rendered in status container
-      expect(screen.getByText(recoveringSession.recoveryState!.reason!)).toBeInTheDocument();
+      expect(screen.getByTestId("terminal-pane-overlay")).toHaveAttribute("data-pane-state", "reconnecting");
+      expect(screen.getByRole("status")).toBeInTheDocument();
+      expect(screen.queryByText(recoveringSession.recoveryState!.reason!)).toBeNull();
+      expect(screen.queryByRole("button", { name: "Retry session recovery" })).toBeNull();
 
       // Verify task activity is preserved (not settled to exited or idle)
       expect(screen.queryByRole("heading", { name: /Shell exited|Remote session exited/ })).toBeNull();
       expect(screen.getByTestId("terminal-pane-surface")).toBeInTheDocument();
 
-      // Verify appropriate buttons: Retry is always present. Only a local pane marked reconnecting
-      // and an SSH pane, which reattaches by starting a fresh remote shell, may replace the shell.
-      // A paired pane still holding a live backend is reattach-only, so it paints no such button.
-      const retryBtn = screen.getByRole("button", { name: "Retry session recovery" });
-      expect(retryBtn).toBeInTheDocument();
+      // Only a local pane marked reconnecting and an SSH pane, which reattaches by starting a fresh
+      // remote shell, may replace the shell. A paired pane still holding a live backend is
+      // reattach-only, so it paints no such button.
       if (transport === "local" || transport === "ssh") {
         expect(screen.getByRole("button", { name: "Open new shell" })).toBeInTheDocument();
       } else {
         expect(screen.queryByRole("button", { name: "Open new shell" })).toBeNull();
       }
 
-      // Verify retry action preserves zero spawn (onOpenNewShell must not be invoked)
-      fireEvent.click(retryBtn);
-      expect(onRefreshSessionIdentity).toHaveBeenCalledWith(
-        `${transport}-recovering`,
-        expect.any(Function),
-      );
+      expect(onRefreshSessionIdentity).not.toHaveBeenCalled();
       expect(onOpenNewShell).not.toHaveBeenCalled();
-      expect(disposeAdmission).not.toHaveBeenCalled();
-
-      // While checking, Retry disables repeat clicks and signals busy state
-      expect(retryBtn).toBeDisabled();
-      expect(retryBtn).toHaveAttribute("aria-busy", "true");
-      fireEvent.click(retryBtn);
-      expect(onRefreshSessionIdentity).toHaveBeenCalledTimes(1);
-      expect(onOpenNewShell).not.toHaveBeenCalled();
-
-      // Unmounting cancels in-flight admission
-      unmount();
-      expect(disposeAdmission).toHaveBeenCalledTimes(1);
     });
 
-    it("renders blocked outcome with structured reason, retry, and no dead new shell escape", async () => {
+    it("renders blocked outcome with plain reason, retry with busy guard, admission cancellation, and no dead new shell escape", async () => {
       const disposeAdmission = vi.fn();
       const onRefreshSessionIdentity = vi.fn().mockReturnValue(disposeAdmission);
       const onOpenNewShell = vi.fn();
@@ -296,9 +278,10 @@ describe("Session recovery presentation cross-flow integration matrix", () => {
         />,
       );
 
-      // Verify blocked presentation
+      // Verify blocked presentation shows plain copy and never exposes raw backend prose
       expect(screen.getByRole("heading", { name: "Session recovery blocked" })).toBeInTheDocument();
-      expect(screen.getByText(blockedSession.recoveryState!.reason!)).toBeInTheDocument();
+      expect(screen.getByText("Recovery stopped for an unexpected reason.")).toBeInTheDocument();
+      expect(screen.queryByText(blockedSession.recoveryState!.reason!)).toBeNull();
 
       // Verify appropriate buttons: corrective Retry only. A blocked pane still owns its backend
       // session id, so replacement would answer AGENT_RESUME_INVALID; the button must not be painted.
@@ -312,6 +295,14 @@ describe("Session recovery presentation cross-flow integration matrix", () => {
         `${transport}-blocked`,
         expect.any(Function),
       );
+      expect(onOpenNewShell).not.toHaveBeenCalled();
+      expect(disposeAdmission).not.toHaveBeenCalled();
+
+      // While checking, Retry disables repeat clicks and signals busy state
+      expect(retryBtn).toBeDisabled();
+      expect(retryBtn).toHaveAttribute("aria-busy", "true");
+      fireEvent.click(retryBtn);
+      expect(onRefreshSessionIdentity).toHaveBeenCalledTimes(1);
       expect(onOpenNewShell).not.toHaveBeenCalled();
 
       // Unmounting cleans up active admission subscription

@@ -22,6 +22,7 @@ fn fixture() -> Vec<AssembledFrame> {
                     width: 32,
                     height: 32,
                     is_key_frame: key,
+                    screen_idle: false,
                     total_chunks: 2,
                     total_size: data.len() as u32,
                 },

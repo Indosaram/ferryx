@@ -85,7 +85,8 @@ describe("SessionSummarySettings", () => {
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Turn on" }));
     });
-    expect(screen.getByRole("alert")).toHaveTextContent("No summary model is configured");
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn't turn on session summaries.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("UNSUPPORTED: No summary model is configured");
     expect(screen.getByText("Summaries are off")).toBeInTheDocument();
   });
 });

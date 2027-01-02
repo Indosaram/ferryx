@@ -226,7 +226,8 @@ export function worktreeLifecycleIdentity(row: Worktree, projectWorkspaceId: str
       worktreeKey: laneLifecycleKey({ workspaceId, path: row.path, worktreeSlug: identity?.slug, machineId: owner.machineId }),
     };
   }
-  const workspaceId = identity?.wsId ?? viewerWorkspaceId;
+  const sshScoped = viewerWorkspaceId?.startsWith("ssh:") ? viewerWorkspaceId : undefined;
+  const workspaceId = sshScoped ?? identity?.wsId ?? viewerWorkspaceId;
   if (!workspaceId) throw new Error(`Cannot identify lane without a workspace ID: ${row.path}`);
   return {
     workspaceId,
@@ -307,9 +308,30 @@ export type LaneLifecycleTransport = {
    * The server-owned section order for one workspace. Identifiers are whatever the sidebar's
    * drag handler has (`sidebar-worktree:<ws>:<path>` sortable ids or plain paths); the server
    * resolves each to a lifecycle key, preferring an exact key then a known worktree path.
+   *
+   * Returns the authoritative updated `LaneLifecycleModel` when the server/transport supplies it;
+   * older servers and test doubles may return `void`.
    */
-  reorder(workspaceId: string, identifiers: readonly string[]): Promise<void>;
+  reorder(workspaceId: string, identifiers: readonly string[]): Promise<LaneLifecycleModel | void>;
 };
+
+/** Structured transport/HTTP failure that preserves HTTP status and daemon error code. */
+export class LaneLifecycleError extends Error {
+  readonly status?: number;
+  readonly code?: string;
+  readonly fromHttpFallback: boolean;
+
+  constructor(
+    message: string,
+    options: { readonly status?: number; readonly code?: string; readonly fromHttpFallback?: boolean } = {},
+  ) {
+    super(message);
+    this.name = "LaneLifecycleError";
+    if (options.status !== undefined) this.status = options.status;
+    if (options.code !== undefined) this.code = options.code;
+    this.fromHttpFallback = options.fromHttpFallback === true;
+  }
+}
 
 /**
  * Same-origin by default: the hub serves this surface beside the page, mounted at
@@ -332,7 +354,9 @@ async function httpJson<T>(path: string, init?: RequestInit): Promise<T> {
     ...init,
     headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
   });
-  if (!response.ok) throw new Error(`lane lifecycle ${path}: ${response.status}`);
+  if (!response.ok) {
+    throw new LaneLifecycleError(`lane lifecycle ${path}: ${response.status}`, { status: response.status });
+  }
   return (await response.json()) as T;
 }
 
@@ -367,10 +391,11 @@ export function httpLaneLifecycleTransport(): LaneLifecycleTransport {
       return answer.imported;
     },
     reorder: async (workspaceId, identifiers) => {
-      await httpJson<{ sections: unknown }>("/order", {
+      const answer = await httpJson<unknown>("/order", {
         method: "POST",
         body: JSON.stringify({ workspaceId, identifiers }),
       });
+      return isLaneLifecycleModel(answer) ? answer : undefined;
     },
   };
 }
@@ -402,6 +427,14 @@ export function laneLifecycleOrder(model: LaneLifecycleModel | null | undefined)
 }
 
 /**
+ * Fallback marker used ONLY when `storage` is null or throws on `setItem`
+ * (e.g. Safari private mode / QuotaExceededError), scoped per `Storage` instance so normal
+ * `localStorage.clear()` between tests never leaks state.
+ */
+let importedInNullStorage = false;
+const importedQuotaStorages = new WeakSet<Pick<Storage, "getItem">>();
+
+/**
  * The ONE-TIME import of the existing `localStorage` order into the server.
  *
  * Two guards, and either one alone is enough to skip:
@@ -412,23 +445,48 @@ export function laneLifecycleOrder(model: LaneLifecycleModel | null | undefined)
  */
 export async function importLocalWorktreeOrderOnce(
   transport: LaneLifecycleTransport | null = declaredLaneLifecycleTransport(),
-  storage: Pick<Storage, "getItem" | "setItem"> | null = typeof window !== "undefined" ? window.localStorage : null,
+  storage: Pick<Storage, "getItem" | "setItem"> | null = safeDefaultStorage(),
 ): Promise<boolean> {
   if (!transport) return false;
   if (localWorktreeOrderImported(storage)) return false;
   const local = loadWorktreeOrderRaw(storage);
   const imported = await transport.importOrder(local);
-  storage?.setItem(LANE_LIFECYCLE_IMPORT_STORAGE_KEY, imported ? "imported" : "server-had-it");
+  const marker = imported ? "imported" : "server-had-it";
+  if (!storage) {
+    importedInNullStorage = true;
+    return imported;
+  }
+  try {
+    storage.setItem(LANE_LIFECYCLE_IMPORT_STORAGE_KEY, marker);
+    importedQuotaStorages.delete(storage);
+  } catch {
+    // Private browsing or quota exhaustion: remember in memory for this storage instance only.
+    importedQuotaStorages.add(storage);
+  }
   return imported;
+}
+
+function safeDefaultStorage(): Storage | null {
+  try {
+    return typeof window !== "undefined" ? window.localStorage : null;
+  } catch {
+    return null;
+  }
 }
 
 /** True once the localStorage order was handed to the server and must not be read again. */
 export function localWorktreeOrderImported(
-  storage: Pick<Storage, "getItem"> | null = typeof window !== "undefined" ? window.localStorage : null,
+  storage: Pick<Storage, "getItem"> | null = safeDefaultStorage(),
 ): boolean {
-  const marker = storage?.getItem(LANE_LIFECYCLE_IMPORT_STORAGE_KEY);
-  // Older clients wrote `empty` without contacting the hub; it proves no handover.
-  return marker === "imported" || marker === "server-had-it";
+  if (!storage) return importedInNullStorage;
+  if (importedQuotaStorages.has(storage)) return true;
+  try {
+    const marker = storage.getItem(LANE_LIFECYCLE_IMPORT_STORAGE_KEY);
+    // Older clients wrote `empty` without contacting the hub; it proves no handover.
+    return marker === "imported" || marker === "server-had-it";
+  } catch {
+    return importedQuotaStorages.has(storage);
+  }
 }
 
 const persistenceListeners = new Set<() => void>();
@@ -549,10 +607,10 @@ export async function persistLaneOrder(
   workspaceId: string,
   keys: readonly string[],
   transport: LaneLifecycleTransport | null = declaredLaneLifecycleTransport(),
-): Promise<void> {
+): Promise<LaneLifecycleModel | void> {
   // No declared transport means no server owns the order yet: the drag stays local.
-  if (!transport) return;
-  await transport.reorder(workspaceId, keys);
+  if (!transport) return undefined;
+  return await transport.reorder(workspaceId, keys);
 }
 
 /**
@@ -562,6 +620,14 @@ export async function persistLaneOrder(
  */
 export function persistWorktreeOrder(order: WorktreeOrder) {
   if (localWorktreeOrderImported()) return;
+  persistWorktreeOrderFallback(order);
+}
+
+/**
+ * Unconditionally persists a local worktree order fallback (used both pre-import and when a
+ * downgraded/non-hub daemon confirms lifecycle IPC is unavailable).
+ */
+export function persistWorktreeOrderFallback(order: WorktreeOrder) {
   try {
     window.localStorage.setItem(SIDEBAR_WORKTREE_ORDER_STORAGE_KEY, JSON.stringify(order));
   } catch {

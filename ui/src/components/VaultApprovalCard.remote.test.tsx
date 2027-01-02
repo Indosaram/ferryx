@@ -254,7 +254,8 @@ describe("VaultApprovalCard (remote headless approvals)", () => {
 
     fireEvent.click(screen.getByTestId("vault-approval-approve"));
     const alert = await screen.findByTestId("vault-approval-error");
-    expect(alert).toHaveTextContent("APPROVAL_PRESENCE_DENIED");
+    expect(alert).toHaveTextContent("Approval was cancelled.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("APPROVAL_PRESENCE_DENIED");
     expect(screen.getByTestId("vault-approval")).toBeInTheDocument();
   });
 });

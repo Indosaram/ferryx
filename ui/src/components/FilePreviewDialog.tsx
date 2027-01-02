@@ -10,6 +10,7 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ComponentType, type ReactElement } from "react";
 import { ExternalLink, RotateCcw, X } from "lucide-react";
 
+import { ErrorNote } from "./ui/ErrorNote";
 import { filePreviewController, type FilePreviewController, type FilePreviewNotice, type FilePreviewState } from "../lib/filePreview";
 import { openPermissionsSystemSettings } from "../lib/tauri";
 import { failureHeadline } from "../lib/filePreviewFailureCopy";
@@ -137,7 +138,7 @@ function formatBytes(byteLength: number): string {
 function noticeCopy(notice: FilePreviewNotice): string {
   switch (notice.kind) {
     case "child-document-unsupported":
-      return `Linked documents cannot be previewed yet: “${notice.relativePath}” would have to be opened outside this document's capability boundary. Use the external editor action instead.`;
+      return `Linked documents can't be previewed yet: “${notice.relativePath}” can't be opened from inside this preview. Open it externally instead.`;
     default: {
       const unreachable: never = notice.kind;
       return unreachable;
@@ -272,15 +273,30 @@ export function FilePreviewDialog({
             Opening preview…
           </div>
         );
-      case "failed":
+      case "failed": {
+        const headline = failureHeadline(open.failure.reason);
+        const showMessage = Boolean(open.failure.message) && open.failure.message !== headline;
+        const detail = open.errorDetail ?? null;
         return (
           <div
             data-testid="file-preview-failure"
             data-reason={open.failure.reason ?? "unknown"}
             className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center"
           >
-            <p className="text-[13px] font-semibold text-foreground">{failureHeadline(open.failure.reason)}</p>
-            <p className="selectable max-w-prose break-words text-[11px] text-muted-foreground">{open.failure.message}</p>
+            {showMessage ? (
+              <>
+                <p className="text-[13px] font-semibold text-foreground">{headline}</p>
+                <ErrorNote
+                  error={{ text: open.failure.message, detail }}
+                  className="selectable max-w-prose text-[11px] text-muted-foreground"
+                />
+              </>
+            ) : (
+              <ErrorNote
+                error={{ text: headline, detail }}
+                className="selectable max-w-prose text-[13px] font-semibold text-foreground"
+              />
+            )}
             {open.failure.details?.fullDiskAccessRequired === true ? (
               <div
                 data-testid="file-preview-fda-explainer"
@@ -313,6 +329,7 @@ export function FilePreviewDialog({
             </div>
           </div>
         );
+      }
       case "ready": {
         const kind = open.payload.kind;
         if (kind === "text" || kind === "markdown") {
@@ -411,8 +428,7 @@ export function FilePreviewDialog({
             <p className="truncate text-[10px] uppercase tracking-wide text-muted-foreground">
               {payload
                 ? `read-only · ${payload.kind}${payload.encoding ? ` · ${payload.encoding}` : ""} · ${formatBytes(payload.byteLength)}${
-                    payload.lineCount !== null ? ` · ${payload.lineCount} lines` : ""
-                  }`
+                    payload.lineCount !== null ? ` · ${payload.lineCount} lines` : ""}`
                 : "read-only preview"}
             </p>
           </div>

@@ -168,14 +168,18 @@ function createStore(source: SessionStatusSource = {}) {
     if (event.type === "panel.resync") { scheduleReload(); return; }
     if (event.type === "panel.sessionRemoved") removedTombstones.set(event.sessionRef, sequence);
     if (event.type === "panel.session") {
-      const current = raw.sessions.find((row) => row.sessionRef === event.session.sessionRef);
-      if (current && current.updatedAtMs > event.session.updatedAtMs) return;
-      const liveWorking = effectiveSessionAttentionGroup(event.session) === "working";
+      // A holder announces a paired machine's pane with only its ref (`session` is omitted):
+      // that frame is a presence hint for this fleet, not a snapshot row to upsert.
+      const session = event.session;
+      if (!session) return;
+      const current = raw.sessions.find((row) => row.sessionRef === session.sessionRef);
+      if (current && current.updatedAtMs > session.updatedAtMs) return;
+      const liveWorking = effectiveSessionAttentionGroup(session) === "working";
       if (!liveWorking
-        && isAcked(event.session.sessionRef, event.session.episodeId, event.session.pendingPrompt?.promptId)
-        && !optimisticAcksByRef.has(event.session.sessionRef)) return;
-      removedTombstones.delete(event.session.sessionRef);
-      observeIdentity(event.session.sessionRef, event.session.episodeId, event.session.pendingPrompt?.promptId, liveWorking);
+        && isAcked(session.sessionRef, session.episodeId, session.pendingPrompt?.promptId)
+        && !optimisticAcksByRef.has(session.sessionRef)) return;
+      removedTombstones.delete(session.sessionRef);
+      observeIdentity(session.sessionRef, session.episodeId, session.pendingPrompt?.promptId, liveWorking);
     }
     if (event.type === "panel.decision" && event.decision) {
       if (removedTombstones.has(event.sessionRef)) return;

@@ -33,6 +33,7 @@ ferryx-dag = { path = "../ferryx-dag" }
 ferryx-foundation = { path = "../ferryx-foundation" }
 ferryx-hub-proto = { path = "../ferryx-hub-proto" }
 ferryx-paired-host = { path = "../ferryx-paired-host" }
+ferryx-rd-proto = { path = "../ferryx-rd/ferryx-rd-proto" }
 ferryx-remote-core = { path = "../ferryx-remote-core" }
 ferryx-ssh = { path = "../ferryx-ssh" }
 ferryx-terminal-types = { path = "../ferryx-terminal-types" }

@@ -804,7 +804,12 @@ describe("native terminal presentation retention", () => {
       <NativeTerminalPane session={pairedBlocked} active onRefreshSessionIdentity={onRefreshBlocked} />,
     );
     await act(async () => {});
-    expect(view.getByRole("alert")).toHaveTextContent("PAIRED_HOST_UNAUTHORIZED");
+    const blockedAlert = view.getByRole("alert");
+    expect(blockedAlert.querySelector("span")).toHaveTextContent(
+      "That computer refused access. Pair it again to reconnect.",
+    );
+    expect(blockedAlert.querySelector("span")).not.toHaveTextContent("PAIRED_HOST_UNAUTHORIZED");
+    expect(view.getByTestId("error-detail")).toHaveTextContent("PAIRED_HOST_UNAUTHORIZED");
     expect(commands("cmd_native_terminal_attach")).toHaveLength(0);
 
     await act(async () => {

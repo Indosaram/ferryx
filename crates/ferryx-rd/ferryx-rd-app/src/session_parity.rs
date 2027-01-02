@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use ferryx_rd_proto::{
-    ClipboardImageChunk, GuestPermissions, HostStatus, PairingTrust, SecureAttentionResponse,
-    SessionEndReason, WireCodec,
+    ClipboardImageChunk, ControlOwnerChanged, GuestPermissions, HostStatus, PairingTrust,
+    SecureAttentionResponse, SessionEndReason, WireCodec,
 };
 
 use super::SessionError;
@@ -36,6 +36,8 @@ pub struct SessionInfo {
     pub permissions: Option<GuestPermissions>,
     /// The host said it cannot inject keyboard and mouse input for this session.
     pub input_unavailable: bool,
+    /// Who owns input, as last told by the host; `None` from a host without control ownership.
+    pub control_owner: Option<ControlOwnerChanged>,
     pub ended: Option<SessionEndReason>,
     pub secure_attention_response: Option<SecureAttentionResponse>,
     pub pairing_trust: Option<PairingTrust>,

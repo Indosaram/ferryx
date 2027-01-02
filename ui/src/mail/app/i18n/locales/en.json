@@ -267,7 +267,7 @@
     "find": "Find server automatically",
     "confirmTitle": "Your password will be sent over HTTPS to these addresses to find the server:",
     "confirm": "Send and search",
-    "notFound": "No server was found. Enter its address instead. ({{reason}})",
+    "notFound": "No server was found. Enter its address instead.",
     "back": "Back",
     "add": "Add account"
   },
@@ -1005,7 +1005,7 @@
     "loadingAttachments": "Loading attachments…",
     "scheduleSendDescription": "Choose when this email is sent",
     "attachmentsStillLoading": "Please wait for attachments to finish loading.",
-    "autoSaveFailed": "Auto-save failed: {{error}}",
+    "autoSaveFailed": "Auto-save failed.",
     "newMessage": "New Message",
     "reply": "Reply",
     "replyAll": "Reply All",
@@ -1202,7 +1202,7 @@
     "openFeaturesSettings": "Open Features settings",
     "mailStartFailedTitle": "Mail could not start",
     "mailStartFailedMessage": "The Mail helper is unavailable. Retry after checking your profile settings.",
-    "actionFailed": "Action failed: {{error}}",
+    "actionFailed": "Action failed.",
     "views": {
       "unread": "Unread",
       "smartInbox": "Smart Inbox",
@@ -1236,7 +1236,7 @@
     "reminderSubject": "{{subject}}",
     "defaultReminder": "You have a reminder",
     "scheduledSent": "Scheduled email sent successfully",
-    "scheduledFailed": "Failed to send scheduled email: {{error}}",
+    "scheduledFailed": "Failed to send scheduled email.",
     "failedToArchive": "Failed to archive email",
     "failedToUpdateReadState": "Failed to update read state",
     "failedToPin": "Failed to pin email",
@@ -1357,8 +1357,8 @@
     "deletePermanently": "Delete permanently",
     "failedToDelete": "Failed to delete email",
     "commandPaletteShortcut": "Mail command palette",
-    "mutationFailed_one": "A change to {{count}} email could not be applied and was undone: {{error}}",
-    "mutationFailed_other": "A change to {{count}} emails could not be applied and was undone: {{error}}",
+    "mutationFailed_one": "A change to {{count}} email could not be applied and was undone.",
+    "mutationFailed_other": "A change to {{count}} emails could not be applied and was undone.",
     "undoTooLate": "Too late to undo: the email was already sent.",
     "errorDetails": "Details",
     "noTrashDeleteConfirm_one": "This account has no Trash folder, so the email would be deleted permanently. This cannot be undone.",
@@ -1451,7 +1451,7 @@
     "refreshing": "Refreshing…",
     "refreshSuccess_one": "Synced {{count}} event from Google Calendar",
     "refreshSuccess_other": "Synced {{count}} events from Google Calendar",
-    "refreshError": "Could not sync calendar: {{error}}",
+    "refreshError": "Could not sync calendar.",
     "reauthorizeRequired": "Sign in to Google again to enable calendar sync",
     "reauthorizeAction": "Reconnect",
     "today": "Today",
@@ -1506,7 +1506,7 @@
     "autoDeclined_other": "Auto-declined {{count}} conflicting events",
     "rsvpToast": {
       "failedTitle": "Couldn't send RSVP",
-      "failedDescription": "Your response to \"{{summary}}\" was saved, but couldn't be sent to the organizer: {{error}}",
+      "failedDescription": "Your response to \"{{summary}}\" was saved, but couldn't be sent to the organizer.",
       "queuedTitle": "RSVP queued",
       "queuedDescription": "Your response to \"{{summary}}\" will be sent when you're back online.",
       "drainedTitle": "RSVP sent",
@@ -1737,7 +1737,7 @@
       "MAIL_SEAL_KEY_MISSING": "Turn on phone alerts for {{computer}} first, in its notification settings.",
       "MAIL_ACCOUNT_NOT_READY": "Add this account on {{computer}} first.",
       "MAIL_WATCHER_UNSUPPORTED": "{{computer}} cannot watch mail. Update Ferryx on it.",
-      "other": "That did not work ({{code}}).",
+      "other": "That did not work.",
       "MAIL_WATCH_KEY_MISSING": "This version of the app has no key for the watching server, so fast alerts are unavailable.",
       "MAIL_WATCH_KEY_INVALID": "This version of the app has a broken key for the watching server, so fast alerts are unavailable.",
       "MAIL_WATCH_UNSUPPORTED": "Fast alerts work only with password IMAP and POP3 accounts.",
@@ -1808,7 +1808,7 @@
         "MAIL_SYNC_RECORD_TOO_LARGE": "A signature, template or rule is too large to sync. Make it smaller, for example by removing images.",
         "MAIL_SYNC_CORRUPT_RECORD": "A synced record could not be read.",
         "MAIL_SYNC_STORE": "This device could not save the sync data.",
-        "other": "Sync failed ({{code}})."
+        "other": "Sync failed."
       }
     },
     "defaultApp": {
@@ -1936,8 +1936,8 @@
       "addOutlookBody": "Connect Microsoft mail",
       "addImapTitle": "IMAP / other",
       "addImapBody": "Use an email and app password",
-      "colorsLoadFailed": "Account colours did not load: {{error}}",
-      "displaySaveFailed": "Could not save the account display: {{error}}",
+      "colorsLoadFailed": "Account colours did not load.",
+      "displaySaveFailed": "Could not save the account display.",
       "loadFailed": "Could not load mail accounts.",
       "invalidData": "The mail service returned invalid account data.",
       "connected": "Mail account connected.",
@@ -2334,7 +2334,9 @@
     "blockedTab": "Blocked",
     "empty": "No senders in this list.",
     "loadFailed": "Failed to load Gatekeeper senders",
-    "toggleFailed": "Failed to update Gatekeeper setting"
+    "toggleFailed": "Failed to update Gatekeeper setting",
+    "approveFailed": "Couldn't approve the sender.",
+    "blockFailed": "Couldn't block the sender."
   },
   "smartInbox": {
     "pinned": "Pinned",
@@ -2371,7 +2373,7 @@
     "computerFailed": "The computer could not send it.",
     "sent": "The computer already sent it.",
     "sending": "The computer is sending it now.",
-    "refused": "The computer did not take it: {{reason}}",
+    "refused": "The computer did not take it.",
     "failed": "The scheduled mail could not be updated.",
     "takeBack": "Keep it on this phone",
     "remove": "Remove from list",

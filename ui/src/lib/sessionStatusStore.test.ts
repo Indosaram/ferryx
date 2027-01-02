@@ -267,6 +267,15 @@ describe("sessionStatusStore", () => {
     expect(effectiveSessionAttentionGroup(nextDone)).toBe("unread");
   });
 
+  it("ignores a panel.session frame that carries no session payload (holder presence hint)", async () => {
+    const transport = source();
+    const hooks = renderHook(() => usePanelAttention());
+    await act(async () => { await startSessionStatusStore(); });
+    expect(() => transport.emit({ type: "panel.session" } as PanelEvent)).not.toThrow();
+    expect(getSessionStatusSnapshot().sessionsByRef.has("air-on-pro:a1")).toBe(false);
+    expect(hooks.result.current["air-on-pro:a1"]).toBeUndefined();
+  });
+
   it("keeps daemon-acknowledged and optimistically acked error/failed sessions in seen (F2-B2)", async () => {
     source();
     await startSessionStatusStore();

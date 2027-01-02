@@ -66,25 +66,27 @@ export function getMimeType(filename: string): string {
   return mimeMap[ext] ?? "application/octet-stream";
 }
 
+class AttachmentReadError extends Error {}
+
 function readFileAsBase64(file: File): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
 
     reader.onload = () => {
       if (typeof reader.result !== "string") {
-        reject(new Error(i18next.t("compose.attachmentReadFailed", { name: file.name })));
+        reject(new AttachmentReadError(i18next.t("compose.attachmentReadFailed", { name: file.name })));
         return;
       }
       const commaIdx = reader.result.indexOf(",");
       if (commaIdx === -1) {
-        reject(new Error(i18next.t("compose.attachmentEncodeFailed", { name: file.name })));
+        reject(new AttachmentReadError(i18next.t("compose.attachmentEncodeFailed", { name: file.name })));
         return;
       }
       resolve(reader.result.slice(commaIdx + 1));
     };
 
     reader.onerror = () => {
-      reject(new Error(i18next.t("compose.attachmentReadFailed", { name: file.name })));
+      reject(new AttachmentReadError(i18next.t("compose.attachmentReadFailed", { name: file.name })));
     };
 
     reader.readAsDataURL(file);
@@ -196,7 +198,7 @@ export function useComposeAttachments({
       attachmentsRef.current = [...attachmentsRef.current, ...newAttachments];
       setAttachments(attachmentsRef.current);
       } catch (error) {
-        toast("error", error instanceof Error ? error.message : t("compose.attachmentReadFailedGeneric"));
+        toast("error", error instanceof AttachmentReadError ? error.message : t("compose.attachmentReadFailedGeneric"));
       } finally {
         readingRef.current = false;
         setIsReading(false);

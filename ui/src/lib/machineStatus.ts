@@ -2,6 +2,7 @@ import { isTailscaleProvisioned } from "./tailscaleDiscovery";
 import type { PairedHostReachabilityView } from "./pairedHostReachability";
 import type { HostEndpoint } from "../state/remoteHostStore";
 import type { SshHostSource, SshTargetSummary } from "./sshHosts";
+import { userFacingError } from "./userFacingError";
 
 export type MachineState = "connected" | "offline" | "checking" | "needsAccess" | "settingUp" | "error" | "disabled";
 export type PrimaryAction = "openProject" | "setUp" | "retry" | "signIn" | "none";
@@ -28,22 +29,35 @@ export const MACHINE_STATE_LABELS: Record<MachineState, string> = {
 
 /** Same texts as RemoteSection's `explanations`, so tooltips keep their meaning. */
 export const MACHINE_STATUS_EXPLANATIONS: Record<string, string> = {
-  NATIVE_CONTEXT_REQUIRED: "Native host inventory is unavailable. Use the desktop app with a compatible local daemon; browser mirror access cannot manage machines.",
-  PAIR_FAILED: "Could not pair. Check connectivity and daemon compatibility, then retry.",
-  MACHINE_GRANT_REQUIRED: "Needs machine access. This credential carries no machine grant. Pair again from a signed-in account; revoked credentials cannot reconnect.",
-  PAIRING_ACCOUNT: "Signed in to your account; this machine is paired automatically.",
-  UNSUPPORTED_CAPABILITY: "This relay, remote daemon, or local daemon does not advertise the required machine capabilities. Upgrade compatible components.",
-  STALE_HOST_GENERATION: "Credentials changed during this request. Refresh the inventory and check capabilities again.",
-  PAIRED_HOST_UNAVAILABLE: "The native host operation failed. Check the relay and daemon versions, connectivity and machine grant, then retry. Saved projects have not been removed.",
-  OFFLINE: "Machine is offline. Saved projects remain available in the workspace; reconnect to the owning daemon.",
-  UNCHECKED: "Check the remote machine capabilities before adding a project.",
-  REPAIR_REQUIRED: "This machine was added with a method Ferryx no longer supports. Add it again with your Ferryx account.",
-  CHECKING: "Checking whether the machine is reachable.",
-  READY: "Machine project capabilities verified.",
+  NATIVE_CONTEXT_REQUIRED: "Use the desktop app to manage computers; browser access cannot manage them.",
+  PAIR_FAILED: "Couldn't pair this computer. Check the connection and update Ferryx on both sides, then try again.",
+  MACHINE_GRANT_REQUIRED: "Needs access to this computer. Pair it again from your signed-in account.",
+  PAIRING_ACCOUNT: "Signed in to your account; this computer pairs automatically.",
+  UNSUPPORTED_CAPABILITY: "Update Ferryx on that computer and on this one to use this feature.",
+  STALE_HOST_GENERATION: "Access settings changed during this check. Refresh the list and check again.",
+  PAIRED_HOST_UNAVAILABLE: "Couldn't reach that computer. Check its connection and Ferryx version, then try again. Saved projects were not removed.",
+  OFFLINE: "That computer is offline. Saved projects stay in your workspace and reconnect automatically when it comes back.",
+  UNCHECKED: "Check that computer before adding a project.",
+  REPAIR_REQUIRED: "This computer was added with a method Ferryx no longer supports. Add it again with your Ferryx account.",
+  CHECKING: "Checking whether that computer is reachable.",
+  READY: "Ready to open projects on this computer.",
 };
 
-const REPAIR_REASON = "Sign in to your Ferryx account to add this machine again";
-const NO_OPEN_REASON = "Opening projects is not available here";
+function repairReason(): string {
+  return "Sign in to your Ferryx account to add this machine again";
+}
+
+function noOpenReason(): string {
+  return "Opening projects is not available here";
+}
+
+function tailscaleDiagnosticReason(code: string): string {
+  if (code === "HOST_UNAVAILABLE") return "That computer is offline.";
+  if (code === "UNSUPPORTED") {
+    return "That computer's operating system or Ferryx version isn't supported yet.";
+  }
+  return userFacingError({ code });
+}
 
 function status(state: MachineState, code: string, primary: PrimaryAction, primaryEnabled: boolean, reason: string | null, label = MACHINE_STATE_LABELS[state]): MachineStatus {
   // Invariant: a primary the user cannot press always says why.
@@ -62,13 +76,6 @@ export interface PairedMachineStatusInput {
   canOpenProject?: boolean;
 }
 
-/**
- * A machine the signed-in account has not paired yet is transient, not a task for the user:
- * signing in pairs every machine of the account, so the row resolves itself. There is no
- * connect action anywhere in the UI.
- */
-const PAIRING_ACCOUNT_REASON = "Signed in to your account; this machine is paired automatically.";
-
 export function pairedMachineStatus(input: PairedMachineStatusInput): MachineStatus {
   const { host, nativeReady, accountEnrolled, reachability, check } = input;
   if (!nativeReady && !accountEnrolled) {
@@ -77,14 +84,14 @@ export function pairedMachineStatus(input: PairedMachineStatusInput): MachineSta
   if (host.authStatus === "revoked") {
     return accountEnrolled
       ? status("settingUp", "PAIRING_ACCOUNT", "openProject", false, "Access was revoked; pairing again happens automatically.")
-      : status("needsAccess", "MACHINE_GRANT_REQUIRED", "none", false, `Access to this machine was revoked. ${REPAIR_REASON}`);
+      : status("needsAccess", "MACHINE_GRANT_REQUIRED", "none", false, `Access to this machine was revoked. ${repairReason()}`);
   }
   if (host.authStatus !== "paired" || host.grantScope !== "machine") {
-    // Signed in means paired: the daemon redeems this machine's grant on its own, so the row is
+    // Signed in means paired: the background service redeems this machine's access on its own, so the row is
     // waiting on a pairing pass that is already scheduled, not on anything the user must do.
     return accountEnrolled
-      ? status("settingUp", "PAIRING_ACCOUNT", "openProject", false, PAIRING_ACCOUNT_REASON)
-      : status("needsAccess", "MACHINE_GRANT_REQUIRED", "none", false, REPAIR_REASON);
+      ? status("settingUp", "PAIRING_ACCOUNT", "openProject", false, MACHINE_STATUS_EXPLANATIONS.PAIRING_ACCOUNT)
+      : status("needsAccess", "MACHINE_GRANT_REQUIRED", "none", false, repairReason());
   }
   if (reachability.supported) {
     // No probe for the current credential generation yet counts as checking (Wire contract).
@@ -94,7 +101,7 @@ export function pairedMachineStatus(input: PairedMachineStatusInput): MachineSta
         // No machine key is stored, so nothing can be sent to it: probing again cannot help.
         return status("needsAccess", "REPAIR_REQUIRED", "none", false, MACHINE_STATUS_EXPLANATIONS.REPAIR_REQUIRED);
       }
-      return status("offline", "OFFLINE", "openProject", false, entry.lastError ? `Machine is offline: ${entry.lastError}` : MACHINE_STATUS_EXPLANATIONS.OFFLINE);
+      return status("offline", "OFFLINE", "openProject", false, MACHINE_STATUS_EXPLANATIONS.OFFLINE);
     }
     if (entry?.state !== "online") {
       return status("checking", "CHECKING", "openProject", false, MACHINE_STATUS_EXPLANATIONS.CHECKING);
@@ -105,13 +112,13 @@ export function pairedMachineStatus(input: PairedMachineStatusInput): MachineSta
   if (check && check.generation === host.generation && check.code !== "READY") {
     if (check.code === "UNCHECKED") {
       // RemoteSection writes UNCHECKED for the duration of an in-flight capability check.
-      return status("checking", "UNCHECKED", "openProject", false, "Checking machine capabilities");
+      return status("checking", "UNCHECKED", "openProject", false, "Checking that computer");
     }
     if (check.code === "OFFLINE") return status("offline", "OFFLINE", "openProject", false, MACHINE_STATUS_EXPLANATIONS.OFFLINE);
     if (check.code === "MACHINE_GRANT_REQUIRED") {
       return accountEnrolled
-        ? status("settingUp", "PAIRING_ACCOUNT", "openProject", false, PAIRING_ACCOUNT_REASON)
-        : status("needsAccess", "MACHINE_GRANT_REQUIRED", "none", false, REPAIR_REASON);
+        ? status("settingUp", "PAIRING_ACCOUNT", "openProject", false, MACHINE_STATUS_EXPLANATIONS.PAIRING_ACCOUNT)
+        : status("needsAccess", "MACHINE_GRANT_REQUIRED", "none", false, repairReason());
     }
     const reason = MACHINE_STATUS_EXPLANATIONS[check.code] ?? MACHINE_STATUS_EXPLANATIONS.PAIRED_HOST_UNAVAILABLE;
     return nativeReady
@@ -119,7 +126,7 @@ export function pairedMachineStatus(input: PairedMachineStatusInput): MachineSta
       : status("error", check.code, "retry", false, MACHINE_STATUS_EXPLANATIONS.NATIVE_CONTEXT_REQUIRED);
   }
   return input.canOpenProject === false
-    ? status("connected", "READY", "openProject", false, NO_OPEN_REASON)
+    ? status("connected", "READY", "openProject", false, noOpenReason())
     : status("connected", "READY", "openProject", true, null);
 }
 
@@ -148,11 +155,11 @@ export function sshMachineStatus(input: SshMachineStatusInput): MachineStatus {
     return status("checking", "CONNECTING", "openProject", false, "Discovering Tailscale machines\u2026");
   }
   if (target?.diagnostic) {
-    const retry = retryTailscale(target.diagnostic.message);
+    const retry = retryTailscale(tailscaleDiagnosticReason(target.diagnostic.code));
     return status("error", target.diagnostic.code, "retry", retry.enabled, retry.reason);
   }
   if (target && !target.reachable) {
-    const retry = retryTailscale(target.lastError || "Machine is offline");
+    const retry = retryTailscale("That computer is offline.");
     return status("offline", "OFFLINE", "retry", retry.enabled, retry.reason);
   }
   if (provisioned) return openable("READY", input);
@@ -174,7 +181,17 @@ export function sshMachineStatus(input: SshMachineStatusInput): MachineStatus {
       return status("checking", "TESTING", "retry", false, "Testing connection\u2026");
     case "READY":
     case "REACHABLE":
-      return needsTailscale ? status("settingUp", code, "setUp", !refreshing, refreshing ? "Tailscale discovery is in progress" : "Tailscale machine needs setup") : openable(code, input);
+      return needsTailscale
+        ? status(
+          "settingUp",
+          code,
+          "setUp",
+          !refreshing,
+          refreshing
+            ? "Tailscale discovery is in progress"
+            : "Tailscale machine needs setup",
+        )
+        : openable(code, input);
     case "ERROR":
       return status("error", "ERROR", "retry", true, "Connection test failed");
     default:
@@ -184,6 +201,6 @@ export function sshMachineStatus(input: SshMachineStatusInput): MachineStatus {
 
 function openable(code: "READY" | "REACHABLE", input: SshMachineStatusInput): MachineStatus {
   return input.canOpenProject === false
-    ? status("connected", code, "openProject", false, NO_OPEN_REASON)
+    ? status("connected", code, "openProject", false, noOpenReason())
     : status("connected", code, "openProject", true, null);
 }

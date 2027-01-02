@@ -456,16 +456,35 @@ fn persist_snapshot(
     }
 }
 
-async fn authority_changed(
-    authority: &mut Option<tokio::sync::watch::Receiver<(u64, String)>>,
-) -> String {
-    if let Some(events) = authority.as_mut() {
-        if events.changed().await.is_ok() {
-            return events.borrow_and_update().1.clone();
-        }
-        *authority = None;
+/// Pairing changes as one actor reads them. The channel keeps only the newest change, so the
+/// sequence last read tells whether changes of other hosts replaced one in between.
+struct AuthorityEvents {
+    receiver: tokio::sync::watch::Receiver<(u64, String)>,
+    seen: u64,
+}
+
+impl AuthorityEvents {
+    fn new(mut receiver: tokio::sync::watch::Receiver<(u64, String)>) -> Self {
+        let seen = receiver.borrow_and_update().0;
+        Self { receiver, seen }
     }
-    std::future::pending::<String>().await
+}
+
+/// Waits until the pairing of `host` changed, or may have: an unread change counts.
+async fn authority_changed(authority: &mut Option<AuthorityEvents>, host: &str) {
+    while let Some(events) = authority.as_mut() {
+        if events.receiver.changed().await.is_err() {
+            *authority = None;
+            break;
+        }
+        let changed = events.receiver.borrow_and_update();
+        let skipped = changed.0 != events.seen.wrapping_add(1);
+        events.seen = changed.0;
+        if skipped || changed.1 == host {
+            return;
+        }
+    }
+    std::future::pending().await
 }
 
 /// Weak ownership avoids keeping the runtime alive. Identity fencing prevents an
@@ -935,16 +954,6 @@ impl Runtime {
             &descriptor.target,
         )
         .map_err(|_| ferryx_paired_host_runtime::client::ClientError::local("INVALID_REQUEST"))?;
-        if let Some(retained) = self.descriptor(&id) {
-            if retained.host_id != descriptor.host_id
-                || retained.generation != descriptor.generation
-                || retained.target != descriptor.target
-            {
-                return Err(ferryx_paired_host_runtime::client::ClientError::local(
-                    "PAIRED_HOST_STALE_GENERATION",
-                ));
-            }
-        }
         {
             let owners = self.owners.lock();
             if let Some(owner) = owners.get(&id).filter(|owner| !owner.task.is_finished()) {
@@ -956,6 +965,8 @@ impl Runtime {
                 return Ok((id, generation));
             }
         }
+        // The id names the host and target, so a retained descriptor differs at most in the pairing
+        // generation, and the proxy itself moves to the host's current one.
         let retained = self.descriptor(&id).unwrap_or(descriptor);
         let mut proxy = Proxy::new(retained, hub)?;
         proxy.set_recovery(service);
@@ -1172,7 +1183,9 @@ impl Runtime {
             // the map entry. A cloned sender then fails closed on this channel.
             let mut proxy = proxy;
             let mut receiver = receiver;
-            let mut authority = proxy.subscribe_authority();
+            let mut authority = proxy.subscribe_authority().map(AuthorityEvents::new);
+            let mut stored_generation = proxy.descriptor().generation;
+            let mut block_checked = false;
             // Relay->direct upgrade. Subscribed before the first poll so a route
             // published from here on is seen; a route already live is picked up
             // by the initial re-check. One attempt per direct route epoch.
@@ -1211,6 +1224,26 @@ impl Runtime {
             #[cfg(feature = "local-split-qa")]
             let mut recovery_receipts: Vec<PairedRecoveryAttemptReceipt> = Vec::new();
             loop {
+                if proxy.blocked_reason().is_none() {
+                    block_checked = false;
+                } else if !std::mem::replace(&mut block_checked, true)
+                    && matches!(tokio::time::timeout(Duration::from_secs(30), proxy.follow_new_pairing()).await, Ok(true))
+                {
+                    block_checked = false;
+                    recovery_at = Some(tokio::time::Instant::now());
+                    #[cfg(test)]
+                    let _ = recovery_events.send(RecoveryTestEvent::Scheduled);
+                }
+                let generation = proxy.descriptor().generation;
+                if generation != stored_generation {
+                    tracing::info!(session_id = %task_id, host_id = %route_host, from = stored_generation.0, to = generation.0, "paired proxy moved to the host's new pairing");
+                    stored_generation = generation;
+                    if let Some(stored) = descriptors.lock().get_mut(&task_id) {
+                        stored.generation = generation;
+                    }
+                    dirty.store(true, Ordering::Release);
+                    persister.schedule_immediate();
+                }
                 let mut mux_route = proxy.mux_route();
                 if let Some(route) = mux_route.as_mut() {
                     route.borrow_and_update();
@@ -1250,8 +1283,8 @@ impl Runtime {
                 let _ = status_events.send((task_id.clone(), actor_status.lock().clone()));
                 tokio::select! {
                     biased;
-                    host = authority_changed(&mut authority) => {
-                        if matches!(tokio::time::timeout(Duration::from_secs(30), proxy.rearm_authority(&host)).await, Ok(true)) {
+                    _ = authority_changed(&mut authority, &route_host) => {
+                        if matches!(tokio::time::timeout(Duration::from_secs(30), proxy.rearm_authority(&route_host)).await, Ok(true)) {
                             recovery_at = Some(tokio::time::Instant::now());
                             #[cfg(test)]
                             let _ = recovery_events.send(RecoveryTestEvent::Scheduled);
@@ -1458,12 +1491,10 @@ impl Runtime {
                                 }
                                 loop {
                                     tokio::select! { biased;
-                                        host = authority_changed(&mut authority) => {
-                                            if host == recovery_host {
-                                                #[cfg(feature = "local-split-qa")]
-                                                { receipt.kind = "recovery-attempt-authority-interrupted".into(); }
-                                                break Err(ferryx_paired_host_runtime::client::ClientError::local("HOST_UNAVAILABLE"));
-                                            }
+                                        _ = authority_changed(&mut authority, &recovery_host) => {
+                                            #[cfg(feature = "local-split-qa")]
+                                            { receipt.kind = "recovery-attempt-authority-interrupted".into(); }
+                                            break Err(ferryx_paired_host_runtime::client::ClientError::local("HOST_UNAVAILABLE"));
                                         },
                                         _ = ferryx_paired_host_runtime::direct_route::wait_network_change(&mut network_seen) => {
                                             network_interrupted = true;
@@ -2930,6 +2961,128 @@ mod tests {
         shutdown.send(()).unwrap();
         server.await.unwrap();
     }
+    /// Pairs the fixture's machine once more, as an account re-pair does.
+    async fn pair_again(
+        service: &PairedHostService,
+        origin: &str,
+        attach: &ferryx_paired_host_runtime::inventory::HostAttach,
+    ) -> Epoch {
+        let pairing = ferryx_paired_host_runtime::inventory::Pairing {
+            relay_origin: origin.into(),
+            machine_id: "a".into(),
+            display_label: "fixture".into(),
+            grant_scope: ferryx_paired_host_runtime::inventory::GrantScope::Machine,
+            device_token: "fixture-secret".into(),
+        };
+        service
+            .test_pair_announced(pairing, "fixture", attach.clone())
+            .await
+            .unwrap()
+            .generation
+    }
+    async fn attach_next(
+        arrivals: &mut mpsc::Receiver<FixtureSocket>,
+        events: &mut tokio::sync::broadcast::Receiver<StatusEvent>,
+        id: &str,
+    ) -> FixtureSocket {
+        let socket = tokio::time::timeout(Duration::from_secs(10), arrivals.recv())
+            .await
+            .expect("the proxy dials its host")
+            .unwrap();
+        socket.commands.send(FixtureCommand::Attach).await.unwrap();
+        published_status(events, id, "proxy_attached").await;
+        socket
+    }
+    #[tokio::test]
+    async fn a_paired_session_reattaches_after_its_host_is_paired_again() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("descriptors.json");
+        let (arrived, mut arrivals) = mpsc::channel(4);
+        let (origin, service, descriptor, shutdown, server) =
+            start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+        let attach = service
+            .test_capture(descriptor.host_id.clone(), descriptor.generation)
+            .await
+            .unwrap()
+            .attach()
+            .unwrap()
+            .clone();
+        let runtime = Runtime::new(Some(path.clone()));
+        let mut events = runtime.status_events.subscribe();
+        let hub = Arc::new(TerminalOutputHub::new(32));
+        let (id, _) = runtime
+            .get_or_rearm(descriptor.clone(), hub, service.clone(), None)
+            .unwrap();
+        let first = attach_next(&mut arrivals, &mut events, &id).await;
+
+        // Paired over the existing row.
+        let second_generation = pair_again(&service, &origin, &attach).await;
+        assert_ne!(second_generation, descriptor.generation);
+        let second = attach_next(&mut arrivals, &mut events, &id).await;
+        assert_eq!(
+            runtime.descriptor(&id).unwrap().generation,
+            second_generation
+        );
+
+        // Forgotten first: the session waits, then follows the pairing that comes back.
+        service
+            .forget(descriptor.host_id.clone(), second_generation)
+            .await
+            .unwrap();
+        let blocked = published_status(&mut events, &id, "blocked").await;
+        assert_eq!(blocked.3.as_deref(), Some("PAIRED_HOST_STALE_GENERATION"));
+        let third_generation = pair_again(&service, &origin, &attach).await;
+        let third = attach_next(&mut arrivals, &mut events, &id).await;
+        runtime.flush_descriptors().await.unwrap();
+        assert_eq!(
+            load_descriptors(&path).unwrap()[&id].generation,
+            third_generation
+        );
+
+        runtime.detach(&id).await.unwrap();
+        drop((first, second, third));
+        shutdown.send(()).unwrap();
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn a_stored_session_from_an_older_pairing_attaches() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("descriptors.json");
+        let (arrived, mut arrivals) = mpsc::channel(4);
+        let (origin, service, descriptor, shutdown, server) =
+            start_mock_relay_controlled(&root, false, false, Some(arrived)).await;
+        let attach = service
+            .test_capture(descriptor.host_id.clone(), descriptor.generation)
+            .await
+            .unwrap()
+            .attach()
+            .unwrap()
+            .clone();
+        let id = ferryx_daemon_client::remote::machine_protocol::proxy_backend_id(
+            &descriptor.host_id,
+            &descriptor.target,
+        )
+        .unwrap();
+        save_descriptors(&path, &HashMap::from([(id.clone(), descriptor.clone())])).unwrap();
+        let generation = pair_again(&service, &origin, &attach).await;
+
+        // The caller names the host's current pairing, the stored session an older one.
+        let runtime = Runtime::new(Some(path));
+        let mut events = runtime.status_events.subscribe();
+        let current = Descriptor {
+            generation,
+            ..descriptor
+        };
+        let hub = Arc::new(TerminalOutputHub::new(32));
+        runtime.get_or_rearm(current, hub, service, None).unwrap();
+        let socket = attach_next(&mut arrivals, &mut events, &id).await;
+        assert_eq!(runtime.descriptor(&id).unwrap().generation, generation);
+
+        runtime.detach(&id).await.unwrap();
+        drop(socket);
+        shutdown.send(()).unwrap();
+        server.await.unwrap();
+    }
     #[tokio::test]
     async fn recovery_consistency_paired_stale_geometry_does_not_replace_desired_size() {
         let root = tempfile::tempdir().unwrap();
@@ -3202,10 +3355,26 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn recovery_consistency_paired_closed_authority_watch_disables_ready_branch() {
         let (sender, receiver) = tokio::sync::watch::channel((0, String::new()));
-        let mut authority = Some(receiver);
+        let mut authority = Some(AuthorityEvents::new(receiver));
         drop(sender);
-        assert!(futures_util::FutureExt::now_or_never(authority_changed(&mut authority)).is_none());
+        assert!(
+            futures_util::FutureExt::now_or_never(authority_changed(&mut authority, "a")).is_none()
+        );
         assert!(authority.is_none());
+    }
+    #[tokio::test]
+    async fn a_pairing_change_replaced_by_another_hosts_change_is_not_missed() {
+        let (sender, receiver) = tokio::sync::watch::channel((0, String::new()));
+        let mut authority = Some(AuthorityEvents::new(receiver));
+        let mut changed = |authority: &mut Option<AuthorityEvents>| {
+            futures_util::FutureExt::now_or_never(authority_changed(authority, "a")).is_some()
+        };
+        sender.send_replace((1, "b".into()));
+        assert!(!changed(&mut authority), "another host's change alone");
+        sender.send_replace((2, "a".into()));
+        sender.send_replace((3, "b".into()));
+        assert!(changed(&mut authority), "its own change was replaced");
+        assert!(!changed(&mut authority), "each change is read once");
     }
     // The mock relay is a real loopback HTTP/WebSocket server, so socket I/O must run on the real
     // clock (an auto-advancing paused clock expires every timeout over it). Only the 30s backoff

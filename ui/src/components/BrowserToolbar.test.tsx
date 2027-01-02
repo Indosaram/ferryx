@@ -1,4 +1,4 @@
-import { act, render, screen, fireEvent, cleanup, waitFor } from "@testing-library/react";
+import { act, render, screen, fireEvent, cleanup, waitFor, within } from "@testing-library/react";
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import { BrowserToolbar } from "./BrowserToolbar";
 import type { BrowserTab } from "../lib/types";
@@ -395,8 +395,10 @@ describe("BrowserToolbar", () => {
     rerender(<BrowserToolbar tab={{ ...mockTab, url: "https://next.example.com/" }} onNavigate={vi.fn()} onReload={vi.fn()} />);
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Site zoom failed: This tab is no longer open.");
-    expect(alert).not.toHaveTextContent("BROWSER_NOT_FOUND");
+    const visible = alert.querySelector(":scope > span");
+    expect(visible).toHaveTextContent("Site zoom failed: This tab is no longer open.");
+    expect(visible).not.toHaveTextContent("BROWSER_NOT_FOUND");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("BROWSER_NOT_FOUND");
   });
 
   it("does not render developer-only Focus webview or Sync browser state buttons", () => {
@@ -428,8 +430,10 @@ describe("BrowserToolbar", () => {
     fireEvent.click(screen.getByLabelText("Zoom in"));
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Zoom failed: Zoom couldn't be changed on this page.");
-    expect(alert).not.toHaveTextContent("BROWSER_ZOOM_FAILED");
+    const visible = alert.querySelector(":scope > span");
+    expect(visible).toHaveTextContent("Zoom failed: Zoom couldn't be changed on this page.");
+    expect(visible).not.toHaveTextContent("BROWSER_ZOOM_FAILED");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("BROWSER_ZOOM_FAILED");
     // The optimistic 110% must not survive the rejected IPC.
     expect(screen.getByText("100%")).toBeInTheDocument();
 
@@ -466,8 +470,10 @@ describe("BrowserToolbar", () => {
     fireEvent.click(screen.getByLabelText("Back"));
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Back failed: This tab is no longer open.");
-    expect(alert).not.toHaveTextContent("BROWSER_NOT_FOUND");
+    const visible = alert.querySelector(":scope > span");
+    expect(visible).toHaveTextContent("Back failed: This tab is no longer open.");
+    expect(visible).not.toHaveTextContent("BROWSER_NOT_FOUND");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("BROWSER_NOT_FOUND");
   });
 
   it("surfaces a failed shortcut listener registration instead of discarding it", async () => {
@@ -484,8 +490,10 @@ describe("BrowserToolbar", () => {
     );
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Shortcut listener failed: Live updates couldn't start.");
-    expect(alert).not.toHaveTextContent("EVENT_LISTEN_FAILED");
+    const visible = alert.querySelector(":scope > span");
+    expect(visible).toHaveTextContent("Shortcut listener failed: Live updates couldn't start.");
+    expect(visible).not.toHaveTextContent("EVENT_LISTEN_FAILED");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("EVENT_LISTEN_FAILED");
   });
 
   it("subscribes to native shortcuts once across re-renders with new inline callbacks", async () => {

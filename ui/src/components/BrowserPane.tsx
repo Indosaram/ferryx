@@ -70,7 +70,9 @@ import { openSettingsSection } from "../lib/browserExtensions";
 import { BrowserMediaCaptureIndicator, BrowserPermissionPrompts } from "./BrowserPermissionPrompt";
 import { BrowserChallengeBar } from "./BrowserChallengeBar";
 import { onBrowserFindResult } from "../lib/browserSystem";
-import { browserErrorText, describeBrowserError, isRawBrowserErrorCode, logBrowserError } from "../lib/browserErrorText";
+import { browserErrorText, isRawBrowserErrorCode, logBrowserError, plainBrowserError } from "../lib/browserErrorText";
+import type { PlainError } from "../lib/userFacingError";
+import { ErrorNote } from "./ui/ErrorNote";
 import { BrowserVaultBar } from "./BrowserVaultBar";
 import { recoverBrowserSession, useBrowserSessionFailure } from "../state/browserSessionFailures";
 import { browserSessionPendingOnShow, ensureBrowserSessionOnShow } from "../state/browserSessionHydration";
@@ -126,16 +128,40 @@ type BrowserStateChangedPayload = {
   engine?: BrowserTab["engine"];
 };
 
-/** What the load-error panel says for each host code; an unknown code shows the host's message. */
+/** What the load-error panel says for each host code; an unknown code falls back to plain copy with the host message under Details. */
 const LOAD_ERROR_TEXT: Record<string, { title: string; hint: string }> = {
-  dns: { title: "This site can't be found", hint: "The server's address didn't resolve. Check the spelling or your DNS." },
-  "connection-refused": { title: "The site refused to connect", hint: "Nothing is listening at this address. Is the server running?" },
-  timeout: { title: "The site took too long to respond", hint: "The server accepted the request but never answered." },
-  offline: { title: "You're offline", hint: "Check your network connection and try again." },
-  tls: { title: "The secure connection failed", hint: "The site's certificate is invalid or the TLS handshake failed." },
-  ats: { title: "Insecure connection blocked", hint: "macOS only allows this site over HTTPS." },
-  "not-found": { title: "The page doesn't exist", hint: "The file or address could not be found." },
-  network: { title: "A network error stopped the page", hint: "The connection dropped before the page loaded." },
+  dns: {
+    title: "This site can't be found",
+    hint: "The server's address didn't resolve. Check the spelling or your DNS.",
+  },
+  "connection-refused": {
+    title: "The site refused to connect",
+    hint: "Nothing is listening at this address. Is the server running?",
+  },
+  timeout: {
+    title: "The site took too long to respond",
+    hint: "The server accepted the request but never answered.",
+  },
+  offline: {
+    title: "You're offline",
+    hint: "Check your network connection and try again.",
+  },
+  tls: {
+    title: "The secure connection failed",
+    hint: "The site's certificate is invalid or the TLS handshake failed.",
+  },
+  ats: {
+    title: "Insecure connection blocked",
+    hint: "macOS only allows this site over HTTPS.",
+  },
+  "not-found": {
+    title: "The page doesn't exist",
+    hint: "The file or address could not be found.",
+  },
+  network: {
+    title: "A network error stopped the page",
+    hint: "The connection dropped before the page loaded.",
+  },
 };
 
 /** The pane's download row exists only while a download needs the user: an offer to answer, or a
@@ -296,11 +322,11 @@ export function BrowserPane({
   const [translateOpen, setTranslateOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [findResult, setFindResult] = useState<BrowserFindResult>({ matchCount: 0, found: false });
-  const [findError, setFindError] = useState<string | null>(null);
+  const [findError, setFindError] = useState<{ code: string; error: PlainError } | null>(null);
   // Registration and find-clear failures are not find-bar content (the bar can be closed), so they
   // surface in a pane-level alert row instead of being discarded. Each action carries a sequence so
   // an older resolution never clears or overwrites a newer alert.
-  const [paneAlert, setPaneAlert] = useState<{ seq: number; action: string; message: string } | null>(null);
+  const [paneAlert, setPaneAlert] = useState<{ seq: number; action: string; error: PlainError } | null>(null);
   const paneActionSeqRef = useRef(0);
   const paneLastSuccessSeqRef = useRef<Record<string, number>>({});
   // Actions up to this sequence were started for the tab this pane showed before.
@@ -316,8 +342,12 @@ export function BrowserPane({
   const failPaneAction = useCallback((action: string, error: unknown, seq?: number) => {
     const effectiveSeq = seq ?? ++paneActionSeqRef.current;
     if (effectiveSeq <= paneActionFloorRef.current || effectiveSeq < (paneLastSuccessSeqRef.current[action] ?? 0)) return;
-    const message = describeBrowserError(error, { context: action, privateTab: isPrivatePaneRef.current });
-    setPaneAlert((current) => (current && current.seq > effectiveSeq ? current : { seq: effectiveSeq, action, message }));
+    const plain = plainBrowserError(error, {
+      lead: `${action} failed:`,
+      context: action,
+      privateTab: isPrivatePaneRef.current,
+    });
+    setPaneAlert((current) => (current && current.seq > effectiveSeq ? current : { seq: effectiveSeq, action, error: plain }));
   }, []);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -334,12 +364,12 @@ export function BrowserPane({
     paneActionFloorRef.current = paneActionSeqRef.current;
   }, [tab.browserId]);
   const [downloadUrl, setDownloadUrl] = useState<string | null>(null);
-  const [downloadStatus, setDownloadStatus] = useState<string | null>(null);
+  const [downloadStatus, setDownloadStatus] = useState<PlainError | string | null>(null);
   const [downloadPhase, setDownloadPhase] = useState<DownloadPhase>("offer");
   // A request the host could not attribute to the user (no trusted bridge): nothing is fetched
   // until the user confirms with Save.
   const [downloadNeedsConfirmation, setDownloadNeedsConfirmation] = useState(false);
-  const [displayError, setDisplayError] = useState<(BrowserDisplayError & { seq: number }) | null>(null);
+  const [displayError, setDisplayError] = useState<(BrowserDisplayError & { seq: number; error: PlainError }) | null>(null);
   const displaySeqRef = useRef(0);
   const displayLastSuccessSeqRef = useRef(0);
   const [downloadsShelfOpen, setDownloadsShelfOpen] = useState(true);
@@ -942,11 +972,15 @@ export function BrowserPane({
       if (disposed) return;
       const effectiveSeq = seq ?? ++displaySeqRef.current;
       if (effectiveSeq < displayLastSuccessSeqRef.current) return;
-      logBrowserError(`display:${operation}`, error, { privateTab: isPrivatePaneRef.current });
+      const plain = plainBrowserError(error, {
+        lead: "Couldn't show the page:",
+        context: `display:${operation}`,
+        privateTab: isPrivatePaneRef.current,
+      });
       setDisplayError((current) =>
         current && current.seq > effectiveSeq
           ? current
-          : { operation, code: parseErrorCode(error), seq: effectiveSeq },
+          : { operation, code: parseErrorCode(error), seq: effectiveSeq, error: plain },
       );
     };
 
@@ -1202,17 +1236,11 @@ export function BrowserPane({
         }
         if (!mountedRef.current || liveBrowserIdRef.current !== targetBrowserId) return;
         if (status.state !== "installed") {
-          failPaneAction(
-            "Install Chromium engine",
-            new Error("The Chromium (CEF) browser engine could not be installed."),
-          );
+          failPaneAction("Install Chromium engine", { code: "BROWSER_ENGINE_INSTALL_FAILED" });
           return;
         }
         if (status.inactive) {
-          failPaneAction(
-            "Install Chromium engine",
-            new Error("Chromium (CEF) is installed but unavailable in this session. Check Settings > Browser."),
-          );
+          failPaneAction("Install Chromium engine", { code: "BROWSER_HOST_UNAVAILABLE" });
           return;
         }
         return reopenSession();
@@ -1273,8 +1301,10 @@ export function BrowserPane({
         await clearBrowserFind(tab.browserId);
       } catch (error) {
         if (seq === findRequestSeqRef.current) {
-          logBrowserError("find-clear", error, { privateTab: isPrivatePaneRef.current });
-          setFindError(parseErrorCode(error));
+          setFindError({
+            code: parseErrorCode(error),
+            error: plainBrowserError(error, { context: "find-clear", privateTab: isPrivatePaneRef.current }),
+          });
         }
       }
       return;
@@ -1284,10 +1314,12 @@ export function BrowserPane({
       if (seq === findRequestSeqRef.current) setFindResult(result);
     } catch (error) {
       if (seq === findRequestSeqRef.current) {
-        // The find bar is the context, so it shows the backend's structured code instead of a
-        // generic fallback that hides which failure occurred.
-        logBrowserError("find", error, { privateTab: isPrivatePaneRef.current });
-        setFindError(parseErrorCode(error));
+        // The find bar is the context, so it maps the backend's structured code to plain text and
+        // keeps the original error under Details.
+        setFindError({
+          code: parseErrorCode(error),
+          error: plainBrowserError(error, { context: "find", privateTab: isPrivatePaneRef.current }),
+        });
       }
     }
   };
@@ -1313,9 +1345,8 @@ export function BrowserPane({
       setDownloadPhase("offer");
       setDownloadStatus("Cancelled");
     } else {
-      logBrowserError("download", error, { privateTab: isPrivatePaneRef.current });
       setDownloadPhase("failed");
-      setDownloadStatus(browserErrorText(code));
+      setDownloadStatus(plainBrowserError(error, { context: "download", privateTab: isPrivatePaneRef.current }));
     }
   };
 
@@ -1543,11 +1574,10 @@ export function BrowserPane({
             <button type="button" aria-label="Close find" onClick={closeFind} className="rounded p-1 hover:bg-accent"><X className="size-3.5" /></button>
             {findError ? (
               <span
-                role="alert"
-                className="inline-flex items-center gap-1 text-[10px] text-destructive"
-                data-error-code={findError}
+                className="inline-flex items-start gap-1 text-[10px]"
+                data-error-code={findError.code}
               >
-                {browserErrorText(findError)}
+                <ErrorNote error={findError.error} className="text-[10px]" />
                 <button
                   type="button"
                   aria-label="Dismiss find error"
@@ -1574,13 +1604,19 @@ export function BrowserPane({
               </span>
             ) : null}
             {downloadStatus ? (
-              <span
-                data-testid="browser-download-status"
-                data-phase={downloadPhase}
-                className={downloadPhase === "failed" ? "text-destructive" : "text-muted-foreground"}
-              >
-                {downloadStatus}
-              </span>
+              downloadPhase === "failed" ? (
+                <div data-testid="browser-download-status" data-phase={downloadPhase}>
+                  <ErrorNote error={downloadStatus} className="text-[11px]" />
+                </div>
+              ) : (
+                <span
+                  data-testid="browser-download-status"
+                  data-phase={downloadPhase}
+                  className="text-muted-foreground"
+                >
+                  {typeof downloadStatus === "string" ? downloadStatus : downloadStatus.text}
+                </span>
+              )
             ) : null}
             <button type="button" onClick={() => void runDownload(downloadUrl, null)} className="rounded bg-primary px-2 py-1 font-medium text-primary-foreground hover:bg-primary/90">{downloadPhase === "failed" ? "Retry" : "Save"}</button>
             <button type="button" onClick={() => void saveDownloadAs()} className="rounded border border-border px-2 py-1 hover:bg-accent">Save as…</button>
@@ -1605,7 +1641,9 @@ export function BrowserPane({
           >
             <CircleAlert className="size-3.5 shrink-0" />
             <span className="min-w-0 flex-1 truncate">
-              {engineCrash.willRetry ? "Chromium crashed. Restoring this tab…" : "Chromium crashed and this tab could not be restored."}
+              {engineCrash.willRetry
+                ? "Chromium crashed. Restoring this tab…"
+                : "Chromium crashed and this tab could not be restored."}
             </span>
             {engineCrash.willRetry ? null : (
               <button
@@ -1625,14 +1663,11 @@ export function BrowserPane({
         <BrowserVaultBar browserId={liveTab.browserId} url={liveTab.url} loading={Boolean(liveTab.loading)} />
         {paneAlert ? (
           <div
-            role="alert"
             data-testid="browser-pane-alert"
-            className="flex items-center gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-xs text-destructive"
+            className="flex items-start gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-xs text-destructive"
           >
-            <CircleAlert className="size-3.5 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">
-              {paneAlert.action} failed: {paneAlert.message}
-            </span>
+            <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
+            <ErrorNote error={paneAlert.error} className="min-w-0 flex-1 text-xs" />
             <button
               type="button"
               aria-label="Dismiss"
@@ -1645,15 +1680,12 @@ export function BrowserPane({
         ) : null}
         {displayError ? (
           <div
-            role="alert"
-            className="flex items-center gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-xs text-destructive"
+            className="flex items-start gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-xs text-destructive"
             data-testid="browser-pane-error"
             data-error-code={displayError.code}
           >
-            <CircleAlert className="size-3.5 shrink-0" />
-            <span className="min-w-0 flex-1 truncate">
-              Couldn't show the page: {browserErrorText(displayError.code)}
-            </span>
+            <CircleAlert className="mt-0.5 size-3.5 shrink-0" />
+            <ErrorNote error={displayError.error} className="min-w-0 flex-1 text-xs" />
             <button
               type="button"
               onClick={retryBoundsAndVisibility}
@@ -1788,16 +1820,18 @@ export function BrowserPane({
           })()
         ) : sessionFailure ? (
           <div
-            role="alert"
             className="absolute inset-0 z-20 flex items-center justify-center bg-background p-8"
             data-testid="browser-session-error"
             data-error-code={sessionFailure}
           >
             <div className="flex max-w-lg flex-col items-center gap-3 text-center text-xs text-muted-foreground">
-              <span className="flex items-center gap-2">
-                <CircleAlert className="size-4 shrink-0 text-destructive" />
-                {browserErrorText(sessionFailure)}
-              </span>
+              <div className="flex items-start gap-2">
+                <CircleAlert className="mt-0.5 size-4 shrink-0 text-destructive" />
+                <ErrorNote
+                  error={{ text: browserErrorText(sessionFailure), detail: sessionFailure }}
+                  className="text-left text-xs"
+                />
+              </div>
               <div className="flex flex-wrap items-center justify-center gap-2">
                 {(() => {
                   const canInstallCef =
@@ -1861,9 +1895,21 @@ export function BrowserPane({
               </div>
               <div className="mt-2 truncate font-mono text-[11px] text-muted-foreground" title={failedUrl ?? liveTab.url}>{failedUrl ?? liveTab.url}</div>
               {loadErrorCode && LOAD_ERROR_TEXT[loadErrorCode] ? (
-                <div className="mt-2 break-words text-xs text-muted-foreground">{LOAD_ERROR_TEXT[loadErrorCode].hint}</div>
+                <div className="mt-2 break-words text-xs text-muted-foreground">
+                  {LOAD_ERROR_TEXT[loadErrorCode].hint}
+                </div>
               ) : null}
-              {liveTab.loadError ? <div className="mt-2 break-words text-xs text-destructive">{browserErrorText(liveTab.loadError)}</div> : null}
+              {liveTab.loadError ? (
+                <ErrorNote
+                  error={{
+                    text: isRawBrowserErrorCode(liveTab.loadError)
+                      ? browserErrorText(liveTab.loadError)
+                      : "The page couldn't finish loading.",
+                    detail: liveTab.loadError,
+                  }}
+                  className="mt-2 text-xs"
+                />
+              ) : null}
               <div className="mt-4 flex flex-wrap items-center gap-2">
                 <button type="button" onClick={() => runReload()} className="flex items-center gap-1.5 rounded bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
                   <RefreshCw className="size-3.5" /> Retry

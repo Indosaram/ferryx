@@ -125,7 +125,7 @@ export interface LocalSplitServices {
 function failure(stage: string): StructuredIpcError {
   return {
     code: "SPAWN_ATTEMPT_TIMEOUT",
-    message: "Shell startup was not confirmed. Retry to reconcile the same shell.",
+    message: "Couldn't confirm that the shell started. Try again.",
     details: { stage, delivery: "ambiguous" },
   };
 }

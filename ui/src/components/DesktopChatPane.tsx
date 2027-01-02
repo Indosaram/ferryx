@@ -51,6 +51,8 @@ export interface DesktopChatPaneProps {
   readonly onViewTerminal?: () => void;
   /** Starts the pane's session again once it has ended. */
   readonly onRestartPane?: () => void;
+  /** Leads to pairing a host that refused this chat. */
+  readonly onOpenMachineSettings?: () => void;
   readonly transport: DesktopChatTransport;
   readonly identity: DesktopChatIdentity;
   readonly title?: string;
@@ -104,6 +106,7 @@ export function DesktopChatPane({
   active,
   onViewTerminal,
   onRestartPane,
+  onOpenMachineSettings,
   transport,
   identity,
   title,
@@ -246,6 +249,7 @@ export function DesktopChatPane({
           onRetry={() => void lane.retryHost()}
           onRestart={onRestartPane}
           onShowTerminal={onViewTerminal}
+          onOpenMachineSettings={onOpenMachineSettings}
         />
       ) : null}
       {refusedBeforeHistory ? null : (

@@ -3,9 +3,14 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
 
+import { ErrorNote } from "./ui/ErrorNote";
 import { cn } from "../lib/cn";
+import { reconnectingText } from "../lib/supervisorConnection";
+import { toastError } from "../lib/toastError";
+import { errorDetail, plainError, type PlainError } from "../lib/userFacingError";
 import { matchesAttachTuple } from "../lib/localSplitContract";
 import { persistNativeBinding } from "../lib/localSplitLifecycle";
 import { appendNativeRecoveryEvent, nativeQaEnabled, nativeQaKnownOff, observeNativeOutput, recordNativeBindingPersisted, writeNativeRecoverySnapshot, registerNativeSnapshotPane, installNativeSnapshotObserver, type NativeRecoverySnapshot } from "../lib/nativeQaReceipts";
@@ -199,10 +204,23 @@ export interface NativeTerminalPaneProps {
 /** Why the daemon stream of the attached session ended (`NativeTerminalStreamEndCause` in surface_host.rs). */
 type NativeTerminalStreamEndCause = "exited" | "daemonDisconnected";
 
-const STREAM_END_LABEL: Record<NativeTerminalStreamEndCause, string> = {
-  exited: "Terminal process exited",
-  daemonDisconnected: "Terminal daemon disconnected",
-};
+function toastPlainOrSpecificError(
+  error: unknown,
+  lead: string,
+  options?: { readonly id?: string | number; readonly specific?: string | null },
+): void {
+  const specific = options?.specific ?? null;
+  const { text, detail } = specific
+    ? { text: specific, detail: errorDetail(error) }
+    : plainError(error, lead);
+  const toastOptions = {
+    ...(options?.id !== undefined ? { id: options.id } : {}),
+    ...(detail
+      ? { action: { label: "Copy details", onClick: () => void copyTextToClipboard(detail) } }
+      : {}),
+  };
+  toast.error(text, Object.keys(toastOptions).length > 0 ? toastOptions : undefined);
+}
 
 interface GeometryState {
   bounds: TerminalBounds;
@@ -819,7 +837,7 @@ export function NativeTerminalPane({
   const toastInset = useTerminalToastInset(containerRef);
   const externalInputOwned = useExternalInputOwner();
   const [imeAnchor, setImeAnchor] = useState<ImeAnchor | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   // The last stream end of the attached session, shown until an attach succeeds again.
   const [streamEndCause, setStreamEndCause] = useState<NativeTerminalStreamEndCause | null>(null);
   const overflowReportedRef = useRef(false);
@@ -1470,7 +1488,11 @@ export function NativeTerminalPane({
                 });
                 if (!opened) toast.error("This file could not be opened in the current client.");
               } catch (error) {
-                toast.error(remoteFileFetchErrorMessage(error) ?? extractIpcErrorMessage(error, "Could not download the remote file."));
+                toastPlainOrSpecificError(
+                  error,
+                  "Could not download the remote file.",
+                  { specific: remoteFileFetchErrorMessage(error) },
+                );
               }
               return;
             }
@@ -1509,9 +1531,10 @@ export function NativeTerminalPane({
                         const name = downloaded.remotePath.split(/[\\/]/).pop() || downloaded.remotePath;
                         toast.success(`Saved ${name} to Downloads`, { id: toastId });
                       } catch (error) {
-                        toast.error(
-                          remoteFileFetchErrorMessage(error) ?? extractIpcErrorMessage(error, "Could not download the remote file."),
-                          { id: toastId },
+                        toastPlainOrSpecificError(
+                          error,
+                          "Could not download the remote file.",
+                          { id: toastId, specific: remoteFileFetchErrorMessage(error) },
                         );
                       }
                     }
@@ -1533,7 +1556,7 @@ export function NativeTerminalPane({
           await openAction(shiftKey);
         }
       } catch (error) {
-        toast.error(extractIpcErrorMessage(error, "Could not open terminal link."));
+        toastError(error, "Could not open terminal link.");
       }
     },
     [session?.cwd, session?.id, session?.workspaceId, session?.worktreePath, targetSessionId, visible],
@@ -2343,7 +2366,10 @@ export function NativeTerminalPane({
           return;
         }
         if (isStructuredIpcError(error) && error.details?.partial === true) {
-          setError("Input was only partially delivered. Check the command line before continuing.");
+          setError({
+            text: "Input was only partially delivered. Check the command line before continuing.",
+            detail: errorDetail(error),
+          });
           return;
         }
         if (isStructuredIpcError(error) && error.details?.inputWritten === true) {
@@ -2386,14 +2412,14 @@ export function NativeTerminalPane({
             error: String(recoveryError),
           });
           reportNativeTerminalIpcFailure("cmd_native_terminal_send_input", recoveryError);
-          setError("Failed to send terminal input");
+          setError(plainError(recoveryError, "Failed to send terminal input."));
         } else {
           switchDebug("terminal.surface.input.failed", {
             backendSessionId: currentSessionId,
             error: String(error),
           });
           reportNativeTerminalIpcFailure("cmd_native_terminal_send_input", error);
-          setError("Failed to send terminal input");
+          setError(plainError(error, "Failed to send terminal input."));
         }
       }
     };
@@ -2497,9 +2523,12 @@ export function NativeTerminalPane({
         )
         .catch((error: unknown) => {
           if (isStructuredIpcError(error) && error.details?.partial === true) {
-            setError(error.details.bytesWrittenExact === false
-              ? "Paste delivery could not be confirmed; check the command line before running it."
-              : "Paste was only partially pasted into the terminal; check the command line before running it.");
+            setError({
+              text: error.details.bytesWrittenExact === false
+                ? "Paste delivery could not be confirmed; check the command line before running it."
+                : "Paste was only partially pasted into the terminal; check the command line before running it.",
+              detail: errorDetail(error),
+            });
             return;
           }
           if (isStructuredIpcError(error) && error.details?.inputWritten === true) {
@@ -2522,7 +2551,7 @@ export function NativeTerminalPane({
             return;
           }
           reportNativeTerminalIpcFailure("cmd_native_terminal_paste", error);
-          setError("Failed to paste into the terminal");
+          setError(plainError(error, "Failed to paste into the terminal."));
         });
     },
     [createInputRecovery, discardHeldInput, giveUpOnOverflow, isTailOfLostInput, paneIdentity, remoteConnectionState, remoteGeneration, targetSessionId, visible],
@@ -2594,11 +2623,9 @@ export function NativeTerminalPane({
         })
         .catch((error: unknown) => {
           place.settle(null);
-          toast.error(
-            `Failed to send the clipboard image to the remote host: ${extractIpcErrorMessage(
-              error,
-              "unknown error",
-            )}`,
+          toastError(
+            error,
+            "Couldn't send the clipboard image to that computer.",
           );
         });
     } else {
@@ -2622,11 +2649,9 @@ export function NativeTerminalPane({
         })
         .catch((error: unknown) => {
           place.settle(null);
-          toast.error(
-            `Failed to paste clipboard image: ${extractIpcErrorMessage(
-              error,
-              "unknown error",
-            )}`,
+          toastError(
+            error,
+            "Couldn't paste the clipboard image.",
           );
         });
     }
@@ -3511,8 +3536,9 @@ export function NativeTerminalPane({
               if (isStructuredIpcError(error) && error.code === "UPLOAD_CANCELLED") {
                 return;
               }
-              toast.error(
-                `Remote drop upload failed: ${extractIpcErrorMessage(error, "unknown error")}`,
+              toastError(
+                error,
+                "Couldn't upload the dropped files.",
               );
             });
         } else {
@@ -3874,13 +3900,7 @@ export function NativeTerminalPane({
           }
           reportNativeTerminalIpcFailure("cmd_native_terminal_set_bounds", error);
           if (isSubscribed) {
-            // Only a structured backend error is safe to show: a raw Error carries
-            // host filesystem paths that must not reach the pane.
-            setError(
-              isStructuredIpcError(error)
-                ? `Failed to update native terminal bounds: ${error.code}: ${error.message}`
-                : "Failed to update native terminal bounds",
-            );
+            setError(plainError(error, "Failed to update native terminal bounds."));
             // A live surface that refuses geometry stays refusing it, so recovery
             // has to rebuild the attachment rather than resend the same measurement.
             // A retained surface has no PTY left to attach: recovery can only
@@ -4036,8 +4056,14 @@ export function NativeTerminalPane({
                 ? (result.reason === "identity_conflict" ? "identity_conflict" : "blocked")
                 : "exited";
             setError(result.kind === "blocked"
-              ? (result.reason === "identity_conflict" ? "Native terminal identity conflict"
-                : result.reason === "CONTROL_CONFLICT" ? recoveryReasonCopy(result.reason) : result.reason)
+              ? (result.reason === "identity_conflict"
+                ? "Native terminal identity conflict"
+                : {
+                  text:
+                    recoveryReasonCopy(result.reason)
+                    ?? "Recovery stopped for an unexpected reason.",
+                  detail: result.reason ? result.reason : null,
+                })
               : "Terminal session ended. Click to reconnect.");
             return false;
           }
@@ -4281,7 +4307,7 @@ export function NativeTerminalPane({
           });
           reportNativeTerminalIpcFailure("cmd_native_terminal_attach", error);
           if (retryCount >= bannerRetryThreshold) {
-            setError("Failed to attach native terminal");
+            setError(plainError(error, "Failed to attach native terminal."));
           }
           if (!refreshBlocked) {
             cancelRetry();
@@ -4428,7 +4454,9 @@ export function NativeTerminalPane({
       unlistenStreamEnded = unlisten;
     }).catch((error: unknown) => {
       streamRegistration = null;
-      if (isSubscribed) setError("Terminal output recovery unavailable. Click to reconnect.");
+      if (isSubscribed) {
+        setError(plainError(error, "Terminal output recovery unavailable. Click to reconnect."));
+      }
       throw error;
     });
       return streamRegistration;
@@ -4745,16 +4773,16 @@ export function NativeTerminalPane({
             { kind: "separator" },
           );
           actions["link-open"] = () => {
-            void openToken(false).catch(() => toast.error("Could not open link"));
+            void openToken(false).catch((error) => toastError(error, "Could not open link"));
           };
           actions["link-open-builtin"] = () => {
-            void routeHttpLink(urlTarget, { source: "terminal", destination: "builtin" }).catch(() =>
-              toast.error("Could not open link in built-in browser"),
+            void routeHttpLink(urlTarget, { source: "terminal", destination: "builtin" }).catch((error) =>
+              toastError(error, "Could not open link in built-in browser"),
             );
           };
           actions["link-open-external"] = () => {
-            void routeHttpLink(urlTarget, { source: "terminal", destination: "external" }).catch(() =>
-              toast.error("Could not open link externally"),
+            void routeHttpLink(urlTarget, { source: "terminal", destination: "external" }).catch((error) =>
+              toastError(error, "Could not open link externally"),
             );
           };
           actions["link-copy"] = () => {
@@ -4768,7 +4796,9 @@ export function NativeTerminalPane({
           items.push({ kind: "item", id: "file-open", label: "Open File", icon: "external" });
           actions["file-open"] = () => {
             void openToken(false).catch((error) =>
-              toast.error(remoteFileFetchErrorMessage(error) ?? extractIpcErrorMessage(error, "Could not open file")),
+              toastPlainOrSpecificError(error, "Could not open file", {
+                specific: remoteFileFetchErrorMessage(error),
+              }),
             );
           };
           if (isRemoteHost && session?.workspaceId) {
@@ -4789,10 +4819,10 @@ export function NativeTerminalPane({
                   toast.success(`Saved ${name} to Downloads`, { id: toastId });
                 },
                 (error) =>
-                  toast.error(
-                    remoteFileFetchErrorMessage(error) ?? extractIpcErrorMessage(error, "Could not download the remote file."),
-                    { id: toastId },
-                  ),
+                  toastPlainOrSpecificError(error, "Could not download the remote file.", {
+                    id: toastId,
+                    specific: remoteFileFetchErrorMessage(error),
+                  }),
               );
             };
           } else if (!isRemoteHost) {
@@ -4800,7 +4830,7 @@ export function NativeTerminalPane({
             actions["file-reveal"] = () => {
               void resolveFilePreviewPath(fileTarget, targetSessionId, session?.workspaceId ?? null)
                 .then((resolved) => revealPath(resolved?.resolvedPath ?? fileTarget))
-                .catch(() => toast.error("Could not reveal file"));
+                .catch((error) => toastError(error, "Could not reveal file"));
             };
           }
           items.push({ kind: "item", id: "file-copy-path", label: "Copy Path" }, { kind: "separator" });
@@ -5608,16 +5638,28 @@ export function NativeTerminalPane({
           role="status"
           data-testid="native-terminal-stream-ended"
           data-cause={streamEndCause}
-          className="pointer-events-none absolute bottom-3 left-3 z-50 rounded-md border border-border bg-popover px-2 py-1 text-[11px] text-muted-foreground shadow-sm"
+          className={cn(
+            "pointer-events-none absolute bottom-3 left-3 z-50 rounded-md border border-border bg-popover px-2 py-1 text-[11px] text-muted-foreground shadow-sm",
+            streamEndCause === "daemonDisconnected" && "flex items-center gap-1.5",
+          )}
         >
-          {STREAM_END_LABEL[streamEndCause]}
+          {streamEndCause === "daemonDisconnected" ? (
+            <>
+              <Loader2 aria-hidden className="size-3 shrink-0 animate-spin motion-reduce:animate-none" />
+              <span>{reconnectingText()}</span>
+            </>
+          ) : (
+            "Terminal process exited"
+          )}
         </div>
       ) : null}
       {showsDiscardedInput || error ? (
-        <button
-          type="button"
-          role="alert"
+        <div
           onClick={(event) => {
+            if ((event.target as HTMLElement | null)?.closest("details")) {
+              event.stopPropagation();
+              return;
+            }
             event.stopPropagation();
             // The passing notice goes first: a lasting error is still there once it is gone.
             if (showsDiscardedInput) {
@@ -5625,11 +5667,22 @@ export function NativeTerminalPane({
               if (targetSessionId && !attachPendingRef.current) terminalInputQueue.endLostInput(targetSessionId);
             } else retryAttach();
           }}
-          title={showsDiscardedInput ? "Click to dismiss" : "Click to retry connecting terminal"}
+          title={
+            showsDiscardedInput
+              ? "Click to dismiss"
+              : "Click to retry connecting terminal"
+          }
           className="pointer-events-auto cursor-pointer absolute bottom-3 right-3 z-50 max-w-error rounded-md border border-destructive/30 bg-popover px-2 py-1 text-[11px] text-destructive shadow-sm hover:bg-accent transition-colors"
         >
-          {showsDiscardedInput ? LOST_INPUT_NOTICE : error}
-        </button>
+          <ErrorNote
+            error={
+              showsDiscardedInput
+                ? LOST_INPUT_NOTICE
+                : error!
+            }
+            className="text-[11px]"
+          />
+        </div>
       ) : null}
     </div>
   );

@@ -307,8 +307,9 @@ describe("BrowserDownloadsShelf lifecycle and events", () => {
     render(<BrowserDownloadsShelf browserId="b-1" />);
 
     const alert = await screen.findByTestId("downloads-load-error");
-    expect(alert).toHaveTextContent("An internal browser error occurred.");
-    expect(alert).not.toHaveTextContent("INTERNAL_ERROR");
+    expect(alert.querySelector("[role='alert'] > span")).toHaveTextContent("An internal browser error occurred.");
+    expect(alert.querySelector("[role='alert'] > span")).not.toHaveTextContent("INTERNAL_ERROR");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("INTERNAL_ERROR: disk");
 
     fireEvent.click(within(alert).getByRole("button", { name: "Dismiss" }));
     expect(screen.queryByTestId("downloads-load-error")).toBeNull();

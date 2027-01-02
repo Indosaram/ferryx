@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::guests::{self, GuestCommand, GuestRegistry, GuestSession, PendingRequest};
+use crate::guests::{self, GuestCommand, GuestRegistry, GuestSession, Handover, PendingRequest};
 use crate::mic_hub::{MicGuest, MicMixerHub};
 use ferryx_rd_net::{
     BootstrapLockout, DatagramCipher, Direction, PskIdentity, TlsPskError, TlsPskServer,
@@ -34,8 +34,8 @@ use ferryx_rd_proto::{
     MAX_CLIPBOARD_TEXT_BYTES, MAX_CLIPBOARD_TEXT_CHUNK_BYTES, MAX_CLIPBOARD_TEXT_CHUNK_TOTAL_BYTES,
 };
 use ferryx_rd_proto::{
-    DirectPathSwitch, GuestPermissions, PairingTrust, PairingTrustGrant, SecureAttentionResponse,
-    SessionEndReason, SessionEnded,
+    ControlOwnerChanged, DirectPathSwitch, GuestPermissions, PairingTrust, PairingTrustGrant,
+    SecureAttentionResponse, SessionEndReason, SessionEnded,
 };
 use openssl::base64;
 use rand::RngCore;
@@ -855,6 +855,8 @@ pub enum SessionError {
     IdentityMismatch,
     #[error("unknown pairing ID")]
     UnknownPairing,
+    #[error("a share's pairing works only through the relay")]
+    ShareRequiresRelay,
     #[error("session salt is missing")]
     MissingSessionSalt,
     #[error("UDP peer is unavailable")]
@@ -1679,6 +1681,27 @@ fn truncate_str_to_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// Resolves initial macOS input geometry at connection start so a display
+/// resolution, scale, or origin change while idle does not misalign pointer
+/// events until the first topology poll.
+#[cfg(any(target_os = "macos", test))]
+fn resolve_initial_mac_display<FById, FMain>(
+    output_name: Option<&str>,
+    fallback: DisplayInfo,
+    probe_by_id: FById,
+    probe_main: FMain,
+) -> DisplayInfo
+where
+    FById: FnOnce(u32) -> Option<DisplayInfo>,
+    FMain: FnOnce() -> Option<DisplayInfo>,
+{
+    output_name
+        .and_then(|id| id.parse::<u32>().ok())
+        .and_then(probe_by_id)
+        .or_else(probe_main)
+        .unwrap_or(fallback)
+}
+
 /// Enumerates host displays for HostDisplayList control messages.
 pub fn host_displays(config: &HostConfig) -> Vec<HostDisplay> {
     #[cfg(all(target_os = "macos", not(test)))]
@@ -1840,6 +1863,11 @@ trait MediaHandle: Send {
     }
     fn codec(&self) -> StreamCodecPreference {
         StreamCodecPreference::H264
+    }
+    /// Frames submitted to the encoder from this instant on show a still screen: see
+    /// `idle_gate`. `None` while the screen is active.
+    fn idle_since(&self) -> Option<Instant> {
+        None
     }
     fn force_key_frame(&self) -> Result<(), SessionError>;
     fn update_bitrate(&self, bitrate: u32) -> Result<(), SessionError>;
@@ -2039,6 +2067,10 @@ struct MacMediaState {
     ready: Mutex<Option<Result<(), String>>>,
     cancelled: std::sync::atomic::AtomicBool,
     controls: Mutex<MacMediaControls>,
+    /// A forced keyframe may find no new picture to encode: see `idle_gate`.
+    refresh: std::sync::atomic::AtomicBool,
+    /// See [`MediaHandle::idle_since`].
+    idle_since: Mutex<Option<Instant>>,
     encoder: Mutex<Option<Arc<VideoToolboxEncoder>>>,
     wakeup: Mutex<Option<Arc<crate::capture_macos::Wakeup>>>,
     terminal: Mutex<Option<Arc<crate::capture_macos::TerminalSignal>>>,
@@ -2048,6 +2080,10 @@ struct MacMediaState {
 impl MacMediaState {
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn set_idle_since(&self, since: Option<Instant>) {
+        *self.idle_since.lock().expect("media idle state poisoned") = since;
     }
 
     // Keep the pending compressed packet until sent. Only cancellation or an
@@ -2341,6 +2377,11 @@ impl MediaSource for MacMediaSource {
                     );
                 })?;
             let mut awaiting_keyframe = true;
+            // ScreenCaptureKit delivers a pixel buffer only when the picture changed, and the
+            // capture layer reads no dirty rects from it, so every surface counts as a change
+            // and the gate only has to time the still screen.
+            let mut gate = idle_gate::IdleGate::new(None);
+            let mut last_surface: Option<crate::capture_macos::SurfaceFrame> = None;
             let deadline = Instant::now() + Duration::from_secs(15);
             let result = (|| {
                 while !state.is_cancelled() {
@@ -2353,8 +2394,22 @@ impl MediaSource for MacMediaSource {
                     if let Some(error) = capture_rx.terminal.get() {
                         return Err(SessionError::Io(io::Error::other(error)));
                     }
+                    let refresh = state
+                        .refresh
+                        .swap(false, std::sync::atomic::Ordering::AcqRel);
+                    let now = Instant::now();
                     if let Some(frame) = capture_rx.surface.take() {
+                        if gate.changed(now) {
+                            encoder.force_key_frame()?;
+                        }
+                        state.set_idle_since(gate.idle_since());
+                        last_surface = Some(frame.clone());
                         encoder.submit_surface(frame)?;
+                    } else if let Some(frame) = &last_surface {
+                        if gate.unchanged(now, !awaiting_keyframe, refresh) {
+                            state.set_idle_since(gate.idle_since());
+                            encoder.submit_surface(frame.repeated(now))?;
+                        }
                     }
                     state.flush_controls(&encoder.sender)?;
                     let mut progressed = false;
@@ -2416,7 +2471,11 @@ impl MediaSource for MacMediaSource {
                         }
                     }
                     if !progressed {
-                        capture_rx.wakeup.wait(Duration::from_secs(1));
+                        let backstop = Duration::from_secs(1);
+                        let wait = gate.next_due(!awaiting_keyframe).map_or(backstop, |at| {
+                            at.saturating_duration_since(Instant::now()).min(backstop)
+                        });
+                        capture_rx.wakeup.wait(wait);
                     }
                 }
                 Ok(())
@@ -2465,6 +2524,14 @@ impl MediaHandle for MacMediaHandle {
             .unwrap_or(StreamCodecPreference::Auto)
     }
 
+    fn idle_since(&self) -> Option<Instant> {
+        *self
+            .state
+            .idle_since
+            .lock()
+            .expect("media idle state poisoned")
+    }
+
     fn readiness(&self) -> Option<Result<(), String>> {
         self.state
             .ready
@@ -2485,6 +2552,10 @@ impl MediaHandle for MacMediaHandle {
             .as_ref()
         {
             encoder.force_key_frame()?;
+            self.state
+                .refresh
+                .store(true, std::sync::atomic::Ordering::Release);
+            self.wake();
             return Ok(());
         }
         self.state
@@ -2878,6 +2949,9 @@ impl MediaHandle for SyntheticMediaHandle {
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
+#[path = "idle_gate.rs"]
+mod idle_gate;
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
 #[path = "native_pipeline.rs"]
 pub(crate) mod native_pipeline;
 
@@ -3185,19 +3259,18 @@ impl MediaSource for WindowsMediaSource {
     fn start_with_capabilities(
         &self,
         sender: SyncSender<MediaEvent>,
-        _peer: Capabilities,
+        peer: Capabilities,
     ) -> Result<Box<dyn MediaHandle>, SessionError> {
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicU64, Ordering};
 
         let (codec_tx, codec_rx) = mpsc::sync_channel(1);
         let mut workers = native_pipeline::Workers::<WindowsRawFrame>::new();
-        let first_keyframe_emitted = Arc::new(AtomicBool::new(false));
+        let keepalive = windows_idle_keepalive(peer);
         let frame_dims = Arc::new(AtomicU64::new(
             (u64::from(self.width) << 32) | u64::from(self.height),
         ));
         {
             let sender = sender.clone();
-            let first_keyframe_emitted = Arc::clone(&first_keyframe_emitted);
             let frame_dims = Arc::clone(&frame_dims);
             let display_index = self.display_index;
             let fps = self.fps.max(1);
@@ -3221,14 +3294,15 @@ impl MediaSource for WindowsMediaSource {
                             return;
                         }
                     };
-                // Share the immutable NV12 allocation with the keepalive cache.
+                // Shares the immutable NV12 allocation with the encoder.
                 // Repeats retain the real original capture instant.
-                let mut last_frame: Option<WindowsRawFrame> = None;
+                let mut pump = idle_gate::FramePump::<WindowsRawFrame>::new(keepalive);
+                // The first picture of a (re)opened duplication always counts as changed.
+                let mut resync = true;
                 let mut persistent_nv12: Option<(u32, u32, Arc<Vec<u8>>)> = None;
                 let mut dirty_rects: Vec<(u32, u32, u32, u32)> = Vec::new();
                 let mut capture_id = 0_u64;
                 let mut consecutive_failures = 0_u32;
-                let mut last_emit = Instant::now();
                 let mut jiggle_flip = false;
                 let mut last_jiggle = Instant::now() - Duration::from_millis(700);
                 while !handoff.is_stopped() {
@@ -3241,7 +3315,16 @@ impl MediaSource for WindowsMediaSource {
                         });
                     }
                     match capture.acquire_next_frame(Duration::from_millis(33)) {
+                        Ok(frame) if dxgi_unchanged(resync, frame.presentation_counter) => {
+                            consecutive_failures = 0;
+                            if !pump.unchanged(&handoff, Instant::now(), |last| {
+                                last.repeated(Instant::now())
+                            }) {
+                                break;
+                            }
+                        }
                         Ok(frame) => {
+                            resync = false;
                             consecutive_failures = 0;
                             frame_dims.store(
                                 (u64::from(frame.width) << 32) | u64::from(frame.height),
@@ -3256,10 +3339,10 @@ impl MediaSource for WindowsMediaSource {
                                 });
                             }
                             let captured_at = Instant::now();
-                            // Drop keepalive Arc before Arc::make_mut so the
+                            // Drop the pump's Arc before Arc::make_mut so the
                             // persistent NV12 buffer is mutated in place with
                             // zero allocation whenever the encoder is caught up.
-                            last_frame = None;
+                            pump.release();
                             dirty_rects.clear();
                             dirty_rects
                                 .reserve(frame.dirty_regions.len() + frame.move_regions.len());
@@ -3302,7 +3385,6 @@ impl MediaSource for WindowsMediaSource {
                                 repeat: false,
                                 conversion: published_at.saturating_duration_since(captured_at),
                             };
-                            last_frame = Some(raw.clone());
                             if let Some(trace) = host_trace::enabled() {
                                 trace.record(host_trace::Record {
                                     event: 11,
@@ -3317,41 +3399,30 @@ impl MediaSource for WindowsMediaSource {
                                     ..Default::default()
                                 });
                             }
-                            last_emit = started;
-                            if !handoff.publish(raw) {
+                            if !pump.changed(&handoff, raw, started) {
                                 break;
                             }
                         }
                         Err(CaptureError::Timeout) => {
-                            if (!first_keyframe_emitted.load(Ordering::Relaxed)
-                                || last_frame.is_none())
+                            if (!handoff.keyframe_emitted() || pump.last().is_none())
                                 && last_jiggle.elapsed() >= Duration::from_millis(300)
                             {
                                 last_jiggle = started;
                                 jiggle_flip = !jiggle_flip;
                                 cursor_jiggle::nudge(jiggle_flip);
                             }
-                            let keepalive_interval =
-                                if first_keyframe_emitted.load(Ordering::Relaxed) {
-                                    Duration::from_millis(500)
-                                } else {
-                                    Duration::from_millis(33)
-                                };
-                            if last_emit.elapsed() >= keepalive_interval {
-                                if let Some(frame) = &last_frame {
-                                    last_emit = started;
-                                    if let Some(trace) = host_trace::enabled() {
-                                        trace.record(host_trace::Record {
-                                            event: 13,
-                                            frame: frame.capture_id,
-                                            value: trace.time(frame.captured_at),
-                                            ..Default::default()
-                                        });
-                                    }
-                                    if !handoff.publish(frame.repeated(Instant::now())) {
-                                        break;
-                                    }
+                            if !pump.unchanged(&handoff, Instant::now(), |last| {
+                                if let Some(trace) = host_trace::enabled() {
+                                    trace.record(host_trace::Record {
+                                        event: 13,
+                                        frame: last.capture_id,
+                                        value: trace.time(last.captured_at),
+                                        ..Default::default()
+                                    });
                                 }
+                                last.repeated(Instant::now())
+                            }) {
+                                break;
                             }
                         }
                         Err(error) => {
@@ -3380,6 +3451,9 @@ impl MediaSource for WindowsMediaSource {
                                         match rebuilt {
                                             Ok(rebuilt) => {
                                                 capture = rebuilt;
+                                                // Changes made meanwhile are in no dirty rect.
+                                                resync = true;
+                                                persistent_nv12 = None;
                                                 break;
                                             }
                                             Err(error) => {
@@ -3476,7 +3550,7 @@ impl MediaSource for WindowsMediaSource {
                         });
                     }
                     if sent && is_key {
-                        first_keyframe_emitted.store(true, Ordering::Relaxed);
+                        handoff.mark_keyframe_emitted();
                     }
                     sent
                 },
@@ -3494,6 +3568,12 @@ impl MediaSource for WindowsMediaSource {
     }
 }
 
+/// See [`idle_gate::LEGACY_KEEPALIVE`].
+#[cfg(target_os = "windows")]
+fn windows_idle_keepalive(peer: Capabilities) -> Option<Duration> {
+    (!peer.contains(Capabilities::DIRECT_PATH_ECHO)).then_some(idle_gate::LEGACY_KEEPALIVE)
+}
+
 #[cfg(target_os = "windows")]
 struct WindowsMediaHandle {
     codec: StreamCodecPreference,
@@ -3504,6 +3584,9 @@ struct WindowsMediaHandle {
 impl MediaHandle for WindowsMediaHandle {
     fn codec(&self) -> StreamCodecPreference {
         self.codec
+    }
+    fn idle_since(&self) -> Option<Instant> {
+        self.workers.handoff.idle_since()
     }
     fn force_key_frame(&self) -> Result<(), SessionError> {
         self.workers
@@ -3647,9 +3730,14 @@ fn downscale_bgra_nearest(
     dst
 }
 
+/// Pixels that go back to the buffer pool with their last user.
 #[cfg(target_os = "linux")]
+pub(crate) struct PooledBgra(pub(crate) Vec<u8>);
+
+#[cfg(target_os = "linux")]
+#[derive(Clone)]
 pub(crate) struct LinuxRawFrame {
-    pub(crate) bgra: Vec<u8>,
+    pub(crate) bgra: Arc<PooledBgra>,
     pub(crate) stride: usize,
     pub(crate) width: u32,
     pub(crate) height: u32,
@@ -3657,9 +3745,17 @@ pub(crate) struct LinuxRawFrame {
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for LinuxRawFrame {
+impl LinuxRawFrame {
+    pub(crate) fn same_picture(&self, other: &Self) -> bool {
+        (self.width, self.height, self.stride) == (other.width, other.height, other.stride)
+            && self.bgra.0 == other.bgra.0
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PooledBgra {
     fn drop(&mut self) {
-        let buf = std::mem::take(&mut self.bgra);
+        let buf = std::mem::take(&mut self.0);
         crate::buffer_pool::bgra_buffer_pool().recycle(buf);
     }
 }
@@ -3730,7 +3826,7 @@ impl native_pipeline::Encoder<LinuxRawFrame> for LinuxSessionEncoder {
         self.times.submitted(frame.captured_at, Instant::now());
         let encoded = self
             .encoder
-            .encode_bgra(&frame.bgra, frame.stride)
+            .encode_bgra(&frame.bgra.0, frame.stride)
             .map_err(|error| format!("encode: {error}"))?;
         frames.extend(self.output(encoded)?);
         Ok(frames)
@@ -3796,7 +3892,7 @@ impl MediaSource for LinuxMediaSource {
                             })
                             .map_err(|error| format!("encoder init: {error}"))
                     },
-                    |frame| sender.send(MediaEvent::Video(frame)).is_ok(),
+                    |frame| emit_linux_video(&handoff, &sender, frame),
                 );
                 if let Err(error) = result {
                     native_media_error(&handoff, &sender, error);
@@ -3814,6 +3910,20 @@ impl MediaSource for LinuxMediaSource {
             .map_err(|_| SessionError::MediaStopped)?;
         Ok(Box::new(LinuxMediaHandle { workers, codec }))
     }
+}
+
+#[cfg(target_os = "linux")]
+fn emit_linux_video<T>(
+    handoff: &native_pipeline::Handoff<T>,
+    sender: &SyncSender<MediaEvent>,
+    frame: VideoFrame,
+) -> bool {
+    let keyframe = frame.is_key_frame;
+    let sent = sender.send(MediaEvent::Video(frame)).is_ok();
+    if sent && keyframe {
+        handoff.mark_keyframe_emitted();
+    }
+    sent
 }
 
 #[cfg(target_os = "linux")]
@@ -3888,6 +3998,9 @@ impl MediaHandle for LinuxMediaHandle {
     }
     fn codec(&self) -> StreamCodecPreference {
         self.codec
+    }
+    fn idle_since(&self) -> Option<Instant> {
+        self.workers.handoff.idle_since()
     }
     fn force_key_frame(&self) -> Result<(), SessionError> {
         self.workers
@@ -4069,7 +4182,16 @@ fn bgra_to_nv12_dirty_rects(
     Ok(false)
 }
 
+/// Whether an acquired DXGI update shows the same picture as before. `last_present_time` is 0
+/// when nothing was presented, e.g. only the pointer moved. Empty dirty and move lists prove
+/// nothing: dxgi-capture-rs also returns them when it could not read the lists.
+#[cfg(any(target_os = "windows", test))]
+fn dxgi_unchanged(resync: bool, last_present_time: i64) -> bool {
+    !resync && last_present_time == 0
+}
+
 /// Persistent `Arc<Vec<u8>>` BGRA8 -> NV12 conversion with dirty-rect reuse.
+/// Without dirty rects the whole frame is converted.
 /// Mutates the backing buffer in place via `Arc::make_mut` with zero copy or
 /// allocation whenever the encoder has released the previous frame, or
 /// copy-on-writes cleanly when an older `Arc` is still held.
@@ -4212,6 +4334,7 @@ fn host_guest_capabilities() -> Capabilities {
         | Capabilities::UNICODE_TEXT
         | Capabilities::WHEEL_UNIT
         | Capabilities::INPUT_STATUS
+        | Capabilities::CONTROL_OWNERSHIP
         | Capabilities::current_host_os();
     #[cfg(target_os = "windows")]
     {
@@ -4251,6 +4374,17 @@ fn host_guest_capabilities() -> Capabilities {
     capabilities
 }
 
+/// What the host offers one session. A share gets no direct path, which would leave the relay and
+/// show the viewer this host's addresses.
+fn offered_capabilities(share: bool) -> Capabilities {
+    let capabilities = host_guest_capabilities();
+    if !share {
+        return capabilities;
+    }
+    let direct = Capabilities::DIRECT_PATH | Capabilities::DIRECT_PATH_ECHO;
+    Capabilities::from_bits_retain(capabilities.bits() & !direct.bits())
+}
+
 /// Whether this host advertises `Capabilities::MIC_UPLINK`: every host can
 /// receive `MicFrame`s; `MicStatus` tells the guest whether its virtual
 /// microphone is installed.
@@ -4274,6 +4408,23 @@ fn send_session_end(
             ControlMessage::Disconnect
         },
     )
+}
+
+/// How long a guest that gets control waits for the others to release what they hold.
+const CONTROL_HANDOVER_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// The permissions a guest is told. One that understands control ownership keeps seeing its own
+/// grant, so that it can offer to take control; an older one just becomes view-only.
+fn announced_permissions(
+    peer: Capabilities,
+    granted: GuestPermissions,
+    effective: GuestPermissions,
+) -> GuestPermissions {
+    if peer.contains(Capabilities::CONTROL_OWNERSHIP) {
+        granted
+    } else {
+        effective
+    }
 }
 
 fn send_permissions(
@@ -4512,6 +4663,20 @@ impl HostServer {
     #[cfg(feature = "testing")]
     pub fn withhold_capabilities_for_test(&mut self, capabilities: Capabilities) {
         self.withheld_capabilities = capabilities;
+    }
+
+    #[cfg(all(target_os = "macos", not(test)))]
+    fn probe_initial_mac_display(&self) -> DisplayInfo {
+        #[cfg(feature = "testing")]
+        if self.synthetic.is_some() {
+            return self.config.display;
+        }
+        resolve_initial_mac_display(
+            self.config.output_name.as_deref(),
+            self.config.display,
+            |id| ScreenCapture::display_info_for(id).ok(),
+            || ScreenCapture::display_info().ok(),
+        )
     }
 
     #[cfg(target_os = "macos")]
@@ -5148,6 +5313,13 @@ impl HostServer {
             .and_then(|identity| std::str::from_utf8(identity).ok())
             .unwrap_or_default()
             .to_owned();
+        // The handshake must name the pairing of this TLS identity, so this holds for the session.
+        let share = negotiated_identity
+            .strip_prefix(PAIRING_IDENTITY_PREFIX)
+            .is_some_and(guests::is_share_pairing);
+        if share && !tcp_peer.ip().to_canonical().is_loopback() {
+            return Err(SessionError::ShareRequiresRelay);
+        }
         let mut state = SessionState::PreAuth;
         let mut granted_pairing_id: Option<String> = None;
         let mut provisional: Option<PairingRecord> = None;
@@ -5156,14 +5328,17 @@ impl HostServer {
         let mut guest_guard = None;
         let mut display_lease = None;
         let mut guest_commands: Option<Receiver<GuestCommand>> = None;
-        let mut active_guest = None;
+        let mut active_guest: Option<GuestSession> = None;
         // Platform probes (uinput, clipboard tools) are costly; resolve once per connection.
-        let host_caps = host_guest_capabilities();
+        let host_caps = offered_capabilities(share);
         #[cfg(feature = "testing")]
         let host_caps =
             Capabilities::from_bits_retain(host_caps.bits() & !self.withheld_capabilities.bits());
         let mut grant_permissions = self.permission_ceiling(host_caps, true);
         let mut effective_permissions = self.permission_ceiling(host_caps, false);
+        // Who owns input, and the grant before that takes anything away.
+        let mut control = ControlOwnerChanged::default();
+        let mut granted_permissions = effective_permissions;
         let audio_allowed = Arc::new(AtomicBool::new(false));
         let mut c2h_cipher = None;
         let mut h2c_cipher = None;
@@ -5173,7 +5348,7 @@ impl HostServer {
         let mut sender_peer: Option<Arc<Mutex<SocketAddr>>> = None;
         let mut input_order = ferryx_rd_proto::InputOrder::default();
         let mut media_receiver: Option<Receiver<MediaEvent>> = None;
-        #[cfg(not(all(target_os = "linux", test)))]
+        #[cfg(not(any(all(target_os = "macos", not(test)), all(target_os = "linux", test))))]
         let display = self.config.display;
         #[cfg(all(target_os = "linux", not(test)))]
         let output_name = self.config.output_name.clone();
@@ -5182,6 +5357,8 @@ impl HostServer {
         // `config.display` is probed once when the host binds, so a resolution change
         // since then would map every pointer event into a stale rectangle. Read the
         // live output per connection and keep the bind-time geometry as the fallback.
+        #[cfg(all(target_os = "macos", not(test)))]
+        let display = self.probe_initial_mac_display();
         #[cfg(target_os = "windows")]
         let live_target = self.media_source.output_target();
         let create_input = move || -> Result<PlatformInput, SessionError> {
@@ -5276,7 +5453,7 @@ impl HostServer {
         #[cfg(target_os = "macos")]
         let mut mac_deferred = DeferredMacChanges::default();
         #[cfg(target_os = "macos")]
-        let mut mac_input_display = self.config.display;
+        let mut mac_input_display = display;
         let mut topology_check = Instant::now() + Duration::from_secs(2);
         let mut sleep_guard = None;
         let mut clipboard_sync = false;
@@ -5871,6 +6048,8 @@ impl HostServer {
                     #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
                     image_assembly.expire(Instant::now());
                     let mut end = None;
+                    let mut to_release = Vec::new();
+                    let mut others_released = None;
                     if let Some(commands) = &guest_commands {
                         while let Ok(command) = commands.try_recv() {
                             match command {
@@ -5889,6 +6068,24 @@ impl HostServer {
                                 GuestCommand::Permissions(permissions) => {
                                     grant_permissions = permissions
                                 }
+                                GuestCommand::Control { change, handover } => {
+                                    match handover {
+                                        Handover::Release(held) => to_release.push(held),
+                                        Handover::Await(released) => {
+                                            others_released = Some(released)
+                                        }
+                                    }
+                                    // A guest that owned input from the start was told so then.
+                                    if change != control
+                                        && peer_caps.contains(Capabilities::CONTROL_OWNERSHIP)
+                                    {
+                                        send_tcp_control(
+                                            &mut stream,
+                                            ControlMessage::ControlOwnerChanged(change.clone()),
+                                        )?;
+                                    }
+                                    control = change;
+                                }
                                 _ => {}
                             }
                         }
@@ -5902,31 +6099,48 @@ impl HostServer {
                         send_session_end(&mut stream, peer_caps, reason)?;
                         break;
                     }
-                    let current = input.limit(guests::intersect(
+                    let granted = input.limit(guests::intersect(
                         grant_permissions,
                         self.permission_ceiling(host_caps, clipboard_sync),
                     ));
+                    let may_control = guests::may_control(granted);
+                    if may_control != guests::may_control(granted_permissions) {
+                        let guest = active_guest.as_ref().ok_or(SessionError::PreAuth)?;
+                        self.guests.set_may_control(&guest.id, may_control);
+                    }
+                    let current = guests::under_control(granted, &control);
+                    let announce = announced_permissions(peer_caps, granted, current)
+                        != announced_permissions(
+                            peer_caps,
+                            granted_permissions,
+                            effective_permissions,
+                        );
+                    granted_permissions = granted;
+                    if !to_release.is_empty()
+                        || (effective_permissions.keyboard && !current.keyboard)
+                        || (effective_permissions.mouse && !current.mouse)
+                        || (effective_permissions.gamepad && !current.gamepad)
+                    {
+                        input.dispatch(move |input| {
+                            reset_input(input);
+                            drop(to_release);
+                        })?;
+                    }
                     if current != effective_permissions {
-                        if (effective_permissions.keyboard && !current.keyboard)
-                            || (effective_permissions.mouse && !current.mouse)
-                            || (effective_permissions.gamepad && !current.gamepad)
-                        {
-                            let reset = InputEvent {
-                                event_type: ferryx_rd_proto::InputEventType::Reset,
-                                x: 0.0,
-                                y: 0.0,
-                                key_code: 0,
-                                modifiers: ferryx_rd_proto::Modifiers::empty(),
-                                scroll_dx: 0.0,
-                                scroll_dy: 0.0,
-                            };
-                            input.dispatch(move |input| {
-                                inject_input(&reset, |event| input.inject(event));
-                            })?;
-                        }
                         effective_permissions = current;
                         audio_allowed.store(current.audio, Ordering::SeqCst);
-                        send_permissions(&mut stream, peer_caps, current)?;
+                    }
+                    if let Some(released) = others_released.filter(|_| control.is_you) {
+                        // The previous owner's held keys go up before this guest's input is read;
+                        // a stuck session cannot hold the handover up for long.
+                        let _ = released.recv_timeout(CONTROL_HANDOVER_TIMEOUT);
+                    }
+                    if announce {
+                        send_permissions(
+                            &mut stream,
+                            peer_caps,
+                            announced_permissions(peer_caps, granted, current),
+                        )?;
                     }
                     if let Some(mic) = mic.as_mut() {
                         let granted = self.config.allow_microphone.load(Ordering::SeqCst);
@@ -6197,6 +6411,11 @@ impl HostServer {
                                             if sender.needs_keyframe && !frame.is_key_frame {
                                                 continue;
                                             }
+                                            sender.idle_since = sender_pipeline
+                                                .lock()
+                                                .expect("pipeline slot poisoned")
+                                                .as_ref()
+                                                .and_then(|media| media.idle_since());
                                             let size = frame.data.len();
                                             let is_key = frame.is_key_frame;
                                             if let Err(err) = sender.send_frame(
@@ -6680,15 +6899,6 @@ impl HostServer {
                             self.config.pairing_store.save(record.clone())?;
                         }
                         provisional = None;
-                        effective_permissions = input.limit(guests::intersect(
-                            grant_permissions,
-                            self.permission_ceiling(host_caps, clipboard_sync),
-                        ));
-                        send_permissions(&mut stream, peer_caps, effective_permissions)?;
-                        if !input.available && peer_caps.contains(Capabilities::INPUT_STATUS) {
-                            send_tcp_control(&mut stream, ControlMessage::InputUnavailable)?;
-                        }
-                        audio_allowed.store(effective_permissions.audio, Ordering::SeqCst);
                         let guest = GuestSession {
                             id: Uuid::new_v4().to_string(),
                             pairing_id: record.id.clone(),
@@ -6697,10 +6907,38 @@ impl HostServer {
                             trust: session_trust,
                             connected_at: Instant::now(),
                         };
-                        let (guard, commands) = self.guests.join(guest.clone());
+                        granted_permissions = input.limit(guests::intersect(
+                            grant_permissions,
+                            self.permission_ceiling(host_caps, clipboard_sync),
+                        ));
+                        let (guard, commands) = self
+                            .guests
+                            .join(guest.clone(), guests::may_control(granted_permissions));
+                        control = guard.control.clone();
                         guest_guard = Some(guard);
-                        display_lease = Some(self.display_modes.join());
                         guest_commands = Some(commands);
+                        effective_permissions =
+                            guests::under_control(granted_permissions, &control);
+                        send_permissions(
+                            &mut stream,
+                            peer_caps,
+                            announced_permissions(
+                                peer_caps,
+                                granted_permissions,
+                                effective_permissions,
+                            ),
+                        )?;
+                        if peer_caps.contains(Capabilities::CONTROL_OWNERSHIP) {
+                            send_tcp_control(
+                                &mut stream,
+                                ControlMessage::ControlOwnerChanged(control.clone()),
+                            )?;
+                        }
+                        if !input.available && peer_caps.contains(Capabilities::INPUT_STATUS) {
+                            send_tcp_control(&mut stream, ControlMessage::InputUnavailable)?;
+                        }
+                        audio_allowed.store(effective_permissions.audio, Ordering::SeqCst);
+                        display_lease = Some(self.display_modes.join());
                         if peer_caps.contains(Capabilities::MIC_UPLINK)
                             && host_caps.contains(Capabilities::MIC_UPLINK)
                         {
@@ -6959,7 +7197,9 @@ impl HostServer {
                             ControlMessage::SecureAttentionRequest(request) => {
                                 let guest = active_guest.as_ref().ok_or(SessionError::PreAuth)?;
                                 // A view-only session must not reach the secure desktop either.
-                                let result = if input.available {
+                                let result = if input.available
+                                    && guests::may_control(effective_permissions)
+                                {
                                     self.guests.secure_attention(guest)
                                 } else {
                                     ferryx_rd_proto::SecureAttentionResult::PermissionDenied
@@ -6987,8 +7227,32 @@ impl HostServer {
                             | ControlMessage::DisplayModeResult(_)
                             | ControlMessage::MicStatus(_)
                             | ControlMessage::MicStats(_)
-                            | ControlMessage::InputUnavailable => {
-                                return Err(SessionError::PreAuth)
+                            | ControlMessage::InputUnavailable
+                            | ControlMessage::TakeControlResponse(_)
+                            | ControlMessage::ReleaseControlResponse(_)
+                            | ControlMessage::ControlOwnerChanged(_)
+                            | ControlMessage::StreamState(_) => return Err(SessionError::PreAuth),
+                            ControlMessage::TakeControlRequest(_)
+                            | ControlMessage::ReleaseControlRequest(_)
+                                if !peer_caps.contains(Capabilities::CONTROL_OWNERSHIP) =>
+                            {
+                                return Err(SessionError::PreAuth);
+                            }
+                            ControlMessage::TakeControlRequest(_) => {
+                                let guest = active_guest.as_ref().ok_or(SessionError::PreAuth)?;
+                                let response = self.guests.take_control(&guest.id);
+                                send_tcp_control(
+                                    &mut stream,
+                                    ControlMessage::TakeControlResponse(response),
+                                )?;
+                            }
+                            ControlMessage::ReleaseControlRequest(_) => {
+                                let guest = active_guest.as_ref().ok_or(SessionError::PreAuth)?;
+                                let response = self.guests.release_control(&guest.id);
+                                send_tcp_control(
+                                    &mut stream,
+                                    ControlMessage::ReleaseControlResponse(response),
+                                )?;
                             }
                             ControlMessage::DisplayModeRequest(request) => {
                                 let displays = self.displays();
@@ -8017,6 +8281,8 @@ struct UdpSender {
     idr_limiter: Arc<crate::idr::ForcedIdrLimiter>,
     pending: Option<PendingVideo>,
     incremental: bool,
+    /// [`MediaHandle::idle_since`] as of the frame being sent.
+    idle_since: Option<Instant>,
     needs_keyframe: bool,
     last_idr_request: Option<Instant>,
     send_capacity: usize,
@@ -8198,6 +8464,11 @@ impl UdpSender {
             width: width.min(u16::MAX as u32) as u16,
             height: height.min(u16::MAX as u32) as u16,
             is_key_frame: frame.is_key_frame,
+            // Judged per frame: one encoded before the screen went still is active video,
+            // however long a slow path held it back.
+            screen_idle: self
+                .idle_since
+                .is_some_and(|since| frame.encode_started_at >= since),
             total_chunks: u16::try_from(chunk_count)
                 .map_err(|_| SessionError::Store("encoded frame has too many chunks".into()))?,
             total_size: u32::try_from(frame.data.len())
@@ -12995,6 +13266,110 @@ mod tests {
         assert!(store.load_all().unwrap().is_empty());
     }
 
+    /// What the host advertises to `pairing_id` connecting from `peer`, and whether it admitted
+    /// that guest.
+    fn admit_from(
+        pairing_id: &str,
+        peer: SocketAddr,
+    ) -> (Option<Capabilities>, bool, Result<(), SessionError>) {
+        let directory = tempdir().unwrap();
+        let store = PairingStore::new(directory.path().join("keys.json"));
+        let key = [42; 32];
+        store
+            .save(PairingRecord {
+                id: pairing_id.into(),
+                name: "viewer".into(),
+                key,
+                added_at_unix_ms: 0,
+            })
+            .unwrap();
+        let (consent, _) = mpsc::channel();
+        let server = HostServer::bind_with_media(
+            test_config(store, consent),
+            Arc::new(TrackingMediaSource {
+                started_count: Arc::new(AtomicUsize::new(0)),
+            }),
+        )
+        .unwrap();
+        let events = server.guest_registry().subscribe();
+        let addr = server.tcp_addr().unwrap();
+        let tls = TlsPskServer::new(server.current_psks().unwrap()).unwrap();
+        let worker = thread::spawn(move || {
+            let (socket, _) = server.tcp_listener.accept().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let stream = tls.accept_stream_until(socket, deadline).unwrap();
+            let watch = SessionWatch::new(server.session_stall_timeout);
+            server.handle_connection(
+                stream,
+                peer,
+                deadline,
+                None,
+                &watch,
+                &PipelineSlot::default(),
+            )
+        });
+        let mut tcp = TlsPskClient::new(PskIdentity::pairing(pairing_id, &key).unwrap())
+            .unwrap()
+            .connect(addr)
+            .unwrap();
+        tcp.ssl_stream()
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        // A refusing host may already have closed the connection.
+        let _ = send_tcp_packet(
+            &mut tcp,
+            PacketType::Handshake,
+            &Handshake {
+                name: "viewer".into(),
+                width: 0,
+                height: 0,
+                scale: 1.0,
+                version: PROTOCOL_VERSION,
+                capabilities: Capabilities::AUTHENTICATED_UDP_REGISTRATION,
+                pairing_id: pairing_id.into(),
+                session_salt: [7; 16],
+            }
+            .encode()
+            .unwrap(),
+        );
+        let advertised = tcp.read_frame().ok().map(|packet| {
+            let (header, payload) = split_packet(&packet).unwrap();
+            assert_eq!(header.packet_type, PacketType::HandshakeAck);
+            Handshake::decode(payload).unwrap().capabilities
+        });
+        let _ = send_tcp_control(&mut tcp, ControlMessage::Disconnect);
+        drop(tcp);
+        let result = worker.join().unwrap();
+        let admitted = events
+            .try_iter()
+            .any(|event| matches!(event, crate::guests::HostEvent::GuestConnected(_)));
+        (advertised, admitted, result)
+    }
+
+    #[test]
+    fn a_share_is_admitted_over_the_gateway_only_and_offered_no_direct_path() {
+        let direct = [Capabilities::DIRECT_PATH, Capabilities::DIRECT_PATH_ECHO];
+        let gateway: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let share = format!("{}grant", guests::SHARE_PAIRING_PREFIX);
+
+        let (advertised, admitted, _) = admit_from(&share, gateway);
+        assert!(admitted);
+        let offered = advertised.unwrap();
+        assert!(direct.iter().all(|&direct| !offered.contains(direct)));
+        let (advertised, admitted, _) = admit_from("device", gateway);
+        assert!(admitted);
+        let offered = advertised.unwrap();
+        assert!(direct.iter().all(|&direct| offered.contains(direct)));
+
+        let lan: SocketAddr = "192.0.2.1:9".parse().unwrap();
+        let (advertised, admitted, result) = admit_from(&share, lan);
+        assert!(matches!(result, Err(SessionError::ShareRequiresRelay)));
+        assert!(advertised.is_none() && !admitted);
+        let (advertised, admitted, _) = admit_from("device", lan);
+        assert!(advertised.is_some() && admitted);
+    }
+
     #[test]
     fn negotiated_guest_controls_roundtrip_and_targeted_kick() {
         let directory = tempdir().unwrap();
@@ -13062,6 +13437,9 @@ mod tests {
             read_control(&mut tcp),
             ControlMessage::GuestPermissions(_)
         ));
+        assert!(
+            matches!(read_control(&mut tcp), ControlMessage::ControlOwnerChanged(c) if c.is_you)
+        );
         assert!(
             matches!(read_control(&mut tcp), ControlMessage::HostStatus(s) if s.guest_names == vec!["Owner name"])
         );
@@ -15495,6 +15873,93 @@ mod tests {
         )
         .expect("resize reallocates");
         assert_eq!(resized.len(), 8 * 8 * 3 / 2);
+    }
+
+    #[test]
+    fn a_dxgi_update_without_rects_is_changed_exactly_when_something_was_presented() {
+        // Pointer-only update, and the first one after the duplication (re)opened.
+        assert!(dxgi_unchanged(false, 0));
+        assert!(!dxgi_unchanged(true, 0));
+
+        // A presented picture is changed, and without rects all of it reaches the encoder.
+        assert!(!dxgi_unchanged(false, 1));
+        let (w, h) = (16_u32, 16_u32);
+        let stride = (w * 4) as usize;
+        let mut persistent = None;
+        let black = vec![0_u8; stride * h as usize];
+        bgra_to_nv12_persistent(w, h, &black, stride, &[], &mut persistent).unwrap();
+        let white = vec![255_u8; stride * h as usize];
+        let frame = bgra_to_nv12_persistent(w, h, &white, stride, &[], &mut persistent).unwrap();
+        assert!(frame[..(w * h) as usize].iter().all(|&y| y == 255));
+    }
+
+    #[test]
+    fn mac_initial_display_resolution_prefers_live_probe_and_falls_back_cleanly() {
+        let stale = DisplayInfo {
+            desktop_x: 0,
+            desktop_y: 0,
+            logical_width: 1440,
+            logical_height: 900,
+            pixel_width: 2880,
+            pixel_height: 1800,
+            scale_factor_milli: 2_000,
+        };
+        let live_main = DisplayInfo {
+            desktop_x: 0,
+            desktop_y: 0,
+            logical_width: 1728,
+            logical_height: 1117,
+            pixel_width: 3456,
+            pixel_height: 2234,
+            scale_factor_milli: 2_000,
+        };
+        let live_secondary = DisplayInfo {
+            desktop_x: 1728,
+            desktop_y: -120,
+            logical_width: 2560,
+            logical_height: 1440,
+            pixel_width: 5120,
+            pixel_height: 2880,
+            scale_factor_milli: 2_000,
+        };
+
+        // 1. Default config (output_name = None) reads live main display instead of stale bind-time config.
+        let resolved = resolve_initial_mac_display(
+            None,
+            stale,
+            |_| panic!("id probe must not run when output_name is None"),
+            || Some(live_main),
+        );
+        assert_eq!(resolved, live_main);
+
+        // 2. Numeric output_name probes that specific display first without calling main probe.
+        let resolved = resolve_initial_mac_display(
+            Some("42"),
+            stale,
+            |id| {
+                assert_eq!(id, 42);
+                Some(live_secondary)
+            },
+            || panic!("main probe must not run when configured display ID resolves"),
+        );
+        assert_eq!(resolved, live_secondary);
+
+        // 3. Missing configured display ID falls back to live main display.
+        let resolved = resolve_initial_mac_display(Some("42"), stale, |_| None, || Some(live_main));
+        assert_eq!(resolved, live_main);
+
+        // 4. Non-numeric output_name falls back to live main display.
+        let resolved = resolve_initial_mac_display(
+            Some("main"),
+            stale,
+            |_| panic!("id probe must not run for non-numeric output_name"),
+            || Some(live_main),
+        );
+        assert_eq!(resolved, live_main);
+
+        // 5. When all live probes fail (e.g. headless/asleep), bind-time fallback is preserved.
+        let resolved = resolve_initial_mac_display(Some("42"), stale, |_| None, || None);
+        assert_eq!(resolved, stale);
     }
 
     #[test]

@@ -11,6 +11,7 @@ import {
   prepareFuzzyQuery,
   type PreparedFuzzyQuery,
 } from "./browserHistory";
+import { plainBrowserError } from "./browserErrorText";
 import { browserTabNavigation } from "./browserTabNavigation";
 import { BROWSER_HISTORY_STORAGE_KEY } from "./storageKeys";
 
@@ -127,9 +128,10 @@ function safeLocalStorage(): Storage | null {
 }
 
 /** Live bookmark tree; refreshes on `browser_library_changed`. */
-export function useBookmarks(): { tree: BookmarkTree; error: string | null; refresh: () => void } {
+export function useBookmarks(): { tree: BookmarkTree; error: string | null; errorDetail: string | null; refresh: () => void } {
   const [tree, setTree] = useState<BookmarkTree>(EMPTY_BOOKMARK_TREE);
   const [error, setError] = useState<string | null>(null);
+  const [detail, setDetail] = useState<string | null>(null);
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
   const refresh = useCallback(() => {
@@ -140,10 +142,13 @@ export function useBookmarks(): { tree: BookmarkTree; error: string | null; refr
         if (!mountedRef.current || seq !== requestSeqRef.current) return;
         setTree(view?.tree ?? EMPTY_BOOKMARK_TREE);
         setError(view?.recovery ?? null);
+        setDetail(null);
       })
       .catch((err: unknown) => {
         if (!mountedRef.current || seq !== requestSeqRef.current) return;
-        setError(errorCode(err));
+        const plain = plainBrowserError(err);
+        setError(plain.text);
+        setDetail(plain.detail);
       });
   }, []);
   useEffect(() => {
@@ -166,7 +171,7 @@ export function useBookmarks(): { tree: BookmarkTree; error: string | null; refr
       unlisten?.();
     };
   }, [refresh]);
-  return { tree, error, refresh };
+  return { tree, error, errorDetail: detail, refresh };
 }
 
 export function errorCode(err: unknown): string {

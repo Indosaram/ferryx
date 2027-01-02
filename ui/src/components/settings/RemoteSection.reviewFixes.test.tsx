@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RemoteSection } from "./RemoteSection";
 import { createRemoteHostStore, remoteHostKey } from "../../state/remoteHostStore";
@@ -161,7 +161,10 @@ describe("RemoteSection review fixes", () => {
     });
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Refresh machines" })); });
 
-    expect(screen.getByRole("alert")).toHaveTextContent("Relay is down");
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("Couldn't refresh your computers.");
+    expect(alert.querySelector("span")).not.toHaveTextContent("Relay is down");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("Relay is down");
   });
 
   it("maps a structured paired-host error code to its explanation", async () => {

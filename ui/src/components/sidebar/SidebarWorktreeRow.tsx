@@ -1,11 +1,11 @@
 import { isTauri } from "@tauri-apps/api/core";
-import { toast } from "sonner";
 import { Eye, LoaderCircle, Pin } from "lucide-react";
 import { memo, useId, type MouseEvent, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
 import { handleContextMenuKeyDown, wasContextMenuKeyJustHandled } from "../../lib/contextMenu";
 import { openExternalUrl } from "../../lib/browserTauri";
+import { toastError } from "../../lib/toastError";
 import type { SidebarRowLive, SidebarWorktreeNode } from "./sidebarModel";
 import { RemoteMachineBadge, SidebarStateSlot } from "./SidebarStateSlot";
 import { sidebarActivityLabel, useSidebarHoverCardTrigger } from "./SidebarHoverCard";
@@ -216,6 +216,7 @@ export const SidebarWorktreeRow = memo(function SidebarWorktreeRow({
           href={pullRequest.url}
           target="_blank"
           rel="noopener noreferrer"
+          draggable={false}
           data-pr-state={pullRequest.state}
           onClick={(event) => {
             event.stopPropagation();
@@ -223,7 +224,7 @@ export const SidebarWorktreeRow = memo(function SidebarWorktreeRow({
             event.preventDefault();
             void openExternalUrl(pullRequest.url).catch((error: unknown) => {
               console.error("Could not open pull request.", error);
-              toast.error("Could not open pull request.");
+              toastError(error, "Couldn't open the pull request.");
             });
           }}
           className={cn(

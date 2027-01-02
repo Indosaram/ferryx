@@ -13,7 +13,6 @@ import {
   getMailOnboardingActionFlags,
   isMailHelperUnavailableError,
   parseMailAccounts,
-  toSafeMailErrorMessage,
 } from './mail_onboarding_api';
 import type {MailServerEncryption, ProviderId, SetupStep} from './mail_onboarding_config';
 import {isOAuthProvider, isPrimaryProviderId, PROVIDERS} from './mail_onboarding_config';
@@ -198,7 +197,7 @@ export function useMailOnboardingController({
         const fallback = isHelperUnavailable
           ? copy('onboarding.mailPreparing', 'Mail is still getting ready. We will retry automatically.')
           : copy('onboarding.testFailed', 'Could not connect to the IMAP server.');
-        setError(toSafeMailErrorMessage(result.resultJson, fallback));
+        setError(fallback);
         return;
       }
       setTestSuccess(true);
@@ -233,7 +232,7 @@ export function useMailOnboardingController({
         const fallback = isHelperUnavailable
           ? copy('onboarding.mailPreparing', 'Mail is still getting ready. We will retry automatically.')
           : copy('onboarding.addFailed', 'Could not add this mail account.');
-        setError(toSafeMailErrorMessage(result.resultJson, fallback));
+        setError(fallback);
         return;
       }
       resetCredentials();
@@ -276,7 +275,7 @@ export function useMailOnboardingController({
           onAccountsChange(outcome.accounts);
           return;
         case 'failed':
-          setError(outcome.errorMessage);
+          setError(copy('onboarding.deleteFailed', 'Could not delete this mail account.'));
           return;
       }
     } catch {

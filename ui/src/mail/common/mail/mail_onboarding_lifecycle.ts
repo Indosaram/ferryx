@@ -8,12 +8,21 @@ import type {
 import {
   isMailHelperUnavailableError,
   parseMailAccounts,
-  toSafeMailErrorMessage,
 } from './mail_onboarding_api';
+import {tr} from '../../app/i18n/language';
 
-const DEFAULT_OAUTH_ERROR = 'OAuth is unavailable. Try IMAP instead.';
-const INVALID_OAUTH_STATE_ERROR = 'The mail service returned an invalid OAuth state.';
-const AUTH_STATUS_ERROR = 'Unable to check authorization status.';
+function defaultOAuthError(): string {
+  return tr('OAuth is unavailable. Try IMAP instead.', 'OAuth를 사용할 수 없습니다. 대신 IMAP으로 연결하세요.');
+}
+
+function invalidOAuthStateError(): string {
+  return tr('The mail service returned an invalid OAuth state.', '메일 서비스에서 잘못된 OAuth 상태를 반환했습니다.');
+}
+
+function authStatusError(): string {
+  return tr('Unable to check authorization status.', '인증 상태를 확인할 수 없습니다.');
+}
+
 const READINESS_RETRY_DELAYS_MS = [250, 500, 1000] as const;
 
 export type OAuthBeginResult =
@@ -60,23 +69,23 @@ export class MailOnboardingLifecycle {
 
   public async beginOAuth(provider: string): Promise<OAuthBeginResult> {
     const generation = ++this.oauthGeneration;
-    if (this.destroyed) return {ok: false, cancelled: true, errorMessage: DEFAULT_OAUTH_ERROR};
+    if (this.destroyed) return {ok: false, cancelled: true, errorMessage: defaultOAuthError()};
     const result = await this.api.beginOAuth(provider);
     if (this.destroyed || generation !== this.oauthGeneration) {
       const state = result.ok ? normalizedOAuthState(result) : null;
       if (state) await this.api.cancelOAuth(state);
-      return {ok: false, cancelled: true, errorMessage: DEFAULT_OAUTH_ERROR};
+      return {ok: false, cancelled: true, errorMessage: defaultOAuthError()};
     }
     if (!result.ok) {
       if (isMailHelperUnavailableError(result.errorJson)) {
         this.delegate.onReadinessChanged('preparing');
       }
-      return {ok: false, errorMessage: oauthErrorMessage(result)};
+      return {ok: false, errorMessage: defaultOAuthError()};
     }
 
     const state = normalizedOAuthState(result);
     if (state === null) {
-      return {ok: false, errorMessage: INVALID_OAUTH_STATE_ERROR};
+      return {ok: false, errorMessage: invalidOAuthStateError()};
     }
 
     this.setOauthStarted(state);
@@ -117,9 +126,7 @@ export class MailOnboardingLifecycle {
         return;
       }
       if (this.activeOAuthState) {
-        this.delegate.onOAuthFailed(
-          toSafeMailErrorMessage(result.resultJson, AUTH_STATUS_ERROR),
-        );
+        this.delegate.onOAuthFailed(authStatusError());
       }
       return;
     }
@@ -196,13 +203,4 @@ function normalizedOAuthState(result: MailBeginOAuthResult): string | null {
   }
   const state = result.state.trim();
   return state.length > 0 ? state : null;
-}
-
-function oauthErrorMessage(result: MailBeginOAuthResult): string {
-  if (typeof result.errorJson !== 'string') {
-    return DEFAULT_OAUTH_ERROR;
-  }
-  const message = result.errorJson.trim();
-  if (message.length === 0) return DEFAULT_OAUTH_ERROR;
-  return toSafeMailErrorMessage(message, DEFAULT_OAUTH_ERROR);
 }

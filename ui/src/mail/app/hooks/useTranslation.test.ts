@@ -103,7 +103,7 @@ describe("useTranslation", () => {
     mockTranslateText.mockRejectedValue(new Error("Network timeout"));
     const { result } = renderHook(() => useTranslation());
     await act(async () => { await result.current.translate("Hello", "en", "ko"); });
-    expect(result.current.error).toBe("Network timeout");
+    expect(result.current.error).toBe("Couldn't translate this message.");
     expect(result.current.translatedText).toBeNull();
     expect(result.current.isTranslating).toBe(false);
   });

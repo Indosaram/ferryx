@@ -78,7 +78,8 @@ describe("Exchange setup", () => {
     fireEvent.change(screen.getByLabelText("Server address"), { target: { value: "outlook.office365.com" } });
     fireEvent.click(screen.getByRole("button", { name: "Add account" }));
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Microsoft sign-in");
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("Microsoft sign-in");
     expect(api.createAccount).not.toHaveBeenCalled();
   });
 });

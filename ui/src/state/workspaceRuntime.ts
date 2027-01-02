@@ -173,8 +173,7 @@ export function useWorkspaceRuntime({
       ipcError.code === "AGENT_SESSION_CONFLICT"
         ? {
             ...ipcError,
-            message:
-              "This conversation is already open in another terminal — switch to that tab or close it to resume here.",
+            message: "This conversation is already open in another terminal — switch to that tab or close it to resume here.",
           }
         : { ...ipcError };
     setRuntimeError(finalError);

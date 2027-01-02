@@ -1,6 +1,7 @@
 import { BookA, Loader2, Mic, RotateCcw, Send } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import { ErrorNote } from "../../components/ui/ErrorNote";
 import { cn } from "../../lib/cn";
 import { DESKTOP_CHAT_SEND_CHOICES, desktopChatSendMode, type DesktopChatSendChoice } from "../../lib/desktopChat";
 import { deliveryPill } from "../../lib/supervisorPanel/model";
@@ -263,9 +264,13 @@ function VoiceSheetBody({
         </button>
       </div>
       {dictation.error ? (
-        <p role="alert" data-testid="voice-sheet-error" data-error-code={dictation.error.code} className="text-xs text-chat-danger">
-          {dictation.error.message}
-        </p>
+        <div data-error-code={dictation.error.code}>
+          <ErrorNote
+            error={{ text: dictation.error.message, detail: dictation.error.detail ?? null }}
+            data-testid="voice-sheet-error"
+            className="text-xs text-chat-danger"
+          />
+        </div>
       ) : null}
 
       <div role="radiogroup" aria-label={tr("When to send", "보낼 시점")} className="flex flex-wrap gap-2">

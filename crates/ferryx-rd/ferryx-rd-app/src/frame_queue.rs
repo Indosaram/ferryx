@@ -453,6 +453,7 @@ mod tests {
                     width: 2,
                     height: 2,
                     is_key_frame: key,
+                    screen_idle: false,
                     total_chunks: 1,
                     total_size: 1,
                 },

@@ -4,6 +4,7 @@
 import type { ReactNode } from "react";
 
 import { useStandbyLease, type LeaseAdoptResult } from "../../components/supervisorPanel/LeaseStatus";
+import { ErrorNote } from "../../components/ui/ErrorNote";
 import { isStandbyRole, leaseNotices, type ArchivedGoal } from "../../lib/supervisorModel";
 import type { PhoneSupervisor } from "../home/usePhoneSupervisor";
 
@@ -22,8 +23,9 @@ function AdoptableGoals({ goals, adopt }: { goals: readonly ArchivedGoal[]; adop
   return (
     <div data-testid="supervisor-adoptable" className="flex flex-col gap-2">
       <p className={TEXT}>
-        {goals.length === 1 ? "A goal from an earlier supervisor is still open." : `${goals.length} goals from an earlier supervisor are still open.`} Adopt
-        {goals.length === 1 ? " it" : " the ones"} you want me to carry on.
+        {goals.length === 1
+          ? "A goal from an earlier supervisor is still open. Adopt it you want me to carry on."
+          : `${goals.length} goals from an earlier supervisor are still open. Adopt the ones you want me to carry on.`}
       </p>
       <ul className="flex flex-col">
         {goals.map((goal) => (
@@ -46,9 +48,11 @@ function AdoptableGoals({ goals, adopt }: { goals: readonly ArchivedGoal[]; adop
         ))}
       </ul>
       {lease.error ? (
-        <p role="alert" data-testid="supervisor-standby-error" className="text-phone-body text-status-warning">
-          {lease.error}
-        </p>
+        <ErrorNote
+          error={{ text: lease.error, detail: lease.errorDetail ?? null }}
+          data-testid="supervisor-standby-error"
+          className="text-phone-body text-status-warning"
+        />
       ) : null}
     </div>
   );

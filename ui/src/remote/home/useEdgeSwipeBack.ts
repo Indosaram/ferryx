@@ -1,7 +1,10 @@
 // iOS-style edge swipe back for the phone Session screen. A drag that starts within the left
 // edge follows the finger; released far enough (or flung fast enough) to the right it calls
-// onBack once, otherwise the screen springs back.
-import { useEffect, useRef, useState } from "react";
+// onBack once, otherwise the screen springs back. With an underlay the screen beneath moves along,
+// and onBack runs once the swiped screen has left at the speed the finger gave it.
+import { useEffect, useRef, useState, type RefObject } from "react";
+
+import { springPath } from "./springMotion";
 
 /** A drag counts only when it starts at or left of this clientX. */
 export const EDGE_SWIPE_START_MAX_X = 24;
@@ -15,6 +18,19 @@ const AXIS_LOCK_PX = 8;
 const FLING_WINDOW_MS = 100;
 const SPRING_BACK = "transform 250ms cubic-bezier(0.2, 0.8, 0.2, 1)";
 const SPRING_BACK_FALLBACK_MS = 300;
+/** How far left, and how dim, the screen beneath starts; the push/pop slide uses the same. */
+const UNDERLAY_SHIFT = 0.3;
+const UNDERLAY_DIM = 0.3;
+const SCREEN_SHADOW = "-8px 0 24px rgb(0 0 0 / 0.25)";
+
+/** The screen a back swipe uncovers. */
+export type EdgeSwipeUnderlay = {
+  readonly element: () => HTMLElement | null;
+  /** Draw it now: the finger has started to move the screen on top. */
+  readonly reveal: () => void;
+  /** The swipe was given up; the screen on top covers it again. */
+  readonly conceal: () => void;
+};
 
 /** True where the app owns the left-edge gesture: the Tauri mobile shell. */
 export function edgeSwipeHostSupported(): boolean {
@@ -33,6 +49,7 @@ export type EdgeSwipeBackOptions = {
    * commit instead of clearing the drag offset when `enabled` turns false during exit.
    */
   readonly exitOnCommit?: boolean;
+  readonly underlayRef?: RefObject<EdgeSwipeUnderlay | null>;
 };
 
 /** Returns a callback ref for the element the gesture drives (the Session screen root). */
@@ -41,6 +58,7 @@ export function useEdgeSwipeBack({
   forceEnabled = false,
   onBack,
   exitOnCommit = false,
+  underlayRef,
 }: EdgeSwipeBackOptions): (element: HTMLElement | null) => void {
   const [element, setElement] = useState<HTMLElement | null>(null);
   const onBackRef = useRef(onBack);
@@ -48,8 +66,8 @@ export function useEdgeSwipeBack({
   const active = enabled || forceEnabled;
   useEffect(() => {
     if (!active || !element) return;
-    return installEdgeSwipe(element, () => onBackRef.current(), exitOnCommit);
-  }, [active, element, exitOnCommit]);
+    return installEdgeSwipe(element, () => onBackRef.current(), exitOnCommit, underlayRef);
+  }, [active, element, exitOnCommit, underlayRef]);
   return setElement;
 }
 
@@ -92,8 +110,16 @@ function reducedMotion(): boolean {
   return typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
-function installEdgeSwipe(element: HTMLElement, back: () => void, exitOnCommit: boolean): () => void {
+function installEdgeSwipe(
+  element: HTMLElement,
+  back: () => void,
+  exitOnCommit: boolean,
+  underlayRef: RefObject<EdgeSwipeUnderlay | null> | undefined,
+): () => void {
   let drag: Drag | null = null;
+  /** The uncovered screen, from the first horizontal move until the gesture is over. */
+  let underlay: EdgeSwipeUnderlay | null = null;
+  let settling: Animation[] = [];
   let pointerId: number | undefined;
   let touchId: number | null = null;
   let ownsStyle = false;
@@ -101,7 +127,6 @@ function installEdgeSwipe(element: HTMLElement, back: () => void, exitOnCommit: 
   let pendingTransitionEnd: ((event: TransitionEvent) => void) | null = null;
   let pendingTransitionCancel: ((event: TransitionEvent) => void) | null = null;
   let pendingTransitionTimer: ReturnType<typeof setTimeout> | null = null;
-  const frames: number[] = [];
   // Touch input arrives as touch events where the platform has them (they can stop the page
   // scrolling); pointer events cover mouse and pen, and touch only where TouchEvent is absent.
   const touchEventsOwnTouch = typeof TouchEvent !== "undefined";
@@ -131,6 +156,44 @@ function installEdgeSwipe(element: HTMLElement, back: () => void, exitOnCommit: 
     element.style.removeProperty("transform");
   };
 
+  const underlayAt = (px: number, width: number) => {
+    const progress = Math.min(1, Math.max(0, px / width));
+    return {
+      transform: `translate3d(${-UNDERLAY_SHIFT * (1 - progress) * width}px, 0, 0)`,
+      opacity: String(1 - UNDERLAY_DIM * (1 - progress)),
+    };
+  };
+
+  const clearUnderlay = () => {
+    settling.forEach((animation) => animation.cancel());
+    settling = [];
+    if (!underlay) return;
+    const beneath = underlay.element();
+    beneath?.style.removeProperty("transform");
+    beneath?.style.removeProperty("opacity");
+    element.style.removeProperty("box-shadow");
+    element.style.removeProperty("pointer-events");
+    underlay = null;
+  };
+
+  /** Runs both screens on from where the finger left them, then calls `done`. */
+  const settleWithUnderlay = (from: number, to: number, velocity: number, done: () => void) => {
+    const beneath = underlay?.element();
+    const width = element.clientWidth || window.innerWidth;
+    if (!beneath || reducedMotion() || typeof element.animate !== "function") {
+      done();
+      return;
+    }
+    const { positions, durationMs } = springPath(from, to, velocity);
+    // Inline !important styles would win over the animation, whose first frame is the same place.
+    clearStyle();
+    element.style.setProperty("pointer-events", "none");
+    const timing: KeyframeAnimationOptions = { duration: durationMs, easing: "linear", fill: "forwards" };
+    const top = element.animate(positions.map((px) => ({ transform: `translate3d(${px}px, 0, 0)` })), timing);
+    settling = [top, beneath.animate(positions.map((px) => underlayAt(px, width)), timing)];
+    top.onfinish = done;
+  };
+
   // Written !important so the drag follows the finger over overlay entry animations and
   // reduced-motion rules on MobileSheet panels (matching useDragDismiss).
   const setOffset = (px: number) => {
@@ -139,6 +202,8 @@ function installEdgeSwipe(element: HTMLElement, back: () => void, exitOnCommit: 
       ownsStyle = true;
       element.style.setProperty("transition", "none", "important");
       element.style.setProperty("transform", `translate3d(${px}px, 0, 0)`, "important");
+      const beneath = underlay?.element();
+      if (beneath) Object.assign(beneath.style, underlayAt(px, element.clientWidth || window.innerWidth));
     } else if (ownsStyle) {
       ownsStyle = false;
       element.style.removeProperty("transition");
@@ -187,20 +252,8 @@ function installEdgeSwipe(element: HTMLElement, back: () => void, exitOnCommit: 
     }, SPRING_BACK_FALLBACK_MS);
   };
 
-  // After a committed back the screen keeps its drag offset so the pop transition starts from
-  // where the finger left it; two frames later the old snapshot is taken and the offset can go.
-  const afterSnapshot = (callback: () => void) => {
-    if (typeof requestAnimationFrame !== "function") {
-      callback();
-      return;
-    }
-    frames.push(requestAnimationFrame(() => {
-      frames.push(requestAnimationFrame(callback));
-    }));
-  };
-
   const begin = (x: number, y: number): boolean => {
-    if (x > EDGE_SWIPE_START_MAX_X) return false;
+    if (x > EDGE_SWIPE_START_MAX_X || settling.length > 0) return false;
     drag = { startX: x, startY: y, axis: null, lastX: x, lastT: now(), velocity: 0 };
     return true;
   };
@@ -217,6 +270,11 @@ function installEdgeSwipe(element: HTMLElement, back: () => void, exitOnCommit: 
       drag.axis = dx > 0 && dx > Math.abs(dy) ? "x" : "y";
     }
     if (drag.axis === "y") return "y";
+    if (underlayRef?.current && !underlay) {
+      underlay = underlayRef.current;
+      underlay.reveal();
+      element.style.setProperty("box-shadow", SCREEN_SHADOW);
+    }
     const t = now();
     const dt = t - drag.lastT;
     if (dt > 0) drag.velocity = (x - drag.lastX) / dt;
@@ -226,20 +284,46 @@ function installEdgeSwipe(element: HTMLElement, back: () => void, exitOnCommit: 
     return "x";
   };
 
+  /** The screen returns to its place and covers the one beneath again. */
+  const giveUp = (from: number, velocity: number) => {
+    if (!underlay) {
+      springBack();
+      return;
+    }
+    const covered = underlay;
+    settleWithUnderlay(Math.max(0, from), 0, velocity, () => {
+      clearUnderlay();
+      clearStyle();
+      covered.conceal();
+    });
+  };
+
   const finish = (x: number, y: number, cancelled: boolean) => {
     const ended = drag;
     drag = null;
     stopTracking();
     if (!ended || ended.axis !== "x" || cancelled) {
-      springBack();
+      giveUp(ended ? ended.lastX - ended.startX : 0, 0);
       return;
     }
     const dx = x - ended.startX;
     const dy = y - ended.startY;
-    const fling = now() - ended.lastT < FLING_WINDOW_MS && ended.velocity > EDGE_SWIPE_COMMIT_VELOCITY;
+    const velocity = now() - ended.lastT < FLING_WINDOW_MS ? ended.velocity : 0;
+    const fling = velocity > EDGE_SWIPE_COMMIT_VELOCITY;
     const commit = dx > 0 && ((dx >= EDGE_SWIPE_COMMIT_PX && Math.abs(dx) > Math.abs(dy)) || fling);
     if (!commit) {
-      springBack();
+      giveUp(dx, velocity);
+      return;
+    }
+    if (underlay) {
+      settleWithUnderlay(dx, element.clientWidth || window.innerWidth, velocity, () => {
+        back();
+        // React has removed this screen by the next frame; until then it must stay off to the side.
+        requestAnimationFrame(() => {
+          clearUnderlay();
+          clearStyle();
+        });
+      });
       return;
     }
     if (exitOnCommit) {
@@ -252,7 +336,7 @@ function installEdgeSwipe(element: HTMLElement, back: () => void, exitOnCommit: 
       return;
     }
     back();
-    afterSnapshot(springBack);
+    springBack();
   };
 
   const abandon = () => {
@@ -330,7 +414,9 @@ function installEdgeSwipe(element: HTMLElement, back: () => void, exitOnCommit: 
     element.removeEventListener("touchstart", onTouchStart);
     stopTracking();
     drag = null;
-    if (typeof cancelAnimationFrame === "function") frames.forEach((frame) => cancelAnimationFrame(frame));
+    const uncovered = underlay;
+    clearUnderlay();
+    uncovered?.conceal();
     if (committedExit) clearPendingTransition();
     else clearStyle();
   };

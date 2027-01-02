@@ -5,6 +5,7 @@ import { applyAppearanceContrast } from "./appearanceContrast";
 import { isDesktopShell } from "./clientRuntime";
 import { deriveAccentRingHex, parseHexRgb, pickAccessibleForeground, type ThemeMode } from "./contrastAudit";
 import { isSettingsRuntimeBridgeInstalled } from "./settingsRuntimeBridge";
+import { userFacingError } from "./userFacingError";
 import { APPEARANCE_SETTINGS_LEGACY_BACKUP_KEY, APPEARANCE_SETTINGS_STORAGE_KEY } from "./storageKeys";
 import { loadRenderMath, PANE_CHAT_RENDER_MATH_STORAGE_KEY } from "./paneChatPreferences";
 import { parseLegacyThemeDocument, parseThemeColor, parseThemeDocument, type T3ThemeBridgeDocument, type ThemeDocumentV1, type ThemeValidationError } from "./themeDocument";
@@ -255,7 +256,18 @@ export function loadAppearanceSettingsState(storage: Storage | null = browserSto
   try {
     raw = storage.getItem(APPEARANCE_SETTINGS_STORAGE_KEY);
   } catch (error) {
-    return { ...defaults(), invalidThemes: [{ raw: null, errors: [{ path: "$", message: `Could not read appearance storage: ${String(error)}` }] }] };
+    return {
+      ...defaults(),
+      invalidThemes: [{
+        raw: null,
+        errors: [{
+          path: "$",
+          message: userFacingError(error, {
+            lead: "Couldn't read saved appearance settings.",
+          }),
+        }],
+      }],
+    };
   }
   if (raw === null) return defaults();
   let parsed: unknown;

@@ -13,7 +13,7 @@ vi.mock("../../../api", () => ({
   encryptEmailSmime: vi.fn(),
   encryptEmailPgp: vi.fn(),
 }));
-vi.mock("../../ui/Toast", () => ({useToast: () => ({toast: vi.fn()})}));
+vi.mock("../../ui/Toast", async (importOriginal) => ({...await importOriginal<typeof import("../../ui/Toast")>(), useToast: () => ({toast: vi.fn()})}));
 vi.mock("../../../hooks/usePopoutWindow", () => ({emitMailUpdated: vi.fn().mockResolvedValue(undefined)}));
 
 beforeEach(() => {

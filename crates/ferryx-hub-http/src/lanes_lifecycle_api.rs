@@ -253,7 +253,13 @@ async fn order(State(state): State<HttpState>, Json(body): Json<OrderBody>) -> R
             Ok(Some(key)) => lanes.push(key),
             // An identifier naming no row at all is dropped, never guessed into a key of a state
             // no read would return.
-            Ok(None) => {}
+            Ok(None) => {
+                tracing::warn!(
+                    workspace_id = %body.workspace_id,
+                    identifier,
+                    "lane order dropped unresolvable identifier"
+                );
+            }
             Err(error) => return internal(error),
         }
     }
@@ -315,34 +321,89 @@ async fn stored_for_reading(
     workspace_id: &str,
     reading: lifecycle::IdentifierReading<'_>,
 ) -> Result<Option<String>> {
-    let path = reading.path();
-    let owned_by = |owner: &str| {
-        sqlx::query_scalar::<_, String>(
+    async fn owned_by(
+        pool: &SqlitePool,
+        path: &str,
+        norm_path: &str,
+        drive: bool,
+        owner: &str,
+    ) -> std::result::Result<Option<String>, sqlx::Error> {
+        let exact = sqlx::query_scalar::<_, String>(
             "SELECT worktree_key FROM lane_lifecycles
               WHERE worktree_path = ?1 AND substr(worktree_key, 3, length(?2) + 1) = ?2 || '/'
-              ORDER BY CASE WHEN worktree_key LIKE 'w:%' THEN 0 ELSE 1 END, revision DESC
+              ORDER BY CASE WHEN worktree_key LIKE 'w:%' THEN 0 ELSE 1 END, revision DESC, worktree_key ASC
               LIMIT 1",
         )
         .bind(path)
-        .bind(owner.to_owned())
+        .bind(owner)
         .fetch_optional(pool)
-    };
-    if let Some(owner) = reading.owner() {
-        return Ok(owned_by(owner).await?);
+        .await?;
+        // Short-circuit only when not a Windows drive path or when an exact managed `w:` row hit;
+        // otherwise still check case/slash-normalized rows so a managed `w:` row beats a stale `p:` alias.
+        if !drive || exact.as_deref().is_some_and(|key| key.starts_with("w:")) {
+            return Ok(exact);
+        }
+        let candidates: Vec<(String, String)> = sqlx::query_as(
+            "SELECT worktree_key, worktree_path FROM lane_lifecycles
+              WHERE substr(worktree_key, 3, length(?1) + 1) = ?1 || '/'
+              ORDER BY CASE WHEN worktree_key LIKE 'w:%' THEN 0 ELSE 1 END, revision DESC, worktree_key ASC",
+        )
+        .bind(owner)
+        .fetch_all(pool)
+        .await?;
+        let matched = candidates
+            .into_iter()
+            .find(|(_, stored_path)| {
+                lifecycle::normalize_path(stored_path).eq_ignore_ascii_case(norm_path)
+            })
+            .map(|(key, _)| key);
+        Ok(matched.or(exact))
     }
-    let in_section = sqlx::query_scalar::<_, String>(
+    let path = reading.path();
+    let norm_path = lifecycle::normalize_path(path);
+    let drive = !norm_path.is_empty() && lifecycle::is_drive_path(&norm_path);
+    if let Some(owner) = reading.owner() {
+        return Ok(owned_by(pool, path, &norm_path, drive, owner).await?);
+    }
+    if let Some(ssh_owner) = reading.ssh_owner() {
+        if let Some(found) = owned_by(pool, path, &norm_path, drive, ssh_owner).await? {
+            return Ok(Some(found));
+        }
+    }
+    let exact_section = sqlx::query_scalar::<_, String>(
         "SELECT worktree_key FROM lane_lifecycles
           WHERE worktree_path = ? AND workspace_id = ?
-          ORDER BY CASE WHEN worktree_key LIKE 'w:%' THEN 0 ELSE 1 END, revision DESC
+          ORDER BY CASE WHEN worktree_key LIKE 'w:%' THEN 0 ELSE 1 END, revision DESC, worktree_key ASC
           LIMIT 1",
     )
     .bind(path)
     .bind(workspace_id)
     .fetch_optional(pool)
     .await?;
+    let in_section = if !drive || exact_section.as_deref().is_some_and(|key| key.starts_with("w:")) {
+        exact_section
+    } else {
+        let candidates: Vec<(String, String)> = sqlx::query_as(
+            "SELECT worktree_key, worktree_path FROM lane_lifecycles
+              WHERE workspace_id = ?1
+              ORDER BY CASE WHEN worktree_key LIKE 'w:%' THEN 0 ELSE 1 END, revision DESC, worktree_key ASC",
+        )
+        .bind(workspace_id)
+        .fetch_all(pool)
+        .await?;
+        candidates
+            .into_iter()
+            .find(|(_, stored_path)| {
+                lifecycle::normalize_path(stored_path).eq_ignore_ascii_case(&norm_path)
+            })
+            .map(|(key, _)| key)
+            .or(exact_section)
+    };
     match in_section {
         Some(key) => Ok(Some(key)),
-        None if lifecycle::is_qualified(workspace_id) => Ok(owned_by(workspace_id).await?),
+        None if lifecycle::is_scoped_workspace(workspace_id) => {
+            Ok(owned_by(pool, path, &norm_path, drive, workspace_id).await?)
+        }
         None => Ok(None),
     }
 }
@@ -395,7 +456,7 @@ mod tests {
             .await
             .unwrap();
         let status = response.status();
-        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        let bytes = axum::body::to_bytes(response.into_body(), 2 * 1024 * 1024)
             .await
             .unwrap();
         (
@@ -1060,5 +1121,80 @@ mod tests {
             .map(|row| row["position"].as_i64().unwrap())
             .collect();
         assert_eq!(positions, [1, 0]);
+    }
+
+    #[tokio::test]
+    async fn windows_drive_order_identifier_resolves_case_and_slash_insensitively() {
+        let pool = crate::storage::memory().await.unwrap();
+        let app = mounted(pool.clone());
+        let a = "p:ferryx/C:/Users/Dev/RepoA";
+        let b = "p:ferryx/C:/Users/Dev/RepoB";
+        applied(&app, a, "ferryx", r"C:\Users\Dev\RepoA").await;
+        applied(&app, b, "ferryx", r"C:\Users\Dev\RepoB").await;
+
+        let body = json!({
+            "workspaceId": "ferryx",
+            "identifiers": [
+                "sidebar-worktree:ferryx:ferryx:c:/users/dev/repob",
+                "sidebar-worktree:ferryx:ferryx:c:/users/dev/repoa",
+            ],
+        });
+        let (status, model) = call(&app, "POST", "/order", &body.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{model}");
+        assert_eq!(rows_in(&model, "ferryx"), [b, a]);
+        assert_eq!(row_count(&pool).await, 2, "no duplicate rows created");
+    }
+
+    #[tokio::test]
+    async fn large_lifecycle_model_exceeding_64kib_round_trips() {
+        let pool = crate::storage::memory().await.unwrap();
+        let app = mounted(pool.clone());
+        let deep = "segment/".repeat(40);
+        let mut keys = Vec::new();
+        for idx in 0..220 {
+            keys.push(format!("p:ferryx/{deep}worktree-{idx:03}"));
+        }
+        let body = json!({ "workspaceId": "ferryx", "identifiers": keys });
+        let (status, model) = call(&app, "POST", "/order", &body.to_string()).await;
+        assert_eq!(status, StatusCode::OK);
+        let serialized_len = serde_json::to_vec(&model).unwrap().len();
+        assert!(
+            serialized_len > 64 * 1024,
+            "expected >64 KiB payload, got {serialized_len}"
+        );
+        assert_eq!(rows_in(&model, "ferryx").len(), 220);
+    }
+
+    #[tokio::test]
+    async fn windows_trailing_slash_managed_row_and_three_part_ssh_sortable_id_resolve_without_ghosts() {
+        let pool = crate::storage::memory().await.unwrap();
+        let app = mounted(pool.clone());
+        let group = "mach-air~ferryx";
+        let win_managed = "w:mach-win~ferryx/feat";
+        let win_stale_p = "p:mach-win~ferryx/c:/users/dev/repo";
+        let mac_root = "p:mach-air~ferryx/code/ferryx";
+        let ssh_managed = "w:ssh:box:ferryx/feat";
+
+        // Managed Windows row has trailing backslash + uppercase; stale `p:` has lowercase without slash.
+        applied(&app, win_managed, group, r"C:\Users\Dev\Repo\").await;
+        applied(&app, win_stale_p, group, "c:/users/dev/repo").await;
+        applied(&app, mac_root, group, "/code/ferryx").await;
+        applied(&app, ssh_managed, "ssh:box:ferryx", "/code/ferryx").await;
+
+        let body = json!({
+            "workspaceId": group,
+            "identifiers": [
+                format!("sidebar-worktree:{group}:ssh:box:ferryx:/code/ferryx"),
+                format!("sidebar-worktree:{group}:c:/users/dev/repo"),
+                format!("sidebar-worktree:{group}:mach-air~ferryx:/code/ferryx"),
+            ],
+        });
+        let (status, model) = call(&app, "POST", "/order", &body.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{model}");
+        let ordered = rows_in(&model, group);
+        assert_eq!(ordered, [ssh_managed, win_managed, mac_root]);
+        // No ghost row minted under `mach-air~ferryx` for either SSH or Windows, and the stale
+        // lowercase `p:` alias was converged/removed into `win_managed`.
+        assert_eq!(row_count(&pool).await, 3);
     }
 }

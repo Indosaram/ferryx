@@ -10,6 +10,7 @@ import {
   type TunnelView,
 } from "../../../lib/sshTunnels";
 import { Button } from "../../ui/button";
+import { ErrorNote } from "../../ui/ErrorNote";
 import { Input } from "../../ui/input";
 import { Label } from "../../ui/label";
 import { Switch } from "../../ui/switch";
@@ -46,6 +47,8 @@ export interface TunnelSectionError {
   /** The typed `details.reason`, when the refusal carried one. */
   reason: string | null;
   message: string;
+  /** The raw error detail shown only behind "Details". */
+  detail?: string | null;
 }
 
 export interface TunnelSaveConflict {
@@ -537,15 +540,16 @@ function SshTunnelsBody(props: SshTunnelsEditorProps) {
       {draft?.id === null ? form : null}
 
       {error ? (
-        <p
-          role="alert"
+        <div
           data-testid="ssh-tunnels-error"
           data-code={error.code}
           data-reason={error.reason ?? ""}
-          className="break-words text-[13px] text-destructive"
         >
-          {error.message}
-        </p>
+          <ErrorNote
+            error={{ text: error.message, detail: error.detail ?? null }}
+            className="text-[13px]"
+          />
+        </div>
       ) : null}
 
       {conflict ? (

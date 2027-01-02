@@ -5,9 +5,11 @@ import { invoke } from "@tauri-apps/api/core";
 import { emit as emitTauri, listen as listenTauri } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { currentWindowLabel, isDesktopRuntime } from "@/lib/windowIdentity";
-import { useToast } from "../components/ui/Toast";
+import { errorToastMessage, useToast } from "../components/ui/Toast";
 import type { ComposeInitPayload } from "../events";
 import i18next from "i18next";
+
+class PopoutInitTimeoutError extends Error {}
 
 export type { ComposeInitPayload };
 
@@ -433,9 +435,7 @@ export function usePopoutWindow() {
           });
           return true;
         } catch (err) {
-          const message =
-            err instanceof Error ? err.message : i18next.t("compose.popoutOpenFailed");
-          toast("error", message);
+          toast("error", errorToastMessage(err, i18next.t("compose.popoutOpenFailed")));
           return false;
         }
       }
@@ -464,7 +464,7 @@ export function usePopoutWindow() {
             unlistenFn?.();
             if (pingTimer) clearTimeout(pingTimer);
             await closePopout(label);
-            reject(new Error(i18next.t("compose.popoutInitFailed")));
+            reject(new PopoutInitTimeoutError(i18next.t("compose.popoutInitFailed")));
           }, 10000);
 
           pingTimer = setTimeout(() => {
@@ -485,9 +485,11 @@ export function usePopoutWindow() {
         await emitComposeInit(label, initPayload);
         return true;
       } catch (err) {
-        const message =
-          err instanceof Error ? err.message : i18next.t("compose.popoutOpenFailed");
-        toast("error", message);
+        const lead =
+          err instanceof PopoutInitTimeoutError
+            ? err.message
+            : i18next.t("compose.popoutOpenFailed");
+        toast("error", errorToastMessage(err, lead));
         return false;
       }
     },

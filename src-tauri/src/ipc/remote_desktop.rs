@@ -166,6 +166,20 @@ pub mod commands {
     }
 
     #[tauri::command]
+    pub async fn cmd_rd_take_control(
+        rd_session_id: String,
+    ) -> Result<ferryx_rd_viewer::commands::RdTakeControlResult, IpcError> {
+        ferryx_rd_viewer::commands::take_control(rd_session_id).await
+    }
+
+    #[tauri::command]
+    pub async fn cmd_rd_release_control(
+        rd_session_id: String,
+    ) -> Result<ferryx_rd_viewer::commands::RdReleaseControlResult, IpcError> {
+        ferryx_rd_viewer::commands::release_control(rd_session_id).await
+    }
+
+    #[tauri::command]
     pub async fn cmd_rd_special_key(
         rd_session_id: String,
         action: RdSpecialKeyAction,

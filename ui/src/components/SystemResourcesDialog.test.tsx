@@ -342,12 +342,24 @@ describe("SystemResourcesDialog", () => {
     expect(screen.getAllByText("—").length).toBeGreaterThan(0);
   });
 
-  it("shows the daemon's failure without discarding the last reading", async () => {
+  it("shows a reconnecting spinner when the background service is out of touch", async () => {
     fetchSystemResources.mockRejectedValue({ code: "DAEMON_UNAVAILABLE", message: "background service unreachable" });
     render(<SystemResourcesDialog onClose={() => undefined} />);
 
+    const status = await screen.findByTestId("supervisor-reconnecting");
+    expect(status).toHaveTextContent("Reconnecting…");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(status).not.toHaveTextContent("background service unreachable");
+  });
+
+  it("shows a plain error note with details for non-connection resource failures", async () => {
+    fetchSystemResources.mockRejectedValue({ code: "PERMISSION_DENIED", message: "raw EACCES detail" });
+    render(<SystemResourcesDialog onClose={() => undefined} />);
+
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("background service unreachable");
+    expect(alert).toHaveTextContent("Couldn't read system resources.");
+    expect(alert).toHaveTextContent("Ferryx doesn't have permission to do that.");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("PERMISSION_DENIED: raw EACCES detail");
   });
 
   it("re-asks the daemon on its sample interval while open and stops after unmount", async () => {
@@ -779,7 +791,8 @@ describe("SystemResourcesDialog placement metrics", () => {
     expect(failures).toHaveLength(1);
     expect(failures[0]).toHaveAttribute("data-host-id", "h-win");
     expect(failures[0]).toHaveAttribute("data-code", "OFFLINE");
-    expect(failures[0]).toHaveTextContent("maho-win: OFFLINE");
+    expect(failures[0]).toHaveTextContent("maho-win: That computer is offline.");
+    expect(failures[0]).not.toHaveTextContent("OFFLINE");
     expect(summary).toHaveTextContent("Updated: This machine, omarchy");
     expect(summary).not.toHaveTextContent("host offline");
     expect(win).toHaveAttribute("aria-checked", "true");
@@ -806,7 +819,7 @@ describe("SystemResourcesDialog placement metrics", () => {
       />,
     );
     const pool = await screen.findByTestId("cloud-pool");
-    expect(pool).toHaveTextContent("1 active lease · read-only");
+    expect(pool).toHaveTextContent("1 active cloud host · read-only");
     expect(screen.getByTestId("cloud-pool-lease").textContent).toBe("vultr-1 · t-9");
     expect(pool.querySelector("button")).toBeNull();
   });

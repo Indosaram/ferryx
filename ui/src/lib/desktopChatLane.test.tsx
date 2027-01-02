@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, renderHook } from "@testing-library/react";
 import { DESKTOP_CHAT_REFRESH_FAILED, desktopChatTransportFrom, type DesktopChatHandlers } from "./desktopChat";
-import { CHAT_NO_AGENT, CHAT_NO_READER } from "./chatHostRefusal";
+import { chatNoAgentText, chatNoReaderText } from "./chatHostRefusal";
 import {
   DESKTOP_CHAT_FILE_CAPABILITY,
   describeFileRefusal,
@@ -88,7 +88,8 @@ describe("desktopChatLane staged file delivery", () => {
     await act(async () => { await result.current.attachFiles([file]); });
     expect(result.current.attachError).toBeInstanceOf(ReferenceFileError);
     expect(result.current.attachError?.code).toBe("UNSUPPORTED");
-    expect(result.current.attachError?.message).toContain(DESKTOP_CHAT_FILE_CAPABILITY);
+    expect(result.current.attachError?.message).toContain("Update Ferryx on that computer");
+    expect(result.current.attachError?.message).not.toContain(DESKTOP_CHAT_FILE_CAPABILITY);
     expect(result.current.draft).toBe("Read this");
     expect(result.current.send(result.current.draft)).toBe(false);
     expect(stage).not.toHaveBeenCalled();
@@ -101,7 +102,7 @@ describe("desktopChatLane staged file delivery", () => {
     await act(async () => { await result.current.attachFiles([file]); });
     expect(result.current.attachError).toBeInstanceOf(ReferenceFileError);
     expect(result.current.attachError?.code).toBe("UNSUPPORTED");
-    expect(result.current.attachError?.message).toContain("no file staging route");
+    expect(result.current.attachError?.message).toContain("Files can't be attached in local chat yet.");
     expect(result.current.draft).toBe("Read this");
     expect(result.current.send(result.current.draft)).toBe(false);
     expect(stage).not.toHaveBeenCalled();
@@ -296,7 +297,7 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
 
     agent = false;
     await act(async () => { await result.current.send("still there?"); });
-    expect(result.current.warnings).toContain(CHAT_NO_AGENT);
+    expect(result.current.warnings).toContain(chatNoAgentText());
     expect(result.current.draft).toBe("still there?");
   });
 
@@ -320,7 +321,7 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
       session, activityState: null, identity: { hostId: "local" }, transport, visible: false, pollMs: 0,
     }), { initialProps: { session: pane(null) } });
     await act(async () => { await result.current.refresh(); });
-    expect(result.current.warnings).toEqual([CHAT_NO_READER]);
+    expect(result.current.warnings).toEqual([chatNoReaderText()]);
     expect(history).not.toHaveBeenCalled();
     rerender({ session: pane("claude") });
     await act(async () => { await result.current.refresh(); });
@@ -374,14 +375,15 @@ describe("desktopChatLane follow-up queue, controls, and workspace files", () =>
     expect(result.current.warnings).toContain(SEND_QUEUE_UNSUPPORTED);
   });
 
-  it("shows the host's own reason for a refusal that is not a missing queue", async () => {
+  it("shows a plain user-facing message for a queue refusal that is not a missing queue", async () => {
     const { result } = queueLane(vi.fn<NonNullable<DesktopChatHandlers["queue"]>>(async (request) =>
       request.params.action === "list"
         ? { ok: true, data: { rows: [] } }
         : { ok: false, code: "UNSUPPORTED", message: "start an agent first" }));
     await vi.waitFor(() => expect(result.current.composerCapabilities?.followUp.queue).toBe(true));
     await act(async () => { result.current.queueMessage("keep me"); });
-    expect(result.current.warnings).toContain("start an agent first");
+    expect(result.current.warnings.some((warning) => warning.includes("Couldn't update the message queue."))).toBe(true);
+    expect(result.current.warnings).not.toContain("start an agent first");
     expect(result.current.warnings).not.toContain(SEND_QUEUE_UNSUPPORTED);
   });
 

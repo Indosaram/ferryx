@@ -16,7 +16,9 @@ import {
 } from "lucide-react";
 import type { DagNodeSnapshot } from "../../lib/dagTypes";
 import { dagReadNodeArtifact } from "../../lib/tauri";
+import { plainError, type PlainError } from "../../lib/userFacingError";
 import { tokenUsageChartHeight, tokenUsageRows } from "../charts/tokenUsage";
+import { ErrorNote } from "../ui/ErrorNote";
 import { formatRouteText, getNodeStateGlyph } from "./dagViewUtils";
 
 // Recharts loads only when a node's stats tab has a token breakdown to draw.
@@ -71,7 +73,7 @@ export function DagNodeInspector({
   const [activeTab, setActiveTab] = useState<TabType>("artifact");
   const [artifactContent, setArtifactContent] = useState<string | null>(null);
   const [artifactLoading, setArtifactLoading] = useState(false);
-  const [artifactError, setArtifactError] = useState<string | null>(null);
+  const [artifactError, setArtifactError] = useState<PlainError | null>(null);
   const [copiedTab, setCopiedTab] = useState<string | null>(null);
   const artifactIsRemote = isRemoteDagProjectKey(projectPath);
 
@@ -107,7 +109,7 @@ export function DagNodeInspector({
       })
       .catch((err: unknown) => {
         if (active) {
-          setArtifactError(err instanceof Error ? err.message : String(err));
+          setArtifactError(plainError(err, "Couldn't load this deliverable."));
           setArtifactLoading(false);
         }
       });
@@ -235,8 +237,7 @@ export function DagNodeInspector({
           className={`flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
             activeTab === "artifact"
               ? "border-primary text-foreground"
-              : "border-transparent text-muted-foreground hover:text-foreground"
-          }`}
+              : "border-transparent text-muted-foreground hover:text-foreground"}`}
         >
           <FileText className="size-3.5" />
           <span>Deliverable</span>
@@ -250,8 +251,7 @@ export function DagNodeInspector({
           className={`flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
             activeTab === "prompt"
               ? "border-primary text-foreground"
-              : "border-transparent text-muted-foreground hover:text-foreground"
-          }`}
+              : "border-transparent text-muted-foreground hover:text-foreground"}`}
         >
           <Terminal className="size-3.5" />
           <span>Prompt</span>
@@ -265,8 +265,7 @@ export function DagNodeInspector({
           className={`flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
             activeTab === "stats"
               ? "border-primary text-foreground"
-              : "border-transparent text-muted-foreground hover:text-foreground"
-          }`}
+              : "border-transparent text-muted-foreground hover:text-foreground"}`}
         >
           <Activity className="size-3.5" />
           <span>Stats</span>
@@ -281,8 +280,7 @@ export function DagNodeInspector({
             className={`flex items-center gap-1.5 border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
               activeTab === "error"
                 ? "border-rose-500 text-rose-500"
-                : "border-transparent text-rose-400/80 hover:text-rose-500"
-            }`}
+                : "border-transparent text-rose-400/80 hover:text-rose-500"}`}
           >
             <AlertCircle className="size-3.5" />
             <span>Error</span>
@@ -337,9 +335,10 @@ export function DagNodeInspector({
                 ) : artifactLoading ? (
                   <div className="py-8 text-center text-muted-foreground">Loading artifact...</div>
                 ) : artifactError ? (
-                  <div className="rounded-md border border-rose-500/30 bg-rose-500/10 p-3 text-rose-400">
-                    Failed to load artifact: {artifactError}
-                  </div>
+                  <ErrorNote
+                    error={artifactError}
+                    className="rounded-md border border-rose-500/30 bg-rose-500/10 p-3"
+                  />
                 ) : artifactContent ? (
                   <pre className="overflow-x-auto rounded-md border border-border/60 bg-card p-3 font-mono text-[11px] leading-relaxed text-foreground whitespace-pre-wrap select-text">
                     {artifactContent}
@@ -497,19 +496,16 @@ export function DagNodeInspector({
           <div className="space-y-3">
             {node.error ? (
               <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="font-mono text-xs font-semibold text-rose-500">
-                    {node.error.code}
-                  </span>
-                  {node.error.at && (
+                {node.error.at && (
+                  <div className="flex justify-end">
                     <span className="font-mono text-[10px] text-muted-foreground">
                       {node.error.at}
                     </span>
-                  )}
-                </div>
-                <div className="rounded bg-background/60 p-2.5 font-mono text-[11px] leading-relaxed text-rose-400 whitespace-pre-wrap select-text">
-                  {node.error.message}
-                </div>
+                  </div>
+                )}
+                <ErrorNote
+                  error={plainError(node.error, "This step failed.")}
+                />
               </div>
             ) : (
               <div className="py-12 text-center text-muted-foreground">

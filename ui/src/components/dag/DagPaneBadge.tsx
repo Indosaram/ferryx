@@ -82,6 +82,19 @@ function GraphGlyph(): JSX.Element {
   );
 }
 
+function describeDagWatchFailure(code: string): string {
+  switch (code) {
+    case "helper_missing":
+    case "capability_missing":
+      return "Task graph updates aren't supported on that computer. Update Ferryx on that computer.";
+    case "authentication":
+      return "Couldn't authenticate to watch task graph updates on that computer.";
+    case "unavailable":
+    default:
+      return "Task graph updates are unavailable right now.";
+  }
+}
+
 export function DagPaneBadge({
   projectPath,
   workspaceId,
@@ -169,6 +182,7 @@ export function DagPaneBadge({
 
   if (run === null) {
     if (!watchFailure) return null;
+    const watchFailureText = describeDagWatchFailure(watchFailure.code);
     // The stream stopped for good (helper/capability/auth/unavailable) - say so instead of
     // showing nothing, which is indistinguishable from "no runs yet".
     return (
@@ -177,8 +191,8 @@ export function DagPaneBadge({
           role="status"
           data-testid="dag-watch-failure"
           data-code={watchFailure.code}
-          aria-label={`DAG stream unavailable: ${watchFailure.code}`}
-          title={watchFailure.message}
+          aria-label={watchFailureText}
+          title={watchFailureText}
           className="flex size-5 items-center justify-center rounded-md border border-amber-400/50 bg-zinc-900/85 text-[11px] font-semibold text-amber-300 shadow-[0_0_10px_rgb(251_191_36_/_0.30)] backdrop-blur-sm"
         >
           !
@@ -187,18 +201,20 @@ export function DagPaneBadge({
     );
   }
 
+  const watchFailureText = watchFailure ? describeDagWatchFailure(watchFailure.code) : null;
+
   return (
     <div
       className="no-drag absolute bottom-0 right-5 z-30"
       data-testid="dag-pane-badge"
     >
-      {watchFailure ? (
+      {watchFailure && watchFailureText ? (
         <span
           role="status"
           data-testid="dag-watch-failure"
           data-code={watchFailure.code}
-          aria-label={`DAG stream unavailable: ${watchFailure.code}`}
-          title={watchFailure.message}
+          aria-label={watchFailureText}
+          title={watchFailureText}
           className="mr-1 inline-flex size-5 items-center justify-center rounded-md border border-amber-400/50 bg-zinc-900/85 text-[11px] font-semibold text-amber-300 shadow-[0_0_10px_rgb(251_191_36_/_0.30)] backdrop-blur-sm"
         >
           !
@@ -262,8 +278,7 @@ export function DagPaneBadge({
                                 className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs transition-colors ${
                                   isSelected
                                     ? "bg-accent font-medium text-foreground shadow-sm"
-                                    : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"
-                                }`}
+                                    : "text-muted-foreground hover:bg-accent/50 hover:text-foreground"}`}
                               >
                                 <span
                                   className="truncate max-w-[240px]"

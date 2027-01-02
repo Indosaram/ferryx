@@ -396,6 +396,17 @@ fn is_clear_envelope(envelope: &crate::push_seal::SealedEnvelope) -> bool {
     envelope.kind == CLEAR_ENVELOPE_KIND
 }
 
+/// Where the replay ledger lives: the App Group container shared with the notification extension,
+/// or the app's own sandbox when the signing profile does not grant the group. Without the group
+/// the extension cannot read the shared ledger either, so the app is its only reader.
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+fn ledger_container(
+    app_group: Option<std::path::PathBuf>,
+    home: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    app_group.or_else(|| Some(home?.join("Library/Application Support")))
+}
+
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 fn shared_ledger_path_in(container: &std::path::Path) -> std::path::PathBuf {
     container.join(SEQ_LEDGER_RELATIVE_PATH)
@@ -551,9 +562,9 @@ pub async fn cmd_mobile_reset_push_seq_ledger(grant: String) -> Result<(), Strin
     #[cfg(target_os = "ios")]
     {
         tauri::async_runtime::spawn_blocking(move || {
-            // SAFETY: queries Foundation's shared App Group container URL.
-            let Some(ledger_path) = (unsafe { ios::shared_ledger_path() }) else {
-                return Err("shared App Group container unavailable".to_string());
+            // SAFETY: `ledger_path` only queries Foundation for the App Group container URL.
+            let Some(ledger_path) = (unsafe { ios::ledger_path() }) else {
+                return Err("push ledger directory unavailable".to_string());
             };
             reset_ledger_grant_at_path(&ledger_path, &grant)
         })
@@ -921,9 +932,9 @@ mod ios {
             }
             return;
         }
-        // SAFETY: queries Foundation's shared App Group container URL.
-        let Some(ledger_path) = (unsafe { shared_ledger_path() }) else {
-            record_launch_note("silent clear rejected: app group container unavailable");
+        // SAFETY: `ledger_path` only queries Foundation for the App Group container URL.
+        let Some(ledger_path) = (unsafe { ledger_path() }) else {
+            record_launch_note("silent clear rejected: ledger directory unavailable");
             unsafe {
                 finish_unhandled_remote_notification(this, cmd, application, user_info, completion);
             }
@@ -1042,7 +1053,13 @@ mod ios {
         serde_json::from_slice(&nsdata_bytes(&data)).ok()
     }
 
-    pub(super) unsafe fn shared_ledger_path() -> Option<std::path::PathBuf> {
+    pub(super) unsafe fn ledger_path() -> Option<std::path::PathBuf> {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        super::ledger_container(app_group_container(), home)
+            .map(|container| super::shared_ledger_path_in(&container))
+    }
+
+    unsafe fn app_group_container() -> Option<std::path::PathBuf> {
         let fm_class = AnyClass::get(c"NSFileManager")?;
         let fm: Option<objc2::rc::Retained<AnyObject>> = objc2::msg_send![fm_class, defaultManager];
         let fm = fm?;
@@ -1054,10 +1071,7 @@ mod ios {
         let url = url?;
         let path: Option<objc2::rc::Retained<objc2_foundation::NSString>> =
             objc2::msg_send![&*url, path];
-        let path = path?;
-        Some(super::shared_ledger_path_in(std::path::Path::new(
-            &path.to_string(),
-        )))
+        Some(std::path::PathBuf::from(path?.to_string()))
     }
 
     fn load_keychain_seal_key_item(
@@ -1707,6 +1721,18 @@ mod tests {
     fn hex_token_is_lowercase_and_doubles_the_length() {
         assert_eq!(hex_token(&[0x00, 0x0f, 0xa1, 0xff]), "000fa1ff");
         assert_eq!(hex_token(&[0u8; 32]).len(), 64);
+    }
+
+    #[test]
+    fn the_ledger_falls_back_to_the_app_sandbox_without_an_app_group() {
+        let home = Some(std::path::PathBuf::from("/home"));
+        let group = Some(std::path::PathBuf::from("/group"));
+        assert_eq!(ledger_container(group.clone(), home.clone()), group);
+        assert_eq!(
+            ledger_container(None, home),
+            Some("/home/Library/Application Support".into())
+        );
+        assert_eq!(ledger_container(None, None), None);
     }
 
     #[test]

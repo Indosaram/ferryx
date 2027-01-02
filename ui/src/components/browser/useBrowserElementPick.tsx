@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 
-import { describeBrowserError } from "../../lib/browserErrorText";
+import { plainBrowserError } from "../../lib/browserErrorText";
 import {
   deliverDesignFeedback,
   finishBrowserElementPick,
@@ -13,6 +13,7 @@ import {
   type BrowserSnapshotCapability,
   type DesignFeedbackTarget,
 } from "../../lib/browserTauri";
+import type { PlainError } from "../../lib/userFacingError";
 import { BrowserDesignFeedbackPopover } from "../BrowserDesignFeedbackPopover";
 
 /** A failed pick step names the action; `null` clears an earlier failure. */
@@ -45,7 +46,7 @@ export function useBrowserElementPick({ browserId, designFeedbackTargets, onFail
   const [picking, setPicking] = useState(pickingProp ?? false);
   const [designSnapshot, setDesignSnapshot] = useState<BrowserDesignSnapshot | null>(null);
   const [designSending, setDesignSending] = useState(false);
-  const [designError, setDesignError] = useState<string | null>(null);
+  const [designError, setDesignError] = useState<PlainError | null>(null);
   const onFailureRef = useRef(onFailure);
   onFailureRef.current = onFailure;
 
@@ -169,7 +170,11 @@ export function useBrowserElementPick({ browserId, designFeedbackTargets, onFail
           .then(() => { setDesignSnapshot(null); setDesignSending(false); })
           .catch((error: unknown) => {
             setDesignError(
-              `Design feedback failed: ${describeBrowserError(error, { context: "Design feedback", privateTab })}`,
+              plainBrowserError(error, {
+                lead: "Couldn't send design feedback.",
+                context: "Design feedback",
+                privateTab,
+              }),
             );
             setDesignSending(false);
           });
