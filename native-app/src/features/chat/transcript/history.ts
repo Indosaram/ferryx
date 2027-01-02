@@ -24,7 +24,7 @@ export type ChatState = {
   readonly phase: "opening" | "shown";
   readonly entries: readonly Entry[];
   /** The newest page, for what it says besides its turns. */
-  readonly page: Pick<HistoryPage, "availability" | "source" | "unavailableReason" | "composer" | "generation" | "turns"> | null;
+  readonly page: HistoryPage | null;
   /** From the phone's own copy; nothing was read from the computer since. */
   readonly stored: boolean;
   readonly older: "none" | "more" | "loading";

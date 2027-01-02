@@ -658,6 +658,7 @@ export const strings = {
         ].filter(Boolean).join(" "),
       more: "Load more",
       openSession: "Open session",
+      back: "Back to the results",
       closed: "This conversation is not open in a session, and a closed one can't be continued from the phone.",
       loading: "Loading conversation",
       readFailed: "Couldn't load that conversation.",

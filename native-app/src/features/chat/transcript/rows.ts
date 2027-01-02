@@ -150,7 +150,7 @@ function agentRows(entry: Entry, options: RowOptions, newest: boolean, last: boo
   return rows;
 }
 
-function activityOf(entry: Entry | undefined, waiting: boolean): Activity {
+export function activityOf(entry: Entry | undefined, waiting: boolean): Activity {
   if (waiting) return "waiting";
   const part = entry?.role === "assistant" ? entry.parts.at(-1) : undefined;
   if (part && runs(part)) return "tool";

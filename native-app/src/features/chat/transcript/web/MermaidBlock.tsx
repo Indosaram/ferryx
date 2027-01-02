@@ -1,10 +1,10 @@
 import { memo, useState } from "react";
-import { Modal, StyleSheet, View } from "react-native";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { StyleSheet, View } from "react-native";
 
 import { strings } from "../../../../strings";
-import { IconButton, radius, space, Text, useTheme } from "../../../../ui";
+import { radius, space, Text, useTheme } from "../../../../ui";
 import { packed } from "../generated/mermaidPage";
+import { Overlay } from "../Overlay";
 import { CodeBlock } from "../markdown/CodeBlock";
 import { IconAction } from "../parts/IconAction";
 import { WebBlock } from "./WebBlock";
@@ -14,7 +14,6 @@ const GUESS = 260;
 /** A diagram, or the text it is made of. One that cannot be drawn shows its text and says why. */
 export const MermaidBlock = memo(function MermaidBlock({ source }: { source: string }) {
   const { colors } = useTheme();
-  const insets = useSafeAreaInsets();
   const [view, setView] = useState<"diagram" | "source" | "failed">("diagram");
   const [large, setLarge] = useState(false);
   const say = strings.chat.diagram;
@@ -34,14 +33,7 @@ export const MermaidBlock = memo(function MermaidBlock({ source }: { source: str
         )}
       </View>
       {view === "diagram" ? <View style={styles.drawing}>{drawing(false)}</View> : <CodeBlock code={source} language="mermaid" />}
-      <Modal visible={large} animationType="fade" onRequestClose={() => setLarge(false)} supportedOrientations={["portrait", "landscape"]}>
-        <View style={[styles.large, { backgroundColor: colors.screen, paddingTop: insets.top, paddingBottom: insets.bottom }]}>
-          <View style={styles.close}>
-            <IconButton icon="close" label={strings.chat.close} onPress={() => setLarge(false)} />
-          </View>
-          {drawing(true)}
-        </View>
-      </Modal>
+      {large ? <Overlay full title={say.title} onClose={() => setLarge(false)}>{drawing(true)}</Overlay> : null}
     </View>
   );
 });
@@ -51,6 +43,4 @@ const styles = StyleSheet.create({
   bar: { flexDirection: "row", alignItems: "center", paddingLeft: space.m },
   name: { flex: 1 },
   drawing: { padding: space.s },
-  large: { flex: 1 },
-  close: { alignItems: "flex-end" },
 });

@@ -11,6 +11,7 @@ config.watchFolders = [...config.watchFolders, path.join(__dirname, "../ui/src")
 config.resolver.nodeModulesPaths = [path.join(__dirname, "node_modules")];
 // A hook out there must use the React of this app, also where ui/node_modules has its own.
 config.resolver.resolveRequest = (context, name, platform) =>
-  context.resolveRequest(name === "react" || name.startsWith("react/") ? { ...context, originModulePath: __filename } : context, name, platform);
+  // The markdown parser brings it along for HTML, which the app does not make: its pages draw the formulas.
+  name === "katex" ? { type: "empty" } : context.resolveRequest(name === "react" || name.startsWith("react/") ? { ...context, originModulePath: __filename } : context, name, platform);
 
 module.exports = config;

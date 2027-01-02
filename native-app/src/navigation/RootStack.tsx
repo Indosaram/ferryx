@@ -4,6 +4,7 @@ import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import { usePhoneData, useSignedIn } from "../features/account/AccountProvider";
 import { type AccountParams, useAccountScreens, useSignInScreens } from "../features/account/screens";
 import { type BrowserParams, useBrowserScreens } from "../features/browser/screens";
+import { ChatPane } from "../features/chat/transcript/ChatPane";
 import { type FilesParams, useFileScreens } from "../features/files/screens";
 import { type PreviewParams, usePreviewScreens } from "../features/preview/screens";
 import { type MachineParams, useMachineScreens } from "../features/machines/screens";
@@ -19,8 +20,8 @@ export type RootStackParamList = GalleryParams & AccountParams & MachineParams &
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
-/** What shows an open session: plan todo 14 adds `terminal`, todo 15 adds `chat`. */
-const SESSION: WorktreeScreensOptions = {};
+/** What shows an open session: plan todo 14 adds `terminal`. */
+const SESSION: WorktreeScreensOptions = { contents: { chat: ChatPane } };
 
 /** Signed out, the app starts with the sign-in; signed in, with the worktrees of all computers. `notices`: what the start could not carry over. */
 export function RootStack({ notices }: { notices: readonly string[] }) {
