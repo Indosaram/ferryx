@@ -114,6 +114,40 @@ fn text<'a>(payload: &'a Value, camel: &str, snake: &str) -> Option<&'a str> {
         .filter(|t| !t.is_empty())
 }
 
+/// Whether an antigravity hook payload belongs to a child (subagent / workflow / swarm worker)
+/// conversation rather than the pane's root conversation.
+fn antigravity_is_child_payload(payload: &Value) -> bool {
+    let conv = text(payload, "conversationId", "conversation_id");
+    if let Some(parent) = text(payload, "parentConversationId", "parent_conversation_id") {
+        if conv != Some(parent) {
+            return true;
+        }
+    }
+    if let (Some(root), Some(conv)) = (
+        text(payload, "rootConversationId", "root_conversation_id"),
+        conv,
+    ) {
+        if root != conv {
+            return true;
+        }
+    }
+    // Fallback for older agy versions or worker conversations whose hook payload omits
+    // `parentConversationId`/`rootConversationId`: check the sibling `conversation_summaries.db`.
+    if let (Some(conv), Some(path)) = (
+        conv,
+        text(payload, "transcriptPath", "transcript_path")
+            .or_else(|| text(payload, "artifactDirectoryPath", "artifact_directory_path")),
+    ) {
+        if let Some(store_root) = crate::agent_discovery::antigravity_store_root_from_path(path) {
+            if crate::agent_discovery::antigravity_is_child_conversation_in_store(&store_root, conv)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Whether an event whose candidate state is [`state_for`] actually reports for this payload.
 ///
 /// Three measured events carry their meaning in a field rather than in their name, so the table
@@ -129,6 +163,10 @@ pub fn payload_reports(agent: &str, event: &str, payload: &Value) -> bool {
         ("grok", "Notification") => {
             text(payload, "notificationType", "notification_type") == Some("permission_prompt")
         }
+        // One agy hooks.json serves the pane's root conversation and its subagents/workers alike.
+        // Reporting a child conversation under the parent pane's `FERRYX_SESSION_ID` overwrites
+        // the pane's `providerSession` with the child id and confuses the pane's state.
+        ("antigravity", _) if antigravity_is_child_payload(payload) => false,
         // agy raises Stop at the end of every invocation, including ones another invocation
         // follows. Only `fullyIdle` means the pane is back with the user (local-2.md).
         ("antigravity", "Stop") => payload.get("fullyIdle").and_then(Value::as_bool) == Some(true),
@@ -1626,5 +1664,136 @@ mod shared_tests {
             over_tcp.as_object_mut().unwrap().remove("token");
             assert_eq!(over_tcp, report, "{name}");
         }
+    }
+
+    #[test]
+    fn antigravity_child_hook_payloads_do_not_report() {
+        let root = "11111111-1111-4111-8111-111111111111";
+        let child = "22222222-2222-4222-8222-222222222222";
+        for (event, fixture_name) in [
+            ("SessionStart", "antigravity-SessionStart"),
+            ("PreInvocation", "antigravity-PreInvocation"),
+            ("Stop", "antigravity-Stop"),
+        ] {
+            let mut with_parent: Value = serde_json::from_str(fixture(fixture_name)).unwrap();
+            with_parent["conversationId"] = Value::from(child);
+            with_parent["parentConversationId"] = Value::from(root);
+            assert!(
+                prepare(
+                    "antigravity",
+                    event,
+                    with_parent.to_string().as_bytes(),
+                    &socket_env
+                )
+                .is_none(),
+                "{event} with parentConversationId must not report"
+            );
+
+            let mut with_snake_parent: Value = serde_json::from_str(fixture(fixture_name)).unwrap();
+            with_snake_parent["conversationId"] = Value::from(child);
+            with_snake_parent["parent_conversation_id"] = Value::from(root);
+            assert!(
+                prepare(
+                    "antigravity",
+                    event,
+                    with_snake_parent.to_string().as_bytes(),
+                    &socket_env
+                )
+                .is_none(),
+                "{event} with parent_conversation_id must not report"
+            );
+
+            let mut with_root_only: Value = serde_json::from_str(fixture(fixture_name)).unwrap();
+            with_root_only["conversationId"] = Value::from(child);
+            with_root_only["parentConversationId"] = Value::from("");
+            with_root_only["rootConversationId"] = Value::from(root);
+            assert!(
+                prepare(
+                    "antigravity",
+                    event,
+                    with_root_only.to_string().as_bytes(),
+                    &socket_env
+                )
+                .is_none(),
+                "{event} with differing rootConversationId must not report"
+            );
+
+            // Top-level conversation with matching rootConversationId and empty parent still reports.
+            let mut root_payload: Value = serde_json::from_str(fixture(fixture_name)).unwrap();
+            root_payload["conversationId"] = Value::from(root);
+            root_payload["parentConversationId"] = Value::from("");
+            root_payload["rootConversationId"] = Value::from(root);
+            let (_, line) = prepare(
+                "antigravity",
+                event,
+                root_payload.to_string().as_bytes(),
+                &socket_env,
+            )
+            .unwrap_or_else(|| panic!("{event} for root conversation must report"));
+            let report: Value = serde_json::from_str(line.trim_end()).unwrap();
+            assert_eq!(report["providerSession"]["id"], root);
+        }
+    }
+
+    #[test]
+    fn antigravity_child_hook_falls_back_to_summaries_db_when_parent_fields_absent() {
+        let dir = tempfile::tempdir().expect("temp home");
+        let store = dir.path().join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&store).expect("store dir");
+        let conn =
+            rusqlite::Connection::open(store.join("conversation_summaries.db")).expect("open db");
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                spawner_conversation_id TEXT NOT NULL DEFAULT '',
+                non_top_level NUMERIC NOT NULL DEFAULT 0
+            );",
+        )
+        .expect("create table");
+        let root = "11111111-1111-4111-8111-111111111111";
+        let worker = "22222222-2222-4222-8222-222222222222";
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, '', '', 0), (?2, '', ?1, 1)",
+            rusqlite::params![root, worker],
+        )
+        .expect("insert rows");
+        drop(conn);
+
+        let transcript = |id: &str| {
+            store
+                .join(format!(
+                    "brain/{id}/.system_generated/logs/transcript_full.jsonl"
+                ))
+                .to_string_lossy()
+                .into_owned()
+        };
+        let worker_payload = serde_json::json!({
+            "conversationId": worker,
+            "transcriptPath": transcript(worker),
+            "fullyIdle": true,
+        });
+        assert!(prepare(
+            "antigravity",
+            "Stop",
+            worker_payload.to_string().as_bytes(),
+            &socket_env,
+        )
+        .is_none());
+
+        let root_payload = serde_json::json!({
+            "conversationId": root,
+            "transcriptPath": transcript(root),
+            "fullyIdle": true,
+        });
+        let (_, line) = prepare(
+            "antigravity",
+            "Stop",
+            root_payload.to_string().as_bytes(),
+            &socket_env,
+        )
+        .expect("root Stop must report");
+        let report: Value = serde_json::from_str(line.trim_end()).unwrap();
+        assert_eq!(report["providerSession"]["id"], root);
     }
 }
