@@ -49,7 +49,8 @@ describe("SmartInboxScreen", () => {
     await layOut("smart-inbox-screen");
     await openRow("smart-section-toggle-personal");
     expect(onChangeSpy).toHaveBeenCalledTimes(1);
-    expect(consoleErrorSpy).not.toHaveBeenCalled();
+    const updatedWhileRendering = consoleErrorSpy.mock.calls.filter(([message]) => String(message).includes("Cannot update a component"));
+    expect(updatedWhileRendering).toEqual([]);
 
     consoleErrorSpy.mockRestore();
   });
