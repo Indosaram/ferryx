@@ -1993,6 +1993,16 @@ impl PtyManager {
                         PtySessionState::Starting | PtySessionState::Running => {}
                     }
 
+                    // A held or exported session's reader is parked: finalizing its exit or
+                    // receiver drop now would call `close_io` -> `release_paused_reader`, ending
+                    // the reader before it can drain the last lines (or on the predecessor, before
+                    // knowing whether the handover commits or aborts). `resume_paused_readers`
+                    // clears the pause and wakes the watcher so any pending exit is handled once
+                    // the reader is free to drain.
+                    if session.is_pause_requested() {
+                        continue;
+                    }
+
                     match session.poll_exit_code() {
                         Ok(Some(code)) => {
                             tearing_down.insert(key);
@@ -4581,6 +4591,37 @@ mod tests {
         succ_pump.abort();
     }
 
+    async fn poll_master_readable(fd: std::os::unix::io::RawFd, timeout: Duration) -> bool {
+        tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                let timeout_ms = remaining
+                    .as_millis()
+                    .min(libc::c_int::MAX as u128) as libc::c_int;
+                let mut pending = libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut pending, 1, timeout_ms) };
+                if ready > 0 {
+                    return (pending.revents & libc::POLLIN) != 0;
+                }
+                if ready < 0
+                    && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                {
+                    return false;
+                }
+            }
+        })
+        .await
+        .expect("poll master readability")
+    }
+
     /// A handover that is not committed leaves the session with the predecessor, and with it all the
     /// session printed while the successor held it.
     #[tokio::test]
@@ -4600,10 +4641,28 @@ mod tests {
         let mut taken = successor
             .adopt_transferred_session_held(master, snapshot)
             .expect("adopt session");
+        let adopted = successor
+            .get_session(&session_id)
+            .expect("adopted session");
         // Printed while the successor holds the session: the terminal echoes it at once.
         successor
             .write_input(&session_id, b"held\n")
             .expect("write to cat");
+        // Wait until the echo is actually readable on the master and the reader is parked before
+        // giving the session back: without the hold, a running reader would consume the echo and
+        // never park, instead of passing by timing luck.
+        let master_fd = adopted.raw_master_fd().expect("adopted master fd");
+        assert!(
+            poll_master_readable(master_fd, LOAD_TOLERANT_BOUND).await,
+            "echo must become readable on the master during the hold"
+        );
+        let parked = {
+            let adopted = Arc::clone(&adopted);
+            tokio::task::spawn_blocking(move || adopted.await_reader_parked(LOAD_TOLERANT_BOUND))
+                .await
+                .expect("wait for held reader to park")
+        };
+        assert!(parked, "held reader must park without reading the echo");
         successor
             .relinquish_transferred_session(&session_id)
             .await
@@ -4619,6 +4678,156 @@ mod tests {
         })
         .await
         .expect("the predecessor shows what was printed meanwhile");
+        let _ = predecessor.close_session(&session_id).await;
+    }
+
+    /// A shell that prints its last lines and exits while the successor holds the adopted session
+    /// must not lose those lines to the lifecycle watcher's exit pass: once the commit resumes
+    /// paused readers, the reader drains the buffered tail before natural exit closes the session.
+    #[tokio::test]
+    async fn a_shell_that_prints_and_exits_during_the_hold_keeps_its_last_lines_after_commit() {
+        let predecessor = PtyManager::new();
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.arg("-c");
+        cmd.arg("stty -echo; printf 'READY\\n'; read line; printf 'LAST_LINE_1\\nLAST_LINE_2\\n'; exit 0");
+        let (session_id, mut pred_output) = predecessor.spawn(cmd, 80, 24).expect("spawn shell");
+        let mut pred_seen = Vec::new();
+        tokio::time::timeout(LOAD_TOLERANT_BOUND, async {
+            while !String::from_utf8_lossy(&pred_seen).contains("READY") {
+                pred_seen.extend(pred_output.recv().await.expect("shell announces READY"));
+            }
+        })
+        .await
+        .expect("shell must announce READY before export");
+
+        let (master, snapshot) = predecessor
+            .export_session(&session_id)
+            .expect("export session")
+            .into_parts();
+        let successor = PtyManager::new();
+        successor
+            .expect_transferred_owner(snapshot.clone())
+            .expect("predecessor identity");
+        let mut succ_output = successor
+            .adopt_transferred_session_held(master, snapshot)
+            .expect("adopt session held");
+        let adopted = successor
+            .get_session(&session_id)
+            .expect("adopted session");
+        let parked = {
+            let adopted = Arc::clone(&adopted);
+            tokio::task::spawn_blocking(move || adopted.await_reader_parked(LOAD_TOLERANT_BOUND))
+                .await
+                .expect("wait for held reader to park")
+        };
+        assert!(parked, "held reader must park before the shell exits");
+
+        #[cfg(not(target_os = "macos"))]
+        let pid = adopted.pid().expect("adopted child pid");
+        #[cfg(not(target_os = "macos"))]
+        let exit_obs = ferryx_foundation::util::process_exit::ExitWatch::observe(pid);
+        // Trigger the shell to print its final lines and exit during the hold.
+        successor
+            .write_input(&session_id, b"go\n")
+            .expect("release the shell");
+        // On macOS, ttyclose holds back a shell's exit until the master drains its buffered
+        // output, so only non-macOS targets wait for the exit before resuming the held reader.
+        #[cfg(not(target_os = "macos"))]
+        match exit_obs {
+            Ok(ferryx_foundation::util::process_exit::ExitObservation::Watch(watch)) => {
+                tokio::time::timeout(LOAD_TOLERANT_BOUND, watch.exited())
+                    .await
+                    .expect("shell exit watch timed out")
+                    .expect("shell exit watch failed");
+            }
+            Ok(ferryx_foundation::util::process_exit::ExitObservation::Exited) => {}
+            _ => {
+                let exited = tokio::task::spawn_blocking(move || {
+                    let deadline = std::time::Instant::now() + LOAD_TOLERANT_BOUND;
+                    while child_is_running(pid) {
+                        if std::time::Instant::now() >= deadline {
+                            return false;
+                        }
+                        std::thread::yield_now();
+                    }
+                    true
+                })
+                .await
+                .expect("wait for shell exit");
+                assert!(exited, "shell never exited during hold");
+            }
+        }
+        let master_fd = adopted.raw_master_fd().expect("adopted master fd");
+        assert!(
+            poll_master_readable(master_fd, LOAD_TOLERANT_BOUND).await,
+            "last lines must be buffered on the master during the hold"
+        );
+
+        // Drive at least one lifecycle watcher pass while the session is still held: without the
+        // pause guard in `drive_lifecycle_watcher`, this pass finalizes the exit immediately and
+        // releases the paused reader without draining the buffered lines.
+        let passes_before = successor
+            .lifecycle_watcher_passes
+            .load(std::sync::atomic::Ordering::Acquire);
+        successor.lifecycle_wake.notify_one();
+        let watcher_ran = tokio::time::timeout(LOAD_TOLERANT_BOUND, async {
+            while successor
+                .lifecycle_watcher_passes
+                .load(std::sync::atomic::Ordering::Acquire)
+                <= passes_before
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(watcher_ran, "lifecycle watcher must run during the hold");
+        assert!(
+            successor.has_session(&session_id),
+            "held session must stay registered until commit resumes its reader"
+        );
+        assert!(
+            adopted.is_reader_paused(),
+            "held reader must remain parked during the hold even after child exit"
+        );
+
+        // Commit: resume paused readers and verify the full tail is delivered before EOF.
+        let removal = successor.removal_notify();
+        assert_eq!(successor.resume_paused_readers(), 1);
+        let mut seen = Vec::new();
+        tokio::time::timeout(LOAD_TOLERANT_BOUND, async {
+            while let Some(chunk) = succ_output.recv().await {
+                seen.extend_from_slice(&chunk);
+            }
+        })
+        .await
+        .expect("resumed reader must drain last lines and close");
+        let text = String::from_utf8_lossy(&seen);
+        assert_eq!(
+            text.matches("LAST_LINE_1").count(),
+            1,
+            "LAST_LINE_1 printed before exit during the hold must appear once: {text:?}"
+        );
+        assert_eq!(
+            text.matches("LAST_LINE_2").count(),
+            1,
+            "LAST_LINE_2 printed before exit during the hold must appear once: {text:?}"
+        );
+
+        // After draining, the lifecycle watcher finishes removing the exited session.
+        tokio::time::timeout(LOAD_TOLERANT_BOUND, async {
+            while successor.has_session(&session_id) {
+                let notified = removal.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !successor.has_session(&session_id) {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("exited adopted session must be cleaned up after commit");
         let _ = predecessor.close_session(&session_id).await;
     }
 

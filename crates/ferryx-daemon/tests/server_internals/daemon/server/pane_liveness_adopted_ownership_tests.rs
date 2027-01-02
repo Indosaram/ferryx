@@ -213,19 +213,26 @@ fn pane_liveness_relinquished_sessions_lose_their_installed_ownership() {
 async fn a_commit_outlasts_the_open_polls_of_an_older_predecessor() {
     let polls_end = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
     let ask = || async move {
-        let refusal = tokio::time::Instant::now() + ferryx_daemon_client::daemon::handover::COMMIT_DRAIN_DEADLINE;
+        let refusal = tokio::time::Instant::now()
+            + ferryx_daemon_client::daemon::handover::COMMIT_DRAIN_DEADLINE;
         tokio::time::sleep_until(polls_end.min(refusal)).await;
         Ok(if polls_end <= refusal {
             DaemonResponse::CommitHandoverOk
         } else {
             DaemonResponse::HandoverRejected {
-                reason: format!("{}: in-flight requests", crate::daemon::handover::HANDOVER_BUSY),
+                reason: format!(
+                    "{}: in-flight requests",
+                    crate::daemon::handover::HANDOVER_BUSY
+                ),
             }
         })
     };
     let expires = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     let answer = ask_to_commit(ask, || tokio::time::Instant::now() < expires).await;
-    assert!(matches!(answer, Ok(DaemonResponse::CommitHandoverOk)), "{answer:?}");
+    assert!(
+        matches!(answer, Ok(DaemonResponse::CommitHandoverOk)),
+        "{answer:?}"
+    );
 }
 
 /// Past its expiry a handover request never commits, and a refusal the predecessor gives at once
@@ -251,7 +258,10 @@ async fn a_commit_is_not_asked_again_late_or_after_an_immediate_refusal() {
             || in_time,
         )
         .await;
-        assert!(matches!(answer, Ok(DaemonResponse::HandoverRejected { .. })));
+        assert!(matches!(
+            answer,
+            Ok(DaemonResponse::HandoverRejected { .. })
+        ));
         assert_eq!(asked.get(), 1);
     }
 }
