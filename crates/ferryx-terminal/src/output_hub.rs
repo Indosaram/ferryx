@@ -7172,15 +7172,20 @@ mod tests {
             ready_rx.recv().expect("wait for publisher thread");
 
             let (attachment, ranges, _ownership) = hub
-                .subscribe_with_screen_mirror_for_owner_inner("mirror-lock", None, false, move || {
-                    // If the write lock were released between subscribing and reading the screen
-                    // seed, a concurrent publish could slip in here and land in both.
-                    assert!(
-                        session.try_write().is_none(),
-                        "session write lock must remain held until screen_seed is read"
-                    );
-                    go_tx.send(()).expect("release concurrent publisher");
-                })
+                .subscribe_with_screen_mirror_for_owner_inner(
+                    "mirror-lock",
+                    None,
+                    false,
+                    move || {
+                        // If the write lock were released between subscribing and reading the screen
+                        // seed, a concurrent publish could slip in here and land in both.
+                        assert!(
+                            session.try_write().is_none(),
+                            "session write lock must remain held until screen_seed is read"
+                        );
+                        go_tx.send(()).expect("release concurrent publisher");
+                    },
+                )
                 .expect("attach with screen mirror");
 
             let published = publisher.join().expect("publisher thread");

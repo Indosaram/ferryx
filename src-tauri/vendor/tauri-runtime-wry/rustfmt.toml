@@ -1,0 +1,2 @@
+# Vendored as published (see [patch.crates-io] in the root Cargo.toml); keep upstream formatting.
+disable_all_formatting = true

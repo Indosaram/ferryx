@@ -194,7 +194,9 @@ pub fn reconstruction_bytes(
         && lines.last().is_some_and(|line| {
             !line.is_empty()
                 && line.len() == usize::from(cursor.x)
-                && line.iter().all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+                && line
+                    .iter()
+                    .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
         });
     if !at_cursor {
         out.extend_from_slice(format!("\x1b[{}G", cursor.x + 1).as_bytes());
