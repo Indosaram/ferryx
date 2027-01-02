@@ -24,7 +24,11 @@ impl PushGatewayView for RemoteGatewayState {
         self.auth_manager.live_device(device_id)
     }
 
-    async fn device_sees_session(&self, device: &DeviceInfo, session_ref: &str) -> bool {
+    async fn device_sees_session(
+        self: Arc<Self>,
+        device: &DeviceInfo,
+        session_ref: &str,
+    ) -> bool {
         device_sees_session(device, self.ref_is_machine_owned(session_ref))
             && self.session_ref_granted(device, session_ref).await
     }

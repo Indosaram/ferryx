@@ -1802,7 +1802,7 @@ impl RemoteGatewayState {
     /// [`Self::admit_session`] for the session a push or mute names, without recording a grant
     /// request.
     pub async fn session_ref_granted(
-        &self,
+        self: &Arc<Self>,
         device: &crate::remote::auth::DeviceInfo,
         session_ref: &str,
     ) -> bool {
