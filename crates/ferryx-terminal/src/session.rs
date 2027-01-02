@@ -1497,6 +1497,12 @@ impl PtySession {
     }
 
     pub fn resume_reader(&self) -> bool {
+        // Before the reader may run again: the hub refuses the output of an exported session.
+        if self.is_pause_requested() {
+            if let Some(hub) = self.output_hub() {
+                hub.resume_exported_session(&self.id);
+            }
+        }
         let resumed = {
             let _park = self.reader_park.0.lock();
             let resumed = self.pause_requested.swap(false, Ordering::AcqRel);
@@ -1505,11 +1511,8 @@ impl PtySession {
         };
         // A reactor-driven reader parks on its wake socket, not on the condvar, so the resume is
         // also announced there - after the flag, so the woken reader reads the cleared flag.
+        #[cfg(unix)]
         if resumed {
-            if let Some(hub) = self.output_hub() {
-                hub.resume_exported_session(&self.id);
-            }
-            #[cfg(unix)]
             if let Some(wake) = self.relinquish_wake.as_ref().or(self.reader_wake.as_ref()) {
                 match std::io::Write::write_all(&mut &*wake, &[1]) {
                     Ok(()) => {}

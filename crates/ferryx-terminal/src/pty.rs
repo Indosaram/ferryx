@@ -2879,13 +2879,9 @@ impl PtyManager {
     /// This is how a predecessor takes back sessions it exported to a successor that then failed.
     pub fn resume_paused_readers(&self) -> usize {
         let sessions: Vec<Arc<PtySession>> = self.sessions.read().values().cloned().collect();
-        let hub = self.output_hub.read().clone();
         let mut resumed = 0;
         for session in sessions {
             if session.resume_reader() {
-                if let Some(hub) = hub.as_deref() {
-                    hub.resume_exported_session(session.id());
-                }
                 resumed += 1;
             }
         }
