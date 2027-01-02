@@ -3,7 +3,7 @@ import { classifyAssetReference, resolveMarkdownDocumentPath } from "./reference
 export type LinkTarget = Readonly<{ kind: "file"; path: string; line?: number } | { kind: "web"; url: string } | { kind: "loopback" } | { kind: "refused" }>;
 
 const ABSOLUTE = /^(?:[\\/]|[a-z]:|~)/i;
-const LOOPBACK = /^(?:localhost|.*\.localhost|127(?:\.\d+){3}|0\.0\.0\.0|\[::1?\])$/i;
+const LOOPBACK = /^(?:localhost|.*\.localhost|127(?:\.\d+){3}|0\.0\.0\.0|\[::1?\]|\[::ffff:(?:7f[0-9a-f]{2}:[0-9a-f]{1,4}|0:0|127(?:\.\d+){3}|0\.0\.0\.0)\])$/i;
 
 /** An address other apps may open. This phone's own loopback serves only this app. */
 export function webTarget(href: string): LinkTarget {
@@ -16,7 +16,8 @@ export function webTarget(href: string): LinkTarget {
   }
   if (url.protocol === "mailto:") return { kind: "web", url: url.href };
   if (url.protocol !== "https:" && url.protocol !== "http:") return { kind: "refused" };
-  return LOOPBACK.test(url.hostname) ? { kind: "loopback" } : { kind: "web", url: url.href };
+  const host = url.hostname.replace(/\.$/, "");
+  return LOOPBACK.test(host) ? { kind: "loopback" } : { kind: "web", url: url.href };
 }
 
 const decoded = (path: string) => (/^(?:[^%]|%[0-9a-f]{2})*$/i.test(path) ? decodeURIComponent(path) : path);

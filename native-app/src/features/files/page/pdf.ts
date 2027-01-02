@@ -122,7 +122,7 @@ async function open(document: PDFDocumentProxy, root: HTMLElement): Promise<View
   layout();
   tell();
   const targets = new Map<string, number>();
-  void outline(document, targets).then((headings) => send({ on: "outline", headings }));
+  void outline(document, targets).then((headings) => send({ on: "outline", headings })).catch(() => {});
   return {
     find: finder.find,
     page: ({ number }) => go(number),
@@ -141,17 +141,21 @@ async function open(document: PDFDocumentProxy, root: HTMLElement): Promise<View
   };
 }
 
-async function outline(document: PDFDocumentProxy, targets: Map<string, number>): Promise<Heading[]> {
+export async function outline(document: PDFDocumentProxy, targets: Map<string, number>): Promise<Heading[]> {
   const headings: Heading[] = [];
   const walk = async (nodes: readonly OutlineNode[], level: number): Promise<void> => {
     for (const node of nodes) {
-      const target = typeof node.dest === "string" ? await document.getDestination(node.dest) : node.dest;
-      const page: unknown = target?.[0];
-      const number = isReference(page) ? (await document.getPageIndex(page)) + 1 : typeof page === "number" ? page + 1 : null;
-      if (number !== null) {
-        const id = `outline-${headings.length}`;
-        targets.set(id, number);
-        headings.push({ id, text: node.title, level });
+      try {
+        const target = typeof node.dest === "string" ? await document.getDestination(node.dest) : node.dest;
+        const page: unknown = target?.[0];
+        const number = isReference(page) ? (await document.getPageIndex(page)) + 1 : typeof page === "number" ? page + 1 : null;
+        if (number !== null) {
+          const id = `outline-${headings.length}`;
+          targets.set(id, number);
+          headings.push({ id, text: node.title, level });
+        }
+      } catch {
+        // A broken outline destination must not fail the rest of the outline or the document.
       }
       await walk(node.items, level + 1);
     }

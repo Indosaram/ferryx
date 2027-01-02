@@ -31,11 +31,31 @@ export function pageHtml({ content, look, nonce, packed, style }: PageParts): st
   return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${policy(nonce)}"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><style>${style}</style></head><body><div id="root"></div><script type="application/json" id="document">${inScript({ content, look })}</script><script nonce="${nonce}">${UNPACK.replace("PACKED", `"${packed}"`)}</script></body></html>`;
 }
 
+const STRANGER_COMMON = [
+  "default-src 'none'",
+  "script-src 'unsafe-inline'",
+  "style-src 'unsafe-inline'",
+  "img-src data: blob:",
+  "font-src data: blob:",
+  "media-src data: blob:",
+  "connect-src 'none'",
+  "base-uri 'none'",
+  "form-action 'none'",
+];
+const STRANGER_SHELL_POLICY = [...STRANGER_COMMON, "frame-src 'self' about:"].join("; ");
+const STRANGER_DOC_POLICY = STRANGER_COMMON.join("; ");
+
+const withStrangerPolicy = (html: string): string => {
+  const meta = `<meta http-equiv="Content-Security-Policy" content="${STRANGER_DOC_POLICY}">`;
+  const doctype = /^\s*<!doctype[^>]*>/i.exec(html);
+  return doctype ? `${doctype[0]}${meta}${html.slice(doctype[0].length)}` : `${meta}${html}`;
+};
+
 /**
  * Somebody else's HTML: in a frame that runs scripts but has no origin, no top window, no popups and
  * no forms, inside a page that has no connection to the app either.
  */
 export function strangerHtml(html: string): string {
-  const attribute = html.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
-  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><style>html,body{margin:0;height:100%;background:#fff}iframe{border:0;width:100%;height:100%;display:block}</style></head><body><iframe sandbox="allow-scripts" srcdoc="${attribute}"></iframe></body></html>`;
+  const attribute = withStrangerPolicy(html).replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+  return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${STRANGER_SHELL_POLICY}"><meta name="viewport" content="width=device-width, initial-scale=1"><style>html,body{margin:0;height:100%;background:#fff}iframe{border:0;width:100%;height:100%;display:block}</style></head><body><iframe sandbox="allow-scripts" srcdoc="${attribute}"></iframe></body></html>`;
 }

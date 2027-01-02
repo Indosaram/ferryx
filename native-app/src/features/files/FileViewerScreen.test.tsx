@@ -185,6 +185,17 @@ describe("links that leave the viewer", () => {
     expect(openUrl).not.toHaveBeenCalled();
     expect(await screen.findByTestId("notice")).toBeOnTheScreen();
   });
+
+  test.each(["http://localhost.:8080/secret", "https://www.google.com/search?q=http://%5B::ffff:127.0.0.1%5D:8080/secret"])(
+    "trailing-dot localhost and IPv4-mapped IPv6 loopback links are refused: %s",
+    async (href) => {
+      await open("docs/a.md");
+      await screen.findByTestId("viewer-page");
+      await say({ on: "link", href });
+      expect(openUrl).not.toHaveBeenCalled();
+      expect(await screen.findByTestId("notice")).toBeOnTheScreen();
+    },
+  );
 });
 
 describe("a film without the proxy", () => {

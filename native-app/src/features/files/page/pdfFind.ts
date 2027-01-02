@@ -58,10 +58,10 @@ export function pdfFinder(pages: readonly PdfPage[], show: (page: number) => Pro
   };
 
   return {
-    find: (command) => void run(command.query, command.step),
+    find: (command) => void run(command.query, command.step).catch(() => {}),
     /** A page that was drawn anew lost its marks. */
     remark() {
-      if (query !== "" && hits.length > 0) void point(search);
+      if (query !== "" && hits.length > 0) void point(search).catch(() => {});
     },
   };
 }
