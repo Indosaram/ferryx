@@ -321,7 +321,7 @@ export class Desktop extends Session {
     await this.click('[data-testid="project-type-paired-daemon"]');
     // The list moves while the folders below it load, so a click can miss the button.
     await this.until('project added', async () => {
-      if ((await this.count('[aria-label="Add Paired Daemon Project"]')) === 0) return true;
+      if ((await this.count('[aria-label="Add Project from Computer"]')) === 0) return true;
       const button = await this.find(`[data-testid="discovered-repo"]:has(span[title="${directory}"]) button`);
       if (button) await this.call('POST', `/element/${button}/click`, {});
       return false;
