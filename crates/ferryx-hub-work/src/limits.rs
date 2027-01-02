@@ -17,5 +17,8 @@ pub const SETUP_MISSING_RETRY_INTERVAL_MS: i64 = 60_000;
 pub const SETUP_MISSING_MAX_RETRIES: u32 = 3;
 
 pub const REMINDER_DELAY_MS: i64 = 86_400_000;
+/// The waits before the first tries of a notice nobody took, then the one that repeats.
+pub const NOTICE_RETRY_MS: [i64; 3] = [10_000, 60_000, 300_000];
+pub const NOTICE_RETRY_LAST_MS: i64 = 900_000;
 pub const MAX_SEND_REFUSALS: u32 = 5;
 pub const SEND_REFUSAL_BACKOFF_MS: i64 = 90_000;

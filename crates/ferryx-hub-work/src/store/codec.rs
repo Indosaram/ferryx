@@ -201,6 +201,20 @@ pub(super) fn notice_kind(kind: &NoticeKind) -> String {
     }
 }
 
+pub(super) fn subject(text: &str) -> Result<super::Subject, SupervisorError> {
+    let subject = match text {
+        "done" => NoticeKind::Done,
+        "cancelled" => NoticeKind::Cancelled,
+        "stopped_at_upgrade" => return Ok(super::Subject::StoppedAtUpgrade),
+        _ => match text.split_once(':') {
+            Some(("late", block)) => NoticeKind::Late(kind(block)?),
+            Some(("reminder", block)) => NoticeKind::Reminder(kind(block)?),
+            _ => NoticeKind::Block(kind(text)?),
+        },
+    };
+    Ok(super::Subject::Work(subject))
+}
+
 /// A revision, generation or id as SQLite holds it.
 pub(super) fn int(value: u64) -> i64 {
     i64::try_from(value).unwrap_or(i64::MAX)
