@@ -64,7 +64,7 @@ test("when every computer is offline the list says so and keeps them", async () 
 });
 
 test("a phone without a network does not blame the computers", async () => {
-  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio", { online: false })] });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, computers: [computer("studio", { online: false })] });
   await layOut("machines");
   await act(async () => phone.network.change(false));
   expect(screen.getByTestId("all-offline")).toHaveTextContent(say.phoneOffline);

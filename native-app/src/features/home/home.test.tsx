@@ -136,7 +136,7 @@ describe("the list", () => {
     screen.getByText(say.phoneOffline);
     screen.getByText(say.unreached(1));
     expect(screen.queryByText(say.offline(1))).toBeNull();
-    phone.service.computers.mockRejectedValue(new Error("no network"));
+    jest.mocked(phone.service.computers).mockRejectedValue(new Error("no network"));
     await act(async () => phone.network.change(true));
     await phone.settled();
     screen.getByText(strings.machines.failed);
