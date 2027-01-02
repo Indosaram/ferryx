@@ -1,4 +1,4 @@
-package com.ferryx.mail
+package com.ferryx.mailwebview
 
 import android.annotation.SuppressLint
 import android.content.Context

@@ -1,4 +1,4 @@
-package com.ferryx.mail
+package com.ferryx.mailwebview
 
 import android.net.Uri
 import android.webkit.CookieManager

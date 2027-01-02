@@ -1,7 +1,7 @@
 {
   "platforms": ["android", "ios"],
   "android": {
-    "modules": ["com.ferryx.mail.FerryxMailWebviewModule"]
+    "modules": ["com.ferryx.mailwebview.FerryxMailWebviewModule"]
   },
   "ios": {
     "modules": ["FerryxMailWebviewModule"]

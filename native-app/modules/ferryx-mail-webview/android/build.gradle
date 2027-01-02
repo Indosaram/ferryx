@@ -3,11 +3,11 @@ plugins {
   id 'expo-module-gradle-plugin'
 }
 
-group = 'com.ferryx.mail'
+group = 'com.ferryx.mailwebview'
 version = '1.0.0'
 
 android {
-  namespace "com.ferryx.mail"
+  namespace "com.ferryx.mailwebview"
   defaultConfig {
     versionCode 1
     versionName '1.0.0'

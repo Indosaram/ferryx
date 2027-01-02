@@ -1,4 +1,4 @@
-package com.ferryx.mail
+package com.ferryx.mailwebview
 
 import android.content.Context
 import android.net.Uri

@@ -1,4 +1,4 @@
-package com.ferryx.mail
+package com.ferryx.mailwebview
 
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.exception.Exceptions
