@@ -4,4 +4,6 @@
 /.expo/
 /.bun-node/
 /dist/
+# Made by metro.config.js; see scripts/symbol-font.cjs.
+/src/ui/generated/
 expo-env.d.ts

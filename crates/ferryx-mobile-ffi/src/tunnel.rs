@@ -967,7 +967,7 @@ mod tests {
 
     impl UpstreamDialer for NoUpstream {
         fn dial(&self) -> UpstreamFuture {
-            Box::pin(async { Err(PreviewError::TargetNotLoopback) })
+            Box::pin(async { Err(PreviewError::TargetNotLoopback.into()) })
         }
     }
 

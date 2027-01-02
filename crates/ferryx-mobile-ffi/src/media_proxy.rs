@@ -35,6 +35,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::attach_bridge::{self, BridgeError, CommandError, StreamParams};
+use crate::preview_proxy::CutReported;
 
 /// Why a stream could not start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, uniffi::Error)]
@@ -523,7 +524,10 @@ async fn handle_media_request(
     };
     let (mut sender, conn) = match tokio::time::timeout(
         UPSTREAM_TIMEOUT,
-        hyper::client::conn::http1::handshake(TokioIo::new(pipe)),
+        hyper::client::conn::http1::handshake(TokioIo::new(CutReported::new(
+            pipe,
+            Arc::clone(&entry.mux.dead),
+        ))),
     )
     .await
     {
@@ -810,6 +814,79 @@ mod tests {
         assert!(!is_safe_media_content_type("text/html"));
     }
 
+    /// Serves one request whose answer states no length, then finishes it or drops the tunnel.
+    async fn lengthless_answer(finished: bool) -> String {
+        let phone = generate_attach_identity();
+        let machine = generate_attach_identity();
+        let (phone_io, machine_io) = tokio::io::duplex(256 * 1024);
+        let responder = AttachResponder::new(&machine, "mach-1", "sess-once", "epoch-1").unwrap();
+        let server = tokio::spawn(async move {
+            let (mut secure, _) = responder.accept(machine_io, |_| true).await.unwrap();
+            assert_eq!(secure.recv_frame().await.unwrap().as_slice(), MUX_HELLO);
+            secure.send_frame(MUX_HELLO_OK).await.unwrap();
+            let channel = loop {
+                let plain = secure.recv_frame().await.unwrap();
+                let (channel, kind, _) = decode_mux_frame(&plain).unwrap();
+                if kind == MUX_KIND_DATA {
+                    break channel;
+                }
+            };
+            let answer =
+                b"HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nConnection: close\r\n\r\npart one";
+            secure
+                .send_frame(&encode_mux_frame(channel, MUX_KIND_DATA, answer))
+                .await
+                .unwrap();
+            if finished {
+                secure
+                    .send_frame(&encode_mux_frame(channel, MUX_KIND_CLOSE, &[]))
+                    .await
+                    .unwrap();
+                while secure.recv_frame().await.is_ok() {}
+            }
+        });
+        let initiator = AttachInitiator::new(
+            &decode_key(&phone.private_key).unwrap(),
+            &machine.public_key,
+            "mach-1",
+            "sess-once",
+            "epoch-1",
+        )
+        .unwrap();
+        let (secure, _) = initiator.connect(phone_io).await.unwrap();
+        let mux = MediaMuxClient::connect(secure).await.unwrap();
+        let (entry, token) = start_entry_with_mux(format!("s-{finished}"), "tok".into(), mux)
+            .await
+            .unwrap();
+        let answer = raw(entry.port, &token).await;
+        entry.stop();
+        server.abort();
+        answer
+    }
+
+    async fn raw(port: u16, path: &str) -> String {
+        let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let request =
+            format!("GET /{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        tcp.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = Vec::new();
+        tcp.read_to_end(&mut answer).await.unwrap();
+        String::from_utf8_lossy(&answer).into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_body_without_a_length_is_complete_only_when_the_machine_finished_it() {
+        const LAST_CHUNK: &str = "\r\n0\r\n\r\n";
+        let finished = lengthless_answer(true).await;
+        assert!(finished.contains("part one"), "{finished}");
+        assert!(finished.ends_with(LAST_CHUNK), "{finished}");
+        let cut = lengthless_answer(false).await;
+        assert!(cut.contains("part one"), "{cut}");
+        assert!(!cut.ends_with(LAST_CHUNK), "{cut}");
+    }
+
     #[tokio::test]
     async fn single_fxmux1_tunnel_serves_multiple_range_seeks_and_enforces_host_and_stop() {
         let client_id = generate_attach_identity();
@@ -942,6 +1019,15 @@ mod tests {
             );
             assert_eq!(&resp[split + 4..], expected);
         }
+
+        // Another app on the phone knows the port but not the secret: nothing reaches the machine.
+        let opened = entry.mux.next_channel.load(Ordering::Relaxed);
+        let guess = random_token();
+        for stranger in ["", "tok-remote", guess.as_str()] {
+            let answer = raw(port, stranger).await;
+            assert!(answer.starts_with("HTTP/1.1 404"), "{stranger}: {answer}");
+        }
+        assert_eq!(entry.mux.next_channel.load(Ordering::Relaxed), opened);
 
         // Duplicate Host header must be rejected with 403.
         let mut tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))

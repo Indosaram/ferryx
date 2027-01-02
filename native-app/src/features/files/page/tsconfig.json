@@ -1,0 +1,28 @@
+{
+  "extends": "../../../../tsconfig.json",
+  "compilerOptions": {
+    "lib": [
+      "ES2024",
+      "DOM",
+      "DOM.Iterable"
+    ],
+    "types": ["jest"],
+    "noUncheckedIndexedAccess": false,
+    "module": "preserve",
+    "moduleResolution": "bundler",
+    "paths": {
+      "*": [
+        "../../../../node_modules/@types/*",
+        "../../../../node_modules/*"
+      ]
+    }
+  },
+  "include": [
+    "./*.ts",
+    "../protocol.ts"
+  ],
+  "exclude": [
+    "build.ts",
+    "build.test.ts"
+  ]
+}
