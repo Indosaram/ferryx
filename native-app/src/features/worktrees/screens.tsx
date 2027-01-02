@@ -17,7 +17,8 @@ export type WorktreeParams = Pick<MachineParams, "Machine" | "Machines" | "AddCo
   Home: { session?: SessionTarget } | undefined;
   NewWorktree: { machine?: string; project?: string } | undefined;
   DeleteWorktree: { machine: string; worktree: string };
-  Sessions: { machine: string; worktree: string };
+  /** `current` is the id of the session it was opened from. */
+  Sessions: { machine: string; worktree: string; current?: string };
   /** `navigate("Session", targetOf(place, session))` opens a session from anywhere. */
   Session: SessionTarget;
 };
