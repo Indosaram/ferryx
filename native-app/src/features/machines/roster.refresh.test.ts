@@ -1,7 +1,8 @@
 import { ConnectionError } from "../../connection/faults";
 import { createLink } from "../../connection/link";
 import { fakeApp, fakeNetwork, manualClock, settle } from "../../connection/testing/fakes";
-import type { AccountSession, Entitlement, Target } from "../../connection/types";
+import type { AccountSession, Target } from "../../connection/types";
+import type { Entitlement } from "../account/service";
 import { openComputer } from "../testing/phone";
 import { createRoster, type RosterPorts } from "./roster";
 
@@ -10,7 +11,7 @@ function makeRoster() {
   const network = fakeNetwork();
   const app = fakeApp();
   const listeners = new Set<() => void>();
-  let current: AccountSession | null = { token: "t1", origin: "[https://relay.ferryx.dev](https://relay.ferryx.dev)", installationId: "p1", deviceName: "Phone" };
+  let current: AccountSession | null = { token: "t1", origin: "https://relay.ferryx.dev", installationId: "p1", deviceName: "Phone" };
   const data: RosterPorts["data"] = {
     session: () => current,
     hosts: () => [],

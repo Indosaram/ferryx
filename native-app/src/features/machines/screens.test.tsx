@@ -355,7 +355,7 @@ test("leaving AddComputer while looking up a code does not open ApproveComputer 
   await act(async () => phone.navigation.goBack());
   resolveRequest(request);
   await phone.settled();
-  expect(phone.navigation.getCurrentRoute()?.name).toBe("Machines");
+  expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "Machines" });
 });
 
 test("double-tapping Continue on AddComputer only looks up the code once", async () => {
@@ -380,10 +380,10 @@ test("leaving SignIn while sending a link does not hijack navigation to CheckEma
   await fireEvent.changeText(screen.getByTestId("email"), "me@example.com");
   await press("send-link");
   await press("paired-computers");
-  expect(phone.navigation.getCurrentRoute()?.name).toBe("Machines");
+  expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "Machines" });
   resolveLogin("handle-1");
   await phone.settled();
-  expect(phone.navigation.getCurrentRoute()?.name).toBe("Machines");
+  expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "Machines" });
 });
 
 test("dismissing ApproveComputer while approving does not pop AddComputer afterward", async () => {
@@ -396,10 +396,10 @@ test("dismissing ApproveComputer while approving does not pop AddComputer afterw
   await phone.settled();
   await press("approve");
   await act(async () => phone.navigation.goBack());
-  expect(phone.navigation.getCurrentRoute()?.name).toBe("AddComputer");
+  expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "AddComputer" });
   resolveApprove();
   await phone.settled();
-  expect(phone.navigation.getCurrentRoute()?.name).toBe("AddComputer");
+  expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "AddComputer" });
 });
 
 test("an empty Android scan result reports an invalid QR code instead of silent cancel", async () => {

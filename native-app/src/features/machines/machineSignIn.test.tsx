@@ -20,9 +20,9 @@ test("tapping sign-in on MachineToolsScreen returns to MachineScreen", async () 
   await phone.settled();
   await fireEvent.press(screen.getByTestId("open-tools"));
   await phone.settled();
-  expect(phone.navigation.getCurrentRoute()?.name).toBe("MachineTools");
+  expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "MachineTools" });
   await fireEvent.press(screen.getByTestId("strip-sign-in"));
-  expect(phone.navigation.getCurrentRoute()?.name).toBe("Machine");
+  expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "Machine" });
 });
 
 test("re-signing from a paired computer forgets it without ending the account session", async () => {
