@@ -480,8 +480,8 @@ impl OverlappedOutputReader {
             self.finish_pending();
             return Some(transferred as usize);
         }
-        let err = unsafe { winapi::um::errhandlingapi::GetLastError() };
-        if err != winapi::shared::winerror::ERROR_IO_PENDING {
+        const ERROR_IO_PENDING_CODE: i32 = 997;
+        if std::io::Error::last_os_error().raw_os_error() != Some(ERROR_IO_PENDING_CODE) {
             self.finish_pending();
             return None;
         }
