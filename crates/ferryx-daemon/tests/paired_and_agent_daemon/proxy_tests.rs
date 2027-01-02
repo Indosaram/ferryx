@@ -1545,11 +1545,22 @@ async fn a_take_back_gives_the_terminal_the_size_of_the_desktop_that_took_it() {
         .reattach(&MachineClient::new(), &service_b)
         .await
         .unwrap();
-    receive_until_printed(&mut desktop, &mut desktop_output, &mut desktop_printed, "ARMED").await;
+    receive_until_printed(
+        &mut desktop,
+        &mut desktop_output,
+        &mut desktop_printed,
+        "ARMED",
+    )
+    .await;
     let generation = desktop.controller().unwrap();
     desktop.resize(generation, 124, 35).await.unwrap();
-    receive_until_printed(&mut desktop, &mut desktop_output, &mut desktop_printed, "SIZE:35x124")
-        .await;
+    receive_until_printed(
+        &mut desktop,
+        &mut desktop_output,
+        &mut desktop_printed,
+        "SIZE:35x124",
+    )
+    .await;
 
     // The phone takes the terminal and makes it narrow.
     phone
@@ -1559,7 +1570,13 @@ async fn a_take_back_gives_the_terminal_the_size_of_the_desktop_that_took_it() {
     take_over(&mut phone).await;
     let generation = phone.controller().unwrap();
     phone.resize(generation, 55, 50).await.unwrap();
-    receive_until_printed(&mut phone, &mut phone_output, &mut phone_printed, "SIZE:50x55").await;
+    receive_until_printed(
+        &mut phone,
+        &mut phone_output,
+        &mut phone_printed,
+        "SIZE:50x55",
+    )
+    .await;
 
     // Desktop B loses the terminal; its window changes meanwhile, and its user takes it back.
     tokio::time::timeout(TAKE_BACK_BOUND, async {
@@ -1570,8 +1587,13 @@ async fn a_take_back_gives_the_terminal_the_size_of_the_desktop_that_took_it() {
     desktop.mark_disconnected();
     desktop.remember_geometry(120, 36);
     take_over(&mut desktop).await;
-    receive_until_printed(&mut desktop, &mut desktop_output, &mut desktop_printed, "SIZE:36x120")
-        .await;
+    receive_until_printed(
+        &mut desktop,
+        &mut desktop_output,
+        &mut desktop_printed,
+        "SIZE:36x120",
+    )
+    .await;
     assert_eq!(
         owner
             .terminal_service()
