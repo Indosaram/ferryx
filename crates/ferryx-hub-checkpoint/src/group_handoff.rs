@@ -499,10 +499,8 @@ pub fn resolve_jailed_worktree_path(
     let mut target = canonical_root.clone();
     for seg in rel.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') {
-            return Err(GroupHandoffError::PathOutsideJail {
-                path: rel,
-                reason: format!("unsafe path component '{seg}'"),
-            });
+            let reason = format!("unsafe path component '{seg}'");
+            return Err(GroupHandoffError::PathOutsideJail { path: rel, reason });
         }
         target.push(seg);
     }
