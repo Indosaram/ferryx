@@ -1,7 +1,7 @@
 import { createLink } from "../../connection/link";
 import type { TerminalTarget } from "../../connection/terminal";
 import { type FakeSocket, fakeAccess, fakeApp, fakeConnection, fakeNetwork, manualClock, settle } from "../../connection/testing/fakes";
-import { createTerminalSession, MAX_HELD, NOTICE_MS } from "./session";
+import { createTerminalSession, DOUBT_MS, MAX_HELD, NOTICE_MS } from "./session";
 
 const ACCOUNT: TerminalTarget = { kind: "account", sessionId: "s1", daemonEpoch: "7" };
 const PAIRED: TerminalTarget = { kind: "paired", sessionId: "s1", size: { cols: 50, rows: 30 } };
@@ -257,6 +257,21 @@ describe("what was typed", () => {
     expect(t.session.view().unknown).toBe("rm x");
     t.session.forgetUnknown();
     expect(t.session.view().unknown).toBe("");
+  });
+
+  test("Enter that nothing answered before the connection ended is doubted for a while", async () => {
+    const t = await terminal(ACCOUNT);
+    await t.attach();
+    t.session.send("ls\r");
+    t.say(GRID);
+    await t.reconnect();
+    expect(t.session.view().doubted).toBe(false);
+    await t.attach();
+    t.session.send("make\r");
+    t.socket().end();
+    expect(t.session.view().doubted).toBe(true);
+    t.clock.advance(DOUBT_MS);
+    expect(t.session.view().doubted).toBe(false);
   });
 
   test("an interrupt is a signal, or a key in its place among numbered input", async () => {

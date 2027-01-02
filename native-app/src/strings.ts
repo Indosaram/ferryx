@@ -300,6 +300,7 @@ export const strings = {
     skipped: "Some output was skipped",
     sending: "Sending typed keys...",
     dropped: "Some typing was dropped",
+    doubted: "What you entered last may not have arrived",
     textSize: (size: number) => `Text size ${size}`,
     copied: "Screen copied",
     nothingToCopy: "There is nothing to copy",

@@ -218,6 +218,7 @@ export function Terminal({ link, target, onCustomizeKeys, onNeighbour, onBackToC
         <View style={styles.bottom} pointerEvents="box-none">
           {view?.skipped ? <Chip text={say.skipped} /> : null}
           {view?.dropped ? <Chip text={say.dropped} /> : null}
+          {view?.doubted ? <Chip text={say.doubted} /> : null}
           {view?.sending ? <Chip text={say.sending} delayMs={PATIENCE_MS} /> : null}
           {uploading ? <Chip text={say.image.sending} /> : null}
           {notice ? <Chip text={notice} /> : null}

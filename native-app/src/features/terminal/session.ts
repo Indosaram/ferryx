@@ -11,6 +11,8 @@ import { isGrid, type Json, parseJson, tapped } from "./tap";
 export const MAX_HELD = 1_024;
 const MAX_SCROLL_ROWS = 120;
 export const NOTICE_MS = 4_000;
+/** Long enough to be read after the connection is back. */
+export const DOUBT_MS = 15_000;
 
 /** Why a terminal is not shown live and will not be by itself. */
 export type Outcome =
@@ -30,6 +32,8 @@ export type TerminalView = {
   readonly dropped: boolean;
   /** Text that may or may not have reached the program. */
   readonly unknown: string;
+  /** The connection ended right after Enter, before the computer showed anything more. */
+  readonly doubted: boolean;
 };
 
 export type SessionHandlers = {
@@ -42,7 +46,10 @@ export type SessionHandlers = {
 
 export type TerminalSession = ReturnType<typeof createTerminalSession>;
 
-const START: TerminalView = { status: "connecting", outcome: null, skipped: false, sending: false, held: "", dropped: false, unknown: "" };
+const START: TerminalView = { status: "connecting", outcome: null, skipped: false, sending: false, held: "", dropped: false, unknown: "", doubted: false };
+
+/** Whether the text makes a program act, which a pasted line end does not. */
+const submits = (text: string) => /[\r\n]/.test(text) && !text.startsWith("\u001b[200~");
 
 const isGeneration = (value: unknown): value is string | number => typeof value === "string" || typeof value === "number";
 
@@ -70,6 +77,9 @@ export function createTerminalSession(link: Link, target: TerminalTarget, handle
   let acknowledges = false;
   let sentSeq = 0;
   let cancelSkipped = () => {};
+  let cancelDoubted = () => {};
+  /** Enter went out without a number, and nothing was shown since. */
+  let unanswered = false;
   let socket: TerminalSocket;
   let opened = 0;
   let over = false;
@@ -86,6 +96,15 @@ export function createTerminalSession(link: Link, target: TerminalTarget, handle
     cancelSkipped();
     set({ skipped: true });
     cancelSkipped = ports.clock.after(NOTICE_MS, () => set({ skipped: false }));
+  }
+
+  /** A computer that does not number its input never says whether the last of it arrived. */
+  function doubt(): void {
+    if (!unanswered) return;
+    unanswered = false;
+    cancelDoubted();
+    set({ doubted: true });
+    cancelDoubted = ports.clock.after(DOUBT_MS, () => set({ doubted: false }));
   }
 
   /** Tells the computer the size of this screen, once per socket and change. */
@@ -184,7 +203,10 @@ export function createTerminalSession(link: Link, target: TerminalTarget, handle
   }
 
   function onState(state: SocketState): void {
-    if (state.name !== "ready") resetSocketState();
+    if (state.name !== "ready") {
+      resetSocketState();
+      doubt();
+    }
     switch (state.name) {
       case "ready":
         refusal = null;
@@ -213,6 +235,7 @@ export function createTerminalSession(link: Link, target: TerminalTarget, handle
         },
         sent(message) {
           if (!active() || message.type !== "remoteWrite" || typeof message.inputSeq !== "number") return;
+          unanswered = false;
           sentSeq = Math.max(sentSeq, message.inputSeq);
           set({ sending: true });
         },
@@ -224,7 +247,10 @@ export function createTerminalSession(link: Link, target: TerminalTarget, handle
       {
         onFrame(data) {
           if (!active() || typeof data !== "string") return;
-          if (isGrid(data)) return handlers.onGrid(data);
+          if (isGrid(data)) {
+            unanswered = false;
+            return handlers.onGrid(data);
+          }
           const message = parseJson(data);
           if (message) onMessage(message);
         },
@@ -255,7 +281,11 @@ export function createTerminalSession(link: Link, target: TerminalTarget, handle
       listeners.add(listener);
       return () => void listeners.delete(listener);
     },
-    send: (text: string) => socket.send(text),
+    send(text: string) {
+      // First, because the socket may end while it sends.
+      if (ready() && submits(text)) unanswered = true;
+      socket.send(text);
+    },
     /** What Ctrl+C does. A computer that numbers its input takes it in order with the other keys. */
     interrupt() {
       if (generation !== null) socket.send("\u0003");
@@ -305,6 +335,7 @@ export function createTerminalSession(link: Link, target: TerminalTarget, handle
     close() {
       over = true;
       cancelSkipped();
+      cancelDoubted();
       listeners.clear();
       socket.close();
     },
