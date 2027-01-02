@@ -20,8 +20,8 @@ use super::app_work::{requirements_from_call, MissingCheck};
 use super::orchestration::PlanPart;
 use super::run_queue::request_harness;
 use super::{
-    admit_in_tx, goal_of, lane_done_signals, Admission, AdmitRequest, AdmitTerms,
-    RunState, SupervisorError, SupervisorGoal, SupervisorRuntime,
+    admit_in_tx, goal_of, lane_done_signals, Admission, AdmitRequest, AdmitTerms, RunState,
+    SupervisorError, SupervisorGoal, SupervisorRuntime,
 };
 use crate::goals::contract::RequirementSpec;
 use crate::storage::WriteTx;

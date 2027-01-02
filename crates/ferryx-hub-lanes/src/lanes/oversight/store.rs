@@ -1,4 +1,5 @@
 //! Persistence of lane oversight: the run row, its deadline, usage totals and status.
+use ferryx_hub_work::store::Applied;
 use sqlx::{SqliteConnection, SqlitePool};
 
 use super::{deadline, Backend, Ceilings, LaneRef, Snapshot, Total, Totals};
@@ -218,15 +219,15 @@ const PASS_NOTED_MS: i64 = 5 * super::MINUTE_MS;
 
 /// Notes that a pass runs. When none ran for a while (the daemon or the computer was off, or the
 /// hub moved to another one), the clocks of every run stand still since the last one noted.
-/// Returns whether held lanes were released ([`release_ceiling_holds_in`]).
-pub(super) async fn note_pass(pool: &SqlitePool, now_ms: i64) -> Result<bool> {
+/// Returns the releases of held lanes ([`release_ceiling_holds_in`]), to announce.
+pub(super) async fn note_pass(pool: &SqlitePool, now_ms: i64) -> Result<Vec<Applied>> {
     let last: Option<i64> =
         sqlx::query_scalar("SELECT CAST(value AS INTEGER) FROM hub_meta WHERE key = ?")
             .bind(PASS_KEY)
             .fetch_optional(pool)
             .await?;
     if last.is_some_and(|last| (last..last + PASS_NOTED_MS).contains(&now_ms)) {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     let mut tx = pool.begin_write().await?;
     let released = match last {
@@ -239,9 +240,9 @@ pub(super) async fn note_pass(pool: &SqlitePool, now_ms: i64) -> Result<bool> {
             .bind(last)
             .execute(&mut *tx)
             .await?;
-            false
+            Vec::new()
         }
-        Some(_) => false,
+        Some(_) => Vec::new(),
     };
     sqlx::query(
         "INSERT INTO hub_meta(key, value) VALUES(?, ?)
@@ -260,7 +261,10 @@ pub(super) async fn note_pass(pool: &SqlitePool, now_ms: i64) -> Result<bool> {
 /// on a database does this, as such a hold cannot be told from one after spent time. A released
 /// run starts its time anew; the reminders it had stay sent. A goal that cannot be released stays
 /// held and is logged; the others are released.
-async fn release_ceiling_holds_in(conn: &mut SqliteConnection, now_ms: i64) -> Result<bool> {
+async fn release_ceiling_holds_in(
+    conn: &mut SqliteConnection,
+    now_ms: i64,
+) -> Result<Vec<Applied>> {
     let held: Vec<(String, String)> = sqlx::query_as(
         "SELECT g.goal_id, g.lane_key FROM supervisor_goals g
            JOIN work_blocks b ON b.goal_id = g.goal_id
@@ -271,13 +275,13 @@ async fn release_ceiling_holds_in(conn: &mut SqliteConnection, now_ms: i64) -> R
     )
     .fetch_all(&mut *conn)
     .await?;
-    let mut released = false;
+    let mut released = Vec::new();
     for (goal, lane) in &held {
         let mut one = sqlx::Connection::begin(&mut *conn).await?;
         match release_ceiling_hold(&mut one, lane, now_ms).await {
-            Ok(()) => {
+            Ok(applied) => {
                 one.commit().await?;
-                released = true;
+                released.extend(applied);
             }
             Err(error) => {
                 one.rollback().await?;
@@ -288,8 +292,12 @@ async fn release_ceiling_holds_in(conn: &mut SqliteConnection, now_ms: i64) -> R
     Ok(released)
 }
 
-async fn release_ceiling_hold(conn: &mut SqliteConnection, lane: &str, now_ms: i64) -> Result<()> {
-    crate::lanes::pause::resume_in(conn, lane).await?;
+async fn release_ceiling_hold(
+    conn: &mut SqliteConnection,
+    lane: &str,
+    now_ms: i64,
+) -> Result<Option<Applied>> {
+    let applied = crate::lanes::pause::resume_in(conn, lane).await?;
     crate::supervisor::hold::clear_active_in(conn, lane).await?;
     sqlx::query(
         "UPDATE lane_oversight SET run_started_at_ms = ?1, last_progress_at_ms = ?1,
@@ -301,7 +309,7 @@ async fn release_ceiling_hold(conn: &mut SqliteConnection, lane: &str, now_ms: i
     .bind(lane)
     .execute(conn)
     .await?;
-    Ok(())
+    Ok(applied)
 }
 
 /// Gives a continued run its time anew and arms its ceiling again. A token or cost ceiling the run

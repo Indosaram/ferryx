@@ -234,7 +234,7 @@ async fn an_uncommitted_cron_fix_completes_its_goal(remote: bool) {
     let tick = ferryx_hub_engine::supervisor::wakes::WakeScheduler::new(
         pool.clone(),
         ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
-        Arc::new(CompletionHandler::new(pool.clone(), driver)),
+        Arc::new(CompletionHandler::new(driver)),
     )
     .tick(
         chrono::DateTime::parse_from_rfc3339("2026-10-27T12:00:00Z")

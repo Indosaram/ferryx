@@ -364,7 +364,6 @@ pub fn spawn_supervisor_wakes(
     )
     .with_workers(ferryx_hub::supervisor::run_queue::Workers::default());
     let handler = std::sync::Arc::new(ferryx_hub::supervisor::completion::CompletionHandler::new(
-        pool.clone(),
         driver,
     ));
     let scheduler =

@@ -52,11 +52,12 @@ async fn lanes_carry_status_pause_brief_and_notifying_transitions() {
         .await
         .unwrap()
         .goal_id;
-    let held: String = sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
-        .bind(&goal)
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let held: String =
+        sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
+            .bind(&goal)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     crate::lanes::state::transition(
         &pool,
         "a",

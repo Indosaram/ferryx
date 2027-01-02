@@ -1282,7 +1282,12 @@ mod tests {
             ("worker_question", "owner", Some(now_ms), None),
             ("host_unreachable", "host", Some(now_ms - 5_000), None),
             ("host_unreachable", "host", Some(now_ms + 5_000), None),
-            ("worker_question", "owner", Some(now_ms - 2_000), Some(now_ms - 100)),
+            (
+                "worker_question",
+                "owner",
+                Some(now_ms - 2_000),
+                Some(now_ms - 100),
+            ),
         ]
         .into_iter()
         .enumerate()

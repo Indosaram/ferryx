@@ -108,7 +108,6 @@ async fn a_claim_closes_only_after_the_window_and_live_checks() {
 
     let claim = claim_done(
         &pool,
-        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
         case.claim("marker exists", Some("yes")),
         at(T0),
     )
@@ -159,7 +158,6 @@ async fn unsent_commits_turn_a_claim_into_an_objection() {
     let case = lane(&pool, "lane-a", &repo, "file marker").await;
     claim_done(
         &pool,
-        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
         case.claim("marker exists", None),
         at(T0),
     )
@@ -199,7 +197,6 @@ async fn a_failing_check_at_settle_rejects_the_claim_with_reasons() {
     let case = lane(&pool, "lane-a", &repo, "file absent-marker").await;
     claim_done(
         &pool,
-        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
         case.claim("absent-marker exists", Some("yes")),
         at(T0),
     )
@@ -236,7 +233,6 @@ async fn a_lead_objection_in_the_window_returns_not_done() {
     let case = lane(&pool, "lane-a", &repo, "file marker").await;
     claim_done(
         &pool,
-        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
         case.claim("marker exists", None),
         at(T0),
     )
@@ -286,7 +282,6 @@ async fn a_crash_after_close_intent_resumes_the_same_close() {
     let case = lane(&pool, "lane-a", &repo, "file marker").await;
     claim_done(
         &pool,
-        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
         case.claim("marker exists", None),
         at(T0),
     )
@@ -329,7 +324,6 @@ async fn a_settled_claim_is_announced_once_and_records_its_deadline() {
     let case = lane(&pool, "lane-a", &repo, "file marker").await;
     claim_done(
         &pool,
-        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
         case.claim("marker exists", None),
         at(T0),
     )
@@ -337,7 +331,6 @@ async fn a_settled_claim_is_announced_once_and_records_its_deadline() {
     .unwrap();
     let again = claim_done(
         &pool,
-        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
         case.claim("marker exists", None),
         at("2026-11-27T10:01:00Z"),
     )
@@ -387,7 +380,6 @@ async fn an_undelivered_message_objection_names_the_message() {
     .unwrap();
     claim_done(
         &pool,
-        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
         case.claim("marker exists", None),
         at(T0),
     )

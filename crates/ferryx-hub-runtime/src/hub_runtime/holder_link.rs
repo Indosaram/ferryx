@@ -838,9 +838,7 @@ pub mod tests {
                     serde_json::json!({ "control": action })
                 }
                 Operation::LaneLifecycle {
-                    operation,
-                    body,
-                    ..
+                    operation, body, ..
                 } => {
                     serde_json::json!({ "lifecycle": operation, "body": body })
                 }

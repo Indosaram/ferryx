@@ -397,37 +397,18 @@ impl Dispatcher {
         };
         let mut retried = Vec::new();
         for goal_id in due {
-            let applied = work_apply::apply(
-                &self.pool,
-                &self.runtime,
-                &goal_id,
-                vec![Command::ClockRetry],
-            )
-            .await;
-            match applied {
-                Ok(applied) => {
-                    let attempt = applied
-                        .goals
-                        .iter()
-                        .find(|work| work.goal_id == goal_id)
-                        .map_or(0, |work| work.setup_retries);
-                    let reported =
-                        super::goal_report::report_retry(&self.pool, &goal_id, attempt).await;
-                    if let Err(error) = reported {
-                        tracing::warn!(%goal_id, %error, "the automatic retry was not reported");
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            match super::watchdog::clock_retry(&self.pool, &self.runtime, &goal_id, now_ms).await {
+                Ok(()) => match super::dispatches_of(&self.pool, &goal_id).await {
+                    Ok(dispatches) => retried.extend(
+                        dispatches
+                            .into_iter()
+                            .filter(|d| d.state == super::DispatchState::Ready),
+                    ),
+                    Err(error) => {
+                        tracing::warn!(%goal_id, %error, "the retried send was not read");
                     }
-                    self.runtime.poke_dispatcher();
-                    match super::dispatches_of(&self.pool, &goal_id).await {
-                        Ok(dispatches) => retried.extend(
-                            dispatches
-                                .into_iter()
-                                .filter(|d| d.state == super::DispatchState::Ready),
-                        ),
-                        Err(error) => {
-                            tracing::warn!(%goal_id, %error, "the retried send was not read");
-                        }
-                    }
-                }
+                },
                 Err(store::StoreError::Refused(refusal)) => {
                     tracing::debug!(%goal_id, %refusal, "a setup hold is not retried");
                 }
@@ -684,8 +665,13 @@ impl Dispatcher {
     async fn reconcile_lanes_at_start(&self) {
         let probe = crate::lanes::reconcile::AgentControlProbe(Arc::clone(&self.control));
         let stopper = crate::lanes::settle_stop::AgentControlStopper(Arc::clone(&self.control));
-        match crate::lanes::reconcile::reconcile_open_lanes(&self.pool, &probe, Some(&stopper))
-            .await
+        match crate::lanes::reconcile::reconcile_open_lanes(
+            &self.pool,
+            &self.runtime,
+            &probe,
+            Some(&stopper),
+        )
+        .await
         {
             Ok(report) => {
                 tracing::info!(
@@ -1193,16 +1179,15 @@ impl Dispatcher {
             account_id,
         };
         let commands = work_apply::claiming(&self.pool, &goal.goal_id, command).await?;
-        let applied = match work_apply::apply(&self.pool, &self.runtime, &goal.goal_id, commands)
-            .await
-        {
-            Ok(applied) => applied,
-            Err(store::StoreError::Refused(refusal)) => {
-                tracing::debug!(%refusal, request_id, "the dispatch was not claimed");
-                return done(skipped(request_id, "NOT_CLAIMABLE"));
-            }
-            Err(error) => return Err(store_error(error)),
-        };
+        let applied =
+            match work_apply::apply(&self.pool, &self.runtime, &goal.goal_id, commands).await {
+                Ok(applied) => applied,
+                Err(store::StoreError::Refused(refusal)) => {
+                    tracing::debug!(%refusal, request_id, "the dispatch was not claimed");
+                    return done(skipped(request_id, "NOT_CLAIMABLE"));
+                }
+                Err(error) => return Err(store_error(error)),
+            };
         // The claim counts this goal now.
         drop(_build_slot);
         crate::lanes::guard::set_queued_reason(&self.pool, &goal.lane_key, None)

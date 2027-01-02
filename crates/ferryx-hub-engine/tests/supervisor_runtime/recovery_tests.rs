@@ -2263,11 +2263,9 @@ async fn recovery_and_wakes_never_continue_a_held_lane() {
     }));
     rig.clock.0.fetch_add(2 * MIN, Ordering::SeqCst);
     scheduler.tick().await;
-    assert!(
-        ferryx_hub_engine::lanes::pause::is_paused(&pool, &key)
-            .await
-            .unwrap()
-    );
+    assert!(ferryx_hub_engine::lanes::pause::is_paused(&pool, &key)
+        .await
+        .unwrap());
     let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
         .bind(&key)
         .fetch_one(&pool)
@@ -2281,11 +2279,9 @@ async fn recovery_and_wakes_never_continue_a_held_lane() {
         Arc::new(NoopWake),
     );
     wake.tick(chrono::Utc::now()).await.unwrap();
-    assert!(
-        ferryx_hub_engine::lanes::pause::is_paused(&pool, &key)
-            .await
-            .unwrap()
-    );
+    assert!(ferryx_hub_engine::lanes::pause::is_paused(&pool, &key)
+        .await
+        .unwrap());
 
     let worker = FleetSession {
         state: "working".into(),
@@ -2368,11 +2364,9 @@ async fn recovery_and_wakes_never_continue_a_held_lane() {
         3,
         "one notice per active stretch, never per pass"
     );
-    assert!(
-        ferryx_hub_engine::lanes::pause::is_paused(&pool, &key)
-            .await
-            .unwrap()
-    );
+    assert!(ferryx_hub_engine::lanes::pause::is_paused(&pool, &key)
+        .await
+        .unwrap());
     let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
         .bind(&key)
         .fetch_one(&pool)

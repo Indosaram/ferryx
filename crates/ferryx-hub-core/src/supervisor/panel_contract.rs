@@ -9,7 +9,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
 
-pub use ferryx_hub_proto::supervisor::GoalBlock;
 pub use ferryx_hub_proto::supervisor::panel_contract::{
     attention_group, default_rules, effective_attention_group, ActionEntry, ActionKind,
     AnswerDecision, Attention, AttentionActivity, AttentionAxes, AttentionCompletion,
@@ -18,6 +17,7 @@ pub use ferryx_hub_proto::supervisor::panel_contract::{
     SessionHealth, SessionRef, SessionTriageUndo, StandingRule, TypedReading, UndoHandle,
     Unsupervised, WorkOrigin, SESSION_TRIAGE_UNDO_KIND,
 };
+pub use ferryx_hub_proto::supervisor::GoalBlock;
 
 /// Everything the Supervisor panel renders, in one snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

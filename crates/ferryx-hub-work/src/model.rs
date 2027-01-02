@@ -257,7 +257,8 @@ pub enum BlockRef {
     Dependency(Dependency),
     RemoteHostUnmapped,
     NothingToSend,
-    DependencyFailed,
+    /// The failed child goal or event; `None` for the hold written at the upgrade.
+    DependencyFailed(Option<String>),
     ObservedEnded,
     /// A worker asked to wait for a goal it cannot wait for.
     ImpossibleWait {

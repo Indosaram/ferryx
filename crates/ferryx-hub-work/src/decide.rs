@@ -85,7 +85,7 @@ pub fn decide(work: &Work, command: &Command, now: i64) -> Result<Change, Refusa
         } => {
             owner::open_block(&mut tx, *kind, reference.as_ref())?;
             if let Some(detail) = detail {
-                tx.explain(*kind, detail);
+                tx.explain(*kind, reference.as_ref(), detail);
             }
         }
         Command::CloseBlock { kind, reference } => {
@@ -183,7 +183,9 @@ impl Tx {
             return;
         }
         let limit = match kind {
-            BlockKind::HostUnreachable => Some(limits::effective_ms(limits::HOST_UNREACHABLE_LIMIT_MS)),
+            BlockKind::HostUnreachable => {
+                Some(limits::effective_ms(limits::HOST_UNREACHABLE_LIMIT_MS))
+            }
             BlockKind::ChildGoal => Some(limits::effective_ms(limits::CHILD_GOAL_LIMIT_MS)),
             BlockKind::ExternalEvent => Some(limits::effective_ms(limits::EXTERNAL_EVENT_LIMIT_MS)),
             BlockKind::Capacity => Some(limits::effective_ms(limits::CAPACITY_LIMIT_MS)),
@@ -216,17 +218,30 @@ impl Tx {
         }));
     }
 
-    /// Keeps the display text of the block of this kind that is open or opening.
-    fn explain(&mut self, kind: BlockKind, detail: &str) {
+    /// Keeps the display text of the block of this kind and reference, open or opening.
+    fn explain(&mut self, kind: BlockKind, reference: Option<&BlockRef>, detail: &str) {
+        let same = |b: &Block| b.kind == kind && b.reference.as_ref() == reference;
         let opening = self.effects.iter().find_map(|effect| match effect {
-            Effect::OpenBlock(block) if block.kind == kind => Some(block.id),
+            Effect::OpenBlock(block) if same(block) => Some(block.id),
             _ => None,
         });
-        let open = self.work.blocks.iter().find(|b| b.kind == kind);
+        let open = self.work.blocks.iter().find(|b| same(b));
         if let Some(id) = opening.or_else(|| open.map(|b| b.id)) {
             self.emit(Effect::Explain {
                 id,
                 detail: detail.to_owned(),
+            });
+        }
+    }
+
+    /// A send that arrived ends the run of refusals.
+    fn sent(&mut self) {
+        self.emit(Effect::EverSent);
+        if self.work.refusals > 0 {
+            self.emit(Effect::Counters {
+                refusals: 0,
+                rework: self.work.rework,
+                setup_retries: self.work.setup_retries,
             });
         }
     }
@@ -368,6 +383,21 @@ impl Tx {
                     None => self.open(BlockKind::OwnerDecision, Some(BlockRef::NothingToSend)),
                 }
             }
+        }
+
+        // A check that loses its window or last block is timed again.
+        let held = |w: &Work| {
+            w.blocks
+                .iter()
+                .any(|b| b.kind != BlockKind::CheckerUnavailable)
+        };
+        if before.phase == Phase::Checking
+            && self.work.phase == Phase::Checking
+            && !self.work.has_block(BlockKind::ObjectionWindow)
+            && (before.has_block(BlockKind::ObjectionWindow) || held(before) && !held(&self.work))
+        {
+            let deadline = self.now.saturating_add(limits::CHECKING_DEADLINE_MS);
+            self.emit(Effect::Deadline(Some(deadline)));
         }
 
         let state = self.work.run_state();

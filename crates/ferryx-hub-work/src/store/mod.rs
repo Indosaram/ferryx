@@ -22,9 +22,7 @@ use thiserror::Error;
 
 pub use admit::{admit_in, admit_part_in, replayed, NewGoal};
 pub use load::load;
-pub use notice::{
-    accept_in, due_notices, next_due, notice_failed, Acceptance, DueNotice, Subject,
-};
+pub use notice::{accept_in, due_notices, next_due, notice_failed, Acceptance, DueNotice, Subject};
 pub use read::{
     broken_rules, in_flight, open_blocks, overdue, runnable, shown_blocks, InFlight, Overdue,
     RuleBreak,

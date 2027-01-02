@@ -2491,7 +2491,10 @@ mod tests {
         let refused = refused.unwrap_err();
         assert_eq!(
             (refused.status, refused.code.as_str()),
-            (409, ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD)
+            (
+                409,
+                ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD
+            )
         );
         assert!(unconverted.asked.lock().is_empty());
         // Two machines with one label: the owner must say which.
@@ -2641,7 +2644,10 @@ mod tests {
         let refused = old.target_refusal().unwrap();
         assert_eq!(
             (refused.status, refused.code.as_str()),
-            (409, ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD)
+            (
+                409,
+                ferryx_agent_control_proto::fence::SUPERVISOR_PEER_TOO_OLD
+            )
         );
     }
 }

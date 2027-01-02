@@ -579,7 +579,7 @@ pub(super) fn completion_scheduler(
     WakeScheduler::new(
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        Arc::new(CompletionHandler::new(pool.clone(), driver)),
+        Arc::new(CompletionHandler::new(driver)),
     )
 }
 

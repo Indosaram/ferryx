@@ -58,8 +58,8 @@ async fn a_relayed_send_records_a_human_correction_with_a_short_excerpt() {
         session_id: "pane-1".into(),
         text: format!("please also fix the docs {}", "and more ".repeat(80)),
         request_id: Some("lane-ledger-owner-msg7".into()),
-            receipt: false,
-        };
+        receipt: false,
+    };
     assert!(record_control_turn(&pool, &op).await.unwrap());
     let rows = turn_rows(&pool).await;
     assert_eq!(rows.len(), 1);
@@ -107,16 +107,16 @@ async fn a_supervisor_goal_send_records_a_supervisor_proposal() {
         session_id: "pane-1".into(),
         text: "run the tests".into(),
         request_id: Some("hub-goal-ledger-1".into()),
-            receipt: false,
-        };
+        receipt: false,
+    };
     assert!(record_control_turn(&pool, &op).await.unwrap());
     let auto = AgentControlOp::Send {
         expected_conversation_id: None,
         session_id: "pane-1".into(),
         text: "1".into(),
         request_id: Some("hub-auto-prompt-3".into()),
-            receipt: false,
-        };
+        receipt: false,
+    };
     assert!(!record_control_turn(&pool, &auto).await.unwrap());
     assert_eq!(
         turn_rows(&pool).await,

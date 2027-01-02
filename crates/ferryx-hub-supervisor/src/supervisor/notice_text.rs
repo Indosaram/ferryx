@@ -1,11 +1,13 @@
 //! The words of one outbox notice: what stopped, why, and what the owner can do, in his locale.
 
 use ferryx_hub_work::store::{self, DueNotice, Subject};
-use ferryx_hub_work::{Block, BlockKind, BlockRef, Dependency, NoticeKind, Releaser};
+use ferryx_hub_work::{
+    Block, BlockKind, BlockRef, Dependency, DispatchState, NoticeKind, Phase, Releaser,
+};
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
-use super::goal_report::{plain_reason, settled_body, uncertain_words};
+use super::goal_report::{plain_reason, settled_body, uncertain_words, unconfirmed_correction_words};
 use super::memory_import::looks_like_secret;
 use super::{work_apply, RunState, SupervisorError};
 use crate::locale::text;
@@ -92,6 +94,20 @@ pub(super) async fn build(
                     told.body = without_secrets(&format!("{}\n{asked}", told.title));
                 }
             }
+            if block.kind == BlockKind::UnknownSend {
+                let work = work_apply::load(pool, &notice.goal_id).await?;
+                // Only a correction typed into a live run has texts before it.
+                let steered = work.attempt().is_some_and(|attempt| {
+                    attempt.state == DispatchState::Uncertain && !attempt.earlier.is_empty()
+                });
+                let running = work.phase == Phase::Running && work.run.is_some();
+                if steered && (running || work.phase == Phase::Checking) {
+                    if let Some((headline, _)) = told.body.split_once('\n') {
+                        let words = unconfirmed_correction_words(&notice.goal_id, running);
+                        told.body = without_secrets(&format!("{headline}\n{words}"));
+                    }
+                }
+            }
             Ok(Some(told))
         }
     }
@@ -129,11 +145,7 @@ async fn open_block(
         .strip_suffix(":late")
         .or_else(|| key.strip_suffix(":reminder"))
         .unwrap_or(key);
-    let Some(id) = key
-        .rsplit(':')
-        .next()
-        .and_then(|id| id.parse::<u64>().ok())
-    else {
+    let Some(id) = key.rsplit(':').next().and_then(|id| id.parse::<u64>().ok()) else {
         return Ok(None);
     };
     let mut conn = pool.acquire().await?;
@@ -169,25 +181,30 @@ async fn live_question(
         if open.closed {
             continue;
         }
-        let choices: String = open
-            .options
-            .iter()
-            .enumerate()
-            .map(|(index, (_, label))| format!("\n{}. {label}", index + 1))
-            .collect();
-        let OpenQuestion { code, question, .. } = &open;
-        asked.push(text(
-            &format!(
-                "작업이 답을 기다립니다:\n{question}{choices}\n\
-                 'answer {code} <번호 또는 답>'으로 답해 주세요."
-            ),
-            &format!(
-                "A task waits for your answer:\n{question}{choices}\n\
-                 Reply 'answer {code} <number or text>'."
-            ),
-        ));
+        asked.push(question_words(&open));
     }
     Ok((!asked.is_empty()).then(|| asked.join("\n")))
+}
+
+/// What one waiting question asks, with its numbered choices and how to answer it.
+pub(super) fn question_words(open: &OpenQuestion) -> String {
+    let choices: String = open
+        .options
+        .iter()
+        .enumerate()
+        .map(|(index, (_, label))| format!("\n{}. {label}", index + 1))
+        .collect();
+    let OpenQuestion { code, question, .. } = open;
+    text(
+        &format!(
+            "작업이 답을 기다립니다:\n{question}{choices}\n\
+             'answer {code} <번호 또는 답>'으로 답해 주세요."
+        ),
+        &format!(
+            "A task waits for your answer:\n{question}{choices}\n\
+             Reply 'answer {code} <number or text>'."
+        ),
+    )
 }
 
 /// The notice of one open block. `late` says its limit passed.
@@ -256,7 +273,10 @@ fn words(
         ),
         BlockKind::OwnerDecision => match reference {
             Some(BlockRef::RemoteHostUnmapped) => (
-                text("원격 컴퓨터를 연결해야 해요", "Its remote computer is not mapped"),
+                text(
+                    "원격 컴퓨터를 연결해야 해요",
+                    "Its remote computer is not mapped",
+                ),
                 text(
                     "원격 컴퓨터를 지정해 주시면 이어서 해요. 아니면 취소해 주세요.",
                     "Map the remote host so it can continue, or cancel it.",
@@ -276,25 +296,28 @@ fn words(
                     "Send a shorter correction, or cancel it.",
                 ),
             ),
-            Some(BlockRef::DependencyFailed) => (
-                text("기다리던 작업이 실패했어요", "Something it waited for failed"),
+            Some(BlockRef::DependencyFailed(_)) => (
                 text(
-                    "그대로 진행하려면 승인하고, 아니면 고칠 점을 알려 주거나 취소해 주세요.",
-                    "Approve to go on without it, send a correction, or cancel it.",
+                    "기다리던 작업이 실패했어요",
+                    "Something it waited for failed",
+                ),
+                text(
+                    "그대로 진행하려면 승인해 주세요. 고칠 점이 있으면 알려 준 뒤 승인해 주세요. 아니면 취소해 주세요.",
+                    "Approve to go on without it (to change something, send a correction first, then approve), or cancel it.",
                 ),
             ),
             Some(BlockRef::ImpossibleWait { .. }) => (
                 text("기다릴 수 없는 작업이에요", "It cannot wait for that goal"),
                 text(
-                    "그대로 진행하려면 승인하고, 아니면 고칠 점을 알려 주거나 취소해 주세요.",
-                    "Approve to go on without it, send a correction, or cancel it.",
+                    "그대로 진행하려면 승인해 주세요. 고칠 점이 있으면 알려 준 뒤 승인해 주세요. 아니면 취소해 주세요.",
+                    "Approve to go on without it (to change something, send a correction first, then approve), or cancel it.",
                 ),
             ),
             Some(BlockRef::ObservedEnded) => (
                 text("지켜보던 세션이 끝났어요", "The watched session ended"),
                 text(
-                    "지금 결과를 확인하려면 승인하고, 아니면 고칠 점을 알려 주거나 취소해 주세요.",
-                    "Approve to check what is there, send a correction, or cancel it.",
+                    "지금 결과를 확인하려면 승인해 주세요. 고칠 점이 있으면 알려 준 뒤 승인해 주세요. 아니면 취소해 주세요.",
+                    "Approve to check what is there (to change something, send a correction first, then approve), or cancel it.",
                 ),
             ),
             Some(BlockRef::PublishApproval) => (
@@ -307,8 +330,8 @@ fn words(
             Some(BlockRef::Code(_) | BlockRef::Request(_) | BlockRef::Dependency(_)) | None => (
                 text("승인이 필요해요", "It needs your decision"),
                 text(
-                    "진행하려면 승인하고, 아니면 고칠 점을 알려 주거나 취소해 주세요.",
-                    "Approve it to continue, send a correction, or cancel it.",
+                    "진행하려면 승인해 주세요. 고칠 점이 있으면 알려 준 뒤 승인해 주세요. 아니면 취소해 주세요.",
+                    "Approve it to continue (to change something, send a correction first, then approve), or cancel it.",
                 ),
             ),
         },
@@ -329,8 +352,8 @@ fn words(
         BlockKind::LimitReached => (
             text("시도 한도에 닿았어요", "The turn limit is used up"),
             text(
-                "더 시도하려면 재시도해 주세요. 고칠 점을 알려 주거나 취소할 수도 있어요.",
-                "Retry to give it more turns, send a correction, or cancel it.",
+                "더 시도하려면 재시도해 주세요. 고칠 점이 있으면 알려 준 뒤 재시도해 주세요. 아니면 취소해 주세요.",
+                "Retry to give it more turns (to change something, send a correction first, then retry), or cancel it.",
             ),
         ),
         BlockKind::GrantMissing => (
@@ -343,19 +366,22 @@ fn words(
         BlockKind::RunFailed => (
             text("실행에 실패했어요", "The run failed"),
             text(
-                "재시도하거나 고칠 점을 알려 주세요. 아니면 취소해 주세요.",
-                "Retry it, send a correction, or cancel it.",
+                "재시도해 주세요. 고칠 점이 있으면 알려 준 뒤 재시도해 주세요. 아니면 취소해 주세요.",
+                "Retry it (to change something, send a correction first, then retry), or cancel it.",
             ),
         ),
         BlockKind::SetupMissing => (
             text("설정이 필요해요", "Setup is missing"),
             text(
-                "설정을 갖춘 뒤 재시도해 주세요. 고칠 점을 알려 주거나 취소할 수도 있어요.",
-                "Fix the setup and retry, send a correction, or cancel it.",
+                "설정을 갖춘 뒤 재시도해 주세요. 고칠 점이 있으면 알려 준 뒤 재시도해 주세요. 아니면 취소해 주세요.",
+                "Fix the setup and retry (to change something, send a correction first, then retry), or cancel it.",
             ),
         ),
         BlockKind::HostUnreachable => (
-            text("컴퓨터에 연결할 수 없어요", "Its computer cannot be reached"),
+            text(
+                "컴퓨터에 연결할 수 없어요",
+                "Its computer cannot be reached",
+            ),
             text(
                 "연결되면 이어서 해요. 고칠 점을 알려 주거나 취소할 수도 있어요.",
                 "It continues once the computer is back; you can correct or cancel it.",
@@ -383,7 +409,10 @@ fn words(
             ),
         ),
         BlockKind::CheckerUnavailable => (
-            text("결과를 아직 확인하지 못했어요", "The result is not checked yet"),
+            text(
+                "결과를 아직 확인하지 못했어요",
+                "The result is not checked yet",
+            ),
             text(
                 "확인은 계속 다시 시도해요. 재시도, 수정, 취소할 수 있어요.",
                 "The check keeps retrying; you can retry it now, correct or cancel it.",
@@ -413,7 +442,7 @@ fn safe_title(title: String, goal_id: &str) -> String {
 }
 
 /// `body` without any line that looks like a credential.
-fn without_secrets(body: &str) -> String {
+pub(super) fn without_secrets(body: &str) -> String {
     body.lines()
         .filter(|line| !looks_like_secret(line))
         .collect::<Vec<_>>()
@@ -425,6 +454,38 @@ mod tests {
     use super::*;
     use crate::locale::OwnerLocale;
     use ferryx_hub_work::owner_actions;
+
+    #[test]
+    fn a_block_a_correction_cannot_release_says_what_releases_it_after_one() {
+        let blocks = [
+            (BlockKind::RunFailed, None, "then retry"),
+            (BlockKind::LimitReached, None, "then retry"),
+            (BlockKind::SetupMissing, None, "then retry"),
+            (
+                BlockKind::OwnerDecision,
+                Some(BlockRef::DependencyFailed),
+                "then approve",
+            ),
+        ];
+        crate::locale::with(OwnerLocale::english_utc(), || {
+            for (kind, reference, then) in blocks {
+                let block = Block {
+                    id: 1,
+                    kind,
+                    reference,
+                    opened_at_ms: 0,
+                    escalate_at_ms: None,
+                    told_at_ms: None,
+                    reminded: false,
+                    notice_key: None,
+                };
+                let title = "title".to_owned();
+                let state = RunState::AwaitingOwner;
+                let told = block_notice(title, state, &block, "", "goal", false);
+                assert!(told.body.contains(then), "{kind:?}: {}", told.body);
+            }
+        });
+    }
 
     #[test]
     fn every_block_has_words_and_an_owner_block_names_a_release_in_both_languages() {

@@ -1262,7 +1262,7 @@ fn m1_a_plan_approval_never_releases_a_parts_own_failed_dependency() {
     let w = open(
         &w,
         BlockKind::OwnerDecision,
-        Some(BlockRef::DependencyFailed),
+        Some(BlockRef::DependencyFailed(None)),
     );
 
     let c = change(
@@ -1288,13 +1288,13 @@ fn m1_a_plan_approval_never_releases_a_parts_own_failed_dependency() {
     let part = open(
         &queued(),
         BlockKind::OwnerDecision,
-        Some(BlockRef::DependencyFailed),
+        Some(BlockRef::DependencyFailed(None)),
     );
     assert_eq!(
         refused(
             &part,
             Command::ReleasePartHold {
-                reference: Some(BlockRef::DependencyFailed)
+                reference: Some(BlockRef::DependencyFailed(None))
             }
         ),
         Refusal::NotApprovable
@@ -1381,7 +1381,7 @@ fn m4_each_command_closes_only_the_blocks_its_contract_row_names() {
         (K::OwnerDecision, Some(code.clone())),
         (K::OwnerDecision, Some(BlockRef::NothingToSend)),
         (K::OwnerDecision, Some(BlockRef::RemoteHostUnmapped)),
-        (K::OwnerDecision, Some(BlockRef::DependencyFailed)),
+        (K::OwnerDecision, Some(BlockRef::DependencyFailed(None))),
         (K::OwnerDecision, Some(BlockRef::ObservedEnded)),
         (K::WorkerQuestion, Some(request.clone())),
         (K::WorkerQuestion, None),
@@ -1596,4 +1596,60 @@ fn m4_each_command_closes_only_the_blocks_its_contract_row_names() {
             }
         }
     }
+}
+
+#[test]
+fn a_check_left_without_its_window_or_last_block_is_timed_again() {
+    let later = NOW + 7_200_000;
+    let passed = go(
+        &checking(),
+        Command::CheckPassed {
+            request_revision: 1,
+            evidence_id: "ev".to_owned(),
+        },
+    );
+    let decision = Command::OpenBlock {
+        kind: BlockKind::OwnerDecision,
+        reference: None,
+        detail: None,
+    };
+
+    let w = at(&passed, decision, later).expect("held").next;
+
+    assert_eq!(w.phase_deadline_ms, Some(later + 3_600_000));
+    let child = Dependency::Child("c".to_owned());
+    let w = running();
+    let wait = WaitRequest::Dependency(child.clone(), DependencyState::Pending);
+    let w = go(&w, run_end(&w, ok(vec![wait])));
+    let ended = Command::DependencyEnded {
+        dependency: child,
+        failed: false,
+    };
+
+    let w = at(&w, ended, later).expect("released").next;
+
+    assert_eq!(w.phase_deadline_ms, Some(later + 3_600_000));
+}
+
+#[test]
+fn a_send_that_arrives_ends_the_run_of_refusals_only() {
+    let first = sending();
+    let mut w = go(
+        &first,
+        Command::NotSent {
+            attempt: attempt(&first),
+            reason: NotSentReason::Refused,
+        },
+    );
+    (w.rework, w.setup_retries) = (2, 1);
+    let claim = Command::Claim {
+        run_id: "r2".to_owned(),
+        harness_id: "omo".to_owned(),
+        account_id: String::new(),
+    };
+    let w = at(&w, claim, NOW + 90_000).expect("claimed").next;
+
+    let w = started(&w);
+
+    assert_eq!((w.refusals, w.rework, w.setup_retries), (0, 2, 1));
 }

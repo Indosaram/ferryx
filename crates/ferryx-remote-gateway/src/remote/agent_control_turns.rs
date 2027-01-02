@@ -8,8 +8,8 @@
 use super::*;
 
 use crate::agent_control::delivery::pane_ready;
-use crate::agent_control::send_queue::RECORD_UNAVAILABLE;
 use crate::agent_control::events::AgentReplay;
+use crate::agent_control::send_queue::RECORD_UNAVAILABLE;
 use crate::agent_control::turn_result::{
     exit_result, judge_turn, later_answers, locate_turn, stamp_of, typed_entry, work_entries,
     Closing, LocatedTurn, TurnAnchor, TurnEnd, TurnEvidence, TurnRecord, TurnResultStore,
@@ -1772,8 +1772,8 @@ mod tests {
                 text: "go".to_string(),
                 request_id: Some(request_id.to_string()),
                 expected_conversation_id: None,
-            receipt: false,
-        })
+                receipt: false,
+            })
             .await;
         }
 
@@ -2157,8 +2157,8 @@ mod tests {
                 text: "go".to_string(),
                 request_id: Some("r-undone".to_string()),
                 expected_conversation_id: None,
-            receipt: false,
-        },
+                receipt: false,
+            },
             "owner",
             Some(authorize),
         )

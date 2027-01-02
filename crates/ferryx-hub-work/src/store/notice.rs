@@ -146,10 +146,7 @@ pub async fn notice_failed(
 ///
 /// # Errors
 /// Storage errors.
-pub async fn next_due(
-    conn: &mut SqliteConnection,
-    now_ms: i64,
-) -> Result<Option<i64>, StoreError> {
+pub async fn next_due(conn: &mut SqliteConnection, now_ms: i64) -> Result<Option<i64>, StoreError> {
     Ok(sqlx::query_scalar(
         "SELECT min(at) FROM (
            SELECT escalate_at_ms AS at FROM work_blocks WHERE closed_at_ms IS NULL

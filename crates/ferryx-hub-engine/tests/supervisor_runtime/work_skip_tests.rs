@@ -187,7 +187,6 @@ async fn a_checking_goal_with_no_wake_row_is_checked_after_a_restart() {
     let (_dir, goal) = checking(&pool, &rt, 1).await;
     let restarted = SupervisorRuntime::new();
     let handler = Arc::new(CompletionHandler::new(
-        pool.clone(),
         driver(&pool, &restarted, "working"),
     ));
 
@@ -435,7 +434,6 @@ async fn a_handed_over_goal_that_reports_finished_goes_to_checking() {
     .await
     .expect("reported");
     let handler = Arc::new(CompletionHandler::new(
-        pool.clone(),
         driver(&pool, &rt, "working"),
     ));
 

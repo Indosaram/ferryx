@@ -77,7 +77,11 @@ pub fn reached(command: &'static str, at: At) {
         return;
     }
     if let Some(marker) = std::env::var_os("FERRYX_WORK_CRASH_ONCE").filter(|p| !p.is_empty()) {
-        match OpenOptions::new().write(true).create_new(true).open(&marker) {
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker)
+        {
             Ok(_) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => return,
             Err(error) => {
@@ -96,7 +100,11 @@ mod tests {
     #[test]
     fn matches_command_and_point() {
         assert!(matches("claim:committed", "claim", At::Committed));
-        assert!(matches("run_ended:before-effect", "run_ended", At::BeforeEffect));
+        assert!(matches(
+            "run_ended:before-effect",
+            "run_ended",
+            At::BeforeEffect
+        ));
         assert!(!matches("claim:committed", "claim", At::BeforeEffect));
         assert!(!matches("claim:committed", "started", At::Committed));
         assert!(!matches("claim", "claim", At::Committed));

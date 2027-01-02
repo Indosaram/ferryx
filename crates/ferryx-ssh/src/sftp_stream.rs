@@ -8,9 +8,7 @@
 
 use crate::direct;
 use crate::master::{self, MasterLease};
-use crate::remote_file::{
-    remote_fetch_base, remote_target_path, windows_remote_target_path,
-};
+use crate::remote_file::{remote_fetch_base, remote_target_path, windows_remote_target_path};
 use crate::runtime::RemoteExecutor;
 use crate::SshHost;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
@@ -237,10 +235,17 @@ fn sftp_status_error(status: u32, message: &str, remote_path: &str) -> IpcError 
 
 /// Converts a normalized POSIX or Windows remote path to OpenSSH SFTP wire form.
 /// Home-relative paths (`~`, `~/...`, `~\...`) are resolved using the SFTP server's `REALPATH(".")`.
-pub fn to_sftp_wire_path(remote_path: &str, home_dir: Option<&str>, windows: bool) -> Result<String, IpcError> {
+pub fn to_sftp_wire_path(
+    remote_path: &str,
+    home_dir: Option<&str>,
+    windows: bool,
+) -> Result<String, IpcError> {
     if remote_path == "~" {
         return home_dir.map(str::to_owned).ok_or_else(|| {
-            IpcError::new(IpcErrorCode::IoError, "Could not resolve remote home directory")
+            IpcError::new(
+                IpcErrorCode::IoError,
+                "Could not resolve remote home directory",
+            )
         });
     }
     if let Some(suffix) = remote_path
@@ -248,7 +253,10 @@ pub fn to_sftp_wire_path(remote_path: &str, home_dir: Option<&str>, windows: boo
         .or_else(|| remote_path.strip_prefix("~\\"))
     {
         let home = home_dir.ok_or_else(|| {
-            IpcError::new(IpcErrorCode::IoError, "Could not resolve remote home directory")
+            IpcError::new(
+                IpcErrorCode::IoError,
+                "Could not resolve remote home directory",
+            )
         })?;
         let suffix_posix = if windows {
             suffix.replace('\\', "/")
@@ -293,9 +301,8 @@ where
     }
 
     let mut next_id: u32 = 1;
-    let needs_home = remote_path == "~"
-        || remote_path.starts_with("~/")
-        || remote_path.starts_with("~\\");
+    let needs_home =
+        remote_path == "~" || remote_path.starts_with("~/") || remote_path.starts_with("~\\");
     let home = if needs_home {
         let req_id = next_id;
         next_id = next_id.wrapping_add(1).max(1);
@@ -938,14 +945,12 @@ impl ShellRangedReader {
                 .copied()
                 .filter(|b| !b.is_ascii_whitespace())
                 .collect();
-            STANDARD
-                .decode(cleaned)
-                .map_err(|e| {
-                    SshRangeError::Ipc(IpcError::new(
-                        IpcErrorCode::ParseError,
-                        format!("Invalid base64 range from Windows SSH host: {e}"),
-                    ))
-                })
+            STANDARD.decode(cleaned).map_err(|e| {
+                SshRangeError::Ipc(IpcError::new(
+                    IpcErrorCode::ParseError,
+                    format!("Invalid base64 range from Windows SSH host: {e}"),
+                ))
+            })
         } else {
             Ok(payload.to_vec())
         }
@@ -1100,7 +1105,9 @@ mod tests {
             push_u32(&mut resp, id);
             push_u32(
                 &mut resp,
-                SSH_FILEXFER_ATTR_SIZE | SSH_FILEXFER_ATTR_PERMISSIONS | SSH_FILEXFER_ATTR_ACMODTIME,
+                SSH_FILEXFER_ATTR_SIZE
+                    | SSH_FILEXFER_ATTR_PERMISSIONS
+                    | SSH_FILEXFER_ATTR_ACMODTIME,
             );
             push_u64(&mut resp, server_bytes.len() as u64);
             push_u32(&mut resp, S_IFREG | 0o644);
@@ -1132,7 +1139,9 @@ mod tests {
             push_u32(&mut resp, id);
             push_u32(
                 &mut resp,
-                SSH_FILEXFER_ATTR_SIZE | SSH_FILEXFER_ATTR_PERMISSIONS | SSH_FILEXFER_ATTR_ACMODTIME,
+                SSH_FILEXFER_ATTR_SIZE
+                    | SSH_FILEXFER_ATTR_PERMISSIONS
+                    | SSH_FILEXFER_ATTR_ACMODTIME,
             );
             push_u64(&mut resp, server_bytes.len() as u64);
             push_u32(&mut resp, S_IFREG | 0o644);

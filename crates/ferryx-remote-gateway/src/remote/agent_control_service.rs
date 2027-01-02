@@ -1765,7 +1765,10 @@ pub async fn dispatch_with_runtime(
                 text,
                 request_id,
                 authorize,
-                (crate::agent_control::delivery::TypingMode::Explicit, receipt),
+                (
+                    crate::agent_control::delivery::TypingMode::Explicit,
+                    receipt,
+                ),
             )
             .await
         }
@@ -5530,7 +5533,10 @@ pub async fn http_close_request(
         );
     };
     // A recorded message names its pane: a device that may not see it learns and closes nothing.
-    for id in [body.request_id.clone(), format!("{}:prompt", body.request_id)] {
+    for id in [
+        body.request_id.clone(),
+        format!("{}:prompt", body.request_id),
+    ] {
         match turns::recorded_message(&state, &id).await {
             Ok(Some((session_id, _))) if !session_id.is_empty() => {
                 if let Err(response) = http_sees(&state, &device, [session_id.as_str()]).await {
@@ -6447,8 +6453,8 @@ mod conversation_guard_tests {
                 text: "must-not-be-typed".into(),
                 request_id: Some("req-send-1".into()),
                 expected_conversation_id: Some("conv-A".into()),
-            receipt: false,
-        },
+                receipt: false,
+            },
             AgentControlOp::Deliver {
                 session_id: session_id.into(),
                 text: "must-not-be-typed".into(),

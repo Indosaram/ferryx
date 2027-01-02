@@ -1222,7 +1222,10 @@ mod tests {
                 link: None,
                 attempts: 1,
             };
-            assert_eq!(item.format_entry(), "[KakaoTalk · Needs you] Ann: lunch? [inbox:k]");
+            assert_eq!(
+                item.format_entry(),
+                "[KakaoTalk · Needs you] Ann: lunch? [inbox:k]"
+            );
         });
     }
 

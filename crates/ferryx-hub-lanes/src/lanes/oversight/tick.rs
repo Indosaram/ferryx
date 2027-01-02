@@ -163,9 +163,8 @@ impl Oversight {
     /// One pass over every live, unheld lane. Returns the earliest armed deadline.
     pub async fn tick(&self) -> Result<Option<i64>> {
         let now = self.clock.now_ms();
-        if note_pass(&self.pool, now).await? {
-            self.runtime.poke_wakes();
-            self.runtime.poke_dispatcher();
+        for applied in &note_pass(&self.pool, now).await? {
+            crate::supervisor::announce_work(&self.runtime, applied);
         }
         // A supervisor goal's lane is overseen through its execution binding's pane: the session
         // the dispatcher started or the owner handed over. The goal's phase says whether it runs;
@@ -315,8 +314,9 @@ impl Oversight {
             )
             .await?;
         }
-        // A watched lane whose ceiling was reported has been continued since.
-        if row.snapshot.ceiling_reported {
+        // A watched goal lane whose ceiling was reported has been continued since. A lane
+        // without a goal is never held, so its report stands.
+        if row.snapshot.ceiling_reported && self.has_goal(&lane.key).await? {
             row = rearm_ceiling(&self.pool, &lane.key, row.run, now).await?;
         }
         let needs_fingerprint = backend.active() && state == AgentState::Working;
@@ -441,6 +441,24 @@ impl Oversight {
                 )
                 .await;
                 if matches!(held, Ok(false)) {
+                    // The run moved on, or the lane has no goal: nothing holds that one, and
+                    // its lead is told once.
+                    if !self.has_goal(&lane.key).await?
+                        && self.mark(lane, run, "ceiling_reported = 1").await?
+                    {
+                        let body = format!(
+                            "Lane {} reached its ceiling: {why}. It has no goal and is history, so nothing was paused or stopped.",
+                            lane.key
+                        );
+                        crate::lanes::dispatch::enqueue(
+                            &self.pool,
+                            &lane.key,
+                            &lane.lead,
+                            super::OBSTACLE_EVENT,
+                            &body,
+                        )
+                        .await?;
+                    }
                     return Ok(());
                 }
                 // A handed-over session is the owner's own: nothing stops it.
@@ -490,6 +508,11 @@ impl Oversight {
             }
         }
         Ok(())
+    }
+
+    async fn has_goal(&self, lane: &str) -> Result<bool> {
+        let mut conn = self.pool.acquire().await?;
+        Ok(crate::lanes::pause::goal_of(&mut conn, lane).await?.is_some())
     }
 
     /// Applies `set` to the lane's row for `run`; `false` when the run moved on.

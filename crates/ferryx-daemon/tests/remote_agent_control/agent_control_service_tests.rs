@@ -3320,8 +3320,8 @@ async fn an_outcome_unknown_send_is_not_retried() {
         session_id: session_id.to_string(),
         text: "echo hi".into(),
         request_id: Some("unknown-1".into()),
-            receipt: false,
-        };
+        receipt: false,
+    };
 
     let first = handle(&state, op.clone())
         .await
@@ -3606,8 +3606,8 @@ fn send_op(session_id: &str, request_id: &str) -> AgentControlOp {
         session_id: session_id.to_string(),
         text: "echo hi".into(),
         request_id: Some(request_id.into()),
-            receipt: false,
-        }
+        receipt: false,
+    }
 }
 
 fn error_code(response: &crate::daemon::protocol::DaemonResponse) -> Option<&str> {

@@ -4,12 +4,13 @@
 use std::collections::HashSet;
 
 use crate::supervisor::delivery::Revocations;
-use ferryx_hub_work::store::{self, Context};
+use ferryx_hub_work::store::{self, Applied, Context};
 use ferryx_hub_work::{BlockKind, Command, Work};
 use sqlx::{SqliteConnection, SqlitePool};
 
 use crate::error::{HubError, Result};
 use crate::lanes::oversight::CEILING_HOLD;
+use crate::supervisor::announce_work;
 use crate::storage::{now_rfc3339, WriteTx};
 
 /// The keys of every paused lane: its goal has an open pause block.
@@ -54,12 +55,13 @@ pub(crate) async fn load_goal(conn: &mut SqliteConnection, goal: &str) -> Result
 }
 
 /// A goal command of the lane layer. None of them finishes work, so none needs a delivery.
+/// Announce what it returns after the commit.
 pub(crate) async fn goal_command(
     conn: &mut SqliteConnection,
     revocations: &Revocations,
     goal: &str,
     command: Command,
-) -> Result<()> {
+) -> Result<Applied> {
     let context = Context {
         revocations,
         now_ms: chrono::Utc::now().timestamp_millis(),
@@ -67,7 +69,6 @@ pub(crate) async fn goal_command(
     };
     store::apply_in(conn, &context, goal, command)
         .await
-        .map(drop)
         .map_err(|error| HubError::message(error.to_string()))
 }
 
@@ -102,21 +103,23 @@ pub async fn pause(
     by: &str,
 ) -> Result<bool> {
     let mut tx = pool.begin_write().await?;
-    let changed = pause_in(&mut tx, rt, key, by).await?;
+    let applied = pause_in(&mut tx, rt, key, by).await?;
     tx.commit().await?;
-    // A worker this asked to stop is recorded on its run row; the sweep stops it now.
-    rt.poke_dispatcher();
+    // A worker this asked to stop is recorded on its run row; the announcement's poke stops it.
+    if let Some(applied) = &applied {
+        announce_work(rt, applied);
+    }
     crate::lanes::oversight::poke();
-    Ok(changed)
+    Ok(applied.is_some())
 }
 
-/// [`pause`] inside the caller's write transaction.
+/// [`pause`] inside the caller's write transaction; `None` when it was already paused.
 pub async fn pause_in(
     conn: &mut SqliteConnection,
     rt: &crate::supervisor::SupervisorRuntime,
     key: &str,
     by: &str,
-) -> Result<bool> {
+) -> Result<Option<Applied>> {
     let status = lane_status(conn, key).await?;
     let Some(goal) = goal_of(conn, key).await? else {
         return Err(HubError::LegacyLaneHistorical(format!(
@@ -129,7 +132,7 @@ pub async fn pause_in(
     }
     let command = if by == CEILING_HOLD {
         if work.has_pause() {
-            return Ok(false);
+            return Ok(None);
         }
         Command::OpenBlock {
             detail: None,
@@ -138,40 +141,47 @@ pub async fn pause_in(
         }
     } else {
         if work.has_block(BlockKind::OwnerPause) {
-            return Ok(false);
+            return Ok(None);
         }
         Command::Pause {
             revision: work.revision,
         }
     };
-    goal_command(conn, rt.revocations(), &goal, command).await?;
+    let applied = goal_command(conn, rt.revocations(), &goal, command).await?;
     note(conn, key, "paused").await?;
-    Ok(true)
+    Ok(Some(applied))
 }
 
 /// Clears an active pause; false when the lane was not paused.
-pub async fn resume(pool: &SqlitePool, key: &str) -> Result<bool> {
+pub async fn resume(
+    pool: &SqlitePool,
+    rt: &crate::supervisor::SupervisorRuntime,
+    key: &str,
+) -> Result<bool> {
     let mut tx = pool.begin_write().await?;
-    let cleared = resume_in(&mut tx, key).await?;
+    let applied = resume_in(&mut tx, key).await?;
     tx.commit().await?;
+    if let Some(applied) = &applied {
+        announce_work(rt, applied);
+    }
     crate::lanes::oversight::poke();
-    Ok(cleared)
+    Ok(applied.is_some())
 }
 
-/// [`resume`] inside the caller's transaction.
-pub async fn resume_in(conn: &mut SqliteConnection, key: &str) -> Result<bool> {
+/// [`resume`] inside the caller's transaction; `None` when the lane was not paused.
+pub async fn resume_in(conn: &mut SqliteConnection, key: &str) -> Result<Option<Applied>> {
     let Some(goal) = goal_of(conn, key).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     let work = load_goal(conn, &goal).await?;
     if !work.has_pause() {
-        return Ok(false);
+        return Ok(None);
     }
     let command = Command::Resume {
         revision: work.revision,
     };
     // A resume revokes no claim, so there is no typing fence to reach.
-    goal_command(conn, &Revocations::default(), &goal, command).await?;
+    let applied = goal_command(conn, &Revocations::default(), &goal, command).await?;
     note(conn, key, "resumed").await?;
     let now = now_rfc3339();
     sqlx::query("UPDATE lanes SET last_activity_at = ?, updated_at = ? WHERE key = ?")
@@ -180,5 +190,5 @@ pub async fn resume_in(conn: &mut SqliteConnection, key: &str) -> Result<bool> {
         .bind(key)
         .execute(&mut *conn)
         .await?;
-    Ok(true)
+    Ok(Some(applied))
 }

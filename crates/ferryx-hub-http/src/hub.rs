@@ -72,6 +72,7 @@ impl Hub {
         let probe = crate::lanes::reconcile::AgentControlProbe(Arc::clone(&control));
         let reconciled = match crate::lanes::reconcile::reconcile_open_lanes(
             &pool,
+            &crate::supervisor::SupervisorRuntime::current(),
             &probe,
             Some(&stopper),
         )

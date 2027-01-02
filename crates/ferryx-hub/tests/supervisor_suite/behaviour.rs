@@ -582,7 +582,7 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
     let scheduler = WakeScheduler::new(
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        Arc::new(CompletionHandler::new(pool.clone(), driver)),
+        Arc::new(CompletionHandler::new(driver)),
     );
     let cli = ferryx_cli_stand_in();
     ferryx_hub::child_env::TEST_BIN_DIR

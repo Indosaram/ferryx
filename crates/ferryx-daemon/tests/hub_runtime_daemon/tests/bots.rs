@@ -484,7 +484,10 @@ async fn a_release_to_an_older_build_leaves_the_hub_running_and_the_lease_held()
     let body: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["error"]["code"], "SUPERVISOR_PEER_TOO_OLD", "{body}");
     assert!(leased.relay.released.lock().is_empty());
-    assert_eq!(lease_handle().expect("a lease client").current_fence(), fence);
+    assert_eq!(
+        lease_handle().expect("a lease client").current_fence(),
+        fence
+    );
     let work = leased.listed("work").await;
     assert_eq!(work["state"], "held");
     assert_eq!(work["holder"]["machineId"], "owned-machine");

@@ -932,7 +932,7 @@ async fn call_standard_tool(
         "lane.resume" => {
             let key = required(args, "key")?;
             refuse_supervisor_owned(context, &key, "resume it through the supervisor").await?;
-            if !crate::lanes::pause::resume(&context.pool, &key)
+            if !crate::lanes::pause::resume(&context.pool, &context.runtime, &key)
                 .await
                 .map_err(|error| error.to_string())?
             {

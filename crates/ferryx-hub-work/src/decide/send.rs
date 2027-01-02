@@ -173,7 +173,7 @@ pub(super) fn started(tx: &mut Tx, attempt: &Attempt, session: &str) -> Result<(
     tx.emit(Effect::StartRun {
         run_id: attempt.run_id.clone(),
     });
-    tx.emit(Effect::EverSent);
+    tx.sent();
     tx.enter(Phase::Running);
     if tx.work.has_pause() {
         tx.stop_worker();
@@ -192,7 +192,7 @@ pub(super) fn send_unknown(tx: &mut Tx, attempt: &Attempt, code: &str) -> Result
         },
     });
     tx.open(BlockKind::UnknownSend, None);
-    tx.explain(BlockKind::UnknownSend, code);
+    tx.explain(BlockKind::UnknownSend, None, code);
     // It may have been typed, so an open pause reaches the worker too.
     if tx.work.has_pause() {
         tx.stop_worker();

@@ -64,10 +64,7 @@ fn crash_points(names: &[&'static str]) {
         ferryx_hub_work::crash_point::reached(name, ferryx_hub_work::crash_point::At::Committed);
     }
     for &name in names {
-        ferryx_hub_work::crash_point::reached(
-            name,
-            ferryx_hub_work::crash_point::At::BeforeEffect,
-        );
+        ferryx_hub_work::crash_point::reached(name, ferryx_hub_work::crash_point::At::BeforeEffect);
     }
 }
 

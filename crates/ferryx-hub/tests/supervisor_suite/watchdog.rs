@@ -372,3 +372,25 @@ async fn hub_stopped_across_limit_writes_notice_once_on_first_pass() {
     pass(&pool, &rt, None, restart_ms + 1_000).await.unwrap();
     assert_eq!(notice_keys(&pool, &work.goal_id).await.len(), 1);
 }
+
+#[tokio::test]
+async fn a_failed_overdue_command_is_tried_again_in_a_minute() {
+    let pool = ferryx_hub::storage::memory().await.unwrap();
+    let rt = SupervisorRuntime::of_test_thread();
+    let work = admit(&pool, "limited").await.unwrap();
+    let blocks = [(BlockKind::HostUnreachable, None)];
+    let work = put(&pool, &work.goal_id, Phase::Queued, &blocks)
+        .await
+        .unwrap();
+    let limit = work.blocks[0].escalate_at_ms.unwrap();
+    sqlx::query(
+        "CREATE TRIGGER cut BEFORE INSERT ON work_outbox BEGIN SELECT RAISE(ABORT, 'cut'); END",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let next = pass(&pool, &rt, None, limit).await.unwrap();
+
+    assert_eq!(next, Some(limit + 60_000));
+}

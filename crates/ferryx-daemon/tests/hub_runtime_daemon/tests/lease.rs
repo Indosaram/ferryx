@@ -399,8 +399,8 @@ async fn an_observation_is_attributed_to_the_calling_devices_paired_host() {
         session_id: "pane-1".into(),
         text: "please also fix the docs".into(),
         request_id: Some("lane-ledger-owner-msg9".into()),
-            receipt: false,
-        };
+        receipt: false,
+    };
     let observation = json!({"kind": "agentControlInput", "op": op});
     let remote_rows = || {
         let pool = pool.clone();
@@ -641,8 +641,8 @@ async fn forwarded_keystrokes_and_input_match_the_lane_of_the_senders_host() {
         session_id: "pane-1".into(),
         text: "please also fix the docs".into(),
         request_id: Some("lane-ledger-owner-msg9".into()),
-            receipt: false,
-        };
+        receipt: false,
+    };
     let applied = apply_observation_to(
         &pool,
         &host_a,

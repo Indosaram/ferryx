@@ -243,8 +243,49 @@ async fn cancelling_a_plan_cancels_its_parts_and_tells_only_outside_waiters() {
     }
     let waiter = db.load(&outside).await;
     assert_eq!(waiter.blocks.len(), 1);
-    assert_eq!(waiter.blocks[0].reference, Some(BlockRef::DependencyFailed));
+    assert_eq!(
+        waiter.blocks[0].reference,
+        Some(BlockRef::DependencyFailed(Some(second.clone())))
+    );
     assert_eq!(waiter.run_state(), "awaiting_owner");
+}
+
+#[tokio::test]
+async fn each_failed_dependency_is_held_and_told_under_its_own_name() {
+    let db = Db::new().await;
+    let parent = db.admit(1, &Admit::default()).await;
+    let first = db.admit(2, &Admit::default()).await;
+    let second = db.admit(3, &Admit::default()).await;
+    for child in [&first, &second] {
+        testkit::put(&db.pool, child, Phase::Cancelled, &[])
+            .await
+            .expect("put");
+        db.apply(&parent, wait_on(child)).await.expect("wait");
+    }
+
+    let work = db.load(&parent).await;
+
+    let references: Vec<_> = work.blocks.iter().map(|b| b.reference.clone()).collect();
+    assert_eq!(
+        references,
+        [&first, &second].map(|c| Some(BlockRef::DependencyFailed(Some(c.clone()))))
+    );
+    assert_eq!(
+        text(
+            &db,
+            "SELECT detail FROM work_blocks WHERE kind = 'owner_decision' ORDER BY block_id"
+        )
+        .await,
+        [&first, &second].map(|c| format!("DEPENDENCY_FAILED: child goal {c}"))
+    );
+    assert_eq!(
+        text(
+            &db,
+            "SELECT kind FROM work_outbox WHERE kind = 'owner_decision'"
+        )
+        .await,
+        ["owner_decision", "owner_decision"]
+    );
 }
 
 #[tokio::test]
@@ -305,7 +346,10 @@ async fn a_wait_on_a_child_that_already_ended_is_settled_at_once() {
 
     let work = db.load(&parent).await;
     assert!(work.waits.is_empty());
-    assert_eq!(work.blocks[0].reference, Some(BlockRef::DependencyFailed));
+    assert_eq!(
+        work.blocks[0].reference,
+        Some(BlockRef::DependencyFailed(Some(child.clone())))
+    );
     assert_eq!(work.blocks.len(), 1);
 }
 

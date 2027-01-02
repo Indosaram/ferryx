@@ -248,6 +248,15 @@ SELECT d.run_id, d.goal_id,
   FROM temp.in_flight f JOIN supervisor_dispatches d USING(id)
  WHERE f.state <> 'uncertain' AND NOT EXISTS(SELECT 1 FROM supervisor_goal_runs r WHERE r.run_id = d.run_id)
  GROUP BY d.run_id;
+-- The old hub kept no record of typing, and no record here is proof that nothing was typed: an
+-- attempt still sending counts as typed since its claim, so the daemon is asked before a resend.
+UPDATE supervisor_goal_runs SET handed_at = (SELECT max(d.claimed_at) FROM supervisor_dispatches d WHERE d.run_id = supervisor_goal_runs.run_id)
+ WHERE run_id IN (SELECT d.run_id FROM temp.in_flight f JOIN supervisor_dispatches d USING(id)
+        JOIN supervisor_goals g ON g.goal_id = d.goal_id
+       WHERE f.state <> 'uncertain' AND g.phase = 'sending');
+-- An accepted attempt still awaits its start; recovery knows that only as 'claimed'.
+UPDATE supervisor_dispatches SET state = 'claimed'
+ WHERE state = 'accepted' AND id IN (SELECT id FROM temp.in_flight);
 -- Any other live row is a run nobody will end; it would count against its harness for good.
 UPDATE supervisor_goal_runs SET state = 'stopped', failure = 'RUN_UNOBSERVED', ended_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
  WHERE state IN ('queued','running')

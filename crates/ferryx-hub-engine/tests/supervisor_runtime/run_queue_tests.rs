@@ -30,7 +30,7 @@ use ferryx_hub_engine::supervisor::RunState;
 use ferryx_hub_engine::supervisor::SupervisorRuntime;
 use ferryx_hub_engine::supervisor::{backlog, backlog_start, provision_owner, ChannelProvider};
 use ferryx_hub_work::store::{self, Context};
-use ferryx_hub_work::{BlockKind, Command, SendResolution};
+use ferryx_hub_work::{Attempt, BlockKind, Command, SendResolution};
 
 pub(crate) const OWNER: &str = "qa-owner";
 /// Bound on every awaited signal. Reaching it fails the test; it never makes one pass.
@@ -390,13 +390,12 @@ async fn a_launch_no_agent_can_make_holds_the_goal_for_setup_without_counting_a_
     assert_eq!(blocks.len(), 1, "{blocks:?}");
     assert_eq!(blocks[0].0, "setup_missing");
     assert_eq!(owner_notices(&f.pool, &goal).await, notices + 1);
-    let (phase, retry_at): (String, Option<i64>) = sqlx::query_as(
-        "SELECT phase, retry_not_before_ms FROM supervisor_goals WHERE goal_id = ?",
-    )
-    .bind(&goal)
-    .fetch_one(&f.pool)
-    .await
-    .unwrap();
+    let (phase, retry_at): (String, Option<i64>) =
+        sqlx::query_as("SELECT phase, retry_not_before_ms FROM supervisor_goals WHERE goal_id = ?")
+            .bind(&goal)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
     assert_eq!((phase.as_str(), retry_at), ("queued", None));
     assert!(f.runs.try_recv().is_err(), "nothing reached an agent");
 }
@@ -2247,4 +2246,127 @@ async fn a_late_answer_does_not_repeat_the_instruction_of_a_run_now_live() {
     let (_, instruction) = instructions(&f.pool, &goal).await.pop().unwrap();
     assert!(instruction.contains("git push origin x"), "{instruction}");
     assert!(!instruction.contains("Write STEADY"), "{instruction}");
+}
+
+#[tokio::test]
+async fn a_steer_whose_text_cannot_be_read_goes_to_the_next_run() {
+    let mut f = fixture().await;
+    f.host.steers.store(true, Ordering::SeqCst);
+    let goal = admit(&f.pool, "m-1").await;
+    let _run = start(&mut f, "thread-1").await;
+    // The steer is recorded, then reading the run's work folder fails.
+    sqlx::query("DROP TABLE lane_owned_worktrees")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    correct(&f, &goal).await;
+    next(&mut f.ended).await;
+    assert_eq!(*f.host.stopped.lock().unwrap(), ["thread-1"]);
+    let (state, instruction) = instructions(&f.pool, &goal).await.pop().unwrap();
+    assert_eq!(state, "ready");
+    assert!(instruction.contains("STEADY"), "{instruction}");
+}
+
+/// Hands over the notices due just after now.
+async fn deliver(f: &Fixture) {
+    let now_ms = chrono::Utc::now().timestamp_millis() + 1_000;
+    ferryx_hub_engine::supervisor::notice_relay::deliver_due(&f.pool, &f.runtime, now_ms)
+        .await
+        .unwrap();
+}
+
+const HEARD: &str = "SELECT EXISTS(SELECT 1 FROM (SELECT text FROM supervisor_app_transcript
+                       UNION ALL SELECT text FROM chat_outbox) WHERE instr(text, ?) > 0)";
+
+#[tokio::test]
+async fn a_question_asked_after_the_blocks_notice_went_out_is_told_by_itself() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    let (request, _events) = start(&mut f, "thread-1").await;
+    let _first = asked(&f, &goal, &request.run_id).await;
+    deliver(&f).await;
+
+    let mut changes = f.runtime.changes().subscribe();
+    let (queue, id, run) = (f.queue.clone(), goal.clone(), request.run_id.clone());
+    let _second =
+        tokio::spawn(async move { queue.ask_command(&id, &run, "git push origin y").await });
+
+    until(&f.pool, &mut changes, HEARD, "git push origin y").await;
+}
+
+#[tokio::test]
+async fn a_question_of_a_review_run_is_told_though_it_holds_nothing() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    let (_, events) = start(&mut f, "thread-1").await;
+    succeed(&mut f, &events).await;
+    sqlx::query(
+        "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, fap_thread, state, created_at)
+         VALUES('review:g:r1:head:1', ?, 7, 'alpha', 'review-thread', 'running', 'now')",
+    )
+    .bind(&goal)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let mut changes = f.runtime.changes().subscribe();
+    let _asked = ask(&f, &goal, "review:g:r1:head:1");
+
+    until(&f.pool, &mut changes, HEARD, "git push origin x").await;
+}
+
+#[tokio::test]
+async fn an_unconfirmed_send_of_a_paused_goal_can_still_be_sent_again() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    f.panes.lose_handovers(1);
+    f.dispatcher.drain().await;
+    next(&mut f.ended).await;
+    let revision = goal_of(&f.pool, &goal).await.unwrap().unwrap().revision;
+    let pause = Command::Pause {
+        revision: u64::try_from(revision).unwrap(),
+    };
+    command(&f.pool, &goal, pause).await;
+
+    ferryx_hub_engine::supervisor::owner_commands::handle(&f.pool, &format!("resend goal {goal}"))
+        .await
+        .unwrap();
+
+    assert_eq!(open_blocks(&f.pool, &goal).await, ["owner_pause"]);
+    assert_eq!(instructions(&f.pool, &goal).await.pop().unwrap().0, "ready");
+}
+
+#[tokio::test]
+async fn an_unconfirmed_correction_is_not_told_as_a_worker_that_may_not_have_started() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    let _run = start(&mut f, "thread-1").await;
+    correct(&f, &goal).await;
+    let steer = Command::Steer {
+        harness_can_steer: true,
+    };
+    command(&f.pool, &goal, steer).await;
+    let mut conn = f.pool.acquire().await.unwrap();
+    let work = store::load(&mut conn, &goal).await.unwrap();
+    drop(conn);
+    let steered = work.attempt().unwrap();
+    let unknown = Command::SteerUnknown {
+        attempt: Attempt {
+            request: steered.request,
+            generation: steered.generation,
+            run_id: steered.run_id.clone().unwrap(),
+        },
+        code: "STEER_UNCONFIRMED".to_owned(),
+    };
+    command(&f.pool, &goal, unknown).await;
+
+    deliver(&f).await;
+
+    // Only the words for a correction send him to the app to mark it delivered.
+    let told: bool = sqlx::query_scalar(HEARD)
+        .bind("Ferryx")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert!(told);
 }

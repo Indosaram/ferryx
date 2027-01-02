@@ -227,14 +227,10 @@ async fn an_old_finished_report_does_not_end_a_handed_over_run() {
     .await
     .expect("report");
 
-    WakeScheduler::new(
-        pool.clone(),
-        Arc::clone(&rt),
-        Arc::new(StateHandler),
-    )
-    .tick(chrono::Utc::now())
-    .await
-    .expect("tick");
+    WakeScheduler::new(pool.clone(), Arc::clone(&rt), Arc::new(StateHandler))
+        .tick(chrono::Utc::now())
+        .await
+        .expect("tick");
 
     assert_eq!(load(&pool, &goal).await.phase, Phase::Running);
 }

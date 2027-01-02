@@ -1358,7 +1358,11 @@ async fn resolve_delivery(
     let mut tx = pool.begin_write().await?;
     let current = super::require_goal(&mut tx, goal_id).await?;
     super::check_revision(&current, expected)?;
-    if current.run_state != RunState::DeliveryUncertain {
+    let work = load(&mut tx, goal_id)
+        .await
+        .map_err(SupervisorError::from)?;
+    // A pause shows over an open send, so the block says it, not the run state.
+    if !work.has_block(BlockKind::UnknownSend) {
         return Err(SupervisorError::StateConflict {
             goal_id: goal_id.to_owned(),
             expected: RunState::DeliveryUncertain,
@@ -1372,9 +1376,6 @@ async fn resolve_delivery(
             format!("goal {goal_id} has no unresolved uncertain delivery to answer for"),
         )
     };
-    let work = load(&mut tx, goal_id)
-        .await
-        .map_err(SupervisorError::from)?;
     let uncertain = work
         .attempt()
         .map(|d| (request_id(goal_id, d.request), d.request.revision))
@@ -2098,10 +2099,7 @@ mod goal_receipt_blocks {
 
         let snap = snapshot(&pool).await.unwrap();
         let goals = snap["goals"].as_array().unwrap();
-        let snap_blocked = goals
-            .iter()
-            .find(|g| g["goalId"] == blocked_id)
-            .unwrap();
+        let snap_blocked = goals.iter().find(|g| g["goalId"] == blocked_id).unwrap();
         assert_eq!(snap_blocked["blocks"][0]["kind"], "worker_question");
     }
 }

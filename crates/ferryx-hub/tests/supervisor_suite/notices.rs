@@ -360,6 +360,9 @@ async fn a_notice_of_a_closed_block_is_accepted_without_a_message() {
 
     fx.deliver(soon()).await;
 
-    assert_eq!(accepted(&fx.pool, &goal).await, [Some("settled".to_owned())]);
+    assert_eq!(
+        accepted(&fx.pool, &goal).await,
+        [Some("settled".to_owned())]
+    );
     assert_eq!(messages(&fx.pool).await, [0, 0]);
 }

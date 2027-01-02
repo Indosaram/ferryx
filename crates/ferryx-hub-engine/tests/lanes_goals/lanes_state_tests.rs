@@ -5,7 +5,9 @@ fn every_status_pair_matches_the_ported_table() {
     for from in LaneStatus::ALL {
         for to in LaneStatus::ALL {
             let ordinary = to.allowed_from(None).contains(&from);
-            let forced = to.allowed_from(Some("forced: admin requested")).contains(&from);
+            let forced = to
+                .allowed_from(Some("forced: admin requested"))
+                .contains(&from);
             let expected = matches!(
                 (from, to),
                 (LaneStatus::Queued, LaneStatus::Working)

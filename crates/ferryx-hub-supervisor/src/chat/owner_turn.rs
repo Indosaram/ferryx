@@ -146,7 +146,6 @@ async fn thread_hold(
     pool: &SqlitePool,
     runtime: &crate::supervisor::SupervisorRuntime,
     (chat, thread): (&str, &str),
-    principal: &str,
     text: &str,
 ) -> Option<String> {
     let hold = thread_hold_command(text)?;
@@ -193,9 +192,9 @@ pub async fn hub_command(
     principal: Option<&str>,
     text: &str,
 ) -> Option<String> {
-    if let (Some(thread), Some(principal)) = (thread, principal) {
+    if let (Some(thread), Some(_)) = (thread, principal) {
         let runtime = crate::supervisor::SupervisorRuntime::current();
-        if let Some(reply) = thread_hold(pool, &runtime, thread, principal, text).await {
+        if let Some(reply) = thread_hold(pool, &runtime, thread, text).await {
             return Some(reply);
         }
     }

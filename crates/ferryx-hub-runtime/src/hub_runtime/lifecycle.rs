@@ -1397,9 +1397,7 @@ pub async fn start(server: impl IntoHubDaemonHost) -> Result<(), String> {
     let persisted_stop = stored_stop(&database, &active_bot).await;
     // A database still to be converted is not given up on: the open below is refused while
     // another hub may run on it, and tried again until that hub is gone.
-    let pending = ferryx_hub::storage::upgrade_pending(&database)
-        .await
-        .map_err(|error| error.to_string())?;
+    let pending = pending_upgrade(&database).await;
     #[cfg(unix)]
     {
         let control = ferryx_hub::control::control_socket(&home_dir());
@@ -1461,6 +1459,7 @@ pub async fn start(server: impl IntoHubDaemonHost) -> Result<(), String> {
     if pending || checkpoints.upgrade_refused().is_some() {
         HUB_TASKS.track(&ferryx_foundation::task::spawn(retry_refused_open(
             database,
+            |retry_now| ensure_open_with(retry_now, open_hub),
         )));
     }
     opened
@@ -1469,20 +1468,33 @@ pub async fn start(server: impl IntoHubDaemonHost) -> Result<(), String> {
 /// How often a hub start refused for a pending conversion is tried again.
 const UPGRADE_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Opens the hub once the start that was refused may go through. Ends when the database is
-/// converted and no refusal stands. A hub the owner stopped is never refused, so it stays parked.
-async fn retry_refused_open(database: std::path::PathBuf) {
+/// [`ferryx_hub::storage::upgrade_pending`], where a database that cannot be probed counts as
+/// still to be converted.
+async fn pending_upgrade(database: &std::path::Path) -> bool {
+    ferryx_hub::storage::upgrade_pending(database)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, path = %database.display(), "the hub database was not probed; it counts as still to be converted");
+            true
+        })
+}
+
+/// Opens the hub through `reopen` once the start that was refused or failed may go through. Ends
+/// when the database is converted and neither stands. A hub the owner stopped is never opened, so
+/// it stays parked. `reopen` is told to skip [`OPEN_RETRY_AFTER`] for a refusal.
+async fn retry_refused_open<O, F>(database: std::path::PathBuf, mut reopen: O)
+where
+    O: FnMut(bool) -> F,
+    F: std::future::Future<Output = ()>,
+{
     loop {
         tokio::time::sleep(UPGRADE_RETRY).await;
-        if crate::supervisor_checkpoint::shared()
+        let refused = crate::supervisor_checkpoint::shared()
             .upgrade_refused()
-            .is_some()
-        {
-            ensure_open_with(true, open_hub).await;
-        } else if matches!(
-            ferryx_hub::storage::upgrade_pending(&database).await,
-            Ok(false)
-        ) {
+            .is_some();
+        if refused || slot_get(&OPEN_FAILED_AT).is_some() {
+            reopen(refused).await;
+        } else if !pending_upgrade(&database).await {
             return;
         }
     }
@@ -1493,10 +1505,7 @@ async fn retry_refused_open(database: std::path::PathBuf) {
 /// section 8). A handover predecessor gets no exception: it is gone once its handover commit
 /// stopped its hub tasks, and its listener with them.
 async fn may_convert(database: &std::path::Path, control: &std::path::Path) -> Result<(), String> {
-    let pending = ferryx_hub::storage::upgrade_pending(database)
-        .await
-        .map_err(|error| error.to_string())?;
-    if !pending {
+    if !pending_upgrade(database).await {
         return Ok(());
     }
     #[cfg(unix)]
@@ -1612,15 +1621,11 @@ pub async fn open_hub(server: Arc<dyn HubDaemonHost>, config: HubConfig) -> Resu
         Err(error) => {
             if error.code() == Some(ferryx_hub::storage::HUB_UPGRADE_PENDING) {
                 checkpoints.note_upgrade_refused(Some(error.to_string()));
-                // `hub status` is asked here unless the owning hub serves the socket itself.
-                #[cfg(unix)]
-                if !ferryx_hub::lifecycle::control_socket_answers(
-                    &ferryx_hub::control::control_socket(&home_dir()),
-                )
-                .await
-                {
-                    serve_control();
-                }
+            }
+            // `hub status` is asked here unless the owning hub serves the socket itself.
+            #[cfg(unix)]
+            if !ferryx_hub::lifecycle::control_socket_answers(&control).await {
+                serve_control();
             }
             return Err(error.to_string());
         }
@@ -1952,12 +1957,48 @@ mod upgrade_tests {
         let database = pending(dir.path()).await;
         let hour = std::time::Duration::from_secs(3600);
         tokio::time::pause();
-        tokio::time::timeout(hour, retry_refused_open(dir.path().join("absent.sqlite")))
+        let idle = |_: bool| async {};
+        let absent = dir.path().join("absent.sqlite");
+        tokio::time::timeout(hour, retry_refused_open(absent, idle))
             .await
             .expect("nothing to convert");
 
-        tokio::time::timeout(hour, retry_refused_open(database))
+        tokio::time::timeout(hour, retry_refused_open(database, idle))
             .await
             .expect_err("still to be converted");
+    }
+
+    #[tokio::test]
+    async fn retry_refused_open_tries_again_after_an_open_that_failed_otherwise() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = pending(dir.path()).await;
+        let _ = note_open(Err("disk I/O error".to_owned()));
+        let (tried, mut tries) = tokio::sync::mpsc::unbounded_channel();
+        tokio::time::pause();
+        let retry = tokio::spawn(retry_refused_open(database, move |retry_now| {
+            let tried = tried.clone();
+            async move { tried.send(retry_now).unwrap() }
+        }));
+
+        let hour = std::time::Duration::from_secs(3600);
+        for _ in 0..2 {
+            let retry_now = tokio::time::timeout(hour, tries.recv()).await.unwrap();
+            assert_eq!(retry_now, Some(false));
+        }
+        retry.abort();
+        let _ = note_open(Ok(()));
+    }
+
+    #[tokio::test]
+    async fn may_convert_treats_a_database_it_cannot_probe_as_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = dir.path().join("hub.sqlite");
+        std::fs::write(&database, [b'x'; 4096]).unwrap();
+        let control = dir.path().join("control.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&control).unwrap();
+
+        assert!(pending_upgrade(&database).await);
+        let refused = may_convert(&database, &control).await.unwrap_err();
+        assert!(refused.starts_with(ferryx_hub::storage::HUB_UPGRADE_PENDING));
     }
 }

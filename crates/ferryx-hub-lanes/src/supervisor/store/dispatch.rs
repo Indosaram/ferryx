@@ -72,7 +72,7 @@ pub async fn ready_dispatches(
          WHERE state = 'ready' AND EXISTS(
             SELECT 1 FROM supervisor_goals g
             WHERE g.goal_id = supervisor_dispatches.goal_id AND g.run_state = 'ready'
-              AND g.revision = supervisor_dispatches.goal_revision)
+              AND g.request_revision = supervisor_dispatches.goal_revision)
            AND NOT EXISTS(
             SELECT 1 FROM supervisor_dispatches d
             JOIN supervisor_execution_bindings b
@@ -102,10 +102,15 @@ pub async fn claim_moved(
     }
     let goal = require_goal(conn, &dispatch.goal_id).await?;
     let binding = require_binding(conn, &dispatch.goal_id).await?;
-    let why = if goal.revision != dispatch.goal_revision {
+    let request_revision: i64 =
+        sqlx::query_scalar("SELECT request_revision FROM supervisor_goals WHERE goal_id = ?")
+            .bind(&dispatch.goal_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    let why = if request_revision != dispatch.goal_revision {
         Some(format!(
-            "goal revision moved from {} to {}",
-            dispatch.goal_revision, goal.revision
+            "request revision moved from {} to {request_revision}",
+            dispatch.goal_revision
         ))
     } else if goal.run_state != RunState::Dispatching {
         Some(format!("goal is {}, not dispatching", goal.run_state))

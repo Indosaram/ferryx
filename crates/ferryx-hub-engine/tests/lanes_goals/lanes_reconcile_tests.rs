@@ -101,9 +101,14 @@ fn intent() -> String {
 async fn an_alive_session_is_reattached_and_keeps_its_status() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
     lane(&pool, "w-a", "working", Some("s1"), "/work/a").await;
-    let report = reconcile_open_lanes(&pool, &FakeProbe::with_alive(&["s1"]), None)
-        .await
-        .unwrap();
+    let report = reconcile_open_lanes(
+        &pool,
+        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
+        &FakeProbe::with_alive(&["s1"]),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(report.reattached, 1);
     assert_eq!(report.lost, 0);
     assert_eq!(status(&pool, "w-a").await, "working");
@@ -140,9 +145,14 @@ async fn a_gone_session_fails_once_with_the_transcript_tail() {
             .await
             .unwrap();
     }
-    let report = reconcile_open_lanes(&pool, &FakeProbe::default(), None)
-        .await
-        .unwrap();
+    let report = reconcile_open_lanes(
+        &pool,
+        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
+        &FakeProbe::default(),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(report.lost, 1);
     assert_eq!(status(&pool, "w-lost").await, "failed");
     let evs = events(&pool, "w-lost").await;
@@ -152,9 +162,14 @@ async fn a_gone_session_fails_once_with_the_transcript_tail() {
     assert!(evs[0].1.contains("line-7"), "tail keeps the newest line");
     assert!(!evs[0].1.contains("line-1"), "tail keeps only five lines");
     assert!(dir.join("work.txt").exists(), "the worktree is left intact");
-    let again = reconcile_open_lanes(&pool, &FakeProbe::default(), None)
-        .await
-        .unwrap();
+    let again = reconcile_open_lanes(
+        &pool,
+        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
+        &FakeProbe::default(),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(again.lost, 0, "a failed lane is not open");
     assert_eq!(events(&pool, "w-lost").await.len(), 1, "no second event");
     let _ = std::fs::remove_dir_all(&dir);
@@ -164,9 +179,14 @@ async fn a_gone_session_fails_once_with_the_transcript_tail() {
 async fn a_queued_lane_without_a_kickoff_fails_without_retry() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
     lane(&pool, "w-q", "queued", None, "/work/q").await;
-    let report = reconcile_open_lanes(&pool, &FakeProbe::failing(), None)
-        .await
-        .unwrap();
+    let report = reconcile_open_lanes(
+        &pool,
+        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
+        &FakeProbe::failing(),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(report.failed, 1);
     assert_eq!(report.lost, 0);
     assert_eq!(status(&pool, "w-q").await, "failed");
@@ -174,9 +194,14 @@ async fn a_queued_lane_without_a_kickoff_fails_without_retry() {
     assert_eq!(evs.len(), 1);
     assert_eq!(evs[0].0, UNCONFIRMED_KIND);
     assert!(evs[0].1.contains("No automatic retry"));
-    let again = reconcile_open_lanes(&pool, &FakeProbe::failing(), None)
-        .await
-        .unwrap();
+    let again = reconcile_open_lanes(
+        &pool,
+        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
+        &FakeProbe::failing(),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(again.failed, 0, "the failed lane is not retried");
     assert_eq!(events(&pool, "w-q").await.len(), 1);
 }
@@ -191,9 +216,14 @@ async fn a_recorded_close_intent_is_finished() {
         .await
         .unwrap();
     let stopper = RecordedStopper::default();
-    let report = reconcile_open_lanes(&pool, &FakeProbe::default(), Some(&stopper))
-        .await
-        .unwrap();
+    let report = reconcile_open_lanes(
+        &pool,
+        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
+        &FakeProbe::default(),
+        Some(&stopper),
+    )
+    .await
+    .unwrap();
     assert_eq!(report.resumed, 1);
     assert_eq!(status(&pool, "w-close").await, "verified_done");
     assert_eq!(
@@ -222,9 +252,14 @@ async fn a_paused_lane_is_left_parked() {
     .await
     .unwrap();
     let paused = status(&pool, &key).await;
-    let report = reconcile_open_lanes(&pool, &FakeProbe::with_alive(&["s1"]), None)
-        .await
-        .unwrap();
+    let report = reconcile_open_lanes(
+        &pool,
+        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
+        &FakeProbe::with_alive(&["s1"]),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(report.parked, 1);
     assert_eq!(report.reattached, 0);
     assert_eq!(status(&pool, &key).await, paused);
@@ -235,9 +270,14 @@ async fn a_paused_lane_is_left_parked() {
 async fn an_unknown_identity_leaves_the_lane_alone() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
     lane(&pool, "w-unknown", "working", Some("s1"), "/work/u").await;
-    let report = reconcile_open_lanes(&pool, &FakeProbe::failing(), None)
-        .await
-        .unwrap();
+    let report = reconcile_open_lanes(
+        &pool,
+        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
+        &FakeProbe::failing(),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(report.left, 1);
     assert_eq!(report.lost, 0);
     assert_eq!(status(&pool, "w-unknown").await, "working");
@@ -248,9 +288,14 @@ async fn an_unknown_identity_leaves_the_lane_alone() {
 async fn a_done_claim_is_left_to_the_settlement_driver() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
     lane(&pool, "w-claim", "done_claimed", Some("s1"), "/work/c").await;
-    let report = reconcile_open_lanes(&pool, &FakeProbe::failing(), None)
-        .await
-        .unwrap();
+    let report = reconcile_open_lanes(
+        &pool,
+        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
+        &FakeProbe::failing(),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(report.left, 1);
     assert_eq!(status(&pool, "w-claim").await, "done_claimed");
 }
@@ -262,9 +307,14 @@ async fn a_blocked_lane_keeps_its_status_and_loses_only_a_dead_pane_id() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
     lane(&pool, "w-stale", "blocked", Some("s-gone"), "/work/stale").await;
     lane(&pool, "w-live", "blocked", Some("s-live"), "/work/live").await;
-    let report = reconcile_open_lanes(&pool, &FakeProbe::with_alive(&["s-live"]), None)
-        .await
-        .unwrap();
+    let report = reconcile_open_lanes(
+        &pool,
+        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
+        &FakeProbe::with_alive(&["s-live"]),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(report.left, 2);
     let panes: Vec<(String, String, Option<String>)> =
         sqlx::query_as("SELECT key, status, omo_thread_id FROM lanes ORDER BY key")

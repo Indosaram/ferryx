@@ -406,8 +406,8 @@ pub fn parse_agents_command(args: &[String]) -> Result<ParsedAgentsCommand, Usag
                 text,
                 request_id: request_id.clone(),
                 expected_conversation_id,
-            receipt: false,
-        }
+                receipt: false,
+            }
         }
         "deliver" => {
             let observe_ms = match take_flag(&mut rest, "--observe-ms")? {
@@ -1079,8 +1079,8 @@ mod tests {
                 text: "hi".into(),
                 request_id: Some("r".into()),
                 expected_conversation_id: None,
-            receipt: false,
-        },
+                receipt: false,
+            },
             host_id: None,
             supervisor_fence: None,
             supervisor_account: None,
@@ -1198,8 +1198,8 @@ mod tests {
                 text: "echo hi".into(),
                 request_id: Some("r1".into()),
                 expected_conversation_id: None,
-            receipt: false,
-        }
+                receipt: false,
+            }
         );
         assert_eq!(
             parse_agents_cli(&argv(&[

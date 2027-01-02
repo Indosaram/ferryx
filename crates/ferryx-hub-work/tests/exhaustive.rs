@@ -503,6 +503,11 @@ fn issue(sim: &Sim, command: &Command, defect: Defect) -> Result<Change, Refusal
     Ok(change)
 }
 
+/// His own pause is answered by the command that asked for it.
+fn told(block: &Block) -> bool {
+    block.kind == BlockKind::OwnerPause || block.told_at_ms.is_some()
+}
+
 /// The rules that hold after every commit.
 fn broken(sim: &Sim) -> Option<&'static str> {
     let w = &sim.work;

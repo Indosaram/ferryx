@@ -386,7 +386,7 @@ async fn goal_busy(pool: &SqlitePool, goal_id: &str) -> Result<bool, SupervisorE
             SELECT 1 FROM supervisor_dispatches d
             JOIN supervisor_goals g ON g.goal_id = d.goal_id
             WHERE d.goal_id = ? AND d.state = 'ready'
-              AND g.run_state = 'ready' AND g.revision = d.goal_revision)",
+              AND g.run_state = 'ready' AND g.request_revision = d.goal_revision)",
     )
     .bind(goal_id)
     .fetch_one(&mut *conn)

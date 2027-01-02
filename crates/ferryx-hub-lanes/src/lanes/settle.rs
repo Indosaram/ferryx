@@ -109,7 +109,6 @@ impl Settlement {
 /// the same open window is the same claim and writes nothing.
 pub async fn claim_done(
     pool: &SqlitePool,
-    rt: &crate::supervisor::SupervisorRuntime,
     request: ClaimRequest<'_>,
     now: DateTime<Utc>,
 ) -> Result<Claim> {
@@ -325,7 +324,6 @@ impl Settler<'_> {
                     .flatten();
             let claim = claim_done(
                 pool,
-                rt,
                 ClaimRequest {
                     target,
                     evidence: evidence.as_deref().unwrap_or("a done claim"),

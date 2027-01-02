@@ -1463,7 +1463,14 @@ mod tests {
         let past = now.timestamp_millis() - 1;
         seed_block(&pool, "g1", "owner_pause", "owner", past).await;
         seed_block(&pool, "g2", "objection_window", "clock", past).await;
-        seed_block(&pool, "g3", "capacity", "capacity", now.timestamp_millis() + 60_000).await;
+        seed_block(
+            &pool,
+            "g3",
+            "capacity",
+            "capacity",
+            now.timestamp_millis() + 60_000,
+        )
+        .await;
         assert!(pipeline_issues(&pool, now).await.is_empty());
 
         seed_block(&pool, "g4", "capacity", "capacity", past).await;
@@ -1479,8 +1486,8 @@ mod tests {
     async fn a_notice_unaccepted_past_the_limit_is_undelivered() {
         let pool = liveness_pool().await;
         let now = chrono::Utc::now();
-        let old = (now - chrono::Duration::minutes(NOTICE_UNDELIVERED_MINUTES + 1))
-            .timestamp_millis();
+        let old =
+            (now - chrono::Duration::minutes(NOTICE_UNDELIVERED_MINUTES + 1)).timestamp_millis();
         for (key, created, accepted) in [
             ("fresh", now.timestamp_millis(), None),
             ("accepted", old, Some(old)),

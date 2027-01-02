@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use ferryx_hub_work::store::{apply_in, load, Context, StoreError};
+use ferryx_hub_work::store::{apply_in, load, Applied, Context, StoreError};
 use ferryx_hub_work::{BlockKind, BlockRef, Command as WorkCommand};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -1861,14 +1861,15 @@ impl Remediator {
         Ok(reaped)
     }
 
-    /// Escalates `remediating` rows no live lane or rerun can still settle.
+    /// Escalates `remediating` rows no goal, open done claim or rerun can still settle: nothing
+    /// drives a lane without a goal.
     pub async fn sweep_stale_remediating(&self) -> Result<usize> {
         let _ = Self::reap_stale_queued_lanes(&self.pool).await?;
         let cutoff =
             (chrono::Utc::now() - chrono::TimeDelta::seconds(STALE_REMEDIATING_SECS)).to_rfc3339();
         let rows: Vec<ProblemRow> = sqlx::query_as(&format!(
             "SELECT {PROBLEM_COLUMNS} WHERE status = 'remediating' AND julianday(updated_at) < julianday(?)
-             AND (lane_key IS NULL OR NOT EXISTS (SELECT 1 FROM lanes WHERE lanes.key = cron_problems.lane_key AND lanes.status NOT IN ('verified_done','closed')))
+             AND (lane_key IS NULL OR NOT EXISTS (SELECT 1 FROM lanes WHERE lanes.key = cron_problems.lane_key AND lanes.status = 'done_claimed'))
              AND (lane_key IS NULL OR NOT EXISTS (SELECT 1 FROM supervisor_goals g WHERE g.lane_key = cron_problems.lane_key))"
         ))
         .bind(cutoff)
@@ -1912,12 +1913,11 @@ impl Remediator {
             Some(lane) if owned && status == "fixed" => {
                 release_publish_hold(&mut tx, &supervisor, lane).await?
             }
-            _ => false,
+            _ => None,
         };
         tx.commit().await?;
-        if released {
-            supervisor.poke_wakes();
-            supervisor.poke_dispatcher();
+        if let Some(applied) = &released {
+            crate::supervisor::announce_work(&supervisor, applied);
         }
         Ok(owned)
     }
@@ -2917,27 +2917,27 @@ pub async fn publish_hold(pool: &SqlitePool, lane_key: &str) -> Result<Option<St
 
 /// After the owner's approved rerun of a publishing job verified, approves its goal's
 /// [`CRON_PUBLISH_APPROVAL`] hold, so the goal is checked again and completes. The approval
-/// stands for the goal's remaining turns, so its lane runs in full mode. Returns whether a hold
-/// was open.
+/// stands for the goal's remaining turns, so its lane runs in full mode. Returns the release, to
+/// announce, when a hold was open.
 async fn release_publish_hold(
     conn: &mut sqlx::SqliteConnection,
     rt: &crate::supervisor::SupervisorRuntime,
     lane_key: &str,
-) -> Result<bool> {
+) -> Result<Option<Applied>> {
     let Some(goal_id) =
         sqlx::query_scalar::<_, String>("SELECT goal_id FROM supervisor_goals WHERE lane_key = ?")
             .bind(lane_key)
             .fetch_optional(&mut *conn)
             .await?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let work = load(conn, &goal_id).await.map_err(work_error)?;
     let held = work.blocks.iter().any(|block| {
         block.kind == BlockKind::OwnerDecision && block.reference == Some(BlockRef::PublishApproval)
     });
     if !held {
-        return Ok(false);
+        return Ok(None);
     }
     let context = Context {
         revocations: rt.revocations(),
@@ -2948,13 +2948,13 @@ async fn release_publish_hold(
         revision: work.revision,
         grant_present: false,
     };
-    apply_in(conn, &context, &goal_id, approve)
+    let applied = apply_in(conn, &context, &goal_id, approve)
         .await
         .map_err(work_error)?;
     crate::goals::contract::set_mode_in(conn, lane_key, GoalMode::Full)
         .await
         .map_err(|error| HubError::message(error.to_string()))?;
-    Ok(true)
+    Ok(Some(applied))
 }
 
 fn work_error(error: StoreError) -> HubError {
@@ -3280,6 +3280,9 @@ pub async fn serve(
             .await
         {
             tracing::warn!(%error, "unrecorded cron attempts were not finished");
+        }
+        if let Err(error) = remediator.sweep_stale_remediating().await {
+            tracing::warn!(%error, "stale cron remediation sweep failed");
         }
         if let Err(error) = dispatch_once(&pool, &remediator).await {
             tracing::warn!(%error, "cron remediation tick failed; events remain queued");

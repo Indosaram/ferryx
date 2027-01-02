@@ -17,8 +17,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio::time::timeout;
 
 use ferryx_hub::agent_control::{
-    pty_run_id, AgentControl, AgentOp, Delivery, RecordingControl, StartReceipt,
-    WorkerSend,
+    pty_run_id, AgentControl, AgentOp, Delivery, RecordingControl, StartReceipt, WorkerSend,
 };
 use ferryx_hub::goals::contract::{
     contract_of, set_contract, set_mode, set_proposal_state, RequirementSpec,

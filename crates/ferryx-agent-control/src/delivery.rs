@@ -174,8 +174,8 @@ pub async fn send_confirmed<B: AgentDeliveryBackend + ?Sized>(
         text,
         request_id: Some(request_id),
         expected_conversation_id: None,
-            receipt: false,
-        };
+        receipt: false,
+    };
     if let Err(error) = backend.handle(op).await {
         return refusal_outcome(&error);
     }

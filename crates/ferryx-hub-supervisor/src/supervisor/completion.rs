@@ -1501,7 +1501,7 @@ pub struct CompletionHandler {
 }
 
 impl CompletionHandler {
-    pub fn new(pool: SqlitePool, driver: CompletionDriver) -> Self {
+    pub fn new(driver: CompletionDriver) -> Self {
         Self {
             state: StateHandler,
             driver,

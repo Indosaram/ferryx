@@ -277,7 +277,9 @@ async fn a_config_hold_is_shown_waiting_on_setup_and_is_still_retried() {
             "attempt {attempt}: {reports:?}"
         );
         assert!(
-            reports.iter().all(|report| report.starts_with(SETUP_NOTICE)),
+            reports
+                .iter()
+                .all(|report| report.starts_with(SETUP_NOTICE)),
             "{reports:?}"
         );
         backdate_last_retry(&pool, &goal_id).await;
@@ -304,7 +306,11 @@ async fn a_setup_block_with_retries_left_is_not_failed_whatever_its_words_say() 
     let words = "LAUNCH_FAILED: the agent pane crashed while starting";
     hold_launch(&pool, &goal_id, words).await;
     let reports = reports_of(&pool, &goal_id).await;
-    assert_eq!(reports.len(), 1, "reported as waiting on setup: {reports:?}");
+    assert_eq!(
+        reports.len(),
+        1,
+        "reported as waiting on setup: {reports:?}"
+    );
     assert!(reports[0].starts_with(SETUP_NOTICE), "{reports:?}");
     let detail = held_detail(&pool, &goal_id).await;
     assert_eq!(
@@ -526,4 +532,29 @@ async fn concurrent_sweeps_write_one_intent_and_one_retry() {
     assert!(dispatches(&pool, &goal_id).await <= before + 1);
     assert_eq!(auto_retry_count(&pool, &goal_id).await.unwrap(), 1);
     assert_eq!(run_state(&pool, &goal_id).await, RunState::Ready);
+}
+
+#[tokio::test]
+async fn the_watchdog_tells_the_conversation_of_its_retry() {
+    let pool = owner_pool().await;
+    let goal_id = admit(&pool, "m-1").await;
+    fail_for_config(&pool, &goal_id).await;
+    backdate_last_retry(&pool, &goal_id).await;
+    let rt = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    ferryx_hub::supervisor::watchdog::pass(&pool, &rt, None, now_ms)
+        .await
+        .unwrap();
+
+    let line: String =
+        sqlx::query_scalar("SELECT text FROM supervisor_app_transcript WHERE request_id = ?")
+            .bind(retry_key(&goal_id, 1))
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        line,
+        format!("Retrying after a setup error (attempt 1 of {AUTO_RETRY_LIMIT})")
+    );
 }

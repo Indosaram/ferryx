@@ -114,20 +114,31 @@ pub async fn admit_http_lane(
     let brief_dir = crate::hub_env::var("OMON_TRACKER_BRIEF_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir().join("ferryx-tracker-briefs"));
-    tokio::fs::create_dir_all(&brief_dir)
-        .await
-        .map_err(|error| error.to_string())?;
     let brief_path = brief_dir.join(format!("{lane_key}.md"));
-    tokio::fs::write(&brief_path, brief)
-        .await
-        .map_err(|error| error.to_string())?;
-    sqlx::query("UPDATE lanes SET brief_path = ?, thread_channel_id = ? WHERE key = ?")
-        .bind(brief_path.to_string_lossy().into_owned())
-        .bind(thread)
-        .bind(&lane_key)
-        .execute(pool)
-        .await
-        .map_err(|error| error.to_string())?;
+    // The goal is admitted: from here a failure is logged, as an error would have the caller
+    // submit it a second time.
+    let mut written = tokio::fs::create_dir_all(&brief_dir).await;
+    if written.is_ok() {
+        written = tokio::fs::write(&brief_path, brief).await;
+    }
+    let brief_path = match written {
+        Ok(()) => Some(brief_path.to_string_lossy().into_owned()),
+        Err(error) => {
+            tracing::warn!(%error, %lane_key, "the lane's brief file was not written");
+            None
+        }
+    };
+    let linked = sqlx::query(
+        "UPDATE lanes SET brief_path = COALESCE(?, brief_path), thread_channel_id = ? WHERE key = ?",
+    )
+    .bind(brief_path)
+    .bind(thread)
+    .bind(&lane_key)
+    .execute(pool)
+    .await;
+    if let Err(error) = linked {
+        tracing::warn!(%error, %lane_key, "the lane's brief and thread were not linked");
+    }
     Ok(lane_key)
 }
 
@@ -163,17 +174,9 @@ mod tests {
         let pool = owned_pool().await;
         let thread = "slack:C1:1.1";
 
-        let key = admit_http_lane(
-            &pool,
-            "agt-7",
-            "Import",
-            BRIEF,
-            "/work",
-            DONE,
-            Some(thread),
-        )
-        .await
-        .unwrap();
+        let key = admit_http_lane(&pool, "agt-7", "Import", BRIEF, "/work", DONE, Some(thread))
+            .await
+            .unwrap();
 
         let (status, done, bound): (String, String, String) = sqlx::query_as(
             "SELECT status, done_signals, thread_channel_id FROM lanes WHERE key = ?",
@@ -189,6 +192,36 @@ mod tests {
             count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
             1
         );
+    }
+
+    #[tokio::test]
+    async fn a_failed_thread_link_still_returns_the_admitted_lane() {
+        let pool = owned_pool().await;
+        sqlx::query(
+            "CREATE TRIGGER refuse_link BEFORE UPDATE OF thread_channel_id ON lanes
+             BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let key = admit_http_lane(
+            &pool,
+            "lane",
+            "Import",
+            BRIEF,
+            "/work",
+            DONE,
+            Some("slack:C1:1.1"),
+        )
+        .await
+        .unwrap();
+
+        let admitted: String = sqlx::query_scalar("SELECT lane_key FROM supervisor_goals")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(key, admitted);
     }
 
     #[tokio::test]

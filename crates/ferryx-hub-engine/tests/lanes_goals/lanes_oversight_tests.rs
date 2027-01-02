@@ -723,9 +723,13 @@ impl Held {
                 .unwrap();
             }
             Self::LanePause => {
-                assert!(ferryx_hub_engine::lanes::pause::resume(&rig.pool, "ledger")
-                    .await
-                    .unwrap());
+                assert!(ferryx_hub_engine::lanes::pause::resume(
+                    &rig.pool,
+                    &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
+                    "ledger",
+                )
+                .await
+                .unwrap());
             }
             Self::Review | Self::Parts => put_ledger(&rig.pool, "verifying").await,
             Self::Goal(_) => put_ledger(&rig.pool, "running").await,
@@ -1233,10 +1237,12 @@ async fn a_held_goal_lane_records_the_stop() {
 }
 
 #[tokio::test]
-async fn a_lane_without_a_goal_is_not_held_at_its_ceiling() {
+async fn a_lane_without_a_goal_is_not_held_at_its_ceiling_and_its_lead_is_told_once() {
     let rig = rig(Backend::Claude, AgentState::Working).await;
     rig.minutes(0, DEFAULT_WALL_MINUTES + 5).await;
-    assert!(rig.events(OBSTACLE_EVENT).await.is_empty());
+    let told = rig.events(OBSTACLE_EVENT).await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("reached its ceiling"), "{told:?}");
     assert!(
         !ferryx_hub_engine::supervisor::hold::lane_held(&rig.pool, "ledger")
             .await

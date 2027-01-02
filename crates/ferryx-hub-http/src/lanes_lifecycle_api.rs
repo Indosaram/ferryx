@@ -380,7 +380,11 @@ async fn stored_for_reading(
     .bind(workspace_id)
     .fetch_optional(pool)
     .await?;
-    let in_section = if !drive || exact_section.as_deref().is_some_and(|key| key.starts_with("w:")) {
+    let in_section = if !drive
+        || exact_section
+            .as_deref()
+            .is_some_and(|key| key.starts_with("w:"))
+    {
         exact_section
     } else {
         let candidates: Vec<(String, String)> = sqlx::query_as(
@@ -1166,7 +1170,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn windows_trailing_slash_managed_row_and_three_part_ssh_sortable_id_resolve_without_ghosts() {
+    async fn windows_trailing_slash_managed_row_and_three_part_ssh_sortable_id_resolve_without_ghosts(
+    ) {
         let pool = crate::storage::memory().await.unwrap();
         let app = mounted(pool.clone());
         let group = "mach-air~ferryx";

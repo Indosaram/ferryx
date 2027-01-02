@@ -225,10 +225,10 @@ async fn outcome(fixture: &Fixture, key: &str) -> (String, Option<String>, i64, 
         "SELECT status, result, attempts, delivered_at_ms IS NOT NULL
          FROM action_loop_outcomes WHERE item_key = ?",
     )
-        .bind(key)
-        .fetch_one(&fixture.pool)
-        .await
-        .unwrap()
+    .bind(key)
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap()
 }
 
 /// 2026-12-10: in 14 days no action-loop item ever left `enqueued` except by the 72 h expiry,

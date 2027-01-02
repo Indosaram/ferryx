@@ -132,7 +132,8 @@ pub(super) fn reference(goal_id: &str, reference: &BlockRef) -> String {
         BlockRef::Dependency(Dependency::Child(id) | Dependency::Event(id)) => id.clone(),
         BlockRef::RemoteHostUnmapped => UNMAPPED.to_owned(),
         BlockRef::NothingToSend => NOTHING.to_owned(),
-        BlockRef::DependencyFailed => DEPENDENCY_FAILED.to_owned(),
+        BlockRef::DependencyFailed(None) => DEPENDENCY_FAILED.to_owned(),
+        BlockRef::DependencyFailed(Some(id)) => format!("{DEPENDENCY_FAILED}:{id}"),
         BlockRef::ObservedEnded => OBSERVED_ENDED.to_owned(),
         BlockRef::Code(code) => code.clone(),
         BlockRef::PublishApproval => PUBLISH_APPROVAL.to_owned(),
@@ -182,11 +183,16 @@ pub(super) fn parse_reference(goal_id: &str, kind: BlockKind, text: String) -> O
         _ => match text.as_str() {
             UNMAPPED => BlockRef::RemoteHostUnmapped,
             NOTHING => BlockRef::NothingToSend,
-            DEPENDENCY_FAILED => BlockRef::DependencyFailed,
+            DEPENDENCY_FAILED => BlockRef::DependencyFailed(None),
             OBSERVED_ENDED => BlockRef::ObservedEnded,
             TOO_LONG => BlockRef::InstructionTooLong,
             PUBLISH_APPROVAL => BlockRef::PublishApproval,
-            _ => impossible(&text).unwrap_or(BlockRef::Code(text)),
+            _ => text
+                .strip_prefix(DEPENDENCY_FAILED)
+                .and_then(|rest| rest.strip_prefix(':'))
+                .map(|id| BlockRef::DependencyFailed(Some(id.to_owned())))
+                .or_else(|| impossible(&text))
+                .unwrap_or(BlockRef::Code(text)),
         },
     })
 }

@@ -111,7 +111,9 @@ pub async fn overdue(conn: &mut SqliteConnection, now_ms: i64) -> Result<Vec<Ove
         let limit: Option<i64> = row.try_get("escalate_at_ms")?;
         let passed = limit.is_some_and(|at| at <= now_ms);
         let reminder = !row.try_get::<bool, _>("reminded")?
-            && told.is_some_and(|at| at.saturating_add(limits::effective_ms(limits::REMINDER_DELAY_MS)) <= now_ms);
+            && told.is_some_and(|at| {
+                at.saturating_add(limits::effective_ms(limits::REMINDER_DELAY_MS)) <= now_ms
+            });
         // A setup failure is retried exactly when the clock retry would be accepted; every
         // other limit is acted on once: the notice, or `Finish` for an objection window.
         let act = passed

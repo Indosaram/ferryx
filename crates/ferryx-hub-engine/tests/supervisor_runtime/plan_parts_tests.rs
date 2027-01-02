@@ -250,11 +250,7 @@ async fn parts_wait_for_their_dependencies_and_the_parent_for_all_after_a_restar
     assert_eq!(replay.receipt.goal_id, parent_id);
     assert_eq!(count(&pool, "supervisor_goals").await, 3);
 
-    let scheduler = WakeScheduler::new(
-        pool.clone(),
-        Arc::clone(&rt),
-        Arc::new(StateHandler),
-    );
+    let scheduler = WakeScheduler::new(pool.clone(), Arc::clone(&rt), Arc::new(StateHandler));
     for (index, part) in stored.iter().enumerate() {
         finish(&pool, &rt, &part.goal_id).await;
         scheduler.tick(Utc::now()).await.unwrap();

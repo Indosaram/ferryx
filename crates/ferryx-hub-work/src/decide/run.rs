@@ -23,12 +23,10 @@ fn live<'a>(tx: &'a Tx, attempt: &Attempt) -> Result<&'a Run, Refusal> {
 
 pub(super) fn asked(tx: &mut Tx, attempt: &Attempt, detail: Option<&str>) -> Result<(), Refusal> {
     live(tx, attempt)?;
-    tx.open(
-        BlockKind::WorkerQuestion,
-        Some(BlockRef::Request(attempt.request)),
-    );
+    let reference = Some(BlockRef::Request(attempt.request));
+    tx.open(BlockKind::WorkerQuestion, reference.clone());
     if let Some(detail) = detail {
-        tx.explain(BlockKind::WorkerQuestion, detail);
+        tx.explain(BlockKind::WorkerQuestion, reference.as_ref(), detail);
     }
     Ok(())
 }
@@ -176,12 +174,13 @@ fn settle_dependency(tx: &mut Tx, dependency: &Dependency, failed: bool) {
         tx.emit(Effect::SettleWait { id, failed });
     }
     if failed {
-        tx.open(BlockKind::OwnerDecision, Some(BlockRef::DependencyFailed));
-        let named = match dependency {
-            Dependency::Child(goal_id) => format!("DEPENDENCY_FAILED: child goal {goal_id}"),
-            Dependency::Event(event) => format!("DEPENDENCY_FAILED: event {event}"),
+        let (id, named) = match dependency {
+            Dependency::Child(id) => (id, format!("DEPENDENCY_FAILED: child goal {id}")),
+            Dependency::Event(id) => (id, format!("DEPENDENCY_FAILED: event {id}")),
         };
-        tx.explain(BlockKind::OwnerDecision, &named);
+        let reference = Some(BlockRef::DependencyFailed(Some(id.clone())));
+        tx.open(BlockKind::OwnerDecision, reference.clone());
+        tx.explain(BlockKind::OwnerDecision, reference.as_ref(), &named);
     }
 }
 

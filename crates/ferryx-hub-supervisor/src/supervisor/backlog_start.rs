@@ -615,7 +615,6 @@ mod tests {
         );
     }
 
-
     #[tokio::test]
     async fn crash_after_cancelling_a_failed_goal_still_queues_the_item() {
         let (pool, _) = owner_pool().await;

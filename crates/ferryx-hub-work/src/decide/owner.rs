@@ -370,7 +370,7 @@ pub(super) fn resolve_send(
             tx.requeue_attempt(DispatchEnd::Superseded);
         }
         SendResolution::Delivered => {
-            tx.emit(Effect::EverSent);
+            tx.sent();
             let Some((run_id, session)) = worker else {
                 return Ok(());
             };

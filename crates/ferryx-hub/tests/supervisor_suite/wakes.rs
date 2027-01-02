@@ -1116,11 +1116,7 @@ async fn a_report_backlog_on_one_goal_never_starves_a_report_on_another() {
 
     let tick = scheduler.tick(epoch() + secs(60)).await.unwrap();
     let turns = handler.turns_for(&due);
-    assert_eq!(
-        turns.len(),
-        1,
-        "the report behind the backlog is delivered"
-    );
+    assert_eq!(turns.len(), 1, "the report behind the backlog is delivered");
     assert!(turns[0].has(WakeCause::Report));
     assert!(tick.delivered.contains(&turns[0].turn_id));
     assert!(tick.deferred.contains(&(flooded.clone(), Deferral::Busy)));

@@ -34,11 +34,14 @@ pub async fn hold_at_ceiling(
     if noted.rows_affected() != 1 {
         return Ok(false);
     }
-    crate::lanes::pause::pause_in(&mut tx, rt, lane, crate::lanes::oversight::CEILING_HOLD)
-        .await
-        .map_err(unconfirmed)?;
+    let applied =
+        crate::lanes::pause::pause_in(&mut tx, rt, lane, crate::lanes::oversight::CEILING_HOLD)
+            .await
+            .map_err(unconfirmed)?;
     tx.commit().await?;
-    rt.poke_wakes();
+    if let Some(applied) = &applied {
+        super::announce_work(rt, applied);
+    }
     Ok(true)
 }
 

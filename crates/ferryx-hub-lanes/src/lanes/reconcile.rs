@@ -292,6 +292,7 @@ struct OpenLane {
 /// worktree is never removed here.
 pub async fn reconcile_open_lanes(
     pool: &SqlitePool,
+    rt: &crate::supervisor::SupervisorRuntime,
     probe: &dyn LaneProbe,
     stopper: Option<&dyn SessionStopper>,
 ) -> Result<ReconcileReport> {
@@ -308,7 +309,7 @@ pub async fn reconcile_open_lanes(
     .await?;
     let mut report = ReconcileReport::default();
     for lane in &lanes {
-        match reconcile_one(pool, lane, probe, stopper).await {
+        match reconcile_one(pool, rt, lane, probe, stopper).await {
             Ok(step) => report.count(step),
             Err(error) => {
                 tracing::warn!(lane = %lane.key, %error, "an open lane was not reconciled; it stays as it was");
@@ -329,13 +330,14 @@ pub async fn reconcile_open_lanes(
 
 async fn reconcile_one(
     pool: &SqlitePool,
+    rt: &crate::supervisor::SupervisorRuntime,
     lane: &OpenLane,
     probe: &dyn LaneProbe,
     stopper: Option<&dyn SessionStopper>,
 ) -> Result<Step> {
     let goal = goal_of(&mut *pool.acquire().await?, &lane.key).await?;
     if let Some(goal) = goal {
-        return reconcile_goal(pool, lane, &goal, probe).await;
+        return reconcile_goal(pool, rt, lane, &goal, probe).await;
     }
     if settle_close::close_intent(pool, &lane.key).await?.is_some() {
         if lane.status == LaneStatus::Queued.as_str() {
@@ -415,6 +417,7 @@ async fn reconcile_one(
 /// A hub run is followed by the run queue.
 async fn reconcile_goal(
     pool: &SqlitePool,
+    rt: &crate::supervisor::SupervisorRuntime,
     lane: &OpenLane,
     goal: &str,
     probe: &dyn LaneProbe,
@@ -482,8 +485,9 @@ async fn reconcile_goal(
         Ok(false) => {
             let mut tx = pool.begin_write().await?;
             // A command on running work revokes no claim: there is no typing fence to reach.
-            goal_command(&mut tx, &Revocations::default(), goal, command).await?;
+            let applied = goal_command(&mut tx, &Revocations::default(), goal, command).await?;
             tx.commit().await?;
+            crate::supervisor::announce_work(rt, &applied);
             announce_lost(pool, lane, &binding.session).await?;
             Ok(Step::Lost)
         }

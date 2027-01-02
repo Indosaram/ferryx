@@ -9,7 +9,7 @@ use ferryx_hub::agent_control::{
 };
 use ferryx_hub::goals::contract::RequirementSpec;
 use ferryx_hub::storage::WriteTx;
-use ferryx_hub::supervisor::dispatcher::Dispatcher;
+use ferryx_hub::supervisor::dispatcher::{DispatchResult, Dispatcher};
 use ferryx_hub::supervisor::receipts::{
     record_pty_settle, PtySettle, SettleNotice, WorkerTransport,
 };
@@ -20,6 +20,9 @@ use ferryx_hub_work::store::{self, Context, NewGoal};
 use ferryx_hub_work::{BlockKind, Command, NotSentReason, Phase, SendResolution, Work};
 use sqlx::SqlitePool;
 use uuid::Uuid;
+
+#[path = "../../../ferryx-hub-core/tests/support/old_states.rs"]
+mod old_states;
 
 const PANE: &str = "pane-chosen";
 
@@ -78,6 +81,8 @@ struct Control {
     stops: Mutex<Vec<(Option<String>, String)>>,
     /// What the daemon says to `CloseRequest`; unset, it answers as one that cannot tell.
     receipt: Mutex<Option<serde_json::Value>>,
+    /// The request ids asked about with `CloseRequest`.
+    asked: Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
@@ -90,6 +95,9 @@ impl AgentControl for Control {
         use std::sync::atomic::Ordering::SeqCst;
         let offline = || ferryx_hub::error::HubError::Message("offline".to_owned());
         let gone = self.gone.load(SeqCst);
+        if let AgentOp::CloseRequest { request_id, .. } = &op {
+            self.asked.lock().unwrap().push(request_id.clone());
+        }
         if let (AgentOp::CloseRequest { .. }, Some(receipt)) =
             (&op, self.receipt.lock().unwrap().clone())
         {
@@ -1119,7 +1127,11 @@ async fn claims_that_keep_expiring_end_in_a_question_to_the_owner() {
     w.dispatcher.drain().await;
 
     let work = w.work().await;
-    assert!(work.has_block(BlockKind::OwnerDecision), "{:?}", work.blocks);
+    assert!(
+        work.has_block(BlockKind::OwnerDecision),
+        "{:?}",
+        work.blocks
+    );
     assert!(w.typed().is_empty());
     assert_eq!(w.notices().await, 1);
 }
@@ -1236,7 +1248,10 @@ async fn a_held_answer_cut_at_any_write_is_recorded_by_the_next_sweep() {
             w.dispatcher.drain().await;
 
             let work = w.work().await;
-            let at = format!("steer {steer}, cut after {writes} writes: {:?}", work.blocks);
+            let at = format!(
+                "steer {steer}, cut after {writes} writes: {:?}",
+                work.blocks
+            );
             assert_eq!(work.phase, Phase::Running, "{at}");
             assert!(work.blocks.is_empty(), "{at}");
             assert_eq!(open_claims(&w).await, 0, "{at}");
@@ -1353,5 +1368,122 @@ async fn asking_the_daemon_cut_at_any_write_ends_the_same_way() {
             }
             assert!(cut < 100, "the sweep never gets through");
         }
+    }
+}
+
+/// Holds the queued goal with `hold`, which moves its revision, lifts the hold with the command
+/// `lift` builds for the new revision, and drains.
+async fn sent_after_a_hold(hold: impl FnOnce(u64) -> Command, lift: impl FnOnce(u64) -> Command) {
+    let w = World::new(&[]).await;
+    let revocations = Revocations::default();
+    let context = Context {
+        revocations: &revocations,
+        now_ms: 2,
+        delivery: None,
+    };
+    let hold = hold(w.work().await.revision);
+    store::apply(&w.pool, &context, &w.goal, hold)
+        .await
+        .unwrap();
+    let lift = lift(w.work().await.revision);
+    store::apply(&w.pool, &context, &w.goal, lift)
+        .await
+        .unwrap();
+
+    let sent = w.dispatcher.drain().await;
+    assert!(
+        matches!(sent[..], [DispatchResult::Transmitted { .. }]),
+        "{sent:?}"
+    );
+    assert_eq!(w.typed(), [PANE]);
+}
+
+#[tokio::test]
+async fn an_approved_goal_is_transmitted() {
+    sent_after_a_hold(
+        |_| Command::OpenBlock {
+            kind: BlockKind::OwnerDecision,
+            reference: None,
+            detail: None,
+        },
+        |revision| Command::Approve {
+            revision,
+            grant_present: true,
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_paused_and_resumed_goal_is_transmitted() {
+    sent_after_a_hold(
+        |revision| Command::Pause { revision },
+        |revision| Command::Resume { revision },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_run_whose_pane_closed_before_its_end_was_recorded_is_stopped() {
+    let w = World::new(&[]).await;
+    w.dispatcher.drain().await;
+    sqlx::query(
+        "UPDATE supervisor_goal_runs SET fap_thread = ?, pane_request = 'r', pane_state = 'closed'
+          WHERE goal_id = ?",
+    )
+    .bind(PANE)
+    .bind(&w.goal)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    w.dispatcher.sweep().await;
+    assert_eq!(w.work().await.phase, Phase::Queued);
+}
+
+/// The old hub kept no record of typing: a send it had claimed or saw accepted is asked about
+/// after the upgrade, never typed again, and goes to the owner when nothing proves it.
+#[tokio::test]
+async fn a_send_in_flight_at_the_upgrade_is_asked_about_and_not_typed_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("hub.sqlite");
+    let claimed = old_states::named()
+        .into_iter()
+        .find(|case| case.name == "dispatching")
+        .unwrap();
+    let mut accepted = claimed.clone();
+    accepted.dispatches = vec![("accepted", 3)];
+    let old = old_states::old_database(&path).await;
+    old_states::fill(&old, &[claimed, accepted]).await;
+    sqlx::query("UPDATE supervisor_dispatches SET claimed_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')")
+        .execute(&old)
+        .await
+        .unwrap();
+    ferryx_hub::storage::close_fully(&old).await;
+    let pool = ferryx_hub::storage::connect_for_hub(&path).await.unwrap();
+    let pane = Arc::new(Pane::default());
+    let control = Arc::new(Control::default());
+    *control.receipt.lock().unwrap() = Some(serde_json::json!({"closed": false}));
+    let runtime = SupervisorRuntime::of_test_thread();
+    // The converted goals are bound to the machine `h`, which is this one.
+    let dispatcher = Dispatcher::new(
+        pool.clone(),
+        Arc::clone(&runtime),
+        Arc::clone(&control) as Arc<dyn AgentControl>,
+        RunQueue::new(pool.clone(), runtime),
+        "h",
+    )
+    .with_pty_worker(Arc::clone(&pane) as Arc<dyn WorkerTransport>);
+
+    dispatcher.sweep().await;
+    dispatcher.drain().await;
+
+    assert_eq!(control.asked.lock().unwrap().len(), 2);
+    assert!(pane.typed.lock().unwrap().is_empty());
+    for index in 0..2 {
+        let mut conn = pool.acquire().await.unwrap();
+        let work = store::load(&mut conn, &old_states::goal_id(index))
+            .await
+            .unwrap();
+        assert!(work.has_block(BlockKind::UnknownSend), "{:?}", work.blocks);
     }
 }

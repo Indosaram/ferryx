@@ -361,6 +361,22 @@ pub(crate) fn uncertain_words(goal_id: &str) -> String {
     )
 }
 
+/// The same for a correction typed into a run that was working. `running` says it still is.
+pub(super) fn unconfirmed_correction_words(goal_id: &str, running: bool) -> String {
+    let (korean, english) = if running {
+        ("작업자는 계속 실행 중입니다.", "The worker is still running.")
+    } else {
+        (
+            "작업자는 끝났고, 결과는 답을 받은 뒤 확인합니다.",
+            "The worker has finished; its result is checked after your answer.",
+        )
+    };
+    crate::locale::text(
+        &format!("고친 내용이 작업자에게 전달됐는지 확인되지 않아 다시 입력하지 않았습니다. {korean} 전달됐으면 Ferryx 앱에서 '전달됨'으로 표시해 주세요. 다시 보내려면 '작업 다시 보내기 {goal_id}'(작업자를 멈추고 지시와 고친 내용을 함께 보냅니다), 그만두려면 '작업 취소 {goal_id}'라고만 보내 주세요."),
+        &format!("It was not confirmed that your correction reached the worker, so it was not typed again. {english} If it arrived, mark it delivered in the Ferryx app. Otherwise send just 'resend goal {goal_id}' to stop the worker and send the instruction with the correction, or 'cancel goal {goal_id}' to give the task up."),
+    )
+}
+
 /// The five-part report of `goal_id` as it stands, without any line that looks like a
 /// credential; `None` when the goal is not done or there is nothing to say.
 pub(super) async fn settled_body(

@@ -203,7 +203,7 @@ pub async fn set_lane_paused_gated(
     let changed = if paused {
         ferryx_hub::lanes::pause::pause(&hub.pool, &generation_runtime(), lane_key, by).await
     } else {
-        ferryx_hub::lanes::pause::resume(&hub.pool, lane_key).await
+        ferryx_hub::lanes::pause::resume(&hub.pool, &generation_runtime(), lane_key).await
     }
     .map_err(|error| LanePauseError::Storage(error.to_string()))?;
     if changed {

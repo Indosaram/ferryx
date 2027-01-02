@@ -72,7 +72,6 @@ async fn a_claim_without_a_supervisor_goal_settles_when_its_window_elapses() {
     let cwd = root.to_string_lossy().into_owned();
     let claim = claim_done(
         &pool,
-        &rt,
         ClaimRequest {
             target: ferryx_hub_engine::lanes::settle::SettleTarget {
                 key: "lane-a",

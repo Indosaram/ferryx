@@ -4,9 +4,9 @@
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use chrono::DateTime;
 use ferryx_hub_work::store::{self, Context, Overdue, RuleBreak, StoreError};
 use ferryx_hub_work::{decide, BlockKind, Command, Phase, Refusal};
-use chrono::DateTime;
 use sqlx::SqlitePool;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::time::Instant;
@@ -104,8 +104,9 @@ pub async fn pass(
         .map_err(work_apply::store_error)?;
     drop(conn);
 
+    let mut handled = true;
     for item in due {
-        handle_overdue(pool, rt, item, now_ms).await;
+        handled &= handle_overdue(pool, rt, item, now_ms).await;
     }
 
     // A due window is closed by the settlement, which checks the work once more first.
@@ -129,7 +130,7 @@ pub async fn pass(
     let next = store::next_due(&mut conn, now_ms)
         .await
         .map_err(work_apply::store_error)?;
-    if settled {
+    if settled && handled {
         return Ok(next);
     }
     let again = now_ms + ERROR_RETRY_DELAY.as_millis() as i64;
@@ -137,7 +138,7 @@ pub async fn pass(
 }
 
 async fn can_act(pool: &SqlitePool) -> Result<bool, SupervisorError> {
-    if !ferryx_hub_core::holder::is_holder_now() {
+    if !crate::holder::is_holder_now() {
         return Ok(false);
     }
     let stopped: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM supervisor_stop)")
@@ -146,19 +147,18 @@ async fn can_act(pool: &SqlitePool) -> Result<bool, SupervisorError> {
     Ok(!stopped)
 }
 
+/// False when `item` failed and is to be tried again.
 async fn handle_overdue(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
     item: Overdue,
     now_ms: i64,
-) {
+) -> bool {
     match item {
         Overdue::Block { goal_id, block_id } => {
-            handle_overdue_block(pool, rt, &goal_id, block_id, now_ms).await;
+            handle_overdue_block(pool, rt, &goal_id, block_id, now_ms).await
         }
-        Overdue::Phase { goal_id } => {
-            handle_overdue_phase(pool, rt, &goal_id, now_ms).await;
-        }
+        Overdue::Phase { goal_id } => handle_overdue_phase(pool, rt, &goal_id, now_ms).await,
     }
 }
 
@@ -168,35 +168,34 @@ async fn handle_overdue_block(
     goal_id: &str,
     block_id: u64,
     now_ms: i64,
-) {
+) -> bool {
     let work = match work_apply::load(pool, goal_id).await {
         Ok(work) => work,
         Err(error) => {
             tracing::warn!(%goal_id, block_id, %error, "watchdog could not load goal");
-            return;
+            return false;
         }
     };
     let Some(block) = work.blocks.iter().find(|b| b.id == block_id) else {
-        return;
+        return true;
     };
 
     match block.kind {
         // `settle_due` closes the window.
-        BlockKind::ObjectionWindow => {}
+        BlockKind::ObjectionWindow => true,
         BlockKind::SetupMissing => {
             let can_retry = decide(&work, &Command::ClockRetry, now_ms)
                 .is_ok_and(|change| !change.effects.is_empty());
             if can_retry {
-                if apply_at(pool, rt, goal_id, Command::ClockRetry, now_ms).await {
-                    rt.poke_dispatcher();
+                match clock_retry(pool, rt, goal_id, now_ms).await {
+                    Ok(()) => true,
+                    Err(error) => raced(goal_id, &error),
                 }
             } else {
-                let _ = apply_at(pool, rt, goal_id, Command::Overdue { block_id }, now_ms).await;
+                apply_at(pool, rt, goal_id, Command::Overdue { block_id }, now_ms).await
             }
         }
-        _ => {
-            let _ = apply_at(pool, rt, goal_id, Command::Overdue { block_id }, now_ms).await;
-        }
+        _ => apply_at(pool, rt, goal_id, Command::Overdue { block_id }, now_ms).await,
     }
 }
 
@@ -205,30 +204,55 @@ async fn handle_overdue_phase(
     rt: &SupervisorRuntime,
     goal_id: &str,
     now_ms: i64,
-) {
+) -> bool {
     let work = match work_apply::load(pool, goal_id).await {
         Ok(work) => work,
         Err(error) => {
             tracing::warn!(%goal_id, %error, "watchdog could not load goal for phase deadline");
-            return;
+            return false;
         }
     };
     match work.phase {
-        Phase::Checking => {
-            if work.blocks.is_empty() {
-                let command = Command::OpenBlock {
-                    kind: BlockKind::CheckerUnavailable,
-                    reference: None,
-                    detail: None,
-                };
-                let _ = apply_at(pool, rt, goal_id, command, now_ms).await;
-            }
+        Phase::Checking if work.blocks.is_empty() => {
+            let command = Command::OpenBlock {
+                kind: BlockKind::CheckerUnavailable,
+                reference: None,
+                detail: None,
+            };
+            apply_at(pool, rt, goal_id, command, now_ms).await
         }
         Phase::Sending => {
             rt.poke_dispatcher();
+            true
         }
-        Phase::Queued | Phase::Running | Phase::Done | Phase::Cancelled => {}
+        Phase::Checking | Phase::Queued | Phase::Running | Phase::Done | Phase::Cancelled => true,
     }
+}
+
+/// Retries the setup hold of `goal_id` by the clock and tells its conversation.
+pub(super) async fn clock_retry(
+    pool: &SqlitePool,
+    rt: &SupervisorRuntime,
+    goal_id: &str,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    let context = Context {
+        revocations: rt.revocations(),
+        now_ms,
+        delivery: None,
+    };
+    let applied = store::apply(pool, &context, goal_id, Command::ClockRetry).await?;
+    announce_work(rt, &applied);
+    let attempt = applied
+        .goals
+        .iter()
+        .find(|work| work.goal_id == goal_id)
+        .map_or(0, |work| work.setup_retries);
+    if let Err(error) = super::goal_report::report_retry(pool, goal_id, attempt).await {
+        tracing::warn!(%goal_id, %error, "the automatic retry was not reported");
+    }
+    rt.poke_dispatcher();
+    Ok(())
 }
 
 async fn apply_at(
@@ -248,17 +272,27 @@ async fn apply_at(
             announce_work(rt, &applied);
             true
         }
-        Err(StoreError::Refused(
-            Refusal::Stale | Refusal::InvalidCommand(_) | Refusal::InvalidPhase(_) | Refusal::Blocked,
-        )) => {
-            tracing::debug!(%goal_id, "watchdog command raced with goal state");
-            false
-        }
-        Err(error) => {
-            tracing::warn!(%goal_id, %error, "watchdog command failed");
-            false
-        }
+        Err(error) => raced(goal_id, &error),
     }
+}
+
+/// True when a command was refused only because the goal had moved on.
+fn raced(goal_id: &str, error: &StoreError) -> bool {
+    let raced = matches!(
+        error,
+        StoreError::Refused(
+            Refusal::Stale
+                | Refusal::InvalidCommand(_)
+                | Refusal::InvalidPhase(_)
+                | Refusal::Blocked
+        )
+    );
+    if raced {
+        tracing::debug!(%goal_id, "watchdog command raced with goal state");
+    } else {
+        tracing::warn!(%goal_id, %error, "watchdog command failed");
+    }
+    raced
 }
 
 async fn check_rules(pool: &SqlitePool) {
@@ -298,10 +332,12 @@ async fn check_rules(pool: &SqlitePool) {
     for RuleBreak { goal_id, rule } in breaks {
         tracing::warn!(%goal_id, rule, "work rule broken");
         let key = format!("work_rule_broken:{goal_id}:{rule}");
-        let ko = format!("작업 상태 규칙 위반이 감지되었습니다 ({rule}). 허브 상태를 확인해 주세요.");
-        let en = format!("A work state rule violation was detected ({rule}). Please check hub status.");
+        let ko =
+            format!("작업 상태 규칙 위반이 감지되었습니다 ({rule}). 허브 상태를 확인해 주세요.");
+        let en =
+            format!("A work state rule violation was detected ({rule}). Please check hub status.");
         let body = crate::locale::text(&ko, &en);
-        if let Err(error) = super::goal_report::report_line(pool, &goal_id, &key, body).await {
+        if let Err(error) = super::goal_report::report_line(pool, &goal_id, &key, &body).await {
             tracing::warn!(%goal_id, rule, %error, "work rule violation was not reported");
         }
     }

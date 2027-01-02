@@ -337,7 +337,6 @@ pub async fn list_open_deliveries(pool: &SqlitePool) -> Result<Vec<DeliveryRecor
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::supervisor::{create_project, ensure_identity};
 
     /// A finished goal, admitted and ended through the store.
     async fn insert_goal(pool: &SqlitePool) -> String {

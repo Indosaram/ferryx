@@ -39,6 +39,7 @@ use sqlx::{SqliteConnection, SqlitePool};
 use super::admission::{self, AdmissionError, SubmitOutcome, SubmitWork};
 use super::app_work::{AppWorkTools, OwnerChannel};
 use super::{ChannelProvider, SupervisorRuntime};
+use crate::autonomy::{resolve_item, Resolution};
 use crate::chat::session::SessionKey;
 use crate::report_gate::{self, Decision, Report, Salience};
 use crate::storage::WriteTx;
@@ -397,14 +398,21 @@ const NO_ENGINE: (&str, &str) = (
 /// One lane-event tick of a hub without an engine: every due batch goes to the session it was
 /// addressed to through the report gate as received (an Action report for the owner DM lead,
 /// an FYI otherwise), and is receipted only once the gate took it. A batch the gate did not
-/// take stays queued for the next tick. Returns the batches delivered.
+/// take stays queued for the next tick. No engine can close the action items handed over here,
+/// so they are closed as told to the owner. Returns the batches delivered.
 pub async fn relay_without_engine(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
     lead: &str,
     now: chrono::DateTime<chrono::Utc>,
 ) -> crate::Result<usize> {
-    crate::lanes::dispatch::dispatch_tick(pool, rt, now, |key, text| async move {
+    let waiting: Vec<String> = sqlx::query_scalar(
+        "SELECT item_key FROM action_loop_outcomes
+          WHERE status = 'enqueued' AND delivered_at_ms IS NULL",
+    )
+    .fetch_all(pool)
+    .await?;
+    let delivered = crate::lanes::dispatch::dispatch_tick(pool, rt, now, |key, text| async move {
         let urgent = key.storage_key() == lead;
         match unhandled(pool, &key, &text, urgent, NO_ENGINE).await {
             Ok(_) => true,
@@ -414,7 +422,20 @@ pub async fn relay_without_engine(
             }
         }
     })
-    .await
+    .await?;
+    for item in waiting {
+        let handed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM action_loop_outcomes
+              WHERE item_key = ? AND delivered_at_ms IS NOT NULL)",
+        )
+        .bind(&item)
+        .fetch_one(pool)
+        .await?;
+        if handed {
+            resolve_item(pool, &item, Resolution::ToldOwner, now.timestamp_millis()).await?;
+        }
+    }
+    Ok(delivered)
 }
 
 /// The lane-event loop of a hub without an engine: every 5 s one [`relay_without_engine`].
@@ -693,6 +714,35 @@ pub mod tests {
                 count(&pool, "SELECT COUNT(*) FROM report_suppressions").await,
                 2
             );
+        }
+
+        /// No engine can call `action_item_resolve`, so an item handed to the owner as received is
+        /// closed, not asked again a day later.
+        #[tokio::test]
+        async fn without_an_engine_a_handed_over_action_item_is_closed_as_told() {
+            let pool = owner_pool().await;
+            queue_event(&pool, &dm(), "action_loop", "[inbox:a] reply to Kim").await;
+            sqlx::query(
+                "INSERT INTO action_loop_outcomes(item_key, lane_event_id, kind, source, line, status, attempts, enqueued_at, updated_at)
+                 SELECT 'inbox:a', id, 'inbox_bot', 'mail', 'reply to Kim', 'enqueued', 1, created_at, created_at FROM lane_events",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            relay_without_engine(
+                &pool,
+                &crate::supervisor::SupervisorRuntime::of_test_thread(),
+                &dm(),
+                chrono::Utc::now(),
+            )
+            .await
+            .unwrap();
+            let item: (String, Option<String>) =
+                sqlx::query_as("SELECT status, result FROM action_loop_outcomes")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(item, ("executed".to_owned(), Some("told_owner".to_owned())));
         }
 
         #[tokio::test]

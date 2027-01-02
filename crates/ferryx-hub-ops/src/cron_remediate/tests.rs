@@ -2015,6 +2015,29 @@ async fn a_cron_problem_follows_its_goal() {
     assert_eq!(r.sweep_stale_remediating().await.unwrap(), 0);
 }
 
+/// Nothing drives a lane without a goal, so a fix left in one by the upgrade reaches the owner.
+#[tokio::test]
+async fn a_stale_problem_of_a_working_lane_without_a_goal_reaches_the_owner() {
+    let (pool, id) = seeded("job", json!({"command": "true"}), "boom").await;
+    let lane_key = "cron-fix-job-live";
+    crate::lanes::state::insert_lane(&pool, lane_key, "Cron fix", "meta", "/tmp", "[]")
+        .await
+        .unwrap();
+    sqlx::query("UPDATE lanes SET status = 'working' WHERE key = ?")
+        .bind(lane_key)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE cron_problems SET status = 'remediating', lane_key = ?, updated_at = '2000-01-01T00:00:00+00:00'")
+        .bind(lane_key)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let r = remediator(&pool, "transient_retry_once", Arc::new(RecordingFake::default()));
+    assert_eq!(r.sweep_stale_remediating().await.unwrap(), 1);
+    assert_eq!(status(&pool, id).await.0, "needs_owner");
+}
+
 /// The owner's cancel is read from the goal's state: no detail text names who cancelled.
 #[tokio::test]
 async fn a_cancelled_goal_leaves_its_unfinished_problem_ignored() {

@@ -392,7 +392,8 @@ pub fn parse_work_call(data: &Value) -> Result<WorkToolCall, WorkToolRejection> 
         }
         Some("action_item_resolve") => {
             let payload: ActionItemPayload = serde_json::from_value(payload).map_err(invalid)?;
-            let filled = |text: String| Some(text.trim().to_owned()).filter(|text| !text.is_empty());
+            let filled =
+                |text: String| Some(text.trim().to_owned()).filter(|text| !text.is_empty());
             let resolution = match (payload.goal, payload.dismissed, payload.told_owner) {
                 (Some(goal), None, None) => filled(goal).map(Resolution::Goal),
                 (None, Some(reason), None) => filled(reason).map(Resolution::Dismissed),

@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
 use super::{RunQueue, RUN_NEEDS_ANSWER};
-use crate::supervisor::notice_text::{OpenQuestion, QUESTION_KEY};
+use crate::supervisor::notice_text::{question_words, without_secrets, OpenQuestion, QUESTION_KEY};
 use crate::supervisor::{work_apply, SupervisorError, SupervisorGoal};
 
 /// Request id prefix of a command's question; its key is `<goal key>#<request id>`.
@@ -230,6 +230,8 @@ impl RunQueue {
     }
 
     /// Stores `open` under `key` and holds the goal with the live question, which its notice asks.
+    /// A question no notice will carry is told by itself: one of a review run, which holds
+    /// nothing, and one added to a block whose notice already went out.
     async fn open_question(
         &self,
         key: &str,
@@ -254,7 +256,27 @@ impl RunQueue {
             .as_ref()
             .filter(|run| work.phase == Phase::Running && run.run_id == run_id)
             .and_then(|run| run.requests.last());
+        let mut in_notice = false;
         if let Some(request) = running {
+            let reference = Some(BlockRef::Request(*request));
+            let held = work.blocks.iter().find(|block| {
+                block.kind == BlockKind::WorkerQuestion && block.reference == reference
+            });
+            // A notice is worded when it is sent, with every question open by then.
+            in_notice = match held {
+                None => true,
+                Some(block) => {
+                    sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM work_outbox
+                          WHERE goal_id = ? AND accepted_at_ms IS NULL
+                            AND notice_key LIKE '%:' || ?)",
+                    )
+                    .bind(goal_id)
+                    .bind(i64::try_from(block.id).unwrap_or(i64::MAX))
+                    .fetch_one(&self.pool)
+                    .await?
+                }
+            };
             let asked = Command::Asked {
                 attempt: Attempt {
                     request: *request,
@@ -269,6 +291,11 @@ impl RunQueue {
             work_apply::apply(&self.pool, &self.runtime, goal_id, vec![asked])
                 .await
                 .map_err(work_apply::store_error)?;
+        }
+        if !in_notice {
+            let key = format!("run-question:{run_id}:{request_id}");
+            let body = without_secrets(&question_words(&open));
+            super::super::goal_report::report_line(&self.pool, goal_id, &key, &body).await?;
         }
         self.runtime.changes().announce(goal_id);
         Ok(())

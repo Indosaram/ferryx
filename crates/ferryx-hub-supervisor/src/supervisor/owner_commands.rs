@@ -11,6 +11,7 @@ pub use crate::runtime_signals::{announce_stop_change, stop_changes};
 use std::sync::Arc;
 
 use chrono::Utc;
+use ferryx_hub_work::BlockKind;
 use sqlx::SqlitePool;
 
 use super::admission::ActorContext;
@@ -776,7 +777,15 @@ async fn resend_goal(pool: &SqlitePool, goal_id: &str) -> Result<String> {
     let goal = super::goal_of(pool, goal_id)
         .await
         .map_err(|error| failed(error.to_string()))?;
-    let Some(goal) = goal.filter(|goal| goal.run_state == RunState::DeliveryUncertain) else {
+    // A pause shows over an open send, so the block says it, not the run state.
+    let unconfirmed = match &goal {
+        Some(_) => super::work_apply::load(pool, goal_id)
+            .await
+            .map_err(|error| failed(error.to_string()))?
+            .has_block(BlockKind::UnknownSend),
+        None => false,
+    };
+    let Some(goal) = goal.filter(|_| unconfirmed) else {
         return Ok(crate::locale::text(
             &format!(
                 "작업 {goal_id}은(는) 시작 확인을 기다리는 상태가 아니어서 다시 보내지 않았습니다."
@@ -792,6 +801,12 @@ async fn resend_goal(pool: &SqlitePool, goal_id: &str) -> Result<String> {
     super::request::resend_uncertain(pool, &SupervisorRuntime::current(), &goal, &owner)
         .await
         .map_err(|error| failed(error.to_string()))?;
+    if goal.run_state == RunState::Paused {
+        return Ok(crate::locale::text(
+            &format!("작업 {goal_id}은(는) 일시 중지 상태여서 재개하면 다시 보냅니다."),
+            &format!("Goal {goal_id} is paused; it is sent again once you resume it."),
+        ));
+    }
     Ok(crate::locale::text(
         &format!("작업 {goal_id}을(를) 다시 보냅니다."),
         &format!("Sending goal {goal_id} again."),
