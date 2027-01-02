@@ -601,10 +601,12 @@ fn pre_spawn_interrupted(transcript: &Transcript, spawned_ms: Option<u64>) -> bo
 }
 
 /// Pure check behind [`turn_open`]: whether `transcript` shows a live open turn for a pane
-/// spawned at `spawned_ms` (`None` when adopted or unknown).
+/// spawned at `spawned_ms` (`None` when adopted or unknown). A newest record that is a failure
+/// ended its turn: the agent writes again only when it tries again.
 fn transcript_turn_open(transcript: &Transcript, spawned_ms: Option<u64>) -> bool {
     if transcript.unreadable.is_some()
         || transcript.end == Some(TurnEnd::Interrupted)
+        || transcript.fault.is_some()
         || work_settled(transcript.work.as_deref())
     {
         return false;
@@ -2301,6 +2303,35 @@ mod rederive_tests {
         );
         assert!(!work_settled(Some(&[text("G1E"), typed.clone()])));
         assert!(!work_settled(Some(&[typed, started])));
+    }
+
+    /// A provider error as the newest record leaves no final text; the next message waited behind it
+    /// for ever. What the agent writes when it tries again holds as before.
+    #[test]
+    fn a_turn_whose_newest_record_is_a_failure_does_not_hold_the_pane() {
+        let read = |rows: &[serde_json::Value]| {
+            let bytes = rows
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                .into_bytes();
+            let kind = crate::remote::reference_chat::ReferenceNativeHistoryKind::Omo;
+            Transcript {
+                end: turn_end(kind, &bytes),
+                fault: turn_fault(kind, &bytes).map(|fault| fault_wire(fault.health)),
+                work: work_entries(kind, &bytes),
+                ..Transcript::default()
+            }
+        };
+        let row = |message: serde_json::Value| serde_json::json!({"type": "message", "timestamp": "2027-01-02T06:51:19.000Z", "message": message});
+        let asked = row(serde_json::json!({"role": "user", "content": [{"type": "text", "text": "go"}]}));
+        let failed = row(serde_json::json!({"role": "assistant", "stopReason": "error", "content": [],
+            "errorMessage": "Provider stream start timed out after 30000ms"}));
+        let again = row(serde_json::json!({"role": "assistant", "stopReason": "toolUse", "content": []}));
+        assert!(transcript_turn_open(&read(&[asked.clone()]), None));
+        assert!(!transcript_turn_open(&read(&[asked.clone(), failed.clone()]), None));
+        assert!(transcript_turn_open(&read(&[asked, failed, again]), None));
     }
 
     #[test]

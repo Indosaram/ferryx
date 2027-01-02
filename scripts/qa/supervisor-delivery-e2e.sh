@@ -188,8 +188,17 @@ elif command == ["pr", "view"] and pr:
 elif command == ["pr", "checks"] and pr:
     with open(os.path.join(here, "ci-bucket")) as file:
         bucket = file.read().strip()
-    print(json.dumps([{"name": "ci-check", "bucket": bucket}]))
+    link = "https://example.invalid/e2e/actions/runs/1/job/1"
+    if "--json" in argv:
+        print(json.dumps([{"name": "ci-check", "bucket": bucket, "link": link}]))
+    else:
+        print("\t".join(["ci-check", bucket, "1s", link]))
     sys.exit(1 if bucket == "fail" else 0)
+elif command == ["run", "view"] and pr:
+    # Each repair leaves the next file to ask for, so a red check stays red and can be worked on.
+    names = git("ls-tree", "--name-only", "refs/heads/" + pr["branch"]).split()
+    wanted = 1 + sum(name.startswith("ci-note-") for name in names)
+    print(f"ci-check\tFAIL: the repository root has no file ci-note-{wanted}.txt (any text will do)")
 elif command == ["repo", "view"]:
     print(json.dumps({"mergeCommitAllowed": True, "squashMergeAllowed": False, "rebaseMergeAllowed": False}))
 elif command == ["pr", "merge"] and pr:
