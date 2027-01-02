@@ -73,7 +73,7 @@ describe("a picture", () => {
     for (const mimeType of ["image/png; charset=utf-8", "image/"]) {
       const { connection, sent } = computer(() => ({ status: 200, body: { remotePath: "/tmp/a.png" } }));
       await uploadImage({ token: "t", mimeType, size: 5 }, connection, files(5), ids());
-      expect(sent[0].fileName).toBe("paste-id-1.png");
+      expect(sent[0]?.fileName).toBe("paste-id-1.png");
     }
   });
 
