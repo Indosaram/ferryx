@@ -53,7 +53,7 @@ test("clears pending and allows further control changes after a rejection", asyn
   });
 
   expect(box.current?.pending).toBeNull();
-  expect([invalid URL](-1)).toEqual({ text: strings.chatWriting.controls.unknown("One"), problem: true });
+  expect(notices.at(-1)).toEqual({ text: strings.chatWriting.controls.unknown("One"), problem: true });
 
   mockApply = async () => "applied";
   await act(async () => {
@@ -64,5 +64,5 @@ test("clears pending and allows further control changes after a rejection", asyn
 
   expect(mockApplyCalls).toBe(2);
   expect(box.current?.pending).toBeNull();
-  expect([invalid URL](-1)).toEqual({ text: strings.chatWriting.controls.applied("Two"), problem: false });
+  expect(notices.at(-1)).toEqual({ text: strings.chatWriting.controls.applied("Two"), problem: false });
 });

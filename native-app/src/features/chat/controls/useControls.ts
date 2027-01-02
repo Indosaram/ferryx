@@ -37,13 +37,20 @@ export function useControls(current: () => ChatLane, { composer }: TranscriptFac
     haptic("select");
     setPending(name);
     onNotice({ text: say.applying(name), problem: false });
-    void applyControl(current(), control, valueId).then(async (status) => {
-      unsure.current = status === "unknown" ? key : null;
-      const notice = status === "picker" ? await inOwnList(name) : { text: { applied: say.applied, rejected: say.rejected, unknown: say.unknown }[status](name), problem: status !== "applied" };
+    void (async () => {
+      let notice: Notice;
+      try {
+        const status = await applyControl(current(), control, valueId);
+        unsure.current = status === "unknown" ? key : null;
+        notice = status === "picker" ? await inOwnList(name) : { text: { applied: say.applied, rejected: say.rejected, unknown: say.unknown }[status](name), problem: status !== "applied" };
+      } catch {
+        unsure.current = key;
+        notice = { text: say.unknown(name), problem: true };
+      }
       inFlight.current = false;
       setPending(null);
       onNotice(notice);
-    });
+    })();
   }, [current, onNotice, say, inOwnList]);
 
   const { access } = controls;
