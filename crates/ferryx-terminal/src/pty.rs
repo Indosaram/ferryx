@@ -4722,12 +4722,17 @@ mod tests {
         };
         assert!(parked, "held reader must park before the shell exits");
 
+        #[cfg(not(target_os = "macos"))]
         let pid = adopted.pid().expect("adopted child pid");
+        #[cfg(not(target_os = "macos"))]
         let exit_obs = ferryx_foundation::util::process_exit::ExitWatch::observe(pid);
         // Trigger the shell to print its final lines and exit during the hold.
         successor
             .write_input(&session_id, b"go\n")
             .expect("release the shell");
+        // On macOS, ttyclose holds back a shell's exit until the master drains its buffered
+        // output, so only non-macOS targets wait for the exit before resuming the held reader.
+        #[cfg(not(target_os = "macos"))]
         match exit_obs {
             Ok(ferryx_foundation::util::process_exit::ExitObservation::Watch(watch)) => {
                 tokio::time::timeout(LOAD_TOLERANT_BOUND, watch.exited())
@@ -4755,7 +4760,7 @@ mod tests {
         let master_fd = adopted.raw_master_fd().expect("adopted master fd");
         assert!(
             poll_master_readable(master_fd, LOAD_TOLERANT_BOUND).await,
-            "last lines must be buffered on the master after exit"
+            "last lines must be buffered on the master during the hold"
         );
 
         // Drive at least one lifecycle watcher pass while the session is still held: without the
@@ -4798,9 +4803,15 @@ mod tests {
         .await
         .expect("resumed reader must drain last lines and close");
         let text = String::from_utf8_lossy(&seen);
-        assert!(
-            text.contains("LAST_LINE_1") && text.contains("LAST_LINE_2"),
-            "last lines printed before exit during the hold must survive commit: {text:?}"
+        assert_eq!(
+            text.matches("LAST_LINE_1").count(),
+            1,
+            "LAST_LINE_1 printed before exit during the hold must appear once: {text:?}"
+        );
+        assert_eq!(
+            text.matches("LAST_LINE_2").count(),
+            1,
+            "LAST_LINE_2 printed before exit during the hold must appear once: {text:?}"
         );
 
         // After draining, the lifecycle watcher finishes removing the exited session.
