@@ -2325,12 +2325,19 @@ mod rederive_tests {
             }
         };
         let row = |message: serde_json::Value| serde_json::json!({"type": "message", "timestamp": "2027-01-02T06:51:19.000Z", "message": message});
-        let asked = row(serde_json::json!({"role": "user", "content": [{"type": "text", "text": "go"}]}));
-        let failed = row(serde_json::json!({"role": "assistant", "stopReason": "error", "content": [],
-            "errorMessage": "Provider stream start timed out after 30000ms"}));
-        let again = row(serde_json::json!({"role": "assistant", "stopReason": "toolUse", "content": []}));
+        let asked =
+            row(serde_json::json!({"role": "user", "content": [{"type": "text", "text": "go"}]}));
+        let failed = row(
+            serde_json::json!({"role": "assistant", "stopReason": "error", "content": [],
+            "errorMessage": "Provider stream start timed out after 30000ms"}),
+        );
+        let again =
+            row(serde_json::json!({"role": "assistant", "stopReason": "toolUse", "content": []}));
         assert!(transcript_turn_open(&read(&[asked.clone()]), None));
-        assert!(!transcript_turn_open(&read(&[asked.clone(), failed.clone()]), None));
+        assert!(!transcript_turn_open(
+            &read(&[asked.clone(), failed.clone()]),
+            None
+        ));
         assert!(transcript_turn_open(&read(&[asked, failed, again]), None));
     }
 
