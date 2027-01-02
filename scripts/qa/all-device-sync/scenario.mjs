@@ -705,7 +705,10 @@ export async function scenario({ cluster, plan, options, report }) {
     // A phone that opens a worktree without a session starts one there.
     let since = Date.now();
     await open(phone1, 'main');
-    await compare('gate: phone 1 opens the project', since, (docs) => docs.main.tabs.length === 1);
+    // The daemon of 2026.1229.1 and before puts a session a phone starts in no document.
+    const isShared = options['old-machine'] !== 'a' || await waitUntil(async () => (await document('main')).tabs.length === 1, { timeoutMs: 20_000, label: 'the tab of the phone' }).then(() => true, () => false);
+    if (isShared) await compare('gate: phone 1 opens the project', since, (docs) => docs.main.tabs.length === 1);
+    else inform(phone1, 'gate', 'started a session that the old owner puts in no document');
     const first = await desktopA.newTab('terminal');
     since = desktopA.tappedAt;
     await compare('gate: desktop A opens a tab', since, (docs) => docs.main.tabs.some((tab) => tab.id === first));

@@ -332,7 +332,8 @@ export class Desktop extends Session {
     await this.click('[data-testid="project-type-paired-daemon"]');
     // The list moves while the folders below it load, so a click can miss the button.
     await this.until('project added', async () => {
-      if ((await this.count('[aria-label="Add Project from Computer"]')) === 0) return true;
+      // An app of an older build has the dialog's former name.
+      if ((await this.count('[aria-label="Add Project from Computer"], [aria-label="Add Paired Daemon Project"]')) === 0) return true;
       const button = await this.find(`[data-testid="discovered-repo"]:has(span[title="${directory}"]) button`);
       if (button) await this.call('POST', `/element/${button}/click`, {});
       return false;
@@ -399,7 +400,12 @@ export class Desktop extends Session {
   /** Opens a terminal or browser tab and answers its id. */
   async newTab(kind) {
     const before = new Set((await this.tabs()).map((tab) => tab.id));
-    await this.command(...{ terminal: ['tab.newTerminal', 'New terminal tab'], browser: ['tab.newBrowser', 'New browser tab'] }[kind]);
+    // A worktree without a tab has no tab bar, but a button for the first terminal.
+    const first = kind === 'terminal' && before.size === 0 ? await this.find('button[data-shortcut="tab.newTerminal"]', 'New Terminal') : null;
+    if (first) {
+      await this.call('POST', `/element/${first}/click`, {});
+      this.tappedAt = Date.now();
+    } else await this.command(...{ terminal: ['tab.newTerminal', 'New terminal tab'], browser: ['tab.newBrowser', 'New browser tab'] }[kind]);
     return (await this.until(`new ${kind} tab`, async () => (await this.tabs()).find((tab) => !before.has(tab.id)))).value.id;
   }
 
