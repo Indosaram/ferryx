@@ -6,6 +6,7 @@ import { projectMenu } from "../worktrees/menus";
 import type { Section } from "../worktrees/fleet";
 import { placesOf } from "../worktrees/places";
 import type { Place } from "../worktrees/target";
+import { usePhoneOnline } from "../worktrees/usePhoneOnline";
 import type { WorktreeActions } from "../worktrees/useWorktreeActions";
 import type { HomeRow } from "./rows";
 
@@ -34,11 +35,12 @@ export function ProjectHeader({ row, actions, onPress }: { row: Extract<HomeRow,
 }
 
 export function AwayHeader({ count, open, onPress }: { count: number; open: boolean; onPress: () => void }) {
+  const online = usePhoneOnline();
   return (
     <Touch testID="away" accessibilityState={{ expanded: open }} onPress={onPress} style={[styles.projectName, styles.away]}>
       <Disclosure open={open} />
       <Icon name="offline" size={18} color="textTertiary" />
-      <Text variant="secondary" color="textSecondary" style={styles.strong}>{strings.home.offline(count)}</Text>
+      <Text variant="secondary" color="textSecondary" style={styles.strong}>{online ? strings.home.offline(count) : strings.home.unreached(count)}</Text>
     </Touch>
   );
 }
@@ -46,10 +48,15 @@ export function AwayHeader({ count, open, onPress }: { count: number; open: bool
 /** The list of this computer is not fresh. */
 export function StaleNote({ section, onRetry }: { section: Section; onRetry: () => void }) {
   const say = strings.home;
-  const away = section.state === "away" ? say.awayList(section.name) : say.lastList(section.name);
+  const online = usePhoneOnline();
+  const text = () => {
+    if (!online) return say.unreachedList(section.name);
+    if (!section.model) return say.gone(section.name);
+    return section.state === "away" ? say.awayList(section.name) : say.lastList(section.name);
+  };
   return (
     <View style={styles.note}>
-      <Text testID={`stale:${section.name}`} variant="caption" color="textSecondary" style={styles.fill}>{section.model ? away : say.gone(section.name)}</Text>
+      <Text testID={`stale:${section.name}`} variant="caption" color="textSecondary" style={styles.fill}>{text()}</Text>
       <Touch feedback="dim" onPress={onRetry} accessibilityLabel={`${say.retry}: ${section.name}`} style={styles.inline}>
         <Text variant="caption" color="link" style={styles.strong}>{say.retry}</Text>
       </Touch>

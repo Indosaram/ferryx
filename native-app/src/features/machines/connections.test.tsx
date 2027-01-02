@@ -63,6 +63,16 @@ test("when every computer is offline the list says so and keeps them", async () 
   expect(phone.opened).toEqual([]);
 });
 
+test("a phone without a network does not blame the computers", async () => {
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, computers: [computer("studio", { online: false })] });
+  await layOut("machines");
+  await act(async () => phone.network.change(false));
+  expect(screen.getByTestId("all-offline")).toHaveTextContent(say.phoneOffline);
+  await act(async () => phone.network.change(true));
+  await phone.settled();
+  expect(screen.getByTestId("all-offline")).toHaveTextContent(say.allOffline);
+});
+
 test.each([
   ["the computer", (phone: Phone) => phone.settled()],
   ["its resources", async (phone: Phone) => {

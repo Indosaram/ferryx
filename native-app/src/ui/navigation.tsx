@@ -1,7 +1,7 @@
 import { DarkTheme, DefaultTheme, type Theme as NavigationTheme } from "@react-navigation/native";
 import type { NativeStackHeaderItem, NativeStackNavigationOptions } from "@react-navigation/native-stack";
 import { useCallback } from "react";
-import { Platform, StyleSheet, View } from "react-native";
+import { Platform, StyleSheet, useWindowDimensions, View } from "react-native";
 import { useReducedMotion } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -32,6 +32,11 @@ function statusBar(scheme: Theme["scheme"]): NativeStackNavigationOptions {
   return Platform.OS === "ios" ? { statusBarStyle: scheme === "dark" ? "light" : "dark" } : {};
 }
 
+/** Android's bar keeps its height at every text size, so its title stops growing before it runs under the buttons. iOS does this by itself. */
+function titleSize(fontScale: number): NativeStackNavigationOptions {
+  return Platform.OS === "android" && fontScale > 1.3 ? { headerTitleStyle: { fontSize: (20 * 1.3) / fontScale } } : {};
+}
+
 /**
  * Screen options of every native stack. Headers, transitions, the iOS back swipe and Android's back
  * gesture stay the platform's own. With reduced motion nothing slides: iOS fades, and Android, whose
@@ -40,8 +45,10 @@ function statusBar(scheme: Theme["scheme"]): NativeStackNavigationOptions {
 export function useStackOptions(): NativeStackNavigationOptions {
   const { colors, scheme } = useTheme();
   const reduced = useReducedMotion();
+  const { fontScale } = useWindowDimensions();
   return {
     ...statusBar(scheme),
+    ...titleSize(fontScale),
     animation: reduced ? (Platform.OS === "android" ? "none" : "fade") : "default",
     contentStyle: { backgroundColor: colors.screen },
     headerBackButtonDisplayMode: "minimal",
@@ -107,9 +114,9 @@ export function headerActions(actions: readonly HeaderAction[]): NativeStackNavi
       <View style={styles.actions}>
         {actions.map(action =>
           "menu" in action ? (
-            <MenuButton key={action.label} icon={action.icon} label={action.label} actions={action.menu} />
+            <MenuButton key={action.label} fixed icon={action.icon} label={action.label} actions={action.menu} />
           ) : (
-            <IconButton key={action.label} icon={action.icon} label={action.label} onPress={action.onPress} />
+            <IconButton key={action.label} fixed icon={action.icon} label={action.label} onPress={action.onPress} />
           ),
         )}
       </View>
@@ -120,7 +127,7 @@ export function headerActions(actions: readonly HeaderAction[]): NativeStackNavi
 /** One button at the leading end of the header of a first screen, which has no way back. */
 export function headerStart(action: Extract<HeaderAction, { onPress: () => void }>): NativeStackNavigationOptions {
   if (Platform.OS === "ios") return { unstable_headerLeftItems: () => [barItem(action)] };
-  return { headerLeft: () => <IconButton icon={action.icon} label={action.label} onPress={action.onPress} /> };
+  return { headerLeft: () => <IconButton fixed icon={action.icon} label={action.label} onPress={action.onPress} /> };
 }
 
 const symbol = (name: IconName) => ({ type: "sfSymbol", name: icons[name].ios }) as const;

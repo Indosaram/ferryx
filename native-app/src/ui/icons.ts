@@ -74,6 +74,8 @@ export type IconProps = {
   name: IconName;
   /** At the normal text size; it grows with the text. */
   size?: number;
+  /** The same at every text size: in Android's header, whose height and own icons do not grow. */
+  fixed?: boolean;
   color?: ColorName;
   /** What the icon says when no text beside it says the same. */
   label?: string;

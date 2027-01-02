@@ -1,0 +1,49 @@
+diff --git a/android/src/main/java/com/swmansion/rnscreens/CustomSearchView.kt b/android/src/main/java/com/swmansion/rnscreens/CustomSearchView.kt
+index f05e1f2..caef5c6 100644
+--- a/android/src/main/java/com/swmansion/rnscreens/CustomSearchView.kt
++++ b/android/src/main/java/com/swmansion/rnscreens/CustomSearchView.kt
+@@ -24,7 +24,8 @@ class CustomSearchView(
+     private var onBackPressedCallback: OnBackPressedCallback =
+         object : OnBackPressedCallback(true) {
+             override fun handleOnBackPressed() {
+-                isIconified = true
++                // Iconifying alone only empties a field that holds text, and opens the keyboard again.
++                cancelSearch()
+             }
+         }
+ 
+diff --git a/android/src/main/java/com/swmansion/rnscreens/ScreenFooter.kt b/android/src/main/java/com/swmansion/rnscreens/ScreenFooter.kt
+index a56b683..3222b75 100644
+--- a/android/src/main/java/com/swmansion/rnscreens/ScreenFooter.kt
++++ b/android/src/main/java/com/swmansion/rnscreens/ScreenFooter.kt
+@@ -95,7 +95,7 @@ class ScreenFooter(
+         layoutFooterOnYAxis(
+             lastContainerHeight,
+             bottom - top,
+-            sheetTopInStableState(requireSheetBehavior().state),
++            currentSheetTop(),
+             lastBottomInset,
+         )
+     }
+@@ -190,6 +190,12 @@ class ScreenFooter(
+         }
+     }
+ 
++    // A layout may also come while the sheet settles, as when the keyboard opens together with it.
++    private fun currentSheetTop(): Int {
++        val state = requireSheetBehavior().state
++        return if (SheetUtils.isStateStable(state)) sheetTopInStableState(state) else sheetTopWhileDragging(lastSlideOffset)
++    }
++
+     /**
+      * Calculate position of sheet's top while it is in dragging / settling state given concrete slide offset
+      * as reported by [BottomSheetCallback.onSlide].
+@@ -232,7 +238,7 @@ class ScreenFooter(
+         layoutFooterOnYAxis(
+             containerHeight,
+             reactHeight,
+-            sheetTopInStableState(requireSheetBehavior().state),
++            currentSheetTop(),
+         )
+     }
+ 

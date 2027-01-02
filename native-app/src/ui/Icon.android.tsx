@@ -14,9 +14,10 @@ const subscribe = (onLoad: () => void) => {
 };
 const fontReady = () => isLoaded(FONT);
 
-export function Icon({ name, size = 22, color = "text", label }: IconProps) {
+export function Icon({ name, size = 22, fixed = false, color = "text", label }: IconProps) {
   const { colors } = useTheme();
-  const scaled = size * iconScale(useWindowDimensions().fontScale);
+  const fontScale = useWindowDimensions().fontScale;
+  const scaled = fixed ? size : size * iconScale(fontScale);
   const ready = useSyncExternalStore(subscribe, fontReady);
   return (
     <Text

@@ -6,7 +6,7 @@ import { isListedPane, normalizeRemotePath, type RemoteSessionInventoryEntry } f
  * Gives every running session of a machine to exactly one worktree row: the row of its own
  * worktree when the session names one, else the deepest row whose folder holds the session's cwd
  * (a project rooted at the home folder must not claim every session under it), else the row of its
- * workspace. A host reports a pane's cwd relative to its worktree, which only the workspace places.
+ * workspace. A host reports a cwd inside the workspace relative to it, so the workspace places it.
  * Within a row, sessions that need the person come first, then agents.
  */
 export function assignSessionsToWorktrees(
@@ -65,13 +65,18 @@ export function assignSessionsToWorktrees(
       entry.worktreeSlug !== null
         ? byWsSlug.get(wsSlugKey(entry.workspaceId, entry.worktreeSlug))
         : undefined;
+    const home = byWsSlug.get(wsSlugKey(entry.workspaceId, entry.worktreeSlug ?? null));
     if (!owner && byPath.size > 0 && entry.cwd) {
       const normCwd = normalizeRemotePath(entry.cwd);
       if (normCwd !== null && (normCwd.startsWith("/") || /^[a-z]:\//.test(normCwd))) {
         owner = findDeepestAncestor(normCwd);
+      } else if (normCwd !== null && home?.path && entry.worktreeSlug === null) {
+        const inside = normalizeRemotePath(`${home.path}/${normCwd}`);
+        const row = inside === null ? undefined : findDeepestAncestor(inside);
+        if (row?.path !== home.path) owner = row;
       }
     }
-    owner ??= byWsSlug.get(wsSlugKey(entry.workspaceId, entry.worktreeSlug ?? null));
+    owner ??= home;
     if (!owner) continue;
     let list = owned.get(owner.node.key);
     if (!list) {

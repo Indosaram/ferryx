@@ -120,6 +120,30 @@ describe("the list", () => {
     screen.getByText(say.allOffline);
   });
 
+  it("does not claim that there are no projects when the computers could not be loaded", async () => {
+    const phone = await openPhone({ stored: SIGNED_IN, service: { computers: jest.fn(async () => { throw new Error("no answer"); }) } });
+    await phone.settled();
+    screen.getByText(strings.machines.failed);
+    expect(screen.queryByText(say.none)).toBeNull();
+    await act(async () => phone.network.change(false));
+    screen.getByText(say.phoneOffline);
+  });
+
+  it("does not blame the computers while the phone itself has no network", async () => {
+    const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("laptop", { online: false })] });
+    await layOut("home");
+    await act(async () => phone.network.change(false));
+    screen.getByText(say.phoneOffline);
+    screen.getByText(say.unreached(1));
+    expect(screen.queryByText(say.offline(1))).toBeNull();
+    jest.mocked(phone.service.computers).mockRejectedValue(new Error("no network"));
+    await act(async () => phone.network.change(true));
+    await phone.settled();
+    screen.getByText(strings.machines.failed);
+    await act(async () => phone.network.change(false));
+    expect(screen.queryByText(strings.machines.failed)).toBeNull();
+  });
+
   it("offers the way to a computer when there is none", async () => {
     await openPhone({ stored: SIGNED_IN });
     screen.getByText(strings.machines.none);
@@ -234,6 +258,14 @@ describe("the session that was open last", () => {
     await screen.unmount();
     await home({ studio: studioWith({ projects: [project("app", ["login"])] }) }, { lastSession: { ...lastSession, machineId: "laptop" }, computers: [computer("studio"), computer("laptop", { online: false })] });
     screen.getByText(strings.lastSession["machine-offline"]);
+  });
+
+  it("is not blamed on its computer while the phone itself has no network", async () => {
+    const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio", { online: false })], lastSession });
+    await layOut("home");
+    screen.getByTestId("resume");
+    await act(async () => phone.network.change(false));
+    expect(screen.queryByTestId("resume")).toBeNull();
   });
 });
 
