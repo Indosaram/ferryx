@@ -3,6 +3,7 @@ import type { ReactElement, ReactNode } from "react";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 
 import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
+import { layOut, openRow } from "../../testing/phone";
 import { CalendarEventListScreen, sortAndGroupCalendarEvents } from "../../calendar/CalendarEventListScreen";
 import type { CalendarEventItem, MailSummary } from "../listTypes";
 import { OnboardingAccountsList } from "../OnboardingAccountsList";
@@ -143,10 +144,11 @@ describe("SmartInboxScreen", () => {
       />,
     );
 
+    await layOut("smart-inbox-screen");
     expect(view.queryByTestId("smart-section-done-pinned")).toBeNull();
-    const doneButton = view.getByTestId("smart-section-done-personal");
-    await fireEvent.press(doneButton);
-    await fireEvent.press(doneButton);
+    expect(view.getByTestId("smart-section-pinned")).toBeTruthy();
+    await openRow("smart-section-done-personal");
+    await openRow("smart-section-done-personal");
     expect(onArchiveSection).toHaveBeenCalledTimes(1);
     expect(onArchiveSection).toHaveBeenCalledWith("personal", ["e2"]);
 
@@ -166,12 +168,13 @@ describe("SmartInboxScreen", () => {
       />,
     );
 
-    const toggle = view.getByTestId("smart-section-toggle-newsletter");
-    expect(toggle.props.accessibilityState).toEqual({ expanded: false });
+    await layOut("smart-inbox-screen");
+    const toggle = () => view.getByTestId("smart-section-toggle-newsletter");
+    expect(toggle()).toBeCollapsed();
     expect(view.getByTestId("smart-section-avatars-newsletter")).toBeTruthy();
 
-    await fireEvent.press(toggle);
-    expect(toggle.props.accessibilityState).toEqual({ expanded: true });
+    await openRow("smart-section-toggle-newsletter");
+    expect(toggle()).toBeExpanded();
     expect(view.queryByTestId("smart-section-avatars-newsletter")).toBeNull();
     expect(onCollapsedChange).toHaveBeenCalledWith({ newsletter: false, promotion: true });
   });
