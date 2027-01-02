@@ -15,7 +15,7 @@ use super::secure_http::{HttpResponse, SecureHttpSession, ESTABLISH_TIMEOUT};
 use super::service::{read_capabilities, read_exchange, PairedHostService, Secret, ServiceError};
 use ferryx_foundation::ipc_error::IpcError;
 use ferryx_ssh::runtime::RemoteExecutor;
-use ferryx_ssh::SshHost;
+use ferryx_ssh::{SshAuthMethod, SshHost};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -317,11 +317,7 @@ pub fn machine_names_match(left: &str, right: &str) -> bool {
 
 fn origin_host_and_port(origin: &str) -> Option<(String, Option<u16>)> {
     let url = reqwest::Url::parse(origin).ok()?;
-    let host = url
-        .host_str()?
-        .trim_matches(['[', ']'])
-        .to_ascii_lowercase();
-    Some((host, url.port()))
+    Some((normalize_ssh_hostname(url.host_str()?), url.port()))
 }
 
 pub fn remote_gateway_port(published_origins: &[PublishedOrigin]) -> u16 {
@@ -331,6 +327,15 @@ pub fn remote_gateway_port(published_origins: &[PublishedOrigin]) -> u16 {
         .unwrap_or(ferryx_remote_core::state::REMOTE_GATEWAY_PORT)
 }
 
+fn normalize_ssh_hostname(raw: &str) -> String {
+    let stripped = raw.trim().trim_matches(['[', ']']);
+    if let Ok(ip) = stripped.parse::<std::net::IpAddr>() {
+        ip.to_string()
+    } else {
+        stripped.to_ascii_lowercase()
+    }
+}
+
 pub fn match_ssh_hosts(
     hosts: &[SshHost],
     verified_id: Option<&str>,
@@ -338,9 +343,15 @@ pub fn match_ssh_hosts(
     display_label: &str,
     published_origins: &[PublishedOrigin],
 ) -> Vec<SshHost> {
+    // `ssh -W` runs with `BatchMode=yes` (and `ferryx_ssh::master` refuses password hosts), so
+    // password-only entries can never authenticate here and must not displace usable candidates.
     let enabled: Vec<&SshHost> = hosts
         .iter()
-        .filter(|h| !h.disabled.unwrap_or(false) && !h.hostname.trim().is_empty())
+        .filter(|h| {
+            !h.disabled.unwrap_or(false)
+                && !h.hostname.trim().is_empty()
+                && h.auth_method != SshAuthMethod::Password
+        })
         .collect();
     if enabled.is_empty() {
         return Vec::new();
@@ -373,7 +384,7 @@ pub fn match_ssh_hosts(
         let mut by_origin: Vec<&SshHost> = enabled
             .iter()
             .copied()
-            .filter(|h| published_hosts.contains(&h.hostname.trim().to_ascii_lowercase()))
+            .filter(|h| published_hosts.contains(&normalize_ssh_hostname(&h.hostname)))
             .collect();
         by_origin.sort_by_key(|h| usize::from(h.username.is_none()));
         for host in by_origin {
@@ -388,14 +399,14 @@ pub fn match_ssh_hosts(
             if machine_names_match(display_label, &host.label)
                 || machine_names_match(display_label, &host.hostname)
             {
-                matched_ips.insert(host.hostname.trim().to_ascii_lowercase());
+                matched_ips.insert(normalize_ssh_hostname(&host.hostname));
                 direct_label_matches.push(*host);
             }
         }
         let mut siblings: Vec<&SshHost> = enabled
             .iter()
             .copied()
-            .filter(|h| matched_ips.contains(&h.hostname.trim().to_ascii_lowercase()))
+            .filter(|h| matched_ips.contains(&normalize_ssh_hostname(&h.hostname)))
             .collect();
         siblings.sort_by_key(|h| {
             (
