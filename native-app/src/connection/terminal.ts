@@ -70,9 +70,9 @@ export function createTerminalSocket(link: Link, target: TerminalTarget, handler
     return sessionId === target.sessionId && daemonEpoch === target.daemonEpoch;
   }
 
-  const sendText = (text: string) => {
+  const sendNow = (data: Uint8Array | string) => {
     if (open?.readyState !== 1) throw new Error("the terminal's socket is not open");
-    open.send(text);
+    open.send(data);
   };
 
   function onMessage(data: Uint8Array | string, ready: () => void): void {
@@ -86,14 +86,14 @@ export function createTerminalSocket(link: Link, target: TerminalTarget, handler
       become(ready);
       return;
     }
-    if (message && input.receive(message, sendText)) return;
+    if (message && input.receive(message, sendNow)) return;
     if (target.kind === "paired" && message?.type === "grid") become(ready);
     handlers.onFrame(data);
   }
 
   function become(ready: () => void): void {
     shown = true;
-    input.bind(sendText);
+    input.bind(sendNow);
     ready();
   }
 

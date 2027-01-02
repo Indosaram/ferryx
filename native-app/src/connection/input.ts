@@ -31,7 +31,7 @@ export interface InputHandlers {
 }
 
 type Json = Record<string, unknown>;
-type Send = (text: string) => void;
+type Send = (data: Uint8Array | string) => void;
 type Generation = string | number;
 
 export function createInput(ports: InputPorts, handlers: InputHandlers) {
@@ -41,7 +41,7 @@ export function createInput(ports: InputPorts, handlers: InputHandlers) {
   /** Hashing is asynchronous; one at a time keeps the order of the frames. */
   let hashing: Promise<void> = Promise.resolve();
 
-  function attempt(message: string): boolean {
+  function attempt(message: Uint8Array | string): boolean {
     if (!bound) return false;
     try {
       bound.send(message);
@@ -107,7 +107,8 @@ export function createInput(ports: InputPorts, handlers: InputHandlers) {
       if (!ready || !bound) return handlers.onHeld(data);
       if (bound.sequenced && stream) return sendSequenced(stream, data);
       const { generation } = bound;
-      if (!attempt(generation === null ? data : JSON.stringify({ type: "remoteWrite", generation, data }))) handlers.onHeld(data);
+      // An account computer takes keys as bytes, and ignores text that is no control message.
+      if (!attempt(generation === null ? new TextEncoder().encode(data) : JSON.stringify({ type: "remoteWrite", generation, data }))) handlers.onHeld(data);
     },
     /** Takes a control message about input; false for every other message. */
     receive(message: Json, send: Send): boolean {

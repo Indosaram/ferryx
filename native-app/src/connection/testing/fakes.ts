@@ -114,8 +114,10 @@ export class FakeSocket implements SocketLike {
   onmessage: SocketLike["onmessage"] = null;
   onclose: SocketLike["onclose"] = null;
   constructor(readonly path: string) {}
+  /** As a computer does, it takes keys as bytes and control messages as JSON text. */
   send(data: Uint8Array | string) {
-    this.sent.push(String(data));
+    if (typeof data === "string") JSON.parse(data);
+    this.sent.push(typeof data === "string" ? data : new TextDecoder().decode(data));
   }
   close(code = 1000, reason = "") {
     this.end(code, reason);
