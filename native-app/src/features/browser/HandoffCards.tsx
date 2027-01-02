@@ -6,8 +6,9 @@ import type { Handoff } from "./reference";
 import type { Handoffs, Outcome } from "./useHandoffs";
 
 const say = strings.browser.handoff;
-/** Above this text size a card would leave no room for the page. */
+/** Above this text size, or in a window lower than this (a phone on its side), a card would leave no room for the page. */
 const LARGE_TEXT = 1.5;
+const LOW_WINDOW = 500;
 
 export type HandoffDeed = Readonly<{ requestId: string; browserId: string; act: "open" | Outcome }>;
 type Act = (deed: HandoffDeed) => void;
@@ -17,13 +18,13 @@ type Shown = {
   onAct: Act;
 };
 
-/** Requests for help above the page: cards, or with large text one row that opens them in a sheet. */
+/** Requests for help above the page: cards, or where those do not fit one row that opens them in a sheet. */
 export function HandoffCards({ handoffs: { pending, busy, failed }, open, onAct, onMore }: Shown & { handoffs: Handoffs; onMore: () => void }) {
-  const { fontScale } = useWindowDimensions();
+  const { fontScale, height } = useWindowDimensions();
   const { colors } = useTheme();
   if (pending.length === 0) return null;
   const error = failed ? <ErrorNote message={say.failed} /> : null;
-  if (fontScale > LARGE_TEXT) {
+  if (fontScale > LARGE_TEXT || height < LOW_WINDOW) {
     return (
       <View style={[styles.cards, { backgroundColor: colors.surface }]}>
         <Button testID="handoff-more" icon="question" wide label={say.help(pending.length)} busy={busy !== null} onPress={onMore} />

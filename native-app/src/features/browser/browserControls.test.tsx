@@ -115,9 +115,12 @@ test("leaving the browser goes back to where it was opened and ends the view", a
   expect(end).toHaveBeenCalled();
 });
 
-describe("with large text", () => {
+describe.each([
+  ["with large text", { fontScale: 2 }],
+  ["on a phone on its side", { width: 800, height: 360 }],
+])("%s", (_when, change) => {
   const before = Dimensions.get("window");
-  beforeEach(async () => act(async () => Dimensions.set({ window: { ...before, fontScale: 2 } })));
+  beforeEach(async () => act(async () => Dimensions.set({ window: { ...before, ...change } })));
   afterEach(async () => act(async () => Dimensions.set({ window: before })));
 
   test.each([
