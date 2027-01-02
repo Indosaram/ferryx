@@ -1,0 +1,76 @@
+// What every message box of this phone shares: a chat that is closed and opened again finds its
+// draft, its held messages, its files and the message that is still on its way.
+import { AppState } from "react-native";
+
+import type { PhoneData } from "../../../../modules/ferryx-migration";
+import type { Clock } from "../../../connection/types";
+import type { ReferenceTargetRef } from "../transcript/contract";
+import { createOutbox } from "./outbox";
+import { type FileReceipt, ReferenceDraftStore, referenceDraftKey, ReferenceQueueStore } from "./shared";
+import { createTexts } from "./texts";
+
+export type Stores = ReturnType<typeof createStores>;
+
+export function createStores(data: PhoneData, clock: Clock) {
+  const texts = createTexts(data.chatTexts, clock);
+  const drafts = new ReferenceDraftStore(() => texts.storage);
+  const held = new ReferenceQueueStore(() => texts.storage);
+  const flying = new Set<string>();
+  const files = new Map<string, readonly FileReceipt[]>();
+  const listeners = new Set<() => void>();
+  let version = 0;
+  const changed = () => {
+    version += 1;
+    for (const listener of [...listeners]) listener();
+  };
+  drafts.subscribe(changed);
+  held.subscribe(changed);
+  texts.subscribe(changed);
+  let signedIn = data.session() !== null;
+  data.subscribe(() => {
+    const now = data.session() !== null;
+    if (signedIn && !now) {
+      texts.forget();
+      files.clear();
+      changed();
+    }
+    signedIn = now;
+  });
+  AppState.addEventListener("change", (state) => {
+    if (state !== "active") texts.flush();
+  });
+  return {
+    texts,
+    drafts,
+    held,
+    outbox: createOutbox(texts.storage),
+    /** Requests whose answer this run of the app still waits for. */
+    isFlying: (id: string) => flying.has(id),
+    setFlying(id: string, on: boolean) {
+      if (on) flying.add(id);
+      else flying.delete(id);
+      changed();
+    },
+    /** Uploaded, and named by the message that is being written. */
+    files: (target: ReferenceTargetRef) => files.get(referenceDraftKey(target)) ?? NO_FILES,
+    setFiles(target: ReferenceTargetRef, next: readonly FileReceipt[]) {
+      files.set(referenceDraftKey(target), next);
+      changed();
+    },
+    changed,
+    version: () => version,
+    subscribe(listener: () => void): () => void {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
+  };
+}
+const NO_FILES: readonly FileReceipt[] = [];
+
+const known = new WeakMap<PhoneData, Stores>();
+
+export function storesOf(data: PhoneData, clock: Clock): Stores {
+  const stores = known.get(data) ?? createStores(data, clock);
+  known.set(data, stores);
+  return stores;
+}

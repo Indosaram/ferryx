@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { version } from "./package.json";
 
 const BACKGROUND = "#0a0a0a";
-const CAMERA_USE = "Ferryx uses the camera to scan the QR code of a computer you add. No picture is kept or sent.";
+const CAMERA_USE = "Ferryx uses the camera to scan the QR code of a computer you add, and to take a picture you attach to a chat.";
 const MICROPHONE_USE = "Ferryx does not record audio. Its connection library includes microphone support that stays off.";
 
 const VARIANTS = {

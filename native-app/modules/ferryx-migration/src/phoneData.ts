@@ -84,6 +84,12 @@ const INSTALLATION_KEYS = ["ferryx.remote.installation-id", "rorca.remote.instal
 const ATTACH_KEY = "idb:ferryx.account/ferryx.account.attachKey";
 const PRIORITY = { lan: 30, tailscale: 20 } as const;
 
+/** How much of an agent's work a chat shows, and what a screen reader hears of it. */
+export const TOOL_CALL_VISIBILITIES = ["all", "hide-successful", "hide-all", "zen"] as const;
+export const ANNOUNCE_LEVELS = ["status-only", "status-and-messages", "everything"] as const;
+export type ToolCallVisibility = (typeof TOOL_CALL_VISIBILITIES)[number];
+export type AnnounceLevel = (typeof ANNOUNCE_LEVELS)[number];
+
 /** How the previous app writes a setting. */
 type Codec<T> = { key: string; read(stored: string | null): T; write(value: T): string | null };
 const text = (key: string): Codec<string | null> => ({ key, read: (stored) => stored, write: (value) => value });
@@ -111,9 +117,27 @@ const PREFERENCES = {
   } as Codec<string[]>,
   /** Filters, order and closed projects of the worktree list, as features/home writes them. */
   homeView: text("ferryx.native.homeView.v1"),
+  /** The models each agent offered last, and the one chosen for its next chat, as features/chat/controls writes them. */
+  knownModels: text("ferryx.native.knownModels.v1"),
+  preferredModels: text("ferryx.native.preferredModels.v1"),
   preferredHarness: text("ferryx.mobile.preferredHarness.v1"),
   preferredEffort: text("ferryx.mobile.preferredEffort.v1"),
   preferredPermissionMode: text("ferryx.mobile.preferredPermissionMode.v1"),
+  renderMath: {
+    key: "ferryx.paneChat.renderMath",
+    read: (stored) => stored !== "false",
+    write: String,
+  } as Codec<boolean>,
+  toolCallVisibility: {
+    key: "ferryx.paneChat.toolCallVisibility",
+    read: (stored) => (TOOL_CALL_VISIBILITIES as readonly (string | null)[]).includes(stored) ? (stored as ToolCallVisibility) : "all",
+    write: (value) => value,
+  } as Codec<ToolCallVisibility>,
+  announceLevel: {
+    key: "ferryx.paneChat.announceLevel",
+    read: (stored) => (ANNOUNCE_LEVELS as readonly (string | null)[]).includes(stored) ? (stored as AnnounceLevel) : "status-and-messages",
+    write: (value) => value,
+  } as Codec<AnnounceLevel>,
 };
 export type Preferences = { [Name in keyof typeof PREFERENCES]: ReturnType<(typeof PREFERENCES)[Name]["read"]> };
 
