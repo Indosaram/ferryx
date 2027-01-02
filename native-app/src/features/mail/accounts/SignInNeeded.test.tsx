@@ -1,6 +1,9 @@
 import { fireEvent, render, screen } from "@testing-library/react-native";
 
+import type { ReactNode } from "react";
+
 import { strings } from "../../../strings";
+import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
 import { SignInNeeded } from "./SignInNeeded";
 
 const mockCancelSignIn = jest.fn<Promise<boolean>, []>();
@@ -23,6 +26,8 @@ jest.mock("../data/PhoneMailProvider", () => {
 });
 
 const again = strings.mail.auth.reconnect;
+const Themed = ({ children }: { children: ReactNode }) => <ThemeProvider storage={createMemoryThemeStorage()}>{children}</ThemeProvider>;
+const show = () => render(<SignInNeeded />, { wrapper: Themed });
 
 beforeEach(() => {
   mockCancelSignIn.mockReset();
@@ -31,7 +36,7 @@ beforeEach(() => {
 
 test("a sign-in that waits can be cancelled, and is offered again when the engine no longer has it", async () => {
   mockCancelSignIn.mockResolvedValue(false);
-  await render(<SignInNeeded />);
+  await show();
   await fireEvent.press(screen.getByText(again));
   expect(screen.queryByText(again)).toBeNull();
   await fireEvent.press(screen.getByText(strings.mail.cancel));
@@ -41,7 +46,7 @@ test("a sign-in that waits can be cancelled, and is offered again when the engin
 
 test("leaving while a sign-in waits gives its place in the engine back", async () => {
   mockCancelSignIn.mockResolvedValue(true);
-  const { unmount } = await render(<SignInNeeded />);
+  const { unmount } = await show();
   await fireEvent.press(screen.getByText(again));
   expect(mockCancelSignIn).not.toHaveBeenCalled();
   await unmount();

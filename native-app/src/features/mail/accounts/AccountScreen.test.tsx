@@ -1,7 +1,10 @@
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
-import { act, create, type ReactTestRenderer } from "react-test-renderer";
+import { render, screen } from "@testing-library/react-native";
+import type { ReactNode } from "react";
+import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-context";
 
-import { Loading } from "../../../ui";
+import { strings } from "../../../strings";
+import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
 import { AccountScreen } from "./AccountScreen";
 import type { MailAccountParams } from "./screens";
 
@@ -22,15 +25,26 @@ type MockAccount = {
 
 const mockCall = jest.fn<Promise<MockAccount>, [string, string]>();
 
-jest.mock("../data", () => ({
-  mailError: () => ({ code: "UNKNOWN", message: "" }),
-  useAccounts: () => ({ value: [{ id: "acc-1" }, { id: "acc-2" }] }),
-  useMailStore: () => ({ source: { kind: "phone", call: mockCall } }),
-}));
+jest.mock("../data", () => {
+  const accounts = { value: [{ id: "acc-1" }, { id: "acc-2" }] };
+  const store = { source: { kind: "phone", call: (method: string, id: string) => mockCall(method, id) } };
+  return {
+    mailError: () => ({ code: "UNKNOWN", message: "" }),
+    useAccounts: () => accounts,
+    useMailStore: () => store,
+  };
+});
 
 jest.mock("./GraphOffer", () => ({
   GraphOffer: () => null,
 }));
+
+const metrics = initialWindowMetrics ?? { frame: { x: 0, y: 0, width: 390, height: 844 }, insets: { top: 0, left: 0, right: 0, bottom: 0 } };
+const Wrapper = ({ children }: { children: ReactNode }) => (
+  <SafeAreaProvider initialMetrics={metrics}>
+    <ThemeProvider storage={createMemoryThemeStorage()}>{children}</ThemeProvider>
+  </SafeAreaProvider>
+);
 
 describe("AccountScreen", () => {
   beforeEach(() => {
@@ -60,24 +74,15 @@ describe("AccountScreen", () => {
         route: { key: `MailAccount-${account}`, name: "MailAccount", params: { account } },
       }) as unknown as NativeStackScreenProps<MailAccountParams, "MailAccount">;
 
-    let tree: ReactTestRenderer | undefined;
-    await act(async () => {
-      tree = create(<AccountScreen {...makeProps("acc-1")} />);
-      await Promise.resolve();
-    });
+    const { rerender, unmount } = await render(<AccountScreen {...makeProps("acc-1")} />, { wrapper: Wrapper });
 
-    expect(tree!.root.findByProps({ testID: "mail-account" })).toBeTruthy();
+    expect(await screen.findByTestId("mail-account")).toBeOnTheScreen();
 
-    await act(async () => {
-      tree!.update(<AccountScreen {...makeProps("acc-2")} />);
-      await Promise.resolve();
-    });
+    await rerender(<AccountScreen {...makeProps("acc-2")} />);
 
-    expect(tree!.root.findAllByProps({ testID: "mail-account" })).toHaveLength(0);
-    expect(tree!.root.findByType(Loading)).toBeTruthy();
+    expect(screen.queryByTestId("mail-account")).toBeNull();
+    expect(screen.getByText(strings.mail.preparing)).toBeOnTheScreen();
 
-    act(() => {
-      tree?.unmount();
-    });
+    await unmount();
   });
 });

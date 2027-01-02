@@ -1,17 +1,26 @@
-import { act, create, type ReactTestRenderer } from "react-test-renderer";
+import { fireEvent, render, screen } from "@testing-library/react-native";
+import type { ReactNode } from "react";
 
 import { strings } from "../../../strings";
+import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
 import { GraphOffer } from "./GraphOffer";
 
 const mockCall = jest.fn<Promise<{ switch_offered: boolean; imap: string; smtp: string }>, [string, string]>();
 const mockSignIn = jest.fn<Promise<void>, [string, string]>();
 const mockCancelSignIn = jest.fn<Promise<boolean>, []>();
 
-jest.mock("../data", () => ({
-  mailError: (error: unknown) => ({ code: error instanceof Error ? error.message : "UNKNOWN", message: "" }),
-  useMailStore: () => ({ source: { kind: "phone", call: mockCall } }),
-  usePhoneMail: () => ({ phone: { signIn: mockSignIn, cancelSignIn: mockCancelSignIn } }),
-}));
+jest.mock("../data", () => {
+  const store = { source: { kind: "phone", call: (method: string, account: string) => mockCall(method, account) } };
+  const phoneMail = { phone: { signIn: (provider: string, account: string) => mockSignIn(provider, account), cancelSignIn: () => mockCancelSignIn() } };
+  return {
+    mailError: (error: unknown) => ({ code: error instanceof Error ? error.message : "UNKNOWN", message: "" }),
+    useMailStore: () => store,
+    usePhoneMail: () => phoneMail,
+  };
+});
+
+const Themed = ({ children }: { children: ReactNode }) => <ThemeProvider storage={createMemoryThemeStorage()}>{children}</ThemeProvider>;
+const show = () => render(<GraphOffer account="acc-ms" />, { wrapper: Themed });
 
 describe("GraphOffer", () => {
   beforeEach(() => {
@@ -25,51 +34,29 @@ describe("GraphOffer", () => {
     mockSignIn.mockReturnValue(new Promise<void>(() => {}));
     mockCancelSignIn.mockResolvedValue(false);
 
-    let tree: ReactTestRenderer | undefined;
-    await act(async () => {
-      tree = create(<GraphOffer account="acc-ms" />);
-      await Promise.resolve();
-    });
+    const { unmount } = await show();
 
-    const accept = tree!.root.findByProps({ testID: "graph-accept" });
-    await act(async () => {
-      (accept.props.onPress as () => void)();
-      await Promise.resolve();
-    });
+    await fireEvent.press(await screen.findByTestId("graph-accept"));
+    expect(screen.queryByTestId("graph-accept")).toBeNull();
 
-    const cancel = tree!.root.findByProps({ label: strings.mail.cancel });
-    await act(async () => {
-      (cancel.props.onPress as () => void)();
-      await Promise.resolve();
-    });
+    await fireEvent.press(screen.getByText(strings.mail.cancel));
 
     expect(mockCancelSignIn).toHaveBeenCalledTimes(1);
-    expect(tree!.root.findByProps({ testID: "graph-accept" })).toBeTruthy();
+    expect(await screen.findByTestId("graph-accept")).toBeOnTheScreen();
 
-    act(() => {
-      tree?.unmount();
-    });
+    await unmount();
   });
 
   it("cancels an in-flight Graph sign-in on unmount", async () => {
     mockSignIn.mockReturnValue(new Promise<void>(() => {}));
     mockCancelSignIn.mockResolvedValue(true);
 
-    let tree: ReactTestRenderer | undefined;
-    await act(async () => {
-      tree = create(<GraphOffer account="acc-ms" />);
-      await Promise.resolve();
-    });
+    const { unmount } = await show();
 
-    const accept = tree!.root.findByProps({ testID: "graph-accept" });
-    await act(async () => {
-      (accept.props.onPress as () => void)();
-      await Promise.resolve();
-    });
+    await fireEvent.press(await screen.findByTestId("graph-accept"));
+    expect(mockCancelSignIn).not.toHaveBeenCalled();
 
-    act(() => {
-      tree?.unmount();
-    });
+    await unmount();
 
     expect(mockCancelSignIn).toHaveBeenCalledTimes(1);
   });
