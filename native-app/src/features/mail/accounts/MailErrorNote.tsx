@@ -16,7 +16,7 @@ export type MailErrorNoteProps = {
 export function MailErrorNote({ error, lead, action }: MailErrorNoteProps) {
   const [open, setOpen] = useState(false);
   const say = strings.mail;
-  const { text, detail } = plainError(error, lead, say);
+  const { text, detail } = plainError(error, lead, { ...say.errors, oauth: say.oauth });
   return (
     <View>
       <ErrorNote message={text} action={action} />

@@ -15,6 +15,12 @@ const PROJECT = `// !$*UTF8*$!
 	archiveVersion = 1;
 	objectVersion = 46;
 	objects = {
+/* Begin PBXBuildFile section */
+		A00000000000000000000008 /* App.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00000000000000000000007 /* App.swift */; };
+/* End PBXBuildFile section */
+/* Begin PBXFileReference section */
+		A00000000000000000000007 /* App.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
 /* Begin PBXGroup section */
 		A00000000000000000000001 = {isa = PBXGroup; children = (A00000000000000000000002 /* Products */, ); sourceTree = "<group>"; };
 		A00000000000000000000002 /* Products */ = {isa = PBXGroup; children = (); name = Products; sourceTree = "<group>"; };

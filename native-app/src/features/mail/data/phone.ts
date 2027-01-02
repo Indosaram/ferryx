@@ -1,6 +1,6 @@
 // The mail of this phone: the engine in Rust, over its own encrypted store. Mail works here without a
 // Ferryx account and without a computer.
-import type { bindings } from "../../../../modules/ferryx-core";
+import type { bindings } from "../../../../modules/ferryx-core/src";
 import type { HandOffAction } from "../../../../modules/ferryx-mail-background";
 import type { AppStatePort } from "../../../connection/types";
 import type { MailEvent } from "./events";

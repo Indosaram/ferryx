@@ -133,7 +133,7 @@ async function computer(answer: Answer, connect = true) {
     },
   });
   const opened = deferred<typeof connection>();
-  const link = createLink(() => opened.promise, false, { clock, network: network.port, app: app.port, access: fakeAccess(), random: () => 0, warn: () => {} });
+  const link = createLink(() => opened.promise, false, { clock, network: network.port, app: app.port, access: fakeAccess().port, random: () => 0, warn: () => {} });
   const handOffBytes = jest.fn(async () => true);
   const mail = createComputerMail("account:attic", link, { clock, network: network.port, app: app.port, random: () => 0, handOffBytes });
   link.want();

@@ -118,7 +118,7 @@ test("a failure says what it means and keeps the engine's words behind Details",
   expect(screen.getByText(`${say.credentials.addFailed} ${say.errors.busy}`)).toBeTruthy();
   expect(screen.queryByText("MAIL_RATE_LIMITED: 429 slow down")).toBeNull();
   await fireEvent.press(screen.getByText(say.details));
-  expect(screen.getByText("MAIL_RATE_LIMITED: 429 slow down")).toBeTruthy();
+  expect(screen.getByText(/^MAIL_RATE_LIMITED/).props.children).toBe("MAIL_RATE_LIMITED: 429 slow down");
 });
 
 test("Google signs in outside the app; a cancel is no error, a denial says so, and the new account is found", async () => {

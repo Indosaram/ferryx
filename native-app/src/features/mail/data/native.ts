@@ -1,7 +1,7 @@
 // The mail engine of this phone for `createPhoneMail`.
 import { Linking, Platform } from "react-native";
 
-import { bindings } from "../../../../modules/ferryx-core";
+import { bindings } from "../../../../modules/ferryx-core/src";
 import { type HandOffAction, mailFiles } from "../../../../modules/ferryx-mail-background";
 import { MailError } from "./errors";
 import type { PhoneMailNative } from "./phone";
