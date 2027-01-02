@@ -1,5 +1,7 @@
 import { act, fireEvent, render, screen } from "@testing-library/react-native";
+import type { ReactNode } from "react";
 import { Text, TextInput } from "react-native";
+import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-context";
 
 import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
 import type {
@@ -10,6 +12,11 @@ import type {
 import { SignaturesScreen } from "../SignaturesScreen";
 
 const storage = createMemoryThemeStorage();
+const wrapper = ({ children }: { children: ReactNode }) => (
+  <SafeAreaProvider initialMetrics={initialWindowMetrics}>
+    <ThemeProvider storage={storage}>{children}</ThemeProvider>
+  </SafeAreaProvider>
+);
 
 function TestEditorSurface({ testID, initialHtml, onHtmlChange }: RichTextEditorSurfaceProps) {
   return <TextInput testID={testID} defaultValue={initialHtml} onChangeText={onHtmlChange} />;
@@ -47,18 +54,17 @@ describe("SignaturesScreen synchronous double-tap guards", () => {
     };
 
     await render(
-      <ThemeProvider storage={storage}>
-        <SignaturesScreen
-          isOffline={false}
-          api={api}
-          sanitizeEmailHtml={(html) => html}
-          htmlToPlainText={(html) => html.replace(/<[^>]+>/g, "")}
-          confirmDelete={jest.fn(async () => false)}
-          EditorSurface={TestEditorSurface}
-          HtmlPreview={TestHtmlPreview}
-          pickInlineImage={jest.fn(async () => null)}
-        />
-      </ThemeProvider>,
+      <SignaturesScreen
+        isOffline={false}
+        api={api}
+        sanitizeEmailHtml={(html) => html}
+        htmlToPlainText={(html) => html.replace(/<[^>]+>/g, "")}
+        confirmDelete={jest.fn(async () => false)}
+        EditorSurface={TestEditorSurface}
+        HtmlPreview={TestHtmlPreview}
+        pickInlineImage={jest.fn(async () => null)}
+      />,
+      { wrapper },
     );
 
     await fireEvent.press(screen.getByTestId("add-signature-button"));
@@ -98,18 +104,17 @@ describe("SignaturesScreen synchronous double-tap guards", () => {
     };
 
     await render(
-      <ThemeProvider storage={storage}>
-        <SignaturesScreen
-          isOffline={false}
-          api={api}
-          sanitizeEmailHtml={(html) => html}
-          htmlToPlainText={(html) => html.replace(/<[^>]+>/g, "")}
-          confirmDelete={confirmDelete}
-          EditorSurface={TestEditorSurface}
-          HtmlPreview={TestHtmlPreview}
-          pickInlineImage={jest.fn(async () => null)}
-        />
-      </ThemeProvider>,
+      <SignaturesScreen
+        isOffline={false}
+        api={api}
+        sanitizeEmailHtml={(html) => html}
+        htmlToPlainText={(html) => html.replace(/<[^>]+>/g, "")}
+        confirmDelete={confirmDelete}
+        EditorSurface={TestEditorSurface}
+        HtmlPreview={TestHtmlPreview}
+        pickInlineImage={jest.fn(async () => null)}
+      />,
+      { wrapper },
     );
 
     const deleteButton = screen.getByTestId("delete-signature-sig-1");
