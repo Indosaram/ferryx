@@ -204,7 +204,7 @@ export function createChatHistory({ link, clock, app, session, requests = create
       });
     } catch (error) {
       if (over) return;
-      if (codeOf(error) === "NOT_FOUND") set({ phase: "shown", problem: "notStarted" });
+      if (codeOf(error) === "TRANSCRIPT_NOT_FOUND") set({ phase: "shown", problem: "notStarted" });
       else if (cursor !== null) set({ older: "more", problem: "older" });
       else failed(error);
     } finally {

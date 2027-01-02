@@ -104,7 +104,7 @@
       "<rootDir>/src/features/files/page/"
     ],
     "transformIgnorePatterns": [
-      "/node_modules/(?!(.pnpm|react-native|@react-native|@react-native-community|expo|@expo|@expo-google-fonts|react-navigation|@react-navigation|@sentry/react-native|native-base|standard-navigation|@noble|mdast-|micromark|unist-|decode-named-character-reference|ccount|devlop|escape-string-regexp|longest-streak|markdown-table|zwitch))",
+      "/node_modules/(?!(.pnpm|react-native|@react-native|@react-native-community|expo|@expo|@expo-google-fonts|react-navigation|@react-navigation|@sentry/react-native|native-base|standard-navigation|@noble|mdast-|micromark|unist-|character-entities|decode-named-character-reference|ccount|devlop|escape-string-regexp|longest-streak|markdown-table|zwitch))",
       "/node_modules/react-native-reanimated/plugin/"
     ],
     "resolver": "react-native-reanimated/jest/resolver",

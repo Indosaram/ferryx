@@ -37,12 +37,12 @@ export function chatWorld(turns: readonly object[], more: Partial<ChatWorld> = {
     const own = world.routes[url.pathname];
     if (own) return own(url.searchParams);
     if (url.pathname === "/api/v1/capabilities") return answer({ daemonEpoch: "7", referenceHostId: "studio", referenceOwnerId: "owner", capabilities: [], ...world.capabilities });
-    if (url.pathname.endsWith("/reference-chat/history")) {
+    if (url.pathname === "/api/v1/reference-chat/one/history") {
       if (world.refuse) return refusal(world.refuse, world.refuse === "NOT_FOUND" ? 404 : 409);
       const offset = url.searchParams.get("cursor");
       return answer(pageOf(offset === null ? world.page : (world.older[offset] ?? {})));
     }
-    if (url.pathname.endsWith("/reference-chat/image")) return answer({ mediaType: "image/png", contentBase64: PICTURE, thumbnail: url.searchParams.get("thumbnail") === "true" });
+    if (url.pathname === "/api/v1/reference-chat/one/image") return answer({ mediaType: "image/png", contentBase64: PICTURE, thumbnail: url.searchParams.get("thumbnail") === "true" });
     return undefined;
   };
   const routes = new Proxy({}, {

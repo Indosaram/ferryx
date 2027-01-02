@@ -34,7 +34,7 @@ export const readAgentConversation = (sessionId, cursor, read, signal) =>
     transport: {
       async fetchLike(path) {
         const { status, text } = await read(path);
-        return { status, headers: {}, body: { slice: () => text } };
+        return { status, headers: {}, body: { slice: () => ({ buffer: text }) } };
       },
     },
   });

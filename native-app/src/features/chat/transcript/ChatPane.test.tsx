@@ -4,6 +4,7 @@ import { AccessibilityInfo, Linking } from "react-native";
 import { strings } from "../../../strings";
 import { webViews } from "../../testing/webview";
 import { pressInList } from "../../testing/phone";
+import { answer } from "../../worktrees/testing";
 import { answered, composed, disk, openChat, PICTURE, said, tool, words } from "./testing";
 
 const mockCopied = jest.fn(async (_: string) => true);
@@ -217,15 +218,20 @@ describe("work", () => {
   });
 
   it("the whole output is loaded on demand, and a cut or lost one says so", async () => {
-    const payload = jest.fn();
-    await openChat(turn([tool("bash", { input: "x", output: "start", outputPayload: { ref: "p", byteLength: 2048, digest: "d", truncated: true } })]), {
-      routes: { "/api/v1/sessions/one/reference-chat/payload": (query) => (payload(query.get("ref")), { status: 404, headers: {}, body: new TextEncoder().encode('{"code":"PAYLOAD_EXPIRED"}') }) },
+    await openChat(turn([tool("bash", { input: "x", output: "start", outputPayload: { ref: "p", byteLength: 2048, digest: "d", truncated: true } }), words("between"), tool("bash", { input: "y", outputRef: "gone" })]), {
+      routes: { "/api/v1/reference-chat/one/payload": (query) => answer(query.get("ref") === "p" ? { status: "truncated", kind: "output", body: "start middle", byteLength: 2048, digest: "d", cap: 1024, truncated: true } : { status: "expired" }) },
     });
     await press("tool-row");
     seen(say.tool.whole("2 KB"));
     await press("load-output");
     await act(async () => undefined);
-    expect(screen.queryByTestId("load-output")).toBeNull();
+    seen("start middle");
+    seen(say.tool.truncated("1 KB"));
+    await press("tool-row", 1);
+    seen(say.tool.load);
+    await press("load-output");
+    await act(async () => undefined);
+    seen(say.tool.expired);
   });
 
   it("steps in a row are one line with what they did; running and failed ones stay visible", async () => {
@@ -282,10 +288,10 @@ describe("plans", () => {
 });
 
 describe("markdown", () => {
-  const answer = (text: string) => openChat([said("u1", "q"), answered("a1", [words(text)])]);
+  const answerWith = (text: string) => openChat([said("u1", "q"), answered("a1", [words(text)])]);
 
   it("code is copied and its lines wrap on demand", async () => {
-    await answer("```ts\nconst a = 1;\n```");
+    await answerWith("```ts\nconst a = 1;\n```");
     await press("code-copy");
     expect(mockCopied).toHaveBeenCalledWith("const a = 1;");
     await press("code-wrap");
@@ -293,19 +299,19 @@ describe("markdown", () => {
   });
 
   it("a diff colors what was added and removed", async () => {
-    await answer("```diff\n+++ b/a.ts\n+new\n-old\n```");
+    await answerWith("```diff\n+++ b/a.ts\n+new\n-old\n```");
     const color = (text: RegExp) => (screen.getAllByText(text).at(-1)!.props.style as { color: string }).color;
     expect(new Set([color(/^\n\+new$/), color(/^\n-old$/), color(/^\+\+\+ b/)]).size).toBe(3);
   });
 
   it("a table is drawn and copied in three ways", async () => {
-    await answer("| a | b |\n| --- | --- |\n| 1 | 2 |");
+    await answerWith("| a | b |\n| --- | --- |\n| 1 | 2 |");
     seen("a");
     screen.getByTestId("table-copy");
   });
 
   it("formulas and diagrams are drawn by pages that have no network, as tall as they say", async () => {
-    await answer("so $a^2$\n\n```mermaid\ngraph TD; A-->B\n```");
+    await answerWith("so $a^2$\n\n```mermaid\ngraph TD; A-->B\n```");
     const page = (id: string) => webViews.find(({ props }) => props.testID === id)!.props;
     for (const id of ["math-block", "mermaid-block"]) {
       const { source, onShouldStartLoadWithRequest } = page(id);
@@ -322,7 +328,7 @@ describe("markdown", () => {
   });
 
   it("formulas stay text when they are not wanted", async () => {
-    await answer("so $a^2$");
+    await answerWith("so $a^2$");
     await fireEvent.press(screen.getByTestId("chat-more"));
     await fireEvent.press(screen.getByTestId("option-math"));
     await fireEvent.press(screen.getByTestId("overlay-close"));
@@ -332,7 +338,7 @@ describe("markdown", () => {
 
   it("links to files open the file at its line, others leave the app, and strange ones are refused", async () => {
     const opened = jest.spyOn(Linking, "openURL").mockResolvedValue(undefined);
-    const { phone } = await answer("[code](src/a.ts:12) [site](https://a.test/) [bad](javascript:alert)");
+    const { phone } = await answerWith("[code](src/a.ts:12) [site](https://a.test/) [bad](javascript:alert)");
     await pressInList(screen.getByText("site"));
     expect(opened).toHaveBeenCalledWith("https://a.test/");
     await pressInList(screen.getByText("bad"));
@@ -361,7 +367,7 @@ describe("pictures", () => {
   });
 
   it("a picture that is gone says so", async () => {
-    await openChat([answered("a1", [{ kind: "image", mediaType: "image/png", ref: "i1" }])], { routes: { "/api/v1/sessions/one/reference-chat/image": () => ({ status: 404, headers: {}, body: new TextEncoder().encode("{}") }) } });
+    await openChat([answered("a1", [{ kind: "image", mediaType: "image/png", ref: "i1" }])], { routes: { "/api/v1/reference-chat/one/image": () => ({ status: 404, headers: {}, body: new TextEncoder().encode("{}") }) } });
     seen(say.image.failed);
   });
 });

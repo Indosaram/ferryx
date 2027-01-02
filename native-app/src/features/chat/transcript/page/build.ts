@@ -10,7 +10,7 @@ const app = path.resolve(here, "../../../../..");
  * The kinds of diagram that agents write. Each of the others brings a layout engine or a parser of its
  * own; together they would take several times the room of these. One of them shows its source.
  */
-const KINDS = /^(flowDiagram|sequenceDiagram|stateDiagram|stateDiagram-v2|classDiagram|classDiagram-v2|erDiagram|ganttDiagram|pieDiagram|gitGraphDiagram|timeline-definition|dagre)-/;
+const KINDS = /^(flowDiagram|sequenceDiagram|stateDiagram|stateDiagram-v2|classDiagram|classDiagram-v2|erDiagram|ganttDiagram|timeline-definition|dagre)-/;
 
 const onlyTheseKinds: Bun.BunPlugin = {
   name: "only-these-kinds",
