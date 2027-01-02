@@ -21,6 +21,7 @@ export function BuildInfoScreen() {
       header={
         <>
           {coreFailure ? <ErrorNote message={strings.connectionsUnavailable(coreFailure)} /> : null}
+          {internal ? <Row testID="open-mail-reader-check" icon="mail" title="Mail reader check" opens onPress={() => navigation.navigate("MailReaderCheck")} /> : null}
           {internal ? <Row testID="open-gallery" icon="palette" title="Component gallery" opens onPress={() => navigation.navigate("Gallery")} /> : null}
         </>
       }

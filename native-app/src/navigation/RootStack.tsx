@@ -17,13 +17,17 @@ import { useWorktreeScreens, type WorktreeScreensOptions } from "../features/wor
 import type { SessionContentProps } from "../features/worktrees/sessionContent";
 import { type MailAccountParams, useMailScreens } from "../features/mail/accounts/screens";
 import { useLocalMail, usePhoneMailNow } from "../features/mail/data";
+import { ReaderCheckScreen } from "../features/mail/reader/check/ReaderCheckScreen";
 import { internalBuild } from "../internalBuild";
 import { BuildInfoScreen } from "../screens/BuildInfoScreen";
 import { strings } from "../strings";
 import { Row, RowGroup, useStackOptions } from "../ui";
 import { type GalleryParams, useGalleryScreens } from "../ui/gallery/screens";
 
-export type RootStackParamList = GalleryParams & AccountParams & MachineParams & HomeParams & FilesParams & PreviewParams & BrowserParams & ChatSheetParams & TerminalParams & MailAccountParams;
+export type RootStackParamList = GalleryParams & AccountParams & MachineParams & HomeParams & FilesParams & PreviewParams & BrowserParams & ChatSheetParams & TerminalParams & MailAccountParams & {
+  /** Internal builds only. */
+  MailReaderCheck: undefined;
+};
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
@@ -84,6 +88,7 @@ function useInternalScreens() {
   return (
     <>
       <Stack.Screen name="BuildInfo" component={BuildInfoScreen} options={{ title: strings.account.buildInfo }} />
+      <Stack.Screen name="MailReaderCheck" component={ReaderCheckScreen} options={{ headerShown: false }} />
       {gallery}
     </>
   );

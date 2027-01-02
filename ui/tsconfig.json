@@ -18,7 +18,9 @@
     "baseUrl": ".",
     "paths": {
       "@/*": ["./src/*"],
-      "@ferryx/remote-core/*": ["../packages/remote-core/src/*"]
+      "@ferryx/remote-core/*": ["../packages/remote-core/src/*"],
+      "@ferryx/mail-html/*": ["../packages/mail-html/src/*"],
+      "dompurify": ["./node_modules/dompurify"]
     }
   },
   "include": ["src"],

@@ -46,7 +46,15 @@ function findNodeEnvTests(rootDir: string): string[] {
 }
 
 const REMOTE_CORE = path.resolve(__dirname, "../packages/remote-core");
+const MAIL_HTML = path.resolve(__dirname, "../packages/mail-html");
 const nodeEnvTests = findNodeEnvTests(__dirname);
+const alias = {
+  "@": path.resolve(__dirname, "./src"),
+  "@ferryx/remote-core": path.resolve(REMOTE_CORE, "src"),
+  "@ferryx/mail-html": path.resolve(MAIL_HTML, "src"),
+  // packages/mail-html has no node_modules of its own.
+  dompurify: path.resolve(__dirname, "node_modules/dompurify"),
+};
 
 export default defineConfig({
   plugins: [react(), {
@@ -58,20 +66,16 @@ export default defineConfig({
       }
     },
   }],
-  resolve: {
-    alias: {
-      "@": path.resolve(__dirname, "./src"),
-      "@ferryx/remote-core": path.resolve(REMOTE_CORE, "src"),
-    },
-  },
+  resolve: { alias },
   test: {
     environment: "jsdom",
     setupFiles: ["./src/test/setup.ts"],
-    // Four-project split:
+    // Five-project split:
     // - `node`: pure-Node `.test.ts` files (no jsdom / RTL overhead)
     // - `app`: DOM `.test.tsx` and DOM-dependent `.test.ts` files
     // - `remote-core`: the shared client core in ../packages, without a DOM or any setup file.
     //   Its tests use only the global describe/it/expect, so another runner can run them as they are.
+    // - `mail-html`: the offline page that prepares mail for the phone app, over hostile messages
     // - `mail`: ported mail client suite with English i18n and its own jsdom stubs
     projects: [
       ...(nodeEnvTests.length > 0
@@ -106,6 +110,13 @@ export default defineConfig({
           globals: true,
           include: ["test/**/*.test.ts"],
         },
+      },
+      {
+        root: MAIL_HTML,
+        resolve: { alias },
+        // A DOM test is served like a page, and its files are outside of ui.
+        server: { fs: { strict: false } },
+        test: { name: "mail-html", environment: "jsdom", globals: true, include: ["test/**/*.test.ts"] },
       },
       {
         extends: true,

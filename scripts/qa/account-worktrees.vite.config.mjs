@@ -7,6 +7,7 @@ const __dirname = path.dirname(__filename);
 const uiRoot = path.resolve(process.env.FERRYX_QA_UI_ROOT || path.resolve(__dirname, "../../ui"));
 const remoteDir = path.resolve(uiRoot, "src/remote");
 const remoteCoreSrc = path.resolve(uiRoot, "../packages/remote-core/src");
+const mailHtmlSrc = path.resolve(uiRoot, "../packages/mail-html/src");
 const samePath = (a, b) =>
   process.platform === "win32" ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
 
@@ -55,6 +56,8 @@ export default {
     alias: {
       "@": path.resolve(uiRoot, "src"),
       "@ferryx/remote-core": remoteCoreSrc,
+      "@ferryx/mail-html": mailHtmlSrc,
+      dompurify: path.resolve(uiRoot, "node_modules/dompurify"),
     },
     dedupe: ["react", "react-dom"],
   },
@@ -63,7 +66,7 @@ export default {
     strictPort: true,
     hmr: false,
     fs: {
-      allow: [uiRoot, remoteCoreSrc, ...extraAllow],
+      allow: [uiRoot, remoteCoreSrc, mailHtmlSrc, ...extraAllow],
     },
   },
   build: {
