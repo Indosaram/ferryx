@@ -31,6 +31,7 @@ import {
   routeNativeBrowserModeShortcut,
   NATIVE_BROWSER_MODE_SWALLOW,
   formatBindingAccelerator,
+  formatBindingLabel,
   shortcutAccelerator,
   shortcutAliasesLabels,
   shortcutLabel,
@@ -431,6 +432,7 @@ describe("shortcut registry", () => {
       "terminal.copyMode",
       "terminal.restart",
       "pane.toggleChatView",
+      "voice.dictate",
       "sidebar.left.toggle",
       "project.add",
       "commandPalette.open",
@@ -484,6 +486,12 @@ describe("shortcut registry", () => {
     expect(shortcutLabel("terminal.restart", false)).toBe("Ctrl+Shift+R");
     expect(shortcutLabel("pane.toggleChatView", true)).toBe("⌘⇧M");
     expect(shortcutLabel("pane.toggleChatView", false)).toBe("Ctrl+Shift+M");
+    expect(shortcutLabel("voice.dictate", true)).toBe("⌥⇧Space");
+    expect(shortcutLabel("voice.dictate", false)).toBe("Alt+Shift+Space");
+    expect(formatBindingLabel({ key: " ", mod: true, shift: true }, true)).toBe("⌘⇧Space");
+    expect(formatBindingLabel({ key: " ", mod: true, shift: true }, false)).toBe("Ctrl+Shift+Space");
+    expect(buildNativeMenuTable(SHORTCUTS, { isMac: true, hasActiveTab: true })
+      .find((section) => section.label === "Session")?.items.some((item) => item.id === "voice.dictate")).toBe(true);
     expect(shortcutLabel("settings.toggle", true)).toBe("⌘,");
     expect(shortcutLabel("settings.toggle", false)).toBe("Ctrl+,");
     expect(shortcutLabel("workspace.select1", true)).toBe("⌘1");
@@ -716,6 +724,7 @@ describe("shortcut registry", () => {
       "commandPalette.open": vi.fn(),
       "settings.toggle": vi.fn(),
       "notifications.toggle": vi.fn(),
+      "voice.dictate": vi.fn(),
     };
     renderHook(() => useShortcuts(handlers, { isMac: false }));
     const input = document.createElement("input");
@@ -729,6 +738,9 @@ describe("shortcut registry", () => {
 
     fireEvent.keyDown(input, { key: "i", ctrlKey: true, shiftKey: true });
     expect(handlers["notifications.toggle"]).toHaveBeenCalledOnce();
+
+    fireEvent.keyDown(input, { key: " ", code: "Space", altKey: true, shiftKey: true });
+    expect(handlers["voice.dictate"]).toHaveBeenCalledOnce();
     input.remove();
   });
 

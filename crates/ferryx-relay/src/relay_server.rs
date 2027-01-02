@@ -61,11 +61,12 @@ pub use ferryx_remote_core::relay_protocol::{
 };
 use ferryx_remote_core::relay_protocol::{
     AccountGrantOfferDelivered, AccountGrantOfferDelivery, ControlAuth, ControlAuthResponse,
-    ControlChallenge, SupervisorBotAck, SupervisorBotCreate, SupervisorBotDelete,
-    SupervisorBotList, SupervisorBotOutcome, SupervisorBotRename, SupervisorBotRequest,
-    SupervisorHolderLookup, SupervisorLeaseAck, SupervisorLeaseAcquire, SupervisorLeaseOutcome,
-    SupervisorLeaseQuery, SupervisorLeaseRelease, SupervisorLeaseRenew, SupervisorLeaseRequest,
-    SupervisorTokenClaim, DAEMON_CAPABILITIES_HEADER, HOME_RELAY_CAPABILITY, ROUTE_EPOCH_HEADER,
+    ControlChallenge, PushAlertAck, PushAlertOutcome, PushAlertSend, PushPlatform,
+    SupervisorBotAck, SupervisorBotCreate, SupervisorBotDelete, SupervisorBotList,
+    SupervisorBotOutcome, SupervisorBotRename, SupervisorBotRequest, SupervisorHolderLookup,
+    SupervisorLeaseAck, SupervisorLeaseAcquire, SupervisorLeaseOutcome, SupervisorLeaseQuery,
+    SupervisorLeaseRelease, SupervisorLeaseRenew, SupervisorLeaseRequest, SupervisorTokenClaim,
+    DAEMON_CAPABILITIES_HEADER, HOME_RELAY_CAPABILITY, PUSH_ALERT_CAPABILITY, ROUTE_EPOCH_HEADER,
     SUPERVISOR_LEASE_CAPABILITY,
 };
 use ferryx_remote_core::relay_routes::CONTROL_NODE_ID;
@@ -82,6 +83,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 
 mod home_routes;
+#[path = "push_alerts.rs"]
+pub mod push_alerts;
 #[path = "relay_forward.rs"]
 mod relay_forward;
 
@@ -610,6 +613,17 @@ enum ControlRequest {
     SupervisorBotDelete(SupervisorBotDelete),
     SupervisorHolderLookup(SupervisorHolderLookup),
     SupervisorTokenClaim(SupervisorTokenClaim),
+    #[serde(rename_all = "camelCase")]
+    PushAlertSend {
+        request_id: String,
+        platform: PushPlatform,
+        token: String,
+        #[serde(default)]
+        sandbox: bool,
+        #[serde(default)]
+        urgent: bool,
+        envelope: serde_json::Value,
+    },
 }
 
 /// Also cleans up failed upgrades and cancelled connection tasks.
@@ -693,6 +707,8 @@ struct RelayInner {
     #[cfg(test)]
     machine_touch_interval: Mutex<Option<Duration>>,
     /// Counts finished `last_seen_at` touches, so tests await one instead of sleeping.
+    /// Passes sealed phone alerts on to Apple and Google; `None` without their credentials.
+    push_alerts: Mutex<Option<Arc<push_alerts::PushAlertService>>>,
     #[cfg(test)]
     machine_touches: watch::Sender<u64>,
     /// Counts finished control channel unregistrations.
@@ -813,10 +829,12 @@ impl RelayState {
         audience: impl Into<String>,
     ) -> std::io::Result<Self> {
         let state = Self::with_key_store(machine_tokens, Some(path.as_ref().to_path_buf()))?;
+        let push_alerts = state.push_alert_service();
         let keys = state.inner.machine_public_keys.lock().clone();
         Ok(Self {
             paired_tokens: Arc::clone(&state.paired_tokens),
             inner: Arc::new(RelayInner {
+                push_alerts: Mutex::new(push_alerts),
                 control_audience: audience.into(),
                 machine_tokens: state.inner.machine_tokens.clone(),
                 control_channels: Mutex::new(HashMap::new()),
@@ -879,6 +897,7 @@ impl RelayState {
         Ok(Self {
             paired_tokens: Arc::new(Mutex::new(HashMap::new())),
             inner: Arc::new(RelayInner {
+                push_alerts: Mutex::new(None),
                 machine_tokens,
                 control_audience: std::env::var("FERRYX_RELAY_AUDIENCE")
                     .ok()
@@ -962,6 +981,19 @@ async fn send_supervisor_lease_ack(
         timeout(TRANSFER_TIMEOUT, socket.send(Message::Text(payload.into()))).await,
         Ok(Ok(()))
     )
+}
+
+/// Sends the answer to a phone alert; `false` ends the socket.
+async fn send_push_alert_ack(socket: &mut WebSocket, ack: &PushAlertAck) -> bool {
+    let Ok(payload) = serde_json::to_string(ack) else {
+        return false;
+    };
+    let sent = timeout(TRANSFER_TIMEOUT, socket.send(Message::Text(payload.into()))).await;
+    if !matches!(sent, Ok(Ok(()))) {
+        tracing::warn!("relay push alert acknowledgment failed");
+        return false;
+    }
+    true
 }
 
 /// Answers a bot registry request and sends the ack; `false` ends the socket.
@@ -1066,6 +1098,69 @@ impl RelayState {
                 )
             }
         }
+    }
+
+    /// Installs the shared push service used to deliver relayed sealed phone alerts.
+    pub fn set_push_alerts(&self, push: Option<Arc<ferryx_push::service::MailPushService>>) {
+        self.set_push_alert_service(
+            push.map(|svc| Arc::new(push_alerts::PushAlertService::new(svc))),
+        );
+    }
+
+    pub fn set_push_alert_service(&self, service: Option<Arc<push_alerts::PushAlertService>>) {
+        *self.inner.push_alerts.lock() = service;
+    }
+
+    fn push_alert_service(&self) -> Option<Arc<push_alerts::PushAlertService>> {
+        self.inner.push_alerts.lock().clone()
+    }
+
+    pub fn push_alerts_configured(&self) -> bool {
+        self.push_alert_service()
+            .is_some_and(|service| service.is_configured())
+    }
+
+    /// Starts one `PushAlertSend` beside the control socket loop, which must not wait for Apple or
+    /// Google: its answer comes through `acks`. A send that cannot start is answered at once.
+    fn start_push_alert(
+        &self,
+        machine_id: &str,
+        request: PushAlertSend,
+        acks: &mpsc::Sender<PushAlertAck>,
+    ) -> Option<PushAlertAck> {
+        let refuse = |code| {
+            Some(push_alerts::ack(
+                request.request_id.clone(),
+                PushAlertOutcome::Unavailable,
+                Some(code),
+            ))
+        };
+        let Some(service) = self.push_alert_service() else {
+            return refuse("PUSH_UNAVAILABLE");
+        };
+        let Some(permit) = service.try_acquire_in_flight() else {
+            return refuse("PUSH_OVERLOADED");
+        };
+        // A reserved place for the answer also bounds what one computer can have on its way.
+        let Ok(answer) = acks.clone().try_reserve_owned() else {
+            return refuse("PUSH_OVERLOADED");
+        };
+        let gateway = self.account_gateway();
+        let public_key = self
+            .inner
+            .machine_public_keys
+            .lock()
+            .get(machine_id)
+            .cloned();
+        let machine_id = machine_id.to_string();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let ack = service
+                .handle(gateway, machine_id, public_key, request)
+                .await;
+            answer.send(ack);
+        });
+        None
     }
 
     #[cfg(test)]
@@ -4512,6 +4607,13 @@ async fn authenticate_control_socket(
     {
         offered.push(HOME_RELAY_CAPABILITY.to_string());
     }
+    if state.push_alerts_configured()
+        && state
+            .account_gateway()
+            .is_some_and(|gateway| !gateway.is_data_node())
+    {
+        offered.push(PUSH_ALERT_CAPABILITY.to_string());
+    }
     let challenge = ControlChallenge {
         nonce: uuid::Uuid::new_v4().to_string(),
         timestamp: current_time_secs(),
@@ -4724,6 +4826,7 @@ async fn handle_control_socket(
     let mut touch_ticks =
         tokio::time::interval_at(tokio::time::Instant::now() + touch_period, touch_period);
     touch_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let (push_acks, mut push_answers) = mpsc::channel(push_alerts::MAX_IN_FLIGHT_PER_COMPUTER);
     loop {
         tokio::select! {
             _ = touch_ticks.tick(), if key_authenticated => {
@@ -4915,6 +5018,32 @@ async fn handle_control_socket(
                                     break;
                                 }
                             }
+                            Ok(ControlRequest::PushAlertSend {
+                                request_id,
+                                platform,
+                                token,
+                                sandbox,
+                                urgent,
+                                envelope,
+                            }) => {
+                                let refused = state.start_push_alert(
+                                    &machine_token,
+                                    PushAlertSend {
+                                        request_id,
+                                        platform,
+                                        token,
+                                        sandbox,
+                                        urgent,
+                                        envelope,
+                                    },
+                                    &push_acks,
+                                );
+                                if let Some(ack) = refused {
+                                    if !send_push_alert_ack(&mut socket, &ack).await {
+                                        break;
+                                    }
+                                }
+                            }
                             Err(error) => tracing::warn!(%error, "invalid relay control request"),
                         }
                     }
@@ -4932,6 +5061,11 @@ async fn handle_control_socket(
                         tracing::warn!(%error, "relay control receive failed");
                         break;
                     }
+                }
+            }
+            Some(ack) = push_answers.recv() => {
+                if !send_push_alert_ack(&mut socket, &ack).await {
+                    break;
                 }
             }
         }
@@ -12502,12 +12636,122 @@ pub(crate) mod tests {
             r#"{"type":"SupervisorBotDelete","requestId":"d","supervisorId":"work"}"#,
             r#"{"type":"SupervisorHolderLookup","requestId":"h","supervisorId":"work"}"#,
             r#"{"type":"SupervisorTokenClaim","requestId":"t","supervisorId":"work","fingerprints":[]}"#,
+            r#"{"type":"PushAlertSend","requestId":"p1","platform":"fcm","token":"tok","sandbox":false,"urgent":true,"envelope":{"v":1}}"#,
         ] {
             assert!(
                 serde_json::from_str::<ControlRequest>(frame).is_ok(),
                 "{frame}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn push_alert_sends_run_concurrently_enforce_enrollment_and_report_gone() {
+        use ferryx_push::service::SealedAlertOutcome;
+        use ferryx_push::signal::SealedMailEnvelope;
+        use push_alerts::{PushAlertClock, PushAlertSender, PushAlertService};
+        use std::future::Future;
+        use std::pin::Pin;
+        use tokio::sync::Notify;
+
+        struct FixedClock;
+        impl PushAlertClock for FixedClock {
+            fn now_ms(&self) -> u64 {
+                10_000
+            }
+        }
+        struct GatedSender {
+            gate: Arc<Notify>,
+            entered: Arc<Notify>,
+        }
+        impl PushAlertSender for GatedSender {
+            fn is_configured(&self) -> bool {
+                true
+            }
+            fn send_sealed_alert<'a>(
+                &'a self,
+                _platform: PushPlatform,
+                _sandbox: bool,
+                token: &'a str,
+                _urgent: bool,
+                _envelope: &'a SealedMailEnvelope,
+            ) -> Pin<Box<dyn Future<Output = SealedAlertOutcome> + Send + 'a>> {
+                let token = token.to_string();
+                let gate = Arc::clone(&self.gate);
+                let entered = Arc::clone(&self.entered);
+                Box::pin(async move {
+                    if token == "slow-tok" {
+                        entered.notify_one();
+                        gate.notified().await;
+                        SealedAlertOutcome::Delivered
+                    } else {
+                        SealedAlertOutcome::Gone
+                    }
+                })
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, _account) = lease_relay(tmp.path());
+        let gate = Arc::new(Notify::new());
+        let entered = Arc::new(Notify::new());
+        let svc = Arc::new(PushAlertService::with_limits(
+            Arc::new(GatedSender {
+                gate: Arc::clone(&gate),
+                entered: Arc::clone(&entered),
+            }),
+            Arc::new(FixedClock),
+            2,
+        ));
+        state.set_push_alert_service(Some(svc));
+
+        let env = serde_json::json!({
+            "v": 1, "grant": "g1", "id": "n1", "kind": "decision", "seq": 1,
+            "structural_key": "decision:s1:a", "nonce": "AAECAwQFBgcICQoL", "ct": "MbjVKG3m4CJDMnfFb2LR"
+        });
+        let make = |id: &str, tok: &str| PushAlertSend {
+            request_id: id.into(),
+            platform: PushPlatform::Fcm,
+            token: tok.into(),
+            sandbox: false,
+            urgent: true,
+            envelope: env.clone(),
+        };
+
+        let (acks, mut answers) = mpsc::channel(4);
+        // Slow send starts first and waits; a fast dead-token send overtakes it without blocking.
+        assert!(state
+            .start_push_alert("owned-machine", make("slow", "slow-tok"), &acks)
+            .is_none());
+        entered.notified().await;
+        assert!(state
+            .start_push_alert("owned-machine", make("dead", "dead-tok"), &acks)
+            .is_none());
+        let first = answers.recv().await.unwrap();
+        assert_eq!(first.request_id, "dead");
+        assert_eq!(first.outcome, PushAlertOutcome::Gone);
+
+        // Unenrolled machine is refused without waiting on the slow provider call.
+        assert!(state
+            .start_push_alert("unenrolled-machine", make("bad", "dead-tok"), &acks)
+            .is_none());
+        let refused = answers.recv().await.unwrap();
+        assert_eq!(refused.request_id, "bad");
+        assert_eq!(refused.outcome, PushAlertOutcome::Refused);
+        assert_eq!(refused.code.as_deref(), Some("NOT_ENROLLED"));
+
+        // A computer whose places are all taken is refused, while the relay still has room.
+        let (full, _held) = mpsc::channel(1);
+        let _place = full.clone().try_reserve_owned().unwrap();
+        let refused = state
+            .start_push_alert("owned-machine", make("more", "dead-tok"), &full)
+            .expect("refused at once");
+        assert_eq!(refused.code.as_deref(), Some("PUSH_OVERLOADED"));
+
+        gate.notify_one();
+        let second = answers.recv().await.unwrap();
+        assert_eq!(second.request_id, "slow");
+        assert_eq!(second.outcome, PushAlertOutcome::Delivered);
     }
 
     /// A v1 lease frame from an old daemon (no `supervisorId`) leases bot `default`, exactly as

@@ -181,6 +181,11 @@ impl MailSignals {
         self.account.data_dir.clone()
     }
 
+    /// The shared push service holding the loaded APNs/FCM credentials and token caches.
+    pub fn push_service(&self) -> Arc<MailPushService> {
+        Arc::clone(&self.push)
+    }
+
     /// Signals the device that owns `mailbox_handle`, under that mailbox's collapse ID.
     /// Resolves mailbox target + decrypted push token in a single SQLite read.
     /// Retries until the signal expires or `deadline` (Unix seconds).

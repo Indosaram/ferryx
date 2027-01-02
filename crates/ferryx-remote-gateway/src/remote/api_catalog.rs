@@ -267,6 +267,8 @@ const ROUTES: &[RouteEntry] = &[
     route("POST", "/api/v1/push/panel-presence", Device, "Report whether the client shows the panel."),
     route("POST", "/api/v1/push/apns", Device, "Register an APNs device token."),
     route("POST", "/api/v1/push/apns/unsubscribe", Device, "Remove an APNs device token."),
+    route("POST", "/api/v1/push/fcm", Device, "Register an FCM device token."),
+    route("POST", "/api/v1/push/fcm/unsubscribe", Device, "Remove an FCM device token."),
     route("POST", "/api/v1/push/seal-key", Device, "Register or rotate the device E2EE push seal key."),
     route("POST", "/api/v1/push/preferences", Device, "Update push preferences."),
     route("POST", "/api/push/apns", Device, "Legacy alias of /api/v1/push/apns."),

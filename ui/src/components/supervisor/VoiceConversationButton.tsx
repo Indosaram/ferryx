@@ -40,6 +40,10 @@ export interface VoiceConversationButtonProps {
   readonly livePort?: LiveVoicePort | null;
   /** Optional thread id attached to Live Voice V2 sessions opened from this composer. */
   readonly threadId?: string | null;
+  /** Optional currently focused terminal/chat session ref forwarded to Live Voice V2. */
+  readonly activeSessionRef?: string | null;
+  /** Optional currently focused terminal/chat session title forwarded to Live Voice V2. */
+  readonly activeSessionTitle?: string | null;
   /** Optional observer for raw Live Voice V2 server events. */
   readonly onLiveEvent?: (event: LiveVoiceServerEvent) => void;
   /** Told when a turn or call starts and ends: unmounting the button before that ends it. */
@@ -59,6 +63,8 @@ export function VoiceConversationButton({
   continuous,
   livePort,
   threadId,
+  activeSessionRef,
+  activeSessionTitle,
   onLiveEvent,
   onActiveChange,
 }: VoiceConversationButtonProps) {
@@ -170,6 +176,8 @@ export function VoiceConversationButton({
       const session = await resolvedLivePort.startSession({
         includePendingDecisions: true,
         ...(threadId ? { threadId } : {}),
+        ...(activeSessionRef ? { activeSessionRef } : {}),
+        ...(activeSessionTitle ? { activeSessionTitle } : {}),
       });
       if (!mounted.current) {
         void resolvedLivePort.stopSession(session.sessionId).catch(() => undefined);
@@ -250,7 +258,7 @@ export function VoiceConversationButton({
           setPhase("idle");
         },
       });
-      if (!mounted.current) {
+      if (!mounted.current || liveSessionIdRef.current !== session.sessionId) {
         void channel.close("client_stop").catch(() => undefined);
         void resolvedLivePort.stopSession(session.sessionId).catch(() => undefined);
         return;
@@ -268,7 +276,7 @@ export function VoiceConversationButton({
       setError(liveVoicePlainError(caught, "Couldn't start live voice."));
       setPhase("idle");
     }
-  }, [blocked, enterReconnecting, onLiveEvent, onTurn, resolvedLivePort, stopLive, threadId]);
+  }, [activeSessionRef, activeSessionTitle, blocked, enterReconnecting, onLiveEvent, onTurn, resolvedLivePort, stopLive, threadId]);
 
   useReconnectRetry(phase === "reconnecting", startLive);
 

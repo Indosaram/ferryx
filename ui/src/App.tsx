@@ -36,6 +36,16 @@ import { RestartPaneDialog } from "./components/RestartPaneDialog";
 import { WorkspaceActionConfirmDialog } from "./components/WorkspaceActionConfirmDialog";
 import { agentDisplayNameForType } from "./lib/agentTitle";
 import { TERMINAL_COPY_MODE_EVENT, type TerminalCopyModeEventDetail } from "./components/TerminalCopyMode";
+import { TerminalDictationBadge } from "./components/TerminalDictationBadge";
+import {
+  TERMINAL_DICTATION_PASTE_EVENT,
+  TOGGLE_CHAT_DICTATION_EVENT,
+  useTerminalDictation,
+  type TerminalDictationPasteDetail,
+  type ToggleChatDictationDetail,
+} from "./lib/useTerminalDictation";
+import { VOICE_SETTINGS_CHANGED_EVENT } from "./lib/voiceCall";
+import { desktopVoicePort } from "./lib/voiceCallPort";
 import { RemoteBrowserSharingIndicator } from "./components/RemoteBrowserSharingIndicator";
 import { remoteHostStore, selectActiveHost, selectHostList } from "./state/remoteHostStore";
 import { pairedHostInventory } from "./lib/pairedHostInventory";
@@ -6252,6 +6262,71 @@ function WorkspaceApp({
     window.dispatchEvent(new CustomEvent<TerminalCopyModeEventDetail>(TERMINAL_COPY_MODE_EVENT, { detail: { sessionId } }));
   }, []);
 
+  const [voiceDictationEnabled, setVoiceDictationEnabled] = useState(false);
+  const [voiceDictationUsed, setVoiceDictationUsed] = useState(false);
+  const terminalDictation = useTerminalDictation({
+    onInsert: (sessionId, text) => {
+      window.dispatchEvent(
+        new CustomEvent<TerminalDictationPasteDetail>(TERMINAL_DICTATION_PASTE_EVENT, {
+          detail: { sessionId, text },
+        }),
+      );
+    },
+  });
+  const terminalDictationRef = useRef(terminalDictation);
+  terminalDictationRef.current = terminalDictation;
+
+  const handleToggleVoiceDictation = useCallback(() => {
+    if (terminalDictationRef.current.phase === "recording" && terminalDictationRef.current.targetSessionId) {
+      terminalDictationRef.current.toggle({ sessionId: terminalDictationRef.current.targetSessionId });
+      return;
+    }
+    if (
+      activeRemoteHostRef.current ||
+      activityModeRef.current !== "worktrees" ||
+      isBrowserModeBlockedByModal()
+    ) {
+      return;
+    }
+    const live = stateRef.current;
+    const focusedGroup = live.layout.focusedGroupId
+      ? live.layout.tabGroups?.[live.layout.focusedGroupId]
+      : undefined;
+    const tabId = focusedGroup?.activeTabId ?? live.layout.activeTabId ?? live.layout.tabs[0]?.id;
+    const activeTab = tabId ? live.layout.tabs.find((tab) => tab.id === tabId) : undefined;
+    if (!activeTab || !isTerminalTab(activeTab)) return;
+    const tabLayout = live.layout.layoutsByTabId?.[activeTab.id];
+    const leafId = tabLayout?.activeLeafId ?? (tabLayout?.root ? collectLeafIds(tabLayout.root)[0] : null);
+    const leafContent = leafId ? tabLayout?.contentsByLeafId?.[leafId] : undefined;
+    if (leafContent && leafContent.kind !== "terminal") return;
+    const sessionId = (leafId && tabLayout?.sessionIdsByLeafId?.[leafId]) || activeTab.sessionId;
+    const session = sessionId ? live.sessions[sessionId] : undefined;
+    if (!session) return;
+    const view = leafId && tabLayout ? (findLeaf(tabLayout.root, leafId)?.view ?? "terminal") : "terminal";
+    setVoiceDictationUsed(true);
+    if (view === "chat") {
+      window.dispatchEvent(
+        new CustomEvent<ToggleChatDictationDetail>(TOGGLE_CHAT_DICTATION_EVENT, {
+          detail: { sessionId: session.id },
+        }),
+      );
+      return;
+    }
+    if (!session.backendSessionId) return;
+    const currentProject = activeProjectRef.current;
+    const currentWorktree = activeWorktreeRef.current;
+    const vocabulary = [
+      projectDisplayLabel(currentProject, projectHostLabel(currentProject) ?? null, true),
+      currentWorktree?.identity?.slug ?? session.worktree?.slug,
+      currentWorktree?.branch?.replace(/^refs\/heads\//, ""),
+      activeTab.label,
+    ].filter((value): value is string => Boolean(value && value.trim()));
+    terminalDictationRef.current.toggle({
+      sessionId: session.backendSessionId,
+      vocabulary,
+    });
+  }, []);
+
   const resolveShortcutTargets = useCallback((): ShortcutTarget[] => {
     const current = stateRef.current;
     const currentProjects = projectsRef.current;
@@ -8630,6 +8705,10 @@ function WorkspaceApp({
         "terminal.copyMode": browserShortcutsActive ? undefined : handleToggleTerminalCopyMode,
         "terminal.restart": browserShortcutsActive ? undefined : restartFocusedPane,
         "pane.toggleChatView": browserShortcutsActive ? undefined : handleToggleActivePaneChatView,
+        "voice.dictate":
+          browserShortcutsActive || activityMode !== "worktrees" || Boolean(activeRemoteHost)
+            ? undefined
+            : handleToggleVoiceDictation,
         "sidebar.left.toggle": toggleSidebar,
         "project.add": handleOpenAddProject,
         "commandPalette.open": handleOpenCommandPalette,
@@ -8671,6 +8750,7 @@ function WorkspaceApp({
       handleRestartPane,
       restartFocusedPane,
       handleToggleActivePaneChatView,
+      handleToggleVoiceDictation,
       handleSelectTerminalTabByIndex,
       handleSelectWorktreeByIndex,
       handleSplitActive,
@@ -9209,17 +9289,86 @@ function WorkspaceApp({
     },
   });
   const isMacPlatform = isMacShortcutPlatform();
+  useEffect(() => {
+    if (!isNativeRuntime || !isPrimary) return;
+    let alive = true;
+    const port = desktopVoicePort();
+    const probe = () => {
+      void port
+        .status()
+        .then((status) => {
+          if (alive) setVoiceDictationEnabled(status.available);
+        })
+        .catch(() => undefined);
+    };
+    probe();
+    window.addEventListener(VOICE_SETTINGS_CHANGED_EVENT, probe);
+    return () => {
+      alive = false;
+      window.removeEventListener(VOICE_SETTINGS_CHANGED_EVENT, probe);
+    };
+  }, [isNativeRuntime, isPrimary]);
+
+  const focusedLiveVoiceSession = useMemo<{ readonly sessionRef: string; readonly title?: string | null } | null>(() => {
+    if (activeRemoteHost) return null;
+    const focusedGroup = state.layout.focusedGroupId
+      ? state.layout.tabGroups?.[state.layout.focusedGroupId]
+      : undefined;
+    const tabId = focusedGroup?.activeTabId ?? state.layout.activeTabId ?? state.layout.tabs[0]?.id;
+    const tab = tabId ? state.layout.tabs.find((candidate) => candidate.id === tabId) : undefined;
+    if (!tab || !isTerminalTab(tab)) return null;
+    const tabLayout = state.layout.layoutsByTabId?.[tab.id];
+    const leafId = tabLayout?.activeLeafId ?? (tabLayout?.root ? collectLeafIds(tabLayout.root)[0] : null);
+    const leafContent = leafId ? tabLayout?.contentsByLeafId?.[leafId] : undefined;
+    if (leafContent && leafContent.kind !== "terminal") return null;
+    const sessionId = (leafId && tabLayout?.sessionIdsByLeafId?.[leafId]) || tab.sessionId;
+    const session = sessionId ? state.sessions[sessionId] : undefined;
+    if (!session?.backendSessionId || session.lifecycle === "exited") return null;
+    const hostId = hostIdForProject(activeProject);
+    const backendId = owningBackendSessionId(session.id, session.backendSessionId);
+    return {
+      sessionRef: `${hostId}:${backendId}`,
+      title: tab.label || null,
+    };
+  }, [activeProject, activeRemoteHost, pairedOwnersVersion, state.layout, state.sessions]);
+
+  const terminalDictationFence = useMemo(() => {
+    if (activityMode !== "worktrees" || activeRemoteHost) return null;
+    const focusedGroup = state.layout.focusedGroupId
+      ? state.layout.tabGroups?.[state.layout.focusedGroupId]
+      : undefined;
+    const tabId = focusedGroup?.activeTabId ?? state.layout.activeTabId ?? state.layout.tabs[0]?.id;
+    const tab = tabId ? state.layout.tabs.find((candidate) => candidate.id === tabId) : undefined;
+    if (!tab || !isTerminalTab(tab)) return null;
+    const tabLayout = state.layout.layoutsByTabId?.[tab.id];
+    const leafId = tabLayout?.activeLeafId ?? (tabLayout?.root ? collectLeafIds(tabLayout.root)[0] : null);
+    const sessionId = (leafId && tabLayout?.sessionIdsByLeafId?.[leafId]) || tab.sessionId;
+    const backendId = sessionId ? state.sessions[sessionId]?.backendSessionId : null;
+    return `${activeProject.workspaceId}:${tab.id}:${leafId ?? ""}:${backendId ?? ""}`;
+  }, [activeProject.workspaceId, activeRemoteHost, activityMode, state.layout, state.sessions]);
+
+  const prevDictationFenceRef = useRef<string | null>(terminalDictationFence);
+  useEffect(() => {
+    if (prevDictationFenceRef.current !== terminalDictationFence) {
+      prevDictationFenceRef.current = terminalDictationFence;
+      if (terminalDictationRef.current.phase !== "idle") {
+        terminalDictationRef.current.cancel();
+      }
+    }
+  }, [terminalDictationFence]);
+
   // ---- Feature tips & star prompt (Orca parity) -------------------------------------------
-  // Ferryx has no per-feature "already used this" flags yet, so only the CLI launcher is known.
+  // Ferryx has no per-feature "already used this" flags yet, so only the CLI launcher and voice are known.
   const completedFeatureTipState = useMemo<CompletedFeatureTipState>(
     () => ({
       cliInstalled: cliInstalled === true,
-      voiceDictationEnabled: false,
+      voiceDictationEnabled,
       sessionSearchTipCompleted: false,
       chatUiLaunchTipCompleted: false,
       supervisorTipCompleted: false,
+      featureInteractions: voiceDictationUsed ? ["voice-dictation"] : undefined,
     }),
-    [cliInstalled],
+    [cliInstalled, voiceDictationEnabled, voiceDictationUsed],
   );
   const activeModalIsNone = !isAddProjectOpen && !isCommandPaletteOpen && !isSettingsOpen
     && !isResourcesOpen && !isCreateOpen && !historyProject && !deleteTarget && !diskManageProject
@@ -9273,11 +9422,15 @@ function WorkspaceApp({
       toast.info("Open the Supervisor panel from the sidebar to add a teammate agent.");
       return;
     }
-    toast.info("Voice dictation is available in the remote chat composer.");
+    if (action === "enable-voice") {
+      handleOpenSettings("voice");
+      return;
+    }
   }, [
     activeProject,
     activeProjectHostLabel,
     activeRemoteHost,
+    handleOpenSettings,
     handleSetPaneView,
     paneChatAvailable,
     state.layout,
@@ -9403,6 +9556,7 @@ function WorkspaceApp({
           onFocusSession={handleFocusSupervisorSession}
           workspaceId={activeProject.workspaceId}
           registeredWorkspaceId={registeredProjectId}
+          activeSession={focusedLiveVoiceSession}
           trafficLightClearancePx={isMacPlatform ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
         />
       ) : null}
@@ -9502,7 +9656,7 @@ function WorkspaceApp({
           if (!["Shift", "Control", "Alt", "Meta"].includes(event.key)) handlePaneTouched(event);
         }}
         className={cn(
-          "h-full min-w-0 flex-1 flex-col overflow-hidden bg-background",
+          "relative h-full min-w-0 flex-1 flex-col overflow-hidden bg-background",
           workspaceSurfaceVisible ? "flex" : "hidden",
         )}
       >
@@ -9529,6 +9683,20 @@ function WorkspaceApp({
             onSend={(text) => void sendBroadcast(broadcastSelection, { text: `${text}\r` })}
             sending={broadcastSending}
             onExit={exitBroadcast}
+          />
+        ) : null}
+        {!activeRemoteHost ? (
+          <TerminalDictationBadge
+            phase={terminalDictation.phase}
+            error={terminalDictation.error}
+            onStop={() => {
+              if (terminalDictation.targetSessionId) {
+                terminalDictation.toggle({ sessionId: terminalDictation.targetSessionId });
+              }
+            }}
+            onCancel={terminalDictation.cancel}
+            onDismissError={terminalDictation.dismissError}
+            onOpenVoiceSettings={() => handleOpenSettings("voice")}
           />
         ) : null}
         {!activeRemoteHost ? (

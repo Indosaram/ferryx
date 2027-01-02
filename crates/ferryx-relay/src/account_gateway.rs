@@ -334,6 +334,14 @@ pub struct SupervisorBotCall {
     pub now: u64,
 }
 
+/// Result of checking whether a control socket's machine is enrolled in an account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MachineEnrollment {
+    Enrolled { user_id: String },
+    NotEnrolled,
+    Unavailable(&'static str),
+}
+
 #[async_trait::async_trait]
 pub trait AccountGateway: Send + Sync {
     async fn role(&self) -> Result<AccountRole, AccountGatewayError>;
@@ -390,6 +398,16 @@ pub trait AccountGateway: Send + Sync {
         &self,
         request: SupervisorBotCall,
     ) -> Result<SupervisorBotAck, AccountGatewayError>;
+
+    /// Returns the enrolled owner account of `machine_id` when its pinned Ed25519 `public_key`
+    /// matches the account store.
+    async fn enrolled_machine_owner(
+        &self,
+        _machine_id: String,
+        _public_key: Option<String>,
+    ) -> Result<MachineEnrollment, AccountGatewayError> {
+        Ok(MachineEnrollment::NotEnrolled)
+    }
 
     /// True on a data node, whose daemons have to name the route epoch they come with.
     fn is_data_node(&self) -> bool {
@@ -1002,6 +1020,30 @@ impl AccountGateway for LocalAccountGateway {
             tracing::warn!(%error, "supervisor bot request failed");
             bot_error_ack(request_id, &BotError::Store(String::new()))
         }))
+    }
+
+    async fn enrolled_machine_owner(
+        &self,
+        machine_id: String,
+        public_key: Option<String>,
+    ) -> Result<MachineEnrollment, AccountGatewayError> {
+        let Some(public_key) = public_key else {
+            return Ok(MachineEnrollment::NotEnrolled);
+        };
+        let dir = self.account.data_dir.clone();
+        store_task(move || {
+            Ok(
+                match lease::lease_read(&dir, |conn| lease_owner(conn, &machine_id, &public_key)) {
+                    Ok(user_id) => MachineEnrollment::Enrolled { user_id },
+                    Err(LeaseError::NotEnrolled) => MachineEnrollment::NotEnrolled,
+                    Err(error) => {
+                        tracing::warn!(%error, "push alert enrollment lookup failed");
+                        MachineEnrollment::Unavailable("ACCOUNT_UNAVAILABLE")
+                    }
+                },
+            )
+        })
+        .await
     }
 
     fn liveness_target_id(&self) -> Option<usize> {

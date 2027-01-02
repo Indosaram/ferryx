@@ -65,6 +65,7 @@ export type ShortcutActionId =
   | "terminal.copyMode"
   | "terminal.restart"
   | "pane.toggleChatView"
+  | "voice.dictate"
   | "sidebar.left.toggle"
   | "project.add"
   | "commandPalette.open"
@@ -523,6 +524,15 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     source: "ferryx",
   },
   {
+    id: "voice.dictate",
+    title: "Toggle voice dictation",
+    group: "Terminal Panes",
+    binding: { key: "Space", alt: true, shift: true },
+    palette: { include: true, keepsFocus: true },
+    when: "hasActiveTab",
+    source: "ferryx",
+  },
+  {
     id: "sidebar.left.toggle",
     title: "Toggle sidebar",
     group: "Global",
@@ -667,7 +677,7 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
   },
 ] satisfies ShortcutDefinition[]).map((entry, order): ShortcutDefinition => {
   const shortcut: ShortcutDefinition = entry;
-  const section: MenuSection = shortcut.id.startsWith("terminal.") || shortcut.id.startsWith("pane.") ? "Session"
+  const section: MenuSection = shortcut.id.startsWith("terminal.") || shortcut.id.startsWith("pane.") || shortcut.id.startsWith("voice.") ? "Session"
     : shortcut.group === "Workspaces" ? "Worktree"
     : shortcut.id === "window.new" ? "Window"
     : shortcut.group === "View" || shortcut.group === "Appearance" || shortcut.id.startsWith("activity.") ? "View"
@@ -957,7 +967,7 @@ function surfacesAreExclusive(a: ShortcutActionId, b: ShortcutActionId): boolean
 
 function effectiveChord(rawBinding: ShortcutBinding, isMac: boolean): string {
   const binding = resolveBinding(rawBinding, isMac);
-  const key = binding.key === "+" ? "=" : normalizeKey(binding.key);
+  const key = binding.key === "+" ? "=" : binding.key === " " ? "Space" : normalizeKey(binding.key);
   return [
     binding.mod && isMac ? "meta" : "",
     binding.control || (binding.mod && !isMac) ? "ctrl" : "",
@@ -1216,6 +1226,9 @@ export function useShortcuts(
           trace("reject", { action: shortcut.id, reason: "terminal-control-letter" });
           continue;
         }
+        const inDialogTarget =
+          event.target instanceof Element &&
+          event.target.closest('[role="dialog"], [role="alertdialog"]') !== null;
         if (
           isEditableTarget(event.target) &&
           !isTerminalTarget(event.target) &&
@@ -1224,6 +1237,7 @@ export function useShortcuts(
           !shortcut.id.startsWith("activity.") &&
           shortcut.id !== "settings.toggle" &&
           shortcut.id !== "notifications.toggle" &&
+          !(shortcut.id === "voice.dictate" && !inDialogTarget) &&
           !(browserMode && BROWSER_MODE_EDITABLE_ACTIONS.has(shortcut.id) && isMahoTabChordTarget(event.target))
         ) {
           trace("reject", { action: shortcut.id, reason: "editable-target" });
@@ -1231,7 +1245,14 @@ export function useShortcuts(
         }
         event.preventDefault();
         // Toggle chords must act once while held. Other actions (tab stepping, zoom) are meant to repeat.
-        if (event.repeat && (shortcut.id === "commandPalette.open" || shortcut.id === "terminal.restart")) return;
+        if (
+          event.repeat &&
+          (shortcut.id === "commandPalette.open" ||
+            shortcut.id === "terminal.restart" ||
+            shortcut.id === "voice.dictate")
+        ) {
+          return;
+        }
         traceShortcutAction(shortcut.id, () => dispatch(shortcut.id, "keydown"), { registration, source: "keydown" });
         return;
       }
@@ -1425,7 +1446,7 @@ export function matchesBinding(event: KeyboardEvent, rawBinding: ShortcutBinding
   if (key === "PageUp") {
     return ecode === "PageUp" || ekey === "PageUp";
   }
-  if (key === "Space") {
+  if (key === "Space" || key === " ") {
     return ecode === "Space" || ekey === " " || ekey === "Space" || ekey === "Spacebar";
   }
   if (key === "]") {
@@ -1508,6 +1529,7 @@ function normalizeKey(key: string) {
 }
 
 function displayKey(key: string) {
+  if (key === " ") return "Space";
   if (key === "PageDown") return "PgDn";
   if (key === "PageUp") return "PgUp";
   if (key === "Tab") return "Tab";

@@ -9,6 +9,7 @@ import {
   resample,
   toInt16,
   type SpokenAudio,
+  type TranscribeOptions,
   type VoiceCallPort,
   type VoiceCallStatus,
 } from "./voiceCall";
@@ -36,7 +37,7 @@ export type TakeOptions = Pick<VoiceCallStatus, "sampleRate" | "minSpeechMs" | "
 /** The two provider hops, kept apart from capture so a phone can reach them over HTTP. */
 export type VoiceTransport = {
   status: () => Promise<VoiceCallStatus>;
-  transcribe: (wavBase64: string) => Promise<string>;
+  transcribe: (wavBase64: string, options?: TranscribeOptions) => Promise<string>;
   speak: (text: string) => Promise<SpokenAudio>;
 };
 
@@ -81,13 +82,17 @@ function failureOf(body: Uint8Array | string, status: number): VoicePortError {
  * microphone is never played back into the speakers.
  */
 function createVoicePort(transport: VoiceTransport): VoiceCallPort {
+  let captureSeq = 0;
   let stream: MediaStream | null = null;
   let context: AudioContext | null = null;
+  let disconnectNodes: (() => void) | null = null;
   let settleTake: (() => void) | null = null;
   let audio: HTMLAudioElement | null = null;
   let objectUrl: string | null = null;
 
   const releaseCapture = () => {
+    disconnectNodes?.();
+    disconnectNodes = null;
     settleTake?.();
     settleTake = null;
     stream?.getTracks().forEach((track) => track.stop());
@@ -117,6 +122,8 @@ function createVoicePort(transport: VoiceTransport): VoiceCallPort {
       if (!navigator.mediaDevices?.getUserMedia) {
         throw voicePortError("VOICE_MIC_UNSUPPORTED", "This WebView has no microphone API.");
       }
+      const captureId = ++captureSeq;
+      releaseCapture();
       let opened: MediaStream;
       try {
         opened = await navigator.mediaDevices.getUserMedia({
@@ -125,36 +132,77 @@ function createVoicePort(transport: VoiceTransport): VoiceCallPort {
       } catch {
         throw voicePortError("VOICE_MIC_REFUSED", "The microphone was refused. Allow it in system settings, or type the request.");
       }
+      if (captureId !== captureSeq) {
+        opened.getTracks().forEach((track) => track.stop());
+        throw voicePortError("NOTHING_RECORDED", "nothing-recorded");
+      }
       stream = opened;
-      const ctx = new Ctor();
-      context = ctx;
-      if (ctx.state === "suspended") await ctx.resume().catch(() => undefined);
-      const rate = ctx.sampleRate;
-      const gate = new UtteranceGate({
-        sampleRate: rate,
-        minSpeechMs: take.minSpeechMs,
-        silenceMs: take.silenceMs,
-        maxSpeechMs: take.maxUtteranceMs,
-        waitForSpeechMs: 6_000,
-      });
-      const source = ctx.createMediaStreamSource(opened);
-      // Deprecated but universal; it fires on the audio thread's schedule without a module URL.
-      const processor = ctx.createScriptProcessor(FRAME_SIZE, 1, 1);
-      const muted = ctx.createGain();
-      muted.gain.value = 0;
-      const done = new Promise<void>((resolve) => {
-        settleTake = resolve;
-      });
+      let ctx: AudioContext | null = null;
+      let rate = 0;
+      let gate: UtteranceGate;
+      let done: Promise<void>;
+      try {
+        ctx = new Ctor();
+        context = ctx;
+        if (ctx.state === "suspended") await ctx.resume().catch(() => undefined);
+        if (captureId !== captureSeq) {
+          releaseCapture();
+          throw voicePortError("NOTHING_RECORDED", "nothing-recorded");
+        }
+        rate = ctx.sampleRate;
+        gate = new UtteranceGate({
+          sampleRate: rate,
+          minSpeechMs: take.minSpeechMs,
+          silenceMs: take.silenceMs,
+          maxSpeechMs: take.maxUtteranceMs,
+          waitForSpeechMs: 6_000,
+        });
+        const source = ctx.createMediaStreamSource(opened);
+        // Deprecated but universal; it fires on the audio thread's schedule without a module URL.
+        const processor = ctx.createScriptProcessor(FRAME_SIZE, 1, 1);
+        const muted = ctx.createGain();
+        muted.gain.value = 0;
+        disconnectNodes = () => {
+          processor.onaudioprocess = null;
+          try {
+            source.disconnect();
+          } catch {
+            // ignore disconnect errors during teardown
+          }
+          try {
+            processor.disconnect();
+          } catch {
+            // ignore disconnect errors during teardown
+          }
+          try {
+            muted.disconnect();
+          } catch {
+            // ignore disconnect errors during teardown
+          }
+        };
+        done = new Promise<void>((resolve) => {
+          settleTake = resolve;
+        });
 
-      processor.onaudioprocess = (event) => {
-        const decision = gate.push(new Float32Array(event.inputBuffer.getChannelData(0)));
-        if (decision === "collect") return;
-        processor.onaudioprocess = null;
-        releaseCapture();
-      };
-      source.connect(processor);
-      processor.connect(muted);
-      muted.connect(ctx.destination);
+        processor.onaudioprocess = (event) => {
+          if (captureId !== captureSeq) return;
+          const decision = gate.push(new Float32Array(event.inputBuffer.getChannelData(0)));
+          if (decision === "collect") return;
+          processor.onaudioprocess = null;
+          releaseCapture();
+        };
+        source.connect(processor);
+        processor.connect(muted);
+        muted.connect(ctx.destination);
+      } catch (caught) {
+        if (captureId === captureSeq) {
+          releaseCapture();
+        } else {
+          opened.getTracks().forEach((track) => track.stop());
+          void ctx?.close().catch(() => undefined);
+        }
+        throw caught;
+      }
       await done;
 
       if (!gate.heard) throw voicePortError("NOTHING_RECORDED", "nothing-recorded");
@@ -162,10 +210,13 @@ function createVoicePort(transport: VoiceTransport): VoiceCallPort {
       return base64(encodeWav(toInt16(mono), take.sampleRate));
     },
 
-    stopRecording: () => releaseCapture(),
+    stopRecording: () => {
+      captureSeq += 1;
+      releaseCapture();
+    },
 
-    transcribe: async (wavBase64: string) => {
-      return transport.transcribe(wavBase64);
+    transcribe: async (wavBase64: string, options?: TranscribeOptions) => {
+      return transport.transcribe(wavBase64, options);
     },
 
     speak: (text: string) => transport.speak(text),
@@ -195,8 +246,12 @@ function createVoicePort(transport: VoiceTransport): VoiceCallPort {
 export function desktopVoicePort(): VoiceCallPort {
   return createVoicePort({
     status: () => invoke<VoiceCallStatus>("cmd_voice_call_status"),
-    transcribe: async (wavBase64) => {
-      const answer = await invoke<{ text: string }>("cmd_voice_call_transcribe", { wavBase64 });
+    transcribe: async (wavBase64, options) => {
+      const answer = await invoke<{ text: string }>("cmd_voice_call_transcribe", {
+        wavBase64,
+        ...(options?.vocabulary?.length ? { vocabulary: [...options.vocabulary] } : {}),
+        ...(options?.locale ? { locale: options.locale } : {}),
+      });
       return answer.text;
     },
     speak: (text) => invoke<SpokenAudio>("cmd_voice_call_speak", { text }),
@@ -220,8 +275,13 @@ export function remoteVoicePort(fetchLike: VoiceFetch): VoiceCallPort {
       if (!data || typeof data !== "object") throw new Error("The computer's voice status was not readable.");
       return data as VoiceCallStatus;
     },
-    transcribe: async (wavBase64) => {
-      const data = await call("/api/v1/voice/transcribe", { method: "POST", body: JSON.stringify({ wavBase64 }) });
+    transcribe: async (wavBase64, options) => {
+      const payload = {
+        wavBase64,
+        ...(options?.vocabulary?.length ? { vocabulary: [...options.vocabulary] } : {}),
+        ...(options?.locale ? { locale: options.locale } : {}),
+      };
+      const data = await call("/api/v1/voice/transcribe", { method: "POST", body: JSON.stringify(payload) });
       const text = (data as { text?: unknown } | null)?.text;
       return typeof text === "string" ? text : "";
     },

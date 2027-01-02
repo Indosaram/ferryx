@@ -5610,6 +5610,7 @@ name = "ferryx-remote-relay-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.23.1",
  "ed25519-dalek 2.2.0",
  "ferryx-daemon-client",
@@ -5617,6 +5618,7 @@ dependencies = [
  "ferryx-paired-host",
  "ferryx-paired-host-runtime",
  "ferryx-remote-core",
+ "ferryx-remote-push",
  "futures-util",
  "parking_lot",
  "rand 0.8.7",

@@ -142,6 +142,10 @@ pub struct LiveVoiceSessionStartRequest {
     pub sdp_offer: Option<String>,
     #[serde(default = "default_true")]
     pub include_pending_decisions: bool,
+    #[serde(default)]
+    pub active_session_ref: Option<String>,
+    #[serde(default)]
+    pub active_session_title: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -268,4 +272,23 @@ pub struct LiveVoicePendingDecision {
     pub prompt_id: String,
     pub screen_revision: Option<String>,
     pub options: Vec<String>,
+}
+
+/// Active terminal/chat tab context injected into the live voice system instructions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveVoiceActiveSessionContext {
+    pub session_ref: String,
+    pub title: Option<String>,
+}
+
+/// Summary of an active coding/terminal session returned by `list_sessions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveVoiceSessionSummary {
+    pub session_ref: String,
+    pub title: String,
+    pub state: String,
+    pub host_label: Option<String>,
+    pub agent: Option<String>,
 }

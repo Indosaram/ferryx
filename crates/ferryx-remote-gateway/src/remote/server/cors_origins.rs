@@ -37,6 +37,8 @@ pub fn cors_origin_allowed(
             path,
             "/api/v1/push/apns"
                 | "/api/v1/push/apns/unsubscribe"
+                | "/api/v1/push/fcm"
+                | "/api/v1/push/fcm/unsubscribe"
                 | "/api/v1/push/seal-key"
                 | "/api/v1/push/preferences"
                 | "/api/v1/push/session-mute"

@@ -452,5 +452,79 @@ describe("VoiceCallSurface", () => {
     expect(screen.getByTestId("supervisor-reconnecting").textContent).toContain("Reconnecting…");
     expect(screen.queryByTestId("voice-call-error")).toBeNull();
   });
+
+  it("forwards activeSessionRef and activeSessionTitle to Live Voice startSession without restarting on tab change", async () => {
+    const channel: LiveVoiceAudioChannel = {
+      sendTypedText: vi.fn(async () => true),
+      bargeIn: vi.fn(async () => undefined),
+      cutPlayback: vi.fn(),
+      setMuted: vi.fn(async () => undefined),
+      close: vi.fn(async () => undefined),
+    };
+    const livePort: LiveVoicePort = {
+      capabilities: vi.fn(async (): Promise<LiveVoiceCapabilities> => ({
+        available: true,
+        defaultProvider: "openai",
+        providers: [],
+        settings: { provider: "openai", voice: "marin", model: null },
+      })),
+      startSession: vi.fn(async (): Promise<LiveVoiceSessionStartResponse> => ({
+        sessionId: "live-ctx-1",
+        provider: "openai",
+        transport: "pcm_ws",
+        model: "gpt-realtime",
+        voice: "marin",
+        sampleRateInHz: 16_000,
+        sampleRateOutHz: 24_000,
+        threadId: "thread-4",
+        pendingDecisionCount: 0,
+      })),
+      stopSession: vi.fn(async () => undefined),
+      openAudioChannel: vi.fn(async () => channel),
+    };
+
+    const { port } = fakePort();
+    const client = fakeClient({});
+    const onClose = () => undefined;
+
+    const { rerender } = render(
+      <VoiceCallSurface
+        view={view}
+        client={client}
+        projectId="p-1"
+        port={port}
+        livePort={livePort}
+        threadId="thread-4"
+        activeSessionRef="local:sess-42"
+        activeSessionTitle="Fix voice STT"
+        onClose={onClose}
+      />,
+    );
+
+    await waitFor(() => expect(livePort.openAudioChannel).toHaveBeenCalledOnce());
+    expect(livePort.startSession).toHaveBeenCalledWith({
+      includePendingDecisions: true,
+      threadId: "thread-4",
+      activeSessionRef: "local:sess-42",
+      activeSessionTitle: "Fix voice STT",
+    });
+
+    // Updating the active tab mid-call must not tear down or restart the active live session.
+    rerender(
+      <VoiceCallSurface
+        view={view}
+        client={client}
+        projectId="p-1"
+        port={port}
+        livePort={livePort}
+        threadId="thread-4"
+        activeSessionRef="local:sess-99"
+        activeSessionTitle="Other tab"
+        onClose={onClose}
+      />,
+    );
+    expect(livePort.startSession).toHaveBeenCalledOnce();
+    expect(channel.close).not.toHaveBeenCalled();
+  });
 });
 

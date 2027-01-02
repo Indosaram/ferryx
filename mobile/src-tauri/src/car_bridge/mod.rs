@@ -436,34 +436,30 @@ pub async fn clear_car_credentials(app: tauri::AppHandle) -> Result<(), CarError
 /// - On Android, delegates audio capture, Bluetooth SCO/HFP routing, and playback to
 ///   `com.ferryx.mobile.auto.LiveVoiceForegroundService` via JNI; its `nativeLiveStart` call
 ///   resolves this command and forwards every `LiveVoiceServerEvent` to the webview.
-/// - On iOS and host targets, opens the session directly over `CarTransport` and emits every
-///   host `LiveVoiceServerEvent` onto `ferryx:live-voice-event`.
+/// - On iOS WebView and non-Android targets, this Tauri command has no native audio capture or
+///   playback engine attached (iOS CarPlay invokes the C FFI `ferryx_car_live_start` directly
+///   with `CarPlayAudioEngine` instead). Returning `LiveUnavailable` lets the frontend
+///   (`mobileNativeLiveVoicePort`) fall back cleanly to `remoteLiveVoicePort` WebView audio.
 #[tauri::command]
 pub async fn native_live_audio_start(
     app: tauri::AppHandle,
     request: Option<CarLiveStartRequest>,
 ) -> Result<CarLiveStartResponse, CarError> {
     remember_live_app(app.clone());
-    let req = request.unwrap_or_default();
 
     #[cfg(target_os = "android")]
     {
+        let req = request.unwrap_or_default();
         jni_android::start_via_foreground_service(req).await
     }
 
     #[cfg(not(target_os = "android"))]
     {
-        use tauri::Emitter;
-
-        let store = tauri_store(&app)?;
-        let emit_app = app.clone();
-        let on_event = move |event_json: &str| {
-            if let Ok(payload) = serde_json::from_str::<serde_json::Value>(event_json) {
-                let _ = emit_app.emit(LIVE_VOICE_EVENT, payload);
-            }
-        };
-        let on_pcm = move |_pcm_bytes: &[u8]| {};
-        live_session::start_live(store, req, on_event, on_pcm).await
+        let _ = request;
+        Err(CarError::new(
+            CarErrorCode::LiveUnavailable,
+            "Native iOS WebView live audio bridge is unavailable; falling back to WebView audio.",
+        ))
     }
 }
 

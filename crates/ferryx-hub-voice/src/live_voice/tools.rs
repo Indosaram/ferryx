@@ -2,11 +2,16 @@
 
 use serde_json::{json, Value};
 
-use super::types::{LiveVoiceCaptionRole, LiveVoiceHistoryItem, LiveVoicePendingDecision};
+use super::types::{
+    LiveVoiceActiveSessionContext, LiveVoiceCaptionRole, LiveVoiceHistoryItem,
+    LiveVoicePendingDecision,
+};
 
 pub const TOOL_ASK_SUPERVISOR: &str = "ask_supervisor";
 pub const TOOL_LIST_PENDING_DECISIONS: &str = "list_pending_decisions";
 pub const TOOL_ANSWER_DECISION: &str = "answer_decision";
+pub const TOOL_LIST_SESSIONS: &str = "list_sessions";
+pub const TOOL_SEND_MESSAGE_TO_SESSION: &str = "send_message_to_session";
 pub const TOOL_END_CALL: &str = "end_call";
 
 const MAX_HISTORY_ITEMS: usize = 12;
@@ -24,6 +29,11 @@ pub enum LiveVoiceToolCall {
         session_ref: String,
         prompt_id: String,
         option_index: usize,
+    },
+    ListSessions,
+    SendMessageToSession {
+        session_ref: String,
+        text: String,
     },
     EndCall {
         reason: Option<String>,
@@ -64,6 +74,18 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
     out
 }
 
+fn sanitize_prompt_field(input: &str, max_chars: usize) -> String {
+    let cleaned: String = input
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&collapsed, max_chars)
+}
+
+const MAX_ACTIVE_SESSION_FIELD_CHARS: usize = 160;
+const MAX_LOCALE_HINT_CHARS: usize = 64;
+
 /// Builds the system instruction injected into OpenAI Realtime, Gemini Live, and Codex Realtime.
 ///
 /// Always includes driving-safety rules, bilingual Korean/English behavior, full command text for
@@ -72,6 +94,16 @@ pub fn build_system_instructions(
     locale: Option<&str>,
     history: &[LiveVoiceHistoryItem],
     pending_decisions: &[LiveVoicePendingDecision],
+) -> String {
+    build_system_instructions_with_context(locale, history, pending_decisions, None)
+}
+
+/// Builds the live voice system instructions with optional currently focused tab/session context.
+pub fn build_system_instructions_with_context(
+    locale: Option<&str>,
+    history: &[LiveVoiceHistoryItem],
+    pending_decisions: &[LiveVoicePendingDecision],
+    active_session: Option<&LiveVoiceActiveSessionContext>,
 ) -> String {
     let mut out = String::from(
         "You are Ferryx Live Voice, the owner's hands-free voice interface to the Ferryx supervisor \
@@ -85,13 +117,38 @@ Voice & Driving Safety Rules:\n\
 5. NEVER call `answer_decision` on silence, background noise, partial speech, or an ambiguous response. Only call `answer_decision` after the user gives a clear, explicit verbal confirmation naming their choice (for example: \"approve\", \"allow\", \"deny\", \"option 1\", \"승인해\", \"허용해\", \"거부해\").\n\
 6. If unsure whether a pending decision is still current, call `list_pending_decisions` first, then pass the exact `session_ref`, `prompt_id`, and 0-based `option_index` to `answer_decision`.\n\
 7. Call `ask_supervisor` whenever the user asks about live repo/pane/agent status, wants code/log/PR details, or gives a task or instruction for the supervisor or coding agents.\n\
-8. Call `end_call` when the user asks to hang up, stop the voice call, or says goodbye.\n",
+8. Call `end_call` when the user asks to hang up, stop the voice call, or says goodbye.\n\
+9. Use `list_sessions` and `send_message_to_session` to inspect or message specific coding/terminal sessions directly. When the user says \"this tab\" or \"현재 탭\", target the currently focused session's `session_ref` if provided below; when the user names a specific coding session or you need its `session_ref`, call `list_sessions` first and then call `send_message_to_session`.\n",
     );
 
-    if let Some(locale) = locale.map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(locale) = locale
+        .map(|value| sanitize_prompt_field(value, MAX_LOCALE_HINT_CHARS))
+        .filter(|value| !value.is_empty())
+    {
         out.push_str(&format!(
             "\nPreferred starting locale hint: {locale} (switch immediately if the user speaks another language).\n"
         ));
+    }
+
+    if let Some(active) = active_session {
+        let session_ref =
+            sanitize_prompt_field(&active.session_ref, MAX_ACTIVE_SESSION_FIELD_CHARS);
+        if !session_ref.is_empty() {
+            out.push_str("\nCurrently Focused Terminal/Chat Tab:\n");
+            let title = active
+                .title
+                .as_deref()
+                .map(|value| sanitize_prompt_field(value, MAX_ACTIVE_SESSION_FIELD_CHARS))
+                .filter(|value| !value.is_empty());
+            match title {
+                Some(title) => {
+                    out.push_str(&format!("- session_ref={session_ref} | title={title}\n"));
+                }
+                None => {
+                    out.push_str(&format!("- session_ref={session_ref}\n"));
+                }
+            }
+        }
     }
 
     let sorted_decisions = sort_pending_decisions(pending_decisions);
@@ -206,6 +263,34 @@ pub fn openai_tool_declarations() -> Vec<Value> {
         }),
         json!({
             "type": "function",
+            "name": TOOL_LIST_SESSIONS,
+            "description": "List active coding and terminal sessions (session_ref, title, state, host_label, agent) so you can inspect or target a specific session.",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "type": "function",
+            "name": TOOL_SEND_MESSAGE_TO_SESSION,
+            "description": "Send a direct text message or instruction to a specific coding/terminal session by its exact session_ref.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "session_ref": {
+                        "type": "string",
+                        "description": "Exact session_ref of the target session (from the focused tab context or list_sessions)."
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "The message or instruction to send to the session."
+                    }
+                },
+                "required": ["session_ref", "text"]
+            }
+        }),
+        json!({
+            "type": "function",
             "name": TOOL_END_CALL,
             "description": "End the active live voice call when the user asks to hang up or says goodbye.",
             "parameters": {
@@ -273,6 +358,32 @@ pub fn gemini_tool_declarations() -> Value {
                             }
                         },
                         "required": ["session_ref", "prompt_id", "option_index"]
+                    }
+                },
+                {
+                    "name": TOOL_LIST_SESSIONS,
+                    "description": "List active coding and terminal sessions (session_ref, title, state, host_label, agent) so you can inspect or target a specific session.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {}
+                    }
+                },
+                {
+                    "name": TOOL_SEND_MESSAGE_TO_SESSION,
+                    "description": "Send a direct text message or instruction to a specific coding/terminal session by its exact session_ref.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "session_ref": {
+                                "type": "STRING",
+                                "description": "Exact session_ref of the target session (from the focused tab context or list_sessions)."
+                            },
+                            "text": {
+                                "type": "STRING",
+                                "description": "The message or instruction to send to the session."
+                            }
+                        },
+                        "required": ["session_ref", "text"]
                     }
                 },
                 {
@@ -375,6 +486,30 @@ pub fn parse_tool_call(name: &str, raw_args: &Value) -> Result<LiveVoiceToolCall
                 option_index,
             })
         }
+        TOOL_LIST_SESSIONS => Ok(LiveVoiceToolCall::ListSessions),
+        TOOL_SEND_MESSAGE_TO_SESSION => {
+            let session_ref = args
+                .get("session_ref")
+                .or_else(|| args.get("sessionRef"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    "send_message_to_session requires a non-empty `session_ref` string".to_owned()
+                })?
+                .to_owned();
+            let text = args
+                .get("text")
+                .or_else(|| args.get("message"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| {
+                    "send_message_to_session requires a non-empty `text` string".to_owned()
+                })?
+                .to_owned();
+            Ok(LiveVoiceToolCall::SendMessageToSession { session_ref, text })
+        }
         TOOL_END_CALL => {
             let reason = args
                 .get("reason")
@@ -406,6 +541,14 @@ pub fn tool_status_summary(call: &LiveVoiceToolCall) -> (String, String) {
         } => (
             TOOL_ANSWER_DECISION.to_owned(),
             format!("Answering decision on {session_ref} (option #{option_index})"),
+        ),
+        LiveVoiceToolCall::ListSessions => (
+            TOOL_LIST_SESSIONS.to_owned(),
+            "Listing active sessions".to_owned(),
+        ),
+        LiveVoiceToolCall::SendMessageToSession { session_ref, text } => (
+            TOOL_SEND_MESSAGE_TO_SESSION.to_owned(),
+            format!("Sending to {session_ref}: {}", truncate_chars(text, 80)),
         ),
         LiveVoiceToolCall::EndCall { reason } => (
             TOOL_END_CALL.to_owned(),

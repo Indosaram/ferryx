@@ -14,6 +14,9 @@ import { ReferenceFileError, referenceSha256Hex } from "../remote/chat/reference
 import type { ReferenceHistoryPage, ReferencePrompt } from "../remote/chat/referenceTypes";
 import type { TerminalActivityState } from "../lib/activity";
 import type { TerminalSession } from "../lib/types";
+import type { VoiceCallPort, VoiceCallStatus } from "../lib/voiceCall";
+import * as voiceCallPortModule from "../lib/voiceCallPort";
+import { TOGGLE_CHAT_DICTATION_EVENT } from "../lib/useTerminalDictation";
 
 // Capture the workspace props each mount receives, then render the real component, so the
 // lane-to-workspace seams (sentPrompts, attachments) are observable without changing behaviour.
@@ -745,5 +748,137 @@ describe("DesktopChatPane", () => {
     const warning = await screen.findByTestId("chat-history-warning");
     expect(warning).toHaveTextContent("This terminal is open on another device.");
     expect(warning).not.toHaveTextContent("Multiple Claude sessions");
+  });
+
+  it("enables hostStt dictation with workspace/branch vocabulary hints, omits auto-TTS voiceConversation, and toggles via shortcut event", async () => {
+    const status: VoiceCallStatus = {
+      available: true,
+      reason: null,
+      sttSource: "apple_speech",
+      speakAvailable: true,
+      speakReason: null,
+      sttModel: "apple-speech",
+      ttsModel: "tts-1",
+      ttsVoice: "alloy",
+      sampleRate: 16_000,
+      channels: 1,
+      maxUtteranceMs: 30_000,
+      minSpeechMs: 400,
+      silenceMs: 700,
+    };
+    const fakePort: VoiceCallPort = {
+      status: vi.fn(async () => status),
+      record: vi.fn(async () => "WAV_DATA"),
+      stopRecording: vi.fn(),
+      transcribe: vi.fn(async () => "run the unit tests"),
+      speak: vi.fn(async () => ({ audioBase64: "", mimeType: "audio/wav", characters: 0, durationMs: 0 })),
+      play: vi.fn(async () => undefined),
+      stopPlayback: vi.fn(),
+    };
+    const spy = vi.spyOn(voiceCallPortModule, "desktopVoicePort").mockReturnValue(fakePort);
+    try {
+      const s = session({
+        cwd: "/Users/dev/ferryx",
+        worktree: { wsId: "ws-1", slug: "voice-stt" },
+      });
+      const h = handlers();
+      capturedWorkspaceProps.calls.length = 0;
+      render(
+        <DesktopChatPane
+          session={s}
+          visible
+          active
+          onViewTerminal={vi.fn()}
+          transport={desktopChatTransportFrom(h)}
+          identity={{ hostId: "local" }}
+          pollMs={0}
+          workspaceLabel="Ferryx"
+          branchName="feat/voice-local-stt"
+          title="Agent Chat"
+        />,
+      );
+
+      const micButton = await screen.findByTestId("dictation-mic-button");
+      expect(micButton).toBeInTheDocument();
+      // Regular agent tabs must NOT render V1 auto-TTS voice conversation button.
+      expect(screen.queryByTestId("voice-conversation-button")).not.toBeInTheDocument();
+      expect(capturedWorkspaceProps.calls.at(-1)?.voiceConversation).toBeUndefined();
+
+      // Shortcut event for another session is ignored.
+      act(() => {
+        window.dispatchEvent(
+          new CustomEvent(TOGGLE_CHAT_DICTATION_EVENT, { detail: { sessionId: "other-pane" } }),
+        );
+      });
+      expect(fakePort.record).not.toHaveBeenCalled();
+
+      // Shortcut event for this active visible pane triggers dictation into the composer draft.
+      act(() => {
+        window.dispatchEvent(
+          new CustomEvent(TOGGLE_CHAT_DICTATION_EVENT, { detail: { sessionId: s.id } }),
+        );
+      });
+
+      await waitFor(() => expect(fakePort.transcribe).toHaveBeenCalledTimes(1));
+      expect(fakePort.transcribe).toHaveBeenCalledWith("WAV_DATA", {
+        vocabulary: ["Ferryx", "voice-stt", "feat/voice-local-stt", "Agent Chat"],
+      });
+      await waitFor(() =>
+        expect((screen.getByTestId("chat-composer-textarea") as HTMLTextAreaElement).value).toBe(
+          "run the unit tests",
+        ),
+      );
+      // Dictation lands in the draft only; user reviews and presses Enter explicitly.
+      expect(h.submit).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("honors an explicit caller hostStt override instead of probing desktopVoicePort", async () => {
+    const defaultPortSpy = vi.spyOn(voiceCallPortModule, "desktopVoicePort");
+    try {
+      const customPort = {
+        status: vi.fn(async () => ({
+          available: true,
+          reason: null,
+          sttSource: "key" as const,
+          speakAvailable: false,
+          speakReason: null,
+          sttModel: "whisper-1",
+          ttsModel: null,
+          ttsVoice: "alloy",
+          sampleRate: 16_000,
+          channels: 1,
+          maxUtteranceMs: 30_000,
+          minSpeechMs: 400,
+          silenceMs: 700,
+        })),
+        record: vi.fn(async () => "CUSTOM_WAV"),
+        stopRecording: vi.fn(),
+        transcribe: vi.fn(async () => "custom transcript"),
+      };
+      const customTranscribe = vi.fn(async () => "custom transcript");
+      const s = session();
+      render(
+        <DesktopChatPane
+          session={s}
+          visible
+          onViewTerminal={vi.fn()}
+          transport={desktopChatTransportFrom(handlers())}
+          identity={{ hostId: "local" }}
+          pollMs={0}
+          hostStt={{ port: customPort, enabled: true, transcribe: customTranscribe }}
+        />,
+      );
+
+      fireEvent.click(await screen.findByTestId("dictation-mic-button"));
+      await waitFor(() => expect(customTranscribe).toHaveBeenCalledTimes(1));
+      expect((screen.getByTestId("chat-composer-textarea") as HTMLTextAreaElement).value).toBe(
+        "custom transcript",
+      );
+    } finally {
+      defaultPortSpy.mockRestore();
+    }
   });
 });
