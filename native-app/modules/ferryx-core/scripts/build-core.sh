@@ -13,10 +13,9 @@ generator="$PWD/../../node_modules/uniffi-bindgen-react-native"
 cp scripts/ubrn.Cargo.lock "$generator/Cargo.lock"
 ubrn() { cargo run --locked --quiet --manifest-path "$generator/crates/ubrn_cli/Cargo.toml" -- "$@"; }
 NDK_VERSION=27.1.12297006
-# The root workspace's size profile: this library is most of what a phone downloads for the module.
-PROFILE=release-headless
+PROFILE=release-phone
 # The generator reads the interface from the library's symbols; the app build strips them later.
-export CARGO_PROFILE_RELEASE_HEADLESS_STRIP=false
+export CARGO_PROFILE_RELEASE_PHONE_STRIP=false
 # A phone target cannot link the build machine's OpenSSL, which scripts/build-remote.sh asks for.
 unset OPENSSL_NO_VENDOR
 

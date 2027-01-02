@@ -115,7 +115,7 @@ strip = "symbols"
 strip = "none"
 
 # Size profile of the thin static-musl headless Linux CLI (`ferryx-cli-linux-amd64-headless`,
-# `ferryx-cli-linux-arm64`) and of the phone app's Rust core (native-app/modules/ferryx-core).
+# `ferryx-cli-linux-arm64`).
 # Keeps `panic = "unwind"` because `crates/ferryx-native-vt` relies on `std::panic::catch_unwind`
 # across `libghostty-vt` C callbacks so malformed Kitty PNG input cannot crash the daemon.
 [profile.release-headless]
@@ -126,6 +126,26 @@ codegen-units = 1
 strip = "symbols"
 
 [profile.release-headless.build-override]
+strip = "none"
+
+# The phone app's Rust core (native-app/modules/ferryx-core): most of what a phone downloads is this
+# library. What encrypts every byte of a connection stays fast.
+[profile.release-phone]
+inherits = "release-headless"
+opt-level = "z"
+
+[profile.release-phone.package]
+aes.opt-level = 3
+blake2.opt-level = 3
+chacha20.opt-level = 3
+curve25519-dalek.opt-level = 3
+ghash.opt-level = 3
+poly1305.opt-level = 3
+polyval.opt-level = 3
+ring.opt-level = 3
+sha2.opt-level = 3
+
+[profile.release-phone.build-override]
 strip = "none"
 
 # Xcode 27.1 applies the same strip to proc-macro dylibs in dev and test
