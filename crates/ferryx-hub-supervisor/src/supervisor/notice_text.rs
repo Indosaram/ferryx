@@ -255,7 +255,7 @@ fn words(
         Some(BlockRef::ImpossibleWait { goal, .. }) => format!(" ({goal})"),
         _ => String::new(),
     };
-    let (headline, next, offered) = match kind {
+    let (headline, next, offered): (String, String, &'static [OwnerAction]) = match kind {
         BlockKind::OwnerPause => (
             text("일시 중지했어요", "Paused"),
             text(
@@ -588,15 +588,31 @@ mod tests {
             // The text does not offer "delivered".
             (UnknownSend, None, &[Resend, Cancel]),
             (OwnerDecision, None, approve),
-            (OwnerDecision, Some(BlockRef::Code("CODE".to_owned())), approve),
-            (OwnerDecision, Some(BlockRef::RemoteHostUnmapped), &[MapHost, Cancel]),
+            (
+                OwnerDecision,
+                Some(BlockRef::Code("CODE".to_owned())),
+                approve,
+            ),
+            (
+                OwnerDecision,
+                Some(BlockRef::RemoteHostUnmapped),
+                &[MapHost, Cancel],
+            ),
             (OwnerDecision, Some(BlockRef::NothingToSend), correct),
             (OwnerDecision, Some(BlockRef::InstructionTooLong), correct),
-            (OwnerDecision, Some(BlockRef::DependencyFailed(None)), approve),
+            (
+                OwnerDecision,
+                Some(BlockRef::DependencyFailed(None)),
+                approve,
+            ),
             (OwnerDecision, Some(impossible), approve),
             (OwnerDecision, Some(BlockRef::ObservedEnded), approve),
             // Approving runs the staged fix; the text offers no correction.
-            (OwnerDecision, Some(BlockRef::PublishApproval), &[Approve, Cancel]),
+            (
+                OwnerDecision,
+                Some(BlockRef::PublishApproval),
+                &[Approve, Cancel],
+            ),
             (WorkerQuestion, Some(request), &[Answer, Cancel]),
             (WorkerQuestion, None, correct),
             (LimitReached, None, retry),

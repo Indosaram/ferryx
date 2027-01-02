@@ -817,7 +817,9 @@ async fn a_stale_check_is_named_as_broken() {
     ] {
         let db = Db::new().await;
         let goal = db.admit(1, &Admit::default()).await;
-        testkit::put(&db.pool, &goal, phase, &[]).await.expect("put");
+        testkit::put(&db.pool, &goal, phase, &[])
+            .await
+            .expect("put");
         let mut conn = db.pool.acquire().await.expect("conn");
         assert_eq!(store::broken_rules(&mut conn).await.expect("rules"), []);
         sqlx::query(sql).execute(&mut *conn).await.expect("update");
@@ -825,6 +827,9 @@ async fn a_stale_check_is_named_as_broken() {
         let broken = store::broken_rules(&mut conn).await.expect("rules");
 
         assert_eq!(broken.len(), 1, "{broken:?}");
-        assert_eq!((broken[0].goal_id.as_str(), broken[0].rule), (goal.as_str(), rule));
+        assert_eq!(
+            (broken[0].goal_id.as_str(), broken[0].rule),
+            (goal.as_str(), rule)
+        );
     }
 }

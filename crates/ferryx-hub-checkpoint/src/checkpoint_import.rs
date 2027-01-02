@@ -3383,7 +3383,10 @@ mod tests {
             converted(&pool, G3).await,
             goal_is("checking", "awaiting_owner", &["owner_decision"])
         );
-        assert_eq!(converted(&pool, G4).await, goal_is("done", "completed", &[]));
+        assert_eq!(
+            converted(&pool, G4).await,
+            goal_is("done", "completed", &[])
+        );
 
         let revocations = Revocations::default();
         let context = Context {

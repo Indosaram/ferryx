@@ -14,8 +14,8 @@ use sqlx::SqliteConnection;
 use tokio::sync::oneshot;
 
 use super::{RunQueue, RUN_NEEDS_ANSWER};
-use crate::supervisor::notice_text::{question_words, without_secrets, OpenQuestion, QUESTION_KEY};
 use crate::storage::WriteTx;
+use crate::supervisor::notice_text::{question_words, without_secrets, OpenQuestion, QUESTION_KEY};
 use crate::supervisor::{work_apply, SupervisorError, SupervisorGoal};
 
 /// Request id prefix of a command's question; its key is `<goal key>#<request id>`.

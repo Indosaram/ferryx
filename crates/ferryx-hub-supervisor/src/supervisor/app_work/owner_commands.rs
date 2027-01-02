@@ -119,18 +119,21 @@ pub(super) async fn ownership_turn(
         })?;
     let (action, done) = match command {
         OwnershipCommand::Pause => {
-            let work = work_apply::load(pool, &goal_id)
-                .await
-                .map_err(|error| AdmissionError::Refused {
+            let work = work_apply::load(pool, &goal_id).await.map_err(|error| {
+                AdmissionError::Refused {
                     code: error.code(),
                     message: error.to_string(),
-                })?;
+                }
+            })?;
             if work.has_block(BlockKind::OwnerPause) {
                 return Ok(SubmitOutcome::Conversational {
                     reason: format!("Goal {goal_id} of session {session} is already paused."),
                 });
             }
-            ("pause", "paused: nothing is sent or checked until you resume it")
+            (
+                "pause",
+                "paused: nothing is sent or checked until you resume it",
+            )
         }
         OwnershipCommand::Resume => {
             if goal.run_state != RunState::Paused {

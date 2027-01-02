@@ -120,13 +120,8 @@ pub async fn apply_lane_action(
     };
     // A lane the supervisor owns changes only through the supervisor; the UPDATE itself
     // refuses it, also when it was adopted a moment ago.
-    match crate::lanes::state::transition_unless_supervised(
-        pool,
-        lane_key,
-        target,
-        Some(&reason),
-    )
-    .await
+    match crate::lanes::state::transition_unless_supervised(pool, lane_key, target, Some(&reason))
+        .await
     {
         Ok(true) => {}
         Ok(false) => return Err(supervisor_owned()),

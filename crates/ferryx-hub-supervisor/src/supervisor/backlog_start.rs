@@ -676,9 +676,17 @@ mod tests {
         let (item_id, goal_id) = started_item(&pool, &rt).await;
         let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
         let cause = request::CancelCause::Owner;
-        request::cancel_goal(&pool, &rt, &goal, goal.revision, cause, "cancelled by owner", None)
-            .await
-            .unwrap();
+        request::cancel_goal(
+            &pool,
+            &rt,
+            &goal,
+            goal.revision,
+            cause,
+            "cancelled by owner",
+            None,
+        )
+        .await
+        .unwrap();
 
         tick(&pool, &rt).await.unwrap();
         let closed = backlog::get(&pool, &item_id).await.unwrap().unwrap();

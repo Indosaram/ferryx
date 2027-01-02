@@ -6357,8 +6357,7 @@ mod hub_turn_store_restart {
     const KEPT: u64 = 512;
 
     fn turn_store(dir: &std::path::Path) -> TurnResultStore {
-        TurnResultStore::open(dir.join("turn-results.v1.json"))
-            .expect("turn store")
+        TurnResultStore::open(dir.join("turn-results.v1.json")).expect("turn store")
     }
 
     /// Types into the daemon's pane and never answers: the hub stops while it waits.
@@ -6426,16 +6425,10 @@ mod hub_turn_store_restart {
 
     /// One admitted goal whose owner chose the pane `PANE`.
     async fn admitted(pool: &sqlx::SqlitePool) -> String {
-        let (identity, project, _) = provision_owner(
-            pool,
-            "owner",
-            "project",
-            "repo",
-            LOCAL_HOST_ID,
-            "/tmp/.git",
-        )
-        .await
-        .expect("owner");
+        let (identity, project, _) =
+            provision_owner(pool, "owner", "project", "repo", LOCAL_HOST_ID, "/tmp/.git")
+                .await
+                .expect("owner");
         let request = AdmitRequest {
             supervisor_id: identity.supervisor_id,
             owner_principal: "owner".to_owned(),
