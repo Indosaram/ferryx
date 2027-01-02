@@ -107,6 +107,7 @@ export function createAgentSendDelayController(
           ...state,
           value: AGENT_SEND_DELAY_DEFAULT,
           loading: false,
+          saving: false,
         };
         notify();
       }

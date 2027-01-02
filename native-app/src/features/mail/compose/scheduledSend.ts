@@ -141,7 +141,7 @@ export function createScheduledSendPromptController(
   let dismissedIds = new Set<string>();
   let tappedId: string | null = null;
   let busy = false;
-  let pickerOpen = false;
+  let pickerTargetId: string | null = null;
   let permissionWarned = false;
   let disposed = false;
 
@@ -159,6 +159,15 @@ export function createScheduledSendPromptController(
     return candidates[0] ?? null;
   };
 
+  const findPickerTarget = (): SendLaterItem | null => {
+    if (!visible || pickerTargetId === null || dismissedIds.has(pickerTargetId)) return null;
+    const { waiting, due } = ports.due.get();
+    if (tappedId === pickerTargetId) {
+      return waiting.find((item) => item.id === pickerTargetId) ?? null;
+    }
+    return due.find((item) => item.id === pickerTargetId) ?? null;
+  };
+
   const buildSnapshot = (): ScheduledSendPromptState => {
     const current = selectCurrent();
     return {
@@ -167,7 +176,7 @@ export function createScheduledSendPromptController(
       hasLastError: Boolean(current?.last_error),
       canHandOff: Boolean(current && computer && eligibleAccounts.has(current.account_id)),
       busy,
-      pickerOpen,
+      pickerOpen: pickerTargetId !== null,
       dismissedIds: new Set(dismissedIds),
       tappedId,
     };
@@ -177,6 +186,9 @@ export function createScheduledSendPromptController(
 
   const recompute = () => {
     if (disposed) return;
+    if (!busy && pickerTargetId !== null && !findPickerTarget()) {
+      pickerTargetId = null;
+    }
     const { allowed } = ports.due.get();
     if (!allowed && !permissionWarned) {
       permissionWarned = true;
@@ -188,24 +200,26 @@ export function createScheduledSendPromptController(
 
   const stopDue = ports.due.subscribe(recompute);
 
-  const runAction = async <T>(work: (current: SendLaterItem) => Promise<T>): Promise<T | null> => {
+  const runAction = async <T>(
+    work: (current: SendLaterItem) => Promise<T>,
+    target: SendLaterItem | null = selectCurrent(),
+  ): Promise<T | null> => {
     // Synchronous double-tap guard (Contract §6b).
     if (disposed || busy) return null;
-    const current = selectCurrent();
-    if (!current) return null;
+    if (!target) return null;
 
     busy = true;
     recompute();
     try {
-      return await work(current);
+      return await work(target);
     } catch (error) {
       const err = mailError(error);
       ports.onNotice?.({ kind: "error", code: err.code, message: err.message });
       return null;
     } finally {
-      busy = false;
       permissionWarned = false; // Mirrors resetting `warnedRef` on `SCHEDULE_CHANGED_EVENT`.
-      await ports.due.refresh();
+      await ports.due.refresh().catch(() => undefined);
+      busy = false;
       recompute();
     }
   };
@@ -232,14 +246,16 @@ export function createScheduledSendPromptController(
     },
 
     openPicker() {
-      if (busy || !selectCurrent()) return;
-      pickerOpen = true;
+      if (busy) return;
+      const current = selectCurrent();
+      if (!current) return;
+      pickerTargetId = current.id;
       recompute();
     },
 
     closePicker() {
       if (busy) return;
-      pickerOpen = false;
+      pickerTargetId = null;
       recompute();
     },
 
@@ -268,15 +284,23 @@ export function createScheduledSendPromptController(
     },
 
     async reschedule(scheduledAtIso) {
+      const target = pickerTargetId !== null ? findPickerTarget() : selectCurrent();
+      if (!target) {
+        if (pickerTargetId !== null) {
+          pickerTargetId = null;
+          recompute();
+        }
+        return;
+      }
       await runAction(async (current) => {
         const answer = parseSendLaterChange(
           await ports.transport.rescheduleScheduledSend(current.id, scheduledAtIso),
         );
-        pickerOpen = false;
+        pickerTargetId = null;
         if (!answer.changed) {
           ports.onNotice?.({ kind: "undoTooLate" });
         }
-      });
+      }, target);
     },
 
     async cancel() {
@@ -297,7 +321,7 @@ export function createScheduledSendPromptController(
       if (!current) return;
       dismissedIds.add(current.id);
       if (tappedId === current.id) tappedId = null;
-      pickerOpen = false;
+      pickerTargetId = null;
       recompute();
     },
 

@@ -61,6 +61,8 @@ export function SignaturesScreen({
   const mountedRef = useRef(true);
   const hasLoadedRef = useRef(false);
   const loadRequestIdRef = useRef(0);
+  const savingRef = useRef(false);
+  const deletingRef = useRef(false);
   const editorFlushRef = useRef<(() => RichTextEditorFlushResult) | null>(null);
   const sanitizedHtmlCacheRef = useRef<ReadonlyMap<string, string>>(new Map());
 
@@ -159,14 +161,14 @@ export function SignaturesScreen({
   }, []);
 
   const cancelEdit = useCallback(() => {
-    if (saving) return;
+    if (savingRef.current || saving) return;
     setEditingSig(null);
     setHasPendingBodyEdit(false);
     setError(null);
   }, [saving]);
 
   const saveSignature = useCallback(async () => {
-    if (saving || !editingSig) return;
+    if (savingRef.current || deletingRef.current || saving || !editingSig) return;
     if (isOffline) {
       setError("You are offline. Reconnect to save signature changes.");
       return;
@@ -184,6 +186,7 @@ export function SignaturesScreen({
       return;
     }
 
+    savingRef.current = true;
     setSaving(true);
     setError(null);
     try {
@@ -208,6 +211,7 @@ export function SignaturesScreen({
       if (!mountedRef.current) return;
       setError("Could not save the signature. Please try again.");
     } finally {
+      savingRef.current = false;
       if (mountedRef.current) {
         setSaving(false);
       }
@@ -217,11 +221,12 @@ export function SignaturesScreen({
   const handleDelete = useCallback(
     async (sig: MailSignature) => {
       // Double-tap guard, try/catch, and mount check (fixes Section 5 Defect #3).
-      if (deletingId !== null || saving) return;
+      if (deletingRef.current || savingRef.current || deletingId !== null || saving) return;
       if (isOffline) {
         setError("You are offline. Reconnect to delete a signature.");
         return;
       }
+      deletingRef.current = true;
       setDeletingId(sig.id);
       setError(null);
       try {
@@ -249,6 +254,7 @@ export function SignaturesScreen({
         if (!mountedRef.current) return;
         setError("Could not delete the signature. Please try again.");
       } finally {
+        deletingRef.current = false;
         if (mountedRef.current) {
           setDeletingId(null);
         }
