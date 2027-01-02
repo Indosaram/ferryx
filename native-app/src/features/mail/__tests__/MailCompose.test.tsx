@@ -1,4 +1,4 @@
-import { act, fireEvent, render, waitFor } from "@testing-library/react-native";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
 import { type ComponentType, createRef, type ReactNode, useEffect, useRef } from "react";
 import { Text as RNText, TextInput } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
@@ -62,6 +62,11 @@ function FakeHtmlPreview({ html, testID, accessibilityLabel }: HtmlPreviewProps)
   );
 }
 
+type PendingGetHtml = {
+  readonly html: string;
+  readonly resolve: (value: string) => void;
+};
+
 type FakeSurfaceControls = {
   commands: RichTextEditorCommands;
   setLinkSpy: jest.Mock<void, [string]>;
@@ -70,13 +75,19 @@ type FakeSurfaceControls = {
   undoSpy: jest.Mock<void, []>;
   redoSpy: jest.Mock<void, []>;
   setHtmlSpy: jest.Mock<void, [string]>;
+  pendingGetHtmlCount: () => number;
+  resolveNextGetHtml: (overrideHtml?: string) => boolean;
 };
 
-function createFakeEditorSurface(initialLinkHref: string | null = null): {
+function createFakeEditorSurface(
+  initialLinkHref: string | null = null,
+  options?: { readonly deferGetHtml?: boolean },
+): {
   Surface: ComponentType<RichTextEditorSurfaceProps>;
   controls: FakeSurfaceControls;
 } {
   let currentHtml = "";
+  const pendingGetHtml: PendingGetHtml[] = [];
   const setLinkSpy = jest.fn<void, [string]>();
   const unsetLinkSpy = jest.fn<void, []>();
   const insertImageSpy = jest.fn<void, [{ readonly src: string; readonly alt: string }]>();
@@ -100,7 +111,15 @@ function createFakeEditorSurface(initialLinkHref: string | null = null): {
     unsetLink: unsetLinkSpy,
     insertImage: insertImageSpy,
     focusEnd: jest.fn(),
-    getHtml: () => currentHtml,
+    getHtml: () => {
+      if (options?.deferGetHtml) {
+        const snapshot = currentHtml;
+        return new Promise<string>((resolve) => {
+          pendingGetHtml.push({ html: snapshot, resolve });
+        });
+      }
+      return Promise.resolve(currentHtml);
+    },
     setHtml: setHtmlSpy,
   };
 
@@ -145,6 +164,13 @@ function createFakeEditorSurface(initialLinkHref: string | null = null): {
       undoSpy,
       redoSpy,
       setHtmlSpy,
+      pendingGetHtmlCount: () => pendingGetHtml.length,
+      resolveNextGetHtml: (overrideHtml?: string) => {
+        const next = pendingGetHtml.shift();
+        if (!next) return false;
+        next.resolve(overrideHtml ?? next.html);
+        return true;
+      },
     },
   };
 }
@@ -351,6 +377,7 @@ describe("RichTextComposer", () => {
       <RichTextComposer
         content="<p>Hello</p>"
         onChange={jest.fn()}
+        sanitizeEmailHtml={sanitizeEmailHtml}
         EditorSurface={Surface}
         pickInlineImage={pickInlineImage}
       />,
@@ -383,6 +410,7 @@ describe("RichTextComposer", () => {
         content=""
         onChange={jest.fn()}
         mobile
+        sanitizeEmailHtml={sanitizeEmailHtml}
         EditorSurface={Surface}
         pickInlineImage={pickInlineImage}
         onImageTooLarge={onImageTooLarge}
@@ -407,7 +435,7 @@ describe("RichTextComposer", () => {
     const { Surface, controls } = createFakeEditorSurface();
     const onChange = jest.fn<void, [string]>();
     const onPendingEdit = jest.fn<void, []>();
-    const flushRef = createRef<(() => RichTextEditorFlushResult) | null>();
+    const flushRef = createRef<(() => Promise<RichTextEditorFlushResult>) | null>();
 
     const { getByTestId, rerender } = await render(
       <RichTextComposer
@@ -415,6 +443,7 @@ describe("RichTextComposer", () => {
         onChange={onChange}
         onPendingEdit={onPendingEdit}
         flushRef={flushRef}
+        sanitizeEmailHtml={sanitizeEmailHtml}
         EditorSurface={Surface}
         pickInlineImage={jest.fn(async () => null)}
       />,
@@ -431,6 +460,7 @@ describe("RichTextComposer", () => {
         onChange={onChange}
         onPendingEdit={onPendingEdit}
         flushRef={flushRef}
+        sanitizeEmailHtml={sanitizeEmailHtml}
         EditorSurface={Surface}
         pickInlineImage={jest.fn(async () => null)}
       />,
@@ -442,6 +472,86 @@ describe("RichTextComposer", () => {
       jest.advanceTimersByTime(RICH_TEXT_DEBOUNCE_MS);
     });
     expect(onChange).toHaveBeenCalledWith("<p>Typed locally</p>");
+  });
+
+  it("sanitizes HTML entering the editor on mount and external updates", async () => {
+    const { Surface, controls } = createFakeEditorSurface();
+    const { rerender } = await render(
+      <RichTextComposer
+        content="<script>alert(1)</script><p>Hello</p>"
+        onChange={jest.fn()}
+        sanitizeEmailHtml={sanitizeEmailHtml}
+        EditorSurface={Surface}
+        pickInlineImage={jest.fn(async () => null)}
+      />,
+      { wrapper: TestProviders },
+    );
+
+    expect(screen.getByTestId("rich-text-surface").props.defaultValue).toBe("<p>Hello</p>");
+
+    await rerender(
+      <RichTextComposer
+        content="<script>evil()</script><p>Updated</p>"
+        onChange={jest.fn()}
+        sanitizeEmailHtml={sanitizeEmailHtml}
+        EditorSurface={Surface}
+        pickInlineImage={jest.fn(async () => null)}
+      />,
+    );
+
+    expect(controls.setHtmlSpy).toHaveBeenCalledWith("<p>Updated</p>");
+  });
+
+  it("ignores an async flush that resolves after newer typing or after unmount", async () => {
+    const { Surface, controls } = createFakeEditorSurface(null, { deferGetHtml: true });
+    const onChange = jest.fn<void, [string]>();
+    const flushRef = createRef<(() => Promise<RichTextEditorFlushResult>) | null>();
+
+    const { unmount } = await render(
+      <RichTextComposer
+        content="<p>Start</p>"
+        onChange={onChange}
+        flushRef={flushRef}
+        sanitizeEmailHtml={sanitizeEmailHtml}
+        EditorSurface={Surface}
+        pickInlineImage={jest.fn(async () => null)}
+      />,
+      { wrapper: TestProviders },
+    );
+
+    // Settle initial getHtml from handleReady.
+    await act(async () => {
+      controls.resolveNextGetHtml();
+    });
+
+    await fireEvent.changeText(screen.getByTestId("rich-text-surface"), "<p>First</p>");
+    const staleFlush = flushRef.current?.();
+    expect(controls.pendingGetHtmlCount()).toBe(1);
+
+    // User types newer text before the flush's getHtml resolves.
+    await fireEvent.changeText(screen.getByTestId("rich-text-surface"), "<p>Second</p>");
+    await act(async () => {
+      jest.advanceTimersByTime(RICH_TEXT_DEBOUNCE_MS);
+    });
+    expect(onChange).toHaveBeenCalledWith("<p>Second</p>");
+
+    await act(async () => {
+      controls.resolveNextGetHtml("<p>First</p>");
+      await staleFlush;
+    });
+    expect(onChange).not.toHaveBeenCalledWith("<p>First</p>");
+
+    // Flush resolving after unmount must not emit.
+    await fireEvent.changeText(screen.getByTestId("rich-text-surface"), "<p>After unmount</p>");
+    const unmountFlush = flushRef.current?.();
+    expect(controls.pendingGetHtmlCount()).toBe(1);
+
+    await unmount();
+    await act(async () => {
+      controls.resolveNextGetHtml("<p>After unmount</p>");
+      await unmountFlush;
+    });
+    expect(onChange).not.toHaveBeenCalledWith("<p>After unmount</p>");
   });
 });
 
@@ -464,6 +574,7 @@ describe("MailComposeScreen", () => {
         onRecipientsChange={jest.fn()}
         bodyHtml=""
         onBodyHtmlChange={jest.fn()}
+        sanitizeEmailHtml={sanitizeEmailHtml}
         parseRecipients={parseRecipients}
         searchApi={baseSearchApi}
         EditorSurface={Surface}
@@ -484,6 +595,7 @@ describe("MailComposeScreen", () => {
         onRecipientsChange={jest.fn()}
         bodyHtml=""
         onBodyHtmlChange={jest.fn()}
+        sanitizeEmailHtml={sanitizeEmailHtml}
         parseRecipients={parseRecipients}
         searchApi={baseSearchApi}
         EditorSurface={Surface}
@@ -504,6 +616,7 @@ describe("MailComposeScreen", () => {
         onRecipientsChange={jest.fn()}
         bodyHtml=""
         onBodyHtmlChange={jest.fn()}
+        sanitizeEmailHtml={sanitizeEmailHtml}
         parseRecipients={parseRecipients}
         searchApi={baseSearchApi}
         EditorSurface={Surface}
@@ -512,6 +625,51 @@ describe("MailComposeScreen", () => {
       { wrapper: TestProviders },
     );
     expect(emptyView.getByText("No mail account selected")).toBeTruthy();
+  });
+
+  it("waits for async flush before saving draft and ignores double-taps while flushing", async () => {
+    const { Surface, controls } = createFakeEditorSurface(null, { deferGetHtml: true });
+    const onFlushDraft = jest.fn<void, [RichTextEditorFlushResult]>();
+
+    await render(
+      <MailComposeScreen
+        status="ready"
+        isOffline={false}
+        accountId="acc-1"
+        recipientsValue=""
+        onRecipientsChange={jest.fn()}
+        bodyHtml="<p>Initial</p>"
+        onBodyHtmlChange={jest.fn()}
+        onFlushDraft={onFlushDraft}
+        sanitizeEmailHtml={sanitizeEmailHtml}
+        parseRecipients={parseRecipients}
+        searchApi={baseSearchApi}
+        EditorSurface={Surface}
+        pickInlineImage={jest.fn(async () => null)}
+      />,
+      { wrapper: TestProviders },
+    );
+
+    await act(async () => {
+      controls.resolveNextGetHtml();
+    });
+
+    await fireEvent.changeText(screen.getByTestId("rich-text-surface"), "<p>Draft body</p>");
+    const saveDraftBtn = screen.getByTestId("compose-flush-draft");
+    await fireEvent.press(saveDraftBtn);
+    await fireEvent.press(saveDraftBtn);
+
+    expect(onFlushDraft).not.toHaveBeenCalled();
+    expect(controls.pendingGetHtmlCount()).toBe(1);
+
+    await act(async () => {
+      controls.resolveNextGetHtml("<p>Draft body</p>");
+    });
+
+    await waitFor(() => {
+      expect(onFlushDraft).toHaveBeenCalledTimes(1);
+    });
+    expect(onFlushDraft).toHaveBeenCalledWith({ html: "<p>Draft body</p>", hadPendingEdit: true });
   });
 });
 
@@ -647,5 +805,66 @@ describe("SignaturesScreen", () => {
     );
 
     expect(sanitizeSpy).toHaveBeenCalledTimes(callsAfterInitialLoad);
+  });
+
+  it("waits for async flush before saving signature and guards double-taps during flush", async () => {
+    const { Surface, controls } = createFakeEditorSurface(null, { deferGetHtml: true });
+    const upsertSignature = jest.fn<
+      ReturnType<MailSignaturesApi["upsertSignature"]>,
+      Parameters<MailSignaturesApi["upsertSignature"]>
+    >(async () => ({ ok: true }));
+    const api: MailSignaturesApi = {
+      listSignatures: jest.fn(async () => ({ ok: true, signatures: [] })),
+      upsertSignature,
+      deleteSignature: jest.fn(async () => ({ ok: true })),
+    };
+
+    await render(
+      <SignaturesScreen
+        isOffline={false}
+        api={api}
+        sanitizeEmailHtml={sanitizeEmailHtml}
+        htmlToPlainText={htmlToPlainText}
+        confirmDelete={jest.fn(async () => false)}
+        EditorSurface={Surface}
+        HtmlPreview={FakeHtmlPreview}
+        pickInlineImage={jest.fn(async () => null)}
+      />,
+      { wrapper: TestProviders },
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("add-signature-button")).toBeTruthy();
+    });
+
+    await fireEvent.press(screen.getByTestId("add-signature-button"));
+    await act(async () => {
+      controls.resolveNextGetHtml();
+    });
+
+    await fireEvent.changeText(screen.getByTestId("signature-name-input"), "Work");
+    await fireEvent.changeText(screen.getByTestId("rich-text-surface"), "<p>Async Sig</p>");
+
+    const saveBtn = screen.getByTestId("signature-save-button");
+    await fireEvent.press(saveBtn);
+    await fireEvent.press(saveBtn);
+
+    expect(upsertSignature).not.toHaveBeenCalled();
+    expect(controls.pendingGetHtmlCount()).toBe(1);
+
+    await act(async () => {
+      controls.resolveNextGetHtml("<p>Async Sig</p>");
+    });
+
+    await waitFor(() => {
+      expect(upsertSignature).toHaveBeenCalledTimes(1);
+    });
+    expect(upsertSignature).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: "Work",
+        body_html: "<p>Async Sig</p>",
+        body_text: "Async Sig",
+      }),
+    );
   });
 });

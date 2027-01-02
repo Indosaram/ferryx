@@ -1,4 +1,4 @@
-import { useCallback, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { StyleSheet, useWindowDimensions, View } from "react-native";
 
 import { Button } from "../../ui/Button";
@@ -39,6 +39,7 @@ export function MailComposeScreen({
   hasUnsavedEdits = false,
   autoFocusBody = false,
   mobile = true,
+  sanitizeEmailHtml,
   parseRecipients,
   searchApi,
   EditorSurface,
@@ -46,12 +47,35 @@ export function MailComposeScreen({
   testID = "mail-compose-screen",
 }: MailComposeScreenProps) {
   const largeText = useWindowDimensions().fontScale >= LARGE_TEXT;
-  const internalFlushRef = useRef<(() => RichTextEditorFlushResult) | null>(null);
+  const internalFlushRef = useRef<(() => Promise<RichTextEditorFlushResult>) | null>(null);
   const activeFlushRef = flushRef ?? internalFlushRef;
+  const mountedRef = useRef(true);
+  const flushingRef = useRef(false);
+  const [flushing, setFlushing] = useState(false);
 
-  const handleFlushDraft = useCallback(() => {
-    const flushed = activeFlushRef.current?.() ?? { html: bodyHtml, hadPendingEdit: false };
-    onFlushDraft?.(flushed);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const handleFlushDraft = useCallback(async () => {
+    if (flushingRef.current) return;
+    flushingRef.current = true;
+    setFlushing(true);
+    try {
+      const flushed = activeFlushRef.current
+        ? await activeFlushRef.current()
+        : { html: bodyHtml, hadPendingEdit: false };
+      if (!mountedRef.current) return;
+      onFlushDraft?.(flushed);
+    } finally {
+      flushingRef.current = false;
+      if (mountedRef.current) {
+        setFlushing(false);
+      }
+    }
   }, [activeFlushRef, bodyHtml, onFlushDraft]);
 
   if (status === "loading") {
@@ -118,6 +142,7 @@ export function MailComposeScreen({
           autoFocus={autoFocusBody}
           mobile={mobile}
           isOffline={isOffline}
+          sanitizeEmailHtml={sanitizeEmailHtml}
           EditorSurface={EditorSurface}
           pickInlineImage={pickInlineImage}
         />
@@ -128,8 +153,9 @@ export function MailComposeScreen({
               testID="compose-flush-draft"
               kind="secondary"
               wide
+              busy={flushing}
               label={hasUnsavedEdits ? "Save draft changes" : "Save draft"}
-              onPress={handleFlushDraft}
+              onPress={() => void handleFlushDraft()}
             />
           </View>
         ) : null}

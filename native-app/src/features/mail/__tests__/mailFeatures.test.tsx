@@ -1,4 +1,4 @@
-import { act, fireEvent, render, waitFor } from "@testing-library/react-native";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react-native";
 import { type ReactElement, type ReactNode, useRef } from "react";
 import * as ReactNative from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
@@ -6,7 +6,7 @@ import { SafeAreaProvider } from "react-native-safe-area-context";
 import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
 import { AgentSendDelayScreen } from "../AgentSendDelayScreen";
 import { AttachmentsSheet } from "../AttachmentsSheet";
-import { estimateBase64Bytes, isDangerousAttachment, parseAgentSendDelay } from "../attachmentSafety";
+import { estimateBase64Bytes, formatBytes, isDangerousAttachment, parseAgentSendDelay } from "../attachmentSafety";
 import { ScheduleHandoffScreen } from "../ScheduleHandoffScreen";
 import { SchedulePickerSheet } from "../SchedulePickerSheet";
 import { ScheduledSendPromptSheet } from "../ScheduledSendPromptSheet";
@@ -150,9 +150,11 @@ describe("AttachmentsSheet", () => {
   it("requires confirmation before opening a dangerous attachment", async () => {
     const onOpenAttachment = jest.fn();
     const dangerousItem: ComposeAttachment = {
+      id: "att-danger-1",
       filename: "payload.html",
       mime_type: "text/html; charset=utf-8",
-      data: "PGgxPkhlbGxvPC9oMT4=",
+      uri: "file:///tmp/payload.html",
+      size: 14,
     };
 
     const view = await renderWithProviders(
@@ -180,8 +182,8 @@ describe("AttachmentsSheet", () => {
     await waitFor(() => expect(onOpenAttachment).toHaveBeenCalledWith(dangerousItem));
   });
 
-  it("keeps valid files when another file in the same batch fails to read", async () => {
-    const onAddAttachments = jest.fn();
+  it("keeps valid files when another file in the same batch has an empty uri", async () => {
+    const onAddAttachments = jest.fn<void, [readonly ComposeAttachment[]]>();
     const onNotify = jest.fn();
 
     const view = await renderWithProviders(
@@ -191,15 +193,8 @@ describe("AttachmentsSheet", () => {
         loading={false}
         offline={false}
         onPickFiles={jest.fn(async () => [
-          { name: "good.txt", size: 4, mimeType: "text/plain", readBase64: async () => "Z29vZA==" },
-          {
-            name: "bad.txt",
-            size: 4,
-            mimeType: "text/plain",
-            readBase64: async () => {
-              throw new Error("disk error");
-            },
-          },
+          { name: "good.txt", size: 4, mimeType: "text/plain", uri: "file:///tmp/good.txt" },
+          { name: "bad.txt", size: 4, mimeType: "text/plain", uri: "" },
         ])}
         onAddAttachments={onAddAttachments}
         onRemoveAttachment={jest.fn()}
@@ -213,10 +208,65 @@ describe("AttachmentsSheet", () => {
 
     await fireEvent.press(view.getByText("Add files"));
     await waitFor(() => expect(onAddAttachments).toHaveBeenCalledTimes(1));
-    expect(onAddAttachments).toHaveBeenCalledWith([
-      { filename: "good.txt", mime_type: "text/plain", data: "Z29vZA==" },
-    ]);
+    const added = onAddAttachments.mock.calls[0]?.[0] ?? [];
+    expect(added).toHaveLength(1);
+    expect(added[0]).toMatchObject({
+      filename: "good.txt",
+      mime_type: "text/plain",
+      uri: "file:///tmp/good.txt",
+      size: 4,
+    });
+    expect(added[0]?.id.length).toBeGreaterThan(0);
     expect(onNotify).toHaveBeenCalledWith("error", "Could not read one attachment.");
+  });
+
+  it("assigns unique stable ids to picked files and sums file sizes directly", async () => {
+    const onAddAttachments = jest.fn<void, [readonly ComposeAttachment[]]>();
+    const existing: readonly ComposeAttachment[] = [
+      {
+        id: "att-1",
+        filename: "report.pdf",
+        mime_type: "application/pdf",
+        uri: "file:///tmp/report-1.pdf",
+        size: 1024,
+      },
+      {
+        id: "att-2",
+        filename: "report.pdf",
+        mime_type: "application/pdf",
+        uri: "file:///tmp/report-2.pdf",
+        size: 2048,
+      },
+    ];
+
+    await renderWithProviders(
+      <AttachmentsSheet
+        isOpen={true}
+        attachments={existing}
+        loading={false}
+        offline={false}
+        onPickFiles={jest.fn(async () => [
+          { name: "a.txt", size: 10, mimeType: "text/plain", uri: "file:///tmp/a1.txt" },
+          { name: "a.txt", size: 20, mimeType: "text/plain", uri: "file:///tmp/a2.txt" },
+        ])}
+        onAddAttachments={onAddAttachments}
+        onRemoveAttachment={jest.fn()}
+        onClearAttachments={jest.fn()}
+        onOpenAttachment={jest.fn()}
+        onClose={jest.fn()}
+        onNotify={jest.fn()}
+        deps={attachmentDeps()}
+      />,
+    );
+
+    const expectedTotal = formatBytes(3072);
+    expect(screen.getByText(new RegExp(`2/10 files .* ${expectedTotal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`))).toBeTruthy();
+
+    await fireEvent.press(screen.getByTestId("add-attachments"));
+    await waitFor(() => expect(onAddAttachments).toHaveBeenCalledTimes(1));
+    const added = onAddAttachments.mock.calls[0]?.[0] ?? [];
+    expect(added).toHaveLength(2);
+    expect(added[0]?.id).not.toBe(added[1]?.id);
   });
 });
 

@@ -63,7 +63,7 @@ export function SignaturesScreen({
   const loadRequestIdRef = useRef(0);
   const savingRef = useRef(false);
   const deletingRef = useRef(false);
-  const editorFlushRef = useRef<(() => RichTextEditorFlushResult) | null>(null);
+  const editorFlushRef = useRef<(() => Promise<RichTextEditorFlushResult>) | null>(null);
   const sanitizedHtmlCacheRef = useRef<ReadonlyMap<string, string>>(new Map());
 
   const loadSignatures = useCallback(async () => {
@@ -174,22 +174,24 @@ export function SignaturesScreen({
       return;
     }
 
-    const flushed = editorFlushRef.current?.();
-    const rawBodyHtml = flushed ? flushed.html : editingSig.body_html;
-    const trimmedName = editingSig.name.trim();
-    const sanitizedHtml = sanitizeEmailHtml(rawBodyHtml);
-    const plainText = htmlToPlainText(sanitizedHtml).trim();
-
-    // Consistent non-empty trimmed name and non-empty plain-text body validation (fixes Defect #2).
-    if (!trimmedName || !plainText) {
-      setError("Please enter both a signature name and signature text.");
-      return;
-    }
-
     savingRef.current = true;
     setSaving(true);
     setError(null);
     try {
+      const flushed = editorFlushRef.current ? await editorFlushRef.current() : undefined;
+      if (!mountedRef.current) return;
+
+      const rawBodyHtml = flushed ? flushed.html : editingSig.body_html;
+      const trimmedName = editingSig.name.trim();
+      const sanitizedHtml = sanitizeEmailHtml(rawBodyHtml);
+      const plainText = htmlToPlainText(sanitizedHtml).trim();
+
+      // Consistent non-empty trimmed name and non-empty plain-text body validation (fixes Defect #2).
+      if (!trimmedName || !plainText) {
+        setError("Please enter both a signature name and signature text.");
+        return;
+      }
+
       const request: MailSignatureUpsertRequest = {
         ...(editingSig.id ? { id: editingSig.id } : {}),
         account_id: editingSig.account_id ?? accountId,
@@ -408,6 +410,7 @@ export function SignaturesScreen({
               editable={!saving}
               isOffline={isOffline}
               placeholder="Write your signature"
+              sanitizeEmailHtml={sanitizeEmailHtml}
               EditorSurface={EditorSurface}
               pickInlineImage={pickInlineImage}
             />

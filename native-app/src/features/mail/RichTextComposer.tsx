@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { StyleSheet, TextInput, useWindowDimensions, View } from "react-native";
 
 import { Button } from "../../ui/Button";
@@ -126,6 +126,7 @@ export function RichTextComposer({
   mobile = true,
   placeholder = "Write your message",
   editable = true,
+  sanitizeEmailHtml,
   EditorSurface,
   pickInlineImage,
   onImageTooLarge,
@@ -133,6 +134,10 @@ export function RichTextComposer({
 }: RichTextComposerProps) {
   const { colors } = useTheme();
   const largeText = useWindowDimensions().fontScale >= LARGE_TEXT;
+  const sanitizedContent = useMemo(
+    () => sanitizeEmailHtml(content),
+    [content, sanitizeEmailHtml],
+  );
 
   const [activeFormats, setActiveFormats] = useState<RichTextActiveFormats>(EMPTY_FORMATS);
   const [linkBarOpen, setLinkBarOpen] = useState(false);
@@ -142,22 +147,45 @@ export function RichTextComposer({
 
   const commandsRef = useRef<RichTextEditorCommands | null>(null);
   const mountedRef = useRef(true);
+  const editVersionRef = useRef(0);
+  const flushSeqRef = useRef(0);
   const pendingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasPendingEditRef = useRef(false);
-  const pendingHtmlRef = useRef(content);
-  const lastEmittedHtmlRef = useRef(content);
+  const pendingHtmlRef = useRef(sanitizedContent);
+  const lastEmittedHtmlRef = useRef(sanitizedContent);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const onPendingEditRef = useRef(onPendingEdit);
   onPendingEditRef.current = onPendingEdit;
 
-  const flush = useCallback((): RichTextEditorFlushResult => {
+  const flush = useCallback(async (): Promise<RichTextEditorFlushResult> => {
     if (pendingTimerRef.current !== null) {
       clearTimeout(pendingTimerRef.current);
       pendingTimerRef.current = null;
     }
     const hadPendingEdit = hasPendingEditRef.current;
-    const latestHtml = commandsRef.current?.getHtml() ?? pendingHtmlRef.current;
+    const versionAtStart = editVersionRef.current;
+    const flushSeq = ++flushSeqRef.current;
+    const commands = commandsRef.current;
+
+    let latestHtml: string;
+    if (commands) {
+      try {
+        latestHtml = await commands.getHtml();
+      } catch {
+        latestHtml = pendingHtmlRef.current;
+      }
+    } else {
+      latestHtml = pendingHtmlRef.current;
+    }
+
+    if (!mountedRef.current) {
+      return { html: pendingHtmlRef.current, hadPendingEdit: false };
+    }
+    if (editVersionRef.current !== versionAtStart || flushSeq !== flushSeqRef.current) {
+      return { html: pendingHtmlRef.current, hadPendingEdit: hasPendingEditRef.current };
+    }
+
     hasPendingEditRef.current = false;
     pendingHtmlRef.current = latestHtml;
 
@@ -183,21 +211,26 @@ export function RichTextComposer({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      flush();
+      if (pendingTimerRef.current !== null) {
+        clearTimeout(pendingTimerRef.current);
+        pendingTimerRef.current = null;
+      }
     };
-  }, [flush]);
+  }, []);
 
   // Sync external content only when no local debounced edit is pending (fixes Section 1 Defect #2).
   useEffect(() => {
     if (hasPendingEditRef.current) return;
-    if (content === lastEmittedHtmlRef.current) return;
-    lastEmittedHtmlRef.current = content;
-    pendingHtmlRef.current = content;
-    commandsRef.current?.setHtml(content);
-  }, [content]);
+    if (sanitizedContent === lastEmittedHtmlRef.current) return;
+    editVersionRef.current += 1;
+    lastEmittedHtmlRef.current = sanitizedContent;
+    pendingHtmlRef.current = sanitizedContent;
+    commandsRef.current?.setHtml(sanitizedContent);
+  }, [sanitizedContent]);
 
   const handleHtmlChange = useCallback(
     (nextHtml: string) => {
+      editVersionRef.current += 1;
       pendingHtmlRef.current = nextHtml;
       if (debounceMs <= 0) {
         if (pendingTimerRef.current !== null) {
@@ -219,7 +252,7 @@ export function RichTextComposer({
       }
       pendingTimerRef.current = setTimeout(() => {
         pendingTimerRef.current = null;
-        if (!hasPendingEditRef.current) return;
+        if (!mountedRef.current || !hasPendingEditRef.current) return;
         hasPendingEditRef.current = false;
         const htmlToEmit = pendingHtmlRef.current;
         lastEmittedHtmlRef.current = htmlToEmit;
@@ -232,12 +265,28 @@ export function RichTextComposer({
   const handleReady = useCallback(
     (commands: RichTextEditorCommands) => {
       commandsRef.current = commands;
-      if (pendingHtmlRef.current !== commands.getHtml()) {
-        commands.setHtml(pendingHtmlRef.current);
-      }
       if (autoFocus && editable) {
         commands.focusEnd();
       }
+      const expectedHtml = pendingHtmlRef.current;
+      const versionAtReady = editVersionRef.current;
+      void commands
+        .getHtml()
+        .then((surfaceHtml) => {
+          if (
+            !mountedRef.current ||
+            commandsRef.current !== commands ||
+            editVersionRef.current !== versionAtReady
+          ) {
+            return;
+          }
+          if (expectedHtml !== surfaceHtml) {
+            commands.setHtml(expectedHtml);
+          }
+        })
+        .catch(() => {
+          // Ignore surface read errors during initialization.
+        });
     },
     [autoFocus, editable],
   );
@@ -447,7 +496,7 @@ export function RichTextComposer({
       >
         <EditorSurface
           testID="rich-text-surface"
-          initialHtml={content}
+          initialHtml={sanitizedContent}
           placeholder={placeholder}
           autoFocus={autoFocus}
           editable={editable}
@@ -455,7 +504,7 @@ export function RichTextComposer({
           onHtmlChange={handleHtmlChange}
           onActiveFormatsChange={setActiveFormats}
           onBlur={() => {
-            flush();
+            void flush();
           }}
           onReady={handleReady}
         />

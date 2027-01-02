@@ -8,9 +8,16 @@ import { Loading } from "../../ui/Loading";
 import { Row, RowGroup } from "../../ui/Row";
 import { Sheet } from "../../ui/Sheet";
 import { Status } from "../../ui/Status";
-import { estimateBase64Bytes, formatBytes, getMimeType, isDangerousAttachment } from "./attachmentSafety";
+import { formatBytes, getMimeType, isDangerousAttachment } from "./attachmentSafety";
 import type { AttachmentsSheetProps, ComposeAttachment } from "./types";
 import { MAX_FILE_COUNT, MAX_FILE_SIZE, MAX_TOTAL_SIZE } from "./types";
+
+let nextAttachmentIdCounter = 0;
+
+function createAttachmentId(now: () => number): string {
+  nextAttachmentIdCounter += 1;
+  return `att-${now()}-${nextAttachmentIdCounter}`;
+}
 
 /**
  * Manages attachments for a draft: adding, removing, clearing, enforcing size
@@ -79,7 +86,7 @@ export function AttachmentsSheet({
   const maxTotalSize = Math.min(providerSizeLimitBytes ?? MAX_TOTAL_SIZE, MAX_TOTAL_SIZE);
   const maxTotalMb = Math.floor(maxTotalSize / (1024 * 1024));
 
-  const existingTotalBytes = attachments.reduce((sum, item) => sum + estimateBase64Bytes(item.data), 0);
+  const existingTotalBytes = attachments.reduce((sum, item) => sum + item.size, 0);
 
   const handlePick = async () => {
     if (readingRef.current) {
@@ -102,8 +109,14 @@ export function AttachmentsSheet({
       }
 
       let runningTotal = existingTotalBytes;
-      const accepted = [];
+      const added: ComposeAttachment[] = [];
+      let failedCount = 0;
+      const now = deps.now ?? Date.now;
       for (const file of incoming) {
+        if (!file.uri.trim()) {
+          failedCount += 1;
+          continue;
+        }
         if (file.size > maxFileSize) {
           deps.haptic("error");
           onNotify("error", `${file.name} exceeds the file size limit.`);
@@ -115,38 +128,13 @@ export function AttachmentsSheet({
           continue;
         }
         runningTotal += file.size;
-        accepted.push(file);
-      }
-
-      if (accepted.length === 0) return;
-
-      // Use allSettled so one failed file read does not discard valid files (fixes Section 8 defect).
-      const results = await Promise.allSettled(
-        accepted.map(async (file): Promise<ComposeAttachment> => {
-          const raw = await file.readBase64();
-          const commaIndex = raw.indexOf(",");
-          const data = raw.startsWith("data:") && commaIndex !== -1 ? raw.slice(commaIndex + 1) : raw;
-          if (!data) {
-            throw new Error("encode");
-          }
-          return {
-            filename: deps.safeAttachmentName(file.name),
-            mime_type: file.mimeType || getMimeType(file.name),
-            data,
-          };
-        }),
-      );
-
-      if (session !== sessionRef.current) return;
-
-      const added: ComposeAttachment[] = [];
-      let failedCount = 0;
-      for (const result of results) {
-        if (result.status === "fulfilled") {
-          added.push(result.value);
-        } else {
-          failedCount += 1;
-        }
+        added.push({
+          id: createAttachmentId(now),
+          filename: deps.safeAttachmentName(file.name),
+          mime_type: file.mimeType || getMimeType(file.name),
+          uri: file.uri,
+          size: file.size,
+        });
       }
 
       if (failedCount > 0) {
@@ -270,10 +258,10 @@ export function AttachmentsSheet({
                   filename: item.filename,
                   mimeType: item.mime_type,
                 });
-                const sizeLabel = formatBytes(estimateBase64Bytes(item.data));
+                const sizeLabel = formatBytes(item.size);
                 return (
                   <Row
-                    key={`${item.filename}-${index}`}
+                    key={item.id}
                     testID={`attachment-row-${index}`}
                     title={item.filename}
                     detail={item.mime_type}
@@ -289,8 +277,11 @@ export function AttachmentsSheet({
                         label: "Remove",
                         destructive: true,
                         onSelect: () => {
+                          if (pendingDangerous?.id === item.id) {
+                            setPendingDangerous(null);
+                          }
                           deps.haptic("commit");
-                          onRemoveAttachment(index);
+                          onRemoveAttachment(item.id);
                         },
                       },
                     ]}
