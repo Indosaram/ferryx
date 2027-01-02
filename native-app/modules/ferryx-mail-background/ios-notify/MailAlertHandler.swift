@@ -50,7 +50,7 @@ final class MailAlertHandler: NSObject, NotifyMailHandler {
         }
         if kind == "watched-arrived" {
             // The relay's text stands; the app's next sync names the message in the same slot.
-            if finish(shown) { recordWatched(handle) }
+            finish(shown) { self.recordWatched(handle) }
             return true
         }
         DispatchQueue.global(qos: .userInitiated).async { self.check(kind: kind, handle: handle, shown) }
@@ -62,7 +62,7 @@ final class MailAlertHandler: NSObject, NotifyMailHandler {
         if case let .arrival(key, title, body) = result {
             shown.title = title
             shown.body = body
-            if finish(shown) { recordAnnounced(key) }
+            finish(shown) { self.recordAnnounced(key) }
         } else if MailAlert.suppresses(result, kind: kind, filtering: filtering) {
             finish(UNNotificationContent())
         } else {
@@ -93,7 +93,7 @@ final class MailAlertHandler: NSObject, NotifyMailHandler {
         shown.body = text.body
         switch MailAlert.sealedDelivery(announced: environment.isAnnounced(alert.key), filtering: filtering) {
         case .announce:
-            if finish(shown) { recordAnnounced(alert.key) }
+            finish(shown) { self.recordAnnounced(alert.key) }
         case .withdraw:
             finish(UNNotificationContent())
         case .quiet:
@@ -108,7 +108,7 @@ final class MailAlertHandler: NSObject, NotifyMailHandler {
         lock.lock()
         let content = relayContent
         lock.unlock()
-        return content.map(finish) ?? false
+        return content.map { finish($0) } ?? false
     }
 
     private func begin(_ content: UNNotificationContent, _ deliver: @escaping (UNNotificationContent) -> Void) {
@@ -118,14 +118,16 @@ final class MailAlertHandler: NSObject, NotifyMailHandler {
         self.deliver = deliver
     }
 
-    /// Delivers once; false when the other path already did.
+    /// Delivers once; false when the other path already did. iOS may end the process as soon as it
+    /// has the content, so what has to be remembered is written before.
     @discardableResult
-    private func finish(_ content: UNNotificationContent) -> Bool {
+    private func finish(_ content: UNNotificationContent, remembering: () -> Void = {}) -> Bool {
         lock.lock()
         let deliver = self.deliver
         self.deliver = nil
         lock.unlock()
         guard let deliver else { return false }
+        remembering()
         deliver(content)
         return true
     }

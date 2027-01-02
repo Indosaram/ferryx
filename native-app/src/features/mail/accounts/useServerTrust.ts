@@ -40,6 +40,8 @@ export function useServerTrust(options: ServerTrustOptions) {
   apply.current = options.apply;
   const domain = domainOf(email);
   const key = keyOf(servers);
+  const latestDomain = useRef(domain);
+  latestDomain.current = domain;
 
   const needsCertificate = isLoopbackHost(servers.imapHost) && isLoopbackHost(servers.smtpHost) && servers.imapEncryption !== "None" && servers.smtpEncryption !== "None";
   const current = certificate?.key === key ? certificate : null;
@@ -64,6 +66,8 @@ export function useServerTrust(options: ServerTrustOptions) {
     setDiscovery({ domain, status: "searching" });
     const found = await source.call("DiscoverMailSettings", email.trim()).catch((): Wire.Discovery => ({ status: "manual", refused: false }));
     if (mine !== search.current) return;
+    // The address is of another domain by now, which is looked up when the field is left.
+    if (latestDomain.current !== domain) return setDiscovery(null);
     if (found.status === "manual") return setDiscovery({ domain, status: "manual", refused: found.refused });
     apply.current(formOfWire(found), found.username);
     setDiscovery({ domain, status: "found", settings: found });

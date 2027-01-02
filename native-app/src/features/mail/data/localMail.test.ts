@@ -53,6 +53,7 @@ test.each<[string, MailRequest | null]>([
   ["https://app/?panel=mail&scheduled=row-1", { kind: "scheduled", id: "row-1" }],
   ["/?panel=mail&scheduled=../x", null],
   ["/?panel=mail&accountId=a&emailId=m%201", { kind: "message", accountId: "a", emailId: "m 1" }],
+  ["/?panel=mail&accountId=a&emailId=AAMk==", { kind: "message", accountId: "a", emailId: "AAMk==" }],
   ["/?panel=chat", null],
   ["ferryx://pair", null],
 ])("%s asks for %j", (link, request) => expect(parseMailLink(link)).toEqual(request));
@@ -75,6 +76,24 @@ test("requests wait for a readable account and a screen, and each is shown once"
   expect(seen).toHaveLength(2);
 });
 
+test("what is shared while the last look ends is found, and nothing is taken once no screen shows it", async () => {
+  const answers: ((inbound: unknown) => void)[] = [];
+  let tell!: () => void;
+  const take = jest.fn(() => new Promise<never>((resolve) => answers.push(resolve as never)));
+  const requests = createMailRequests({ takeInbound: take, onInbound: (listener) => ((tell = listener), () => {}) });
+  const seen: MailRequest[] = [];
+  const stop = requests.handle((request) => seen.push(request));
+  requests.setReady(true);
+  tell();
+  answers[0]!(null);
+  await settle();
+  expect(take).toHaveBeenCalledTimes(2);
+  stop();
+  answers[1]!({ mailto: null, files: [], refused: [] });
+  await settle();
+  expect(take).toHaveBeenCalledTimes(2);
+});
+
 const row = (id: string, at: number, more: Partial<SendLaterItem> = {}): SendLaterItem => ({
   id, account_id: "a", to_addresses: "[]", cc_addresses: null, bcc_addresses: null, subject: id, body_html: null, body_text: null,
   scheduled_at: new Date(at).toISOString(), status: "pending", created_at: "", mode: "confirm", ...more,
@@ -95,6 +114,14 @@ test("scheduled mail that needs a person has a system notice, and is due at its 
   await due.refresh();
   expect(due.get()).toEqual({ waiting: [], due: [], allowed: false });
   expect(fake.notices.at(-1)).toEqual([]);
+
+  // Without the last account there is nothing to ask for, and no notice may come.
+  fake.answers.ListScheduledSends = () => [row("one", clock.now())];
+  await due.refresh();
+  expect(due.get().due).toHaveLength(1);
+  fake.status.configured = false;
+  await due.refresh();
+  expect([due.get().waiting, fake.notices.at(-1)]).toEqual([[], []]);
   due.dispose();
 });
 
@@ -144,6 +171,17 @@ describe("a scheduled mail given to a computer", () => {
     const sent = both({ QueryScheduleHandoff: () => state("sent") });
     expect(await copyHandoffToDraft(sent.phone.source, sent.attic, handed)).toBe("sent");
     expect(sent.phone.called("SaveDraft")).toEqual([]);
+  });
+
+  test("is only asked of the computer that has it: another one would say that it does not send it", async () => {
+    const { phone, computer, attic } = both({ CancelScheduleHandoff: () => state("cancelled"), QueryScheduleHandoff: () => state("not_found"), AcceptScheduleHandoff: () => state("pending"), RescheduleScheduledSend: () => ({ changed: true }) });
+    const elsewhere = { ...handed, handoff_host: "computer-9" };
+    expect([
+      await refreshHandoff(phone.source, attic, { ...elsewhere, status: "handing_off" }),
+      await cancelHandoff(phone.source, attic, elsewhere, "released"),
+      await rescheduleHandoff(phone.source, attic, elsewhere, "later"),
+    ]).toEqual([{ kind: "checking" }, { kind: "checking" }, false]);
+    expect([phone.calls, computer.calls]).toEqual([[], []]);
   });
 
   test("is offered for accounts that both have", async () => {

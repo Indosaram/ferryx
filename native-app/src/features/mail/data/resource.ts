@@ -18,6 +18,8 @@ export interface Resource<T> {
 
 export interface OwnedResource<T> extends Resource<T> {
   readonly watched: boolean;
+  /** Something changed since the last read, and nobody has looked since. */
+  readonly outdated: boolean;
   /** Reads again now when somebody looks, otherwise when somebody looks next. */
   stale(): void;
   /** Adds to the value, such as the next page. A read that starts meanwhile wins. */
@@ -76,6 +78,9 @@ export function createResource<T>(read: () => Promise<T>, view: (value: T, began
 
   return {
     get: () => shown,
+    get outdated() {
+      return outdated;
+    },
     get watched() {
       return listeners.size > 0;
     },

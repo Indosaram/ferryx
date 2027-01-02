@@ -39,7 +39,7 @@ export function AccountScreen({ navigation, route }: Props) {
   if (known && !known.some((one) => one.id === id)) return <EmptyState title={say.gone} />;
   if (error) return <Screen><MailErrorNote lead={say.loadFailed} error={error} action={{ label: strings.mail.retry, onPress: () => setAttempt(attempt + 1) }} /></Screen>;
   if (!account) return <Loading label={strings.mail.preparing} />;
-  return <AccountForm key={account.id} account={account} onDone={navigation.goBack} />;
+  return <AccountForm key={account.id} account={account} onDone={() => navigation.isFocused() && navigation.goBack()} />;
 }
 
 function AccountForm({ account, onDone }: { account: Wire.Account; onDone: () => void }) {
@@ -80,7 +80,7 @@ function AccountForm({ account, onDone }: { account: Wire.Account; onDone: () =>
   }
 
   async function run(what: "test" | "save", lead: string, work: () => Promise<void>) {
-    const wrong = !email.trim() ? "missing" : serverProblem(servers);
+    const wrong = !email.trim() ? "missing" : atProvider ? null : serverProblem(servers);
     if (wrong) {
       haptic("error");
       return setProblem({ lead: words[wrong] });

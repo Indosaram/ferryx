@@ -73,6 +73,8 @@ const newestFirst = (messages: readonly EmailSummary[]): EmailSummary[] =>
 export function createPager(source: MailSource, mailbox: Mailbox, folders: Parameters<typeof shelvesOf>[2], failed: (error: unknown) => void): Pager {
   let loaded = new Map<string, number>();
   let more = new Set<string>();
+  /** A page that was asked for before the last `first` no longer fits. */
+  let round = 0;
 
   async function readShelves(shelves: Map<string, Shelf>, range: (key: string) => { limit: number; offset: number }) {
     const keys = [...shelves.keys()];
@@ -98,17 +100,22 @@ export function createPager(source: MailSource, mailbox: Mailbox, folders: Param
   return {
     /** Reads as much as was loaded before, so a refresh never shortens the list. */
     async first() {
+      const mine = ++round;
       const shelves = await shelvesOf(source, mailbox, folders);
       const { read } = await readShelves(shelves, (key) => ({ limit: Math.max(PAGE, loaded.get(key) ?? 0), offset: 0 }));
-      loaded = new Map(read.map(({ key, messages }) => [key, messages.length]));
-      more = new Set(read.filter(({ full }) => full).map(({ key }) => key));
+      if (mine === round) {
+        loaded = new Map(read.map(({ key, messages }) => [key, messages.length]));
+        more = new Set(read.filter(({ full }) => full).map(({ key }) => key));
+      }
       return page(read.flatMap(({ messages }) => messages));
     },
     async next(current) {
+      const mine = round;
       const shelves = await shelvesOf(source, mailbox, folders);
       const waiting = new Map([...shelves].filter(([key]) => more.has(key)));
       if (waiting.size === 0) return { ...current, hasMore: false };
       const { read, unread } = await readShelves(waiting, (key) => ({ limit: PAGE, offset: loaded.get(key) ?? 0 }));
+      if (mine !== round) return current;
       for (const { key, messages, offset } of read) loaded.set(key, offset + messages.length);
       // Mail that arrived since has moved the rest down, so a page can begin with messages of the last.
       const known = new Set(current.messages.map(({ id }) => id));

@@ -234,19 +234,63 @@ test("an account that must sign in again is not also reported as a failed sync",
   expect(notices).toEqual([{ kind: "syncFailed", accountId: "b" }]);
 });
 
+test("an engine that starts again leaves no spinner, index bar or lost connection of the last one", async () => {
+  const { store, engine } = setUp();
+  await engine.send({ kind: "lifecycle", state: "ready", generation: 1 });
+  await engine.send({ kind: "sync", state: "started", accountId: "a" });
+  await engine.send({ kind: "backfill", state: "progress", accountId: "a", completed: 1, total: 4 });
+  await engine.send({ kind: "connection", accountId: "a", connected: false });
+  expect(store.health.get()).toMatchObject({ syncing: true, indexing: { total: 4 }, network: "partial" });
+  await engine.send({ kind: "lifecycle", state: "ready", generation: 2 });
+  expect(store.health.get()).toMatchObject({ syncing: false, indexing: null, network: "online" });
+});
+
+test("a page that a refresh overtook does not move the next one", async () => {
+  const many = Array.from({ length: 180 }, (_, index) => message(200 - index));
+  const { store, engine } = setUp({ "a-inbox": many });
+  const list = await watch(store.messages({ kind: "folder", accountId: "a", folderId: "a-inbox" }));
+  const answer = engine.answers.ListEmails!;
+  let finishPage!: (messages: EmailSummary[]) => void;
+  engine.answers.ListEmails = () => new Promise((resolve) => (finishPage = resolve));
+  const page = list.loadMore();
+  await settle();
+  engine.answers.ListEmails = answer;
+  await list.refresh();
+  finishPage(many.slice(50, 100));
+  await page;
+  await list.loadMore();
+  expect(ids(list.get().value?.messages)).toEqual(ids(many.slice(0, 100)));
+});
+
+test("folders that changed while nobody looked are read again before a list of all accounts uses them", async () => {
+  const { store, engine, mail } = setUp();
+  await watch(store.messages(INBOXES));
+  mail["a-new"] = [message(7, { folder_id: "a-new" })];
+  engine.answers.ListFolders = (id) => [folder(id === "a" ? "a-new" : "b-inbox", id, "Inbox")];
+  await engine.send({ kind: "sync", state: "finished", accountId: "a" });
+  await settle();
+  expect(ids(store.messages(INBOXES).get().value?.messages)).toEqual(["m7", "m2"]);
+});
+
 test("removing an account forgets what was known of it", async () => {
   const { store, engine } = setUp();
   await watch(store.accounts);
+  const theirs = await watch(store.folders("b"));
   await engine.send({ kind: "authRequired", accountId: "b", provider: "outlook", reason: "" });
   await engine.send({ kind: "connection", accountId: "b", connected: false });
   engine.answers.ListAccounts = () => [account("a")];
   await engine.send({ kind: "accountsChanged", accountId: "b" });
   expect(store.health.get()).toMatchObject({ network: "online", signIn: new Map() });
+  expect([theirs.get().value, store.folders("b") === theirs]).toEqual([null, false]);
 });
 
 test("a phone without mail is asked nothing that would make a store", async () => {
   const engine = fakeMailSource({}, { status: { configured: false, opened: false } });
-  createMailStore(engine.source, { clock: manualClock(), network: fakeNetwork().port });
+  const network = fakeNetwork();
+  createMailStore(engine.source, { clock: manualClock(), network: network.port });
+  await settle();
+  network.change(false);
+  network.change(true);
   await settle();
   expect(engine.calls).toEqual([]);
 });

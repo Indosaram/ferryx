@@ -102,7 +102,8 @@ export function CredentialsScreen({ navigation, route }: NativeStackScreenProps<
         return false;
       });
       haptic("success");
-      navigation.replace("MailAdded", { account: account.id, folders });
+      // Who went back meanwhile finds the account in the list.
+      if (navigation.isFocused()) navigation.replace("MailAdded", { account: account.id, folders });
     } catch (error) {
       haptic("error");
       if (!trust.certificateChanged(error)) setProblem({ lead: what === "test" ? say.testFailed : say.addFailed, error });

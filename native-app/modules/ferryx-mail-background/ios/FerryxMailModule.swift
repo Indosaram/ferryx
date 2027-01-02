@@ -19,19 +19,24 @@ public class FerryxMailModule: Module {
       do {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         // Only the last component: the name comes from a mail.
-        let file = directory.appendingPathComponent((name as NSString).lastPathComponent)
+        let last = (name as NSString).lastPathComponent
+        let file = directory.appendingPathComponent(["", ".", "..", "/"].contains(last) ? "attachment" : last)
         try bytes.write(to: file, options: .completeFileProtection)
         DispatchQueue.main.async {
           self.present(file, promise) { try? FileManager.default.removeItem(at: directory) }
         }
       } catch {
+        try? FileManager.default.removeItem(at: directory)
         promise.reject("ATTACHMENT_FAILED", error.localizedDescription)
       }
     }
   }
 
   private func present(_ file: URL, _ promise: Promise, done: @escaping () -> Void) {
-    guard let screen = appContext?.utilities?.currentViewController() else {
+    // UIKit drops a sheet that cannot be shown without telling anybody.
+    guard let screen = appContext?.utilities?.currentViewController(), screen.presentedViewController == nil,
+          !screen.isBeingDismissed, !(screen is UIActivityViewController)
+    else {
       done()
       promise.reject("ATTACHMENT_FAILED", "no screen can show the share sheet")
       return

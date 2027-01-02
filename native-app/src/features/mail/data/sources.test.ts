@@ -167,6 +167,17 @@ test("a call waits for the connection, but not for ever", async () => {
   expect(await next).toBe(3);
 });
 
+test("closing a computer's mail ends the calls that wait for its connection", async () => {
+  const { mail, asked, open } = await computer(() => json({ ok: true, value: 3 }), false);
+  const waiting = expect(mail.call("GetPendingMutationCount")).rejects.toMatchObject({ code: "MAIL_UNREACHABLE" });
+  mail.dispose();
+  await waiting;
+  open();
+  await settle();
+  await expect(mail.call("GetPendingMutationCount")).rejects.toMatchObject({ code: "MAIL_UNREACHABLE" });
+  expect(asked).toEqual([]);
+});
+
 test("a socket that comes back has the accounts read again, because events were missed", async () => {
   const { mail, clock, sockets } = await computer(() => json({}));
   const events: MailEvent[] = [];

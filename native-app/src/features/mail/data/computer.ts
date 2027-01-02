@@ -46,6 +46,9 @@ function refusal({ status, body }: ResponseLike): MailError {
 export function createComputerMail(id: string, link: Link, ports: ComputerPorts): ComputerMail {
   const listeners = new Set<(event: MailEvent) => void>();
   let opened = false;
+  /** Calls that wait for the connection. */
+  const waiting = new Set<() => void>();
+  let disposed = false;
   const emit = (event: MailEvent) => {
     for (const listener of [...listeners]) listener(event);
   };
@@ -78,6 +81,8 @@ export function createComputerMail(id: string, link: Link, ports: ComputerPorts)
   );
 
   function connected(): Promise<LiveConnection> {
+    const gone = () => new MailError("MAIL_UNREACHABLE", "This computer's mail was closed");
+    if (disposed) return Promise.reject(gone());
     const now = link.connection();
     if (now) return Promise.resolve(now);
     return new Promise((resolve, reject) => {
@@ -91,10 +96,16 @@ export function createComputerMail(id: string, link: Link, ports: ComputerPorts)
         end();
         reject(new MailError("MAIL_UNREACHABLE", "The computer is not connected"));
       });
+      const abandon = () => {
+        end();
+        reject(gone());
+      };
       const end = () => {
+        waiting.delete(abandon);
         stop();
         cancel();
       };
+      waiting.add(abandon);
     });
   }
 
@@ -154,6 +165,8 @@ export function createComputerMail(id: string, link: Link, ports: ComputerPorts)
       await request(`/api/v1/mail/watcher/${encodeURIComponent(mailboxHandle)}`, { method: "DELETE" });
     },
     dispose() {
+      disposed = true;
+      for (const abandon of [...waiting]) abandon();
       socket.close();
       listeners.clear();
     },

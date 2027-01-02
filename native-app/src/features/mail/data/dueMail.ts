@@ -37,7 +37,13 @@ export function createDueMail(phone: PhoneMail, clock: Clock, texts: DueMailText
   }
 
   async function read(): Promise<void> {
-    if (!(await phone.status()).configured) return;
+    if (!(await phone.status()).configured) {
+      // The last account is gone, and its scheduled mail with it.
+      if (disposed || now.waiting.length === 0) return;
+      show([], now.allowed);
+      await phone.showDueNotices([]);
+      return;
+    }
     const rows = await phone.call("ListScheduledSends", "");
     if (disposed) return;
     const waiting = rows.filter((row) => row.mode === "confirm" && row.status === "pending");

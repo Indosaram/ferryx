@@ -86,7 +86,8 @@ export function ExchangeScreen({ navigation }: NativeStackScreenProps<MailAccoun
       if (!(await works())) return;
       const { id } = await source.call("AddAccount", request());
       haptic("success");
-      navigation.replace("MailAdded", { account: id, folders: true });
+      // Who went back meanwhile finds the account in the list.
+      if (navigation.isFocused()) navigation.replace("MailAdded", { account: id, folders: true });
     });
 
   const disabled = busy !== null;

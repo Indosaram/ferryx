@@ -91,7 +91,9 @@ export function PhoneMailProvider({ children, enablePush = noPush, phone: givenP
   const target = machines.find(({ key }) => key === place.machine)?.target ?? null;
   const link = useConnection(target);
 
-  const [computer, setComputer] = useState<ComputerMail | null>(null);
+  const [opened, setComputer] = useState<ComputerMail | null>(null);
+  // For one render after a switch the last computer is still there.
+  const computer = opened?.id === place.machine ? opened : null;
   useEffect(() => {
     if (!link || place.machine === null) return;
     const mine = createComputerMail(place.machine, link, { clock, app: engine.app, network: engine.network, random: Math.random, handOffBytes: device.handOffBytes });
