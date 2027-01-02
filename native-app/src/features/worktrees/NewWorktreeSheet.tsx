@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { StyleSheet, View } from "react-native";
 
 import { strings } from "../../strings";
-import { Button, ErrorNote, haptic, Row, RowGroup, Screen, Sheet, space, Text, TextField } from "../../ui";
+import { Button, ErrorNote, haptic, Row, RowGroup, Sheet, space, Text, TextField } from "../../ui";
 import type { Section } from "./fleet";
 import { hostOf } from "./opener";
 import { placesOf } from "./places";
@@ -93,44 +93,42 @@ export function NewWorktreeSheet({ navigation, route: { params } }: NativeStackS
   }
 
   return (
-    <Sheet title={say.title} onClose={() => running.current || navigation.goBack()} scrolls>
-      <Screen>
-        <View style={styles.form}>
-          {site && !host ? <ErrorNote message={say.sshElsewhere(site.section.name)} /> : null}
-          {site ? null : <ErrorNote message={say.noTarget} />}
-          {host ? (
-            <>
-              <TextField
-                testID="worktree-name"
-                label={say.name}
-                value={typed}
-                onChangeText={(text) => {
-                  setTyped(text);
-                  anew();
-                }}
-                help={slug === "" ? say.help : say.preview(slug)}
-                error={error ?? (typed.trim() !== "" && slug === "" ? say.help : undefined)}
-                autoFocus
-                code
-                autoCapitalize="none"
-                autoCorrect={false}
-                disabled={busy}
-                returnKeyType="done"
-                onSubmitEditing={() => void create()}
-              />
-              <Text testID="worktree-target" variant="secondary" color="textSecondary">{say.on(host.project.label, host.section.name)}</Text>
-              <Button testID="create-worktree" label={say.submit} kind="primary" wide busy={busy} disabled={slug === ""} onPress={() => void create()} />
-            </>
-          ) : null}
-        </View>
-        {choices.length > 1 ? (
-          <RowGroup title={say.project}>
-            {choices.map((choice) => (
-              <Row key={choice.key} testID={`site:${choice.project.label}`} title={choice.project.label} detail={choice.section.name} selected={choice === site} disabled={busy} onPress={() => onSite(choice.key)} />
-            ))}
-          </RowGroup>
+    <Sheet title={say.title} onClose={() => running.current || navigation.goBack()}>
+      <View style={styles.form}>
+        {site && !host ? <ErrorNote message={say.sshElsewhere(site.section.name)} /> : null}
+        {site ? null : <ErrorNote message={say.noTarget} />}
+        {host ? (
+          <>
+            <TextField
+              testID="worktree-name"
+              label={say.name}
+              value={typed}
+              onChangeText={(text) => {
+                setTyped(text);
+                anew();
+              }}
+              help={slug === "" ? say.help : say.preview(slug)}
+              error={error ?? (typed.trim() !== "" && slug === "" ? say.help : undefined)}
+              autoFocus
+              code
+              autoCapitalize="none"
+              autoCorrect={false}
+              disabled={busy}
+              returnKeyType="done"
+              onSubmitEditing={() => void create()}
+            />
+            <Text testID="worktree-target" variant="secondary" color="textSecondary">{say.on(host.project.label, host.section.name)}</Text>
+            <Button testID="create-worktree" label={say.submit} kind="primary" wide busy={busy} disabled={slug === ""} onPress={() => void create()} />
+          </>
         ) : null}
-      </Screen>
+      </View>
+      {choices.length > 1 ? (
+        <RowGroup title={say.project}>
+          {choices.map((choice) => (
+            <Row key={choice.key} testID={`site:${choice.project.label}`} title={choice.project.label} detail={choice.section.name} selected={choice === site} disabled={busy} onPress={() => onSite(choice.key)} />
+          ))}
+        </RowGroup>
+      ) : null}
     </Sheet>
   );
 }
