@@ -510,7 +510,7 @@ class TerminalViewInputTest {
   @Test
   fun theCursorIsFollowedAgainOnceAllOfTheScreenWasSeen() {
     show()
-    val low = view.boundsOf(1).top + 3
+    val low = view.boundsOf(1).top
     view.layout(0, 0, 1000, low)
     val before = view.boundsOf(1)
     touch(MotionEvent.ACTION_DOWN, 500f, low - 1f, 0)
