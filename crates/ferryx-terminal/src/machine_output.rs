@@ -1,5 +1,8 @@
 //! Machine-only output admission. No producer waits for socket progress.
-use super::{AttachmentSnapshot, HistoryRange, OutputChunk, SessionAttachment, TerminalOutputHub};
+use super::{
+    AttachmentSnapshot, HistoryRange, OutputChunk, ResizePoint, SessionAttachment,
+    TerminalOutputHub,
+};
 use crate::screen_mirror::ScreenMirror;
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
@@ -40,6 +43,9 @@ pub struct MachineAttachment {
     /// only its newest tail behind a gap, and this is delivered later in budgeted chunks to a
     /// client that asks for it. It is never charged: it is not queued output.
     pub deferred: Option<DeferredHistory>,
+    /// Whether `snapshot` is a contiguous resume delta (no gap) rather than a replay from the
+    /// start. A contiguous delta is rendered only when `whole` was captured for it.
+    contiguous_delta: bool,
     /// For a client that lacks output written at several sizes: the replay from the start, which
     /// takes the place of that output once it is rendered. Uncharged, like `deferred`.
     whole: Option<WholeReplay>,
@@ -74,10 +80,7 @@ impl MachineAttachment {
     pub fn at_session_size(mut self) -> Self {
         let snapshot = &self.snapshot.value;
         let whole = self.whole.take();
-        if snapshot.history_start_sequence.is_none()
-            || self.deferred.is_some()
-            || !spans_sizes(&self.history_ranges)
-        {
+        if snapshot.history_start_sequence.is_none() || self.deferred.is_some() {
             return self;
         }
         let rendered = match &whole {
@@ -86,6 +89,7 @@ impl MachineAttachment {
                 let reset = if snapshot.gap.is_none() { RESET } else { b"" };
                 [reset, &screen].concat()
             }),
+            None if self.contiguous_delta || !spans_sizes(&self.history_ranges) => return self,
             None => render_parts(&snapshot.history, &self.history_ranges),
         };
         let Some(history) = rendered else {
@@ -112,8 +116,25 @@ impl MachineAttachment {
     }
 }
 
-/// Whether the replay's output was written at more than one size.
+/// Whether a part of the replay was written for another size than the terminal has at its end.
 fn spans_sizes(ranges: &[HistoryRange]) -> bool {
+    let size = |range: &HistoryRange| range.cols.zip(range.rows);
+    let Some(end) = ranges.last().and_then(size) else {
+        return false;
+    };
+    ranges
+        .iter()
+        .filter(|range| range.start < range.end)
+        .any(|range| size(range).is_some_and(|size| size != end))
+}
+
+/// Whether a contiguous delta needs a rendered full replay instead of raw bytes.
+/// Send a delta raw only when all of its written output was produced at the terminal's
+/// end size, or all of it was produced at the single size in force at the client's cursor.
+fn delta_needs_whole(ranges: &[HistoryRange], cursor_size: Option<(u16, u16)>) -> bool {
+    if !spans_sizes(ranges) {
+        return false;
+    }
     let mut sizes = ranges
         .iter()
         .filter(|range| range.start < range.end)
@@ -121,7 +142,15 @@ fn spans_sizes(ranges: &[HistoryRange]) -> bool {
     let Some(first) = sizes.next() else {
         return false;
     };
-    sizes.any(|size| size != first)
+    sizes.any(|size| size != first) || cursor_size != Some(first)
+}
+
+fn size_at_sequence(ledger: &[ResizePoint], sequence: u64) -> Option<(u16, u16)> {
+    ledger
+        .iter()
+        .rev()
+        .find(|point| point.sequence <= sequence)
+        .map(|point| (point.cols, point.rows))
 }
 
 fn render_parts(history: &[u8], ranges: &[HistoryRange]) -> Option<Vec<u8>> {
@@ -129,33 +158,15 @@ fn render_parts(history: &[u8], ranges: &[HistoryRange]) -> Option<Vec<u8>> {
         return None;
     }
     let (cols, rows) = ranges.iter().find_map(|range| range.cols.zip(range.rows))?;
-    let end_size = ranges.iter().rev().find_map(|range| range.cols.zip(range.rows))?;
-    // Keep trailing output already written at the final size verbatim so the replay still
-    // ends with the newest bytes while earlier-size parts are rendered at theirs.
-    let tail_start = ranges
-        .iter()
-        .rposition(|range| {
-            range.start < range.end
-                && range.cols.zip(range.rows).is_some_and(|size| size != end_size)
-        })
-        .map_or(0, |index| index + 1);
     let mut screen = ScreenMirror::new(cols, rows)?;
     screen.set_grid_history_unlimited().ok()?;
-    for range in &ranges[..tail_start] {
+    for range in ranges {
         if let Some((cols, rows)) = range.cols.zip(range.rows) {
             screen.resize(cols, rows);
         }
         screen.feed_replay(&history[range.start..range.end]);
     }
-    screen.resize(end_size.0, end_size.1);
-    let mut out = screen.repaint()?;
-    if let (Some(first), Some(last)) = (
-        ranges[tail_start..].iter().find(|range| range.start < range.end),
-        ranges[tail_start..].iter().rfind(|range| range.start < range.end),
-    ) {
-        out.extend_from_slice(&history[first.start..last.end]);
-    }
-    Some(out)
+    screen.repaint()
 }
 
 /// Kitty and Sixel images have no text form, so output that draws one is not rendered to text.
@@ -378,9 +389,12 @@ impl TerminalOutputHub {
                 .saturating_sub(replay_overhead);
             let (mut snapshot, mut history_ranges) = replay(after_sequence);
             let mut deferred = None;
+            let contiguous_delta = after_sequence.is_some() && snapshot.gap.is_none();
+            let cursor_size = after_sequence
+                .and_then(|after| size_at_sequence(hub.resize_ledger.as_slices().0, after));
             // The client holds the screen before this delta but not the sizes its parts were
             // written for ([`MachineAttachment::at_session_size`]).
-            let whole = (after_sequence.is_some() && spans_sizes(&history_ranges))
+            let whole = (contiguous_delta && delta_needs_whole(&history_ranges, cursor_size))
                 .then(|| replay(None))
                 .map(|(whole, ranges)| WholeReplay {
                     history: whole.history,
@@ -446,6 +460,7 @@ impl TerminalOutputHub {
                 },
                 history_ranges,
                 deferred,
+                contiguous_delta,
                 whole,
             })
         };
@@ -759,6 +774,115 @@ mod tests {
             attachment.snapshot.value.history.ends_with(b"AFTER_GAP_BIG"),
             "over-budget gap replay must end with the newest output"
         );
+    }
+
+    #[test]
+    fn a_full_replay_written_only_at_an_old_size_is_rendered_at_that_size() {
+        let hub = TerminalOutputHub::new(64 * 1024);
+        hub.register_session("old-only");
+        hub.record_initial_size("old-only", 45, 20);
+        let line = "a".repeat(60);
+        let output = format!("kept\r\n{line}\r\x1b[A\x1b[K{line}");
+        hub.publish("old-only", output.as_bytes().to_vec());
+        hub.record_resize("old-only", 80, 24);
+        let attachment = attach(&hub, "old-only", None);
+        assert_ne!(
+            attachment.snapshot.value.history,
+            output.as_bytes(),
+            "output written at 45 columns must be rendered before sending at 80"
+        );
+        let mut client = ScreenMirror::new(80, 24).unwrap();
+        client.feed(&attachment.snapshot.value.history);
+        let shown = client.visible_rows().unwrap().into_screen().text;
+        assert!(
+            shown.lines().any(|row| row.trim_end() == "kept"),
+            "kept row erased at 80 columns: {shown}"
+        );
+        assert!(
+            shown.lines().any(|row| row.trim_end() == line),
+            "redrawn line missing: {shown}"
+        );
+    }
+
+    #[test]
+    fn a_resume_delta_at_one_size_renders_only_when_it_differs_from_cursor_and_end() {
+        let hub = TerminalOutputHub::new(64 * 1024);
+        hub.register_session("delta-one");
+        hub.record_initial_size("delta-one", 80, 24);
+        let held = hub.publish("delta-one", b"kept\r\n".to_vec()).unwrap();
+        hub.record_resize("delta-one", 45, 20);
+        let line = "b".repeat(60);
+        let at_45 = hub
+            .publish("delta-one", format!("{line}\r\x1b[A\x1b[K{line}").into_bytes())
+            .unwrap();
+        hub.record_resize("delta-one", 80, 24);
+
+        // Cursor was at 80x24, delta was written only at 45x20, and the end size is 80x24:
+        // sending the delta raw would erase "kept" at 80 columns.
+        let attachment = attach(&hub, "delta-one", Some(held.sequence));
+        assert!(attachment.snapshot.value.gap.is_none());
+        assert!(attachment.snapshot.value.history.starts_with(RESET));
+        let mut client = ScreenMirror::new(80, 24).unwrap();
+        client.feed(b"kept\r\n");
+        client.feed(&attachment.snapshot.value.history);
+        let shown = client.visible_rows().unwrap().into_screen().text;
+        assert!(
+            shown.lines().any(|row| row.trim_end() == "kept"),
+            "kept row erased by single-size delta: {shown}"
+        );
+        assert!(
+            shown.lines().any(|row| row.trim_end() == line),
+            "redrawn line missing: {shown}"
+        );
+
+        // Cursor was at 45x20, but the entire delta was written at the 80x24 end size: send raw.
+        hub.publish("delta-one", b"\r\nat-end".to_vec()).unwrap();
+        let at_end = attach(&hub, "delta-one", Some(at_45.sequence));
+        assert!(at_end.snapshot.value.gap.is_none());
+        assert_eq!(at_end.snapshot.value.history, b"\r\nat-end");
+    }
+
+    #[test]
+    fn an_alternate_screen_open_at_resize_and_closed_after_still_renders() {
+        let hub = TerminalOutputHub::new(64 * 1024);
+        hub.register_session("alt-resize");
+        hub.record_initial_size("alt-resize", 62, 40);
+        let held = hub.publish("alt-resize", b"kept\r\n".to_vec()).unwrap();
+        hub.record_resize("alt-resize", 45, 20);
+        let line = "c".repeat(60);
+        hub.publish(
+            "alt-resize",
+            format!("{line}\r\x1b[A\x1b[K{line}\r\n\x1b[?1049hpage-in-less").into_bytes(),
+        );
+        hub.record_resize("alt-resize", 62, 40);
+        hub.publish("alt-resize", b"redrawn-in-less\x1b[?1049l$ ".to_vec());
+
+        for after in [None, Some(held.sequence)] {
+            let attachment = attach(&hub, "alt-resize", after);
+            if after.is_some() {
+                assert!(attachment.snapshot.value.history.starts_with(RESET));
+            }
+            let mut client = ScreenMirror::new(62, 40).unwrap();
+            if after.is_some() {
+                client.feed(b"kept\r\n");
+            }
+            client.feed(&attachment.snapshot.value.history);
+            let shown = client.visible_rows().unwrap().into_screen().text;
+            assert!(
+                shown.lines().any(|row| row.trim_end() == "kept"),
+                "after {after:?}, kept row erased: {shown}"
+            );
+            assert!(
+                shown.lines().any(|row| row.trim_end() == line),
+                "after {after:?}, redrawn line missing: {shown}"
+            );
+            assert!(
+                shown.lines().any(|row| row.trim_end() == "$"),
+                "after {after:?}, prompt missing: {shown}"
+            );
+            assert!(!shown.contains("page-in-less"), "{shown}");
+            assert!(!shown.contains("redrawn-in-less"), "{shown}");
+        }
     }
 
     #[test]
