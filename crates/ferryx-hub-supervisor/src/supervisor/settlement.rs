@@ -414,6 +414,17 @@ pub fn refusal_key(goal_id: &str, claim_at: &str) -> String {
     format!("goal-claim-refused:{goal_id}:{claim_at}")
 }
 
+/// Whether `lane` is paused. One that cannot be read counts as paused, so nothing goes out on a
+/// guess; the next pass reads it again.
+pub(super) async fn lane_paused(pool: &SqlitePool, lane: &str) -> bool {
+    crate::lanes::pause::is_paused(pool, lane)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(%lane, %error, "the lane's pause could not be read");
+            true
+        })
+}
+
 /// A claim on `lane` was refused (`reasons`): an objection inside the window or a failed live
 /// re-check. The goal whose window is open goes back to the worker as one corrective run naming
 /// the reasons (held for the owner when something else holds it or its mode or grant does not
@@ -461,9 +472,7 @@ pub async fn reject_claim(
         .filter(|record| record.goal_id == goal_id)
         .map(|record| record.verdicts.into_iter().map(|(id, _)| id).collect())
         .unwrap_or_default();
-    let paused = crate::lanes::pause::is_paused(pool, lane)
-        .await
-        .unwrap_or(true);
+    let paused = lane_paused(pool, lane).await;
     let blocked = work
         .blocks
         .iter()

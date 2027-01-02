@@ -96,9 +96,11 @@ pub(super) async fn build(
                 let work = work_apply::load(pool, &notice.goal_id).await?;
                 let (words, complete) = uncertain_reason(&notice.goal_id, &work);
                 let headline = told.body.lines().next().unwrap_or_default();
-                let reason = Some(plain_reason(&detail))
-                    .filter(|reason| !complete && !reason.trim().is_empty())
-                    .map_or_else(String::new, |reason| format!("{reason}\n"));
+                let reason = if complete || detail.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\n", plain_reason(&detail))
+                };
                 told.body = without_secrets(&format!("{headline}\n{reason}{words}"));
             }
             Ok(Some(told))

@@ -358,10 +358,7 @@ impl CompletionDriver {
             return Ok(skipped(goal.run_state.as_str()));
         }
         // A person's lane pause gates ongoing decisions as well as unsent work.
-        if crate::lanes::pause::is_paused(&self.pool, &goal.lane_key)
-            .await
-            .unwrap_or(true)
-        {
+        if super::settlement::lane_paused(&self.pool, &goal.lane_key).await {
             return Ok(skipped(LANE_PAUSED));
         }
         // Every verdict below is about this request; a later one changes nothing.
@@ -629,10 +626,7 @@ impl CompletionDriver {
             Judgment::Pending => return Ok(skipped(VERDICT_PENDING)),
             Judgment::Missing(detail) => {
                 // A pause that arrived while the verdict was asked is why there is none.
-                if crate::lanes::pause::is_paused(&self.pool, &goal.lane_key)
-                    .await
-                    .unwrap_or(true)
-                {
+                if super::settlement::lane_paused(&self.pool, &goal.lane_key).await {
                     return Ok(skipped(LANE_PAUSED));
                 }
                 return self.hold(&goal, judged, detail).await;
@@ -1261,9 +1255,7 @@ pub(super) async fn correct_goal(
         .bind(&goal.lane_key)
         .fetch_optional(pool)
         .await?;
-    let paused = crate::lanes::pause::is_paused(pool, &goal.lane_key)
-        .await
-        .unwrap_or(true);
+    let paused = super::settlement::lane_paused(pool, &goal.lane_key).await;
     if paused {
         return Ok(skipped(LANE_PAUSED));
     }
