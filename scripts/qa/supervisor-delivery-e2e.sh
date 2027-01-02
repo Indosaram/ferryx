@@ -592,6 +592,8 @@ scenario_pr_red() {
   local base
   base="$(origin_tip)"
   echo fail >"$S/ci-bucket"
+  # What the red check asks each of the two repairs for.
+  EXPECTED+=(ci-note-1.txt ci-note-2.txt)
   pr_rules
   submit "$WORK"
   wait_delivery needs_owner $((TIMEOUT * 3))
@@ -724,7 +726,8 @@ slack_python() {
   fi
 }
 
-# slack_say <mock port> <ts> <thread ts or empty> <text>: one message of the owner.
+# slack_say <mock port> <ts> <thread ts or empty> <text>: one message of the owner. A new thread
+# starts with a mention of the bot, as in any channel.
 slack_say() {
   python3 - "$@" <<'PY'
 import json, sys, urllib.request
@@ -732,9 +735,12 @@ port, ts, thread, text = sys.argv[1:]
 event = {"type": "message", "channel": "CMOCK", "user": "UOWNER", "text": text, "ts": ts}
 if thread:
     event["thread_ts"] = thread
+else:
+    event.update(type="app_mention", text=f"<@UBOT> {text}")
 req = urllib.request.Request(
     f"http://127.0.0.1:{port}/inject",
-    data=json.dumps({"type": "events_api", "payload": {"event": event}}).encode(),
+    data=json.dumps({"type": "events_api", "payload": {
+        "team_id": "TMOCK", "authorizations": [{"user_id": "UBOT"}], "event": event}}).encode(),
     headers={"Content-Type": "application/json"},
     method="POST",
 )

@@ -56,6 +56,10 @@ pub const START_DIALOG_BOUND: Duration = if cfg!(test) {
     Duration::from_secs(60)
 };
 
+/// How long an agent may read idle with no end of its turn on record before the result counts as
+/// not known: an agent does so between a failed model call and its next try.
+const NO_END_BOUND: Duration = Duration::from_secs(60);
+
 /// Whether `failure` says the agent cannot run here at all, so the same agent is not tried again.
 /// A command guard that is not armed yet (`GUARD_UNAVAILABLE`, a hub still starting) says nothing
 /// about the agent: the work waits and runs on the same agent ([`super::GUARD_WAIT`]).
@@ -142,6 +146,8 @@ pub struct WorkerPane {
     queued: Option<(String, String, Option<String>)>,
     /// Since when a dialog has been open while the work waits.
     dialog_since: Option<tokio::time::Instant>,
+    /// Since when the agent reads idle with no end of its turn on record.
+    no_end_since: Option<tokio::time::Instant>,
 }
 
 fn live_cell(request: &str) -> (Arc<Mutex<Option<String>>>, LiveRequest) {
@@ -247,6 +253,7 @@ pub async fn open(launcher: &Arc<PaneLauncher>, spec: WorkerSpec) -> Result<Open
         waiting: false,
         queued: None,
         dialog_since: None,
+        no_end_since: None,
     };
     Ok(Opened { pane, fresh })
 }
@@ -344,6 +351,7 @@ impl WorkerPane {
             waiting: false,
             queued: None,
             dialog_since: None,
+            no_end_since: None,
         };
         (pane, live_request)
     }
@@ -379,7 +387,16 @@ impl WorkerPane {
                     self.session_id
                 ))))
             }
-            TurnOutcome::Running => {}
+            TurnOutcome::Running => self.no_end_since = None,
+            TurnOutcome::Unknown { reason: None } => {
+                let now = tokio::time::Instant::now();
+                let since = *self.no_end_since.get_or_insert(now);
+                if now.duration_since(since) >= NO_END_BOUND {
+                    return Ok(Some(Ended::Settled(outcome)));
+                }
+                // This answer comes at once: the next read waits a slice.
+                tokio::time::sleep(WAIT_SLICE / 5).await;
+            }
             settled => return Ok(Some(Ended::Settled(settled))),
         }
         let gone = match host.read(&self.session_id).await? {

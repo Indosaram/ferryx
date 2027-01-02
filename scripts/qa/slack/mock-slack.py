@@ -2,6 +2,7 @@
 """Loopback stand-in for the Slack endpoints the hub uses, for a local round trip only.
 POST /api/apps.connections.open -> ws url; WS /ws speaks Socket Mode (hello, envelopes, acks);
 POST /api/chat.postMessage, chat.update, and chat.postEphemeral are recorded;
+auth.test names the bot UBOT; every other API method answers ok with empty lists;
 POST /inject {payload, type} pushes one envelope."""
 import asyncio, itertools, json, sys, uuid
 from aiohttp import web
@@ -22,6 +23,11 @@ async def update_message(req):
 async def post_ephemeral(req):
     body = await req.json(); log("chat.postEphemeral", auth=req.headers.get("Authorization", "")[:12], body=body)
     return web.json_response({"ok": True})
+async def auth_test(req):
+    return web.json_response({"ok": True, "user_id": "UBOT", "team_id": "TMOCK", "bot_id": "BMOCK"})
+async def other_method(req):
+    log("api", method=req.match_info["method"])
+    return web.json_response({"ok": True, "messages": [], "channels": [], "members": []})
 async def ws(req):
     w = web.WebSocketResponse(); await w.prepare(req); sockets.add(w)
     await w.send_str(json.dumps({"type": "hello", "num_connections": 1}))
@@ -41,6 +47,8 @@ app.add_routes([
     web.post("/api/chat.postMessage", post_message),
     web.post("/api/chat.update", update_message),
     web.post("/api/chat.postEphemeral", post_ephemeral),
+    web.post("/api/auth.test", auth_test),
+    web.route("*", "/api/{method}", other_method),
     web.get("/ws", ws),
     web.post("/inject", inject),
 ])

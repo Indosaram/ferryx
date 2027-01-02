@@ -247,6 +247,33 @@ fn on_dialog(question: &str, approval: bool) -> crate::supervisor::pane_host::Pa
     reading
 }
 
+/// The agent reads idle between a failed model call and its next try: the run goes on, and only an
+/// agent that stays that way ends it as not known.
+#[tokio::test]
+async fn an_idle_agent_without_an_end_of_its_turn_is_given_time_to_go_on() {
+    let (launcher, host, _dir) = setup().await;
+    let mut retried = started(start(&launcher, spec("run-1"), "do it").await);
+    let mut silent = started(start(&launcher, spec("run-2"), "do it").await);
+    let unknown = TurnOutcome::Unknown { reason: None };
+    let set = |run: &str, outcome: TurnOutcome| {
+        host.state().results.insert(run.to_owned(), outcome);
+    };
+    set("run-1", unknown.clone());
+    set("run-2", unknown.clone());
+    tokio::time::pause();
+    let mut failures = 0;
+    assert_eq!(retried.poll(&mut failures).await, Ok(None));
+    set("run-1", TurnOutcome::Stopped);
+    assert_eq!(
+        retried.follow(None).await,
+        Ok(Ended::Settled(TurnOutcome::Stopped))
+    );
+
+    let began = tokio::time::Instant::now();
+    assert_eq!(silent.follow(None).await, Ok(Ended::Settled(unknown)));
+    assert!(began.elapsed() >= NO_END_BOUND);
+}
+
 /// D-2: work the pane queued while its agent stands on its own start question ends within the
 /// bound with that question, nothing answered and nothing interrupted, instead of waiting for
 /// ever.
