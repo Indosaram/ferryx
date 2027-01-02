@@ -468,7 +468,8 @@ describe("the screens around it", () => {
   });
 
   it("the questions of an agent that waits are answered in its chat", async () => {
-    await opened({ sessions: [agent("one", { activityState: "waiting" })] });
+    const t = await opened();
+    await act(async () => t.studio.say({ type: "agent_state", target: { sessionId: "one", daemonEpoch: "7" }, state: "waiting", agent: "claude" }));
     await fireEvent.press(screen.getByText(say.questions(1)));
     expect(screen.queryByTestId("terminal")).toBeNull();
   });
