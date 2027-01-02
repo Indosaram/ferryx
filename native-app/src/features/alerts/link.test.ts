@@ -9,6 +9,7 @@ it.each([
   ["/#/supervisor?session=mac%3As", { panel: "decision", sessionRef: "mac:s" }],
   ["/?panel=chat&thread=thr-123", { panel: "chat", threadId: "thr-123" }],
   ["/?panel=chat&session=s1&message=m1", { panel: "chat", sessionId: "s1", messageId: "m1" }],
+  ["/?panel=chat&message=m1&session=s1", { panel: "chat", sessionId: "s1", messageId: "m1" }],
   ["/?panel=mail&scheduled=5", { panel: "mail", url: "/?panel=mail&scheduled=5" }],
   ["ferryx-mail-attention", { panel: "mail", url: "ferryx-mail-attention" }],
 ])("reads %s", (url, link) => expect(alertLinkOf(url)).toEqual(link));

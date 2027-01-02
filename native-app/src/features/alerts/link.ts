@@ -24,7 +24,7 @@ export function alertLinkOf(url: string): AlertLink | null {
   const fields = fieldsOf(url.startsWith("/#/supervisor?") ? `/?panel=decision&${url.slice("/#/supervisor?".length)}` : url);
   if (!fields) return null;
   const { panel, ...rest } = fields;
-  const names = Object.keys(rest).join();
+  const names = Object.keys(rest).sort().join();
   if (panel === "mail") return names === "" || names === "scheduled" ? { panel, url } : null;
   if (panel === "decision" || panel === "session") {
     if (names !== "" && names !== "session") return null;
@@ -33,7 +33,7 @@ export function alertLinkOf(url: string): AlertLink | null {
   }
   if (panel !== "chat") return null;
   if (names === "thread") return { panel, threadId: rest.thread! };
-  return names === "session" || names === "session,message" ? { panel, sessionId: rest.session!, messageId: rest.message ?? null } : null;
+  return names === "session" || names === "message,session" ? { panel, sessionId: rest.session!, messageId: rest.message ?? null } : null;
 }
 
 function fieldsOf(url: string): Record<string, string> | null {

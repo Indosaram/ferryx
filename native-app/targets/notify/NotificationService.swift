@@ -131,13 +131,14 @@ final class NotificationService: UNNotificationServiceExtension {
     /// Only what was verified may decide where a tap leads, and which alerts belong together.
     private static func unaddressed(_ content: UNNotificationContent) -> UNMutableNotificationContent {
         let shown = copy(content)
+        shown.threadIdentifier = ""
         for field in ["url", "ferryx_grant", "structural_key"] { shown.userInfo[field] = nil }
         return shown
     }
 
     /// iOS has no way to show nothing here; without text and sound nothing appears.
     private static func silent(_ content: UNNotificationContent) -> UNNotificationContent {
-        let shown = copy(content)
+        let shown = unaddressed(content)
         shown.title = ""
         shown.subtitle = ""
         shown.body = ""

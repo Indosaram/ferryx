@@ -20,8 +20,10 @@ export function useAlertTaps(openMail?: (url: string) => void): void {
   const [waiting, setWaiting] = useState<Waiting | null>(null);
 
   useEffect(() => {
+    let active = true;
     const take = async () => {
       const tap = await push.takeTap();
+      if (!active) return;
       const link = tap && alertLinkOf(tap.url);
       if (!link) return;
       if (link.panel === "mail") openMail?.(link.url);
@@ -30,7 +32,10 @@ export function useAlertTaps(openMail?: (url: string) => void): void {
     const look = () => void take().catch((error: Error) => console.warn("A tapped alert could not be read", error.message));
     const tapped = push.addListener("tap", look);
     look();
-    return () => tapped.remove();
+    return () => {
+      active = false;
+      tapped.remove();
+    };
   }, [openMail]);
 
   useEffect(() => {
