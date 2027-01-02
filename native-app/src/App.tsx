@@ -9,6 +9,7 @@ import { ConnectionProvider } from "./connection/ConnectionProvider";
 import { coreFailure } from "./coreStart";
 import { AccountProvider } from "./features/account/AccountProvider";
 import { MachinesProvider } from "./features/machines/MachinesProvider";
+import { PhoneMailProvider } from "./features/mail/data";
 import { CoreFailureStack, RootStack } from "./navigation/RootStack";
 import { StartScreen } from "./start/StartScreen";
 import { usePhoneKey } from "./start/usePhoneKey";
@@ -33,9 +34,11 @@ export function App() {
                 <ConnectionProvider access={phone.data} hosts={phone.data}>
                   <AccountProvider data={phone.data}>
                     <MachinesProvider>
-                      <Navigation>
-                        <RootStack notices={phone.notices} />
-                      </Navigation>
+                      <PhoneMailProvider>
+                        <Navigation>
+                          <RootStack notices={phone.notices} />
+                        </Navigation>
+                      </PhoneMailProvider>
                     </MachinesProvider>
                   </AccountProvider>
                 </ConnectionProvider>

@@ -298,3 +298,11 @@ it("reads and writes settings and drafts as the previous app does", async () => 
   expect(kept.has(draft)).toBe(false);
   expect(data.draft({ hostId: ATTIC, supervisorId: "b" })).toEqual({ text: "", attachments: [] });
 });
+
+test("keeps what the previous app stored about mail, and writes it the same way", async () => {
+  const stored = '{"provider":"byok","defaultTargetLang":"ko","alwaysTranslateFrom":["ja"]}';
+  const { data, kept } = await open({ "ferryx.mail.onboardingCompleted": "true", "ferryx.mail.translationConfig": stored });
+  expect([data.preference("mailTourDone"), data.preference("mailTranslation")]).toEqual([true, JSON.parse(stored)]);
+  await data.setPreference("mailTranslation", { provider: "skip", defaultTargetLang: "en", alwaysTranslateFrom: [] });
+  expect(kept.get("ferryx.mail.translationConfig")).toBe('{"provider":"skip","defaultTargetLang":"en","alwaysTranslateFrom":[]}');
+});

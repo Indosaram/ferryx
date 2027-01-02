@@ -8,12 +8,15 @@ import type { AccountSummary, EmailDetail, EmailSummary, Folder } from "./wire";
 const StoreContext = createContext<MailStore | null>(null);
 
 /** Gives the screens below it the mail of one source. Another source needs another `key`, so that no screen mixes two. */
-export function MailStoreProvider({ store, children }: { store: MailStore; children: ReactNode }) {
+export function MailStoreProvider({ store, children }: { store: MailStore | null; children: ReactNode }) {
   return <StoreContext.Provider value={store}>{children}</StoreContext.Provider>;
 }
 
+/** Null while the chosen place has no connection. */
+export const useMailStoreNow = (): MailStore | null => useContext(StoreContext);
+
 export function useMailStore(): MailStore {
-  const store = useContext(StoreContext);
+  const store = useMailStoreNow();
   if (!store) throw new Error("useMailStore needs a MailStoreProvider above it");
   return store;
 }

@@ -112,6 +112,13 @@ export type MailMethods = {
   SendScheduledNow: Method<[id: string], Wire.SendLaterChange>;
   RescheduleScheduledSend: Method<[id: string, at: string], Wire.SendLaterChange>;
   RetryScheduledSend: Method<[id: string], Wire.SendLaterChange>;
+  /** On the phone, for the computer with the key `host`. From then on the phone does not send it. */
+  BeginScheduleHandoff: Method<[id: string, host: string, label: string, resume: string], Wire.HandoffRequest>;
+  SettleScheduleHandoff: Method<[id: string, handoffId: string, state: string, at: string], Wire.SendLaterChange>;
+  /** On the computer. */
+  AcceptScheduleHandoff: Method<[request: Wire.HandoffRequest], Wire.HandoffState>;
+  QueryScheduleHandoff: Method<[handoffId: string], Wire.HandoffState>;
+  CancelScheduleHandoff: Method<[handoffId: string], Wire.HandoffState>;
   SearchContacts: Method<[accountId: string, query: string, limit: number], Wire.Contact[]>;
   ListVipContacts: Method<OfAccount, Wire.Contact[]>;
   ToggleVip: Method<[contactId: string], null>;

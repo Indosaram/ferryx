@@ -1,6 +1,6 @@
 // The shapes of the mail engine, which the desktop app names too. Only types: no code of the desktop
 // app is part of this one.
-import type { AccountResponse as AccountRecord } from "../../../../../ui/src/mail/app/types";
+import type { AccountResponse as AccountRecord, ComposeEmailRequest } from "../../../../../ui/src/mail/app/types";
 
 export type * from "../../../../../ui/src/mail/app/types";
 export type { GoogleCalendarFreeBusyResponse, SendEmailResult } from "../../../../../ui/src/mail/app/mail_types";
@@ -29,6 +29,16 @@ export type ExchangeDiscovery =
   | { status: "manual"; reason: string };
 
 export type UnreadSummary = { total_unread: number; by_account: { account_id: string; unread: number }[] };
+
+/** Who sends a scheduled mail, as the computer it was given to answers. */
+export type HandoffState = {
+  state: "not_found" | "pending" | "sending" | "sent" | "cancelled" | "failed" | "uncertain";
+  scheduled_at: string | null;
+  error: string | null;
+};
+
+/** A scheduled mail on its way to a computer. */
+export type HandoffRequest = Omit<ComposeEmailRequest, "account_id"> & { schedule_id: string; account_email: string; scheduled_at: string };
 
 /** End-to-end encrypted sync of mail decisions between the devices of one Ferryx account. */
 export type DecisionSync = {

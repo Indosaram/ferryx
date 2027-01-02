@@ -96,6 +96,26 @@ const PREFERENCES = {
   preferredHarness: text("ferryx.mobile.preferredHarness.v1"),
   preferredEffort: text("ferryx.mobile.preferredEffort.v1"),
   preferredPermissionMode: text("ferryx.mobile.preferredPermissionMode.v1"),
+  /** The introduction of mail was seen or skipped. */
+  mailTourDone: {
+    key: "ferryx.mail.onboardingCompleted",
+    read: (stored) => stored === "true",
+    write: (value) => (value ? "true" : null),
+  } as Codec<boolean>,
+  /** How mail is translated, or null before the person chose. */
+  mailTranslation: {
+    key: "ferryx.mail.translationConfig",
+    read(stored) {
+      const { provider, defaultTargetLang, alwaysTranslateFrom } = recordOf(parse(stored)) ?? {};
+      if (provider !== "local" && provider !== "byok" && provider !== "skip") return null;
+      return {
+        provider,
+        defaultTargetLang: typeof defaultTargetLang === "string" ? defaultTargetLang : "en",
+        alwaysTranslateFrom: listOf(alwaysTranslateFrom).filter((language): language is string => typeof language === "string"),
+      };
+    },
+    write: (value) => (value === null ? null : JSON.stringify(value)),
+  } as Codec<{ provider: "local" | "byok" | "skip"; defaultTargetLang: string; alwaysTranslateFrom: string[] } | null>,
 };
 export type Preferences = { [Name in keyof typeof PREFERENCES]: ReturnType<(typeof PREFERENCES)[Name]["read"]> };
 
