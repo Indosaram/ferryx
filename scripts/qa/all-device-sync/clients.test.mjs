@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 
-import { Phone } from './clients.mjs';
+import { Phone, takeOvers } from './clients.mjs';
 
 const ELEMENT = 'element-6066-11e4-a52e-4f735466cecf';
 const WORKTREE = { workspaceId: 'machine-a', slug: 'main', path: '/repo' };
@@ -130,5 +130,20 @@ describe('Phone.home', () => {
     await expect(phone.home(120)).rejects.toThrow('deadline 120ms: phone-2: home');
     expect(state.backClicks).toBeGreaterThanOrEqual(1);
     expect(state.screen).toBe('session');
+  });
+});
+
+describe('takeOvers', () => {
+  test('presses once for each refusal, not again while the same card stands', async () => {
+    const cards = [false, true, true, false, true, false];
+    let shown = false;
+    const again = [];
+    const taking = takeOvers({ offersTakeOver: async () => shown, takeOver: async () => shown }, 'leaf', (count) => again.push(count));
+    for (const card of cards) {
+      shown = card;
+      await taking.react();
+    }
+    expect(taking.presses.length).toBe(2);
+    expect(again).toEqual([0, 1]);
   });
 });

@@ -10,7 +10,7 @@ import net from 'node:net';
 
 import { reserveFreePort, waitUntil } from '../browser-vault-everywhere/cluster.mjs';
 import { serveFront } from '../supervisor-f3/web-front.mjs';
-import { Desktop, NATIVE_STAND_INS, PAGE_RECORD, Phone } from './clients.mjs';
+import { Desktop, NATIVE_STAND_INS, PAGE_RECORD, Phone, takeOvers } from './clients.mjs';
 import { desktopDifferences, documentTabs, leavesOf, lostWork, phoneDifferences, sessionsWithSeveralLeaves } from './compare.mjs';
 import { outsideConnections, processesOf, serveGate } from './processes.mjs';
 
@@ -153,7 +153,7 @@ export async function scenario({ cluster, plan, options, report }) {
     Object.assign(machine.env, { GDK_BACKEND: 'x11', LIBGL_ALWAYS_SOFTWARE: '1', NO_AT_BRIDGE: '1' });
     machine.project = path.join(home, role === 'a' ? 'project' : 'notes');
     await repository(machine.project);
-    if (options.until === 'handover' && role === 'a') {
+    if (['handover', 'contention'].includes(options.until) && role === 'a') {
       // The successor is started by the service manager: this one starts the unit it is given.
       machine.env.FERRYX_DAEMON_SUPERVISOR_NAME = `ferryx-qa-${plan.runId}`.toLowerCase();
       machine.env.PATH = `${path.join(import.meta.dirname, 'service-manager')}:${machine.env.PATH}`;
@@ -366,12 +366,14 @@ export async function scenario({ cluster, plan, options, report }) {
           const since = Date.now();
           let last = {};
           let tookOver = false;
+          const taking = takeOvers(client, leafId);
           try {
             if (client instanceof Phone) await client.openSession(backendSessionId);
             else await client.selectTab(tab.id);
             if (client instanceof Desktop && client.machine.role === 'b') record('b', client.sessionOf(leafId));
             await client.until(`the word ${word}`, async () => {
-              if (!tookOver) tookOver = await client.takeOver(leafId);
+              await taking.react();
+              tookOver = taking.presses.length > 0;
               last = await read(client, leafId);
               return last.text.includes(word) && (last.colors === undefined || last.colors > CURSOR_COLORS);
             }, CONTENT_LIMIT_MS);
@@ -430,15 +432,20 @@ export async function scenario({ cluster, plan, options, report }) {
     for (const client of clients.filter((candidate) => candidate.shows === key && !candidate.offline)) {
       const started = Date.now();
       let text = '';
-      let tookOver = false;
       const row = { step, client: client.name };
+      // A second refusal is kept as the person sees it: it says who took the terminal back.
+      const taking = takeOvers(client, leafId, async (count) => {
+        if (count === 0) return;
+        (row.refusedAgain ??= []).push({ ms: Date.now() - started, shows: client instanceof Phone ? await client.terminalState() : null });
+        await client.screenshot(`refused-again-${label}-${count}`);
+      });
       (report.lines ??= []).push(row);
       const numbers = () => [...text.matchAll(new RegExp(`^${label}-(\\d+)-`, 'gm'))].map((match) => Number(match[1]));
       try {
         if (client instanceof Phone) await client.openSession(sessionId);
         else await client.selectTab(tab);
         await client.until(`line ${count} of ${label}`, async () => {
-          if (!tookOver) tookOver = await client.takeOver(leafId);
+          await taking.react();
           text = client instanceof Phone ? await client.screenText() : (await client.paneContent(leafId)).text;
           return numbers().at(-1) === count;
         }, 60_000);
@@ -446,7 +453,9 @@ export async function scenario({ cluster, plan, options, report }) {
         if (client instanceof Desktop) ({ text, rereads: row.rereads } = await client.paneHistory(leafId));
       } catch (error) {
         report.failures.push(`${step}: ${client.name}: ${error.message}; it ends with ${JSON.stringify(text.trimEnd().slice(-300))}`);
+        if (client instanceof Phone) row.shows = await client.terminalState().catch(String);
         log(`FAIL ${report.failures.at(-1)}`);
+        await client.dump(`error-lines-${label}`);
       }
       writeFileSync(path.join(evidence, `lines-${label}-${client.name}.txt`), text);
       await client.screenshot(`lines-${label}`);
@@ -457,7 +466,7 @@ export async function scenario({ cluster, plan, options, report }) {
       const holes = printed.flatMap((value, index) => (index > 0 && value !== printed[index - 1] + 1 ? [[printed[index - 1], value]] : []));
       if (client instanceof Desktop && printed[0] !== 1) holes.unshift([0, printed[0] ?? null]);
       const notices = text.split(MISSED_OUTPUT).length - 1;
-      Object.assign(row, { tookOver, first: printed[0] ?? null, last: printed.at(-1) ?? null, shown: printed.length, twice: shown.length - printed.length, holes: holes.slice(0, 5), notices });
+      Object.assign(row, { tookOver: taking.presses.length > 0, first: printed[0] ?? null, last: printed.at(-1) ?? null, shown: printed.length, twice: shown.length - printed.length, holes: holes.slice(0, 5), notices });
       log(`${step}: ${JSON.stringify(row)}`);
       if (holes.length > 0 && notices === 0) report.failures.push(`${step}: ${client.name} lacks lines ${JSON.stringify(holes.slice(0, 5))} and does not say so`);
       if (client instanceof Desktop && holes.length === 0 && notices > 0) report.failures.push(`${step}: ${client.name} has every line and says that some are missing`);
@@ -492,6 +501,39 @@ export async function scenario({ cluster, plan, options, report }) {
       await x11(env, 'windowactivate', '--sync', window);
     }
   };
+  /**
+   * Every client takes the session over again as soon as it is refused, until `isOver`. A phone that
+   * shows neither a line nor a card for longer than `blankLimitMs` leaves its person without a word.
+   */
+  const contend = async (step, { leafId, sessionId }, isOver, blankLimitMs = 15_000) => Promise.all(clients.filter((client) => client.name !== 'desktop-a').map(async (client) => {
+    if (client instanceof Phone) await client.openSession(sessionId);
+    const row = { step, client: client.name, presses: 0, longestBlankMs: 0, longestUnreadyMs: 0 };
+    (report.contention ??= []).push(row);
+    const taking = takeOvers(client, leafId);
+    let blankSince = null;
+    let unreadySince = null;
+    let isNoted = false;
+    while (!isOver() || (unreadySince !== null && Date.now() - unreadySince < 60_000)) {
+      await taking.react().catch((error) => { (row.errors ??= []).push(error.message.slice(0, 200)); });
+      if (client instanceof Phone) {
+        const shows = await client.terminalState();
+        const now = Date.now();
+        const isReady = shows.lines > 0 && shows.card === null;
+        unreadySince = isReady ? null : unreadySince ?? now;
+        blankSince = shows.lines > 0 || shows.card !== null ? null : blankSince ?? now;
+        if (unreadySince !== null) row.longestUnreadyMs = Math.max(row.longestUnreadyMs, now - unreadySince);
+        if (blankSince !== null && now - blankSince > row.longestBlankMs) Object.assign(row, { longestBlankMs: now - blankSince, blankShows: shows });
+        if (!isNoted && blankSince !== null && now - blankSince > blankLimitMs) {
+          isNoted = true;
+          report.failures.push(`${step}: ${client.name} shows neither a line nor a card for ${now - blankSince} ms: ${JSON.stringify(shows)}`);
+          log(`FAIL ${report.failures.at(-1)}`);
+          await client.dump(`error-blank-${step.replaceAll(' ', '-')}`);
+        }
+      }
+    }
+    row.presses = taking.presses.length;
+    log(`${step}: ${JSON.stringify(row)}`);
+  }));
   const open = async (client, key) => {
     const since = Date.now();
     await client.openWorktree(worktrees[key]);
@@ -629,7 +671,7 @@ export async function scenario({ cluster, plan, options, report }) {
       return;
     }
     if (options.until === 'paired') return;
-    if (options.until === 'outages' || options.until === 'handover') {
+    if (['outages', 'handover', 'contention'].includes(options.until)) {
       await Promise.all([desktopA, desktopB, phone1, phone2].map((client) => open(client, 'main')));
       const [tab] = (await document('main')).tabs;
       const [{ leafId, backendSessionId: sessionId }] = leavesOf(tab.paneTree);
@@ -667,7 +709,11 @@ export async function scenario({ cluster, plan, options, report }) {
         appendFileSync(successor, '\n');
         const since = Date.now();
         const restart = Bun.spawn([successor, 'service', 'restart'], { env: a.env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
-        const [out, error, code] = await Promise.all([new Response(restart.stdout).text(), new Response(restart.stderr).text(), restart.exited]);
+        let contentionEnds = Infinity;
+        // The clients go on for a while after the successor took over, when their connections return.
+        void restart.exited.then(() => { contentionEnds = Date.now() + 8_000; });
+        const contention = options.until === 'contention' ? contend(`contention ${round}`, lines, () => Date.now() > contentionEnds) : null;
+        const [out, error, code] = await Promise.all([new Response(restart.stdout).text(), new Response(restart.stderr).text(), restart.exited, contention]);
         const row = { round, code, ms: Date.now() - since, out: out.trim(), error: error.trim() };
         (report.handovers ??= []).push(row);
         // What grows from round to round, if anything does.

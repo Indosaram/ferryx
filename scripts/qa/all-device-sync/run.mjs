@@ -5,7 +5,8 @@
 //     [--rounds N] [--cut b] [--lose tab|session] [--build DIR]
 // --old-machine  that machine runs the build of the commit before the change (OLD_COMMIT)
 // --until        stop after an earlier stage; takeovers hands every terminal of two worktrees round
-//                all four clients --rounds times instead of the steps
+//                all four clients --rounds times instead of the steps; contention lets three clients
+//                take one terminal from each other during and after each of --rounds handovers
 // --cut b        take desktop B's link down before the first step: the comparison has to fail
 // --lose         take a tab or a session of both desktops away after the paired stage: that has to fail
 // --build DIR    keep the built programs there and use what an earlier run left; by default every
@@ -13,7 +14,7 @@
 //
 // The account server, relay, daemons, apps and pages all run on 127.0.0.1 in directories of the
 // run; processes.mjs finds everything that was started by the run directory in its environment.
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 
@@ -37,7 +38,7 @@ const { values: options } = parseArgs({ options: {
 const fail = (message) => { console.error(`all-device-sync: ${message}`); process.exit(2); };
 if (process.platform !== 'linux') fail('Linux only');
 if (!options.evidence) fail('--evidence DIR is required');
-if (!['phones', 'gate', 'paired', 'takeovers', 'outages', 'handover', 'steps'].includes(options.until)) fail('--until takes phones, gate, paired, takeovers, outages, handover or steps');
+if (!['phones', 'gate', 'paired', 'takeovers', 'outages', 'handover', 'contention', 'steps'].includes(options.until)) fail('--until takes phones, gate, paired, takeovers, outages, handover, contention or steps');
 if (!(Number(options.rounds) > 0)) fail('--rounds takes a number');
 if (![undefined, 'a', 'b'].includes(options['old-machine'])) fail('--old-machine takes a or b');
 if (![undefined, 'b'].includes(options.cut)) fail('--cut takes b');
@@ -120,6 +121,13 @@ try {
   console.error(error);
 }
 await clean();
+// A job on a runner leaves nothing but its log, so a failure takes what its pages say along. Without
+// the sign-in of the run: dumps hold names and sizes only.
+if (!report.passed && process.env.GITHUB_ACTIONS) {
+  const kept = readdirSync(evidence).filter((name) => /^(page-|error-|refused-again-)/.test(name) && !name.includes('-saved.json'));
+  const packed = await new Response(Bun.spawn(['tar', 'czf', '-', '-C', evidence, 'report.json', 'logs/scenario.log', ...kept], { stdout: 'pipe', stderr: 'inherit' }).stdout).arrayBuffer();
+  for (const line of Buffer.from(packed).toString('base64').match(/.{1,1400}/g) ?? []) console.log(`EVIDENCE:${line}`);
+}
 console.log(`all-device-sync: ${report.passed ? 'PASS' : 'FAIL'}; report in ${path.join(evidence, 'report.json')}`);
 process.exit(report.passed ? 0 : 1);
 

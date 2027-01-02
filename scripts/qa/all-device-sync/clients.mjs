@@ -258,6 +258,8 @@ export class Desktop extends Session {
 
   /** Presses "Use here" when the shown pane says another device controls it, and tells whether it did. */
   /** The other pane of a split can be held by another device too: only the one that is read counts. */
+  async offersTakeOver(leafId) { return Boolean(await this.find(`[data-leaf-id="${leafId}"] [data-testid="terminal-pane-overlay"] button`, 'Use here')); }
+
   async takeOver(leafId = null) {
     const button = await this.find(`${leafId ? `[data-leaf-id="${leafId}"] ` : ''}[data-testid="terminal-pane-overlay"] button`, 'Use here');
     if (button) await this.call('POST', `/element/${button}/click`, {});
@@ -515,7 +517,33 @@ export const PAGE_RECORD = `{
   };
 }`;
 
+/** Takes a terminal over each time the client is refused anew; a card that still stands after a press is the same refusal. */
+export function takeOvers(client, leafId, onPress = () => {}) {
+  let isAnswered = false;
+  const presses = [];
+  return { presses, react: async () => {
+    const isOffered = await client.offersTakeOver(leafId);
+    if (!isOffered) isAnswered = false;
+    if (isAnswered) return;
+    // Without the button it still asks again for a phone that was cut off while it came back.
+    if (isOffered) await onPress(presses.length);
+    if (await client.takeOver(leafId)) {
+      isAnswered = true;
+      presses.push(Date.now());
+    }
+  } };
+}
+
 export class Phone extends Session {
+  async offersTakeOver() { return Boolean(await this.find('[data-testid="remote-terminal-takeover"]')); }
+
+  /** What a person sees of the terminal: its state, the card over it and how many of its lines hold text. */
+  terminalState() {
+    return this.run(`return { lines: [...document.querySelectorAll("[data-grid-line]")].filter((line) => line.textContent.trim()).length,
+      card: document.querySelector('[data-testid^="remote-terminal-outcome"]')?.textContent ?? null,
+      label: [...document.querySelectorAll("span")].map((node) => node.textContent.trim()).find((text) => /^(Live|Blocked|Exited|Connecting.*)$/.test(text)) ?? null };`);
+  }
+
   async record() { writeFileSync(path.join(this.evidence, `page-${this.name}.log`), await this.run('return sessionStorage.getItem("qa.record") ?? "nothing recorded: " + window.qaRecordError;')); }
 
   async dump(label) {
