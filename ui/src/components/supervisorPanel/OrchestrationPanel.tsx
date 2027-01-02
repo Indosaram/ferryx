@@ -19,8 +19,10 @@ import { isSupervisorConnectionFailure, useReconnectRetry } from "../../lib/supe
 import { plainError, userFacingError, type PlainError } from "../../lib/userFacingError";
 import type { HubMessenger } from "../../lib/supervisorModel";
 import { ErrorNote } from "../ui/ErrorNote";
+import { describeGoalBlock } from "../../lib/supervisorPanel/goalBlocks";
 import { Backlog } from "./BacklogSection";
 import { Deliveries, DeliveryModes } from "./DeliveriesSection";
+import { StopReasonLine } from "./StopReasonLine";
 import { SupervisorReconnecting } from "./SupervisorReconnecting";
 import { Disclosure, FOCUS, HEADING, NumberSetting, type Refusal, type Save } from "./orchestrationParts";
 import { localized, tr } from "../../mail/app/i18n/language";
@@ -250,11 +252,11 @@ export function OrchestrationPanel({
             <ul className="flex flex-col gap-2">
               {view.parents.map((parent) => (
                 <li key={parent.goalId} data-testid="orchestration-goal" className="rounded-xl border border-border bg-card p-3">
-                  <GoalLines goal={parent} label={label} />
+                  <GoalLines goal={parent} label={label} touch={touch} />
                   <ul aria-label={tr(`Parts of ${parent.title}`, `${parent.title}의 하위 작업`)} className="mt-2 flex flex-col gap-2 border-l border-border pl-3">
                     {parent.parts.map((part) => (
                       <li key={part.goalId} data-testid="orchestration-part">
-                        <GoalLines goal={part} label={label} tag={part.role === "review" ? "Review" : part.key} />
+                        <GoalLines goal={part} label={label} tag={part.role === "review" ? "Review" : part.key} touch={touch} />
                         {part.writeScope.length > 0 ? (
                           <p className="truncate text-muted-foreground">
                             {`Changes ${part.writeScope.join(", ")}`}
@@ -364,7 +366,17 @@ function CoreLine({ core, label }: { core: OrchestrationView["core"]; label: (id
   );
 }
 
-function GoalLines({ goal, label, tag }: { goal: OrchestrationGoal; label: (id: string) => string; tag?: string }) {
+function GoalLines({
+  goal,
+  label,
+  tag,
+  touch,
+}: {
+  goal: OrchestrationGoal;
+  label: (id: string) => string;
+  tag?: string;
+  touch: boolean;
+}) {
   const facts = [
     words(goal.runState),
     goal.run ? label(goal.run.harnessId) : null,
@@ -372,6 +384,7 @@ function GoalLines({ goal, label, tag }: { goal: OrchestrationGoal; label: (id: 
     goal.run ? `attempt ${goal.run.attempt}` : null,
     goal.run && goal.run.state !== goal.runState ? `run ${words(goal.run.state)}` : null,
   ].filter(Boolean);
+  const hasStopReason = describeGoalBlock(goal.blocks) !== null;
   return (
     <div className="min-w-0">
       <p className="break-words font-semibold text-foreground">
@@ -384,7 +397,13 @@ function GoalLines({ goal, label, tag }: { goal: OrchestrationGoal; label: (id: 
           {`Waiting for ${goal.waitingOn.join(", ")}`}
         </p>
       ) : null}
-      {goal.reason ? <p className={cn("break-words", goal.run?.state === "failed" ? "text-status-warning" : "text-muted-foreground")}>{goal.reason}</p> : null}
+      {hasStopReason ? (
+        <StopReasonLine blocks={goal.blocks} touch={touch} />
+      ) : goal.reason ? (
+        <p className={cn("break-words", goal.run?.state === "failed" ? "text-status-warning" : "text-muted-foreground")}>
+          {goal.reason}
+        </p>
+      ) : null}
     </div>
   );
 }

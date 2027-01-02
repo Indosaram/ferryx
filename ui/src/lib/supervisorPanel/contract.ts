@@ -2,7 +2,7 @@
 // crates/ferryx-hub/src/supervisor/panel_contract.rs (wire shape, camelCase).
 // Routes, commands and events: docs/plans/SUPERVISOR_PANEL_CONTRACT.md.
 import type { LaneLifecycleModel } from '../sidebarPersistence';
-import type { SupervisorRunState } from '../unifiedSupervisor';
+import type { GoalBlock, SupervisorRunState } from '../unifiedSupervisor';
 import type { PrCheck, PrLaneStatus } from './prLane';
 
 /** `<hostId>:<backendSessionId>` */
@@ -222,6 +222,8 @@ export interface WorkItem {
   doneMeans: string[];
   /** Why the goal is in its state. */
   detail: string | null;
+  /** Active typed stop reasons; absent from an older hub. */
+  blocks?: GoalBlock[];
   updatedAtMs: number;
 }
 

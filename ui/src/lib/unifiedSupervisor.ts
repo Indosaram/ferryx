@@ -25,6 +25,15 @@ export type UnifiedWait = {
   eventKey: string | null;
 };
 
+export type GoalBlock = {
+  kind: string;
+  releaser: string;
+  sinceMs: number;
+  limitMs?: number;
+  detail?: string;
+  actions: string[];
+};
+
 /** One goal as `goal_receipt` reports it. */
 export type UnifiedGoal = {
   goalId: string;
@@ -43,6 +52,8 @@ export type UnifiedGoal = {
   turnsUsed: number | null;
   /** The persisted operation grant; null when the hub could not read it. */
   grant: string[] | null;
+  /** Active typed stop reasons; absent from an older hub. */
+  blocks?: GoalBlock[];
 };
 
 export type UnifiedProject = { projectId: string; name: string };
@@ -83,11 +94,36 @@ function normalizeWait(value: unknown): UnifiedWait | null {
   return { waitId, kind: text(raw.kind) ?? "", childGoalId: text(raw.childGoalId), eventKey: text(raw.eventKey) };
 }
 
+function normalizeBlock(value: unknown): GoalBlock | null {
+  const raw = record(value);
+  const kind = text(raw?.kind);
+  const releaser = text(raw?.releaser);
+  const sinceMs = integer(raw?.sinceMs);
+  if (!raw || !kind || !releaser || sinceMs === null) return null;
+  const limitMs = integer(raw.limitMs);
+  const detail = text(raw.detail);
+  const actions = Array.isArray(raw.actions) ? raw.actions.filter((item): item is string => typeof item === "string") : [];
+  return {
+    kind,
+    releaser,
+    sinceMs,
+    ...(limitMs !== null ? { limitMs } : {}),
+    ...(detail !== null ? { detail } : {}),
+    actions,
+  };
+}
+
+function normalizeBlocks(value: unknown): GoalBlock[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value.flatMap((item) => normalizeBlock(item) ?? []);
+}
+
 export function normalizeGoal(value: unknown): UnifiedGoal | null {
   const raw = record(value);
   const goalId = text(raw?.goalId);
   const revision = integer(raw?.revision);
   if (!raw || !goalId || revision === null) return null;
+  const blocks = normalizeBlocks(raw.blocks);
   return {
     goalId,
     supervisorId: text(raw.supervisorId) ?? "",
@@ -104,6 +140,7 @@ export function normalizeGoal(value: unknown): UnifiedGoal | null {
     turnLimit: integer(raw.turnLimit),
     turnsUsed: integer(raw.turnsUsed),
     grant: Array.isArray(raw.grant) ? raw.grant.filter((item): item is string => typeof item === "string") : null,
+    ...(blocks !== undefined ? { blocks } : {}),
   };
 }
 
@@ -319,6 +356,7 @@ export type OrchestrationGoal = {
   waitingOn: string[];
   tokens: number;
   run: OrchestrationRun | null;
+  blocks?: GoalBlock[];
 };
 
 export type OrchestrationPart = OrchestrationGoal & { key: string; role: string; writeScope: string[] };
@@ -429,6 +467,7 @@ function strings(value: unknown): string[] {
 
 function orchestrationGoal(raw: Record<string, unknown>): OrchestrationGoal {
   const run = record(raw.run);
+  const blocks = normalizeBlocks(raw.blocks);
   return {
     goalId: text(raw.goalId) ?? "",
     title: text(raw.title) ?? "",
@@ -444,6 +483,7 @@ function orchestrationGoal(raw: Record<string, unknown>): OrchestrationGoal {
           state: text(run.state) ?? "",
         }
       : null,
+    ...(blocks !== undefined ? { blocks } : {}),
   };
 }
 
