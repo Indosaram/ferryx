@@ -1,6 +1,5 @@
-import { act, fireEvent, render, waitFor } from "@testing-library/react-native";
+import { act, fireEvent, render, waitFor, within } from "@testing-library/react-native";
 import type { ReactNode } from "react";
-import { Text as RNText, View } from "react-native";
 
 import { MultiTargetVoiceSheet } from "./MultiTargetVoiceSheet";
 import type {
@@ -44,15 +43,21 @@ jest.mock("../../ui/tokens", () => ({
   CONTENT_WIDTH: 680,
 }));
 
-jest.mock("../../ui/Text", () => ({
-  Text: ({ children, ...rest }: { children?: ReactNode; accessibilityRole?: string }) => (
-    <RNText {...rest}>{children}</RNText>
-  ),
-}));
+jest.mock("../../ui/Text", () => {
+  const { Text: MockText } = require("react-native") as typeof import("react-native");
+  return {
+    Text: ({ children, ...rest }: { children?: ReactNode; accessibilityRole?: string }) => (
+      <MockText {...rest}>{children}</MockText>
+    ),
+  };
+});
 
-jest.mock("../../ui/Icon", () => ({
-  Icon: ({ name }: { name: string }) => <View testID={`icon-${name}`} />,
-}));
+jest.mock("../../ui/Icon", () => {
+  const { View: MockView } = require("react-native") as typeof import("react-native");
+  return {
+    Icon: ({ name }: { name: string }) => <MockView testID={`icon-${name}`} />,
+  };
+});
 
 jest.mock("../../ui/haptics", () => ({
   haptic: jest.fn(),
@@ -63,7 +68,8 @@ jest.mock("react-native-safe-area-context", () => ({
 }));
 
 jest.mock("react-native-reanimated", () => {
-  const AnimatedView = ({ children, ...rest }: { children?: ReactNode }) => <View {...rest}>{children}</View>;
+  const { View: MockView } = require("react-native") as typeof import("react-native");
+  const AnimatedView = ({ children, ...rest }: { children?: ReactNode }) => <MockView {...rest}>{children}</MockView>;
   return {
     __esModule: true,
     default: { View: AnimatedView },
@@ -149,14 +155,14 @@ describe("MultiTargetVoiceSheet", () => {
     jest.restoreAllMocks();
   });
 
-  it("mounts nothing when open is false", () => {
-    const { queryByTestId } = render(<MultiTargetVoiceSheet {...makeProps({ open: false })} />);
+  it("mounts nothing when open is false", async () => {
+    const { queryByTestId } = await render(<MultiTargetVoiceSheet {...makeProps({ open: false })} />);
     expect(queryByTestId("voice-sheet-body")).toBeNull();
   });
 
-  it("renders loading, empty, load error, and offline states", () => {
+  it("renders loading, empty, load error, and offline states", async () => {
     const onRetryLoad = jest.fn();
-    const loadingView = render(
+    const loadingView = await render(
       <MultiTargetVoiceSheet
         {...makeProps({
           loading: true,
@@ -165,31 +171,31 @@ describe("MultiTargetVoiceSheet", () => {
       />,
     );
     expect(loadingView.getByLabelText("Loading sessions")).toBeTruthy();
-    fireEvent.press(loadingView.getByText("Try again"));
+    await fireEvent.press(loadingView.getByText("Try again"));
     expect(onRetryLoad).toHaveBeenCalledTimes(1);
-    loadingView.unmount();
+    await loadingView.unmount();
 
-    const emptyView = render(
+    const emptyView = await render(
       <MultiTargetVoiceSheet {...makeProps({ sessions: [], initialSessionIds: [], onRetryLoad })} />,
     );
     expect(emptyView.getByText("No sessions available")).toBeTruthy();
-    emptyView.unmount();
+    await emptyView.unmount();
 
-    const errorView = render(
+    const errorView = await render(
       <MultiTargetVoiceSheet {...makeProps({ loadError: "Could not load sessions.", onRetryLoad })} />,
     );
     expect(errorView.getByText("Could not load sessions.")).toBeTruthy();
-    errorView.unmount();
+    await errorView.unmount();
 
-    const offlineView = render(<MultiTargetVoiceSheet {...makeProps({ offline: true })} />);
+    const offlineView = await render(<MultiTargetVoiceSheet {...makeProps({ offline: true })} />);
     expect(offlineView.getByTestId("offline-banner")).toBeTruthy();
-    fireEvent.changeText(offlineView.getByTestId("voice-transcript-input"), "Hello");
+    await fireEvent.changeText(offlineView.getByTestId("voice-transcript-input"), "Hello");
     expect(offlineView.getByTestId("voice-send-button").props.accessibilityState.disabled).toBe(true);
   });
 
-  it("filters invalid initialSessionIds, toggles chips, and auto-starts dictation once", () => {
+  it("filters invalid initialSessionIds, toggles chips, and auto-starts dictation once", async () => {
     const handle = createMockDictation();
-    const { getByTestId } = render(
+    const { getByTestId } = await render(
       <MultiTargetVoiceSheet
         {...makeProps({
           initialSessionIds: ["s1", "nonexistent"],
@@ -203,38 +209,38 @@ describe("MultiTargetVoiceSheet", () => {
     expect(getByTestId("session-chip-s1").props.accessibilityState.checked).toBe(true);
     expect(getByTestId("session-chip-s2").props.accessibilityState.checked).toBe(false);
 
-    fireEvent.press(getByTestId("session-chip-s2"));
+    await fireEvent.press(getByTestId("session-chip-s2"));
     expect(getByTestId("session-chip-s2").props.accessibilityState.checked).toBe(true);
     expect(getByTestId("voice-send-button").props.accessibilityLabel).toBe("Send to 2 sessions");
   });
 
-  it("joins partial utterances onto committed text and commits finals; manual edits overwrite committed text", () => {
+  it("joins partial utterances onto committed text and commits finals; manual edits overwrite committed text", async () => {
     const handle = createMockDictation();
-    const { getByTestId } = render(<MultiTargetVoiceSheet {...makeProps({ dictation: handle.controller })} />);
+    const { getByTestId } = await render(<MultiTargetVoiceSheet {...makeProps({ dictation: handle.controller })} />);
     const input = getByTestId("voice-transcript-input");
 
-    act(() => {
+    await act(() => {
       handle.emitPartial("hello");
     });
     expect(input.props.value).toBe("hello");
 
-    act(() => {
+    await act(() => {
       handle.emitPartial("hello world");
     });
     expect(input.props.value).toBe("hello world");
 
-    act(() => {
+    await act(() => {
       handle.emitFinal("hello world");
     });
     expect(input.props.value).toBe("hello world");
 
-    act(() => {
+    await act(() => {
       handle.emitPartial("again");
     });
     expect(input.props.value).toBe("hello world again");
 
-    fireEvent.changeText(input, "manual edit ");
-    act(() => {
+    await fireEvent.changeText(input, "manual edit ");
+    await act(() => {
       handle.emitFinal("next");
     });
     expect(input.props.value).toBe("manual edit next");
@@ -250,14 +256,14 @@ describe("MultiTargetVoiceSheet", () => {
     );
 
     const handle = createMockDictation({ dictating: true });
-    const { getByTestId } = render(
+    const { getByTestId } = await render(
       <MultiTargetVoiceSheet {...makeProps({ dictation: handle.controller, onDispatch })} />,
     );
 
-    fireEvent.changeText(getByTestId("voice-transcript-input"), "Ship it");
+    await fireEvent.changeText(getByTestId("voice-transcript-input"), "Ship it");
     const sendButton = getByTestId("voice-send-button");
-    fireEvent.press(sendButton);
-    fireEvent.press(sendButton);
+    await fireEvent.press(sendButton);
+    await fireEvent.press(sendButton);
 
     expect(onDispatch).toHaveBeenCalledTimes(1);
     expect(handle.stopMock).toHaveBeenCalledTimes(1);
@@ -299,7 +305,7 @@ describe("MultiTargetVoiceSheet", () => {
     const onRetry = jest.fn().mockResolvedValue(recoveredResult);
     const handle = createMockDictation();
 
-    const { getByTestId, getByText } = render(
+    const { getByTestId } = await render(
       <MultiTargetVoiceSheet
         {...makeProps({
           initialSessionIds: ["s1", "s3"],
@@ -310,33 +316,33 @@ describe("MultiTargetVoiceSheet", () => {
       />,
     );
 
-    fireEvent.changeText(getByTestId("voice-transcript-input"), "Run tests");
-    fireEvent.press(getByTestId("voice-send-button"));
+    await fireEvent.changeText(getByTestId("voice-transcript-input"), "Run tests");
+    await fireEvent.press(getByTestId("voice-send-button"));
 
     await waitFor(() => {
       expect(getByTestId("voice-retry-failed-button")).toBeTruthy();
     });
     // Fallback label "Session" used for s3, transcript preserved because one target failed.
-    expect(getByText("Session")).toBeTruthy();
+    expect(within(getByTestId("outcome-s3")).getByText("Session")).toBeTruthy();
     expect(getByTestId("voice-transcript-input").props.value).toBe("Run tests");
 
-    fireEvent.press(getByTestId("voice-retry-failed-button"));
+    await fireEvent.press(getByTestId("voice-retry-failed-button"));
     await waitFor(() => {
       expect(onRetry).toHaveBeenCalledWith(failedResult);
       expect(getByTestId("voice-transcript-input").props.value).toBe("");
     });
 
     // Tapping mic while resultLocked and not dictating clears outcomes and toggles dictation.
-    fireEvent.press(getByTestId("voice-mic-button"));
+    await fireEvent.press(getByTestId("voice-mic-button"));
     expect(handle.toggleMock).toHaveBeenCalledTimes(1);
     expect(getByTestId("voice-transcript-input").props.editable).toBe(true);
   });
 
-  it("displays dictation error message and detail", () => {
+  it("displays dictation error message and detail", async () => {
     const handle = createMockDictation({
       error: { code: "mic_denied", message: "Microphone blocked.", detail: "Enable access in Settings." },
     });
-    const { getByText, getByTestId } = render(
+    const { getByText, getByTestId } = await render(
       <MultiTargetVoiceSheet {...makeProps({ dictation: handle.controller })} />,
     );
     expect(getByTestId("dictation-error")).toBeTruthy();
@@ -353,45 +359,45 @@ describe("MultiTargetVoiceSheet", () => {
       dictionaryConfig: { maxEntries: 2, maxLength: 6, mapArrow: "=>" },
       onSaveDictionary,
     });
-    const { getByTestId, rerender } = render(<MultiTargetVoiceSheet {...props} />);
+    const { getByTestId, rerender } = await render(<MultiTargetVoiceSheet {...props} />);
 
-    fireEvent.press(getByTestId("dictionary-toggle"));
+    await fireEvent.press(getByTestId("dictionary-toggle"));
     expect(getByTestId("dictionary-input").props.value).toBe("alpha");
 
     // Prop update while clean syncs draft (fixes stale draft defect).
-    rerender(<MultiTargetVoiceSheet {...props} dictionaryHints={["alpha", "beta"]} />);
+    await rerender(<MultiTargetVoiceSheet {...props} dictionaryHints={["alpha", "beta"]} />);
     expect(getByTestId("dictionary-input").props.value).toBe("alpha\nbeta");
 
-    fireEvent.changeText(getByTestId("dictionary-input"), " one \n\ntoolongentry\ntwo\nthree");
+    await fireEvent.changeText(getByTestId("dictionary-input"), " one \n\ntoolongentry\ntwo\nthree");
     expect(getByTestId("dictionary-overlong-warning")).toBeTruthy();
     expect(getByTestId("dictionary-extra-warning")).toBeTruthy();
 
-    fireEvent.press(getByTestId("dictionary-save-button"));
+    await fireEvent.press(getByTestId("dictionary-save-button"));
     await waitFor(() => {
       expect(onSaveDictionary).toHaveBeenCalledWith(["one", "two"]);
       expect(getByTestId("dictionary-notice").props.children).toBe("Saved.");
     });
 
-    fireEvent.press(getByTestId("dictionary-save-button"));
+    await fireEvent.press(getByTestId("dictionary-save-button"));
     await waitFor(() => {
       expect(getByTestId("dictionary-notice").props.children).toContain("Could not save the dictionary");
     });
   });
 
-  it("confirms before closing when unsent text exists", () => {
+  it("confirms before closing when unsent text exists", async () => {
     const onClose = jest.fn();
-    const { getByTestId, getByLabelText } = render(<MultiTargetVoiceSheet {...makeProps({ onClose })} />);
+    const { getByTestId, getByLabelText } = await render(<MultiTargetVoiceSheet {...makeProps({ onClose })} />);
 
-    fireEvent.changeText(getByTestId("voice-transcript-input"), "Unsent note");
-    fireEvent.press(getByLabelText("Close"));
+    await fireEvent.changeText(getByTestId("voice-transcript-input"), "Unsent note");
+    await fireEvent.press(getByLabelText("Close"));
     expect(onClose).not.toHaveBeenCalled();
     expect(getByTestId("close-confirmation")).toBeTruthy();
 
-    fireEvent.press(getByTestId("confirm-discard-close"));
+    await fireEvent.press(getByTestId("confirm-discard-close"));
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it("stacks action rows under largest text and renders Korean localization", () => {
+  it("stacks action rows under largest text and renders Korean localization", async () => {
     const reactNative = require("react-native") as typeof import("react-native");
     jest.spyOn(reactNative, "useWindowDimensions").mockReturnValue({
       width: 390,
@@ -400,7 +406,7 @@ describe("MultiTargetVoiceSheet", () => {
       fontScale: 1.8,
     });
 
-    const { getByTestId, getByText } = render(
+    const { getByTestId, getByText } = await render(
       <MultiTargetVoiceSheet
         {...makeProps({
           language: "ko",

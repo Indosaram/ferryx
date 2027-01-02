@@ -200,7 +200,9 @@ describe("VoiceDictationController", () => {
   });
 
   it("prevents same-tick double taps on send and clears text only when zero targets fail", async () => {
-    let releaseFirst: (() => void) | null = null;
+    let releaseFirst: () => void = () => {
+      throw new Error("Expected s1 submit to be pending");
+    };
     const { controller, submitted } = setup({
       submitImpl: (req) =>
         new Promise((resolve) => {
@@ -231,7 +233,7 @@ describe("VoiceDictationController", () => {
     expect(controller.getState().selectedSessionIds).toEqual(["s1", "s2"]);
     expect(controller.getState().sendChoice).toBe("afterTurn");
 
-    releaseFirst?.();
+    releaseFirst();
     const result = await p1;
     expect(result?.outcomes.map((o) => [o.sessionId, o.sessionLabel, o.state.state])).toEqual([
       ["s1", "Main", "sent"],

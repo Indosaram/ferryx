@@ -272,9 +272,18 @@ describe("negotiateWebRtcCarrier & DirectWebRtcCarrier", () => {
   });
 
   it("aborts and cleans up peer on offer timeout via injected clock", async () => {
+    let markFetchStarted: () => void = () => {
+      throw new Error("Expected fetchStarted promise to initialize");
+    };
+    const fetchStarted = new Promise<void>((resolve) => {
+      markFetchStarted = resolve;
+    });
     const { clock, peer, peerFactory, transport } = createHarness({
       iceImmediateComplete: true,
-      fetchImpl: () => new Promise(() => undefined),
+      fetchImpl: () => {
+        markFetchStarted();
+        return new Promise(() => undefined);
+      },
     });
 
     const promise = negotiateWebRtcCarrier({
@@ -287,8 +296,7 @@ describe("negotiateWebRtcCarrier & DirectWebRtcCarrier", () => {
       offerTimeoutMs: 4_000,
     });
 
-    await Promise.resolve();
-    await Promise.resolve();
+    await fetchStarted;
     clock.advanceBy(4_000);
 
     await expect(promise).rejects.toMatchObject({
