@@ -184,6 +184,12 @@ fn test_renderer_theme_conversion_from_terminal_preferences() {
         scrollback: 10_000,
         scrollback_compression: true,
         scroll_on_output: false,
+        cursor_blink: false,
+        ligatures: false,
+        window_padding_x: 0,
+        window_padding_y: 0,
+        background_opacity: 1.0,
+        unsupported_ghostty_keys: Vec::new(),
     };
 
     let theme_from_prefs = RendererTheme::from(&prefs);
@@ -237,6 +243,12 @@ fn test_rendered_row_instances_honor_preference_theme_colors() {
         scrollback: 10_000,
         scrollback_compression: true,
         scroll_on_output: false,
+        cursor_blink: false,
+        ligatures: false,
+        window_padding_x: 0,
+        window_padding_y: 0,
+        background_opacity: 1.0,
+        unsupported_ghostty_keys: Vec::new(),
     };
 
     let theme = RendererTheme::from(&prefs);
@@ -348,6 +360,12 @@ fn test_renderer_cursor_visual_style_preference_and_unfocused_hollow() {
         scrollback: 10_000,
         scrollback_compression: true,
         scroll_on_output: false,
+        cursor_blink: false,
+        ligatures: false,
+        window_padding_x: 0,
+        window_padding_y: 0,
+        background_opacity: 1.0,
+        unsupported_ghostty_keys: Vec::new(),
     };
 
     let theme = RendererTheme::from(&prefs);
