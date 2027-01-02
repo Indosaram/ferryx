@@ -66,6 +66,7 @@ const DRAFT_PREFIXES = [
   "ferryx.referenceChat.draft:",
   "ferryx.referenceChat.queue:",
   "ferryx.referenceChat.followUp:",
+  "ferryx.native.chatOutbox:",
   "ferryx.supervisorPane.outbox.",
   "ferryx.supervisorPane.servedBy.",
 ];
@@ -84,6 +85,7 @@ const DIRECT_PATH_KEY = "ferryx.remote.directPath";
 const INSTALLATION_KEYS = ["ferryx.remote.installation-id", "rorca.remote.installation-id", "orca.remote.installation-id"] as const;
 const ATTACH_KEY = "idb:ferryx.account/ferryx.account.attachKey";
 const PRIORITY = { lan: 30, tailscale: 20 } as const;
+
 
 /** How the previous app writes a setting. */
 type Codec<T> = { key: string; read(stored: string | null): T; write(value: T): string | null };
@@ -118,6 +120,9 @@ const PREFERENCES = {
   } as Codec<string[]>,
   /** Filters, order and closed projects of the worktree list, as features/home writes them. */
   homeView: text("ferryx.native.homeView.v1"),
+  /** The models each agent offered last, and the one chosen for its next chat, as features/chat/controls writes them. */
+  knownModels: text("ferryx.native.knownModels.v1"),
+  preferredModels: text("ferryx.native.preferredModels.v1"),
   /** How a chat shows what the agent does between its answers. */
   toolCallVisibility: choice("ferryx.paneChat.toolCallVisibility", ["all", "hide-successful", "hide-all", "zen"]),
   /** What a screen reader says by itself while an agent works. */
@@ -128,6 +133,14 @@ const PREFERENCES = {
   preferredPermissionMode: text("ferryx.mobile.preferredPermissionMode.v1"),
 };
 export type Preferences = { [Name in keyof typeof PREFERENCES]: ReturnType<(typeof PREFERENCES)[Name]["read"]> };
+
+/** The unsent texts of chats as they are stored: drafts, held and outgoing messages, and stashes. */
+export type ChatTexts = {
+  get(key: string): string | null;
+  keys(prefix: string): string[];
+  /** All of them or none. Durable once the promise resolves; when it rejects, nothing changed. */
+  set(changes: Readonly<Record<string, string | null>>): Promise<void>;
+};
 
 type Row = Record<string, unknown>;
 type Inventory = { activeHostId: string | null; rows: Map<string, Row> };
@@ -375,6 +388,13 @@ export class PhoneData {
     return this.change({ [draftKey(target)]: empty ? null : JSON.stringify({ text, attachments }) });
   }
 
+  /** For features/chat/composer. Signing out removes what it stores. */
+  readonly chatTexts: ChatTexts = {
+    get: (key) => this.storage.get(unsent(key)),
+    keys: (prefix) => this.storage.keys(unsent(prefix)),
+    set: async (changes) => this.storage.set(Object.fromEntries(Object.entries(changes).map(([key, value]) => [unsent(key), value]))),
+  };
+
   /** The key of the chats kept on this phone, in base64. */
   chatKey(): string | null {
     return this.storage.get(CHAT_KEY);
@@ -513,6 +533,12 @@ export class PhoneData {
   private routeRecord(hostId: string, changes: Row): Record<string, string> {
     return { [ROUTE_PREFIX + hostId]: JSON.stringify({ v: 1, candidates: [], ...this.route(hostId), ...changes }) };
   }
+}
+
+/** Only a name that signing out removes may hold what a person wrote. */
+function unsent(key: string): string {
+  if (key !== STASH_KEY && !DRAFT_PREFIXES.some((prefix) => key.startsWith(prefix))) throw new Error(`not a name of an unsent text: ${key}`);
+  return key;
 }
 
 function draftKey(target: DraftTarget): string {

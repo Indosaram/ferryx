@@ -1,0 +1,17 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application>
+    <!-- The camera app writes its picture into this app's cache. -->
+    <provider
+      android:name="com.ferryx.composer.PictureProvider"
+      android:authorities="${applicationId}.ferryx.pictures"
+      android:exported="false"
+      android:grantUriPermissions="true">
+      <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/ferryx_picture_paths" />
+    </provider>
+  </application>
+  <queries>
+    <intent>
+      <action android:name="android.media.action.IMAGE_CAPTURE" />
+    </intent>
+  </queries>
+</manifest>

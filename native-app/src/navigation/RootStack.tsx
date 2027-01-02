@@ -4,24 +4,28 @@ import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import { usePhoneData, useSignedIn } from "../features/account/AccountProvider";
 import { type AccountParams, useAccountScreens, useSignInScreens } from "../features/account/screens";
 import { type BrowserParams, useBrowserScreens } from "../features/browser/screens";
+import { Composer } from "../features/chat/composer";
 import { ChatPane } from "../features/chat/transcript/ChatPane";
 import { type FilesParams, useFileScreens } from "../features/files/screens";
 import { type PreviewParams, usePreviewScreens } from "../features/preview/screens";
 import { type MachineParams, useMachineScreens } from "../features/machines/screens";
 import { type HomeParams, MachineWorktrees, useHomeScreens } from "../features/home/screens";
+import { type ChatSheetParams, useChatSheets } from "../features/chat/controls/screens";
 import { useWorktreeScreens, type WorktreeScreensOptions } from "../features/worktrees/screens";
+import type { SessionContentProps } from "../features/worktrees/sessionContent";
 import { internalBuild } from "../internalBuild";
 import { BuildInfoScreen } from "../screens/BuildInfoScreen";
 import { strings } from "../strings";
 import { Row, RowGroup, useStackOptions } from "../ui";
 import { type GalleryParams, useGalleryScreens } from "../ui/gallery/screens";
 
-export type RootStackParamList = GalleryParams & AccountParams & MachineParams & HomeParams & FilesParams & PreviewParams & BrowserParams;
+export type RootStackParamList = GalleryParams & AccountParams & MachineParams & HomeParams & FilesParams & PreviewParams & BrowserParams & ChatSheetParams;
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
+const Chat = (props: SessionContentProps) => <ChatPane {...props} composer={Composer} />;
 /** What shows an open session: plan todo 14 adds `terminal`. */
-const SESSION: WorktreeScreensOptions = { contents: { chat: ChatPane } };
+const SESSION: WorktreeScreensOptions = { contents: { chat: Chat } };
 
 /** Signed out, the app starts with the sign-in; signed in, with the worktrees of all computers. `notices`: what the start could not carry over. */
 export function RootStack({ notices }: { notices: readonly string[] }) {
@@ -34,6 +38,7 @@ export function RootStack({ notices }: { notices: readonly string[] }) {
   const files = useFileScreens();
   const preview = usePreviewScreens();
   const browser = useBrowserScreens();
+  const chat = useChatSheets();
   const internal = useInternalScreens();
   return (
     <Stack.Navigator screenOptions={useStackOptions()}>
@@ -46,6 +51,7 @@ export function RootStack({ notices }: { notices: readonly string[] }) {
         {files}
         {preview}
         {browser}
+        {chat}
         {signedIn ? account : null}
         {internal}
       </Stack.Group>
