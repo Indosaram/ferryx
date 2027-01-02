@@ -1937,15 +1937,26 @@ async fn session_mute_and_panel_presence_routes_are_authenticated_and_effective(
         Some(dir.path().join("remote-config.json")),
         Some(dir.path().join("remote-auth.json")),
     ));
-    let pair = |permission| {
-        let code = state.auth_manager.issue_mirror_test_grant(permission);
+    let pair = |permission, scope| {
+        let code = state
+            .auth_manager
+            .issue_test_grant(permission, scope)
+            .unwrap();
         state
             .auth_manager
             .exchange_pairing_code(&code, "Phone")
             .unwrap()
     };
-    let (control, _) = pair(crate::remote::auth::DevicePermission::Control);
-    let (view, _) = pair(crate::remote::auth::DevicePermission::View);
+    // The controlling device is an unscoped Machine pairing: a Mirror device may only mute
+    // panes its grant covers, which `a_scoped_device_mutes_only_sessions_its_grant_covers` checks.
+    let (control, _) = pair(
+        crate::remote::auth::DevicePermission::Control,
+        crate::remote::auth::DeviceAccessScope::Machine,
+    );
+    let (view, _) = pair(
+        crate::remote::auth::DevicePermission::View,
+        crate::remote::auth::DeviceAccessScope::Mirror,
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn({
