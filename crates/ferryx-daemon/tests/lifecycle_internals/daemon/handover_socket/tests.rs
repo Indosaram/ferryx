@@ -574,6 +574,7 @@ fn test_send_session_large_hub_snapshot_does_not_exceed_payload_limit() {
         retained_state: None,
         screen_seed: None,
         history_incomplete: false,
+        hub_frozen_at_export: false,
     };
 
     let snapshot = crate::terminal::session::PtySessionSnapshot {

@@ -19,6 +19,9 @@ const DEFAULT_BUFFER_CAPACITY: usize = 512 * 1024; // 512 KiB
                                                    // snapshot_after. This is the only output broadcast: every subscriber gets sequenced chunks.
 const BROADCAST_CAPACITY: usize = 64;
 const RESIZE_LEDGER_CAPACITY: usize = 4096;
+/// Sequence headroom added when importing a snapshot whose predecessor did not freeze its hub,
+/// so post-export chunks published by an older daemon cannot collide with successor sequences.
+const UNFROZEN_PREDECESSOR_SEQUENCE_JUMP: u64 = 1024;
 /// Budget enforcement after a publish runs at most this often while the overshoot it would fix
 /// stays within [`BUDGET_ENFORCE_SLACK_BYTES`]. Each session's retained history already evicts
 /// against its own ceiling on push, so the ledger pass only settles cross-session totals.
@@ -296,6 +299,11 @@ pub struct SessionHubSnapshot {
     /// history for the whole screen.
     #[serde(default)]
     pub history_incomplete: bool,
+    /// Set when exported via [`TerminalOutputHub::export_session_state_for_handover`], which
+    /// freezes the predecessor hub. Older daemons omit this field (`false`), so the importer
+    /// jumps `next_sequence` past any post-export chunks the predecessor may still publish.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hub_frozen_at_export: bool,
 }
 
 impl SessionHubSnapshot {
@@ -421,6 +429,8 @@ pub struct BoundedBuffer {
     ring_evicted_state: vt_state::TerminalStateRecorder,
     retained: retained_history::RetainedHistory,
     gap_floor: u64,
+    /// `(exported_next, jumped_next)` when imported from an unfrozen predecessor.
+    imported_sequence_jump: Option<(u64, u64)>,
 }
 
 pub fn scan_dec_mode_2004(bytes: &[u8]) -> Option<bool> {
@@ -471,6 +481,7 @@ impl BoundedBuffer {
             ring_evicted_state: vt_state::TerminalStateRecorder::new(),
             retained: retained_history::RetainedHistory::new(budget),
             gap_floor: 0,
+            imported_sequence_jump: None,
         }
     }
 
@@ -812,18 +823,26 @@ impl BoundedBuffer {
                     available_from_sequence: self.gap_floor,
                 });
             }
+            // An unfrozen predecessor may have published chunks in `[from, to)` after export;
+            // cursors in `[from - 1, to)` are caught up to the jump boundary `to - 1`.
+            let effective_requested = match self.imported_sequence_jump {
+                Some((from, to)) if requested >= from.saturating_sub(1) && requested < to => to - 1,
+                _ => requested,
+            };
             // The stream's end is the sequence counter, not the ring's last record: the ring can
             // be empty while the stream is not (an oversized chunk evicts everything).
             let next = self.next_sequence();
-            let caught_up = requested.checked_add(1) == Some(next);
+            let caught_up = effective_requested.checked_add(1) == Some(next);
             let available_from = match first {
                 _ if caught_up => return None,
-                Some(first) if requested + 1 < first || requested >= next => first,
+                Some(first) if effective_requested + 1 < first || effective_requested >= next => {
+                    first
+                }
                 // A delta is sent from the ring, so it continues the client's stream only when
                 // the ring still reaches back to the cursor. Retained history covering the cursor
                 // does not help: the chunks evicted in between would be skipped silently.
                 _ => match self.start_sequence() {
-                    Some(ring_start) if requested + 1 >= ring_start => return None,
+                    Some(ring_start) if effective_requested + 1 >= ring_start => return None,
                     Some(ring_start) => ring_start,
                     // An empty ring has nothing after the cursor although output followed.
                     None => next,
@@ -1310,6 +1329,7 @@ impl SessionHub {
                 .screen_seed()
                 .filter(|seed| seed.bytes.len() <= super::screen_mirror::MAX_HANDOVER_SEED_BYTES),
             history_incomplete: self.history_incomplete(),
+            hub_frozen_at_export: self.exported_for_handover,
         }
     }
 
@@ -1324,11 +1344,15 @@ impl SessionHub {
     /// means the whole prefix before it is missing; only eviction strictly past the floor proves
     /// the prefix boundary itself fell out of retention.
     pub fn history_incomplete(&self) -> bool {
+        let effective_floor = match self.buffer.imported_sequence_jump {
+            Some((from, to)) if self.buffer.gap_floor == from => to,
+            _ => self.buffer.gap_floor,
+        };
         self.history_incomplete
             && self
                 .buffer
                 .retained_start_sequence()
-                .is_none_or(|start| start <= self.buffer.gap_floor)
+                .is_none_or(|start| start <= effective_floor)
     }
 
     /// The mirrored screen, when it can stand in for retained replay.
@@ -3401,17 +3425,28 @@ impl TerminalOutputHub {
             retention = retained_history::RetentionBudget::from_text_capacity(capacity);
         }
 
+        let exported_next_sequence = snapshot.next_sequence;
+        let (next_sequence, imported_sequence_jump) = if snapshot.hub_frozen_at_export {
+            (exported_next_sequence, None)
+        } else {
+            let jumped = exported_next_sequence.saturating_add(UNFROZEN_PREDECESSOR_SEQUENCE_JUMP);
+            let jump = (jumped > exported_next_sequence)
+                .then_some((exported_next_sequence, jumped));
+            (jumped, jump)
+        };
+
         let replay_gap = snapshot.replay_gap.clone();
-        let buffer = BoundedBuffer::from_snapshot_with_retention_and_boundaries(
+        let mut buffer = BoundedBuffer::from_snapshot_with_retention_and_boundaries(
             capacity,
             retention,
             snapshot.chunks,
-            snapshot.next_sequence,
+            next_sequence,
             snapshot.bracketed_paste_enabled,
             snapshot.retained_state,
             &snapshot.resize_ledger,
             snapshot.gap_floor,
         );
+        buffer.imported_sequence_jump = imported_sequence_jump;
         let imported_retained_bytes = buffer.retained.retained_bytes();
 
         let is_transport_owner = snapshot.transport_owner;
@@ -4993,11 +5028,12 @@ mod tests {
             .bytes
             .is_empty());
 
-        // Export state from hub1
+        // Export state from hub1 (frozen for handover)
         let snapshot = hub1
-            .export_session_state(session_id)
+            .export_session_state_for_handover(session_id)
             .expect("export session state");
         assert_eq!(snapshot.next_sequence, 5);
+        assert!(snapshot.hub_frozen_at_export);
         assert!(snapshot.bracketed_paste_enabled);
         assert_eq!(snapshot.replay_gap, None);
         assert_eq!(snapshot.gap_floor, 2);
@@ -5067,6 +5103,200 @@ mod tests {
             hub2.session_next_sequence(session_id),
             Some(pred_next_seq + 1)
         );
+    }
+
+    #[test]
+    fn unfrozen_predecessor_import_jumps_past_post_export_chunks() {
+        for post_export_count in [1usize, 5] {
+            let sid = format!("unfrozen-pred-{post_export_count}");
+            let hub1 = TerminalOutputHub::new(4096);
+            let _rx = hub1.register_session(&sid);
+            hub1.publish(&sid, b"before-handover\r\n".to_vec())
+                .expect("pre-export chunk");
+
+            // Older daemons do not freeze their hub and omit `hub_frozen_at_export`.
+            let snapshot = hub1.export_session_state(&sid).expect("export state");
+            let exported_next = snapshot.next_sequence;
+            assert!(!snapshot.hub_frozen_at_export);
+            let serialized = serde_json::to_string(&snapshot).expect("serialize");
+            assert!(!serialized.contains("hub_frozen_at_export"));
+            let deserialized: SessionHubSnapshot =
+                serde_json::from_str(&serialized).expect("deserialize");
+            assert!(!deserialized.hub_frozen_at_export);
+
+            // Predecessor keeps publishing one or several chunks after export.
+            let mut last_old_seq = exported_next - 1;
+            for i in 0..post_export_count {
+                let payload = if i == 0 {
+                    b"\x1b[<8u\x1b[>4;0m".to_vec()
+                } else {
+                    format!("late-{i}\r\n").into_bytes()
+                };
+                last_old_seq = hub1
+                    .publish(&sid, payload)
+                    .expect("post-export chunk")
+                    .sequence;
+            }
+            assert_eq!(last_old_seq, exported_next + post_export_count as u64 - 1);
+
+            let hub2 = TerminalOutputHub::new(4096);
+            hub2.import_session_state(&sid, deserialized)
+                .expect("import unfrozen snapshot");
+
+            let expected_first = exported_next + UNFROZEN_PREDECESSOR_SEQUENCE_JUMP;
+            assert_eq!(hub2.session_next_sequence(&sid), Some(expected_first));
+
+            let succ_first = hub2
+                .publish(&sid, b"waiting-output\r\n".to_vec())
+                .expect("successor first chunk");
+            assert_eq!(succ_first.sequence, expected_first);
+            assert!(succ_first.sequence > last_old_seq);
+
+            // Re-exporting from the successor remains valid for handover back to older builds.
+            let back = hub2
+                .export_session_state_for_handover(&sid)
+                .expect("re-export");
+            assert_eq!(back.validate(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn unfrozen_predecessor_reattach_cursor_in_jump_gets_new_output_without_gap() {
+        let sid = "unfrozen-cursor-reattach";
+        let hub1 = TerminalOutputHub::new(4096);
+        let _rx = hub1.register_session(sid);
+        hub1.publish(sid, b"pre-export\r\n".to_vec())
+            .expect("pre-export");
+        let snapshot = hub1.export_session_state(sid).expect("export");
+        let exported_next = snapshot.next_sequence;
+
+        let hub2 = TerminalOutputHub::new(4096);
+        hub2.import_session_state(sid, snapshot)
+            .expect("import unfrozen");
+
+        // Before the successor publishes, cursors N and N+1 are caught up with no gap.
+        for cursor in [exported_next, exported_next + 1] {
+            let idle = hub2
+                .subscribe_with_sequence(sid, Some(cursor))
+                .expect("idle reattach");
+            assert_eq!(idle.snapshot.gap, None);
+            assert!(idle.snapshot.history.is_empty());
+        }
+
+        let first_new = hub2
+            .publish(sid, b"new-1\r\n".to_vec())
+            .expect("first new");
+        let second_new = hub2
+            .publish(sid, b"new-2\r\n".to_vec())
+            .expect("second new");
+
+        for cursor in [exported_next, exported_next + 1] {
+            let att = hub2
+                .subscribe_with_sequence(sid, Some(cursor))
+                .expect("delta reattach");
+            assert_eq!(att.snapshot.gap, None);
+            assert_eq!(att.snapshot.history, b"new-1\r\nnew-2\r\n");
+            assert_eq!(att.snapshot.history_start_sequence, Some(first_new.sequence));
+            assert_eq!(att.snapshot.history_end_sequence, Some(second_new.sequence));
+        }
+
+        // Empty-ring export: cursor N+1 still gets the first successor chunk without a false gap.
+        let empty_sid = "unfrozen-empty-ring";
+        let hub_empty = TerminalOutputHub::new(4096);
+        let _rx_empty = hub_empty.register_session(empty_sid);
+        let empty_snap = hub_empty
+            .export_session_state(empty_sid)
+            .expect("empty export");
+        let empty_n = empty_snap.next_sequence;
+        hub2.import_session_state(empty_sid, empty_snap)
+            .expect("import empty");
+        let empty_idle = hub2
+            .subscribe_with_sequence(empty_sid, Some(empty_n + 1))
+            .expect("empty idle reattach");
+        assert_eq!(empty_idle.snapshot.gap, None);
+        assert!(empty_idle.snapshot.history.is_empty());
+        let empty_first = hub2
+            .publish(empty_sid, b"first-after-empty\r\n".to_vec())
+            .expect("first after empty");
+        let empty_att = hub2
+            .subscribe_with_sequence(empty_sid, Some(empty_n + 1))
+            .expect("empty delta reattach");
+        assert_eq!(empty_att.snapshot.gap, None);
+        assert_eq!(empty_att.snapshot.history, b"first-after-empty\r\n");
+        assert_eq!(
+            empty_att.snapshot.history_start_sequence,
+            Some(empty_first.sequence)
+        );
+
+        // If a successor chunk evicts pre-export chunks but stays in the ring, cursor N+1 still
+        // sees no gap; once that successor chunk itself is evicted, a real ReplayGap is reported.
+        let small_sid = "unfrozen-small-ring";
+        let hub_small = TerminalOutputHub::new(16);
+        let _rx_small = hub_small.register_session(small_sid);
+        hub_small
+            .publish(small_sid, b"old-12345678".to_vec())
+            .expect("old chunk");
+        let small_snap = hub_small
+            .export_session_state(small_sid)
+            .expect("small export");
+        let small_n = small_snap.next_sequence;
+        let hub_small_succ = TerminalOutputHub::new(16);
+        hub_small_succ
+            .import_session_state(small_sid, small_snap)
+            .expect("import small");
+        let post_1 = hub_small_succ
+            .publish(small_sid, b"new-0123456789ab".to_vec())
+            .expect("post 1 evicts old");
+        let no_gap = hub_small_succ
+            .subscribe_with_sequence(small_sid, Some(small_n + 1))
+            .expect("reattach after old evicted");
+        assert_eq!(no_gap.snapshot.gap, None);
+        assert_eq!(no_gap.snapshot.history, b"new-0123456789ab");
+        assert_eq!(no_gap.snapshot.history_start_sequence, Some(post_1.sequence));
+
+        let post_2 = hub_small_succ
+            .publish(small_sid, b"newer-0123456789".to_vec())
+            .expect("post 2 evicts post 1");
+        let real_gap = hub_small_succ
+            .subscribe_with_sequence(small_sid, Some(small_n + 1))
+            .expect("reattach after post 1 evicted");
+        assert_eq!(
+            real_gap.snapshot.gap,
+            Some(ReplayGap {
+                requested_after_sequence: small_n + 1,
+                available_from_sequence: post_2.sequence,
+            })
+        );
+    }
+
+    #[test]
+    fn frozen_predecessor_import_keeps_exact_next_sequence() {
+        let sid = "frozen-pred-exact-seq";
+        let hub1 = TerminalOutputHub::new(4096);
+        let _rx = hub1.register_session(sid);
+        hub1.publish(sid, b"before-handover\r\n".to_vec())
+            .expect("pre-export");
+
+        let snapshot = hub1
+            .export_session_state_for_handover(sid)
+            .expect("frozen export");
+        let exported_next = snapshot.next_sequence;
+        assert!(snapshot.hub_frozen_at_export);
+
+        let serialized = serde_json::to_string(&snapshot).expect("serialize");
+        let deserialized: SessionHubSnapshot =
+            serde_json::from_str(&serialized).expect("deserialize");
+        assert!(deserialized.hub_frozen_at_export);
+
+        let hub2 = TerminalOutputHub::new(4096);
+        hub2.import_session_state(sid, deserialized)
+            .expect("import frozen");
+        assert_eq!(hub2.session_next_sequence(sid), Some(exported_next));
+
+        let first = hub2
+            .publish(sid, b"after-handover\r\n".to_vec())
+            .expect("first publish");
+        assert_eq!(first.sequence, exported_next);
     }
 
     #[test]
@@ -5160,6 +5390,7 @@ mod tests {
             retained_state: None,
             screen_seed: None,
             history_incomplete: false,
+            hub_frozen_at_export: false,
         };
         assert_eq!(
             snap_zero_next.validate(),
@@ -5185,6 +5416,7 @@ mod tests {
             retained_state: None,
             screen_seed: None,
             history_incomplete: false,
+            hub_frozen_at_export: false,
         };
         assert_eq!(
             snap_zero_chunk_seq.validate(),
@@ -5213,6 +5445,7 @@ mod tests {
             retained_state: None,
             screen_seed: None,
             history_incomplete: false,
+            hub_frozen_at_export: false,
         };
         assert_eq!(
             snap_chunk_seq_exceeds.validate(),
@@ -5248,6 +5481,7 @@ mod tests {
             retained_state: None,
             screen_seed: None,
             history_incomplete: false,
+            hub_frozen_at_export: false,
         };
         assert_eq!(
             snap_non_monotonic.validate(),
@@ -5272,6 +5506,7 @@ mod tests {
             retained_state: None,
             screen_seed: None,
             history_incomplete: false,
+            hub_frozen_at_export: false,
         };
         assert_eq!(
             snap_resize_exceeds.validate(),
@@ -5305,6 +5540,7 @@ mod tests {
             retained_state: None,
             screen_seed: None,
             history_incomplete: false,
+            hub_frozen_at_export: false,
         };
         assert_eq!(
             snap_resize_unordered.validate(),
@@ -5330,6 +5566,7 @@ mod tests {
             retained_state: None,
             screen_seed: None,
             history_incomplete: false,
+            hub_frozen_at_export: false,
         };
         assert_eq!(
             snap_bytes_exceed.validate(),
@@ -5356,6 +5593,7 @@ mod tests {
             retained_state: None,
             screen_seed: None,
             history_incomplete: false,
+            hub_frozen_at_export: false,
         };
         assert_eq!(
             snap_invalid_gap.validate(),
@@ -5382,6 +5620,7 @@ mod tests {
             retained_state: None,
             screen_seed: None,
             history_incomplete: false,
+            hub_frozen_at_export: false,
         };
         assert_eq!(
             snap_gap_future.validate(),
@@ -5401,6 +5640,7 @@ mod tests {
             retained_state: None,
             screen_seed: None,
             history_incomplete: false,
+            hub_frozen_at_export: false,
         };
         assert_eq!(
             snap_gap_floor_future.validate(),
@@ -6342,6 +6582,7 @@ mod tests {
                 bytes: opaque_payload(4096),
             }),
             history_incomplete: false,
+            hub_frozen_at_export: false,
         }
     }
 
@@ -6407,6 +6648,7 @@ mod tests {
             retained_state: None,
             screen_seed: None,
             history_incomplete: false,
+            hub_frozen_at_export: false,
         };
 
         let encoded = serde_json::to_vec(&snapshot).expect("checkpoint serializes");
