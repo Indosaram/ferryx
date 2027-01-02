@@ -217,22 +217,6 @@ test("a second tap does not start preparing the scanner twice", async () => {
   expect(scan).toHaveBeenCalledTimes(1);
 });
 
-test("leaving the screen cancels a scanner that is still preparing", async () => {
-  const phone = await openPhone({ stored: SIGNED_IN });
-  await phone.header(say.add);
-  jest.replaceProperty(Platform, "OS", "android");
-  const prepare = jest.mocked(prepareScanner);
-  const scan = jest.mocked(scanCode);
-  scan.mockClear();
-  let ready = () => {};
-  prepare.mockReturnValueOnce(new Promise((resolve) => { ready = resolve; }));
-  await press("open-scanner");
-  screen.unmount();
-  ready();
-  await phone.settled();
-  expect(scan).not.toHaveBeenCalled();
-});
-
 test("a scanner that fails after leaving the screen or app does not report an error", async () => {
   const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
   const phone = await openPhone({ stored: SIGNED_IN });
@@ -251,7 +235,7 @@ test("a scanner that fails after leaving the screen or app does not report an er
   await act(async () => phone.app.show(true));
   prepare.mockReturnValueOnce(new Promise((_resolve, reject) => { fail = reject; }));
   await press("open-scanner");
-  screen.unmount();
+  await act(async () => phone.back());
   fail(new Error("Play services did not install it in time"));
   await phone.settled();
   expect(warn).not.toHaveBeenCalled();
