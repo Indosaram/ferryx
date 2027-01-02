@@ -45,6 +45,8 @@ export function MailOtpBanner({ otp, onDismiss, onOpenEmail }: MailOtpBannerProp
       role="status"
       aria-live="polite"
       data-testid="mail-otp-banner"
+      data-native-browser-occlusion="rect"
+      data-native-terminal-nonmac-occluder="rect"
       className="fixed top-11 right-4 z-[90] w-[320px] max-w-[calc(100vw-2rem)] rounded-lg border border-border bg-popover p-3 text-popover-foreground shadow-lg"
     >
       <div className="flex items-start justify-between gap-2">

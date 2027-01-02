@@ -110,7 +110,7 @@ describe("command registry projections", () => {
     const add = resolved.find((s) => s.id === "project.add");
     expect(add?.aliases).toEqual([]);
     expect(buildShortcutHelpGroups(resolved, isMac, true).flatMap((g) => g.shortcuts)
-      .find((s) => s.id === "tab.close")?.label).toBe(isMac ? "⌥⇧W" : "Alt+Shift+W");
+      .find((s) => s.id === "tab.close")?.label).toBe(isMac ? "⌥⇧W" : "Ctrl+Alt+Shift+W");
   });
 
   it("keeps terminal-first Alt chords while stripping browser-owned aliases on web", () => {
@@ -452,19 +452,35 @@ describe("shortcut registry", () => {
     ]);
 
     expect(shortcutLabel("tab.newTerminal", true)).toBe("⌘T");
-    expect(shortcutLabel("tab.newTerminal", false)).toBe("Ctrl+T");
+    expect(shortcutLabel("tab.newTerminal", false)).toBe("Ctrl+Shift+T");
+    expect(shortcutLabel("tab.close", true)).toBe("⌘W");
+    expect(shortcutLabel("tab.close", false)).toBe("Ctrl+Shift+W");
+    expect(shortcutLabel("tab.reopenClosed", true)).toBe("⌘⇧T");
+    expect(shortcutLabel("tab.reopenClosed", false)).toBe("Ctrl+Alt+Shift+T");
+    expect(shortcutLabel("tab.newBrowser", true)).toBe("⌘⇧B");
+    expect(shortcutLabel("tab.newBrowser", false)).toBe("Ctrl+Alt+B");
     expect(shortcutLabel("sidebar.left.toggle", true)).toBe("⌘B");
-    expect(shortcutLabel("sidebar.left.toggle", false)).toBe("Ctrl+B");
+    expect(shortcutLabel("sidebar.left.toggle", false)).toBe("Ctrl+Shift+B");
     expect(shortcutLabel("project.add", true)).toBe("⌘O");
-    expect(shortcutLabel("project.add", false)).toBe("Ctrl+O");
+    expect(shortcutLabel("project.add", false)).toBe("Ctrl+Shift+O");
     expect(shortcutAliasesLabels("project.add", true)).toEqual(["⌘N"]);
-    expect(shortcutAliasesLabels("project.add", false)).toEqual(["Ctrl+N"]);
+    expect(shortcutAliasesLabels("project.add", false)).toEqual([]);
+    expect(shortcutLabel("commandPalette.open", true)).toBe("⌘K");
+    expect(shortcutLabel("commandPalette.open", false)).toBe("Ctrl+Shift+P");
+    expect(shortcutAliasesLabels("commandPalette.open", false)).toEqual(["Ctrl+Shift+K"]);
+    expect(shortcutLabel("terminal.splitRight", true)).toBe("⌘D");
+    expect(shortcutLabel("terminal.splitRight", false)).toBe("Ctrl+Shift+D");
+    expect(shortcutLabel("terminal.splitDown", true)).toBe("⌘⇧D");
+    expect(shortcutLabel("terminal.splitDown", false)).toBe("Ctrl+Alt+Shift+D");
+    expect(shortcutLabel("terminal.togglePaneExpanded", true)).toBe("⌘⌥⇧D");
+    expect(shortcutLabel("terminal.togglePaneExpanded", false)).toBe("Ctrl+Shift+Enter");
+    expect(shortcutAliasesLabels("terminal.unsplit", true)).toEqual(["⌘⇧W"]);
+    expect(shortcutAliasesLabels("terminal.unsplit", false)).toEqual([]);
     expect(shortcutLabel("window.new", true)).toBe("⌘⇧N");
     expect(shortcutLabel("window.new", false)).toBe("Ctrl+Shift+N");
     expect(shortcutLabel("notifications.toggle", true)).toBe("⌘⇧I");
     expect(shortcutLabel("notifications.toggle", false)).toBe("Ctrl+Shift+I");
     expect(shortcutAliasesLabels("notifications.toggle", true)).toEqual([]);
-    expect(shortcutLabel("terminal.splitDown", true)).toBe("⌘⇧D");
     expect(shortcutLabel("terminal.focusNext", true)).toBe("⌘]");
     expect(shortcutLabel("terminal.focusNext", false)).toBe("Ctrl+]");
     expect(shortcutLabel("terminal.focusPrevious", true)).toBe("⌘[");
@@ -550,29 +566,34 @@ describe("shortcut registry", () => {
     document.body.appendChild(terminalHost);
 
     // Ctrl+D is readline's EOF/delete-char on Windows and Linux; the app must not
-    // claim it and must leave the keystroke to reach the shell.
+    // claim it and must leave the keystroke to reach the shell (including non-Latin layouts).
     const ctrlD = new KeyboardEvent("keydown", { key: "d", code: "KeyD", ctrlKey: true, cancelable: true, bubbles: true });
     terminal.dispatchEvent(ctrlD);
     expect(handlers["terminal.splitRight"]).not.toHaveBeenCalled();
     expect(ctrlD.defaultPrevented).toBe(false);
 
+    const koreanCtrlW = new KeyboardEvent("keydown", { key: "ㅈ", code: "KeyW", ctrlKey: true, cancelable: true, bubbles: true });
+    terminal.dispatchEvent(koreanCtrlW);
+    expect(koreanCtrlW.defaultPrevented).toBe(false);
+
     terminalHost.remove();
   });
 
-  it("still claims the same Ctrl+letter chord outside the terminal off macOS", () => {
+  it("claims Ctrl+Shift+letter off macOS both inside and outside the terminal", () => {
     const handlers = {
       "terminal.splitRight": vi.fn(),
     };
     renderHook(() => useShortcuts(handlers, { isMac: false }));
 
-    const ctrlD = new KeyboardEvent("keydown", { key: "d", code: "KeyD", ctrlKey: true, cancelable: true, bubbles: true });
-    document.body.dispatchEvent(ctrlD);
+    const ctrlShiftD = new KeyboardEvent("keydown", { key: "D", code: "KeyD", ctrlKey: true, shiftKey: true, cancelable: true, bubbles: true });
+    document.body.dispatchEvent(ctrlShiftD);
     expect(handlers["terminal.splitRight"]).toHaveBeenCalledOnce();
-    expect(ctrlD.defaultPrevented).toBe(true);
+    expect(ctrlShiftD.defaultPrevented).toBe(true);
   });
 
-  it("still claims Ctrl+Shift+letter from the terminal off macOS", () => {
+  it("still claims Ctrl+Shift+letter and Ctrl+Alt+Shift+letter from the terminal off macOS", () => {
     const handlers = {
+      "terminal.splitRight": vi.fn(),
       "terminal.splitDown": vi.fn(),
     };
     renderHook(() => useShortcuts(handlers, { isMac: false }));
@@ -584,8 +605,13 @@ describe("shortcut registry", () => {
 
     const ctrlShiftD = new KeyboardEvent("keydown", { key: "d", code: "KeyD", ctrlKey: true, shiftKey: true, cancelable: true, bubbles: true });
     terminal.dispatchEvent(ctrlShiftD);
-    expect(handlers["terminal.splitDown"]).toHaveBeenCalledOnce();
+    expect(handlers["terminal.splitRight"]).toHaveBeenCalledOnce();
     expect(ctrlShiftD.defaultPrevented).toBe(true);
+
+    const ctrlAltShiftD = new KeyboardEvent("keydown", { key: "d", code: "KeyD", ctrlKey: true, altKey: true, shiftKey: true, cancelable: true, bubbles: true });
+    terminal.dispatchEvent(ctrlAltShiftD);
+    expect(handlers["terminal.splitDown"]).toHaveBeenCalledOnce();
+    expect(ctrlAltShiftD.defaultPrevented).toBe(true);
 
     terminalHost.remove();
   });
@@ -708,10 +734,10 @@ describe("shortcut registry", () => {
     const input = document.createElement("input");
     document.body.appendChild(input);
 
-    fireEvent.keyDown(input, { key: "t", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "t", ctrlKey: true, shiftKey: true });
     expect(handlers["tab.newTerminal"]).not.toHaveBeenCalled();
 
-    fireEvent.keyDown(input, { key: "k", ctrlKey: true });
+    fireEvent.keyDown(input, { key: "p", ctrlKey: true, shiftKey: true });
     expect(handlers["commandPalette.open"]).toHaveBeenCalledOnce();
 
     fireEvent.keyDown(input, { key: "i", ctrlKey: true, shiftKey: true });
@@ -719,10 +745,10 @@ describe("shortcut registry", () => {
     input.remove();
   });
 
-  // F_theme r8 new 2 / r9: in Browser mode Ctrl+T/W reach Maho from the omnibox or Command Bar
+  // F_theme r8 new 2 / r9: in Browser mode Ctrl+Shift+T/W reach Maho from the omnibox or Command Bar
   // (marked `data-maho-tab-chords`), as in a browser. Any other app field types the chord, and
   // Worktrees mode keeps skipping both.
-  it("lets Ctrl+T and Ctrl+W through only from a tab-chord field in Browser mode", () => {
+  it("lets Ctrl+Shift+T and Ctrl+Shift+W through only from a tab-chord field in Browser mode", () => {
     const surface = document.createElement("div");
     surface.setAttribute("data-maho-tab-chords", "");
     const omnibox = document.createElement("input");
@@ -733,10 +759,10 @@ describe("shortcut registry", () => {
       for (const browserMode of [true, false]) {
         const handlers = { "tab.newTerminal": vi.fn(), "tab.close": vi.fn(), "tab.newBrowser": vi.fn() };
         const { unmount } = renderHook(() => useShortcuts(handlers, { isMac: false, browserMode }));
-        const t = new KeyboardEvent("keydown", { key: "t", ctrlKey: true, bubbles: true, cancelable: true });
+        const t = new KeyboardEvent("keydown", { key: "t", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true });
         omnibox.dispatchEvent(t);
-        fireEvent.keyDown(omnibox, { key: "w", ctrlKey: true });
-        fireEvent.keyDown(omnibox, { key: "b", ctrlKey: true, shiftKey: true });
+        fireEvent.keyDown(omnibox, { key: "w", ctrlKey: true, shiftKey: true });
+        fireEvent.keyDown(omnibox, { key: "b", ctrlKey: true, altKey: true });
         const calls = browserMode ? 1 : 0;
         expect(handlers["tab.newTerminal"]).toHaveBeenCalledTimes(calls);
         expect(handlers["tab.close"]).toHaveBeenCalledTimes(calls);
@@ -745,9 +771,9 @@ describe("shortcut registry", () => {
         expect(handlers["tab.newBrowser"]).not.toHaveBeenCalled();
 
         // An unmarked app field (Settings, Create Space, Space rename) keeps the chord.
-        const typed = new KeyboardEvent("keydown", { key: "w", ctrlKey: true, bubbles: true, cancelable: true });
+        const typed = new KeyboardEvent("keydown", { key: "w", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true });
         settingsField.dispatchEvent(typed);
-        fireEvent.keyDown(settingsField, { key: "t", ctrlKey: true });
+        fireEvent.keyDown(settingsField, { key: "t", ctrlKey: true, shiftKey: true });
         expect(handlers["tab.close"]).toHaveBeenCalledTimes(calls);
         expect(handlers["tab.newTerminal"]).toHaveBeenCalledTimes(calls);
         expect(typed.defaultPrevented).toBe(false);
@@ -809,7 +835,7 @@ type ImeEventInit = KeyboardEventInit & { keyCode?: number };
 // A physical shortcut chord as it arrives from the OS: the `code` still reflects
 // the shortcut key even while the keystroke is owned by an IME.
 const IME_CHORDS: readonly { readonly name: string; readonly actionId: ShortcutActionId; readonly base: ImeEventInit }[] = [
-  { name: "Ctrl+K command palette", actionId: "commandPalette.open", base: { key: "k", code: "KeyK", ctrlKey: true } },
+  { name: "Ctrl+Shift+P command palette", actionId: "commandPalette.open", base: { key: "p", code: "KeyP", ctrlKey: true, shiftKey: true } },
   { name: "Ctrl+1 tab select", actionId: "tab.select1", base: { key: "1", code: "Digit1", ctrlKey: true } },
 ];
 
@@ -952,7 +978,7 @@ describe("shortcut chord collision invariants", () => {
     const elsewhere = renderHook(() =>
       useShortcuts({ "browser.print": undefined, "commandPalette.open": palette }, { isMac: false }),
     );
-    window.dispatchEvent(new KeyboardEvent("keydown", { key: "p", code: "KeyP", ctrlKey: true, bubbles: true, cancelable: true }));
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "p", code: "KeyP", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
     expect(palette).toHaveBeenCalledOnce();
     elsewhere.unmount();
   });
@@ -1184,7 +1210,7 @@ describe("macOS platform detection", () => {
     expect(shortcutAccelerator("tab.newTerminal", true)).toBe("CmdOrCtrl+T");
     expect(shortcutAccelerator("tab.newChat", true)).toBe("CmdOrCtrl+Alt+T");
     expect(shortcutAccelerator("tab.newBrowser", true)).toBe("CmdOrCtrl+Shift+B");
-    expect(shortcutAccelerator("tab.newTerminal", false)).toBe("CmdOrCtrl+T");
+    expect(shortcutAccelerator("tab.newTerminal", false)).toBe("CmdOrCtrl+Shift+T");
     expect(shortcutAccelerator("tab.newTerminal", true, { "tab.newTerminal": null })).toBeUndefined();
     expect(formatBindingAccelerator({ key: ",", mod: true }, true)).toBe("CmdOrCtrl+Comma");
     expect(formatBindingAccelerator({ key: " ", mod: true, shift: true }, true)).toBe("CmdOrCtrl+Shift+Space");

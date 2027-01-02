@@ -247,7 +247,8 @@ test("prepare: creates deterministic plan, prepare-state, and fails closed on cl
     assert.equal(plan.appVersion, "2026.908.1");
     assert.equal(plan.msixVersion, "2026.908.1.0");
     assert.equal(plan.channels.store, true);
-    assert.equal(plan.channels.nsisMigration, false);
+    assert.equal(plan.channels.nsisMigration, true);
+    assert.ok(plan.requiredTargets.includes("windows-x86_64"));
     assert.ok(plan.sourceDateEpoch > 0);
 
     const state = JSON.parse(readFileSync(join(outDir, "prepare-state.json"), "utf8"));

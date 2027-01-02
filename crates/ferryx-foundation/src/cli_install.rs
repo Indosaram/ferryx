@@ -153,11 +153,25 @@ pub fn resolve_launcher_status(
     ))
 }
 
+/// Resolves the stable executable path to symlink for the CLI launcher.
+/// On Linux AppImage installs, `$APPIMAGE` holds the stable host file path whereas
+/// `std::env::current_exe()` points inside the ephemeral `/tmp/.mount_*` FUSE mount.
+pub fn active_executable_from(appimage: Option<&std::ffi::OsStr>, current_exe: PathBuf) -> PathBuf {
+    let candidate = appimage
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or(current_exe);
+    std::fs::canonicalize(&candidate).unwrap_or(candidate)
+}
+
 pub fn get_canonical_active_executable() -> Result<PathBuf, CliInstallError> {
     let current =
         std::env::current_exe().map_err(|e| CliInstallError::ExecutableNotFound(e.to_string()))?;
-    let canonical = std::fs::canonicalize(&current).unwrap_or(current);
-    Ok(canonical)
+    #[cfg(target_os = "linux")]
+    let appimage = std::env::var_os("APPIMAGE");
+    #[cfg(not(target_os = "linux"))]
+    let appimage: Option<std::ffi::OsString> = None;
+    Ok(active_executable_from(appimage.as_deref(), current))
 }
 
 pub fn check_launcher_status(launcher_path: &Path, active_exe: Option<&Path>) -> CliLauncherStatus {
@@ -625,6 +639,21 @@ mod tests {
         let status_broken = check_launcher_status(&launcher_path, Some(&other_exe));
         assert!(!status_broken.is_installed);
         assert!(status_broken.is_symlink);
+    }
+
+    #[test]
+    fn test_active_executable_from_prefers_appimage_env_when_non_empty() {
+        let mount_exe = PathBuf::from("/tmp/.mount_Ferryx123/usr/bin/ferryx");
+        let appimage = std::ffi::OsStr::new("/home/user/Applications/Ferryx.AppImage");
+        assert_eq!(
+            active_executable_from(Some(appimage), mount_exe.clone()),
+            PathBuf::from("/home/user/Applications/Ferryx.AppImage")
+        );
+        assert_eq!(
+            active_executable_from(Some(std::ffi::OsStr::new("")), mount_exe.clone()),
+            mount_exe
+        );
+        assert_eq!(active_executable_from(None, mount_exe.clone()), mount_exe);
     }
 
     #[test]

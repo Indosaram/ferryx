@@ -49,6 +49,8 @@ const RECT_OCCLUDER_SELECTOR = '[data-radix-popper-content-wrapper], [data-nativ
 const POPPER_MENU_SELECTOR =
   '[data-radix-popper-content-wrapper] [role="menu"], [data-radix-popper-content-wrapper] [role="listbox"], [data-slot="popover-popup"][role="listbox"]';
 
+const NON_MAC_TERMINAL_RECT_OCCLUDER_SELECTOR = '[data-native-terminal-nonmac-occluder="rect"]';
+
 const BROWSER_ONLY_RECT_OCCLUDER_SELECTOR = [
   '[data-native-browser-occlusion="rect"]',
   // Dismissed toasts set data-removed="true" and stop masking immediately so the page returns at exit start.
@@ -789,6 +791,29 @@ export function useNativeSurfaceUnobstructed(target: RefObject<Element | null>):
  */
 export function usePersistentToastPadding(target: RefObject<Element | null>): string {
   return useOcclusionMeasure(target, persistentToastPadding);
+}
+
+function nonMacTerminalOverlayOccludesTarget(
+  occluders: readonly Occluder[],
+  target: Element | null,
+  readBox: BoxReader = readElementBox,
+): boolean {
+  if (isMacShortcutPlatform() || target === null) return false;
+  const nonMacOccluders = occluders.filter(
+    (occluder) =>
+      occluder !== "viewport" && occluder.element.matches(NON_MAC_TERMINAL_RECT_OCCLUDER_SELECTOR),
+  );
+  if (nonMacOccluders.length === 0) return false;
+  return occludesTarget(nonMacOccluders, target, readBox);
+}
+
+/**
+ * Whether a non-macOS floating DOM overlay (such as MailOtpBanner, StarNagCard, or active
+ * ShortcutHints) overlaps `target`'s rect. On macOS, native terminal surfaces render below the
+ * WebView so this always returns false.
+ */
+export function useNonMacTerminalOverlayOccluded(target: RefObject<Element | null>): boolean {
+  return useOcclusionMeasure(target, nonMacTerminalOverlayOccludesTarget);
 }
 
 /**

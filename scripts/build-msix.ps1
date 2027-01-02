@@ -399,7 +399,7 @@ try {
     # 7. Pack MSIX & check native MakeAppx exit code
     # -------------------------------------------------------------
     Write-Host "[5/6] Packing MSIX package to: $msixOutputFile"
-    & $makeAppx pack /d $stagingDir /p $msixOutputFile /nv /o
+    & $makeAppx pack /d $stagingDir /p $msixOutputFile /o
     if ($LASTEXITCODE -ne 0) {
         throw "ERROR: MakeAppx.exe pack failed with exit code $LASTEXITCODE"
     }

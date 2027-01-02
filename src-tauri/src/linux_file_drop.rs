@@ -21,17 +21,19 @@
 use crate::system_file_drop::file_drop_script;
 use gtk::gdk;
 use gtk::prelude::*;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 /// The XDND target a file manager advertises for a local file drag.
 const URI_LIST: &str = "text/uri-list";
 
-/// Installs the drag destination on `window`, routing drops to Chromium tabs by pointer position.
+/// Installs the drag destination on `window`, routing drops to Chromium tabs or emitting
+/// `ferryx://file-drop` so native terminal panes on X11 and Wayland receive dropped file paths.
 ///
 /// Must run on the GTK main thread.
 pub fn install<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Result<()> {
     let gtk_window = window.gtk_window()?;
     let app_handle = window.app_handle().clone();
+    let window_label = window.label().to_string();
 
     gtk_window.drag_dest_set(
         gtk::DestDefaults::ALL,
@@ -43,23 +45,38 @@ pub fn install<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Re
         gdk::DragAction::COPY,
     );
 
-    // A drop is only accepted where it can actually be routed, so a drag over anything that is
-    // not a visible Chromium tab falls through instead of being swallowed.
-    {
-        let app_handle = app_handle.clone();
-        gtk_window.connect_drag_motion(move |_widget, _context, x, y, _time| {
-            tab_at(&app_handle, x, y).is_some()
-        });
-    }
+    // Accept local file drags anywhere over the window: browser tabs consume drops over their
+    // bounds, and drops elsewhere are forwarded to the webview as `ferryx://file-drop` (matching
+    // `macos_file_drop.rs`) so native terminal panes receive them on both X11 and Wayland.
+    gtk_window.connect_drag_motion(move |_widget, _context, _x, _y, _time| true);
 
     let drop_handle = app_handle.clone();
     gtk_window.connect_drag_data_received(
-        move |_widget, _context, x, y, selection, _info, _time| {
+        move |widget, _context, x, y, selection, _info, _time| {
             let Some(paths) = uri_list_paths(selection) else {
                 return;
             };
-            let Some((browser_id, engine, point)) = tab_at(&drop_handle, x, y) else {
-                tracing::debug!("file drop over no browser tab was left unconsumed");
+            // Convert toplevel coordinates to WebView client coordinates (accounting for GTK3 CSD
+            // shadows / HeaderBar on Wayland).
+            let (origin_x, origin_y) = widget
+                .child()
+                .and_then(|child| child.translate_coordinates(widget, 0, 0))
+                .map(|(ox, oy)| (ox.max(0), oy.max(0)))
+                .unwrap_or((0, 0));
+            let client_x = x.saturating_sub(origin_x);
+            let client_y = y.saturating_sub(origin_y);
+            let Some((browser_id, engine, point)) = tab_at(&drop_handle, client_x, client_y) else {
+                let payload = serde_json::json!({
+                    "paths": paths,
+                    "position": { "x": f64::from(client_x), "y": f64::from(client_y) },
+                });
+                if let Err(error) = drop_handle.emit_to(
+                    window_label.as_str(),
+                    "ferryx://file-drop",
+                    payload,
+                ) {
+                    tracing::warn!(%error, window = %window_label, "failed to emit linux file drop");
+                }
                 return;
             };
             if engine == crate::browser::BrowserEngine::System {

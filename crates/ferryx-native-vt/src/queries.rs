@@ -14,7 +14,7 @@ use super::sys::types::{
     GHOSTTY_TERMINAL_DATA_COLOR_PALETTE, GHOSTTY_TERMINAL_DATA_COLS,
     GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP, GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE,
     GHOSTTY_TERMINAL_DATA_CURSOR_X, GHOSTTY_TERMINAL_DATA_CURSOR_Y, GHOSTTY_TERMINAL_DATA_MODE,
-    GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, GHOSTTY_TERMINAL_DATA_ROWS,
+    GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, GHOSTTY_TERMINAL_DATA_PWD, GHOSTTY_TERMINAL_DATA_ROWS,
     GHOSTTY_TERMINAL_DATA_SCROLLBACK_MAX_BYTES, GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS,
     GHOSTTY_TERMINAL_DATA_TITLE, GHOSTTY_TERMINAL_DATA_TOTAL_ROWS,
     GHOSTTY_TERMINAL_SCREEN_ALTERNATE,
@@ -245,6 +245,36 @@ pub fn query_title(handle: NonNull<GhosttyTerminalImpl>) -> Result<String, Nativ
     let slice = unsafe { std::slice::from_raw_parts(g_str.ptr, g_str.len) };
     std::str::from_utf8(slice)
         .map(|s| s.to_string())
+        .map_err(|e| NativeTerminalError::InvalidUtf8(e.to_string()))
+}
+
+pub fn query_pwd(
+    handle: NonNull<GhosttyTerminalImpl>,
+) -> Result<Option<String>, NativeTerminalError> {
+    let mut g_str = GhosttyString {
+        ptr: std::ptr::null(),
+        len: 0,
+    };
+    // SAFETY: Category: Foreign String Extraction.
+    // Invariant: &mut g_str points to stack GhosttyString; returned ptr is valid for len bytes.
+    let res = unsafe {
+        ghostty_terminal_get(
+            handle.as_ptr(),
+            GHOSTTY_TERMINAL_DATA_PWD,
+            &mut g_str as *mut GhosttyString as *mut c_void,
+        )
+    };
+    NativeTerminalError::from_c_result(res, "ghostty_terminal_get(Pwd)")?;
+
+    if g_str.ptr.is_null() || g_str.len == 0 {
+        return Ok(None);
+    }
+
+    // SAFETY: Category: Foreign String Extraction.
+    // Invariant: successful query returned non-null g_str.ptr valid for exactly g_str.len bytes.
+    let slice = unsafe { std::slice::from_raw_parts(g_str.ptr, g_str.len) };
+    std::str::from_utf8(slice)
+        .map(|s| Some(s.to_string()))
         .map_err(|e| NativeTerminalError::InvalidUtf8(e.to_string()))
 }
 

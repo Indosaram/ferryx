@@ -182,7 +182,13 @@ export function ShortcutHints(props: ShortcutHintsProps) {
   }, []);
 
   return createPortal(
-    <div data-shortcut-hints aria-hidden="true" className="pointer-events-none fixed inset-0 z-50">
+    <div
+      data-shortcut-hints
+      data-native-browser-occlusion={hints.length > 0 ? "rect" : undefined}
+      data-native-terminal-nonmac-occluder={hints.length > 0 ? "rect" : undefined}
+      aria-hidden="true"
+      className="pointer-events-none fixed inset-0 z-50"
+    >
       {hints.map((hint, index) => (
         <kbd
           key={`${hint.action}:${index}`}

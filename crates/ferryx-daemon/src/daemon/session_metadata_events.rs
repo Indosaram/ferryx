@@ -67,7 +67,12 @@ impl MetadataOwner {
             .get_session(&target.session_id)
             .ok_or("SESSION_EXPIRED")?;
         let pid = pty.pid().ok_or("SESSION_EXPIRED")?;
-        let cwd = ferryx_foundation::util::process_cwd(pid).ok_or("CWD_UNAVAILABLE")?;
+        let cwd = self
+            .terminals
+            .output_hub()
+            .session_pwd(&target.session_id)
+            .or_else(|| ferryx_foundation::util::process_cwd(pid))
+            .ok_or("CWD_UNAVAILABLE")?;
         let cwd_text = cwd.to_str().ok_or("INVALID_PATH")?;
         // Almost every wake changes nothing. Find that out without the workspace gate, which every
         // workspace mutation also takes; the gate is held only to write.
@@ -265,11 +270,7 @@ mod tests {
         drop(tx);
         driver.await.unwrap();
 
-        let titles: Vec<String> = observed
-            .lock()
-            .iter()
-            .filter_map(|t| t.clone())
-            .collect();
+        let titles: Vec<String> = observed.lock().iter().filter_map(|t| t.clone()).collect();
         assert!(
             !titles.is_empty() && titles.len() <= 3,
             "15 rapid spinner title changes should coalesce to <= 3 refreshes, got: {titles:?}"

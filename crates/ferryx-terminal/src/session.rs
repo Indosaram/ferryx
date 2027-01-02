@@ -26,7 +26,12 @@ pub const OUTPUT_QUEUE_CHUNKS: usize = 512 * 1024 / pty_reader::READ_BUFFER;
 
 #[cfg(windows)]
 pub mod windows_suspend {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use std::collections::{HashMap, VecDeque};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
 
     const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
     const PROCESS_SET_QUOTA: u32 = 0x0100;
@@ -44,7 +49,46 @@ pub mod windows_suspend {
         fn NtResumeProcess(process: HANDLE) -> i32;
     }
 
-    pub fn suspend_process(pid: u32) -> Result<(), String> {
+    /// Collects `root_pid` and all live descendant PIDs in BFS order so suspension freezes
+    /// child agents running inside the shell rather than only the shell itself.
+    fn collect_process_tree(root_pid: u32) -> Vec<u32> {
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+            return vec![root_pid];
+        }
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) };
+        while ok != 0 {
+            if entry.th32ProcessID != 0 && entry.th32ProcessID != entry.th32ParentProcessID {
+                children
+                    .entry(entry.th32ParentProcessID)
+                    .or_default()
+                    .push(entry.th32ProcessID);
+            }
+            ok = unsafe { Process32NextW(snapshot, &mut entry) };
+        }
+        unsafe {
+            CloseHandle(snapshot);
+        }
+        let mut ordered = Vec::new();
+        let mut queue = VecDeque::from([root_pid]);
+        while let Some(pid) = queue.pop_front() {
+            if ordered.contains(&pid) {
+                continue;
+            }
+            ordered.push(pid);
+            if let Some(kids) = children.get(&pid) {
+                for &kid in kids {
+                    queue.push_back(kid);
+                }
+            }
+        }
+        ordered
+    }
+
+    fn suspend_single(pid: u32) -> Result<(), String> {
         let handle = unsafe {
             OpenProcess(
                 PROCESS_SUSPEND_RESUME | PROCESS_SET_QUOTA | PROCESS_QUERY_INFORMATION,
@@ -67,14 +111,12 @@ pub mod windows_suspend {
         }
         unsafe {
             K32EmptyWorkingSet(handle);
-        }
-        unsafe {
             CloseHandle(handle);
         }
         Ok(())
     }
 
-    pub fn resume_process(pid: u32) -> Result<(), String> {
+    fn resume_single(pid: u32) -> Result<(), String> {
         let handle = unsafe { OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid) };
         if handle.is_null() {
             return Err(format!(
@@ -90,6 +132,25 @@ pub mod windows_suspend {
             return Err(format!("NtResumeProcess failed with status {status:#x}"));
         }
         Ok(())
+    }
+
+    pub fn suspend_process(pid: u32) -> Result<(), String> {
+        let tree = collect_process_tree(pid);
+        // Suspend root first so it cannot fork more children, then suspend descendants.
+        suspend_single(pid)?;
+        for &child in tree.iter().skip(1) {
+            let _ = suspend_single(child);
+        }
+        Ok(())
+    }
+
+    pub fn resume_process(pid: u32) -> Result<(), String> {
+        let tree = collect_process_tree(pid);
+        // Resume descendants first, then the root shell.
+        for &child in tree.iter().skip(1).rev() {
+            let _ = resume_single(child);
+        }
+        resume_single(pid)
     }
 }
 

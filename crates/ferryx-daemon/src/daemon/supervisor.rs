@@ -963,20 +963,9 @@ pub mod backend {
 
     pub const TARGET_HAS_BACKEND: bool = true;
 
-    #[cfg(feature = "desktop-host")]
-    fn windows_store_managed_externally() -> bool {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetCurrentPackageFullName(
-                package_full_name_length: *mut u32,
-                package_full_name: *mut u16,
-            ) -> i32;
-        }
-        let mut len: u32 = 0;
-        let has_package_identity = matches!(
-            unsafe { GetCurrentPackageFullName(&mut len, std::ptr::null_mut()) },
-            122 | 0
-        );
+    /// Returns true when the current Windows process is an MSIX / Microsoft Store package.
+    pub fn windows_store_managed_externally() -> bool {
+        let has_package_identity = crate::util::current_package_family_name().is_some();
         has_package_identity
             || std::env::var_os("FERRYX_STORE_BUILD").is_some()
             || std::env::current_exe()
@@ -1187,7 +1176,17 @@ pub mod backend {
     }
 
     pub fn reload(env: Env<'_>) -> Result<()> {
-        supervisor_linux::start(&unit(env)?.0)
+        let (base, path) = unit(env)?;
+        let target = path
+            .parent()
+            .and_then(|dir| {
+                supervisor_linux::generation_units_in(dir, &base)
+                    .into_iter()
+                    .last()
+                    .map(|(name, _)| name)
+            })
+            .unwrap_or(base);
+        supervisor_linux::start(&target)
     }
 
     pub fn uninstall(env: Env<'_>) -> Result<()> {

@@ -65,6 +65,8 @@ export function StarNagCard(props: {
       aria-labelledby={HEADING_ID}
       tabIndex={-1}
       data-native-terminal-yield="off"
+      data-native-browser-occlusion="rect"
+      data-native-terminal-nonmac-occluder="rect"
       className="gap-0 py-0 shadow-lg"
       onKeyDown={handleKeyDown}
     >

@@ -632,16 +632,23 @@ pub fn agent_identity(command: &str) -> Option<&'static str> {
 }
 
 fn is_shell(command: &str) -> bool {
-    let name = command
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
+    let trimmed = command.trim_start();
+    let token = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else if let Some(rest) = trimmed.strip_prefix('\'') {
+        rest.split('\'').next().unwrap_or("")
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    };
+    let name = token
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or("")
-        .trim_start_matches('-');
+        .trim_start_matches('-')
+        .to_ascii_lowercase();
+    let stem = name.strip_suffix(".exe").unwrap_or(&name);
     matches!(
-        name.trim_end_matches(".exe"),
+        stem,
         "sh" | "bash"
             | "zsh"
             | "fish"
@@ -653,6 +660,8 @@ fn is_shell(command: &str) -> bool {
             | "powershell"
             | "cmd"
             | "nu"
+            | "wsl"
+            | "wslhost"
     )
 }
 

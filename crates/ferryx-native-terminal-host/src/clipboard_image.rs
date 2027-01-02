@@ -477,10 +477,64 @@ fn read_clipboard_image_from(tools: &[(&str, &[&str])]) -> Option<ClipboardImage
     None
 }
 
+#[cfg(target_os = "linux")]
+fn read_gtk_clipboard_image() -> Option<ClipboardImage> {
+    if !gtk::is_initialized_main_thread() {
+        return None;
+    }
+    let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+    for (mime, extension) in [
+        ("image/png", "png"),
+        ("image/jpeg", "jpg"),
+        ("image/webp", "webp"),
+        ("image/gif", "gif"),
+    ] {
+        let atom = gtk::gdk::Atom::intern(mime);
+        if let Some(selection) = clipboard.wait_for_contents(&atom) {
+            let bytes = selection.data();
+            if let Some(sniffed) = sniff_image_extension(&bytes) {
+                if let Some(image) = ClipboardImage::new(bytes, sniffed) {
+                    return Some(image);
+                }
+            } else if let Some(image) = ClipboardImage::new(bytes, extension) {
+                if sniff_image_extension(&image.bytes).is_some() {
+                    return Some(image);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn write_gtk_clipboard_image_png(png: &[u8]) -> Result<(), String> {
+    use gtk::gdk_pixbuf::prelude::PixbufLoaderExt;
+
+    if !gtk::is_initialized_main_thread() {
+        return Err("GTK main thread is not initialized".to_owned());
+    }
+    let loader = gtk::gdk_pixbuf::PixbufLoader::with_type("png")
+        .map_err(|err| format!("GTK PNG pixbuf loader unavailable: {err}"))?;
+    loader
+        .write(png)
+        .map_err(|err| format!("GTK failed to decode PNG clipboard image: {err}"))?;
+    loader
+        .close()
+        .map_err(|err| format!("GTK failed to finalize PNG clipboard image: {err}"))?;
+    let pixbuf = loader
+        .pixbuf()
+        .ok_or_else(|| "GTK pixbuf loader produced no image".to_owned())?;
+    let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+    clipboard.set_image(&pixbuf);
+    clipboard.store();
+    Ok(())
+}
+
 /// Reads the clipboard on the thread the platform requires and hands back the bytes.
 ///
 /// macOS pasteboard access follows the same main-thread dispatch the native terminal paste path
-/// already uses; other platforms read on a blocking worker.
+/// already uses; Linux tries the native GTK3 clipboard (works on both X11 and Wayland without
+/// external CLI tools) before falling back to `wl-paste`/`xclip`; Windows reads on a blocking worker.
 pub async fn read_clipboard_image_for_app<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
 ) -> Result<Option<ClipboardImage>, IpcError> {
@@ -508,7 +562,24 @@ pub async fn read_clipboard_image_for_app<R: tauri::Runtime>(
             }
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        if app
+            .run_on_main_thread(move || {
+                let _ = sender.send(read_gtk_clipboard_image());
+            })
+            .is_ok()
+        {
+            if let Ok(Some(image)) = receiver.await {
+                return Ok(Some(image));
+            }
+        }
+        ferryx_foundation::task::spawn_blocking(read_clipboard_image)
+            .await
+            .map_err(|error| IpcError::internal(format!("blocking clipboard read failed: {error}")))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = app;
         ferryx_foundation::task::spawn_blocking(read_clipboard_image)
@@ -557,7 +628,8 @@ pub fn write_clipboard_image_png(png: &[u8]) -> Result<(), String> {
     })
 }
 
-/// Writes PNG bytes to the Windows clipboard under the standard `"PNG"` registered format.
+/// Writes PNG bytes to the Windows clipboard under both the registered `"PNG"` format and
+/// standard `CF_DIB` (32-bit bottom-up BGRA) so Paint, Word, Snipping Tool and browsers all paste.
 #[cfg(target_os = "windows")]
 pub fn write_clipboard_image_png(png: &[u8]) -> Result<(), String> {
     use windows_sys::Win32::Foundation::{GlobalFree, HWND};
@@ -568,6 +640,8 @@ pub fn write_clipboard_image_png(png: &[u8]) -> Result<(), String> {
         GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
     };
 
+    const CF_DIB_ID: u32 = 8;
+
     if !png.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
         return Err("Invalid PNG image bytes".to_owned());
     }
@@ -577,6 +651,7 @@ pub fn write_clipboard_image_png(png: &[u8]) -> Result<(), String> {
     if format == 0 {
         return Err("Failed to register Windows PNG clipboard format".to_owned());
     }
+    let dib = png_to_dib(png);
     let mut opened = false;
     for _ in 0..5 {
         // SAFETY: null HWND associates clipboard access with current task.
@@ -596,23 +671,32 @@ pub fn write_clipboard_image_png(png: &[u8]) -> Result<(), String> {
         }
     }
     let _guard = Guard;
+    let put_bytes = |clipboard_format: u32, payload: &[u8]| -> Result<(), String> {
+        unsafe {
+            let handle = GlobalAlloc(GMEM_MOVEABLE, payload.len());
+            if handle.is_null() {
+                return Err("Failed to allocate clipboard memory".to_owned());
+            }
+            let dst = GlobalLock(handle) as *mut u8;
+            if dst.is_null() {
+                GlobalFree(handle);
+                return Err("Failed to lock clipboard memory".to_owned());
+            }
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), dst, payload.len());
+            GlobalUnlock(handle);
+            if SetClipboardData(clipboard_format, handle).is_null() {
+                GlobalFree(handle);
+                return Err("Failed to write image to Windows clipboard".to_owned());
+            }
+        }
+        Ok(())
+    };
     unsafe {
         EmptyClipboard();
-        let handle = GlobalAlloc(GMEM_MOVEABLE, png.len());
-        if handle.is_null() {
-            return Err("Failed to allocate clipboard memory".to_owned());
-        }
-        let dst = GlobalLock(handle) as *mut u8;
-        if dst.is_null() {
-            GlobalFree(handle);
-            return Err("Failed to lock clipboard memory".to_owned());
-        }
-        std::ptr::copy_nonoverlapping(png.as_ptr(), dst, png.len());
-        GlobalUnlock(handle);
-        if SetClipboardData(format, handle).is_null() {
-            GlobalFree(handle);
-            return Err("Failed to write PNG image to Windows clipboard".to_owned());
-        }
+    }
+    put_bytes(format, png)?;
+    if let Some(dib_bytes) = dib {
+        let _ = put_bytes(CF_DIB_ID, &dib_bytes);
     }
     Ok(())
 }
@@ -694,7 +778,28 @@ pub async fn write_clipboard_image_png_for_app<R: tauri::Runtime>(
             })?
             .map_err(IpcError::internal)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let png_for_gtk = png.clone();
+        if app
+            .run_on_main_thread(move || {
+                let _ = sender.send(write_gtk_clipboard_image_png(&png_for_gtk));
+            })
+            .is_ok()
+        {
+            if let Ok(Ok(())) = receiver.await {
+                return Ok(());
+            }
+        }
+        ferryx_foundation::task::spawn_blocking(move || write_clipboard_image_png(&png))
+            .await
+            .map_err(|error| {
+                IpcError::internal(format!("blocking clipboard image write failed: {error}"))
+            })?
+            .map_err(IpcError::internal)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = app;
         ferryx_foundation::task::spawn_blocking(move || write_clipboard_image_png(&png))
@@ -704,6 +809,39 @@ pub async fn write_clipboard_image_png_for_app<R: tauri::Runtime>(
             })?
             .map_err(IpcError::internal)
     }
+}
+
+/// Encodes a PNG image as a packed 32-bit bottom-up `BI_RGB` Windows `CF_DIB` payload.
+pub fn png_to_dib(png: &[u8]) -> Option<Vec<u8>> {
+    let decoded = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?;
+    let rgba = decoded.to_rgba8();
+    let width = rgba.width();
+    let height = rgba.height();
+    if width == 0 || height == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 {
+        return None;
+    }
+    let image_size = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    let mut dib = Vec::with_capacity(BITMAP_INFO_HEADER_BYTES + image_size);
+    dib.extend_from_slice(&(BITMAP_INFO_HEADER_BYTES as u32).to_le_bytes()); // biSize
+    dib.extend_from_slice(&(width as i32).to_le_bytes()); // biWidth
+    dib.extend_from_slice(&(height as i32).to_le_bytes()); // biHeight (positive = bottom-up)
+    dib.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    dib.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    dib.extend_from_slice(&BI_RGB.to_le_bytes()); // biCompression
+    dib.extend_from_slice(&(image_size as u32).to_le_bytes()); // biSizeImage
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    dib.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    dib.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+    for y in (0..height).rev() {
+        for x in 0..width {
+            let px = rgba.get_pixel(x, y).0;
+            dib.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+    }
+    Some(dib)
 }
 
 const BITMAP_INFO_HEADER_BYTES: usize = 40;
@@ -1092,6 +1230,32 @@ mod tests {
         let mut compressed = bitmap_info_header(1, 1, 24, 1);
         compressed.extend_from_slice(&[0, 0, 0, 0]);
         assert_eq!(dib_to_png(&compressed), None);
+    }
+
+    #[test]
+    fn png_to_dib_round_trips_through_dib_to_png() {
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, 2, 2);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().expect("header");
+            writer
+                .write_image_data(&[
+                    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 12, 34, 56, 200,
+                ])
+                .expect("write");
+        }
+        let dib = png_to_dib(&png).expect("png_to_dib must encode 32-bit DIB");
+        let roundtripped = dib_to_png(&dib).expect("dib_to_png must decode generated DIB");
+        let decoded = image::load_from_memory(&roundtripped)
+            .expect("round-tripped PNG must decode")
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [0, 255, 0, 255]);
+        assert_eq!(decoded.get_pixel(0, 1).0, [0, 0, 255, 255]);
+        assert_eq!(decoded.get_pixel(1, 1).0, [12, 34, 56, 200]);
     }
 
     #[test]

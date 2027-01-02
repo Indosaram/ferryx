@@ -58,7 +58,8 @@
       "nsis",
       "msi",
       "appimage",
-      "deb"
+      "deb",
+      "rpm"
     ],
     "publisher": "Ferryx",
     "copyright": "Copyright © 2026 Ferryx",
@@ -107,12 +108,17 @@
       "deb": {
         "desktopTemplate": "packaging/linux/ferryx.desktop",
         "depends": [
-          "libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37",
+          "libwebkit2gtk-4.1-0",
           "libgtk-3-0",
           "libappindicator3-1 | libayatana-appindicator3-1",
           "libasound2 | libasound2t64",
           "libxtst6",
+          "libx11-6",
+          "libxi6",
           "libpipewire-0.3-0",
+          "libva2",
+          "libva-drm2",
+          "libdrm2",
           "polkitd | policykit-1"
         ],
         "section": "devel",
@@ -128,6 +134,19 @@
       },
       "rpm": {
         "desktopTemplate": "packaging/linux/ferryx.desktop",
+        "depends": [
+          "webkit2gtk4.1",
+          "gtk3",
+          "libappindicator-gtk3",
+          "alsa-lib",
+          "libXtst",
+          "libX11",
+          "libXi",
+          "pipewire-libs",
+          "libva",
+          "libdrm",
+          "polkit"
+        ],
         "files": {
           "/usr/share/polkit-1/actions/com.ferryx.app.vault-reveal.policy": "packaging/linux/com.ferryx.app.vault-reveal.policy",
           "/usr/share/polkit-1/actions/org.keyferryx.approve.policy": "packaging/linux/org.keyferryx.approve.policy",

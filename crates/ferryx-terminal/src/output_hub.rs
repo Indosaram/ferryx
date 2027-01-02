@@ -2490,6 +2490,14 @@ impl TerminalOutputHub {
         Some(title)
     }
 
+    /// The shell-reported working directory (OSC 7 / OSC 9;9 / OSC 1337) observed by the session's
+    /// single daemon-side `ScreenMirror`, when non-empty and valid.
+    pub fn session_pwd(&self, session_id: &str) -> Option<std::path::PathBuf> {
+        let session_hub = self.sessions.read().get(session_id).cloned()?;
+        let hub = session_hub.read();
+        hub.screen.as_ref()?.lock().pwd()
+    }
+
     pub fn subscribe_grid_updates(
         &self,
         session_id: &str,

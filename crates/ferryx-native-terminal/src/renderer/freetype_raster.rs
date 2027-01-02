@@ -5,6 +5,7 @@ use std::ffi::{c_char, c_int, c_long, c_uint, c_void, CStr, CString};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
+const FT_LOAD_NO_HINTING: i32 = 1 << 1;
 const FT_LOAD_RENDER: i32 = 1 << 2;
 const FC_MATCH_PATTERN: c_int = 0;
 const MAX_CACHED_FT_FACES: usize = 16;
@@ -307,7 +308,7 @@ fn resolve_stack_font_path(
     font_candidates(stack)
         .iter()
         .map(String::as_str)
-        .find_map(|family| resolve_font_path(family, Some(ch), bold, italic))
+        .find_map(|family| resolve_font_path(family, Some(ch), bold, italic, false))
 }
 
 fn resolve_stack_primary_faces(stack: &str, bold: bool, italic: bool) -> Vec<ResolvedFace> {
@@ -326,11 +327,18 @@ fn resolve_stack_primary_faces(stack: &str, bold: bool, italic: bool) -> Vec<Res
     }
 
     let mut resolved = Vec::new();
-    for family in font_candidates(stack) {
-        if let Some(face) = resolve_font_path(&family, None, bold, italic) {
+    for family in split_font_stack(stack) {
+        if let Some(face) = resolve_font_path(&family, None, bold, italic, true) {
             if !resolved.contains(&face) {
                 resolved.push(face);
             }
+        }
+    }
+    // Always append generic monospace fallback so uninstalled user families never leave
+    // the primary list empty and do not shadow installed families later in the stack.
+    if let Some(face) = resolve_font_path("monospace", None, bold, italic, false) {
+        if !resolved.contains(&face) {
+            resolved.push(face);
         }
     }
 
@@ -377,11 +385,19 @@ fn resolve_stack_char_cached(
     resolved
 }
 
+fn is_generic_family(family: &str) -> bool {
+    matches!(
+        family.to_ascii_lowercase().as_str(),
+        "monospace" | "sans-serif" | "serif" | "system-ui" | "emoji" | "ui-monospace"
+    )
+}
+
 fn resolve_font_path(
     family: &str,
     ch: Option<char>,
     bold: bool,
     italic: bool,
+    require_family_match: bool,
 ) -> Option<ResolvedFace> {
     let weight = if bold { "bold" } else { "regular" };
     let slant = if italic { "italic" } else { "roman" };
@@ -395,6 +411,7 @@ fn resolve_font_path(
     let name = CString::new(query).ok()?;
     let file_key = CString::new("file").ok()?;
     let index_key = CString::new("index").ok()?;
+    let family_key = CString::new("family").ok()?;
     let config = fontconfig()?;
     // SAFETY: every fontconfig pattern created here is destroyed before returning, the config is
     // the process-lifetime cache above, and the borrowed file string is copied out while its
@@ -411,6 +428,29 @@ fn resolve_font_path(
         FcPatternDestroy(pattern);
         if matched.is_null() {
             return None;
+        }
+        if require_family_match && !is_generic_family(family) {
+            let mut matched_requested = false;
+            let mut fam_idx: c_int = 0;
+            loop {
+                let mut matched_fam: *mut u8 = ptr::null_mut();
+                if FcPatternGetString(matched, family_key.as_ptr(), fam_idx, &mut matched_fam) != 0
+                    || matched_fam.is_null()
+                {
+                    break;
+                }
+                if let Ok(candidate) = CStr::from_ptr(matched_fam as *const c_char).to_str() {
+                    if candidate.eq_ignore_ascii_case(family) {
+                        matched_requested = true;
+                        break;
+                    }
+                }
+                fam_idx += 1;
+            }
+            if !matched_requested {
+                FcPatternDestroy(matched);
+                return None;
+            }
         }
         let mut file: *mut u8 = ptr::null_mut();
         let path = if FcPatternGetString(matched, file_key.as_ptr(), 0, &mut file) == 0
@@ -433,6 +473,74 @@ fn resolve_font_path(
             index: c_long::from(index),
         })
     }
+}
+
+/// Measures real monospace cell advance (`'M'`) and line height (`ascent - descent`) in physical
+/// pixels for the first installed face in `family` at `font_size` pixels.
+pub fn measure_cell_metrics(family: &str, font_size: f32) -> Option<(f32, f32)> {
+    if !font_size.is_finite() || font_size <= 0.0 {
+        return None;
+    }
+    let library = library()?;
+    let primary_faces = resolve_stack_primary_faces(family, false, false);
+    if primary_faces.is_empty() {
+        return None;
+    }
+    // Sample at a larger pixel size to reduce integer pixel rounding before scaling back to
+    // the requested fractional physical pixel size.
+    let sample_px: c_uint = (font_size * 4.0).round().clamp(16.0, 256.0) as c_uint;
+    let Ok(mut guard) = library.lock() else {
+        return None;
+    };
+    for resolved in &primary_faces {
+        let Some(face) = guard.get_or_open_face(resolved, sample_px) else {
+            continue;
+        };
+        // SAFETY: `face` is owned by `guard` for the duration of this lock.
+        unsafe {
+            let probe_char = ['M', '0', 'A', 'a']
+                .into_iter()
+                .find(|&ch| FT_Get_Char_Index(face, ch as c_ulong_t) != 0);
+            let Some(ch) = probe_char else {
+                continue;
+            };
+            if FT_Load_Char(face, ch as c_ulong_t, FT_LOAD_NO_HINTING) != 0 {
+                continue;
+            }
+            let slot = (*face).glyph;
+            if slot.is_null() {
+                continue;
+            }
+            let scale = font_size / (sample_px as f32);
+            let advance_px = if (*slot).linear_hori_advance > 0 {
+                ((*slot).linear_hori_advance as f32 / 65536.0) * scale
+            } else if (*slot).advance_x > 0 {
+                ((*slot).advance_x as f32 / 64.0) * scale
+            } else {
+                continue;
+            };
+            let upem = (*face).units_per_em as f32;
+            let line_height_px = if upem > 0.0 {
+                let asc_desc =
+                    ((*face).ascender as i32 - (*face).descender as i32).max((*face).height as i32);
+                if asc_desc > 0 {
+                    (asc_desc as f32) * font_size / upem
+                } else {
+                    font_size * 1.25
+                }
+            } else {
+                font_size * 1.25
+            };
+            if advance_px.is_finite()
+                && advance_px > 0.0
+                && line_height_px.is_finite()
+                && line_height_px > 0.0
+            {
+                return Some((advance_px, line_height_px));
+            }
+        }
+    }
+    None
 }
 
 unsafe fn render_char_from_face(

@@ -3218,7 +3218,7 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
     );
   });
 
-  it("claims Ctrl+V with Korean layout key ㅍ on focused textarea and routes native text clipboard content", async () => {
+  it("claims Ctrl+Shift+V with Korean layout key ㅍ on focused textarea and routes native text clipboard content", async () => {
     useNonMacShortcutPlatform();
     const session = createSession("term-session-korean-ctrl-v");
     tauriCoreMocks.invoke.mockImplementation(async (cmd: string) => {
@@ -3237,6 +3237,7 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
       key: "ㅍ",
       code: "KeyV",
       ctrlKey: true,
+      shiftKey: true,
       bubbles: true,
       cancelable: true,
     });
@@ -3261,22 +3262,15 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
     expect(pasteCalls).toHaveLength(1);
   });
 
-  it("claims Ctrl+V with Latin v on focused textarea and routes native text clipboard content", async () => {
+  it("forwards bare Ctrl+V to the PTY on non-macOS platforms (Vim visual block / readline)", async () => {
     useNonMacShortcutPlatform();
     const session = createSession("term-session-latin-ctrl-v");
-    tauriCoreMocks.invoke.mockImplementation(async (cmd: string) => {
-      if (cmd === "cmd_native_terminal_clipboard_content") {
-        return { kind: "text", text: "native text from pasteboard" };
-      }
-      return undefined;
-    });
-
     const { getByTestId } = await renderNative(<NativeTerminalPane sessionId="term-session-latin-ctrl-v" session={session} />);
     const textarea = getByTestId("native-terminal-focus-sink");
     textarea.focus();
     tauriCoreMocks.invoke.mockClear();
 
-    const pasteShortcut = new KeyboardEvent("keydown", {
+    const bareCtrlV = new KeyboardEvent("keydown", {
       key: "v",
       code: "KeyV",
       ctrlKey: true,
@@ -3285,23 +3279,16 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
     });
 
     act(() => {
-      textarea.dispatchEvent(pasteShortcut);
+      textarea.dispatchEvent(bareCtrlV);
     });
-
-    expect(pasteShortcut.defaultPrevented).toBe(true);
 
     await waitFor(() => {
-      expect(tauriCoreMocks.invoke).toHaveBeenCalledWith("cmd_native_terminal_clipboard_content");
-      expect(tauriCoreMocks.invoke).toHaveBeenCalledWith("cmd_native_terminal_paste", {
+      expect(tauriCoreMocks.invoke).toHaveBeenCalledWith("cmd_native_terminal_send_input", expect.objectContaining({
         sessionId: "term-session-latin-ctrl-v",
-        text: "native text from pasteboard",
-      });
+        input: expect.objectContaining({ keyEvent: expect.objectContaining({ modifiers: expect.objectContaining({ ctrl: true, shift: false }) }) }),
+      }));
     });
-
-    const pasteCalls = tauriCoreMocks.invoke.mock.calls.filter(
-      ([cmd]) => cmd === "cmd_native_terminal_paste",
-    );
-    expect(pasteCalls).toHaveLength(1);
+    expect(tauriCoreMocks.invoke).not.toHaveBeenCalledWith("cmd_native_terminal_clipboard_content");
   });
 
   it("claims Ctrl+Shift+V on focused textarea and routes native text clipboard content", async () => {
@@ -3426,7 +3413,7 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
     expect(delivered).toEqual(["key", "paste"]);
   });
 
-  it("claims Ctrl+V on focused textarea and saves clipboard image locally, pasting the local path", async () => {
+  it("claims Ctrl+Shift+V on focused textarea and saves clipboard image locally, pasting the local path", async () => {
     useNonMacShortcutPlatform();
     const session = createSession("term-session-native-image-paste-ctrl-v");
     tauriCoreMocks.invoke.mockImplementation(async (cmd: string) => {
@@ -3448,6 +3435,7 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
       key: "ㅍ",
       code: "KeyV",
       ctrlKey: true,
+      shiftKey: true,
       bubbles: true,
       cancelable: true,
     });
@@ -4022,7 +4010,7 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
     );
   });
 
-  it("claims native fallback on non-macOS platforms for Ctrl+V", async () => {
+  it("claims native fallback on non-macOS platforms for Ctrl+Shift+V", async () => {
     useNonMacShortcutPlatform();
     const originalPlatform = navigator.platform;
     const originalUserAgent = navigator.userAgent;
@@ -4050,9 +4038,10 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
       tauriCoreMocks.invoke.mockClear();
 
       const ctrlVShortcut = new KeyboardEvent("keydown", {
-        key: "v",
+        key: "V",
         code: "KeyV",
         ctrlKey: true,
+        shiftKey: true,
         bubbles: true,
         cancelable: true,
       });
@@ -4445,7 +4434,7 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
       });
       expect(tauriCoreMocks.invoke).toHaveBeenCalledWith("cmd_native_terminal_paste", {
         sessionId,
-        text: "'" + localPath + "' ",
+        text: `${localPath} `,
       });
       const localCalls = tauriCoreMocks.invoke.mock.calls.filter(
         ([cmd]) => cmd === "cmd_local_paste_clipboard_image",
@@ -4556,7 +4545,12 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
     {
       description: "a Windows path on a manually typed SSH host",
       localPath: "C:\\Users\\dev\\AppData\\Local\\Temp\\ferryx-paste\\a1.png",
-      expectedPaste: "'C:\\Users\\dev\\AppData\\Local\\Temp\\ferryx-paste\\a1.png' ",
+      expectedPaste: "C:\\Users\\dev\\AppData\\Local\\Temp\\ferryx-paste\\a1.png ",
+    },
+    {
+      description: "a Windows path with spaces",
+      localPath: "C:\\Program Files\\Ferryx\\a 1.png",
+      expectedPaste: "\"C:\\Program Files\\Ferryx\\a 1.png\" ",
     },
   ])(
     "sends the pane's backend session ID (not the frontend ID) and pastes $description",

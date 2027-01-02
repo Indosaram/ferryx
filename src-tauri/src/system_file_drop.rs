@@ -32,6 +32,20 @@ pub(crate) fn json_string(value: &str) -> String {
     out
 }
 
+/// Maximum single-file payload size inlined into a synthetic `DataTransfer` (32 MiB) so a large
+/// drop cannot exhaust memory or block the UI thread indefinitely.
+const MAX_INLINE_DROP_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Formats a local filesystem path as a valid `file://` URI on both POSIX and Windows.
+fn path_to_file_uri(path: &str) -> String {
+    let normalized = path.replace('\\', "/");
+    if normalized.starts_with('/') {
+        format!("file://{normalized}")
+    } else {
+        format!("file:///{normalized}")
+    }
+}
+
 /// Builds the script that replays a file drop inside a system-webview tab.
 ///
 /// The page receives the same sequence a Chromium drop produces (`dragenter`, `dragover`,
@@ -47,8 +61,13 @@ pub(crate) fn file_drop_script(paths: &[String], point: (f64, f64)) -> String {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.clone());
-            let bytes = base64::engine::general_purpose::STANDARD
-                .encode(std::fs::read(path).unwrap_or_default());
+            let raw = match std::fs::metadata(path) {
+                Ok(meta) if meta.is_file() && meta.len() <= MAX_INLINE_DROP_FILE_BYTES => {
+                    std::fs::read(path).unwrap_or_default()
+                }
+                _ => Vec::new(),
+            };
+            let bytes = base64::engine::general_purpose::STANDARD.encode(raw);
             format!(
                 "{{ name: {}, bytes: {} }}",
                 json_string(&name),
@@ -57,14 +76,14 @@ pub(crate) fn file_drop_script(paths: &[String], point: (f64, f64)) -> String {
         })
         .collect();
     let files = files.join(",");
-    let paths = paths
+    let uris = paths
         .iter()
-        .map(|path| json_string(path))
+        .map(|path| json_string(&path_to_file_uri(path)))
         .collect::<Vec<_>>()
         .join(",");
     format!(
         r#"(() => {{
-  const paths = [{paths}];
+  const uris = [{uris}];
   const files = [{files}];
   const data = new DataTransfer();
   for (const file of files) {{
@@ -73,7 +92,7 @@ pub(crate) fn file_drop_script(paths: &[String], point: (f64, f64)) -> String {
     for (let i = 0; i < raw.length; i += 1) buffer[i] = raw.charCodeAt(i);
     data.items.add(new File([buffer], file.name));
   }}
-  data.setData('text/uri-list', paths.map((p) => 'file://' + p).join('\r\n'));
+  data.setData('text/uri-list', uris.join('\r\n'));
   const target = document.elementFromPoint({x}, {y}) || document.body;
   for (const type of ['dragenter', 'dragover', 'drop']) {{
     target.dispatchEvent(new DragEvent(type, {{ bubbles: true, cancelable: true, dataTransfer: data }}));

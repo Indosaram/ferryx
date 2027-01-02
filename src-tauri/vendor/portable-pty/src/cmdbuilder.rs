@@ -654,9 +654,12 @@ impl CommandBuilder {
         if let Some(path) = self.get_env("PATH") {
             let extensions = self.get_env("PATHEXT").unwrap_or(OsStr::new(".EXE"));
             for path in std::env::split_paths(&path) {
+                if path.as_os_str().is_empty() {
+                    continue;
+                }
                 // Check for exactly the user's string in this path dir
                 let candidate = path.join(&exe);
-                if candidate.exists() {
+                if candidate.is_file() {
                     return candidate.into_os_string();
                 }
 
@@ -664,12 +667,16 @@ impl CommandBuilder {
                 // Note that this really replaces the extension in the
                 // user specified path, so this is potentially wrong.
                 for ext in std::env::split_paths(&extensions) {
-                    // PATHEXT includes the leading `.`, but `with_extension`
-                    // doesn't want that
-                    let ext = ext.to_str().expect("PATHEXT entries must be utf8");
-                    let path = path.join(&exe).with_extension(&ext[1..]);
-                    if path.exists() {
-                        return path.into_os_string();
+                    let Some(ext) = ext.to_str() else {
+                        continue;
+                    };
+                    let trimmed = ext.trim().trim_start_matches('.');
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let candidate = path.join(&exe).with_extension(trimmed);
+                    if candidate.is_file() {
+                        return candidate.into_os_string();
                     }
                 }
             }

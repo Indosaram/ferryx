@@ -186,7 +186,14 @@ impl DaemonServer {
         if self.session_router.is_local_session(session_id) {
             match self.handle_describe_session(session_id) {
                 DaemonResponse::DescribeSessionOk { mut session, .. } => {
-                    if let Some(pid) = self
+                    let osc_cwd = self
+                        .terminal_service
+                        .output_hub()
+                        .session_pwd(session_id)
+                        .map(|path| path.to_string_lossy().into_owned());
+                    if osc_cwd.is_some() {
+                        session.cwd = osc_cwd;
+                    } else if let Some(pid) = self
                         .terminal_service
                         .get_session(session_id)
                         .and_then(|s| s.pid())

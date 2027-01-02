@@ -23,6 +23,7 @@ pub const GHOSTTY_TERMINAL_DATA_CURSOR_VISIBLE: c_int = 7;
 pub const GHOSTTY_TERMINAL_DATA_SCROLLBAR: c_int = 9;
 pub const GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING: c_int = 11;
 pub const GHOSTTY_TERMINAL_DATA_TITLE: c_int = 12;
+pub const GHOSTTY_TERMINAL_DATA_PWD: c_int = 13;
 pub const GHOSTTY_TERMINAL_DATA_TOTAL_ROWS: c_int = 14;
 pub const GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS: c_int = 15;
 pub const GHOSTTY_TERMINAL_DATA_COLOR_FOREGROUND: c_int = 18;
@@ -155,10 +156,19 @@ pub const GHOSTTY_MOUSE_ENCODER_OPT_SIZE: c_int = 2;
 
 // GhosttyKey physical key code constants matching `ghostty/vt/key/event.h`.
 pub const GHOSTTY_KEY_UNIDENTIFIED: c_int = 0;
+pub const GHOSTTY_KEY_BACKQUOTE: c_int = 1;
 pub const GHOSTTY_KEY_BACKSLASH: c_int = 2;
+pub const GHOSTTY_KEY_BRACKET_LEFT: c_int = 3;
 pub const GHOSTTY_KEY_BRACKET_RIGHT: c_int = 4;
+pub const GHOSTTY_KEY_COMMA: c_int = 5;
 pub const GHOSTTY_KEY_DIGIT_0: c_int = 6;
+pub const GHOSTTY_KEY_EQUAL: c_int = 16;
 pub const GHOSTTY_KEY_A: c_int = 20;
+pub const GHOSTTY_KEY_MINUS: c_int = 46;
+pub const GHOSTTY_KEY_PERIOD: c_int = 47;
+pub const GHOSTTY_KEY_QUOTE: c_int = 48;
+pub const GHOSTTY_KEY_SEMICOLON: c_int = 49;
+pub const GHOSTTY_KEY_SLASH: c_int = 50;
 pub const GHOSTTY_KEY_BACKSPACE: c_int = 53;
 pub const GHOSTTY_KEY_ENTER: c_int = 58;
 pub const GHOSTTY_KEY_SPACE: c_int = 63;

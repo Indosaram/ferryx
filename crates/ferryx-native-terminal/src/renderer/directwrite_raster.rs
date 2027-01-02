@@ -69,6 +69,37 @@ struct LogFontW {
     lfFaceName: [u16; 32],
 }
 
+#[repr(C)]
+#[allow(non_snake_case)]
+struct TextMetricW {
+    tmHeight: i32,
+    tmAscent: i32,
+    tmDescent: i32,
+    tmInternalLeading: i32,
+    tmExternalLeading: i32,
+    tmAveCharWidth: i32,
+    tmMaxCharWidth: i32,
+    tmWeight: i32,
+    tmOverhang: i32,
+    tmDigitizedAspectX: i32,
+    tmDigitizedAspectY: i32,
+    tmFirstChar: u16,
+    tmLastChar: u16,
+    tmDefaultChar: u16,
+    tmBreakChar: u16,
+    tmItalic: u8,
+    tmUnderlined: u8,
+    tmStruckOut: u8,
+    tmPitchAndFamily: u8,
+    tmCharSet: u8,
+}
+
+#[repr(C)]
+struct Size {
+    cx: i32,
+    cy: i32,
+}
+
 #[link(name = "gdi32")]
 unsafe extern "system" {
     fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
@@ -105,6 +136,8 @@ unsafe extern "system" {
     fn GdiFlush() -> i32;
     fn GetGlyphIndicesW(hdc: Hdc, lpstr: *const u16, c: i32, pgi: *mut u16, fl: u32) -> u32;
     fn GetFontData(hdc: Hdc, table: u32, offset: u32, buffer: *mut c_void, size: u32) -> u32;
+    fn GetTextMetricsW(hdc: Hdc, lptm: *mut TextMetricW) -> i32;
+    fn GetTextExtentPoint32W(hdc: Hdc, lpString: *const u16, c: i32, psizl: *mut Size) -> i32;
     fn EnumFontFamiliesExW(
         hdc: Hdc,
         lpLogfont: *const LogFontW,
@@ -172,14 +205,27 @@ unsafe extern "system" fn enum_font_fam_ex_proc(
     0
 }
 
-/// Returns true when a font family named `face` (NUL-terminated UTF-16, at most 32 units)
-/// is installed. `EnumFontFamiliesExW` matches both English and localized family names.
+/// Returns true for variation selectors and joiner format characters that do not carry standalone
+/// `cmap` entries in Windows fonts (e.g. VS16 `U+FE0F` in `❤️`, ZWJ `U+200D` in `👩‍💻`).
+fn is_ignorable_coverage_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0xFE0E | 0xFE0F | 0x200C | 0x200D | 0xE0100..=0xE01EF
+    )
+}
+
+fn strip_variation_selectors(text: &str) -> String {
+    text.chars()
+        .filter(|&ch| !matches!(ch as u32, 0xFE0E | 0xFE0F | 0xE0100..=0xE01EF))
+        .collect()
+}
+
+/// Returns true when a font family named `face` (NUL-terminated UTF-16) is installed.
+/// GDI's `LOGFONTW.lfFaceName` holds at most 31 UTF-16 code units plus NUL, so longer names are
+/// truncated to 31 units the same way `CreateFontW` does instead of failing unconditionally.
 ///
 /// SAFETY: `dc` must be a valid device context handle.
 unsafe fn family_exists(dc: Hdc, face: &[u16]) -> bool {
-    if face.len() > 32 {
-        return false;
-    }
     let mut logfont = LogFontW {
         lfHeight: 0,
         lfWidth: 0,
@@ -196,7 +242,10 @@ unsafe fn family_exists(dc: Hdc, face: &[u16]) -> bool {
         lfPitchAndFamily: 0,
         lfFaceName: [0u16; 32],
     };
-    logfont.lfFaceName[..face.len()].copy_from_slice(face);
+    let units_without_nul = face.strip_suffix(&[0]).unwrap_or(face);
+    let copy_len = units_without_nul.len().min(31);
+    logfont.lfFaceName[..copy_len].copy_from_slice(&units_without_nul[..copy_len]);
+    logfont.lfFaceName[copy_len] = 0;
 
     let mut found = false;
     EnumFontFamiliesExW(
@@ -262,23 +311,66 @@ fn cmap_format12_covers(cmap: &[u8], codepoint: u32) -> bool {
 }
 
 /// Codepoint-aware coverage check for the font currently selected into `dc`.
+/// Variation selectors and joiners are ignored because Windows fonts do not map them in `cmap`.
+/// BMP codepoints are checked via `GetGlyphIndicesW` and supplementary codepoints via `cmap`
+/// format 12 so mixed clusters (e.g. emoji + combining/VS16) evaluate accurately.
 ///
 /// SAFETY: `dc` must be a valid device context with a font selected.
 unsafe fn selected_font_covers_codepoints(
     dc: Hdc,
     text: &[u16],
     cmap_scratch: &mut Vec<u8>,
+    glyph_indices_scratch: &mut Vec<u16>,
 ) -> bool {
-    let size = GetFontData(dc, CMAP_TAG, 0, std::ptr::null_mut(), 0);
-    if size == GDI_ERROR || size == 0 {
+    let mut bmp_units: Vec<u16> = Vec::new();
+    let mut supp_codepoints: Vec<u32> = Vec::new();
+    for decoded in char::decode_utf16(text.iter().copied()) {
+        let Ok(ch) = decoded else {
+            return false;
+        };
+        if is_ignorable_coverage_char(ch) {
+            continue;
+        }
+        let cp = ch as u32;
+        if cp <= 0xFFFF {
+            bmp_units.push(cp as u16);
+        } else {
+            supp_codepoints.push(cp);
+        }
+    }
+    if bmp_units.is_empty() && supp_codepoints.is_empty() {
         return false;
     }
-    cmap_scratch.resize(size as usize, 0);
-    if GetFontData(dc, CMAP_TAG, 0, cmap_scratch.as_mut_ptr().cast(), size) != size {
-        return false;
+    if !bmp_units.is_empty() {
+        glyph_indices_scratch.resize(bmp_units.len(), 0);
+        let ret = GetGlyphIndicesW(
+            dc,
+            bmp_units.as_ptr(),
+            bmp_units.len() as i32,
+            glyph_indices_scratch.as_mut_ptr(),
+            GGI_MARK_NONEXISTING_GLYPHS,
+        );
+        if ret == GDI_ERROR || glyph_indices_scratch.contains(&0xFFFF) {
+            return false;
+        }
     }
-    char::decode_utf16(text.iter().copied())
-        .all(|decoded| matches!(decoded, Ok(ch) if cmap_format12_covers(cmap_scratch, ch as u32)))
+    if !supp_codepoints.is_empty() {
+        let size = GetFontData(dc, CMAP_TAG, 0, std::ptr::null_mut(), 0);
+        if size == GDI_ERROR || size == 0 {
+            return false;
+        }
+        cmap_scratch.resize(size as usize, 0);
+        if GetFontData(dc, CMAP_TAG, 0, cmap_scratch.as_mut_ptr().cast(), size) != size {
+            return false;
+        }
+        if !supp_codepoints
+            .iter()
+            .all(|&cp| cmap_format12_covers(cmap_scratch, cp))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 struct CachedHfont {
@@ -517,9 +609,6 @@ impl GdiRasterCache {
             14.0
         };
         let text_units = &glyphs[..glyph_len as usize];
-        let has_surrogate = text_units
-            .iter()
-            .any(|unit| (0xD800..=0xDFFF).contains(unit));
 
         for resolved_family in candidate_families(family_stack) {
             if !self.family_exists_cached(resolved_family) {
@@ -531,19 +620,12 @@ impl GdiRasterCache {
             };
 
             let old_font = SelectObject(self.dc, font);
-            let all_covered = if has_surrogate {
-                selected_font_covers_codepoints(self.dc, text_units, &mut self.cmap_scratch)
-            } else {
-                self.glyph_indices_scratch.resize(glyph_len as usize, 0);
-                let ret = GetGlyphIndicesW(
-                    self.dc,
-                    glyphs.as_ptr(),
-                    glyph_len,
-                    self.glyph_indices_scratch.as_mut_ptr(),
-                    GGI_MARK_NONEXISTING_GLYPHS,
-                );
-                ret != GDI_ERROR && !self.glyph_indices_scratch.contains(&0xFFFF)
-            };
+            let all_covered = selected_font_covers_codepoints(
+                self.dc,
+                text_units,
+                &mut self.cmap_scratch,
+                &mut self.glyph_indices_scratch,
+            );
 
             if !all_covered {
                 SelectObject(self.dc, old_font);
@@ -666,7 +748,6 @@ pub fn rasterize_to_alpha_buffer(
 
         TextOutW(guard.dc, 0, 0, glyphs.as_ptr(), glyph_len);
         GdiFlush();
-        SelectObject(guard.dc, old_font);
 
         let pixels =
             std::slice::from_raw_parts(guard.bits as *const u32, (width * height) as usize);
@@ -678,8 +759,83 @@ pub fn rasterize_to_alpha_buffer(
             }
             *dst = (*dst).max(coverage);
         }
+        // GDI `TextOutW` can emit no ink for BMP symbols followed by VS16/VS15 (`❤️`, `⚠️`).
+        // Retry once with variation selectors stripped so the base glyph still renders cleanly.
+        if !inked {
+            let stripped = strip_variation_selectors(text);
+            if !stripped.is_empty() && stripped != text {
+                let fallback_glyphs = wide(&stripped);
+                let fallback_len = fallback_glyphs.len().saturating_sub(1) as i32;
+                if fallback_len > 0 && guard.ensure_dib(width, height) {
+                    TextOutW(guard.dc, 0, 0, fallback_glyphs.as_ptr(), fallback_len);
+                    GdiFlush();
+                    let pixels = std::slice::from_raw_parts(
+                        guard.bits as *const u32,
+                        (width * height) as usize,
+                    );
+                    for (dst, px) in buffer.iter_mut().zip(pixels.iter()) {
+                        let coverage = ((px >> 8) & 0xFF) as u8;
+                        if coverage > 0 {
+                            inked = true;
+                        }
+                        *dst = (*dst).max(coverage);
+                    }
+                }
+            }
+        }
+        SelectObject(guard.dc, old_font);
         inked
     }
+}
+
+/// Measures real monospace cell advance (`'M'`) and line height (`tmAscent + tmDescent`) in
+/// physical pixels for the first installed face in `family_stack` at `font_size` pixels.
+pub fn measure_cell_metrics(family_stack: &str, font_size: f32) -> Option<(f32, f32)> {
+    if !font_size.is_finite() || font_size <= 0.0 {
+        return None;
+    }
+    let cache = gdi_cache()?;
+    let Ok(mut guard) = cache.lock() else {
+        return None;
+    };
+    let sample_px = (font_size * 4.0).round().clamp(16.0, 256.0);
+    let scale = font_size / sample_px;
+    let probe: [u16; 1] = ['M' as u16];
+    // SAFETY: `guard` serializes all GDI calls on `guard.dc` and restores `old_font`.
+    unsafe {
+        for resolved_family in candidate_families(family_stack) {
+            if !guard.family_exists_cached(resolved_family) {
+                continue;
+            }
+            let Some(font) = guard.get_or_create_font(resolved_family, sample_px, false, false)
+            else {
+                continue;
+            };
+            let old_font = SelectObject(guard.dc, font);
+            let mut tm: TextMetricW = std::mem::zeroed();
+            let mut sz = Size { cx: 0, cy: 0 };
+            let got_tm = GetTextMetricsW(guard.dc, &mut tm) != 0;
+            let got_ext = GetTextExtentPoint32W(guard.dc, probe.as_ptr(), 1, &mut sz) != 0;
+            SelectObject(guard.dc, old_font);
+            if !got_tm || !got_ext || sz.cx <= 0 {
+                continue;
+            }
+            let line_px = (tm.tmAscent + tm.tmDescent).max(tm.tmHeight);
+            if line_px <= 0 {
+                continue;
+            }
+            let advance_px = (sz.cx as f32) * scale;
+            let line_height_px = (line_px as f32) * scale;
+            if advance_px.is_finite()
+                && advance_px > 0.0
+                && line_height_px.is_finite()
+                && line_height_px > 0.0
+            {
+                return Some((advance_px, line_height_px));
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -802,5 +958,18 @@ mod tests {
         );
         assert!(!blank_inked);
         assert!(blank_buf.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn test_variation_selector_filtering_and_metrics() {
+        assert!(is_ignorable_coverage_char('\u{FE0F}'));
+        assert!(is_ignorable_coverage_char('\u{FE0E}'));
+        assert!(is_ignorable_coverage_char('\u{200D}'));
+        assert!(!is_ignorable_coverage_char('❤'));
+        assert_eq!(strip_variation_selectors("❤\u{FE0F}"), "❤");
+        assert!(any_family_covers("monospace", "❤\u{FE0F}"));
+        let (adv, lh) = measure_cell_metrics("Consolas, monospace", 14.0)
+            .expect("Consolas cell metrics must measure on Windows");
+        assert!(adv > 0.0 && lh > 0.0);
     }
 }

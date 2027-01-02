@@ -26,6 +26,7 @@ pub fn search_paths() -> &'static [PathBuf] {
             if let Some(value) = env::var_os("PATH") {
                 push_all(value);
             }
+            #[cfg(unix)]
             match login_shell_path() {
                 Some(value) => push_all(value),
                 None if env::var("SHELL").is_ok_and(|shell| !shell.trim().is_empty()) => {
@@ -33,6 +34,10 @@ pub fn search_paths() -> &'static [PathBuf] {
                 }
                 None => {}
             }
+            // Append common user-level agent/runtime bin dirs so systemd/headless Linux daemons
+            // and Windows desktop installs still find user-installed CLIs even if the login shell
+            // probe timed out, used fish/nu, or ran without a login profile.
+            append_user_fallback_dirs(&mut dirs);
             // Probed last: a user-installed binary on PATH must always win over a bundle copy.
             append_bundle_fallback_dirs(&mut dirs, &platform_bundle_fallback_candidates());
             dirs
@@ -75,6 +80,33 @@ pub async fn await_search_paths(budget: Duration) {
     let resolve = ferryx_foundation::blocking::run_blocking(|| Ok(search_paths().len()));
     if tokio::time::timeout(budget, resolve).await.is_err() {
         tracing::debug!("Login PATH still resolving; spawning without waiting for it");
+    }
+}
+
+/// Common per-user CLI installation directories probed after PATH/login PATH.
+fn append_user_fallback_dirs(dirs: &mut Vec<PathBuf>) {
+    let mut candidates = Vec::new();
+    if let Some(home) = ferryx_foundation::runtime_paths::home_dir() {
+        candidates.push(home.join(".local").join("bin"));
+        candidates.push(home.join(".cargo").join("bin"));
+        candidates.push(home.join(".bun").join("bin"));
+        candidates.push(home.join(".volta").join("bin"));
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            candidates.push(PathBuf::from(appdata).join("npm"));
+        }
+        if let Some(local) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            let local = PathBuf::from(local);
+            candidates.push(local.join("Ferryx").join("bin"));
+            candidates.push(local.join("pnpm"));
+        }
+    }
+    for dir in candidates {
+        if dir.is_dir() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
     }
 }
 
@@ -319,9 +351,21 @@ fn probe_login_shell_path(shell: &str) -> Option<OsString> {
     // session-creation budget is 10 s - leaving room for the rest of spawn on the
     // fallback path.
     const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+    let shell_name = Path::new(shell)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let script = if shell_name == "fish" {
+        "string join : $PATH"
+    } else if shell_name == "nu" {
+        "$env.PATH | str join (char esep)"
+    } else {
+        "printf %s \"$PATH\""
+    };
     let mut command = ferryx_foundation::util::no_window_command(shell);
     command
-        .args(["-lc", "printf %s \"$PATH\""])
+        .args(["-lc", script])
         .env("PROMPT_EOL_MARK", "")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())

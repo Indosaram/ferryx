@@ -322,7 +322,12 @@ impl DaemonSessionService {
             provider_session: provider.clone(),
             profile: None,
         };
-        let cwd = ferryx_foundation::util::process_cwd(pid).ok_or("CWD_UNAVAILABLE")?;
+        let cwd = self
+            .terminal_service
+            .output_hub()
+            .session_pwd(&target.session_id)
+            .or_else(|| ferryx_foundation::util::process_cwd(pid))
+            .ok_or("CWD_UNAVAILABLE")?;
         if agent == "omo" {
             let transcript_cwd =
                 crate::terminal::resume_cwd::resolve_agent_resume_cwd(Some(&startup))

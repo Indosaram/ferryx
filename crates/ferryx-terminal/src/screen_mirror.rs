@@ -582,6 +582,13 @@ impl ScreenMirror {
         (self.title.revision, self.title.value.clone())
     }
 
+    /// The working directory reported by the shell via OSC 7 / OSC 9;9 / OSC 1337, parsed by the
+    /// daemon's single `ScreenMirror` instance.
+    pub fn pwd(&self) -> Option<std::path::PathBuf> {
+        let raw = self.terminal.pwd().ok()??;
+        NativeTerminal::parse_osc_pwd(&raw)
+    }
+
     pub fn is_alternate_screen(&self) -> bool {
         self.terminal.is_alternate_screen().unwrap_or(true)
     }

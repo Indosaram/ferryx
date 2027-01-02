@@ -22,8 +22,8 @@ use super::paste::{
 use super::queries::{
     query_cols, query_cursor_position, query_cursor_state, query_default_background,
     query_default_cursor_color, query_default_foreground, query_is_alternate_screen,
-    query_mouse_tracking_enabled, query_palette, query_rows, query_scrollback_rows, query_title,
-    query_total_rows,
+    query_mouse_tracking_enabled, query_palette, query_pwd, query_rows, query_scrollback_rows,
+    query_title, query_total_rows,
 };
 use super::render_pass::capture_render_snapshot;
 use super::search::{search_grid, search_with_ghostty};
@@ -253,6 +253,57 @@ impl NativeTerminal {
     /// Returns a copy of currently buffered PTY writes (for inspection and tests).
     pub fn buffered_pty_writes(&self) -> Vec<super::bell::PtyWriteRecord> {
         self.context.write_pty_buffer.lock().clone()
+    }
+
+    /// Returns the working directory reported by the shell via OSC 7, OSC 9;9, or OSC 1337,
+    /// parsed by libghostty-vt without a second parser. Returns `None` when none has been reported.
+    pub fn pwd(&self) -> Result<Option<String>, NativeTerminalError> {
+        query_pwd(self.handle)
+    }
+
+    /// Parses a raw OSC 7 (`file://host/path`) or OSC 9;9 (`C:\path` / `/path`) PWD report into
+    /// a host filesystem path, decoding percent-escapes and normalizing Windows drive URIs.
+    pub fn parse_osc_pwd(raw: &str) -> Option<std::path::PathBuf> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let body = if let Some(rest) = trimmed.strip_prefix("file://") {
+            let slash = rest.find('/')?;
+            let path_part = &rest[slash..];
+            percent_decode_utf8(path_part)?
+        } else {
+            trimmed.to_string()
+        };
+        let bytes = body.as_bytes();
+        // `file://host/C:/Users/foo` -> `C:\Users\foo`
+        if bytes.len() >= 3
+            && bytes[0] == b'/'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2] == b':'
+            && (bytes.len() == 3 || bytes[3] == b'/' || bytes[3] == b'\\')
+        {
+            let drive_path = &body[1..];
+            return Some(std::path::PathBuf::from(if cfg!(windows) {
+                drive_path.replace('/', "\\")
+            } else {
+                drive_path.to_string()
+            }));
+        }
+        // Bare Windows drive path (`C:\Users\foo` or `C:/Users/foo`) or UNC (`\\server\share`)
+        if (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+            || body.starts_with(r"\\")
+        {
+            return Some(std::path::PathBuf::from(if cfg!(windows) {
+                body.replace('/', "\\")
+            } else {
+                body
+            }));
+        }
+        if body.starts_with('/') {
+            return Some(std::path::PathBuf::from(body));
+        }
+        None
     }
 
     /// Opts this terminal into OSC 7501 program status reports, OSC 133 prompt starts and
@@ -1045,6 +1096,24 @@ impl TerminalEngine for NativeTerminal {
             alternate_image_bytes: raw.alternate_image_bytes,
         })
     }
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]
@@ -2878,5 +2947,68 @@ mod tests {
             elapsed.as_secs_f64() * 1000.0,
             elapsed.as_secs_f64() * 1_000_000.0 / iters as f64
         );
+    }
+
+    #[test]
+    fn osc_7_and_osc_9_9_report_pwd_through_single_terminal_parser() {
+        let mut term = NativeTerminal::new(80, 24).expect("create NativeTerminal");
+        assert_eq!(term.pwd().unwrap(), None);
+
+        term.feed_str("\x1b]7;file://host/Users/dev/my%20repo\x07")
+            .unwrap();
+        let raw_osc7 = term.pwd().unwrap().expect("OSC 7 pwd");
+        assert_eq!(
+            NativeTerminal::parse_osc_pwd(&raw_osc7),
+            Some(std::path::PathBuf::from("/Users/dev/my repo"))
+        );
+
+        term.feed_str("\x1b]9;9;C:\\Users\\Dev\\Project\x07")
+            .unwrap();
+        let raw_osc9 = term.pwd().unwrap().expect("OSC 9;9 pwd");
+        assert_eq!(
+            NativeTerminal::parse_osc_pwd(&raw_osc9),
+            Some(std::path::PathBuf::from(r"C:\Users\Dev\Project"))
+        );
+
+        assert_eq!(
+            NativeTerminal::parse_osc_pwd("file://WINBOX/C:/Users/My%20Name/repo"),
+            Some(std::path::PathBuf::from(if cfg!(windows) {
+                r"C:\Users\My Name\repo"
+            } else {
+                "C:/Users/My Name/repo"
+            }))
+        );
+    }
+
+    #[test]
+    fn ctrl_punctuation_chords_encode_control_bytes() {
+        let mut term = NativeTerminal::new(80, 24).expect("create NativeTerminal");
+        let cases: &[(char, bool, &[u8])] = &[
+            ('[', false, &[0x1b]),
+            ('\\', false, &[0x1c]),
+            (']', false, &[0x1d]),
+            ('^', true, &[0x1e]),
+            ('_', true, &[0x1f]),
+            ('/', false, &[0x1f]),
+            ('@', true, &[0x00]),
+        ];
+        for &(ch, shift, expected) in cases {
+            let encoded = term
+                .encode_key(&KeyEvent {
+                    key: KeyCode::Character(ch),
+                    action: KeyAction::Press,
+                    modifiers: Modifiers {
+                        ctrl: true,
+                        shift,
+                        ..Default::default()
+                    },
+                    utf8: None,
+                })
+                .expect("encode ctrl chord");
+            assert_eq!(
+                encoded, expected,
+                "Ctrl+{ch} (shift={shift}) must encode control byte {expected:?}"
+            );
+        }
     }
 }

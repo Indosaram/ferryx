@@ -359,9 +359,17 @@ pub async fn cmd_browser_drop_paths<R: Runtime>(
     let Some(webview) = app.get_webview(&webview_label) else {
         return Ok(false);
     };
-    // local_x and local_y are relative to the tab; elementFromPoint takes viewport pixels,
-    // so the pane origin is added back. A system tab fills its pane, so this is page space.
-    let script = crate::hooks::file_drop_script(&paths, (origin_x + local_x, origin_y + local_y));
+    // `local_x` and `local_y` are already relative to the child webview's own viewport, which is
+    // what `document.elementFromPoint` inside that webview takes. Adding the window-level pane
+    // origin would shift the drop outside the target element.
+    let paths_for_blocking = paths.clone();
+    let script = ferryx_foundation::blocking::run_blocking(move || {
+        Ok(crate::hooks::file_drop_script(
+            &paths_for_blocking,
+            (local_x, local_y),
+        ))
+    })
+    .await?;
     webview.eval(script).map_err(|error| {
         IpcError::new(
             IpcErrorCode::InternalError,

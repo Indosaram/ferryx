@@ -7973,9 +7973,13 @@ impl DaemonSessionService {
                             return Err("SESSION_EXPIRED".to_string().into());
                         }
                         let pid = parent.pid().ok_or("SESSION_EXPIRED".to_string())?;
+                        let resolved = terminal_service
+                            .output_hub()
+                            .session_pwd(parent.session_id())
+                            .or_else(|| ferryx_foundation::util::process_cwd(pid))
+                            .ok_or("CWD_UNAVAILABLE".to_string())?;
                         Some(
-                            ferryx_foundation::util::process_cwd(pid)
-                                .ok_or("CWD_UNAVAILABLE".to_string())?
+                            resolved
                                 .to_str()
                                 .ok_or("INVALID_PATH".to_string())?
                                 .to_owned(),

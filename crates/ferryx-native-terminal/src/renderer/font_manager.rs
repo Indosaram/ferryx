@@ -177,15 +177,18 @@ impl FontManager {
                 1.0
             };
             let fs = *self.font_size.lock() * scale;
-            // No advance measurement is wired on this platform yet, so the pitch comes from the
-            // documented ratio fallback and drifts on any face that is not 0.60 em wide. To fix
-            // this for real, expose a measurement function from the module that already loads the
-            // face - `renderer::freetype_raster` (its `FtFaceRec` carries ascent/descent/height and
-            // `FT_Load_Char` fills the glyph slot's advance) on Linux, or
-            // `renderer::directwrite_raster` (which can measure the same text it draws) on Windows
-            // - and call `cell_metrics_from_measurement(advance_px, line_height_px)` here with the
-            // measured values scaled by `scale`. Those metrics drive the renderer grid pitch and
-            // the PTY resize path, so the fallback is only honest as long as it is named.
+            #[cfg(target_os = "linux")]
+            if let Some((advance_px, line_height_px)) =
+                crate::renderer::freetype_raster::measure_cell_metrics(&self.font_family, fs)
+            {
+                return cell_metrics_from_measurement(advance_px, line_height_px);
+            }
+            #[cfg(target_os = "windows")]
+            if let Some((advance_px, line_height_px)) =
+                crate::renderer::directwrite_raster::measure_cell_metrics(&self.font_family, fs)
+            {
+                return cell_metrics_from_measurement(advance_px, line_height_px);
+            }
             unmeasured_cell_metrics(fs)
         }
     }
@@ -568,13 +571,14 @@ mod tests {
 
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn test_non_macos_cell_metrics_use_the_documented_fallback() {
+    fn test_non_macos_cell_metrics_measure_and_scale_proportionally() {
         let mgr = FontManager::new_with_family_and_size("monospace", 13.0);
-        assert_eq!(mgr.cell_metrics(), unmeasured_cell_metrics(13.0));
-        assert_eq!(
-            mgr.cell_metrics_for_scale(2.0),
-            unmeasured_cell_metrics(26.0)
-        );
+        let m1 = mgr.cell_metrics();
+        let m2 = mgr.cell_metrics_for_scale(2.0);
+        assert!(m1.width_px > 0 && m1.height_px > 0);
+        assert!(m2.width_px >= m1.width_px && m2.height_px >= m1.height_px);
+        assert!((m2.width_px as i32 - (m1.width_px as i32 * 2)).abs() <= 1);
+        assert!((m2.height_px as i32 - (m1.height_px as i32 * 2)).abs() <= 1);
     }
 
     #[test]

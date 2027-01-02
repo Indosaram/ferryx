@@ -81,7 +81,7 @@ import { owningBackendSessionId } from "../lib/pairedSessionOwners";
 import { currentWindowLabel } from "../lib/windowIdentity";
 import { decodeBase64 } from "../lib/terminalOutput";
 import { terminalEventBus } from "../lib/terminalEvents";
-import { useExternalInputOwner, useNativeTerminalVisibilityState, useTerminalToastInset } from "../lib/nativeTerminalVisibility";
+import { useExternalInputOwner, useNativeTerminalVisibilityState, useNonMacTerminalOverlayOccluded, useTerminalToastInset } from "../lib/nativeTerminalVisibility";
 import { classifyNativeTerminalAttachError } from "../lib/nativeTerminalAttachPolicy";
 import { PasteOrder } from "../lib/pasteOrder";
 import { isPairedWorkspaceId, isRemoteWorkspaceId, pasteClipboardImageLocally, pasteClipboardImageToRemote, uploadDroppedFilesToRemote, cancelRemoteDropUpload, quoteRemotePath } from "../lib/remoteProject";
@@ -429,10 +429,11 @@ function isShortcutKey(event: KeyMatchableEvent, code: string, key: string): boo
 
 function isPasteShortcut(event: KeyShortcutEvent): boolean {
   // macOS pastes with Cmd+V; Ctrl+V there is the PTY's literal-next (0x16) and must reach it.
-  // Other platforms paste with Ctrl+V / Ctrl+Shift+V.
+  // Windows and Linux paste with Ctrl+Shift+V (or Shift+Insert), leaving bare Ctrl+V (0x16) free
+  // for Vim Visual Block, readline quoted-insert, and terminal agents.
   const pasteModifier = isMacShortcutPlatform()
     ? event.metaKey && !event.ctrlKey
-    : event.ctrlKey && !event.metaKey;
+    : event.ctrlKey && event.shiftKey && !event.metaKey;
   return (
     (pasteModifier &&
       !event.altKey &&
@@ -578,7 +579,40 @@ function isNativeTerminalFocusSink(el: Element | null): boolean {
   return el?.getAttribute("data-testid") === "native-terminal-focus-sink";
 }
 
-function quoteShellPath(path: string): string {
+export function quoteShellPath(
+  path: string,
+  options?: { isWindowsTarget?: boolean; shellKind?: "cmd" | "powershell" | "posix" },
+): string {
+  const looksWindowsPath = /^[a-zA-Z]:[\\/]/.test(path) || path.startsWith("\\\\");
+  const isWindowsTarget =
+    options?.isWindowsTarget ??
+    (options?.shellKind === "cmd" || options?.shellKind === "powershell"
+      ? true
+      : options?.shellKind === "posix"
+        ? false
+        : !path.startsWith("/") && (looksWindowsPath || isWindowsHost()));
+
+  if (isWindowsTarget) {
+    if (options?.shellKind === "cmd") {
+      if (/[\s"&|<>^()%!]/.test(path)) {
+        return `"${path.replace(/"/g, '""')}"`;
+      }
+      return path;
+    }
+    if (options?.shellKind === "powershell" || /[$`]/.test(path)) {
+      if (/[\s'"$`!*?[\]();&|<>#]/.test(path)) {
+        return `'${path.replace(/'/g, "''")}'`;
+      }
+      return path;
+    }
+    // Without `$` or backticks, double-quoting works cleanly in both PowerShell and cmd.exe
+    // while keeping unquoted simple paths (`C:\Users\dev\a.png`) intact.
+    if (/[\s'"&|<>^()%!;]/.test(path)) {
+      return `"${path.replace(/"/g, '""')}"`;
+    }
+    return path;
+  }
+
   if (/[\s'"\\$`!*?[\]();&|<>]/.test(path)) {
     return `'${path.replace(/'/g, `'\\''`)}'`;
   }
@@ -833,7 +867,9 @@ export function NativeTerminalPane({
   const isMacShortcuts = isMacShortcutPlatform();
   const { overrides: shortcutOverrides } = useShortcutOverrides();
   const { preset: shortcutPreset } = useShortcutPreset(isMacShortcuts);
-  const { visible: surfaceVisible, interactive } = useNativeTerminalVisibilityState();
+  const { visible: baseSurfaceVisible, interactive } = useNativeTerminalVisibilityState();
+  const nonMacOverlayOccluded = useNonMacTerminalOverlayOccluded(containerRef);
+  const surfaceVisible = baseSurfaceVisible && !nonMacOverlayOccluded;
   const toastInset = useTerminalToastInset(containerRef);
   const externalInputOwned = useExternalInputOwner();
   const [imeAnchor, setImeAnchor] = useState<ImeAnchor | null>(null);
@@ -3539,7 +3575,7 @@ export function NativeTerminalPane({
               );
             });
         } else {
-          sendPaste(paths.map(quoteShellPath).join(" ") + " ");
+          sendPaste(paths.map((p) => quoteShellPath(p)).join(" ") + " ");
         }
       } else {
         // A drop inside the window but outside this pane's rect is the one failure this handler

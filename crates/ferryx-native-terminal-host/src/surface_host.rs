@@ -3408,15 +3408,24 @@ fn take_native_terminal_scrollbar_event(
 fn preedit_char_wide(c: char) -> bool {
     matches!(
         c,
-        '\u{1100}'..='\u{11ff}'
-            | '\u{3130}'..='\u{318f}'
-            | '\u{3400}'..='\u{4dbf}'
-            | '\u{4e00}'..='\u{9fff}'
-            | '\u{a960}'..='\u{a97f}'
-            | '\u{ac00}'..='\u{d7a3}'
-            | '\u{d7b0}'..='\u{d7ff}'
-            | '\u{ff01}'..='\u{ff60}'
+        '\u{1100}'..='\u{115f}'
+            | '\u{2329}'..='\u{232a}'
+            | '\u{2e80}'..='\u{303e}'
+            | '\u{3040}'..='\u{309f}' // Japanese Hiragana
+            | '\u{30a0}'..='\u{30ff}' // Japanese Katakana
+            | '\u{3100}'..='\u{312f}' // Taiwanese Bopomofo
+            | '\u{3130}'..='\u{318f}' // Hangul Compatibility Jamo
+            | '\u{3190}'..='\u{3247}' // Kanbun, Bopomofo Extended, CJK Strokes, Enclosed CJK
+            | '\u{3250}'..='\u{4dbf}' // CJK Compatibility & Unified Ideographs Ext A
+            | '\u{4e00}'..='\u{a4c6}' // CJK Unified Ideographs & Yi
+            | '\u{a960}'..='\u{a97c}' // Hangul Jamo Extended-A
+            | '\u{ac00}'..='\u{d7a3}' // Hangul Syllables
+            | '\u{f900}'..='\u{faff}' // CJK Compatibility Ideographs
+            | '\u{fe10}'..='\u{fe19}'
+            | '\u{fe30}'..='\u{fe6b}' // CJK Compatibility & Small Form Variants
+            | '\u{ff01}'..='\u{ff60}' // Fullwidth Forms
             | '\u{ffe0}'..='\u{ffe6}'
+            | '\u{20000}'..='\u{3fffd}' // CJK Unified Ideographs Extensions B..I
     )
 }
 

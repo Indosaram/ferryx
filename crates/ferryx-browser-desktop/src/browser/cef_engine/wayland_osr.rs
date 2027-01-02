@@ -385,8 +385,12 @@ struct Presenter {
     visible: bool,
     /// The slot attached last, if any.
     attached: Option<(u32, u32)>,
-    /// The pane in logical pixels: x, y, width, height.
+    /// The pane in logical pixels: x, y, width, height (including CSD origin).
     geometry: Option<(i32, i32, i32, i32)>,
+    /// Live GTK3 CSD client-area origin `(x << 32 | y)` inside the parent `wl_surface`.
+    client_area_origin: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Schedules a GTK toplevel redraw so `wl_subsurface.set_position` commits on the parent.
+    commit_parent: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     /// A frame was not shown (hidden, no geometry yet, a new buffer): the next one shown is
     /// damaged everywhere, since the engine's damage is relative to the frame before it.
     full_damage: bool,
@@ -610,6 +614,8 @@ fn create_presenter(globals: &Globals, parent: *mut c_void) -> Option<Presenter>
             visible: false,
             attached: None,
             geometry: None,
+            client_area_origin: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            commit_parent: None,
             full_damage: true,
         })
     }
@@ -709,6 +715,7 @@ pub fn attach<R: tauri::Runtime>(
     let Some(mut presenter) = create_presenter(globals, parent) else {
         return Err(OffscreenUnavailable::NoSubcompositor);
     };
+    attach_gtk_csd_hooks(window, &mut presenter);
     // A buffer announced before this subsurface existed.
     if let Some(announced) = announced.get(browser_id) {
         make_buffers(globals, &mut presenter, browser_id, announced);
@@ -965,12 +972,6 @@ pub fn present(
 
 /// Places the tab's subsurface over the pane (`bounds` in logical pixels of the window).
 pub fn place(browser_id: &str, bounds: &LogicalRect) {
-    let geometry = (
-        bounds.x.round() as i32,
-        bounds.y.round() as i32,
-        (bounds.width.round() as i32).max(1),
-        (bounds.height.round() as i32).max(1),
-    );
     let mut state = STATE.lock();
     let Some(Ok(globals)) = state.globals.as_ref() else {
         return;
@@ -979,10 +980,22 @@ pub fn place(browser_id: &str, bounds: &LogicalRect) {
     let Some(presenter) = state.presenters.get_mut(browser_id) else {
         return;
     };
+    let packed = presenter
+        .client_area_origin
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let origin_x = (packed >> 32) as u32 as i32;
+    let origin_y = packed as u32 as i32;
+    let geometry = (
+        (bounds.x.round() as i32).saturating_add(origin_x),
+        (bounds.y.round() as i32).saturating_add(origin_y),
+        (bounds.width.round() as i32).max(1),
+        (bounds.height.round() as i32).max(1),
+    );
     if presenter.geometry == Some(geometry) {
         return;
     }
     presenter.geometry = Some(geometry);
+    let commit_parent = presenter.commit_parent.clone();
     // SAFETY: this presenter's live proxies. The position applies at GTK's next commit of the
     // window; the destination with this surface's next commit.
     unsafe {
@@ -1015,6 +1028,42 @@ pub fn place(browser_id: &str, bounds: &LogicalRect) {
         }
         wl_display_flush(display);
     }
+    drop(state);
+    if let Some(commit_parent) = commit_parent {
+        commit_parent();
+    }
+}
+
+fn attach_gtk_csd_hooks<R: tauri::Runtime>(window: &tauri::Window<R>, presenter: &mut Presenter) {
+    use gtk::prelude::*;
+    let origin_slot = std::sync::Arc::clone(&presenter.client_area_origin);
+    let read_origin = |win: &gtk::ApplicationWindow| -> u64 {
+        let (x, y) = win
+            .child()
+            .and_then(|child| child.translate_coordinates(win, 0, 0))
+            .map(|(x, y)| (x.max(0), y.max(0)))
+            .unwrap_or((0, 0));
+        ((x as u32 as u64) << 32) | (y as u32 as u64)
+    };
+    let hook_win = window.clone();
+    let _ = window.run_on_main_thread(move || {
+        if let Ok(gtk_win) = hook_win.gtk_window() {
+            origin_slot.store(read_origin(&gtk_win), std::sync::atomic::Ordering::Relaxed);
+            let slot = std::sync::Arc::clone(&origin_slot);
+            gtk_win.connect_size_allocate(move |win, _alloc| {
+                slot.store(read_origin(win), std::sync::atomic::Ordering::Relaxed);
+            });
+        }
+    });
+    let commit_win = window.clone();
+    presenter.commit_parent = Some(std::sync::Arc::new(move || {
+        let target = commit_win.clone();
+        let _ = commit_win.run_on_main_thread(move || {
+            if let Ok(gtk_win) = target.gtk_window() {
+                gtk_win.queue_draw();
+            }
+        });
+    }));
 }
 
 /// Shows or hides the tab's subsurface. Hidden, it has no buffer, so the compositor draws

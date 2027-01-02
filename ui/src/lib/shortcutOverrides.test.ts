@@ -93,8 +93,8 @@ describe("shortcut overrides", () => {
       .toMatchObject({ kind: "action", actionId: "sidebar.left.toggle" });
     // Rebinding an action to its own chord is not a conflict.
     expect(findConflict("sidebar.left.toggle", { key: "b", mod: true }, {}, true)).toBeNull();
-    // Off macOS mod resolves to Ctrl, so Ctrl+B collides with the abstract Mod+B owner.
-    expect(findConflict("tab.newTerminal", { key: "b", control: true }, {}, false))
+    // Off macOS sidebar.left.toggle uses Ctrl+Shift+B, so Ctrl+Shift+B collides with it.
+    expect(findConflict("tab.newTerminal", { key: "b", control: true, shift: true }, {}, false))
       .toMatchObject({ kind: "action", actionId: "sidebar.left.toggle" });
   });
 

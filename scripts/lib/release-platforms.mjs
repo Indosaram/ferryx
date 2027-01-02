@@ -1164,11 +1164,16 @@ export function createLinuxBuildScript({ workspaceDir, plan, hostConfig, env = p
   });
   const foreignWait = foreignBuildWaitPosix({ capSeconds: waitSeconds });
   const enginePrelude = browserEnginePreludePosix();
-  const tauriBuild = `bun tauri build --bundles appimage,deb -c "$ffmpeg_overlay"`;
+  const tauriBuild = `bun tauri build --bundles appimage,deb,rpm -c "$ffmpeg_overlay"`;
   const ffmpegBundleCheck = `deb_listing="$(dpkg-deb -c "${"${debs[0]}"}")"
 grep 'usr/lib/Ferryx/ffmpeg/libavcodec\\.so\\.' <<<"$deb_listing" >/dev/null
 grep 'usr/lib/Ferryx/ffmpeg-legal/build-receipt\\.txt' <<<"$deb_listing" >/dev/null
-${LEGAL_NOTICES.map((name) => `grep -F 'usr/lib/Ferryx/legal/${name}' <<<"$deb_listing" >/dev/null\n`).join("")}`;
+${LEGAL_NOTICES.map((name) => `grep -F 'usr/lib/Ferryx/legal/${name}' <<<"$deb_listing" >/dev/null\n`).join("")}if command -v rpm >/dev/null 2>&1; then
+  rpm_listing="$(rpm -qpl "${"${rpms[0]}"}")"
+  grep 'usr/lib/Ferryx/ffmpeg/libavcodec\\.so\\.' <<<"$rpm_listing" >/dev/null
+  grep 'usr/lib/Ferryx/ffmpeg-legal/build-receipt\\.txt' <<<"$rpm_listing" >/dev/null
+fi
+`;
   return `set -euo pipefail
 umask 077
 ${pathPrefix}workspace=${quoteSh(workspaceDir)}
@@ -1346,12 +1351,19 @@ cp "$CARGO_TARGET_DIR/aarch64-unknown-linux-musl/release-headless/ferryx-cli" "$
 test -s "$out_dir/ferryx-cli-linux-arm64"
 check_cli_static "$out_dir/ferryx-cli-linux-arm64"
 # The remote-desktop client is a separate headless binary (crates/ferryx-rd/ferryx-rd-app,
-# required-features "cli"). Without it every remote host answered "no RD client on PATH" and the
-# daemon-lifetime Q00/Q11 lanes could not drive the GUI at all, so ship it next to ferryx-cli.
-# crates/ferryx-rd is its own workspace, so it needs its own target dir for the copy below.
-cargo build --manifest-path "$source_dir/crates/ferryx-rd/Cargo.toml" --release -p ferryx-rd-app --features cli --bin ferryx-rd-client
-cp "$CARGO_TARGET_DIR/release/ferryx-rd-client" "$out_dir/ferryx-rd-client-linux-amd64" || cp "$source_dir/crates/ferryx-rd/target/release/ferryx-rd-client" "$out_dir/ferryx-rd-client-linux-amd64"
+# required-features "cli"). Compile it against the same glibc 2.28 FFmpeg and runtime prefix
+# with $ORIGIN/ffmpeg RPATH so it starts on older Linux distributions instead of failing on
+# host glibc symbols.
+(
+export FFMPEG_DIR="$ffmpeg_cache/lgpl-$ffmpeg_key-noopenh264-zig-$(zig version)-glibc2.28-x86_64"
+export LD_LIBRARY_PATH="$FFMPEG_DIR/lib\${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export RUSTFLAGS="\${RUSTFLAGS:+$RUSTFLAGS }-L native=$cli_runtime_prefix/lib -C link-arg=-Wl,-rpath,\\$ORIGIN/ffmpeg"
+export PKG_CONFIG_ALLOW_CROSS=1
+cargo zigbuild --target x86_64-unknown-linux-gnu.2.28 --manifest-path "$source_dir/crates/ferryx-rd/Cargo.toml" --release -p ferryx-rd-app --features cli --bin ferryx-rd-client
+cp "$CARGO_TARGET_DIR/x86_64-unknown-linux-gnu/release/ferryx-rd-client" "$out_dir/ferryx-rd-client-linux-amd64" || cp "$source_dir/crates/ferryx-rd/target/x86_64-unknown-linux-gnu/release/ferryx-rd-client" "$out_dir/ferryx-rd-client-linux-amd64"
+)
 test -s "$out_dir/ferryx-rd-client-linux-amd64"
+check_cli_glibc "$out_dir/ferryx-rd-client-linux-amd64"
 appimages=()
 while IFS= read -r f; do
   [ -n "$f" ] && appimages+=("$f")
@@ -1360,11 +1372,16 @@ debs=()
 while IFS= read -r f; do
   [ -n "$f" ] && debs+=("$f")
 done < <(find "$CARGO_TARGET_DIR/release/bundle/deb" -maxdepth 1 -type f -name '*.deb')
-test "${"${#appimages[@]}"}" -eq 1 && test "${"${#debs[@]}"}" -eq 1
-test -s "${"${appimages[0]}"}" && test -s "${"${debs[0]}"}"
+rpms=()
+while IFS= read -r f; do
+  [ -n "$f" ] && rpms+=("$f")
+done < <(find "$CARGO_TARGET_DIR/release/bundle/rpm" -maxdepth 1 -type f -name '*.rpm')
+test "${"${#appimages[@]}"}" -eq 1 && test "${"${#debs[@]}"}" -eq 1 && test "${"${#rpms[@]}"}" -eq 1
+test -s "${"${appimages[0]}"}" && test -s "${"${debs[0]}"}" && test -s "${"${rpms[0]}"}"
 ${ffmpegBundleCheck}cp "${"${appimages[0]}"}" "$out_dir/Ferryx_amd64.AppImage"
 cp "${"${debs[0]}"}" "$out_dir/Ferryx_amd64.deb"
-test -s "$out_dir/Ferryx_amd64.AppImage" && test -s "$out_dir/Ferryx_amd64.deb"
+cp "${"${rpms[0]}"}" "$out_dir/Ferryx_amd64.rpm"
+test -s "$out_dir/Ferryx_amd64.AppImage" && test -s "$out_dir/Ferryx_amd64.deb" && test -s "$out_dir/Ferryx_amd64.rpm"
 printf '%s\\n' '---BUILD_RESULT---' "{\\"node\\":\\"$(node --version | sed 's/^v//')\\",\\"bun\\":\\"$(bun --version)\\",\\"zig\\":\\"$(zig version)\\",\\"rust\\":\\"$(rustc --version | awk '{print $2}')\\"}"
 `;
 }
@@ -1581,6 +1598,26 @@ ${nsisBuild}${headlessCli}Pop-Location
 $msix = @(Get-ChildItem -Path $outDir -Filter '*.msix' -File)
 if ($msix.Count -ne 1 -or $msix[0].Length -le 0) { throw 'Expected exactly one non-empty MSIX' }
 if ($msix[0].Name -ne 'Ferryx_x64.msix') { Move-Item $msix[0].FullName (Join-Path $outDir 'Ferryx_x64.msix') }
+# Optional Authenticode signing hook (FERRYX_WIN_SIGN_COMMAND or FERRYX_WIN_SIGN_THUMBPRINT).
+# No-op when unconfigured; fails closed on any non-zero exit when configured.
+$signTargets = @($executables[0].FullName, (Join-Path $outDir 'ferryx-cli-windows-amd64.exe'))
+if (Test-Path -LiteralPath (Join-Path $outDir 'Ferryx_x64-setup.exe')) {
+  $signTargets += (Join-Path $outDir 'Ferryx_x64-setup.exe')
+}
+if ($env:FERRYX_WIN_SIGN_COMMAND) {
+  foreach ($target in $signTargets) {
+    $cmd = $env:FERRYX_WIN_SIGN_COMMAND.Replace('{file}', $target)
+    & cmd.exe /d /c $cmd; if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed for $target" }
+  }
+} elseif ($env:FERRYX_WIN_SIGN_THUMBPRINT) {
+  $signtool = (Get-Command signtool.exe -ErrorAction SilentlyContinue).Source
+  if (-not $signtool) { throw 'FERRYX_WIN_SIGN_THUMBPRINT set but signtool.exe not found' }
+  $tsUrl = if ($env:FERRYX_WIN_SIGN_TIMESTAMP_URL) { $env:FERRYX_WIN_SIGN_TIMESTAMP_URL } else { 'http://timestamp.digicert.com' }
+  foreach ($target in $signTargets) {
+    & $signtool sign /fd SHA256 /sha1 $env:FERRYX_WIN_SIGN_THUMBPRINT /tr $tsUrl /td SHA256 $target
+    if ($LASTEXITCODE -ne 0) { throw "signtool failed for $target" }
+  }
+}
 $versions = [ordered]@{ node = ((node --version) -replace '^v',''); bun = (bun --version); zig = (zig version); rust = ((rustc --version) -split ' ')[1] }
 Write-Output '---BUILD_RESULT---'
 Write-Output ($versions | ConvertTo-Json -Compress)
@@ -2954,7 +2991,7 @@ export async function buildHost({
           { timeoutMs: buildTimeoutMs, logFile: buildLogPath },
         );
         toolchains = parseBuildResult(result.stdout);
-        for (const name of ["Ferryx_amd64.AppImage", "Ferryx_amd64.deb", "ferryx-cli-linux-amd64", "ferryx-cli-linux-amd64.tar.gz", "ferryx-cli-linux-amd64-headless", "ferryx-cli-linux-arm64", "ferryx-rd-client-linux-amd64"]) {
+        for (const name of ["Ferryx_amd64.AppImage", "Ferryx_amd64.deb", "Ferryx_amd64.rpm", "ferryx-cli-linux-amd64", "ferryx-cli-linux-amd64.tar.gz", "ferryx-cli-linux-amd64-headless", "ferryx-cli-linux-arm64", "ferryx-rd-client-linux-amd64"]) {
           if (relay) {
             await downloadRelayFile(hostConfig, `${workspaceDir}/out/${name}`, join(artifactsOutDir, name), {
               timeoutMs: transferTimeoutMs,

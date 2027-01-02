@@ -840,24 +840,33 @@ impl DaemonOwner for DaemonClient {
         }
 
         // A detached daemon must outlive the GUI. Inside a job that forbids breakaway it would
-        // stay in the GUI's job and die with it, so refuse instead of spawning it.
+        // stay in the GUI's job and die with it, so refuse instead of spawning it — except for
+        // Microsoft Store / MSIX packages, where Windows always enforces a non-breakaway package
+        // job and disables Task Scheduler registration, so running an app-scoped in-job daemon is
+        // the only viable lifetime model.
         #[cfg(windows)]
         if crate::util::detach_keeps_child_in_job(crate::util::windows_detach_flags()) {
-            let paths = paths.clone();
-            ferryx_foundation::blocking::run_blocking(move || {
-                owner_admission::withdraw_pending_start(&paths)
-                    .map_err(|error| IpcError::new(IpcErrorCode::InternalError, error))
-            })
-            .await?;
-            tracing::warn!(
-                code = "DAEMON_DETACH_UNAVAILABLE",
-                "Detach guard: the launcher's job forbids breakaway; no daemon was started"
-            );
-            return Err(IpcError::new(
-                IpcErrorCode::DaemonDetachUnavailable,
-                "Ferryx runs inside a job object that forbids breakaway; a daemon started from \
-                 here would end with the app, so none was started",
-            ));
+            if crate::daemon::supervisor::backend::windows_store_managed_externally() {
+                tracing::info!(
+                    "MSIX package job forbids breakaway; starting app-scoped in-job daemon (sessions end when app closes)"
+                );
+            } else {
+                let paths = paths.clone();
+                ferryx_foundation::blocking::run_blocking(move || {
+                    owner_admission::withdraw_pending_start(&paths)
+                        .map_err(|error| IpcError::new(IpcErrorCode::InternalError, error))
+                })
+                .await?;
+                tracing::warn!(
+                    code = "DAEMON_DETACH_UNAVAILABLE",
+                    "Detach guard: the launcher's job forbids breakaway; no daemon was started"
+                );
+                return Err(IpcError::new(
+                    IpcErrorCode::DaemonDetachUnavailable,
+                    "Ferryx runs inside a job object that forbids breakaway; a daemon started from \
+                     here would end with the app, so none was started",
+                ));
+            }
         }
 
         let mut command = tokio::process::Command::new(&binary_path);

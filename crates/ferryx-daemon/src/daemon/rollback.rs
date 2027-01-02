@@ -292,6 +292,46 @@ fn staged_executable(generation_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// Finds the newest staged generation directory and runnable executable for `version` under
+/// `runtime_root`, without modifying anything on disk.
+pub fn find_staged_generation(
+    version: &str,
+    runtime_root: &Path,
+) -> Result<(String, PathBuf, PathBuf), RollbackRefusal> {
+    let entries =
+        std::fs::read_dir(runtime_root).map_err(|error| RollbackRefusal::TargetUnavailable {
+            target_version: version.to_string(),
+            detail: format!(
+                "no staged daemon runtime at {} ({error})",
+                runtime_root.display()
+            ),
+        })?;
+    let mut target: Option<(String, PathBuf, PathBuf)> = None;
+    for entry in entries.flatten() {
+        let key = entry.file_name().to_string_lossy().into_owned();
+        if !entry.path().is_dir() || !key.starts_with(&format!("{version}-")) {
+            continue;
+        }
+        if let Some(executable) = staged_executable(&entry.path()) {
+            // Two generations can share a version (different builds). The newest name wins so the
+            // choice is deterministic instead of filesystem-order dependent.
+            if target
+                .as_ref()
+                .is_none_or(|(existing, _, _)| key > *existing)
+            {
+                target = Some((key, entry.path(), executable));
+            }
+        }
+    }
+    target.ok_or_else(|| RollbackRefusal::TargetUnavailable {
+        target_version: version.to_string(),
+        detail: format!(
+            "no staged daemon runtime for {version} under {}",
+            runtime_root.display()
+        ),
+    })
+}
+
 /// Resolves the target generation and the plists a rollback touches, without writing anything.
 ///
 /// A generation key is `<version>-<8 hex>` (`daemon::runtime_stage::generation_key`), so a target is
@@ -301,38 +341,8 @@ pub fn plan_rollback(
     version: &str,
     paths: &RollbackPaths,
 ) -> Result<RollbackPlan, RollbackRefusal> {
-    let entries = std::fs::read_dir(&paths.runtime_root).map_err(|error| {
-        RollbackRefusal::TargetUnavailable {
-            target_version: version.to_string(),
-            detail: format!(
-                "no staged daemon runtime at {} ({error})",
-                paths.runtime_root.display()
-            ),
-        }
-    })?;
-    let mut target: Option<(String, PathBuf)> = None;
-    for entry in entries.flatten() {
-        let key = entry.file_name().to_string_lossy().into_owned();
-        if !entry.path().is_dir() || !key.starts_with(&format!("{version}-")) {
-            continue;
-        }
-        if let Some(executable) = staged_executable(&entry.path()) {
-            // Two generations can share a version (different builds). The newest name wins so the
-            // choice is deterministic instead of filesystem-order dependent.
-            if target.as_ref().is_none_or(|(existing, _)| key > *existing) {
-                target = Some((key, executable));
-            }
-        }
-    }
-    let Some((key, target_executable)) = target else {
-        return Err(RollbackRefusal::TargetUnavailable {
-            target_version: version.to_string(),
-            detail: format!(
-                "no staged daemon runtime for {version} under {}",
-                paths.runtime_root.display()
-            ),
-        });
-    };
+    let (key, _generation_dir, target_executable) =
+        find_staged_generation(version, &paths.runtime_root)?;
 
     let base = label_base();
     let label = crate::daemon::launchd::generation::generation_label(&base, &key);
@@ -403,27 +413,38 @@ pub fn apply_rollback(plan: &RollbackPlan, paths: &RollbackPaths) -> Result<bool
 /// for the supervisor itself, because it also moves the job to a QA label and the caller's paths to a
 /// QA directory - so a harness can drive the real decision without reaching the user's install.
 pub fn rollback_runtime_supported() -> bool {
-    let isolated = [
-        "FERRYX_DATA_DIR",
-        "FERRYX_RUNTIME_DIR",
-        "FERRYX_SESSION_DIR",
-    ]
-    .iter()
-    .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
-    let qa_override = std::env::var_os(crate::daemon::supervisor::SUPERVISOR_NAME_ENV)
-        .is_some_and(|value| !value.is_empty());
-    qa_override
-        || crate::daemon::launchd::agent_management_supported_for(
-            crate::daemon::server::is_dev_runtime(),
-            isolated,
-        )
+    #[cfg(target_os = "macos")]
+    {
+        let isolated = [
+            "FERRYX_DATA_DIR",
+            "FERRYX_RUNTIME_DIR",
+            "FERRYX_SESSION_DIR",
+        ]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
+        let qa_override = std::env::var_os(crate::daemon::supervisor::SUPERVISOR_NAME_ENV)
+            .is_some_and(|value| !value.is_empty());
+        qa_override
+            || crate::daemon::launchd::agent_management_supported_for(
+                crate::daemon::server::is_dev_runtime(),
+                isolated,
+            )
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        crate::daemon::supervisor::supported()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        false
+    }
 }
 
 /// Everything `service rollback <version>` needs, resolved from the real machine.
 ///
 /// `Ok(decision)` means the rollback is allowed and applied; `Err` is a typed refusal that changed
 /// nothing. The dev/isolated-runtime refusal comes first because such a process must never rewrite
-/// the user's LaunchAgents, whatever the ownership answer says.
+/// the user's supervisor jobs, whatever the ownership answer says.
 pub fn run_rollback(
     version: &str,
     runtime_dir: Option<&Path>,
@@ -431,19 +452,69 @@ pub fn run_rollback(
     if !rollback_runtime_supported() {
         return Err(RollbackRefusal::UnsupportedRuntime {
             detail:
-                "this is a dev or isolated runtime, so the user's launchd jobs are not managed here"
+                "this is a dev or isolated runtime (or lacks an active daemon supervisor), so the user's supervisor jobs are not managed here"
                     .to_string(),
         });
     }
     let decision = decide_rollback(version, &durable_ownership(runtime_dir))?;
 
-    let paths = real_paths()?;
-    let plan = plan_rollback(version, &paths)?;
-    let changed = apply_rollback(&plan, &paths)?;
-    Ok((decision, changed))
+    #[cfg(target_os = "macos")]
+    {
+        let paths = real_paths()?;
+        let plan = plan_rollback(version, &paths)?;
+        let changed = apply_rollback(&plan, &paths)?;
+        Ok((decision, changed))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let runtime_root = crate::daemon::server::daemon_runtime_root().ok_or_else(|| {
+            RollbackRefusal::UnsupportedRuntime {
+                detail: "cannot determine the daemon runtime directory".to_string(),
+            }
+        })?;
+        let (key, dir, executable) = find_staged_generation(version, &runtime_root)?;
+        let staged = crate::daemon::runtime_stage::StagedRuntime {
+            key,
+            dir,
+            executable,
+        };
+        let env = |key: &str| std::env::var_os(key);
+        let changed = crate::daemon::supervisor::backend::register_staged_for_login(&env, &staged)
+            .map_err(|detail| RollbackRefusal::Io { detail })?;
+        Ok((decision, changed))
+    }
+
+    #[cfg(windows)]
+    {
+        let runtime_root = crate::daemon::server::daemon_runtime_root().ok_or_else(|| {
+            RollbackRefusal::UnsupportedRuntime {
+                detail: "cannot determine the daemon runtime directory".to_string(),
+            }
+        })?;
+        let (key, dir, executable) = find_staged_generation(version, &runtime_root)?;
+        let staged = crate::daemon::runtime_stage::StagedRuntime {
+            key,
+            dir,
+            executable,
+        };
+        let env = |key: &str| std::env::var_os(key);
+        let changed = crate::daemon::supervisor_windows::register_staged_for_login(&env, &staged)
+            .map_err(|detail| RollbackRefusal::Io { detail })?;
+        Ok((decision, changed))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        let _ = decision;
+        Err(RollbackRefusal::UnsupportedRuntime {
+            detail: "daemon rollback is not supported on this operating system".to_string(),
+        })
+    }
 }
 
 /// The machine's real rollback paths.
+#[cfg(target_os = "macos")]
 fn real_paths() -> Result<RollbackPaths, RollbackRefusal> {
     use crate::daemon::launchd::{self, generation};
     let home = std::env::var_os("HOME");

@@ -850,6 +850,41 @@ where
     runner("xsel", &["--clipboard", "--input"], bytes)
 }
 
+/// Reads the Linux desktop clipboard natively through GTK3 (works on both X11 and Wayland
+/// without requiring `wl-clipboard` or `xclip`). Returns `None` outside a running GTK main thread.
+#[cfg(target_os = "linux")]
+fn read_gtk_clipboard_content() -> Option<(NativeTerminalClipboardContent, Vec<String>)> {
+    if !gtk::is_initialized_main_thread() {
+        return None;
+    }
+    let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+    let types: Vec<String> = clipboard
+        .wait_for_targets()
+        .map(|atoms| atoms.into_iter().map(|a| a.name().to_string()).collect())
+        .unwrap_or_default();
+    let text = if types.is_empty() || linux_clipboard_advertises_text(&types) {
+        clipboard
+            .wait_for_text()
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let content = classify_linux_clipboard(text, &types);
+    Some((content, types))
+}
+
+#[cfg(target_os = "linux")]
+fn write_gtk_clipboard_text(text: &str) -> bool {
+    if text.is_empty() || !gtk::is_initialized_main_thread() {
+        return false;
+    }
+    let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+    clipboard.set_text(text);
+    clipboard.store();
+    true
+}
+
 /// Writes the selection to the system clipboard, Wayland first and X11 second.
 ///
 /// Reports whether a helper accepted the payload; with neither installed the caller keeps its
@@ -2743,18 +2778,32 @@ pub async fn native_terminal_copy_selection<R: Runtime>(
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = app;
         if !text.is_empty() {
-            let selection = text.clone();
-            let written =
-                ferryx_foundation::task::spawn_blocking(move || write_native_clipboard(&selection))
-                    .await
-                    .map_err(|err| {
-                        IpcError::internal(format!("Clipboard write task failed: {err}"))
-                    })?;
+            let mut written = false;
+            #[cfg(target_os = "linux")]
+            {
+                let (sender, receiver) = oneshot::channel();
+                let selection = text.clone();
+                if app
+                    .run_on_main_thread(move || {
+                        let _ = sender.send(write_gtk_clipboard_text(&selection));
+                    })
+                    .is_ok()
+                {
+                    written = receiver.await.unwrap_or(false);
+                }
+            }
+            if !written {
+                let selection = text.clone();
+                written = ferryx_foundation::task::spawn_blocking(move || {
+                    write_native_clipboard(&selection)
+                })
+                .await
+                .map_err(|err| IpcError::internal(format!("Clipboard write task failed: {err}")))?;
+            }
             if !written {
                 return Err(IpcError::internal(
-                    "Failed to write selection to Linux system clipboard (no Wayland/X11 clipboard helper accepted the selection)",
+                    "Failed to write selection to Linux system clipboard (no GTK/Wayland/X11 clipboard helper accepted the selection)",
                 ));
             }
         }
@@ -2794,7 +2843,29 @@ pub async fn clipboard_write_text<R: Runtime>(
             IpcError::internal("Main thread stopped before native clipboard write completed")
         })?
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    let written = {
+        let (sender, receiver) = oneshot::channel();
+        let text_for_gtk = text.clone();
+        let gtk_ok = if app
+            .run_on_main_thread(move || {
+                let _ = sender.send(write_gtk_clipboard_text(&text_for_gtk));
+            })
+            .is_ok()
+        {
+            receiver.await.unwrap_or(false)
+        } else {
+            false
+        };
+        if gtk_ok {
+            true
+        } else {
+            ferryx_foundation::task::spawn_blocking(move || write_native_clipboard(&text))
+                .await
+                .map_err(|err| IpcError::internal(format!("Clipboard write task failed: {err}")))?
+        }
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let written = {
         let _ = app;
         ferryx_foundation::task::spawn_blocking(move || write_native_clipboard(&text))
@@ -4320,10 +4391,30 @@ pub async fn native_terminal_clipboard_content<R: Runtime>(
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = window;
-        let (content, types) = ferryx_foundation::task::spawn_blocking(read_native_pasteboard)
-            .await
-            .unwrap_or_else(|_| (NativeTerminalClipboardContent::Empty, Vec::new()));
+        let mut gtk_result: Option<(NativeTerminalClipboardContent, Vec<String>)> = None;
+        #[cfg(target_os = "linux")]
+        {
+            let (sender, receiver) = oneshot::channel();
+            if window
+                .run_on_main_thread(move || {
+                    let _ = sender.send(read_gtk_clipboard_content());
+                })
+                .is_ok()
+            {
+                if let Ok(Some(res)) = receiver.await {
+                    if !matches!(res.0, NativeTerminalClipboardContent::Empty) || !res.1.is_empty()
+                    {
+                        gtk_result = Some(res);
+                    }
+                }
+            }
+        }
+        let (content, types) = match gtk_result {
+            Some(res) => res,
+            None => ferryx_foundation::task::spawn_blocking(read_native_pasteboard)
+                .await
+                .unwrap_or_else(|_| (NativeTerminalClipboardContent::Empty, Vec::new())),
+        };
         if cfg!(debug_assertions)
             || std::env::var("FERRYX_SWITCH_DEBUG").ok().as_deref() == Some("1")
         {

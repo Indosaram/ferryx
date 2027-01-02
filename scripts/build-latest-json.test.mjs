@@ -214,6 +214,8 @@ function createSyntheticReleaseFixture({
 
   const debBuf = Buffer.from("linux-deb-installer-content-fedcba");
   writeFileSync(join(linuxDir, "Ferryx_2026.908.1_amd64.deb"), debBuf);
+  const rpmBuf = Buffer.from("linux-rpm-installer-content-fedcba");
+  writeFileSync(join(linuxDir, "Ferryx_2026.908.1_x86_64.rpm"), rpmBuf);
   const linuxCliBuf = Buffer.from("linux-cli-amd64-content");
   writeFileSync(join(linuxDir, "ferryx-cli-linux-amd64"), linuxCliBuf);
   const linuxCliBundleBuf = Buffer.from("linux-cli-bundle-tar-gz-content");
@@ -279,6 +281,15 @@ function createSyntheticReleaseFixture({
         relPath: "linux/Ferryx_2026.908.1_amd64.deb",
         bytes: debBuf.length,
         sha256: sha256(debBuf),
+        signatureRelPath: null,
+        targets: [],
+      },
+      {
+        kind: "rpm",
+        name: "Ferryx_2026.908.1_x86_64.rpm",
+        relPath: "linux/Ferryx_2026.908.1_x86_64.rpm",
+        bytes: rpmBuf.length,
+        sha256: sha256(rpmBuf),
         signatureRelPath: null,
         targets: [],
       },

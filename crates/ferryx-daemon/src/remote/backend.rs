@@ -67,10 +67,18 @@ impl RemoteSessionBackend for crate::daemon::session_service::DaemonSessionServi
         })
     }
     fn live_cwd<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Option<PathBuf>> {
-        // Only a local PTY has a process this host can inspect; legacy peers and SSH
-        // sessions fall back to their worktree path.
+        // Prefer shell-reported OSC 7 / OSC 9;9 PWD from the single daemon ScreenMirror
+        // (essential on Windows pwsh/WSL where PEB CurrentDirectory stays frozen at spawn),
+        // falling back to OS process CWD inspection.
+        let osc_cwd = self
+            .router()
+            .screen_hub(id)
+            .and_then(|hub| hub.session_pwd(id));
         let pid = self.machine_pty(id).and_then(|session| session.pid());
         Box::pin(async move {
+            if let Some(cwd) = osc_cwd {
+                return Some(crate::daemon::session_service::normalize_process_cwd(&cwd));
+            }
             let pid = pid?;
             ferryx_foundation::blocking::run_blocking(move || {
                 Ok(ferryx_foundation::util::process_cwd(pid))

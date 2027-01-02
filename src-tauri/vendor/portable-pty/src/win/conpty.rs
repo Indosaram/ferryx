@@ -480,6 +480,11 @@ impl OverlappedOutputReader {
             self.finish_pending();
             return Some(transferred as usize);
         }
+        let err = unsafe { winapi::um::errhandlingapi::GetLastError() };
+        if err != winapi::shared::winerror::ERROR_IO_PENDING {
+            self.finish_pending();
+            return None;
+        }
         // The bytes were there, so the completion is already on its way - the kernel owns it - and
         // is reaped as usual.
         self.mark_kernel_owns_operation();

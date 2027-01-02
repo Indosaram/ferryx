@@ -461,10 +461,26 @@ impl LinuxChildSurfaceAbsence {
 /// (`platform/windows_focus.rs`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ClientAreaOrigin {
+    x: i32,
     y: i32,
 }
 
 impl ClientAreaOrigin {
+    pub const fn from_xy(x: i32, y: i32) -> Self {
+        Self { x, y }
+    }
+
+    pub fn pack(self) -> u64 {
+        ((self.x as u32 as u64) << 32) | (self.y as u32 as u64)
+    }
+
+    pub fn unpack(bits: u64) -> Self {
+        Self {
+            x: (bits >> 32) as u32 as i32,
+            y: bits as u32 as i32,
+        }
+    }
+
     /// Derives the offset from the parent window's frame origin and its client-area origin.
     ///
     /// Both positions are reported in screen coordinates by the same window, so their difference
@@ -487,15 +503,51 @@ impl ClientAreaOrigin {
             return Self::default();
         }
         Self {
+            x: 0,
             y: (band_px as f64 / scale_factor).round() as i32,
         }
     }
 
-    /// Applies the offset to a viewport position expressed in DOM coordinates.
+    /// Applies the horizontal offset to a viewport x coordinate expressed in DOM coordinates.
+    #[inline]
+    pub const fn apply_x(self, dom_x: i32) -> i32 {
+        dom_x.saturating_add(self.x)
+    }
+
+    /// Applies the vertical offset to a viewport y coordinate expressed in DOM coordinates.
     #[inline]
     pub const fn apply(self, dom_y: i32) -> i32 {
         dom_y.saturating_add(self.y)
     }
+}
+
+/// Computes the GTK3 client-area origin `(x, y)` inside the toplevel window's surface, accounting
+/// for Wayland client-side decorations (CSD drop-shadow margins and HeaderBar).
+fn wayland_gtk_client_area_origin<R: Runtime>(
+    window: &Window<R>,
+    live_origin: &Arc<std::sync::atomic::AtomicU64>,
+) -> ClientAreaOrigin {
+    use gtk::prelude::*;
+    if !gtk::is_initialized_main_thread() {
+        return ClientAreaOrigin::default();
+    }
+    let Ok(gtk_window) = window.gtk_window() else {
+        return ClientAreaOrigin::default();
+    };
+    let read_origin = |win: &gtk::ApplicationWindow| -> ClientAreaOrigin {
+        win.child()
+            .and_then(|child| child.translate_coordinates(win, 0, 0))
+            .map(|(x, y)| ClientAreaOrigin::from_xy(x.max(0), y.max(0)))
+            .unwrap_or_default()
+    };
+    let initial = read_origin(&gtk_window);
+    live_origin.store(initial.pack(), std::sync::atomic::Ordering::Relaxed);
+    let slot = Arc::clone(live_origin);
+    gtk_window.connect_size_allocate(move |win, _alloc| {
+        let updated = read_origin(win);
+        slot.store(updated.pack(), std::sync::atomic::Ordering::Relaxed);
+    });
+    initial
 }
 
 /// Linux native child compositor target.
@@ -504,9 +556,10 @@ pub struct LinuxCompositorTarget {
     child: Option<LinuxChild>,
     child_absence: Option<LinuxChildSurfaceAbsence>,
     client_area_origin: ClientAreaOrigin,
+    live_wayland_origin: Arc<std::sync::atomic::AtomicU64>,
     visibility: Mutex<ChildSurfaceVisibility>,
     geometry_latch: GeometryLatch,
-    wayland_geometry_latch: GeometryLatch<WaylandSubsurfaceGeometry>,
+    wayland_geometry_latch: GeometryLatch<(WaylandSubsurfaceGeometry, i32, i32, i32, i32)>,
 }
 
 // SAFETY: `LinuxCompositorTarget` contains thread-safe handles.
@@ -556,6 +609,7 @@ impl LinuxCompositorTarget {
 
         let mut child_absence = None;
         let mut client_area_origin = ClientAreaOrigin::default();
+        let live_wayland_origin = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let child = match (&window_inner, &display_inner) {
             (
                 LinuxWindowHandleInner::Xlib { window: parent, .. },
@@ -579,7 +633,19 @@ impl LinuxCompositorTarget {
                     child_absence = Some(LinuxChildSurfaceAbsence::WaylandSubsurfaceDisabledByEnv);
                     None
                 } else {
-                    match WaylandChild::create(display.as_ptr(), *surface) {
+                    client_area_origin =
+                        wayland_gtk_client_area_origin(window, &live_wayland_origin);
+                    let commit_win = window.clone();
+                    let commit_parent: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                        use gtk::prelude::WidgetExt as _;
+                        let target = commit_win.clone();
+                        let _ = commit_win.run_on_main_thread(move || {
+                            if let Ok(gtk_win) = target.gtk_window() {
+                                gtk_win.queue_draw();
+                            }
+                        });
+                    });
+                    match WaylandChild::create(display.as_ptr(), *surface, Some(commit_parent)) {
                         Some(child) => Some(LinuxChild::Wayland(child)),
                         None => {
                             child_absence =
@@ -630,6 +696,7 @@ impl LinuxCompositorTarget {
             child,
             child_absence,
             client_area_origin,
+            live_wayland_origin,
             visibility: Mutex::new(ChildSurfaceVisibility::default()),
             geometry_latch: GeometryLatch::default(),
             wayland_geometry_latch: GeometryLatch::default(),
@@ -706,15 +773,28 @@ impl LinuxCompositorTarget {
                 let Some(geometry) = WaylandSubsurfaceGeometry::from_logical_bounds(bounds) else {
                     return;
                 };
+                let origin = ClientAreaOrigin::unpack(
+                    self.live_wayland_origin
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                );
+                let applied_x = origin.apply_x(geometry.position_x);
+                let applied_y = origin.apply(geometry.position_y);
+                let logical_w = (bounds.width.round() as i32).max(1);
+                let logical_h = (bounds.height.round() as i32).max(1);
                 // Identical geometry must not reach the compositor: a repeated
                 // wl_subsurface.set_position plus commit is a per-frame relayout for a
                 // subsurface that is already exactly where it belongs.
-                if !self.wayland_geometry_latch.needs_apply(geometry) {
+                if !self
+                    .wayland_geometry_latch
+                    .needs_apply((geometry, applied_x, applied_y, logical_w, logical_h))
+                {
                     return;
                 }
                 child.set_geometry(
-                    geometry.position_x,
-                    self.client_area_origin.apply(geometry.position_y),
+                    applied_x,
+                    applied_y,
+                    logical_w,
+                    logical_h,
                     geometry.buffer_scale,
                 );
             }
@@ -923,6 +1003,7 @@ mod tests {
             child: Some(LinuxChild::X11(child)),
             child_absence: None,
             client_area_origin: ClientAreaOrigin::default(),
+            live_wayland_origin: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             visibility: Mutex::new(ChildSurfaceVisibility::default()),
             geometry_latch: GeometryLatch::default(),
             wayland_geometry_latch: GeometryLatch::default(),

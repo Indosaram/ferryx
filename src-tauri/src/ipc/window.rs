@@ -210,12 +210,14 @@ async fn build_app_window<R: Runtime>(
         .title(WINDOW_TITLE)
         .min_inner_size(MIN_WIDTH, MIN_HEIGHT)
         .resizable(true)
-        .fullscreen(false)
-        .transparent(true);
+        .fullscreen(false);
     #[cfg(target_os = "macos")]
     let builder = builder
+        .transparent(true)
         .title_bar_style(tauri::TitleBarStyle::Overlay)
         .hidden_title(true);
+    #[cfg(not(target_os = "macos"))]
+    let builder = builder.transparent(false);
     let builder = match bounds.and_then(sanitize_bounds) {
         Some(bounds) => builder
             .inner_size(bounds.width, bounds.height)

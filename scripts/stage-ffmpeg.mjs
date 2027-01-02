@@ -50,8 +50,9 @@ export const MANIFEST_NAME = "stage.json";
 /** Install-relative dir of the Linux libraries; build.rs bakes `$ORIGIN/../lib/Ferryx/ffmpeg`. */
 export const LINUX_LIB_DIR = "ffmpeg";
 export const LIBRARIES = Object.freeze(["avutil", "swresample", "swscale", "avcodec", "avformat", "avfilter", "avdevice"]);
-/** Runtime packages the VAAPI-enabled Linux libraries need (deb `depends`). */
+/** Runtime packages the VAAPI-enabled Linux libraries need (deb `depends` and rpm `depends`). */
 export const LINUX_DEB_DEPENDS = Object.freeze(["libva2", "libva-drm2"]);
+export const LINUX_RPM_DEPENDS = Object.freeze(["libva", "libdrm"]);
 const FORBIDDEN_FLAGS = Object.freeze([
   "--enable-gpl",
   "--enable-nonfree",
@@ -171,7 +172,9 @@ export function overlayConfig({ triple, root, runtime, legal, baseConfig, tauriD
     for (const name of runtime) resources[rel("runtime", name)] = `${LINUX_LIB_DIR}/${name}`;
     const depends = [...(baseConfig?.bundle?.linux?.deb?.depends ?? [])];
     for (const dep of LINUX_DEB_DEPENDS) if (!depends.includes(dep)) depends.push(dep);
-    bundle.linux = { deb: { depends } };
+    const rpmDepends = [...(baseConfig?.bundle?.linux?.rpm?.depends ?? [])];
+    for (const dep of LINUX_RPM_DEPENDS) if (!rpmDepends.includes(dep)) rpmDepends.push(dep);
+    bundle.linux = { deb: { depends }, rpm: { depends: rpmDepends } };
   }
   return { bundle };
 }

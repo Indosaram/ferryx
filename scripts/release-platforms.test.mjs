@@ -676,7 +676,7 @@ test("remote builders: generated scripts enforce exact isolated build and artifa
   assert.match(linux, /git bundle verify/);
   assert.match(linux, /checkout --detach/);
   assert.match(linux, /--frozen-lockfile/);
-  assert.match(linux, /appimage,deb/);
+  assert.match(linux, /appimage,deb,rpm/);
   assert.match(linux, /cp .*Ferryx_amd64\.AppImage/);
   assert.doesNotMatch(linux, /AppImage\.tar\.gz/);
   assert.doesNotMatch(linux, /signer sign/);
@@ -1454,8 +1454,10 @@ elif [ "$1" = "install" ]; then
 elif [ "$1" = "tauri" ] && [ "$2" = "build" ]; then
   mkdir -p "$CARGO_TARGET_DIR/release/bundle/appimage"
   mkdir -p "$CARGO_TARGET_DIR/release/bundle/deb"
+  mkdir -p "$CARGO_TARGET_DIR/release/bundle/rpm"
   printf "ELF_MOCK_APPIMAGE_BYTES" > "$CARGO_TARGET_DIR/release/bundle/appimage/Ferryx_1.0.0_amd64.AppImage"
   printf "DEB_MOCK_BYTES" > "$CARGO_TARGET_DIR/release/bundle/deb/Ferryx_1.0.0_amd64.deb"
+  printf "RPM_MOCK_BYTES" > "$CARGO_TARGET_DIR/release/bundle/rpm/Ferryx-1.0.0-1.x86_64.rpm"
   exit 0
 fi
 `;
@@ -1503,7 +1505,7 @@ esac
     );
     chmodSync(join(binDir, "readelf"), 0o755);
 
-    // Mock cargo, including zigbuild for both the glibc-2.28 RD CLI and static musl headless CLIs.
+    // Mock cargo, including zigbuild for both the glibc-2.28 RD CLI/client and static musl headless CLIs.
     const cargoScript = `#!/usr/bin/env bash
 if [ "$1" = "--version" ]; then
   echo "cargo 1.92.0 (mock)"
@@ -1514,7 +1516,10 @@ elif [ "$1" = "zigbuild" ] || [ "$1" = "build" ]; then
     profile="release"
     case "$*" in *'--profile release-headless'*) profile="release-headless" ;; esac
     mkdir -p "$CARGO_TARGET_DIR/$triple/$profile"
-    printf 'ELF_MOCK_CLI_BYTES_%s' "$triple" > "$CARGO_TARGET_DIR/$triple/$profile/ferryx-cli"
+    case "$*" in
+      *'--bin ferryx-rd-client'*) printf 'ELF_MOCK_RD_BYTES' > "$CARGO_TARGET_DIR/$triple/$profile/ferryx-rd-client" ;;
+      *) printf 'ELF_MOCK_CLI_BYTES_%s' "$triple" > "$CARGO_TARGET_DIR/$triple/$profile/ferryx-cli" ;;
+    esac
     exit 0
   fi
   mkdir -p "$CARGO_TARGET_DIR/release"
@@ -1551,6 +1556,7 @@ fi
 
     const appImageFile = join(workspaceDir, "out", "Ferryx_amd64.AppImage");
     const debFile = join(workspaceDir, "out", "Ferryx_amd64.deb");
+    const rpmFile = join(workspaceDir, "out", "Ferryx_amd64.rpm");
     const cliFile = join(workspaceDir, "out", "ferryx-cli-linux-amd64");
     const tarGzFile = join(workspaceDir, "out", "Ferryx_amd64.AppImage.tar.gz");
 
@@ -1558,6 +1564,8 @@ fi
     assert.equal(readFileSync(appImageFile, "utf8"), "ELF_MOCK_APPIMAGE_BYTES");
     assert.ok(existsSync(debFile), "Deb package must exist in output directory");
     assert.equal(readFileSync(debFile, "utf8"), "DEB_MOCK_BYTES");
+    assert.ok(existsSync(rpmFile), "RPM package must exist in output directory");
+    assert.equal(readFileSync(rpmFile, "utf8"), "RPM_MOCK_BYTES");
     assert.ok(existsSync(cliFile), "Standalone CLI binary must exist in output directory");
     assert.equal(readFileSync(cliFile, "utf8"), "ELF_MOCK_CLI_BYTES_x86_64-unknown-linux-gnu");
     // Both thin headless Linux CLIs (x86_64 and aarch64) are static musl binaries with no bundle.
@@ -2202,7 +2210,7 @@ test("remote builders: every release builds, stages and checks the LGPL FFmpeg p
   assert.match(linux, /FERRYX_FFMPEG_OPENH264=0 bash "\$source_dir\/scripts\/build-ffmpeg-lgpl\.sh"/);
   assert.match(linux, /stage-ffmpeg\.mjs" --target x86_64-unknown-linux-gnu --check/);
   assert.match(linux, /export FFMPEG_DIR="\$ffmpeg_prefix"/);
-  assert.match(linux, /bun tauri build --bundles appimage,deb -c "\$ffmpeg_overlay"/);
+  assert.match(linux, /bun tauri build --bundles appimage,deb,rpm -c "\$ffmpeg_overlay"/);
   assert.doesNotMatch(linux, /^.*bun tauri build[^\n]*--features/m);
   assert.match(linux, /--features cli --bin ferryx-rd-client/);
   assert.ok(linux.indexOf("--check") < linux.indexOf("bun tauri build"), "payload check precedes the build");

@@ -303,7 +303,7 @@ export function prepareRelease({
   tag,
   commit = "HEAD",
   outDir,
-  nsisMigration = false,
+  nsisMigration = true,
   changelog = generateChangelog,
 }) {
   assertNotInCI("prepare");
@@ -1737,7 +1737,7 @@ async function main() {
 Usage: release-local <subcommand> [options]
 
 Subcommands:
-  prepare --config <json> --tag <date> --commit <sha-or-ref> --out <new-run-dir> [--nsis-migration]
+  prepare --config <json> --tag <date> --commit <sha-or-ref> --out <new-run-dir> [--nsis-migration | --no-nsis-migration]
   preflight --config <json> [--plan <path>]
   build --config <json> --run <dir> --host macbook|omaki|maho-win [--approve-notarization]
   assemble --run <dir> [--pubkey <fixture-key>]
@@ -1761,7 +1761,7 @@ Subcommands:
         const tag = options.get("tag");
         const commit = options.get("commit") || "HEAD";
         const outDir = options.get("out");
-        const nsisMigration = flags.has("nsis-migration");
+        const nsisMigration = !flags.has("no-nsis-migration");
         const result = prepareRelease({ configPath, tag, commit, outDir, nsisMigration });
         console.log(`Release run prepared successfully at ${result.outDir}`);
         console.log(JSON.stringify(result.plan, null, 2));

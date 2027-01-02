@@ -72,6 +72,7 @@ test("overlay bundles libraries per platform without touching unrelated config",
   assert.equal(linux.bundle.resources["resources/ffmpeg/payload/x/runtime/libavutil.so.61"], "ffmpeg/libavutil.so.61");
   assert.equal(linux.bundle.resources["resources/ffmpeg/payload/x/legal/SOURCE.txt"], "ffmpeg-legal/SOURCE.txt");
   assert.deepEqual(linux.bundle.linux.deb.depends, ["libgtk-3-0", "libva2", "libva-drm2"]);
+  assert.deepEqual(linux.bundle.linux.rpm.depends, ["libva", "libdrm"]);
   const win = overlayConfig({ triple: "x86_64-pc-windows-msvc", root, runtime: ["avutil-61.dll"], legal: [], baseConfig: base, tauriDir: "/repo/src-tauri" });
   assert.equal(win.bundle.resources["resources/ffmpeg/payload/x/runtime/avutil-61.dll"], "avutil-61.dll");
   assert.equal(win.bundle.linux, undefined);

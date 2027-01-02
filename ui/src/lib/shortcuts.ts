@@ -90,6 +90,7 @@ export type ShortcutBinding = {
   control?: boolean;
   alt?: boolean;
   shift?: boolean;
+  readonly macOnly?: boolean;
   readonly nonMac?: Partial<Omit<ShortcutBinding, "nonMac">>;
 };
 
@@ -119,7 +120,7 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     id: "tab.newTerminal",
     title: "New terminal tab",
     group: "Tabs",
-    binding: { key: "t", mod: true },
+    binding: { key: "t", mod: true, nonMac: { shift: true } },
     source: "original",
   },
   {
@@ -133,21 +134,21 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     id: "tab.newBrowser",
     title: "New browser tab",
     group: "Tabs",
-    binding: { key: "b", mod: true, shift: true },
+    binding: { key: "b", mod: true, shift: true, nonMac: { shift: false, alt: true } },
     source: "original",
   },
   {
     id: "tab.reopenClosed",
     title: "Reopen closed tab",
     group: "Tabs",
-    binding: { key: "t", mod: true, shift: true },
+    binding: { key: "t", mod: true, shift: true, nonMac: { shift: true, alt: true } },
     source: "ferryx",
   },
   {
     id: "tab.close",
     title: "Close active tab",
     group: "Tabs",
-    binding: { key: "w", mod: true },
+    binding: { key: "w", mod: true, nonMac: { shift: true } },
     source: "original",
   },
   {
@@ -422,14 +423,14 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     id: "terminal.splitRight",
     title: "Split terminal right",
     group: "Terminal Panes",
-    binding: { key: "d", mod: true },
+    binding: { key: "d", mod: true, nonMac: { shift: true } },
     source: "original",
   },
   {
     id: "terminal.splitDown",
     title: "Split terminal down",
     group: "Terminal Panes",
-    binding: { key: "d", mod: true, shift: true },
+    binding: { key: "d", mod: true, shift: true, nonMac: { shift: true, alt: true } },
     source: "original",
   },
   {
@@ -437,14 +438,14 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     title: "Close split view",
     group: "Terminal Panes",
     binding: { key: "d", mod: true, alt: true },
-    aliases: [{ key: "w", mod: true, shift: true }],
+    aliases: [{ key: "w", mod: true, shift: true, macOnly: true }],
     source: "ferryx",
   },
   {
     id: "terminal.togglePaneExpanded",
     title: "Maximize pane",
     group: "Terminal Panes",
-    binding: { key: "d", mod: true, shift: true, alt: true },
+    binding: { key: "d", mod: true, shift: true, alt: true, nonMac: { key: "Enter", shift: true, alt: false } },
     source: "ferryx",
   },
   {
@@ -526,7 +527,7 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     id: "sidebar.left.toggle",
     title: "Toggle sidebar",
     group: "Global",
-    binding: { key: "b", mod: true },
+    binding: { key: "b", mod: true, nonMac: { shift: true } },
     palette: { include: true, keepsFocus: true },
     source: "original",
   },
@@ -534,16 +535,16 @@ export const SHORTCUTS: readonly ShortcutDefinition[] = ([
     id: "project.add",
     title: "Add project",
     group: "Global",
-    binding: { key: "o", mod: true },
-    aliases: [{ key: "n", mod: true }],
+    binding: { key: "o", mod: true, nonMac: { shift: true } },
+    aliases: [{ key: "n", mod: true, macOnly: true }],
     source: "ferryx",
   },
   {
     id: "commandPalette.open",
     title: "Open command palette",
     group: "Global",
-    binding: { key: "k", mod: true },
-    aliases: [{ key: "p", mod: true }],
+    binding: { key: "k", mod: true, nonMac: { key: "p", shift: true } },
+    aliases: [{ key: "p", mod: true, nonMac: { key: "k", shift: true } }],
     source: "ferryx",
   },
   {
@@ -791,7 +792,7 @@ export function webPresetLayer(shortcuts: readonly ShortcutDefinition[], isMac =
     const webBinding = shortcut.webBinding ?? (!reserved(binding) ? binding
       : shortcut.id.startsWith("workspace.") ? { key: binding.key, alt: true, control: true }
       : { key: binding.key, alt: true, shift: true, control: Boolean(binding.shift) });
-    return { ...shortcut, binding: webBinding, aliases: shortcut.aliases?.filter((alias) => !reserved(alias)) };
+    return { ...shortcut, binding: webBinding, aliases: shortcut.aliases?.filter((alias) => isBindingActiveOnPlatform(alias, isMac) && !reserved(alias)) };
   });
 }
 
@@ -873,7 +874,7 @@ export function buildShortcutHelpGroups(resolved: readonly ShortcutDefinition[],
   return [...new Set(shortcuts.map((s) => s.group))].map((group) => ({ group,
     shortcuts: shortcuts.filter((s) => s.group === group).map((shortcut) => ({
       id: shortcut.id, title: shortcut.title, label: shortcut.binding.key ? formatBindingLabel(shortcut.binding, isMac) : "",
-      aliases: shortcut.aliases?.map((alias) => formatBindingLabel(alias, isMac)) ?? [],
+      aliases: shortcut.aliases?.filter((alias) => isBindingActiveOnPlatform(alias, isMac)).map((alias) => formatBindingLabel(alias, isMac)) ?? [],
       overridden: shortcut.overridden === true,
       conflict: Boolean(shortcut.binding.key) && shortcuts.some((other) => other.id !== shortcut.id && !surfacesAreExclusive(shortcut.id, other.id)
         && effectiveChord(other.binding, isMac) === effectiveChord(shortcut.binding, isMac)),
@@ -925,7 +926,6 @@ export const RESERVED_CHORDS: readonly ReservedChord[] = [
   { id: "clipboard.paste", title: "Paste", binding: { key: "v", mod: true }, platform: "mac" },
   { id: "clipboard.pasteShift", title: "Paste", binding: { key: "v", mod: true, shift: true }, platform: "mac" },
   { id: "clipboard.copyTerminal", title: "Copy", binding: { key: "c", control: true, shift: true }, platform: "all" },
-  { id: "clipboard.pasteTerminal", title: "Paste", binding: { key: "v", control: true }, platform: "nonMac" },
   { id: "clipboard.pasteTerminalShift", title: "Paste", binding: { key: "v", control: true, shift: true }, platform: "nonMac" },
   { id: "clipboard.pasteInsert", title: "Paste", binding: { key: "Insert", shift: true }, platform: "all" },
   { id: "menu.quit", title: "Quit Ferryx", binding: { key: "q", mod: true }, platform: "mac" },
@@ -989,15 +989,21 @@ export function findConflict(
     // pre-empt app/terminal chords (browser.print over the palette's Mod+P, bookmarkPage over
     // Mod+D), so they shadow a non-browser action in that tab instead of taking its chord.
     if (shortcut.id.startsWith("browser.") && !actionId.startsWith("browser.")) continue;
-    if ([shortcut.binding, ...(shortcut.aliases ?? [])].some((candidate) => effectiveChord(candidate, isMac) === chord)) {
+    if ([shortcut.binding, ...(shortcut.aliases ?? [])]
+      .filter((candidate) => isBindingActiveOnPlatform(candidate, isMac))
+      .some((candidate) => effectiveChord(candidate, isMac) === chord)) {
       return { kind: "action", actionId: shortcut.id, title: shortcut.title };
     }
   }
   return null;
 }
 
+function isBindingActiveOnPlatform(binding: ShortcutBinding, isMac: boolean): boolean {
+  return !binding.macOnly || isMac;
+}
+
 export function resolveBinding(binding: ShortcutBinding, isMac: boolean): ShortcutBinding {
-  const { nonMac, ...base } = binding;
+  const { nonMac, macOnly: _macOnly, ...base } = binding;
   return isMac ? base : { ...base, ...nonMac };
 }
 
@@ -1050,7 +1056,10 @@ export function shortcutAliasesLabels(
   if (!shortcut?.aliases?.length) return [];
   const primary = formatBindingLabel(shortcut.binding, isMac);
   // Platform-specific primary bindings can coincide with a compatibility alias.
-  return shortcut.aliases.map((alias) => formatBindingLabel(alias, isMac)).filter((label) => label !== primary);
+  return shortcut.aliases
+    .filter((alias) => isBindingActiveOnPlatform(alias, isMac))
+    .map((alias) => formatBindingLabel(alias, isMac))
+    .filter((label) => label !== primary);
 }
 
 /**
@@ -1387,6 +1396,9 @@ export function isLayoutTransparent(eventKey: string): boolean {
 }
 
 export function matchesBinding(event: KeyboardEvent, rawBinding: ShortcutBinding, isMac: boolean): boolean {
+  if (!isBindingActiveOnPlatform(rawBinding, isMac)) {
+    return false;
+  }
   // Keydowns owned by an active IME composition must never match an app chord:
   // the physical `code` still reflects the shortcut key, but the keystroke belongs
   // to text conversion. WebKit signals this with legacy keyCode 229 and/or a
@@ -1493,7 +1505,7 @@ export function shouldYieldControlLetterToTerminal(
   if (!event.ctrlKey || event.metaKey || event.altKey) return false;
   if (preset === "terminal-first" && isTerminalFirstControlChord(event)) return true;
   if (event.shiftKey) return false;
-  return /^[a-zA-Z]$/.test(event.key);
+  return /^[a-zA-Z]$/.test(event.key) || /^Key[A-Z]$/.test(event.code);
 }
 
 /** Ctrl+digit, Ctrl+Tab, Ctrl+Shift+Tab, Ctrl+PageUp/PageDown; the caller already checked Ctrl. */

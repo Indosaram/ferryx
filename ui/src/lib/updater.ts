@@ -2,6 +2,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { relaunch } from "@tauri-apps/plugin-process";
 
+import { isWindowsHost } from "./platform";
 import { UPDATE_BACKGROUND_DOWNLOAD_STORAGE_KEY, UPDATE_CHANNEL_STORAGE_KEY } from "./storageKeys";
 
 export type UpdateFailure = "cancelled" | "stalled";
@@ -397,6 +398,11 @@ async function installStagedUpdate(): Promise<boolean> {
 
   setStatus({ state: "downloading", version, releaseNotes, downloadProgress: 1, installing: true });
   try {
+    // On Windows, Tauri's passive NSIS installer terminates the running app inside
+    // `cmd_updater_install` before `relaunchApp()` runs, so flush close guards first.
+    if (isWindowsHost()) {
+      await flushCloseGuards();
+    }
     await invoke("cmd_updater_install");
   } catch (error) {
     if (isNoPendingInstall(error)) {

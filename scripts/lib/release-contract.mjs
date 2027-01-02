@@ -59,6 +59,13 @@ export const KIND_DEFINITIONS = Object.freeze({
     stableAlias: "Ferryx_amd64.deb",
     allowedExtensions: [".deb"],
   },
+  rpm: {
+    permittedHost: "omaki",
+    isUpdater: false,
+    expectedTargets: [],
+    stableAlias: "Ferryx_amd64.rpm",
+    allowedExtensions: [".rpm"],
+  },
   msix: {
     permittedHost: "maho-win",
     isUpdater: false,
@@ -503,6 +510,7 @@ export function requiredKinds(plan) {
     "dmg",
     "appimage",
     "deb",
+    "rpm",
     "msix",
     "cli-linux-amd64",
     "cli-bundle-linux-amd64",

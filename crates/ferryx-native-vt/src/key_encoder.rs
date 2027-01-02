@@ -13,14 +13,17 @@ use super::sys::ffi::{
 };
 use super::sys::types::{
     GhosttyKeyEncoder, GhosttyKeyEvent, GhosttyTerminal, GHOSTTY_KEY_A, GHOSTTY_KEY_ARROW_DOWN,
-    GHOSTTY_KEY_ARROW_LEFT, GHOSTTY_KEY_ARROW_RIGHT, GHOSTTY_KEY_ARROW_UP, GHOSTTY_KEY_BACKSLASH,
-    GHOSTTY_KEY_BACKSPACE, GHOSTTY_KEY_BRACKET_RIGHT, GHOSTTY_KEY_DELETE, GHOSTTY_KEY_DIGIT_0,
+    GHOSTTY_KEY_ARROW_LEFT, GHOSTTY_KEY_ARROW_RIGHT, GHOSTTY_KEY_ARROW_UP, GHOSTTY_KEY_BACKQUOTE,
+    GHOSTTY_KEY_BACKSLASH, GHOSTTY_KEY_BACKSPACE, GHOSTTY_KEY_BRACKET_LEFT,
+    GHOSTTY_KEY_BRACKET_RIGHT, GHOSTTY_KEY_COMMA, GHOSTTY_KEY_DELETE, GHOSTTY_KEY_DIGIT_0,
     GHOSTTY_KEY_ENCODER_OPT_MACOS_OPTION_AS_ALT, GHOSTTY_KEY_END, GHOSTTY_KEY_ENTER,
-    GHOSTTY_KEY_ESCAPE, GHOSTTY_KEY_F1, GHOSTTY_KEY_F10, GHOSTTY_KEY_F11, GHOSTTY_KEY_F12,
-    GHOSTTY_KEY_F2, GHOSTTY_KEY_F3, GHOSTTY_KEY_F4, GHOSTTY_KEY_F5, GHOSTTY_KEY_F6, GHOSTTY_KEY_F7,
-    GHOSTTY_KEY_F8, GHOSTTY_KEY_F9, GHOSTTY_KEY_HOME, GHOSTTY_KEY_INSERT, GHOSTTY_KEY_PAGE_DOWN,
-    GHOSTTY_KEY_PAGE_UP, GHOSTTY_KEY_SPACE, GHOSTTY_KEY_TAB, GHOSTTY_KEY_UNIDENTIFIED,
-    GHOSTTY_OPTION_AS_ALT_FALSE, GHOSTTY_OPTION_AS_ALT_TRUE, GHOSTTY_OUT_OF_SPACE, GHOSTTY_SUCCESS,
+    GHOSTTY_KEY_EQUAL, GHOSTTY_KEY_ESCAPE, GHOSTTY_KEY_F1, GHOSTTY_KEY_F10, GHOSTTY_KEY_F11,
+    GHOSTTY_KEY_F12, GHOSTTY_KEY_F2, GHOSTTY_KEY_F3, GHOSTTY_KEY_F4, GHOSTTY_KEY_F5,
+    GHOSTTY_KEY_F6, GHOSTTY_KEY_F7, GHOSTTY_KEY_F8, GHOSTTY_KEY_F9, GHOSTTY_KEY_HOME,
+    GHOSTTY_KEY_INSERT, GHOSTTY_KEY_MINUS, GHOSTTY_KEY_PAGE_DOWN, GHOSTTY_KEY_PAGE_UP,
+    GHOSTTY_KEY_PERIOD, GHOSTTY_KEY_QUOTE, GHOSTTY_KEY_SEMICOLON, GHOSTTY_KEY_SLASH,
+    GHOSTTY_KEY_SPACE, GHOSTTY_KEY_TAB, GHOSTTY_KEY_UNIDENTIFIED, GHOSTTY_OPTION_AS_ALT_FALSE,
+    GHOSTTY_OPTION_AS_ALT_TRUE, GHOSTTY_OUT_OF_SPACE, GHOSTTY_SUCCESS,
 };
 
 /// Maximum bounded bytes for an encoded keyboard escape sequence to prevent unbounded allocation.
@@ -33,8 +36,19 @@ fn map_key_code_to_c(key: KeyCode) -> i32 {
             'A'..='Z' => GHOSTTY_KEY_A + (c.to_ascii_uppercase() as i32 - 'A' as i32),
             '0'..='9' => GHOSTTY_KEY_DIGIT_0 + (c as i32 - '0' as i32),
             ' ' => GHOSTTY_KEY_SPACE,
-            '\\' => GHOSTTY_KEY_BACKSLASH,
-            ']' => GHOSTTY_KEY_BRACKET_RIGHT,
+            '`' | '~' => GHOSTTY_KEY_BACKQUOTE,
+            '\\' | '|' => GHOSTTY_KEY_BACKSLASH,
+            '[' | '{' => GHOSTTY_KEY_BRACKET_LEFT,
+            ']' | '}' => GHOSTTY_KEY_BRACKET_RIGHT,
+            ',' | '<' => GHOSTTY_KEY_COMMA,
+            '=' | '+' => GHOSTTY_KEY_EQUAL,
+            '-' | '_' => GHOSTTY_KEY_MINUS,
+            '.' | '>' => GHOSTTY_KEY_PERIOD,
+            '\'' | '"' => GHOSTTY_KEY_QUOTE,
+            ';' | ':' => GHOSTTY_KEY_SEMICOLON,
+            '/' | '?' => GHOSTTY_KEY_SLASH,
+            '@' => GHOSTTY_KEY_DIGIT_0 + 2,
+            '^' => GHOSTTY_KEY_DIGIT_0 + 6,
             '\n' | '\r' => GHOSTTY_KEY_ENTER,
             '\t' => GHOSTTY_KEY_TAB,
             _ => GHOSTTY_KEY_UNIDENTIFIED,
@@ -148,7 +162,17 @@ pub fn encode_key_event_with_option_as_alt(
         ghostty_key_event_set_mods(event_guard.0.as_ptr(), raw_mods);
 
         if let KeyCode::Character(c) = event.key {
-            ghostty_key_event_set_unshifted_codepoint(event_guard.0.as_ptr(), c as u32);
+            let unshifted = match c {
+                '@' => '2',
+                '^' => '6',
+                '_' => '-',
+                '?' => '/',
+                '{' => '[',
+                '}' => ']',
+                '|' => '\\',
+                _ => c,
+            };
+            ghostty_key_event_set_unshifted_codepoint(event_guard.0.as_ptr(), unshifted as u32);
         }
 
         if let Some(ref text) = event.utf8 {

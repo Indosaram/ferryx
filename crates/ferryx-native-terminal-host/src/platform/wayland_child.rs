@@ -18,6 +18,7 @@
 
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 #[repr(C)]
 struct WlMessage {
@@ -35,6 +36,65 @@ struct WlInterface {
     event_count: c_int,
     events: *const WlMessage,
 }
+
+struct SyncInterface(WlInterface);
+// SAFETY: immutable static protocol interface tables matching `wp_viewporter` XML.
+unsafe impl Sync for SyncInterface {}
+
+struct SyncTypes<const N: usize>([*const WlInterface; N]);
+unsafe impl<const N: usize> Sync for SyncTypes<N> {}
+
+struct SyncMessages<const N: usize>([WlMessage; N]);
+unsafe impl<const N: usize> Sync for SyncMessages<N> {}
+
+static NO_TYPES: SyncTypes<2> = SyncTypes([std::ptr::null(); 2]);
+static VIEWPORTER_GET_TYPES: SyncTypes<2> =
+    SyncTypes([&raw const WP_VIEWPORT.0, &raw const wl_surface_interface]);
+static VIEWPORTER_REQUESTS: SyncMessages<2> = SyncMessages([
+    WlMessage {
+        name: c"destroy".as_ptr(),
+        signature: c"".as_ptr(),
+        types: NO_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: c"get_viewport".as_ptr(),
+        signature: c"no".as_ptr(),
+        types: VIEWPORTER_GET_TYPES.0.as_ptr(),
+    },
+]);
+static WP_VIEWPORTER: SyncInterface = SyncInterface(WlInterface {
+    name: c"wp_viewporter".as_ptr(),
+    version: 1,
+    method_count: 2,
+    methods: VIEWPORTER_REQUESTS.0.as_ptr(),
+    event_count: 0,
+    events: std::ptr::null(),
+});
+static VIEWPORT_REQUESTS: SyncMessages<3> = SyncMessages([
+    WlMessage {
+        name: c"destroy".as_ptr(),
+        signature: c"".as_ptr(),
+        types: NO_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: c"set_source".as_ptr(),
+        signature: c"ffff".as_ptr(),
+        types: NO_TYPES.0.as_ptr(),
+    },
+    WlMessage {
+        name: c"set_destination".as_ptr(),
+        signature: c"ii".as_ptr(),
+        types: NO_TYPES.0.as_ptr(),
+    },
+]);
+static WP_VIEWPORT: SyncInterface = SyncInterface(WlInterface {
+    name: c"wp_viewport".as_ptr(),
+    version: 1,
+    method_count: 3,
+    methods: VIEWPORT_REQUESTS.0.as_ptr(),
+    event_count: 0,
+    events: std::ptr::null(),
+});
 
 #[repr(C)]
 struct WlRegistryListener {
@@ -88,6 +148,9 @@ const WL_SUBCOMPOSITOR_GET_SUBSURFACE: u32 = 1;
 const WL_SUBSURFACE_DESTROY: u32 = 0;
 const WL_SUBSURFACE_SET_POSITION: u32 = 1;
 const WL_SUBSURFACE_SET_DESYNC: u32 = 5;
+const WP_VIEWPORTER_GET_VIEWPORT: u32 = 1;
+const WP_VIEWPORT_DESTROY: u32 = 0;
+const WP_VIEWPORT_SET_DESTINATION: u32 = 2;
 
 const MARSHAL_FLAG_DESTROY: u32 = 1;
 
@@ -98,6 +161,7 @@ const SUBCOMPOSITOR_VERSION: u32 = 1;
 struct Globals {
     compositor: *mut c_void,
     subcompositor: *mut c_void,
+    viewporter: *mut c_void,
     queue: *mut c_void,
 }
 
@@ -127,6 +191,7 @@ unsafe extern "C" fn handle_global(
             &raw const wl_subcompositor_interface,
             SUBCOMPOSITOR_VERSION,
         ),
+        "wp_viewporter" => (&mut globals.viewporter, &raw const WP_VIEWPORTER.0, 1),
         _ => return,
     };
     if !slot.is_null() {
@@ -173,7 +238,10 @@ static REGISTRY_LISTENER: WlRegistryListener = WlRegistryListener {
 /// and the generated `wl_display_get_registry` passes the display's own version, which is 1.
 const WL_DISPLAY_VERSION: u32 = 1;
 
-fn bind_globals(display: *mut c_void, queue: *mut c_void) -> Option<(*mut c_void, *mut c_void)> {
+fn bind_globals(
+    display: *mut c_void,
+    queue: *mut c_void,
+) -> Option<(*mut c_void, *mut c_void, *mut c_void)> {
     // SAFETY: `display` is GTK's live connection; the registry proxy is parked on our queue
     // before any roundtrip so its events never reach GTK's dispatch.
     let registry = unsafe {
@@ -224,11 +292,18 @@ fn bind_globals(display: *mut c_void, queue: *mut c_void) -> Option<(*mut c_void
             if !globals.subcompositor.is_null() {
                 wl_proxy_destroy(globals.subcompositor);
             }
+            if !globals.viewporter.is_null() {
+                wl_proxy_destroy(globals.viewporter);
+            }
         }
         return None;
     }
 
-    Some((globals.compositor, globals.subcompositor))
+    Some((
+        globals.compositor,
+        globals.subcompositor,
+        globals.viewporter,
+    ))
 }
 
 pub struct WaylandChild {
@@ -236,12 +311,19 @@ pub struct WaylandChild {
     queue: *mut c_void,
     compositor: *mut c_void,
     subcompositor: *mut c_void,
+    viewporter: *mut c_void,
     surface: NonNull<c_void>,
     subsurface: *mut c_void,
+    viewport: *mut c_void,
+    commit_parent: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl WaylandChild {
-    pub fn create(display: *mut c_void, parent_surface: NonNull<c_void>) -> Option<Self> {
+    pub fn create(
+        display: *mut c_void,
+        parent_surface: NonNull<c_void>,
+        commit_parent: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<Self> {
         if display.is_null() {
             return None;
         }
@@ -251,7 +333,7 @@ impl WaylandChild {
             return None;
         }
 
-        let Some((compositor, subcompositor)) = bind_globals(display, queue) else {
+        let Some((compositor, subcompositor, viewporter)) = bind_globals(display, queue) else {
             // SAFETY: the queue was created above and never shared.
             unsafe { wl_event_queue_destroy(queue) };
             return None;
@@ -343,8 +425,8 @@ impl WaylandChild {
         }
 
         // SAFETY: desync mode lets our commits take effect without waiting for a parent commit,
-        // which GTK issues on its own schedule and we must not depend on.
-        unsafe {
+        // while `set_position` still requires a parent surface commit to apply new coordinates.
+        let viewport = unsafe {
             wl_proxy_set_queue(subsurface, queue);
             wl_proxy_marshal_flags(
                 subsurface,
@@ -353,16 +435,37 @@ impl WaylandChild {
                 wl_proxy_get_version(subsurface),
                 0,
             );
+            let vp = if !viewporter.is_null() {
+                let vp = wl_proxy_marshal_flags(
+                    viewporter,
+                    WP_VIEWPORTER_GET_VIEWPORT,
+                    &raw const WP_VIEWPORT.0,
+                    wl_proxy_get_version(viewporter),
+                    0,
+                    std::ptr::null_mut::<c_void>(),
+                    surface.as_ptr(),
+                );
+                if !vp.is_null() {
+                    wl_proxy_set_queue(vp, queue);
+                }
+                vp
+            } else {
+                std::ptr::null_mut()
+            };
             wl_display_flush(display);
-        }
+            vp
+        };
 
         Some(Self {
             display,
             queue,
             compositor,
             subcompositor,
+            viewporter,
             surface,
             subsurface,
+            viewport,
+            commit_parent,
         })
     }
 
@@ -370,8 +473,15 @@ impl WaylandChild {
         self.surface
     }
 
-    pub fn set_geometry(&self, position_x: i32, position_y: i32, buffer_scale: i32) {
-        // SAFETY: both proxies belong to this child and stay valid until `Drop`.
+    pub fn set_geometry(
+        &self,
+        position_x: i32,
+        position_y: i32,
+        logical_width: i32,
+        logical_height: i32,
+        buffer_scale: i32,
+    ) {
+        // SAFETY: proxies belong to this child and stay valid until `Drop`.
         unsafe {
             wl_proxy_marshal_flags(
                 self.subsurface,
@@ -382,15 +492,35 @@ impl WaylandChild {
                 position_x,
                 position_y,
             );
-            wl_proxy_marshal_flags(
-                self.surface.as_ptr(),
-                WL_SURFACE_SET_BUFFER_SCALE,
-                std::ptr::null(),
-                wl_proxy_get_version(self.surface.as_ptr()),
-                0,
-                buffer_scale,
-            );
+            if !self.viewport.is_null() && logical_width > 0 && logical_height > 0 {
+                // `wp_viewport.set_destination` scales the buffer to exact logical pixels,
+                // supporting fractional display scales (1.25x, 1.5x, 1.75x) cleanly.
+                wl_proxy_marshal_flags(
+                    self.viewport,
+                    WP_VIEWPORT_SET_DESTINATION,
+                    std::ptr::null(),
+                    wl_proxy_get_version(self.viewport),
+                    0,
+                    logical_width,
+                    logical_height,
+                );
+            } else {
+                wl_proxy_marshal_flags(
+                    self.surface.as_ptr(),
+                    WL_SURFACE_SET_BUFFER_SCALE,
+                    std::ptr::null(),
+                    wl_proxy_get_version(self.surface.as_ptr()),
+                    0,
+                    buffer_scale,
+                );
+            }
             wl_display_flush(self.display);
+        }
+        // Per Wayland protocol, `wl_subsurface.set_position` is double-buffered on the parent
+        // surface even in desync mode. Queue a parent redraw on the GTK main thread so GNOME/
+        // Mutter, KWin, and wlroots apply the new subsurface coordinates immediately.
+        if let Some(commit_parent) = &self.commit_parent {
+            commit_parent();
         }
     }
 
@@ -433,6 +563,15 @@ impl Drop for WaylandChild {
         // SAFETY: every proxy was created by `create` and is destroyed exactly once here, in
         // reverse creation order, before the private queue that owns their events.
         unsafe {
+            if !self.viewport.is_null() {
+                wl_proxy_marshal_flags(
+                    self.viewport,
+                    WP_VIEWPORT_DESTROY,
+                    std::ptr::null(),
+                    wl_proxy_get_version(self.viewport),
+                    MARSHAL_FLAG_DESTROY,
+                );
+            }
             wl_proxy_marshal_flags(
                 self.subsurface,
                 WL_SUBSURFACE_DESTROY,
@@ -447,6 +586,9 @@ impl Drop for WaylandChild {
                 wl_proxy_get_version(self.surface.as_ptr()),
                 MARSHAL_FLAG_DESTROY,
             );
+            if !self.viewporter.is_null() {
+                wl_proxy_destroy(self.viewporter);
+            }
             wl_proxy_destroy(self.subcompositor);
             wl_proxy_destroy(self.compositor);
             wl_display_flush(self.display);
