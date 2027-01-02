@@ -108,6 +108,16 @@ are ignored; setup lists any still in the env file, and `ferryx hub env import` 
 | `FERRYX_HUB_NOTIFY_AFTER_SECS` (or `OMON_SESSION_NOTIFY_AFTER_SECS`) | `1800` | How long a session notice waits before it is posted. |
 | `FERRYX_CRON_RUN_ID` | set by the hub | Not a setting. The hub exports it to every cron job script. A script that reports a failure to the hub should pass it as the report's `incident`. The hub's own remediation of that run is then recognised as the same incident and reported once. |
 
+## Debug builds only
+
+For the end-to-end restart script (`scripts/qa/supervisor-delivery-e2e.sh`). Release builds do not read them.
+
+| Setting | Effect |
+|---|---|
+| `FERRYX_WORK_LIMITS_MS` | A positive number of milliseconds that replaces the `host_unreachable`, `child_goal`, `external_event` and `capacity` block limits and the 24 h reminder delay. |
+| `FERRYX_WORK_CRASH_AT` | `<command>:committed` or `<command>:before-effect` (for example `claim:committed`): the hub aborts at that point. |
+| `FERRYX_WORK_CRASH_ONCE` | A marker file path. The hub creates it at the first abort and does not abort again while it exists. |
+
 ## Storage
 
 | Setting | Config file key | Default |

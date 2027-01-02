@@ -87,8 +87,217 @@ export function outsideSources(root, files) {
     });
 }
 
-export function treeFiles(root) {
-  const p = Bun.spawnSync(["git", "ls-files", "crates"], { cwd: root });
+const WORK_STATE_TABLES = [
+  "supervisor_goals",
+  "supervisor_dispatches",
+  "supervisor_goal_runs",
+  "supervisor_waits",
+  "work_blocks",
+  "work_outbox",
+];
+
+// Files outside crates/ferryx-hub-work allowed to match the work-state SQL check: path -> reason.
+export const WORK_STATE_SQL_EXCEPTIONS = {
+  "crates/ferryx-hub-checkpoint/src/checkpoint.rs":
+    "rewrites host_id columns in the exported copy via dynamic UPDATE {table}",
+  "crates/ferryx-hub-checkpoint/src/checkpoint_import.rs":
+    "rewrites host_id columns on imported tables via dynamic UPDATE {table}",
+  "crates/ferryx-hub-core/src/outbound_redact.rs":
+    "masks secrets in stored text columns via dynamic UPDATE {table}",
+  "crates/ferryx-hub-http/src/import.rs":
+    "copies the legacy gateway's tables via dynamic INSERT INTO {table}",
+  "crates/ferryx-hub-lanes/src/lanes/state.rs":
+    "moves lanes.status only for lanes without a goal",
+  "crates/ferryx-hub-lanes/src/supervisor/store/identity.rs":
+    "rewrites owner_principal when the owner identity changes",
+  "crates/ferryx-hub-supervisor/src/supervisor/completion.rs":
+    "writes state_detail, the text shown to the owner",
+  "crates/ferryx-hub-supervisor/src/supervisor/dispatcher.rs":
+    "writes supervisor_dispatches.accepted_at, shown to the owner only",
+  "crates/ferryx-hub-supervisor/src/supervisor/request.rs":
+    "writes state_detail and the checker's retry backoff",
+  "crates/ferryx-hub-supervisor/src/supervisor/run_queue.rs":
+    "writes the run columns queued_reason and pane_conversation",
+  "crates/ferryx-hub-supervisor/src/supervisor/wakes.rs":
+    "writes the wake judge's retry backoff",
+};
+
+const WORK_SQL_PATTERNS = [
+  new RegExp(
+    `\\b(?:INSERT\\s+(?:OR\\s+\\w+\\s+)?INTO|REPLACE\\s+INTO|UPDATE(?:\\s+OR\\s+\\w+)?|DELETE\\s+FROM)\\s+(?:${WORK_STATE_TABLES.join("|")})\\b`,
+    "gi",
+  ),
+  /\bUPDATE(?:\s+OR\s+\w+)?\s+lanes\s+SET\b(?:(?!\bWHERE\b)[^;])*?\bstatus\s*=/gi,
+  // A table named at run time, the verb possibly too. Upper case only: `Event::Update {` is Rust.
+  /(?:\bUPDATE(?:\s+OR\s+\w+)?|"\{\w+\})\s+\{\w*\}\s+SET\b/g,
+  /\b(?:INSERT(?:\s+OR\s+\w+)?|REPLACE)\s+INTO\s+\{\w*\}/g,
+];
+
+function isWorkSqlCheckedFile(file) {
+  if (!file.endsWith(".rs")) return false;
+  if (!file.startsWith("crates/") && !file.startsWith("src-tauri/")) return false;
+  if (file.startsWith("crates/ferryx-hub-work/")) return false;
+  if (/(^|\/)(?:migrations|tests)\//.test(file)) return false;
+  if (/(^|\/)(?:tests|[^/]+_tests)\.rs$/.test(file)) return false;
+  return true;
+}
+
+// Blank out // comments and #[cfg(test)] items while keeping every newline in place.
+function stripCommentsAndCfgTest(source) {
+  const out = Array.from(source);
+  const len = source.length;
+  const blank = (from, to) => {
+    for (let k = from; k < to; k++) if (out[k] !== "\n") out[k] = " ";
+  };
+  let i = 0;
+  let skippingCfgTest = false;
+  let braceDepth = 0;
+  let enteredBlock = false;
+
+  while (i < len) {
+    const ch = source[i];
+    // Raw string literal: r"..." or r#"..."#
+    if (ch === "r" && (source[i + 1] === '"' || source[i + 1] === "#")) {
+      let hashes = 0;
+      let j = i + 1;
+      while (j < len && source[j] === "#") {
+        hashes++;
+        j++;
+      }
+      if (source[j] === '"') {
+        const endSeq = `"${"#".repeat(hashes)}`;
+        const end = source.indexOf(endSeq, j + 1);
+        const stop = end === -1 ? len : end + endSeq.length;
+        if (skippingCfgTest) blank(i, stop);
+        i = stop;
+        continue;
+      }
+    }
+    // Normal string literal
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < len) {
+        if (source[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (source[j] === '"') {
+          j++;
+          break;
+        }
+        j++;
+      }
+      if (skippingCfgTest) blank(i, j);
+      i = j;
+      continue;
+    }
+    // Line comment
+    if (ch === "/" && source[i + 1] === "/") {
+      const nl = source.indexOf("\n", i);
+      const stop = nl === -1 ? len : nl;
+      blank(i, stop);
+      i = stop;
+      continue;
+    }
+    // Block comment
+    if (ch === "/" && source[i + 1] === "*") {
+      let depth = 1;
+      let j = i + 2;
+      while (j < len && depth > 0) {
+        if (source[j] === "/" && source[j + 1] === "*") {
+          depth++;
+          j += 2;
+        } else if (source[j] === "*" && source[j + 1] === "/") {
+          depth--;
+          j += 2;
+        } else {
+          j++;
+        }
+      }
+      blank(i, j);
+      i = j;
+      continue;
+    }
+    // Detect #[cfg(test)]
+    if (!skippingCfgTest && ch === "#" && source.slice(i, i + 12) === "#[cfg(test)]") {
+      skippingCfgTest = true;
+      braceDepth = 0;
+      enteredBlock = false;
+      blank(i, i + 12);
+      i += 12;
+      continue;
+    }
+    if (skippingCfgTest) {
+      if (ch === "{") {
+        braceDepth++;
+        enteredBlock = true;
+      } else if (ch === "}") {
+        braceDepth--;
+        if (enteredBlock && braceDepth <= 0) {
+          blank(i, i + 1);
+          skippingCfgTest = false;
+          i++;
+          continue;
+        }
+      } else if (ch === ";" && !enteredBlock) {
+        blank(i, i + 1);
+        skippingCfgTest = false;
+        i++;
+        continue;
+      }
+      blank(i, i + 1);
+    }
+    i++;
+  }
+  return out.join("");
+}
+
+function normalizeSqlLines(source) {
+  return source
+    .replace(/\\(\r?\n)/g, " $1")
+    .replace(/"[\s,]*"/g, m => m.replace(/[^\n]/g, " "));
+}
+
+export function workStateSqlViolations(
+  files,
+  read,
+  exceptions = WORK_STATE_SQL_EXCEPTIONS,
+) {
+  const problems = [];
+  const hitExceptions = new Set();
+
+  for (const file of files) {
+    if (!isWorkSqlCheckedFile(file)) continue;
+    const text = normalizeSqlLines(stripCommentsAndCfgTest(read(file)));
+    const hits = [];
+    for (const pattern of WORK_SQL_PATTERNS) {
+      pattern.lastIndex = 0;
+      let match;
+      while ((match = pattern.exec(text)) !== null) {
+        const line = text.slice(0, match.index).split("\n").length;
+        const snippet = match[0].replace(/\s+/g, " ").trim();
+        hits.push(`${file}:${line}: forbidden work-state SQL (${snippet})`);
+      }
+    }
+    if (hits.length > 0) {
+      if (Object.hasOwn(exceptions, file)) {
+        hitExceptions.add(file);
+      } else {
+        problems.push(...hits);
+      }
+    }
+  }
+
+  for (const [file, reason] of Object.entries(exceptions)) {
+    if (!hitExceptions.has(file)) {
+      problems.push(`${file}:1: stale work-state SQL exception (${reason})`);
+    }
+  }
+  return problems;
+}
+
+export function treeFiles(root, paths = ["crates"]) {
+  const p = Bun.spawnSync(["git", "ls-files", ...paths], { cwd: root });
   if (p.exitCode) throw new Error(p.stderr.toString());
   return p.stdout.toString().split("\n").filter(Boolean);
 }
@@ -97,12 +306,15 @@ if (import.meta.main) {
   const root = resolve(import.meta.dir, "..");
   const { jobList } = await import("./test-fleet/fleet.mjs");
   const files = treeFiles(root);
-  const crates = testedCrates(files, f => readFileSync(join(root, f), "utf8"));
+  const allRsScope = treeFiles(root, ["crates", "src-tauri"]);
+  const read = f => readFileSync(join(root, f), "utf8");
+  const crates = testedCrates(files, read);
   const run = jobList({ os: "linux", shards: 1, gha: true, crates }).map(j => j.cmd ?? "").join("\n");
   const problems = [
     ...crates.filter(m => !NOT_ON_LINUX[m] && !run.includes(`--manifest-path ${relative(".", m)} `)).map(m => `${m} has tests and no fleet job`),
     ...forbiddenEdges(root),
     ...outsideSources(root, files),
+    ...workStateSqlViolations(allRsScope, read),
   ];
   for (const p of problems) console.log(`crate-policy: ${p}`);
   console.log(`crate-policy: ${crates.length} crates with tests, ${problems.length} problem(s)`);

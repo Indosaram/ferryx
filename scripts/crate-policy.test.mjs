@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FORBIDDEN, forbiddenEdges, outsideSources, testedCrates, treeFiles } from "./crate-policy.mjs";
+import { FORBIDDEN, forbiddenEdges, outsideSources, testedCrates, treeFiles, workStateSqlViolations } from "./crate-policy.mjs";
 
 const tree = crates => {
   const root = mkdtempSync(join(tmpdir(), "crate-policy-"));
@@ -80,4 +80,19 @@ test("src-tauri forbids normal dependencies on server crates while allowing dev-
     expect.stringContaining("src-tauri must not depend on ferryx-account:"),
     expect.stringContaining("src-tauri must not depend on ferryx-relay:"),
   ]);
+});
+
+test("only SQL that writes work state is refused", () => {
+  const check = source => workStateSqlViolations(["crates/a/src/lib.rs"], () => source, {});
+  for (const write of [
+    'q("UPDATE supervisor_goals SET phase = ?")',
+    'q("UPDATE lanes SET status = ?")',
+    'q("UPDATE {table} SET host_id = ?")',
+    'q("{verb} {table} SET host_id = ?")',
+    'q("INSERT OR IGNORE INTO {table} (a) VALUES (?)")',
+  ]) {
+    expect(check(write)).toHaveLength(1);
+  }
+  expect(check('q("UPDATE lanes SET updated_at = ? WHERE status = ?")')).toEqual([]);
+  expect(check("Event::Update { id }; format!(\"turned into {other}\")")).toEqual([]);
 });

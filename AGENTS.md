@@ -36,6 +36,7 @@ ferryx/
 | PTY Keeper (retired) | `crates/ferryx-ptykeeper/`, `src-tauri/src/daemon/keeper_*.rs` | No longer shipped or installed. Kept only for `daemon::keeper_adopt`, which moves the PTYs a still-running keeper owns into the daemon over SCM_RIGHTS at startup, and for the `RawLog` record format |
 | SSH Remote Scope | `src-tauri/src/ferryx_scope/ssh/` | Agent hook/guard and git hook/shim staging for SSH targets, plus the drain client for helpers older builds left running; no remote helper is installed |
 | Hub Runtime | `src-tauri/src/hub_runtime.rs` | Supervisor hub; a stopped hub stays parked until `hub start` or a supervisor surface opens it |
+| Hub Work State | `crates/ferryx-hub-work/` | Pure `decide` and the single-transaction `store` for goals, dispatches, runs, waits, blocks and notices; see HUB WORK STATE |
 | CPU/Memory Perf Gate | `scripts/perf/perf-gate.mjs` | idle/busy/gui scenarios, `--compare` against baselines; see `docs/perf/README.md` |
 | Native Terminal Engine | `crates/ferryx-native-vt/`, `crates/ferryx-native-terminal/`, `src-tauri/src/native_terminal/` | libghostty-vt engine; WGPU renderer core; platform views and surface host |
 | Worktree Git Management | `src-tauri/src/worktree/` | `<prefix>/<ws-id>/<slug>` branch allocation (`naming.rs`), root jail safety |
@@ -111,6 +112,12 @@ output path. `docs/perf/README.md` has the details and the measurements.
   that request alone retries the DXGI output probe with backoff for up to 20 s.
 - **Measure, do not guess**: run `scripts/perf/perf-gate.mjs` on the same host and build profile
   for both sides of a comparison.
+
+## HUB WORK STATE
+- Only the work core (`crates/ferryx-hub-work`) writes work state: `supervisor_goals`, `supervisor_dispatches`, `supervisor_goal_runs`, `supervisor_waits`, `work_blocks`, `work_outbox` and `lanes.status`. `scripts/crate-policy.mjs` enforces it; columns outside work state are listed by file with a reason in `WORK_STATE_SQL_EXCEPTIONS`.
+- Every block has a releaser, and either an owner notice or a time limit after which one is sent.
+- Owner notices are `work_outbox` rows written in the same transaction as the state change; `supervisor/notice_relay.rs` `deliver_due` sends them.
+- `lane_pauses` is no longer written or read. A lane without a goal is history: it cannot be paused or resumed.
 
 ## ANTI-PATTERNS (THIS PROJECT)
 - NEVER execute synchronous disk I/O or git commands on async Tokio runtime threads; use `run_blocking`.
@@ -238,7 +245,7 @@ The last line is `PASS` (exit 0) or `FAIL` (exit 1). PASS means every job finish
 - A crate split out of `src-tauri` belongs to the unified root Cargo workspace (`Cargo.toml` `[workspace]`, sharing the single tracked root `Cargo.lock` and `.cargo/dev-profile.toml` / `scripts/sccache/ci-profile.toml`) and forwards the existing feature flags. Only standalone sub-workspaces with separate toolchain/dependency constraints (`crates/ferryx-rd`, `crates/ferryx-browser-engine`, `crates/ferryx-vt`, `crates/ferryx-host`) stay excluded from the root workspace.
 - `src-tauri` integration tests are modules of one binary: add the file as a `mod` in `src-tauri/tests/integration.rs` and its helpers to `mod support` there, and run it with `--test integration <file>::`.
 - Add its manifest to `crates/split-crates.txt` and classify it in `PURE_RUST_CRATES` / `VT_RUST_CRATES` (`scripts/test-fleet/fleet.mjs`, `scripts/farm-test/ferryx-test.sh`, `scripts/farm-test.sh`) if it does not require native Linux GUI/media/FFmpeg deps. The fleet (one test job per crate), `scripts/ci-native-tests.sh`, `.github/workflows/build-test.yml`, `codemagic.yaml` and the preflight all read `crates/split-crates.txt`. The fleet discovers any `crates/<name>` with a test automatically, and the policy job fails if one has none.
-- The hub engine is layered: `ferryx-hub-core`, `-policy`, `-lanes`, `-supervisor`, then the siblings `-chat` and `-ops`. A lower crate calls upward only through the trait in its `ports.rs`; `ferryx-hub-engine` re-exports every module and implements the ports in `wiring.rs`, and every process that opens the hub calls `ferryx_hub::install()` first. Tests that need a higher crate live in `crates/ferryx-hub-engine/tests/`.
+- The hub engine is layered: `ferryx-hub-core`, `-work` (the only writer of work state), `-policy`, `-lanes`, `-supervisor`, then the siblings `-chat` and `-ops`. A lower crate calls upward only through the trait in its `ports.rs`; `ferryx-hub-engine` re-exports every module and implements the ports in `wiring.rs`, and every process that opens the hub calls `ferryx_hub::install()` first. Tests that need a higher crate live in `crates/ferryx-hub-engine/tests/`.
 - Forbidden dependencies, checked by `scripts/crate-policy.mjs` over normal and build dependencies in manifests and their path dependencies: `ferryx-terminal` and `ferryx-native-terminal` on each other; `ferryx-native-vt` on wgpu, winit, raw-window-handle, tauri or the renderer; `ferryx-browser` on tauri; `ferryx-ptykeeper` on the app or tauri; `ferryx-account` and `ferryx-relay` on `ferryx`, `tauri`, `ferryx-daemon-client`, `ferryx-terminal`, or `ferryx-native-vt`; and `src-tauri` normal dependencies on `ferryx-account` or `ferryx-relay`.
 - A split keeps `cargo check` of `src-tauri` about as slow as before (any real edit re-checks `ferryx_lib`), so after an edit in a split crate, run that crate's own tests first via `bash scripts/lib/cargo-test-run.sh --locked --manifest-path crates/<crate>/Cargo.toml $(bun scripts/lib/crate-features.mjs crates/<crate>/Cargo.toml)` on a build host or via `scripts/farm-test.sh` (measured on nirvana-build after a one-function edit: 1.5-4 s to rebuild, against about 103 s for the `src-tauri --lib` test build). `src-tauri --lib` does not contain them, so a full gate runs both.
 
