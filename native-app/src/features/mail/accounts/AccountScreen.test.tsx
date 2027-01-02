@@ -81,7 +81,7 @@ describe("AccountScreen", () => {
     await rerender(<AccountScreen {...makeProps("acc-2")} />);
 
     expect(screen.queryByTestId("mail-account")).toBeNull();
-    expect(screen.getByText(strings.mail.preparing)).toBeOnTheScreen();
+    expect(screen.getByLabelText(strings.mail.preparing)).toBeOnTheScreen();
 
     await unmount();
   });
