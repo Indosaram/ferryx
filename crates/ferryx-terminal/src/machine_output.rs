@@ -112,16 +112,16 @@ impl MachineAttachment {
     }
 }
 
-/// Whether a part of the replay was written for another size than the terminal has at its end.
+/// Whether the replay's output was written at more than one size.
 fn spans_sizes(ranges: &[HistoryRange]) -> bool {
-    let size = |range: &HistoryRange| range.cols.zip(range.rows);
-    let Some(end) = ranges.last().and_then(size) else {
-        return false;
-    };
-    ranges
+    let mut sizes = ranges
         .iter()
         .filter(|range| range.start < range.end)
-        .any(|range| size(range).is_some_and(|size| size != end))
+        .filter_map(|range| range.cols.zip(range.rows));
+    let Some(first) = sizes.next() else {
+        return false;
+    };
+    sizes.any(|size| size != first)
 }
 
 fn render_parts(history: &[u8], ranges: &[HistoryRange]) -> Option<Vec<u8>> {
@@ -129,15 +129,33 @@ fn render_parts(history: &[u8], ranges: &[HistoryRange]) -> Option<Vec<u8>> {
         return None;
     }
     let (cols, rows) = ranges.iter().find_map(|range| range.cols.zip(range.rows))?;
+    let end_size = ranges.iter().rev().find_map(|range| range.cols.zip(range.rows))?;
+    // Keep trailing output already written at the final size verbatim so the replay still
+    // ends with the newest bytes while earlier-size parts are rendered at theirs.
+    let tail_start = ranges
+        .iter()
+        .rposition(|range| {
+            range.start < range.end
+                && range.cols.zip(range.rows).is_some_and(|size| size != end_size)
+        })
+        .map_or(0, |index| index + 1);
     let mut screen = ScreenMirror::new(cols, rows)?;
     screen.set_grid_history_unlimited().ok()?;
-    for range in ranges {
+    for range in &ranges[..tail_start] {
         if let Some((cols, rows)) = range.cols.zip(range.rows) {
             screen.resize(cols, rows);
         }
         screen.feed_replay(&history[range.start..range.end]);
     }
-    screen.repaint()
+    screen.resize(end_size.0, end_size.1);
+    let mut out = screen.repaint()?;
+    if let (Some(first), Some(last)) = (
+        ranges[tail_start..].iter().find(|range| range.start < range.end),
+        ranges[tail_start..].iter().rfind(|range| range.start < range.end),
+    ) {
+        out.extend_from_slice(&history[first.start..last.end]);
+    }
+    Some(out)
 }
 
 /// Kitty and Sixel images have no text form, so output that draws one is not rendered to text.
@@ -656,6 +674,91 @@ mod tests {
                 format!("{held}{delta}").as_bytes()
             );
         }
+    }
+
+    #[test]
+    fn a_resume_after_a_trailing_resize_without_new_output_sends_only_the_delta() {
+        for (name, capacity, chunk_bytes, prior_chunks) in [
+            ("trailing-small", 64 * 1024, 1024usize, 1usize),
+            ("trailing-big", 2 * MACHINE_OUTPUT_BYTES, 64 * 1024, 17usize),
+        ] {
+            let hub = TerminalOutputHub::new(capacity);
+            hub.register_session(name);
+            hub.record_initial_size(name, 80, 24);
+            hub.record_resize(name, 103, 37);
+            for _ in 0..prior_chunks {
+                hub.publish(name, vec![b'x'; chunk_bytes]);
+            }
+            let before = hub
+                .publish(name, b"BEFORE_CURSOR".to_vec())
+                .expect("publish before")
+                .sequence;
+            hub.publish(name, b"DELTA_SUFFIX".to_vec()).expect("publish suffix");
+            // Controller disconnect restores desktop geometry with no output at the new size.
+            hub.record_resize(name, 80, 24);
+            let attachment = attach(&hub, name, Some(before));
+            assert!(
+                attachment.snapshot.value.gap.is_none(),
+                "{name}: contiguous delta must not fabricate a gap"
+            );
+            assert!(attachment.deferred.is_none());
+            assert_eq!(attachment.snapshot.value.history, b"DELTA_SUFFIX");
+        }
+    }
+
+    #[test]
+    fn a_gap_replay_across_sizes_ends_with_the_newest_output() {
+        const PROMPT: &str = "root@ab8b19fe38c1:~/project/.ferryx-worktrees/project/third# ";
+        let hub = TerminalOutputHub::new(64 * 1024);
+        hub.register_session("gap-sizes");
+        hub.record_initial_size("gap-sizes", 62, 40);
+        hub.publish(
+            "gap-sizes",
+            format!("{PROMPT}echo kept\r\nkept\r\n\r\n{PROMPT}").into_bytes(),
+        );
+        hub.record_resize("gap-sizes", 45, 20);
+        hub.publish("gap-sizes", format!("\r\x1b[K\r{PROMPT}").into_bytes());
+        hub.record_resize("gap-sizes", 101, 31);
+        hub.publish_gap("gap-sizes").expect("publish gap");
+        hub.publish("gap-sizes", b"AFTER_GAP".to_vec()).expect("publish after gap");
+        let attachment = attach(&hub, "gap-sizes", Some(0));
+        assert!(attachment.snapshot.value.gap.is_some());
+        assert!(
+            attachment.snapshot.value.history.ends_with(b"AFTER_GAP"),
+            "gap replay must end with the newest output"
+        );
+        let mut client = ScreenMirror::new(101, 31).unwrap();
+        client.feed(&attachment.snapshot.value.history);
+        let shown = client.visible_rows().unwrap().into_screen().text;
+        assert!(
+            shown.lines().any(|line| line.trim_end() == "kept"),
+            "earlier output lost: {shown}"
+        );
+        assert!(
+            shown.lines().any(|line| line.trim_end() == "AFTER_GAP"),
+            "newest output lost: {shown}"
+        );
+
+        // Over-budget gap replay across sizes uses the screen seed and still ends with the
+        // newest output without a redundant trailing cursor move.
+        let big = TerminalOutputHub::new(4 * MACHINE_OUTPUT_BYTES);
+        big.register_session("gap-sizes-big");
+        big.record_initial_size("gap-sizes-big", 80, 24);
+        big.record_resize("gap-sizes-big", 103, 37);
+        let line = format!("{}\r\n", "x".repeat(500));
+        for _ in 0..40 {
+            big.publish("gap-sizes-big", line.repeat(60).into_bytes());
+        }
+        big.record_resize("gap-sizes-big", 80, 24);
+        big.publish_gap("gap-sizes-big").expect("publish big gap");
+        big.publish("gap-sizes-big", b"AFTER_GAP_BIG".to_vec()).expect("publish after big gap");
+        let attachment = attach(&big, "gap-sizes-big", Some(0));
+        assert!(attachment.snapshot.value.gap.is_some());
+        assert!(attachment.deferred.is_some());
+        assert!(
+            attachment.snapshot.value.history.ends_with(b"AFTER_GAP_BIG"),
+            "over-budget gap replay must end with the newest output"
+        );
     }
 
     #[test]

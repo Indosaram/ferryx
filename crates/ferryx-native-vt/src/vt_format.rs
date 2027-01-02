@@ -190,7 +190,15 @@ pub fn reconstruction_bytes(
     if below > 0 {
         out.extend_from_slice(format!("\x1b[{below}A").as_bytes());
     }
-    out.extend_from_slice(format!("\x1b[{}G", cursor.x + 1).as_bytes());
+    let at_cursor = below == 0
+        && lines.last().is_some_and(|line| {
+            !line.is_empty()
+                && line.len() == usize::from(cursor.x)
+                && line.iter().all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+        });
+    if !at_cursor {
+        out.extend_from_slice(format!("\x1b[{}G", cursor.x + 1).as_bytes());
+    }
     out.extend_from_slice(&rest);
     Ok(out)
 }
