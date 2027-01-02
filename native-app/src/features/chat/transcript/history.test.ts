@@ -110,7 +110,7 @@ it("a message on its way goes once the agent's record shows it, and not for an o
 
 it("what was kept on the phone is replaced by the computer's answer and never the other way", async () => {
   const { history, ids, connect, poll } = open([said("u1", "new")]);
-  const page = { source: "claude", availability: "native", turns: [said("old", "kept")], hasMore: false, generation: "0" } as never;
+  const page = { source: "claude-transcript", availability: "native", turns: [said("old", "kept")], hasMore: false, generation: "0" } as never;
   history.restore(page);
   expect(history.state()).toMatchObject({ stored: true, phase: "shown" });
   await settle();

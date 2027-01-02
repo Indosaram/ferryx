@@ -7,7 +7,7 @@ jest.mock("../../testing/phone", () => ({}));
 jest.mock("expo-file-system", () => jest.requireActual("./testing").fakeFiles());
 jest.mock("expo-crypto", () => jest.requireActual("./testing").fakeCrypto());
 
-const page = (text: string, count = 1) => ({ source: "claude", availability: "native", hasMore: false, generation: "1", turns: Array.from({ length: count }, (_, index) => ({ id: `t${index}`, role: "user", parts: [{ kind: "text", text }] })) }) as never;
+const page = (text: string, count = 1) => ({ source: "claude-transcript", availability: "native", hasMore: false, generation: "1", turns: Array.from({ length: count }, (_, index) => ({ id: `t${index}`, role: "user", parts: [{ kind: "text", text }] })) }) as never;
 
 function keys() {
   let key: string | null = null;

@@ -166,7 +166,7 @@ export function ChatPane({ composer: Composer, ...props }: SessionContentProps &
     <ActionsContext value={actions}>
       <LookContext value={look}>
         <View
-          testID="chat"
+          testID="session"
           style={[styles.fill, { paddingBottom: bottom }]}
           onKeyDown={({ nativeEvent: { key, ctrlKey, metaKey } }) => {
             if (key === "PageUp" || key === "PageDown") list.current?.page(key === "PageUp" ? -1 : 1);

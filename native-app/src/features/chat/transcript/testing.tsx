@@ -30,7 +30,7 @@ export function chatWorld(turns: readonly object[], more: Partial<ChatWorld> = {
   const world: ChatWorld = { turns, page: {}, older: {}, refuse: null, capabilities: {}, routes: {}, ...more };
   const asked: URL[] = [];
   let generation = 1;
-  const pageOf = (fields: Record<string, unknown>) => ({ source: "claude", availability: "native", turns: world.turns, hasMore: false, generation: String(generation), cursor: { streamId: "s", offset: 100 }, ...fields });
+  const pageOf = (fields: Record<string, unknown>) => ({ source: "claude-transcript", availability: "native", turns: world.turns, hasMore: false, generation: String(generation), cursor: { streamId: "s", offset: 100 }, ...fields });
   const respond = (path: string) => {
     const url = new URL(path, "http://computer");
     asked.push(url);

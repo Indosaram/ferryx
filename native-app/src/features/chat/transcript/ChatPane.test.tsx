@@ -219,7 +219,7 @@ describe("work", () => {
 
   it("the whole output is loaded on demand, and a cut or lost one says so", async () => {
     await openChat(turn([tool("bash", { input: "x", output: "start", outputPayload: { ref: "p", byteLength: 2048, digest: "d", truncated: true } }), words("between"), tool("bash", { input: "y", outputRef: "gone" })]), {
-      routes: { "/api/v1/reference-chat/one/payload": (query) => answer(query.get("ref") === "p" ? { status: "truncated", kind: "output", body: "start middle", byteLength: 2048, digest: "d", cap: 1024, truncated: true } : { status: "expired" }) },
+      routes: { "/api/v1/reference-chat/one/payload": (query) => answer(query.get("ref") === "p" ? { status: "truncated", kind: "output", body: "start middle", byteLength: 2048, digest: "d", cap: 1024, truncated: true } : { error: { code: "NOT_FOUND" } }, query.get("ref") === "p" ? 200 : 404) },
     });
     await press("tool-row");
     seen(say.tool.whole("2 KB"));
@@ -397,7 +397,7 @@ describe("reading", () => {
 
   it("find opens from the keyboard, shows what is folded and steps through the matches", async () => {
     await openChat([said("u1", "needle"), answered("a1", [tool("bash", { input: "grep Needle" }), words("no")])]);
-    await fireEvent(screen.getByTestId("chat"), "keyDown", { nativeEvent: { key: "f", ctrlKey: true } });
+    await fireEvent(screen.getByTestId("session"), "keyDown", { nativeEvent: { key: "f", ctrlKey: true } });
     await fireEvent.changeText(screen.getByTestId("find-input"), "needle");
     expect(screen.getByTestId("find-count")).toHaveTextContent("2 of 2");
     screen.getByTestId("tool-row");
