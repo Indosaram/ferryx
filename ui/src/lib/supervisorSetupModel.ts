@@ -384,7 +384,7 @@ export function actionFor(status: SetupStatus): SetupAction {
       return {
         kind,
         label: "The supervisor can't run on this computer",
-        description: "No supervisor core runs here. Run it on a macOS or Linux computer.",
+        description: "This Ferryx version does not run a supervisor core on this computer. Update Ferryx, or run the supervisor on another paired computer.",
         primary: null,
       };
     case "sign_in":
