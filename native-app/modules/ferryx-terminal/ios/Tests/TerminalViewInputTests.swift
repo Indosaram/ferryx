@@ -536,4 +536,28 @@ final class TerminalViewInputTests: XCTestCase {
     NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
     assertResolvesWithNil("background")
   }
+
+  /// Hidden, the view answers as soon as it has the screen.
+  private func show() {
+    let resolved = expectation(description: "frame")
+    let text = frame("ab c").replacingOccurrences(of: "\"rows\"", with: "\"bracketedPaste\":true,\"rows\"")
+    view.applyFrame(text, Promise(resolve: { _ in resolved.fulfill() }, reject: { XCTFail($0) }))
+    wait(for: [resolved], timeout: 5)
+  }
+
+  func testATapTellsTheLineAndThePlaceInIt() {
+    view.frame = CGRect(x: 0, y: 0, width: 200, height: 100)
+    view.onModes.handler = { [unowned self] in events.append("modes:\($0["bracketedPaste"]!),\($0["search"]!)") }
+    view.onTap.handler = { [unowned self] in events.append("tap:\($0["text"]!)@\($0["offset"]!)") }
+    show()
+    view.tapped(x: 1, y: 1)
+    view.tapped(x: 199, y: 1)
+    assertEvents(["modes:true,false", "tap:ab c@0", "tap:ab c@-1"])
+  }
+
+  func testAScreenReaderReadsRows() {
+    view.frame = CGRect(x: 0, y: 0, width: 200, height: 100)
+    show()
+    XCTAssertEqual(view.accessibilityElements?.compactMap { ($0 as? UIAccessibilityElement)?.accessibilityLabel }, ["ab c"])
+  }
 }

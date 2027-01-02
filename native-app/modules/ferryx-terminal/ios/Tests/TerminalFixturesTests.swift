@@ -93,7 +93,7 @@ final class TerminalFixturesTests: XCTestCase {
       {"type":"grid","cols":9,"rows":1,"cursor":{"x":4,"y":0,"visible":true,"blinking":true,"wideTail":false,"visualStyle":"blockHollow"},
       "lines":[{"index":0,"runs":[{"text":"한글","fg":[1,2,3],"bg":null,"attrs":5,"cells":4},{"text":"ok","fg":null,"bg":[255,0,128],"attrs":10,"cells":2}]}]}
       """)
-    let runs = try XCTUnwrap(frame.lines.first).runs
+    let runs = try XCTUnwrap(frame.lines.first).line.runs
     XCTAssertEqual(runs, [
       Run(spans: [Span(text: "한", column: 0, cells: 2), Span(text: "글", column: 2, cells: 2)], column: 0, cells: 4, foreground: RGB(red: 1, green: 2, blue: 3), attributes: 5),
       Run(spans: [Span(text: "ok", column: 4, cells: 2)], column: 4, cells: 2, background: RGB(red: 255, green: 0, blue: 128), attributes: 10)
@@ -115,5 +115,5 @@ final class TerminalFixturesTests: XCTestCase {
 }
 
 private extension Screen {
-  var text: [String] { lines.map { $0.flatMap(\.spans).map(\.text).joined() } }
+  var text: [String] { lines.map(\.text) }
 }

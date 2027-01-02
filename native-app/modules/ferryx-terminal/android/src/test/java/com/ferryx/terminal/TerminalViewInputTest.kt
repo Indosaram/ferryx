@@ -4,7 +4,10 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Looper
 import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import expo.modules.kotlin.AppContext
@@ -16,6 +19,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.CoroutineScope
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -23,7 +27,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import java.time.Duration
 import kotlin.coroutines.CoroutineContext
 
 private const val CTRL = KeyEvent.META_CTRL_ON or KeyEvent.META_CTRL_LEFT_ON
@@ -450,5 +456,56 @@ class TerminalViewInputTest {
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     assertNull(drawn.getCompleted())
     assertNull(view.screen)
+  }
+
+  private fun show() {
+    view.decoding = Dispatchers.Unconfined
+    val frame = """{"type":"grid","cols":12,"rows":2,"cursor":{"x":0,"y":0,"visible":true,"blinking":false,"wideTail":false,"visualStyle":"block"},"bracketedPaste":true,
+      "lines":[{"index":0,"runs":[{"text":"see a.b/c","fg":null,"bg":null,"attrs":0,"cells":9}]}]}"""
+    CoroutineScope(Dispatchers.Unconfined).async(start = CoroutineStart.UNDISPATCHED) { view.applyFrame(frame) }
+    assertNotNull(view.screen)
+  }
+
+  private fun touch(action: Int, x: Float, y: Float, at: Long) {
+    val event = MotionEvent.obtain(0, at, action, x, y, 0)
+    view.dispatchTouchEvent(event)
+    event.recycle()
+  }
+
+  @Test
+  fun aTapTellsTheLineAndThePlaceInIt() {
+    view.emitModes = { events += "modes:${it["bracketedPaste"]},${it["search"]}" }
+    view.emitTap = { events += "tap:${it["text"]}@${it["offset"]}" }
+    show()
+    val cell = view.boundsOf(0)
+    touch(MotionEvent.ACTION_DOWN, 1f, cell.exactCenterY(), 0)
+    touch(MotionEvent.ACTION_UP, 1f, cell.exactCenterY(), 20)
+    assertEvents("modes:true,false", "tap:see a.b/c@0")
+  }
+
+  @Test
+  fun aScreenReaderReadsRowsAndActivatesThem() {
+    view.emitTap = { events += "tap:${it["text"]}" }
+    show()
+    val rows = view.accessibilityNodeProvider
+    assertEquals("see a.b/c", rows.createAccessibilityNodeInfo(0)?.text?.toString())
+    rows.performAction(0, AccessibilityNodeInfo.ACTION_CLICK, null)
+    assertEvents("tap:see a.b/c")
+  }
+
+  @Test
+  fun controlShiftCCopiesTheSelection() {
+    show()
+    val clipboard = view.context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    clipboard.setPrimaryClip(ClipData.newPlainText("", "before"))
+    key(KeyEvent.KEYCODE_C, CTRL or SHIFT)
+    assertEquals("before", clipboard.primaryClip?.getItemAt(0)?.text?.toString())
+    val row = view.boundsOf(0)
+    touch(MotionEvent.ACTION_DOWN, 1f, row.exactCenterY(), 0)
+    shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(LONG_PRESS_MS + 10))
+    touch(MotionEvent.ACTION_UP, 1f, row.exactCenterY(), LONG_PRESS_MS + 20)
+    key(KeyEvent.KEYCODE_C, CTRL or SHIFT)
+    assertEquals("see", clipboard.primaryClip?.getItemAt(0)?.text?.toString())
+    assertEvents()
   }
 }

@@ -335,13 +335,16 @@ it("reads and writes settings and drafts as the previous app does", async () => 
   const draft = `ferryx.chatDraft.${encodeURIComponent(JSON.stringify([ATTIC, "session:s1", ""]))}`;
   const { data, kept } = await open({
     "ferryx.remote.terminalFontSize": "14.5", "ferryx.remote.keepScreenOn": "true", "ferryx.remote.directPath": "0",
-    "ferryx.mobile.favoriteModels.v1": '["a",1]', [draft]: '{"text":"hi","attachments":[{"attachmentId":"1"}]}',
+    "ferryx.mobile.favoriteModels.v1": '["a",1]', "ferryx.mobile.keyDockConfig:v1": '{"version":1}', [draft]: '{"text":"hi","attachments":[{"attachmentId":"1"}]}',
   });
   expect([data.preference("terminalFontSize"), data.preference("keepScreenOn"), data.preference("terminalInputMode"), data.directPath()])
     .toEqual([14.5, true, "direct", false]);
   expect(data.preference("favoriteModels")).toEqual(["a"]);
   await data.setPreference("terminalFontSize", null);
   await data.setPreference("keepScreenOn", false);
+  expect(data.preference("keyDock")).toBe('{"version":1}');
+  await data.setPreference("keyDock", '{"version":1,"favorites":[]}');
+  expect(kept.get("ferryx.mobile.keyDockConfig:v1")).toBe('{"version":1,"favorites":[]}');
   expect([kept.has("ferryx.remote.terminalFontSize"), kept.get("ferryx.remote.keepScreenOn")]).toEqual([false, "false"]);
   const target = { hostId: ATTIC, sessionId: "s1" };
   expect(data.draft(target)).toEqual({ text: "hi", attachments: [{ attachmentId: "1" }] });

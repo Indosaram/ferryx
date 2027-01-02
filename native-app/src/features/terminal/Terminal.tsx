@@ -7,10 +7,9 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { Terminal as device, type TerminalRef, TerminalView } from "../../../modules/ferryx-terminal";
 import { useEngine } from "../../connection/ConnectionProvider";
 import type { Link } from "../../connection/link";
-import type { Clock } from "../../connection/types";
 import { strings } from "../../strings";
 import { Button, haptic, Loading, type MenuAction, space, useTheme } from "../../ui";
-import { phoneClock, useAccount, usePhoneData } from "../account/AccountProvider";
+import { useAccount, usePhoneData } from "../account/AccountProvider";
 import { FindBar } from "./FindBar";
 import { ImageRefused, uploadImage } from "./images";
 import { KeyDock } from "./KeyDock";
@@ -47,18 +46,16 @@ export type TerminalProps = TerminalHost & {
   readonly link: Link;
   readonly target: { readonly kind: "account" | "paired"; readonly sessionId: string; readonly daemonEpoch: string };
   readonly onCustomizeKeys: () => void;
-  /** Only tests give one. */
-  readonly clock?: Clock;
 };
 
 /** One terminal of a computer, with everything around it that a phone needs to work in it. */
-export function Terminal({ link, target, onCustomizeKeys, onNeighbour, onBackToChat, questions, onOpenFile, followsHost = false, clock = phoneClock }: TerminalProps) {
+export function Terminal({ link, target, onCustomizeKeys, onNeighbour, onBackToChat, questions, onOpenFile, followsHost = false }: TerminalProps) {
   const say = strings.terminal;
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const engine = useEngine();
   const focused = useIsFocused();
-  const { data } = useAccount();
+  const { data, clock } = useAccount();
   const keepAwake = usePhoneData((values) => values.preference("keepScreenOn"));
   const line = usePhoneData((values) => values.preference("terminalInputMode")) === "line";
   const chosenSize = usePhoneData((values) => values.preference("terminalFontSize"));

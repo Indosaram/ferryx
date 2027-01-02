@@ -64,12 +64,12 @@ async function tap(name: string) {
 describe("opening", () => {
   it("attaches to the run of its session, tells the size and shows the screen", async () => {
     const t = await opened({ attach: false });
-    screen.getByText(say.connecting);
+    screen.getByLabelText(say.connecting);
     expect(t.socket().path).toContain("/api/v1/terminal/one?daemonEpoch=7&render=grid");
     await t.say({ type: "attached", generation: 1, endSequence: "4", target: { sessionId: "one", daemonEpoch: "7" } }, GRID);
     expect(shown.frames).toEqual([GRID]);
     expect(t.sent("resize")).toEqual([{ type: "resize", cols: 50, rows: 30, generation: 1 }]);
-    expect(screen.queryByText(say.connecting)).toBeNull();
+    expect(screen.queryByLabelText(say.connecting)).toBeNull();
     expect(shown.calls).not.toContain("focus");
   });
 
@@ -192,7 +192,7 @@ describe("keys", () => {
     const t = await opened();
     await tap(dock.more);
     for (const name of ["|", dock.swipe.PgUp, "Ctrl+Z", "Shift+Tab"]) await tap(name);
-    await tap("Agent Q&A");
+    await tap("Agent / Q&A");
     await tap("/answer");
     await t.phone.settled();
     expect(t.written()).toMatch(/^\|\u001b\[5~\u001a\u001b\[Z\/answer/);
@@ -323,14 +323,14 @@ describe("text that was not sent", () => {
 describe("paste", () => {
   it("is cleaned, and marked for a program that asked for that", async () => {
     const t = await opened();
-    shown.clipboard = "a\u001b[201~b\nc";
+    shown.clipboard = "a\u001b[201~b";
     await t.menu(say.menu.paste);
-    expect(t.written()).not.toContain("\u001b");
+    expect(t.written()).toBe("a [201~b");
     await t.does(() => shown.props.onModes?.(event({ bracketedPaste: true, search: true })));
     await tap(dock.more);
     await tap(dock.paste);
     await t.phone.settled();
-    expect(t.written().slice(t.written().indexOf("\u001b"))).toMatch(/^\u001b\[200~a.*b[\n\r]c\u001b\[201~$/s);
+    expect(t.written()).toBe("a [201~b\u001b[200~a [201~b\u001b[201~");
   });
 
   it("with nothing to paste says so", async () => {
