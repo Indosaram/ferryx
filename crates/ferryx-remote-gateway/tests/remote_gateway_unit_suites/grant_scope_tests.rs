@@ -176,8 +176,9 @@ fn install_apns(state: &RemoteGatewayState) {
     let key = jwt_simple::algorithms::ES256KeyPair::generate()
         .to_pem()
         .expect("key");
-    state.push.install_apns_for_test(Arc::new(
-        crate::remote::apns::ApnsSender::for_test(
+    state
+        .push
+        .install_apns_for_test(Arc::new(crate::remote::apns::ApnsSender::for_test(
             crate::remote::apns::ApnsCredentials::for_test(key, "HLC2K69Y8G", "5DUM8WPB4C"),
             "com.ferryx.mobile".to_string(),
             reqwest::Client::builder()
@@ -186,8 +187,7 @@ fn install_apns(state: &RemoteGatewayState) {
                 .build()
                 .expect("client"),
             "http://127.0.0.1:9".to_string(),
-        ),
-    ));
+        )));
 }
 
 fn subscribe(state: &RemoteGatewayState, device_id: &str, token: &str) {
@@ -315,7 +315,10 @@ async fn an_already_subscribed_scoped_device_is_pushed_only_what_its_grant_cover
     );
 
     // A batched decision names only granted sessions: only those have anything to withdraw.
-    assert_eq!(decide(&["local:batch-in", "local:batch-out"], "d3").await, 2);
+    assert_eq!(
+        decide(&["local:batch-in", "local:batch-out"], "d3").await,
+        2
+    );
     assert_eq!(state.acknowledge_push("local:batch-out").await, 1);
     assert_eq!(state.acknowledge_push("local:batch-in").await, 2);
 }
@@ -345,7 +348,11 @@ async fn alerts_held_before_scoping_are_filtered_when_they_flush() {
     let flush_at = now + Duration::from_secs(31);
     for (token, sent) in [("a", 0), ("b", 1)] {
         let key = format!("apns:{}", token.repeat(64));
-        assert_eq!(state.flush_alert_batch(&key, flush_at).await, sent, "{token}");
+        assert_eq!(
+            state.flush_alert_batch(&key, flush_at).await,
+            sent,
+            "{token}"
+        );
     }
 }
 
