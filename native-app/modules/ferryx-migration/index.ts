@@ -2,7 +2,7 @@
 // themes. The store and its rules are in crates/ferryx-mobile-ffi/src/upgrade_store.
 export { migrate, type Migration, type MigrationChoice, type MigrationNotice } from "./src/migrate";
 export {
-  type AccountSession, type ChatTexts, type Draft, type DraftTarget, type PairedComputer, type PendingSignIn, PhoneData, type PhoneDataOptions,
+  type AccountSession, type ChatTexts, type Draft, type DraftTarget, type LastTarget, type PairedComputer, type PendingSignIn, PhoneData, type PhoneDataOptions,
   type Preferences, type SavedHost,
 } from "./src/phoneData";
 export { readOldOrigin } from "./src/oldOrigin";

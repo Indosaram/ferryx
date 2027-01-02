@@ -206,7 +206,3 @@ export function resetTailscaleDiscoveryForTests(): void {
   publishingInventory = false;
   publish(initialState);
 }
-
-export function isTailscaleProvisioned(target: SshTargetSummary | undefined): boolean {
-  return Boolean(target?.reachable && target.helper === "installed" && !target.diagnostic);
-}

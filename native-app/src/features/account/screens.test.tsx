@@ -34,7 +34,7 @@ test("the first screen of a phone without an account is the sign-in; the emailed
   jest.mocked(phone.service.pollLogin).mockResolvedValue(approved);
   await phone.pass(POLL_MS);
   expect(screen.queryByTestId("check-email")).toBeNull();
-  expect(screen.getByTestId("machines")).toBeTruthy();
+  expect(phone.navigation.getCurrentRoute()?.name).toBe("Home");
   expect(phone.data.session()).toMatchObject({ token: "account-2", origin: RELAY });
   expect(phone.data.accountEmail()).toBe("me@example.com");
 });
@@ -48,7 +48,7 @@ test("an app that the system ended opens where the person left it, and the confi
   expect(screen.getByTestId("check-email")).toBeTruthy();
   jest.mocked(phone.service.pollLogin).mockResolvedValue(approved);
   await phone.pass(POLL_MS);
-  expect(screen.getByTestId("machines")).toBeTruthy();
+  expect(phone.navigation.getCurrentRoute()?.name).toBe("Home");
   expect([...phone.kept.values()].join()).not.toContain("handle-1");
 });
 
@@ -75,9 +75,9 @@ test("a link that ran out is replaced from the same screen", async () => {
 });
 
 test("without an account the paired computers stay within reach", async () => {
-  await openPhone({ stored: PAIRED });
+  const phone = await openPhone({ stored: PAIRED });
   await press("paired-computers");
-  expect(screen.getByTestId("machines")).toBeTruthy();
+  expect(phone.navigation.getCurrentRoute()?.name).toBe("Home");
 });
 
 test("a session the service revoked asks for one sign-in and keeps drafts and paired computers", async () => {
@@ -87,7 +87,7 @@ test("a session the service revoked asks for one sign-in and keeps drafts and pa
   });
   expect(screen.getAllByTestId("sign-in")).toHaveLength(1);
   expect(screen.getAllByText(strings.connection.signedOut)).toHaveLength(1);
-  expect(screen.queryByTestId("machines")).toBeNull();
+  expect(phone.navigation.getCurrentRoute()?.name).not.toBe("Home");
   await phone.pass(120_000);
   expect(screen.getAllByTestId("sign-in")).toHaveLength(1);
   expect(Alert.alert).not.toHaveBeenCalled();
@@ -187,7 +187,7 @@ describe("the plan limit", () => {
     jest.mocked(phone.service.computers).mockResolvedValue([computer("studio")]);
     await press("plan-retry");
     await phone.settled();
-    expect(screen.getByTestId("machines")).toBeTruthy();
+    expect(phone.navigation.getCurrentRoute()?.name).toBe("Home");
   });
 
   test("Android opens the prices in the browser", async () => {

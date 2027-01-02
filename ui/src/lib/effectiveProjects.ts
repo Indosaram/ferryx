@@ -1,3 +1,4 @@
+import type { AccountProjectUnavailable } from "./accountProjectIdentity";
 import { getMigratedItem, PROJECTS_STORAGE_KEY } from "./storageKeys";
 import type { RegisteredProject } from "./tauri";
 
@@ -70,3 +71,14 @@ export const ACCOUNT_PLACEHOLDER_PREFIX = "account:";
 export function isAccountPlaceholderWorkspaceId(workspaceId: string | null | undefined): boolean {
   return typeof workspaceId === "string" && workspaceId.startsWith(ACCOUNT_PLACEHOLDER_PREFIX);
 }
+
+/** The text a placeholder row shows through the sidebar's listing-failure slot. */
+export const ACCOUNT_PLACEHOLDER_REASONS: Record<AccountProjectUnavailable, string> = {
+  notOnThisMachine: "No longer registered on this machine",
+  notRead: "This machine's project list could not be read",
+  serviceTooOld: "This machine's background service needs an update",
+  notPaired: "Its machine is not paired with this desktop",
+  machineOffline: "Its machine is offline",
+  pendingInventory: "Waiting for its machine's project list",
+  notOnHost: "Its machine no longer lists this project",
+};

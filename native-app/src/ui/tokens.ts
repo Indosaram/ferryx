@@ -8,6 +8,9 @@ export const radius = { control: 12, card: 20 } as const;
 export const TOUCH = ios ? 44 : 48;
 /** Reading width on tablets; lists and forms stay centered in wider windows. */
 export const CONTENT_WIDTH = 680;
+/** From this width on a list stays beside what it opens: tablets, also in portrait, and no phone in landscape. */
+export const WIDE = 744;
+export const SIDEBAR_WIDTH = 340;
 /** Text this much larger than normal puts side-by-side content on separate lines. */
 export const LARGE_TEXT = 1.35;
 

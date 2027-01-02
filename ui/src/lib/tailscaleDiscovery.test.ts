@@ -4,7 +4,8 @@ const mocks = vi.hoisted(() => ({ invoke: vi.fn(), isTauri: vi.fn(() => true) })
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => mocks.invoke(...args), isTauri: () => mocks.isTauri() }));
 
 import { mergeTailscaleSshHosts, resetSshHostsCache, subscribeSshHosts, type SshHost } from "./sshHosts";
-import { getTailscaleDiscoverySnapshot, isTailscaleProvisioned, resetTailscaleDiscoveryForTests, startTailscaleDiscovery, subscribeTailscaleDiscovery, syncTailscaleMachines } from "./tailscaleDiscovery";
+import { isTailscaleProvisioned } from "./machineStatus";
+import { getTailscaleDiscoverySnapshot, resetTailscaleDiscoveryForTests, startTailscaleDiscovery, subscribeTailscaleDiscovery, syncTailscaleMachines } from "./tailscaleDiscovery";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;

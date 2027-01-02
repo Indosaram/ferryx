@@ -12,6 +12,8 @@ ferryx-attach-core = { path = "../../../../crates/ferryx-attach-core" }
 ferryx-mobile-ffi = { path = "../../../../crates/ferryx-mobile-ffi" }
 # The daemon's own WebRTC driver.
 ferryx-remote-direct = { path = "../../../../crates/ferryx-remote-direct" }
+# The daemon's own side of a shared tunnel.
+ferryx-remote-core = { path = "../../../../crates/ferryx-remote-core" }
 str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypto"] }
 tokio = { version = "1.53", features = ["full"] }
 tokio-tungstenite = "0.29.0"

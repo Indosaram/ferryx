@@ -3,7 +3,7 @@
 import type { WorktreeOrder } from "../../lib/sidebarPersistence";
 import type { RegisteredProject } from "../../lib/tauri";
 import { worktreeIdentity, type Worktree } from "../../lib/types";
-import { wireWorktreeKey } from "../../state/layoutSync";
+import { wireWorktreeKey } from "../../lib/worktreeWireKey";
 import { applyWorktreeOrder, worktreeSortableId } from "./sidebarRows";
 
 export type OwnerOrders = Readonly<Record<string, readonly string[]>>;

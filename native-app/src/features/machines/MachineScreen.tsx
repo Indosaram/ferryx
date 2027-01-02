@@ -8,7 +8,7 @@ import { ConnectionStrip } from "../../connection/ConnectionStrip";
 import type { Link } from "../../connection/link";
 import type { Target } from "../../connection/types";
 import { strings } from "../../strings";
-import { EmptyState, type HeaderAction, headerActions, Row, RowGroup, Screen } from "../../ui";
+import { EmptyState, type HeaderAction, headerActions, Row, RowGroup, space } from "../../ui";
 import { useAccount } from "../account/AccountProvider";
 import { lastSeen, statusOf, systemOf } from "./describe";
 import { useMachine, useRoster } from "./MachinesProvider";
@@ -16,13 +16,13 @@ import { askRemove } from "./MachinesScreen";
 import type { Machine } from "./machine";
 import type { MachineParams } from "./screens";
 
-/** What the screen of an open computer shows: its worktrees and sessions come with plan todo 13. */
+/** What the screen of an open computer shows. */
 export type MachineContent = ComponentType<{ target: Target; link: Link | null; machine: Machine }>;
 
-type Props = NativeStackScreenProps<MachineParams, "Machine"> & { Content?: MachineContent };
+type Props = NativeStackScreenProps<MachineParams, "Machine"> & { Content: MachineContent };
 
 /** One computer: what stops its connection, or what is on it. */
-export function MachineScreen({ navigation, route, Content = MachineOverview }: Props) {
+export function MachineScreen({ navigation, route, Content }: Props) {
   const roster = useRoster();
   const machine = useMachine(route.params.machine);
   const say = strings.machines;
@@ -77,7 +77,8 @@ function OpenMachine({ machine, target, navigation, Content }: Pick<Props, "navi
   );
 }
 
-function MachineOverview({ machine, target }: { machine: Machine; target: Target }) {
+/** The computer itself: its state, its agents, and the ways to its resources and connection. */
+export function MachineSummary({ machine, target }: { machine: Machine; target: Target }) {
   const navigation = useNavigation<NavigationProp<MachineParams>>();
   const say = strings.machines;
   const { agents } = machine;
@@ -85,7 +86,7 @@ function MachineOverview({ machine, target }: { machine: Machine; target: Target
   const system = systemOf(machine.platform);
   const seen = status.kind === "offline" ? lastSeen(machine.lastSeenAt) : undefined;
   return (
-    <Screen testID="machine">
+    <View style={styles.summary}>
       <RowGroup>
         <Row testID="machine-state" icon="computer" title={target.name} detail={[system, seen].filter(Boolean).join(" · ") || undefined} status={status} />
       </RowGroup>
@@ -97,8 +98,8 @@ function MachineOverview({ machine, target }: { machine: Machine; target: Target
         <Row testID="open-tools" icon="settings" title={say.tools} opens onPress={() => navigation.navigate("MachineTools", { machine: machine.key })} />
         <Row testID="open-details" icon="link" title={say.details} opens onPress={() => navigation.navigate("ConnectionDetails", { machine: machine.key })} />
       </RowGroup>
-    </Screen>
+    </View>
   );
 }
 
-const styles = StyleSheet.create({ fill: { flex: 1 } });
+const styles = StyleSheet.create({ fill: { flex: 1 }, summary: { gap: space.xl, paddingVertical: space.l } });

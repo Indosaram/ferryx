@@ -1,10 +1,16 @@
 const path = require("node:path");
 const { getDefaultConfig } = require("expo/metro-config");
+const { writeSymbolFont } = require("./scripts/symbol-font.cjs");
+
+writeSymbolFont();
 
 const config = getDefaultConfig(__dirname);
-// src/ui/theme/engine.js uses the theme code of the desktop app, src/features/chat the chat model of
-// today's phone app, and src/connection/wire the shared protocol code. Files out there find packages here.
+// src/ui/theme/engine.js uses the theme code of the desktop app, src/features/worktrees/shared.js its
+// worktree list, the file, browser and chat features the protocols and models of ui/src/remote, and src/connection/wire the shared protocol code. Files out there find packages here.
 config.watchFolders = [...config.watchFolders, path.join(__dirname, "../ui/src"), path.join(__dirname, "../packages/remote-core/src")];
 config.resolver.nodeModulesPaths = [path.join(__dirname, "node_modules")];
+// A hook out there must use the React of this app, also where ui/node_modules has its own.
+config.resolver.resolveRequest = (context, name, platform) =>
+  context.resolveRequest(name === "react" || name.startsWith("react/") ? { ...context, originModulePath: __filename } : context, name, platform);
 
 module.exports = config;

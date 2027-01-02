@@ -40,6 +40,15 @@ export type DraftTarget = { hostId: string; threadId?: string } & ({ sessionId: 
 /** Attachments stay as the composer wrote them. */
 export type Draft = { text: string; attachments: readonly unknown[] };
 
+/** The session that was open last on this phone. */
+export type LastTarget = {
+  readonly machineId: string;
+  readonly workspaceId: string;
+  readonly worktreeSlug: string | null;
+  readonly worktreeLabel: string | null;
+  readonly sessionId: string | null;
+};
+
 const TOKEN_KEY = "ferryx_remote_token_account";
 const TOKEN_ORIGIN_KEY = "ferryx.account.tokenOrigin";
 const IDENTITY_KEY = "ferryx.account.identity";
@@ -63,6 +72,8 @@ const DRAFT_PREFIXES = [
 ];
 const STASH_KEY = "ferryx.chat.composerStash:v1";
 const DRAFT_OWNER_KEY = "ferryx.chatDrafts.account";
+
+const LAST_TARGET_PREFIX = "ferryx.account.last_target.";
 
 const HOSTS_KEY = "ferryx_remote_hosts";
 const HOST_TOKEN_PREFIX = "ferryx_remote_token_";
@@ -98,6 +109,8 @@ const PREFERENCES = {
     read: (stored) => listOf(parse(stored)).filter((id): id is string => typeof id === "string"),
     write: JSON.stringify,
   } as Codec<string[]>,
+  /** Filters, order and closed projects of the worktree list, as features/home writes them. */
+  homeView: text("ferryx.native.homeView.v1"),
   preferredHarness: text("ferryx.mobile.preferredHarness.v1"),
   preferredEffort: text("ferryx.mobile.preferredEffort.v1"),
   preferredPermissionMode: text("ferryx.mobile.preferredPermissionMode.v1"),
@@ -365,6 +378,27 @@ export class PhoneData {
     set: async (changes) => this.storage.set(Object.fromEntries(Object.entries(changes).map(([key, value]) => [unsent(key), value]))),
   };
 
+  /** Of the account service in use. The previous app kept one for the account and one for its session. */
+  lastTarget(): LastTarget | null {
+    const suffixes = this.storage.keys(LAST_TARGET_PREFIX).filter((key) => key.includes(`.${encodeURIComponent(this.accountOrigin())}.`));
+    const own = this.lastTargetKey();
+    for (const key of [own, ...suffixes.filter((other) => other !== own)]) {
+      const target = targetOf(this.storage.get(key));
+      if (target) return target;
+    }
+    return null;
+  }
+
+  setLastTarget(target: LastTarget): void {
+    const own = this.lastTargetKey();
+    const old = this.storage.keys(LAST_TARGET_PREFIX).filter((key) => key !== own);
+    this.keep("The last session", { ...gone(old), [own]: JSON.stringify(target) });
+  }
+
+  private lastTargetKey(): string {
+    return `${LAST_TARGET_PREFIX}v3.${encodeURIComponent(this.accountOrigin())}.phone`;
+  }
+
   private installationId(): string | null {
     for (const key of INSTALLATION_KEYS) {
       const id = this.storage.get(key)?.trim();
@@ -520,6 +554,14 @@ function texts<Name extends string>(row: Row, names: Name[]): { [Key in Name]?: 
 const gone = (keys: readonly string[]) => Object.fromEntries(keys.map((key) => [key, null])) as Record<string, null>;
 const warn = (what: string) => (error: unknown) => console.warn(`${what} could not be saved`, storeErrorName(error));
 const textOf = (value: unknown): string | null => (typeof value === "string" && value !== "" ? value : null);
+/** The previous app may have written the value with a mark of its own around it. */
+function targetOf(stored: string | null): LastTarget | null {
+  const outer = recordOf(parse(stored));
+  const target = outer?.accountCacheIntent === 1 ? recordOf(parse(textOf(outer.value))) : outer;
+  const [machineId, workspaceId] = [textOf(target?.machineId), textOf(target?.workspaceId)];
+  if (!target || !machineId || !workspaceId) return null;
+  return { machineId, workspaceId, worktreeSlug: textOf(target.worktreeSlug), worktreeLabel: textOf(target.worktreeLabel), sessionId: textOf(target.sessionId) };
+}
 const listOf = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 const recordOf = (value: unknown): Row | null => (value && typeof value === "object" && !Array.isArray(value) ? (value as Row) : null);
 
