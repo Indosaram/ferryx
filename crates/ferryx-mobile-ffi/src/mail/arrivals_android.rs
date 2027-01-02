@@ -1,6 +1,7 @@
 //! [`super::arrivals`] over `MailNoticeBridge.showNew`, which keeps the announced keys.
 
-use jni::objects::JValue;
+use jni::objects::{JClass, JValue, JValueOwned};
+use jni::JNIEnv;
 
 use super::arrivals::{fallback_id, notification_key, ArrivalSink};
 
@@ -8,14 +9,21 @@ pub(super) struct Sink;
 
 const BRIDGE: &str = "com.ferryx.mobile.MailNoticeBridge";
 
-/// Calls a bridge method that takes the context and one identifier.
-fn with_id(method: &str, id: &str) -> Result<(), String> {
+/// Calls a bridge method that takes the context and one identifier. Each caller writes the name and
+/// the signature out, so that a release build can check them (`jniChecks.js`).
+fn with_id(
+    id: &str,
+    method: impl for<'local> FnOnce(
+        &mut JNIEnv<'local>,
+        &JClass<'local>,
+        &[JValue],
+    ) -> jni::errors::Result<JValueOwned<'local>>,
+) -> Result<(), String> {
     crate::push::android::with_app_class(BRIDGE, |env, class, context| {
         let id = env.new_string(id)?;
-        env.call_static_method(
+        method(
+            env,
             class,
-            method,
-            "(Landroid/content/Context;Ljava/lang/String;)V",
             &[JValue::Object(context), JValue::Object(&id)],
         )?
         .v()
@@ -25,11 +33,25 @@ fn with_id(method: &str, id: &str) -> Result<(), String> {
 
 /// The generic "new mail" alert of a failed sync.
 pub(crate) fn show_fallback(id: &str) -> Result<(), String> {
-    with_id("showFallback", id)
+    with_id(id, |env, class, arguments| {
+        env.call_static_method(
+            class,
+            "showFallback",
+            "(Landroid/content/Context;Ljava/lang/String;)V",
+            arguments,
+        )
+    })
 }
 
 pub(crate) fn remove(id: &str) -> Result<(), String> {
-    with_id("remove", id)
+    with_id(id, |env, class, arguments| {
+        env.call_static_method(
+            class,
+            "remove",
+            "(Landroid/content/Context;Ljava/lang/String;)V",
+            arguments,
+        )
+    })
 }
 
 /// Mail stored this long before the generic alert may still be what it stood for.
