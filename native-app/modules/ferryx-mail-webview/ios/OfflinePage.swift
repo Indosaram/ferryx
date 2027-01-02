@@ -9,6 +9,8 @@ final class OfflinePage: NSObject, WKNavigationDelegate {
   private var web: WKWebView?
   private var opened: CheckedContinuation<Void, Error>?
   private var work: CheckedContinuation<String, Error>?
+  /// The late end of work that was given up must not answer the work after it.
+  private var round = 0
 
   func run(_ input: String, timeoutMs: Int) async throws -> String {
     guard work == nil else { throw PageFailed("the offline page is busy") }
@@ -19,14 +21,16 @@ final class OfflinePage: NSObject, WKNavigationDelegate {
     defer { timeout.cancel() }
     return try await withCheckedThrowingContinuation { continuation in
       work = continuation
+      round += 1
+      let mine = round
       Task {
         do {
           let web = try await self.ready()
           let answer = try await web.callAsyncJavaScript("return ferryxMail.run(input)", arguments: ["input": input], contentWorld: .page)
           guard let text = answer as? String else { throw PageFailed("the message could not be prepared") }
-          self.finish(.success(text))
+          if mine == self.round { self.finish(.success(text)) }
         } catch {
-          self.finish(.failure(error))
+          if mine == self.round { self.finish(.failure(error)) }
         }
       }
     }

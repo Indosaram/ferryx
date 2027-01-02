@@ -52,14 +52,6 @@ enum Translator {
   }
 }
 
-extension Translated {
-  init(segments: [String], from: String) {
-    self.init()
-    self.segments = segments
-    self.from = from
-  }
-}
-
 /// The system gives a translation session only to a SwiftUI view on screen.
 @available(iOS 18.0, *)
 private struct TranslationWork: View {
