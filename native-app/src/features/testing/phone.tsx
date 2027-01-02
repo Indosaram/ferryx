@@ -2,6 +2,8 @@
 // state machine over an account service and computers that the test decides.
 import { createHash } from "node:crypto";
 
+import type { ReactElement } from "react";
+
 import { createNavigationContainerRef, NavigationContainer } from "@react-navigation/native";
 import type { NativeStackNavigationOptions } from "@react-navigation/native-stack";
 import { act, fireEvent, render, screen } from "@testing-library/react-native";
@@ -75,10 +77,12 @@ export type PhoneOptions = {
   /** Opens a connection to a computer; the default opens one that answers nothing. */
   open?: (target: Target) => Promise<LiveConnection>;
   notices?: string[];
+  /** What the app has around its screens, where a test is about it. */
+  around?: (screens: ReactElement) => ReactElement;
 };
 
 /** The app behind its start, as it is once the stored state was read. */
-export async function openPhone({ stored = {}, computers = [], service: given, open = async () => openComputer().connection, notices = [] }: PhoneOptions = {}) {
+export async function openPhone({ stored = {}, computers = [], service: given, open = async () => openComputer().connection, notices = [], around = (screens) => screens }: PhoneOptions = {}) {
   const kept = new Map(Object.entries({ "ferryx.remote.installation-id": "phone-1", ...stored }));
   const storage = new UpgradeStorage(
     {
@@ -118,7 +122,7 @@ export async function openPhone({ stored = {}, computers = [], service: given, o
           <AccountProvider data={data} service={service} clock={clock}>
             <MachinesProvider clock={clock}>
               <NavigationContainer ref={navigation}>
-                <RootStack notices={notices} />
+                {around(<RootStack notices={notices} />)}
               </NavigationContainer>
             </MachinesProvider>
           </AccountProvider>

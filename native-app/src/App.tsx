@@ -13,6 +13,7 @@ import { CoreFailureStack, RootStack } from "./navigation/RootStack";
 import { StartScreen } from "./start/StartScreen";
 import { usePhoneKey } from "./start/usePhoneKey";
 import { PhoneProvider, usePhoneStart } from "./start/usePhoneStart";
+import { VaultProvider } from "./vault/VaultProvider";
 import { createMemoryThemeStorage, navigationTheme, ThemeProvider, useTheme } from "./ui";
 
 /** Until the phone's own theme can be read. */
@@ -34,7 +35,9 @@ export function App() {
                   <AccountProvider data={phone.data}>
                     <MachinesProvider>
                       <Navigation>
-                        <RootStack notices={phone.notices} />
+                        <VaultProvider>
+                          <RootStack notices={phone.notices} />
+                        </VaultProvider>
                       </Navigation>
                     </MachinesProvider>
                   </AccountProvider>

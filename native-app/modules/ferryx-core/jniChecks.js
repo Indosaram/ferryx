@@ -12,7 +12,6 @@ const RUST = join(__dirname, "../../../crates/ferryx-mobile-ffi/src");
  * fails the build, and so does a listed class that the app holds.
  */
 const NOT_SHIPPED = {
-  "com.ferryx.mobile.BiometricSecretBridge": "biometric unlock",
   "com.ferryx.mobile.FcmTokenSource": "push",
   "com.ferryx.mobile.PushBridge": "push",
   "com.ferryx.mobile.MailAuthBridge": "mail sign-in",

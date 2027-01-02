@@ -9,6 +9,8 @@ const BACKGROUND = "#0a0a0a";
 const CAMERA_USE = "Ferryx uses the camera to scan the QR code of a computer you add. No picture is kept or sent.";
 const MICROPHONE_USE = "Ferryx does not record audio. Its connection library includes microphone support that stays off.";
 
+const FACE_ID_USE = "Ferryx uses Face ID to approve requests to your vault and to unlock the secrets you saved on this phone.";
+
 const VARIANTS = {
   // Installs beside the released app.
   development: { id: "com.ferryx.mobile.next", name: "Ferryx Next" },
@@ -76,6 +78,7 @@ export default function config(): ExpoConfig {
       infoPlist: {
         NSCameraUsageDescription: CAMERA_USE,
         NSMicrophoneUsageDescription: MICROPHONE_USE,
+        NSFaceIDUsageDescription: FACE_ID_USE,
         // Web views and players load the proxies of the app on 127.0.0.1, which have no certificate.
         NSAppTransportSecurity: { NSAllowsLocalNetworking: true },
       },

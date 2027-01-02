@@ -96,6 +96,15 @@ const PREFERENCES = {
   preferredHarness: text("ferryx.mobile.preferredHarness.v1"),
   preferredEffort: text("ferryx.mobile.preferredEffort.v1"),
   preferredPermissionMode: text("ferryx.mobile.preferredPermissionMode.v1"),
+  /** The public half of the key this phone approves vault requests with. The key itself is in the secret store. */
+  vaultApprover: {
+    key: "ferryx.vaultApprover",
+    read(stored) {
+      const { id, publicKey } = recordOf(parse(stored)) ?? {};
+      return textOf(id) && textOf(publicKey) ? { id, publicKey } : null;
+    },
+    write: (value) => value && JSON.stringify(value),
+  } as Codec<{ id: string; publicKey: string } | null>,
 };
 export type Preferences = { [Name in keyof typeof PREFERENCES]: ReturnType<(typeof PREFERENCES)[Name]["read"]> };
 

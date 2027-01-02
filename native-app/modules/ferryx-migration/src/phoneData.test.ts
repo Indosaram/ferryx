@@ -280,6 +280,15 @@ describe("paired computers", () => {
   });
 });
 
+it("keeps the approver of the previous app, and writes a new one as that app reads it", async () => {
+  const { data, kept } = await open({ "ferryx.vaultApprover": '{"id":"approver-1","publicKey":"key"}' });
+  expect(data.preference("vaultApprover")).toEqual({ id: "approver-1", publicKey: "key" });
+  await data.setPreference("vaultApprover", { id: "approver-2", publicKey: "other" });
+  expect(JSON.parse(kept.get("ferryx.vaultApprover")!)).toEqual({ id: "approver-2", publicKey: "other" });
+  await data.setPreference("vaultApprover", null);
+  expect([kept.has("ferryx.vaultApprover"), data.preference("vaultApprover")]).toEqual([false, null]);
+});
+
 it("reads and writes settings and drafts as the previous app does", async () => {
   const draft = `ferryx.chatDraft.${encodeURIComponent(JSON.stringify([ATTIC, "session:s1", ""]))}`;
   const { data, kept } = await open({

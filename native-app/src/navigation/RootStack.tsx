@@ -9,8 +9,9 @@ import { BuildInfoScreen } from "../screens/BuildInfoScreen";
 import { strings } from "../strings";
 import { Row, RowGroup, useStackOptions } from "../ui";
 import { type GalleryParams, useGalleryScreens } from "../ui/gallery/screens";
+import { useVaultScreens, type VaultParams } from "../vault/screens";
 
-export type RootStackParamList = GalleryParams & AccountParams & MachineParams;
+export type RootStackParamList = GalleryParams & AccountParams & MachineParams & VaultParams;
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
@@ -20,6 +21,7 @@ export function RootStack({ notices }: { notices: readonly string[] }) {
   const signIn = useSignInScreens(notices, <WithoutAccount />);
   const machines = useMachineScreens({ notices });
   const account = useAccountScreens();
+  const vault = useVaultScreens();
   const internal = useInternalScreens();
   return (
     <Stack.Navigator screenOptions={useStackOptions()}>
@@ -28,6 +30,7 @@ export function RootStack({ notices }: { notices: readonly string[] }) {
         {signedIn ? null : signIn}
         {machines}
         {signedIn ? account : null}
+        {vault}
         {internal}
       </Stack.Group>
     </Stack.Navigator>
@@ -66,6 +69,7 @@ function WithoutAccount() {
       {paired > 0 ? (
         <Row testID="paired-computers" icon="computer" title={say.signIn.pairedComputers} detail={say.signIn.pairedDetail(paired)} opens onPress={() => navigation.navigate("Machines")} />
       ) : null}
+      {paired > 0 ? <Row testID="open-secrets" icon="lock" title={strings.vault.secrets.title} opens onPress={() => navigation.navigate("Secrets")} /> : null}
       {internalBuild() ? <Row testID="open-build-info" icon="settings" title={say.buildInfo} opens onPress={() => navigation.navigate("BuildInfo")} /> : null}
     </RowGroup>
   );
