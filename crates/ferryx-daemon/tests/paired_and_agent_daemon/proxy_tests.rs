@@ -1385,3 +1385,206 @@ async fn a_pane_is_told_of_missing_output_only_when_some_is_missing() {
         );
     }
 }
+
+const TAKE_BACK_BOUND: Duration = Duration::from_secs(20);
+
+/// Reads a proxy's frames until its pane has printed `marker`.
+async fn receive_until_printed(
+    proxy: &mut Proxy,
+    output: &mut tokio::sync::broadcast::Receiver<crate::terminal::output_hub::OutputChunk>,
+    printed: &mut Vec<u8>,
+    marker: &str,
+) {
+    tokio::time::timeout(TAKE_BACK_BOUND, async {
+        while !String::from_utf8_lossy(printed).contains(marker) {
+            proxy.receive().await.expect("frame from the owner");
+            while let Ok(chunk) = output.try_recv() {
+                printed.extend_from_slice(&chunk.bytes);
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "never printed {marker:?}: {:?}",
+            String::from_utf8_lossy(printed)
+        )
+    });
+}
+
+/// Takes the pane over the way the pane's actor does when its user asks for it.
+async fn take_over(proxy: &mut Proxy) {
+    let refused = tokio::time::timeout(TAKE_BACK_BOUND, proxy.recover())
+        .await
+        .expect("bounded attach")
+        .expect_err("another device holds the terminal");
+    proxy.recovery_failed(&refused);
+    assert!(proxy.arm_takeover(), "no take-over offered: {refused:?}");
+    tokio::time::timeout(TAKE_BACK_BOUND, proxy.recover())
+        .await
+        .expect("bounded attach")
+        .expect("take over");
+}
+
+/// A desktop that takes a terminal back gives it its own size, through the owner's real gateway:
+/// the program there draws again at the width the user now looks at. The phone left it narrow, and
+/// the owner's desktop had sized it, so a resize marked as a mere reattach would be ignored.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_take_back_gives_the_terminal_the_size_of_the_desktop_that_took_it() {
+    use crate::remote::auth::{DeviceAccessScope, DevicePermission};
+    use tower::ServiceExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().to_path_buf();
+    let (owner, workspace, tokens) = crate::ipc::run_blocking(move || {
+        let project = path.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        crate::worktree::run_git(&project, &["init", "--quiet"]).unwrap();
+        let identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+        let commit = ["commit", "--allow-empty", "-m", "init"];
+        crate::worktree::run_git(&project, &[&identity[..], &commit[..]].concat()).unwrap();
+        let owner = Arc::new(crate::daemon::server::DaemonServer::new_with_paths(
+            Some(path.join("config")),
+            Some(path.join("auth")),
+        ));
+        let state = owner.remote_state().clone();
+        let workspace = state
+            .machine_services
+            .as_ref()
+            .unwrap()
+            .workspaces
+            .register_machine(project.to_str().unwrap())
+            .unwrap();
+        let tokens = ["desktop-b", "phone"].map(|name| {
+            let pin = state
+                .auth_manager
+                .issue_test_grant(DevicePermission::Control, DeviceAccessScope::Machine)
+                .unwrap();
+            state
+                .auth_manager
+                .exchange_pairing_code(&pin, name)
+                .unwrap()
+                .0
+        });
+        Ok((owner, workspace, tokens))
+    })
+    .await
+    .unwrap();
+    let state = owner.remote_state().clone();
+    let gateway = crate::remote::server::create_remote_router(state.clone());
+    let request = |method: &str, uri: &str, body: serde_json::Value| {
+        axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {}", tokens[0]))
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body.to_string()))
+            .unwrap()
+    };
+    let create = json!({"requestId": uuid::Uuid::new_v4().to_string(), "workspaceId": workspace,
+        "worktree": null, "inheritFromSessionId": null, "cwdRelative": null,
+        "cols": 80, "rows": 24, "startup": {"kind": "shell"}});
+    let response = gateway
+        .clone()
+        .oneshot(request("POST", "/api/v1/sessions", create))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201);
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    let created: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let target: m::RemoteTerminalTarget =
+        serde_json::from_value(created["target"].clone()).unwrap();
+
+    // The owner's desktop sized the terminal. The program in it says every size it is told.
+    let session = target.session_id.clone();
+    crate::daemon::session_service::daemon_sessions(
+        state.machine_services.as_ref().unwrap().sessions.as_ref(),
+    )
+    .record_desktop_geometry(&session, 124, 49);
+    owner
+        .terminal_service()
+        .write_input(
+            &session,
+            b"trap 'echo SIZE:$(stty size | tr \" \" x)' WINCH; echo AR''MED; while :; do sleep 0.1; done\r",
+        )
+        .unwrap();
+
+    let relay =
+        super::test_e2e_relay::MockE2eRelay::spawn(&target.machine_id, gateway.clone()).await;
+    let mut panes = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        let service = super::service::PairedHostService::open_test_loopback(
+            root.path().join(format!("viewer-{index}")),
+        );
+        let host = relay.pair_with(&service, token).await;
+        let hub = Arc::new(TerminalOutputHub::new(64 * 1024));
+        let proxy = Proxy::new(
+            Descriptor {
+                host_id: host.host_id,
+                generation: host.generation,
+                target: target.clone(),
+                after_sequence: None,
+            },
+            hub.clone(),
+        )
+        .unwrap();
+        let output = hub
+            .subscribe_with_sequence(proxy.id(), None)
+            .unwrap()
+            .receiver;
+        panes.push((service, proxy, output, Vec::new()));
+    }
+    let [(service_b, mut desktop, mut desktop_output, mut desktop_printed), (service_phone, mut phone, mut phone_output, mut phone_printed)] =
+        <[_; 2]>::try_from(panes).ok().unwrap();
+
+    desktop
+        .reattach(&MachineClient::new(), &service_b)
+        .await
+        .unwrap();
+    receive_until_printed(&mut desktop, &mut desktop_output, &mut desktop_printed, "ARMED").await;
+    let generation = desktop.controller().unwrap();
+    desktop.resize(generation, 124, 35).await.unwrap();
+    receive_until_printed(&mut desktop, &mut desktop_output, &mut desktop_printed, "SIZE:35x124")
+        .await;
+
+    // The phone takes the terminal and makes it narrow.
+    phone
+        .reattach(&MachineClient::new(), &service_phone)
+        .await
+        .expect_err("desktop B holds the terminal");
+    take_over(&mut phone).await;
+    let generation = phone.controller().unwrap();
+    phone.resize(generation, 55, 50).await.unwrap();
+    receive_until_printed(&mut phone, &mut phone_output, &mut phone_printed, "SIZE:50x55").await;
+
+    // Desktop B loses the terminal; its window changes meanwhile, and its user takes it back.
+    tokio::time::timeout(TAKE_BACK_BOUND, async {
+        while let Ok(None) = desktop.receive().await {}
+    })
+    .await
+    .expect("desktop B hears that it lost the terminal");
+    desktop.mark_disconnected();
+    desktop.remember_geometry(120, 36);
+    take_over(&mut desktop).await;
+    receive_until_printed(&mut desktop, &mut desktop_output, &mut desktop_printed, "SIZE:36x120")
+        .await;
+    assert_eq!(
+        owner
+            .terminal_service()
+            .get_session(&session)
+            .unwrap()
+            .get_size(),
+        (120, 36)
+    );
+
+    drop((desktop, phone));
+    relay.shutdown().await;
+    owner
+        .terminal_service()
+        .close_session(&session)
+        .await
+        .unwrap();
+}
