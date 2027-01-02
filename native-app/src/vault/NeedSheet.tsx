@@ -24,10 +24,13 @@ export function NeedSheet({ navigation, route }: NativeStackScreenProps<VaultPar
   // What is typed stays when the connection drops, or when the request ends meanwhile.
   const [approval, setApproval] = useState(waiting);
   if (waiting && !approval) setApproval(waiting);
+  const [keptVault, setKeptVault] = useState(vault);
+  if (vault && vault !== keptVault) setKeptVault(vault);
+  const activeVault = vault ?? keptVault;
   return (
     <Sheet title={say.title} scrolls onClose={navigation.goBack}>
-      {vault && approval?.kind.kind === "need" ? (
-        <NeedForm vault={vault} approval={approval} need={approval.kind} done={navigation.goBack} />
+      {activeVault && approval?.kind.kind === "need" ? (
+        <NeedForm vault={activeVault} approval={approval} need={approval.kind} done={navigation.goBack} />
       ) : (
         <EmptyState title={say.gone} />
       )}
