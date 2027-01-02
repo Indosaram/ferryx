@@ -10,7 +10,7 @@ interface Hit {
 
 /** Searches the whole document, page by page, and draws the page of a match before marking it. */
 export function pdfFinder(pages: readonly PdfPage[], show: (page: number) => Promise<void>): { find: NonNullable<View["find"]>; remark(): void } {
-  const words: Promise<string>[] = [];
+  const words: (Promise<string> | undefined)[] = [];
   let query = "";
   let hits: Hit[] = [];
   let index = 0;
@@ -22,7 +22,14 @@ export function pdfFinder(pages: readonly PdfPage[], show: (page: number) => Pro
     const wanted = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
     const found: Hit[] = [];
     for (const [at, page] of pages.entries()) {
-      const text = await (words[at] ??= page.words());
+      let text: string;
+      try {
+        text = await (words[at] ??= page.words());
+      } catch {
+        delete words[at];
+        if (mine !== search) return;
+        continue;
+      }
       if (mine !== search) return;
       const count = [...text.matchAll(wanted)].length;
       for (let nth = 0; nth < count; nth += 1) found.push({ page: at, nth });
