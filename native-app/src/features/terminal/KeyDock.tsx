@@ -17,7 +17,9 @@ export type DockActions = {
   readonly onSequence: (sequence: string) => void;
   readonly onInterrupt: () => void;
   readonly onPaste: () => void;
-  readonly onHideKeyboard: () => void;
+  readonly keyboardOpen: boolean;
+  /** Brings the keyboard, or puts it away. */
+  readonly onKeyboard: () => void;
 };
 
 export type KeyDockProps = DockActions & {
@@ -41,7 +43,7 @@ const shortened = (chord: string) => chord.replace("Shift+", "\u21e7").replace("
 
 /** The keys a phone's keyboard lacks. */
 export function KeyDock(props: KeyDockProps) {
-  const { onKey, onInterrupt, onHideKeyboard, config, expanded, onExpanded, line, onLine, compact, menu } = props;
+  const { onKey, onInterrupt, keyboardOpen, onKeyboard, config, expanded, onExpanded, line, onLine, compact, menu } = props;
   const say = strings.terminal.dock;
   const [pad, setPad] = useState(false);
   return (
@@ -62,7 +64,7 @@ export function KeyDock(props: KeyDockProps) {
           {ARROWS.map(([arrow, icon]) => <ArrowKey key={arrow} arrow={arrow} icon={icon} onKey={onKey} />)}
           <DockKey label={say.backspace} icon="backspace" repeats style={styles.fill} onPress={() => onKey("Backspace")} />
           <DockKey label={say.enter} icon="enter" style={styles.fill} onPress={() => onKey("Enter")} />
-          <DockKey label={say.hideKeyboard} icon="hideKeyboard" style={styles.fill} onPress={onHideKeyboard} />
+          <DockKey label={keyboardOpen ? say.hideKeyboard : strings.terminal.menu.showKeyboard} icon={keyboardOpen ? "hideKeyboard" : "keyboard"} style={styles.fill} onPress={onKeyboard} />
           <MenuButton testID="terminal-options" label={strings.terminal.options} actions={menu} />
         </View>
       )}

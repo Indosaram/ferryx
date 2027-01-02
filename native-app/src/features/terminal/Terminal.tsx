@@ -75,6 +75,8 @@ export function Terminal({ link, target, onCustomizeKeys, onNeighbour, onBackToC
   const [hasScreen, setHasScreen] = useState(false);
   const [screens, setScreens] = useState(0);
   const keyboard = useKeyboard();
+  // A phone has no room for the terminal beside both the keyboard and every key of the dock.
+  useEffect(() => { if (keyboard.open) setDock((now) => (now === "all" ? "keys" : now)); }, [keyboard.open]);
 
   const handlers = useRef<SessionHandlers>({ onGrid() {}, onSearch() {}, onReady() {} });
   const { session, view, fit, send } = useTerminalSession(link, target, handlers, clock, followsHost);
@@ -181,7 +183,8 @@ export function Terminal({ link, target, onCustomizeKeys, onNeighbour, onBackToC
   const copyText = (text: string) => void device.copy(text).then(() => haptic("success"));
   const keys = {
     modifiers: modifiers.shown, onModifiers: setModifiers, onKey: press, onSequence: write,
-    onInterrupt: () => write(INTERRUPT), onPaste: () => void pasteClipboard(), onHideKeyboard: hideKeyboard,
+    onInterrupt: () => write(INTERRUPT), onPaste: () => void pasteClipboard(), 
+    keyboardOpen: keyboard.open, onKeyboard: keyboard.open ? hideKeyboard : showKeyboard,
   };
 
   return (
@@ -247,7 +250,10 @@ export function Terminal({ link, target, onCustomizeKeys, onNeighbour, onBackToC
           onPack={(activePackId) => void saveConfig((now) => ({ ...now, activePackId }))}
           onCustomize={onCustomizeKeys}
           expanded={dock === "all"}
-          onExpanded={(all) => setDock(all ? "all" : "keys")}
+          onExpanded={(all) => {
+            if (all) hideKeyboard();
+            setDock(all ? "all" : "keys");
+          }}
           onMini={() => setDock("mini")}
           line={line}
           onLine={(on) => store("terminalInputMode", on ? "line" : "direct")}

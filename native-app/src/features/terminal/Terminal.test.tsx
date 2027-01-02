@@ -1,6 +1,7 @@
 import { act, fireEvent, screen } from "@testing-library/react-native";
 import { selectionAsync } from "expo-haptics";
 import { Linking } from "react-native";
+import { KeyboardEvents } from "react-native-keyboard-controller";
 
 import { event, shown } from "../../../modules/ferryx-terminal/testing";
 import { strings } from "../../strings";
@@ -285,8 +286,20 @@ describe("keys", () => {
     expect(t.written()).toBe("\r");
   });
 
-  it("the keyboard can be hidden", async () => {
-    await opened();
+  it("one key brings the keyboard and puts it away, and it never shares the screen with every key", async () => {
+    const keyboard = new Map<string, (event: { height: number }) => void>();
+    jest.spyOn(KeyboardEvents, "addListener").mockImplementation((name, listener) => {
+      keyboard.set(name, listener as (event: { height: number }) => void);
+      return { remove: () => undefined } as ReturnType<typeof KeyboardEvents.addListener>;
+    });
+    const t = await opened();
+    await tap(dock.more);
+    expect(shown.calls).toContain("blur");
+    shown.calls.length = 0;
+    await tap(say.menu.showKeyboard);
+    expect(shown.calls).toContain("focus");
+    await t.does(() => keyboard.get("keyboardWillShow")?.({ height: 300 }));
+    expect(screen.queryByLabelText(dock.customize)).toBeNull();
     await tap(dock.hideKeyboard);
     expect(shown.calls).toContain("blur");
   });

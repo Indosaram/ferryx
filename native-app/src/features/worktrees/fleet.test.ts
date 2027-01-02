@@ -144,6 +144,7 @@ test("a computer that drops out keeps its list and leaves the others alone", asy
 test("the sessions are read again while the list is on the screen, and not in the background", async () => {
   const studio = worktreeComputer();
   const phone = await ready({ studio });
+  await phone.pass(1_000);
   const before = studio.count("/api/v1/sessions");
   const stop = phone.fleet.watch();
   await settle();
