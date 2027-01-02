@@ -43,16 +43,19 @@ async function opened({ routes = {}, sessions = [agent("one"), agent("two")], at
   const socket = () => sockets.at(-1)!;
   const sent = (type: string) => socket().sent.map((text) => (text.startsWith("{") ? JSON.parse(text) : { type: "write", data: text })).filter((message) => message.type === type);
   const written = () => sent("write").map(({ data }) => data).join("");
-  await fireEvent(screen.getByTestId("terminal"), "layout", { nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 500 } } });
-  await act(async () => shown.props.onGeometryChange?.(event({ cols: 50, rows: 30 })));
-  await phone.settled();
+  const measured = async () => {
+    await fireEvent(screen.getByTestId("terminal"), "layout", { nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 500 } } });
+    await act(async () => shown.props.onGeometryChange?.(event({ cols: 50, rows: 30 })));
+    await phone.settled();
+  };
+  await measured();
   const say_ = async (...messages: (object | string)[]) => {
     await act(async () => messages.forEach((message) => socket().say(message)));
     await phone.settled();
   };
   if (attach) await say_({ type: "attached", generation: 1, endSequence: "4", target: { sessionId: "one", daemonEpoch: "7" } }, GRID);
   return {
-    phone, studio, socket, sent, written, say: say_,
+    phone, studio, socket, sent, written, measured, say: say_,
     async type(data: string) {
       await act(async () => shown.props.onInput(event({ data, timeStamp: 0, written: false })));
       await phone.settled();
@@ -422,6 +425,38 @@ describe("the screens around it", () => {
     screen.getByText(strings.sessions.position(2, 2));
   });
 
+  it("a daemon that restores its terminals is waited for", async () => {
+    const t = await opened();
+    t.studio.has.sessions = [agent("one", { continuity: { state: "restoring", owned: true } }), agent("two")];
+    await t.does(() => t.studio.subscribed("restart"));
+    screen.getByLabelText(strings.sessions.restoring);
+    t.studio.has.sessions = [agent("one", { continuity: { state: "restored", owned: true } }), agent("two")];
+    await t.does(() => t.studio.subscribed("restart"));
+    screen.getByTestId("restored");
+  });
+
+  it("the list of terminals opens the one that is chosen", async () => {
+    const t = await opened();
+    await fireEvent.press(screen.getByTestId("session-switcher"));
+    await openRow("open:two");
+    await t.phone.settled();
+    screen.getByText(strings.sessions.position(2, 2));
+    await t.measured();
+    expect(t.socket().path).toContain("/api/v1/terminal/two?");
+  });
+
+  it("a new terminal is made from the list and opened", async () => {
+    const sessions = [agent("one"), agent("two")];
+    const t = await opened({ sessions, routes: { "POST /api/v1/sessions": () => {
+      t.studio.has.sessions = [...sessions, session("three", "app", "login")];
+      return answer(session("three", "app", "login"), 201);
+    } } });
+    await fireEvent.press(screen.getByTestId("session-switcher"));
+    await openRow("new-terminal");
+    await t.phone.settled();
+    expect(t.phone.navigation.getCurrentRoute()?.params).toMatchObject({ sessionId: "three" });
+  });
+
   it("the bar says which terminal of how many it is", async () => {
     await opened({ sessions: [agent("one"), agent("two"), agent("three")] });
     screen.getByText(strings.sessions.position(1, 3));
@@ -593,36 +628,5 @@ describe("options", () => {
     shown.matches = [];
     await t.say(GRID);
     screen.getByText(say.find.none);
-  });
-
-  it("a daemon that restores its terminals is waited for", async () => {
-    const t = await opened();
-    t.studio.has.sessions = [agent("one", { continuity: { state: "restoring", owned: true } }), agent("two")];
-    await t.does(() => t.studio.subscribed("restart"));
-    screen.getByLabelText(strings.sessions.restoring);
-    t.studio.has.sessions = [agent("one", { continuity: { state: "restored", owned: true } }), agent("two")];
-    await t.does(() => t.studio.subscribed("restart"));
-    screen.getByTestId("restored");
-  });
-
-  it("the list of terminals opens the one that is chosen", async () => {
-    const t = await opened();
-    await fireEvent.press(screen.getByTestId("session-switcher"));
-    await openRow("open:two");
-    await t.phone.settled();
-    screen.getByText(strings.sessions.position(2, 2));
-    expect(t.socket().path).toContain("/api/v1/terminal/two?");
-  });
-
-  it("a new terminal is made from the list and opened", async () => {
-    const sessions = [agent("one"), agent("two")];
-    const t = await opened({ sessions, routes: { "POST /api/v1/sessions": () => {
-      t.studio.has.sessions = [...sessions, session("three", "app", "login")];
-      return answer(session("three", "app", "login"), 201);
-    } } });
-    await fireEvent.press(screen.getByTestId("session-switcher"));
-    await openRow("new-terminal");
-    await t.phone.settled();
-    expect(t.phone.navigation.getCurrentRoute()?.params).toMatchObject({ sessionId: "three" });
   });
 });

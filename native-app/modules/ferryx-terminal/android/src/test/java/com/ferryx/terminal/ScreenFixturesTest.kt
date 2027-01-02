@@ -111,8 +111,14 @@ class ScreenFixturesTest {
       val name = example.getString("name")
       val last = example.getJSONArray("frames").objects().fold(null as Screen?) { screen, frame -> Screen.after(screen, decodeFrame(frame.toString())) }!!
       assertEquals(name, example.getJSONArray("cursor").cell(), Cell(last.cursor.column, last.cursor.row))
-      val expected = example.getJSONArray("cells").arrays().map { row -> row.arrays().map { Span(it.getString(1), it.getInt(0), it.getInt(2)) } }
-      assertEquals(name, expected, last.lines.map { line -> line.spans.flatMap(::characters).filter { it.text.isNotBlank() } })
+      for ((line, row) in last.lines.zip(example.getJSONArray("cells").arrays())) {
+        val cells = row.arrays().map { Span(it.getString(1), it.getInt(0), it.getInt(2)) }
+        val drawn = line.spans.flatMap(::characters).filter { it.text.isNotBlank() }
+        // A letter and its vowel sign take a cell each on the host and are drawn as one character over both.
+        val expected = drawn.map { span -> cells.filter { it.column in span.column until span.column + span.cells } }
+        assertEquals(name, expected.map { parts -> Span(parts.joinToString("") { it.text }, parts.first().column, parts.sumOf { it.cells }) }, drawn)
+        assertEquals(name, cells, expected.flatten())
+      }
     }
   }
 

@@ -95,9 +95,13 @@ final class ScreenFixturesTests: XCTestCase {
       XCTAssertEqual([last.cursor.column, last.cursor.row], example["cursor"] as? [Int], name)
       let expected = (example["cells"] as! [[[Any]]]).map { row in row.map { Span(text: $0[1] as! String, column: $0[0] as! Int, cells: $0[2] as! Int) } }
       let drawn = last.lines.map { line in line.spans.flatMap(characters).filter { !$0.text.allSatisfy(\.isWhitespace) } }
-      for (row, pair) in zip(expected, drawn).enumerated() {
-        XCTAssertEqual(pair.1, pair.0, "\(name), row \(row)")
-        XCTAssertEqual(pair.1.map { Array($0.text.unicodeScalars) }, pair.0.map { Array($0.text.unicodeScalars) }, name)
+      for (cells, spans) in zip(expected, drawn) {
+        // A letter and its vowel sign take a cell each on the host and are drawn as one character over both.
+        let parts = spans.map { span in cells.filter { (span.column..<span.column + span.cells).contains($0.column) } }
+        XCTAssertEqual(parts.map { $0.flatMap(\.text.unicodeScalars) }, spans.map { Array($0.text.unicodeScalars) }, name)
+        XCTAssertEqual(parts.map { $0.reduce(0) { $0 + $1.cells } }, spans.map(\.cells), name)
+        XCTAssertEqual(parts.map(\.first?.column), spans.map(\.column), name)
+        XCTAssertEqual(parts.flatMap { $0 }, cells, name)
       }
       XCTAssertEqual(drawn.count, expected.count, name)
     }

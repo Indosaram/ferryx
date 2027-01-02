@@ -459,6 +459,7 @@ class TerminalViewInputTest {
   }
 
   private fun show() {
+    view.layout(0, 0, 1000, 1000)
     view.decoding = Dispatchers.Unconfined
     val frame = """{"type":"grid","cols":12,"rows":2,"cursor":{"x":0,"y":0,"visible":true,"blinking":false,"wideTail":false,"visualStyle":"block"},"bracketedPaste":true,
       "lines":[{"index":0,"runs":[{"text":"see a.b/c","fg":null,"bg":null,"attrs":0,"cells":9}]}]}"""
