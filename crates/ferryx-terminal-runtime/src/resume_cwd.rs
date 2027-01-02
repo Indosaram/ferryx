@@ -118,13 +118,15 @@ pub fn machine_spawn_admits_agent(agent: &str) -> bool {
     machine_admits_agent(agent) && !MACHINE_RESUME_NO_CWD_PROOF.contains(&agent)
 }
 
-/// Proves that a remote resume of `provider` targets the session's own project: the provider
-/// store record for the id must name `requested` as its cwd. Reads the user's own stores, so call
-/// it on a blocking worker. Errors are machine error codes.
+/// The folder a remote resume of `provider` runs in: the cwd the provider store records for the
+/// id. `requested` wins when the store names it; otherwise a recorded cwd inside `scope` does, so a
+/// conversation opened from a pane in a parent or sibling folder of its project still comes back.
+/// Reads the user's own stores, so call it on a blocking worker. Errors are machine error codes.
 pub fn verify_machine_resume_cwd(
     agent: &str,
     provider: &AgentProviderSession,
     requested: &Path,
+    scope: &Path,
     // The environment variable and managed home of the account the agent runs under.
     account_home: Option<(&str, &Path)>,
 ) -> Result<PathBuf, &'static str> {
@@ -158,7 +160,7 @@ pub fn verify_machine_resume_cwd(
             }),
         )
     };
-    matching_any_cwd(resolved?, requested)
+    matching_any_cwd(resolved?, requested, scope)
 }
 
 /// `verify_machine_resume_cwd` against explicit store roots (the injection seam for tests).
@@ -174,6 +176,7 @@ pub fn verify_machine_resume_cwd_in(
 ) -> Result<PathBuf, &'static str> {
     matching_any_cwd(
         resolve_machine_resume_cwds_in(agent, provider, roots)?,
+        requested,
         requested,
     )
 }
@@ -211,7 +214,11 @@ fn resolve_machine_resume_cwds_in(
     store_session_cwds(roots, kind, &provider.id).map_err(|_| "AGENT_TRANSCRIPT_UNVERIFIED")
 }
 
-fn matching_any_cwd(recorded: Vec<PathBuf>, requested: &Path) -> Result<PathBuf, &'static str> {
+fn matching_any_cwd(
+    recorded: Vec<PathBuf>,
+    requested: &Path,
+    scope: &Path,
+) -> Result<PathBuf, &'static str> {
     let canonical_recorded: Vec<PathBuf> = recorded
         .into_iter()
         .filter_map(|candidate| fs::canonicalize(candidate).ok())
@@ -220,9 +227,13 @@ fn matching_any_cwd(recorded: Vec<PathBuf>, requested: &Path) -> Result<PathBuf,
         return Err("AGENT_TRANSCRIPT_UNVERIFIED");
     }
     let requested = fs::canonicalize(requested).map_err(|_| "INVALID_PATH")?;
+    if canonical_recorded.contains(&requested) {
+        return Ok(requested);
+    }
+    let scope = fs::canonicalize(scope).map_err(|_| "INVALID_PATH")?;
     canonical_recorded
         .into_iter()
-        .find(|canonical| canonical == &requested)
+        .find(|canonical| canonical.starts_with(&scope))
         .ok_or("AGENT_CWD_MISMATCH")
 }
 
@@ -975,6 +986,33 @@ mod tests {
     use ferryx_foundation::scoped_contracts::CanonicalProvider;
 
     const UNKNOWN_ID: &str = "0f0f0f0f-0000-4000-8000-0000000000ff";
+
+    #[test]
+    fn a_conversation_resumes_in_its_recorded_folder_inside_the_scope() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(workspace.path()).unwrap();
+        let (project, sibling) = (root.join("playstore"), root.join("other"));
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        let recorded = || vec![project.clone()];
+
+        assert_eq!(
+            matching_any_cwd(recorded(), &root, &root),
+            Ok(project.clone())
+        );
+        assert_eq!(
+            matching_any_cwd(recorded(), &sibling, &root),
+            Ok(project.clone())
+        );
+        assert_eq!(
+            matching_any_cwd(vec![project.clone(), sibling.clone()], &sibling, &root),
+            Ok(sibling.clone())
+        );
+        assert_eq!(
+            matching_any_cwd(recorded(), &sibling, &sibling),
+            Err("AGENT_CWD_MISMATCH")
+        );
+    }
 
     fn stored(id: &str) -> AgentProviderSession {
         AgentProviderSession {
