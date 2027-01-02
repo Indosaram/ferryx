@@ -14,6 +14,7 @@ export function AddComputerScreen({ navigation, route }: NativeStackScreenProps<
   const { service, session, refused } = useAccount();
   const [typed, setTyped] = useState("");
   const [finding, setFinding] = useState(false);
+  const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string>();
   const say = strings.machines.addComputer;
 
@@ -42,6 +43,7 @@ export function AddComputerScreen({ navigation, route }: NativeStackScreenProps<
   const scan = async () => {
     if (Platform.OS !== "android") return navigation.navigate("ScanCode");
     setError(undefined);
+    setOpening(true);
     try {
       const text = await scanCode();
       if (text === null) return;
@@ -55,6 +57,8 @@ export function AddComputerScreen({ navigation, route }: NativeStackScreenProps<
     } catch {
       haptic("error");
       setError(strings.machines.scanner.unavailable);
+    } finally {
+      setOpening(false);
     }
   };
 
@@ -92,7 +96,7 @@ export function AddComputerScreen({ navigation, route }: NativeStackScreenProps<
         />
         <View style={styles.actions}>
           <Button testID="find-computer" kind="primary" wide label={say.find} busy={finding} disabled={!typed.trim()} onPress={() => void find(typed)} />
-          <Button testID="open-scanner" wide icon="scan" label={say.scan} disabled={finding} onPress={() => void scan()} />
+          <Button testID="open-scanner" wide icon="scan" label={say.scan} busy={opening} disabled={finding} onPress={() => void scan()} />
         </View>
         <Text variant="secondary" color="textSecondary" style={styles.text}>
           {say.desktop}

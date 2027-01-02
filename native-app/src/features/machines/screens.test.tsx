@@ -128,9 +128,15 @@ test("Android reads the code with the scanner of the system, which asks for no p
   await phone.header(say.add);
   jest.replaceProperty(Platform, "OS", "android");
   const scan = jest.mocked(scanCode);
-  scan.mockResolvedValueOnce(null);
+  // Play services may have to fetch the scanner first: the button says that it works on it, and the code can be typed.
+  let close = (_text: string | null) => {};
+  scan.mockReturnValueOnce(new Promise((resolve) => { close = resolve; }));
   await press("open-scanner");
+  expect(screen.getByTestId("open-scanner")).toBeBusy();
+  expect(screen.getByTestId("join-code")).toBeEnabled();
+  close(null);
   await phone.settled();
+  expect(screen.getByTestId("open-scanner")).not.toBeBusy();
   expect(findRequest).not.toHaveBeenCalled();
   scan.mockResolvedValueOnce("https://evil.test/approve?code=ABCD-EFGH");
   await press("open-scanner");
