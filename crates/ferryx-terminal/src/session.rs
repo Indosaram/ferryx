@@ -742,6 +742,10 @@ pub struct PtySession {
     /// another daemon still serves is let go, so dropping the writer here never sends EOF to that
     /// daemon's child. `None` on Windows, whose ConPTY writer is portable-pty's own.
     writer_eof: Option<Arc<AtomicBool>>,
+    #[cfg(all(test, unix))]
+    on_await_output_published_wait: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(all(test, unix))]
+    on_resume_before_wake: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Unix PTY input writer owned by Ferryx, used instead of portable-pty's `take_writer` writer.
@@ -1112,6 +1116,10 @@ impl PtySession {
             output_in_flight,
             publish_ack_attached: AtomicBool::new(false),
             close_grace: Arc::new(Mutex::new(None)),
+            #[cfg(all(test, unix))]
+            on_await_output_published_wait: Mutex::new(None),
+            #[cfg(all(test, unix))]
+            on_resume_before_wake: Mutex::new(None),
         })
     }
 
@@ -1497,14 +1505,27 @@ impl PtySession {
     }
 
     pub fn resume_reader(&self) -> bool {
-        // Before the reader may run again: the hub refuses the output of an exported session.
-        if self.is_pause_requested() {
-            if let Some(hub) = self.output_hub() {
-                hub.resume_exported_session(&self.id);
-            }
-        }
         let resumed = {
             let _park = self.reader_park.0.lock();
+            if self.pause_requested.load(Ordering::Acquire) {
+                // Before the reader may run again: the hub refuses the output of an exported
+                // session, and any resize that ran against the PTY while frozen was dropped by
+                // the hub and must be recorded before post-abort output is published.
+                if let Some(hub) = self.output_hub() {
+                    hub.resume_exported_session(&self.id);
+                    let (cols, rows) = self.get_size();
+                    if cols > 0
+                        && rows > 0
+                        && hub.current_geometry(&self.id) != Some((cols, rows))
+                    {
+                        let _ = hub.record_resize(&self.id, cols, rows);
+                    }
+                }
+                #[cfg(all(test, unix))]
+                if let Some(hook) = self.on_resume_before_wake.lock().take() {
+                    hook();
+                }
+            }
             let resumed = self.pause_requested.swap(false, Ordering::AcqRel);
             self.reader_park.1.notify_all();
             resumed
@@ -1523,6 +1544,16 @@ impl PtySession {
             }
         }
         resumed
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_on_await_output_published_wait(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.on_await_output_published_wait.lock() = Some(Box::new(hook));
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn set_on_resume_before_wake(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.on_resume_before_wake.lock() = Some(Box::new(hook));
     }
 
     pub fn is_reader_paused(&self) -> bool {
@@ -1565,6 +1596,10 @@ impl PtySession {
             let now = std::time::Instant::now();
             if now >= deadline {
                 return false;
+            }
+            #[cfg(all(test, unix))]
+            if let Some(hook) = self.on_await_output_published_wait.lock().take() {
+                hook();
             }
             let _ = self.reader_park.1.wait_for(&mut park, deadline - now);
         }
@@ -2598,11 +2633,21 @@ impl PtySession {
 
         let pid = self.pid();
         let pgid = self.pgid();
-        let (cols, rows) = self.get_size();
         let worktree_path = self.worktree_path();
         let state = self.state();
 
-        let hub_snapshot = hub.and_then(|h| h.export_session_state_for_handover(&self.id));
+        let (cols, rows, hub_snapshot) = {
+            let _park = self.reader_park.0.lock();
+            if !self.is_pause_requested() {
+                return Err(PtyError::Other(format!(
+                    "PTY session '{}' pause was cleared before handover freeze; source retained",
+                    self.id
+                )));
+            }
+            let (cols, rows) = self.get_size();
+            let hub_snapshot = hub.and_then(|h| h.export_session_state_for_handover(&self.id));
+            (cols, rows, hub_snapshot)
+        };
 
         Ok(PtySessionExport {
             session_id: self.id.clone(),
@@ -2803,6 +2848,10 @@ impl PtySession {
                 output_in_flight,
                 publish_ack_attached: AtomicBool::new(false),
                 close_grace: Arc::new(Mutex::new(None)),
+                #[cfg(all(test, unix))]
+                on_await_output_published_wait: Mutex::new(None),
+                #[cfg(all(test, unix))]
+                on_resume_before_wake: Mutex::new(None),
             };
 
         Ok((session, rx))

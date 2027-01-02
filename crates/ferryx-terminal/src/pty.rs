@@ -2873,6 +2873,18 @@ impl PtyManager {
             .map(|session| session.take_publish_ack())
     }
 
+    /// Resumes the paused reader for a single session, if it was paused.
+    pub fn resume_session_reader(&self, session_id: &str) -> bool {
+        let Some(session) = self.get_session(session_id) else {
+            return false;
+        };
+        let resumed = session.resume_reader();
+        if resumed {
+            self.lifecycle_wake.notify_one();
+        }
+        resumed
+    }
+
     /// Resumes readers for all registered sessions that were paused.
     ///
     /// Returns the number of sessions that had a pending pause and were resumed.
@@ -5732,5 +5744,185 @@ mod tests {
             "0->1 transition after empty must lazily respawn the shared watcher"
         );
         manager.close_session(&id3).await.expect("close 3");
+    }
+
+    #[tokio::test]
+    async fn abort_while_export_waits_for_output_pump_refuses_export_and_keeps_publishing() {
+        let hub = Arc::new(TerminalOutputHub::new(64 * 1024));
+        let manager = Arc::new(PtyManager::new().with_output_hub(Arc::clone(&hub)));
+        let mut cmd = CommandBuilder::new("/bin/sh");
+        cmd.args(["-c", "exec cat"]);
+        let (session_id, mut rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
+        let mut hub_rx = hub.register_session(&session_id);
+        hub.record_initial_size(&session_id, 80, 24);
+        let ack = manager
+            .take_publish_ack(&session_id)
+            .expect("publish ack for spawned session");
+        let session = manager
+            .get_session(&session_id)
+            .expect("session registered");
+
+        let (first_chunk_tx, first_chunk_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_ack_tx, release_ack_rx) = tokio::sync::oneshot::channel::<()>();
+        let pump_hub = Arc::clone(&hub);
+        let pump_id = session_id.clone();
+        let pump = tokio::spawn(async move {
+            let mut first_chunk_tx = Some(first_chunk_tx);
+            let mut release_ack_rx = Some(release_ack_rx);
+            while let Some(chunk) = rx.recv().await {
+                let _ = pump_hub.publish(&pump_id, chunk);
+                if let Some(tx) = first_chunk_tx.take() {
+                    let _ = tx.send(());
+                    if let Some(rx_gate) = release_ack_rx.take() {
+                        let _ = rx_gate.await;
+                    }
+                }
+                ack.published();
+            }
+        });
+
+        manager
+            .write_input(&session_id, b"BEFORE_EXPORT\n")
+            .expect("write pre-export input");
+        tokio::time::timeout(LOAD_TOLERANT_BOUND, first_chunk_rx)
+            .await
+            .expect("pump receives pre-export chunk")
+            .expect("pump signals first chunk");
+
+        let (waiting_tx, waiting_rx) = tokio::sync::oneshot::channel::<()>();
+        session.set_on_await_output_published_wait(move || {
+            let _ = waiting_tx.send(());
+        });
+
+        let export_manager = Arc::clone(&manager);
+        let export_id = session_id.clone();
+        let export_task =
+            tokio::task::spawn_blocking(move || export_manager.export_session(&export_id));
+
+        tokio::time::timeout(LOAD_TOLERANT_BOUND, waiting_rx)
+            .await
+            .expect("export reaches await_output_published")
+            .expect("export signals await_output_published");
+
+        // Abort overlaps while export waits for the output pump to finish publishing.
+        assert_eq!(
+            manager.resume_paused_readers(),
+            1,
+            "abort must resume the paused session"
+        );
+        let _ = release_ack_tx.send(());
+
+        let export_result = tokio::time::timeout(LOAD_TOLERANT_BOUND, export_task)
+            .await
+            .expect("export task completes")
+            .expect("export task does not panic");
+        assert!(
+            export_result.is_err(),
+            "export must be refused once the pause was cleared by abort"
+        );
+
+        assert!(
+            hub.publish(&session_id, b"DIRECT_AFTER_ABORT".to_vec())
+                .is_some(),
+            "hub must stay unfrozen and accept publishes after overlapped abort"
+        );
+
+        manager
+            .write_input(&session_id, b"LIVE_AFTER_ABORT\n")
+            .expect("write post-abort input");
+        let mut seen = Vec::new();
+        let deadline = tokio::time::Instant::now() + LOAD_TOLERANT_BOUND;
+        let mut found = false;
+        while tokio::time::Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remaining, hub_rx.recv()).await {
+                Ok(Ok(chunk)) => {
+                    seen.extend_from_slice(&chunk.bytes);
+                    if String::from_utf8_lossy(&seen).contains("LIVE_AFTER_ABORT") {
+                        found = true;
+                        break;
+                    }
+                }
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                Err(_) => break,
+            }
+        }
+        assert!(
+            found,
+            "session must continue publishing live PTY output after overlapped abort: {}",
+            String::from_utf8_lossy(&seen)
+        );
+
+        let _ = manager.close_session(&session_id).await;
+        let _ = pump.await;
+    }
+
+    #[tokio::test]
+    async fn resume_unfreezes_and_records_resize_during_freeze_before_reader_wakes() {
+        let hub = Arc::new(TerminalOutputHub::new(64 * 1024));
+        let manager = PtyManager::new().with_output_hub(Arc::clone(&hub));
+        let cmd = CommandBuilder::new("/bin/sh");
+        let (session_id, _rx) = manager.spawn(cmd, 80, 24).expect("spawn PTY session");
+        let _hub_rx = hub.register_session(&session_id);
+        hub.record_initial_size(&session_id, 80, 24);
+        let session = manager
+            .get_session(&session_id)
+            .expect("session registered");
+
+        let export = manager
+            .export_session(&session_id)
+            .expect("export succeeds and freezes hub");
+        assert!(
+            hub.begin_resize(&session_id, 120, 40).is_none(),
+            "frozen hub must reject new resize fences during handover"
+        );
+        // Simulate a resize request that still resized the underlying PTY while the hub was frozen.
+        manager
+            .resize(&session_id, 120, 40)
+            .expect("PTY resize during freeze succeeds");
+        assert_eq!(
+            hub.current_geometry(&session_id),
+            Some((80, 24)),
+            "frozen hub must keep pre-export geometry until resume"
+        );
+
+        let (hook_tx, mut hook_rx) = tokio::sync::oneshot::channel::<()>();
+        let hook_session = Arc::clone(&session);
+        let hook_hub = Arc::clone(&hub);
+        let hook_id = session_id.clone();
+        session.set_on_resume_before_wake(move || {
+            assert!(
+                hook_session.is_pause_requested(),
+                "reader must still be paused when unfreeze and resize sync complete"
+            );
+            assert_eq!(
+                hook_hub.current_geometry(&hook_id),
+                Some((120, 40)),
+                "PTY resize during freeze must be recorded before the reader wakes"
+            );
+            assert!(
+                hook_hub
+                    .publish(&hook_id, b"BEFORE_WAKE".to_vec())
+                    .is_some(),
+                "hub must be unfrozen before the reader wakes"
+            );
+            let _ = hook_tx.send(());
+        });
+
+        assert_eq!(
+            manager.resume_paused_readers(),
+            1,
+            "abort must resume the frozen session"
+        );
+        assert!(
+            hook_rx.try_recv().is_ok(),
+            "resume hook must run before the reader wakes"
+        );
+        assert!(!session.is_pause_requested());
+        assert_eq!(hub.current_geometry(&session_id), Some((120, 40)));
+
+        drop(export);
+        let _ = manager.close_session(&session_id).await;
     }
 }
