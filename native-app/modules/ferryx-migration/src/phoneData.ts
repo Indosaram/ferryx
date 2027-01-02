@@ -6,6 +6,8 @@ import { storeErrorName } from "./store";
 // `PhoneData` is its `PhoneAccess` and its `HostMemory`.
 
 export type AccountSession = { origin: string; token: string; deviceName: string; installationId: string };
+/** An emailed sign-in link that waits to be confirmed. Its handle fetches the session, so it is a credential. */
+export type PendingSignIn = { origin: string; handle: string; email: string; sentAt: number };
 export type TransportPreference = "auto" | "relay" | "direct";
 export type RouteHint = { type: "lan" | "tailscale" | "relay"; url: string; priority: number };
 export type ProvenAddress = { kind: "lan" | "tailscale"; url: string; rttMs: number; at: number };
@@ -43,6 +45,8 @@ const TOKEN_ORIGIN_KEY = "ferryx.account.tokenOrigin";
 const IDENTITY_KEY = "ferryx.account.identity";
 const EMAIL_KEY = "ferryx.account.email";
 const ORIGIN_KEY = "ferryx.account.origin";
+/** Names with this start stay in the sealed store: a return to the previous app does not copy them (`NATIVE_PREFIX` in Rust). */
+const PENDING_SIGN_IN_KEY = "ferryx.native.pendingSignIn";
 const DEFAULT_ORIGIN = "https://relay.ferryx.dev";
 /** What goes with the account when its session ends. The store has the same rule; a test compares them. */
 export const SESSION_KEYS = [TOKEN_KEY, TOKEN_ORIGIN_KEY, IDENTITY_KEY, EMAIL_KEY] as const;
@@ -171,6 +175,19 @@ export class PhoneData {
     return this.storage.get(ORIGIN_KEY) ?? DEFAULT_ORIGIN;
   }
 
+  /** The link that was asked for before the app ended, if one was. Its reader decides whether it still counts. */
+  pendingSignIn(): PendingSignIn | null {
+    const { origin, handle, email, sentAt } = recordOf(parse(this.storage.get(PENDING_SIGN_IN_KEY))) ?? {};
+    const known = textOf(origin) && textOf(handle) && textOf(email) && typeof sentAt === "number";
+    return known ? ({ origin, handle, email, sentAt } as PendingSignIn) : null;
+  }
+
+  /** Keeps the link for the next start of the app, or forgets it. The sign-in itself forgets it too. */
+  keepPendingSignIn(link: PendingSignIn | null): void {
+    if (link === null && this.storage.get(PENDING_SIGN_IN_KEY) === null) return;
+    this.keep("The sign-in link", { [PENDING_SIGN_IN_KEY]: link && JSON.stringify(link) });
+  }
+
   /** Unsent texts of another account are removed; those without an owner become this account's. */
   async signIn({ origin, token, accountId, email = null }: { origin: string; token: string; accountId: string; email?: string | null }): Promise<void> {
     const [tokenHash, owner] = await Promise.all([this.options.sha256Hex(token), this.options.sha256Hex(accountId)]);
@@ -186,6 +203,7 @@ export class PhoneData {
       [ORIGIN_KEY]: origin === DEFAULT_ORIGIN ? null : origin,
       [EMAIL_KEY]: email,
       [DRAFT_OWNER_KEY]: owner,
+      [PENDING_SIGN_IN_KEY]: null,
     }, () => (this.ended = null));
   }
 

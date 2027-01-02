@@ -10,7 +10,7 @@ const stopped = (code: FaultCode): Phase => ({ name: "stopped", fault: { code } 
 
 describe("what a person sees", () => {
   test("a break shows nothing for 2.5 seconds, then a spinner, then that it takes long", () => {
-    const phase: Phase = { name: "retrying", fault: { code: "MACHINE_OFFLINE" } };
+    const phase: Phase = { name: "connecting" };
     expect(at(phase, 2_499)).toEqual({ kind: "none" });
     expect(at(phase, 2_500)).toEqual({ kind: "working", label: "Reconnecting to Mac" });
     expect(at(phase, 10_000)).toMatchObject({ kind: "working", slow: expect.stringContaining("asleep") });
@@ -36,7 +36,27 @@ describe("what a person sees", () => {
     const notice = at({ name: "retrying", fault });
     expect(notice).toMatchObject({ kind: "fault", actions: ["restart"], message: expect.stringContaining("on this phone") });
     expect(at({ name: "connecting", after: fault })).toEqual(notice);
-    expect(at({ name: "connecting", after: { code: "MACHINE_OFFLINE" } })).toEqual({ kind: "none" });
+    expect(at({ name: "connecting", after: { code: "TRANSPORT_ERROR" } })).toEqual({ kind: "none" });
+  });
+
+  test("an offline computer is said at once without a spinner, and stays said while the phone goes on trying", () => {
+    const fault = { code: "MACHINE_OFFLINE" } as const;
+    const notice = at({ name: "retrying", fault });
+    expect(notice).toMatchObject({ kind: "fault", actions: ["restart"], message: expect.stringContaining("Mac is offline") });
+    expect(at({ name: "connecting", after: fault }, 600_000)).toEqual(notice);
+  });
+
+  test.each<FaultCode>(["TRANSPORT_ERROR", "RATE_LIMITED"])("after 10 seconds of %s the spinner gives way to a sentence", (code) => {
+    expect(at({ name: "retrying", fault: { code } }, 2_500)).toMatchObject({ kind: "working" });
+    const notice = at({ name: "retrying", fault: { code } }, 10_000);
+    expect(notice).toMatchObject({ kind: "fault", actions: ["restart"], message: expect.stringContaining("keeps trying") });
+    expect(at({ name: "connecting", after: { code } }, 10_000)).toEqual(notice);
+  });
+
+  test("a phone without a network says so instead of turning for ever", () => {
+    const phase: Phase = { name: "paused", reason: "network" };
+    expect(at(phase, 2_499)).toEqual({ kind: "none" });
+    expect(at(phase, 2_500)).toMatchObject({ kind: "fault", actions: [], message: expect.stringContaining("This phone is offline") });
   });
 
   test("only replacing a stored pairing asks for a confirmation", () => {

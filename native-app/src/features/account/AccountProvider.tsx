@@ -2,7 +2,7 @@ import { createContext, type ReactNode, useCallback, useContext, useEffect, useM
 
 import type { PhoneData } from "../../../modules/ferryx-migration";
 import { useEngine } from "../../connection/ConnectionProvider";
-import { faultOf } from "../../connection/faults";
+import { ConnectionError, faultOf } from "../../connection/faults";
 import type { AccountSession, Clock } from "../../connection/types";
 import { internalBuild } from "../../internalBuild";
 import { type AccountService, createAccountService } from "./service";
@@ -36,7 +36,10 @@ export type Account = {
   signInAgain(): void;
   /** Unsent texts go with it. The service is told, but not waited for. */
   signOut(): Promise<void>;
-  /** Deletes the account at the service, then signs out. A refusal keeps everything. */
+  /**
+   * Deletes the account at the service, then signs out. A refusal keeps everything. When only the
+   * signing out fails the error is `NOT_REMOVED_HERE`, and the next call tries that part again.
+   */
   remove(confirmEmail: string): Promise<void>;
 };
 
@@ -55,7 +58,9 @@ export function AccountProvider({ data, children, service: given, clock = phoneC
   const { app } = useEngine();
   const account = useMemo(() => {
     const service = given ?? createAccountService({ fetch: (url, init) => fetch(url, init), clock });
-    const signIn = createSignIn({ service, clock, app, origin: () => buildOrigin() ?? data.accountOrigin(), signedIn: (session) => data.signIn(session) });
+    const signIn = createSignIn({ service, clock, app, origin: () => buildOrigin() ?? data.accountOrigin(), links: { read: () => (data.session() ? null : data.pendingSignIn()), keep: (link) => data.keepPendingSignIn(link) }, signedIn: (session) => data.signIn(session) });
+    /** The token of an account that the service deleted and this phone still holds. */
+    let deleted: string | null = null;
     return {
       data,
       service,
@@ -79,12 +84,18 @@ export function AccountProvider({ data, children, service: given, clock = phoneC
       async remove(confirmEmail: string) {
         const session = data.session();
         if (!session) return;
-        await service.deleteAccount(session, confirmEmail);
-        await data.signOut();
+        if (deleted !== session.token) await service.deleteAccount(session, confirmEmail);
+        deleted = session.token;
+        await data.signOut().catch(() => {
+          throw new ConnectionError("NOT_REMOVED_HERE", "the account is deleted, its data on this phone is not");
+        });
       },
     };
   }, [given, clock, data, app]);
-  useEffect(() => account.signIn.dispose, [account]);
+  useEffect(() => {
+    account.signIn.resume();
+    return account.signIn.dispose;
+  }, [account]);
   return <AccountContext.Provider value={account}>{children}</AccountContext.Provider>;
 }
 

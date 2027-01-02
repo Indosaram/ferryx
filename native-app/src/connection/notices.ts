@@ -68,16 +68,19 @@ export function noticeFor({ phase }: Pick<LinkState, "phase">, troubledForMs: nu
       }
     }
     case "connecting":
-    case "retrying":
-      // Waiting alone may not end it, so it is said during the attempts too.
-      if ((phase.name === "connecting" ? phase.after : phase.fault)?.code === "ATTACH_STORE_FAILED") {
-        return { kind: "fault", message: say.phoneKeyUnread, actions: ["restart"] };
-      }
+    case "retrying": {
+      // The phone goes on trying, but nobody knows for how long: no spinner, during the attempts neither.
+      const code = (phase.name === "connecting" ? phase.after : phase.fault)?.code;
+      if (code === "ATTACH_STORE_FAILED") return { kind: "fault", message: say.phoneKeyUnread, actions: ["restart"] };
+      if (code === "MACHINE_OFFLINE") return { kind: "fault", message: say.computerOffline(name), actions: ["restart"] };
+      if (code && troubledForMs >= SLOW_MS) return { kind: "fault", message: say.unreachable(name), actions: ["restart"] };
       return working(troubledForMs);
+    }
     case "checking":
       return working(troubledForMs);
     case "paused":
-      return phase.reason === "network" ? working(troubledForMs) : { kind: "none" };
+      if (phase.reason !== "network" || troubledForMs < GRACE_MS) return { kind: "none" };
+      return { kind: "fault", message: say.phoneOffline(name), actions: [] };
     default:
       return { kind: "none" };
   }

@@ -1,5 +1,5 @@
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
-import { type ReactNode, useState, useSyncExternalStore } from "react";
+import { type ReactNode, useEffect, useState, useSyncExternalStore } from "react";
 import { StyleSheet, View } from "react-native";
 
 import { strings } from "../../strings";
@@ -22,6 +22,10 @@ export function SignInScreen({ navigation, notices, children }: SignInScreenProp
   const keyMissing = usePhoneData((data) => data.attachIdentity() === "importing");
   const [email, setEmail] = useState(known);
   const say = strings.account.signIn;
+  useEffect(() => {
+    // The app ended while the person was in the mail: it goes on where they left it.
+    if (signIn.state().step === "waiting") navigation.navigate("CheckEmail", { resumed: true });
+  }, [navigation, signIn]);
   const send = async () => {
     if (await signIn.send(email)) navigation.navigate("CheckEmail");
     else if (signIn.state().error) haptic("error");

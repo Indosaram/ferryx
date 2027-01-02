@@ -110,7 +110,10 @@ impl Document {
     /// and a removed or replaced token has ended.
     pub fn change(&mut self, changes: Vec<Change>) {
         for (key, value) in changes {
-            let Some(scope) = keys::scope(&key) else {
+            let native = key
+                .starts_with(keys::NATIVE_PREFIX)
+                .then_some(KeyScope::Other);
+            let Some(scope) = keys::scope(&key).or(native) else {
                 continue;
             };
             if key == TOKEN_KEY && self.value(&key) != value.as_deref() {

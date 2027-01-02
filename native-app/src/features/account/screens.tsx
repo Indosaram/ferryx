@@ -11,7 +11,8 @@ import { SignInScreen } from "./SignInScreen";
 
 export type AccountParams = {
   SignIn: undefined;
-  CheckEmail: undefined;
+  /** `resumed`: the app opens with it, so nothing slides in. */
+  CheckEmail: { resumed?: boolean } | undefined;
   Account: undefined;
   Appearance: undefined;
   DeleteAccount: undefined;
@@ -34,7 +35,7 @@ export const useSignInScreens = (notices: readonly string[], start: ReactNode) =
         </SignInScreen>
       )}
     </Stack.Screen>
-    <Stack.Screen name="CheckEmail" component={CheckEmailScreen} options={{ title: strings.account.signIn.waitingTitle }} />
+    <Stack.Screen name="CheckEmail" component={CheckEmailScreen} options={({ route }) => ({ title: strings.account.signIn.waitingTitle, animation: route.params?.resumed ? "none" : "default" })} />
   </>
 );
 
