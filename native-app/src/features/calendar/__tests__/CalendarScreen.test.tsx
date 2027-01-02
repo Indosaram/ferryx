@@ -3,7 +3,7 @@ import * as ReactNative from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 
 import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
-import { layOut } from "../../testing/phone";
+import { layOut, openRow } from "../../testing/phone";
 import {
   type CalendarApiActions,
   type CalendarPlatformActions,
@@ -383,9 +383,9 @@ describe("CalendarScreen", () => {
     });
     await layOut("calendar-event-list");
 
-    await fireEvent.press(getByTestId("calendar-event-menu-ev-1"));
+    await openRow("calendar-event-menu-ev-1");
     await fireEvent.press(getByText("Select"));
-    await fireEvent.press(getByTestId("calendar-event-menu-ev-ro"));
+    await openRow("calendar-event-menu-ev-ro");
     await fireEvent.press(getByText("Select"));
 
     await fireEvent.press(getByTestId("calendar-bulk-delete"));
@@ -469,9 +469,9 @@ describe("CalendarScreen", () => {
     });
     await layOut("calendar-event-list");
 
-    await fireEvent.press(getByTestId("calendar-event-menu-ev-rec-1"));
+    await openRow("calendar-event-menu-ev-rec-1");
     await fireEvent.press(getByText("Select"));
-    await fireEvent.press(getByTestId("calendar-event-menu-ev-rec-2"));
+    await openRow("calendar-event-menu-ev-rec-2");
     await fireEvent.press(getByText("Select"));
 
     await fireEvent.press(getByTestId("calendar-bulk-move"));
@@ -498,14 +498,14 @@ describe("CalendarScreen", () => {
       }),
     });
     const platform = makePlatform();
-    const { getByTestId, getByText } = await renderCalendar({
+    const { getByText } = await renderCalendar({
       events: [SAMPLE_EVENT],
       api,
       platform,
     });
     await layOut("calendar-event-list");
 
-    await fireEvent.press(getByTestId("calendar-event-menu-ev-1"));
+    await openRow("calendar-event-menu-ev-1");
     await fireEvent.press(getByText("Export ICS"));
 
     await waitFor(() => {

@@ -1,4 +1,5 @@
-import { fireEvent, render, waitFor } from "@testing-library/react-native";
+import { fireEvent, waitFor } from "@testing-library/react-native";
+import { render } from "../../testing/render";
 
 import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
 import type { CalendarEventItem } from "../../mail/listTypes";

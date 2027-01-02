@@ -1,5 +1,6 @@
 import { StrictMode, useState } from "react";
-import { fireEvent, render } from "@testing-library/react-native";
+import { fireEvent } from "@testing-library/react-native";
+import { render } from "../../testing/render";
 
 import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
 import type { CollapsedSectionMap, MailSummary } from "../listTypes";

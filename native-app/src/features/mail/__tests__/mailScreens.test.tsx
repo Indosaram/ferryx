@@ -1,5 +1,6 @@
 import { act, fireEvent, render, waitFor } from "@testing-library/react-native";
 import type { ReactElement, ReactNode } from "react";
+import { View } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 
 import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
@@ -210,6 +211,33 @@ describe("SwipeableRow", () => {
     await fireEvent(node, "accessibilityAction", { nativeEvent: { actionName: "swipeRight" } });
     expect(onLeft).toHaveBeenCalledTimes(1);
     expect(onRight).toHaveBeenCalledTimes(1);
+  });
+
+  it("attaches accessibility actions to an element child but falls back to the container for a Fragment", async () => {
+    const onLeft = jest.fn();
+    const view = await renderWithProviders(
+      <SwipeableRow testID="swipe-row-el" onSwipeLeft={onLeft}>
+        <View testID="swipe-child" />
+      </SwipeableRow>,
+    );
+    expect(view.getByTestId("swipe-row-el").props.accessibilityActions).toBeUndefined();
+    const child = view.getByTestId("swipe-child");
+    expect(child.props.accessibilityActions).toEqual([{ name: "swipeLeft", label: "Archive" }]);
+    await fireEvent(child, "accessibilityAction", { nativeEvent: { actionName: "swipeLeft" } });
+    expect(onLeft).toHaveBeenCalledTimes(1);
+
+    const onFragLeft = jest.fn();
+    const fragView = await renderWithProviders(
+      <SwipeableRow testID="swipe-row-frag" onSwipeLeft={onFragLeft}>
+        <>
+          <View testID="frag-child" />
+        </>
+      </SwipeableRow>,
+    );
+    const container = fragView.getByTestId("swipe-row-frag");
+    expect(container.props.accessibilityActions).toEqual([{ name: "swipeLeft", label: "Archive" }]);
+    await fireEvent(container, "accessibilityAction", { nativeEvent: { actionName: "swipeLeft" } });
+    expect(onFragLeft).toHaveBeenCalledTimes(1);
   });
 });
 

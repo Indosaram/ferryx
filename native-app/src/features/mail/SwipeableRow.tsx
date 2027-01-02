@@ -1,4 +1,4 @@
-import { cloneElement, isValidElement, useCallback, useEffect, useRef, useState } from "react";
+import { cloneElement, Fragment, isValidElement, useCallback, useEffect, useRef, useState } from "react";
 import {
   type AccessibilityActionEvent,
   Animated,
@@ -163,7 +163,7 @@ export function SwipeableRow({
     }
   };
 
-  const canAttachToChild = isValidElement<AccessibilityActionChildProps>(children);
+  const canAttachToChild = isValidElement<AccessibilityActionChildProps>(children) && children.type !== Fragment;
   const renderedChildren = canAttachToChild
     ? cloneElement(children, {
         accessibilityActions: children.props.accessibilityActions

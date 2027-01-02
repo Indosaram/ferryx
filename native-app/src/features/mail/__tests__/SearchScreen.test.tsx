@@ -1,4 +1,5 @@
-import { fireEvent, render } from "@testing-library/react-native";
+import { fireEvent } from "@testing-library/react-native";
+import { render } from "../../testing/render";
 
 import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
 import type { MailSummary } from "../listTypes";

@@ -130,6 +130,7 @@ describe("createCalendarController", () => {
       scopePrompter: { requestScope },
       transport: {
         ...base.transport,
+        fetchEvents: jest.fn(async () => [RECURRING_EVENT]),
         updateCalendarEvent,
         deleteCalendarEvent,
       },
