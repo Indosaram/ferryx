@@ -116,10 +116,12 @@ vi.mock("./state/pairedProjectWorktrees", async (importOriginal) => ({
   }],
 }));
 
-vi.mock("./lib/sshHosts", async (importOriginal) => ({
-  ...await importOriginal<typeof import("./lib/sshHosts")>(),
-  useSshHosts: () => ({ hosts: [], loading: false, error: null, refresh: async () => [] }),
-}));
+vi.mock("./lib/sshHosts", async (importOriginal) => {
+  // One value for every render, as the real hook holds its list in state: a list made per render
+  // runs each effect that reads it after every render, and the app then renders without end.
+  const none = { hosts: [], loading: false, error: null, refresh: async () => [] };
+  return { ...await importOriginal<typeof import("./lib/sshHosts")>(), useSshHosts: () => none };
+});
 
 vi.mock("./lib/pairedHostInventory", async (importOriginal) => ({
   ...await importOriginal<typeof import("./lib/pairedHostInventory")>(),
@@ -253,6 +255,11 @@ async function renderRestoredApp() {
   }
 }
 
+/** What the next request is answered with. A value queued on the mock would be taken before the
+ * implementation that reports the request, which then is never reported. */
+let nextAnswer: unknown;
+const answerNextRetry = (answer: unknown) => { nextAnswer = answer; };
+
 async function requestPairedAdmission(
   onResult: (result: LocalRecoveryAdmissionResult) => void,
   takeover?: boolean,
@@ -260,7 +267,8 @@ async function requestPairedAdmission(
   const entered = nextFixtureEvent("retry-entered");
   const original = native.retryPairedSession.getMockImplementation();
   native.retryPairedSession.mockImplementationOnce((...args: unknown[]) => {
-    const result = original?.(...args);
+    const result = nextAnswer ?? original?.(...args);
+    nextAnswer = undefined;
     fixtureEvents.dispatchEvent(new Event("retry-entered"));
     return result;
   });
@@ -398,7 +406,7 @@ describe("App paired doubtful connected verification", () => {
     const conflict = { kind: "disconnected" as const, message: "CONTROL_CONFLICT", holder: "Phone", takeover: true };
 
     // Establish generation 38 on the pane first.
-    native.retryPairedSession.mockResolvedValueOnce({
+    answerNextRetry({
       admitted: true, ownerUnavailable: false, staleTuple: false, blocked: false, affirmativeExit: false,
       actorIdentity: { ...identity, generation: 38 },
     });
@@ -418,7 +426,7 @@ describe("App paired doubtful connected verification", () => {
     // 1. Live race: CONTROL_CONFLICT arrives while a late connected(38) is buffered as pendingStatus.
     let releaseRetry!: (result: PairedSessionRetryResult) => void;
     const retryPromise = new Promise<PairedSessionRetryResult>((resolve) => { releaseRetry = resolve; });
-    native.retryPairedSession.mockReturnValueOnce(retryPromise);
+    answerNextRetry(retryPromise);
     native.getTerminalRemoteStatus.mockClear();
     native.getTerminalRemoteStatus.mockResolvedValueOnce({
       type: "remoteSessionDetailsOk",
@@ -454,7 +462,7 @@ describe("App paired doubtful connected verification", () => {
       legacyDirectSsh: false,
       paired: { state: "connected", generation: 1, failure: null },
     });
-    native.retryPairedSession.mockResolvedValueOnce({
+    answerNextRetry({
       admitted: true, ownerUnavailable: false, staleTuple: false, blocked: false, affirmativeExit: false,
       actorIdentity: { ...identity, generation: null },
     });
@@ -505,7 +513,7 @@ describe("App paired doubtful connected verification", () => {
 
     let releaseRetry!: (result: PairedSessionRetryResult) => void;
     const retryPromise = new Promise<PairedSessionRetryResult>((resolve) => { releaseRetry = resolve; });
-    native.retryPairedSession.mockReturnValueOnce(retryPromise);
+    answerNextRetry(retryPromise);
     native.getTerminalRemoteStatus.mockClear();
     native.getTerminalRemoteStatus.mockResolvedValueOnce({
       type: "remoteSessionDetailsOk",
