@@ -98,6 +98,7 @@ case "$platform" in
     aapt2=$(ls "${ANDROID_HOME:?}"/build-tools/*/aapt2 | sort -V | tail -1)
     "$aapt2" dump permissions "$apk" | bun modules/ferryx-core/buildChecks.js permissions
     bun modules/ferryx-core/buildChecks.js aab "$aab"
+    bun modules/ferryx-core/buildChecks.js registrars "$mapping"
     bun scripts/release/network-check.mjs android "$apk" "$aapt2"
     for app in "$apk" "$aab"; do bun modules/ferryx-core/jniChecks.js "$app"; done
     unzip -p "$apk" assets/index.android.bundle | require_hermes "$apk"

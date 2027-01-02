@@ -32,7 +32,9 @@ export function Sheet({ title, onClose, scrolls = false, children }: SheetProps)
   const most = height - insets.top - (ios ? 0 : space.l);
   // Android lifts a sheet above the keyboard only as far as the top of the screen. The rest of it stays covered.
   const covered = keyboard > 0 ? Math.max(0, outer + keyboard + insets.bottom - most) : 0;
-  const end = ios && tall ? 0 : bottomPadding(insets.bottom);
+  // As tall as the screen, an iPhone sheet reaches below the home indicator.
+  const indicator = ios && tall ? insets.bottom + space.l : 0;
+  const end = bottomPadding(insets.bottom);
   // One native view: the iOS sheet fits a scrolling body below it only when the two are its direct children.
   const head = (
     <View collapsable={false}>
@@ -66,14 +68,13 @@ export function Sheet({ title, onClose, scrolls = false, children }: SheetProps)
       <ScrollView
         testID="sheet-body"
         style={styles.body}
-        // As tall as the screen, an iPhone sheet reaches below the home indicator.
-        contentContainerStyle={ios && tall ? { paddingBottom: insets.bottom + space.l } : undefined}
+        contentContainerStyle={{ paddingBottom: indicator }}
         alwaysBounceVertical={false}
         keyboardShouldPersistTaps="handled"
-        // A shorter sheet is lifted above the keyboard as a whole.
-        automaticallyAdjustKeyboardInsets={tall}
+        // The iPhone lifts a sheet above the keyboard, which takes up to half of the screen, no further than to the top.
+        automaticallyAdjustKeyboardInsets={tall || outer > most / 2}
         onLayout={({ nativeEvent }) => setRoom(nativeEvent.layout.height)}
-        onContentSizeChange={(_width, tall) => setNeeded(tall)}
+        onContentSizeChange={(_width, content) => setNeeded(content - indicator)}
       >
         {children}
       </ScrollView>
@@ -83,7 +84,7 @@ export function Sheet({ title, onClose, scrolls = false, children }: SheetProps)
 
 /** The height of Android's keyboard. The iPhone's scrolling body follows the keyboard by itself. */
 function useAndroidKeyboard(): number {
-  const [height, setHeight] = useState(0);
+  const [height, setHeight] = useState(() => (Platform.OS === "android" ? (Keyboard.metrics()?.height ?? 0) : 0));
   useEffect(() => {
     if (Platform.OS !== "android") return;
     const shown = Keyboard.addListener("keyboardDidShow", ({ endCoordinates }) => setHeight(endCoordinates.height));

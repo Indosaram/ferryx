@@ -101,7 +101,7 @@ function Shown({ found: { place, session }, machineTarget, target: shown, conten
     <>
       <Header title={title} menu={menu} onAll={onAll} />
       <SessionBar place={place} session={session} title={title} onSelect={(next) => onTarget(targetOf(place, next, titlesOf(place).get(next.sessionId)))} onAll={onAll} />
-      <Continuity place={place} session={session} onRestored={onTarget} />
+      <Continuity key={`${machine}:${session.sessionId}`} place={place} session={session} onRestored={onTarget} />
       {Content && link && computer ? <Content key={session.sessionId} target={target} session={session} place={place} link={link} computer={computer} /> : <SessionOverview place={place} session={session} title={title} />}
     </>
   );

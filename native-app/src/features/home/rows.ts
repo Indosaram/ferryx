@@ -86,7 +86,7 @@ export function homeRows(sections: readonly Section[], view: HomeView, { query =
   const chosen = sections.filter(({ key }) => view.computer === null || view.computer === key);
   // A computer that the person chose is not hidden in the group of those that are away.
   const isAway = (section: Section) => section.state === "away" && view.computer === null;
-  const here = chosen.filter((section) => !isAway(section)).map((section) => ({ section, rows: rowsOfSection(section, view, query) })).filter(({ section, rows }) => rows.length > 0 || section.state === "failed");
+  const here = chosen.filter((section) => !isAway(section)).map((section) => ({ section, rows: rowsOfSection(section, view, query) })).filter(({ section, rows }) => rows.length > 0 || section.state === "failed" || section.state === "away");
   const away = chosen.filter(isAway);
   const named = here.length > 1 || (here.length === 1 && away.length > 0);
   const found = query.trim() === "" ? away : away.filter((section) => rowsOfSection(section, view, query).length > 0);

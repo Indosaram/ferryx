@@ -34,5 +34,5 @@ export const MachineWorktrees: MachineContent = function MachineWorktrees({ mach
   const [{ order, collapsed }] = useHomeView();
   const fleet = useFleetState();
   const view = useMemo(() => ({ computer: key, show: "current" as const, order, collapsed }), [key, order, collapsed]);
-  return <WorktreeList testID="machine" fleet={fleet} view={view} header={<MachineSummary machine={machine} target={target} />} />;
+  return <WorktreeList testID="machine" alone fleet={fleet} view={view} header={<MachineSummary machine={machine} target={target} />} />;
 };

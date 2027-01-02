@@ -49,7 +49,7 @@ export function PlanLimitNotice({ limit: state, busy, onRetry, onSignOut }: Plan
         ) : null}
         <View style={styles.actions}>
           <Button testID="plan-retry" wide kind="primary" label={say.retry} busy={busy} onPress={onRetry} />
-          {sells ? <Button testID="pricing" wide label={say.pricing} onPress={() => void Linking.openURL(PRICING_URL)} /> : null}
+          {sells ? <Button testID="pricing" wide label={say.pricing} onPress={() => void Linking.openURL(PRICING_URL).catch(() => {})} /> : null}
           <Button testID="plan-sign-out" wide kind="plain" label={strings.account.signOut} onPress={onSignOut} />
         </View>
       </View>

@@ -1,3 +1,4 @@
+import { useIsFocused } from "@react-navigation/native";
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { useLayoutEffect } from "react";
 
@@ -12,8 +13,10 @@ type Props = NativeStackScreenProps<WorktreeParams, "Session"> & { contents?: Se
 /** One session on a screen of its own. In a wide window home shows it beside the list instead. */
 export function SessionScreen({ navigation, route: { params }, contents, layout }: Props) {
   const wide = useWide();
+  const focused = useIsFocused();
   useLayoutEffect(() => {
-    if (wide) navigation.popTo("Home", { session: params });
-  }, [navigation, wide, params]);
+    // A sheet above it is finished first.
+    if (wide && focused) navigation.popTo("Home", { session: params });
+  }, [navigation, wide, focused, params]);
   return <SessionPane target={params} contents={contents} layout={layout} header="native" onTarget={navigation.setParams} onLeave={navigation.goBack} />;
 }
